@@ -4145,29 +4145,53 @@ class RuntimeRepository(
         {''/created}。lease 过期但进程仍活不是孤儿；run 已终态的残留锁也不
         重复收口。
         """
+        from ..settings.defaults import default_config_int
+
         now = time.time() if now is None else now
-        grace = max(0, int(grace_seconds or EXEC_LOCK_GRACE_SECONDS))
-        with self._runtime_connection() as conn:
-            locks = conn.execute(
-                "SELECT * FROM resource_locks "
-                "WHERE canonical_scope LIKE ? AND lease_expires_at < ?",
-                (f"{EXEC_LOCK_SCOPE_PREFIX}%", now - grace),
-            ).fetchall()
-            orphans: list[sqlite3.Row] = []
-            for lock in locks:
-                run = conn.execute(
-                    "SELECT status FROM agent_runs WHERE agent_run_id = ?",
-                    (str(lock["canonical_scope"]).removeprefix(EXEC_LOCK_SCOPE_PREFIX),),
-                ).fetchone()
-                if run is None or str(run["status"] or "") not in RUN_STATUS_LEGACY_CREATED:
-                    continue  # 终态/未知状态 run：不兜底（fail-closed）
-                if holder_is_alive(
-                    int(lock["pid"] or 0),
-                    str(lock["start_token"] or ""),
-                ):
-                    continue  # lease 过期不是死亡证明；活 worker 仍拥有本 attempt
-                orphans.append(lock)
+        limit = default_config_int("retention_scan_slice_entries")
+        orphans: list[sqlite3.Row] = []
+        after = ""
+        while after is not None:
+            page, after = self.find_orphaned_attempts_page(
+                now=now, after=after, limit=limit, deadline=None, grace_seconds=grace_seconds,
+            )
+            orphans.extend(page)
         return orphans
+
+    def find_orphaned_attempts_page(
+        self, *, now: float, after: str, limit: int, deadline: float | None,
+        grace_seconds: int | None = None,
+    ) -> tuple[list[sqlite3.Row], str | None]:
+        """按执行锁的唯一 scope 有界寻址，续点覆盖已核对但无需回收的锁。"""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit 必须为正整数")
+        if deadline is not None and time.monotonic() >= deadline:
+            return [], after
+        grace = max(0, int(grace_seconds or EXEC_LOCK_GRACE_SECONDS))
+        prefix = EXEC_LOCK_SCOPE_PREFIX
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        orphans: list[sqlite3.Row] = []
+        with self._runtime_connection() as conn:
+            with closing(conn.execute(
+                "SELECT * FROM resource_locks WHERE canonical_scope>? AND canonical_scope<? "
+                "ORDER BY canonical_scope LIMIT ?",
+                (max(prefix, after), upper, limit + 1),
+            )) as cursor:
+                for index, lock in enumerate(cursor):
+                    if index >= limit or (deadline is not None and time.monotonic() >= deadline):
+                        return orphans, after
+                    after = lock["canonical_scope"]
+                    if lock["lease_expires_at"] >= now - grace:
+                        continue
+                    run = conn.execute(
+                        "SELECT status FROM agent_runs WHERE agent_run_id = ?",
+                        (after.removeprefix(prefix),),
+                    ).fetchone()
+                    if run is None or str(run["status"] or "") not in RUN_STATUS_LEGACY_CREATED:
+                        continue
+                    if not holder_is_alive(int(lock["pid"] or 0), str(lock["start_token"] or "")):
+                        orphans.append(lock)
+        return orphans, None
 
     # LLM: RuntimeDB 显式孤儿回收重复核持主死亡；未知外部副作用或工具结果只追加阻塞事件并标 unknown 保锁，已知终态才复用 settle_agent_run 收口。
     # 函数用途: 安全处理一轮孤儿执行，结果不可核实时停止自动回收而保留恢复证据。

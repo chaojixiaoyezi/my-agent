@@ -721,14 +721,15 @@ class SessionListIndex:
         return self.kind == "session_task" and type(self)._record is SessionListIndex._record
 
     @contextmanager
-    def track_task_change(self, path: Path):
+    def track_task_change(self, path: Path, *, deadline=None):
         """Hold the list lock across the canonical replacement and its publication."""
-        with locked_json_path(self.path):
+        with locked_json_path(self.path, deadline_s=deadline):
             source_before = _stamp(self.root)
             file_before = _stamp(path)
             yield
             if _stamp(path) != file_before or _stamp(self.root) != source_before:
-                self.publish(path, source_before=source_before, lock_held=True)
+                options = {} if deadline is None else {"blocking": False}
+                self.publish(path, source_before=source_before, lock_held=True, **options)
 
     def _task_publication(self, conn, relative, *, deleted, already_indexed=False):
         position = int(self._meta(conn, "task_change_position", "0")) + 1
@@ -748,22 +749,23 @@ class SessionListIndex:
 
     # LLM: S4-5c：发布失败（任何异常）照原样上抛，上抛前唤醒已登记的读视图维护，让后台尽快补齐这条没跟上的投影。
     # 函数用途: 在原定位事务中发布规范变更及可排序水位。
-    def publish(self, path: Path, *, source_before=None, lock_held=False) -> None:
+    def publish(self, path: Path, *, source_before=None, lock_held=False, blocking=True) -> None:
         """在原定位事务中发布规范变更及可排序水位。"""
         try:
-            self._publish_projection(path, source_before=source_before, lock_held=lock_held)
+            options = {} if blocking else {"blocking": False}
+            self._publish_projection(path, source_before=source_before, lock_held=lock_held, **options)
         except Exception:
             for waker in _PUBLISH_FAILURE_WAKERS:
                 waker()
             raise
 
     @contextmanager
-    def _publish_connection(self, *, lock_held=False):
-        if owns_connection_scope():
+    def _publish_connection(self, *, lock_held=False, blocking=True):
+        if blocking and owns_connection_scope():
             with self._scoped_write_connection(lock_held=lock_held) as conn:
                 yield conn
             return
-        with self._connection(lock_held=lock_held) as conn:
+        with self._connection(lock_held=lock_held, blocking=blocking) as conn:
             yield conn
 
     @staticmethod
@@ -793,7 +795,7 @@ class SessionListIndex:
     # LLM: 原 publish 事务体，WAL 下不持外层 locked_json_path；先在锁外读取文件与计算排序键，
     #   并先走无锁只读连接核对：若行印记、索引列与健康状态未变（或已删除条目本就不在库内），零写锁零 DML 直接返回。
     # 函数用途: publish 的事务体：写入定位记录、推进版本与任务变更水位。
-    def _publish_projection(self, path: Path, *, source_before=None, lock_held=False) -> None:
+    def _publish_projection(self, path: Path, *, source_before=None, lock_held=False, blocking=True) -> None:
         can_fast_publish = (
             not self._tracks_task_changes
             and type(self)._record is SessionListIndex._record
@@ -809,7 +811,7 @@ class SessionListIndex:
                     pre_sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
                     pre_filter_key = str(payload.get(self._filter_field()) or "")
             fast_skip = False
-            with self._connection(read_only=True) as ro_conn:
+            with self._connection(read_only=True, blocking=blocking) as ro_conn:
                 if ro_conn is not None:
                     try:
                         schema_ver = ro_conn.execute("PRAGMA schema_version").fetchone()[0]
@@ -833,7 +835,7 @@ class SessionListIndex:
                             raise
             if fast_skip:
                 return
-            with self._publish_connection(lock_held=lock_held) as conn:
+            with self._publish_connection(lock_held=lock_held, blocking=blocking) as conn:
                 generation = int(self._meta(conn, "generation", "0"))
                 if not pre_exists:
                     existing = conn.execute("SELECT 1 FROM entries WHERE path=?", (relative,)).fetchone()
@@ -907,7 +909,7 @@ class SessionListIndex:
                 self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
             return
 
-        with self._publish_connection(lock_held=lock_held) as conn:
+        with self._publish_connection(lock_held=lock_held, blocking=blocking) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             generation = int(self._meta(conn, "generation", "0"))
@@ -1334,11 +1336,12 @@ class SessionListIndex:
         return not changed, changed
 
     def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None,
-             projection_only: bool = False) -> dict:
+             projection_only: bool = False, deadline: float | None = None) -> dict:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("list limit must be 1..100")
         if projection_only:
-            return self._published_pages([filter_key], limit=limit, cursor=cursor)[filter_key]
+            options = {} if deadline is None else {"deadline": deadline}
+            return self._published_pages([filter_key], limit=limit, cursor=cursor, **options)[filter_key]
 
         fast_rows = None
         fast_revision = "0"
@@ -1603,7 +1606,7 @@ class SessionListIndex:
                 return stream.read(20)
         return _opened_sqlite_header(self.path)
 
-    def _published_pages(self, keys, *, limit, cursor=None):
+    def _published_pages(self, keys, *, limit, cursor=None, deadline=None):
         """从已完成的发布读取定位快照；原文复核不持有 SQLite 事务。"""
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
@@ -1617,7 +1620,7 @@ class SessionListIndex:
                 def meter():
                     nonlocal ticks_left
                     ticks_left -= 1
-                    return int(ticks_left <= 0)
+                    return int(ticks_left <= 0 or (deadline is not None and time.monotonic() >= deadline))
                 conn.set_progress_handler(meter, 256)
                 conn.execute("BEGIN")
                 if not self._meta(conn, "page_epoch"):
@@ -1656,6 +1659,11 @@ class SessionListIndex:
             last = None
             has_more = len(rows) > limit
             for row in rows[:limit]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    page["coverage"] = "partial"
+                    page["next_cursor"] = cursor
+                    has_more = True
+                    break
                 relative = row["path"]
                 path = self.root / relative
                 if relative not in payloads:

@@ -114,7 +114,7 @@ def _tick(agent: SimpleNamespace, *, failing: dict | None = None) -> _TickFake:
     tick._process_collaboration_cases = lambda **_kw: None
     tick._enqueue_scheduler_runs = lambda **_kw: None
     tick._reclaim_orphaned_attempts = lambda **_kw: None
-    tick._repair_completed_task_learning_wakes = lambda: None
+    tick._repair_completed_task_learning_wakes = lambda **_kw: None
 
     def has_goal(task_id: str) -> bool:
         if failing is not None and failing.get(task_id, 0) > 0:
@@ -144,7 +144,7 @@ def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
                         lambda agent, task_id: seen["deadline"].append(task_id))
     monkeypatch.setattr(input_dependencies, "reconcile_input_dependencies",
                         lambda agent, *, task_id, now, schedule: seen["dependencies"].append((task_id, schedule)))
-    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda agent: None)
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda agent, **_kw: None)
     return seen
 
 

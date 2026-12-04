@@ -10,7 +10,8 @@ import logging
 import subprocess
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.process_identity import kernel_terminated, process_birth, store_birth
@@ -24,10 +25,12 @@ from ..tooling.process_registry import (
 from ..tooling.process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
     PROCESS_TERMINAL_STATUSES,
+    validate_session_id,
 )
 from ..tooling.process_session_store import (
     ProcessSessionListReport,
     ProcessSessionStore,
+    process_completion_deadline,
     process_session_store_root,
 )
 
@@ -68,20 +71,23 @@ def _pending_completion_reports(authority, *, task_id: str = ""):
 
 # LLM: 每个conversation根最多五分钟一次，锁只保护有界节流表；磁盘清理仍在原Store事务中，pending与未知读取均保留。
 # 函数用途: 无新attach也周期回收超龄已消费记录，不删除仍欠投递的wake依赖。
-def _prune_consumed_process_records(store, authority) -> None:
-    prune = getattr(authority, "prune_finished", None)
-    if not callable(prune):
-        return
+def _completion_prune_due(store) -> bool:
     key, now = str(store.storage.root), time.monotonic()
     with _PROCESS_COMPLETION_PRUNE_LOCK:
         previous = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
         if previous is not None and now - previous < _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS:
-            return
+            return False
         _PROCESS_COMPLETION_PRUNE_TIMES[key] = now
         _PROCESS_COMPLETION_PRUNE_TIMES.move_to_end(key)
         while len(_PROCESS_COMPLETION_PRUNE_TIMES) > _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT:
             _PROCESS_COMPLETION_PRUNE_TIMES.popitem(last=False)
+    return True
 
+
+def _prune_consumed_process_records(store, authority, *, session_id=None, deadline=None) -> None:
+    prune = getattr(authority, "prune_finished", None)
+    if not callable(prune) or (session_id is None and not _completion_prune_due(store)):
+        return
     current_root = Path(store.storage.root).resolve()
 
     # LLM: 优先真实pending_one；先按completion_target.store_root核验目标会话库，不跨库误判已消费。
@@ -102,13 +108,14 @@ def _prune_consumed_process_records(store, authority) -> None:
             query = getattr(wakes, "get", None)
         if not callable(query):
             raise AttributeError("wake_pending_query_unavailable")
-        wake = query(notice_id)
+        wake = query(notice_id) if deadline is None else query(notice_id, deadline=deadline)
         return wake is None or wake.status != "pending"
 
     consumed._accepts_record = True  # type: ignore[attr-defined]
 
     try:
-        prune(max_age_seconds=_PROCESS_COMPLETION_RETENTION_SECONDS, is_notice_consumed=consumed)
+        options = {} if session_id is None else {"session_id": session_id}
+        prune(max_age_seconds=_PROCESS_COMPLETION_RETENTION_SECONDS, is_notice_consumed=consumed, **options)
     except Exception:
         _LOG.exception("PROCESS_COMPLETION_PRUNE_RETRY")
 
@@ -147,13 +154,16 @@ def _agent_process_root(agent: object) -> Path | None:
 # 仅任务的自然exited可唤醒；持久unknown不可再转终态，直接跳过；其余轻量刷新后重读原ID与收件身份。
 # 查询仅拷贝候选，末尾有界TTL不影响仍pending的wake读取；通知关闭时仍可做安全历史维护。
 # 函数用途: 不读日志地收割后台命令并通知所属主会话；保留坏记录重试与通知去重，不反复查询历史未知项。
-def reconcile_process_completions(agent: object) -> int:
+def reconcile_process_completions(agent: object, *, deadline: float | None = None) -> int:
     store = getattr(agent, "conversation_store", None)
     root = _agent_process_root(agent)
     if store is None or root is None:
         return 0
     authority = ProcessSessionStore(root)
-    if not getattr(getattr(agent, "config", None), "background_process_notifications", True):
+    enabled = getattr(getattr(agent, "config", None), "background_process_notifications", True)
+    if deadline is not None:
+        return _reconcile_process_completions_slice(agent, store, authority, enabled=enabled, deadline=deadline)
+    if not enabled:
         _prune_consumed_process_records(store, authority)
         return 0
     report = _pending_completion_report(authority)
@@ -206,36 +216,116 @@ def reconcile_process_completions(agent: object) -> int:
         else:
             _LOG.warning("PROCESS_COMPLETION_STORE_ERRORS count=%s shown=%s omitted=%s details=%s",
                          len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
-    sent = 0
-    for payload in records:
-        if payload.get("activation_scope") is not None or payload.get("status") == "unknown":
-            continue
-        target = payload.get("completion_target") or {}
-        if not target or payload.get("completion_notice_id"):
-            continue
-        if str(target.get("store_root") or "") != str(store.storage.root):
-            continue
-        scope = payload["access_scope"]
-        if target.get("thread_id") != scope.get("conversation_id"):
-            _LOG.error("PROCESS_COMPLETION_SCOPE_CONFLICT session=%s", payload["session_id"])
-            continue
-        try:
-            summary = _process_completion_status(str(payload["session_id"]), root, payload=payload)
-            if not summary or summary["status"] not in PROCESS_TERMINAL_STATUSES:
-                continue
-            report = authority.load(str(payload["session_id"]))
-            if report.load_error:
-                raise ProcessSessionAuthorityError(report.load_error)
-            current = report.record
-            if not current or current.get("completion_notice_id") or current["status"] not in PROCESS_TERMINAL_STATUSES:
-                continue
-            notice_id = publish_process_completion(store, current)
-            sent += int(current["status"] == "exited" and not current.get("stop_requested"))
-            _record_completion_notice(authority, current, notice_id)
-        except Exception:
-            _LOG.exception("PROCESS_COMPLETION_RETRY session=%s", payload["session_id"])
+    sent = sum(_reconcile_process_record(store, authority, payload) for payload in records)
     _prune_consumed_process_records(store, authority)
     return sent
+
+
+@dataclass
+class _ProcessCompletionSweep:
+    root: Path
+    prune: bool
+    cursor: dict = field(default_factory=dict)
+    names: deque = field(default_factory=deque)
+    complete: bool = False
+
+
+def _reconcile_process_completions_slice(agent, store, authority, *, enabled, deadline) -> int:
+    from ..user_space.directory_paging import directory_page
+    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
+
+    if time.monotonic() >= deadline:
+        return 0
+    progress = getattr(agent, "_process_completion_sweep", None)
+    if progress is None or progress.root != authority.root:
+        progress = _ProcessCompletionSweep(authority.root, _completion_prune_due(store))
+        agent._process_completion_sweep = progress
+    if not enabled and not progress.prune:
+        agent._process_completion_sweep = None
+        return 0
+    if not progress.names and not progress.complete:
+        try:
+            names, progress.cursor, progress.complete = directory_page(
+                authority.root, (), progress.cursor, STORAGE_LANE_SLICE_ENTRIES, require_dir_fd=False,
+            )
+        except (OSError, ValueError):
+            _LOG.warning("PROCESS_COMPLETION_CURSOR_DEFERRED next_action=retry_same_directory_cursor",
+                         exc_info=True)
+            return 0
+        progress.names.extend(name for name in names if name.endswith(".json") and not name.startswith("."))
+    sent = 0
+    with process_completion_deadline(deadline):
+        while progress.names and time.monotonic() < deadline:
+            name = progress.names[0]
+            try:
+                session_id = validate_session_id(name.removesuffix(".json"))
+                payload = authority.completion_candidate(session_id)
+                if time.monotonic() >= deadline:
+                    return sent
+                if payload is not None and enabled:
+                    sent += _reconcile_process_record(store, authority, payload, deadline=deadline)
+                if (progress.prune and payload is not None and payload["status"] in PROCESS_TERMINAL_STATUSES):
+                    if time.monotonic() >= deadline:
+                        return sent
+                    _prune_consumed_process_records(store, authority, session_id=session_id, deadline=deadline)
+            except BlockingIOError:
+                return sent
+            except (OSError, ValueError, TypeError, RuntimeError):
+                _LOG.warning("PROCESS_COMPLETION_RECORD_DEFERRED name=%s next_action=recheck_canonical_record",
+                             name, exc_info=True)
+            progress.names.popleft()
+    if not progress.names and progress.complete:
+        agent._process_completion_sweep = None
+    return sent
+
+
+def _reconcile_process_record(store, authority, payload, *, deadline=None) -> int:
+    if payload.get("activation_scope") is not None or payload.get("status") == "unknown":
+        return 0
+    target = payload.get("completion_target") or {}
+    if not target or payload.get("completion_notice_id"):
+        return 0
+    if str(target.get("store_root") or "") != str(store.storage.root):
+        return 0
+    scope = payload["access_scope"]
+    if target.get("thread_id") != scope.get("conversation_id"):
+        _LOG.error("PROCESS_COMPLETION_SCOPE_CONFLICT session=%s", payload["session_id"])
+        return 0
+    session_id = str(payload["session_id"])
+    try:
+        if deadline is None:
+            summary = _process_completion_status(session_id, authority.root, payload=payload)
+        else:
+            lock = process_registry._root_lock(str(authority.root))
+            if not lock.acquire(blocking=False):
+                return 0  # 这条进程仍在同一活跃目录，下轮再次核实。
+            try:
+                summary = _process_completion_status(session_id, authority.root, payload=payload)
+            finally:
+                lock.release()
+            if time.monotonic() >= deadline:
+                raise BlockingIOError("PROCESS_COMPLETION_DEADLINE_EXPIRED")
+        if not summary or summary["status"] not in PROCESS_TERMINAL_STATUSES:
+            return 0
+        report = authority.load(session_id)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BlockingIOError("PROCESS_COMPLETION_DEADLINE_EXPIRED")
+        if report.load_error:
+            raise ProcessSessionAuthorityError(report.load_error)
+        current = report.record
+        if not current or current.get("completion_notice_id") or current["status"] not in PROCESS_TERMINAL_STATUSES:
+            return 0
+        options = {} if deadline is None else {"blocking": False}
+        notice_id = publish_process_completion(store, current, **options)
+        _record_completion_notice(authority, current, notice_id)
+        return int(current["status"] == "exited" and not current.get("stop_requested"))
+    except BlockingIOError:
+        if deadline is not None:
+            raise
+        _LOG.exception("PROCESS_COMPLETION_RETRY session=%s", session_id)
+    except Exception:
+        _LOG.exception("PROCESS_COMPLETION_RETRY session=%s", session_id)
+    return 0
 
 
 # LLM: 仅原类、原status身份且函数确属registry模块命名空间才轻量get；导入前后替换和外部替身仍走status。
@@ -299,18 +389,19 @@ def _managed_instance_still_live(
 
 # LLM: 单条已核终态共用原Wake reason/facts/dedupe；调用者负责原owner/target/状态与写门，不能据本函数授执行权。
 # 函数用途: 为自然结束的原会话发布一次去重完成信号，明确停止只返回原收口标记。
-def publish_process_completion(store, current):
+def publish_process_completion(store, current, *, blocking: bool = True):
     if current["status"] != "exited" or current.get("stop_requested"):
         return "explicit_stop"
     target = current["completion_target"]
     facts = {key: current[key] for key in ("session_id", "status", "exit_code", "output_file") if key in current}
+    options = {} if blocking else {"blocking": False}
     signal = store.wakes.raise_signal({
         "thread_id": target["thread_id"], "root_task_id": target["task_id"],
         "source_agent_id": target["run_id"], "reason": PROCESS_COMPLETION_REASON,
         "urgency": "normal", "dedupe_key": f"process-exit:{current['session_id']}",
         "summary": "受管后台命令已结束，请按退出状态核对产物并继续相关工作。",
         "metadata": {"process_completion": facts},
-    })
+    }, **options)
     return signal.wake_signal_id
 
 

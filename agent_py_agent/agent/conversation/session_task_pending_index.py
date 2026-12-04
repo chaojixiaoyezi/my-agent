@@ -66,6 +66,7 @@ class SessionTaskPendingIndex(SessionListIndex):
     def _install_subclass_schema(self, conn) -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS task_references "
                      "(path TEXT PRIMARY KEY, stamp TEXT, generation INTEGER)")
+        conn.execute("CREATE INDEX IF NOT EXISTS task_references_generation ON task_references(generation,path)")
         self._migrate_references_schema(conn)
 
     def _ensure_projection_state(self, conn) -> None:
@@ -83,29 +84,38 @@ class SessionTaskPendingIndex(SessionListIndex):
 
     # LLM: 仍用原目录 stamp 和分批枚举；仅在一轮完整回填结束时清理失效定位，不给热页加全表扫描。
     # 函数用途: 随原回填代次清理全量引用表中已经删除的任务。
-    def _refresh(self, conn):
-        previous = (self._meta(conn, "complete", "0"), self._meta(conn, "generation", "0"))
-        complete = super()._refresh(conn)
-        current = (self._meta(conn, "complete", "0"), self._meta(conn, "generation", "0"))
-        if current[0] == "1" and current != previous:
-            conn.execute("DELETE FROM task_references WHERE generation<>?", (int(current[1]),))
+    def _refresh(self, conn, *, budget=None, ensure_progress=False):
+        complete = super()._refresh(conn, budget=budget, ensure_progress=ensure_progress)
+        if complete and (budget is None or not budget.exhausted()):
+            generation = int(self._meta(conn, "generation", "0"))
+            limit = 16 if budget is None else max(1, min(16, budget.max_entries - budget.entries))
+            conn.execute(
+                "DELETE FROM task_references WHERE path IN (SELECT path FROM task_references "
+                "WHERE generation<? ORDER BY generation,path LIMIT ?)", (generation, limit),
+            )
         return complete
 
     # LLM: 非 owed 文件也可能被旧写者原位改成 owed；每页只探测两个定位，变化才读 canonical。
     # 函数用途: 用持久化 keyset 游标跨实例轮询全量引用，保留原候选分页与 revision 语义。
-    def _probe_file_identities(self, conn):
+    def _probe_file_identities(self, conn, *, budget=None, ensure_progress=False):
         after = self._meta(conn, "reference_probe_after")
         rows = conn.execute("SELECT path,stamp FROM task_references WHERE path>? ORDER BY path LIMIT 2",
                             (after,)).fetchall()
         if not rows:
             rows = conn.execute("SELECT path,stamp FROM task_references ORDER BY path LIMIT 2").fetchall()
         changed = False
+        last = "" if not rows else after
         for row in rows:
+            if budget is not None and budget.exhausted():
+                break
             path = self.root / row["path"]
             if _stamp(path) != row["stamp"]:
                 self._record(conn, path, int(self._meta(conn, "generation", "0")))
                 changed = True
-        self._put_meta(conn, "reference_probe_after", rows[-1]["path"] if rows else "")
+            if budget is not None:
+                budget.charge(entries=1)
+            last = row["path"]
+        self._put_meta(conn, "reference_probe_after", last)
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         return changed

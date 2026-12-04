@@ -13,13 +13,14 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from ..common.json_io import locked_json_path
+from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import read_bytes_beneath
 from ..gateway_parts.io import (
     GatewayJsonReadReport,
@@ -86,13 +87,25 @@ def read_json_file_report(path, *, context):
         return GatewayJsonReadReport({}, {**runtime_error_report(exc, context=context), "path": str(path)})
 
 
+_LEARNING_REPAIR_DEADLINE: ContextVar[float | None] = ContextVar("learning_repair_deadline", default=None)
+
+
 def _completion_execution(host, run_id, attempt_id):
     repo = host.subagents.runtime_db
     if repo is None:
         raise ValueError("COMPLETION_AUTHORITY_REQUIRED")
+    deadline = _LEARNING_REPAIR_DEADLINE.get()
+    if deadline is not None:
+        from ..runtime_db.repository import RuntimeRepository
+
+        # 核验只读同一 owner 权威库，避免规划拍借用普通请求的 30 秒 SQLite 锁等待。
+        check_io_deadline(deadline)
+        repo = RuntimeRepository(repo.db_path, read_only=True, existing_only=True)
     owner = str(host.home_paths.owner_id)
     ref = repo.parent_execution_ref(owner_id=owner, run_id=run_id, attempt_id=attempt_id)
+    check_io_deadline(deadline)
     context = repo.business_context_for_execution(owner_id=owner, run_id=run_id, attempt_id=attempt_id)
+    check_io_deadline(deadline)
     if context is None:
         return None
     task = host.conversation_store.session_tasks.require(context.task_id)
@@ -121,7 +134,7 @@ def _live_completion_claim(host, ref, task):
 
 # LLM: 原 canonical CAS 提交后同步 owed 投影；重读原文件，不能按过期返回值复活责任。
 # 函数用途: 保存完成材料和学习交接状态，并同步学习待办定位。
-def _write_completion_metadata(host, task, updater):
+def _write_completion_metadata(host, task, updater, *, deadline=None):
     def update(payload):
         current = SessionTask.from_dict(payload)
         if (current.task_id != task.task_id or current.task_run_id != task.task_run_id
@@ -129,8 +142,9 @@ def _write_completion_metadata(host, task, updater):
             raise ValueError("COMPLETION_CONTEXT_MISMATCH")
         return replace(current, metadata=updater(current)).to_dict()
     store = host.conversation_store.session_tasks
-    saved = SessionTask.from_dict(store._update_task(task.task_id, update))
-    store._learning_index().publish(store._path(task.task_id))
+    saved = SessionTask.from_dict(store._update_task(task.task_id, update, deadline=deadline))
+    options = {} if deadline is None else {"blocking": False}
+    store._learning_index().publish(store._path(task.task_id), **options)
     return saved
 
 
@@ -214,7 +228,7 @@ def confirm_background_task_completion(host, *, run_id: str, attempt_id: str):
     return completion
 
 
-def repair_completed_task_learning_wake(host, task_id):
+def repair_completed_task_learning_wake(host, task_id, *, deadline: float | None = None):
     """proof已落原task，只有原wake发布失败时补同一completion键；不重新铸证、不进入模型。"""
     from .business_contracts import TrustedTaskCompletion
 
@@ -225,33 +239,80 @@ def repair_completed_task_learning_wake(host, task_id):
     completion = TrustedTaskCompletion.from_dict(raw)
     if not verify_trusted_task_completion(host, completion):
         raise PermissionError("COMPLETION_PROOF_INVALID")
+    check_io_deadline(deadline)
+    options = {} if deadline is None else {"blocking": False}
     wake = host.conversation_store.wakes.raise_signal({
         "thread_id": task.target_thread_id, "reason": "task_learning_completion", "urgency": "normal",
         "summary": "原已完成任务的方法学习入队待确认", "dedupe_key": completion.completion_ref, "retain_handled": True,
-        "metadata": {"session_task_id": task.task_id, "completion_ref": completion.completion_ref}})
-    _write_completion_metadata(host, task, lambda current: {**current.metadata, "task_learning_wake_id": wake.wake_signal_id})
+        "metadata": {"session_task_id": task.task_id, "completion_ref": completion.completion_ref}}, **options)
+    _write_completion_metadata(host, task, lambda current: {**current.metadata,
+                               "task_learning_wake_id": wake.wake_signal_id}, deadline=deadline)
     return wake
 
 
 # LLM: 只取 owed 索引的一页；canonical 重核及原 wake 去重保持，失效从第一页恢复。
 # 函数用途: 修原学习 wake，并为已处理 wake 的旧无材料记录补明确 legacy 结案。
-def repair_pending_completed_task_learning_wakes(host):
-    """原调度维护每次只读一页定位引用；游标不是权威，失效重建，不扫描全部任务正文。"""
+def repair_pending_completed_task_learning_wakes(host, *, deadline: float | None = None):
+    """沿原学习欠账页和页内续点修复，单条状态仍从原任务复核。"""
+    from collections import deque
+
+    from ..gateway_parts.io import gateway_terminal_cleanup_scope
+
     store = getattr(host, "conversation_store", None)
     repo = getattr(getattr(host, "subagents", None), "runtime_db", None)
     if repo is None or not callable(getattr(getattr(store, "session_tasks", None), "list_page", None)):
         return
-    page = store.session_tasks.pending_learning_page(limit=16, cursor=getattr(host, "_completion_repair_cursor", None))
-    host._completion_repair_cursor = page["next_cursor"] if page["coverage"] != "expired" else None
-    for task in page["items"]:
-        if task.status != SESSION_TASK_DONE:
-            continue
-        enqueue = task.metadata.get("task_learning_enqueue", {})
-        if enqueue.get("status") == "pending":
-            repair_completed_task_learning_wake(host, task.task_id)
-        elif enqueue.get("status") == "ineligible" and enqueue.get("reason") == "canonical_completion_reader_unbound":
-            # 原 wake 已 handled，不能指望它再调 retry；仍须重核原完成证明，不能按标签铸证。
-            retry_completed_task_learning(host, task.task_id)
+    pending = getattr(host, "_completion_repair_pending", None) if deadline is not None else None
+    if not pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        options = {} if deadline is None else {"deadline": deadline, "config": getattr(host, "config", None)}
+        cursor_attr = "_completion_bounded_repair_cursor" if deadline is not None else "_completion_repair_cursor"
+        page = store.session_tasks.pending_learning_page(limit=16, cursor=getattr(host, cursor_attr, None), **options)
+        if page["coverage"] == "unavailable":
+            return
+        setattr(host, cursor_attr, page["next_cursor"] if page["coverage"] != "expired" else None)
+        pending = deque(page["items"])
+        if deadline is not None:
+            host._completion_repair_pending = pending
+    while pending and (deadline is None or time.monotonic() < deadline):
+        task = pending[0]
+        try:
+            scope = gateway_terminal_cleanup_scope(deadline=deadline) if deadline is not None else nullcontext()
+            token = _LEARNING_REPAIR_DEADLINE.set(deadline)
+            try:
+                with scope:
+                    _repair_learning_completion_entry(host, task, deadline=deadline)
+            finally:
+                _LEARNING_REPAIR_DEADLINE.reset(token)
+        except BlockingIOError:
+            if deadline is None:
+                raise
+            return
+        except Exception as exc:
+            if deadline is None:
+                raise
+            import logging
+
+            from ..runtime_db.recovery_guard import classify_sqlite_operational_error
+            from ..user_space.owner_quota import OwnerQuotaUnavailable
+
+            if isinstance(exc, OwnerQuotaUnavailable) or classify_sqlite_operational_error(exc) == "bounded_backoff":
+                return
+            logging.getLogger(__name__).warning("TASK_LEARNING_REPAIR_DEFERRED task=%s", task.task_id, exc_info=True)
+        pending.popleft()
+
+
+def _repair_learning_completion_entry(host, task, *, deadline):
+    if task.status != SESSION_TASK_DONE:
+        return
+    enqueue = task.metadata.get("task_learning_enqueue", {})
+    options = {} if deadline is None else {"deadline": deadline}
+    if enqueue.get("status") == "pending":
+        repair_completed_task_learning_wake(host, task.task_id, **options)
+    elif enqueue.get("status") == "ineligible" and enqueue.get("reason") == "canonical_completion_reader_unbound":
+        # 原 wake 已 handled，仍须重核原完成证明。
+        retry_completed_task_learning(host, task.task_id, **options)
 
 
 def verify_trusted_task_completion(host, completion) -> bool:
@@ -361,12 +422,12 @@ def load_task_learning_evidence(
 
 # LLM: 缺读取器/材料及存储异常不能终结学习责任；旧无材料有独立终态，不重跑原任务。
 # 函数用途: 补原 FIFO 的精确入队，并在持久确认后才处理原学习 wake。
-def retry_completed_task_learning(host, task_id):
+def retry_completed_task_learning(host, task_id, *, deadline: float | None = None):
     """只补原queue；原文件记本地重试责任，队列身份去重仍由W6原队列决定。"""
     from .business_contracts import TrustedTaskCompletion
 
     store = host.conversation_store.session_tasks
-    with locked_json_path(store._path(task_id).with_suffix(".learning")):
+    with locked_json_path(store._path(task_id).with_suffix(".learning"), deadline_s=deadline):
         task = store.require(task_id)
         raw = task.metadata.get("trusted_task_completion")
         if raw is None:
@@ -387,15 +448,18 @@ def retry_completed_task_learning(host, task_id):
             if exc.name != "agent_py_agent.agent.capability.task_learning_bridge":
                 raise
             return {"status": "pending", "reason": "TASK_LEARNING_BRIDGE_UNAVAILABLE"}
+        check_io_deadline(deadline)
         try:
-            result = enqueue_completed_task_learning(completion=completion, host=host)
+            options = {} if deadline is None else {"deadline": deadline}
+            result = enqueue_completed_task_learning(completion=completion, host=host, **options)
         except LegacyTaskLearningMaterialMissing:
             result = {"status": "ineligible", "reason": "legacy_request_material_missing"}
         if not isinstance(result, dict) or result.get("status") not in {"enqueued", "duplicate", "ineligible", "conflict"}:
             raise ValueError("TASK_LEARNING_BRIDGE_INVALID_RESULT")
         if result.get("status") == "ineligible" and result.get("reason") in unresolved:
             raise TaskLearningEvidenceUnavailable("TASK_LEARNING_HANDOFF_UNRESOLVED")
-        _write_completion_metadata(host, task, lambda current: {**current.metadata, "task_learning_enqueue": dict(result)})
+        _write_completion_metadata(host, task, lambda current: {**current.metadata,
+                                   "task_learning_enqueue": dict(result)}, deadline=deadline)
         if task.metadata.get("task_learning_wake_id"):
             host.conversation_store.wakes.mark_handled(task.metadata["task_learning_wake_id"])
         return result
@@ -691,17 +755,19 @@ class SessionTaskStore:
                 return {}, {"code": "SESSION_TASK_INVALID", "path": str(path)}
         return SessionListIndex(self._dir(), kind="session_task", reader=read)
 
-    def _update_task(self, task_id, updater, *, after_write=None):
+    def _update_task(self, task_id, updater, *, after_write=None, deadline=None):
         path = self._path(task_id)
         index = self._list_index()
         with ExitStack() as locks:
             def prepare(payload):
                 updated = updater(payload)
                 # Acquire the publication lock only after the canonical read and validation.
-                locks.enter_context(index.track_task_change(path))
+                options = {} if deadline is None else {"deadline": deadline}
+                locks.enter_context(index.track_task_change(path, **options))
                 return updated
 
-            saved = update_json_file_atomic(path, prepare, require_existing=True)
+            options = {} if deadline is None else {"deadline": deadline}
+            saved = update_json_file_atomic(path, prepare, require_existing=True, **options)
             if after_write is not None:
                 after_write(saved)
             return saved
@@ -770,11 +836,23 @@ class SessionTaskStore:
 
     # LLM: 每次最多回填128条；热页SQL候选含分页探路行合计至多16条，未追平明确 partial。
     # 函数用途: 向维护者返回学习欠账及原分页覆盖状态。
-    def pending_learning_page(self, *, limit=16, cursor=None):
+    def pending_learning_page(self, *, limit=16, cursor=None, deadline=None, config=None):
         from .session_task_pending_index import learning_repair_owed
 
         # 原分页会多读一行判断后续游标；将它纳入预算，不改通用列表的分页协议。
-        page = self._learning_index().page(limit=min(limit, 15), cursor=cursor)
+        index = self._learning_index()
+        if deadline is None:
+            page = index.page(limit=min(limit, 15), cursor=cursor)
+        else:
+            from ..memory_store.retention_scan_budget import RetentionScanBudget
+
+            budget = RetentionScanBudget.default(config)
+            budget.deadline = min(budget.deadline, deadline)
+            if cursor is None and not budget.exhausted():
+                index.refresh_page(budget=budget)
+            if time.monotonic() >= deadline:
+                return {"items": [], "next_cursor": cursor, "coverage": "unavailable", "load_errors": []}
+            page = index.page(limit=min(limit, 15), cursor=cursor, projection_only=True, deadline=deadline)
         return {**page, "items": [SessionTask.from_dict(item) for item in page["items"] if learning_repair_owed(item)]}
 
     def find_by_dedupe_key(self, key: str) -> SessionTask | None:

@@ -4063,7 +4063,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         # 带 deadline 的 Gateway 规划拍把同一预算交给唤醒对账，让它分片推进；无 deadline 的直接调度器保持原单次全量。
         resume_kwargs = {} if deadline is None else {"deadline": deadline}
         operations = [
-            ("process_completions", lambda: reconcile_process_completions(self.runtime.agent)),
+            ("process_completions", lambda: reconcile_process_completions(self.runtime.agent, **resume_kwargs)),
             ("collaboration_cases", lambda: self._process_collaboration_cases(now=current, **resume_kwargs)),
         ]
         if include_orphan_supervision:
@@ -4071,9 +4071,9 @@ class _BackgroundSchedulerThreadLaneMixin:
                                ("orphan_supervision", lambda: _maybe_supervise_orphans(self, current))))
         operations.extend((
             ("scheduler_runs", lambda: self._enqueue_scheduler_runs(now=current, **resume_kwargs)),
-            ("orphaned_attempts", lambda: self._reclaim_orphaned_attempts(now=current)),
+            ("orphaned_attempts", lambda: self._reclaim_orphaned_attempts(now=current, **resume_kwargs)),
             ("task_resume_wakes", lambda: self._enqueue_unfinished_task_resume_wakes(now=current, **resume_kwargs)),
-            ("learning_wakes", self._repair_completed_task_learning_wakes),
+            ("learning_wakes", lambda: self._repair_completed_task_learning_wakes(**resume_kwargs)),
         ))
         # RF-W3：逐步骤记录本次调用实际执行的耗时（毫秒），Gateway 据此按名字打 GATEWAY_PREPARE_OPERATION_SLOW；只做观测。
         timings: list[tuple[str, float]] = []
@@ -4105,11 +4105,12 @@ class _BackgroundSchedulerThreadLaneMixin:
         if position == len(operations) and time.monotonic() < deadline:
             self._gateway_prepare_position = 0
 
-    def _repair_completed_task_learning_wakes(self):
+    def _repair_completed_task_learning_wakes(self, *, deadline: float | None = None):
         from .session_tasks import repair_pending_completed_task_learning_wakes
 
         try:
-            repair_pending_completed_task_learning_wakes(self.runtime.agent)
+            options = {} if deadline is None else {"deadline": deadline}
+            repair_pending_completed_task_learning_wakes(self.runtime.agent, **options)
         except Exception:
             logging.getLogger(__name__).exception("原完成任务的学习唤醒发布待重试")
 
@@ -4222,7 +4223,7 @@ class _BackgroundSchedulerTickMixin:
             store=self.collaboration_store, conversation_store=self.store
         ).tick(now=now, deadline=deadline)
 
-    def _reclaim_orphaned_attempts(self, *, now: float) -> None:
+    def _reclaim_orphaned_attempts(self, *, now: float, deadline: float | None = None) -> None:
         """R1-03 孤儿 attempt 兜底：锁过期超宽限且 run 非终态 → 按矩阵收口。
 
         低频（tick ~2min 一次，这里每 5 分钟一趟）——正常 worker 每工具轮
@@ -4231,9 +4232,13 @@ class _BackgroundSchedulerTickMixin:
         停手交人工，fail-closed），普通 wake tick 绝不构成绕过。
         """
         last = getattr(self, "_orphan_reclaim_last_at", 0.0)
-        if now - last < _ORPHAN_RECLAIM_INTERVAL_SECONDS:
+        sweep = getattr(self, "_orphan_reclaim_sweep", None) if deadline is not None else None
+        if sweep is None and now - last < _ORPHAN_RECLAIM_INTERVAL_SECONDS:
             return
-        self._orphan_reclaim_last_at = now
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        if sweep is None:
+            self._orphan_reclaim_last_at = now
         home = getattr(getattr(self, "runtime", None), "agent", None)
         owner_home = getattr(getattr(home, "home_paths", None), "owner_home_dir", None)
         if not owner_home:
@@ -4241,11 +4246,34 @@ class _BackgroundSchedulerTickMixin:
         try:
             from ..owner_wake_discovery import _runtime_repo_for_owner
             from ..runtime_db.operations import RuntimeConflictError
+            from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 
-            repo = _runtime_repo_for_owner(Path(owner_home))
+            if deadline is None:
+                repo = _runtime_repo_for_owner(Path(owner_home))
+            else:
+                # 同一规范库只按既有模式打开，锁忙即让步，不在规划线程建库、升级或自动修复。
+                from ..runtime_db.repository import RuntimeRepository
+                from ..runtime_db.schema import runtime_db_path
+
+                path = runtime_db_path(Path(owner_home))
+                repo = RuntimeRepository(path, existing_only=True) if path.is_file() else None
             if repo is None:
                 return
-            for attempt in repo.find_orphaned_attempts(now=now):
+            if deadline is None:
+                attempts = repo.find_orphaned_attempts(now=now)
+            else:
+                if sweep is None:
+                    sweep = self._orphan_reclaim_sweep = {"after": "", "rows": [], "now": now}
+                if not sweep["rows"]:
+                    rows, sweep["after"] = repo.find_orphaned_attempts_page(
+                        now=sweep["now"], after=sweep["after"],
+                        limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,
+                    )
+                    sweep["rows"] = rows
+                attempts = tuple(sweep["rows"])
+            for attempt in attempts:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 try:
                     result = repo.reclaim_orphaned_attempt(
                         str(attempt["attempt_id"]),
@@ -4261,6 +4289,16 @@ class _BackgroundSchedulerTickMixin:
                 except RuntimeConflictError as exc:
                     # 竞态：刚被接管/已 settle——下一趟自然跳过，不重试不刷屏
                     _HEARTBEAT_LOGGER.info("orphan reclaim skipped: %s", exc)
+                except Exception as exc:
+                    if sweep is None:
+                        raise
+                    if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                        return
+                    _HEARTBEAT_LOGGER.warning("orphan reclaim deferred attempt=%s", attempt["attempt_id"], exc_info=True)
+                if sweep is not None:
+                    del sweep["rows"][0]
+            if sweep is not None and sweep["after"] is None:
+                self._orphan_reclaim_sweep = None
         except Exception:
             _HEARTBEAT_LOGGER.warning("orphan reclaim scan failed", exc_info=True)
 

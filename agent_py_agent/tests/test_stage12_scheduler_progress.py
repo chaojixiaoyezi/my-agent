@@ -76,3 +76,95 @@ def test_deleted_waiting_requires_repeated_positive_absence(tmp_path, monkeypatc
     assert terminal["error_code"] == "SCHEDULED_DELETED_JOB_TASK_ABSENT"
     assert repository.get_active_run(run["run_id"]) is None
     assert repository.history()[0][0]["run_id"] == run["run_id"]
+
+
+def test_process_completion_slice_keeps_unconsumed_authority_after_deadline(tmp_path, monkeypatch):
+    import time
+
+    from test_process_completion_events import _fixture
+
+    from agent_py_agent.agent.conversation import process_events
+
+    agent, _params, authority = _fixture(tmp_path, managed=True)
+    deadline = time.monotonic() + 20
+    clock = [deadline - 1]
+    monkeypatch.setattr(process_events, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    read_candidate = type(authority).completion_candidate
+
+    def slow_candidate(store, session_id):
+        candidate = read_candidate(store, session_id)
+        clock[0] = deadline
+        return candidate
+
+    monkeypatch.setattr(type(authority), "completion_candidate", slow_candidate)
+    assert process_events.reconcile_process_completions(agent, deadline=deadline) == 0
+    assert not agent.conversation_store.wakes.pending()
+    assert list(agent._process_completion_sweep.names) == ["bg-test-notice.json"]
+
+    monkeypatch.setattr(type(authority), "completion_candidate", read_candidate)
+    clock[0] = deadline - 1
+    assert process_events.reconcile_process_completions(agent, deadline=deadline) == 1
+    wake, = agent.conversation_store.wakes.pending()
+    assert authority.load("bg-test-notice").record["completion_notice_id"] == wake.wake_signal_id
+
+
+def test_learning_repair_keeps_page_items_after_deadline(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from agent_py_agent.agent.conversation import session_tasks
+
+    store, _thread, _repository = _setup(tmp_path)
+    host = SimpleNamespace(conversation_store=store, subagents=SimpleNamespace(runtime_db=object()))
+    for task_id in ("first", "second"):
+        task = session_tasks.SessionTask(task_id, "sender", "target", "test", status="done",
+                                        metadata={"task_learning_enqueue": {"status": "pending"}})
+        store.session_tasks._path(task_id).write_text(json.dumps(task.to_dict()))
+    deadline = time.monotonic() + 20
+    clock = [deadline - 1]
+    calls = []
+
+    def repair(_host, task_id, *, deadline):
+        calls.append(task_id)
+        clock[0] = deadline
+
+    monkeypatch.setattr(session_tasks, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(session_tasks, "repair_completed_task_learning_wake", repair)
+    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=deadline)
+    assert len(calls) == 1
+    rest, = host._completion_repair_pending
+    clock[0] = deadline - 1
+    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=deadline)
+    assert len(calls) == 2 and calls[-1] == rest.task_id and calls[0] != rest.task_id
+    assert not host._completion_repair_pending
+
+
+def test_learning_queue_repair_does_not_wait_for_held_state(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
+
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    store = SkillLearningStore(owner / "data" / "skill_learning", owner / "skills")
+    entered, release = Event(), Event()
+
+    def hold():
+        with locked_json_path(store.directory / ".state"):
+            entered.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(1) as worker:
+        future = worker.submit(hold)
+        try:
+            assert entered.wait(5)
+            with pytest.raises((BlockingIOError, OwnerQuotaUnavailable)):
+                store.enqueue({"request_key": "0" * 16}, deadline=time.monotonic() + 0.04)
+            assert not store.has_requests()
+        finally:
+            release.set()
+        future.result(5)

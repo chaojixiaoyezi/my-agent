@@ -23,7 +23,9 @@ class TaskLearningEvidence:
 
 # LLM: 消费原 canonical reader 的身份和材料，复制后才补队列出处；不依赖活 finalize context。
 # 函数用途: 将精确已完成任务的有界材料放入原学习 FIFO，不同步调用学习模型。
-def enqueue_completed_task_learning(*, completion: TrustedTaskCompletion, host: object) -> dict:
+def enqueue_completed_task_learning(
+    *, completion: TrustedTaskCompletion, host: object, deadline: float | None = None,
+) -> dict:
     """只消费宿主重新读回的精确完成事实；保存回复和学习准入各守原开关。"""
     from ..conversation.session_tasks import load_task_learning_evidence
     from .skill_learning import SkillLearningService
@@ -70,6 +72,7 @@ def enqueue_completed_task_learning(*, completion: TrustedTaskCompletion, host: 
                                    'project_ref': completion.project_ref},
                    business_context=business.to_dict() if business else None,
                    asset_version_refs=list(business.asset_version_refs) if business else [])
-    outcome = service._enqueue(request)
+    options = {} if deadline is None else {"deadline": deadline}
+    outcome = service._enqueue(request, **options)
     return {'status': {'queued': 'enqueued', 'duplicate': 'duplicate', 'conflict': 'conflict',
                        'queue_full': 'ineligible'}[outcome], 'reason': outcome}

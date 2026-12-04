@@ -730,14 +730,19 @@ def append_private_jsonl_capped(
     path: Path, record: dict[str, object], *, max_records: int, segmented: bool = False,
     admit: Callable[[dict[Path, int | None]], object] | None = None,
     write_commit: Callable[[Callable[[], object]], object] | None = None,
+    deadline: float | None = None,
 ) -> None:
     """在原路径锁内预留物理峰值，再提交同一份分段计划。调用方先持有适用的 owner 配额锁。"""
+    check_io_deadline(deadline)
     if write_commit is None:
         ensure_private_dir(path.parent)
     else:
         write_commit(lambda: ensure_private_dir(path.parent))
     options = {} if write_commit is None else {"birth_commit": write_commit}
+    if deadline is not None:
+        options["deadline_s"] = deadline
     with _locked_json_path(path, **options):
+        check_io_deadline(deadline)
         _append_jsonl_capped_unlocked(path, record, max_records=max_records, private=True,
                                       segmented=segmented, admit=admit, write_commit=write_commit)
 

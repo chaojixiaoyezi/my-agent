@@ -15,7 +15,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -70,6 +70,7 @@ except ImportError:  # R0 尚未合入的独立分片沿当前 main 已登记的
 _LOGGER = logging.getLogger(__name__)
 # 受管进程会话列表每页允许请求的最大会话数。
 PROCESS_SESSION_PAGE_MAX = 100
+_PROCESS_SESSION_RECORD_MAX_BYTES = 1024 * 1024
 # 进程会话列表迁移一次扫描最多可检查的记录数。
 _PROCESS_LIST_MIGRATION_MAX_ENTRIES = 2048
 
@@ -607,9 +608,13 @@ class ProcessSessionTransaction:
     # 函数用途: 在原目录锁内清理数量超额或安全超龄记录，并返回实际删除的句柄。
     def prune_finished(self, max_finished: int | None = None, *, max_age_seconds: float | None = None,
                        now: float | None = None, is_notice_consumed: Callable[[str], bool] | None = None,
-                       finished_only: bool = False) -> list[str]:
+                       finished_only: bool = False, session_id: str | None = None) -> list[str]:
         self._require_active()
-        records, _errors = ([], []) if finished_only else self.list_records()
+        if session_id is None:
+            records, _errors = ([], []) if finished_only else self.list_records()
+        else:
+            record = _read_completion_candidate(self.root, session_id)
+            records = [record] if record is not None else []
         history = self.root / "finished"
         locations = {record["session_id"]: self.root for record in records}
         # 活跃目录的收尾不反扫历史；只有维护通道显式选择历史时才枚举 finished/。
@@ -675,8 +680,14 @@ class ProcessSessionTransaction:
                 return
             changes = self.list_changes
             if rebuild:
+                max_ms = _PROCESS_SESSION_SCAN_BASE_MS
+                deadline = _PROCESS_COMPLETION_DEADLINE.get()
+                if deadline is not None:
+                    max_ms = min(max_ms, (deadline - time.monotonic()) * 1000)
+                    if max_ms <= 0:
+                        return
                 records, errors = self.list_records(
-                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, max_ms=_PROCESS_SESSION_SCAN_BASE_MS
+                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, max_ms=max_ms,
                 )
                 if errors:
                     return
@@ -810,6 +821,40 @@ def _archive_session_if_unchanged(root: Path, record: dict[str, object]) -> bool
 
 
 # LLM: 公共入口共用原目录锁和恢复；v2/v3/v4 原版本更新，v1 不参与按任务控制，共享激活另按完整归属冻结。
+def _read_completion_candidate(root: Path, session_id: str) -> dict[str, object] | None:
+    name = f"{validate_session_id(session_id)}.json"
+    try:
+        raw = read_bytes_beneath(root, (name,), max_bytes=_PROCESS_SESSION_RECORD_MAX_BYTES)
+    except FileNotFoundError:
+        return None
+    if raw is None:
+        return None
+    record = validate_process_record(json.loads(raw))
+    if record["session_id"] != session_id:
+        raise ValueError("managed process filename and record identity differ")
+    return record
+
+
+_PROCESS_COMPLETION_DEADLINE: ContextVar[float | None] = ContextVar(
+    "process_completion_deadline", default=None,
+)
+
+
+@contextmanager
+def process_completion_deadline(deadline: float):
+    token = _PROCESS_COMPLETION_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _PROCESS_COMPLETION_DEADLINE.reset(token)
+
+
+def _process_completion_wait_check():
+    deadline = _PROCESS_COMPLETION_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise BlockingIOError("PROCESS_COMPLETION_LOCK_DEFERRED")
+
+
 # 类用途: 提供跨进程的后台会话存取，以及需要持锁多检查点的启动与停止事务。
 # LLM: 目录投影仅用于初读内容；实际恢复、通知写回、停止与revision CAS仍读取原Store事务。
 class ProcessSessionStore:
@@ -827,6 +872,8 @@ class ProcessSessionStore:
     # 函数用途: 获取可选有界等待的原互斥，补齐待恢复提交后开放一次短临界区。
     @contextmanager
     def transaction(self, *, wait_check: Callable[[], None] | None = None) -> Iterator[ProcessSessionTransaction]:
+        if wait_check is None and _PROCESS_COMPLETION_DEADLINE.get() is not None:
+            wait_check = _process_completion_wait_check
         options = {"wait_check": wait_check} if wait_check is not None else {}
         with locked_private_directory(self.root, lock_name=".process-sessions.lock", **options):
             before = _process_list_stamp(self.root)
@@ -864,6 +911,17 @@ class ProcessSessionStore:
 
     # LLM: 保持原二元组API和兼容关键字；预算仅约束缓存未命中的扫描，不再切换读取路径。
     # 函数用途: 返回独占的完整记录与错误，调用者修改不会污染冷热缓存。
+    def completion_candidate(self, session_id: str) -> dict[str, object] | None:
+        """只读活跃根的准确叶；存在 redo 时沿原事务恢复后重读。"""
+        try:
+            _raise_if_process_redo_pending(self.root)
+            record = _read_completion_candidate(self.root, session_id)
+            _raise_if_process_redo_pending(self.root)
+            return record
+        except ProcessSessionRedoPending:
+            with self.transaction():
+                return _read_completion_candidate(self.root, session_id)
+
     def list_records(
         self, *, cheap_checks: bool = True, max_entries: int | None = None, max_ms: float | None = None
     ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -932,7 +990,7 @@ class ProcessSessionStore:
                 try:
                     name = f"{validate_session_id(session_id)}.json"
                     raw = read_bytes_beneath(
-                        self.root, (name,), max_bytes=1024 * 1024,
+                        self.root, (name,), max_bytes=_PROCESS_SESSION_RECORD_MAX_BYTES,
                         snapshot_retries=int(_STAT_BY_DIR_FD),
                     )
                     record = validate_process_record(json.loads(raw)) if raw is not None else None
@@ -1121,10 +1179,12 @@ class ProcessSessionStore:
     # LLM: 原目录锁先恢复redo；省略数量只做TTL，旧数量调用保持原裁剪，通知未消费无证明时保留。
     # 函数用途: 回收安全的历史终态档案，返回实际删除列表；缺失目录无副作用。
     def prune_finished(self, max_finished: int | None = None, *, max_age_seconds: float | None = 86400.0,
-                       now: float | None = None, is_notice_consumed: Callable[[str], bool] | None = None) -> list[str]:
+                       now: float | None = None, is_notice_consumed: Callable[[str], bool] | None = None,
+                       session_id: str | None = None) -> list[str]:
         if self.root.exists():
             with self.transaction() as transaction:
-                return transaction.prune_finished(max_finished, max_age_seconds=max_age_seconds, now=now, is_notice_consumed=is_notice_consumed)
+                return transaction.prune_finished(max_finished, max_age_seconds=max_age_seconds, now=now,
+                                                  is_notice_consumed=is_notice_consumed, session_id=session_id)
         return []
 
 

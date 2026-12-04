@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from ..common.json_io import (
     append_private_jsonl_capped,
+    check_io_deadline,
     locked_json_path,
     read_json_object_report,
     read_jsonl_objects_report,
@@ -390,13 +391,16 @@ class SkillLearningStore:
     #   不再重取不可重入的配额锁；他owner或非准入对象拒绝。默认None仍按原quota→state取锁。
     # 函数用途: 返回登记表与队列的互斥区。
     @contextmanager
-    def state_lock(self, *, admission=None):
+    def state_lock(self, *, admission=None, deadline: float | None = None):
+        check_io_deadline(deadline)
         with ExitStack() as stack:
             if admission is None:
-                admission = stack.enter_context(owner_quota_enforcer_from_policy(self.skills_root.parent).admission())
+                enforcer = owner_quota_enforcer_from_policy(self.skills_root.parent)
+                admission = stack.enter_context(enforcer.admission(blocking=deadline is None))
             elif not _same_owner_admission(admission, self.skills_root.parent):
                 raise RuntimeError("学习写入缺少本owner原配额事务")
-            stack.enter_context(locked_json_path(self.directory / ".state"))
+            stack.enter_context(locked_json_path(self.directory / ".state", deadline_s=deadline))
+            check_io_deadline(deadline)
             token = self._quota_admission.set(admission)
             try:
                 yield admission
@@ -583,17 +587,18 @@ class SkillLearningStore:
 
     # LLM: 热/溢出区共同按键与非空上下文去重，最老20条驻留热区，仅总容量满才拒绝，事件在state锁外追加。
     # 函数用途: 有界保存学习材料，返回queued/duplicate/queue_full，不调用模型或发布Skill。
-    def enqueue(self, request: dict[str, object]) -> str:
+    def enqueue(self, request: dict[str, object], *, deadline: float | None = None) -> str:
         key = str(request.get("request_key") or "")
         if not re.fullmatch(r"[0-9a-f]{16}", key):
             raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "invalid learning request key")
         source = {name: value for name, value in request.items()
                   if name not in _REQUEST_PROGRESS_FIELDS or name in ("attempt_id", "attempts")}
         request = _learning_request_progress(source, uuid.uuid4().hex)
-        with self.state_lock():
-            outcome, event = self._enqueue_locked(request, key)
+        options = {} if deadline is None else {"deadline": deadline}
+        with self.state_lock(**options):
+            outcome, event = self._enqueue_locked(request, key, **options)
         if event is not None:
-            self.append_event(event)
+            self.append_event(event, **options)
         return outcome
 
     # LLM: 默认只读全局FIFO投影；纯溢出返回完整排序路径，hot_only仅限物理热区；显式refill才在短门与state锁内写。
@@ -639,7 +644,7 @@ class SkillLearningStore:
 
     # LLM: 只读同文件/同键及可替代上下文；复用入队的同一比较器核轨迹与合并关系，不把相异任务误去重。
     # 函数用途: 识别最新材料及崩溃遗留旧副本，不为发现写盘或建立另一索引。
-    def _classify_requests(self, paths: list[Path]) -> tuple[list[Path], list[Path]]:
+    def _classify_requests(self, paths: list[Path], *, deadline: float | None = None) -> tuple[list[Path], list[Path]]:
         ordered = sorted(paths, key=lambda item: (item.name, 0 if item.parent.name == "requests" else 1))
         seen_names: set[str] = set()
         seen_keys: set[str] = set()
@@ -647,6 +652,7 @@ class SkillLearningStore:
         kept_reversed: list[Path] = []
         superseded: list[Path] = []
         for path in reversed(ordered):
+            check_io_deadline(deadline)
             if path.name in seen_names:
                 superseded.append(path)
                 continue
@@ -673,11 +679,13 @@ class SkillLearningStore:
 
     # LLM: 调用方持原state/配额锁；先收敛中断遗留，再跨热/溢出双区去重与同上下文合并，维持热区始终是最老20条。
     # 函数用途: 执行请求去重、跨区同类替换和全局FIFO溢出，返回需锁外记录的告警。
-    def _enqueue_locked(self, request: dict[str, object], key: str):
+    def _enqueue_locked(self, request: dict[str, object], key: str, *, deadline: float | None = None):
         lesson_ref = lesson_candidate_completion_ref(request)
         if lesson_ref and self._reconcile_lesson_completion_locked(request) is not None:
             return "consumed", None
-        self._recover_requests_locked()
+        options = {} if deadline is None else {"deadline": deadline}
+        self._recover_requests_locked(**options)
+        check_io_deadline(deadline)
         pending, overflow = self._request_paths("requests"), self.overflow_requests()
         all_paths = [*pending, *overflow]
         if request.get('completion_ref') and not lesson_ref:
@@ -695,6 +703,7 @@ class SkillLearningStore:
                 return 'duplicate', None
         if any(path.name.endswith(f"-{key}.json") for path in all_paths):
             return "duplicate", None
+        check_io_deadline(deadline)
         name = self._next_request_name(key, all_paths)
         if len(pending) >= MAX_PENDING_REQUESTS:
             match = next((path for path in all_paths if self._same_request_context(path, request)), None)
@@ -702,7 +711,7 @@ class SkillLearningStore:
                 target_folder = match.parent.name
                 self._write_request_locked(target_folder, name, request)
                 unlink_file_beneath(self.directory, (target_folder, match.name))
-                self._recover_requests_locked()
+                self._recover_requests_locked(**options)
                 return "queued", None
             if len(overflow) >= MAX_OVERFLOW_REQUESTS:
                 return "queue_full", None
@@ -713,7 +722,7 @@ class SkillLearningStore:
                 request_key=key,
             )
         self._write_request_locked("requests", name, request)
-        self._recover_requests_locked()
+        self._recover_requests_locked(**options)
         return "queued", None
 
     # LLM: 原队列与崩溃投影共用成对比较；准确task冲突不能退到thread，不同轨迹无合并关系不得覆盖。
@@ -750,12 +759,14 @@ class SkillLearningStore:
 
     # LLM: 在持state锁内清理中断遗留的被替代旧文件，并将全局FIFO最老20条维持在requests/、其余维持在requests_overflow/。
     # 函数用途: 收敛跨区合并中断状态并按全局FIFO补齐热队列，杜绝溢出饿死。
-    def _recover_requests_locked(self) -> None:
+    def _recover_requests_locked(self, *, deadline: float | None = None) -> None:
         all_paths = [*self._request_paths("requests"), *self.overflow_requests()]
         if not all_paths:
             return
-        surviving, superseded = self._classify_requests(all_paths)
+        options = {} if deadline is None else {"deadline": deadline}
+        surviving, superseded = self._classify_requests(all_paths, **options)
         for old_path in superseded:
+            check_io_deadline(deadline)
             if old_path.parent.name in ("requests", "requests_overflow"):
                 other = "requests_overflow" if old_path.parent.name == "requests" else "requests"
                 other_text = read_text_beneath(self.directory, (other, old_path.name))
@@ -766,9 +777,11 @@ class SkillLearningStore:
         desired_hot = surviving[:MAX_PENDING_REQUESTS]
         desired_overflow = surviving[MAX_PENDING_REQUESTS:]
         for path in desired_overflow:
+            check_io_deadline(deadline)
             if path.parent.name != "requests_overflow":
                 self._transfer_request_locked(path, "requests_overflow")
         for path in desired_hot:
+            check_io_deadline(deadline)
             if path.parent.name != "requests":
                 self._transfer_request_locked(path, "requests")
 
@@ -884,20 +897,26 @@ class SkillLearningStore:
 
     # LLM: 有界追加（保留最近 MAX_LEDGER_EVENTS 条），自带 per-path 锁，调用方不需要持 state_lock。
     # 函数用途: 往账本追加一条事件。
-    def append_event(self, event: SkillLearningEvent) -> None:
-        with owner_quota_enforcer_from_policy(self.skills_root.parent).admission() as admission:
-            self._append_event_with_admission(event, admission)
+    def append_event(self, event: SkillLearningEvent, *, deadline: float | None = None) -> None:
+        check_io_deadline(deadline)
+        with owner_quota_enforcer_from_policy(self.skills_root.parent).admission(blocking=deadline is None) as admission:
+            options = {} if deadline is None else {"deadline": deadline}
+            self._append_event_with_admission(event, admission, **options)
 
-    def _append_event_with_admission(self, event: SkillLearningEvent, admission: OwnerQuotaAdmission) -> None:
+    def _append_event_with_admission(
+        self, event: SkillLearningEvent, admission: OwnerQuotaAdmission, *, deadline: float | None = None,
+    ) -> None:
         """在现有 owner 准入中追加一行，按分段写入的物理峰值核算。"""
         if not _same_owner_admission(admission, self.skills_root.parent):
             raise RuntimeError("学习账本写入缺少本 owner 原配额事务")
+        options = {} if deadline is None else {"deadline": deadline}
         append_private_jsonl_capped(
             self.ledger_path,
             event.to_record(),
             max_records=MAX_LEDGER_EVENTS,
             segmented=True,
             admit=lambda changes: admission.check(OwnerQuotaChange(path, size) for path, size in changes.items()),
+            **options,
         )
 
     # LLM: 坏行由 read_jsonl_objects_report 跳过；name 为空时返回全部事件的最后 limit 条。

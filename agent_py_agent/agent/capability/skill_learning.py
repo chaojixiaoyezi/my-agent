@@ -662,15 +662,16 @@ class SkillLearningService:
 
     # LLM: 写原请求；热区合并/溢出由Store记事件，仅热区及缓冲都满时记dropped/QUEUE_FULL。
     # 函数用途: 入队并对最终容量拒绝留可追溯账本。
-    def _enqueue(self, request: dict[str, object]) -> str:
+    def _enqueue(self, request: dict[str, object], *, deadline: float | None = None) -> str:
         self._validate_lesson_source(request)
         if request.get("candidate_id") or request.get("source_candidate_id"):
             restored = self.store.restore_quarantined_source(str(request["request_key"]))
             if restored != "missing":
                 return restored
-        outcome = self.store.enqueue(request)
+        options = {} if deadline is None else {"deadline": deadline}
+        outcome = self.store.enqueue(request, **options)
         if outcome == "queue_full":
-            self.store.append_event(_request_event(EVENT_DROPPED, CODE_QUEUE_FULL, request))
+            self.store.append_event(_request_event(EVENT_DROPPED, CODE_QUEUE_FULL, request), **options)
         return outcome
 
     # LLM: 只读O(1)文件名与registry独立维护时钟，不扫描历史明细、不创建目录、不写锁或触发模型。
