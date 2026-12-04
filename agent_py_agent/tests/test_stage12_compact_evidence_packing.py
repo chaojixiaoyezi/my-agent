@@ -372,3 +372,38 @@ def test_crashed_unlink_restores_legacy_name_if_segment_fails_verification(root)
     receipt = _run_slices(root, _START + _WEEK)
     assert not receipt['unlinked'] and receipt['skipped']
     assert leaf.read_bytes() == body and not stage.exists()
+
+
+@pytest.mark.parametrize('cursor_kind', ['queued', 'directory_page'])
+def test_zero_grace_consumes_stale_scan_only_with_readable_packed_head(root, cursor_kind):
+    body = _raw({'preserved': 'zero-grace'})
+    name = _ref(body)['ref']
+    leaf = root / 'evidence' / 'scan-resume' / name
+    parts = leaf.relative_to(root).parts
+    leaf.parent.mkdir(parents=True)
+    leaf.write_bytes(body)
+    assert _run_slices(root, _START)['packed'] == 1
+    index = root / 'segments' / 'index.sqlite3'
+
+    def resume_at_leaf():
+        state = {'frames': [], 'queued': []}
+        if cursor_kind == 'queued':
+            state['queued'].append(parts)
+        else:
+            state['frames'].append([list(parts[:-1]), {}, [name], True])
+        with closing(sqlite3.connect(index)) as database, database:
+            database.execute("INSERT OR REPLACE INTO cursors VALUES('scan',?)", (json.dumps(state),))
+
+    resume_at_leaf()
+    receipt = segments.compact_legacy_compact_evidence_slice(root, now=_START, unlink_grace_seconds=0, max_ms=2000)
+    assert receipt['complete'] and receipt['unlinked'] == 1 and not receipt['errors'], receipt
+    assert not leaf.exists()
+    assert segments.read_packed(root, parts, max_bytes=len(body)) == body
+
+    # 同样的旧游标不能掩盖封段损坏。
+    volume, = (root / 'segments').glob('*.cepack')
+    with closing(sqlite3.connect(volume)) as database, database:
+        database.execute('UPDATE records SET raw=zeroblob(size)')
+    resume_at_leaf()
+    damaged = segments.compact_legacy_compact_evidence_slice(root, now=_START, unlink_grace_seconds=0, max_ms=2000)
+    assert damaged['errors'] == {'OSError': 1} and not damaged['unlinked'], damaged

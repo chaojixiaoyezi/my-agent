@@ -1514,9 +1514,23 @@ def _source_bytes(handle, stamp):
     return raw
 
 
+def _source_and_stage_absent(root, parts, path):
+    stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+    return not _physical_exists(root, (path, '/'.join((*parts[:-1], stage))))
+
+
 def _snapshot_source(root, parts, lookup, now):
     path = _relative(parts)
-    with _locked_source(root, parts) as (parent, name, stage, handle, stamp):
+    with ExitStack() as source:
+        try:
+            parent, name, stage, handle, stamp = source.enter_context(_locked_source(root, parts))
+        except FileNotFoundError:
+            # 续扫可能仍持有本片刚移走的目录项。只有原件和隔离叶均缺失，
+            # 且已发表的段能完整读回时，才消费旧游标而不报错。
+            if (_source_and_stage_absent(root, parts, path)
+                    and read_packed(root, parts, max_bytes=_MAX_RECORD_BYTES) is not None):
+                return None
+            raise
         try:
             _stat_leaf(parent, stage)
         except FileNotFoundError:
