@@ -7,7 +7,7 @@ from ..business_spaces import v13_w10_identity as identity
 from ..business_spaces import v13_w10_mfa as mfa
 from ..business_spaces import v13_w10_tenancy as tenancy
 from ..plugin_host.schemas import closed, text
-from .business_api_v13_contracts import V13Action
+from .business_api_v13_contracts import V13Action, v13_page_schema
 
 
 # LLM: ready无live context只读组合根的接线事实；执行时仍由v13_provider复核实时授权。
@@ -284,15 +284,13 @@ V13_ACTIONS = (
                 "revision": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
             }
         ),
-        handler=identity.sso_status, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=identity.sso_status,
     ),
     V13Action(
         name='auth.session.me', effect='read',
         params_schema=closed({}),
         result_schema=closed({"me": {"$ref": "#/$defs/V13SessionMe"}}),
-        handler=identity.session_me, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=identity.session_me,
     ),
     V13Action(
         name='auth.session.login', effect='control',
@@ -315,15 +313,14 @@ V13_ACTIONS = (
                 "session_token": text(4096, minimum=1),
             }
         ),
-        handler=identity.login, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=identity.login,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.preferences.get', effect='read',
         params_schema=closed({}),
         result_schema=closed({"preferences": {"$ref": "#/$defs/V13Preferences"}}),
-        handler=identity.get_preferences, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=identity.get_preferences,
     ),
     V13Action(
         name='auth.preferences.update', effect='config',
@@ -336,8 +333,8 @@ V13_ACTIONS = (
             },
         ),
         result_schema=closed({"preferences": {"$ref": "#/$defs/V13Preferences"}}),
-        handler=identity.update_preferences, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=identity.update_preferences,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.mfa.status', effect='read',
@@ -353,8 +350,7 @@ V13_ACTIONS = (
                 "policy": {"$ref": "#/$defs/V13MfaPolicy"},
             }
         ),
-        handler=mfa.status, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=mfa.status,
     ),
     V13Action(
         name='auth.mfa.enroll_begin', effect='config',
@@ -367,22 +363,22 @@ V13_ACTIONS = (
                 "expires_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        handler=mfa.enroll_begin, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.enroll_begin,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.mfa.enroll_confirm', effect='config',
         params_schema=closed({"code": {"type": "string", "pattern": "^[0-9]{6}$"}}),
         result_schema=closed({"enabled": {"type": "boolean"}}),
-        handler=mfa.enroll_confirm, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.enroll_confirm,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.mfa.verify', effect='control',
         params_schema=closed({"code": text(64, minimum=1)}),
         result_schema=closed({"verified": {"type": "boolean"}, "recovery_code_used": {"type": "boolean"}}),
-        handler=mfa.verify, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.verify,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.mfa.policy.set', effect='config',
@@ -401,15 +397,15 @@ V13_ACTIONS = (
         name='auth.mfa.disable', effect='config',
         params_schema=closed({"code": text(64, minimum=1)}),
         result_schema=closed({"enabled": {"type": "boolean"}}),
-        handler=mfa.disable, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.disable,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.mfa.reset', effect='config',
         params_schema=closed({"user_id": text(128, minimum=1)}),
         result_schema=closed({"user_id": text(128, minimum=1), "enabled": {"type": "boolean"}}),
         handler=mfa.reset, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.passkeys.register', effect='config',
@@ -431,8 +427,8 @@ V13_ACTIONS = (
                 "passkey": {"anyOf": [{"$ref": "#/$defs/V13PasskeyView"}, {"type": "null"}]},
             }
         ),
-        handler=mfa.passkey_register, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.passkey_register,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.passkeys.authenticate', effect='control',
@@ -454,8 +450,8 @@ V13_ACTIONS = (
                 "credential_id": {"anyOf": [text(1024, minimum=1), {"type": "null"}]},
             }
         ),
-        handler=mfa.passkey_authenticate, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.passkey_authenticate,
+        idempotency_required=True,
     ),
     V13Action(
         name='auth.passkeys.list', effect='read',
@@ -463,15 +459,14 @@ V13_ACTIONS = (
         result_schema=closed(
             {"items": {"type": "array", "items": {"$ref": "#/$defs/V13PasskeyView"}, "maxItems": 50}}
         ),
-        handler=mfa.passkey_list, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=mfa.passkey_list,
     ),
     V13Action(
         name='auth.passkeys.delete', effect='config',
         params_schema=closed({"credential_id": text(1024, minimum=1)}),
         result_schema=closed({"credential_id": text(1024, minimum=1), "deleted": {"type": "boolean"}}),
-        handler=mfa.passkey_delete, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=mfa.passkey_delete,
+        idempotency_required=True,
     ),
     V13Action(
         name='rbac.roles.list', effect='read',
@@ -480,7 +475,6 @@ V13_ACTIONS = (
             {"roles": {"type": "array", "items": {"$ref": "#/$defs/V13Role"}, "maxItems": 200}}
         ),
         handler=identity.list_roles, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='rbac.roles.create', effect='config',
@@ -494,7 +488,7 @@ V13_ACTIONS = (
          'additionalProperties': False},
         result_schema=closed({"role": {"$ref": "#/$defs/V13Role"}}),
         handler=identity.create_role, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='rbac.roles.update', effect='config',
@@ -527,7 +521,7 @@ V13_ACTIONS = (
             }
         ),
         handler=identity.seed_roles, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='rbac.permissions.list', effect='read',
@@ -543,7 +537,6 @@ V13_ACTIONS = (
             }
         ),
         handler=identity.list_permissions, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='admin.users.list', effect='read',
@@ -556,22 +549,14 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13AdminUser"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13AdminUser', 100),
         handler=identity.list_users, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='admin.users.get', effect='read',
         params_schema=closed({"user_id": text(128, minimum=1)}),
         result_schema=closed({"user": {"$ref": "#/$defs/V13AdminUser"}}),
         handler=identity.get_user, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='admin.users.set_roles', effect='config',
@@ -632,8 +617,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=identity.effective_permissions, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=identity.effective_permissions,
     ),
     V13Action(
         name='tenants.me', effect='read',
@@ -644,8 +628,7 @@ V13_ACTIONS = (
                 "identity": closed({"subject_id": text(128, minimum=1), "channel": text(32, minimum=1)}),
             }
         ),
-        handler=tenancy.me, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=tenancy.me,
     ),
     V13Action(
         name='tenants.users.list', effect='read',
@@ -656,15 +639,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13AdminUser"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=tenancy.my_users, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13AdminUser', 100),
+        handler=tenancy.my_users,
     ),
     V13Action(
         name='tenants.admin.list', effect='read',
@@ -676,15 +652,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13Tenant"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13Tenant', 100),
         handler=tenancy.admin_list, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='tenants.admin.provision', effect='config',
@@ -703,7 +672,7 @@ V13_ACTIONS = (
             }
         ),
         handler=tenancy.provision, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='mssp.children.list', effect='read',
@@ -714,15 +683,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13ChildTenant"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13ChildTenant', 100),
         handler=tenancy.children, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='mssp.portfolio.get', effect='read',
@@ -743,7 +705,6 @@ V13_ACTIONS = (
             }
         ),
         handler=tenancy.portfolio, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='mssp.portfolio.alerts', effect='read',
@@ -757,15 +718,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13PortfolioAlert"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13PortfolioAlert', 100),
         handler=tenancy.portfolio_alerts, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='waitlist.entries.list', effect='read',
@@ -777,15 +731,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13WaitlistEntry"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13WaitlistEntry', 100),
         handler=tenancy.waitlist_list, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='waitlist.entries.update', effect='control',
@@ -806,8 +753,8 @@ V13_ACTIONS = (
             {"email": text(320, minimum=1)}, {"organization": text(200, minimum=1), "note": text(2000)}
         ),
         result_schema=closed({"entry": {"$ref": "#/$defs/V13WaitlistEntry"}}),
-        handler=tenancy.waitlist_create, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=tenancy.waitlist_create,
+        idempotency_required=True,
     ),
     V13Action(
         name='access_review.kinds', effect='read',
@@ -816,7 +763,6 @@ V13_ACTIONS = (
             {"kinds": {"type": "array", "items": {"$ref": "#/$defs/V13AccessKind"}, "maxItems": 10}}
         ),
         handler=access_review.kinds, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='access_review.summary', effect='read',
@@ -840,7 +786,6 @@ V13_ACTIONS = (
             }
         ),
         handler=access_review.summary, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='access_review.findings.list', effect='read',
@@ -860,15 +805,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13AccessFinding"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13AccessFinding', 100),
         handler=access_review.findings, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='access_review.run', effect='execute',
@@ -898,7 +836,7 @@ V13_ACTIONS = (
             }
         ),
         handler=access_review.run, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='access_review.findings.acknowledge', effect='control',
@@ -929,8 +867,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=credentials.airgap_status, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.airgap_status,
     ),
     V13Action(
         name='deployment.llm.status', effect='read',
@@ -948,8 +885,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=credentials.llm_status, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.llm_status,
     ),
     V13Action(
         name='deployment.llm.credentials.get', effect='read',
@@ -957,8 +893,7 @@ V13_ACTIONS = (
         result_schema=closed(
             {"providers": {"type": "array", "items": {"$ref": "#/$defs/V13LlmProvider"}, "maxItems": 100}}
         ),
-        handler=credentials.credentials_get, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.credentials_get,
     ),
     V13Action(
         name='deployment.llm.credentials.upsert', effect='config',
@@ -974,14 +909,14 @@ V13_ACTIONS = (
         ),
         result_schema=closed({"provider": {"$ref": "#/$defs/V13LlmProvider"}}),
         handler=credentials.credentials_upsert, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='deployment.llm.credentials.delete', effect='config',
         params_schema=closed({"provider_id": text(128, minimum=1)}),
         result_schema=closed({"provider_id": text(128, minimum=1), "deleted": {"type": "boolean"}}),
         handler=credentials.credentials_delete, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='deployment.llm.credentials.test', effect='execute',
@@ -995,8 +930,8 @@ V13_ACTIONS = (
                 "tested_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        handler=credentials.credentials_test, admin=False,
-        idempotency_required=True, expected_revision_required=False, ready=_probe_ready,
+        handler=credentials.credentials_test,
+        idempotency_required=True, ready=_probe_ready,
     ),
     V13Action(
         name='deployment.llm.credentials.discover_models', effect='execute',
@@ -1008,8 +943,8 @@ V13_ACTIONS = (
                 "fetched_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        handler=credentials.discover_models, admin=False,
-        idempotency_required=True, expected_revision_required=False, ready=_probe_ready,
+        handler=credentials.discover_models,
+        idempotency_required=True, ready=_probe_ready,
     ),
     V13Action(
         name='api_keys.list', effect='read',
@@ -1017,8 +952,7 @@ V13_ACTIONS = (
         result_schema=closed(
             {"items": {"type": "array", "items": {"$ref": "#/$defs/V13ApiKey"}, "maxItems": 500}}
         ),
-        handler=credentials.api_keys_list, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.api_keys_list,
     ),
     V13Action(
         name='api_keys.create', effect='config',
@@ -1030,8 +964,8 @@ V13_ACTIONS = (
             },
         ),
         result_schema=closed({"key": {"$ref": "#/$defs/V13ApiKey"}, "secret": text(128, minimum=1)}),
-        handler=credentials.api_keys_create, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=credentials.api_keys_create,
+        idempotency_required=True,
     ),
     V13Action(
         name='api_keys.update', effect='config',
@@ -1044,15 +978,15 @@ V13_ACTIONS = (
             },
         ),
         result_schema=closed({"key": {"$ref": "#/$defs/V13ApiKey"}}),
-        handler=credentials.api_keys_update, admin=False,
+        handler=credentials.api_keys_update,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
         name='api_keys.revoke', effect='config',
         params_schema=closed({"key_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"key": {"$ref": "#/$defs/V13ApiKey"}}),
-        handler=credentials.api_keys_revoke, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=credentials.api_keys_revoke,
+        idempotency_required=True,
     ),
     V13Action(
         name='api_keys.verify', effect='read',
@@ -1064,8 +998,7 @@ V13_ACTIONS = (
                 "scopes": {"type": "array", "items": text(128, minimum=1), "maxItems": 100},
             }
         ),
-        handler=credentials.api_keys_verify, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.api_keys_verify,
     ),
     V13Action(
         name='scim_tokens.list', effect='read',
@@ -1074,7 +1007,6 @@ V13_ACTIONS = (
             {"items": {"type": "array", "items": {"$ref": "#/$defs/V13ScimToken"}, "maxItems": 100}}
         ),
         handler=credentials.scim_list, admin=True,
-        idempotency_required=False, expected_revision_required=False,
     ),
     V13Action(
         name='scim_tokens.create', effect='config',
@@ -1084,7 +1016,7 @@ V13_ACTIONS = (
         ),
         result_schema=closed({"token": {"$ref": "#/$defs/V13ScimToken"}, "secret": text(128, minimum=1)}),
         handler=credentials.scim_create, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='scim_tokens.rotate', effect='config',
@@ -1098,13 +1030,12 @@ V13_ACTIONS = (
         params_schema=closed({"token_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"token": {"$ref": "#/$defs/V13ScimToken"}}),
         handler=credentials.scim_revoke, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        idempotency_required=True,
     ),
     V13Action(
         name='scim_tokens.verify', effect='read',
         params_schema=closed({"secret": text(256, minimum=1)}),
         result_schema=closed({"valid": {"type": "boolean"}, "token_id": {"$ref": "#/$defs/NullableId"}}),
-        handler=credentials.scim_verify, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=credentials.scim_verify,
     ),
 )

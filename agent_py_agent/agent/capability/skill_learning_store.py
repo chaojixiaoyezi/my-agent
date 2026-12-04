@@ -87,7 +87,7 @@ CODE_ARCHIVE_EXPIRED = "SKILL_LEARNING_ARCHIVE_EXPIRED"
 
 _REQUEST_FILE_RE = re.compile(r"[0-9]{13}-[0-9a-f]{16}\.json")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_SKILL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
+LEARNED_SKILL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
 _FAMILY_RE = re.compile(r"^$|^[0-9a-f]{64}$")
 _VALID_MAINT_STATES = frozenset({"trial", "active", "cooled", "archived", "disabled"})
 _VALID_MAINT_QUALITIES = frozenset({"trial", "established", "unreliable"})
@@ -193,7 +193,7 @@ class LearnedSkill:
         runs = payload.get("source_run_ids") or []
         if not isinstance(runs, list) or not all(isinstance(item, str) for item in runs):
             raise ValueError("learned skill source_run_ids must be a list of ids")
-        if not _SKILL_NAME_RE.fullmatch(_text(payload, "name")) or payload.get("layout", "learned") not in {"owner", "learned"}:
+        if not LEARNED_SKILL_NAME_RE.fullmatch(_text(payload, "name")) or payload.get("layout", "learned") not in {"owner", "learned"}:
             raise ValueError("learned skill layout/name invalid")
         raw_op_id = payload.get("last_operation_id")
         if raw_op_id is not None and not isinstance(raw_op_id, str):
@@ -456,9 +456,7 @@ class SkillLearningStore:
             "candidate_id": request.get("candidate_id") or request.get("source_candidate_id"),
             "candidate_content_hash": request["candidate_content_hash"],
         }
-        text = json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n"
-        self.check_write(self.directory.joinpath(*parts), text)
-        write_text_atomic_beneath(self.directory, parts, text)
+        self._write_learning_json_locked(parts, receipt, ensure_ascii=False)
         return receipt
 
     def record_lesson_completion(self, request, event: SkillLearningEvent) -> None:
@@ -521,12 +519,10 @@ class SkillLearningStore:
         parts = self._source_quarantine_parts(request["request_key"])
         with self.state_lock():
             cursor = self.quarantine_scan_cursor()
-            self._write_learning_checkpoint_locked((".quarantine-scan.json",), {**cursor, "dirty": True})
+            self._write_learning_json_locked((".quarantine-scan.json",), {**cursor, "dirty": True})
             if self.quarantined_source(request["request_key"]) is None:
                 receipt = {**event.to_record(), "request": request}
-                text = json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n"
-                self.check_write(self.directory.joinpath(*parts), text)
-                write_text_atomic_beneath(self.directory, parts, text)
+                self._write_learning_json_locked(parts, receipt, ensure_ascii=False)
             self._discard_request_locked(path)
 
     def restore_quarantined_source(self, key: str) -> str:
@@ -553,8 +549,8 @@ class SkillLearningStore:
             return {}
         return row if isinstance(row, dict) else {}
 
-    def _write_learning_checkpoint_locked(self, parts: tuple[str, ...], row: dict) -> None:
-        text = json.dumps(row, sort_keys=True) + "\n"
+    def _write_learning_json_locked(self, parts: tuple[str, ...], row: dict, *, ensure_ascii: bool = True) -> None:
+        text = json.dumps(row, ensure_ascii=ensure_ascii, sort_keys=True) + "\n"
         self.check_write(self.directory.joinpath(*parts), text)
         write_text_atomic_beneath(self.directory, parts, text)
 
@@ -563,7 +559,7 @@ class SkillLearningStore:
 
     def save_quarantine_scan_cursor(self, cursor: dict) -> None:
         with self.state_lock():
-            self._write_learning_checkpoint_locked((".quarantine-scan.json",), cursor)
+            self._write_learning_json_locked((".quarantine-scan.json",), cursor)
 
     def proposal_adoption_cursor(self) -> dict:
         return self._read_learning_checkpoint((".proposal-adoption.json",))
@@ -576,8 +572,8 @@ class SkillLearningStore:
         """先提交已核验项，再推进原目录续点；失败时可读取同一批续作。"""
         with self.state_lock():
             for proposal_id, row in settled:
-                self._write_learning_checkpoint_locked(self._proposal_adoption_parts(proposal_id), row)
-            self._write_learning_checkpoint_locked((".proposal-adoption.json",), cursor)
+                self._write_learning_json_locked(self._proposal_adoption_parts(proposal_id), row)
+            self._write_learning_json_locked((".proposal-adoption.json",), cursor)
 
     @staticmethod
     def _proposal_adoption_parts(proposal_id: str) -> tuple[str, str, str]:
@@ -1215,19 +1211,12 @@ class SkillLearningStore:
         src_rel = self._encode_rel("skills", self.skill_path(name, record=current).parent.relative_to(self.skills_root).parts)
         dst_rel = self._encode_rel("store", ("archived", name))
         ver_rel = self._encode_rel("store", ("versions", name))
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "archive",
-            "phase": "prepared",
-            "skill_name": name,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": src_rel,
-            "target_rel": dst_rel,
-            "versions_rel": ver_rel,
-            "created_at": ts,
-            "reason_code": str(reason_code or "idle_archive"),
-        }
+        op = _prepared_lifecycle_operation(
+            "archive", op_id, name, current,
+            source_rel=src_rel, target_rel=dst_rel,
+            versions_rel=ver_rel,
+            created_at=ts, reason_code=str(reason_code or "idle_archive"),
+        )
         src_root, src_parts = self._resolve_op_rel(src_rel)
         dst_root, dst_parts = self._resolve_op_rel(dst_rel)
         status, observed_sha = self._dir_skill_sha256_nofollow(src_root, src_parts)
@@ -1295,19 +1284,12 @@ class SkillLearningStore:
         src_rel = self._encode_rel("store", ("archived", name))
         dst_rel = self._encode_rel("skills", self.skill_path(name, record=current).parent.relative_to(self.skills_root).parts)
         ver_rel = self._encode_rel("store", ("versions", name))
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "restore",
-            "phase": "prepared",
-            "skill_name": name,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": src_rel,
-            "target_rel": dst_rel,
-            "versions_rel": ver_rel,
-            "created_at": ts,
-            "reason_code": "restore",
-        }
+        op = _prepared_lifecycle_operation(
+            "restore", op_id, name, current,
+            source_rel=src_rel, target_rel=dst_rel,
+            versions_rel=ver_rel,
+            created_at=ts, reason_code="restore",
+        )
         with ExitStack() as rollback:
             undo_actions: list[Callable[[], None]] = []
             rollback.push(self._make_op_rollback(registry, op, undo_actions=undo_actions))
@@ -1369,23 +1351,16 @@ class SkillLearningStore:
             raise SkillLearningStoreError(CODE_EVIDENCE_INCOMPLETE, detail={"skill_name": victim})
         source = self.skill_path(victim, record=current).parent.relative_to(self.skills_root).parts
         archived = ("archived", victim)
-        op = {
-            "operation_id": uuid.uuid4().hex,
-            "kind": "displace_restore",
-            "phase": "prepared",
-            "skill_name": victim,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": self._encode_rel("skills", source),
-            "target_rel": self._encode_rel("store", archived),
-            "versions_rel": self._encode_rel("store", ("versions", target)),
-            "candidate_rel": self._encode_rel("store", ("archived", target)),
-            "candidate_name": target,
-            "candidate_revision": restored.revision,
-            "candidate_sha256": restored.sha256,
-            "created_at": now,
-            "reason_code": "cap_displace_for_restore",
-        }
+        op = _prepared_lifecycle_operation(
+            "displace_restore", uuid.uuid4().hex, victim, current,
+            source_rel=self._encode_rel("skills", source), target_rel=self._encode_rel("store", archived),
+            versions_rel=self._encode_rel("store", ("versions", target)),
+            candidate_rel=self._encode_rel("store", ("archived", target)),
+            candidate_name=target,
+            candidate_revision=restored.revision,
+            candidate_sha256=restored.sha256,
+            created_at=now, reason_code="cap_displace_for_restore",
+        )
         pending = replace(registry, pending_operation=op)
         self.save_registry(pending)
         _, outcome = self._recover_displace_restore_locked(pending, op)
@@ -1462,23 +1437,16 @@ class SkillLearningStore:
             )
         final_candidate = replace(candidate_record, last_operation_id=op_id)
         victim_archived = self._archived_record(victim, op_id=op_id, ts=ts)
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "displace_publish",
-            "phase": "prepared",
-            "skill_name": victim.name,
-            "expected_revision": victim.revision,
-            "expected_sha256": victim.sha256,
-            "source_rel": src_rel,
-            "target_rel": dst_rel,
-            "versions_rel": ver_rel,
-            "candidate_rel": stage_rel,
-            "candidate_name": final_candidate.name,
-            "candidate_sha256": final_candidate.sha256,
-            "candidate_revision": final_candidate.revision,
-            "created_at": ts,
-            "reason_code": "cap_displace",
-        }
+        op = _prepared_lifecycle_operation(
+            "displace_publish", op_id, victim.name, victim,
+            source_rel=src_rel, target_rel=dst_rel,
+            versions_rel=ver_rel,
+            candidate_rel=stage_rel,
+            candidate_name=final_candidate.name,
+            candidate_sha256=final_candidate.sha256,
+            candidate_revision=final_candidate.revision,
+            created_at=ts, reason_code="cap_displace",
+        )
         with ExitStack() as rollback:
             undo_actions: list[Callable[[], None]] = []
             rollback.push(self._make_op_rollback(registry, op, undo_actions=undo_actions))
@@ -1586,20 +1554,13 @@ class SkillLearningStore:
                 detail={"skill_name": name},
             )
         resolved_reason = "third_strike_retire" if block and reason_code in {"", "idle_expired"} else str(reason_code or "idle_expired")
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "evict",
-            "phase": "prepared",
-            "skill_name": name,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": src_rel,
-            "target_rel": tomb_rel,
-            "tombstone_rel": tomb_rel,
-            "versions_rel": ver_rel,
-            "created_at": ts,
-            "reason_code": resolved_reason,
-        }
+        op = _prepared_lifecycle_operation(
+            "evict", op_id, name, current,
+            source_rel=src_rel, target_rel=tomb_rel,
+            tombstone_rel=tomb_rel,
+            versions_rel=ver_rel,
+            created_at=ts, reason_code=resolved_reason,
+        )
         tomb_root, tomb_parts = self._resolve_op_rel(tomb_rel)
         family_to_block = block_family or str(current.maintenance.get("task_family_fingerprint") or "")
         with ExitStack() as rollback:
@@ -1659,20 +1620,13 @@ class SkillLearningStore:
         dst_rel = self._encode_rel("store", ("removed", dst_name))
         ver_rel = self._encode_rel("store", ("versions", name))
         ver_exists = self._dir_exists_nofollow(self.directory, ("versions", name))
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "remove",
-            "phase": "prepared",
-            "skill_name": name,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": src_rel,
-            "target_rel": dst_rel,
-            "tombstone_rel": None,
-            "versions_rel": ver_rel,
-            "created_at": ts,
-            "reason_code": str(reason_code or "user_removed"),
-        }
+        op = _prepared_lifecycle_operation(
+            "remove", op_id, name, current,
+            source_rel=src_rel, target_rel=dst_rel,
+            tombstone_rel=None,
+            versions_rel=ver_rel,
+            created_at=ts, reason_code=str(reason_code or "user_removed"),
+        )
         dst_root, dst_parts = self._resolve_op_rel(dst_rel)
         family = str(current.maintenance.get("task_family_fingerprint") or "")
         if not _SHA256_RE.fullmatch(family):
@@ -1766,23 +1720,16 @@ class SkillLearningStore:
         if previous_body is None:
             raise SkillLearningStoreError(CODE_EVIDENCE_INCOMPLETE, f"skill {current.name} unreadable before rollback")
         final_record = replace(next_record, last_operation_id=op_id)
-        op: dict[str, object] = {
-            "operation_id": op_id,
-            "kind": "rollback",
-            "phase": "prepared",
-            "skill_name": current.name,
-            "expected_revision": current.revision,
-            "expected_sha256": current.sha256,
-            "source_rel": live_rel,
-            "target_rel": live_rel,
-            "versions_rel": ver_rel,
-            "candidate_rel": cand_ver_rel,
-            "candidate_name": current.name,
-            "candidate_sha256": target_sha256,
-            "candidate_revision": final_record.revision,
-            "created_at": ts,
-            "reason_code": str(reason_code or "rollback"),
-        }
+        op = _prepared_lifecycle_operation(
+            "rollback", op_id, current.name, current,
+            source_rel=live_rel, target_rel=live_rel,
+            versions_rel=ver_rel,
+            candidate_rel=cand_ver_rel,
+            candidate_name=current.name,
+            candidate_sha256=target_sha256,
+            candidate_revision=final_record.revision,
+            created_at=ts, reason_code=str(reason_code or "rollback"),
+        )
         with ExitStack() as rollback:
             undo_actions: list[Callable[[], None]] = []
             rollback.push(self._make_op_rollback(registry, op, undo_actions=undo_actions))
@@ -2850,7 +2797,7 @@ def _registry_from(payload: object) -> SkillLearningRegistry:
     if not isinstance(blocked, list) or not all(isinstance(item, str) for item in blocked) or not isinstance(daily, dict):
         raise ValueError("registry blocked_names/daily have invalid shape")
     calls = daily.get("calls") or 0
-    if isinstance(calls, bool) or not isinstance(calls, int) or calls < 0:
+    if not _is_nonneg_int(calls):
         raise ValueError("registry daily calls must be a non-negative integer")
     daily_date = daily.get("date")
     if daily_date is None:
@@ -2860,16 +2807,10 @@ def _registry_from(payload: object) -> SkillLearningRegistry:
     history = _registry_daily_history(payload.get("daily_history", {}), daily_date, calls)
     assets = payload.get("assets", {})
     clock = payload.get("last_maintenance_at", 0)
-    if (
-        not isinstance(assets, dict)
-        or isinstance(clock, bool)
-        or not isinstance(clock, (int, float))
-        or not math.isfinite(clock)
-        or clock < 0
-    ):
+    if not isinstance(assets, dict) or not _is_nonneg_num(clock):
         raise ValueError("registry assets/maintenance invalid")
     usage_watermark = payload.get("usage_watermark", 0)
-    if isinstance(usage_watermark, bool) or not isinstance(usage_watermark, int) or usage_watermark < 0:
+    if not _is_nonneg_int(usage_watermark):
         raise ValueError("registry usage_watermark must be a non-negative integer")
     cursor = _validate_maintenance_cursor(payload.get("maintenance_cursor"))
     pending_op = _validate_lifecycle_operation(payload.get("pending_operation"))
@@ -3032,6 +2973,33 @@ def _validate_maintenance_cursor(raw: object) -> dict[str, object]:
     return dict(raw)
 
 
+def _prepared_lifecycle_operation(
+    kind: str,
+    operation_id: str,
+    skill_name: str,
+    current: LearnedSkill,
+    *,
+    source_rel: str,
+    target_rel: str,
+    created_at: float,
+    reason_code: str,
+    **operation_details: object,
+) -> dict[str, object]:
+    return {
+        "operation_id": operation_id,
+        "kind": kind,
+        "phase": "prepared",
+        "skill_name": skill_name,
+        "expected_revision": current.revision,
+        "expected_sha256": current.sha256,
+        "source_rel": source_rel,
+        "target_rel": target_rel,
+        **operation_details,
+        "created_at": created_at,
+        "reason_code": reason_code,
+    }
+
+
 # LLM: 严格校验 LifecycleOperation（additionalProperties=false）；保证崩溃恢复不会信任损坏意图。
 # 函数用途: 校验并复制 pending_operation。
 def _validate_lifecycle_operation(raw: object) -> dict[str, object] | None:
@@ -3045,7 +3013,7 @@ def _validate_lifecycle_operation(raw: object) -> dict[str, object] | None:
     for key in ("operation_id", "skill_name", "source_rel", "target_rel", "versions_rel"):
         if not isinstance(raw[key], str) or not raw[key]:
             raise ValueError(f"pending_operation.{key} must be a non-empty string")
-    if not _SKILL_NAME_RE.fullmatch(str(raw["skill_name"])):
+    if not LEARNED_SKILL_NAME_RE.fullmatch(str(raw["skill_name"])):
         raise ValueError("pending_operation.skill_name invalid")
     if raw["kind"] not in _VALID_OP_KINDS or raw["phase"] not in _VALID_OP_PHASES:
         raise ValueError("pending_operation kind/phase invalid")
@@ -3058,7 +3026,7 @@ def _validate_lifecycle_operation(raw: object) -> dict[str, object] | None:
     for key in ("candidate_rel", "tombstone_rel", "candidate_name", "candidate_sha256"):
         if key in raw and raw[key] is not None and not isinstance(raw[key], str):
             raise ValueError(f"pending_operation.{key} must be string or null")
-    if raw.get("candidate_name") is not None and not _SKILL_NAME_RE.fullmatch(str(raw["candidate_name"])):
+    if raw.get("candidate_name") is not None and not LEARNED_SKILL_NAME_RE.fullmatch(str(raw["candidate_name"])):
         raise ValueError("pending_operation.candidate_name invalid")
     if raw.get("candidate_sha256") is not None and not _SHA256_RE.fullmatch(str(raw["candidate_sha256"])):
         raise ValueError("pending_operation.candidate_sha256 invalid")

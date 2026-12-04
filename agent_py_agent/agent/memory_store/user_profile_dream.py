@@ -595,23 +595,12 @@ def _scan_consolidated_content(content: str) -> None:
                 raise PersonaSecurityError(f"PERSONA_DREAM_SECURITY_BLOCKED: {line_scan.reason()}")
 
 
-def _skip_result(
-    reason: str,
-    *,
-    entry_threshold: int,
-    token_threshold: int,
-    entry_count_before: int = 0,
-    tokens_before: int = 0,
-) -> dict[str, object]:
-    return {
-        "status": "skipped",
-        "reason": reason,
-        "target": "user",
-        "entry_threshold": entry_threshold,
-        "token_threshold": token_threshold,
-        "entry_count_before": entry_count_before,
-        "tokens_before": tokens_before,
-    }
+def _discard_pre_dream_backup(path: Path) -> None:
+    try:
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
 
 
 def _resolve_config_bundle(
@@ -732,30 +721,26 @@ def run_user_profile_dream_if_due(
         cooldown_seconds=cooldown_seconds,
     )
 
+    thresholds = {"entry_threshold": eff_entry_thr, "token_threshold": eff_token_thr}
+
+    def skipped(reason: str, *, entry_count_before: int = 0, tokens_before: int = 0) -> dict[str, object]:
+        return {
+            "status": "skipped",
+            "reason": reason,
+            "target": "user",
+            **thresholds,
+            "entry_count_before": entry_count_before,
+            "tokens_before": tokens_before,
+        }
+
     if not enable_self_learning:
-        return _skip_result(
-            "self_learning_disabled",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("self_learning_disabled")
     if maintenance_mode != "autonomous":
-        return _skip_result(
-            "maintenance_mode_not_autonomous",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("maintenance_mode_not_autonomous")
     if eff_entry_thr <= 0 and eff_token_thr <= 0:
-        return _skip_result(
-            "thresholds_disabled",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("thresholds_disabled")
     if backend is not None and foreground_model_active(backend):
-        return _skip_result(
-            "foreground_model_active",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("foreground_model_active")
 
     now_ts = _resolve_now_timestamp(now)
     if eff_idle_sec > 0:
@@ -764,17 +749,9 @@ def run_user_profile_dream_if_due(
             explicit_activity_at=last_user_activity_at,
         )
         if activity_unknown:
-            return _skip_result(
-                "activity_unknown",
-                entry_threshold=eff_entry_thr,
-                token_threshold=eff_token_thr,
-            )
+            return skipped("activity_unknown")
         if latest_activity is not None and (now_ts - latest_activity) < eff_idle_sec:
-            return _skip_result(
-                "owner_not_idle",
-                entry_threshold=eff_entry_thr,
-                token_threshold=eff_token_thr,
-            )
+            return skipped("owner_not_idle")
 
     repo = persona_repository or PersonaRepository(
         owner_home=home,
@@ -786,11 +763,7 @@ def run_user_profile_dream_if_due(
     if snapshot.diagnostic.state in {"security", "io", "blocked"} or snapshot.diagnostic.blocked_lines > 0:
         raise PersonaSecurityError(snapshot.diagnostic.detail or snapshot.diagnostic.state)
     if snapshot.diagnostic.state == "missing":
-        return _skip_result(
-            "user_profile_empty",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("user_profile_empty")
     user_path = repo.path_for("user")
     read_lock_opts = {}
     with locked_json_path(user_path, **read_lock_opts):
@@ -798,22 +771,14 @@ def run_user_profile_dream_if_due(
             raise PersonaSecurityError("persona target must be a regular file")
         current_content = user_path.read_text(encoding="utf-8") if user_path.exists() else ""
     if not current_content.strip():
-        return _skip_result(
-            "user_profile_empty",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("user_profile_empty")
 
     current_sha256 = _sha256_text(current_content)
     state_path = _dream_state_path(home)
     state = _read_dream_state(state_path)
     last_sha = str(state.get("last_consolidated_sha256") or "")
     if last_sha and last_sha == current_sha256:
-        return _skip_result(
-            "watermark_unchanged",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("watermark_unchanged")
     raw_last_at = state.get("last_consolidated_at")
     if (
         eff_cooldown_sec > 0
@@ -822,11 +787,7 @@ def run_user_profile_dream_if_due(
         and math.isfinite(float(raw_last_at))
         and 0.0 <= (now_ts - float(raw_last_at)) < eff_cooldown_sec
     ):
-        return _skip_result(
-            "cooldown_active",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-        )
+        return skipped("cooldown_active")
 
     history_rows = repo.history("user")
     parsed_entries = parse_user_profile_entries(current_content, history_rows)
@@ -836,13 +797,7 @@ def run_user_profile_dream_if_due(
     entry_triggered = eff_entry_thr > 0 and entry_count > eff_entry_thr
     token_triggered = eff_token_thr > 0 and token_count > eff_token_thr
     if not (entry_triggered or token_triggered):
-        return _skip_result(
-            "below_thresholds",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-            entry_count_before=entry_count,
-            tokens_before=token_count,
-        )
+        return skipped("below_thresholds", entry_count_before=entry_count, tokens_before=token_count)
 
     plan = plan_user_profile_consolidation(
         current_content,
@@ -853,13 +808,7 @@ def run_user_profile_dream_if_due(
     _scan_consolidated_content(plan.consolidated_content)
 
     if plan.consolidated_content == current_content and not plan.relocated_entries:
-        return _skip_result(
-            "no_changes_needed",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-            entry_count_before=entry_count,
-            tokens_before=token_count,
-        )
+        return skipped("no_changes_needed", entry_count_before=entry_count, tokens_before=token_count)
 
     dt_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc)
     ts_tag = dt_utc.strftime("%Y%m%dT%H%M%SZ")
@@ -959,26 +908,12 @@ def run_user_profile_dream_if_due(
             isinstance(exc, HostAPIError) and getattr(exc, "outcome", None) == "not_started"
             and getattr(exc, "code", None) in ("AUTO_GOVERNANCE_SELF_LEARNING_DISABLED", "AUTO_GOVERNANCE_ADMIN_REVIEW_REQUIRED", "AUTO_GOVERNANCE_ADMIN_ONLY")
         ):
-            try:
-                if backup_path.exists() and not backup_path.is_symlink():
-                    backup_path.unlink()
-            except OSError:
-                pass
+            _discard_pre_dream_backup(backup_path)
         raise
 
     if not commit_result.get("changed"):
-        try:
-            if backup_path.exists() and not backup_path.is_symlink():
-                backup_path.unlink()
-        except OSError:
-            pass
-        return _skip_result(
-            "no_changes_needed",
-            entry_threshold=eff_entry_thr,
-            token_threshold=eff_token_thr,
-            entry_count_before=entry_count,
-            tokens_before=token_count,
-        )
+        _discard_pre_dream_backup(backup_path)
+        return skipped("no_changes_needed", entry_count_before=entry_count, tokens_before=token_count)
 
     consolidated_sha256 = str(commit_result.get("sha256") or _sha256_text(plan.consolidated_content))
     pre_dream_version = commit_result.get("pre_dream_version")
@@ -986,13 +921,8 @@ def run_user_profile_dream_if_due(
 
     # Stage C: durable watermark, provenance ledger, and selective thread user-prefix expiry.
     ensure_private_dir(home / "persona")
-    ledger_record = {
-        "dream_run_id": dream_run_id,
-        "target": "user",
-        "created_at": now_ts,
-        "created_at_iso": dt_utc.isoformat(),
-        "entry_threshold": eff_entry_thr,
-        "token_threshold": eff_token_thr,
+    consolidation_facts = {
+        **thresholds,
         "entry_count_before": plan.entry_count_before,
         "entry_count_after": plan.entry_count_after,
         "tokens_before": plan.tokens_before,
@@ -1008,7 +938,13 @@ def run_user_profile_dream_if_due(
         "post_dream_version": post_dream_version,
         "pre_dream_backup_ref": pre_dream_backup_ref,
     }
-    append_private_jsonl_records(_dream_ledger_path(home), [ledger_record])
+    append_private_jsonl_records(_dream_ledger_path(home), [{
+        "dream_run_id": dream_run_id,
+        "target": "user",
+        "created_at": now_ts,
+        "created_at_iso": dt_utc.isoformat(),
+        **consolidation_facts,
+    }])
 
     next_state = {
         "schema_version": 1,
@@ -1033,22 +969,7 @@ def run_user_profile_dream_if_due(
         "reason": "threshold_exceeded",
         "target": "user",
         "dream_run_id": dream_run_id,
-        "entry_threshold": eff_entry_thr,
-        "token_threshold": eff_token_thr,
-        "entry_count_before": plan.entry_count_before,
-        "entry_count_after": plan.entry_count_after,
-        "tokens_before": plan.tokens_before,
-        "tokens_after": plan.tokens_after,
-        "input_entry_ids": list(plan.input_entry_ids),
-        "kept_source_ids": list(plan.kept_source_ids),
-        "relocated_ids": list(plan.relocated_ids),
-        "superseded_ids": list(plan.superseded_ids),
-        "relocated_memory_ids": relocated_memory_ids,
-        "previous_sha256": current_sha256,
-        "consolidated_sha256": consolidated_sha256,
-        "pre_dream_version": pre_dream_version,
-        "post_dream_version": post_dream_version,
-        "pre_dream_backup_ref": pre_dream_backup_ref,
+        **consolidation_facts,
         "expired_thread_prefixes": expired_thread_prefixes,
     }
 

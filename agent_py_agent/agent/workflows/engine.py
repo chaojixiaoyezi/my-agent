@@ -11,7 +11,6 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
-from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -1568,25 +1567,12 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         has_depends_on = any(bool(s.get('depends_on')) for s in definition.get('steps', ()))
         dag_sched = self._get_dag_scheduler()
         should_dag = has_depends_on or (dag_sched is not None and getattr(dag_sched, 'should_schedule_dag', lambda d: False)(definition))
-        if should_dag and dag_sched is not None and hasattr(dag_sched, 'execute_workflow_dag'):
-            try:
-                return dag_sched.execute_workflow_dag(engine=self, record=record, definition=definition, start=start, execution_state=state)
-            except (KeyboardInterrupt, SystemExit, ToolCancelled, InterruptedError) as exc:
-                current = self._committed_record(state)
-                if current is None:
-                    current = self._pause_failed_run(state, definition, exc, interrupted=True)
-                exc.record = current
-                exc.receipt = WorkflowExecutionError(current, exc).receipt
-                raise
-            except Exception as exc:
-                committed = self._committed_record(state)
-                if committed is not None:
-                    return committed
-                current = self._pause_failed_run(state, definition, exc)
-                if state.get('terminal_record_observed'):
-                    return current
-                raise WorkflowExecutionError(current, exc) from exc
+        use_dag = should_dag and dag_sched is not None and hasattr(dag_sched, 'execute_workflow_dag')
         try:
+            if use_dag:
+                return dag_sched.execute_workflow_dag(
+                    engine=self, record=record, definition=definition, start=start, execution_state=state,
+                )
             return self._drive_steps(record, definition, start, execution_state=state)
         except (KeyboardInterrupt, SystemExit, ToolCancelled, InterruptedError) as exc:
             current = self._committed_record(state)
@@ -1665,7 +1651,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             wait_for_workflow_work,
             workflow_drain_deadline,
         )
-        from .dag_scheduler import _run_step_worker, retain_unresolved_step, settle_batch_work
+        from .dag_scheduler import _submit_step_worker, retain_unresolved_step, settle_batch_work
         from .step_retry import RetryWake, start_retry, wait_for_retry
 
         def persist_batch(batch_step):
@@ -1696,16 +1682,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             else:
                 record = self.store.save_step_result(record.workflow_run_id, step)
             state.update(record=record, phase='started', started=True)
-            local = replace_run_record(record, {})
-            local._batch_worker = True
-            local._defer_step_retry = True
-            local._defer_foreach = True
-            future = submit_workflow_step(
-                self,
-                local,
-                partial(_run_step_worker, self, deepcopy(step), spec, dict(outputs), definition, local),
-                coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
-            )
+            future = _submit_step_worker(self, step, spec, outputs, definition, record)
             try:
                 wait_for_workflow_work((future,))
                 step, result = future.result()
@@ -1817,12 +1794,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             record = self.store.save_step_result(record.workflow_run_id, step)
             if step.status == 'waiting_for_agent':
                 self._step_progress(record, step, progress)
-                record = replace_run_record(record, dict(status='waiting_for_agent', needs_repair=False,
-                    current_step_id=step.step_id, ended_at=0, breakpoint=None))
-                execution_receipt(record, phase='waiting_for_agent', effect_outcome=(
-                    'unknown' if step.escalation_result.get('submission_state') == 'unknown' else 'running'))
-                self.store.save_run(record)
-                return record
+                return self._publish_waiting_run(record, step)
             self._step_progress(record, step, progress)
             if step.status in ('failed', 'paused_for_resume'):
                 if not step.needs_repair and step.output_snapshot:
@@ -1834,15 +1806,29 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                 outputs[step.step_id] = payload(step.output_snapshot)
         else:
             record = replace_run_record(record, dict(status='succeeded', needs_repair=False, current_step_id='', failed_step_id=''))
-        record = replace_run_record(record, dict(ended_at=time.time(), duration_ms=record.duration_ms + (time.monotonic() - timer) * 1000,
-                         final_output=next(reversed(outputs.values()), {})))
+        return self._publish_finished_run(record, definition, state, timer, next(reversed(outputs.values()), {}))
+
+    def _publish_waiting_run(self, record, step):
+        record = replace_run_record(record, dict(status='waiting_for_agent', needs_repair=False,
+            current_step_id=step.step_id, ended_at=0, breakpoint=None))
+        execution_receipt(record, phase='waiting_for_agent', effect_outcome=(
+            'unknown' if step.escalation_result.get('submission_state') == 'unknown' else 'running'))
+        self.store.save_run(record)
+        return record
+
+    def _publish_finished_run(self, record, definition, state, timer, final_output, *, report_unknown_effects=False):
+        record = replace_run_record(record, dict(ended_at=time.time(),
+            duration_ms=record.duration_ms + (time.monotonic() - timer) * 1000, final_output=final_output))
         state.update(record=record, phase='finalize')
         record = self._finalize_record(record, definition)
         if record.status == 'failed':
             self._notify_unattended_run_failure(record)
         _check_stop()
-        execution_receipt(record, phase='finalize' if record.breakpoint else 'terminal',
-            effect_outcome='confirmed' if record.status == 'succeeded' else 'failed',
+        outcome = 'confirmed' if record.status == 'succeeded' else 'failed'
+        # DAG 收尾时，未能确认结束的并行步骤仍使运行副作用结果未知。
+        if report_unknown_effects and any(step.escalation_result.get('effect_state') == 'unknown' for step in record.steps):
+            outcome = 'unknown'
+        execution_receipt(record, phase='finalize' if record.breakpoint else 'terminal', effect_outcome=outcome,
             definition_ref=workflow_definition_ref(definition, kind='workflow'))
         state.update(record=record, phase='terminal')
         self.store.save_run(record)

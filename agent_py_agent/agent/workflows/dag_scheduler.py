@@ -18,9 +18,6 @@ from itertools import count
 from threading import Lock
 from typing import Any
 
-from ..assets.workflow_store import (
-    execution_definition_ref as workflow_definition_ref,
-)
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..concurrency.interrupt import is_interrupted
 from .batching import (
@@ -35,7 +32,7 @@ from .batching import (
 )
 from .conditions import ConditionIndeterminate, evaluate_condition, mark_condition_indeterminate
 from .models import StepExecutionRecord, payload
-from .run_store import execution_receipt, replace_run_record, settle_step_effect
+from .run_store import replace_run_record, settle_step_effect
 from .step_retry import (
     RetryWake,
     continuing_retry,
@@ -439,6 +436,19 @@ def _run_step_worker(engine, step, spec, local_outputs, definition, local_record
     return finish()
 
 
+def _submit_step_worker(engine, step, spec, outputs, definition, record):
+    local = replace_run_record(record, {})
+    local._batch_worker = True
+    local._defer_step_retry = True
+    local._defer_foreach = True
+    return submit_workflow_step(
+        engine,
+        local,
+        partial(_run_step_worker, engine, deepcopy(step), spec, dict(outputs), definition, local),
+        coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
+    )
+
+
 def settle_batch_work(work):
     try:
         dispatch_batches(work.dispatch)
@@ -712,17 +722,8 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                     except Exception:
                         pass
 
-                local_record = replace_run_record(record, {})
-                local_record._batch_worker = True
-                local_record._defer_step_retry = True
-                local_record._defer_foreach = True
-                fut = submit_workflow_step(
-                    engine,
-                    local_record,
-                    partial(_run_step_worker, engine, deepcopy(step), spec, dict(outputs), definition, local_record),
-                    coordinator=step.mode == 'subworkflow' and spec.get('foreach') is None,
-                )
-                active_futures[fut] = step
+                future = _submit_step_worker(engine, step, spec, outputs, definition, record)
+                active_futures[future] = step
 
             if halt_event:
                 break
@@ -827,26 +828,7 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
         _check_stop()
         waiting_step = halt_reason['step']
         engine._step_progress(record, waiting_step, progress)
-        record = replace_run_record(
-            record,
-            dict(
-                status='waiting_for_agent',
-                needs_repair=False,
-                current_step_id=waiting_step.step_id,
-                ended_at=0,
-                breakpoint=None,
-            ),
-        )
-        execution_receipt(
-            record,
-            phase='waiting_for_agent',
-            effect_outcome=(
-                'unknown'
-                if waiting_step.escalation_result.get('submission_state') == 'unknown'
-                else 'running'
-            ),
-        )
-        engine.store.save_run(record)
+        record = engine._publish_waiting_run(record, waiting_step)
         state.update(record=record, committed=True)
         return record
 
@@ -879,32 +861,4 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
     else:
         final_out = {}
 
-    record = replace_run_record(
-        record,
-        dict(
-            ended_at=time.time(),
-            duration_ms=record.duration_ms + (time.monotonic() - timer) * 1000,
-            final_output=final_out,
-        ),
-    )
-    state.update(record=record, phase='finalize')
-    record = engine._finalize_record(record, definition)
-    if record.status == 'failed':
-        engine._notify_unattended_run_failure(record)
-    _check_stop()
-    execution_receipt(
-        record,
-        phase='finalize' if record.breakpoint else 'terminal',
-        effect_outcome=(
-            'unknown' if any(item.escalation_result.get('effect_state') == 'unknown' for item in record.steps)
-            else 'confirmed' if record.status == 'succeeded' else 'failed'
-        ),
-        definition_ref=workflow_definition_ref(definition, kind='workflow'),
-    )
-    state.update(record=record, phase='terminal')
-    engine.store.save_run(record)
-    state.update(record=record, committed=True)
-    if record.breakpoint:
-        engine._notify_breakpoint(record)
-    engine._record_summary(record)
-    return record
+    return engine._publish_finished_run(record, definition, state, timer, final_out, report_unknown_effects=True)

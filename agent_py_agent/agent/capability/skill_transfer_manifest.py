@@ -21,6 +21,7 @@ MAX_TRANSFER_BYTES = 8 * 1024 * 1024
 MAX_TRANSFER_FILES = 128
 # 单次技能投递最多包含的技能数，仍由原安装确认与配额决定接收。
 MAX_TRANSFER_SKILLS = 100
+TRANSFER_NAME_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 
 
 # LLM: 固定码作为机器事实；不保留正文、路径或底层异常，调用方不能解析中文授予权限。
@@ -94,7 +95,7 @@ def build_skill_bundles(agent, selections):
             raise SkillTransferError('SKILL_TRANSFER_SOURCE_CHANGED')
         origin = {'owner': host_owner(agent), 'stable_id': entry.stable_id, 'content_sha256': entry.content_sha256}
         name = selection.get('target_name') or 'shared-' + manifest_hash(origin)[:16]
-        if not isinstance(name, str) or re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name) is None or name in names:
+        if not isinstance(name, str) or TRANSFER_NAME_RE.fullmatch(name) is None or name in names:
             raise SkillTransferError('SKILL_TRANSFER_NAME_CONFLICT')
         names.add(name)
         _check_export_budget(result, {}, body)

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 from ..common.log_redaction import redact_sensitive_text
 from .skill_learning_publish import PublishRequest, render_learned_skill
+from .skill_learning_store import LEARNED_SKILL_NAME_RE
 from .skill_snapshot import skill_content_sha256
 
 
@@ -63,7 +64,7 @@ def _validate_identity(asset, target):
     payload_text = json.dumps([asset.get('entry_source', ''), asset.get('code', ''), asset.get('steps', ''), asset.get('sample_inputs', '')], ensure_ascii=False).casefold()
     if any(name in manual or PurePosixPath(name.replace('\\', '/')).name in manual for name in names) or 'agents.md' in payload_text or 'soul.md' in payload_text:
         raise ValueError('MANUAL_ONLY_TARGET')
-    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', str(asset.get('name', ''))):
+    if not LEARNED_SKILL_NAME_RE.fullmatch(str(asset.get('name', ''))):
         raise ValueError('MACHINE_DRAFT_NAME_INVALID')
     description = asset.get('description')
     if asset.get('kind', 'skill') == 'skill' and (not isinstance(description, str) or not description.strip()):
