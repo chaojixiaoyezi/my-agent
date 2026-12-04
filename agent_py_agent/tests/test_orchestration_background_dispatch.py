@@ -239,13 +239,127 @@ def test_start_background_dispatch_reports_mark_errors(tmp_path, monkeypatch):
     assert result["background_mark_errors"][0]["category"] == "data_parse"
 
 
+@pytest.mark.parametrize("managed", [False, True])
+def test_background_start_publication_releases_same_root_creation_guard(tmp_path, monkeypatch, managed):
+    from agent_py_agent.agent.agent_core.orchestration.background import dispatch
+    from agent_py_agent.agent.common.queued_launch_registry import queued_launch_held
+    from agent_py_agent.agent.subagents import runner_start
+    from agent_py_agent.agent.subagents.coordination import holds_any_creation_guard
+    from agent_py_agent.agent.subagents.process_control import BACKGROUND_START_STALE_SECONDS
+    from agent_py_agent.agent.subagents.services.persistence import projections
+
+    root = "background-start-root"
+    manager = SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner") if managed else "")
+    first = manager.create_run(goal="首批后台启动", root_id=root)
+    sibling = manager.create_run(goal="首批第二项", root_id=root)
+    other = manager.create_run(goal="同根另一批后台启动", root_id=root)
+    agent = SimpleNamespace(config=SimpleNamespace(model_backend="echo"), subagents=manager)
+    monkeypatch.setattr(dispatch, "_auto_start_dispatch_args", lambda *_a, **_k: (object(), object(), DispatchParams()))
+    entered, release = threading.Event(), threading.Event()
+    held_at_publication = []
+    handed_off = []
+    real_sync = projections.sync_derived_projections
+    real_stale = runner_start.background_start_record_stale
+
+    def sync(manager, task, *args, **kwargs):
+        if task.id == first.id and task.attributes.get("background_start", {}).get("status") == "launching":
+            held_at_publication.append(holds_any_creation_guard())
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+        return real_sync(manager, task, *args, **kwargs)
+
+    def stale(task, record):
+        if task.id == first.id:
+            record = {**record, "updated_at": time.time() - BACKGROUND_START_STALE_SECONDS - 1}
+        return real_stale(task, record)
+
+    def hand_off(_agent, request, _mark_errors):
+        assert not holds_any_creation_guard()
+        assert queued_launch_held(request.launch_id)
+        handed_off.append(dict(request.params.expected_attempt_ids))
+        return {"status": "started", "run_ids": request.run_ids}
+
+    monkeypatch.setattr(projections, "sync_derived_projections", sync)
+    monkeypatch.setattr(runner_start, "background_start_record_stale", stale)
+    monkeypatch.setattr(dispatch, "_start_inprocess_dispatch", hand_off)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_start = executor.submit(dispatch._start_background_dispatch, agent, [first.id, sibling.id], root_id=root)
+        try:
+            assert entered.wait(5)
+            assert held_at_publication == [False]
+            records = {task.id: manager.load(task.id).attributes["background_start"] for task in (first, sibling)}
+            assert all(record["status"] == "launching" for record in records.values())
+            duplicate_and_other = executor.submit(
+                dispatch._start_background_dispatch, agent, [first.id, other.id], root_id=root,
+            ).result(timeout=5)
+            assert duplicate_and_other["reused_run_ids"] == [first.id]
+            assert manager.load(first.id).attributes["background_start"] == records[first.id]
+            other_record = manager.load(other.id).attributes["background_start"]
+            assert other_record["status"] == "launching"
+            assert other_record["attempt_id"] != records[first.id]["attempt_id"]
+            assert handed_off == [{other.id: other_record["attempt_id"]}]
+        finally:
+            release.set()
+        assert first_start.result(timeout=5)["status"] == "started"
+    assert handed_off[1:] == [{run_id: record["attempt_id"] for run_id, record in records.items()}]
+    assert not queued_launch_held(records[first.id]["launch_id"])
+    assert not queued_launch_held(other_record["launch_id"])
+
+
+def test_background_start_projection_failure_keeps_original_worker_handoff(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.orchestration.background import dispatch
+    from agent_py_agent.agent.common.queued_launch_registry import queued_launch_held
+    from agent_py_agent.agent.subagents.services.persistence import projections
+
+    manager = SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner"))
+    task = manager.create_run(goal="派生发表失败后的后台启动")
+    agent = SimpleNamespace(config=SimpleNamespace(model_backend="echo"), subagents=manager)
+    monkeypatch.setattr(dispatch, "_auto_start_dispatch_args", lambda *_a, **_k: (object(), object(), DispatchParams()))
+    real_sync = projections.sync_derived_projections
+    calling_thread = threading.current_thread()
+    failures = []
+    handed_off = []
+
+    def sync(manager, current, *args, **kwargs):
+        record = current.attributes.get("background_start", {})
+        if threading.current_thread() is calling_thread and current.id == task.id and record.get("status") == "launching":
+            failures.append(record["attempt_id"])
+            raise OSError("后台启动派生发表不可用")
+        return real_sync(manager, current, *args, **kwargs)
+
+    def hand_off(_agent, request, _mark_errors):
+        assert queued_launch_held(request.launch_id)
+        handed_off.append(request.params.expected_attempt_ids[task.id])
+        return {"status": "started", "run_ids": request.run_ids}
+
+    monkeypatch.setattr(projections, "sync_derived_projections", sync)
+    monkeypatch.setattr(dispatch, "_start_inprocess_dispatch", hand_off)
+    result = dispatch._start_background_dispatch(agent, [task.id])
+    record = manager.load(task.id).attributes["background_start"]
+    repeated = dispatch._start_background_dispatch(
+        agent, [task.id], expected_attempt_ids={task.id: record["attempt_id"]},
+    )
+    assert result["status"] == "started"
+    assert repeated["reused_run_ids"] == [task.id]
+    assert failures == handed_off == [record["attempt_id"]]
+    assert not queued_launch_held(record["launch_id"])
+
+
 def test_start_background_dispatch_marks_channel_failure_on_immediate_process_exit(tmp_path, monkeypatch):
     import agent_py_agent.agent.agent_core.orchestration.background.dispatch as background_dispatch
+    from agent_py_agent.agent.common.queued_launch_registry import queued_launch_held
+
     manager = SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner"))
     task = manager.create_run(goal="立即退出")
     agent = SimpleNamespace(config=SimpleNamespace(model_backend="minimax"), subagents=manager)
     monkeypatch.setattr(background_dispatch, "_auto_start_dispatch_args", lambda *_a, **_k: (object(), object(), DispatchParams()))
-    monkeypatch.setattr(background_dispatch, "_spawn_background_dispatch_process", lambda *_a, **_k: SimpleNamespace(pid=12345, poll=lambda: 2))
+
+    def spawn(_agent, request, **_options):
+        assert queued_launch_held(request.launch_id)
+        return SimpleNamespace(pid=12345, poll=lambda: 2)
+
+    monkeypatch.setattr(background_dispatch, "_spawn_background_dispatch_process", spawn)
     result = background_dispatch._start_background_dispatch(agent, [task.id])
     assert result["status"] == "failed"
     assert result["failure_type"] == "background_dispatch_startup"
@@ -253,6 +367,7 @@ def test_start_background_dispatch_marks_channel_failure_on_immediate_process_ex
     assert current.status == "CHANNEL_ERROR"
     assert current.channel_status == "BROKEN"
     assert current.failure_type == "background_dispatch_startup"
+    assert not queued_launch_held(current.attributes["background_start"]["launch_id"])
 
 
 def test_start_background_dispatch_persists_pid_before_startup_poll(tmp_path, monkeypatch):

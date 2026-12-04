@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack
 from contextvars import Context
 from dataclasses import dataclass
 from functools import partial
@@ -226,31 +227,42 @@ def _start_background_dispatch(
         root_id=root_id,
     )
     root_bound = {"root_id": root_id} if root_id else {}
-    with runner_launch_creation_guard(agent.subagents, root_id):
-        reused = [run_id for run_id in run_ids if existing_runner_launch(
-            agent.subagents, run_id, expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
-            **root_bound,
-        )]
-        run_ids = [run_id for run_id in run_ids if run_id not in reused]
-        if not run_ids:
-            return {"status": "started", "run_ids": reused, "reused_run_ids": reused, "acceptance_status": "accepted"}
-        request = fast_replace(request, run_ids=run_ids)
-        dispatch_params.include_run_ids = list(run_ids)
-        dispatch_params.expected_attempt_ids = {
-            run_id: reserve_runner_start(
-                agent.subagents, run_id,
-                expected_attempt_id=expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
-                launch_id=launch_id,
+    with ExitStack() as launch_owner:
+        with runner_launch_creation_guard(agent.subagents, root_id):
+            reused = [run_id for run_id in run_ids if existing_runner_launch(
+                agent.subagents, run_id, expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
                 **root_bound,
-            )
-            for run_id in run_ids
-        }
-        mark_errors = mark_background_start(request, status="launching")
+            )]
+            run_ids = [run_id for run_id in run_ids if run_id not in reused]
+            if not run_ids:
+                return {"status": "started", "run_ids": reused, "reused_run_ids": reused, "acceptance_status": "accepted"}
+            # 创建锁退出后的投影可能等待单 run 发表锁，交接前仍由当前宿主持有本次启动。
+            launch_owner.callback(release_queued_launch, launch_id)
+            hold_queued_launch(launch_id)
+            request = fast_replace(request, run_ids=run_ids)
+            dispatch_params.include_run_ids = list(run_ids)
+            dispatch_params.expected_attempt_ids = {
+                run_id: reserve_runner_start(
+                    agent.subagents, run_id,
+                    expected_attempt_id=expected_attempt_ids[run_id] if expected_attempt_ids is not None else None,
+                    launch_id=launch_id,
+                    **root_bound,
+                )
+                for run_id in run_ids
+            }
+            mark_errors = mark_background_start(request, status="launching")
+        return _with_reused_starts(_handoff_background_dispatch(agent, request, mark_errors), reused)
+
+
+def _handoff_background_dispatch(
+    agent, request: _BackgroundDispatchRequest, mark_errors: list[dict[str, object]],
+) -> dict[str, object]:
     if mark_errors:
         mark_errors.extend(mark_background_start(request, status="failed", error="启动批次未全部接纳"))
-        return _with_reused_starts({"status": "failed", "run_ids": run_ids, "background_mark_errors": mark_errors}, reused)
+        return {"status": "failed", "run_ids": request.run_ids, "background_mark_errors": mark_errors}
     if _use_inprocess_autostart(agent):
-        return _with_reused_starts(_start_inprocess_dispatch(agent, request, mark_errors), reused)
+        return _start_inprocess_dispatch(agent, request, mark_errors)
+    launch_id, run_ids = request.launch_id, request.run_ids
     with _BackgroundProcessWaitOwner(agent, request) as wait_owner:
         process = _spawn_background_dispatch_process(agent, request, wait_owner=wait_owner)
         # Persist the PID before giving the child enough startup time to enter the
@@ -262,16 +274,16 @@ def _start_background_dispatch(
         mark_errors.extend(mark_background_start(request, status="running", pid=process.pid))
         if (returncode := process_startup_returncode(process)) is not None:
             _remember_background_dispatch(agent, launch_id, run_ids, f"pid:{process.pid}")
-            return _with_reused_starts(_background_process_startup_failure(
+            return _background_process_startup_failure(
                 _ProcessStartupFailureRequest(agent, request, process, returncode, mark_errors)
-            ), reused)
+            )
         # 孤儿回收前提:pid 必须落盘到任务权威记录(R6a 实锤:此前 pid 只进内存
         # registry,主代理退出后无人能定位后台进程;cancel_subagents 的
         # background_start.pid 终止路径因此永远 no_pid)。
         _remember_background_dispatch(agent, launch_id, run_ids, f"pid:{process.pid}")
         payload = _background_process_started_payload(agent, request, process)
         attach_mark_errors(payload, mark_errors)
-        return _with_reused_starts(payload, reused)
+        return payload
 
 
 # LLM: 混合批次分别报告本次新启动与原接纳；失败不能把仍有效的旧启动说成已取消。
