@@ -201,6 +201,7 @@ def test_exact_compact_stop_dispatches_while_compact_post_is_blocked(tmp_path) -
     compact_entered = threading.Event()
     compact_release = threading.Event()
     stop_sent = threading.Event()
+    stop_completed = threading.Event()
     completed: list[str] = []
     stop_event = threading.Event()
 
@@ -225,12 +226,17 @@ def test_exact_compact_stop_dispatches_while_compact_post_is_blocked(tmp_path) -
             control_state="completed",
         )
 
+    def on_complete(entry: TuiControlOperationEntry, _result: ConversationControlResult) -> None:
+        completed.append(entry.command_kind)
+        if entry.command_kind == "stop":
+            stop_completed.set()
+
     reconciler = TuiControlOperationReconciler(
         path=tmp_path / "control-outbox.json",
         submit=submit,
         status=lambda _operation_id: pytest.fail("submit completes in one response"),
         on_restore=lambda _entry: None,
-        on_complete=lambda entry, _result: completed.append(entry.command_kind),
+        on_complete=on_complete,
         on_terminal_unknown=lambda _entry, _result: None,
         on_conflict=lambda _entry: None,
         on_error=lambda error: pytest.fail(str(error)),
@@ -257,6 +263,8 @@ def test_exact_compact_stop_dispatches_while_compact_post_is_blocked(tmp_path) -
     )
 
     assert stop_sent.wait(timeout=0.5)
+    # 提交开始早于展示回调；两个证明都须在释放仍阻塞的 Compact 前成立。
+    assert stop_completed.wait(timeout=0.5)
     assert completed == ["stop"]
     compact_release.set()
     # _finish 先回调界面、再删 outbox 行；只等回调会在慢 runner 上读到尚未删除的行。

@@ -392,6 +392,9 @@ def _gateway_control_result_from_body(
         control_state = "rejected"
     elif http_status >= 429:
         control_state = "transport_unknown"
+    elif (http_status == 200 and fallback_kind == "status" and not control_state
+          and not body.get("operation_id") and _is_finished_status_snapshot(body)):
+        control_state = "completed"
     return ConversationControlResult(
         str(body.get("kind") or fallback_kind or "unsupported"),
         bool(body.get("ok")),
@@ -405,6 +408,19 @@ def _gateway_control_result_from_body(
         error_code=error_code,
         details=dict(body["details"]) if isinstance(body.get("details"), dict) else None,
     )
+
+
+def _is_finished_status_snapshot(body: dict[str, object]) -> bool:
+    """只读快照没有持久操作编号。完整回执可结清本次 TUI 查询。"""
+    if (body.get("kind"), body.get("status"), body.get("disposition")) != ("status", "control", "system_command"):
+        return False
+    task_status = body.get("task_status")
+    if body.get("ok") is True:
+        return (body.get("delivery_status") == "accepted" and isinstance(task_status, dict)
+                and task_status.get("state") in ("idle", "queued", "running", "stopping"))
+    error = body.get("error_code")
+    return (body.get("ok") is False and body.get("effect_outcome") == "not_started"
+            and not body.get("delivery_status") and isinstance(error, str) and bool(error.strip()))
 
 
 # LLM: HTTP任务状态是不可信适配输入，只恢复冻结标量字段及有界持久工作记录；畸形值不得成为压缩边界或运行状态。
