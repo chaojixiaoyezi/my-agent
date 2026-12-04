@@ -16,8 +16,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
-from contextlib import contextmanager
+from collections import OrderedDict, deque
+from contextlib import ExitStack, contextmanager
 from contextvars import Context
 from dataclasses import dataclass
 from itertools import islice
@@ -62,6 +62,11 @@ _ACTIVE_INDEX_FORGET_WAIT_SECONDS = 0.05
 # Linux 每个启动核对最多持有一份目录流，进程总配额包含同步协助与后台核对。
 _ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT = 16
 _LINUX_SCAN_CAPACITY = threading.BoundedSemaphore(_ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT)
+# 无调用的未完成目录流由进程内同一个清理计时器退休。
+_ACTIVE_INDEX_LINUX_SCAN_IDLE_SECONDS = 30.0
+_LINUX_SCAN_LOCK = threading.Lock()
+_LINUX_IDLE_SCANS: OrderedDict[str, tuple[_LinuxActiveScan, float]] = OrderedDict()
+_LINUX_SCAN_TIMER: threading.Timer | None = None
 _STATE_LOCK = threading.Lock()
 # 本进程各库的启动核对进度与后台线程；已有库在重启后必须重新核对，读者才认覆盖。
 _PASSES: dict[str, _Pass] = {}
@@ -528,6 +533,7 @@ class _LinuxActiveScan:
 
     def __init__(self, inbox):
         self.inbox = inbox
+        self.identity = object()
         self.sources = self.generation = None
         self.folder = self.committed_pages = 0
         self.entries = None
@@ -600,18 +606,104 @@ class _LinuxActiveScan:
         self.committed_pages += consumed
 
 
-@contextmanager
-def _linux_active_scan(inbox):
-    if not _LINUX_SCAN_CAPACITY.acquire(blocking=False):
-        raise BlockingIOError("Gateway active index directory scan capacity exhausted; retry on next wake")
-    scan = _LinuxActiveScan(inbox)
+def _release_linux_scan(scan):
     try:
+        scan.close()
+    finally:
+        _LINUX_SCAN_CAPACITY.release()
+
+
+def _schedule_linux_scan_expiry():
+    """调用方持缓存锁；只安排最早一批空闲租约的到期检查。"""
+    global _LINUX_SCAN_TIMER
+    if _LINUX_SCAN_TIMER is None and _LINUX_IDLE_SCANS:
+        _, deadline = next(iter(_LINUX_IDLE_SCANS.values()))
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), _expire_linux_scans)
+        timer.daemon = True
+        timer.start()
+        _LINUX_SCAN_TIMER = timer
+
+
+def _expire_linux_scans():
+    global _LINUX_SCAN_TIMER
+    expired = []
+    with _LINUX_SCAN_LOCK:
+        now = time.monotonic()
+        _LINUX_SCAN_TIMER = None
+        while _LINUX_IDLE_SCANS:
+            scan, deadline = next(iter(_LINUX_IDLE_SCANS.values()))
+            if deadline > now:
+                break
+            _LINUX_IDLE_SCANS.popitem(last=False)
+            expired.append(scan)
+        try:
+            _schedule_linux_scan_expiry()
+        except RuntimeError:
+            # 清理线程无法启动时不留下无人回收的租约。
+            expired.extend(scan for scan, _ in _LINUX_IDLE_SCANS.values())
+            _LINUX_IDLE_SCANS.clear()
+    for scan in expired:
+        _release_linux_scan(scan)
+
+
+@contextmanager
+def _borrow_linux_active_scan(inbox):
+    """步锁保护使用权；缓存只含空闲流，满额时只能驱逐空闲流。"""
+    key = str(_database(inbox))
+    evicted = None
+    with _LINUX_SCAN_LOCK:
+        cached = _LINUX_IDLE_SCANS.pop(key, None)
+        if cached is not None and cached[1] > time.monotonic():
+            scan = cached[0]
+        else:
+            if cached is not None:
+                evicted = cached[0]
+            elif not _LINUX_SCAN_CAPACITY.acquire(blocking=False):
+                if not _LINUX_IDLE_SCANS:
+                    raise BlockingIOError("Gateway active index directory scan capacity exhausted; retry on next wake")
+                _, (evicted, _) = _LINUX_IDLE_SCANS.popitem(last=False)
+            scan = _LinuxActiveScan(inbox)
+    try:
+        if evicted is not None:
+            evicted.close()
         yield scan
     finally:
-        try:
-            scan.close()
-        finally:
-            _LINUX_SCAN_CAPACITY.release()
+        retained = False
+        if scan.generation is not None and (scan.entries is not None or scan.pages or 0 < scan.folder < len(_FOLDERS)):
+            with _LINUX_SCAN_LOCK:
+                deadline = time.monotonic() + _ACTIVE_INDEX_LINUX_SCAN_IDLE_SECONDS
+                _LINUX_IDLE_SCANS[key] = scan, deadline
+                try:
+                    _schedule_linux_scan_expiry()
+                except RuntimeError:
+                    _LINUX_IDLE_SCANS.pop(key)
+                else:
+                    retained = True
+        if not retained:
+            _release_linux_scan(scan)
+
+
+def _discard_linux_idle_scan(inbox, frontier):
+    key = str(_database(inbox))
+    with _LINUX_SCAN_LOCK:
+        cached = _LINUX_IDLE_SCANS.get(key)
+        if cached is None:
+            return
+        scan, _ = cached
+        if (scan.identity, scan.committed_pages) != frontier:
+            return
+        _LINUX_IDLE_SCANS.pop(key)
+    _release_linux_scan(scan)
+
+
+def _linux_pending_scan_frontier(inbox):
+    with _LINUX_SCAN_LOCK:
+        cached = _LINUX_IDLE_SCANS.get(str(_database(inbox)))
+        if cached is not None:
+            scan, _ = cached
+            if scan.pages:
+                return scan.identity, scan.committed_pages
+    return None
 
 
 # LLM: 读阶段不持库写锁：按目录游标翻名字页，已是成员的不读正文，未登记的 .json 读正文求分片；锁忙的正文本步不推进
@@ -648,18 +740,13 @@ def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, s
 #   并只在本进程完成一整轮后才让读者认覆盖。wait=False 时步锁被占直接返回 True。
 # 函数用途: 执行一步活动索引重建/修复，返回是否还有剩余工作。
 def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
-    if sys.platform.startswith("linux"):
-        with _linux_active_scan(inbox) as scan:
-            return _reconcile_active_slice(inbox, wait=wait, scan=scan)
-    return _reconcile_active_slice(inbox, wait=wait)
-
-
-def _reconcile_active_slice(inbox: Path, *, wait: bool, scan: _LinuxActiveScan | None = None) -> bool:
     db_path = _database(inbox)
     state = _pass_state(db_path)
     if not state.step_lock.acquire(blocking=wait):
         return True
+    leases = ExitStack()
     try:
+        scan = leases.enter_context(_borrow_linux_active_scan(inbox)) if sys.platform.startswith("linux") else None
         now = time.time()
         with private_projection_connection(db_path, blocking=False) as db:
             generation = _ensure_schemas(db)
@@ -693,6 +780,9 @@ def _reconcile_active_slice(inbox: Path, *, wait: bool, scan: _LinuxActiveScan |
             folder, cookie, eof, observed = _scan_unregistered(inbox, db_path, state)
         with private_projection_connection(db_path, blocking=False) as db:
             if _active_schema(db) != generation:
+                if scan is not None:
+                    scan.reset(None, None)
+                state.covered = state.empty_birth = ""
                 return True
             for shard, seq, name in intents:
                 if db.execute("DELETE FROM active_intents WHERE shard=? AND seq=?", (shard, seq)).rowcount:
@@ -720,7 +810,10 @@ def _reconcile_active_slice(inbox: Path, *, wait: bool, scan: _LinuxActiveScan |
         more = len(intents) == _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or not state.done or bool(state.clean_after)
         return more and progressed
     finally:
-        state.step_lock.release()
+        try:
+            leases.close()
+        finally:
+            state.step_lock.release()
 
 
 # LLM: 每个库本进程至多一条后台线程；线程在空 Context 中运行、做完即退出，不常驻空转；唤醒只置标记或起线程。
@@ -758,48 +851,40 @@ def wake_active_index_after_failure(inbox: Path) -> None:
 # LLM: 出错即退出，不重试、不睡眠；退出前在锁内复核是否有新唤醒，避免丢唤醒。
 # 函数用途: 后台线程主体：连续执行有界步直到无剩余工作且没有新的唤醒。
 def _run_lane(inbox: Path) -> None:
-    if sys.platform.startswith("linux"):
-        try:
-            with _linux_active_scan(inbox) as scan:
-                _run_lane_slices(inbox, scan)
-        except BlockingIOError:
-            _finish_lane(inbox)
-        return
-    _run_lane_slices(inbox, None)
-
-
-def _finish_lane(inbox):
     key = str(inbox)
-    with _STATE_LOCK:
-        if _LANES.get(key) is threading.current_thread():
-            _LANES.pop(key, None)
-            _LANES_AGAIN.discard(key)
-
-
-def _run_lane_slices(inbox: Path, scan: _LinuxActiveScan | None) -> None:
-    key = str(inbox)
-    retry_frontier = -1
+    linux = sys.platform.startswith("linux")
+    retry_frontier = None
     retry_until = 0.0
     while True:
         source_changed = False
         try:
-            more = _reconcile_active_slice(inbox, wait=True, scan=scan)
+            more = reconcile_active_slice(inbox, wait=True)
         except _READ_FAILURES as error:
             _log.debug("Gateway active index rebuild deferred for %s", inbox, exc_info=True)
             more = False
             source_changed = isinstance(error, _LinuxScanSourceChanged)
-        if scan is not None and (scan.pages or source_changed):
-            # 未提交页或首次打开遇到代次争用时，只有实际提交一页才续期。
+        pending = _linux_pending_scan_frontier(inbox) if linux else None
+        if pending is not None or source_changed:
+            # 只有完成页才重置短争用期限。无页时的目录换代也使用同一个期限。
             now = time.monotonic()
-            if retry_frontier != scan.committed_pages:
-                retry_frontier = scan.committed_pages
+            advanced = (pending is not None and retry_frontier is not None
+                        and pending[0] is retry_frontier[0] and pending[1] > retry_frontier[1])
+            if not retry_until or advanced:
                 retry_until = now + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS
+            retry_frontier = pending or retry_frontier
             if now < retry_until:
                 time.sleep(min(retry_until - now, _ACTIVE_INDEX_FORGET_WAIT_SECONDS))
                 continue
-            _finish_lane(inbox)
+            if pending is not None:
+                _discard_linux_idle_scan(inbox, pending)
+            with _STATE_LOCK:
+                if _LANES.get(key) is threading.current_thread():
+                    _LANES.pop(key, None)
+                    _LANES_AGAIN.discard(key)
             return
         elif more:
+            retry_frontier = None
+            retry_until = 0.0
             continue
         with _STATE_LOCK:
             if key not in _LANES_AGAIN:

@@ -47,24 +47,26 @@ def test_linux_active_scan_completes_after_transaction_rollback(tmp_path, monkey
                     raise BlockingIOError("fixture: roll back actual adoption transaction")
 
     monkeypatch.setattr(active, "private_projection_connection", fail_once)
-    with active._linux_active_scan(paths.inbox) as scan:
-        with pytest.raises(BlockingIOError, match="roll back actual"):
-            for _ in range(8):
-                try:
-                    active._reconcile_active_slice(paths.inbox, wait=True, scan=scan)
-                except active._LinuxScanSourceChanged:
-                    continue
-                pytest.fail("未触发实际写事务回滚")
-            pytest.fail("目录流反复返回不一致的文件身份")
-        assert scan.pages
-        assert _members(paths.inbox) == set()
+    with pytest.raises(BlockingIOError, match="roll back actual"):
         for _ in range(8):
-            if not active._reconcile_active_slice(paths.inbox, wait=True, scan=scan):
-                break
-        else:
-            pytest.fail("Linux 活动目录流未到达 EOF")
-        assert not scan.pages
-        assert scan.entries is None
+            try:
+                active.reconcile_active_slice(paths.inbox, wait=True)
+            except active._LinuxScanSourceChanged:
+                continue
+            pytest.fail("未触发实际写事务回滚")
+        pytest.fail("目录流反复返回不一致的文件身份")
+    key = str(active._database(paths.inbox))
+    scan = active._LINUX_IDLE_SCANS[key][0]
+    assert scan.pages
+    assert _members(paths.inbox) == set()
+    for _ in range(8):
+        if not active.reconcile_active_slice(paths.inbox, wait=True):
+            break
+    else:
+        pytest.fail("Linux 活动目录流未到达 EOF")
+    assert not scan.pages
+    assert scan.entries is None
+    assert key not in active._LINUX_IDLE_SCANS
     assert _members(paths.inbox) == expected
     state = active._pass_state(active._database(paths.inbox))
     assert state.covered == state.generation and state.done
@@ -72,43 +74,61 @@ def test_linux_active_scan_completes_after_transaction_rollback(tmp_path, monkey
 
 def test_linux_active_restart_from_committed_prefix(tmp_path):
     paths, expected = _spool(tmp_path / "spool", 220)
-    with active._linux_active_scan(paths.inbox) as scan:
-        assert active._reconcile_active_slice(paths.inbox, wait=True, scan=scan)
-        assert 0 < len(_members(paths.inbox)) < len(expected)
+    for index in range(2380):
+        (paths.inbox / f"sidecar-{index:04}.lock").touch()
+    assert active.reconcile_active_slice(paths.inbox, wait=True)
+    assert _members(paths.inbox)
+    assert not active._pass_state(active._database(paths.inbox)).covered
     script = """
 import sys
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts import request_active_index as active
 
 inbox = Path(sys.argv[1])
-with active._linux_active_scan(inbox) as scan:
+names = []
+original = active._unregistered_members
+
+def observe(db, inbox, directory, page):
+    if directory == inbox:
+        names.extend(page)
+    return original(db, inbox, directory, page)
+
+active._unregistered_members = observe
+for _ in range(8):
+    try:
+        if not active.reconcile_active_slice(inbox, wait=True):
+            break
+    except active._LinuxScanSourceChanged:
+        names.clear()
+else:
+    raise AssertionError("restarted scan did not reach EOF")
+assert active._pass_state(active._database(inbox)).covered
+assert len(names) == len(set(names)) == 2600
+"""
+    subprocess.run([sys.executable, "-B", "-c", script, str(paths.inbox)], check=True, timeout=60)
+    assert _members(paths.inbox) == expected
     for _ in range(8):
-        if not active._reconcile_active_slice(inbox, wait=True, scan=scan):
+        if not active.reconcile_active_slice(paths.inbox, wait=True):
             break
     else:
-        raise AssertionError("restarted scan did not reach EOF")
-assert active._pass_state(active._database(inbox)).covered
-"""
-    subprocess.run([sys.executable, "-B", "-c", script, str(paths.inbox)], check=True, timeout=15)
-    assert _members(paths.inbox) == expected
+        pytest.fail("父进程未确认目录扫描结束")
 
 
 def test_linux_active_scan_restarts_after_directory_replacement(tmp_path):
     paths, expected = _spool(tmp_path / "spool", 220)
-    with active._linux_active_scan(paths.inbox) as scan:
-        assert active._reconcile_active_slice(paths.inbox, wait=True, scan=scan)
-        prefix = _members(paths.inbox)
-        assert 0 < len(prefix) < len(expected)
-        paths.inbox.rename(paths.inbox.with_name("previous-pending"))
-        paths.inbox.mkdir()
-        replacement = {f"replacement-{index:04}.json" for index in range(220)}
-        for name in sorted(replacement):
-            (paths.inbox / name).write_text(json.dumps({"id": name, "user_id": "cursor-owner"}))
-        for _ in range(8):
-            if not active._reconcile_active_slice(paths.inbox, wait=True, scan=scan):
-                break
-        else:
-            pytest.fail("活动目录替换后未重新建立覆盖")
+    assert active.reconcile_active_slice(paths.inbox, wait=True)
+    prefix = _members(paths.inbox)
+    assert 0 < len(prefix) < len(expected)
+    paths.inbox.rename(paths.inbox.with_name("previous-pending"))
+    paths.inbox.mkdir()
+    replacement = {f"replacement-{index:04}.json" for index in range(220)}
+    for name in sorted(replacement):
+        (paths.inbox / name).write_text(json.dumps({"id": name, "user_id": "cursor-owner"}))
+    for _ in range(8):
+        if not active.reconcile_active_slice(paths.inbox, wait=True):
+            break
+    else:
+        pytest.fail("活动目录替换后未重新建立覆盖")
     assert _members(paths.inbox) == prefix | replacement
     state = active._pass_state(active._database(paths.inbox))
     assert state.covered == state.generation and state.done
@@ -133,3 +153,132 @@ def test_linux_active_lane_reopens_before_first_page_on_identity_mismatch(tmp_pa
     assert _members(paths.inbox) == expected
     state = active._pass_state(active._database(paths.inbox))
     assert state.covered == state.generation and state.done
+
+
+@pytest.mark.parametrize("count", [2048, 2600])
+def test_public_linux_reconcile_reuses_exact_directory_frontier(tmp_path, monkeypatch, count):
+    paths, expected = _spool(tmp_path / "spool", 12)
+    non_members = {f"sidecar-{index:04}.lock" for index in range(count - len(expected))}
+    for name in sorted(non_members):
+        (paths.inbox / name).touch()
+
+    observed = []
+    unregistered_members = active._unregistered_members
+
+    def observe(db, inbox, directory, names):
+        if directory == paths.inbox:
+            observed.extend(names)
+        return unregistered_members(db, inbox, directory, names)
+
+    monkeypatch.setattr(active, "_unregistered_members", observe)
+    assert active.reconcile_active_slice(paths.inbox, wait=True)
+    state = active._pass_state(active._database(paths.inbox))
+    assert state.covered == ""
+    for _ in range(6):
+        if not active.reconcile_active_slice(paths.inbox, wait=True):
+            break
+    else:
+        pytest.fail("公开同步入口反复重扫首批目录项，无法到达真实 EOF")
+    assert len(observed) == count and set(observed) == expected | non_members
+    assert _members(paths.inbox) == expected
+    assert state.done and state.covered == state.generation
+    assert str(active._database(paths.inbox)) not in active._LINUX_IDLE_SCANS
+
+
+def test_public_linux_scan_cap_evicts_only_idle_and_timer_closes_idle(tmp_path, monkeypatch):
+    import threading
+
+    limit = active._ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT
+    monkeypatch.setattr(active, "_ACTIVE_INDEX_PAGE_ENTRIES_COUNT", 1)
+    monkeypatch.setattr(active, "_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT", 1)
+    closed = threading.Event()
+    idle_scans = []
+    original_close = active._LinuxActiveScan.close
+    held_paths, _ = _spool(tmp_path / "held", 3)
+    assert active.reconcile_active_slice(held_paths.inbox, wait=True)
+    held_key = str(active._database(held_paths.inbox))
+    held_scan = active._LINUX_IDLE_SCANS[held_key][0]
+
+    def track_close(scan):
+        was_open = scan.entries is not None
+        original_close(scan)
+        if was_open and scan is held_scan:
+            closed.set()
+
+    monkeypatch.setattr(active._LinuxActiveScan, "close", track_close)
+    state = active._pass_state(active._database(held_paths.inbox))
+    with state.step_lock, active._borrow_linux_active_scan(held_paths.inbox) as borrowed:
+        assert borrowed is held_scan
+        for index in range(limit):
+            paths, _ = _spool(tmp_path / str(index), 3)
+            assert active.reconcile_active_slice(paths.inbox, wait=True)
+            key = str(active._database(paths.inbox))
+            idle_scans.append(active._LINUX_IDLE_SCANS[key][0])
+        assert borrowed.entries is not None
+        assert idle_scans[0].entries is None
+        assert all(scan.entries is not None for scan in idle_scans[1:])
+
+    # 用真实计时器触发全部空闲租约的到期，避免等生产宽限期。
+    with active._LINUX_SCAN_LOCK:
+        for key, (scan, _) in active._LINUX_IDLE_SCANS.items():
+            active._LINUX_IDLE_SCANS[key] = scan, 0.0
+        assert active._LINUX_SCAN_TIMER is not None
+        active._LINUX_SCAN_TIMER.cancel()
+        active._LINUX_SCAN_TIMER = None
+        active._schedule_linux_scan_expiry()
+    assert closed.wait(5)
+    assert not active._LINUX_IDLE_SCANS
+    assert held_scan.entries is None
+    assert all(scan.entries is None for scan in idle_scans)
+
+
+def test_public_linux_foreground_and_lane_share_scan(tmp_path, monkeypatch):
+    paths, expected = _spool(tmp_path / "spool", 220)
+    assert active.reconcile_active_slice(paths.inbox, wait=True)
+    committed = _members(paths.inbox)
+    assert 0 < len(committed) < len(expected)
+    key = str(active._database(paths.inbox))
+    scan = active._LINUX_IDLE_SCANS[key][0]
+    owners = []
+    original_page = active._LinuxActiveScan.page
+
+    def page(owner, index):
+        owners.append(owner)
+        return original_page(owner, index)
+
+    monkeypatch.setattr(active._LinuxActiveScan, "page", page)
+    active._run_lane(paths.inbox)
+    assert owners and all(owner is scan for owner in owners)
+    assert scan.entries is None
+    assert _members(paths.inbox) == expected
+    assert key not in active._LINUX_IDLE_SCANS
+
+
+def test_public_linux_lane_aborts_locked_page_and_restarts_without_coverage(tmp_path, monkeypatch):
+    paths, expected = _spool(tmp_path / "spool", 220)
+    scanned = []
+    original_page = active._LinuxActiveScan.page
+
+    def page(scan, index):
+        scanned.append(scan)
+        return original_page(scan, index)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(active._LinuxActiveScan, "page", page)
+        patches.setattr(active, "_unregistered_members", lambda *args: None)
+        patches.setattr(active, "_ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS", 0.0)
+        active._run_lane(paths.inbox)
+
+    assert scanned and all(scan.entries is None for scan in scanned)
+    key = str(active._database(paths.inbox))
+    assert key not in active._LINUX_IDLE_SCANS
+    state = active._pass_state(active._database(paths.inbox))
+    assert not state.done and state.covered == ""
+    assert _members(paths.inbox) == set()
+    for _ in range(8):
+        if not active.reconcile_active_slice(paths.inbox, wait=True):
+            break
+    else:
+        pytest.fail("执行业务重新唤醒后未能完成目录扫描")
+    assert _members(paths.inbox) == expected
+    assert state.done and state.covered == state.generation
