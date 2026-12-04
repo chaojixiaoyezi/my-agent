@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from ...contracts.idempotency import idempotency_key, operation_id
 from ...model_visible_refs import current_model_ref, current_model_ref_list, current_model_text
 from ...subagents.context_bundle_refs import execution_cwd
 from ...subagents.role_templates import role_template_snapshot_for_task
+from ..parameters import _json_items_param
 from ..runner.ref_fields import (
     EXPLICIT_INPUT_REFS_KEY,
     _file_refs_from_value,
@@ -420,7 +420,7 @@ def _batch_protocol_error(params: dict[str, object]) -> str:
 
 
 def _item_protocol_error(raw_items: object) -> str:
-    items = _json_list_param(raw_items) if raw_items is not None else []
+    items = _json_items_param(raw_items) if raw_items is not None else []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             continue
@@ -574,22 +574,3 @@ def _path_ref_matches(left: str, right: str) -> bool:
         or left_text.endswith("/" + right_text)
         or right_text.endswith("/" + left_text)
     )
-
-
-def _json_list_param(value: object) -> list[object]:
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    text = str(value or "").strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(parsed, list):
-        return parsed
-    if isinstance(parsed, dict):
-        return [parsed]
-    return []
