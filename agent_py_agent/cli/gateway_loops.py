@@ -2841,21 +2841,17 @@ def _start_storage_migration_loop(
 _STORAGE_MIGRATION_SITE = _LoopSite("storage-migration", "gateway_storage_migration.tick", "storage-migration")
 
 
-# 各域的持久游标由其索引维护，Gateway 仅调度一个有界片，不接管归档写权限。
-_OWNER_LEGACY_PACK_KINDS = ("compact_evidence", "tool_result_blobs", "task_calls")
+# 任务调用沿原 owner 留存通道核验删除授权和 legal hold，由该通道单独维护其冷静期。
+_OWNER_LEGACY_PACK_KINDS = ("compact_evidence", "tool_result_blobs")
 
 
 def _legacy_owner_pack_target(kind: str, owner: Path) -> tuple[Path, Path]:
     if kind == "compact_evidence":
         root = owner / "compact"  # OwnerHomeResult.compact_dir 的规范位置。
         return root / "evidence", root
-    if kind == "tool_result_blobs":
-        from ..agent.runtime_db.tool_result_blobs import tool_result_blob_root
+    from ..agent.runtime_db.tool_result_blobs import tool_result_blob_root
 
-        return tool_result_blob_root(owner), owner
-    from ..agent.observability.telemetry_ledger import PARTS
-
-    return owner.joinpath(*PARTS, "task_calls"), owner
+    return tool_result_blob_root(owner), owner
 
 
 def _compact_legacy_slice(kind, source, options, *, still_idle):
@@ -2869,10 +2865,6 @@ def _compact_legacy_slice(kind, source, options, *, still_idle):
         from ..agent.runtime_db.tool_result_segments import compact_legacy_tool_result_blobs_slice
 
         pack = compact_legacy_tool_result_blobs_slice
-    elif kind == "task_calls":
-        from ..agent.observability.task_call_retention import compact_legacy_task_calls_slice
-
-        pack = compact_legacy_task_calls_slice
     elif kind == "gateway_terminal":
         from ..agent.gateway_parts.gateway_terminal_segments import (
             compact_legacy_gateway_terminal_slice,

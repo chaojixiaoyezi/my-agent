@@ -1300,19 +1300,20 @@ def test_gateway_pack_round_robin_retains_preparing_cursor_and_busy_base_cannot_
     monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", pack)
     context.cold_start_ready_event.set()
     controller = gateway_loops._GatewayStorageMigrationController(context)
-    turn_length = len(sm.DOMAIN_ORDER) + 3
+    turn_length = len(sm.DOMAIN_ORDER) + 2
     for _ in range((len(scoped) + 1) * turn_length + 8):
         controller.tick()
-        if ("task_calls", scoped[-1]) in calls:
+        if ("tool_result_blobs", scoped[-1]) in calls:
             break
     else:
         pytest.fail("末尾 scoped owner 未取得合包轮次")
 
     assert (None, ("", "", "")) in empty_cursors
     assert [kind for kind, source in calls if source == base or source == base / "compact"] == [
-        *["archive"] * len(sm.DOMAIN_ORDER), "compact_evidence", "tool_result_blobs", "task_calls",
+        *["archive"] * len(sm.DOMAIN_ORDER), "compact_evidence", "tool_result_blobs",
     ]
-    assert [source for kind, source in calls if kind == "task_calls"] == [base, *scoped]
+    assert [source for kind, source in calls if kind == "tool_result_blobs"] == [base, *scoped]
+    assert all(kind != "task_calls" for kind, _ in calls)
     assert [(kind, source) for kind, source in calls if kind == "gateway_terminal"] == [
         ("gateway_terminal", context.paths),
     ]
