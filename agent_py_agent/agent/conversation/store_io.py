@@ -1,23 +1,49 @@
-# LLM: 会话存储通用 IO 原语，不依赖 Store 或执行器；保留记录边界、错误、路径及归档文件移动顺序。
-# 模块用途: 为各领域共用账本读取、路径、时间和显式文件归档，避免领域对象反向依赖组装入口。
+"""会话账本、不可变索引与 Compact 证据段的持久化读写。"""
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
 import logging
+import math
 import os
+import re
+import sqlite3
+import stat
+import sys
+import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import jsonl_lines, read_jsonl_text_lines
+from ..common import nofollow_fs as fs
+from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lines
+from ..contracts.storage_lane_budget import cold_segment_bucket
+from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space.directory_paging import directory_page
+from .compact_evidence_segments import (
+    DEFAULT_MAX_BYTES,
+    INDEX_SCHEMA,
+    OBJECT_SCHEMA,
+    PROOF_KEYS,
+    PROOF_NAME,
+    PROOF_SCHEMA,
+    SCHEMA_READY,
+    seal_coverage_proof,
+    segment_frame,
+)
+from .immutable_node_store import ImmutableNodeStore, node_children
 
 _UTIME_NOFOLLOW_BY_DIR_FD = os.utime in os.supports_dir_fd and os.utime in os.supports_follow_symlinks
 
@@ -272,9 +298,7 @@ def unlink_quietly(path: Path) -> None:
 # LLM: 只刷新已验证相同字节的单链接对象；父链不跟随链接，消失时沿原原子写者恢复完整字节。
 # 函数用途: 让重新采用的不可变节点、载荷及检查点副本获得新的清扫宽限期。
 def _touch_node(root, parts, raw):
-    import stat
 
-    from ..common import nofollow_fs as fs
 
     fs._validate_relative_parts(parts)
     try:
@@ -328,7 +352,6 @@ class ImmutableJsonIndex:
     def write_batch(self):
         """同一逻辑根构造只提交一次；嵌套访问不能提前提交外层事务。"""
         if self.durable_nodes:
-            from .immutable_node_store import ImmutableNodeStore
 
             with ImmutableNodeStore(self.root, self.parts).batch():
                 yield
@@ -367,7 +390,6 @@ class ImmutableJsonIndex:
         if (type(digest) is not str or len(digest) != 64 or any(ch not in '0123456789abcdef' for ch in digest)
                 or type(size) is not int or not 0 < size <= 1024 * 1024 or ref['ref'] != f'{digest}.json'):
             raise _invalid_immutable_index('immutable index reference is invalid')
-        from .immutable_node_store import ImmutableNodeStore
 
         if read_budget is not None:
             from .message_scan import MessageReadDeferred
@@ -421,7 +443,6 @@ class ImmutableJsonIndex:
         digest = hashlib.sha256(raw).hexdigest()
         parts = (*self.parts, f'{digest}.json')
         if self.durable_nodes:
-            from .immutable_node_store import ImmutableNodeStore, node_children
 
             ImmutableNodeStore(self.root, self.parts).save(parts[-1], raw, node_children(raw))
         else:
@@ -584,3 +605,1329 @@ class ImmutableJsonIndex:
             candidates.extend(child['maximum'] for digit, child in node['children'].items() if digit < boundary[depth])
             reference = node['children'].get(boundary[depth])
         return self._maximum(candidates)
+
+
+# Compact 证据段与 HAMT 节点共用存储层，寻址索引与证据段原子提交。
+_SLICE_END = ContextVar('compact_evidence_slice_end', default=None)
+_MAX_RECORD = 64 * 1024 * 1024
+_INDEX = 'index.sqlite3'
+_SPANS = 'large-record-manifests.sqlite3'
+_GROUP = re.compile(r'(?:day|week)-[0-9-]{10}-[0-9a-f]{32}\.parts')
+_VOLUME = re.compile(r'(?:day|week)-\d{4}-\d{2}-\d{2}-\d+\.cepack')
+_NODE = re.compile(r'[a-f0-9]{64}\.json')
+_ERRORS = (OSError, sqlite3.Error, ValueError, RecursionError)
+
+
+def segment_policy(agent):
+    config = getattr(agent, 'config', None)
+    return (getattr(config, 'cold_segment_period', None) or 'day',
+            getattr(config, 'cold_segment_max_bytes', 0) or DEFAULT_MAX_BYTES)
+
+
+def remember_checkpoint_policy(root, tid, period, max_bytes):
+    scope = '/'.join(('evidence', tid, 'indexes'))
+    value = json.dumps([period, max_bytes])
+    with _database(root, write=True) as db:
+        db.execute("INSERT INTO graph_state VALUES(?,'checkpoint_pack_policy',?) "
+                   "ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value", (scope, value))
+
+
+def coverage_index(index):
+    # 冷转与原生工具循环经同一覆盖对象消费封印；兼容调用方传来的通用 HAMT 读句柄。
+    if type(index) is not ImmutableJsonIndex or len(index.parts) != 3 or index.parts[0] != 'evidence':
+        return index
+    period, cap = 'day', DEFAULT_MAX_BYTES
+    try:
+        with _database(index.root) as db:
+            row = db.execute("SELECT value FROM graph_state WHERE scope=? AND key='checkpoint_pack_policy'",
+                             ('/'.join(index.parts),)).fetchone()
+            if row:
+                period, cap = json.loads(row[0])
+    except (OSError, ValueError, sqlite3.Error):
+        pass  # 此布局提示只供新证明写入；旧证据的可读性仍由原引用决定。
+    return CompactEvidenceIndex(index.root, index.parts, ordered=index.ordered, period=period, max_bytes=cap)
+
+
+def _relative(parts):
+    if (len(parts) not in (3, 4, 5) or parts[0] != 'evidence'
+            or any(not isinstance(p, str) or p in ('', '.', '..') or any(c in p for c in ('/', '\\', '\x00', ':'))
+                   for p in parts) or not parts[-1].endswith('.json')):
+        raise ValueError('COMPACT_EVIDENCE_PATH_INVALID：请检查证据相对路径')
+    if len(parts) > 3 and (parts[2] not in ('indexes', 'timeline') or not _NODE.fullmatch(parts[-1])
+                           or (len(parts) == 5 and parts[3] != parts[-1][:2])):
+        raise ValueError('COMPACT_EVIDENCE_NODE_PATH_INVALID：请检查节点命名空间及摘要')
+    if len(parts) == 3 and parts[-1].startswith('.') and parts[-1] != PROOF_NAME:
+        raise ValueError('COMPACT_EVIDENCE_UNKNOWN_METADATA：保留未识别的元数据')
+    return '/'.join(parts)
+
+
+def _node_body(raw):
+    node = json.loads(raw)
+    if (type(node) is not dict or set(node) not in ({'entries'}, {'children'})
+            or type(next(iter(node.values()))) is not dict
+            or len(node.get('entries', {})) > 8 or len(node.get('children', {})) > 16
+            or any(len(k) != 1 or k not in '0123456789abcdef' for k in node.get('children', {}))):
+        raise _invalid_immutable_index('immutable index node shape is invalid')
+    for ref in node.get('children', {}).values():
+        _reference(ref)
+    return node
+
+
+def _reference(reference):
+    if type(reference) is dict and set(reference) == {'ref', 'maximum'}:
+        ref = reference['ref']
+        if (type(ref) is dict and set(ref) == {'sha256', 'byte_length', 'ref'}
+                and type(ref['ref']) is str and _NODE.fullmatch(ref['ref'])
+                and ref['sha256'] == ref['ref'][:-5] and type(ref['byte_length']) is int
+                and 0 < ref['byte_length'] <= 1024 * 1024):
+            return ref
+    raise _invalid_immutable_index('immutable index reference is invalid')
+
+
+def _validate(parts, raw):
+    digest = hashlib.sha256(raw).hexdigest()
+    if not 0 < len(raw) <= _MAX_RECORD or (_NODE.fullmatch(parts[-1]) and parts[-1][:-5] != digest):
+        raise ValueError('COMPACT_EVIDENCE_DIGEST_OR_SIZE：保留原文件并核实大小和摘要')
+    if len(parts) > 3:
+        if len(raw) > 1024 * 1024:
+            raise ValueError('COMPACT_EVIDENCE_NODE_SIZE：节点超出读取上限')
+        _node_body(raw)
+    else:
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            raise ValueError('COMPACT_EVIDENCE_INVALID_JSON：证据正文必须是 JSON 对象')
+        if parts[-1] == PROOF_NAME:
+            if (set(body) != PROOF_KEYS or body['schema'] != PROOF_SCHEMA or body['thread_id'] != parts[1]
+                    or body['seal'] != seal_coverage_proof({k: v for k, v in body.items() if k != 'seal'})):
+                raise ValueError('COMPACT_EVIDENCE_PROOF_SEAL：保留旧证明并核实封印')
+    return digest
+
+
+def _db_path(root, name, *, create):
+    if name not in (_INDEX, _SPANS) and not _VOLUME.fullmatch(name):
+        raise ValueError('COMPACT_EVIDENCE_VOLUME_INVALID：核实索引中的段名')
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if fs._supports_dir_fd():
+        os.close(fs.open_directory_beneath(root, ('segments',), create=create))
+    else:
+        fs._portable_directory(root, ('segments',), create=create)
+    path = (root / 'segments' / name).absolute()
+    _verify_sidefiles(path, transient_unlinked=True)
+    identity = _regular_identity(path, require_owner=True)
+    if identity is None:
+        if not create:
+            raise FileNotFoundError(path)
+        try:
+            fd = fs.create_private_file_beneath(root, ('segments', name))
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        identity = _regular_identity(path, require_owner=True)
+        if identity is None:
+            raise FileNotFoundError(path)
+    return path, identity
+
+
+@contextmanager
+def _database(root, name=_INDEX, *, write=False, timeout=5.0):
+    path, identity = _db_path(Path(root), name, create=write)
+    uri = path.as_uri() + ('?mode=rw' if write else '?mode=ro')
+    deadline = _SLICE_END.get()
+    if deadline is not None:
+        timeout = min(timeout, max(0, deadline - time.monotonic()))
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
+        if _regular_identity(path, require_owner=True) != identity:
+            raise OSError('COMPACT_EVIDENCE_DB_CHANGED：数据库在打开期间被更换，重新核实')
+        db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+        if write:
+            journal = db.execute('PRAGMA journal_mode').fetchone()[0]
+            if journal != 'delete' and db.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
+                raise OSError('COMPACT_EVIDENCE_JOURNAL_MODE：核实 SQLite 回滚日志模式后重试')
+            db.execute('PRAGMA synchronous=FULL')
+            if not db.execute('PRAGMA user_version').fetchone()[0]:
+                db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    for statement in INDEX_SCHEMA.strip().split(';'):
+                        if statement.strip():
+                            db.execute(statement)
+                    db.execute(f'PRAGMA user_version={SCHEMA_READY}')
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+            db.execute('BEGIN IMMEDIATE')
+        try:
+            yield db
+            if write:
+                db.commit()
+        except BaseException:
+            if write:
+                db.rollback()
+            raise
+
+
+def _attach(db, root, volume, *, create=False, read_only=False):
+    opened = db.execute('PRAGMA database_list').fetchall()
+    for _, alias, filename in opened:
+        if alias.startswith('v') and Path(filename).name == volume:
+            return alias
+    path, identity = _db_path(Path(root), volume, create=create)
+    alias = 'v' + str(len(opened))
+    db.execute(f'ATTACH DATABASE ? AS {alias}', (path.as_uri() + ('?mode=ro' if read_only else '?mode=rw'),))
+    if _regular_identity(path, require_owner=True) != identity:
+        raise OSError('COMPACT_EVIDENCE_VOLUME_CHANGED：段在打开期间被更换，重新核实')
+    if not read_only and db.execute(f'PRAGMA {alias}.journal_mode').fetchone()[0] not in ('delete', 'truncate', 'persist'):
+        raise OSError('COMPACT_EVIDENCE_VOLUME_JOURNAL：段未启用原子多库提交所需的回滚日志')
+    db.execute(f'PRAGMA {alias}.journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+    if create and not db.execute(f'PRAGMA {alias}.user_version').fetchone()[0]:
+        db.execute(f'PRAGMA {alias}.page_size=4096')
+        db.execute(f'PRAGMA {alias}.auto_vacuum=INCREMENTAL')
+        db.execute(OBJECT_SCHEMA.format(alias=alias))
+        db.execute(f'PRAGMA {alias}.user_version={SCHEMA_READY}')
+    return alias
+
+
+def _head(db, path):
+    return db.execute('SELECT i.volume,i.sha,i.size FROM heads h JOIN items i '
+                      'ON i.path=h.path AND i.sha=h.sha WHERE h.path=?', (path,)).fetchone()
+
+
+def _span_info(span):
+    name, count, cap = json.loads(span)
+    if type(name) is not str or not _GROUP.fullmatch(name) or type(count) is not int or type(cap) is not int or min(count, cap) < 1:
+        raise ValueError('COMPACT_EVIDENCE_SPAN_INVALID：检查分段描述')
+    return name, count, cap
+
+
+def _stage_span(root, path, sha, raw, now, period, cap):
+    # 超过单个 SQLite 段容量时，原始自描述字节流跨物理段保存。就绪前中断的片有持久回收续点。
+    name = cold_segment_bucket(period, now) + '-' + uuid.uuid4().hex + '.parts'
+    header = segment_frame(path, sha, now, len(raw))
+    total = len(header) + len(raw)
+    count = (total + cap - 1) // cap
+    with _database(root, write=True) as db:
+        db.execute('INSERT INTO spill_cleanup VALUES(?,0,?,?)', (name, count, time.time() + 86400))
+    for i in range(count):
+        start, end = i * cap, min((i + 1) * cap, total)
+        piece = (header[start:end], memoryview(raw)[max(0, start-len(header)):max(0, end-len(header))])
+        fs.write_chunks_atomic_beneath(root, ('segments', name, f'{i:08d}.part'), piece)
+    return json.dumps([name, count, cap])
+
+
+def _raw(db, table, root, path, sha, size):
+    row = db.execute(f'SELECT raw,span,packed_at FROM {table} WHERE original_relpath=? AND sha256=? AND size=? '
+                     'AND (length(raw)=size OR (length(raw)=0 AND span IS NOT NULL))', (path, sha, size)).fetchone()
+    if row is None:
+        raise OSError('COMPACT_EVIDENCE_SEGMENT_MISSING：请保留原件并核实段记录')
+    raw, span, packed = row
+    if span is not None:
+        name, count, cap = _span_info(span)
+        header = segment_frame(path, sha, packed, size)
+        total = len(header) + size
+        if count != (total + cap - 1) // cap:
+            raise OSError('COMPACT_EVIDENCE_SPAN_COUNT：分段数量与自描述长度不符')
+        data = bytearray()
+        for i in range(count):
+            length = min(cap, total - i * cap)
+            part = fs.read_bytes_beneath(root, ('segments', name, f'{i:08d}.part'), max_bytes=length)
+            if part is None or len(part) != length:
+                raise OSError('COMPACT_EVIDENCE_SPAN_MISSING：保留原件并检查缺失的分段')
+            data.extend(part)
+        if not data.startswith(header):
+            raise OSError('COMPACT_EVIDENCE_SPAN_HEADER：检查原路径、时间与完整字节长度')
+        raw = bytes(memoryview(data)[len(header):])
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise OSError('COMPACT_EVIDENCE_SEGMENT_DAMAGED：请保留原件并从备份核实段')
+    return raw
+
+
+def _clean_spans(root, limit=8):
+    with _database(root, write=True, timeout=0) as db:
+        row = db.execute('SELECT name,next_part,total FROM spill_cleanup WHERE retry<=? ORDER BY retry LIMIT 1',
+                         (time.time(),)).fetchone()
+        if not row:
+            return
+        name, start, count = row
+        if not _GROUP.fullmatch(name):
+            raise ValueError('COMPACT_EVIDENCE_SPAN_PATH：保留无法验证的分段路径')
+        end = min(count, start + limit)
+        for i in range(start, end):
+            try:
+                fs.unlink_file_beneath(root, ('segments', name, f'{i:08d}.part'))
+            except FileNotFoundError:
+                pass
+        if end == count:
+            with _directory(root, ('segments',)) as parent:
+                try:
+                    if isinstance(parent, int):
+                        os.rmdir(name, dir_fd=parent)
+                    else:
+                        os.rmdir(parent / name)
+                except FileNotFoundError:
+                    pass
+            db.execute('DELETE FROM spill_cleanup WHERE name=?', (name,))
+        else:
+            db.execute('UPDATE spill_cleanup SET next_part=? WHERE name=?', (end, name))
+
+
+def read_packed(root, parts, *, max_bytes):
+    path = _relative(parts)
+    try:
+        with _database(root) as db:
+            db.execute('BEGIN')
+            head = _head(db, path)
+            if head is None:
+                return None
+            volume, sha, size = head
+            if type(size) is not int or not 0 < size <= min(max_bytes, _MAX_RECORD) or (_NODE.fullmatch(parts[-1]) and sha != parts[-1][:-5]):
+                raise ValueError('COMPACT_EVIDENCE_RECORD_SIZE_OR_SEAL：核实封印和读取上限')
+            with _database(root, volume) as segment:
+                return _raw(segment, 'records', root, path, sha, size)
+    except FileNotFoundError:
+        return None
+
+
+def read_evidence(root, parts, *, max_bytes):
+    try:
+        raw = read_packed(root, parts, max_bytes=max_bytes)
+    except _ERRORS:
+        raw = fs.read_bytes_beneath(root, parts, max_bytes=max_bytes)
+        if raw is None:
+            raise
+        return raw
+    return raw if raw is not None else fs.read_bytes_beneath(root, parts, max_bytes=max_bytes)
+
+
+def _drop_version(db, root, path, sha):
+    row = db.execute('SELECT volume FROM items WHERE path=? AND sha=?', (path, sha)).fetchone()
+    if row:
+        table = _attach(db, root, row[0])
+        desc = db.execute(f'SELECT span FROM {table}.records WHERE original_relpath=? AND sha256=?', (path, sha)).fetchone()
+        if desc and desc[0] is not None:
+            name, count, _ = _span_info(desc[0])
+            db.execute('INSERT OR REPLACE INTO spill_cleanup VALUES(?,0,?,0)', (name, count))
+        db.execute(f'DELETE FROM {table}.records WHERE original_relpath=? AND sha256=?', (path, sha))
+        db.execute('INSERT OR IGNORE INTO vacuum_due VALUES(?,0)', (row[0],))
+        db.execute('DELETE FROM items WHERE path=? AND sha=?', (path, sha))
+        db.execute('DELETE FROM heads WHERE path=? AND sha=?', (path, sha))
+
+
+def _write_record(db, root, record, period, max_bytes, visible, span):
+    path, sha, raw, now = record.path, record.sha, record.raw, record.now
+    # 证明原位展开只可覆盖发布时亲见的旧字节，定长字段也计入试写的实际 SQLite 页数。
+    rollback_sha = record.previous_sha or (' ' * 64 if record.parts[-1] == PROOF_NAME else None)
+    known = db.execute('SELECT volume FROM items WHERE path=? AND sha=?', (path, sha)).fetchone()
+    if known:
+        alias = _attach(db, root, known[0])
+        if _raw(db, alias + '.records', root, path, sha, len(raw)) != raw:
+            raise OSError('COMPACT_EVIDENCE_DIGEST_CONFLICT：保留原件并核实已存字节')
+    elif span:
+        alias = _attach(db, root, _SPANS, create=True)
+        name, _, _ = _span_info(span)
+        claimed = db.execute('DELETE FROM spill_cleanup WHERE name=? AND next_part=0', (name,))
+        if not claimed.rowcount:
+            raise OSError('COMPACT_EVIDENCE_SPAN_LEASE：临时分段已开始回收，请重新保存')
+        db.execute(f'INSERT INTO {alias}.records VALUES(?,?,?,?,?,?,?,?)',
+                   (path, b'', sha, now, int(visible), span, len(raw), rollback_sha))
+        db.execute('INSERT INTO items VALUES(?,?,?,?,?)', (path, sha, _SPANS, now, len(raw)))
+    else:
+        bucket = cold_segment_bucket(period, now)
+        last = db.execute('SELECT number FROM volumes WHERE bucket=?', (bucket,)).fetchone()
+        number = last[0] if last else 1
+        while True:
+            volume = f'{bucket}-{number:08d}.cepack'
+            alias = _attach(db, root, volume, create=True)
+            page_size = db.execute(f'PRAGMA {alias}.page_size').fetchone()[0]
+            # 利用实际页数试写，避免按 JSON 长度估计造成跨上限。
+            db.execute('SAVEPOINT append_record')
+            db.execute(f'INSERT INTO {alias}.records VALUES(?,?,?,?,?,NULL,?,?)',
+                       (path, raw, sha, now, int(visible), len(raw), rollback_sha))
+            used = db.execute(f'PRAGMA {alias}.page_count').fetchone()[0] * page_size
+            if used <= max_bytes:
+                db.execute('RELEASE append_record')
+                break
+            db.execute('ROLLBACK TO append_record')
+            db.execute('RELEASE append_record')
+            if not db.execute(f'SELECT 1 FROM {alias}.records LIMIT 1').fetchone():
+                raise _SpanRequired()
+            number += 1
+        db.execute('INSERT OR REPLACE INTO volumes VALUES(?,?)', (bucket, number))
+        db.execute('INSERT INTO items VALUES(?,?,?,?,?)', (path, sha, volume, now, len(raw)))
+    if visible:
+        old = _head(db, path)
+        if old and old[1] != sha:
+            if db.execute('SELECT 1 FROM pending WHERE path=? AND sha=?', (path, old[1])).fetchone():
+                prior = _attach(db, root, old[0])
+                db.execute(f'UPDATE {prior}.records SET visible=0 WHERE original_relpath=? AND sha256=?', (path, old[1]))
+            else:
+                _drop_version(db, root, path, old[1])
+        if known and record.previous_sha is not None and record.previous_sha != sha:
+            db.execute(f'UPDATE {alias}.records SET rollback_sha=? WHERE original_relpath=? AND sha256=?',
+                       (record.previous_sha, path, sha))
+        db.execute(f'UPDATE {alias}.records SET visible=1 WHERE original_relpath=? AND sha256=?', (path, sha))
+        db.execute('INSERT INTO heads VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET sha=excluded.sha,'
+                   'native=max(heads.native,excluded.native)', (path, sha, int(record.stamp is None)))
+
+
+def _scope(parts):
+    return '/'.join(parts[:3]) if len(parts) > 3 else '/'.join((*parts[:2], 'indexes'))
+
+
+def _graph_put(db, scope, path, kind, now):
+    db.execute('INSERT INTO graph(path,scope,kind,touched) VALUES(?,?,?,?) '
+               'ON CONFLICT(path) DO UPDATE SET touched=max(touched,excluded.touched)', (path, scope, kind, now))
+
+
+def _register(db, root, parts, raw, now, *, importing):
+    scope = _scope(parts)
+    if len(parts) == 3:
+        if _NODE.fullmatch(parts[-1]):
+            _graph_put(db, scope, '/'.join(parts), 'payload', now)
+        return
+    path = scope + '/' + parts[-1]
+    _graph_put(db, scope, path, 'node', now)
+    if db.execute('UPDATE graph SET expanded=1 WHERE path=? AND expanded=0', (path,)).rowcount:
+        children = {ref['ref']['ref']: ref for ref in json.loads(raw).get('children', {}).values()}
+        for name, ref in children.items():
+            child = scope + '/' + name
+            if not importing and not any(_head(db, path) for path in _node_aliases(scope, name)):
+                ImmutableJsonIndex(root, tuple(scope.split('/')))._load(ref)
+            _graph_put(db, scope, child, 'node', now)
+            db.execute('INSERT INTO edges VALUES(?,?)', (path, child))
+            db.execute('UPDATE graph SET refs=refs+1 WHERE path=?', (child,))
+
+
+class _SpanRequired(Exception):
+    """实际 SQLite 页开销超过空段容量，改用自描述分片。"""
+
+
+@dataclass(frozen=True, slots=True)
+class _Record:
+    parts: tuple
+    path: str
+    raw: bytes
+    sha: str
+    now: float
+    stamp: str | None
+    native: bool
+    previous_sha: str | None
+
+
+def _prepare(root, parts, raw, now, stamp):
+    path, sha = _relative(parts), _validate(parts, raw)
+    # 旧库仍持有原 checkpoint 的边和 pin。先登记节点，发布段失败时旧路径仍可重试。
+    legacy = _NativeGraph(root, tuple(_scope(parts).split('/')))
+    native = legacy.exists()
+    if native and _NODE.fullmatch(parts[-1]):
+        if stamp is not None:
+            legacy.import_legacy(parts, raw, now)
+        elif len(parts) > 3:
+            legacy.save(parts[-1], raw, node_children(raw))
+        else:
+            legacy.track_file('payload', parts[-1])
+    previous_sha = None
+    if parts[-1] == PROOF_NAME:
+        try:
+            previous = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD)
+            if previous is not None:
+                previous_sha = _validate(parts, previous)
+        except _ERRORS:
+            pass  # 无法验证就不能在展开时覆盖这份旧证明。
+    return _Record(parts, path, raw, sha, now, stamp, native, previous_sha)
+
+
+def _publish(db, root, record, period, cap, span=None):
+    parts, path, sha, raw, now, stamp = record.parts, record.path, record.sha, record.raw, record.now, record.stamp
+    head = _head(db, path)
+    prior = db.execute('SELECT sha,stamp FROM pending WHERE path=?', (path,)).fetchone()
+    published = db.execute('SELECT native FROM heads WHERE path=?', (path,)).fetchone()
+    visible = stamp is None or head is None or head[1] == sha or published == (0,)
+    if stamp is not None and prior and prior[0] != sha and not visible:
+        raise OSError('COMPACT_EVIDENCE_DIVERGED：原件在新证明发布后又被改写，保留双方')
+    _write_record(db, root, record, period, cap, visible, span)
+    if not record.native:
+        _register(db, root, parts, raw, now, importing=stamp is not None)
+    if stamp is not None and prior != (sha, stamp):
+        db.execute('INSERT OR REPLACE INTO pending VALUES(?,?,?,?,0)', (path, sha, stamp, now))
+        if prior and prior[0] != sha and prior[0] != _head(db, path)[1]:
+            _drop_version(db, root, path, prior[0])
+
+
+def _needs_span(record, cap):
+    size = len(record.raw) + len(record.path.encode()) * 2 + 512
+    return 16384 + ((size + 4091) // 4092) * 4096 > cap
+
+
+def _persist(root, record, period, cap):
+    path, sha, raw, now = record.path, record.sha, record.raw, record.now
+    span = None
+    # SQLite 最小头部和 B 树页留在元数据文件，小于物理页或大于单段的正文仍可逐段展开。
+    split = _needs_span(record, cap)
+    while True:
+        if split:
+            try:
+                with _database(root) as db:
+                    known = db.execute('SELECT 1 FROM items WHERE path=? AND sha=?', (path, sha)).fetchone()
+            except FileNotFoundError:
+                known = None
+            if not known:
+                span = _stage_span(root, path, sha, raw, now, period, cap)
+        try:
+            with _database(root, write=True) as db:
+                _publish(db, root, record, period, cap, span)
+                if span is not None:
+                    name, _, _ = _span_info(span)
+                    db.execute('UPDATE spill_cleanup SET retry=0 WHERE name=?', (name,))
+            return
+        except _SpanRequired:
+            if split:
+                raise OSError('COMPACT_EVIDENCE_SPLIT_CHANGED：对象发生并发回收，请重新保存') from None
+            split = True
+
+
+def write_evidence(root, parts, raw, *, period='day', max_bytes=DEFAULT_MAX_BYTES, now=None, stamp=None):
+    root, now = Path(root), time.time() if now is None else now
+    cold_segment_bucket(period, now)
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError('COMPACT_EVIDENCE_LIMIT_INVALID：段字节上限必须是非负整数')
+    record = _prepare(root, parts, raw, now, stamp)
+    _persist(root, record, period, max_bytes or DEFAULT_MAX_BYTES)
+    return record.sha
+
+
+def _publish_page(root, records, period, cap, *, skipped=None, deferred=None):
+    """先在锁外取快照，再短事务发布有界的一页；软错误只影响对应记录。"""
+    done = 0
+    single = []
+    end = _SLICE_END.get()
+    with _database(root, write=True) as db:
+        for record in records:
+            if deferred is not None and (done or single) and time.monotonic() >= end:
+                deferred.append(record.parts)
+                continue
+            if _needs_span(record, cap) or len(db.execute('PRAGMA database_list').fetchall()) >= 7:
+                single.append(record)
+                continue
+            db.execute('SAVEPOINT one_record')
+            try:
+                _publish(db, root, record, period, cap)
+            except _SpanRequired:
+                db.execute('ROLLBACK TO one_record')
+                single.append(record)
+            except _ERRORS as exc:
+                db.execute('ROLLBACK TO one_record')
+                if skipped is None:
+                    raise
+                skipped(exc)
+            else:
+                done += 1
+            finally:
+                db.execute('RELEASE one_record')
+    for record in single:
+        if deferred is not None and done and time.monotonic() >= end:
+            deferred.append(record.parts)
+            continue
+        try:
+            _persist(root, record, period, cap)
+        except _ERRORS as exc:
+            if skipped is None:
+                raise
+            skipped(exc)
+        else:
+            done += 1
+    return done
+
+
+class CompactEvidenceIndex(ImmutableJsonIndex):
+    """沿用旧 HAMT 的引用、封印和路由，只有节点的物理读写位置改变。"""
+
+    def __init__(self, root, parts, *, ordered=False, period='day', max_bytes=DEFAULT_MAX_BYTES):
+        super().__init__(root, parts, ordered=ordered)
+        self.period, self.max_bytes = period, max_bytes
+        self._local = threading.local()
+
+    @contextmanager
+    def write_batch(self):
+        if getattr(self._local, 'pending', None) is not None:
+            yield
+            return
+        self._local.pending = {}
+        self._local.size = 0
+        try:
+            yield
+            self._flush()
+        finally:
+            del self._local.pending
+            del self._local.size
+
+    def _flush(self):
+        records = self._local.pending
+        if records:
+            _publish_page(self.root, records.values(), self.period, self.max_bytes or DEFAULT_MAX_BYTES)
+            records.clear()
+            self._local.size = 0
+
+    def _save(self, node):
+        raw = (json.dumps(node, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        name = digest + '.json'
+        parts = (*self.parts, name)
+        pending = getattr(self._local, 'pending', None)
+        if pending is None:
+            write_evidence(self.root, parts, raw, period=self.period, max_bytes=self.max_bytes)
+        elif name not in pending:
+            pending[name] = _prepare(self.root, parts, raw, time.time(), None)
+            self._local.size += len(raw)
+            if len(pending) >= 64 or self._local.size >= 2 * 1024 * 1024:
+                self._flush()
+        values = node['entries'].values() if 'entries' in node else (ref['maximum'] for ref in node['children'].values())
+        return {'ref': {'sha256': digest, 'byte_length': len(raw), 'ref': name}, 'maximum': self._maximum(values)}
+
+    def _load(self, reference, *, read_budget=None):
+        ref = _reference(reference)
+        name, size = ref['ref'], ref['byte_length']
+        if read_budget is not None and size > read_budget.max_bytes - read_budget.size:
+            from .message_scan import MessageReadDeferred
+            raise MessageReadDeferred('message index read budget exhausted')
+        try:
+            staged = getattr(self._local, 'pending', None)
+            raw = staged[name].raw if staged and name in staged else read_packed(self.root, (*self.parts, name), max_bytes=size)
+            if raw is None:
+                raw = read_packed(self.root, (*self.parts, name[:2], name), max_bytes=size)
+            if raw is not None:
+                if len(raw) != size:
+                    raise _invalid_immutable_index('immutable index byte length mismatches')
+                node = _node_body(raw)
+                if read_budget is not None:
+                    read_budget.charge(size=size)
+                return node
+        except _ERRORS as damaged:
+            try:
+                return super()._load(reference, read_budget=read_budget)
+            except ImmutableIndexNodeMissing:
+                raise damaged from None
+        return super()._load(reference, read_budget=read_budget)
+
+
+def _node_aliases(scope, name):
+    return (scope + '/' + name, scope + '/' + name[:2] + '/' + name)
+
+
+def _protected(db, root, paths):
+    return any(db.execute('SELECT 1 FROM pending WHERE path=?', (path,)).fetchone() for path in paths) or _physical_exists(root, paths)
+
+
+def _physical_exists(root, paths):
+    for path in paths:
+        try:
+            parts = tuple(path.split('/'))
+            if fs._supports_dir_fd():
+                parent = fs.open_directory_beneath(root, parts[:-1])
+                try:
+                    os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                finally:
+                    os.close(parent)
+            else:
+                fs._portable_path(root, parts, create=False).lstat()
+            return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _discard(db, root, paths):
+    for path in paths:
+        for sha, in db.execute('SELECT sha FROM items WHERE path=?', (path,)).fetchall():
+            _drop_version(db, root, path, sha)
+        db.execute('DELETE FROM pending WHERE path=?', (path,))
+
+
+class _NativeGraph(ImmutableNodeStore):
+    """已有节点库继续负责 pin 和入边；只在原事务确认回收后同步清除段映射。"""
+
+    def import_legacy(self, parts, raw, now):
+        """保留原库的代次租约；后台碰到活跃旧写者时立即让出切片。"""
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+
+        try:
+            with runtime_db_generation_guard(self.path, blocking=False, create_intent=False):
+                with _directory(self.root, self.parts):
+                    identity = _regular_identity(self.path, require_owner=True)
+                    _verify_sidefiles(self.path, transient_unlinked=True)
+                    uri = self.path.absolute().as_uri() + '?mode=rw'
+                    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
+                        if identity is None or _regular_identity(self.path, require_owner=True) != identity:
+                            raise OSError('COMPACT_EVIDENCE_OLD_DB_CHANGED：旧节点库已换代，下片重验')
+                        conn.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+                        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                        if len(parts) > 3:
+                            item = conn.execute('SELECT raw FROM nodes WHERE name=?', (parts[-1],)).fetchone()
+                            if item == (raw,):
+                                return
+                            conn.execute('BEGIN IMMEDIATE')
+                            self._insert(conn, parts[-1], raw, node_children(raw), now)
+                        else:
+                            conn.execute("INSERT OR IGNORE INTO files(namespace,name,touched) VALUES('payload',?,?)",
+                                         (parts[-1], now))
+        except RuntimeDatabaseDeferred as exc:
+            raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_OLD_DB_BUSY：旧节点库正在换代，下片重试') from exc
+
+    def _require_node(self, conn, name):
+        if conn.execute('SELECT 1 FROM nodes WHERE name=? AND raw IS NOT NULL', (name,)).fetchone():
+            return
+        for parts in ((*self.parts, name), (*self.parts, name[:2], name)):
+            raw = read_evidence(self.root, parts, max_bytes=1024 * 1024)
+            if raw is not None:
+                _validate(parts, raw)
+                self._insert(conn, name, raw, node_children(raw), time.time())
+                return
+        raise FileNotFoundError('immutable node disappeared before publication')
+
+    def collect(self, *, generation, cutoff, limit):
+        with self.batch(), self.connection(write=True) as native:
+            if native.execute('SELECT 1 FROM nodes WHERE raw IS NULL LIMIT 1').fetchone():
+                return 0, 0, 0
+            native.execute('CREATE TEMP TABLE IF NOT EXISTS removed_names(name TEXT, raw BLOB)')
+            native.execute('CREATE TEMP TRIGGER IF NOT EXISTS remember_delete AFTER DELETE ON nodes '
+                           'BEGIN INSERT INTO removed_names VALUES(OLD.name,OLD.raw); END')
+            result = super().collect(generation=generation, cutoff=cutoff, limit=limit)
+            kept = 0
+            for name, raw in native.execute('SELECT name,raw FROM removed_names'):
+                aliases = _node_aliases('/'.join(self.parts), name)
+                with _database(self.root, write=True) as db:
+                    if _protected(db, self.root, aliases):
+                        self._insert(native, name, raw, node_children(raw), max(time.time(), cutoff))
+                        kept += 1
+                    else:
+                        _discard(db, self.root, aliases)
+            native.execute('DROP TRIGGER remember_delete')
+            native.execute('DROP TABLE removed_names')
+            return result[0], result[1] - kept, result[2]
+
+    def erase_object(self, namespace, name, action):
+        with self.connection(write=True) as native:
+            row = native.execute('SELECT refs FROM files WHERE namespace=? AND name=?', (namespace, name)).fetchone()
+            if row != (0,):
+                return 0, 0, 0
+            if namespace == 'payload':
+                path = '/'.join((*self.parts[:2], name))
+                with _database(self.root, write=True) as db:
+                    if _protected(db, self.root, (path,)):
+                        return 0, 0, 0
+                    _discard(db, self.root, (path,))
+                result = (1, 0, 0)
+            else:
+                result = action()
+            if result[0]:
+                native.execute('DELETE FROM files WHERE namespace=? AND name=? AND refs=0', (namespace, name))
+            return result
+
+
+class _SegmentGraph:
+    """新线程共用 owner 索引。父边、候选 pin、段寻址及零引用删除在同一写事务串行。"""
+
+    def __init__(self, root, parts):
+        self.root, self.parts, self.scope = Path(root), parts, '/'.join(parts)
+
+    def _object(self, kind, name):
+        return '/'.join(('archive' if kind == 'copy' else 'evidence', self.parts[1], name))
+
+    def exists(self):
+        try:
+            with _database(self.root) as db:
+                return any(db.execute(query, (self.scope,)).fetchone() for query in (
+                    'SELECT 1 FROM graph_state WHERE scope=? LIMIT 1', 'SELECT 1 FROM graph WHERE scope=? LIMIT 1'))
+        except FileNotFoundError:
+            return False
+
+    def state(self, key):
+        try:
+            with _database(self.root) as db:
+                row = db.execute('SELECT value FROM graph_state WHERE scope=? AND key=?', (self.scope, key)).fetchone()
+                return row[0] if row else ''
+        except FileNotFoundError:
+            return ''
+
+    def set_state(self, key, value):
+        with _database(self.root, write=True) as db:
+            db.execute('INSERT OR REPLACE INTO graph_state VALUES(?,?,?)', (self.scope, key, value))
+
+    def track_file(self, namespace, name):
+        with _database(self.root, write=True) as db:
+            _graph_put(db, self.scope, self._object(namespace, name), namespace, time.time())
+
+    def pin(self, checkpoint, generation, references, *, committed=False, objects=(), object_validator=None):
+        nodes = {_reference(ref)['ref'] for ref in references if ref is not None}
+        with _database(self.root, write=True) as db:
+            targets = []
+            for name in nodes:
+                ref = next(ref for ref in references if ref is not None and ref['ref']['ref'] == name)
+                CompactEvidenceIndex(self.root, self.parts)._load(ref)
+                targets.append(('node', self.scope + '/' + name))
+            for kind, name in objects:
+                path = self._object(kind, name)
+                object_validator(kind, name)
+                targets.append((kind, path))
+            for kind, path in targets:
+                _graph_put(db, self.scope, path, kind, time.time())
+                if db.execute('INSERT OR IGNORE INTO pins VALUES(?,?,?,?,?)',
+                              (self.scope, checkpoint, path, generation, int(committed))).rowcount:
+                    db.execute('UPDATE graph SET refs=refs+1 WHERE path=?', (path,))
+            if committed:
+                db.execute('UPDATE pins SET committed=1 WHERE scope=? AND checkpoint=?', (self.scope, checkpoint))
+            db.execute("INSERT OR IGNORE INTO graph_state VALUES(?,'sealed_head','')", (self.scope,))
+
+    def has_due(self, generation, cutoff):
+        with _database(self.root) as db:
+            return (db.execute('SELECT 1 FROM pins WHERE scope=? AND committed=0 AND generation<=? LIMIT 1',
+                               (self.scope, generation)).fetchone() is not None
+                    or any(db.execute('SELECT 1 FROM graph WHERE scope=? AND kind=? AND refs=0 AND touched<? LIMIT 1',
+                                      (self.scope, kind, cutoff)).fetchone() for kind in ('node', 'copy', 'payload')))
+
+    def collect(self, *, generation, cutoff, limit):
+        with _database(self.root, write=True) as db:
+            if db.execute("SELECT 1 FROM graph WHERE scope=? AND kind='node' AND expanded=0 LIMIT 1",
+                          (self.scope,)).fetchone():
+                return 0, 0, 0
+            rows = db.execute('SELECT checkpoint,path FROM pins WHERE scope=? AND committed=0 AND generation<=? LIMIT ?',
+                              (self.scope, generation, limit)).fetchall()
+            for checkpoint, path in rows:
+                db.execute('DELETE FROM pins WHERE scope=? AND checkpoint=? AND path=?', (self.scope, checkpoint, path))
+                db.execute('UPDATE graph SET refs=refs-1 WHERE path=?', (path,))
+            candidates = db.execute("SELECT path FROM graph WHERE scope=? AND kind='node' AND refs=0 AND touched<? "
+                                    'LIMIT ?', (self.scope, cutoff, limit - len(rows))).fetchall()
+        deleted = 0
+        for path, in candidates:
+            with _database(self.root, write=True) as db:
+                aliases = _node_aliases(self.scope, path.rsplit('/', 1)[1])
+                if _protected(db, self.root, aliases):
+                    db.execute('UPDATE graph SET touched=? WHERE path=?', (max(time.time(), cutoff), path))
+                    continue
+                if not db.execute('DELETE FROM graph WHERE path=? AND refs=0 AND touched<?', (path, cutoff)).rowcount:
+                    continue
+                _discard(db, self.root, aliases)
+                db.execute('UPDATE graph SET refs=refs-1 WHERE path IN (SELECT child FROM edges WHERE parent=?)', (path,))
+                db.execute('DELETE FROM edges WHERE parent=?', (path,))
+                deleted += 1
+        return len(candidates) + len(rows), deleted, 0
+
+    def garbage_files(self, cutoff, limit):
+        with _database(self.root) as db:
+            rows = db.execute("SELECT kind,path FROM graph WHERE scope=? AND kind IN ('payload','copy') "
+                              'AND refs=0 AND touched<? ORDER BY touched LIMIT ?', (self.scope, cutoff, limit))
+            return [(kind, path.rsplit('/', 1)[1]) for kind, path in rows]
+
+    def erase_object(self, namespace, name, action):
+        path = self._object(namespace, name)
+        with _database(self.root, write=True) as db:
+            if db.execute('SELECT refs FROM graph WHERE path=?', (path,)).fetchone() != (0,):
+                return 0, 0, 0
+            if namespace == 'payload':
+                if _protected(db, self.root, (path,)):
+                    db.execute('UPDATE graph SET touched=? WHERE path=?', (time.time(), path))
+                    return 0, 0, 0
+                _discard(db, self.root, (path,))
+                result = (1, 0, 0)
+            else:
+                result = action()
+            if result[0]:
+                db.execute('DELETE FROM graph WHERE path=? AND refs=0', (path,))
+            return result
+
+
+def evidence_node_store(root, parts):
+    native = _NativeGraph(Path(root), parts)
+    return native if native.exists() else _SegmentGraph(root, parts)
+
+
+def _stamp(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+        raise OSError('COMPACT_EVIDENCE_UNSAFE_LEAF：保留非普通或多链接文件')
+    return json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+
+
+@contextmanager
+def _directory(root, parts):
+    if fs._supports_dir_fd():
+        fd = fs.open_directory_beneath(root, parts, require_dir_fd=True)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+    else:
+        yield fs._portable_directory(root, parts, create=False)
+
+
+def _stat_leaf(parent, name):
+    return os.stat(name, dir_fd=parent, follow_symlinks=False) if isinstance(parent, int) else (parent / name).lstat()
+
+
+def _open_leaf(parent, name):
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    before = _stamp(_stat_leaf(parent, name))
+    fd = os.open(name, flags, dir_fd=parent) if isinstance(parent, int) else os.open(parent / name, flags)
+    try:
+        if _stamp(os.fstat(fd)) != before:
+            raise OSError('COMPACT_EVIDENCE_OPEN_RACE：打开期间文件身份改变')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _locked_source(root, parts, *, staged=False):
+    with ExitStack() as stack:
+        parent = stack.enter_context(_directory(root, parts[:-1]))
+        name = parts[-1]
+        try:
+            lock = _open_leaf(parent, name + '.lock')
+        except FileNotFoundError:
+            pass
+        else:
+            stack.callback(os.close, lock)
+            _flock_descriptor(lock, blocking=False)
+        stage = '.pack-unlink-' + hashlib.sha256(name.encode()).hexdigest()
+        leaf = stage if staged else name
+        fd = _open_leaf(parent, leaf)
+        handle = stack.enter_context(os.fdopen(fd, 'rb'))
+        before = _stamp(os.fstat(fd))
+        _flock_descriptor(fd, blocking=False)
+        if _stamp(_stat_leaf(parent, leaf)) != before:
+            raise OSError('COMPACT_EVIDENCE_SOURCE_CHANGED：保留正在替换的原件')
+        yield parent, name, stage, handle, before
+
+
+def _source_bytes(handle, stamp):
+    size = json.loads(stamp)[2]
+    if not 0 < size <= _MAX_RECORD:
+        raise ValueError('COMPACT_EVIDENCE_SOURCE_SIZE：保留超出证据读取上限的原件')
+    handle.seek(0)
+    raw = handle.read(size + 1)
+    if len(raw) != size or _stamp(os.fstat(handle.fileno())) != stamp:
+        raise OSError('COMPACT_EVIDENCE_SOURCE_CHANGED：原件读取期间发生变化')
+    return raw
+
+
+def _snapshot_source(root, parts, lookup, now):
+    path = _relative(parts)
+    with _locked_source(root, parts) as (parent, name, stage, handle, stamp):
+        try:
+            _stat_leaf(parent, stage)
+        except FileNotFoundError:
+            pass
+        else:
+            raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_UNLINK_PENDING：先复核上次改名的原件')
+        if lookup.execute('SELECT 1 FROM pending WHERE path=? AND stamp=?', (path, stamp)).fetchone():
+            return None
+        raw = _source_bytes(handle, stamp)
+        if _stamp(_stat_leaf(parent, name)) != stamp:
+            raise OSError('COMPACT_EVIDENCE_SOURCE_REPLACED：下片重新读取原件')
+    return _prepare(root, parts, raw, now, stamp)
+
+
+@lru_cache(maxsize=1)
+def _exclusive_rename_api():
+    library = ctypes.CDLL(None, use_errno=True)
+    function = getattr(library, 'renameatx_np' if sys.platform == 'darwin' else 'renameat2', None)
+    if function is None:
+        raise OSError(errno.ENOTSUP, 'COMPACT_EVIDENCE_EXCLUSIVE_RENAME：宿主无法保证无覆盖改名，保留原件')
+    function.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    function.restype = ctypes.c_int
+    return function, 4 if sys.platform == 'darwin' else 1
+
+
+def _rename_once(parent, src, dst):
+    if isinstance(parent, Path):
+        if sys.platform != 'win32':
+            raise OSError(errno.ENOTSUP, 'COMPACT_EVIDENCE_EXCLUSIVE_RENAME：目录描述符不可用，保留原件')
+        os.rename(parent / src, parent / dst)
+        return
+    function, flag = _exclusive_rename_api()
+    if function(parent, os.fsencode(src), parent, os.fsencode(dst), flag):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def _finish_unlink(root, db, path, sha, saved):
+    parts = tuple(path.split('/'))
+    _relative(parts)
+    # 进程可能在改名后退出。已隔离叶始终先按原身份和摘要恢复检查。
+    stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+    staged = _physical_exists(root, ('/'.join((*parts[:-1], stage)),))
+    with _locked_source(root, parts, staged=staged) as (parent, name, stage, handle, stamp):
+        original = json.loads(saved)
+        matches = json.loads(stamp)[:4] == original[:4] if staged else stamp == saved
+        if not matches:
+            raise OSError('COMPACT_EVIDENCE_SOURCE_CHANGED：冷静期内原件已变，下片重验')
+        raw = _source_bytes(handle, stamp)
+        if hashlib.sha256(raw).hexdigest() != sha:
+            raise OSError('COMPACT_EVIDENCE_SOURCE_DIGEST_CHANGED：保留原件')
+        row = db.execute('SELECT i.volume,i.size FROM items i JOIN pending p ON p.path=i.path AND p.sha=i.sha '
+                         'WHERE p.path=? AND p.sha=? AND p.stamp=?', (path, sha, saved)).fetchone()
+        if row is None:
+            return 0
+        alias = _attach(db, root, row[0], read_only=True)
+        if _raw(db, alias + '.records', root, path, sha, row[1]) != raw:
+            raise OSError('COMPACT_EVIDENCE_ARCHIVE_MISMATCH：原件与段不符，保留原件')
+        if isinstance(parent, Path):
+            # Windows 的普通读句柄拒绝重命名，释放自身句柄后用不覆盖改名，再核实已隔离叶。
+            handle.close()
+        if not staged:
+            if _physical_exists(root, ('/'.join((*parts[:-1], stage)),)):
+                raise BlockingIOError('COMPACT_EVIDENCE_STAGING_BUSY：等待上一次删除复核')
+            if _stamp(_stat_leaf(parent, name)) != saved:
+                raise OSError('COMPACT_EVIDENCE_SOURCE_REPLACED：删除前身份改变')
+            _rename_once(parent, name, stage)
+        final = _stat_leaf(parent, stage)
+        if (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) != tuple(original[:4]):
+            # 不覆盖并发创建的新文件，意外移走的原件仍保留在原目录中。
+            try:
+                _rename_once(parent, stage, name)
+            except FileExistsError:
+                pass  # 两个不同 inode 的原件都保留。
+            raise OSError('COMPACT_EVIDENCE_RENAME_RACE：保留替换文件，等待重新核实')
+        if isinstance(parent, int):
+            os.unlink(stage, dir_fd=parent)
+        else:
+            with os.fdopen(_open_leaf(parent, stage), 'rb') as claimed:
+                _flock_descriptor(claimed.fileno(), blocking=False)
+                if _source_bytes(claimed, _stamp(os.fstat(claimed.fileno()))) != raw:
+                    _rename_once(parent, stage, name)
+                    raise OSError('COMPACT_EVIDENCE_STAGED_CHANGED：隔离叶不再相同，保留原件')
+            os.unlink(parent / stage)
+        return 1
+
+
+def _put_back_stage(root, parts):
+    try:
+        with _locked_source(root, parts, staged=True) as (parent, name, stage, handle, _):
+            if isinstance(parent, Path):
+                handle.close()
+            _rename_once(parent, stage, name)
+            if isinstance(parent, int):
+                os.fsync(parent)
+    except (FileExistsError, FileNotFoundError, BlockingIOError):
+        pass  # 原位已有新文件或正被持有，两份都保留到下一片。
+
+
+def _unlink_page(root, due, now, end, result, skipped):
+    done, retry, parents = [], [], set()
+    # 共享快照覆盖“读段 → 改名 → 再验 inode → unlink”；此间其他事务不能提交覆盖或回收。
+    # 每个父目录只刷一次，随后用原 stamp 做 CAS。中途退出会按原 pending 续验隔离叶。
+    with _database(root) as lookup:
+        lookup.execute('BEGIN')
+        for path, sha, stamp in due:
+            if time.monotonic() >= end or len(lookup.execute('PRAGMA database_list').fetchall()) >= 7:
+                break
+            result['visited'] += 1
+            parts = tuple(path.split('/'))
+            try:
+                if _finish_unlink(root, lookup, path, sha, stamp):
+                    done.append((path, sha, stamp))
+                    parents.add(parts[:-1])
+                    result['unlinked'] += 1
+            except _ERRORS as exc:
+                skipped(exc)
+                if not isinstance(exc, BlockingIOError):
+                    _put_back_stage(root, parts)
+                stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+                candidates = (path, '/'.join((*parts[:-1], stage)))
+                if isinstance(exc, FileNotFoundError) and not _physical_exists(root, candidates):
+                    done.append((path, sha, stamp))
+                else:
+                    retry.append((now + 30, path, stamp))
+    for parent in parents:
+        with _directory(root, parent) as opened:
+            if isinstance(opened, int):
+                os.fsync(opened)
+    with _database(root, write=True) as db:
+        db.executemany('UPDATE pending SET retry=? WHERE path=? AND stamp=?', retry)
+        for path, sha, stamp in done:
+            if db.execute('DELETE FROM pending WHERE path=? AND sha=? AND stamp=?', (path, sha, stamp)).rowcount:
+                head = _head(db, path)
+                if head is not None and head[1] != sha:
+                    _drop_version(db, root, path, sha)
+
+
+def _vacuum_slice(root):
+    with _database(root, write=True, timeout=0) as db:
+        row = db.execute('SELECT volume FROM vacuum_due WHERE retry<=? ORDER BY retry LIMIT 1', (time.time(),)).fetchone()
+        if row:
+            volume = _attach(db, root, row[0])
+            db.execute(f'PRAGMA {volume}.incremental_vacuum(16)')
+            if db.execute(f'PRAGMA {volume}.freelist_count').fetchone()[0]:
+                db.execute('UPDATE vacuum_due SET retry=? WHERE volume=?', (time.time() + 1, row[0]))
+            else:
+                db.execute('DELETE FROM vacuum_due WHERE volume=?', (row[0],))
+            db.execute('PRAGMA incremental_vacuum(16)')
+
+
+def _scan_entry(root, stack, remaining):
+    frame = stack[-1]
+    parts = tuple(frame[0])
+    if len(frame) == 2:
+        frame.extend(([], False))
+    cost = 1
+    if not frame[2]:
+        try:
+            names, cursor, complete = directory_page(root, parts, frame[1], min(16, remaining), require_dir_fd=False)
+        except (FileNotFoundError, NotADirectoryError, fs.NoFollowPathError, PermissionError):
+            stack.pop()
+            return None, cost
+        frame[1:] = [cursor, list(reversed(names)), complete]
+        cost = max(1, cursor.get('last_scanned', 0))
+    name = frame[2].pop() if frame[2] else None
+    if not frame[2] and frame[3]:
+        stack.pop()
+    if name is None:
+        return None, cost
+    if len(parts) == 1 or (len(parts) == 2 and name in ('indexes', 'timeline')) or (
+            len(parts) == 3 and re.fullmatch('[a-f0-9]{2}', name)):
+        stack.append([[*parts, name], {}])
+        return None, cost
+    return ((*parts, name) if name.endswith('.json') else None), cost
+
+
+def _due_sources(db, cutoff, now, limit):
+    # 被占用或校验失败的一批旧叶不能挡在健康队列前；两路各用自己的复合索引。
+    recent = db.execute('SELECT path,sha,stamp FROM pending WHERE retry=0 AND packed<=? ORDER BY packed,path LIMIT ?',
+                        (cutoff, limit)).fetchall()
+    if len(recent) < limit:
+        recent.extend(db.execute('SELECT path,sha,stamp FROM pending WHERE retry>0 AND retry<=? AND packed<=? '
+                                 'ORDER BY retry,packed,path LIMIT ?', (now, cutoff, limit - len(recent))))
+    return recent
+
+
+def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: int = 128, max_ms: int = 75,
+                                          period: str = 'day', max_bytes: int = 50 * 1024 * 1024,
+                                          unlink_grace_seconds: float = 7 * 86400, now: float | None = None) -> dict:
+    root, now = Path(compact_root), time.time() if now is None else now
+    cold_segment_bucket(period, now)
+    if (type(max_entries) is not int or type(max_ms) is not int or min(max_entries, max_ms) < 0
+            or type(max_bytes) is not int or max_bytes < 0 or not math.isfinite(unlink_grace_seconds)
+            or unlink_grace_seconds < 0):
+        raise ValueError('COMPACT_EVIDENCE_BUDGET_INVALID：配额和冷静期必须是非负有限值')
+    end = time.monotonic() + max_ms / 1000
+    result = dict(visited=0, packed=0, unlinked=0, skipped=0, complete=False, errors={})
+    if not max_entries or not max_ms:
+        return result
+
+    def skipped(exc):
+        reason = type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno is not None:
+            reason += f'({exc.errno})'
+        elif isinstance(exc, sqlite3.Error):
+            reason = getattr(exc, 'sqlite_errorname', reason)
+        result['errors'][reason] = result['errors'].get(reason, 0) + 1
+        result['skipped'] += 1
+
+    deadline = _SLICE_END.set(end)
+    try:
+        try:
+            with _database(root) as db:
+                vacuum = db.execute('SELECT 1 FROM vacuum_due WHERE retry<=? LIMIT 1', (time.time(),)).fetchone()
+                has_spill = db.execute('SELECT 1 FROM spill_cleanup WHERE retry<=? LIMIT 1', (time.time(),)).fetchone()
+            if vacuum:
+                _vacuum_slice(root)
+            if has_spill:
+                _clean_spans(root, min(max_entries, 8))
+        except FileNotFoundError:
+            pass
+        try:
+            with _directory(root, ('evidence',)):
+                pass
+        except FileNotFoundError:
+            result['complete'] = True
+            return result
+        with _database(root, write=True, timeout=0) as db:
+            start = db.execute("SELECT value FROM cursors WHERE key='scan'").fetchone()
+            due = _due_sources(db, now - unlink_grace_seconds, now, max(1, max_entries // 2))
+        if due:
+            _unlink_page(root, due, now, end, result, skipped)
+        state = json.loads(start[0]) if start and start[0] else {'frames': [[['evidence'], {}]], 'queued': []}
+        frames, queued = state['frames'], state['queued']
+        page = []
+        size = 0
+        # 数据库事务与目录、原件读取分开；限制暂存字节以及两次提交之间的节点数。
+        scan_until = end - max_ms / 4000
+        with _database(root) as lookup:
+            while ((frames or queued) and result['visited'] < max_entries and size < 2 * 1024 * 1024 and len(page) < 64
+                   and time.monotonic() < (scan_until if page else end)):
+                if queued:
+                    parts, cost = tuple(queued.pop()), 1
+                else:
+                    parts, cost = _scan_entry(root, frames, max_entries - result['visited'])
+                result['visited'] += cost
+                if parts:
+                    try:
+                        record = _snapshot_source(root, parts, lookup, now)
+                        if record is not None:
+                            page.append(record)
+                            size += len(record.raw)
+                    except _ERRORS as exc:
+                        skipped(exc)
+        if page:
+            deferred = []
+            result['packed'] += _publish_page(root, page, period, max_bytes or DEFAULT_MAX_BYTES,
+                                               skipped=skipped, deferred=deferred)
+            queued.extend(reversed(deferred))
+        with _database(root, write=True, timeout=0) as db:
+            current = db.execute("SELECT value FROM cursors WHERE key='scan'").fetchone()
+            if current == start:
+                saved = json.dumps(state, separators=(',', ':')) if frames or queued else ''
+                if start != (saved,):
+                    db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', ('scan', saved))
+                result['complete'] = not frames and not queued and not _due_sources(db, now - unlink_grace_seconds, now, 1)
+    except _ERRORS as exc:
+        skipped(exc)
+    finally:
+        _SLICE_END.reset(deadline)
+    return result
+
+
+def _restore(root, parts, raw, previous_sha=None):
+    existing = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD)
+    if existing is not None:
+        if existing == raw:
+            return 'unchanged'
+        if parts[-1] != PROOF_NAME or hashlib.sha256(existing).hexdigest() != previous_sha:
+            return 'conflicts'
+        with _locked_source(root, parts) as (parent, name, _, handle, stamp):
+            if _source_bytes(handle, stamp) != existing:
+                return 'conflicts'
+
+            def unchanged():
+                if _stamp(_stat_leaf(parent, name)) != stamp:
+                    raise OSError('COMPACT_EVIDENCE_RESTORE_RACE：旧证明正在替换，稍后重试')
+
+            if isinstance(parent, Path):
+                handle.close()
+            fs.write_chunks_atomic_beneath(root, parts, (raw,), before_replace=unchanged)
+            return 'restored'
+    tmp = '.unpack-' + uuid.uuid4().hex
+    fd = fs.create_private_file_beneath(root, (*parts[:-1], tmp))
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            if sys.platform == 'win32':
+                parent_path = fs._portable_directory(root, parts[:-1], create=False)
+                os.rename(parent_path / tmp, parent_path / parts[-1])
+            else:
+                parent = fs.open_directory_beneath(root, parts[:-1], require_dir_fd=True)
+                try:
+                    _rename_once(parent, tmp, parts[-1])
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+        except FileExistsError:
+            return 'unchanged' if fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD) == raw else 'conflicts'
+    finally:
+        try:
+            fs.unlink_file_beneath(root, (*parts[:-1], tmp))
+        except FileNotFoundError:
+            pass
+    return 'restored'
+
+
+def unpack_segments_to_legacy(compact_root: Path, *, since_ts: float | None = None) -> dict:
+    root = Path(compact_root)
+    result = dict(restored=0, unchanged=0, conflicts=0, skipped=0)
+    if since_ts is not None and not math.isfinite(since_ts):
+        raise ValueError('COMPACT_EVIDENCE_SINCE_INVALID：请传入有限的 UTC 时间戳')
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(_directory(root, ('segments',)))
+        except FileNotFoundError:
+            return result
+        with os.scandir(parent) as volumes:
+            for entry in volumes:
+                if entry.name != _SPANS and not _VOLUME.fullmatch(entry.name):
+                    continue
+                try:
+                    with _database(root, entry.name) as db:
+                        db.execute('BEGIN')
+                        query = 'SELECT original_relpath,sha256,size,rollback_sha FROM records WHERE visible=1'
+                        params = () if since_ts is None else (since_ts,)
+                        if params:
+                            query += ' AND packed_at>=?'
+                        for path, sha, size, prior in db.execute(query, params):
+                            try:
+                                if type(path) is not str or type(sha) is not str:
+                                    raise ValueError('COMPACT_EVIDENCE_RESTORE_PATH：段内路径或摘要类型有误')
+                                parts = tuple(path.split('/'))
+                                _relative(parts)
+                                if type(size) is not int or not 0 < size <= _MAX_RECORD:
+                                    raise ValueError('COMPACT_EVIDENCE_SIZE_INVALID')
+                                raw = _raw(db, 'records', root, path, sha, size)
+                                if _validate(parts, raw) != sha:
+                                    raise ValueError('COMPACT_EVIDENCE_RESTORE_SEAL_INVALID')
+                                result[_restore(root, parts, raw, prior)] += 1
+                            except _ERRORS:
+                                result['skipped'] += 1
+                except _ERRORS:
+                    result['skipped'] += 1
+    return result
+
+
+def next_packed_thread(root, position):
+    after = position.get('packed_after', '')
+    low = 'evidence/' + (after + '0' if after else '')
+    try:
+        with _database(root) as db:
+            row = db.execute('SELECT path FROM heads WHERE path>=? ORDER BY path LIMIT 1', (low,)).fetchone()
+    except FileNotFoundError:
+        row = None
+    if row is None:
+        return None, {}, 0, True
+    parts = tuple(row[0].split('/'))
+    _relative(parts)
+    return parts[1], {'packed_after': parts[1]}, 1, False
+
+
+def retired_segment_path(root, tid):
+    """用路径索引取退休线程的一项；不遍历其他线程或读取整个段。"""
+    prefix = _relative(('evidence', tid, 'x.json')).rsplit('/', 1)[0] + '/'
+    try:
+        with _database(root) as db:
+            for tag, table, column, start in (
+                    ('item', 'items', 'path', prefix), ('graph', 'graph', 'path', prefix),
+                    ('copy', 'graph', 'path', 'archive/' + tid + '/'),
+                    ('state', 'graph_state', 'scope', prefix)):
+                row = db.execute(f'SELECT {column} FROM {table} WHERE {column}>=? AND {column}<? LIMIT 1',
+                                 (start, start[:-1] + '0')).fetchone()
+                if row:
+                    return tag, row[0]
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def purge_retired_segment_path(root, tid, candidate):
+    tag, path = candidate
+    if not path.startswith(('evidence/' + tid + '/', 'archive/' + tid + '/')):
+        raise ValueError('COMPACT_EVIDENCE_RETIRE_SCOPE：退休证明与路径不符')
+    with _database(root, write=True) as db:
+        if tag == 'item':
+            if _protected(db, root, (path,)):
+                return False
+            _discard(db, root, (path,))
+        elif tag == 'state':
+            db.execute('DELETE FROM graph_state WHERE scope=?', (path,))
+        else:
+            db.execute('DELETE FROM edges WHERE parent=?', (path,))
+            scope = '/'.join(('evidence', tid, 'indexes'))
+            if path.startswith('evidence/' + tid + '/timeline/'):
+                scope = '/'.join(('evidence', tid, 'timeline'))
+            db.execute('DELETE FROM pins WHERE rowid IN (SELECT rowid FROM pins WHERE scope=? AND path=? LIMIT 32)',
+                       (scope, path))
+            if not db.execute('SELECT 1 FROM pins WHERE scope=? AND path=? LIMIT 1', (scope, path)).fetchone():
+                db.execute('DELETE FROM graph WHERE path=?', (path,))
+    return True

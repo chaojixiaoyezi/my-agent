@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .compact_evidence_segments import CompactEvidenceIndex, evidence_node_store, read_evidence
+from .store_io import CompactEvidenceIndex, evidence_node_store, read_evidence
 
 _INDEX_FIELDS = ('messages', 'tools', 'scope_heads', 'readable_bases', 'checkpoint_lineage')
 # 常规写入与维护只接触固定数量 checkpoint/节点，迁移继续位置保存在事务仓。

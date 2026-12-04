@@ -14,14 +14,21 @@ from itertools import chain
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
+from .compact_evidence_segments import (
+    DEFAULT_MAX_BYTES,
+    PROOF_KEYS,
+    seal_coverage_proof,
+)
+from .compact_evidence_segments import (
+    PROOF_NAME as PROOF_NAME,
+)
+from .compact_evidence_segments import (
+    PROOF_SCHEMA as PROOF_SCHEMA,
+)
 from .transcript_generation import follow, resident_transcripts
 
 logger = logging.getLogger(__name__)
 
-PROOF_NAME = '.transcript-coverage.v1.json'
-PROOF_SCHEMA = 'conversation_transcript_coverage_proof.v1'
-_PROOF_KEYS = frozenset({'schema', 'thread_id', 'checkpoint_id', 'messages_root', 'hot_identity', 'through',
-                         'rows', 'chain_sha256', 'uncovered', 'seal'})
 # 已完整校验过的证明：键(证明根, 线程) -> (证明原字节, 当时位置索引的可信代次锚点, 校验结果)；只在原字节逐字相同且
 #   当前索引代次经本进程已登记纯追加接上该锚点（证明边界前各行未变）时复用，否则重新完整校验。
 _VERIFIED = OrderedDict()
@@ -36,11 +43,6 @@ def _row_chain(entries):
     return digest.hexdigest()
 
 
-# 函数用途: 计算证明正文（封印以外全部字段）的规范SHA-256封印，使未覆盖分类、边界、行数与行链同受完整性校验。
-def _seal(body):
-    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
 # LLM: 只在获胜CAS后的冷转同一消息锁内调用；覆盖结论来自本次已提交head的封印覆盖根。上一份证明经与读取相同的完整
 #   校验（封印、身份、行链、未覆盖偏移）且其checkpoint被本head继承（covers_checkpoint，与冷前缀共用的继承不变式：
 #   继承链上覆盖只增不减）时，其已证覆盖行仍被覆盖，只批量复核其未覆盖行与其边界后的新行；否则对边界前全部非display
@@ -48,8 +50,8 @@ def _seal(body):
 # 函数用途: 为热文件已提交边界前（冷转后按新热文件坐标）的行发布覆盖证明，稳态提交只为新行与未覆盖行查询覆盖。
 def publish_coverage_proof(compact_root, thread, positions, end, shift, identity, coverage):
     from ..io.sqlite_scope import sqlite_connection_reuse
-    from .compact_evidence_segments import DEFAULT_MAX_BYTES, write_evidence
     from .compact_guard import ConversationCompactError
+    from .store_io import write_evidence
 
     try:
         entries = [entry for entry in positions.entries if shift <= entry.address.offset < end]
@@ -68,7 +70,7 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
             'rows': len(entries), 'chain_sha256': _row_chain(entries),
             'uncovered': [entry.address.offset - shift for entry in pending if entry.message_id not in covered],
         }
-        proof['seal'] = _seal(proof)
+        proof['seal'] = seal_coverage_proof(proof)
         index = getattr(coverage, 'index', None)
         raw = (json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n').encode()
         write_evidence(Path(compact_root), ('evidence', thread.thread_id, PROOF_NAME), raw,
@@ -81,8 +83,8 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
 #   边界内非display行起点且严格递增；任一不符返回None（读方回到完整选择，写方回到完整复核），绝不据坏证明省略消息。
 # 函数用途: 读取并校验证明，返回证明、未覆盖条目、偏移集合与覆盖见证。
 def _verified_proof(root, thread_id, index):
-    from .compact_evidence_segments import read_evidence
     from .message_scan import TRANSCRIPT_MAX_SEGMENT_BYTES
+    from .store_io import read_evidence
 
     try:
         raw = read_evidence(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES)
@@ -113,11 +115,11 @@ def _verify_proof_bytes(raw, thread_id, index):
         proof = json.loads(raw) if raw is not None else None
     except ValueError:
         return None
-    if (type(proof) is not dict or set(proof) != _PROOF_KEYS or proof['schema'] != PROOF_SCHEMA
+    if (type(proof) is not dict or set(proof) != PROOF_KEYS or proof['schema'] != PROOF_SCHEMA
             or proof['thread_id'] != thread_id or proof['hot_identity'] != list(index.identity)
             or type(proof['through']) is not int or not 0 <= proof['through'] <= index.through
             or type(proof['uncovered']) is not list or any(type(item) is not int for item in proof['uncovered'])
-            or proof['seal'] != _seal({key: value for key, value in proof.items() if key != 'seal'})):
+            or proof['seal'] != seal_coverage_proof({key: value for key, value in proof.items() if key != 'seal'})):
         return None
     end = bisect_left(index.entries, proof['through'], key=lambda entry: entry.address.offset)
     entries = index.entries[:end]

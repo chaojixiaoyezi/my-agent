@@ -26,12 +26,6 @@ from ..user_space.storage_lanes import (
     owner_conversation_roots,
 )
 from .compact_checkpoint import _read_cold_payload, iter_committed_compact_checkpoints
-from .compact_evidence_segments import (
-    CompactEvidenceIndex,
-    next_packed_thread,
-    purge_retired_segment_path,
-    retired_segment_path,
-)
 from .hamt_reachability import (
     HAMT_MARK_MAX_NODES,
     _bounded_read,
@@ -45,6 +39,12 @@ from .hamt_reachability import (
     mark_reachable_nodes,
 )
 from .models import ConversationThread
+from .store_io import (
+    CompactEvidenceIndex,
+    next_packed_thread,
+    purge_retired_segment_path,
+    retired_segment_path,
+)
 
 
 # LLM: 不拿孤立 ledger 猜线程状态；任何不确定或多根重复记录均保留整棵树。

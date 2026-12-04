@@ -28,20 +28,20 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
-from .compact_evidence_segments import (
-    DEFAULT_MAX_BYTES,
+from .compact_evidence_segments import DEFAULT_MAX_BYTES
+from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
+from .compact_tool_identity import compact_tool_refs
+from .message_replay import message_rows_iterator
+from .models import ConversationThread, MessageLogEntry
+from .store_io import (
     CompactEvidenceIndex,
+    _touch_node,
     evidence_node_store,
     read_evidence,
     remember_checkpoint_policy,
     segment_policy,
     write_evidence,
 )
-from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
-from .compact_tool_identity import compact_tool_refs
-from .message_replay import message_rows_iterator
-from .models import ConversationThread, MessageLogEntry
-from .store_io import _touch_node
 
 logger = logging.getLogger(__name__)
 

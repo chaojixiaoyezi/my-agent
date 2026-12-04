@@ -414,7 +414,7 @@ class _IndexedMessageCoverage(Set):
     # LLM: 构造成本只与近期窗口有关；index和ref由已验证检查点传入。
     # 函数用途: 创建有界内存的不可变覆盖投影。
     def __init__(self, recent, index, reference, count, checkpoint_id='', lineage=None):
-        from .compact_evidence_segments import coverage_index
+        from .store_io import coverage_index
 
         self.recent = tuple(recent)
         self.recent_set = frozenset(self.recent)
@@ -495,7 +495,7 @@ class _IndexedToolCoverage(tuple):
     # LLM: 构造只复制有界近期refs，根由原检查点封印。
     # 函数用途: 创建兼容原tuple入口的延迟工具引用序列。
     def __new__(cls, recent, index, reference, count):
-        from .compact_evidence_segments import coverage_index
+        from .store_io import coverage_index
 
         result = super().__new__(cls, recent)
         result.index, result.reference, result.count = coverage_index(index), reference, count
@@ -644,7 +644,7 @@ def _resolve_carried_view(agent, thread, scope):
         _readability_key,
         load_latest_committed_compact_checkpoint,
     )
-    from .compact_evidence_segments import CompactEvidenceIndex, segment_policy
+    from .store_io import CompactEvidenceIndex, segment_policy
 
     head = load_latest_committed_compact_checkpoint(agent, thread)
     if head is None:

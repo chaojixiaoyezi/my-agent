@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
-from agent_py_agent.agent.conversation import compact_evidence_segments as segments
+from agent_py_agent.agent.conversation import store_io as segments
 from agent_py_agent.agent.conversation.compact_checkpoint import (
     _read_cold_payload,
     _write_cold_payload,
