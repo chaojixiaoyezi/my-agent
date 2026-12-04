@@ -106,6 +106,49 @@ def test_duplicate_ids_survive_batches_and_reopen_until_generation_changes(tmp_p
     assert calls == ["same", "same", "same"]
 
 
+@pytest.mark.parametrize("appended_before_reopen", [False, True])
+def test_device_renumbering_keeps_offset_generation_and_receipts(tmp_path, appended_before_reopen):
+    adapter, layout, service, calls = _mailbox(tmp_path)
+    inbox = layout.actor_inbox_path
+    committed = b"".join(_message(f"message-{i}") for i in range(2048))
+    inbox.write_bytes(committed)
+    adapter.sync_external_mailbox(service, layout)
+    assert _cursor(layout)["offset"] == len(committed)
+    previous = _cursor(layout)
+    current_device = previous["st_dev"]
+    previous["st_dev"] += 1
+    cursor_path = inbox.parent / ".coordinator_cursor.json"
+    cursor_path.write_text(json.dumps(previous))
+    receipt_root = _seen(layout)
+    original_namespace = mailbox._receipt_namespace({**previous, "st_dev": current_device})
+    old_namespace = mailbox._receipt_namespace(previous)
+    # 回执摘要也包含旧设备号。把一个已处理的消息恢复成旧格式下的真实点查路径。
+    (receipt_root / original_namespace).rename(receipt_root / old_namespace)
+    old_receipt = receipt_root.joinpath(*mailbox._message_receipt(previous, "message-0")[1:])
+    old_receipt.parent.mkdir(exist_ok=True)
+    old_receipt.touch()
+    inbox_append = _message("message-0") + _message("fresh")
+    if appended_before_reopen:
+        with inbox.open("ab") as stream:
+            stream.write(inbox_append)
+
+    reopened = ExternalMailboxAdapter([tmp_path])
+    report = reopened.sync_external_mailbox(service, layout)
+    assert report["errors"] == report["quarantined"] == []
+    rebound = _cursor(layout)
+    assert rebound["st_dev"] == current_device
+    assert rebound["generation"] == previous["generation"] and "retire" not in rebound
+    assert mailbox._receipt_namespace(rebound) == old_namespace
+    if not appended_before_reopen:
+        assert rebound["offset"] == len(committed) and len(calls) == 2048
+        with inbox.open("ab") as stream:
+            stream.write(inbox_append)
+        reopened.sync_external_mailbox(service, layout)
+    assert calls == [f"message-{i}" for i in range(2048)] + ["fresh"]
+    assert _cursor(layout)["offset"] == len(committed) + len(inbox_append)
+    assert old_receipt.exists()
+
+
 def test_malformed_lines_have_byte_ranges_and_partial_record_waits(tmp_path):
     adapter, layout, service, calls = _mailbox(tmp_path)
     bad = b'{invalid}\n'

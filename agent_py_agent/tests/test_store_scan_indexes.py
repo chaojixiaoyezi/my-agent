@@ -473,20 +473,21 @@ def test_observation_report_matches_across_index_states(tmp_path) -> None:
 # LLM: 热handled文件也应按指纹命中，但坏观察分片仍逐次回读；这是更严格的零重复JSON读取合同。
 # 函数用途: 核对原handled优化升级后只重读脏分片，不削弱ScanIndex指标。
 def test_observation_hot_path_reads_handled_map_once(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.agent.conversation import store_observations
+
     root = _seed_all_ledgers(tmp_path / "conversations")
     warm = ConversationStore(root)
     _observation_snapshot(warm)
 
     reads: list[str] = []
-    original = Path.read_text
+    for name in ("read_jsonl_report", "read_json_file_report"):
+        reader = getattr(store_observations, name)
 
-    # LLM: 真实文件读取继续执行，计数只用于识别重复handled映射加载。
-    # 函数用途: 记录观察热查询中的实际读盘次数。
-    def counting(self: Path, *args, **kwargs):
-        reads.append(self.name)
-        return original(self, *args, **kwargs)
+        def counting(path: Path, *args, read=reader, **kwargs):
+            reads.append(path.name)
+            return read(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", counting)
+        monkeypatch.setattr(store_observations, name, counting)
     _observation_snapshot(warm)
     # 未变化的handled映射也不再读JSON；脏快照依然不入索引，每轮回权威读取。
     assert reads == ["thread-dirty.jsonl"], reads

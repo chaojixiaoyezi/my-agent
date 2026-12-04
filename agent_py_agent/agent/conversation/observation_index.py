@@ -83,6 +83,21 @@ def _stat_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _remounted(path, previous, current):
+    """持久身份允许设备号重映射，文件调用方仍需自行核对大小与时间戳。"""
+    if previous[0] == current[0] or previous[1] != current[1]:
+        return False
+    try:
+        parent = path.parent.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(parent.st_mode) and parent.st_dev == current[0]
+
+
+def _unchanged_after_remount(path, previous, current):
+    return previous[1:] == list(current[1:]) and _remounted(path, previous, current)
+
+
 # LLM: 缺失来源（None）之后出生必然改变签名；存在的文件身份/目录代次须 mtime 已离开粗粒度窗口，
 #   空结果才可在单片信任期之外继续命中，同片原子替换仍由窗口挡住。
 # 函数用途: 判断一组来源签名是否都已稳定到可长期信任。
@@ -587,16 +602,28 @@ class ObservationIndex:
             if offset:
                 raise ObservationIndexError("observation ack journal is missing")
             return True
-        previous = self._get(conn, "journal_identity", "")
-        if previous and json.loads(previous) != list(identity[:2]):
-            raise ObservationIndexError("observation ack journal was replaced")
-        if offset > identity[2]:
+        saved_identity = self._get(conn, "journal_identity", "")
+        previous = json.loads(saved_identity) if saved_identity else None
+        saved_stamp = self._get(conn, "journal_stamp", "")
+        stamp = json.loads(saved_stamp) if saved_stamp else None
+        remounted = False
+        if previous and previous != list(identity[:2]):
+            remounted = (stamp is not None and stamp[:2] == previous
+                         and _remounted(self.journal_path, stamp, identity))
+            if not remounted:
+                raise ObservationIndexError("observation ack journal was replaced")
+        if offset > identity[2] or (remounted and identity[2] < stamp[2]):
             raise ObservationIndexError("observation ack journal was truncated")
+        if remounted and identity[2] == stamp[2] and identity[3] != stamp[3]:
+            raise ObservationIndexError("observation ack journal changed without append")
         if offset == identity[2]:
-            stamp = self._get(conn, "journal_stamp", "")
-            if stamp and json.loads(stamp)[:4] != list(identity[:4]):
+            if stamp and stamp[1:4] != list(identity[1:4]):
+                raise ObservationIndexError("observation ack journal changed without append")
+            if stamp and not remounted and stamp[0] != identity[0]:
                 raise ObservationIndexError("observation ack journal changed without append")
             # fchmod 仅刷新 ctime，不能把权限维护误判为等长正文改写。
+            if remounted:
+                self._put(conn, "journal_identity", json.dumps(identity[:2]))
             self._put(conn, "journal_stamp", json.dumps(identity))
             return True
         pairs, consumed = [], 0
@@ -658,7 +685,11 @@ class ObservationIndex:
             self._put(conn, "legacy_complete", 1)
             return True
         if previous != stamp:
-            offset, complete = 0, False
+            saved = json.loads(previous) if previous else None
+            if saved and offset <= identity[2] and _unchanged_after_remount(path, saved, identity):
+                self._put(conn, "legacy_stamp", stamp)
+            else:
+                offset, complete = 0, False
         if complete:
             return True
         pairs, after, complete, consumed = _legacy_slice(path, offset)
@@ -766,14 +797,15 @@ class ObservationIndex:
         return complete
 
     def _directory_stamp_str(self):
-        directory = self.storage.observations_dir
         try:
-            info = directory.stat()
-            return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+            info = self.storage.observations_dir.lstat()
         except FileNotFoundError:
             return "missing"
+        if not stat.S_ISDIR(info.st_mode):
+            raise ObservationIndexError("observation source directory must be a real directory")
+        return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
-    def _sources_current_readonly(self, conn, *, thread_id=None):
+    def _sources_current_readonly(self, conn, *, thread_id=None, persist_remap=False):
         if not self._journal_current(conn):
             return False
         if self._get(conn, "directory", "") != self._directory_stamp_str():
@@ -800,8 +832,12 @@ class ObservationIndex:
             if expected_stamp is None:
                 if actual is not None:
                     return False
-            elif actual is None or json.dumps(actual) != expected_stamp:
+            elif actual is None:
                 return False
+            elif json.dumps(actual) != expected_stamp:
+                # 调度读快照可复用已验证的旧引用，维护走原有界探测持久化新代次。
+                if persist_remap or not _unchanged_after_remount(directory / name, json.loads(expected_stamp), actual):
+                    return False
         with (lock if lock is not None else nullcontext()):
             self._probe_after = rows[-1]["path"] if rows else ""
         return True
@@ -811,10 +847,17 @@ class ObservationIndex:
     def _discover(self, conn):
         directory = self.storage.observations_dir
         stamp = self._directory_stamp_str()
-        if self._get(conn, "directory", "") != stamp:
+        previous = self._get(conn, "directory", "")
+        if previous != stamp:
             self._put(conn, "directory", stamp)
-            self._put(conn, "directory_offset", 0)
-            self._put(conn, "directory_complete", 0)
+            remounted = False
+            if previous not in ("", "missing") and stamp != "missing":
+                old = tuple(map(int, previous.split(":")))
+                new = tuple(map(int, stamp.split(":")))
+                remounted = old[1:] == new[1:] and _remounted(directory, old, new)
+            if not remounted:
+                self._put(conn, "directory_offset", 0)
+                self._put(conn, "directory_complete", 0)
         if self._get(conn, "directory_complete") != "1":
             offset = int(self._get(conn, "directory_offset"))
             selected = []
@@ -852,7 +895,12 @@ class ObservationIndex:
         if row and row["stamp"] == stamp:
             return
         previous = json.loads(row["stamp"]) if row else None
-        offset = row["offset"] if row and previous[:2] == list(identity[:2]) and identity[2] > previous[2] else 0
+        remounted = previous and _remounted(path, previous, identity)
+        if remounted and row["offset"] <= identity[2] and previous[1:] == list(identity[1:]):
+            conn.execute("UPDATE sources SET stamp=? WHERE path=?", (stamp, name))
+            return
+        follows = previous and (remounted or previous[:2] == list(identity[:2]))
+        offset = row["offset"] if follows and identity[2] > previous[2] else 0
         if not offset:
             conn.execute("DELETE FROM pending WHERE path=?", (name,))
             conn.execute("DELETE FROM fragments WHERE path=?", (name,))
@@ -883,6 +931,11 @@ class ObservationIndex:
         if identity is None:
             self._source(conn, path)
             return remaining, lines
+        if json.dumps(identity) != source["stamp"]:
+            self._source(conn, path)
+            source = conn.execute("SELECT * FROM sources WHERE path=?", (name,)).fetchone()
+            if source is None or json.dumps(identity) != source["stamp"]:
+                raise ObservationIndexIncomplete("observation source changed before indexing")
         fragment = conn.execute("SELECT start,raw FROM fragments WHERE path=?", (name,)).fetchone()
         offset = source["offset"]
         with _reader(path) as handle:
@@ -929,7 +982,7 @@ class ObservationIndex:
             fast_work = None
             try:
                 with self._read_connection(blocking=False) as conn:
-                    if (conn is not None and self._sources_current_readonly(conn)
+                    if (conn is not None and self._sources_current_readonly(conn, persist_remap=True)
                             and self._legacy_current(conn, self.storage.observation_handled_path)):
                         fast_work = {
                             "bytes_read": 0, "bytes_written": 0, "json_decodes": 0,

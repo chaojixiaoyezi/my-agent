@@ -125,6 +125,69 @@ def test_absent_source_is_complete_without_segments(tmp_path):
         assert result['complete'] and result['new_segments'] == [] and result['source_generation']
 
 
+@pytest.mark.parametrize('step,parts,id_field,time_field', _CASES)
+def test_remount_preserves_legacy_segment_namespace(tmp_path, step, parts, id_field, time_field):
+    source = tmp_path.joinpath(*parts)
+    original = _write_source(source, id_field, time_field, 0, 70)
+    _, state = _drive(step, tmp_path, {})
+    dev, generation_tail = state['source_generation'].split(':', 1)
+    old_generation = f'{int(dev) + 1}:{generation_tail}'
+    old_tag = hashlib.sha256(old_generation.encode()).hexdigest()
+    new_tag = hashlib.sha256(state['source_generation'].encode()).hexdigest()
+    for segment in state['sealed_segments']:
+        current = tmp_path / segment['relative_path']
+        legacy = current.with_name(current.name.replace(new_tag, old_tag))
+        current.rename(legacy)
+        segment['relative_path'] = legacy.relative_to(tmp_path).as_posix()
+    state['source_generation'] = old_generation
+    previous_end = state['source_highwater']
+    appends = _write_source(source, id_field, time_field, 70, 14)
+    receipts, state = _drive(step, tmp_path, state)
+    assert state['source_generation'] == old_generation
+    assert receipts[0]['new_segments'][0]['first_offset'] == previous_end
+    assert all(old_tag in segment['relative_path'] for segment in state['sealed_segments'])
+    assert _restore(tmp_path, state['sealed_segments']) == original + appends
+
+
+@pytest.mark.parametrize('resume_pending_volume', [False, True])
+def test_audit_remount_continues_rotated_volume(tmp_path, resume_pending_volume):
+    source = tmp_path.joinpath(*slices._AUDIT_SOURCE)
+    first_rows = _write_source(source, 'entry_id', 'timestamp', 0, 75)
+    step = slices.advance_audit_archive_slice
+
+    def advance(state, max_rows):
+        result = step(tmp_path, state=state, max_rows=max_rows, max_bytes=1 << 20,
+                      deadline=time.monotonic() + 5, should_yield=lambda: False)
+        assert result['error'] is None
+        return result
+
+    before = advance({}, 25)
+    info = source.stat()
+    volume = source.with_name('audit-rotated.jsonl')
+    source.rename(volume)
+    more_rows = _write_source(source, 'entry_id', 'timestamp', 75, 50)
+    receipt = {'schema': 'audit_rotation.v1', 'volume': volume.name,
+               'dev': info.st_dev, 'ino': info.st_ino, 'bytes': info.st_size}
+    journal = tmp_path.joinpath(*slices._AUDIT_ROTATIONS)
+    journal.write_text(json.dumps(receipt) + '\n')
+    prior_segments = list(before['new_segments'])
+    if resume_pending_volume:
+        before = advance(before, 25)
+        prior_segments.extend(before['new_segments'])
+        rotation = before['domain_state']['rotation']
+        rotation['volumes'][0][1] += 1
+        rotation['tail'][0] += 1
+    receipt['dev'] += 1
+    journal.write_text(json.dumps(receipt) + '\n')
+    dev, generation_tail = before['source_generation'].split(':', 1)
+    before['source_generation'] = f'{int(dev) + 1}:{generation_tail}'
+    after = advance(before, 1_000)
+    assert after['complete'] and after['source_generation'] == before['source_generation']
+    assert after['new_segments'][0]['first_offset'] == before['source_highwater']
+    assert after['domain_state']['rotation']['skipped'] == 0
+    assert _restore(tmp_path, prior_segments + after['new_segments']) == first_rows + more_rows
+
+
 # 函数用途: 生成同一月份、逐行等长的记录行（mark 区分内容，pad 控制总长）。
 def _same_month_rows(id_field, time_field, mark, count, pad=10):
     return [json.dumps({id_field: f'{mark}-{n:03d}', time_field: 1_764_547_200.0, 'pad': 'x' * pad}).encode() + b'\n'

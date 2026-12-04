@@ -24,7 +24,16 @@ def capture_path(path):
     return Path(path).with_suffix('.capture.json')
 
 
-def read_capture_report(path, identity):
+def matches_log_identity(info, identity, *, remount_directory_dev=None):
+    """旧退出证明可跨设备号变化，当前路径采样仍由调用方按精确身份绑定。"""
+    if tuple(identity) == (info.st_dev, info.st_ino):
+        return True
+    return (len(identity) == 2 and all(type(value) is int for value in identity)
+            and info.st_dev == remount_directory_dev and info.st_ino == identity[1]
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+
+
+def read_capture_report(path, identity, *, allow_remount=False):
     """原inode与完整数值账同时核验；缺失只报告缺失，不合成完整采集证明。"""
     target = capture_path(path)
     raw = read_bytes_beneath(target.parent, (target.name,), max_bytes=8192, require_dir_fd=True)
@@ -44,8 +53,11 @@ def read_capture_report(path, identity):
         info = Path(path).lstat()
     except FileNotFoundError:
         info = None
-    if info is not None and ((info.st_dev, info.st_ino) != tuple(identity) or info.st_size != row['retained_bytes']):
-        raise ValueError('bounded_process_capture_source_changed')
+    if info is not None:
+        directory_dev = Path(path).parent.lstat().st_dev if allow_remount else None
+        if (not matches_log_identity(info, identity, remount_directory_dev=directory_dev)
+                or info.st_size != row['retained_bytes']):
+            raise ValueError('bounded_process_capture_source_changed')
     return row, raw
 
 

@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -54,16 +55,26 @@ def _receipt(generation: str, snapshot_end: int, highwater: int) -> dict:
             'complete': highwater == snapshot_end, 'error': None}
 
 
-# LLM: 头部长度沿用上片记录（追加不改变已固定的头部字节），首片取 min(size, 头部上限)；dev/ino 或头部字节变化即换代。
-# 函数用途: 计算热源当前物理代次字符串及是否与上片同代。
-def _generation(descriptor: int, info, previous: str) -> tuple[str, bool]:
+def _remounted_file(info, identity, directory_dev) -> bool:
+    return (info is not None and info.st_dev == directory_dev and info.st_dev != identity[0]
+            and info.st_ino == identity[1] and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+
+
+# 追加保留头部长度，已核验的卷重挂载保留原代次及其封存段名。
+def _generation(descriptor: int, info, previous: str, directory_dev) -> tuple[str, bool]:
     base = previous.split(':r')[0]
     head_length = min(info.st_size, _GENERATION_HEAD_BYTES)
     parts = base.split(':') if base else []
-    if (len(parts) == 4 and parts[:2] == [str(info.st_dev), str(info.st_ino)] and parts[2].isdigit()
+    identity = _generation_identity(previous)
+    if (identity is not None and ((info.st_dev, info.st_ino) == identity
+                                  or _remounted_file(info, identity, directory_dev))
             and int(parts[2]) <= info.st_size):
         head_length = int(parts[2])
     digest = hashlib.sha256(os.pread(descriptor, head_length, 0)).hexdigest()
+    if (identity is not None and _remounted_file(info, identity, directory_dev)
+            and parts[2:] == [str(head_length), digest]):
+        # 代次也决定已发布段的文件名，设备号变化后继续使用原逻辑代次。
+        return base, True
     current = f'{info.st_dev}:{info.st_ino}:{head_length}:{digest}'
     return current, bool(base) and base == current
 
@@ -219,7 +230,8 @@ def _anchor_head_matches(owner_root, source_parts, name, previous) -> bool:
 #   （本域首片、旧版 absent）时账里全部回执的卷都还没封过：从账首按序接进逻辑流，迁移开始前已轮转的卷也由本步骤按片补封；
 #   热文件缺失时也返回状态，使之后的回执都可接续。
 # 函数用途: 推进轮转回执，返回本代逻辑流状态 {'journal_offset','base','volumes','tail','skipped','stale_hot'}；不需要时返回 None。
-def _rotation_chain(owner_root, source_parts, rotations, state, previous, hot):
+def _rotation_chain(owner_root, source_parts, rotations, state, previous, hot_info, directory_dev):
+    hot = None if hot_info is None else (hot_info.st_dev, hot_info.st_ino)
     saved = ((state or {}).get('domain_state') or {}).get('rotation')
     upgrade = False
     if isinstance(saved, dict):
@@ -242,25 +254,35 @@ def _rotation_chain(owner_root, source_parts, rotations, state, previous, hot):
         if entry is not None:
             identity = (entry['dev'], entry['ino'])
             tail = rotation['tail']
-            if (tail is None or tuple(tail) == identity) and identity not in known:
+            if (tail is None or tail[1] == identity[1]) and identity not in known:
                 found = _volume_stat(owner_root, source_parts, entry['volume'])
-                if found is not None and (found.st_dev, found.st_ino) == identity:
-                    if not (upgrade and not rotation['volumes'] and not rotation['base']
+                if (_remounted_file(found, identity, directory_dev) and found.st_size == entry['bytes']
+                        or found is not None and (found.st_dev, found.st_ino) == identity):
+                    if (tail is not None and tuple(tail) != identity
+                            and not _remounted_file(found, tail, directory_dev)):
+                        rotation['journal_offset'] = position
+                        continue
+                    current_identity = (found.st_dev, found.st_ino)
+                    if current_identity not in known and not (
+                            upgrade and not rotation['volumes'] and not rotation['base']
                             and not _anchor_head_matches(owner_root, source_parts, entry['volume'], previous)):
-                        rotation['volumes'].append([entry['volume'], *identity, found.st_size])
-                        known.add(identity)
+                        rotation['volumes'].append([entry['volume'], *current_identity, found.st_size])
+                        known.add(current_identity)
                         rotation['tail'] = None
-                elif hot is not None and tuple(hot) == identity:
+                elif (hot == identity or _remounted_file(hot_info, identity, directory_dev)) and (
+                        tail is None or tuple(tail) == identity or tuple(tail) == hot
+                        or _remounted_file(hot_info, tail, directory_dev)):
                     break
-                elif not any(later is not None and (later['dev'], later['ino']) == identity
-                             for _later_position, later in entries[index + 1:]):
+                elif (tail is None or tuple(tail) == identity) and not any(
+                        later is not None and (later['dev'], later['ino']) == identity
+                        for _later_position, later in entries[index + 1:]):
                     rotation['volumes'].append([entry['volume'], *identity, entry['bytes']])
                     known.add(identity)
                     rotation['tail'] = None
         rotation['journal_offset'] = position
     # 开热文件与读账之间写者改名：本片打开的是已接进逻辑流的前任，不再当热文件读，下片接续新热文件。
     rotation['stale_hot'] = hot is not None and tuple(hot) in known
-    if rotation['tail'] is None and hot is not None and not rotation['stale_hot']:
+    if rotation['tail'] is None and hot is not None and not rotation['stale_hot'] or rotation['tail'] is not None and _remounted_file(hot_info, rotation['tail'], directory_dev):
         rotation['tail'] = list(hot)
     return rotation
 
@@ -329,15 +351,18 @@ def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state,
     opened = [] if descriptor is None else [descriptor]
     try:
         info = None if descriptor is None else os.fstat(descriptor)
+        try:
+            directory_dev = owner_root.joinpath(*source_parts[:-1]).lstat().st_dev
+        except FileNotFoundError:
+            directory_dev = None
         rotation = (None if rotations is None else
-                    _rotation_chain(owner_root, source_parts, rotations, state, previous,
-                                    None if info is None else (info.st_dev, info.st_ino)))
+                    _rotation_chain(owner_root, source_parts, rotations, state, previous, info, directory_dev))
         if rotation is not None and rotation.pop('stale_hot'):
             info = None
         parts, base = [], 0
         if rotation is not None:
             base = rotation['base']
-            for name, dev, ino, size in list(rotation['volumes']):
+            for name, dev, ino, size in rotation['volumes'][:]:
                 if not parts and highwater >= base + size:
                     # 已封完的卷折进逻辑起点，状态不随轮转次数增长。
                     rotation['base'] = base = base + size
@@ -350,7 +375,8 @@ def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state,
                 found = None if volume is None else os.fstat(volume)
                 if volume is not None:
                     opened.append(volume)
-                if found is None or (found.st_dev, found.st_ino) != (dev, ino):
+                remounted = _remounted_file(found, (dev, ino), directory_dev)
+                if found is None or ((found.st_dev, found.st_ino) != (dev, ino) and not remounted):
                     if parts:
                         break
                     # 卷已被删除（显式清理）：其字节不再可读，高水位越过该卷并计数，不卡住本域。
@@ -363,6 +389,8 @@ def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state,
                     receipt = _receipt(previous or 'unavailable', highwater, highwater)
                     receipt.update(complete=False, error={'code': 'rotation_volume_truncated', 'message': name})
                     return receipt
+                if remounted:
+                    rotation['volumes'][len(parts)][1] = found.st_dev
                 parts.append((volume, base, size))
                 base += size
         tail = None if rotation is None else rotation['tail']
@@ -391,10 +419,10 @@ def _advance_slice(owner_root, source_parts, archive, prefix, time_field, state,
                     return receipt
                 # 本代首个文件（前任卷或热文件）定代次；高水位从其逻辑起点开始。
                 first = parts[0][0]
-                generation, highwater = _generation(first, os.fstat(first), '')[0], parts[0][1]
+                generation, highwater = _generation(first, os.fstat(first), '', directory_dev)[0], parts[0][1]
             snapshot_end = parts[-1][1] + parts[-1][2] if parts else base
         else:
-            generation, same = _generation(descriptor, info, previous)
+            generation, same = _generation(descriptor, info, previous, directory_dev)
             if same and info.st_size >= highwater:
                 generation = previous
             elif same:

@@ -479,6 +479,34 @@ def test_terminal_log_expires_after_retention_and_exit_metadata_retires(tmp_path
     assert not log.with_suffix('.exit.json').exists()
 
 
+@pytest.mark.parametrize('capture_expected', [False, True])
+@pytest.mark.parametrize('replace_log', [False, True])
+def test_log_retirement_recognizes_only_original_inode_after_remount(tmp_path, capture_expected, replace_log):
+    owner, folder, log = _case_dispatch_log(tmp_path)
+    marker = log.with_suffix('.exit.json')
+    row = json.loads(marker.read_text())
+    row['identity'][0] += 1
+    row['capture_expected'] = capture_expected
+    marker.write_text(json.dumps(row))
+    capture = log.with_suffix('.capture.json')
+    if capture_expected:
+        size = log.stat().st_size
+        capture.write_text(json.dumps({
+            'schema': 'bounded_process_log.v1', 'identity': row['identity'],
+            'eof': True, 'error_types': [], 'max_bytes': size, 'seen_bytes': size,
+            'retained_bytes': size, 'discarded_bytes': 0,
+        }))
+    if replace_log:
+        replacement = log.with_suffix('.replacement')
+        replacement.write_bytes(log.read_bytes())
+        os.utime(replacement, (row['finished_at'] - 1, row['finished_at'] - 1))
+        replacement.replace(log)
+    result = retire_dispatch_logs_slice(folder, owner_home=owner, now=time.time() + 31 * 86400)
+    assert result['deleted'] == int(not replace_log)
+    assert log.exists() == marker.exists() == replace_log
+    assert capture.exists() == (capture_expected and replace_log)
+
+
 def test_active_or_unknown_business_preserves_process_exit_evidence(tmp_path):
     owner, folder, log = _case_dispatch_log(tmp_path, status='running')
     assert retire_dispatch_logs_slice(folder, owner_home=owner, now=time.time() + 31 * 86400)['deleted'] == 0
