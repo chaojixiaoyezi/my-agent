@@ -44,7 +44,7 @@ from ..io.sqlite_scope import (
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
-from .maintenance import execute_runtime_statement
+from .maintenance import TOOL_OPERATION_CREATED_INDEX_SQL, execute_runtime_statement
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
@@ -1031,6 +1031,7 @@ class RuntimeSchemaMixin:
             # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
             if new_database:
                 conn.execute(TOOL_OPERATION_EQUIVALENT_INDEX_SQL)
+                conn.execute(TOOL_OPERATION_CREATED_INDEX_SQL)
             stamp_schema(conn, fingerprint)
             if not new_database:
                 _adopt_tool_result_blob_generation_in_tx(conn)

@@ -1,0 +1,106 @@
+"""工具时间窗的真实仓储读口、升级事务和冲突行为。"""
+
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from agent_py_agent.agent.runtime_db import maintenance
+from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
+    install_operation_created_index,
+)
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+
+def test_created_page_uses_covering_index_for_range_and_ties(tmp_path, monkeypatch):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    with repo.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO tool_operations(operation_id, agent_run_id, attempt_id, attempt_generation, "
+            "tool_operation_generation, operation_type, created_at, updated_at) "
+            "VALUES (?, 'run', 'attempt', 1, 1, 'test', ?, 10)",
+            [("before", 9), ("b", 10), ("a", 10), ("c", 11), ("end", 12)],
+        )
+
+    statements = []
+    read = repo._runtime_connect
+
+    def trace_connection():
+        conn = read()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(repo, "_runtime_connect", trace_connection)
+    first = repo.operations_created_page(start=10, end=12, limit=1)
+    assert [tuple(row) for row in first] == [("a", 10)]
+    next_page = repo.operations_created_page(start=10, end=12, limit=3, after=(10, "a"))
+    assert [tuple(row) for row in next_page] == [("b", 10), ("c", 11)]
+    queries = [statement for statement in statements if statement.startswith("SELECT operation_id, created_at")]
+    assert len(queries) == 2
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        for query in queries:
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            assert any(f"SEARCH tool_operations USING COVERING INDEX {maintenance.TOOL_OPERATION_CREATED_INDEX}" in detail
+                       and "created_at>?" in detail for detail in plan), plan
+            assert not any("TEMP B-TREE" in detail or "SCAN tool_operations" in detail for detail in plan), plan
+
+
+def test_online_upgrade_defers_busy_writer_and_preserves_live_read_snapshot(tmp_path):
+    path = tmp_path / "runtime.db"
+    repo = RuntimeRepository(path)
+    task = repo.create_task(owner_id="owner", title="原权威记录")
+    with repo.transaction() as conn:
+        conn.execute(f"DROP INDEX {maintenance.TOOL_OPERATION_CREATED_INDEX}")
+        conn.execute("UPDATE metadata SET value='pre-time-index' WHERE key='sqlite_schema_fingerprint'")
+    # 正常打开既有库不抢写锁去扫描历史。
+    repo = RuntimeRepository(path)
+    with pytest.raises(RuntimeDatabaseDeferred, match="tool_operation_created_index_missing"):
+        repo.operations_created_page(start=0, end=1, limit=1)
+
+    with closing(sqlite3.connect(path, timeout=0)) as reader, closing(sqlite3.connect(path, timeout=0)) as writer:
+        reader.execute("BEGIN")
+        assert not maintenance.tool_operation_created_index_present(reader)
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(RuntimeDatabaseDeferred, match="sqlite_write_busy"):
+            install_operation_created_index(path, budget_ms=1000)
+        writer.rollback()
+        assert not maintenance.tool_operation_created_index_present(writer)
+        assert install_operation_created_index(path, budget_ms=1000) == "installed"
+        assert not maintenance.tool_operation_created_index_present(reader)
+        assert maintenance.tool_operation_created_index_present(writer)
+        reader.rollback()
+
+    assert install_operation_created_index(path, budget_ms=1000) == "already_present"
+    assert repo.get_task(task["task_id"])["title"] == "原权威记录"
+
+
+@pytest.mark.parametrize("table, column", [("tool_operations", "settled_at"), ("tasks", "created_at")])
+def test_same_name_wrong_index_is_not_replaced(tmp_path, table, column):
+    path = tmp_path / "runtime.db"
+    repo = RuntimeRepository(path)
+    name = maintenance.TOOL_OPERATION_CREATED_INDEX
+    with repo.transaction() as conn:
+        conn.execute(f"DROP INDEX {name}")
+        conn.execute(f"CREATE INDEX {name} ON {table}({column})")
+    with pytest.raises(ValueError, match="同名对象"):
+        install_operation_created_index(path, budget_ms=1000)
+    with pytest.raises(ValueError, match="同名对象"):
+        repo.operations_created_page(start=0, end=1, limit=1)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT tbl_name, sql FROM sqlite_schema WHERE name=?", (name,)).fetchone() == (
+            table, f"CREATE INDEX {name} ON {table}({column})",
+        )
+
+
+def test_online_upgrade_refuses_to_switch_journal_mode(tmp_path):
+    path = tmp_path / "runtime.db"
+    repo = RuntimeRepository(path)
+    with repo.transaction() as conn:
+        conn.execute(f"DROP INDEX {maintenance.TOOL_OPERATION_CREATED_INDEX}")
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        with pytest.raises(RuntimeDatabaseDeferred, match="index_requires_wal"):
+            install_operation_created_index(path, budget_ms=1000)
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert not maintenance.tool_operation_created_index_present(conn)

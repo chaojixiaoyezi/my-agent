@@ -27,6 +27,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import time
@@ -38,6 +39,7 @@ from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
+from .maintenance import TOOL_OPERATION_CREATED_INDEX, tool_operation_created_index_present
 
 # G.1 ToolOperation 六态。
 OP_CLAIMED = "CLAIMED"
@@ -679,6 +681,34 @@ class RuntimeOperationsMixin:
                 (attempt_id,),
             ).fetchall()
         return list(rows)
+
+    def operations_created_page(
+        self, *, start: float, end: float, limit: int, after: tuple[float, str] | None = None,
+    ) -> list[sqlite3.Row]:
+        """按 [start, end) 读取本 owner 的工具操作身份。续页用上一行的时间和操作编号。"""
+        from .recovery_guard import RuntimeDatabaseDeferred
+
+        if not (math.isfinite(start) and math.isfinite(end) and start < end):
+            raise ValueError("工具操作时间窗必须提供有限且递增的 start、end")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit 必须为正整数")
+        where = "created_at>=? AND created_at<?"
+        params = [start, end]
+        if after is not None:
+            when, operation_id = after
+            if not start <= when < end or not isinstance(operation_id, str):
+                raise ValueError("after 必须是当前时间窗内的 (created_at, operation_id)")
+            where += " AND (created_at, operation_id)>(?,?)"
+            params.extend(after)
+        with self._runtime_connection() as conn:
+            if not tool_operation_created_index_present(conn):
+                raise RuntimeDatabaseDeferred("tool_operation_created_index_missing", effect_outcome="not_started")
+            # 仅投影覆盖键。正文沿原精确编号读口，宽结果不进入范围查询的排序或扫描。
+            return conn.execute(
+                f"SELECT operation_id, created_at FROM tool_operations INDEXED BY {TOOL_OPERATION_CREATED_INDEX} "
+                f"WHERE {where} ORDER BY created_at, operation_id LIMIT ?",
+                (*params, limit),
+            ).fetchall()
 
     def mark_operation_executing(
         self,
