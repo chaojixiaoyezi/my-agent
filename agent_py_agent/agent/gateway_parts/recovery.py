@@ -23,6 +23,7 @@ import os
 import stat
 import threading
 import time
+import sqlite3
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
@@ -377,6 +378,13 @@ def recover_gateway_processing_slice(
 ) -> GatewayProcessingRecoveryReport:
     """启动接班与周期维护复用原游标，忙项留在活跃目录等待下轮。"""
     deadline = time.monotonic() + slice_ms / 1000
+    if context.startup:
+        from .gateway_terminal_segments import start_gateway_terminal_packing
+
+        try:
+            start_gateway_terminal_packing(paths, deadline=deadline)
+        except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
+            _report_gateway_side_effect_error("start_gateway_terminal_packing", "", exc)
     context = replace(scan.recovery_context(context), process_lease_observations={}, wait_for_terminal_turn=False)
     entries = scan.page(paths.processing, limit=limit, deadline=deadline, startup=context.startup)
     return _recover_processing_paths(paths, entries, context, deadline=deadline,
@@ -1375,6 +1383,16 @@ def mark_gateway_terminal_projection_complete(
             "updated_at": time.time(),
         },
     )
+    if (token and canonical_report.payload.get("terminal_segment_generation") == token
+            and not settlement_pending and not closeout_pending):
+        from .gateway_terminal_segments import gateway_terminal_packing_policy, pack_completed_gateway_terminal
+
+        try:
+            policy = gateway_terminal_packing_policy(paths)
+            if policy is not None:
+                pack_completed_gateway_terminal(paths, selected, period=policy[0], max_bytes=policy[1])
+        except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
+            _report_gateway_side_effect_error("pack_gateway_terminal", selected, exc)
     return marker
 
 
@@ -1495,6 +1513,20 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
     check_io_deadline(gateway_cleanup_deadline())
     try:
         stat = path.stat()
+    except FileNotFoundError:
+        from .gateway_terminal_segments import lookup_gateway_terminal_segment
+        if path.parent.name == "terminal" and path.parent.parent.name == "requests":
+            root, directory = path.parent.parent.parent, "requests/terminal"
+        elif path.parent.name == "responses":
+            root, directory = path.parent.parent, "responses"
+        else:
+            return {"size": 0, "mtime_ns": 0}
+        if path.suffix == ".json" and (root / "archive" / "segments").is_dir():
+            stamp = lookup_gateway_terminal_segment(gateway_paths_from_root(root), directory, path.name,
+                                                    deadline=gateway_cleanup_deadline(), stamp_only=True)
+            if stamp is not None:
+                return stamp
+        return {"size": 0, "mtime_ns": 0}
     except OSError:
         return {"size": 0, "mtime_ns": 0}
     return {"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
@@ -2972,6 +3004,8 @@ def _commit_gateway_terminal_request(
 
         display_source = project_gateway_terminal_display(terminal_payload)
         display_source[TERMINAL_COMMIT_TOKEN] = uuid.uuid4().hex
+        # 只在首次提交时绑定系统新签的 token，恢复既存终态不会将老文件提升为新写。
+        display_source["terminal_segment_generation"] = display_source[TERMINAL_COMMIT_TOKEN]
         write_json_file_atomic(canonical, display_source, durability="terminal")
         _confirm_terminal_durability(canonical, display_source, synced=True)
     _retire_confirmed_hot_request(paths, path, canonical, display_source, verify_identity=canonical_exists)

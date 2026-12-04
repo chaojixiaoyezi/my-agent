@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..runtime_errors import runtime_error_report
+from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .logging import _report_gateway_side_effect_error
 from .paths import AdapterPaths
 
@@ -56,7 +56,12 @@ def check_late_responses_report(paths: AdapterPaths) -> LateResponseCheckReport:
     remaining: list[dict] = []
     entries_report = _iter_late_pending_entries_report(late_path)
     for entry in entries_report.entries:
-        updated = _mark_late_response_if_arrived(paths, entry)
+        try:
+            updated = _mark_late_response_if_arrived(paths, entry)
+        except (OSError, ValueError, DataCorruptionError) as exc:
+            entries_report.load_errors.append(_late_pending_load_error(late_path, exc))
+            remaining.append(entry)
+            continue
         if updated.get("checked"):
             results.append(updated)
         remaining.append(updated)
@@ -114,7 +119,10 @@ def _mark_late_response_if_arrived(paths: AdapterPaths, entry: dict) -> dict:
     request_id = entry.get("request_id", "")
     gateway_responses_dir = paths.root.parent / "gateway" / "responses"
     response_path = gateway_responses_dir / f"{request_id}.json"
-    if response_path.exists():
+    if not isinstance(request_id, str) or not request_id or response_path.name != f"{request_id}.json" or "\\" in request_id:
+        return entry
+    from .io import lookup_gateway_receipt_bytes
+    if response_path.exists() or lookup_gateway_receipt_bytes(response_path) is not None:
         entry["checked"] = True
         entry["late_response_at"] = time.time()
     return entry
