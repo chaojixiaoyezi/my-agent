@@ -8,6 +8,7 @@ import selectors
 import threading
 import time
 from collections.abc import Callable
+from contextvars import Context
 from dataclasses import dataclass, field
 
 # 本地管道事件泵允许并行登记的读端数量上限。
@@ -24,7 +25,7 @@ class NativeReadWatch:
     """观察器独占注册、注销和清理。回调只做短观察或提交原清退责任。"""
 
     readers: dict[int, Callable[[], bool]]
-    finished: Callable[[Exception | None], None]
+    finished: Callable[[Exception | None], None] | None
     observe: Callable[[], bool] | None = None
     pid: int = field(default_factory=os.getpid, init=False)
     done: threading.Event = field(default_factory=threading.Event, init=False)
@@ -54,7 +55,9 @@ class _NativeReads:
             self._selector.register(self._reader, selectors.EVENT_READ)
             self._active = set()
             self._observed = set()
-            threading.Thread(target=self._run, name="native-process-reads", daemon=True).start()
+            thread = threading.Thread(target=self._run, name="native-process-reads", daemon=True)
+            # 自由线程版 Python 默认复制调用 start() 的上下文。
+            Context().run(thread.start)
         except BaseException:
             if hasattr(self, "_selector"):
                 self._selector.close()
@@ -91,11 +94,17 @@ class _NativeReads:
             if key is not None and key.data is watch:
                 self._unregister(watch, fd)
         self._observed.discard(watch)
+        # 就绪批次或调用者可能继续持有 watch。完成后它只保留等待与停止状态。
+        watch.readers.clear()
+        watch.observe = None
+        finished, watch.finished = watch.finished, None
         try:
-            watch.finished(error)
+            if finished is not None:
+                finished(error)
         except Exception:
             _LOGGER.exception("NATIVE_READ_FINISH_FAILED")
         finally:
+            del finished
             watch.done.set()
             self._capacity.release()
 
@@ -255,14 +264,17 @@ class ProcessPipePump:
         return False
 
     def _finish(self, error):
+        capture, self.capture = self.capture, None
+        if capture is None:
+            return
         for name in self.streams:
             try:
                 if error is not None:
-                    self.capture.record_error(name, error)
+                    capture.record_error(name, error)
                 fd = self.descriptors.pop(name, None)
                 if fd is not None:
                     os.close(fd)
             except OSError as exc:
-                self.capture.record_error(name, exc)
+                capture.record_error(name, exc)
             finally:
-                self.capture.record_ended(name)
+                capture.record_ended(name)

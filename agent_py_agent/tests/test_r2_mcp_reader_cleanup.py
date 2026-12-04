@@ -61,8 +61,11 @@ def _reader_trigger(harness, mode="epipe", *, extra_fds=()):
         os.close(write_fd)
 
 
-def _run_reader(transport, write_fd):
+def _run_reader(transport, write_fd, *, mode="epipe"):
     os.write(write_fd, b"x")
+    if mode == "epipe":
+        transport.control_sender.join(timeout=7)
+        assert not transport.control_sender.is_alive()
     transport.reader.join(timeout=7)
     assert not transport.reader.is_alive()
     assert transport.binding.process.returncode is not None
@@ -112,7 +115,7 @@ def test_terminal_reader_settles_original_pipe_and_shared_route(harness, mode):
         try:
             remaining = other.start()
             _assert_routes(harness, leases=2, listeners=1)
-            assert _run_reader(transport, write_fd).confirmed
+            assert _run_reader(transport, write_fd, mode=mode).confirmed
             if mode == "eof":
                 assert transport.binding.process.returncode == 0
             assert harness.client.idle_stop_if_due(harness.client.last_used + 2, 1) is None
@@ -133,7 +136,7 @@ def test_normal_exit_with_live_descendant_retains_route_until_idle_confirmation(
         peer.close()
         probe.settimeout(7)
         harness.confirmed = False
-        assert not _run_reader(transport, write_fd).confirmed
+        assert not _run_reader(transport, write_fd, mode="survivor").confirmed
         assert transport.binding.process.returncode == 0
         probe.sendall(b"x")
         assert probe.recv(1) == b"x"  # 原进程已退出，独立后裔仍在。
@@ -187,7 +190,7 @@ def test_late_reader_notification_cannot_release_replacement_route(harness, monk
         release_original = harness.client._release_transport_egress
 
         def release(transport):
-            if threading.current_thread() is first.reader:
+            if threading.current_thread() is first.control_sender:
                 pending.set()
                 assert resume.wait(timeout=7)
             release_original(transport)
@@ -204,6 +207,8 @@ def test_late_reader_notification_cannot_release_replacement_route(harness, monk
             _assert_routes(harness, leases=1, listeners=1)
         finally:
             resume.set()
+            first.control_sender.join(timeout=7)
             first.reader.join(timeout=7)
+        assert not first.control_sender.is_alive()
         assert not first.reader.is_alive()
         _assert_routes(harness, leases=1, listeners=1)

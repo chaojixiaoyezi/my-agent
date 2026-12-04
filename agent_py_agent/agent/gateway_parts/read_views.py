@@ -82,6 +82,7 @@ class _Scope:
     last_error: str = ""
     attempts: int = 0
     seeded: bool = False
+    last_access: float = _NEVER
     requested_after: float = _NEVER
     _watch_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _wakers: set[Callable] = field(default_factory=set, repr=False, compare=False)
@@ -160,6 +161,7 @@ class ReadView:
         self._dirty: OrderedDict[str, None] = OrderedDict()
         self._exporting: set[str] = set()
         self._maintenance: OrderedDict[str, None] = OrderedDict()
+        self._maintenance_lock = threading.Lock()
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
         self._work = threading.Condition(self._lock)
@@ -188,15 +190,17 @@ class ReadView:
              wait_fresh_seconds: float = 0.0,
              first_wait_seconds: float = READ_VIEW_FIRST_WAIT_SECONDS) -> tuple[ViewSnapshot | None, dict[str, object]]:
         entry = self._scope(scope, build, stamp, owner=owner)
-        snapshot = entry.snapshot
+        snapshot = entry.snapshot if entry is not None else None
         if snapshot is None:
-            snapshot = self._kick_and_wait(entry, lambda current: current is not None,
-                                           first_wait_seconds if wait_first else 0.0)
+            if entry is not None:
+                snapshot = self._kick_and_wait(entry, lambda current: current is not None,
+                                               first_wait_seconds if wait_first else 0.0)
             if snapshot is None:
-                state = "unavailable" if entry.last_error else "initializing"
+                error = entry.last_error if entry is not None else ""
+                state = "unavailable" if error else "initializing"
                 meta = {"generation": 0, "applied_seq": 0, "published_at": 0.0, "coverage": "unknown", "state": state}
-                if entry.last_error:
-                    meta["error"] = entry.last_error
+                if error:
+                    meta["error"] = error
                 return None, meta
         required = self._writer_seq(entry.owner, reader)
         stale = self._stale(entry, snapshot)
@@ -225,10 +229,6 @@ class ReadView:
         self, scope: str, previous: ViewSnapshot | None, wake: Callable[[], None],
     ) -> Callable[[], None]:
         """通知原 scope 的较新完整快照，登记后复核以封住发布竞态。"""
-        entry = self._scopes.get(scope)
-        if entry is None:
-            return lambda: None
-
         def check(_):
             snapshot = entry.snapshot
             if (snapshot is None or snapshot.coverage != "complete" or entry.last_error
@@ -239,9 +239,21 @@ class ReadView:
             if entry.snapshot is snapshot and self._scopes.get(scope) is entry:
                 wake()
 
-        entry.subscribe_published(check)
+        entry = self._scopes.get(scope)
+        if entry is None or not self.subscribe_published(entry, check):
+            return lambda: None
         check(None)
         return lambda: entry.unsubscribe_published(check)
+
+    def subscribe_published(self, entry: _Scope, wake: Callable) -> bool:
+        """订阅与恢复轮转一起登记；已换代的条目由原读者重新读取。"""
+        # 停泊 reactor 不能等待视图锁。驱逐在同一条目锁内复核订阅再移除。
+        with entry._watch_lock:
+            if self._scopes.get(entry.key) is not entry:
+                return False
+            entry._wakers.add(wake)
+            self._arm_maintenance(entry.key)
+            return True
 
     def published_sequence(self, owner: str, reader: str) -> int:
         """写者在确认变更时整项替换元组，读端只取一次已发表的水位。"""
@@ -268,6 +280,13 @@ class ReadView:
             entry = self._scope(scope, build, stamp, owner=owner, blocking=False)
             if entry is None:
                 return None
+        elif self._lock.acquire(blocking=False):
+            try:
+                if self._scopes.get(scope) is not entry:
+                    return None
+                self._touch_locked(entry)
+            finally:
+                self._lock.release()
         snapshot = entry.snapshot
         required = max(entry.write_seq, self.published_sequence(owner, scope))
         if snapshot is None or snapshot.applied_seq < required or snapshot.built_monotonic < requested_after:
@@ -314,8 +333,10 @@ class ReadView:
     #   内联构建不导出（读路由不写盘），导出留给下一次后台刷新。
     # 函数用途: 在调用线程同步构建并发布快照。
     def publish_inline(self, scope: str, build: Callable[[], tuple[Any, str]], *,
-                       stamp: Callable[[], object] | None = None) -> ViewSnapshot:
+                       stamp: Callable[[], object] | None = None) -> ViewSnapshot | None:
         entry = self._scope(scope, build, stamp)
+        if entry is None:
+            return None
         return self._build_and_publish(entry, raise_errors=True, export=False)
 
     # LLM: 写者完成一次变更后调用；prefix 匹配的所有 scope 推进写序号（下一次读即重建）。writer 为写者身份时，
@@ -327,16 +348,20 @@ class ReadView:
             for key, entry in self._scopes.items():
                 if key.startswith(prefix):
                     entry.write_seq = self._seq
+                    self._arm_maintenance(key)
             self._record_writer_locked(owner, writer, reference)
 
-    def note_scope_write(self, scope: str, *, owner: str = '', reference: str = '') -> None:
-        """原确认写口推进单一已知范围。重复观察同一个确认不再推水位。"""
+    def note_scope_write(self, scope: str, *, owner: str = '', reference: str = '',
+                         related_scopes: tuple[str, ...] = ()) -> None:
+        """推进权威写水位并安排已登记的关联投影；确认引用只记入原 scope。"""
         with self._lock:
             if reference and reference in self._writers.get((owner, scope), (0, ()))[1]:
                 return
             self._seq += 1
-            if (entry := self._scopes.get(scope)) is not None:
-                entry.write_seq = self._seq
+            for key in (scope, *related_scopes):
+                if (entry := self._scopes.get(key)) is not None:
+                    entry.write_seq = self._seq
+                    self._arm_maintenance(key)
             self._record_writer_locked(owner, scope, reference)
 
     def _record_writer_locked(self, owner, writer, reference):
@@ -392,12 +417,13 @@ class ReadView:
         try:
             entry = self._scopes.get(scope)
             if entry is None:
-                entry = self._scopes[scope] = _Scope(scope, owner, build, stamp)
-                self._maintenance[scope] = None
-                self._evict_locked()
+                if not self._reserve_scope_locked():
+                    return None
+                write_seq = self._writers.get((owner, scope), (0, ()))[0]
+                entry = self._scopes[scope] = _Scope(scope, owner, build, stamp, write_seq=write_seq)
             else:
                 entry.build, entry.stamp = build, stamp
-                self._scopes.move_to_end(scope)
+            self._touch_locked(entry)
             seed = not entry.seeded and entry.snapshot is None
             entry.seeded = True
         finally:
@@ -406,14 +432,33 @@ class ReadView:
             self._seed_from_export(entry)
         return entry
 
-    # LLM: 只淘汰空闲 scope；刷新队列持有 scope 对象本身，被淘汰的 scope 若仍有读者在等也照常构建并通知。
-    # 函数用途: 在持视图锁时把 scope 数压回上限，按最久未读先淘汰。
-    def _evict_locked(self) -> None:
-        excess = len(self._scopes) - READ_VIEW_SCOPE_MAX_ENTRIES
-        if excess <= 0:
-            return
-        for key in [key for key, entry in self._scopes.items() if not (entry.building or entry.queued)][:excess]:
-            self._drop_scope_locked(key)
+    def _touch_locked(self, entry: _Scope) -> None:
+        entry.last_access = time.monotonic()
+        self._scopes.move_to_end(entry.key)
+        self._arm_maintenance(entry.key)
+
+    def _arm_maintenance(self, key: str) -> None:
+        with self._maintenance_lock:
+            self._maintenance[key] = None
+
+    def _disarm_maintenance(self, key: str) -> None:
+        with self._maintenance_lock:
+            self._maintenance.pop(key, None)
+
+    def _can_retire_locked(self, entry: _Scope) -> bool:
+        """调用方同时持有视图锁和条目的订阅锁。"""
+        snapshot = entry.snapshot
+        return (not (entry.building or entry.queued)
+                and (snapshot.applied_seq if snapshot is not None else 0) >= entry.write_seq
+                and not entry._wakers)
+
+    def _reserve_scope_locked(self) -> bool:
+        if len(self._scopes) < READ_VIEW_SCOPE_MAX_ENTRIES:
+            return True
+        for entry in self._scopes.values():
+            if self._try_drop_scope_locked(entry):
+                return True
+        return False
 
     def _enqueue_locked(self, owner: str, item: _Scope | _CurrentRead, *, background: bool = False) -> None:
         queue = self._queue.get(owner)
@@ -429,6 +474,14 @@ class ReadView:
         try:
             if self._scopes.get(entry.key) is not entry:
                 return False
+            if background:
+                # stamp 检查在锁外执行。入队前再核对读取、订阅和写水位。
+                with entry._watch_lock:
+                    if self._idle_locked(entry, time.monotonic()):
+                        self._disarm_maintenance(entry.key)
+                        return False
+            else:
+                self._touch_locked(entry)
             if build is not None:
                 entry.build = build
             entry.requested_after = max(entry.requested_after, requested_after)
@@ -541,7 +594,6 @@ class ReadView:
                                     entry.queued = True
                                     self._enqueue_locked(entry.owner, entry, background=False)
                                     self._work.notify()
-                                self._evict_locked()
                 finally:
                     entry = None
                     with self._work:
@@ -605,14 +657,12 @@ class ReadView:
         old_size = len(entry.snapshot.encoded) if entry.snapshot is not None else 0
         delta = size - old_size
         for owner_only, limit in ((True, READ_VIEW_OWNER_MAX_BYTES), (False, READ_VIEW_MAX_BYTES)):
-            for key, candidate in tuple(self._scopes.items()):
+            for candidate in tuple(self._scopes.values()):
                 used = self._owner_bytes.get(entry.owner, 0) if owner_only else self._total_bytes
                 if used + delta <= limit:
                     break
-                if candidate is entry or candidate.building or candidate.queued:
-                    continue
-                if not owner_only or candidate.owner == entry.owner:
-                    self._drop_scope_locked(key)
+                if candidate is not entry and (not owner_only or candidate.owner == entry.owner):
+                    self._try_drop_scope_locked(candidate)
             used = self._owner_bytes.get(entry.owner, 0) if owner_only else self._total_bytes
             if used + delta > limit:
                 return False
@@ -627,21 +677,38 @@ class ReadView:
         else:
             self._owner_bytes.pop(owner, None)
 
-    def _drop_scope_locked(self, key: str) -> None:
-        entry = self._scopes.pop(key)
-        self._dirty.pop(key, None)
-        self._maintenance.pop(key, None)
-        if entry.snapshot is not None:
-            self._account_locked(entry.owner, -len(entry.snapshot.encoded))
+    def _try_drop_scope_locked(self, entry: _Scope) -> bool:
+        key = entry.key
+        if key in self._dirty or key in self._exporting:
+            return False
+        with entry._watch_lock:
+            if not self._can_retire_locked(entry):
+                return False
+            del self._scopes[key]
+            self._disarm_maintenance(key)
+            if entry.snapshot is not None:
+                self._account_locked(entry.owner, -len(entry.snapshot.encoded))
+            return True
+
+    def _idle_locked(self, entry: _Scope, now: float) -> bool:
+        return now - entry.last_access >= READ_VIEW_IDLE_WAKE_SECONDS and self._can_retire_locked(entry)
 
     def maintain(self, *, limit: int) -> None:
         """时钟维护单独推进已登记范围和持久导出。"""
         with self._lock:
             due, exports = [], []
-            for _ in range(min(limit, len(self._maintenance))):
-                key, _ = self._maintenance.popitem(last=False)
-                self._maintenance[key] = None
-                due.append(self._scopes[key])
+            now = time.monotonic()
+            with self._maintenance_lock:
+                keys = [self._maintenance.popitem(last=False)[0] for _ in range(min(limit, len(self._maintenance)))]
+            for key in keys:
+                entry = self._scopes[key]
+                with entry._watch_lock:
+                    if self._idle_locked(entry, now):
+                        self._disarm_maintenance(key)
+                        continue
+                    self._arm_maintenance(key)
+                if not (entry.building or entry.queued):
+                    due.append(entry)
             for _ in range(min(limit, len(self._dirty))):
                 key, _ = self._dirty.popitem(last=False)
                 snapshot = self._scopes[key].snapshot
@@ -651,7 +718,8 @@ class ReadView:
                     exports.append((key, snapshot))
                     self._exporting.add(key)
         for entry in due:
-            if entry.snapshot is None or self._stale(entry, entry.snapshot):
+            snapshot = entry.snapshot
+            if snapshot is None or self._stale(entry, snapshot):
                 self._kick(entry, background=True)
         for key, snapshot in exports:
             completed = False

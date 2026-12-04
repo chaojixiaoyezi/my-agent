@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1987,
+  "count": 1988,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8514,6 +8514,14 @@
       "unit": "个",
       "category": "其它",
       "description": "进程内 SQLite 空闲连接缓存的默认容量下界。"
+    },
+    {
+      "name": "SQLITE_CHECKOUT_RETIREMENT_SLICE_MS",
+      "file": "agent_py_agent/agent/io/sqlite_pool.py",
+      "value": 75,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "借用触发的后台清退片的墙钟预算（毫秒），常规维护仍使用已配置的留存分片预算。"
     },
     {
       "name": "SQLITE_CONNECTIONS_PER_DB_COUNT",
