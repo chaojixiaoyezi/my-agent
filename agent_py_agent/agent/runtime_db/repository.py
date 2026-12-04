@@ -90,7 +90,7 @@ from ..conversation.business_contracts import BusinessExecutionContext, HostPare
 from ..scheduler.repository import (
     _process_state as _proc_state,
 )
-from .delivery_operations import RuntimeDeliveryMixin
+from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
 from .host_commands import (
     HostCommandBinding,
@@ -124,6 +124,7 @@ from .operations import (
     RuntimeOperationsMixin,
     RuntimeRecoveryRequiredError,
     RuntimeStopFenced,
+    _unknown_operation_outcome,
     exec_lock_scope,
     holder_is_alive,
     require_unfenced_attempt,
@@ -346,18 +347,6 @@ def _json_object(value: object) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
-
-
-def _unknown_operation_outcome(outcome_json: str | bytes | None, reason: str) -> str:
-    # 保留原 holder/lease/resource_scopes，只追加结构化原因，避免丢掉副作用追踪锚点。
-    try:
-        loaded = json.loads(outcome_json)
-    except (TypeError, json.JSONDecodeError):
-        loaded = {}
-    payload = dict(loaded) if isinstance(loaded, dict) else {}
-    payload["reason"] = reason
-    payload["unknown_reason"] = reason
-    return json.dumps(payload, ensure_ascii=False)
 
 
 def _mark_unsettled_attempt_operations_unknown(
@@ -4786,21 +4775,6 @@ class RuntimeRepository(
                 (key, str(rows[-1]["seq"] if rows else 0)),
             )
         return [conn_row_to_event(row) for row in rows]
-
-
-# LLM: RuntimeDB 事件投影保留 seq 和准确执行身份并解析 payload JSON；要求非空合法行，损坏应传播而不伪造空事件。
-# 函数用途: 将事件数据库行转换为供调用方读取的字典，不修改原账。
-def conn_row_to_event(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        "seq": row["seq"],
-        "event_id": row["event_id"],
-        "event_type": row["event_type"],
-        "attempt_id": row["attempt_id"],
-        "agent_run_id": row["agent_run_id"],
-        "task_run_id": row["task_run_id"],
-        "payload": json.loads(row["payload_json"] or "{}"),
-        "created_at": row["created_at"],
-    }
 
 
 # LLM: 白名单投影只在数据层做一次：字段缺失保持 None（由展示层兜底），绝不把 payload 原文（含 message）交给调用方；

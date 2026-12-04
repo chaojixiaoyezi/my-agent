@@ -30,6 +30,7 @@ from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lin
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS, open_budgeted_sqlite
 from ..local_storage.cold_segment_engine import (
     scan_segments,
     scan_tree_step,
@@ -747,9 +748,23 @@ def _database(root, name=_INDEX, *, write=False, timeout=5.0):
     deadline = _SLICE_END.get()
     if deadline is not None:
         timeout = min(timeout, max(0, deadline - time.monotonic()))
-    with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
+
+    def verify_identity():
         if _regular_identity(path, require_owner=True) != identity:
             raise OSError('COMPACT_EVIDENCE_DB_CHANGED：数据库在打开期间被更换，重新核实')
+
+    def before_connect():
+        # 准入可能等待，交给 SQLite 前重新核对侧车及原库身份。
+        _verify_sidefiles(path, transient_unlinked=True)
+        verify_identity()
+
+    with closing(open_budgeted_sqlite(path, uri, uri=True, timeout=timeout, isolation_level=None,
+                                     before_connect=before_connect)) as db:
+        verify_identity()
+        if deadline is not None and timeout:
+            # 连接准入已用掉的时间不能再留给 SQLite 锁等待。
+            remaining_ms = int(min(timeout, max(0, deadline - time.monotonic())) * 1000)
+            db.execute(f'PRAGMA busy_timeout={remaining_ms}')
         db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
         if write:
             journal = db.execute('PRAGMA journal_mode').fetchone()[0]
@@ -1302,7 +1317,7 @@ class _NativeGraph(ImmutableNodeStore):
                     identity = _regular_identity(self.path, require_owner=True)
                     _verify_sidefiles(self.path, transient_unlinked=True)
                     uri = self.path.absolute().as_uri() + '?mode=rw'
-                    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
+                    with closing(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)) as conn, conn:
                         if identity is None or _regular_identity(self.path, require_owner=True) != identity:
                             raise OSError('COMPACT_EVIDENCE_OLD_DB_CHANGED：旧节点库已换代，下片重验')
                         conn.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
@@ -1317,6 +1332,8 @@ class _NativeGraph(ImmutableNodeStore):
                             conn.execute("INSERT OR IGNORE INTO files(namespace,name,touched) VALUES('payload',?,?)",
                                          (parts[-1], now))
         except RuntimeDatabaseDeferred as exc:
+            if exc.reason in SQLITE_READ_CAPACITY_REASONS:
+                raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_OLD_DB_CAPACITY：连接额度暂不足，下片重试') from exc
             raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_OLD_DB_BUSY：旧节点库正在换代，下片重试') from exc
 
     def _require_node(self, conn, name):

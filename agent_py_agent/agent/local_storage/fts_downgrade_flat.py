@@ -25,6 +25,7 @@ from ..contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
 )
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files
 from .maintenance import (
     _FTS_SYNC_SINGLE_MAX_BYTES,
@@ -375,8 +376,8 @@ def prepare_fts_1117_flat_step(store, source_db, fingerprint, *, expected_job_id
             raise ValueError("FTS_FLAT_TARGET_IDENTITY: source and target must be distinct files")
         limit = STORAGE_LANE_SLICE_BYTES
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-        with _fts_downgrade_gate(store), closing(sqlite3.connect(
-            source.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0,
+        with _fts_downgrade_gate(store), closing(open_budgeted_sqlite(
+            source, source.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0,
         )) as original:
             original.row_factory = sqlite3.Row
             with store._connection() as conn:

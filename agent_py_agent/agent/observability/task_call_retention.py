@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
 )
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
 from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_DOCUMENT_BYTES,
@@ -431,6 +432,7 @@ SEGMENT_BYTES = 50 * 1024 * 1024
 # 未显式传入部署策略的调用沿用七天旧文件回滚冷静期。
 GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
+_PACK_INDEX = (*PARTS, 'task_calls.sqlite3')
 _HEAD_PROGRESS = 'task_head_progress:'
 _PENDING_PUBLICATION = 'native_sparse_round_publication'
 _PUBLICATION_PREFIX = b'{"published":'
@@ -574,7 +576,7 @@ def _check_missing_pack_index(owner):
 
 @contextmanager
 def _pack_db(owner, *, write=False, timeout=1.0):
-    path = owner.joinpath(*PARTS, 'task_calls.sqlite3')
+    path = owner.joinpath(*_PACK_INDEX)
     if not write and not os.path.lexists(path):
         _check_missing_pack_index(owner)
         yield None
@@ -2483,7 +2485,8 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError('TASK_PACK_INVALID_SINCE')
     result = dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
-    with closing(sqlite3.connect('')) as db:
+    # 展开继续使用 SQLite 匿名临时库，并按原 owner 段索引登记连接容量。
+    with closing(open_budgeted_sqlite(owner.joinpath(*_PACK_INDEX), '')) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')

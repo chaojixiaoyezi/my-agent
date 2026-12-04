@@ -34,6 +34,7 @@ from ..io.readonly_sqlite import (
     _verify_sidefiles,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import ensure_private_sqlite_birth
 from ..local_storage.cold_segment_engine import (
     encode_json_frame,
@@ -444,10 +445,20 @@ def _index(home, *, write=False):
         if identity is None:
             raise FileNotFoundError(path)
         mode = "rw" if write else "ro"
-        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as db:
+        def verify_identity():
             verify()
             if _regular_identity(path, require_owner=True) != identity:
                 raise OSError("工具结果索引已被替换")
+
+        def before_connect():
+            # 容量等待期间目录或辅助文件可能变化，实际打开前按原身份再核验。
+            verify_identity()
+            _verify_sidefiles(path, transient_unlinked=True)
+
+        with closing(open_budgeted_sqlite(
+            path, path.as_uri() + "?mode=" + mode, uri=True, timeout=1, before_connect=before_connect,
+        )) as db:
+            verify_identity()
             db.row_factory = sqlite3.Row
             if write:
                 db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
