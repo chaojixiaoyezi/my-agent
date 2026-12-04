@@ -364,3 +364,89 @@ def test_native_supplement_with_changed_row_never_restores_earlier_primary_row(t
                   supplement_relative_path=supplement["relative_path"], supplement_sha256=supplement["sha256"])
     assert result["error_code"] == "ARCHIVE_RESTORE_SUPPLEMENT_CONFLICT"
     assert _operations(repo) == []
+
+
+@pytest.mark.parametrize(("same_segment", "changed"), [(True, False), (False, False), (True, True)],
+                         ids=["same-segment", "two-supplements", "same-segment-conflict"])
+def test_native_late_blob_publications_restore_all_original_rows(tmp_path, monkeypatch, same_segment, changed):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    (tmp_path / "retention.json").write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
+    chain = repo.record_run_creation(owner_id="owner", run_id="backfill")
+    count = 2 if same_segment else 3
+    bodies = [{"output": f"结果 {i}" * 20000} for i in range(count - 1)]
+    blobs = [externalize_tool_result(body, min_chars=1) for body in bodies]
+    with repo.transaction() as conn:
+        conn.execute("UPDATE agent_runs SET status='done'")
+        conn.execute("UPDATE agent_attempts SET status='done', ended_at=2")
+        for i in range(count):
+            outcome = {"schema": "managed_operation.v1", "result": blobs[i][0] if i < len(blobs) else {"output": "inline"}}
+            conn.execute(
+                "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+                "tool_operation_generation,operation_type,status,created_at,settled_at,updated_at,outcome_json) "
+                "VALUES(?,?,?,1,?,'fixture','SUCCEEDED',1,2,2,?)",
+                (f"op-{i}", chain["agent_run_id"], chain["attempt_id"], i + 1, json.dumps(outcome)),
+            )
+            if i < len(blobs):
+                commit_tool_result_blob(conn, tmp_path, f"op-{i}", blobs[i][1], shard_locked=True)
+
+    monkeypatch.setattr(storage_migration, "DOMAIN_ORDER", ("runtime",))
+    budget = {"max_bytes": 2 << 20, "slice_seconds": 5, "cpu_budget": 1, "cold_segment_period": "week"}
+    first = storage_migration.run_storage_migration_slice(tmp_path, max_rows=1 if same_segment else 20, **budget)
+    assert first["error"] is None and first["complete"] is not same_segment
+
+    if changed:
+        with repo.transaction() as conn:
+            conn.execute("UPDATE tool_operations SET updated_at=3 WHERE operation_id='op-0'")
+    for index, (_, blob) in enumerate(blobs):
+        write_tool_result_blob(tmp_path, blob)
+        expected = 1 if same_segment else index + 2
+        for _ in range(6):
+            receipt = storage_migration.run_storage_migration_slice(tmp_path, max_rows=20, **budget)
+            assert receipt.get("error") is None
+            view = runtime_archive.load_runtime_archive_view(tmp_path)
+            if view is not None and len(view.segments) == expected:
+                break
+        else:
+            pytest.fail("原生补封器未发布本轮正文")
+
+    primary = view.segments[0]
+    if same_segment:
+        raw_lines = [json.loads(line) for line in (tmp_path / primary["relative_path"]).read_bytes().splitlines()]
+        assert [row["source_offset"] for row in raw_lines] == [1, 2, 1]
+        assert raw_lines[0]["result_blob"]["missing"] is True and "text" in raw_lines[2]["result_blob"]
+        assert (raw_lines[0]["payload"] == raw_lines[2]["payload"]) is not changed
+    else:
+        assert [segment["rows"] for segment in view.segments] == [3, 1, 1]
+
+    with repo.transaction() as conn:
+        conn.execute(
+            "INSERT INTO tool_operation_tombstones SELECT operation_id,agent_run_id,attempt_id,"
+            "tool_operation_generation,status,?,settled_at,? FROM tool_operations",
+            (tool_operation_request_fingerprint("fixture", "", "", "", ""), time.time()),
+        )
+        conn.execute("DELETE FROM tool_operation_result_blobs")
+        conn.execute("DELETE FROM tool_operations")
+    for _, blob in blobs:
+        (tmp_path / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json").unlink()
+
+    supplements = tuple((segment["relative_path"], segment["sha256"]) for segment in view.segments[1:])
+    if supplements:
+        refused = _run(repo, primary, apply=True, supplements=supplements[:1])
+        assert refused["error_code"] == "ARCHIVE_RESTORE_SUPPLEMENT_INCOMPLETE"
+        assert _operations(repo) == []
+    physical_rows = sum(segment["rows"] for segment in view.segments)
+    refused = _run(repo, primary, apply=True, supplements=supplements, max_rows=physical_rows - 1)
+    assert refused["error_code"] == "ARCHIVE_RESTORE_SEGMENT_OVER_BUDGET"
+    assert _operations(repo) == []
+
+    restored = _run(repo, primary, apply=True, supplements=supplements, max_rows=physical_rows)
+    if changed:
+        assert restored["error_code"] == "ARCHIVE_RESTORE_DUPLICATE_ROWID"
+        assert _operations(repo) == []
+        return
+    assert restored["state"] == "segment_restored" and restored["missing_rows"] == count, restored
+    operations = _operations(repo)
+    assert [(rowid, op) for rowid, op, _ in operations] == [(i + 1, f"op-{i}") for i in range(count)]
+    assert [json.loads(row[2])["result"] for row in operations[:-1]] == bodies
+    if supplements:
+        assert restored["supplement_rows_used"] == 2
