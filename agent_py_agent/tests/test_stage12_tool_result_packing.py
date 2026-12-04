@@ -1,0 +1,235 @@
+"""两种 owner 布局下的段写入、可逆迁移、故障边界及并发引用回收。"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from agent_py_agent.agent.runtime_db import runtime_archive as archive
+from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+from agent_py_agent.agent.runtime_db import tool_result_segments as segments
+
+DAY = 86400
+COUNT = 512
+
+
+@pytest.fixture(params=["owners/local/main", "owners/providers/feishu/users/packing-test"])
+def home(tmp_path, request):
+    root = tmp_path / request.param
+    root.mkdir(parents=True)
+    return root
+
+
+def body(i):
+    result = {"output": f"{i}-" + "段正文" * 1600, "result_envelope": {"i": i}}
+    receipt, blob = blobs.externalize_tool_result(result)
+    assert blob
+    return result, receipt, blob
+
+
+def legacy_path(home, blob):
+    return home.joinpath(*segments.legacy_parts(blob.digest))
+
+
+def legacy_batch():
+    # 刻意让一个分片跨过 4 KiB dirent 页，以捕获边遍历边删除导致的漏项。
+    items = [body(i) for i in range(COUNT - 100)]
+    prefix = b'{"output":"' + b'x' * 6000 + b'","result_envelope":{"i":'
+    common = hashlib.sha256(prefix)
+    index = 0
+    while len(items) < COUNT:
+        digest = common.copy()
+        suffix = str(index).encode() + b"}}"
+        digest.update(suffix)
+        if digest.digest()[0] == 0xab:
+            result = json.loads(prefix + suffix)
+            receipt, blob = blobs.externalize_tool_result(result)
+            assert blob.digest == digest.hexdigest()
+            items.append((result, receipt, blob))
+        index += 1
+    return items
+
+
+def cycle(home, now, grace):
+    totals = dict(packed=0, unlinked=0, skipped=0)
+    for _ in range(4000):
+        facts = blobs.compact_legacy_tool_result_blobs_slice(
+            home, max_entries=31, unlink_grace_seconds=grace, now=now)
+        assert facts["scanned"] <= 31
+        for key in totals:
+            totals[key] += facts[key]
+        if facts["complete"]:
+            return totals
+    pytest.fail("迁移游标未完成一轮")
+
+
+@pytest.mark.parametrize("grace", [7 * DAY, 0])
+def test_new_legacy_grace_and_reversible_unpack(home, grace):
+    instant = time.time()
+    old = legacy_batch()
+    new = [body(i + COUNT) for i in range(COUNT)]
+    root = blobs.tool_result_blob_root(home)
+    with ThreadPoolExecutor(max_workers=4) as writers:
+        list(writers.map(lambda item: blobs.write_tool_result_blob(home, item[2]), new))
+    files = [p for p in root.rglob("*") if p.is_file()]
+    assert len(files) <= 5 and len(new) / len(files) > 100
+    assert {p.parent for p in files} == {root / "segments"}
+    for _, _, blob in old:
+        path = legacy_path(home, blob)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_bytes(blob.data)
+    bad, busy = body(-1)[2], body(-2)[2]
+    for blob, data in ((bad, b"damaged"), (busy, busy.data)):
+        path = legacy_path(home, blob)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_bytes(data)
+    with legacy_path(home, busy).open("rb") as active:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(active.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            segments.fcntl.flock(active, segments.fcntl.LOCK_EX)
+        first = cycle(home, instant - 8 * DAY, 7 * DAY)
+        assert first["packed"] == COUNT and first["unlinked"] == 0
+        assert all(segments.read_packed(home, blob.digest) == blob.data for _, _, blob in old)
+        assert all(legacy_path(home, blob).read_bytes() == blob.data for _, _, blob in old)
+        assert cycle(home, instant - DAY - 1, 7 * DAY)["unlinked"] == 0
+        if grace:
+            assert cycle(home, instant - DAY, 7 * DAY)["unlinked"] == COUNT
+        else:
+            assert cycle(home, instant - DAY - 1, 0)["unlinked"] == COUNT
+        assert all(not legacy_path(home, blob).exists() for _, _, blob in old)
+        assert legacy_path(home, bad).read_bytes() == b"damaged"
+        assert legacy_path(home, busy).read_bytes() == busy.data
+        assert all(blobs.rehydrate_tool_result(receipt, home) == result for result, receipt, _ in old + new)
+
+    # 仅凭自描述段、无索引，在指定时间窗内独立展开，再展开全部并核验幂等。
+    (root / "segments" / "index.sqlite3").unlink()
+    assert blobs.unpack_segments_to_legacy(home, since_ts=instant)["restored"] == COUNT
+    assert not any(legacy_path(home, blob).exists() for _, _, blob in old)
+    assert blobs.unpack_segments_to_legacy(home)["restored"] == COUNT
+    again = blobs.unpack_segments_to_legacy(home)
+    assert again == dict(existing=2 * COUNT, restored=0, skipped=0, conflicts=0)
+    assert all(legacy_path(home, blob).read_bytes() == blob.data for _, _, blob in new + old)
+
+
+def test_rotation_dedup_fallback_and_damaged_segment(home):
+    result, receipt, good = body(1)
+    other = body(2)[2]
+    for blob in (good, other, good):
+        blobs.write_tool_result_blob(home, blob, period="week", max_bytes=len(blob.data) * 2)
+    directory = blobs.tool_result_blob_root(home) / "segments"
+    assert len(list(directory.glob("week-*.pack"))) == 2
+    with closing(sqlite3.connect(directory / "index.sqlite3")) as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 2
+        name, offset = db.execute("SELECT segment,offset FROM blobs WHERE sha256=?", (good.digest,)).fetchone()
+    path = legacy_path(home, good)
+    path.parent.mkdir()
+    path.write_bytes(good.data)
+    with (directory / name).open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(b"!")
+    assert blobs.rehydrate_tool_result(receipt, home) == result
+    assert archive._blob_record(home, good.ref)["text"].encode() == good.data
+    path.unlink()
+    with pytest.raises(archive._BodyUnavailable):
+        archive._blob_record(home, good.ref)
+    assert blobs.unpack_segments_to_legacy(home)["skipped"] == 1
+    assert not path.exists()
+    assert legacy_path(home, other).read_bytes() == other.data
+
+
+def test_sweep_stops_at_live_refs_and_concurrent_reuse(home):
+    one, two, three = (body(i)[2] for i in range(3))
+    for blob in (one, two, three):
+        blobs.write_tool_result_blob(home, blob)
+    directory = blobs.tool_result_blob_root(home) / "segments"
+    then = time.time() + 2 * DAY
+    with closing(sqlite3.connect(home / "runtime.db")) as runtime:
+        runtime.executescript("""
+            CREATE TABLE tool_operation_result_blobs(operation_id TEXT PRIMARY KEY,blob_ref TEXT,bytes INTEGER);
+            CREATE TABLE tool_operation_result_blob_orphans(blob_ref TEXT PRIMARY KEY,orphaned_at REAL);
+        """)
+        runtime.execute("INSERT INTO tool_operation_result_blobs VALUES('live',?,?)", (two.ref, len(two.data)))
+        runtime.commit()
+
+        def sweep(at, size=1):
+            return blobs.sweep_tool_result_blobs(runtime, home, cursor=0, now=at, max_files=size)
+
+        for _ in range(6):
+            sweep(then)
+        assert all(segments.read_packed(home, blob.digest) == blob.data for blob in (one, two, three))
+        with runtime:
+            runtime.execute("DELETE FROM tool_operation_result_blobs")
+        after = then + 2 * DAY
+        sweep(after)
+        blobs.write_tool_result_blob(home, one)
+        with runtime:
+            runtime.execute("INSERT INTO tool_operation_result_blobs VALUES('reuse',?,?)", (one.ref, len(one.data)))
+        for _ in range(6):
+            sweep(after)
+        assert segments.read_packed(home, one.digest) == one.data
+        runtime.execute("DELETE FROM tool_operation_result_blobs")
+        runtime.commit()
+        released = sum(sweep(after + 2 * DAY)[4] for _ in range(6))
+        assert released >= sum(len(blob.data) for blob in (one, two, three))
+        assert not list(directory.glob("*.pack"))
+        assert not (directory.parent / ".locks").exists()
+
+
+def test_unpublished_tail_and_unsafe_entries_survive(home):
+    _, _, first = body(11)
+    _, _, second = body(12)
+    blobs.write_tool_result_blob(home, first)
+    root = blobs.tool_result_blob_root(home)
+    (initial,) = (root / "segments").glob("*.pack")
+    with initial.open("ab") as stream:
+        stream.write(b'{"partial"')
+    blobs.write_tool_result_blob(home, second)
+    assert len(list((root / "segments").glob("*.pack"))) == 2
+    path = legacy_path(home, first)
+    path.parent.mkdir()
+    target = home / "outside"
+    target.write_bytes(first.data)
+    path.symlink_to(target)
+    hard = legacy_path(home, second)
+    hard.parent.mkdir(exist_ok=True)
+    os.link(target, hard)
+    assert cycle(home, time.time(), 0)["skipped"] >= 2
+    assert path.is_symlink() and hard.stat().st_nlink == 2
+    assert blobs.unpack_segments_to_legacy(home)["skipped"] == 3
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == first.digest
+
+
+def test_existing_segment_starts_legacy_grace_at_discovery_and_survives_sweep(home):
+    _, _, blob = body(19)
+    blobs.write_tool_result_blob(home, blob)
+    path = legacy_path(home, blob)
+    path.parent.mkdir()
+    path.write_bytes(blob.data)
+    old = time.time() - 20 * DAY
+    os.utime(path, (old, old))
+    start = time.time() + 10 * DAY
+    with closing(sqlite3.connect(home / "runtime.db")) as runtime:
+        runtime.executescript("""
+            CREATE TABLE tool_operation_result_blobs(operation_id TEXT PRIMARY KEY,blob_ref TEXT,bytes INTEGER);
+            CREATE TABLE tool_operation_result_blob_orphans(blob_ref TEXT PRIMARY KEY,orphaned_at REAL);
+        """)
+        runtime.execute("INSERT INTO tool_operation_result_blob_orphans VALUES(?,?)", (blob.ref, old))
+        runtime.commit()
+        shard = int(blob.digest[:2], 16)
+        blobs.sweep_tool_result_blobs(runtime, home, cursor=shard, max_files=16, now=start)
+        assert path.read_bytes() == blob.data
+        assert cycle(home, start, 7 * DAY)["unlinked"] == 0
+        for _ in range(3):
+            blobs.sweep_tool_result_blobs(runtime, home, cursor=int(blob.digest[:2], 16), max_files=16,
+                                         now=start + 6 * DAY)
+        assert path.read_bytes() == blob.data and segments.read_packed(home, blob.digest) == blob.data
+        blobs.sweep_tool_result_blobs(runtime, home, cursor=shard, max_files=16, now=start + 7 * DAY)
+    assert not path.exists() and segments.read_packed(home, blob.digest) == blob.data

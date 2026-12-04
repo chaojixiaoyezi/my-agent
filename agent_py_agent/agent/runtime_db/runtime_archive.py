@@ -36,11 +36,15 @@ from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..settings.defaults import default_config_int
 from .operations import OP_CANCELLED, OP_FAILED, OP_SUCCEEDED
 from .schema import runtime_db_identity, runtime_db_path
+from .tool_result_blobs import (
+    ToolResultBodyCorrupt,
+    read_tool_result_body,
+    tool_result_body_present,
+)
 
 # 清单（主控单写）与冷档段目录，均相对 owner 根；段目录下一级是 YYYY-MM。
 _MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
 _ARCHIVE_PARTS = ("data", "runtime", "archive")
-_BLOB_PARTS = ("data", "tool_operation_results")
 # 主控清单的结构版本（与 storage_migration.MANIFEST_SCHEMA 一致）；版本不符一律按“无已校验覆盖”处理。
 _MANIFEST_SCHEMA = "storage_migration.v1"
 _COLUMNS = ("operation_id", "agent_run_id", "attempt_id", "attempt_generation", "tool_operation_generation",
@@ -249,12 +253,7 @@ def _blob_file_exists(owner_root: Path, ref: object) -> bool:
     digest = ref[7:] if isinstance(ref, str) and ref.startswith("sha256:") else ""
     if not _HEX64.fullmatch(digest):
         return False
-    target = Path(owner_root).joinpath(*_BLOB_PARTS, digest[:2], digest + ".json")
-    try:
-        info = os.lstat(target)
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode)
+    return tool_result_body_present(Path(owner_root), digest)
 
 
 # 函数用途: 判断待补封外置正文集合里是否已有至少一个正文文件恢复到磁盘。
@@ -270,15 +269,15 @@ def _blob_record_with_status(owner_root: Path, ref: str) -> tuple[dict, bool]:
     if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
         raise _BodyUnavailable("invalid_reference")
     try:
-        data = read_bytes_beneath(owner_root, (*_BLOB_PARTS, digest[:2], digest + ".json"))
+        data = read_tool_result_body(owner_root, digest)
     except FileNotFoundError:
         data = None
+    except ToolResultBodyCorrupt as exc:
+        raise _BodyUnavailable(f"digest_mismatch:{exc}") from exc
     except OSError as exc:
         raise _BodyUnavailable(f"unreadable:{type(exc).__name__}:{exc.errno}") from exc
     if data is None:
         return {"ref": ref, "missing": True}, True
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise _BodyUnavailable("digest_mismatch")
     try:
         return {"ref": ref, "text": data.decode("utf-8")}, False
     except UnicodeDecodeError:

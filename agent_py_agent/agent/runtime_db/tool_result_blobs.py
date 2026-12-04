@@ -1,35 +1,35 @@
-# LLM: S2-5：tool_operations 结果里的大字段（output、result_envelope、redacted_input）超过阈值时外置成不可变 blob。
-#   blob 按内容 sha256 命名，写入并 fsync 之后，结算事务才提交只带回执（引用、长度、摘录）的小结果，并在同一事务登记
-#   引用行（tool_operation_result_blobs）；复用/补写（write_tool_result_blob、locked_tool_result_blob_commit）与清扫删除
-#   （sweep_tool_result_blobs）通过同一按分片跨进程锁（_blob_shard_lock）串行化，清扫目录扫描与文件删除不持 runtime.db
-#   BEGIN IMMEDIATE 写锁。所有同时触及两层锁的路径严格遵循单一锁序（分片文件锁 _blob_shard_lock -> 短 SQLite 写事务），
-#   结算先持分片锁确认/补写正文再开启短写事务；清扫持分片锁期间只执行只读 SELECT 复查引用与 lstat/unlink，释放分片锁后
-#   再开短写事务更新孤儿队列。
-# 模块用途: 外置、写入、还原与清扫工具操作结果 blob。
+"""外置、还原与清扫工具操作结果。段写入和结算使用段锁，旧散文件维护使用分片锁。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
+import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common.directory_lock import locked_private_directory
-from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from ..common.nofollow_fs import read_bytes_beneath
 from ..settings.defaults import default_config_int
+from . import tool_result_segments as segments
 from .schema import ensure_tool_result_blob_schema_generation
+from .tool_result_segments import (
+    compact_legacy_tool_result_blobs_slice as compact_legacy_tool_result_blobs_slice,
+)
+from .tool_result_segments import (
+    unpack_segments_to_legacy as unpack_segments_to_legacy,
+)
 
 TOOL_RESULT_BLOB_SCHEMA = "tool_result_blob.v1"
 # 回执里保留的 output 开头字符数：只给 blob 读不到时的占位和排障用，不参与还原。
 TOOL_RESULT_PREVIEW_CHARS = 1_000
 # 写入或复用 blob 之后这么久内，没有引用也不清扫：覆盖“blob 已写、结算尚未提交”的窗口与时钟抖动。
 TOOL_RESULT_BLOB_GRACE_SECONDS = 24 * 60 * 60
-_DIRECTORY = ("data", "tool_operation_results")
+_DIRECTORY = segments.ROOT
 _FIELDS = ("output", "result_envelope", "redacted_input")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -51,12 +51,12 @@ def tool_result_blob_root(owner_home: str | Path) -> Path:
 
 
 def _parts(digest: str) -> tuple[str, ...]:
-    return (*_DIRECTORY, digest[:2], digest + ".json")
+    return segments.legacy_parts(digest)
 
 
 def _blob_shard_lock(owner_home: Path, shard: str):
     """同一分片（256 桶）共用一把跨进程文件锁；与写事务共用时严格遵守 分片锁 -> SQLite 写锁，绝不反向。"""
-    return locked_private_directory(owner_home, lock_name=f"{shard}.lock", relative_parts=(*_DIRECTORY, ".locks"))
+    return segments.legacy_lock(owner_home, shard)
 
 
 def _placeholder(key: str) -> Any:
@@ -95,59 +95,22 @@ def externalize_tool_result(result: Any, *, min_chars: int | None = None) -> tup
     return slim, blob
 
 
-def _blob_matches(owner_home: Path, blob: ToolResultBlob) -> bool:
-    try:
-        data = read_bytes_beneath(owner_home, _parts(blob.digest))
-    except OSError:
-        return False
-    return data is not None and len(data) == len(blob.data) and hashlib.sha256(data).hexdigest() == blob.digest
-
-
-# LLM: 同内容已在且校验相符时只续宽限期（mtime），不重写；否则私有原子写并刷文件与父目录。调用方在结算写事务之外调用，
-#   经分片跨进程锁与清扫的 lstat/unlink 互斥。
-# 函数用途: 写入（或复用）一份外置正文，返回时它已落盘。
-def write_tool_result_blob(owner_home: str | Path, blob: ToolResultBlob) -> None:
+def write_tool_result_blob(owner_home: str | Path, blob: ToolResultBlob, *, period: str = "day",
+                           max_bytes: int = segments.MAX_BYTES) -> None:
     home = Path(owner_home)
-    with _blob_shard_lock(home, blob.digest[:2]):
-        if _blob_matches(home, blob):
-            try:
-                os.utime(home.joinpath(*_parts(blob.digest)))
-                return
-            except FileNotFoundError:
-                pass
-        write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
+    with segments.segment_lock(home):
+        segments.store_under_segment_lock(home, blob.digest, blob.data, period=period, max_bytes=max_bytes)
 
 
-def _ensure_tool_result_blob_present(home: Path, blob: ToolResultBlob) -> None:
-    """在已持有 _blob_shard_lock 的前提下确认正文仍在盘并续期（缺失或长度不符则补写）。"""
-    blob_path = home.joinpath(*_parts(blob.digest))
-    try:
-        present = os.stat(blob_path).st_size == len(blob.data)
-    except FileNotFoundError:
-        present = False
-    if present:
-        try:
-            os.utime(blob_path)
-        except OSError:
-            pass
-    else:
-        write_bytes_atomic_beneath(home, _parts(blob.digest), blob.data)
-
-
-# LLM: 结算路径在开启 BEGIN IMMEDIATE 之前调用：先占分片跨进程锁并在写事务外确认/补写正文，
-#   再保持分片锁进入短 SQLite 写事务原子登记引用与终态；遇忙或异常退出即释放分片锁，不带锁退避睡眠。
-# 函数用途: 为外置结果结算提供“先分片锁、后短写事务”的上下文守卫。
 @contextmanager
-def locked_tool_result_blob_commit(owner_home: str | Path, blob: ToolResultBlob):
+def locked_tool_result_blob_commit(owner_home: str | Path, blob: ToolResultBlob, *, period: str = "day",
+                                  max_bytes: int = segments.MAX_BYTES):
     home = Path(owner_home)
-    with _blob_shard_lock(home, blob.digest[:2]):
-        _ensure_tool_result_blob_present(home, blob)
+    with segments.segment_lock(home):
+        segments.store_under_segment_lock(home, blob.digest, blob.data, period=period, max_bytes=max_bytes)
         yield
 
 
-# LLM: 推荐由调用方在开启 BEGIN IMMEDIATE 之前先用 locked_tool_result_blob_commit 持分片锁并完成文件确认/补写，
-#   事务内传 shard_locked=True 只写引用行（零文件 I/O、零分片锁等待）。保留 shard_locked=False 默认分支兼容旧直调方。
-# 函数用途: 结算提交前登记该操作的引用；未预先持锁时补做分片锁下的正文确认。
 def commit_tool_result_blob(
     conn,
     owner_home: str | Path,
@@ -156,17 +119,52 @@ def commit_tool_result_blob(
     *,
     shard_locked: bool = False,
 ) -> None:
+    if not shard_locked:
+        if conn.in_transaction:
+            segments.pin_prepared(Path(owner_home), blob.digest)
+        else:
+            with locked_tool_result_blob_commit(owner_home, blob):
+                commit_tool_result_blob(conn, owner_home, operation_id, blob, shard_locked=True)
+            return
     ensure_tool_result_blob_schema_generation(conn)
     conn.execute(
         "INSERT INTO tool_operation_result_blobs(operation_id, blob_ref, bytes) VALUES (?, ?, ?) "
         "ON CONFLICT(operation_id) DO UPDATE SET blob_ref=excluded.blob_ref, bytes=excluded.bytes",
         (operation_id, blob.ref, len(blob.data)),
     )
-    if shard_locked:
-        return
-    home = Path(owner_home)
-    with _blob_shard_lock(home, blob.digest[:2]):
-        _ensure_tool_result_blob_present(home, blob)
+
+
+class ToolResultBodyCorrupt(OSError):
+    """已申请的正文有存储证据，但完整性校验失败。"""
+
+
+def read_tool_result_body(owner_home: Path, digest: str) -> bytes | None:
+    """段或索引故障时仍尝试旧副本；两处均不可用时保留真实错误供归档重试。"""
+    packed_error = None
+    try:
+        data = segments.read_packed(owner_home, digest)
+        if data is not None:
+            return data
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        packed_error = exc
+    data = read_bytes_beneath(owner_home, _parts(digest))
+    if data is not None and hashlib.sha256(data).hexdigest() != digest:
+        raise ToolResultBodyCorrupt("工具结果老副本摘要不一致")
+    if data is None and isinstance(packed_error, segments.DamagedFrame):
+        raise ToolResultBodyCorrupt(str(packed_error)) from packed_error
+    if data is None and packed_error is not None:
+        raise OSError("工具结果段不可读且缺少老副本") from packed_error
+    return data
+
+
+def tool_result_body_present(owner_home: Path, digest: str) -> bool:
+    # 缺失补封的预检仅查索引/文件元数据；实际归档仍需验证段头、正文和摘要。
+    if segments.indexed_or_uncertain(owner_home, digest):
+        return True
+    try:
+        return stat.S_ISREG(owner_home.joinpath(*_parts(digest)).lstat().st_mode)
+    except OSError:
+        return False
 
 
 def _restore(result: dict, receipt: dict, owner_home: Path) -> str:
@@ -177,12 +175,14 @@ def _restore(result: dict, receipt: dict, owner_home: Path) -> str:
             or not isinstance(fields, list) or not fields or any(key not in _FIELDS for key in fields)):
         return "invalid_receipt"
     try:
-        data = read_bytes_beneath(owner_home, _parts(digest))
+        data = read_tool_result_body(owner_home, digest)
+    except ToolResultBodyCorrupt:
+        return "corrupt"
     except OSError:
         return "unreadable"
     if data is None:
         return "missing"
-    if len(data) != receipt["bytes"] or hashlib.sha256(data).hexdigest() != digest:
+    if len(data) != receipt["bytes"]:
         return "corrupt"
     try:
         body = json.loads(data)
@@ -265,38 +265,7 @@ def _referenced(conn, refs) -> set[str]:
 def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, float | None]:
     """返回 (是否删掉, 释放字节, 宽限期内的 mtime)：mtime 仍在宽限期内（刚写入或刚被复用）时不删并带回该 mtime，
     已不在返回 (False, 0, None)，删掉返回 (True, 字节数, None)。"""
-    path = home.joinpath(*_parts(digest))
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return False, 0, None
-    if info.st_mtime >= cutoff:
-        return False, 0, info.st_mtime
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        return False, 0, None
-    return True, info.st_size, None
-
-
-def _select_shard_candidates(directory: Path, shard: int, cursor: int, budget: int) -> list[str]:
-    """不排序整目录；按游标偏移环绕采样至多 budget 个合法分片文件名。"""
-    try:
-        raw_names = os.listdir(directory)
-    except FileNotFoundError:
-        return []
-    if not raw_names:
-        return []
-    prefix = f"{shard:02x}"
-    start = (cursor // 256 * budget) % len(raw_names)
-    ordered = raw_names[start:] + raw_names[:start] if start else raw_names
-    selected: list[str] = []
-    for name in ordered:
-        if name.endswith(".json") and name.startswith(prefix) and _DIGEST.fullmatch(name[:-5]):
-            selected.append(name)
-            if len(selected) >= budget:
-                break
-    return selected
+    return segments.unlink_expired_legacy(home, digest, cutoff, cutoff + TOOL_RESULT_BLOB_GRACE_SECONDS)
 
 
 # LLM: 候选查询、分片目录枚举、分片跨进程锁下的引用复查与 lstat/unlink 均在 BEGIN IMMEDIATE 写锁之外执行；
@@ -307,6 +276,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
                             now: float) -> tuple[int, bool, int, int, int]:
     if not _ref_table_present(conn):
         return cursor, True, 0, 0, 0
+    if conn.in_transaction:
+        return cursor, False, 0, 0, 0
     home, cutoff = Path(owner_home), now - TOOL_RESULT_BLOB_GRACE_SECONDS
     queue = [row[0] for row in conn.execute(
         "SELECT blob_ref FROM tool_operation_result_blob_orphans WHERE orphaned_at < ? "
@@ -325,6 +296,9 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
         else:
             queued_by_shard.setdefault(digest[:2], []).append((ref, digest))
     for shard_hex, entries in queued_by_shard.items():
+        if not (tool_result_blob_root(home) / shard_hex).is_dir():
+            queue_deletes.extend((ref,) for ref, _ in entries)
+            continue
         with _blob_shard_lock(home, shard_hex):
             live_refs = _referenced(conn, [ref for ref, _ in entries])
             for ref, digest in entries:
@@ -342,8 +316,7 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
     budget = max_files - items
     if budget > 0:
         shard = cursor % 256
-        directory = tool_result_blob_root(home) / f"{shard:02x}"
-        names = _select_shard_candidates(directory, shard, cursor, budget)
+        names = segments.legacy_sweep_page(home, shard, budget)
         items += len(names)
         if names:
             referenced = _referenced(conn, ["sha256:" + name[:-5] for name in names])
@@ -379,4 +352,5 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
             if owns_tx and getattr(conn, "in_transaction", False):
                 conn.rollback()
             raise
-    return cursor, complete, items, deleted, released
+    checked, removed, size = segments.sweep_segment(conn, home, cutoff, now, max_files - items)
+    return cursor, complete and not checked, items + checked, deleted + removed, released + size

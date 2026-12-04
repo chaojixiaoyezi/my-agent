@@ -348,8 +348,9 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
     assert "tool_result_blob_prior_schema_generation" not in meta
 
     # 共享/底层 blob 文件安全保留在盘上。
-    blob_files = list((owner_home / "data" / "tool_operation_results").rglob("*.json"))
-    assert len(blob_files) == 1
+    with closing(sqlite3.connect(blobs.tool_result_blob_root(owner_home) / "segments/index.sqlite3")) as index:
+        ((digest,),) = index.execute("SELECT sha256 FROM blobs").fetchall()
+    assert json.loads(blobs.read_tool_result_body(owner_home, digest))["output"] == big_output
 
     # 真实 3db9d1300 子进程读取与重放：三字段完全相等且 handler 调用次数为 0。
     got = _legacy_probe(owner_home, attempt, "op-big-1", mode="get")
@@ -503,11 +504,11 @@ def test_two_owner_isolation_and_multi_ref_shared_blob(tmp_path):
     # 共享同一 blob：先转第 1 条，第 2 条仍依赖同一底层 blob 文件。
     step1 = rollback.prepare_runtime_db_rollback(home_a, budget={"page_size": 1, "max_pages": 1}, apply=True)
     assert step1["state"] == "partial" and step1["converted"] == 1 and step1["remaining"] == 1
-    assert len(list((home_a / "data" / "tool_operation_results").rglob("*.json"))) == 1
+    assert blobs.read_tool_result_body(home_a, shared_blob.digest) == shared_blob.data
 
     step2 = rollback.prepare_runtime_db_rollback(home_a, budget={"page_size": 1}, apply=True)
     assert step2["state"] == "ready" and step2["converted"] == 1 and step2["remaining"] == 0
-    assert len(list((home_a / "data" / "tool_operation_results").rglob("*.json"))) == 1
+    assert blobs.read_tool_result_body(home_a, shared_blob.digest) == shared_blob.data
 
     for op_id in ("op-shared-1", "op-shared-2"):
         replayed = _legacy_probe(home_a, attempt_a, op_id, mode="replay")
@@ -593,13 +594,18 @@ def test_missing_corrupt_mismatch_and_orphan_refusals_preserve_fence(tmp_path, d
             "SELECT blob_ref FROM tool_operation_result_blobs WHERE operation_id='op-bad'"
         ).fetchone()[0]
     digest = blob_ref.removeprefix("sha256:")
-    blob_path = owner_home.joinpath("data", "tool_operation_results", digest[:2], digest + ".json")
+    segment_dir = blobs.tool_result_blob_root(owner_home) / "segments"
+    with closing(sqlite3.connect(segment_dir / "index.sqlite3")) as index:
+        segment, offset = index.execute("SELECT segment,offset FROM blobs WHERE sha256=?", (digest,)).fetchone()
+    blob_path = segment_dir / segment
 
     if damage == "missing":
         blob_path.unlink()
         expected_code = "BLOB_REHYDRATE_FAILED"
     elif damage == "corrupt":
-        blob_path.write_bytes(b'{"output":"corrupted"}')
+        with blob_path.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(b"!")
         expected_code = "BLOB_REHYDRATE_FAILED"
     elif damage == "ref_mismatch":
         with closing(sqlite3.connect(repo.db_path)) as conn:
