@@ -201,13 +201,13 @@ def test_warm_negative_hint_revalidates_after_source_discovery(tmp_path, monkeyp
     indexes, source = _fixture(tmp_path, monkeypatch)
     first = _write(tmp_path, "first")
     _ready(indexes, tmp_path, source, _read(tmp_path, first["scoped_call_id"]))
-    original_discover = reader.tool_output_index_paths_for_lookup
+    original_discover = reader.historical_tool_output_index_paths
 
     def discover(root):
         _write(tmp_path, "new")
         return original_discover(root)
 
-    monkeypatch.setattr(reader, "tool_output_index_paths_for_lookup", discover)
+    monkeypatch.setattr(reader, "historical_tool_output_index_paths", discover)
     result = _read(tmp_path, "current-run:new")
     assert result["content"] == "body-new"
 

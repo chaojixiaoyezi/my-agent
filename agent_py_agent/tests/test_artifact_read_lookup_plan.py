@@ -90,9 +90,10 @@ def test_prepared_mismatch_is_reprepared(tmp_path, field, value, entry):
     plan = _prepare(request)
     changed = replace(request, **{field: tmp_path / value if field == "root" else value})
     call = reader.read_tool_output_artifact if entry == "read" else reader.estimate_tool_output_artifact_size
-    with patch.object(reader, "_find_index_record", wraps=reader._find_index_record) as lookup:
-        call(changed, prepared=plan)
-    assert lookup.call_count == 1
+    fresh = call(changed)
+    with patch.object(reader, "prepare_tool_output_artifact_read", wraps=reader.prepare_tool_output_artifact_read) as prepare:
+        assert call(changed, prepared=plan) == fresh
+    prepare.assert_called_once_with(changed)
 
 
 # LLM: 每行匹配一次，异常不提前吞掉；对重复basename不去重，以保留旧拒绝语义。

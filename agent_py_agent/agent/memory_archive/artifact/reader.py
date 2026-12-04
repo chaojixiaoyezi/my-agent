@@ -14,7 +14,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -36,8 +36,13 @@ from ...common.tool_index_stream import (
 )
 from ...common.tool_output_paths import (
     TOOL_OUTPUT_INDEX_DEADLINE,
+    TOOL_OUTPUT_SEALED_MANIFEST_NAME,
+    TOOL_OUTPUT_SEALED_SEGMENT_RE,
     ToolOutputIndexLookupTimeout,
     check_tool_output_index_deadline,
+    historical_tool_output_index_paths,
+    revalidate_historical_tool_output_index_paths,
+    sealed_tool_output_index_paths_in,
     tool_output_index_paths_for_lookup,
 )
 from ...settings.defaults import DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
@@ -160,9 +165,9 @@ _ARTIFACT_INDEX_RETRY_AFTER_MS = 250
 
 
 class _ArtifactIndexDeferred(Exception):
-    def __init__(self, state: str, reason: str) -> None:
+    def __init__(self, state: str, reason: str, *, resumable: bool = False) -> None:
         self.state = state
-        self.retry_after_ms = _ARTIFACT_INDEX_RETRY_AFTER_MS if state in {"initializing", "saturated"} else None
+        self.retry_after_ms = _ARTIFACT_INDEX_RETRY_AFTER_MS if resumable or state in {"initializing", "saturated"} else None
         action = (
             f"至少等待 {self.retry_after_ms} 毫秒后用原 artifact_ref 重试，不要并行重试。"
             if self.retry_after_ms is not None
@@ -223,6 +228,175 @@ def _verify_trusted_artifact_root(trusted_root: Path) -> str:
         return ""
 
 
+class _ArtifactSourceScan:
+    """仅在原索引代次内续扫，完成前不交付任何候选。"""
+
+    def __init__(self, artifact_ref):
+        self.lock = threading.Lock()
+        self.query = _ArtifactIndexQuery(artifact_ref, None)
+        self.observations = {}
+        self.records = {}
+        self.owner_primary_identity = None
+        self.owner_paths = None
+        self.owner_position = 0
+        self.history_position = 0
+        self.history = None
+        self.validation_position = 0
+        self.ordered_paths = None
+        self.source_positions = None
+
+    def refresh(self, root, trusted_root, path):
+        check_tool_output_index_deadline()
+        before = _index_path_generation(path)
+        if path in self.observations and self.observations[path] == before:
+            return
+        rows = (_index_records(path, self.query, root=root, trusted_root=trusted_root)
+                if _is_under_allowed_root(path, root) else [])
+        if _index_path_generation(path) != before:
+            raise ToolOutputIndexLookupTimeout
+        if rows:
+            self.records[path] = rows
+        else:
+            self.records.pop(path, None)
+        self.observations[path] = before
+
+    def scan(self, root, trusted_root, paths, position_name):
+        position = getattr(self, position_name)
+        while position < len(paths):
+            self.refresh(root, trusted_root, paths[position])
+            position += 1
+            setattr(self, position_name, position)
+
+    def validate(self, root, trusted_root):
+        while self.validation_position < len(self.ordered_paths):
+            self.refresh(root, trusted_root, self.ordered_paths[self.validation_position])
+            self.validation_position += 1
+
+
+_ARTIFACT_SOURCE_SCANS = OrderedDict()
+_ARTIFACT_SOURCE_SCANS_LOCK = threading.Lock()
+
+
+def _index_path_generation(path):
+    try:
+        return index_generation(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _resume_artifact_source_scan(key, artifact_ref):
+    with _ARTIFACT_SOURCE_SCANS_LOCK:
+        scan = _ARTIFACT_SOURCE_SCANS.get(key)
+        if scan is None:
+            scan = _ArtifactSourceScan(artifact_ref)
+            _ARTIFACT_SOURCE_SCANS[key] = scan
+        _ARTIFACT_SOURCE_SCANS.move_to_end(key)
+        if len(_ARTIFACT_SOURCE_SCANS) > 4:
+            _ARTIFACT_SOURCE_SCANS.popitem(last=False)
+    if not scan.lock.acquire(blocking=False):
+        raise ToolOutputIndexLookupTimeout
+    try:
+        yield scan
+    except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred):
+        raise
+    else:
+        _discard_artifact_source_scan(key, scan)
+    finally:
+        scan.lock.release()
+
+
+def _discard_artifact_source_scan(key, scan):
+    with _ARTIFACT_SOURCE_SCANS_LOCK:
+        if _ARTIFACT_SOURCE_SCANS.get(key) is scan:
+            _ARTIFACT_SOURCE_SCANS.pop(key)
+
+
+def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref):
+    directory = primary.parent
+
+    def generations_now():
+        return (
+            (_index_path_generation(root) or ())[:2],
+            (_index_path_generation(directory) or ())[:2],
+            *map(_index_path_generation, (directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME,
+                                          root / "runs", root / "tasks")),
+        )
+
+    generations = generations_now()
+    key = trusted_root, root, artifact_ref, generations
+    with _resume_artifact_source_scan(key, artifact_ref) as scan:
+        primary_identity = (_index_path_generation(primary) or ())[:2]
+        if scan.owner_paths is None or scan.owner_primary_identity != primary_identity:
+            sealed = sealed_tool_output_index_paths_in(directory, trusted_root=trusted_root)
+            if generations != generations_now() or primary_identity != (_index_path_generation(primary) or ())[:2]:
+                _discard_artifact_source_scan(key, scan)
+                raise ToolOutputIndexLookupTimeout
+            if sealed != scan.owner_paths:
+                scan.owner_paths = sealed
+                scan.owner_position = scan.validation_position = 0
+                scan.ordered_paths = None
+            scan.owner_primary_identity = primary_identity
+        scan.scan(root, trusted_root, scan.owner_paths, "owner_position")
+        if scan.history is None:
+            scan.history = historical_tool_output_index_paths(root)
+        absent_binding = None
+        if hint is False:
+            primary_before = _index_path_generation(primary)
+            has_scoped, rows, binding = _probe_primary_artifact_index(
+                root, artifact_ref, request, observe_directories=True,
+            )
+            if has_scoped and rows is not None and len(rows) == 1:
+                candidate = _artifact_index_candidate(rows[0], scan.query)
+                if candidate is not None and candidate.error is not None:
+                    raise candidate.error
+                return PreparedToolOutputArtifactRead(
+                    request, root, artifact_ref, (primary,), deepcopy(rows[0]), primary_binding=binding,
+                )
+            if rows == () and binding is not None and (
+                binding.generation == primary_before == _index_path_generation(primary)
+            ):
+                scan.records.pop(primary, None)
+                scan.observations[primary] = primary_before
+                absent_binding = binding
+        scan.scan(root, trusted_root, scan.history, "history_position")
+        if scan.ordered_paths is None:
+            scan.source_positions = {
+                path: i for i, path in enumerate(dict.fromkeys((*scan.owner_paths, primary, *scan.history)))
+            }
+            scan.ordered_paths = tuple(scan.source_positions)
+        scan.validate(root, trusted_root)
+        refreshed = revalidate_historical_tool_output_index_paths(scan.history)
+        if refreshed is not scan.history:
+            changed = refreshed != scan.history
+            scan.history = refreshed
+            if changed:
+                scan.history_position = scan.validation_position = 0
+                scan.ordered_paths = None
+                raise ToolOutputIndexLookupTimeout
+        scan.refresh(root, trusted_root, primary)
+        for path in tuple(scan.records):
+            if path in scan.source_positions:
+                scan.refresh(root, trusted_root, path)
+        if generations != generations_now():
+            _discard_artifact_source_scan(key, scan)
+            raise ToolOutputIndexLookupTimeout
+        if primary_identity != (_index_path_generation(primary) or ())[:2]:
+            raise ToolOutputIndexLookupTimeout
+        matching_paths = sorted(scan.records.keys() & scan.source_positions.keys(), key=scan.source_positions.__getitem__)
+        records = [candidate for path in matching_paths for candidate in scan.records[path]]
+        record = _select_index_record(records, scan.query, request)
+        error = "" if record is not None else (
+            scan.query.open_errors[0] if scan.query.open_errors else _verify_trusted_artifact_root(trusted_root)
+        )
+        if (record is not None or scan.ordered_paths != (primary,)
+                or (absent_binding is not None and absent_binding.generation != scan.observations.get(primary))):
+            absent_binding = None
+        return PreparedToolOutputArtifactRead(
+            request, root, artifact_ref, scan.ordered_paths, record, read_error=error, primary_binding=absent_binding,
+        )
+
+
 # LLM: 主根完整 scoped 引用优先核验。短引用只查当前归档，历史身份不明时要求完整引用；其他回退共享前台截止时间。
 # 函数用途: 为预算和读取生成同一次计划，主根精确命中时不展开历史目录。
 def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) -> PreparedToolOutputArtifactRead:
@@ -237,18 +411,17 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         trusted_root = Path(request.root).expanduser()
         short_literal = ":" not in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
         # 预测只决定发现先后。初次确认仍安全打开并绑定当前代次。
-        simple_literal = ":" in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
+        scoped_literal = _looks_like_scoped_ref(artifact_ref)
         hint = (_ARTIFACT_PAGES.might_contain(
             _ArtifactIndexSource(trusted_root, primary, primary.relative_to(root).parts), artifact_ref,
-        ) if simple_literal else None)
-        projected_miss = hint is False
-        paths = tuple(tool_output_index_paths_for_lookup(root)) if projected_miss else ()
-        has_scoped, verified_rows, primary_binding = _probe_primary_artifact_index(
-            root, artifact_ref, request, observe_directories=hint is not None,
+        ) if scoped_literal else None)
+        paths = ()
+        has_scoped, verified_rows, primary_binding = (False, None, None) if hint is False else (
+            _probe_primary_artifact_index(root, artifact_ref, request, observe_directories=hint is not None)
         )
         if has_scoped:
             paths = (primary,)
-            if simple_literal and verified_rows is not None and len(verified_rows) == 1:
+            if scoped_literal and verified_rows is not None and len(verified_rows) == 1:
                 row = verified_rows[0]
                 candidate = _artifact_index_candidate(row, _ArtifactIndexQuery(artifact_ref, None))
                 if candidate is not None and candidate.error is not None:
@@ -256,12 +429,18 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
                 return PreparedToolOutputArtifactRead(
                     request, root, artifact_ref, paths, deepcopy(row), primary_binding=primary_binding,
                 )
-        elif not projected_miss:
-            paths = (tool_output_index_paths_for_lookup(root, include_history=False) if short_literal
-                     else tuple(tool_output_index_paths_for_lookup(root)))
+        elif scoped_literal:
+            plan = _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref)
+            if plan.record is not None or not (_looks_like_path(artifact_ref) or artifact_ref.endswith(".blob")):
+                return plan
+            # 相对物理路径沿旧读取口回退，同时复用已经核查的历史路径。
+            paths = plan.index_paths
+        elif short_literal:
+            paths = (*sealed_tool_output_index_paths_in(primary.parent, trusted_root=trusted_root), primary)
+        else:
+            paths = tool_output_index_paths_for_lookup(root)
         lookup_paths = paths
-        if projected_miss and not has_scoped and verified_rows == ():
-            # 已在发现之后证明主源无候选。保留完整允许路径，只略过再次打开主索引。
+        if not has_scoped and verified_rows == ():
             lookup_paths = tuple(path for path in paths if path != primary)
         open_errors: list[str] = []
         record = None
@@ -288,7 +467,7 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         )
     except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred) as exc:
         if isinstance(exc, ToolOutputIndexLookupTimeout):
-            exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度")
+            exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度", resumable=True)
         return PreparedToolOutputArtifactRead(
             request, root, artifact_ref, (), None, read_error=str(exc),
             index_state=exc.state, retry_after_ms=exc.retry_after_ms,
@@ -828,6 +1007,11 @@ def _lookup_index_record(
         physical_only=physical_only,
     )
     records = _index_records_for_root(root, query, index_paths=index_paths, trusted_root=request.root)
+    return _select_index_record(records, query, request)
+
+
+def _select_index_record(records, query, request):
+    artifact_ref, resolved_ref, physical_only = query.artifact_ref, query.resolved_ref, query.physical_only
     for candidate in records:
         if candidate.error is not None:
             raise candidate.error
@@ -843,7 +1027,7 @@ def _lookup_index_record(
         return deepcopy(matches[-1])
     if resolved_ref is not None:
         basename = [item.record for item in records if item.basename_match]
-        matched = _unique_record_by_basename(basename, ref_path.name)
+        matched = _unique_record_by_basename(basename, _safe_expanduser(Path(artifact_ref)).name)
         return deepcopy(matched) if matched is not None else None
     return None
 
@@ -1252,6 +1436,15 @@ def _verified_scope_index_rows(
 
 
 
+@contextmanager
+def _schedule_on_direct_lookup_timeout(source, source_stat):
+    try:
+        yield
+    except ToolOutputIndexLookupTimeout:
+        _ARTIFACT_PAGES.schedule(source, source_stat)
+        raise
+
+
 # LLM: 安全锚定源超过直读门槛走持久偏移页（缺页/覆盖不足报告 initializing 并后台建页，无 512 MiB 断崖）；
 #   不到直读门槛但超过直扫上限的源先用已有页，没有页才沿原整读，整读结果未能留在 16MiB 缓存时安排后台建页。
 #   原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
@@ -1263,7 +1456,7 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                            tail_request: ReadToolOutputArtifactRequest | None = None,
                            validation_only: bool = False):
     options = {} if directory_observations is None else {"directory_observations": directory_observations}
-    with source.open("rb", **options) as handle:
+    with source.open("rb", **options) as handle, ExitStack() as stack:
         source_stat = os.fstat(handle.fileno())
         before = _blob_stat_signature(source_stat)
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
@@ -1317,9 +1510,26 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             fast = _ARTIFACT_PAGES.lookup_existing(source, handle, literal_ref, source_stat=source_stat)
             if fast is not None:
                 return _offset_rows(fast, literal_ref, None, generation_proof, source_stat)
+        build_on_timeout = (
+            anchored and literal_ref is not None and before[2] > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+        )
+        if build_on_timeout:
+            stack.enter_context(_schedule_on_direct_lookup_timeout(source, source_stat))
+        sealed_digest = None
+        if anchored and TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(source.path.name):
+            directory = source.open_parent()
+            try:
+                sealed_digest = _ARTIFACT_PAGES._sealed_digest(directory, source.path.name, bounded=True)
+            finally:
+                os.close(directory)
+            if not sealed_digest:
+                raise _ArtifactIndexDeferred("lookup_incomplete", "封存段已撤下或清单代次未获验证")
         if validation_only:
-            for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(_HashedArtifactIndexRead(handle))):
+            hashed_read = _HashedArtifactIndexRead(handle)
+            for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(hashed_read)):
                 pass
+            if sealed_digest and hashed_read.digest.hexdigest() != sealed_digest:
+                raise _ArtifactIndexDeferred("lookup_incomplete", "封存段正文摘要与清单不符")
             return (), {}
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
         literal_only = prescreen is not None
@@ -1337,7 +1547,8 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             while block := handle.read(64 * 1024):
                 check_tool_output_index_deadline()
                 digest.update(block)
-            if _blob_stat_signature(os.fstat(handle.fileno())) == before:
+            if (_blob_stat_signature(os.fstat(handle.fileno())) == before
+                    and (not sealed_digest or digest.hexdigest() == sealed_digest)):
                 for expected, parsed in witnesses:
                     if digest.digest() == expected:
                         return parsed
@@ -1357,6 +1568,8 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
         result = rows, by_literal
         after = os.fstat(handle.fileno())
         stable = _blob_stat_signature(after) == before
+        if sealed_digest and (not stable or hashed_read.digest.hexdigest() != sealed_digest):
+            raise _ArtifactIndexDeferred("lookup_incomplete", "封存段正文代次或摘要与清单不符")
         if (generation_proof is not None and literal_ref is not None
                 and before[2] > ARTIFACT_OFFSET_MIN_BYTES
                 and index_generation(after) == index_generation(source_stat)):
@@ -1478,6 +1691,12 @@ def _is_under_allowed_root(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _looks_like_scoped_ref(value: str) -> bool:
+    run_id, separator, call_id = value.partition(":")
+    return bool(separator and run_id and call_id and not any(mark in run_id for mark in ("/", "\\"))
+                and not Path(value).is_absolute())
 
 
 def _looks_like_path(value: str) -> bool:
