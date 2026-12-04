@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1974,
+  "count": 1976,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8020,6 +8020,14 @@
       "description": "排空轮询间隔 0.25 秒：平滑等待在途请求排空后重启。"
     },
     {
+      "name": "_COHORT_RETENTION_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "沿用 owner 回执维护的终态年龄。旧散件另从其自身段发表时间计算冷静期。"
+    },
+    {
       "name": "_DEFAULT_BYTES",
       "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
       "value": 52428800,
@@ -14458,6 +14466,14 @@
       "unit": "%",
       "category": "比例阈值",
       "description": "预算核算允许的计量抖动百分比（线程 CPU 计时与墙钟采样不同步）。"
+    },
+    {
+      "name": "_LEGACY_SEGMENT_RETENTION_POLICY_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/storage_migration.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "旧原件回收临界区只读有界的 owner 策略正文，防止异常大文件占住删除权限锁。"
     },
     {
       "name": "_SEGMENT_READ_CHUNK_BYTES",
