@@ -123,6 +123,7 @@ def synchronize_plugin_clients(registry) -> None:
     from ..user_space.owner_resolver import OwnerIdentity
     from .registry import (
         _MCP_SHARE_LOCK,
+        _report_registry_retirement_unavailable,
         _revoke_registry_connection,
         _unregister_registry_mcp_proxies,
     )
@@ -148,7 +149,7 @@ def synchronize_plugin_clients(registry) -> None:
         logger.warning("插件安装目录不可读：%s", type(exc).__name__)
         active = {}
     clients = [client for client in registry._mcp_clients if isinstance(client, PluginMCPClient)]
-    unsettled = False
+    blocked_plugins = set()
     for client in clients:
         previous_sandbox = getattr(client, "_registry_process_sandbox", getattr(client, "_source_sandbox_spec", None) is not None)
         if (client.activation_ref.scope.activation_id not in active or previous_sandbox != sandbox
@@ -156,27 +157,29 @@ def synchronize_plugin_clients(registry) -> None:
             # 先撤销代理；未确认旧树退出时，本轮不得恢复或替换旧客户端。
             with catalog_lock:
                 _revoke_registry_connection(catalog_owner, client)
-            _unregister_registry_mcp_proxies(registry, (client,))
+                _unregister_registry_mcp_proxies(catalog_owner, (client,))
+            if catalog_owner is not registry:
+                _unregister_registry_mcp_proxies(registry, (client,))
             try:
                 receipt = client.stop()
+            except Exception as exc:  # noqa: BLE001 保留原客户端供下轮继续核实清理
+                cleanup_error = exc
+            else:
                 released = (isinstance(receipt, ProcessSessionCleanup) and receipt.authority_missing
                             and _client_activation_released(owner, client, rows))
-                if receipt.confirmed or released:
+                if getattr(receipt, "confirmed", False) or released:
                     with catalog_lock:
                         registry._mcp_clients.remove(client)
-                else:
-                    unsettled = True
-            except Exception as exc:  # noqa: BLE001 保留原客户端供下轮继续核实清理
-                unsettled = True
-                logger.warning("原插件连接清理尚未确认：%s", type(exc).__name__)
-    if unsettled:
-        if active:
-            raise RuntimeError("plugin policy transition cleanup unconfirmed")
-        return
+                    continue
+                cleanup_error = None
+            # 按插件 ID 隔离，换代后的 activation_id 仍属于同一插件。
+            plugin_id = client.installation.manifest.plugin_id
+            blocked_plugins.add(plugin_id)
+            _report_registry_retirement_unavailable(client, name=plugin_id, kind="plugin", error=cleanup_error)
     known = {client.activation_ref.scope.activation_id for client in registry._mcp_clients
              if isinstance(client, PluginMCPClient)}
     for identity, installation in active.items():
-        if identity in known or registry._mcp_closed.is_set():
+        if identity in known or installation.manifest.plugin_id in blocked_plugins or registry._mcp_closed.is_set():
             continue
         key = _plugin_environment_key(owner, installation, stamp)
         if time.monotonic() < _MISSING_ENVIRONMENTS.get(key, 0.0):

@@ -224,7 +224,7 @@ def test_released_client_with_consumed_record_does_not_block_next_generation(rel
 # LLM: 缺记录不等于退出；只有精确原代 release 且 stop 明确报告 authority_missing 才可移交责任。
 # 函数用途: 验证未知停止、仅撤销、缺安装及其它代释放仍保留旧客户端，阻止后续替代启动。
 @pytest.mark.parametrize("case", ["revoked", "missing", "other_generation", "unknown", "launch_pending"])
-def test_unconfirmed_client_without_exact_release_keeps_responsibility(released_client_registry, case):
+def test_unconfirmed_client_without_exact_release_keeps_responsibility(released_client_registry, case, caplog):
     from agent_py_agent.agent.plugin_installation import plugin_input_digest
     from agent_py_agent.agent.tooling.process_registry import ProcessTerminationReceipt
     from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
@@ -248,6 +248,20 @@ def test_unconfirmed_client_without_exact_release_keeps_responsibility(released_
     assert registry._mcp_clients == [client] and client._registry_policy_retiring
     assert client.stops == 1 and not registry._mcp_retry_state
     rows[:] = [active]
-    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
-        plugin_registration.synchronize_plugin_clients(registry)
+    unconfirmed = client.receipt
+    core = registry.tools["read_file"]
+    plugin_registration.synchronize_plugin_clients(registry)
     assert registry._mcp_clients == [client] and len(created) == 1 and client.stops == 2
+    assert client.receipt is unconfirmed and not unconfirmed.confirmed
+    warnings = [record for record in caplog.records
+                if getattr(record, "code", None) == "PLUGIN_RETIREMENT_UNCONFIRMED"]
+    assert len(warnings) == 1
+    assert warnings[0].subject == active.manifest.plugin_id
+    assert warnings[0].effect_outcome == "not_started"
+    assert warnings[0].next_action == "停止该插件的后台资源或重启 Gateway"
+    assert client.publication.code == warnings[0].code
+    client.receipt = ProcessSessionCleanup({"session_id": "bg-original"}, True)
+    plugin_registration.synchronize_plugin_clients(registry)
+    assert client.stops == 3 and client.receipt.confirmed
+    assert registry._mcp_clients == [created[-1]] and len(created) == 2
+    assert registry.tools["read_file"] is core

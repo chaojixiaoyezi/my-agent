@@ -2213,6 +2213,30 @@ def _mcp_server_catalog(server: object) -> list[dict[str, Any]] | None:
     return server.catalog if isinstance(server, MCPServerWithCatalog) else None
 
 
+def _report_registry_retirement_unavailable(client, *, name: str, kind: str, error: Exception | None = None) -> None:
+    from ..contracts.diagnostics import redact_diagnostic_text
+    from .mcp_declarations import MCPPublication
+
+    if getattr(client, "_registry_retirement_notice", None) is not None:
+        return
+    code = "PLUGIN_RETIREMENT_UNCONFIRMED" if kind == "plugin" else "MCP_RETIREMENT_UNCONFIRMED"
+    notice = {
+        "subject": redact_diagnostic_text(name),
+        "kind": kind,
+        "effect_outcome": "not_started",
+        "next_action": ("停止该插件的后台资源或重启 Gateway" if kind == "plugin"
+                        else "停止该 MCP 服务的后台资源或重启 Gateway"),
+        "reason": type(error).__name__ if error is not None else "cleanup_unconfirmed",
+    }
+    client._registry_retirement_notice = notice
+    client.publication = MCPPublication("unavailable", code=code, notices=(notice,))
+    logging.getLogger(__name__).warning(
+        "%s %r 的旧实例退场未确认，替换未启动。%s",
+        "插件" if kind == "plugin" else "MCP 服务", notice["subject"], notice["next_action"],
+        extra={"code": code, **notice},
+    )
+
+
 def _synchronize_registry_mcp_servers(registry: ToolRegistry) -> None:
     from ..plugin_runtime import PluginMCPClient
 
@@ -2242,12 +2266,17 @@ def _synchronize_registry_mcp_servers(registry: ToolRegistry) -> None:
 
     try:
         for client in cleanup:
-            receipt = client.stop()
-            if not getattr(receipt, "confirmed", False):
-                raise RuntimeError("MCP configuration transition cleanup unconfirmed")
-            with owner._mcp_prepare_lock, owner._tool_catalog_lock:
-                if client in owner._mcp_clients:
-                    owner._mcp_clients.remove(client)
+            try:
+                receipt = client.stop()
+            except Exception as exc:  # noqa: BLE001 单服务停止故障只隔离该服务，原客户端仍负责清理。
+                _report_registry_retirement_unavailable(client, name=client.config.name, kind="mcp", error=exc)
+                continue
+            if getattr(receipt, "confirmed", False) is True:
+                with owner._mcp_prepare_lock, owner._tool_catalog_lock:
+                    if client in owner._mcp_clients:
+                        owner._mcp_clients.remove(client)
+            else:
+                _report_registry_retirement_unavailable(client, name=client.config.name, kind="mcp")
     finally:
         with owner._mcp_prepare_lock:
             owner._mcp_cleaning.difference_update(id(client) for client in cleanup)
@@ -2264,10 +2293,15 @@ def _synchronize_registry_mcp_servers(registry: ToolRegistry) -> None:
         with owner._tool_catalog_lock:
             owner._mcp_clients.extend(clients)
         # 尚在清理的服务保留已装配声明；配置回退也必须确认清理后才能重建。
-        owner._mcp_servers_state[0] = {
+        applied = {
             **desired, **{client.config.name: previous[client.config.name]
                           for client in ordinary if client.config.name in previous},
         }
+        for client in ordinary:
+            name = client.config.name
+            if name not in previous and getattr(client, "_registry_policy_retiring", False):
+                applied.pop(name, None)
+        owner._mcp_servers_state[0] = applied
 
 
 def _project_shared_mcp_tools(registry: ToolRegistry) -> None:

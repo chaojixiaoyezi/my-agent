@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common.log_redaction import redact_sensitive_output_text
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
-from .background_process_launch import BackgroundLaunchError
+from .background_process_launch import BackgroundLaunchError, _StartupAuthorityTimeout
 from .mcp_declarations import MCPPublication, parse_tool_approvals, parse_tool_observations
 from .mcp_protocol import MCPError, bounded_mcp_lock
 from .mcp_transport import (
@@ -54,8 +54,20 @@ from .mcp_transport import (
     native_mcp_cleanup_has_retry_target,
     terminate_native_mcp_process,
 )
-from .process_registry import ProcessTerminationReceipt
-from .process_session_cleanup import ProcessSessionCleanup, ProcessSessionCleanupError
+from .process_registry import (
+    ProcessTerminationReceipt,
+    _process_instance_terminated,
+    serialize_cleanup_receipt,
+)
+from .process_session_cleanup import (
+    ProcessSessionCleanup,
+    ProcessSessionCleanupError,
+    _extract_prior_obligations,
+    _PriorCleanupObligations,
+    stop_process_session,
+)
+from .process_session_records import MANAGED_PROCESS_SESSION_SCHEMAS, merge_process_record
+from .process_session_store import ProcessSessionStore, process_session_store_root
 
 if TYPE_CHECKING:
     from ..plugin_activation_ref import PluginActivationRef
@@ -597,8 +609,11 @@ class MCPStdioClient:
         self._unclaimed_process: subprocess.Popen | None = None
         self._unclaimed_birth_token = ""
         self._unclaimed_receipt: ProcessTerminationReceipt | None = None
-        self._unclaimed_cleanup_lock = threading.Lock()
+        self._pre_transport_cleanup_lock = threading.Lock()
         self._launch_failure: BackgroundLaunchError | ProcessSessionCleanupError | None = None
+        self._launch_failure_process: subprocess.Popen | None = None
+        self._launch_cleanup_receipt: ProcessSessionCleanup | None = None
+        self._launch_cleanup_pending: tuple[dict[str, object], list[dict[str, Any]]] | None = None
         # 当前子进程的调用者身份凭据租约；只有宿主注册层绑定 owner 且部署者显式开启时才存在。
         self._identity_lease: _HostIdentityLease | None = None
         # 最近一次目录发布的结构化结果（published / rejected / unavailable），由注册层写，状态投影只读
@@ -742,13 +757,14 @@ class MCPStdioClient:
                     if transport is None and (isinstance(failure, ProcessSessionCleanupError)
                             or isinstance(failure, BackgroundLaunchError) and not failure.cleanup_confirmed):
                         self._launch_failure = failure
+                        self._launch_failure_process = process
             if isinstance(exc, OSError):
                 raise MCPError(f"MCP server '{self.config.name}' 启动失败：{exc}", code="MCP_SERVER_START_FAILED") from exc
             raise
 
     def _stop_unclaimed_process(self, process: subprocess.Popen) -> ProcessTerminationReceipt:
         """回收尚未交付给 transport 的直系进程及其管道。"""
-        with self._unclaimed_cleanup_lock:
+        with self._pre_transport_cleanup_lock:
             with self._state_lock:
                 if self._unclaimed_process is not process:
                     return ProcessTerminationReceipt("already_reaped", True, process.returncode, 0)
@@ -821,6 +837,139 @@ class MCPStdioClient:
         transport.capabilities = result["capabilities"]
         transport.notify("notifications/initialized", {})
 
+    def _retry_launch_cleanup(self) -> ProcessSessionCleanup:
+        # 两个 stop 可以同时看到失败，但只能一个重放原记录；不在状态锁内访问 Store。
+        with self._pre_transport_cleanup_lock:
+            with self._state_lock:
+                failure = self._launch_failure
+                process = self._launch_failure_process
+                if failure is None:
+                    assert self._launch_cleanup_receipt is not None
+                    return self._launch_cleanup_receipt
+            record = failure.record
+            activation = self._activation
+            if (activation is None or record.get("schema") not in MANAGED_PROCESS_SESSION_SCHEMAS
+                    or not record.get("session_id")):
+                raise failure
+            owner = activation.owner()
+            store = ProcessSessionStore(process_session_store_root(owner.home_dir, owner.home_dir))
+            if isinstance(failure, BackgroundLaunchError) and failure.process is not None:
+                process = failure.process
+            report = failure.report if isinstance(failure, ProcessSessionCleanupError) else failure.cleanup_error
+            if self._launch_cleanup_pending is None:
+                pending = list((report or {}).get("termination_receipts", ()))
+            else:
+                observed_record, pending = self._launch_cleanup_pending
+                merge_process_record(record, observed_record)
+                if observed_record.get("spawn_nonce") != record.get("spawn_nonce"):
+                    return ProcessSessionCleanup(record, False)
+            startup_proven = (
+                isinstance(failure, BackgroundLaunchError)
+                and isinstance(failure.cause, _StartupAuthorityTimeout)
+                and process is failure.process
+                and process is not None
+                and process.returncode is not None
+                and len(pending) == 1
+                and pending[0]["confirmed"] is True
+                and pending[0].get("tree_observation_complete") is True
+                and pending[0]["observed_processes"] > 0
+                and pending[0]["return_code"] == process.returncode
+                and not pending[0].get("unresolved_pids")
+                and not pending[0].get("unresolved_instances")
+            )
+            evidence = _extract_prior_obligations(
+                {"termination": {"cleanup": {"instances": pending}}},
+            )
+            if startup_proven or evidence.tree_incomplete or evidence.unresolved_instances or evidence.bare_unresolved_pids:
+                evidence_settled = (
+                    (process is None or process.returncode is not None)
+                    and not evidence.tree_incomplete and not evidence.bare_unresolved_pids
+                    and all(_process_instance_terminated(int(item["pid"]), str(item["birth_token"]))
+                            for item in evidence.unresolved_instances)
+                )
+                if not self._persist_launch_cleanup_evidence(
+                    store, record, evidence, startup_proven=startup_proven, evidence_settled=evidence_settled,
+                ):
+                    return ProcessSessionCleanup(record, False)
+                self._launch_cleanup_pending = (record, [])
+            try:
+                receipt = stop_process_session(store, record, host_process=process)
+            except ProcessSessionCleanupError as exc:
+                self._launch_cleanup_pending = (exc.record, list(exc.report["termination_receipts"]))
+                raise
+            if (receipt.confirmed or receipt.authority_missing) and process is not None and process.returncode is None:
+                return ProcessSessionCleanup(record, False, receipt.terminations)
+            if receipt.confirmed and not receipt.authority_missing:
+                with self._state_lock:
+                    self._launch_cleanup_receipt = receipt
+                    self._launch_failure = None
+                    self._launch_failure_process = None
+                    self._launch_cleanup_pending = None
+            return receipt
+
+    @staticmethod
+    def _persist_launch_cleanup_evidence(
+        store: ProcessSessionStore, selected: dict[str, object], evidence: _PriorCleanupObligations,
+        *, startup_proven: bool, evidence_settled: bool,
+    ) -> bool:
+        # 锁内只合并同一会话的原始观察。原清理入口负责按出生身份检查和核销。
+        with store.transaction() as transaction:
+            current = transaction.load(str(selected["session_id"]))
+            if current is None:
+                # 已被正式释放消费时，保留原入口的 authority_missing，仍由调用方核对释放凭据。
+                return evidence_settled
+            merge_process_record(selected, current)
+            if current.get("spawn_nonce") != selected.get("spawn_nonce"):
+                return False
+            termination = current.get("termination") or {}
+            cleanup = termination.get("cleanup") or {}
+            no_host = (
+                not current["pid"] and not current["child_pid"] and not current["child_launch_started"]
+                and not current["handoff_confirmed"]
+            )
+            if startup_proven:
+                if not no_host or cleanup.get("confirmed"):
+                    return True
+                if (cleanup.get("instances") or cleanup.get("unresolved_instances")
+                        or cleanup.get("tree_observation_complete") is False):
+                    return False
+                if selected.get("spawn_nonce") and current["status"] in {"starting", "unknown"}:
+                    transaction.write({
+                        **current, "stop_requested": True, "status": "not_started",
+                        "finished_at": current["finished_at"] or time.time(),
+                        "termination": {**termination, "confirmed": True, "method": "launch_aborted"},
+                    })
+                return True
+            if cleanup.get("confirmed") or (no_host and termination.get("confirmed")):
+                return evidence_settled
+            prior = _extract_prior_obligations(
+                current, include_top_level_bare=(current["status"] == "unknown"),
+            )
+            instances = {
+                (item["pid"], item["birth_token"]): item
+                for item in (*prior.unresolved_instances, *evidence.unresolved_instances)
+            }
+            bare = set(evidence.bare_unresolved_pids)
+            if cleanup:
+                bare.difference_update(prior.bare_unresolved_pids)
+            else:
+                bare.update(prior.bare_unresolved_pids)
+            receipts = list(cleanup.get("instances", ()))
+            if bare:
+                receipts.append(serialize_cleanup_receipt(
+                    ProcessTerminationReceipt("unresolved_launch_instances", False, None, 0, tuple(sorted(bare))),
+                ))
+            merged = {**cleanup, "confirmed": False, "instances": receipts}
+            if instances:
+                merged["unresolved_instances"] = list(instances.values())
+            if prior.tree_incomplete or evidence.tree_incomplete:
+                merged["tree_observation_complete"] = False
+            if merged != cleanup or not current["stop_requested"]:
+                transaction.write({
+                    **current, "stop_requested": True, "termination": {**termination, "cleanup": merged},
+                })
+            return True
+
     # LLM: 先撤销再清理；仅确认清理后移除弱追踪，启动pending和未知异常留在集合，不改报not_started。
     # 函数用途: 永久关闭客户端，返回原资源或进程树回执，禁止后续重连。
     def stop(self) -> MCPCleanupReceipt:
@@ -828,6 +977,7 @@ class MCPStdioClient:
             self._closed.set()
             transport, starting, failure = self._transport, self._starting, self._launch_failure
             unclaimed = self._unclaimed_process
+            launch_cleanup = self._launch_cleanup_receipt
             self._revoke_host_identity(None)
             if transport is not None:
                 transport.revoke()
@@ -839,8 +989,14 @@ class MCPStdioClient:
             return receipt
         if unclaimed is not None:
             return self._stop_unclaimed_process(unclaimed)
+        if launch_cleanup is not None:
+            return launch_cleanup
         if failure is not None:
-            raise failure
+            receipt = self._retry_launch_cleanup()
+            if receipt.confirmed:
+                with _EXIT_HOOK_LOCK:
+                    _LIVE_MCP_CLIENTS.discard(self)
+            return receipt
         if not starting:
             with _EXIT_HOOK_LOCK:
                 _LIVE_MCP_CLIENTS.discard(self)

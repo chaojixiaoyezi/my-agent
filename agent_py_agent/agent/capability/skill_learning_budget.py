@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import nullcontext
+import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from .skill_learning_store import SkillLearningStoreError, learning_attempt_token
 
 
@@ -63,11 +65,17 @@ def admit_learning_attempt(store, path, request, *, root, global_limit, owner_li
     attempt = learning_attempt_token(request)
     global_path = Path(root) / 'data' / 'skill_learning_budget.json' if root is not None else None
     owner = hashlib.sha256(str(store.directory.resolve()).encode()).hexdigest()
-    lock = locked_json_path(global_path) if global_path is not None else nullcontext()
-    with lock, store.state_lock():
+    # 先取得 owner 配额和 .state 锁，避免局部争用占用所有 owner 的部署预算锁。
+    with store.state_lock(), ExitStack() as locks:
         if store.read_request(path) != request:
             return 'busy'
         registry = store.load_registry()
+        if global_path is not None:
+            deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+            try:
+                locks.enter_context(locked_json_path(global_path, deadline_s=deadline))
+            except BlockingIOError:
+                return 'busy'
         today = datetime.now(timezone.utc).date().isoformat()
         row = _budget(root)[1] if global_path is not None else None
         pending = row['pending'].get(owner) if row is not None else None

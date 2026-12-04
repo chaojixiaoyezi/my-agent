@@ -245,7 +245,7 @@ def test_computer_profile_never_ignores_structural_owner_boundary(tmp_path, monk
     assert core._tool_registry_mcp_servers(SimpleNamespace(home_paths=None), config, "workspace-write") == {}
 
 
-def test_mcp_cleanup_unknown_blocks_replacement(tmp_path, monkeypatch):
+def test_mcp_cleanup_unknown_blocks_replacement(tmp_path, monkeypatch, caplog):
     selected = {"sample": {"command": "first"}}
     events = []
     def connect(registry, servers):
@@ -256,13 +256,35 @@ def test_mcp_cleanup_unknown_blocks_replacement(tmp_path, monkeypatch):
     original = registry._mcp_clients[0]
     original.confirmed = False
     selected["sample"] = {"command": "second"}
-    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
+    probe = DeferredProbe()
+    registry.register(probe)
+    for attempt in (1, 2):
         registry.prepare_for_run()
-    assert registry._mcp_clients == [original]
+        assert registry._mcp_clients == [original] and original._registry_policy_retiring
+        assert registry._mcp_servers_state[0]["sample"] == {"command": "first"}
+        assert events == [("stop", "sample")] * attempt
+        assert registry.runtime_snapshot().runtime(probe.model_spec.name) is not None
+    warnings = [record for record in caplog.records
+                if getattr(record, "code", None) == "MCP_RETIREMENT_UNCONFIRMED"]
+    assert len(warnings) == 1
+    assert warnings[0].subject == "sample"
+    assert warnings[0].effect_outcome == "not_started"
+    assert warnings[0].next_action
+    assert original.publication.code == warnings[0].code
     original.confirmed = True
     registry.prepare_for_run()
-    assert original.closed
-    assert registry._mcp_clients[0] is not original
+    assert original.closed and events == [("stop", "sample")] * 3
+    replacement, = registry._mcp_clients
+    assert replacement is not original
+    assert registry._mcp_servers_state[0]["sample"] == {"command": "second"}
+
+    replacement.confirmed = False
+    selected["sample"] = {"command": "third"}
+    registry.prepare_for_run()
+    assert registry._mcp_clients == [replacement] and replacement._registry_policy_retiring
+    assert sum(getattr(record, "code", None) == "MCP_RETIREMENT_UNCONFIRMED"
+               for record in caplog.records) == 2
+    replacement.confirmed = True
     registry.close_mcp_clients()
 
 
@@ -273,12 +295,16 @@ def plugin_setup(tmp_path, monkeypatch):
                              plugin_process_sandbox=False, capability_pack_mcp_enabled=False)
     events = []
     rows = [SimpleNamespace(activation_id="active-" + str(index), enabled=True,
-                            manifest=SimpleNamespace(is_content_only=False, has_mcp_runtime=False)) for index in range(2)]
+                            manifest=SimpleNamespace(plugin_id="plugin-" + str(index),
+                                                     is_content_only=False, has_mcp_runtime=False)) for index in range(2)]
     class PluginClient(FakeClient):
         def __init__(self, owner, installation, *, process_sandbox, **kwargs):
             super().__init__(installation.activation_id, events)
-            self.activation_ref = SimpleNamespace(scope=SimpleNamespace(activation_id=installation.activation_id),
-                                                  available=lambda: True)
+            self.installation = installation
+            self.activation_ref = SimpleNamespace(
+                scope=SimpleNamespace(activation_id=installation.activation_id,
+                                      plugin_id=installation.manifest.plugin_id),
+                available=lambda: True)
             self.lazy = True
             self.pack_tools = self.validated_tools = ()
             self.drift = False
@@ -356,17 +382,30 @@ def test_sandbox_flip_restarts_every_client_before_replacement(plugin_setup):
     registry.close_mcp_clients()
 
 
-def test_sandbox_cleanup_unknown_stops_sync_and_all_old_clients_are_attempted(plugin_setup):
+def test_sandbox_cleanup_unknown_only_withholds_matching_replacement(plugin_setup, caplog):
     registry, config, rows, events = plugin_setup
     registry.prepare_for_run()
     originals = tuple(registry._mcp_clients)
     originals[0].confirmed = False
     events.clear()
     config.plugin_process_sandbox = True
-    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
-        registry.prepare_for_run()
-    assert [event[0] for event in events] == ["stop"] * len(originals)
-    assert all(client in originals for client in registry._mcp_clients)
+    registry.prepare_for_run()
+    original, healthy = originals
+    assert events == [("stop", original.config.name), ("stop", healthy.config.name),
+                      ("construct", healthy.config.name, True)]
+    healthy_replacement = next(client for client in registry._mcp_clients if client is not original)
+    assert original._registry_policy_retiring and not original.closed
+    assert healthy.closed and healthy_replacement.requested_sandbox
+    registry.prepare_for_run()
+    assert events[-1] == ("stop", original.config.name) and len(events) == 4
+    assert registry._mcp_clients == [original, healthy_replacement]
+    warnings = [record for record in caplog.records
+                if getattr(record, "code", None) == "PLUGIN_RETIREMENT_UNCONFIRMED"]
+    assert len(warnings) == 1
+    assert warnings[0].subject == rows[0].manifest.plugin_id
+    assert warnings[0].effect_outcome == "not_started"
+    assert warnings[0].next_action == "停止该插件的后台资源或重启 Gateway"
+    assert original.publication.code == warnings[0].code
     originals[0].confirmed = True
     registry.prepare_for_run()
     assert all(client.closed for client in originals)
@@ -401,52 +440,65 @@ def test_enable_tools_flip_also_syncs_fixed_server_configuration(tmp_path, monke
 
 
 def test_replacement_connection_failure_uses_initial_backoff(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPStdioClient
+
     selected = {"sample": {"command": "first"}}
-    clients = []
-    class UnreadyClient(FakeClient):
-        def __init__(self, name):
-            super().__init__(name, [])
-            self.reconnect_calls = 0
-        def is_running(self):
-            return False
-        def reconnect(self):
-            self.reconnect_calls += 1
-            raise AssertionError("must wait for initial backoff")
-    def connect(registry, servers):
-        created = [UnreadyClient(name) for name in servers]
-        clients.extend(created)
-        return created
-    monkeypatch.setattr(registry_module.time, "monotonic", lambda: 100.0)
-    monkeypatch.setattr(registry_module, "_connect_mcp_servers", connect)
+    attempts = []
+    now = 100.0
+
+    def fail_reconnect(client):
+        attempts.append(client)
+        raise MCPError("测试传输启动失败", code="MCP_CONNECTION_FAILED")
+
+    monkeypatch.setattr(registry_module.time, "monotonic", lambda: now)
+    monkeypatch.setattr(MCPStdioClient, "reconnect", fail_reconnect)
     registry = make_registry(tmp_path, mcp_servers_provider=lambda: selected)
-    registry.prepare_for_run()
+    registry.prepare_for_run_and_wait()
+    original, = registry._mcp_clients
+    assert attempts == [original]
+    assert registry._mcp_retry_state[id(original)] == (1, 101.0)
+
     selected["sample"] = {"command": "second"}
-    registry.prepare_for_run()
-    assert len(clients) == 2
-    assert all(client.reconnect_calls == 0 for client in clients)
-    assert registry._mcp_retry_state[id(clients[-1])] == (1, 101.0)
+    registry.prepare_for_run_and_wait()
+    replacement, = registry._mcp_clients
+    assert replacement is not original and original.is_closed()
+    assert attempts == [original, replacement]
+    assert registry._mcp_retry_state == {id(replacement): (1, 101.0)}
+
+    now = 100.5
+    registry.prepare_for_run_and_wait()
+    assert attempts == [original, replacement]
+    assert registry._mcp_retry_state[id(replacement)] == (1, 101.0)
+
+    now = 101.0
+    registry.prepare_for_run_and_wait()
+    assert attempts == [original, replacement, replacement]
+    assert registry._mcp_retry_state[id(replacement)] == (2, 103.0)
     registry.close_mcp_clients()
 
 
 def test_reverted_mcp_switch_still_finishes_pending_retirement(tmp_path, monkeypatch):
     selected = {"sample": {"command": "first"}}
+    events = []
     class PermanentClient(FakeClient):
         def stop(self):
             receipt = super().stop()
             self.closed = True
             return receipt
-    monkeypatch.setattr(registry_module, "_connect_mcp_servers", lambda registry, servers: [PermanentClient(name, []) for name in servers])
+    monkeypatch.setattr(registry_module, "_connect_mcp_servers", lambda registry, servers: [PermanentClient(name, events) for name in servers])
     registry = make_registry(tmp_path, mcp_servers_provider=lambda: selected)
     registry.prepare_for_run()
     original = registry._mcp_clients[0]
     original.confirmed = False
     selected["sample"] = {"command": "second"}
-    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
-        registry.prepare_for_run()
+    registry.prepare_for_run()
+    assert registry._mcp_clients == [original] and original._registry_policy_retiring
+    assert events == [("stop", "sample")]
     original.confirmed = True
     selected["sample"] = {"command": "first"}
     registry.prepare_for_run()
     assert original not in registry._mcp_clients
+    assert events == [("stop", "sample")] * 2
     assert registry._mcp_clients and registry._mcp_clients[0].is_running()
     registry.close_mcp_clients()
 
@@ -464,13 +516,19 @@ def test_reverted_sandbox_switch_still_finishes_pending_retirement(plugin_setup)
     original.stop = permanent_stop
     original.confirmed = False
     config.plugin_process_sandbox = True
-    with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
-        registry.prepare_for_run()
+    registry.prepare_for_run()
+    assert original in registry._mcp_clients and original._registry_policy_retiring
+    healthy_replacement = next(client for client in registry._mcp_clients if client is not original)
+    assert healthy_replacement not in originals and healthy_replacement.requested_sandbox
+    events.clear()
     original.confirmed = True
     config.plugin_process_sandbox = False
     registry.prepare_for_run()
+    assert events[:2] == [("stop", original.config.name), ("stop", healthy_replacement.config.name)]
+    assert healthy_replacement.closed
     assert all(client not in originals for client in registry._mcp_clients)
-    assert all(client.is_running() for client in registry._mcp_clients)
+    assert len(registry._mcp_clients) == len(rows)
+    assert all(client.is_running() and not client.requested_sandbox for client in registry._mcp_clients)
     registry.close_mcp_clients()
 
 
