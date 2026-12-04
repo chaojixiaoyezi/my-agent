@@ -9,6 +9,7 @@ from typing import Any
 
 from ..action_protocol import CompactContinuePacketEnvelope, PathRef, RunScope
 from ..common.value_parsing import sequence_strings
+from .compact_apply.work_state import pending_task_source_recheck
 from .compact_artifact_read_hints import artifact_read_hints_from_work_state
 from .compact_resume.focus import (
     action_first_actions,
@@ -114,7 +115,7 @@ def _path_refs_from_recommended(value: Any, *, owner_id: str = "") -> list[PathR
 
 
 def _work_state_payload(work_state: dict[str, Any], missing: list[str]) -> dict[str, Any]:
-    return {
+    payload = {
         "goal": str(work_state.get("goal") or ""),
         "current_phase": str(work_state.get("phase") or ""),
         "next_step": str(work_state.get("next_step") or ""),
@@ -133,6 +134,9 @@ def _work_state_payload(work_state: dict[str, Any], missing: list[str]) -> dict[
         "captured_refs": captured_refs_payload(work_state),
         "missing_fields": missing,
     }
+    if recheck := pending_task_source_recheck(work_state):
+        payload["task_source_recheck"] = recheck
+    return payload
 
 
 def _guard_payload(guard: dict[str, Any]) -> dict[str, Any]:

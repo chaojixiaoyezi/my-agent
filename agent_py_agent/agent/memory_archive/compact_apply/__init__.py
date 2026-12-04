@@ -177,7 +177,9 @@ def _write_apply_state_documents(
     work_state = build_work_state_snapshot(
         WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"], scoped_activity_reader)
     )
-    if source_error := incomplete_task_location(work_state):
+    source_error = incomplete_task_location(work_state)
+    # 可续扫的位置投影只限制本次事实覆盖；不可恢复的来源错误仍禁止发布。
+    if source_error and not source_error.get("recheck"):
         raise IncompleteCompactSources(
             f"{source_error['error_code']}: task_id={source_error['task_id']} "
             f"reason={source_error['reason']} error_type={source_error.get('error_type', '')} "

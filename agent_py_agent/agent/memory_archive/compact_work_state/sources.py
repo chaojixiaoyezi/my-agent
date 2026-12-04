@@ -146,8 +146,8 @@ def _indexed_fact_roots(workspace: Path, task_id: str) -> tuple[list[Path], dict
 
 def _task_location_error(task_id: str, reason: str, coverage: dict[str, Any], error_type: str = "") -> dict[str, Any]:
     next_action = {
-        "sqlite_busy": "等待任务引用索引的写事务释放后重试 Compact。",
-        "index_backfill_deferred": "等待任务引用索引追平后重试 Compact；索引可沿已保存偏移继续推进。",
+        "sqlite_busy": "任务引用写事务释放后，下次 Compact 会重新核验；完成核验前不要断言验收事项缺失或已通过。",
+        "index_backfill_deferred": "下次 Compact 会沿持久化偏移继续核验；完成核验前不要断言验收事项缺失或已通过。",
         "task_ref_lookup_failed": "核对任务引用账本和索引的可读性及错误类型后重试 Compact。",
     }[reason]
     report = {
@@ -161,6 +161,12 @@ def _task_location_error(task_id: str, reason: str, coverage: dict[str, Any], er
         "effect_outcome": "not_started",
         "next_action": next_action,
     }
+    if reason in {"sqlite_busy", "index_backfill_deferred"}:
+        report["operation"] = "compact_task_source_verification"
+        if reason == "index_backfill_deferred" and coverage.get("index_records_read"):
+            report["effect_outcome"] = "partial"
+        # 只保存核验义务，位置及续点仍由 task-ref 规范投影复核，不从快照输入恢复游标。
+        report["recheck"] = {"trigger": "next_compact_apply", "task_id": task_id}
     if error_type:
         report["error_type"] = error_type
     return report

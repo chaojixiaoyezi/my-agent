@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ...common.value_parsing import sequence_strings
+from ..compact_apply.work_state import pending_task_source_recheck
 from ..compact_artifact_read_hints import (
     artifact_read_hint_lines,
     artifact_read_hints_from_work_state,
@@ -42,7 +43,7 @@ class CompactResumeHandoffRequest:
 
 def build_compact_resume_handoff(request: CompactResumeHandoffRequest) -> dict[str, Any]:
     work_state = request.work_state
-    return {
+    payload = {
         "version": COMPACT_RESUME_HANDOFF_SCHEMA.version,
         "schema": runtime_memory_schema_payload(COMPACT_RESUME_HANDOFF_SCHEMA),
         "event_type": "compact_resume_handoff",
@@ -73,6 +74,9 @@ def build_compact_resume_handoff(request: CompactResumeHandoffRequest) -> dict[s
         "consistency_status": str(request.consistency.get("status", "")),
         "action_guard": _action_guard_payload(request.action_guard),
     }
+    if recheck := pending_task_source_recheck(work_state):
+        payload["task_source_recheck"] = recheck
+    return payload
 
 
 def render_compact_resume_context_block(handoff: dict[str, Any]) -> str:
@@ -91,9 +95,19 @@ def render_compact_resume_context_block(handoff: dict[str, Any]) -> str:
         "- missing_fields: " + json.dumps(handoff["missing_fields"], ensure_ascii=False),
         "",
     ]
-    _extend_section(lines, "Acceptance", handoff["acceptance"]["items"])
-    _extend_section(lines, "Constraints", handoff["constraints"]["items"])
-    _extend_section(lines, "Latest Tests", handoff["latest_tests"]["items"])
+    recheck = handoff.get("task_source_recheck", {})
+    if recheck:
+        _extend_section(lines, "Task Source Recheck", [
+            f"{recheck['error_code']} ({recheck['reason']}): {recheck['next_action']}",
+        ])
+    for title, field, status_key in (
+        ("Acceptance", "acceptance", "source_status"),
+        ("Constraints", "constraints", "source_status"),
+        ("Latest Tests", "latest_tests", "status"),
+    ):
+        source = handoff[field]
+        items = source["items"]
+        _extend_section(lines, title, items or ["待核验"] if source[status_key] == "partial" else items)
     _extend_section(lines, "Changed Files", handoff["changed_files"])
     _extend_handoff_summary(lines, handoff.get("handoff_summary", {}))
     _extend_main_context_bundle(lines, handoff.get("main_context_bundle", {}))

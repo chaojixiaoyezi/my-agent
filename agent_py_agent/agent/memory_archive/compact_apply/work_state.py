@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...common.value_parsing import dedupe_strings
+from ...common.value_parsing import dedupe_strings, sequence_strings
 from ..compact import ScopedActivityReader
 from ..compact_tool_output_refs import tool_call_refs, tool_output_artifact_refs
 from ..schema import (
@@ -69,8 +69,21 @@ def build_work_state_snapshot(request: WorkStateSnapshotRequest) -> dict[str, An
 
 
 def incomplete_task_location(work_state: dict[str, Any]) -> dict[str, Any] | None:
-    return next((error for error in work_state["source_load_errors"]
-                 if error.get("context") == "compact_work_state.task_location"), None)
+    errors = work_state.get("source_load_errors", [])
+    if not isinstance(errors, list):
+        return None
+    return next((error for error in errors
+                 if isinstance(error, dict) and error.get("context") == "compact_work_state.task_location"), None)
+
+
+def pending_task_source_recheck(work_state: dict[str, Any]) -> dict[str, Any]:
+    """把原快照中的核验义务投影到交接，不从历史快照授权新读。"""
+    error = incomplete_task_location(work_state)
+    if error and error.get("recheck"):
+        quality = work_state.get("source_quality")
+        deferred = quality.get("deferred_fields") if isinstance(quality, dict) else []
+        return {**error, "deferred_fields": sequence_strings(deferred)}
+    return {}
 
 
 def work_state_summary(work_state: dict[str, Any]) -> dict[str, Any]:

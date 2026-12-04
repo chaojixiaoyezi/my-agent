@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.value_parsing import sequence_strings
-from .compact_apply.work_state import restore_refs_summary
+from .compact_apply.work_state import pending_task_source_recheck, restore_refs_summary
 from .compact_runtime_handoff import render_runtime_handoff_lines, runtime_handoff_payload
 from .compact_state_run_intent import (
     desired_outputs_line,
@@ -100,6 +100,9 @@ def _handoff_base_lines(
     state: dict[str, Any],
     continuation: dict[str, Any],
 ) -> list[str]:
+    task_source = continuation.get("task_source_recheck")
+    task_source = task_source if isinstance(task_source, dict) else {}
+    deferred = sequence_strings(task_source.get("deferred_fields"))
     return [
         "# Compact Handoff Summary",
         "",
@@ -112,15 +115,15 @@ def _handoff_base_lines(
         f"- 下一步: {work.get('next_step') or 'unknown'}",
         f"- 进度账本: {_progress_line(work.get('task_progress'))}",
         f"- 最近完成: {_recent_done_line(work.get('task_progress'))}",
-        f"- 目标产物: {desired_outputs_line(work.get('desired_outputs'))}",
-        f"- 目标覆盖: {_target_coverage_line(work.get('target_coverage'))}",
+        f"- 目标产物: {_source_value_line('desired_outputs', work, desired_outputs_line, deferred)}",
+        f"- 目标覆盖: {_source_value_line('target_coverage', work, _target_coverage_line, deferred)}",
         f"- 路径意图: {run_intent_line(work.get('run_intent'))}",
         "",
         "## 用户要求和验收",
         "",
-        f"- 约束: {_inline_items(work.get('constraints'))}",
-        f"- 验收: {_inline_items(work.get('acceptance'))}",
-        f"- 最近测试: {_inline_items(work.get('latest_tests'))}",
+        f"- 约束: {_source_value_line('constraints', work, _inline_items, deferred)}",
+        f"- 验收: {_source_value_line('acceptance', work, _inline_items, deferred)}",
+        f"- 最近测试: {_source_value_line('latest_tests', work, _inline_items, deferred)}",
         "",
         "## 关键引用",
         "",
@@ -133,8 +136,18 @@ def _handoff_base_lines(
         "## 下一步动作",
         "",
         *_bullet_items(continuation.get("next_actions")),
+        *([f"- {task_source.get('error_code')}：{task_source['next_action']}"] if task_source.get("next_action") else []),
         "",
     ]
+
+
+def _source_value_line(field: str, work: dict[str, Any], render, deferred: list[str]) -> str:
+    if field in deferred:
+        return "待核验"
+    envelope = work.get(field)
+    if isinstance(envelope, dict) and envelope.get("source_status") == "partial":
+        return "待核验"
+    return render(envelope)
 
 
 def _previous_compaction_state(lineage: dict[str, Any]) -> dict[str, Any]:
@@ -210,11 +223,14 @@ def _work_payload(work_state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _continuation_payload(work_state: dict[str, Any]) -> dict[str, Any]:
-    return {
+    payload = {
         "next_actions": _action_first_actions(work_state),
         "missing_fields": sequence_strings(work_state.get("missing_fields")),
         "continue_prompt": "继续执行当前任务；优先按下一步推进。compact 文件只是备用证据，缺事实或要核验时再读取。",
     }
+    if recheck := pending_task_source_recheck(work_state):
+        payload["task_source_recheck"] = recheck
+    return payload
 
 
 def _artifact_refs(work_state: dict[str, Any]) -> list[dict[str, Any]]:
