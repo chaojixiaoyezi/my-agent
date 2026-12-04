@@ -8,12 +8,14 @@ from pathlib import Path
 
 from bench_stage12_real import emit
 
+from agent_py_agent.agent.scheduler.schedule import monitor_dispatch_after
+
 LOG_MARKERS = (
     'SCHEDULER_TICK_HELD', 'GATEWAY_OWNER_RETIRE_SLOW', 'GATEWAY_BACKGROUND_TICK_SLOW',
 )
 
 
-def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: bool) -> dict:
+def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: bool, overlap_policy: str) -> dict:
     repo = agent.scheduler_repository
     owner = agent.home_paths.owner_id
     store = json.loads(repo.store_path.read_text())
@@ -30,12 +32,24 @@ def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: b
         work = sorted((row for row in rows if row['started_at']), key=lambda row: row['started_at'])
         if sum(row['status'] == 'done' for row in work) < expected_count:
             issue_counts['missing_successful_round'] += 1
-        for previous, following in zip(work, work[1:]):
-            if previous['ended_at'] > following['started_at']:
-                issue_counts['single_flight_overlap'] += 1
+        preceding_by_run = {following['run_id']: previous for previous, following in zip(work, work[1:])}
         for row in rows:
             duration = row['ended_at'] - row['started_at'] if row['started_at'] else None
             claim_delay = row['claimed_at'] - row['scheduled_for'] if row['claimed_at'] else None
+            prior = preceding_by_run.get(row['run_id'])
+            waiting_for_prior = False
+            if prior is not None:
+                if prior['ended_at'] > row['started_at']:
+                    issue_counts['single_flight_overlap'] += 1
+                waiting_for_prior = prior['started_at'] <= row['scheduled_for'] < prior['ended_at']
+            if waiting_for_prior and overlap_policy == 'skip':
+                issue_counts['overlapping_slot_executed_under_skip'] += 1
+            dispatch_eligible = monitor_dispatch_after(
+                row, owner_id=owner, window_seconds=agent.scheduler_service.monitor_jitter_window_seconds,
+            )
+            if waiting_for_prior:
+                dispatch_eligible = max(dispatch_eligible, prior['ended_at'])
+            post_slot_delay = row['claimed_at'] - dispatch_eligible if claim_delay is not None else None
             structured = row.get('structured_result')
             metrics = structured.get('output_data') if isinstance(structured, dict) else None
             if row['status'] == 'done' and duration is not None:
@@ -46,7 +60,7 @@ def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: b
                     durations.append(elapsed)
                     if elapsed < job['seconds'] or min(metrics['rows'], metrics['file_bytes'], metrics['cpu_seconds']) <= 0:
                         issue_counts['insufficient_real_work'] += 1
-            if claim_delay is not None and claim_delay > 20:
+            if post_slot_delay is not None and post_slot_delay > 20:
                 issue_counts['claim_delay_over_20_seconds'] += 1
             if row.get('use_llm') or row.get('model_call_count', 0):
                 issue_counts['model_path'] += 1
@@ -55,7 +69,10 @@ def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: b
             outcomes[row['status']] += 1
             emit(lab, 'scheduler_terminal', owner=owner, job_id=job_id, run_id=row['run_id'],
                  status=row['status'], scheduled_for=row['scheduled_for'], started_at=row['started_at'],
-                 claim_delay_seconds=claim_delay, elapsed_seconds=duration,
+                 reservation_delay_seconds=row['created_at'] - row['scheduled_for'],
+                 dispatch_eligible_at=dispatch_eligible, claim_delay_seconds=claim_delay,
+                 claim_after_eligible_seconds=post_slot_delay,
+                 waited_for_previous_run=waiting_for_prior, elapsed_seconds=duration,
                  error_code=row.get('error_code'), wake_signal_id=row.get('wake_signal_id'),
                  model_call_count=row.get('model_call_count'), worker=metrics)
         for row in active.values():
@@ -64,7 +81,8 @@ def report_runs(lab: Path, agent, jobs: list[dict], rounds: int, *, preflight: b
                 emit(lab, 'scheduler_unsettled', owner=owner, job_id=job_id, run_id=row.get('run_id'),
                      status=row.get('status'), wake_signal_id=row.get('wake_signal_id'))
     overview = dict(owner=owner, status_counts=outcomes, issue_counts=issue_counts,
-                    successful_worker_durations=durations, job_count=len(jobs), preflight=preflight)
+                    successful_worker_durations=durations, job_count=len(jobs), preflight=preflight,
+                    scheduler_interval_overlap_policy=overlap_policy)
     emit(lab, 'scheduler_overview', **overview)
     return overview
 

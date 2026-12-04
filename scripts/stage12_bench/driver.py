@@ -175,7 +175,8 @@ def run(args, gateway_port: int, callback_port: int) -> None:
             scoped_agent = SimpleAgent(scoped_cfg, scoped_root, workspace_roots=[scoped_root], defer_mcp_connect=True)
             if Path(scoped_agent.home_paths.owner_home_dir) != scoped_root:
                 raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
-            probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight, long_owner=args.long_owner)
+            probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight,
+                  long_owner=args.long_owner, deferred=tuple(args.defer_family))
         finally:
             if gateway.poll() is None:
                 gateway.terminate()
@@ -187,8 +188,10 @@ def run(args, gateway_port: int, callback_port: int) -> None:
             emit(lab, 'gateway_exit', returncode=gateway.returncode)
 
 
-def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool, long_owner: str) -> None:
+def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool,
+          long_owner: str, deferred: tuple[str, ...]) -> None:
     cfg = agent.config
+    overlap_policy = cfg.scheduler_interval_overlap_policy
     token = secrets.token_hex(16)
     manager = ChannelManager(cfg.gateway_port, delivery_state_dir=lab / 'feishu-delivery')
     configure_gateway_client(manager, agent)
@@ -234,7 +237,8 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
         emit(lab, 'wire_config', tui_owner=agent.home_paths.owner_id,
              feishu_owner=scoped_agent.home_paths.owner_id, conversation_id=cid,
              feishu='loopback webhook/adapter/Gateway/durable delivery/local sink', tui='normal control client',
-             local_replay_verification_token=True, platform_login_exercised=False)
+             local_replay_verification_token=True, platform_login_exercised=False,
+             scheduler_interval_overlap_policy=overlap_policy)
         probe_status(lab, callback_port, token, client, got, changed, cid)
         if rounds == 0 and not preflight:
             return
@@ -245,7 +249,8 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
             raise RuntimeError('注册完毕时起始周期已开始，无法判定首次准时率')
         final_slot = anchor if preflight else anchor + (rounds - 1) * 600
         deadline = final_slot + (230 if preflight else 660 + 120)
-        stop_new_plans = final_slot + (180 if preflight else 100)
+        # 保留超期任务首个在飞周期完成时的真实 skip/coalesce；最后一轮内再暂停新派发。
+        stop_new_plans = final_slot + (180 if preflight else 220)
         tool_probe_results = []
         status_failures = 0
         paused = False
@@ -267,7 +272,7 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                 emit(lab, 'registration_paused_after_final_slot')
             # 这里只调节前台采样频率，实际监控脚本的运行时间完全由真实工作填满。
             time.sleep(25)
-        reports = [report_runs(lab, scoped, jobs, rounds, preflight=preflight)
+        reports = [report_runs(lab, scoped, jobs, rounds, preflight=preflight, overlap_policy=overlap_policy)
                    for scoped, jobs in ((agent, local_jobs), (scoped_agent, feishu_jobs))]
         logs = report_gateway_log(lab)
         maintenance = [report_maintenance(lab, scoped, anchor - 120) for scoped in (agent, scoped_agent)]
@@ -277,6 +282,7 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                  and storage_verified)
         emit(lab, 'round_window_complete', count=rounds, preflight=preflight, clean=clean,
              status_failures=status_failures, storage_verified=storage_verified,
+             deferred_families=deferred, eligible_for_full_gate=not preflight and not deferred,
              successful_tool_samples=sum(tool_probe_results),
              tool_samples=len(tool_probe_results))
         if not clean:

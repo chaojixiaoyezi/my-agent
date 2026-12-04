@@ -26,6 +26,11 @@ DATA = (
     'workspace/runtime/services/gateway/input_receipts',
 )
 FEISHU_OWNER = f'providers/feishu/users/{CALLBACK_USER}'
+DEFERRED_FAMILIES = (
+    'tasks', 'runs', 'compact', 'workspace_conversations', 'workspace_local_store_files',
+    'second_workspace_local_store', 'data/conversations', 'data/telemetry', 'data/tool_operation_results',
+    'workspace/runtime/services/gateway/input_receipts', 'workspace/runtime/services/gateway/responses',
+)
 
 
 def emit(lab: Path, kind: str, **fields) -> None:
@@ -64,14 +69,14 @@ def snapshot_jobs(scheduler: Path, lab: Path, owner_id: str) -> None:
     emit(lab, 'legacy_scheduler_isolated', owner=owner_id, **counts)
 
 
-def prepare(lab: Path, source: Path, gateway_port: int) -> None:
+def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> None:
     home = lab / 'home'
     for name in ('tmp', 'os-home'):
         (lab / name).mkdir()
     for owner_id in ('local/main', FEISHU_OWNER):
         owner = home / 'owners' / owner_id
         owner.mkdir(parents=True)
-        populate_owner(source, owner, lab, owner_id)
+        populate_owner(source, owner, lab, owner_id, deferred)
     config = {
         'my_agent_home': str(home), 'gateway_port': gateway_port,
         'gateway_per_user_owner_scoping': True,
@@ -79,25 +84,36 @@ def prepare(lab: Path, source: Path, gateway_port: int) -> None:
         'gateway_auth_token': secrets.token_hex(32),
         'background_owner_workers': 72, 'background_threads_per_owner': 36,
         'gateway_conversation_status_wait_seconds': 10,
+        'scheduler_interval_overlap_policy': overlap_policy,
     }
     config_text = ''.join(f'{key}: {json.dumps(value)}\n' for key, value in config.items())
     (lab / CONFIG_NAME).write_text(config_text, encoding='utf-8')
 
 
 
-def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str) -> None:
+def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...]) -> None:
     from hashlib import sha1
 
     workspace_id = owner.name + '-' + sha1(str(owner).encode()).hexdigest()[:12]
     local_store_dirs = list(source.glob('workspace/runtime/workspaces/*/local_store'))
     largest = max(local_store_dirs, default=None, key=lambda path: (path / 'local.db').stat().st_size)
-    paths = [(source / relative, owner / relative) for relative in DATA]
+    paths = [(source / relative, owner / relative) for relative in DATA if relative not in deferred]
     for original in local_store_dirs:
+        if original != largest and 'second_workspace_local_store' in deferred:
+            continue
         identifier = workspace_id if original == largest else original.parent.name
         target_workspace = owner / 'workspace/runtime/workspaces' / identifier
-        paths.extend([(original, target_workspace / 'local_store'),
-                      (original.parent / 'conversations', target_workspace / 'conversations'),
-                      (original.parent / 'compact', target_workspace / 'compact')])
+        target_store = target_workspace / 'local_store'
+        if 'workspace_local_store_files' in deferred:
+            paths.extend((original / leaf, target_store / leaf) for leaf in
+                         ('local.db', 'local.db-wal', 'events.jsonl', 'events-daily'))
+        else:
+            paths.append((original, target_store))
+        if 'workspace_conversations' not in deferred:
+            paths.append((original.parent / 'conversations', target_workspace / 'conversations'))
+        if 'compact' not in deferred:
+            paths.append((original.parent / 'compact', target_workspace / 'compact'))
+    copied = []
     for original, target in paths:
         if not original.exists():
             continue
@@ -105,6 +121,7 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str) -> None:
             raise RuntimeError(f'克隆输入含顶层链接 {original.relative_to(source)}')
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['/bin/cp', '-cRP', str(original), str(target)], check=True)
+        copied.append(str(original.relative_to(source)))
     if largest is not None:
         # 只把实验室内真实母本另克隆为脚本可读输入，生产运行库仍按原宿主保护策略隐藏。
         scan_data = owner / 'workspace/stage12-scan-data'
@@ -123,7 +140,8 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str) -> None:
     snapshot_jobs(owner / 'data/scheduler', lab, owner_id)
     emit(lab, 'snapshot_ready', owner=owner_id, runtime_bytes=(owner / 'runtime.db').stat().st_size,
          scheduler_history_bytes=(owner / 'data/scheduler/history.jsonl').stat().st_size,
-         workspace_local_db_bytes=(largest / 'local.db').stat().st_size if largest else 0)
+         workspace_local_db_bytes=(largest / 'local.db').stat().st_size if largest else 0,
+         deferred_families=deferred, copied_families=copied)
 
 
 def profile_for(lab: Path, private_home: Path, gateway: int, callback: int) -> str:
@@ -192,7 +210,10 @@ def execute(args) -> None:
     lab.mkdir(mode=0o700)
     gateway_port, callback_port = reserve_ports()
     runner = freeze_harness(lab)
-    prepare(lab, source, gateway_port)
+    deferred = tuple(sorted(set(args.defer_family)))
+    emit(lab, 'coverage_plan', deferred_families=deferred, eligible_for_full_gate=not deferred,
+         scheduler_interval_overlap_policy=args.overlap_policy)
+    prepare(lab, source, gateway_port, deferred, args.overlap_policy)
     product = freeze_product(lab, args.product_revision)
     profile = lab / 'seatbelt.sb'
     profile.write_text(profile_for(lab, real_user_home, gateway_port, callback_port))
@@ -205,7 +226,8 @@ def execute(args) -> None:
     subprocess.run(['/usr/bin/sandbox-exec', '-f', str(profile), sys.executable,
                     str(runner), '--lab', str(lab), '--source', str(source),
                     '--rounds', str(args.rounds), '--inside', str(gateway_port), str(callback_port),
-                    '--long-owner', args.long_owner, *(['--preflight'] if args.preflight else [])],
+                    '--long-owner', args.long_owner, *(['--preflight'] if args.preflight else []),
+                    *(arg for family in deferred for arg in ('--defer-family', family))],
                    cwd=product, env=env, check=True)
 
 
@@ -253,8 +275,12 @@ def main() -> None:
     parser.add_argument('--lab', type=Path, required=True, help='全新的隔离运行目录')
     parser.add_argument('--product-revision', default='HEAD', help='固定被测源码提交，默认启动时的 HEAD')
     parser.add_argument('--rounds', type=int, choices=(0, 2, 3), default=3)
+    parser.add_argument('--overlap-policy', choices=('skip', 'coalesce', 'backlog'), default='skip',
+                        help='仅应用于本次隔离 Gateway 的定时任务重叠策略')
     parser.add_argument('--long-owner', choices=('chat', 'feishu'), default='chat',
                         help='三个超期任务中，指定拥有两项的通道')
+    parser.add_argument('--defer-family', action='append', default=[], choices=DEFERRED_FAMILIES,
+                        help='记录尚未封存的数据族并提前做周期诊断，不作为全库放行依据')
     parser.add_argument('--preflight', action='store_true', help='实际大库上的单条调度诊断，不作为放行依据')
     parser.add_argument('--inside', type=int, nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
