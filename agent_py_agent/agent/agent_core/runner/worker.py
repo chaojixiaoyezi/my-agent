@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ...backends.provider_headers import provider_agent_owner_scope
+from ...concurrency.exceptions import ConcurrencyConflictError
 from ...runtime_db.operations import RuntimeConflictError
 from ...settings import AgentConfig
 from ...settings.services.runtime_config_task import apply_task_runtime_config_overlay
@@ -41,8 +42,8 @@ _RUNNER_SESSION_HEARTBEAT_SECONDS = 5.0
 
 
 # LLM: Q-02/Q-05：只在本进程内存里随启动参数传递，不序列化、不参与相等比较。stop_check 由派工方按已接纳的执行轮构造
-#   （读 RuntimeDB/canonical 的持久停止事实），排队登记后与获准后各核一次；unexited_thread 由超时收口填写：超时返回时
-#   内层执行线程还活着，准入方据此把名额转为未确认保留，线程真正退出后由晚退出确证线程归还。
+#   （读 RuntimeDB/canonical 的持久停止事实），排队登记后与获准后各核一次；带时间预算的执行记下原线程，
+#   调用返回时准入方据此确认物理退场，未退出时由晚退出观察归还名额。
 #   Q-03①：on_admitted 由批协调者给，本成员获准（或不经闸门开跑）时调用一次，协调者据此交下一个成员。
 #   Q-20：owner_key 由派工方用后台派工池同一个键函数算好；为空时退回按配置/根目录取。
 # 类用途: 一次 runner 准入的协调信息：持久停止核对、超时遗留的执行线程、获准通知与 owner 公平键。
@@ -52,6 +53,28 @@ class RunnerAdmissionContext:
     unexited_thread: threading.Thread | None = None
     on_admitted: Callable[[], None] | None = None
     owner_key: str = ""
+
+
+@dataclass
+class _TimedRunnerState:
+    thread: threading.Thread | None = None
+    business_error: Exception | None = None
+    cleanup_succeeded: bool = False
+    timed_out: bool = False
+    persistence_error: BaseException | None = None
+    committed_revision: int | None = None
+
+    def exit_is_confirmable(self) -> bool:
+        if self.thread is None:
+            return True
+        if not self.cleanup_succeeded:
+            return False
+        if self.business_error is not None:
+            try:
+                _raise_unsettled_worker_error(self.business_error)
+            except Exception:
+                return False
+        return True
 
 
 # LLM: expected_attempt_id 固定原宿主接纳的执行轮。
@@ -77,6 +100,7 @@ class RunSubagentWorkerParams:
     # 本进程 runner 准入的协调信息（Q-02/Q-05）；不序列化，复制参数时沿用同一对象。
     admission: RunnerAdmissionContext | None = field(default=None, repr=False, compare=False, kw_only=True)
     bind_admission_attempt: Callable[[str], None] | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _timed_state: _TimedRunnerState | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 # 类用途: 子代理 runner 排队等准入名额期间宿主关门（runner 尚未启动）；带上排队期间读到的关门事实。
@@ -90,6 +114,15 @@ class _RunnerAdmissionClosed(Exception):
 # 类用途: 子代理 runner 排队等准入名额期间执行轮被停止（精确中断或持久停止事实），runner 尚未启动。
 class _RunnerAdmissionStopped(Exception):
     pass
+
+
+class RunnerTimeoutPersistenceError(RuntimeError):
+    error_code = "RUNNER_TIMEOUT_PERSISTENCE_FAILED"
+    automatic_replay = False
+
+    def __init__(self, attempt_id: str) -> None:
+        self.attempt_id = attempt_id
+        super().__init__("原执行轮已发送超时中断，落盘失败，请核对该轮超时与退出记录")
 
 
 # LLM: 闸门在锁外调用：先读宿主模型调用准入（关门是进程内单调事实），再看本线程是否收到停止中断（按执行轮登记的名字、
@@ -161,9 +194,9 @@ def _acquire_runner_admission(params: RunSubagentWorkerParams, admission: Runner
     return lease
 
 
-# LLM: Q-05：超时收口返回时内层执行线程可能还活着（模型/工具调用没响应中断），这时不能按默认"已退出"归还名额，
+# LLM: Q-05：业务返回或超时后内层执行线程可能仍在执行或清理，不能按默认"已退出"归还名额，
 #   否则物理并发会超过上限；转为未确认保留并留下"线程已退出"探针，由闸门的晚退出确证线程在线程真正退出后归还。
-# 函数用途: 归还 runner 准入名额，超时遗留的执行线程未退出时保留名额直到它退出。
+# 函数用途: 归还 runner 准入名额，原线程未退出时保留名额直到它退出。
 def _release_runner_admission(gate, lease, admission: RunnerAdmissionContext) -> None:
     thread = admission.unexited_thread
     if thread is not None and thread.is_alive():
@@ -251,6 +284,9 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
     from ...user_space.managed_owner_generation import bind_managed_owner_generation
 
     generation = params.managed_owner_generation
+    timed_state = _TimedRunnerState() if not params.dry_run and params.timeout_seconds > 0 else None
+    if timed_state is not None:
+        params = replace(params, _timed_state=timed_state)
     with bind_managed_owner_generation(generation):
         if (refusal := _managed_generation_refusal(params)) is not None:
             return refusal
@@ -261,19 +297,22 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
                 worker._managed_owner_generation = generation
             return _run_bound_subagent_worker(worker, params)
         finally:
-            _close_worker_mcp_clients(worker)
+            if timed_state is None or timed_state.thread is None:
+                _close_worker_mcp_clients(worker)
 
 
 # LLM: 独立门面一律调用 close，包含尚未启动的声明租约和派生权限视图。
 # 函数用途: 在worker被替换或退出时释放其MCP客户端，不掩盖业务返回或异常。
-def _close_worker_mcp_clients(worker) -> None:
+def _close_worker_mcp_clients(worker) -> bool:
     tools = getattr(worker, "tools", None)
     if tools is None:
-        return
+        return True
     try:
         tools.close_mcp_clients()
     except Exception:
         _LOGGER.warning("WORKER_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
+        return False
+    return True
 
 
 # LLM: builder已核原dispatch与canonical child，工作片沿原任务的授权、租约和收口规则运行。
@@ -281,6 +320,25 @@ def _close_worker_mcp_clients(worker) -> None:
 def _run_bound_subagent_worker(worker, params):
     attempt_id = ""
     launch_id = ""
+    timed_state = params._timed_state
+    if timed_state is None and not params.dry_run and params.timeout_seconds > 0:
+        timed_state = _TimedRunnerState()
+        params = replace(params, _timed_state=timed_state)
+    result_for_exit = None
+    post_exit_error = None
+    calling_thread = threading.current_thread()
+
+    def after_exit() -> None:
+        nonlocal post_exit_error
+        if result_for_exit is None:
+            return
+        try:
+            _after_runner_session(worker, params, result_for_exit, attempt_id=attempt_id)
+        except Exception as exc:
+            if threading.current_thread() is calling_thread:
+                post_exit_error = exc
+            raise
+
     if not params.dry_run:
         try:
             prepared = worker.subagents.lifecycle.prepare_runner_attempt(
@@ -311,6 +369,9 @@ def _run_bound_subagent_worker(worker, params):
                 activity_observer=partial(observe_runner_activity, worker, params.run_id),
                 attempt_id=attempt_id,
                 launch_id=launch_id,
+                unexited_thread=(lambda: timed_state.thread) if timed_state is not None else None,
+                exit_is_confirmable=timed_state.exit_is_confirmable if timed_state is not None else None,
+                after_exit=after_exit if timed_state is not None else None,
             )
         ):
             if params.dry_run:
@@ -328,9 +389,13 @@ def _run_bound_subagent_worker(worker, params):
                 result = _run_subagent_worker_interruptibly(worker, params, attempt_id=attempt_id)
             else:
                 result = _run_subagent_worker_with_timeout(worker, params, attempt_id=attempt_id)
-    except InterruptedError:
-        raise
+                if not timed_state.timed_out:
+                    result_for_exit = result
     except Exception as exc:
+        if timed_state is not None and timed_state.persistence_error is exc:
+            raise RunnerTimeoutPersistenceError(attempt_id) from exc
+        if post_exit_error is exc or isinstance(exc, InterruptedError):
+            raise
         _raise_unsettled_worker_error(exc)
         if params.dry_run:
             raise
@@ -340,15 +405,20 @@ def _run_bound_subagent_worker(worker, params):
             message=f"runner worker failed: {exc}", status="FAILED",
             verification_status="UNVERIFIED", failure_type=FailureType.RUNNER_WORKER_ERROR.value,
         ))
-    result = _reconcile_timed_out_runner(
-        worker,
-        params.run_id,
-        result,
-    )
+    if timed_state is not None and timed_state.committed_revision is not None:
+        _reconcile_timed_out_runner(
+            worker, params.run_id, result, attempt_id=attempt_id,
+            committed_revision=timed_state.committed_revision,
+        )
+    if result_for_exit is None:
+        _after_runner_session(worker, params, result, attempt_id=attempt_id)
+    return result
+
+
+def _after_runner_session(worker, params, result: SubAgentRunnerResult, *, attempt_id: str) -> None:
     settle_resumable_worker_slice(worker, params.run_id, result, attempt_id=attempt_id, dry_run=params.dry_run)
     _continue_pending_run_after_session(worker, params.run_id, attempt_id=attempt_id)
     _resume_direct_parent_after_session(worker, params.run_id)
-    return result
 
 
 # LLM: 只读本进程模型调用准入表（contracts.model_call_ledger.model_call_admission_closure），不读文本。宿主停机关门后，
@@ -680,7 +750,9 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
         f"subagent-runner-attempt:{params.run_id}:{attempt_id}"
     )
     payload: dict[str, object] = {}
+    business_finished = threading.Event()
     timeout_requested = threading.Event()
+    state = params._timed_state
 
     # LLM: 新线程显式绑定原执行轮的取消与 owner 上下文。
     # 函数用途: 执行可中断的子代理调用，把真实结果或异常交回原超时收口。
@@ -707,11 +779,22 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
                 )
         except Exception as exc:  # pragma: no cover - defensive wrapper
             payload["error"] = exc
+            if state is not None:
+                state.business_error = exc
+        finally:
+            business_finished.set()
+            cleaned_up = _close_worker_mcp_clients(worker)
+            if state is not None:
+                state.cleanup_succeeded = cleaned_up
 
     thread = threading.Thread(target=_target, daemon=True)
     thread.start()
-    thread.join(params.timeout_seconds)
-    if thread.is_alive():
+    if state is not None:
+        state.thread = thread
+    if params.admission is not None:
+        params.admission.unexited_thread = thread
+    # 业务结果独立于 MCP 退场发布。同一个完成等待判定到期，退场观察仍跟随原线程。
+    if not business_finished.wait(params.timeout_seconds):
         return _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name)
     if "error" in payload:
         raise payload["error"]  # type: ignore[misc]
@@ -725,10 +808,21 @@ def _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requeste
 
     if params.admission is not None:
         params.admission.unexited_thread = thread
-    result = _record_original_timeout(worker, params, attempt_id)
-    timeout_requested.set()
-    interrupt_by_name(interrupt_name)
-    return result
+    if params._timed_state is not None:
+        params._timed_state.timed_out = True
+    try:
+        return _record_original_timeout(worker, params, attempt_id)
+    except BaseException as exc:
+        if params._timed_state is not None:
+            params._timed_state.persistence_error = exc
+        raise
+    finally:
+        timeout_requested.set()
+        try:
+            interrupt_by_name(interrupt_name)
+        except Exception:
+            _LOGGER.warning("runner timeout interrupt delivery failed (run_id=%s attempt_id=%s)",
+                            params.run_id, attempt_id, exc_info=True)
 
 
 # LLM: 原runner_result/abandon顺序与字段保持main，短写由原末门核；不能把物理未结伪造成未进入或重放许可。
@@ -747,35 +841,45 @@ def _record_original_timeout(worker, params, attempt_id):
             failure_type=FailureType.RUNNER_TIMEOUT.value,
         )
     )
-    worker.subagents.lifecycle.abandon_runner_attempt(params.run_id, attempt_id, reason=timeout_message)
+    committed = worker.subagents.lifecycle.abandon_runner_attempt(params.run_id, attempt_id, reason=timeout_message)
+    if params._timed_state is not None and result.status == "TIMEOUT":
+        params._timed_state.committed_revision = committed.state_revision
     return result
+
+
+class _SkipTimeoutReconciliation(Exception):
+    """结束原子修改，避免在无补写时递增 canonical 版本。"""
 
 
 def _reconcile_timed_out_runner(
     worker,
     run_id: str,
     result: SubAgentRunnerResult,
-) -> SubAgentRunnerResult:
-    """Make the authoritative timeout win after the session heartbeat stops."""
-    if str(result.status or "").upper() != "TIMEOUT":
-        return result
-    task = worker.subagents.load(run_id)
-    if str(task.status or "").upper() in {"ABANDONED", "CANCELLED", "TAKEN_OVER"} or task.takeover_by:
-        return result
-    now = time.time()
-    task.status = "TIMEOUT"
-    task.verification_status = result.verification_status or "UNVERIFIED"
-    task.failure_type = FailureType.RUNNER_TIMEOUT.value
-    task.result = result.message
-    task.runner_attempts = max(
-        int(task.runner_attempts or 0),
-        int(result.runner_attempts or 0),
-        len(task.runner_abandoned_attempt_ids),
-    )
-    task.runner_last_error = result.runner_last_error or result.message
-    task.runner_active_attempt_id = ""
-    task.ended_at = now
-    task.updated_at = now
-    task.heartbeat_at = now
-    worker.subagents.save(task)
-    return result
+    *,
+    attempt_id: str,
+    committed_revision: int,
+) -> None:
+    """仅补全这一次超时提交的缺失字段。"""
+    def reconcile(task):
+        session = (task.attributes or {}).get("runner_session") or {}
+        if (task.status != "TIMEOUT" or task.takeover_by or task.runner_active_attempt_id
+                or session.get("attempt_id") != attempt_id or attempt_id not in task.runner_abandoned_attempt_ids
+                or task.runner_last_attempt_at != result.created_at):
+            raise _SkipTimeoutReconciliation
+        failure_type = FailureType.RUNNER_TIMEOUT.value
+        verification_status = result.verification_status or "UNVERIFIED"
+        last_error = result.runner_last_error or result.message
+        if (task.failure_type == failure_type and task.verification_status == verification_status
+                and task.runner_last_error == last_error and task.ended_at > 0):
+            raise _SkipTimeoutReconciliation
+        task.failure_type = failure_type
+        task.verification_status = verification_status
+        task.runner_last_error = last_error
+        if not task.ended_at:
+            task.ended_at = result.created_at
+        task.updated_at = time.time()
+
+    try:
+        worker.subagents.mutate(run_id, reconcile, expected_revision=committed_revision)
+    except (_SkipTimeoutReconciliation, ConcurrencyConflictError):
+        return

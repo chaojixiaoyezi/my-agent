@@ -271,9 +271,17 @@ def _run_concurrent_batch(agent, ctx: RunnerBatchContext) -> list:
             expected_attempt_ids=ctx.expected_attempt_ids,
         )
     )
+    unsettled_error = None
     for run_id, before, retry_reason in ctx.pending_runner_jobs:
-        result, after = completed[run_id]
+        outcome = completed[run_id]
+        if isinstance(outcome, Exception):
+            if unsettled_error is None:
+                unsettled_error = outcome
+            continue
+        result, after = outcome
         _append_runner_record(agent, ctx, ((run_id, before, retry_reason), after, result))
+    if unsettled_error is not None:
+        raise unsettled_error
     return ctx.records
 
 
