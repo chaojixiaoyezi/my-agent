@@ -1232,7 +1232,7 @@ def _seed_terminal_cohort(paths, db, name):
 
 
 def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now, period, max_bytes, grace,
-                                   allow_unlink, unlink_guard, unlink_scope, deadline, result, replay):
+                                   allow_unlink, unlink_guard, unlink_scope, result, replay):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .io import gateway_terminal_references_drained
     from .owner_retention import (
@@ -1287,7 +1287,6 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
         with ExitStack() as held:
             snapshots, members = [], []
             for directory, leaf in targets:
-                check_io_deadline(deadline)
                 parts = _key(directory, leaf)
                 path = paths.root.joinpath(*parts)
                 if not _present(path):
@@ -1315,7 +1314,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
             rows = []
             if members:
                 rows, created = _publish(paths, members, legacy=any(row[-1] for row in primary_rows), now=now,
-                                         period=period, max_bytes=max_bytes, deadline=deadline, database=db)
+                                         period=period, max_bytes=max_bytes, database=db)
                 result["cohort_packed"] += created
                 if any(row[-1] and now - row[-2] < grace for row in rows):
                     return
@@ -1331,7 +1330,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                 if parts[-1] != stream:
                     continue
                 relative = "/".join(parts)
-                sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=deadline)
+                sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=None)
                 if sealed == snapshot.content:
                     continue
                 if sealed is not None:
@@ -1528,6 +1527,10 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
             )}
 
             def retire_cohort(name, stream_only):
+                # 截止时间只控制准入。单请求的段帧、展示件和流都有数量和大小上限，
+                # 已准入的请求可以完成验读和发表，避免大件每片都从头读。
+                if time.monotonic() >= deadline:
+                    return False
                 result["scanned_entries"] += 1
                 if name[:-5] in replay_isolated:
                     return True
@@ -1539,14 +1542,12 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                                            now=timestamp, period=period, max_bytes=max_bytes,
                                                            grace=unlink_grace_seconds, unlink_guard=unlink_guard,
                                                            allow_unlink=allow_unlink, unlink_scope=unlink_scope,
-                                                           deadline=deadline, result=result, replay=replay)
+                                                           result=result, replay=replay)
                 except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError) as exc:
-                    if _cohort_replay_transient(exc):
-                        if time.monotonic() >= deadline:
-                            return False
-                    else:
+                    if not _cohort_replay_transient(exc):
                         result["errors"].append({"path": f"requests/terminal/{name}", "reason": str(exc),
                                                  "error_type": type(exc).__name__})
+                # 暂时故障也推进本轮游标。未完成的请求仍在正式待处理表中，下轮重验。
                 return True
 
             # 老索引只按原主键补登一页。结束后常规回收只遍历到期待清理键。
