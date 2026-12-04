@@ -45,7 +45,7 @@ def test_duplicate_error_contract_rejects_whole_registration(same_domain):
     domains = ((original, other, conflict),) if same_domain else ((original,), (other, conflict))
 
     with pytest.raises(ValueError, match="USER_DISABLED"):
-        _build_error_contracts(*domains)
+        _build_error_contracts(domains)
 
     assert error_contract("USER_DISABLED") is original
 

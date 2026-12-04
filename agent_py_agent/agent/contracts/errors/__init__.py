@@ -21,7 +21,7 @@ _DOMAIN_CONTRACTS = (
 )
 
 
-def _build_error_contracts(*domains: Iterable[ErrorContract]) -> dict[str, ErrorContract]:
+def _build_error_contracts(domains: Iterable[Iterable[ErrorContract]]) -> dict[str, ErrorContract]:
     """公布前检查所有声明，域内的重复项也保留到此处供核验。"""
     registry: dict[str, ErrorContract] = {}
     for domain in domains:
@@ -32,7 +32,7 @@ def _build_error_contracts(*domains: Iterable[ErrorContract]) -> dict[str, Error
     return registry
 
 
-ERROR_CONTRACTS = _build_error_contracts(*_DOMAIN_CONTRACTS)
+ERROR_CONTRACTS = _build_error_contracts(_DOMAIN_CONTRACTS)
 ErrorCode = StrEnum("ErrorCode", {code: code for code in ERROR_CONTRACTS})
 
 

@@ -108,7 +108,7 @@ def _daemon_watch_params(options: DaemonOptions, config: AgentConfig, args) -> W
     def refresh_execution_plan(previous: DispatchExecutionPlan) -> DispatchExecutionPlan:
         nonlocal reported_invalid_keys
         # 以本次同代重读为准；任一未被 CLI 覆盖的字段校验失败时保留整个上一轮计划。
-        snapshot = read_refreshed_live_config(config, *file_keys)
+        snapshot = read_refreshed_live_config(config, file_keys)
         if snapshot is None:
             return previous
         invalid_keys = snapshot.invalid_boolean_keys
@@ -207,7 +207,7 @@ def _resolve_daemon_options(agent: SimpleAgent, args) -> DaemonOptions:
     start_override = getattr(args, "start_runners", None)
     file_keys = _daemon_file_switch_keys(apply_override, start_override)
     values = {key: getattr(cfg, key) for key in file_keys}
-    snapshot = read_refreshed_live_config(cfg, *file_keys) if file_keys else None
+    snapshot = read_refreshed_live_config(cfg, file_keys) if file_keys else None
     if file_keys:
         invalid_keys = (
             snapshot.invalid_boolean_keys if snapshot is not None

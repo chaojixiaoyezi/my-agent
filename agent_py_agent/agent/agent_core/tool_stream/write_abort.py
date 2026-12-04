@@ -61,7 +61,7 @@ def long_write_stream_abort(
     if policy is None or not policy.streamed_content_parameter:
         return None
     content_parameter = policy.streamed_content_parameter
-    content = re.search(_json_key_pattern(content_parameter) + r'"', raw)
+    content = re.search(_json_key_pattern((content_parameter,)) + r'"', raw)
     if content is None:
         return None
     limit = streaming_inline_write_abort_limit(max_chars)
@@ -85,7 +85,7 @@ def _json_tool(raw: str) -> str:
 
 
 @lru_cache(maxsize=128)
-def _json_key_pattern(*parameters: str) -> str:
+def _json_key_pattern(parameters: tuple[str, ...]) -> str:
     keys = "|".join(re.escape(json.dumps(name, ensure_ascii=False)) for name in parameters)
     return rf"(?:{keys})\s*:\s*"
 
@@ -109,7 +109,7 @@ def _streamed_json_string_chars(text: str) -> int:
 
 def _json_path(raw: str, parameter: str, *, legacy_alias: bool) -> str:
     parameters = (parameter, "target_path") if legacy_alias else (parameter,)
-    match = re.search(_json_key_pattern(*parameters) + r'"(?P<path>(?:\\.|[^"\\]){0,240})"', raw)
+    match = re.search(_json_key_pattern(parameters) + r'"(?P<path>(?:\\.|[^"\\]){0,240})"', raw)
     return _decode_json_string(match.group("path")) if match is not None else ""
 
 

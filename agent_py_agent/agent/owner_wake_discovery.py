@@ -952,7 +952,7 @@ class _RetirementRead:
         if before != self.stamp(directory, directory=True):
             raise BlockingIOError("owner retirement inventory changed")
 
-    def json_object(self, parent, *parts):
+    def json_object(self, parent: Path, parts: tuple[str, ...]):
         check_io_deadline(self.deadline)
         path = parent.joinpath(*parts)
         before = self.stamp(path)
@@ -1249,7 +1249,7 @@ def _retirement_links_present(home, root, read):
         for name in names:
             if not name.endswith(".json"):
                 continue
-            payload = read.json_object(directory, name)
+            payload = read.json_object(directory, (name,))
             if payload is None or payload.get("task_id") != Path(name).stem:
                 raise ValueError("owner retirement task-link identity is unconfirmed")
             status = payload.get("status")
@@ -1271,7 +1271,7 @@ def _retirement_active_link(home, link, read):
     state_path = _discovery_state_path(home, link.get("task_path"))
     if state_path is None:
         state_path = _discovery_indexed_state_path(home, task_id, read)
-    state = read.json_object(home, *state_path) if state_path is not None else None
+    state = read.json_object(home, state_path) if state_path is not None else None
     if state is None or not _discovery_state_matches(home, state, task_id):
         return None
     status = str(state.get("status") or "").strip().upper()
@@ -1298,14 +1298,14 @@ def _retirement_conversation_present(home, root, read, now):
             with closing(read.names(root / "wake_queue" / kind)) as names:
                 for name in names:
                     if name.endswith(".json"):
-                        if read.json_object(root, "wake_queue", kind, name) is None:
+                        if read.json_object(root, ("wake_queue", kind, name)) is None:
                             raise BlockingIOError("owner retirement wake record disappeared")
                         return True
         with closing(read.names(root / "progress_policies")) as names:
             for name in names:
                 if not name.endswith(".json"):
                     continue
-                policy = read.json_object(root, "progress_policies", name)
+                policy = read.json_object(root, ("progress_policies", name))
                 if policy is None:
                     raise BlockingIOError("owner retirement progress policy disappeared")
                 due = policy.get("next_due_at")
@@ -1344,7 +1344,7 @@ def _retirement_subagents_present(home, read):
                 raise OSError("owner retirement subagent projection is a symlink")
             if not S_ISDIR(info.st_mode):
                 continue
-            state = read.json_object(agents, name, "state.json")
+            state = read.json_object(agents, (name, "state.json"))
             if state is None or not isinstance(state.get("status"), str):
                 raise ValueError("owner retirement subagent state unavailable")
             status = state["status"].strip().upper()
@@ -1372,7 +1372,7 @@ def _retirement_processes_present(home, read):
         for name in names:
             if not fnmatchcase(name, "bg-*.json"):
                 continue
-            payload = read.json_object(root, name)
+            payload = read.json_object(root, (name,))
             if payload is None:
                 raise BlockingIOError("owner retirement process record disappeared")
             record = validate_process_record(payload)
@@ -1390,7 +1390,7 @@ def _retirement_scheduler_present(home, read, now):
 
     if read.stamp(home / _BATCH_FILE) is not None:
         raise BlockingIOError("owner retirement scheduler publication pending")
-    ledger = read.json_object(home, "data", "scheduler", "store.json")
+    ledger = read.json_object(home, ("data", "scheduler", "store.json"))
     if ledger is None:
         return False
     if (not isinstance(ledger.get("runs"), dict) or not isinstance(ledger.get("jobs"), dict)
@@ -3160,7 +3160,7 @@ def _read_discovery_task_authority(home, task_id, deadline):
 
 
 def _active_discovery_link(home, path, read):
-    link = read.json_object(home, *path)
+    link = read.json_object(home, path)
     if link is not None and link.get("status") == THREAD_TASK_LINK_ACTIVE_STATUS:
         task_id = link.get("task_id")
         if isinstance(task_id, str) and task_id and task_id == Path(path[-1]).stem:
@@ -3217,7 +3217,7 @@ def _task_discovery_candidate(home, read, link_path, state_path, state=None):
     link = _active_discovery_link(home, link_path, read)
     if link is None:
         return False
-    state = read.json_object(home, *state_path) if state is None else state
+    state = read.json_object(home, state_path) if state is None else state
     if (state is None or not _discovery_state_matches(home, state, link["task_id"])
             or str(state.get("status") or "").strip().upper() not in _UNFINISHED_RUN_STATUSES):
         return False
@@ -3266,7 +3266,7 @@ def _probe_task_discovery_page(home, scan, read):
         path = scan.pending_path
         try:
             if scan.legacy_paths is not None:
-                state = read.json_object(home, *path)
+                state = read.json_object(home, path)
                 link_path = scan.links.get(state.get("task_id")) if state is not None else None
                 if link_path is not None:
                     present = _task_discovery_candidate(home, read, link_path, path, state)

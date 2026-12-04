@@ -527,7 +527,7 @@ class RefreshedLiveConfig:
     invalid_boolean_keys: frozenset[str] = frozenset()
 
 
-def read_refreshed_live_config(config, *keys: str) -> RefreshedLiveConfig | None:
+def read_refreshed_live_config(config, keys: tuple[str, ...] = ()) -> RefreshedLiveConfig | None:
     """同步重读同一代次。所需字段校验失败时仅返回字段名，不应用该计划的候选配置。"""
     with _LOCK:
         binding = getattr(config, "_live_switch_binding", None)

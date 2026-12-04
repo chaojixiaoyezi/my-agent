@@ -847,7 +847,7 @@ def _read_blob_unlink_grace_seconds(config) -> float:
     key = "legacy_segment_unlink_grace_days"
     if getattr(config, "config_path", None):
         register_live_config(config)
-        snapshot = read_refreshed_live_config(config, key)
+        snapshot = read_refreshed_live_config(config, (key,))
         if snapshot is None:
             # 已发布的文件读取失败沿原入口抛出，保留真实异常类型。
             refresh_live_switches(config)
