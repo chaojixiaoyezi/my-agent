@@ -280,6 +280,57 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
     return result
 
 
+def advance_legacy_pack_without_unlink(request, result):
+    """复用旧格式封段的持久续点和本拍投影剩余额度。"""
+    cursor = result['cursor']
+    if cursor.get('legacy_pack_complete') is True:
+        if result['complete']:
+            cursor.pop('legacy_pack_complete')
+        return
+    if request.legal_hold:
+        return
+    budget = request.budget
+    if budget.exhausted(result['items'], result['bytes']):
+        result['complete'] = False
+        return
+    owner = Path(request.home.owner_home_dir)
+    config = request.config
+
+    def migrate():
+        remaining = None if budget.max_bytes is None else budget.max_bytes - result['bytes']
+        try:
+            current, cost = _policy(request.home, remaining)
+        except (OSError, ValueError, TypeError):
+            result.setdefault('deferred_reason', 'retention_policy_unknown')
+            return None
+        result['bytes'] += cost
+        if not current.maintenance_enabled or current.legal_hold:
+            return None
+        entries = 128 if budget.max_items is None else min(128, budget.max_items - result['items'])
+        return compact_legacy_task_calls_slice(
+            owner,
+            max_entries=entries,
+            max_ms=0 if budget.exhausted(result['items'], result['bytes']) else int(min(75, budget.remaining_ms())),
+            period=config.cold_segment_period,
+            max_bytes=config.cold_segment_max_bytes or SEGMENT_BYTES,
+            unlink_grace_seconds=config.legacy_segment_unlink_grace_days * 86400,
+            now=request.now,
+            allow_unlink=False,
+            legal_hold_task_ids=current.legal_hold_task_ids,
+        )
+
+    packed = request.run_write(migrate)
+    if packed is not None:
+        result['items'] += packed['scanned']
+        if packed['complete'] and not result['complete']:
+            # 伴生文件变化可能使工具投影尚未走完；让它先在静止的目录中完成分页。
+            cursor['legacy_pack_complete'] = True
+        result['complete'] &= packed['complete']
+        result['errors'] = (result['errors'] + [
+            {'code': 'TASK_PACK_SOURCE_SKIPPED', **error} for error in packed['errors']
+        ])[:16]
+
+
 def _maintain_legacy_task_calls(request, owner, result):
     """只在当次 owner 写门内推进，物理删除权限不交给后台线程。"""
     config = request.config

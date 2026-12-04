@@ -629,3 +629,56 @@ def test_owner_maintenance_migration_uses_live_grace_and_holds(tmp_path, owner_i
     active_policy()
     assert maintain(START + WEEK, 7) == 2
     assert not list(legacy.iterdir())
+
+
+def test_projection_only_owner_automatically_packs_at_zero_grace(tmp_path):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        run_owner_storage_maintenance_slice,
+    )
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    legacy = home.owner_home_dir / 'data/telemetry/task_calls'
+    legacy.mkdir(parents=True)
+    for i in range(N):
+        old_task(legacy, 'local/main', f'old-{i}', i)
+    original = {path.name: path.read_bytes() for path in legacy.iterdir()}
+    config = AgentConfig(cold_segment_period='week', cold_segment_max_bytes=32 * 1024,
+                         legacy_segment_unlink_grace_days=0, retention_scan_slice_ms=100)
+    retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[], scan_partial=True)
+
+    def tick(previous=None):
+        with locked_json_path(home.owner_data_dir / 'maintenance.json'):
+            return run_owner_storage_maintenance_slice(
+                home, {'storage_maintenance': previous} if previous else {}, retention,
+                now=START, state_locked=True, config=config,
+            )
+
+    segments = legacy.parent / 'task_calls_segments'
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold=True).to_dict()))
+    tick()
+    assert not segments.exists()
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold_task_ids=('old-0',)).to_dict()))
+    state = None
+    for _ in range(1024):
+        state = tick(state)
+        assert state['deletion_enabled'] is False
+        assert all(error['kind'] == 'task_call_telemetry'
+                   and 'TELEMETRY_PROJECTION_SOURCE_CHANGED' in error['error_message'] for error in state['errors'])
+        if ('task_call_telemetry' in state['preservation_lanes']['ran']
+                and 'task_call_telemetry' not in state['pending_kinds']):
+            break
+    else:
+        pytest.fail('保留模式遥测通道没有完成旧文件封段')
+
+    assert not state['errors']
+    volumes = list(segments.glob('week-*.jsonl'))
+    assert len(volumes) > 1
+    assert {path.name: path.read_bytes() for path in legacy.iterdir()} == original
+    with closing(sqlite3.connect(legacy.parent / 'task_calls.sqlite3')) as db:
+        assert db.execute('SELECT count(*) FROM legacy').fetchone()[0] == 2 * N

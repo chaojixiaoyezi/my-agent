@@ -1975,6 +1975,14 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if lane is None:
                 lane_fallbacks.append(kind.kind)
                 return preservation_receipt(kind, home, cursor, budget)
+            pack_projection = False
+            if kind.kind == 'task_call_telemetry' and projection_only and isinstance(config, AgentConfig):
+                from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
+
+                pack_projection = lane is maintain_tool_call_projection_lane
+                if pack_projection and cursor.get('phase') in {'packed', 'segments', 'legacy_pack'}:
+                    # 删除资格切换时，共用通道游标可能还停在原退役阶段。
+                    cursor = {}
             pacing = {}
             raw = None
             if kind.kind == 'task_call_telemetry' and not projection_only and isinstance(config, AgentConfig):
@@ -2011,6 +2019,16 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     source_revisions.pop(kind.kind, None)
                     receipt['complete'] = False
                     receipt['deferred_reason'] = 'projection_source_changed'
+            if pack_projection:
+                from ..observability.task_call_retention import advance_legacy_pack_without_unlink
+
+                # 封段 SQLite 的伴生文件也会改变目录代次，先完成本拍工具投影的来源复核。
+                try:
+                    refresh_live_switches(config)
+                except (OSError, ValueError):
+                    receipt.setdefault('deferred_reason', 'legacy_segment_policy_unavailable')
+                else:
+                    advance_legacy_pack_without_unlink(request, receipt)
             lane_reports[kind.kind] = {**{key: value for key, value in receipt.items() if key != 'cursor'},
                                        **pacing}
             # S0-5：积压年龄与推迟原因进入进程内维护健康账（只计量）。
