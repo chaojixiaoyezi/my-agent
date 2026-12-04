@@ -327,13 +327,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=telemetry.funnel,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='telemetry.pipeline.health',
@@ -353,13 +349,9 @@ V13_ACTIONS = (
                 "generated_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        accepted_result_schema=None,
         handler=telemetry.pipeline_health,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='telemetry.dead_letters.list',
@@ -388,13 +380,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=telemetry.dead_letters,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='metrics.dashboard',
@@ -415,13 +403,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.dashboard,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='metrics.alerts_trend',
@@ -443,13 +427,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.alerts_trend,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='metrics.soc',
@@ -491,12 +471,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.soc_metrics,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
         aliases=('telemetry.soc_metrics.get',),
     ),
     V13Action(
@@ -526,13 +503,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.alert_stats,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='insights.soc',
@@ -551,13 +524,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.insights,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='costs.dashboard',
@@ -589,13 +558,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.costs_dashboard,
         ready=_usage_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='costs.investigations_aggregate',
@@ -624,13 +589,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=metrics.costs_investigations,
         ready=_usage_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='oncall.list',
@@ -645,26 +606,18 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.oncall_list,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='oncall.me.get',
         effect='read',
         params_schema=closed({}),
         result_schema=closed({"entry": {"$ref": "#/$defs/V13OnCallEntry"}}),
-        accepted_result_schema=None,
         handler=oncall_push.oncall_me_get,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='oncall.me.set',
@@ -680,13 +633,9 @@ V13_ACTIONS = (
         result_schema=closed(
             {"entry": {"$ref": "#/$defs/V13OnCallEntry"}, "revision": {"type": "integer", "minimum": 0}}
         ),
-        accepted_result_schema=None,
         handler=oncall_push.oncall_me_set,
         ready=_store_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='push.vapid.configure',
@@ -700,13 +649,10 @@ V13_ACTIONS = (
                 "created": {"type": "boolean"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.vapid_configure,
         ready=_store_ready,
         admin=True,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='push.public_key',
@@ -719,13 +665,9 @@ V13_ACTIONS = (
                 "subject_configured": {"type": "boolean"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.public_key,
         ready=oncall_push.vapid_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='push.subscribe',
@@ -744,13 +686,9 @@ V13_ACTIONS = (
                 "created": {"type": "boolean"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.subscribe,
         ready=oncall_push.vapid_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='push.unsubscribe',
@@ -763,13 +701,9 @@ V13_ACTIONS = (
             },
         ),
         result_schema=closed({"removed": {"type": "boolean"}}),
-        accepted_result_schema=None,
         handler=oncall_push.unsubscribe,
         ready=_store_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='push.test',
@@ -782,13 +716,9 @@ V13_ACTIONS = (
                 "failed": {"type": "integer", "minimum": 0},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.push_test,
         ready=oncall_push.vapid_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='realtime.ticket.mint',
@@ -810,13 +740,9 @@ V13_ACTIONS = (
                 "ws_path": text(300, minimum=1),
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.ticket_mint,
         ready=_store_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='realtime.ticket.verify',
@@ -837,13 +763,9 @@ V13_ACTIONS = (
                 "expires_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.ticket_verify,
         ready=_store_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='realtime.health',
@@ -860,13 +782,9 @@ V13_ACTIONS = (
                 "server_time": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        accepted_result_schema=None,
         handler=oncall_push.realtime_health,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='shifts.schedule.get',
@@ -889,13 +807,9 @@ V13_ACTIONS = (
                 ),
             }
         ),
-        accepted_result_schema=None,
         handler=shifts_analytics.schedule_get,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='shifts.schedule.set',
@@ -907,13 +821,11 @@ V13_ACTIONS = (
             }
         ),
         result_schema=closed({"schedule": {"$ref": "#/$defs/V13ShiftSchedule"}}),
-        accepted_result_schema=None,
         handler=shifts_analytics.schedule_set,
         ready=_store_ready,
         admin=True,
         idempotency_required=True,
         expected_revision_required=True,
-        aliases=(),
     ),
     V13Action(
         name='shifts.handoffs.list',
@@ -933,13 +845,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=shifts_analytics.handoffs_list,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='shifts.handoffs.create',
@@ -954,13 +862,9 @@ V13_ACTIONS = (
          'required': ['shift_id', 'summary'],
          'additionalProperties': False},
         result_schema=closed({"handoff": {"$ref": "#/$defs/V13Handoff"}}),
-        accepted_result_schema=None,
         handler=shifts_analytics.handoffs_create,
         ready=_store_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='analytics.team.get',
@@ -984,13 +888,9 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        accepted_result_schema=None,
         handler=shifts_analytics.team_analytics,
         ready=_store_ready,
-        admin=False,
         idempotency_required=False,
-        expected_revision_required=False,
-        aliases=(),
     ),
     V13Action(
         name='tools.rule_translate',
@@ -1014,9 +914,6 @@ V13_ACTIONS = (
         ),
         handler=shifts_analytics.rule_translate,
         ready=_jobs_ready,
-        admin=False,
         idempotency_required=True,
-        expected_revision_required=False,
-        aliases=(),
     ),
 )

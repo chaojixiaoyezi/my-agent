@@ -328,864 +328,816 @@ V13_JOB_KINDS = {'skill_backtest': {'result_schema': closed(
     }
 ), 'finalize': _finalize_backtest}}
 
-_ACTION_CONTRACTS = ({'action': 'packages.inspect',
-  'effect': 'read',
-  'params_schema': closed({"package_id": {"$ref": "#/$defs/Id"}}, {"version": text(64, minimum=1)}),
-  'result_schema': closed(
-      {
-          "package_id": {"$ref": "#/$defs/Id"},
-          "version": text(64, minimum=1),
-          "installed": {"type": "boolean"},
-          "manifest": {"$ref": "#/$defs/JsonObject"},
-          "contents": {"$ref": "#/$defs/V13PackageContents"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_packages.py::inspect(call) -> dict'},
- {'action': 'packages.uninstall',
-  'effect': 'config',
-  'params_schema': closed({"package_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {
-          "package_id": {"$ref": "#/$defs/Id"},
-          "uninstalled": {"type": "boolean"},
-          "detached_spaces": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 100},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_packages.py::uninstall(call) -> dict'},
- {'action': 'compliance.status',
-  'effect': 'read',
-  'params_schema': closed(
-      {"framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {
-          "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "controls": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13ControlStatus"},
-              "maxItems": 2000,
-          },
-          "summary": closed(
-              {
-                  "met": {"type": "integer", "minimum": 0},
-                  "partial": {"type": "integer", "minimum": 0},
-                  "unmet": {"type": "integer", "minimum": 0},
-                  "unknown": {"type": "integer", "minimum": 0},
-              }
-          ),
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_status(call) -> dict'},
- {'action': 'compliance.collect',
-  'effect': 'execute',
-  'params_schema': closed(
-      {"framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {
-          "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "collected": {"type": "integer", "minimum": 0},
-          "controls_updated": {"type": "integer", "minimum": 0},
-          "collected_at": {"$ref": "#/$defs/Timestamp"},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_collect(call) -> dict'},
- {'action': 'compliance.export',
-  'effect': 'execute',
-  'params_schema': closed(
-      {
-          "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "format": {"type": "string", "enum": ["json", "csv", "html"]},
-      },
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {
-          "export": closed(
-              {
-                  "artifact_id": {"$ref": "#/$defs/Id"},
-                  "version_ref": {"$ref": "#/$defs/Id"},
-                  "name": text(256, minimum=1),
-                  "mime_type": text(128, minimum=1),
-                  "size_bytes": {"type": "integer", "minimum": 0},
-                  "content_sha256": text(64, minimum=1),
-                  "format": {"type": "string", "enum": ["json", "csv", "html"]},
-              }
-          )
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_export(call) -> dict'},
- {'action': 'plugins.catalog',
-  'effect': 'read',
-  'params_schema': closed({}),
-  'result_schema': closed(
-      {
-          "plugins": {"type": "array", "items": {"$ref": "#/$defs/V13PluginView"}, "maxItems": 500},
-          "installable": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13PackageIndexItem"},
-              "maxItems": 100,
-          },
-          "management_actions": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13ManagementAction"},
-              "maxItems": 20,
-          },
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::catalog(call) -> dict'},
- {'action': 'plugins.list',
-  'effect': 'read',
-  'params_schema': closed({}, {"space_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {"items": {"type": "array", "items": {"$ref": "#/$defs/V13PluginView"}, "maxItems": 500}}
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::list_plugins(call) -> dict'},
- {'action': 'plugins.enable',
-  'effect': 'control',
-  'params_schema': closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed({"plugin": {"$ref": "#/$defs/V13PluginView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::enable(call) -> dict'},
- {'action': 'plugins.disable',
-  'effect': 'control',
-  'params_schema': closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed({"plugin": {"$ref": "#/$defs/V13PluginView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::disable(call) -> dict'},
- {'action': 'plugins.config.get',
-  'effect': 'read',
-  'params_schema': closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {
-          "plugin_id": {"$ref": "#/$defs/Id"},
-          "config_schema": {"$ref": "#/$defs/JsonObject"},
-          "values": {"$ref": "#/$defs/JsonObject"},
-          "secret_fields": {"type": "array", "items": text(128, minimum=1), "maxItems": 100},
-          "revision": {"type": "integer", "minimum": 0},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::config_get(call) -> dict'},
- {'action': 'plugins.config.update',
-  'effect': 'config',
-  'params_schema': closed({"plugin_id": {"$ref": "#/$defs/Id"}, "values": {"$ref": "#/$defs/JsonObject"}}),
-  'result_schema': closed(
-      {
-          "plugin_id": {"$ref": "#/$defs/Id"},
-          "values": {"$ref": "#/$defs/JsonObject"},
-          "revision": {"type": "integer", "minimum": 0},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::config_update(call) -> dict'},
- {'action': 'plugins.test_connection',
-  'effect': 'execute',
-  'params_schema': closed({"plugin_id": {"$ref": "#/$defs/Id"}}, {"target": text(256, minimum=1)}),
-  'result_schema': closed(
-      {
-          "plugin_id": {"$ref": "#/$defs/Id"},
-          "ok": {"type": "boolean"},
-          "latency_ms": {"anyOf": [{"type": "number"}, {"type": "null"}]},
-          "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
-          "detail": {"anyOf": [text(1000), {"type": "null"}]},
-          "tested_at": {"$ref": "#/$defs/Timestamp"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_plugins.py::test_connection(call) -> dict'},
- {'action': 'skills.list',
-  'effect': 'read',
-  'params_schema': closed(
-      {},
-      {
-          "space_id": {"$ref": "#/$defs/Id"},
-          "layer": {"type": "string", "enum": ["workspace", "user", "builtin", "learned"]},
-          "enabled": {"type": "boolean"},
-          "query": text(256, minimum=1),
-          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-          "cursor": {"$ref": "#/$defs/Cursor"},
-      },
-  ),
-  'result_schema': closed(
-      {
-          "items": {"type": "array", "items": {"$ref": "#/$defs/V13SkillView"}, "maxItems": 100},
-          "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::list_skills(call) -> dict'},
- {'action': 'skills.get',
-  'effect': 'read',
-  'params_schema': closed({"skill_id": {"$ref": "#/$defs/Id"}}, {"space_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {
-          "skill": {"$ref": "#/$defs/V13SkillView"},
-          "body_markdown": text(200000),
-          "resources": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13SkillResource"},
-              "maxItems": 200,
-          },
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::get_skill(call) -> dict'},
- {'action': 'skills.validate',
-  'effect': 'read',
-  'params_schema': closed({"body_markdown": text(200000)}, {"skill_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {
-          "valid": {"type": "boolean"},
-          "errors": {"type": "array", "items": {"$ref": "#/$defs/V13FieldError"}, "maxItems": 100},
-          "warnings": {"type": "array", "items": text(500), "maxItems": 50},
-          "descriptor": {"anyOf": [{"$ref": "#/$defs/JsonObject"}, {"type": "null"}]},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::validate(call) -> dict'},
- {'action': 'skills.create',
-  'effect': 'config',
-  'params_schema': closed(
-      {"skill_id": {"$ref": "#/$defs/Id"}, "body_markdown": text(200000)},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::create_skill(call) -> dict'},
- {'action': 'skills.update',
-  'effect': 'config',
-  'params_schema': closed(
-      {
-          "skill_id": {"$ref": "#/$defs/Id"},
-          "body_markdown": text(200000),
-          "expected_version_ref": text(64, minimum=1),
-      }
-  ),
-  'result_schema': closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::update_skill(call) -> dict'},
- {'action': 'skills.activate',
-  'effect': 'control',
-  'params_schema': closed(
-      {"skill_id": {"$ref": "#/$defs/Id"}}, {"expected_version_ref": text(64, minimum=1)}
-  ),
-  'result_schema': closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::activate(call) -> dict'},
- {'action': 'skills.retire',
-  'effect': 'control',
-  'params_schema': closed(
-      {"skill_id": {"$ref": "#/$defs/Id"}}, {"expected_version_ref": text(64, minimum=1)}
-  ),
-  'result_schema': closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::retire(call) -> dict'},
- {'action': 'skills.backtest',
-  'effect': 'execute',
-  'params_schema': closed(
-      {"skill_id": {"$ref": "#/$defs/Id"}},
-      {
-          "space_id": {"$ref": "#/$defs/Id"},
-          "cases": {"type": "array", "items": {"$ref": "#/$defs/JsonObject"}, "maxItems": 20},
-      },
-  ),
-  'result_schema': closed({"job_id": {"$ref": "#/$defs/Id"}}),
-  'accepted_result_schema': closed(
-      {
-          "state": {"const": "accepted"},
-          "operation_id": {"$ref": "#/$defs/Id"},
-          "job_id": {"$ref": "#/$defs/Id"},
-          "task_id": {"$ref": "#/$defs/Id"},
-      }
-  ),
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::backtest(call) -> '
-             'DomainResult(202)'},
- {'action': 'learning.candidates.list',
-  'effect': 'read',
-  'params_schema': closed(
-      {},
-      {
-          "space_id": {"$ref": "#/$defs/Id"},
-          "status": {"type": "string", "enum": ["pending", "previewed", "confirmed", "rejected"]},
-          "kind": {"type": "string", "enum": ["memory", "skill"]},
-          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-          "cursor": {"$ref": "#/$defs/Cursor"},
-      },
-  ),
-  'result_schema': closed(
-      {
-          "items": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13LearningCandidate"},
-              "maxItems": 100,
-          },
-          "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_list(call) -> '
-             'dict'},
- {'action': 'learning.candidates.preview',
-  'effect': 'control',
-  'params_schema': closed({"candidate_id": {"$ref": "#/$defs/Id"}}, {"space_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed(
-      {
-          "preview_id": text(128, minimum=1),
-          "candidate": {"$ref": "#/$defs/V13LearningCandidate"},
-          "full_preview": text(200000),
-          "target": {"$ref": "#/$defs/JsonObject"},
-          "version_ref": text(128, minimum=1),
-          "expires_at": {"$ref": "#/$defs/Timestamp"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_preview(call) -> '
-             'dict'},
- {'action': 'learning.candidates.confirm',
-  'effect': 'control',
-  'params_schema': closed(
-      {"preview_id": text(128, minimum=1), "expected_version_ref": text(128, minimum=1)},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {
-          "candidate": {"$ref": "#/$defs/V13LearningCandidate"},
-          "receipt": {"$ref": "#/$defs/JsonObject"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_confirm(call) -> '
-             'dict'},
- {'action': 'learning.candidates.reject',
-  'effect': 'control',
-  'params_schema': closed({"preview_id": text(128, minimum=1)}, {"space_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed({"candidate": {"$ref": "#/$defs/V13LearningCandidate"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_reject(call) -> '
-             'dict'},
- {'action': 'conversations.list',
-  'effect': 'read',
-  'params_schema': closed(
-      {},
-      {
-          "space_id": {"$ref": "#/$defs/Id"},
-          "archived": {"type": "boolean"},
-          "query": text(200, minimum=1),
-          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-          "cursor": {"$ref": "#/$defs/Cursor"},
-      },
-  ),
-  'result_schema': closed(
-      {
-          "items": {"type": "array", "items": {"$ref": "#/$defs/V13Conversation"}, "maxItems": 100},
-          "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::list_conversations(call) -> '
-             'dict'},
- {'action': 'conversations.create',
-  'effect': 'config',
-  'params_schema': closed(
-      {"space_id": {"$ref": "#/$defs/Id"}},
-      {"title": text(200, minimum=1), "context_ref": {"$ref": "#/$defs/V13ContextRef"}},
-  ),
-  'result_schema': closed({"conversation": {"$ref": "#/$defs/V13Conversation"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::create_conversation(call) -> '
-             'dict'},
- {'action': 'conversations.get',
-  'effect': 'read',
-  'params_schema': closed(
-      {"conversation_id": {"$ref": "#/$defs/Id"}},
-      {
-          "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-          "cursor": {"$ref": "#/$defs/Cursor"},
-      },
-  ),
-  'result_schema': closed(
-      {
-          "conversation": {"$ref": "#/$defs/V13Conversation"},
-          "messages": {"type": "array", "items": {"$ref": "#/$defs/MessageView"}, "maxItems": 100},
-          "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::get_conversation(call) -> dict'},
- {'action': 'conversations.archive',
-  'effect': 'config',
-  'params_schema': closed({"conversation_id": {"$ref": "#/$defs/Id"}}, {"archived": {"type": "boolean"}}),
-  'result_schema': closed({"conversation": {"$ref": "#/$defs/V13Conversation"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::archive_conversation(call) -> '
-             'dict'},
- {'action': 'copilot.explain',
-  'effect': 'execute',
-  'params_schema': closed(
-      {"context_ref": {"$ref": "#/$defs/V13ContextRef"}},
-      {
-          "question": text(4000),
-          "conversation_id": {"$ref": "#/$defs/Id"},
-          "space_id": {"$ref": "#/$defs/Id"},
-      },
-  ),
-  'result_schema': closed({"conversation_id": {"$ref": "#/$defs/Id"}, "task_id": {"$ref": "#/$defs/Id"}}),
-  'accepted_result_schema': closed(
-      {
-          "state": {"const": "accepted"},
-          "operation_id": {"$ref": "#/$defs/Id"},
-          "conversation_id": {"$ref": "#/$defs/Id"},
-          "task_id": {"$ref": "#/$defs/Id"},
-          "thread_id": {"$ref": "#/$defs/Id"},
-      }
-  ),
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::explain(call) -> '
-             'DomainResult(202)'},
- {'action': 'copilot.contextual_action',
-  'effect': 'execute',
-  'params_schema': closed(
-      {
-          "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "context_ref": {"$ref": "#/$defs/V13ContextRef"},
-      },
-      {
-          "conversation_id": {"$ref": "#/$defs/Id"},
-          "instruction": text(4000),
-          "space_id": {"$ref": "#/$defs/Id"},
-      },
-  ),
-  'result_schema': closed({"conversation_id": {"$ref": "#/$defs/Id"}, "task_id": {"$ref": "#/$defs/Id"}}),
-  'accepted_result_schema': closed(
-      {
-          "state": {"const": "accepted"},
-          "operation_id": {"$ref": "#/$defs/Id"},
-          "conversation_id": {"$ref": "#/$defs/Id"},
-          "task_id": {"$ref": "#/$defs/Id"},
-          "thread_id": {"$ref": "#/$defs/Id"},
-      }
-  ),
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::contextual_action(call) -> '
-             'DomainResult(202)'},
- {'action': 'copilot.contextual_actions.list',
-  'effect': 'read',
-  'params_schema': closed(
-      {"context_kind": {"type": "string", "enum": ["alert", "case", "rule"]}},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {"items": {"type": "array", "items": {"$ref": "#/$defs/V13ContextualAction"}, "maxItems": 100}}
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_conversations.py::contextual_actions(call) -> '
-             'dict'},
- {'action': 'onboarding.status',
-  'effect': 'read',
-  'params_schema': closed({}),
-  'result_schema': closed(
-      {
-          "completed_steps": {"type": "array", "items": text(64, minimum=1), "maxItems": 10},
-          "steps": {"type": "array", "items": {"$ref": "#/$defs/V13OnboardingStep"}, "maxItems": 10},
-          "has_connectors": {"type": "boolean"},
-          "has_llm": {"type": "boolean"},
-          "sample_data_loaded": {"type": "boolean"},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::status(call) -> dict'},
- {'action': 'branding.get',
-  'effect': 'read',
-  'params_schema': closed({}),
-  'result_schema': closed({"branding": {"$ref": "#/$defs/V13Branding"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::branding_get(call) -> dict'},
- {'action': 'branding.update',
-  'effect': 'config',
-  'params_schema': closed(
-      {},
-      {
-          "product_name": text(120, minimum=1),
-          "primary_color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
-          "logo_artifact_id": {"$ref": "#/$defs/Id"},
-          "logo_version_ref": {"$ref": "#/$defs/Id"},
-      },
-  ),
-  'result_schema': closed({"branding": {"$ref": "#/$defs/V13Branding"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::branding_update(call) -> dict'},
- {'action': 'autonomy_policy.list',
-  'effect': 'read',
-  'params_schema': closed({}),
-  'result_schema': closed(
-      {
-          "policies": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13AutonomyPolicy"},
-              "maxItems": 200,
-          },
-          "default_level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
-          "enforcement": {"const": "advisory"},
-          "revision": {"type": "integer", "minimum": 0},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::list_policies(call) -> dict'},
- {'action': 'autonomy_policy.update',
-  'effect': 'config',
-  'params_schema': closed(
-      {
-          "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
-      }
-  ),
-  'result_schema': closed(
-      {"policy": {"$ref": "#/$defs/V13AutonomyPolicy"}, "revision": {"type": "integer", "minimum": 0}}
-  ),
-  'accepted_result_schema': None,
-  'admin_required': True,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::update_policy(call) -> dict'},
- {'action': 'autonomy_policy.reset',
-  'effect': 'config',
-  'params_schema': closed({"action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}),
-  'result_schema': closed(
-      {
-          "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
-          "revision": {"type": "integer", "minimum": 0},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': True,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::reset_policy(call) -> dict'},
- {'action': 'autonomy_policy.shadow_mode.get',
-  'effect': 'read',
-  'params_schema': closed({}),
-  'result_schema': closed(
-      {
-          "classes": {"type": "array", "items": {"$ref": "#/$defs/V13ShadowClass"}, "maxItems": 200},
-          "revision": {"type": "integer", "minimum": 0},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::shadow_get(call) -> dict'},
- {'action': 'autonomy_policy.shadow_mode.set',
-  'effect': 'config',
-  'params_schema': closed(
-      {
-          "alert_class": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-          "shadow": {"type": "boolean"},
-      }
-  ),
-  'result_schema': closed(
-      {"class": {"$ref": "#/$defs/V13ShadowClass"}, "revision": {"type": "integer", "minimum": 0}}
-  ),
-  'accepted_result_schema': None,
-  'admin_required': True,
-  'idempotency_required': True,
-  'expected_revision_required': True,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::shadow_set(call) -> dict'},
- {'action': 'autonomy_policy.grants.list',
-  'effect': 'read',
-  'params_schema': closed({}, {"include_expired": {"type": "boolean"}}),
-  'result_schema': closed(
-      {"items": {"type": "array", "items": {"$ref": "#/$defs/V13AutonomyGrant"}, "maxItems": 500}}
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_list(call) -> dict'},
- {'action': 'autonomy_policy.grants.create',
-  'effect': 'config',
-  'params_schema': {'type': 'object',
-                    'properties': {'action': {'type': 'string', 'pattern': '^[a-z][a-z0-9_]{0,31}$'},
-                                   'subject': {'type': 'string', 'minLength': 1, 'maxLength': 128},
-                                   'level': {'type': 'string',
-                                             'enum': ['manual_approval', 'shadow', 'autonomous']},
-                                   'expires_in_hours': {'type': 'integer', 'minimum': 1, 'maximum': 720}},
-                    'required': ['action', 'level'],
-                    'additionalProperties': False},
-  'result_schema': closed({"grant": {"$ref": "#/$defs/V13AutonomyGrant"}}),
-  'accepted_result_schema': None,
-  'admin_required': True,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_create(call) -> dict'},
- {'action': 'autonomy_policy.grants.revoke',
-  'effect': 'config',
-  'params_schema': closed({"grant_id": {"$ref": "#/$defs/Id"}}),
-  'result_schema': closed({"grant_id": {"$ref": "#/$defs/Id"}, "revoked": {"type": "boolean"}}),
-  'accepted_result_schema': None,
-  'admin_required': True,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_revoke(call) -> dict'},
- {'action': 'autonomy_policy.agreement',
-  'effect': 'read',
-  'params_schema': closed(
-      {"window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"}},
-      {"space_id": {"$ref": "#/$defs/Id"}},
-  ),
-  'result_schema': closed(
-      {
-          "window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"},
-          "ai_suggestions": {"type": "integer", "minimum": 0},
-          "human_reviewed": {"type": "integer", "minimum": 0},
-          "agreed": {"type": "integer", "minimum": 0},
-          "agreement_rate": {
-              "anyOf": [{"type": "number", "minimum": 0.0, "maximum": 1.0}, {"type": "null"}]
-          },
-          "by_action": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13ActionAgreement"},
-              "maxItems": 200,
-          },
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::agreement(call) -> dict'},
- {'action': 'business_context.rules.list',
-  'effect': 'read',
-  'params_schema': closed({}, {"enabled": {"type": "boolean"}}),
-  'result_schema': closed(
-      {
-          "items": {
-              "type": "array",
-              "items": {"$ref": "#/$defs/V13BusinessContextRule"},
-              "maxItems": 500,
-          }
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_list(call) -> dict'},
- {'action': 'business_context.rules.create',
-  'effect': 'config',
-  'params_schema': closed(
-      {
-          "name": text(200, minimum=1),
-          "match": {"$ref": "#/$defs/V13ContextMatch"},
-          "effect": {"$ref": "#/$defs/V13ContextEffect"},
-      },
-      {"enabled": {"type": "boolean"}},
-  ),
-  'result_schema': closed({"rule": {"$ref": "#/$defs/V13BusinessContextRule"}}),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': True,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_create(call) -> dict'},
- {'action': 'business_context.rules.preview',
-  'effect': 'read',
-  'params_schema': closed(
-      {},
-      {
-          "rule_id": {"$ref": "#/$defs/Id"},
-          "rule": closed(
-              {
-                  "match": {"$ref": "#/$defs/V13ContextMatch"},
-                  "effect": {"$ref": "#/$defs/V13ContextEffect"},
-              }
-          ),
-          "space_id": {"$ref": "#/$defs/Id"},
-          "window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"},
-      },
-  ),
-  'result_schema': closed(
-      {
-          "matched_alerts": {"type": "integer", "minimum": 0},
-          "affected_entities": {"type": "integer", "minimum": 0},
-          "severity_changes": {"$ref": "#/$defs/JsonObject"},
-          "sample": {"type": "array", "items": {"$ref": "#/$defs/V13PreviewSample"}, "maxItems": 50},
-          "coverage": {"$ref": "#/$defs/Coverage"},
-      }
-  ),
-  'accepted_result_schema': None,
-  'admin_required': False,
-  'idempotency_required': False,
-  'expected_revision_required': False,
-  'aliases': [],
-  'handler': 'agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_preview(call) -> dict'})
+
+def _action_contract(
+    action: str,
+    effect: str,
+    *,
+    params_schema: dict,
+    result_schema: dict,
+    handler: str,
+    idempotency_required: bool,
+    accepted_result_schema: dict | None = None,
+    admin_required: bool = False,
+    expected_revision_required: bool = False,
+    aliases: tuple[str, ...] = (),
+) -> dict:
+    return {
+        'action': action,
+        'effect': effect,
+        'params_schema': params_schema,
+        'result_schema': result_schema,
+        'accepted_result_schema': accepted_result_schema,
+        'admin_required': admin_required,
+        'idempotency_required': idempotency_required,
+        'expected_revision_required': expected_revision_required,
+        'aliases': list(aliases),
+        'handler': handler,
+    }
+
+
+_ACTION_CONTRACTS = (
+    _action_contract(
+        'packages.inspect',
+        'read',
+        params_schema=closed({"package_id": {"$ref": "#/$defs/Id"}}, {"version": text(64, minimum=1)}),
+        result_schema=closed(
+            {
+                "package_id": {"$ref": "#/$defs/Id"},
+                "version": text(64, minimum=1),
+                "installed": {"type": "boolean"},
+                "manifest": {"$ref": "#/$defs/JsonObject"},
+                "contents": {"$ref": "#/$defs/V13PackageContents"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_packages.py::inspect(call) -> dict',
+    ),
+    _action_contract(
+        'packages.uninstall',
+        'config',
+        params_schema=closed({"package_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {
+                "package_id": {"$ref": "#/$defs/Id"},
+                "uninstalled": {"type": "boolean"},
+                "detached_spaces": {"type": "array", "items": {"$ref": "#/$defs/Id"}, "maxItems": 100},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_packages.py::uninstall(call) -> dict',
+    ),
+    _action_contract(
+        'compliance.status',
+        'read',
+        params_schema=closed(
+            {"framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {
+                "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "controls": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13ControlStatus"},
+                    "maxItems": 2000,
+                },
+                "summary": closed(
+                    {
+                        "met": {"type": "integer", "minimum": 0},
+                        "partial": {"type": "integer", "minimum": 0},
+                        "unmet": {"type": "integer", "minimum": 0},
+                        "unknown": {"type": "integer", "minimum": 0},
+                    }
+                ),
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_status(call) -> dict',
+    ),
+    _action_contract(
+        'compliance.collect',
+        'execute',
+        params_schema=closed(
+            {"framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {
+                "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "collected": {"type": "integer", "minimum": 0},
+                "controls_updated": {"type": "integer", "minimum": 0},
+                "collected_at": {"$ref": "#/$defs/Timestamp"},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_collect(call) -> dict',
+    ),
+    _action_contract(
+        'compliance.export',
+        'execute',
+        params_schema=closed(
+            {
+                "framework": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "format": {"type": "string", "enum": ["json", "csv", "html"]},
+            },
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {
+                "export": closed(
+                    {
+                        "artifact_id": {"$ref": "#/$defs/Id"},
+                        "version_ref": {"$ref": "#/$defs/Id"},
+                        "name": text(256, minimum=1),
+                        "mime_type": text(128, minimum=1),
+                        "size_bytes": {"type": "integer", "minimum": 0},
+                        "content_sha256": text(64, minimum=1),
+                        "format": {"type": "string", "enum": ["json", "csv", "html"]},
+                    }
+                )
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_packages.py::compliance_export(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.catalog',
+        'read',
+        params_schema=closed({}),
+        result_schema=closed(
+            {
+                "plugins": {"type": "array", "items": {"$ref": "#/$defs/V13PluginView"}, "maxItems": 500},
+                "installable": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13PackageIndexItem"},
+                    "maxItems": 100,
+                },
+                "management_actions": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13ManagementAction"},
+                    "maxItems": 20,
+                },
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::catalog(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.list',
+        'read',
+        params_schema=closed({}, {"space_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {"items": {"type": "array", "items": {"$ref": "#/$defs/V13PluginView"}, "maxItems": 500}}
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::list_plugins(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.enable',
+        'control',
+        params_schema=closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed({"plugin": {"$ref": "#/$defs/V13PluginView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::enable(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.disable',
+        'control',
+        params_schema=closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed({"plugin": {"$ref": "#/$defs/V13PluginView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::disable(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.config.get',
+        'read',
+        params_schema=closed({"plugin_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {
+                "plugin_id": {"$ref": "#/$defs/Id"},
+                "config_schema": {"$ref": "#/$defs/JsonObject"},
+                "values": {"$ref": "#/$defs/JsonObject"},
+                "secret_fields": {"type": "array", "items": text(128, minimum=1), "maxItems": 100},
+                "revision": {"type": "integer", "minimum": 0},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::config_get(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.config.update',
+        'config',
+        params_schema=closed({"plugin_id": {"$ref": "#/$defs/Id"}, "values": {"$ref": "#/$defs/JsonObject"}}),
+        result_schema=closed(
+            {
+                "plugin_id": {"$ref": "#/$defs/Id"},
+                "values": {"$ref": "#/$defs/JsonObject"},
+                "revision": {"type": "integer", "minimum": 0},
+            }
+        ),
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::config_update(call) -> dict',
+    ),
+    _action_contract(
+        'plugins.test_connection',
+        'execute',
+        params_schema=closed({"plugin_id": {"$ref": "#/$defs/Id"}}, {"target": text(256, minimum=1)}),
+        result_schema=closed(
+            {
+                "plugin_id": {"$ref": "#/$defs/Id"},
+                "ok": {"type": "boolean"},
+                "latency_ms": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                "error_code": {"anyOf": [text(128, minimum=1), {"type": "null"}]},
+                "detail": {"anyOf": [text(1000), {"type": "null"}]},
+                "tested_at": {"$ref": "#/$defs/Timestamp"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_plugins.py::test_connection(call) -> dict',
+    ),
+    _action_contract(
+        'skills.list',
+        'read',
+        params_schema=closed(
+            {},
+            {
+                "space_id": {"$ref": "#/$defs/Id"},
+                "layer": {"type": "string", "enum": ["workspace", "user", "builtin", "learned"]},
+                "enabled": {"type": "boolean"},
+                "query": text(256, minimum=1),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                "cursor": {"$ref": "#/$defs/Cursor"},
+            },
+        ),
+        result_schema=closed(
+            {
+                "items": {"type": "array", "items": {"$ref": "#/$defs/V13SkillView"}, "maxItems": 100},
+                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::list_skills(call) -> dict',
+    ),
+    _action_contract(
+        'skills.get',
+        'read',
+        params_schema=closed({"skill_id": {"$ref": "#/$defs/Id"}}, {"space_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {
+                "skill": {"$ref": "#/$defs/V13SkillView"},
+                "body_markdown": text(200000),
+                "resources": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13SkillResource"},
+                    "maxItems": 200,
+                },
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::get_skill(call) -> dict',
+    ),
+    _action_contract(
+        'skills.validate',
+        'read',
+        params_schema=closed({"body_markdown": text(200000)}, {"skill_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {
+                "valid": {"type": "boolean"},
+                "errors": {"type": "array", "items": {"$ref": "#/$defs/V13FieldError"}, "maxItems": 100},
+                "warnings": {"type": "array", "items": text(500), "maxItems": 50},
+                "descriptor": {"anyOf": [{"$ref": "#/$defs/JsonObject"}, {"type": "null"}]},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::validate(call) -> dict',
+    ),
+    _action_contract(
+        'skills.create',
+        'config',
+        params_schema=closed(
+            {"skill_id": {"$ref": "#/$defs/Id"}, "body_markdown": text(200000)},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::create_skill(call) -> dict',
+    ),
+    _action_contract(
+        'skills.update',
+        'config',
+        params_schema=closed(
+            {
+                "skill_id": {"$ref": "#/$defs/Id"},
+                "body_markdown": text(200000),
+                "expected_version_ref": text(64, minimum=1),
+            }
+        ),
+        result_schema=closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::update_skill(call) -> dict',
+    ),
+    _action_contract(
+        'skills.activate',
+        'control',
+        params_schema=closed(
+            {"skill_id": {"$ref": "#/$defs/Id"}}, {"expected_version_ref": text(64, minimum=1)}
+        ),
+        result_schema=closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::activate(call) -> dict',
+    ),
+    _action_contract(
+        'skills.retire',
+        'control',
+        params_schema=closed(
+            {"skill_id": {"$ref": "#/$defs/Id"}}, {"expected_version_ref": text(64, minimum=1)}
+        ),
+        result_schema=closed({"skill": {"$ref": "#/$defs/V13SkillView"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::retire(call) -> dict',
+    ),
+    _action_contract(
+        'skills.backtest',
+        'execute',
+        params_schema=closed(
+            {"skill_id": {"$ref": "#/$defs/Id"}},
+            {
+                "space_id": {"$ref": "#/$defs/Id"},
+                "cases": {"type": "array", "items": {"$ref": "#/$defs/JsonObject"}, "maxItems": 20},
+            },
+        ),
+        result_schema=closed({"job_id": {"$ref": "#/$defs/Id"}}),
+        accepted_result_schema=closed(
+            {
+                "state": {"const": "accepted"},
+                "operation_id": {"$ref": "#/$defs/Id"},
+                "job_id": {"$ref": "#/$defs/Id"},
+                "task_id": {"$ref": "#/$defs/Id"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::backtest(call) -> '
+                   'DomainResult(202)',
+    ),
+    _action_contract(
+        'learning.candidates.list',
+        'read',
+        params_schema=closed(
+            {},
+            {
+                "space_id": {"$ref": "#/$defs/Id"},
+                "status": {"type": "string", "enum": ["pending", "previewed", "confirmed", "rejected"]},
+                "kind": {"type": "string", "enum": ["memory", "skill"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                "cursor": {"$ref": "#/$defs/Cursor"},
+            },
+        ),
+        result_schema=closed(
+            {
+                "items": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13LearningCandidate"},
+                    "maxItems": 100,
+                },
+                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_list(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'learning.candidates.preview',
+        'control',
+        params_schema=closed({"candidate_id": {"$ref": "#/$defs/Id"}}, {"space_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed(
+            {
+                "preview_id": text(128, minimum=1),
+                "candidate": {"$ref": "#/$defs/V13LearningCandidate"},
+                "full_preview": text(200000),
+                "target": {"$ref": "#/$defs/JsonObject"},
+                "version_ref": text(128, minimum=1),
+                "expires_at": {"$ref": "#/$defs/Timestamp"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_preview(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'learning.candidates.confirm',
+        'control',
+        params_schema=closed(
+            {"preview_id": text(128, minimum=1), "expected_version_ref": text(128, minimum=1)},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {
+                "candidate": {"$ref": "#/$defs/V13LearningCandidate"},
+                "receipt": {"$ref": "#/$defs/JsonObject"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_confirm(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'learning.candidates.reject',
+        'control',
+        params_schema=closed({"preview_id": text(128, minimum=1)}, {"space_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed({"candidate": {"$ref": "#/$defs/V13LearningCandidate"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_reject(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'conversations.list',
+        'read',
+        params_schema=closed(
+            {},
+            {
+                "space_id": {"$ref": "#/$defs/Id"},
+                "archived": {"type": "boolean"},
+                "query": text(200, minimum=1),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                "cursor": {"$ref": "#/$defs/Cursor"},
+            },
+        ),
+        result_schema=closed(
+            {
+                "items": {"type": "array", "items": {"$ref": "#/$defs/V13Conversation"}, "maxItems": 100},
+                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::list_conversations(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'conversations.create',
+        'config',
+        params_schema=closed(
+            {"space_id": {"$ref": "#/$defs/Id"}},
+            {"title": text(200, minimum=1), "context_ref": {"$ref": "#/$defs/V13ContextRef"}},
+        ),
+        result_schema=closed({"conversation": {"$ref": "#/$defs/V13Conversation"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::create_conversation(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'conversations.get',
+        'read',
+        params_schema=closed(
+            {"conversation_id": {"$ref": "#/$defs/Id"}},
+            {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+                "cursor": {"$ref": "#/$defs/Cursor"},
+            },
+        ),
+        result_schema=closed(
+            {
+                "conversation": {"$ref": "#/$defs/V13Conversation"},
+                "messages": {"type": "array", "items": {"$ref": "#/$defs/MessageView"}, "maxItems": 100},
+                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::get_conversation(call) -> dict',
+    ),
+    _action_contract(
+        'conversations.archive',
+        'config',
+        params_schema=closed({"conversation_id": {"$ref": "#/$defs/Id"}}, {"archived": {"type": "boolean"}}),
+        result_schema=closed({"conversation": {"$ref": "#/$defs/V13Conversation"}}),
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::archive_conversation(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'copilot.explain',
+        'execute',
+        params_schema=closed(
+            {"context_ref": {"$ref": "#/$defs/V13ContextRef"}},
+            {
+                "question": text(4000),
+                "conversation_id": {"$ref": "#/$defs/Id"},
+                "space_id": {"$ref": "#/$defs/Id"},
+            },
+        ),
+        result_schema=closed({"conversation_id": {"$ref": "#/$defs/Id"}, "task_id": {"$ref": "#/$defs/Id"}}),
+        accepted_result_schema=closed(
+            {
+                "state": {"const": "accepted"},
+                "operation_id": {"$ref": "#/$defs/Id"},
+                "conversation_id": {"$ref": "#/$defs/Id"},
+                "task_id": {"$ref": "#/$defs/Id"},
+                "thread_id": {"$ref": "#/$defs/Id"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::explain(call) -> '
+                   'DomainResult(202)',
+    ),
+    _action_contract(
+        'copilot.contextual_action',
+        'execute',
+        params_schema=closed(
+            {
+                "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "context_ref": {"$ref": "#/$defs/V13ContextRef"},
+            },
+            {
+                "conversation_id": {"$ref": "#/$defs/Id"},
+                "instruction": text(4000),
+                "space_id": {"$ref": "#/$defs/Id"},
+            },
+        ),
+        result_schema=closed({"conversation_id": {"$ref": "#/$defs/Id"}, "task_id": {"$ref": "#/$defs/Id"}}),
+        accepted_result_schema=closed(
+            {
+                "state": {"const": "accepted"},
+                "operation_id": {"$ref": "#/$defs/Id"},
+                "conversation_id": {"$ref": "#/$defs/Id"},
+                "task_id": {"$ref": "#/$defs/Id"},
+                "thread_id": {"$ref": "#/$defs/Id"},
+            }
+        ),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::contextual_action(call) -> '
+                   'DomainResult(202)',
+    ),
+    _action_contract(
+        'copilot.contextual_actions.list',
+        'read',
+        params_schema=closed(
+            {"context_kind": {"type": "string", "enum": ["alert", "case", "rule"]}},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {"items": {"type": "array", "items": {"$ref": "#/$defs/V13ContextualAction"}, "maxItems": 100}}
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::contextual_actions(call) -> '
+                   'dict',
+    ),
+    _action_contract(
+        'onboarding.status',
+        'read',
+        params_schema=closed({}),
+        result_schema=closed(
+            {
+                "completed_steps": {"type": "array", "items": text(64, minimum=1), "maxItems": 10},
+                "steps": {"type": "array", "items": {"$ref": "#/$defs/V13OnboardingStep"}, "maxItems": 10},
+                "has_connectors": {"type": "boolean"},
+                "has_llm": {"type": "boolean"},
+                "sample_data_loaded": {"type": "boolean"},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::status(call) -> dict',
+    ),
+    _action_contract(
+        'branding.get',
+        'read',
+        params_schema=closed({}),
+        result_schema=closed({"branding": {"$ref": "#/$defs/V13Branding"}}),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::branding_get(call) -> dict',
+    ),
+    _action_contract(
+        'branding.update',
+        'config',
+        params_schema=closed(
+            {},
+            {
+                "product_name": text(120, minimum=1),
+                "primary_color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+                "logo_artifact_id": {"$ref": "#/$defs/Id"},
+                "logo_version_ref": {"$ref": "#/$defs/Id"},
+            },
+        ),
+        result_schema=closed({"branding": {"$ref": "#/$defs/V13Branding"}}),
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_onboarding.py::branding_update(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.list',
+        'read',
+        params_schema=closed({}),
+        result_schema=closed(
+            {
+                "policies": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13AutonomyPolicy"},
+                    "maxItems": 200,
+                },
+                "default_level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
+                "enforcement": {"const": "advisory"},
+                "revision": {"type": "integer", "minimum": 0},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::list_policies(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.update',
+        'config',
+        params_schema=closed(
+            {
+                "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
+            }
+        ),
+        result_schema=closed(
+            {"policy": {"$ref": "#/$defs/V13AutonomyPolicy"}, "revision": {"type": "integer", "minimum": 0}}
+        ),
+        admin_required=True,
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::update_policy(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.reset',
+        'config',
+        params_schema=closed({"action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}),
+        result_schema=closed(
+            {
+                "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "level": {"type": "string", "enum": ["manual_approval", "shadow", "autonomous"]},
+                "revision": {"type": "integer", "minimum": 0},
+            }
+        ),
+        admin_required=True,
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::reset_policy(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.shadow_mode.get',
+        'read',
+        params_schema=closed({}),
+        result_schema=closed(
+            {
+                "classes": {"type": "array", "items": {"$ref": "#/$defs/V13ShadowClass"}, "maxItems": 200},
+                "revision": {"type": "integer", "minimum": 0},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::shadow_get(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.shadow_mode.set',
+        'config',
+        params_schema=closed(
+            {
+                "alert_class": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "shadow": {"type": "boolean"},
+            }
+        ),
+        result_schema=closed(
+            {"class": {"$ref": "#/$defs/V13ShadowClass"}, "revision": {"type": "integer", "minimum": 0}}
+        ),
+        admin_required=True,
+        idempotency_required=True,
+        expected_revision_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::shadow_set(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.grants.list',
+        'read',
+        params_schema=closed({}, {"include_expired": {"type": "boolean"}}),
+        result_schema=closed(
+            {"items": {"type": "array", "items": {"$ref": "#/$defs/V13AutonomyGrant"}, "maxItems": 500}}
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_list(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.grants.create',
+        'config',
+        params_schema={'type': 'object',
+                          'properties': {'action': {'type': 'string', 'pattern': '^[a-z][a-z0-9_]{0,31}$'},
+                                         'subject': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+                                         'level': {'type': 'string',
+                                                   'enum': ['manual_approval', 'shadow', 'autonomous']},
+                                         'expires_in_hours': {'type': 'integer', 'minimum': 1, 'maximum': 720}},
+                          'required': ['action', 'level'],
+                          'additionalProperties': False},
+        result_schema=closed({"grant": {"$ref": "#/$defs/V13AutonomyGrant"}}),
+        admin_required=True,
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_create(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.grants.revoke',
+        'config',
+        params_schema=closed({"grant_id": {"$ref": "#/$defs/Id"}}),
+        result_schema=closed({"grant_id": {"$ref": "#/$defs/Id"}, "revoked": {"type": "boolean"}}),
+        admin_required=True,
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::grants_revoke(call) -> dict',
+    ),
+    _action_contract(
+        'autonomy_policy.agreement',
+        'read',
+        params_schema=closed(
+            {"window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"}},
+            {"space_id": {"$ref": "#/$defs/Id"}},
+        ),
+        result_schema=closed(
+            {
+                "window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"},
+                "ai_suggestions": {"type": "integer", "minimum": 0},
+                "human_reviewed": {"type": "integer", "minimum": 0},
+                "agreed": {"type": "integer", "minimum": 0},
+                "agreement_rate": {
+                    "anyOf": [{"type": "number", "minimum": 0.0, "maximum": 1.0}, {"type": "null"}]
+                },
+                "by_action": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13ActionAgreement"},
+                    "maxItems": 200,
+                },
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::agreement(call) -> dict',
+    ),
+    _action_contract(
+        'business_context.rules.list',
+        'read',
+        params_schema=closed({}, {"enabled": {"type": "boolean"}}),
+        result_schema=closed(
+            {
+                "items": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/V13BusinessContextRule"},
+                    "maxItems": 500,
+                }
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_list(call) -> dict',
+    ),
+    _action_contract(
+        'business_context.rules.create',
+        'config',
+        params_schema=closed(
+            {
+                "name": text(200, minimum=1),
+                "match": {"$ref": "#/$defs/V13ContextMatch"},
+                "effect": {"$ref": "#/$defs/V13ContextEffect"},
+            },
+            {"enabled": {"type": "boolean"}},
+        ),
+        result_schema=closed({"rule": {"$ref": "#/$defs/V13BusinessContextRule"}}),
+        idempotency_required=True,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_create(call) -> dict',
+    ),
+    _action_contract(
+        'business_context.rules.preview',
+        'read',
+        params_schema=closed(
+            {},
+            {
+                "rule_id": {"$ref": "#/$defs/Id"},
+                "rule": closed(
+                    {
+                        "match": {"$ref": "#/$defs/V13ContextMatch"},
+                        "effect": {"$ref": "#/$defs/V13ContextEffect"},
+                    }
+                ),
+                "space_id": {"$ref": "#/$defs/Id"},
+                "window": {"type": "string", "pattern": "^[1-9][0-9]{0,3}[mhd]$"},
+            },
+        ),
+        result_schema=closed(
+            {
+                "matched_alerts": {"type": "integer", "minimum": 0},
+                "affected_entities": {"type": "integer", "minimum": 0},
+                "severity_changes": {"$ref": "#/$defs/JsonObject"},
+                "sample": {"type": "array", "items": {"$ref": "#/$defs/V13PreviewSample"}, "maxItems": 50},
+                "coverage": {"$ref": "#/$defs/Coverage"},
+            }
+        ),
+        idempotency_required=False,
+        handler='agent_py_agent/agent/business_spaces/v13_w11_autonomy.py::rules_preview(call) -> dict',
+    ),
+)
 
 # LLM: 构建记录只来自冻结合同；别名、Schema及权限位与来源一一对应。
 # 函数用途: 为W0生成本片静态动作注册表。

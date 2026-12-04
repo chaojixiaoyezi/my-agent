@@ -1102,21 +1102,26 @@ def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 
-def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None) -> bytes | None:
-    """从已提交封存段读取原回执，不初始化或修复定位器。"""
-    deadline = _receipt_read_deadline(deadline)
+def _sealed_receipt_result(paths, relative, *, deadline, read_body):
+    """先取新版段。新版段损坏或缺失时，只有旧定位器确证存在才允许回读。"""
     check_io_deadline(deadline)
     try:
         packed = _packed_terminal_bytes(paths, relative, deadline)
-    except (DataCorruptionError, FileNotFoundError) as error:
+    except (DataCorruptionError, FileNotFoundError):
         row = _sealed_receipt_row(paths, relative, deadline=deadline)
         if row is None:
-            raise error
-        return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
+            raise
+        # 旧段读取失败时保留触发回退的新段异常上下文。
+        return _read_sealed_receipt_row(paths, relative, row, deadline=deadline) if read_body else True
     if packed is not None:
-        return packed
+        return packed if read_body else True
     row = _sealed_receipt_row(paths, relative, deadline=deadline)
-    return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
+    return _read_sealed_receipt_row(paths, relative, row, deadline=deadline) if read_body else row is not None
+
+
+def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None) -> bytes | None:
+    """从已提交封存段读取原回执，不初始化或修复定位器。"""
+    return _sealed_receipt_result(paths, relative, deadline=_receipt_read_deadline(deadline), read_body=True)
 
 
 def _read_sealed_receipt_row(paths, relative, row, *, deadline):
@@ -1167,15 +1172,7 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline):
 
 def sealed_receipt_exists(paths, relative: str) -> bool:
     """只核对现有定位器的主键，缺覆盖按原只读诊断上报。"""
-    deadline = _receipt_read_deadline()
-    check_io_deadline(deadline)
-    try:
-        packed = _packed_terminal_bytes(paths, relative, deadline)
-    except (DataCorruptionError, FileNotFoundError):
-        if _sealed_receipt_row(paths, relative, deadline=deadline) is not None:
-            return True
-        raise
-    return packed is not None or _sealed_receipt_row(paths, relative, deadline=deadline) is not None
+    return _sealed_receipt_result(paths, relative, deadline=_receipt_read_deadline(), read_body=False)
 
 
 # 函数用途: 原件优先判断终态存在；原件缺失时才查同一 Gateway 的封存索引。
