@@ -1,6 +1,7 @@
 """用同一代 Gateway 的周期维护验证两个渠道的旧格式合包和热更新冷静期。"""
 
 import json
+import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
 from agent_py_agent.agent.common.json_io import write_json_file_atomic as write_owner_json
 from agent_py_agent.agent.conversation import store_io as compact
 from agent_py_agent.agent.conversation.compact_checkpoint import _read_cold_payload
@@ -19,7 +21,6 @@ from agent_py_agent.agent.gateway_parts import runtime_file_retention as termina
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_retirement_scope,
     gateway_turn_transition,
-    write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths, gateway_paths_from_root
@@ -138,6 +139,7 @@ def _legacy_owner_files(owner, channel, start):
 
 def _legacy_input_files(paths, start):
     expected = {}
+    (paths.root / "input_receipts").mkdir(parents=True, mode=0o700, exist_ok=True)
     for channel, user_id in (("local", "main"), ("feishu", "ou-stage12")):
         for index in range(_RECORDS):
             key = f"{channel}-{index:04d}"
@@ -152,8 +154,11 @@ def _legacy_input_files(paths, start):
                 updated_at=start,
             )
             path = delivery.gateway_input_receipt_path(paths, key)
-            write_json_file_atomic(path, receipt.to_dict())
-            expected[path] = (key, receipt, path.read_bytes())
+            # 先造旧版静态快照。当前 Gateway 的入站发表会创建现代索引和锁旁车。
+            raw = serialize_private_json_no_newline(receipt.to_dict()).encode("utf-8")
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                handle.write(raw)
+            expected[path] = (key, receipt, raw)
     return expected
 
 
@@ -182,6 +187,8 @@ def _verify_reads(owners, paths, inputs):
         assert delivery.read_gateway_input_receipt(paths, key, snapshot_only=True) == receipt
 
 
+# 双渠道 10,240 份原件须经历真实持久化、策略复扫和回收，保留每拍的生产额度。
+@pytest.mark.timeout(1200)
 def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, monkeypatch):
     base = ensure_my_agent_home(tmp_path / "home")
     scoped = ensure_owner_home(base.root, OwnerIdentity.provider_user("feishu", "ou-stage12"))
@@ -312,14 +319,15 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
 
     migration_elapsed = 0.0
 
-    def periodic_until(predicate, *, advance_migration=True, advance_retention=True):
+    def periodic_until(predicate, *, advance_migration=True, advance_retention=True,
+                       migration_complete=None, retention_complete=None):
         nonlocal offset, migration_elapsed
         for _ in range(8_000):
-            if advance_retention:
+            if advance_retention and (retention_complete is None or not retention_complete()):
                 report = retention.tick(now=now)
                 assert not receipt_errors, receipt_errors
                 assert not report["failed"] and not report["refused"], report
-            if advance_migration:
+            if advance_migration and (migration_complete is None or not migration_complete()):
                 # 推进迁移车道的周期时钟。留存拍仍使用宿主截止时间。
                 migration_elapsed += 1.0
                 offset = migration_elapsed
@@ -337,8 +345,15 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
             f"owner_calls={owner_calls} owner_graces={owner_graces}"
         )
 
-    periodic_until(lambda: migration_packed == expected
-                   and all(task_packed[owner] == 2 * _RECORDS for owner, *_ in owners))
+    def migration_packed_all():
+        return migration_packed == expected
+
+    def retention_packed_all():
+        return all(task_packed[owner] == 2 * _RECORDS for owner, *_ in owners)
+
+    # 两条车道交替推进至各自达标，已达标车道停止发送额外拍。
+    periodic_until(lambda: migration_packed_all() and retention_packed_all(),
+                   migration_complete=migration_packed_all, retention_complete=retention_packed_all)
     assert not (migration_unlinked.total() or task_unlinked.total())
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     _verify_reads(owners, paths, inputs)

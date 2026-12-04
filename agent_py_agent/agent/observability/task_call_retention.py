@@ -34,7 +34,8 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
 )
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
 from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_DOCUMENT_BYTES,
@@ -428,6 +429,8 @@ SEGMENT_BYTES = 50 * 1024 * 1024
 # 未显式传入部署策略的调用沿用七天旧文件回滚冷静期。
 GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
+_PACK_INDEX = (*PARTS, 'task_calls.sqlite3')
+_ROLLBACK_CATALOG = (*_SEGMENTS, '.rollback-catalog')
 _RETIRING = 'segment_retirement:'  # 在原 progress 表登记退役意图，旧索引无需重建。
 _LEGACY = (*PARTS, 'task_calls')
 _BASE = '/'.join(_LEGACY) + '/'
@@ -527,7 +530,7 @@ def _check_missing_pack_index(owner):
 
 @contextmanager
 def _pack_db(owner, *, write=False, timeout=1.0):
-    path = owner.joinpath(*PARTS, 'task_calls.sqlite3')
+    path = owner.joinpath(*_PACK_INDEX)
     if not write and not os.path.lexists(path):
         _check_missing_pack_index(owner)
         yield None
@@ -1034,11 +1037,23 @@ def _round_name(task_id, generation=None):
     return task_id + ('.rounds.' + generation if generation else '.rounds') + '.jsonl'
 
 
-def _generation_source(owner, task_id, generation, sealed=False):
+def _generation_source(owner, task_id, generation, sealed=False, *, allow_incomplete_tail=False):
     # 冷静期内新写可先封存旧的活动代，原件依然留在原名下。
     for name in [_round_name(task_id, generation), _round_name(task_id)] if sealed else [_round_name(task_id)]:
         source = _loose(owner, name, _MAX_BODY)
-        if source is not None and next(_frames(source[0]))['generation'] == generation:
+        if source is None:
+            continue
+        raw = source[0]
+        if allow_incomplete_tail:
+            # 追加端先绑定完整代头，再单独核对已提交前缀及可能中断的最后一行。
+            end = raw.find(b'\n', 0, _OWNER_INDEX_MAX_ROW_BYTES)
+            if end < 0:
+                raise ValueError('TASK_PACK_INCOMPLETE_ROUNDS')
+            raw = raw[:end + 1]
+        header = next(_frames(raw))
+        if allow_incomplete_tail and header['sequence'] != 0:
+            raise ValueError('TASK_PACK_INVALID_ROUND_HEADER')
+        if header['generation'] == generation:
             return name, source
     raise FileNotFoundError('TASK_PACK_ROUND_GENERATION_MISSING')
 
@@ -1414,7 +1429,7 @@ def _add_round(owner, db, row, data, version, now, period, max_bytes):
         archived = tail[0] if tail else 0
         native = _source_stamp(owner, _round_name(task_id))
         if archived < pos or native and native[2] > pos:
-            name, (original, stamp) = _generation_source(owner, task_id, generation)
+            name, (original, stamp) = _generation_source(owner, task_id, generation, allow_incomplete_tail=True)
             if stamp[2] < pos or archived > pos:
                 raise ValueError('TASK_PACK_LEGACY_ROUND_CHANGED')
             if archived < pos:
@@ -1422,16 +1437,17 @@ def _add_round(owner, db, row, data, version, now, period, max_bytes):
                     _store_rounds(owner, db, task_id, name, block, offset, stamp[3], now, period, max_bytes)
             if stamp[2] > pos:
                 pending = original[pos:]
-                if len(pending) > _OWNER_INDEX_MAX_ROW_BYTES:
+                if (len(pending) > _OWNER_INDEX_MAX_ROW_BYTES
+                        or pending.find(b'\n', 0, len(pending) - 1) >= 0):
                     raise ValueError('TASK_PACK_LEGACY_RECOVERY_EXCEEDS_ONE_ROUND')
                 try:
                     recovered = json.loads(pending)
-                    _validate_frame(recovered)
-                except ValueError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     if pending.endswith(b'\n'):
                         raise
                     # 中断的旧尾巴原样留在原件里；新段从最后确认水位续写。
                 else:
+                    _validate_frame(recovered)
                     if recovered['generation'] != generation or recovered['sequence'] != count + 1:
                         raise ValueError('TASK_PACK_LEGACY_RECOVERY_CONFLICT')
                     previous = recovered['row']
@@ -1957,6 +1973,10 @@ class _MissingRollbackSegment(ValueError):
         self.name = name
 
 
+def _database_gate_deferred(error):
+    return isinstance(error, sqlite3.Error) and 'status' in sqlite_error_details(error, include_cleanup=False)
+
+
 def _catalog_segments(owner, db, since):
     """离线由段自身重建临时定位表，生产索引缺失时也可展开。"""
 
@@ -1981,8 +2001,10 @@ def _catalog_segments(owner, db, since):
         if bounds is not None:
             for name in retired_missing:
                 del bounds[name]
-    except (OSError, sqlite3.Error, ValueError):
-        pass
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if _database_gate_deferred(error):
+            # 暂时无法读取已提交边界时，物理段尾可能包含未提交帧。
+            raise
     if bounds is not None:
         missing = min(bounds.keys() - names, default=None)
         if missing is not None:
@@ -2216,13 +2238,31 @@ def _unpack_task(owner, db, task_id, result):
     result['rebound'] += int(rebound and state == 'restored')
 
 
+def _unpack_deferred(result, error):
+    _record_error(result, 'task_calls_segments', error)
+    result.update(
+        status='retry' if error.retryable else 'blocked', error_code=error.error_code,
+        effect_outcome='not_started', deferred_reason=error.reason,
+        next_action=('保持停写，待原 SQLite 连接恢复后重试。' if error.retryable else
+                     '保留段和索引原件，处理原 SQLite 错误后再重试展开。'),
+    )
+    return result
+
+
 def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None) -> dict:
     """停写后按原路径展开。时间筛选任务，关联的早期轮次一并恢复。"""
     owner = Path(owner_home).absolute()
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError('TASK_PACK_INVALID_SINCE')
     result = dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
-    with closing(sqlite3.connect('')) as db:
+    with ExitStack() as resources:
+        try:
+            # 匿名临时库只占自身连接额度，容量账本中的路径不创建数据库文件。
+            db = resources.enter_context(closing(open_budgeted_sqlite(owner.joinpath(*_ROLLBACK_CATALOG), '', timeout=0)))
+        except sqlite3.Error as error:
+            if _database_gate_deferred(error):
+                return _unpack_deferred(result, error)
+            raise
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
@@ -2234,6 +2274,8 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
         try:
             _catalog_segments(owner, db, since_ts)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+            if _database_gate_deferred(error):
+                return _unpack_deferred(result, error)
             name = error.name if isinstance(error, _MissingRollbackSegment) else 'task_calls_segments'
             _record_error(result, name, error)
             return result

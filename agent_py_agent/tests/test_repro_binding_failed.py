@@ -376,9 +376,10 @@ def test_compact_retries_retain_only_promoted_task_binding_in_same_slice(monkeyp
     from dataclasses import replace
 
     from agent_py_agent.agent.conversation import background_execution as execution
+    from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest
 
     thread = SimpleNamespace(thread_id='thread', compact_generation=0)
-    request = SimpleNamespace(conversation_turn_id='bg-turn')
+    request = BackgroundRunRequest(thread_id=thread.thread_id, conversation_turn_id='bg-turn')
     history = SimpleNamespace(seed=None, compact_context=None, compact_source=SimpleNamespace(messages=['history']))
     promoted = {'conversation_task_id': 'root-continue-digest', 'conversation_task_path': '/owner/tasks/original',
                 'conversation_continued_from_task_id': 'root'}

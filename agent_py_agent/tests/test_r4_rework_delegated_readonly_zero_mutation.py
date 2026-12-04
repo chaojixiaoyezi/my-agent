@@ -17,6 +17,7 @@ from agent_py_agent.agent.gateway_parts.control_service import (
 )
 from agent_py_agent.agent.gateway_parts.model_profile_service import _scoped_model_host
 from agent_py_agent.agent.settings.model_profiles import model_profiles_path, selected_model_config
+from agent_py_agent.agent.user_space.group_authorization_context import group_configuration_guard
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -126,9 +127,9 @@ def test_bound_or_cold_views_preserve_all_files_and_send_nothing(tmp_path, wire,
         host, thread = _scoped_model_host(agent, scope)
         thread_id = thread.thread_id
 
-    auth_profile = add_oauth_provider(host)
+    auth_profile = add_oauth_provider(host, configuration_guard=group_configuration_guard)
     if binding in {"selected", "group"}:
-        selected, _ = add(host, model_name="owner-selected")
+        selected, _ = add(host, model_name="owner-selected", configuration_guard=group_configuration_guard)
         status, result = send(scope, _MODELS, "select", delegation=None, profile_id=selected)
         assert status == 200 and result["ok"] and result["selected"] == selected, result
         assert result["thread_id"] == thread_id

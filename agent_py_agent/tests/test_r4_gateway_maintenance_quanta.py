@@ -19,6 +19,9 @@ from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, 
 from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
 
@@ -281,7 +284,7 @@ def test_dead_model_wait_finishes_after_scan_budget_and_skips_busy_original(tmp_
         scan.close()
 
 
-def test_projection_deadline_rolls_back_and_keeps_healthy_writer(tmp_path, monkeypatch):
+def test_projection_deadline_rolls_back_and_keeps_healthy_writer(tmp_path, monkeypatch, isolated_sqlite_cache):
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as projection
 
     paths = _paths(tmp_path)

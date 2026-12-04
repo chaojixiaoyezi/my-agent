@@ -19,6 +19,7 @@ from agent_py_agent.agent.conversation import compact_reachability as compact
 from agent_py_agent.agent.conversation import hamt_reachability as hamt
 from agent_py_agent.agent.conversation import transcript_index_gc as transcript
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
+from agent_py_agent.agent.conversation.store_io import CompactEvidenceIndex
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
 from agent_py_agent.agent.memory_store import retention_apply, retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionAction
@@ -29,9 +30,11 @@ from agent_py_agent.agent.user_space.storage_lanes import validate_lane_receipt
 from agent_py_agent.tests.test_compact_scoped_checkpoint import _commit_transcript
 from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as _compact_case
 from agent_py_agent.tests.test_issues_w3_compact_reachability import (
+    age_packed,
     aged,
     committed_pair,
     home_for,
+    read_node,
     request_for,
 )
 from agent_py_agent.tests.test_issues_w3_transcript_index_gc import rotation
@@ -136,9 +139,10 @@ def test_first_thread_marks_150_committed_checkpoints_before_sweeping(compact_ca
         versions.append(_commit_transcript(
             case, scope=THREAD_COMPACT_SCOPE, summary=f"摘要-{number}", content=f"消息-{number}", publish=True,
         )[0])
-    index = hamt.ImmutableJsonIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
     reference = index._save({"entries": {"orphan": True}})
-    target = aged(index.root.joinpath(*index.parts, reference["ref"]["ref"]))
+    assert read_node(index, reference) is not None
+    age_packed(index.root, (*index.parts, reference["ref"]["ref"]))
     # 只控制预算时钟：每次真实读取计 0.1ms，避免机器快慢决定是否跨过常规片预算。
     clock = [0.0]
     original_read = hamt._LaneWork.read
@@ -153,7 +157,7 @@ def test_first_thread_marks_150_committed_checkpoints_before_sweeping(compact_ca
     assert clock[0] < storage_lanes.STORAGE_LANE_SLICE_MS / 1000
     # 已登记历史根走零引用队列，不再重读150个checkpoint才能回收孤儿。
     assert not result["errors"] and not result["skipped"].get("mark_budget_exceeded")
-    assert not target.exists() and result["deleted_items"] == 1
+    assert read_node(index, reference) is None and result["deleted_items"] == 1
     for version in (versions[0], versions[-1]):
         rows = list(compact.iter_committed_compact_checkpoints(case.agent, version, hydrate=False))
         assert rows and rows[0]["checkpoint_id"] == version.compact_checkpoint_id
@@ -278,7 +282,7 @@ def test_node_cap_skip_never_sweeps_partial_mark(compact_case, monkeypatch):
     result = transcript.maintain_transcript_index_lane(request)
     assert result["skipped"]["mark_budget_exceeded"] == 1 and not result["errors"]
     assert result["deleted_items"] == 0 and not writes
-    assert "pending" not in result["cursor"]
+    assert not result["cursor"].get("pending")
 
 
 def test_missing_pending_namespace_or_root_releases_slot_before_grace(compact_case, monkeypatch):
@@ -593,10 +597,11 @@ def test_dispatcher_cycle_closes_with_torn_journal_tail(compact_case, record_pro
 
 def test_first_thread_allowance_collects_orphan_with_tiny_slices(compact_case, monkeypatch):
     committed_pair(compact_case)
-    index = hamt.ImmutableJsonIndex(compact_case.root / "compact",
-                                    ("evidence", compact_case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(compact_case.root / "compact",
+                                 ("evidence", compact_case.thread_id, "indexes"))
     reference = index._save({"entries": {"tiny-slice-orphan": True}})
-    target = aged(index.root.joinpath(*index.parts, reference["ref"]["ref"]))
+    assert read_node(index, reference) is not None
+    age_packed(index.root, (*index.parts, reference["ref"]["ref"]))
     monkeypatch.setattr(hamt, "STORAGE_LANE_SLICE_MS", 0.001)
     cursor = {}
     compact_root = compact_case.root / "compact"
@@ -608,9 +613,9 @@ def test_first_thread_allowance_collects_orphan_with_tiny_slices(compact_case, m
             request_for(home_for(compact_case), cursor=cursor))
         cursor = result["cursor"]
         assert not result["errors"]
-        if not target.exists():
+        if read_node(index, reference) is None:
             break
-    assert not target.exists()
+    assert read_node(index, reference) is None
 
 
 @pytest.mark.parametrize("kind", ["compact_checkpoints", "conversation_messages"])
@@ -725,15 +730,18 @@ def test_full_busy_and_mark_budget_slices_have_zero_fd_delta(compact_case, monke
 
     case = compact_case
     committed_pair(case)
-    index = hamt.ImmutableJsonIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
     first_ref = index._save({"entries": {"fd-full": True}})
-    first_target = aged(index.root.joinpath(*index.parts, first_ref["ref"]["ref"]))
+    assert read_node(index, first_ref) is not None
+    age_packed(index.root, (*index.parts, first_ref["ref"]["ref"]))
     request = request_for(home_for(case))
     before = _fd_count()
     full = compact.maintain_compact_reachability_lane(request)
-    assert _fd_count() - before == 0 and full["deleted_items"] == 1 and not first_target.exists()
+    assert _fd_count() - before == 0 and full["deleted_items"] == 1 and read_node(index, first_ref) is None
     second_ref = index._save({"entries": {"fd-busy": True}})
-    second_target = aged(index.root.joinpath(*index.parts, second_ref["ref"]["ref"]))
+    second_raw = read_node(index, second_ref)
+    assert second_raw is not None
+    age_packed(index.root, (*index.parts, second_ref["ref"]["ref"]))
     entered, release = Event(), Event()
     ledger = case.root / "compact/conversations" / (case.thread_id + ".jsonl")
 
@@ -750,7 +758,7 @@ def test_full_busy_and_mark_budget_slices_have_zero_fd_delta(compact_case, monke
             busy = compact.maintain_compact_reachability_lane(request)
             assert _fd_count() - before == 0
             assert busy["skipped"]["lock_busy"] == 1 and not busy["complete"]
-            assert second_target.exists() and busy["deleted_items"] == 0
+            assert read_node(index, second_ref) == second_raw and busy["deleted_items"] == 0
         finally:
             release.set()
         future.result(timeout=5)
@@ -764,4 +772,4 @@ def test_full_busy_and_mark_budget_slices_have_zero_fd_delta(compact_case, monke
     oversized = compact.maintain_compact_reachability_lane(request)
     assert _fd_count() - before == 0
     assert oversized["skipped"]["mark_budget_exceeded"] == 1 and not oversized["errors"]
-    assert oversized["deleted_items"] == 0 and second_target.exists()
+    assert oversized["deleted_items"] == 0 and read_node(index, second_ref) == second_raw

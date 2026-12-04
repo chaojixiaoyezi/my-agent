@@ -319,12 +319,12 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
     lookup = owner_retention.lookup_sealed_receipt
     observations = []
 
-    def observe(root, relative, *, no_repair=False):
+    def observe(root, relative, *, no_repair=False, deadline=None):
         assert root.root == paths.root
         assert relative in allowed_keys
         assert no_repair is True
         observations.append(relative)
-        return lookup(root, relative, no_repair=no_repair)
+        return lookup(root, relative, no_repair=no_repair, deadline=deadline)
 
     def reject_writer(*args, **kwargs):
         pytest.fail("CLI 观察器不应进入封存索引写入或重建入口")

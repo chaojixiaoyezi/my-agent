@@ -25,7 +25,9 @@ from ..contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
 )
+from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS, open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from .maintenance import (
     _FTS_SYNC_SINGLE_MAX_BYTES,
     _fts_downgrade_gate,
@@ -375,8 +377,8 @@ def prepare_fts_1117_flat_step(store, source_db, fingerprint, *, expected_job_id
             raise ValueError("FTS_FLAT_TARGET_IDENTITY: source and target must be distinct files")
         limit = STORAGE_LANE_SLICE_BYTES
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-        with _fts_downgrade_gate(store), closing(sqlite3.connect(
-            source.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0,
+        with _fts_downgrade_gate(store), closing(open_budgeted_sqlite(
+            source, source.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0,
         )) as original:
             original.row_factory = sqlite3.Row
             with store._connection() as conn:
@@ -457,6 +459,11 @@ def prepare_fts_1117_flat_step(store, source_db, fingerprint, *, expected_job_id
             required_bytes=exc.required_bytes, limit_bytes=exc.limit_bytes,
         )
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        if isinstance(exc, RuntimeDatabaseDeferred) and exc.reason in SQLITE_READ_CAPACITY_REASONS:
+            return _fts_downgrade_receipt(
+                "retry", exc.error_code, "保持来源和目标离线，待 SQLite 连接额度释放后用同一参数重试。",
+                changed=changed, detail=exc.reason, processed=processed,
+            )
         return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_1117_PROOF_FAILED",
             "保留来源与目标副本，核对错误和最后回执。修复证据前勿启动旧版或原样重试。",
             changed=changed, error_type=type(exc).__name__, detail=str(exc), processed=processed)

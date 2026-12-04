@@ -26,7 +26,7 @@ from agent_py_agent.agent.memory_archive.runtime_fact_source import (
     write_runtime_fact_source,
 )
 from agent_py_agent.agent.observability import task_call_inspector as inspector_module
-from agent_py_agent.agent.observability import task_rounds as rounds_module
+from agent_py_agent.agent.observability import task_call_retention as retention
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.context_bundle import (
@@ -46,11 +46,12 @@ _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX fsync/权限语�
 # 函数用途: 统计被测窗口内的 os.fsync 次数。
 @pytest.fixture
 def fsyncs(monkeypatch):
-    counter = {"n": 0}
+    counter = {"n": 0, "targets": []}
     real = os.fsync
 
     def counting(fd):
         counter["n"] += 1
+        counter["targets"].append(os.fstat(fd))
         return real(fd)
 
     monkeypatch.setattr(os, "fsync", counting)
@@ -88,16 +89,17 @@ def _round(index, **extra):
                 cached_tokens=1, duration_ms=5.0, **extra)
 
 
-# 函数用途: 模型遥测每轮最多一次 fsync（逐行追加源），含新任务首轮；基线首轮 9 次、后续每轮 3 次。
+# 内容每轮刷盘一次；首轮还必须刷盘两级目录以耐久发布新封段。
 @_POSIX_ONLY
 def test_task_round_append_costs_at_most_one_fsync_per_round(tmp_path, fsyncs):
     inspector = TaskCallInspector(tmp_path, owner_id="local/main")
-    per_round = []
     for index in range(4):
-        fsyncs["n"] = 0
+        fsyncs["targets"].clear()
         inspector.append_round("task-s2", _round(index), create_if_missing=True, include_rounds=False)
-        per_round.append(fsyncs["n"])
-    assert per_round == [1, 1, 1, 1], per_round
+        targets = fsyncs["targets"]
+        assert stat.S_ISREG(targets[0].st_mode)
+        parents = [tmp_path.joinpath(*parts).stat() for parts in (retention._SEGMENTS, retention.PARTS)] if index == 0 else []
+        assert [(s.st_dev, s.st_ino) for s in targets[1:]] == [(s.st_dev, s.st_ino) for s in parents]
     detail = inspector.get_task_call_detail("task-s2")
     assert [row["round_id"] for row in detail["rounds"]] == ["r0", "r1", "r2", "r3"]
     assert detail["rounds_coverage"]["status"] == "complete"
@@ -109,45 +111,45 @@ def test_task_round_append_redacts_only_the_new_row(tmp_path, monkeypatch):
     secret = "sk-s2-secret-value-0123456789"
     inspector = TaskCallInspector(tmp_path, owner_id="local/main")
     inspector.append_round("task-red", _round(0), create_if_missing=True, include_rounds=False)
-    seen_rows, metadata_passes = [], {"n": 0}
-    real_row_redact, real_metadata_redact = rounds_module.redact, inspector_module.redact_sensitive_value
+    seen = []
+    redact = inspector_module.redact_sensitive_value
+    row = _round(1, note="Authorization: Bearer " + secret)
 
-    def row_redact(value):
-        seen_rows.append(value)
-        return real_row_redact(value)
+    def observe_redaction(value):
+        seen.append(value)
+        return redact(value)
 
-    def metadata_redact(value):
-        metadata_passes["n"] += 1
-        return real_metadata_redact(value)
-
-    monkeypatch.setattr(rounds_module, "redact", row_redact)
-    monkeypatch.setattr(inspector_module, "redact_sensitive_value", metadata_redact)
-    inspector.append_round("task-red", _round(1, note="Authorization: Bearer " + secret),
-                           include_rounds=False)
-    assert len(seen_rows) == 1 and seen_rows[0]["round_id"] == "r1"
-    assert metadata_passes["n"] == 0
-    monkeypatch.setattr(inspector_module, "redact_sensitive_value", real_metadata_redact)
-    rounds_source = tmp_path.joinpath(*rounds_module._parts("task-red")).read_text()
-    assert secret not in rounds_source
+    with monkeypatch.context() as patch:
+        patch.setattr(inspector_module, "redact_sensitive_value", observe_redaction)
+        inspector.append_round("task-red", row, include_rounds=False)
+    assert seen == [row]
+    persisted = retention.full_task_rounds(tmp_path, inspector._read("task-red"))
+    assert persisted == [_round(0), redact(row)]
+    assert secret not in json.dumps(persisted, ensure_ascii=False)
     assert secret not in json.dumps(inspector.get_task_call_detail("task-red"), ensure_ascii=False)
 
 
-# 函数用途: 新任务首轮的中断窗口（轮次源已建、元数据未写）仍按确定性代次复用，后续追加不冲突。
+# 轮次帧已追加、元数据尚未提交时，未提交的首轮不可见，重放只发表一次。
 def test_task_round_creation_interrupted_before_metadata_recovers(tmp_path, monkeypatch):
     inspector = TaskCallInspector(tmp_path, owner_id="local/main")
-    real_write = rounds_module._write_metadata
 
-    def fail_first(home, row):
+    def fail_first(owner, db, row, raw, updated, now, period, max_bytes):
+        assert db.execute("SELECT count(*) FROM rounds WHERE task_id=?", (row["task_id"],)).fetchone()[0] == 1
         raise OSError("interrupted before metadata")
 
-    monkeypatch.setattr(rounds_module, "_write_metadata", fail_first)
-    with pytest.raises(OSError):
-        inspector.append_round("task-crash", _round(0), create_if_missing=True, include_rounds=False)
-    monkeypatch.setattr(rounds_module, "_write_metadata", real_write)
+    with monkeypatch.context() as patch:
+        patch.setattr(retention, "_store_metadata", fail_first)
+        with pytest.raises(OSError, match="interrupted before metadata"):
+            inspector.append_round("task-crash", _round(0), create_if_missing=True, include_rounds=False)
+    inspector = TaskCallInspector(tmp_path, owner_id="local/main")
+    assert inspector._read("task-crash") is None
+    with retention._pack_db(tmp_path) as db:
+        assert db.execute("SELECT count(*) FROM rounds WHERE task_id=?", ("task-crash",)).fetchone()[0] == 0
     inspector.append_round("task-crash", _round(0), create_if_missing=True, include_rounds=False)
     inspector.append_round("task-crash", _round(1), include_rounds=False)
     detail = inspector.get_task_call_detail("task-crash")
     assert [row["round_id"] for row in detail["rounds"]] == ["r0", "r1"]
+    assert detail["rounds_coverage"]["status"] == "complete"
 
 
 def _fact_request(root, **changes):

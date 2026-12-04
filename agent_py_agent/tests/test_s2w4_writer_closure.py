@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -53,7 +54,7 @@ class WriteMeter:
             return conn
         monkeypatch.setattr(sqlite3, "connect", connect)
 
-    def step(self, operation, hints, kind, *, writes=True):
+    def step(self, operation, hints, kind, *, writes=True, published=None):
         before, notified = len(self.commits), len(self.notifications)
         generation = hints.timer.snapshot()["generation"]
         previous = hints.index.row(KEY)
@@ -61,6 +62,8 @@ class WriteMeter:
         result = operation()
         assert len(self.commits) - before == int(writes), "unexpected committed DML transaction"
         assert len(self.notifications) - notified == 1, "committed write missing exactly one notification"
+        if published is not None:
+            assert published.wait(5), "scheduler projection did not publish the committed deadline"
         assert hints.timer.snapshot()["generation"] > generation
         assert hints.index.row(KEY)["deadline_revisions"][kind] > revision
         return result
@@ -73,11 +76,25 @@ def test_all_canonical_writers_and_background_pass_close(monkeypatch, tmp_path, 
     home.mkdir(parents=True)
     repo = RuntimeRepository(home / "runtime.db")
     hints = loops._OwnerWakeHints(context)
+    scheduler_published = threading.Event()
+    note_deadline = hints.index.note_deadline
+
+    def track_deadline(owner, kind, due, *, revision):
+        result = note_deadline(owner, kind, due, revision=revision)
+        if owner == KEY and kind == "scheduler_due":
+            scheduler_published.set()
+        return result
+
+    monkeypatch.setattr(hints.index, "note_deadline", track_deadline)
     removers = [due.add_due_listener(lambda *args: meter.notifications.append(("due", args))),
                 input_lifecycle.add_wake_listener(lambda *args: meter.notifications.append(("runtime", args)))]
     def step(operation, kind="runtime_wake", **kwargs):
+        if kind == "scheduler_due":
+            scheduler_published.clear()
+            return meter.step(operation, hints, kind, published=scheduler_published, **kwargs)
         return meter.step(operation, hints, kind, **kwargs)
     try:
+        hints.start()
         step(lambda: due.sync_owner(OWNER, store(200), now=100), "scheduler_due")
         step(lambda: due.claim_due_owners(now=200, lease_seconds=30), "scheduler_due")
         ledger = home / "data/scheduler"

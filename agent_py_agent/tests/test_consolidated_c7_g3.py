@@ -506,13 +506,13 @@ def test_legacy_enable_is_not_upgraded_to_persistent_route(tmp_path, monkeypatch
 # LLM: 状态投影必须读route而非旧每日偏好；容量服务缺失不可伪造零。
 # 函数用途: 验证route控制及IM状态均观察当前真实路由。
 def test_route_status_uses_canonical_setting_and_unknown_capacity(tmp_path):
-    from types import SimpleNamespace
-
+    from agent_py_agent.agent.conversation.agent_activity import open_readonly_subagent_activity
     from agent_py_agent.agent.conversation.im_task_status import im_task_status_facts
 
     agent, thread = fixture_agent(tmp_path)
     agent.config.max_subagents = 0
     agent.owner_policy = SimpleNamespace(max_subagents=0)
+    agent.subagents = open_readonly_subagent_activity(tmp_path / 'subagents')
     set_route_mode(agent, thread, True, actor_id='ou_a')
     facts = im_task_status_facts(agent, thread, GatewayControlScope('ou_a', 'feishu', 'oc_source'))
     assert facts['route_mode'] is True

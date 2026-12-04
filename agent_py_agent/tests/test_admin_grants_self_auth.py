@@ -11,6 +11,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+from agent_py_agent.agent.tooling.registry_invoke import (
+    RegistryToolInvokeRequest,
+    _write_boundary_denied,
+)
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 
 
@@ -65,7 +69,9 @@ def test_self_authorize_is_rejected_without_path_relocation(tmp_path, monkeypatc
     assert result.error_code == "PATH_ADMIN_GRANTS_BLOCKED"
     assert result.failure_stage == "authorization"
     assert result.handler_executed is False
-    finding = result.metadata["action_decision"]["evidence"]["gate"]["findings"][0]
+    evidence = result.metadata["action_decision"]["evidence"]
+    assert evidence["error_details"]["side_effect"] == "not_started"
+    finding = evidence["gate"]["findings"][0]
     assert finding["evidence"]["resolved_path"] == str(admin_grant_path.resolve())
 
 
@@ -81,3 +87,30 @@ def test_self_authorize_blocked_without_task_ctx(tmp_path, monkeypatch) -> None:
     )
     assert not admin_grant_path.exists()
     assert result.ok is False
+    assert result.error_code == "PATH_ADMIN_GRANTS_BLOCKED"
+    assert result.handler_executed is False
+
+
+def test_registry_write_denial_keeps_host_code_and_repair_fields(tmp_path, monkeypatch) -> None:
+    _, owner_home, workspace, admin_grant_path = _setup(tmp_path, monkeypatch)
+    request = RegistryToolInvokeRequest(
+        tool_name="write_file",
+        arguments={"path": str(admin_grant_path)},
+        tools={},
+        workspace_root=workspace,
+        workspace_roots=[workspace],
+        allowed_tools=None,
+        write_boundary={"allowed_write_roots": [str(workspace)]},
+        owner_scope_root=str(owner_home),
+    )
+
+    denial = _write_boundary_denied(request, request.arguments, (workspace,))
+
+    assert denial is not None
+    assert denial.error_code == "PATH_ADMIN_GRANTS_BLOCKED"
+    assert denial.effect_outcome == "not_started"
+    assert denial.result_envelope["denied_path"] == admin_grant_path.resolve().as_posix()
+    assert denial.result_envelope["allowed_roots"] == [workspace.resolve().as_posix()]
+    assert denial.result_envelope["side_effect"] == "not_started"
+    assert denial.result_envelope["recommended_action"] == "repair_tool_arguments"
+    assert not admin_grant_path.exists()

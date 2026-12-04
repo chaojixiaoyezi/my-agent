@@ -11,6 +11,7 @@ import json
 import math
 import os
 import random
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -86,9 +87,11 @@ def _tick(store, budget, **options):
 # R2-03：256 KiB（retention_scan_slice_bytes 支持范围内）读不完一条 384 KiB 事件。
 def test_r2_03_expired_segment_of_lines_longer_than_the_slice_is_deleted_and_resumes_after_restart(tmp_path, clock):
     budget = 256 * 1024
-    store = LocalStore(tmp_path / "local.db", enable_fts=False)
+    database = tmp_path / "local.db"
+    store = LocalStore(database, enable_fts=False)
     payload = {"detail": "p" * (384 * 1024)}
-    recorded = [store.record_event("audit_detail", payload=payload).event_id for _ in range(174)]
+    with store.connection_batch():
+        recorded = [store.record_event("audit_detail", payload=payload).event_id for _ in range(174)]
     [segment] = _sealed(store)
     size, sealed_ids = segment.stat().st_size, _ids(segment)
     assert size >= 64 * _MIB and sealed_ids == recorded[:len(sealed_ids)]
@@ -96,20 +99,24 @@ def test_r2_03_expired_segment_of_lines_longer_than_the_slice_is_deleted_and_res
     options = {"before": _START + 120 * _DAY, "age_before": _START + 30 * _DAY}
     bound = 2 * math.ceil(size / budget) + 4
     positions, scanned, restarted = [], 0, None
-    for tick in range(bound):
-        result = _tick(store, budget, **options)
-        scanned += result["scanned_bytes"]
-        if not segment.exists():
-            break
-        cursor = _cursor(store)
-        assert cursor is not None, f"tick {tick} left no resumable progress for the unfinished segment"
-        positions.append(_position(cursor))
-        if restarted is None and tick >= 40 and "read" in (cursor.get("line") or {}):
-            # 进程重启：丢弃 Store 对象，新对象只凭库内持久游标续读同一行，不回到行首。
-            restarted = (len(positions), positions[-1])
-            store = LocalStore(tmp_path / "local.db", enable_fts=False)
-    else:
-        pytest.fail(f"expired segment was not deleted within {bound} ticks")
+    # 每拍仍提交 SQLite 游标；同一阶段内复用连接，模拟重启时强制关闭旧连接。
+    with ExitStack() as connections:
+        connections.enter_context(store.connection_batch())
+        for tick in range(bound):
+            result = _tick(store, budget, **options)
+            scanned += result["scanned_bytes"]
+            if not segment.exists():
+                break
+            cursor = _cursor(store)
+            assert cursor is not None, f"tick {tick} left no resumable progress for the unfinished segment"
+            positions.append(_position(cursor))
+            if restarted is None and tick >= 40 and "read" in (cursor.get("line") or {}):
+                restarted = (len(positions), positions[-1])
+                connections.close()
+                store = LocalStore(database, enable_fts=False)
+                connections.enter_context(store.connection_batch())
+        else:
+            pytest.fail(f"expired segment was not deleted within {bound} ticks")
     assert restarted is not None and positions[restarted[0]] > restarted[1]
     # 每拍都前进；每个字节至多读两遍（行尾残片下拍重读一次），另加首拍的段尾预检。
     assert all(later > earlier for earlier, later in zip(positions, positions[1:])), positions
@@ -151,8 +158,9 @@ def test_r2_03_segment_whose_rows_are_still_retained_is_kept_whole_without_rerea
     budget = 256 * 1024
     store = LocalStore(tmp_path / "local.db", enable_fts=False)
     payload = {"detail": "r" * (384 * 1024)}
-    for _ in range(174):
-        store.record_event("audit_detail", payload=payload)
+    with store.connection_batch():
+        for _ in range(174):
+            store.record_event("audit_detail", payload=payload)
     [segment] = _sealed(store)
     digest = hashlib.sha256(segment.read_bytes()).hexdigest()
     options = {"before": _START + 60 * _DAY, "age_before": _START - 30 * _DAY}
@@ -211,9 +219,10 @@ def test_r2_04_nine_mib_line_inside_a_sealed_segment_is_not_quarantined_and_is_d
 def test_r2_04_nine_mib_tail_line_is_not_quarantined_and_the_age_policy_deletes_the_segment(tmp_path, clock):
     budget = STORAGE_LANE_SLICE_BYTES
     store = LocalStore(tmp_path / "local.db", enable_fts=False)
-    ids = [store.record_event("audit_detail", payload={"detail": "s" * _MIB}).event_id for _ in range(56)]
-    ids.append(store.record_event("audit_detail", payload={"detail": "t" * (9 * _MIB)}).event_id)
-    store.record_event("audit_detail", payload={"n": "after-rotation"})
+    with store.connection_batch():
+        ids = [store.record_event("audit_detail", payload={"detail": "s" * _MIB}).event_id for _ in range(56)]
+        ids.append(store.record_event("audit_detail", payload={"detail": "t" * (9 * _MIB)}).event_id)
+        store.record_event("audit_detail", payload={"n": "after-rotation"})
     [segment] = _sealed(store)
     assert _ids(segment) == ids and read_segment_manifest(segment) is None
     size = segment.stat().st_size

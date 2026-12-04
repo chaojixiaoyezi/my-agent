@@ -239,8 +239,12 @@ def test_unobserved_discovery_survives_loss_of_in_process_hints(tmp_path, monkey
     payload = _payload(target.stem, due=due)
     _write(target, payload)
     db = ready._database(paths.inbox)
+
+    def observation_unavailable(_inbox, _path, _stamp, *, deadline=None):
+        return None
+
     with monkeypatch.context() as patch:
-        patch.setattr(ready, "_observe", lambda *_args: None)
+        patch.setattr(ready, "_observe", observation_unavailable)
         assert ready.reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 1)
     assert _sql(db, "SELECT name,dirty FROM requests") == [(target.name, 1)]
     previous = ready._peek_ready_hints(paths.inbox, limit=1)
@@ -339,8 +343,8 @@ def test_timed_reconciliation_commits_only_the_observed_prefix(tmp_path, monkeyp
     observe = ready._observe
     reads, notifications = [], []
 
-    def observe_slowly(inbox, path, stamp):
-        result = observe(inbox, path, stamp)
+    def observe_slowly(inbox, path, stamp, *, deadline=None):
+        result = observe(inbox, path, stamp, deadline=deadline)
         reads.append(path.name)
         tick[0] += 0.008
         return result
@@ -386,11 +390,12 @@ def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(t
     reads, notifications, deferrals = [], [], []
     should_interrupt = True
 
-    def observe_with_late_name(inbox, path, stamp):
+    def observe_with_late_name(inbox, path, stamp, *, deadline=None):
         reads.append(path.name)
-        result = observe(inbox, path, stamp)
+        result = observe(inbox, path, stamp, deadline=deadline)
         if path == targets[1] and should_interrupt:
-            tick[0] += 0.027
+            if reads.count(path.name) == 1:
+                tick[0] += 0.027
             if interruption == "busy":
                 raise BlockingIOError(errno.EAGAIN, "source read timed out")
         return result
@@ -405,7 +410,8 @@ def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(t
         patch.setattr(ready, "_observe", observe_with_late_name)
         assert step(stale_names=names)
         assert reads == list(names[:2])
-        assert deferrals == [ready.ReadyReconcileDeferral("observe", "deadline")]
+        reason = "contention" if interruption == "busy" else "deadline"
+        assert deferrals == [ready.ReadyReconcileDeferral("observe", reason)]
         assert notifications == [] and _sql(db, "SELECT name FROM requests") == []
         if interruption == "changed_stamp":
             _write(targets[0], _payload(targets[0].stem, due=time.time() + 600))
@@ -417,7 +423,9 @@ def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(t
         }]
         assert notifications == [expected]
         assert reads.count(names[0]) == (2 if interruption.startswith("changed_") else 1)
-        assert reads.count(names[1]) == reads.count(names[2]) == 1
+        # 超出预算的 EAGAIN 没有生成可重用的观察；下一拍在预算内遇忙才记录脏行。
+        assert reads.count(names[1]) == (2 if interruption == "busy" else 1)
+        assert reads.count(names[2]) == 1
         if interruption == "changed_revision":
             assert _sql(db, "SELECT revision FROM requests WHERE name=?", (names[0],)) == [("new-writer",)]
         if interruption == "busy":
@@ -426,6 +434,7 @@ def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(t
             step()
             expected = [(name,) for name in names]
             assert notifications[-1] == expected
+            assert reads.count(names[1]) == 3
     assert [path.name for path, _ in ready.select_ready_requests(paths.inbox).candidates] == [
         name for name, in expected
     ]

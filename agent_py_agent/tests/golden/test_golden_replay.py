@@ -123,6 +123,37 @@ def test_observation_budget_preserves_ci_headroom_and_polling(tmp_path, golden_p
         player.provider.close()
 
 
+def test_replayer_reads_committed_terminal_after_loose_file_is_packed(tmp_path):
+    from agent_py_agent.agent.gateway_parts import recovery
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
+        start_gateway_terminal_packing,
+    )
+
+    paths = gateway_paths_from_root(tmp_path)
+    start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
+    request_id = "committed-request"
+    submitted = {"id": request_id, "execution_attempt_id": "attempt", "lease_epoch": 1,
+                 "conversation_claim": {"thread_id": "thread"}}
+    response = {"id": request_id, "ok": True, "status": "done", "ended_at": time.time()}
+    terminal = recovery._terminal_gateway_request_payload(request_id, submitted, response)
+    name = f"{request_id}.json"
+    canonical = recovery._commit_gateway_terminal_request(paths, paths.processing / name, paths.done, request_id, terminal)
+    write_json_file_atomic(paths.responses / name, response)
+    recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
+    assert not canonical.exists()
+
+    player = SimpleNamespace(gateway=SimpleNamespace(paths=lambda: paths))
+    observed = Replayer.payload(player, request_id, terminal=True)
+    assert observed["terminal_response"] == terminal["terminal_response"]
+    assert Replayer.fence(player, observed) == {"request_id": request_id, "thread_id": "thread",
+                                              "execution_attempt_id": "attempt", "lease_epoch": 1}
+    paths.inbox.mkdir(parents=True, exist_ok=True)
+    (paths.inbox / name).write_text(json.dumps({"id": request_id, "status": "queued"}))
+    assert Replayer.payload(player, request_id) == observed
+
+
 # LLM: Diffs compare actual structured traces; no values are stripped to make a mismatch pass.
 # 函数用途: Render an inspectable unified diff for a baseline or stability failure.
 def _difference(expected, actual):

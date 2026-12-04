@@ -4,6 +4,21 @@ from ..recovery import RecoveryAction
 from .models import ErrorContract
 
 CONTRACTS: tuple[ErrorContract, ...] = (
+    ErrorContract(
+        code="COMPACT_EVIDENCE_PROOF_CONFLICT", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="压缩段证明与散件不一致。保留两份原始记录，由维护人员核对检查点提交及继承关系。",
+    ),
+    ErrorContract(
+        code="COMPACT_EVIDENCE_RESTORE_SEAL_INVALID", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="待还原压缩记录的封印校验失败，该记录已跳过。保留原段，核对记录内容和登记摘要后再恢复。",
+    ),
+    ErrorContract(
+        code="COMPACT_EVIDENCE_SIZE_INVALID", category="storage", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="待还原压缩记录的长度不符合段格式，该记录已跳过。保留原段，核对记录长度与登记值。",
+    ),
     *(ErrorContract(
         code=code, category="contract", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,

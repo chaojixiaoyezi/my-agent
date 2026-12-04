@@ -30,7 +30,7 @@ from agent_py_agent.agent.conversation.hamt_reachability import HAMT_SWEEP_GRACE
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.conversation.session_task_report import result_report_key
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
-from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex, retired_segment_path
 from agent_py_agent.agent.gateway_parts import gateway_history_index
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -281,7 +281,7 @@ def lane_world(tmp_path, monkeypatch):
     append_retired_thread(home, thread_id=retired.thread_id, conversation_root=store.storage.root,
         action_id='retired-thread-fixture', trash_container=home.owner_data_dir / 'trash' / 'purged', retired_at=now - 1)
     retired_tree = compact_root / 'evidence' / retired.thread_id
-    assert retired_tree.is_dir()
+    assert retired_segment_path(compact_root, retired.thread_id) is not None
 
     active, messages = _compact_thread(home, store, now, rotate=True)
     message_path = store.storage.message_path(active.thread_id)
@@ -349,6 +349,7 @@ def _assert_live(owner):
 
 def _assert_retired(world):
     """检查真实领域后像，不将完成回执或检查计数冒充删除结果。"""
+    assert retired_segment_path(world.home.owner_compact_dir, world.retired.thread_id) is None
     # generation及恢复意图的锁锚不能unlink换inode；仅精确空锚可留，业务载荷必须全消失。
     remaining = {path.relative_to(world.retired_tree) for path in world.retired_tree.rglob('*') if path.is_file()}
     assert remaining <= {Path(namespace) / ('.nodes.sqlite3' + suffix)

@@ -18,6 +18,7 @@ from typing import Any
 
 from ..contracts import file_write_policy
 from ..contracts.file_write_policy import FileWritePolicy
+from ..contracts.gates.models import GateDecision
 from ..path_access_policy import (
     HOST_FILE_DENIAL_CODES,
     PathAccessPolicy,
@@ -62,12 +63,13 @@ _WRITE_SCOPE_BOUNDARY_KEYS = frozenset(
 
 
 # LLM: 写边界的拒绝结果：仍是给模型看的消息字符串（原调用方按 str 用、按空串判放行不变），另带结构化拒绝码 code。路径门拒在
-#   宿主托管文件上时是原码（path_access_policy.HOST_FILE_DENIAL_CODES），其余拒绝是 WRITE_FORBIDDEN。调用方只读 code，
+#   宿主托管文件或授权控制目录上时保留原码，其余拒绝是 WRITE_FORBIDDEN。调用方只读 code，
 #   不从消息文字反推（registry_invoke._write_boundary_denied、action_policy._task_boundary_decision）。
 # 类用途: 写边界拒绝消息，附带要上报的错误码。
 class WriteBoundaryDenial(str):
     code: str
     details: dict[str, Any]
+    gate: GateDecision | None
 
     # 函数用途: 用消息、结构化码和可选结构化细节构造拒绝结果。
     def __new__(
@@ -76,10 +78,12 @@ class WriteBoundaryDenial(str):
         code: str = "WRITE_FORBIDDEN",
         *,
         details: dict[str, Any] | None = None,
+        gate: GateDecision | None = None,
     ) -> WriteBoundaryDenial:
         denial = super().__new__(cls, message)
         denial.code = code
         denial.details = dict(details or {})
+        denial.gate = gate
         return denial
 
 
@@ -179,6 +183,7 @@ def _write_forbidden_denial(
     denied_path: Path,
     allowed_roots: Iterable[object],
     workspace_root: Path,
+    gate: GateDecision | None = None,
 ) -> WriteBoundaryDenial:
     message, envelope, _ = build_write_forbidden_response(
         base_message,
@@ -186,7 +191,8 @@ def _write_forbidden_denial(
         allowed_roots=allowed_roots,
         workspace_root=workspace_root,
     )
-    return WriteBoundaryDenial(message, "WRITE_FORBIDDEN", details=envelope["error_details"])
+    code = gate.finding_codes[0] if gate is not None else "WRITE_FORBIDDEN"
+    return WriteBoundaryDenial(message, code, details=envelope["error_details"], gate=gate)
 
 
 def _path_text(raw_path: object, *, label: str = "path") -> str:
@@ -272,15 +278,29 @@ def validate_write_boundary(
         if access_decision.allowed:
             access_decision = path_policy.host_write_decision(target)
         if not access_decision.allowed:
-            code = access_decision.code if access_decision.code in HOST_FILE_DENIAL_CODES else "WRITE_FORBIDDEN"
+            code = access_decision.code
             base_msg = f"写入被阻止: {access_decision.message}"
-            if code != "WRITE_FORBIDDEN":
+            gate = None
+            if code == "PATH_ADMIN_GRANTS_BLOCKED":
+                # 写门先返回时，沿用路径预检回执，避免重复解析目标。
+                gate = GateDecision.deny(
+                    "path_url_command",
+                    code,
+                    evidence={
+                        "field": file_write.path_parameter or file_write.patch_parameter,
+                        "resolved_path": str(target),
+                        "dangerous_root": access_decision.dangerous_root,
+                    },
+                    recommended_action="repair_tool_call",
+                )
+            elif code in HOST_FILE_DENIAL_CODES:
                 return WriteBoundaryDenial(base_msg, code)
             return _write_forbidden_denial(
                 base_msg,
                 denied_path=target,
                 allowed_roots=allowed_roots if enforces_scope else roots,
                 workspace_root=workspace_root,
+                gate=gate,
             )
         install_error = _runtime_install_error(
             target,

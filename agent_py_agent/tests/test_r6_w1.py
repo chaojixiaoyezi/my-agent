@@ -37,8 +37,10 @@ def projection_cache():
 
 @pytest.fixture
 def cold_clock(monkeypatch):
-    settled = time.time_ns() + 3_000_000_000
-    monkeypatch.setattr(scan.reference_pins.time, "time_ns", lambda: settled)
+    # 仅推进引用来源的时钟，并随真实时间走，避免慢文件系统让后建文件永久落在热区。
+    real_time_ns = time.time_ns
+    monkeypatch.setattr(scan.reference_pins, "time", SimpleNamespace(
+        time_ns=lambda: real_time_ns() + 3_000_000_000))
 
 
 def projection_step(home, candidates, cursor=None, *, entries=97, size=4096):
@@ -49,7 +51,17 @@ def projection_step(home, candidates, cursor=None, *, entries=97, size=4096):
     result = scan._budgeted_pin_projection(context)
     assert context.scan_budget.entries <= entries and context.scan_budget.size <= size
     assert not context.errors, context.errors
-    assert len(json.dumps(context.scan_cursor)) < 256
+    # 调度进度只有一份固定结构的摘要。原续读游标仍保持原来的大小上界。
+    cursor_summary = dict(context.scan_cursor)
+    if scan._PIN_CURSOR_KEY in cursor_summary:
+        projection = dict(cursor_summary[scan._PIN_CURSOR_KEY])
+        pacing = projection.pop("pacing")
+        assert set(pacing) == {"generation", "validated", "progress", "stale_source", "stale_code"}
+        assert all(type(pacing[key]) is int for key in ("validated", "progress"))
+        assert all(isinstance(pacing[key], str) for key in ("generation", "stale_source", "stale_code"))
+        cursor_summary[scan._PIN_CURSOR_KEY] = projection
+    assert len(json.dumps(cursor_summary)) < 256
+    assert len(json.dumps(context.scan_cursor)) < 512
     return context, result[0]
 
 
@@ -351,7 +363,9 @@ def test_incremental_formal_sources_keep_existing_tombstone_semantics(tmp_path, 
     if removed:
         memory.remove(record.entry_id)
     pins, _context = finish_projection(home, candidates, entries=11, size=4096)
-    expected, complete = scan.current_retention_pins(home, (), [], now=NOW)
+    # 比较两条读取路径的墓碑语义，两条路径均采用明确的测试预算。
+    comparison_budget = RetentionScanBudget(1024, 65536, float("inf"))
+    expected, complete = scan.current_retention_pins(home, (), [], now=NOW, scan_budget=comparison_budget)
     assert complete and pins.protects(target, []) is expected.protects(target, []) is not removed
 
 
@@ -548,19 +562,26 @@ def test_capacity_plus_one_rotation_preserves_every_admitted_cursor(tmp_path, mo
     from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
 
     config = _capacity(monkeypatch, capacity)
+    max_slices = 64
     owners = []
     for index in range(capacity + 1):
         home, candidates, service = runtime(tmp_path / str(index))
         candidates.quota_enforcer = OwnerQuotaEnforcer(home.owner_home_dir, max_bytes=1024**3)
         service.config = config
-        # 正常首拍建立审计锁，随后冻结来源；不把首次回执设施出生误计为缓存淘汰。
-        assert not service.apply(now=NOW).scan_partial
+        # 先分片完成审计锁初始化，随后冻结来源，避免把首次回执设施出生误计为缓存淘汰。
+        for _ in range(max_slices):
+            setup = service.apply(now=NOW)
+            assert not setup.errors, setup.errors
+            if not setup.scan_partial:
+                break
+        else:
+            pytest.fail(f"retention setup stalled: {setup.scan_cursor}")
         old_file(home.owner_memory_curator_runs_dir / "cold.jsonl", "".join(
             json.dumps({"source_refs": [f"evidence/{row}"]}) + "\n" for row in range(500)))
         cache = old_file(home.owner_cache_dir / "expired.bin", "expired")
         owners.append((home, service, cache))
     tokens, complete = {}, set()
-    for _ in range(64):
+    for _ in range(max_slices):
         for index, (home, service, cache) in enumerate(owners):
             if index in complete:
                 continue

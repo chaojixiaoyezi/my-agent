@@ -317,7 +317,7 @@ def test_observe_only_key_is_boundary_but_full_tier_is_not_in_the_whitelist():
     assert registry[full_key].writable is False
 
 
-# 函数用途: 用真实写入口核对只看档可被管理员 /settings 开关、状态可读回、生效时机是重启。
+# 函数用途: 用真实写入口核对只看档可被管理员 /settings 开关、状态可读回、生效时机是即时。
 def test_observe_only_switch_is_admin_settings_writable(tmp_path):
     # ruff 的 isort 规则按模块名排序：config < parameter_changes < parameter_registry < user_config_capability。
     from agent_py_agent.agent.settings.config import load_config
@@ -333,7 +333,8 @@ def test_observe_only_switch_is_admin_settings_writable(tmp_path):
     with user_settings_write_scope():
         opened = set_parameter(key, True, paths=paths, origin=ChangeOrigin("chat"))
         assert opened["ok"] is True, opened
-        assert opened["effect_when"] == "restart_gateway" and "/restart" in opened["effect_text"]
+        assert opened["effect_when"] == "immediate"
+        assert "不用重启 Gateway" in opened["effect_text"]
     assert "computer_use_observation_enabled: true" in user_config.read_text(encoding="utf-8")
     assert load_config(str(user_config)).computer_use_observation_enabled is True
     with user_settings_write_scope():

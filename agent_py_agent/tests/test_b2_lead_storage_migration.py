@@ -1330,8 +1330,11 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
     context, _, base = _legacy_pack_context(tmp_path, load_config(path))
     _make_legacy_pack_roots(base)
     calls = []
+    unlink_guards = []
 
     def pack(kind, source, options, *, still_idle):
+        options = options.copy()
+        unlink_guards.append(options.pop("unlink_guard"))
         calls.append((kind, source, options))
         return {"complete": True}
 
@@ -1348,8 +1351,11 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
     assert calls == [
         ("gateway_terminal", context.paths, {
             "period": "week", "max_entries": 9, "max_ms": 75, "unlink_grace_seconds": 7 * 86400,
+            "allow_unlink": False,
         }),
     ]
+    with unlink_guards[0](None) as allow_unlink:
+        assert allow_unlink is False
 
     with live_config_write_scope([path]):
         path.write_text(settings + "legacy_segment_unlink_grace_days: 0\n", encoding="utf-8")
@@ -1360,8 +1366,11 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
     assert calls[1:] == [
         ("compact_evidence", base / "compact", {
             "period": "week", "max_entries": 9, "max_ms": 75, "unlink_grace_seconds": 0,
+            "allow_unlink": False,
         }),
     ]
+    with unlink_guards[1](None) as allow_unlink:
+        assert allow_unlink is False
 
 
 def test_gateway_legacy_pack_waits_for_idle_without_stalling_archive_and_pays_cpu_debt(tmp_path, monkeypatch):

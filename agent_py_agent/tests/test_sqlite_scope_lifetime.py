@@ -128,9 +128,11 @@ def test_real_wal_store_file_replacement_reads_restored_data(tmp_path, store_typ
     with lease(restored) as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('restored','yes')")
         conn.commit()
+        # 夹具只搬主文件，先把恢复值从 WAL 落到待发布的数据库内。
+        assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     with sqlite_connection_scope(True):
         with lease(original) as old:
-            pass
+            assert tuple(old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
         replacement.replace(path)
         with lease(original) as fresh:
             assert fresh is not old

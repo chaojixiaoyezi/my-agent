@@ -1705,44 +1705,38 @@ def test_native_scan_budget_counts_non_json_prefix_and_closes(tmp_path, monkeypa
         scan.close()
 
 
-def test_resident_evicted_between_peek_and_pin_is_not_rebuilt(monkeypatch):
+def test_resident_evicted_between_peek_and_pin_is_not_rebuilt(tmp_path, monkeypatch):
     from contextlib import ExitStack
 
     from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
+    from agent_py_agent.agent.settings import AgentConfig
 
-    resident, owner = SimpleNamespace(), SimpleNamespace(provider="local", owner_kind="user", owner_id="synthetic")
+    resident, owner = SimpleNamespace(), OwnerIdentity.provider_user("feishu", "synthetic")
     key = (owner.provider, owner.owner_kind, owner.owner_id)
-    pool = object.__new__(OwnerScopedAgentPool)
-    pool._lock, pool._mcp_lifecycle_lock = threading.Lock(), threading.RLock()
-    pool._hard_agents, pool._soft_agents = {key: resident}, {}
-    pool._pins, pool._retired_agents, pool._last_used = {}, {}, {key: 1.0}
-    pool._base_config = SimpleNamespace()
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path))
+    pool = OwnerScopedAgentPool(config, tmp_path)
+    assert pool._store(key, resident, hard=True) is resident
+    touched_at = pool._last_used[key]
     agent = SimpleNamespace(_owner_pool=pool)
-    peeked, evicted = threading.Event(), threading.Event()
     original_close = Mock()
     monkeypatch.setattr(pool, '_close_retired_agents', original_close)
+    builder = Mock(side_effect=AssertionError("被动 pin 触发了构造"))
+    monkeypatch.setattr(pool, '_builder', builder)
 
-    def evict():
-        assert peeked.wait(2)
-        assert pool.evict_idle(key, resident, 1.0)
-        evicted.set()
-
-    worker = threading.Thread(target=evict)
-    worker.start()
-    with ExitStack() as stack:
-        # 原peek已经返回，另一个真实线程完成逐出后才进入新pin路径。
-        peeked.set()
-        assert evicted.wait(2)
+    assert pool.peek(owner) is resident
+    with ThreadPoolExecutor(max_workers=1) as worker, ExitStack() as stack:
+        assert worker.submit(pool.evict_idle, key, resident, touched_at).result(timeout=2)
         assert closing._pin_same_resident(agent, owner, resident, stack) is None
-    worker.join(2)
-    assert not worker.is_alive() and not pool._pins and not pool._hard_agents
-    assert original_close.call_count == 1
+    assert not pool._pins and not pool._hard_agents and not pool._idle_scan
+    original_close.assert_called_once_with([resident])
+    builder.assert_not_called()
     # 同一实例仍驻留时，原pin阻止真实逐出，异常退出后由ExitStack正常归还。
-    pool._hard_agents[key] = resident
+    assert pool._store(key, resident, hard=True) is resident
+    touched_at = pool._last_used[key]
     with pytest.raises(ValueError), ExitStack() as stack:
         assert closing._pin_same_resident(agent, owner, resident, stack) is resident
         assert pool._pins[id(resident)] == 1
-        assert not pool.evict_idle(key, resident, 1.0)
+        assert not pool.evict_idle(key, resident, touched_at)
         raise ValueError('test unwind')
     assert not pool._pins
 

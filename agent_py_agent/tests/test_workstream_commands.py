@@ -189,32 +189,30 @@ class TestLocalRebuildForWorkstream:
 
     def test_local_rebuild_memory(self, tmp_path: Path):
         """重建 memory 索引。"""
-        from agent_py_agent.cli.local_commands import cmd_local_rebuild
+        from agent_py_agent.cli.parser import build_parser
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.source = ["memory"]
-        args.reset = False
+        args = build_parser().parse_args([
+            "--config", str(tmp_path / "config.yaml"), "local-store", "rebuild", "--source", "memory",
+        ])
 
         mock_agent = MagicMock()
 
         with patch("agent_py_agent.cli.local_repair_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}):
-            result = cmd_local_rebuild(args)
-            assert result == 0
+             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}) as rebuild:
+            assert args.func(args) == 0
+        rebuild.assert_called_once_with(mock_agent, sources={"memory"}, reset=False)
 
     def test_local_rebuild_all(self, tmp_path: Path):
         """重建所有索引。"""
-        from agent_py_agent.cli.local_commands import cmd_local_rebuild
+        from agent_py_agent.cli.parser import build_parser
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.source = ["all"]
-        args.reset = True
+        args = build_parser().parse_args([
+            "--config", str(tmp_path / "config.yaml"), "local-store", "rebuild", "--source", "all", "--reset",
+        ])
 
         mock_agent = MagicMock()
 
         with patch("agent_py_agent.cli.local_repair_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50, "gateway": 30, "subagent": 20}):
-            result = cmd_local_rebuild(args)
-            assert result == 0
+             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}) as rebuild:
+            assert args.func(args) == 0
+        rebuild.assert_called_once_with(mock_agent, sources={"memory", "gateway", "subagent", "fts"}, reset=True)

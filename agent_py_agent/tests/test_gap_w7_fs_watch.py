@@ -833,6 +833,9 @@ def test_factory_capacity_directory_rename_converges(harness):
     ] == [('modified', f'{new.name}/{tail.name}', len('updated'))]
 
 
+# 31,004 个真实条目要完成初始整代、跨目录中断及下一整代的逐条授权；
+# 用下面的轮询次数上限检验有界收敛，给 CI 的真实文件系统操作保留墙钟余量。
+@pytest.mark.timeout(180)
 def test_factory_capacity_directory_move_during_scan_recovers(harness):
     h = harness
     for name in ('left', 'right'):

@@ -1468,6 +1468,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         recovery_hint="来源文件当前字节与已保存的未完成片段不一致；保持原游标，先核对文件轮转或改写情况。",
     ),
     ErrorContract(
+        code="PROCESS_COMPLETION_DEADLINE_EXPIRED", category="resource", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_LOCAL_PROGRESS.value,
+        recovery_hint="本轮进程完成核验已到期，原巡检项仍在队列。等待宿主下轮继续核对同一 session_id 的完成记录。",
+    ),
+    ErrorContract(
         code="PROCESS_SESSION_AUTHORITY_UNREADABLE",
         category="tool",
         retryable=False,
@@ -2755,6 +2760,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
         recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
         recovery_hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
+    ),
+    ErrorContract(
+        code="NEEDS_ADMIN", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
+        recovery_hint="本次探测未写入部署默认模型配置，请由管理员确认探测结果并在全局设置中修改。",
+    ),
+    ErrorContract(
+        code="SHARED_PROFILE", category="permission", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
+        recovery_hint="本次探测未写入管理员共享档案，由有权限的管理员在自己的会话对原档案确认并更新。",
     ),
     ErrorContract(
         code='MODEL_PROFILE_NOT_FOUND',

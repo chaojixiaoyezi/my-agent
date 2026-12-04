@@ -8,9 +8,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db import runtime_archive as archive
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 
@@ -66,6 +68,94 @@ def cycle(home, now, grace, **options):
         if facts["complete"]:
             return totals
     pytest.fail("迁移游标未完成一轮")
+
+
+@pytest.mark.parametrize("blocked_open", [1, 2])
+def test_legacy_pack_defers_on_either_index_admission(home, monkeypatch, blocked_open):
+    prior, legacy = (body(i)[2] for i in (190, 191))
+    blobs.write_tool_result_blob(home, prior)
+    source = legacy_path(home, legacy)
+    source.parent.mkdir(parents=True)
+    source.write_bytes(legacy.data)
+    index = home.joinpath(*blobs.SEGMENTS, "index.sqlite3")
+    wait_limits = []
+    reserve = sqlite_pool.reserve_sqlite_connection_waiting
+
+    def reserve_with_contention(path, *, wait_seconds=None):
+        assert path == index
+        wait_limits.append(wait_seconds)
+        if len(wait_limits) != blocked_open:
+            return reserve(path, wait_seconds=wait_seconds)
+        ticket = sqlite_pool.reserve_sqlite_connection(path)
+        try:
+            return reserve(path, wait_seconds=wait_seconds)
+        finally:
+            ticket.release()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+        patch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+        patch.setattr(sqlite_pool, "reserve_sqlite_connection_waiting", reserve_with_contention)
+        facts = blobs.compact_legacy_tool_result_blobs_slice(home, max_ms=250)
+    assert len(wait_limits) == blocked_open and 0 <= wait_limits[-1] <= 0.25
+    if blocked_open == 2:
+        assert wait_limits[1] <= wait_limits[0]
+    assert facts == dict(scanned=0, packed=0, unlinked=0, skipped=0, complete=False, deferred_reason="busy")
+    with closing(sqlite3.connect(index)) as db:
+        row = db.execute("SELECT shard,cursor FROM migration").fetchone()
+        assert row == (None if blocked_open == 1 else (0, "{}"))
+    assert source.read_bytes() == legacy.data
+    assert blobs.read_packed(home, prior.digest) == prior.data
+    assert cycle(home, time.time(), 0, allow_unlink=False)["packed"] == 1
+    assert source.read_bytes() == blobs.read_packed(home, legacy.digest) == legacy.data
+
+
+@pytest.mark.parametrize("expired_during_admission", [False, True])
+def test_legacy_pack_rechecks_remaining_index_timeout(home, monkeypatch, expired_during_admission):
+    blobs.write_tool_result_blob(home, body(192)[2])
+    now = 100.0
+    deadline = now + 0.075
+    reserve = sqlite_pool.reserve_sqlite_connection_waiting
+    connect = sqlite3.connect
+    tickets = []
+    opens = []
+
+    def reserve_then_advance(path, *, wait_seconds=None):
+        nonlocal now
+        assert wait_seconds == pytest.approx(0.075)
+        ticket = reserve(path, wait_seconds=wait_seconds)
+        tickets.append(ticket)
+        now = deadline if expired_during_admission else deadline - 0.008
+        return ticket
+
+    def track_connect(*args, **kwargs):
+        opens.append(args[0])
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(blobs, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(sqlite_pool, "reserve_sqlite_connection_waiting", reserve_then_advance)
+    monkeypatch.setattr(sqlite3, "connect", track_connect)
+    if expired_during_admission:
+        with pytest.raises(TimeoutError, match="切片额度已用完"), blobs._index(home, write=True, deadline=deadline):
+            pytest.fail("索引在切片期限后仍开放")
+    else:
+        with blobs._index(home, write=True, deadline=deadline) as db:
+            assert 0 < db.execute("PRAGMA busy_timeout").fetchone()[0] <= 8
+    ticket, = tickets
+    assert ticket.state == "released"
+    assert len(opens) == int(not expired_during_admission)
+
+
+def test_legacy_pack_reports_native_sqlite_busy(home):
+    blob = body(193)[2]
+    blobs.write_tool_result_blob(home, blob)
+    index = home.joinpath(*blobs.SEGMENTS, "index.sqlite3")
+    with closing(sqlite3.connect(index)) as writer:
+        with writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            facts = blobs.compact_legacy_tool_result_blobs_slice(home, max_ms=250)
+    assert facts == dict(scanned=0, packed=0, unlinked=0, skipped=0, complete=False, deferred_reason="busy")
+    assert blobs.read_packed(home, blob.digest) == blob.data
 
 
 @pytest.mark.parametrize("held_when_packed", [False, True])

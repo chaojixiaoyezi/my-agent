@@ -572,19 +572,26 @@ def test_base_cleanup_clock_failure_does_not_replace_source_exception(tmp_path, 
 def test_not_due_owner_avoids_full_path_assembly_but_refreshes_hint(tmp_path, monkeypatch, maintenance_clock):
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 1)
     controller.tick(now=200_000)
-    assembled, notices = [], []
+    observed, assembled, notices = [], [], []
+    original = gateway_loops.resolve_owner_home
+
+    def resolve(root, identity):
+        observed.append((root, identity))
+        return original(root, identity)
 
     def forbidden(*args, **kwargs):
         assembled.append(1)
         raise AssertionError('not_due must not assemble business paths')
 
-    monkeypatch.setattr(gateway_loops, 'resolve_owner_home', forbidden)
+    monkeypatch.setattr(gateway_loops, 'resolve_owner_home', resolve)
     monkeypatch.setattr(gateway_loops, 'home_paths_with_owner', forbidden)
     controller._wake_hints = SimpleNamespace(note_maintenance=lambda owner, path, **kwargs: notices.append((owner, path)))
     calls.clear()
     reports = []
     controller._run_scoped_owner(owners[0].identity, 200_000, reports)
     assert not assembled and not calls
+    # 独立的定时历史维护仍检查原始文件是否存在；留存入口未展开业务路径。
+    assert observed == [(home.root, owners[0].identity)]
     assert len(reports) == 1 and not reports[0].ran and reports[0].status == 'not_due'
     assert notices == [(('feishu', 'user', 'owner-000'), owners[0].home_dir)]
 

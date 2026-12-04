@@ -43,6 +43,8 @@ def _change_path(store, scenario):
     replacement = path.with_name("replacement.db")
     restored = type(store)(replacement)
     _set_value(restored, "restored")
+    with lease(restored) as conn:
+        assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     if scenario == "recreate":
         path.replace(trash)
     replacement.replace(path)
@@ -52,8 +54,13 @@ def _change_path(store, scenario):
 def _lifecycle_round(root, store_type, scenario, enabled):
     store = store_type(root / "store.db")
     _set_value(store, "original")
+    # 换代夹具只改名主文件。截断已提交的 WAL，确保原值随主文件进入回收站。
+    with lease(store) as conn:
+        assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     with sqlite_connection_scope(enabled):
         old, trash = _borrow_then_change_path(store, scenario)
+        if scenario != "trash":
+            assert _get_value(store) == "restored"
         _set_value(store, "after-change")
         current_value = _get_value(store)
         with pytest.raises(sqlite3.ProgrammingError):

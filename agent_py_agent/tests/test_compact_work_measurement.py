@@ -216,18 +216,27 @@ def _assert_compaction_work_bounded(tmp_path, monkeypatch, count: int, min_sourc
     assert counts['rotation_connect_uris'] == expected_rotation_uris
     connect_paths = dict(counts['connect_paths'])
     assert connect_paths.pop(rotation_database, 0) == rotation_connects
+    database_count = len(connect_paths)
+    compact_segments = (tmp_path / 'compact' / 'segments').absolute().as_uri()
+    segment_index_connections = connect_paths.pop(f'{compact_segments}/index.sqlite3', 0)
+    volume_paths = [path for path in connect_paths
+                    if path.startswith(f'{compact_segments}/') and path.endswith('.cepack')]
+    # 证据段替代每线程的两个节点库。一次候选写入及 CAS 提交各自只登记有界根；
+    # 两个规模共用同一段连接上限，防止重新引入逐行开库。
+    assert 1 <= segment_index_connections <= 20
+    assert len(volume_paths) == 1
+    assert 1 <= connect_paths.pop(volume_paths[0]) <= 4
     violations = {
         'full_parse_passes': counts['full_parse_passes'] > 44,
         'canonical_json_calls': counts['canonical_json_calls'] > count * 50,
-        # local.db 原批次预算不变；两节点库各有ro/rw租约。准备与CAS提交是两段短作用域（网络摘要期间不持连接），
-        #   线程列表投影每段一条连接，共两条。
+        # local.db 原批次预算不变。准备与 CAS 短作用域各自打开线程列表投影一次。
         'sqlite_connects': connect_paths.get(str(tmp_path / 'local.db'), 0) > 1,
         'compact_sqlite_connects': any(
-            (not path.endswith(('/indexes/.nodes.sqlite3', '/timeline/.nodes.sqlite3', '.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3'))
+            (not path.endswith(('.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3'))
              or calls > (1 if path.endswith('.jsonl.offsets.sqlite3') else 2))
             for path, calls in connect_paths.items() if path != str(tmp_path / 'local.db')
         ),
-        'compact_database_count': len(connect_paths) > 5,
+        'compact_database_count': database_count > 5,
         'get_record_calls': counts['get_record_calls'] > 0,
         # 峰值不随来源线性增长：来源的一半再加 4 MB 固定开销余量（小规模时解释器/索引的固定开销占大头）。
         'tracemalloc_peak': counts['tracemalloc_peak'] >= counts['source_bytes'] // 2 + 4_000_000,

@@ -748,6 +748,41 @@ def _row(identity):
     return dict(round_id=identity, run_id="run", prompt_tokens=1, completion_tokens=2)
 
 
+def _legacy_round_source(task, task_id, rounds):
+    path = task._home.joinpath(*storage._parts(task_id))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    generation = "1" * 64
+    path.write_text(
+        "".join(_encode(storage._frame(generation, i, row)) for i, row in enumerate([None, *rounds])),
+        encoding="utf-8",
+    )
+    _, stamp = storage._snapshot(task._home, task_id)
+    metadata = inspector_module.TaskCallRecord(task_id, owner_id="one", token_usage=storage._sum_usage(rounds)).to_dict()
+    metadata["_rounds"] = dict(generation=generation, count=len(rounds), stamp=stamp)
+    path.with_name(task_id + ".json").write_text(_encode(metadata), encoding="utf-8")
+    return path, generation
+
+
+def _active_pack_segment(task, task_id):
+    with retention._pack_db(task._home) as db:
+        name, size, last_offset = db.execute(
+            "SELECT s.name, s.size, s.last_offset FROM segments s "
+            "JOIN task_calls t ON t.segment=s.name WHERE t.task_id=?",
+            (task_id,),
+        ).fetchone()
+    return task._home.joinpath(*retention._SEGMENTS, name), size, last_offset
+
+
+def _fail_metadata_commit(*args, **kwargs):
+    raise OSError("injected task metadata interruption")
+
+
+def _pin_pack_bucket(monkeypatch):
+    # 推进失败与重试期间固定卷桶，避免用例恰好跨日导致换卷。
+    now, bucket = retention.time.time(), retention.cold_segment_bucket
+    monkeypatch.setattr(retention, "cold_segment_bucket", lambda period, _: bucket(period, now))
+
+
 @pytest.mark.parametrize("count", [100, 1000, 10000])
 def test_append_io_is_independent_of_round_history(task, monkeypatch, count):
     task.upsert_task_call(dict(task_id="t", rounds=[_row(str(i)) for i in range(count)]))
@@ -800,33 +835,45 @@ def test_full_detail_follows_real_prefix_verification_progress(task, monkeypatch
 
 
 def test_metadata_failure_is_partial_and_replay_is_exact(task, monkeypatch):
+    _pin_pack_bucket(monkeypatch)
     task.append_round("t", _row("seed"), include_rounds=False)
+    path, size, _ = _active_pack_segment(task, "t")
+    prefix = path.read_bytes()
+    assert len(prefix) == size
     with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise OSError("single metadata commit interruption")
-        patch.setattr(storage, "_write_metadata", fail)
-        with pytest.raises(OSError):
+        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        with pytest.raises(OSError, match="injected task metadata interruption"):
             task.append_round("t", _row("pending"), include_rounds=False)
+    staged = path.read_bytes()
+    assert staged.startswith(prefix)
+    _, raw = retention._decode_frame(staged[size:])
+    assert json.loads(raw)["row"] == _row("pending")
+    # 封包事务的读水位仍指向已提交前缀，物理尾帧不计入详情和用量。
     detail = task.get_task_call_detail("t")
-    assert detail["rounds_coverage"]["status"] == "partial" and len(detail["rounds"]) == 2
-    assert detail["token_usage"]["total_tokens"] == 6
+    assert detail["rounds_coverage"]["status"] == "complete" and detail["rounds"] == [_row("seed")]
+    assert detail["token_usage"]["total_tokens"] == 3
     task.append_round("t", _row("pending"), include_rounds=False)
     detail = task.get_task_call_detail("t")
-    assert len(detail["rounds"]) == 2 and detail["rounds_coverage"]["status"] == "complete"
+    assert detail["rounds"] == [_row("seed"), _row("pending")] and detail["rounds_coverage"]["status"] == "complete"
     assert detail["token_usage"]["total_tokens"] == 6
+    _, committed_size, _ = _active_pack_segment(task, "t")
+    assert path.read_bytes()[:size] == prefix and path.stat().st_size == committed_size
 
 
 def test_first_metadata_commit_failure_is_visible_and_retryable(tmp_path, monkeypatch):
     task = inspector_module.TaskCallInspector(tmp_path, owner_id="one")
     payload = dict(task_id="t", rounds=[_row("old")])
     with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise OSError("single first metadata interruption")
-        patch.setattr(inspector_module, "write_text_atomic_beneath", fail)
-        with pytest.raises(OSError):
+        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        with pytest.raises(OSError, match="injected task metadata interruption"):
             task.upsert_task_call(payload)
-    detail = task.get_task_call_detail("t")
-    assert detail["rounds_coverage"]["reason"] == "task_metadata_missing" and detail["status"] is None
+    path, = task._home.joinpath(*retention._SEGMENTS).glob("*.jsonl")
+    _, raw = retention._decode_frame(path.read_bytes())
+    assert json.loads(raw.splitlines()[1])["row"] == _row("old")
+    assert task.get_task_call_detail("t") is None
+    page = task.get_task_call_page("t")
+    assert page["coverage"] == dict(status="unavailable", reason="task_metadata_missing")
+    assert page["task"] is None and page["rows"] == []
     task.upsert_task_call(payload)
     assert [row["round_id"] for row in storage.read_task_rounds(tmp_path, "t")] == ["old"]
     assert task.get_task_call_detail("t")["rounds_coverage"]["status"] == "complete"
@@ -834,40 +881,56 @@ def test_first_metadata_commit_failure_is_visible_and_retryable(tmp_path, monkey
 
 @pytest.mark.parametrize("complete", [False, True])
 def test_one_torn_append_recovers_without_duplicate(task, complete):
-    task.append_round("t", _row("seed"), include_rounds=False)
-    path = task._home.joinpath(*storage._parts("t"))
-    generation, _ = storage._snapshot(task._home, "t")
+    path, generation = _legacy_round_source(task, "legacy", [_row("seed")])
+    prefix = path.read_bytes()
     tail = (_encode(storage._frame(generation, 2, _row("pending"))).encode().rstrip(b"\n")
             if complete else b'{"row":"cut\xe4')
     with path.open("ab") as stream:
         stream.write(tail)
-    task.append_round("t", _row("pending"), include_rounds=False)
-    rows = storage.read_task_rounds(task._home, "t")
-    assert [row["round_id"] for row in rows] == ["seed", "pending"]
-    sidecars = list(path.parent.glob(path.name + ".torn-*"))
-    assert len(sidecars) == (0 if complete else 1)
-    if sidecars:
-        assert sidecars[0].read_bytes() == tail and sidecars[0].stat().st_mode & 0o777 == 0o600
+    task.append_round("legacy", _row("pending"), include_rounds=False)
+    rows = storage.read_task_rounds(task._home, "legacy")
+    assert rows == [_row("seed"), _row("pending")]
+    assert task.get_task_call_detail("legacy")["rounds_coverage"]["status"] == "complete"
+    assert task._read("legacy")["_rounds"]["generation"] == generation
+    # 封包恢复不改旧源，完整和不完整的物理尾巴均按原字节保留。
+    assert path.read_bytes() == prefix + tail
+    assert list(path.parent.glob(path.name + ".torn-*")) == []
+
+    if complete:
+        path, generation = _legacy_round_source(task, "multirow", [_row("seed")])
+        metadata = path.with_name("multirow.json")
+        bad_tail = _encode(storage._frame(generation, 2, _row("pending"))).encode() + b'{"row":"cut\xe4'
+        with path.open("ab") as stream:
+            stream.write(bad_tail)
+        before = path.read_bytes(), metadata.read_bytes()
+        with pytest.raises(ValueError, match="TASK_PACK_LEGACY_RECOVERY_EXCEEDS_ONE_ROUND"):
+            task.append_round("multirow", _row("pending"), include_rounds=False)
+        assert (path.read_bytes(), metadata.read_bytes()) == before
+        with retention._pack_db(task._home) as db:
+            assert db.execute("SELECT 1 FROM task_calls WHERE task_id=?", ("multirow",)).fetchone() is None
+            assert db.execute("SELECT 1 FROM rounds WHERE task_id=?", ("multirow",)).fetchone() is None
 
 
 def test_interrupted_legacy_migration_reuses_generation(task, monkeypatch):
-    legacy = inspector_module.TaskCallRecord("t", owner_id="one", rounds=[_row("old")]).to_dict()
-    metadata = task._home / "data/telemetry/task_calls/t.json"
-    metadata.write_text(_encode(legacy))
+    path, generation = _legacy_round_source(task, "legacy", [_row("old")])
+    metadata = path.with_name("legacy.json")
+    before = path.read_bytes(), metadata.read_bytes()
     with monkeypatch.context() as patch:
-        def fail(*args, **kwargs):
-            raise OSError("single migration marker interruption")
-        patch.setattr(inspector_module, "write_text_atomic_beneath", fail)
-        with pytest.raises(OSError):
-            task.append_round("t", _row("new"), include_rounds=False)
-    generation, before = storage._snapshot(task._home, "t")
-    assert task.get_task_call_detail("t")["rounds_coverage"]["status"] == "partial"
-    task.append_round("t", _row("new"), include_rounds=False)
+        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        with pytest.raises(OSError, match="injected task metadata interruption"):
+            task.append_round("legacy", _row("new"), include_rounds=False)
+    assert (path.read_bytes(), metadata.read_bytes()) == before
+    with retention._pack_db(task._home) as db:
+        assert db.execute("SELECT 1 FROM rounds WHERE task_id=?", ("legacy",)).fetchone() is None
+    detail = task.get_task_call_detail("legacy")
+    assert detail["rounds"] == [_row("old")] and detail["rounds_coverage"]["status"] == "complete"
+    task.append_round("legacy", _row("new"), include_rounds=False)
     for _ in range(2):
-        task.upsert_task_call(dict(task_id="t", title="metadata only"))
-    assert storage._snapshot(task._home, "t")[0] == generation
-    assert storage._snapshot(task._home, "t")[1][:2] == before[:2]
-    assert [row["round_id"] for row in storage.read_task_rounds(task._home, "t")] == ["old", "new"]
+        task.upsert_task_call(dict(task_id="legacy", title="metadata only"))
+    ref = task._read("legacy")["_rounds"]
+    assert ref["generation"] == generation and ref["count"] == 2
+    assert (path.read_bytes(), metadata.read_bytes()) == before
+    assert storage.read_task_rounds(task._home, "legacy") == [_row("old"), _row("new")]
 
 
 def test_public_roundtrip_redaction_scope_and_terminal_state(task):
@@ -878,23 +941,27 @@ def test_public_roundtrip_redaction_scope_and_terminal_state(task):
     task.complete_task_call("t", "cancelled", ended_at=2)
     task.append_round("t", _row("after"), include_rounds=False)
     assert task.get_task_call_detail("t")["status"] == "cancelled"
-    assert "dummy-private" not in task._home.joinpath(*storage._parts("t")).read_text()
+    with retention._pack_db(task._home) as db:
+        direct, = db.execute("SELECT * FROM rounds WHERE task_id=? AND first_seq=1", ("t",)).fetchall()
+        raw = retention._read_pointer(task._home, direct)
+    assert any(frame["row"] and frame["row"]["round_id"] == "direct" for frame in retention._frames(raw))
+    assert b"dummy-private" not in raw
     with pytest.raises(ValueError, match="owner mismatch"):
         inspector_module.TaskCallInspector(task._home, owner_id="other").append_round("t", _row("wrong"))
 
 
 def test_round_source_symlink_is_rejected(task, tmp_path):
-    task.append_round("t", _row("seed"), include_rounds=False)
-    path = task._home.joinpath(*storage._parts("t"))
+    path, _ = _legacy_round_source(task, "legacy", [_row("seed")])
     outside = tmp_path / "outside"
-    outside.write_text("unchanged")
+    original = path.read_bytes()
+    outside.write_bytes(original)
     path.unlink()
     path.symlink_to(outside)
     with pytest.raises(OSError):
-        task.append_round("t", _row("rejected"), include_rounds=False)
+        task.append_round("legacy", _row("rejected"), include_rounds=False)
     with pytest.raises(OSError):
-        storage.read_task_rounds(task._home, "t")
-    assert outside.read_text() == "unchanged"
+        storage.read_task_rounds(task._home, "legacy")
+    assert path.is_symlink() and outside.read_bytes() == original
 
 
 def test_public_append_reuses_owner_lock_for_concurrent_writers(task):
@@ -907,14 +974,19 @@ def test_public_append_reuses_owner_lock_for_concurrent_writers(task):
 
 @pytest.mark.parametrize("change", [dict(prompt_tokens=-1), dict(duration_ms=float("nan")), dict(prompt_tokens=2**63)])
 def test_invalid_round_is_rejected_before_metadata_or_migration(task, change):
-    metadata = task._home / "data/telemetry/task_calls/t.json"
-    before = metadata.read_bytes()
-    for task_id in ("t", "new"):
+    segment, _, _ = _active_pack_segment(task, "t")
+    legacy, _ = _legacy_round_source(task, "legacy", [_row("seed")])
+    metadata = legacy.with_name("legacy.json")
+    before = segment.read_bytes(), legacy.read_bytes(), metadata.read_bytes()
+    for task_id in ("t", "legacy", "new"):
         with pytest.raises(ValueError):
             task.append_round(task_id, change, create_if_missing=True, include_rounds=False)
-    assert metadata.read_bytes() == before
+    assert (segment.read_bytes(), legacy.read_bytes(), metadata.read_bytes()) == before
     assert not task._home.joinpath(*storage._parts("t")).exists()
-    assert not (metadata.parent / "new.json").exists()
+    with retention._pack_db(task._home) as db:
+        assert [row[0] for row in db.execute("SELECT task_id FROM task_calls")] == ["t"]
+        assert db.execute("SELECT COUNT(*) FROM rounds").fetchone()[0] == 0
+    assert task.get_task_call_detail("new") is None
 
 
 def test_model_callback_alone_disables_round_hydration(tmp_path, monkeypatch):
@@ -950,22 +1022,31 @@ def test_first_background_round_never_rebuilds_historical_task_index(task, monke
 
 
 def test_short_recovery_read_never_truncates_committed_round(task, monkeypatch):
+    _pin_pack_bucket(monkeypatch)
     task.append_round("t", _row("seed"), include_rounds=False)
-    path = task._home.joinpath(*storage._parts("t"))
-    generation, _ = storage._snapshot(task._home, "t")
-    with path.open("ab") as stream:
-        stream.write(_encode(storage._frame(generation, 2, _row("pending"))).encode())
-    before, pread = path.read_bytes(), os.pread
+    # 用另一任务的尾帧区分恢复校验和读取目标任务元数据。
+    task.upsert_task_call(dict(task_id="next"))
+    path, size, offset = _active_pack_segment(task, "next")
+    with monkeypatch.context() as patch:
+        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        with pytest.raises(OSError, match="injected task metadata interruption"):
+            task.append_round("t", _row("pending"), include_rounds=False)
+    before, stamp, pread = path.read_bytes(), path.stat(), os.pread
+    assert len(before) > size
+    recovery = offset, size - offset
 
     def short_read(fd, count, offset):
         data = pread(fd, count, offset)
-        return data[:-1] if offset else data
+        return data[:-1] if (offset, count) == recovery and os.path.samestat(os.fstat(fd), stamp) else data
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "pread", short_read)
-        with pytest.raises(OSError, match="short task round recovery read"):
+        with pytest.raises(ValueError, match="TASK_PACK_COMMITTED_SEGMENT_CHANGED"):
             task.append_round("t", _row("pending"), include_rounds=False)
-    assert path.read_bytes() == before and list(path.parent.glob(path.name + ".torn-*")) == []
+    assert path.read_bytes() == before
+    assert storage.read_task_rounds(task._home, "t") == [_row("seed")]
+    task.append_round("t", _row("pending"), include_rounds=False)
+    assert storage.read_task_rounds(task._home, "t") == [_row("seed"), _row("pending")]
 
 
 def test_preexisting_owner_index_gets_only_missing_domain(task):

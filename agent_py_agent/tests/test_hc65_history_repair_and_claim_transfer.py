@@ -16,6 +16,15 @@ from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPrep
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
+_HISTORY_WAIT_ERRORS = {
+    "",
+    "GATEWAY_HISTORY_INDEX_PENDING",
+    "GATEWAY_HISTORY_LEDGER_VERSION_BUSY",
+    "SQLITE_BUSY",
+    "SQLITE_BUSY_SNAPSHOT",
+    "SQLITE_LOCKED",
+}
+
 
 @pytest.mark.parametrize("origin", ["verified_empty", "no_coverage", "no_revision", "replaced", "large"])
 def test_first_history_tail_requires_proven_empty_watermark(tmp_path, origin):
@@ -173,7 +182,10 @@ def test_repair_preparation_reports_only_exact_committed_revision(tmp_path):
         request_history.verify_gateway_history_preparation(agent, {"id": "original"}, conversation)
     assert pending.value.progress["required_revision"][1] == list(revision[1])
 
-    assert request_context.maintain_gateway_history_repairs() >= 1
+    _drive_history_coverage(
+        lambda: request_context.history_repair_status(store, thread_id, required_revision=revision),
+        waiting_errors=_HISTORY_WAIT_ERRORS,
+    )
     proof = request_history.verify_gateway_history_preparation(agent, {"id": "original"}, conversation)
     assert proof["status"] == "ready"
     assert proof["required_revision"] == proof["covered_revision"] == [None, list(revision[1])]
@@ -370,8 +382,6 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     }
 
     owner_id = resolve_owner_home(home, owner).owner_id
-    waiting_errors = {"", "GATEWAY_HISTORY_INDEX_PENDING", "GATEWAY_HISTORY_LEDGER_VERSION_BUSY",
-                      "SQLITE_BUSY", "SQLITE_BUSY_SNAPSHOT", "SQLITE_LOCKED"}
 
     def bound_probe():
         # 每次都用无业务 Agent 的新控制面读取同一份等待记录。
@@ -388,7 +398,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
         assert unready["status"] == "queued" and unready["covered_revision"] is None, unready
     assert sorted(p.relative_to(home) for p in home.rglob("*")) == before
 
-    proof = _drive_history_coverage(bound_probe, waiting_errors=waiting_errors)
+    proof = _drive_history_coverage(bound_probe, waiting_errors=_HISTORY_WAIT_ERRORS)
     assert proof["required_revision"] == proof["covered_revision"] == required
     assert len(proof["coverage_watermark"]) == 64
     ledger = GatewayHistoryLedger(store)
@@ -399,7 +409,7 @@ def test_waiter_restarts_from_frozen_cold_owner_and_requires_actual_coverage(tmp
     assert later_revision != required
     unready = bound_probe()
     assert unready["status"] == "queued" and unready["covered_revision"] is None, unready
-    changed = _drive_history_coverage(bound_probe, waiting_errors=waiting_errors)
+    changed = _drive_history_coverage(bound_probe, waiting_errors=_HISTORY_WAIT_ERRORS)
     assert changed["required_revision"] == changed["covered_revision"] == later_revision
     assert changed["coverage_watermark"] != proof["coverage_watermark"]
     assert json.loads(request_context._ledger_read_state(ledger.path, thread, include_revision=True)[2]) == changed["covered_revision"]
@@ -418,12 +428,20 @@ def test_wait_registration_notifies_when_repair_already_finished(tmp_path):
     thread_id = store.threads.create().thread_id
     _append(store, thread_id, "等待发表前已有原文")
     assert request_context._schedule_history_repair(store, thread_id)
-    assert request_context.maintain_gateway_history_repairs() >= 1
-    notified = threading.Event()
-    unregister = request_context.register_history_repair_waker(notified.set)
+    # 单轮维护只证明消耗了切片。监听者必须晚于同一线程的修订覆盖提交。
+    revision = json.loads(json.dumps(store.messages.history_revision(thread_id)))
+    committed = _drive_history_coverage(
+        lambda: request_context.history_repair_status(store, thread_id, required_revision=revision),
+        waiting_errors=_HISTORY_WAIT_ERRORS,
+    )
+    assert committed["covered_revision"] == revision
+    notifications = []
+    unregister = request_context.register_history_repair_waker(lambda: notifications.append(threading.get_ident()))
     try:
         ready = request_context.register_waiting_history_repair(store, thread_id, required_revision=[None, None])
-        assert ready["status"] == "ready"
-        assert notified.is_set()
+        assert ready["status"] == "ready", ready
+        assert ready["required_revision"] == ready["covered_revision"] == revision
+        # 其他维护线程的全局通知不能替代本次注册的同步唤醒。
+        assert threading.get_ident() in notifications
     finally:
         unregister()

@@ -34,6 +34,9 @@ import pytest
 
 from agent_py_agent.agent.common.json_io import write_text_file_atomic
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.response_renderer import (
+    read_gateway_terminal_envelope_report,
+)
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.tests.slo.fake_provider import FakeProvider
@@ -246,12 +249,12 @@ def test_sample1_many_real_candidates_stay_fail_closed(sample_gateway):
     g = sample_gateway
     busy, observer = g.web("s06-busy"), g.web("s06-observer")
     _ask(g, busy, "s06-hold=s1b; fixture busy head", "s06-busy-a", "s1b-head")
-    _held(g, "s1b")
-    for index in range(139):
-        _ask(g, busy, f"fixture busy queued {index}", "s06-busy-a", f"s1b-{index:03d}")
-    queued = len(list(g.paths.inbox.glob("*.json")))
-    since = time.time()
     try:
+        _held(g, "s1b")
+        for index in range(139):
+            _ask(g, busy, f"fixture busy queued {index}", "s06-busy-a", f"s1b-{index:03d}")
+        queued = len(list(g.paths.inbox.glob("*.json")))
+        since = time.time()
         # S5-1 之后：旁观 owner 只读自己的分片，别人的候选不再让它“未知”；写者占锁等瞬时缺口只容许轮询中出现。
         body = _settled_status(g, observer, "s06-observer-a", "s1b", since)
         busy_body = _fresh_status(g, busy, "s06-busy-a", "s1b-busy", since)
@@ -306,7 +309,11 @@ def _assert_original_stop(g, receipt, operation, original, owner, conversation, 
     assert receipt["operation_id"] == operation and receipt["state"] == "completed", receipt
     assert (receipt["owner_provider"], receipt["owner_id"], receipt["user_id"], receipt["conversation_id"],
             receipt["client_message_id"]) == ("web", owner, owner, conversation, message_id), receipt
-    terminal = json.loads((g.paths.terminal / f"{original}.json").read_text())
+    report = read_gateway_terminal_envelope_report(
+        g.paths.terminal / f"{original}.json", request_id=original, include_sealed=True,
+    )
+    assert report.load_error is None and not report.durability_pending, report
+    terminal = report.payload
     assert terminal["id"] == terminal["request_id"] == original and terminal["status"] == "interrupted", terminal
     authority = terminal["runtime_authority"]
     thread = terminal["conversation_claim"]["thread_id"]
@@ -535,7 +542,9 @@ def test_corrected_b5_probe_splits_occupancy_by_lease_state(tmp_path, monkeypatc
     """N14：cached 不等于 idle。借出中的缓存条目算 in_use，裸预约算 bare，等待队列按 (path, lane) 计。"""
     from agent_py_agent.tests.support.capacity_refusal_probe import CapacityRefusalProbe
 
-    monkeypatch.setattr(sqlite_pool._CAPACITY, "reserve", sqlite_pool._CAPACITY.reserve)
+    # 容量探针验证本用例真实连接的占用，前序用例留下的缓存不能耗尽它的缓存名额。
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", sqlite_pool._Registry())
+    monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
     probe = CapacityRefusalProbe(tmp_path / "probe.json")
     path = tmp_path / "probe.sqlite"
     pool = sqlite_pool.PooledSqlite(path, ensure_schema=lambda _db: None, verify_open=lambda: sqlite3.connect(
