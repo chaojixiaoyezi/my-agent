@@ -57,8 +57,6 @@ from .request_ready_schema import (
 _log = logging.getLogger(__name__)
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
-# 有截止时间的切片从每个就绪候选来源最多读取的条数。
-_READY_TIMED_PAGE_ENTRIES = 4
 # 单次发表的候选条数上限，也限制进程内保留的延期观察。
 _READY_WRITE_BATCH_ENTRIES = 16
 # 读原件不持写锁，留出短 CAS、提交及发表后复核的时间。
@@ -507,8 +505,12 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             _wake_ready_dirty(path.parent)
     except _RETRYABLE:
         _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
-        # S4-5d：脏行对派发不可见，只有维护车道能补；立即唤醒（空载退避中也是）。
-        _wake_ready_dirty(path.parent)
+        # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
+        enqueue_coalesced_ready_names(path.parent, (path.name,), wake=True)
+        if observe_readiness:
+            from .request_event_hub import notify_dispatch_ready
+
+            after_ready(notify_dispatch_ready, path.parents[2])
         if intent is not None:
             wake_active_index(path.parent)
     else:
@@ -913,7 +915,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     budget.check()
     current = _inbox_stamp(inbox)
     now = time.time()
-    limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE_ENTRIES
+    # 同一写批容纳一个来源的候选。观察按剩余预算提前停页，保留未访问游标。
+    limit = _PAGE if budget.deadline is None else _READY_WRITE_BATCH_ENTRIES
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
     with segment_stage("snapshot"):
@@ -1046,6 +1049,135 @@ class ReadySelection:
     stale_names: tuple[str, ...] = ()
     blocked_names: frozenset[str] = frozenset()
     pins: tuple[ReadyConversationPin, ...] = ()
+    dirty_names: tuple[str, ...] = ()
+
+
+class PendingReadyRecheck:
+    """用固定大小的原件页补核尚未进入就绪索引的请求。"""
+
+    def __init__(self) -> None:
+        self._cookie = ""
+        self._scan_stamp = ""
+        self._complete_stamp = ""
+        self._unvisited: tuple[str, ...] = ()
+
+    def step(self, inbox: Path, page: ReadySelection, *, now: float, deadline: float,
+             include_pins: bool) -> ReadySelection:
+        stamp = _inbox_stamp(inbox)
+        if not self._unvisited and (self._cookie or self._complete_stamp != stamp):
+            if not self._cookie:
+                self._scan_stamp = stamp
+            try:
+                found, cookie, complete = directory_page(
+                    inbox, self._cookie, limit=_READY_WRITE_BATCH_ENTRIES - len(self._unvisited),
+                )
+            except OSError as exc:
+                if exc.errno != errno.ENOTSUP:
+                    raise
+                found, cookie, complete = (), "", True
+            self._cookie = "" if complete else cookie
+            if complete:
+                self._complete_stamp = self._scan_stamp
+            self._unvisited = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
+
+        chosen = {path.name for path, _ in page.candidates}
+        hints = (*page.stale_names, *page.dirty_names, *_peek_coalesced_ready_names(
+            inbox, limit=_READY_WRITE_BATCH_ENTRIES,
+        ))
+        names = tuple(islice(dict.fromkeys((*self._unvisited, *hints)), _READY_WRITE_BATCH_ENTRIES))
+        if not names:
+            return ReadySelection((), bool(self._cookie), None)
+        known = {}
+        try:
+            with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                known = dict(db.execute(
+                    f"SELECT name, stamp FROM requests WHERE dirty=0 AND name IN ({','.join('?' for _ in names)})",
+                    names,
+                ))
+        except _RETRYABLE:
+            # 库缺失或写锁占用时仍核实原件；会话钉住另外读取，读不到时保留候选待重查。
+            pass
+
+        active_routes = provider_backoff_active_routes(wall_now=now)
+        candidates = []
+        visited = set()
+        retry = set()
+        next_due = math.inf
+        for name in names:
+            if time.monotonic() >= deadline:
+                break
+            if name in chosen:
+                visited.add(name)
+                continue
+            path = inbox / name
+            try:
+                current_stamp = projection_file_stamp(path)
+                if current_stamp in {"missing", "invalid"} or known.get(name) == current_stamp:
+                    visited.add(name)
+                    continue
+                observed = _observe(inbox, path, current_stamp, deadline=deadline)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                observed = None
+            except _RETRYABLE:
+                _log.debug("Gateway pending ID recheck deferred for %s", name, exc_info=True)
+                observed = None
+            visited.add(name)
+            if observed is None:
+                retry.add(name)
+                continue
+            if observed[1].get("id") != path.stem:
+                continue
+            payload = observed[1]
+            terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+            if not terminal and payload.get("cancel_requested") is not True:
+                if _history_dependency_waiting(payload):
+                    continue
+                key, _gen, _deferred, retry_deadline = payload_provider_backoff_fields(payload)
+                due = _number(payload.get("not_before_at"))
+                if retry_deadline > 0:
+                    due = min(due, retry_deadline)
+                route_due = _provider_backoff_row_deferred(key, retry_deadline, now, active_routes)
+                due = max(due, route_due or 0.0)
+                if due > now:
+                    next_due = min(next_due, due)
+                    continue
+            candidates.append((path, payload))
+
+        pins = ()
+        if include_pins and candidates:
+            from .request_worker import request_conversation_key
+
+            conversations = {key for _, payload in candidates if (key := request_conversation_key(payload))}
+            if conversations:
+                try:
+                    pins = _rechecked_conversation_pins(inbox, conversations, deadline)
+                except _RETRYABLE:
+                    # 续跑钉住可能只在持久投影里。库不可读时不让同会话的新请求越过它。
+                    deferred = {path.name for path, payload in candidates if request_conversation_key(payload)}
+                    candidates = [(path, payload) for path, payload in candidates if path.name not in deferred]
+                    retry.update(deferred)
+        self._unvisited = tuple(name for name in self._unvisited if name not in visited)
+        if retry:
+            enqueue_coalesced_ready_names(inbox, tuple(retry), wake=True)
+        return ReadySelection(tuple(candidates), bool(self._cookie or self._unvisited or retry),
+                              next_due if math.isfinite(next_due) else None, pins=pins)
+
+
+def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float) -> tuple[ReadyConversationPin, ...]:
+    values = ",".join("(?)" for _ in conversations)
+    with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+        rows = db.execute(f"""
+            WITH selected(conversation) AS (VALUES {values})
+            SELECT pin.name, pin.stamp, pin.conversation, pin.pin_thread, pin.pin_attempt, pin.pin_epoch
+            FROM selected JOIN requests AS pin
+            ON pin.name=(SELECT name FROM requests WHERE dirty=0 AND pin=1
+              AND conversation=selected.conversation ORDER BY rank,queued,name LIMIT 1)
+        """, tuple(conversations)).fetchall()
+    return tuple(ReadyConversationPin(conversation, path.stem, thread, attempt, int(epoch))
+                 for previous, stamp, conversation, thread, attempt, epoch in rows
+                 if projection_file_stamp(path := inbox / projection_key(previous)) == stamp)
 
 
 def _provider_backoff_row_deferred(
@@ -1268,7 +1400,7 @@ def _probe_blocked_routes_wake(
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: ReadyCursor | None = None,
-                          include_pins: bool = False) -> ReadySelection:
+                          include_pins: bool = False, include_dirty: bool = False) -> ReadySelection:
     """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
     current = time.time() if now is None else now
     initial = (-math.inf, -1, -math.inf, "")
@@ -1303,6 +1435,9 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         if db.execute("PRAGMA user_version").fetchone() == (0,):
             # 主文件可先出生；没有已提交 schema 时保留待对账状态。
             return ReadySelection((), True, None)
+        dirty_names = tuple(name for name, in db.execute(
+            "SELECT name FROM requests WHERE dirty=1 ORDER BY name LIMIT ?", (_READY_WRITE_BATCH_ENTRIES,),
+        )) if include_dirty else ()
         state = ready_backoff_state(db)
         backoff_source = state if state in ("requests", "ready_backoff_rows") else None
         has_backoff_cols = backoff_source is not None
@@ -1474,6 +1609,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         tuple(stale),
         frozenset(blocked),
         tuple(pins.values()),
+        dirty_names,
     )
 
 
