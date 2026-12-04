@@ -71,6 +71,8 @@ from .due_index import (
     SchedulerDueIndex,
     SchedulerDueIndexError,
     _due_components,
+    _positive_timestamp,
+    _queued_due_at,
 )
 from .event_effects import (
     SchedulerEventEffectOperations,
@@ -285,8 +287,28 @@ class SchedulerStoreBusyError(SchedulerStateError, RecoverableRuntimeError):
     """资产事务锁暂忙，调度账本尚未读取，可以稍后重试。"""
 
 
+class SchedulerClaimProjectionPending(SchedulerStoreBusyError):
+    """普通领取仍保留原排队记录及原唤醒，等投影写入可用后继续。"""
+
+    def __init__(self):
+        super().__init__(
+            "定时领取需要先确认到期索引，原排队记录和唤醒均已保留。",
+            error_code="SCHEDULER_STORE_BUSY",
+            details={"lock_kind": "due_projection_sqlite", "effect_outcome": "not_started",
+                     "next_action": "继续消费原待处理唤醒，重新核对原运行及到期索引。"},
+        )
+
+
 class SchedulerTickBudgetExhausted(SchedulerStateError):
     """本阶段的账本变更还未开始，下一拍可直接接续。"""
+
+
+def _due_projection_contended(error: SchedulerDueIndexError) -> bool:
+    cause = error.__cause__
+    code = getattr(cause, "sqlite_errorcode", None)
+    return isinstance(cause, BlockingIOError) or (
+        type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    )
 
 
 def _check_scheduler_write_budget(deadline):
@@ -1271,6 +1293,7 @@ class _SchedulerRunOperations:
     ) -> dict[str, object] | None:
         current = _now(now)
         history = self._dispatch_history_proof(run_id, expected_queued)
+        later_due = None
         with self._mutation_scope() as (store, admission):
             run = None
             if expected_queued is not None:
@@ -1289,6 +1312,7 @@ class _SchedulerRunOperations:
             resolved = _resolve_expired_claim(run, current)
             if resolved is None:
                 return None
+            fresh_queued = resolved is run and run["status"] == "queued"
             if resolved is not run:
                 if resolved["status"] == "unknown":
                     from .recovery import settle_dead_run
@@ -1320,8 +1344,53 @@ class _SchedulerRunOperations:
                 "updated_at": current,
             }
             store["runs"][run_id] = claimed
-            self._write_store_unlocked(store, admission)
+            if (self.due_index is not None and wake_signal_id and fresh_queued
+                    and _SCHEDULER_TICK_DEADLINE.get() is None):
+                later_due = self._write_queued_claim_unlocked(store, admission, run, claimed)
+            else:
+                self._write_store_unlocked(store, admission)
+        if later_due is not None:
+            next_due_at, confirmed_at = later_due
+            try:
+                self.due_index.publish_later_due(
+                    self.due_owner, next_due_at, confirmed_at=confirmed_at,
+                    deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0,
+                )
+            except SchedulerDueIndexError as exc:
+                cause = exc.__cause__ or exc
+                contended = _due_projection_contended(exc)
+                reason = "SCHEDULER_CLAIM_LATER_DUE_DEFERRED" if contended else "SCHEDULER_CLAIM_LATER_DUE_FAILED"
+                _LOGGER.warning(
+                    "%s error_type=%s sqlite_errorcode=%s effect_outcome=claimed prior_projection=covered "
+                    "next_action=recheck_due_projection_on_next_scheduler_pass",
+                    reason, type(cause).__name__, getattr(cause, "sqlite_errorcode", None), exc_info=not contended,
+                )
         return deepcopy(claimed)
+
+    def _write_queued_claim_unlocked(self, store, admission, previous, claimed) -> tuple[float, float] | None:
+        """同一活动车道只把原排队到期换成领取到期，较早的可靠投影仍覆盖新账本。"""
+        previous_updated_at = _positive_timestamp(store.get("updated_at"))
+        prepared = self._encode_store_write(store)
+        next_due = prepared.earliest_due
+        release_due = float(claimed["claim_expires_at"])
+        queued_due = _queued_due_at(previous, self.owner["id"], store["updated_at"])
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        projection = None
+        try:
+            if previous_updated_at and 0 < queued_due <= release_due and next_due > 0:
+                projection = self.due_index.owner_due_projection(self.due_owner, deadline=deadline)
+            covered = (projection is not None and 0 < projection[0] <= next_due
+                       and projection[1] >= previous_updated_at)
+            self._write_store_unlocked(
+                store, admission, prepared=prepared, publish_due=not covered, due_deadline=deadline,
+            )
+        except (SchedulerStoreBusyError, SchedulerTickBudgetExhausted) as exc:
+            raise SchedulerClaimProjectionPending() from exc
+        except SchedulerDueIndexError as exc:
+            if not _due_projection_contended(exc):
+                raise
+            raise SchedulerClaimProjectionPending() from exc
+        return (next_due, time.time()) if covered and projection[0] < next_due else None
 
     # LLM: 开始沿原claim CAS，事件代次必须仍有效；实际模型/运输仍需原副作用开始CAS，不能只靠这一快照。
     # 函数用途: 登记当前领取者开始工作，并拒绝已经暂停或更新的事件运行。
@@ -2334,6 +2403,7 @@ class _SchedulerStoreSupport:
         prepared: _SchedulerStoreEncoding | None = None,
         history_proof: tuple | None = None,
         publish_due: bool = True,
+        due_deadline: float | None = None,
     ) -> None:
         if prepared is None:
             store["updated_at"] = time.time()
@@ -2376,13 +2446,10 @@ class _SchedulerStoreSupport:
         # "scheduled" success; a stale projection from a later owner-write
         # failure is harmless because execution always revalidates store.json.
         if publish_due and self.due_index is not None:
-            earliest = None
-            if prepared is not None:
-                static_due, claims = prepared.components
-                earliest = min((value for value in (
-                    static_due, min((row[1] for row in claims.values()), default=0.0),
-                ) if value), default=0.0)
-            self._sync_due_index_unlocked(store, refresh_clock=False, prepared_due=earliest)
+            self._sync_due_index_unlocked(
+                store, refresh_clock=False, prepared_due=prepared.earliest_due if prepared is not None else None,
+                due_deadline=due_deadline,
+            )
         source_jobs = [store['jobs'].get(job_id) for job_id in source_changed_job_ids]
         source_changed = self.due_index is not None and any(job and job.get('event_source_state') for job in source_jobs)
         if source_changed:
@@ -2432,11 +2499,14 @@ class _SchedulerStoreSupport:
 
     def _sync_due_index_unlocked(
         self, store: dict[str, Any], *, refresh_clock: bool = True, prepared_due: float | None = None,
+        due_deadline: float | None = None,
     ) -> None:
         if refresh_clock:
             self._refresh_claim_clock(store)
         if self.due_index is not None:
             deadline = _SCHEDULER_TICK_DEADLINE.get()
+            if due_deadline is not None:
+                deadline = due_deadline if deadline is None else min(deadline, due_deadline)
             _check_scheduler_write_budget(deadline)
             options = {} if deadline is None else {"deadline": deadline}
             try:
@@ -3400,6 +3470,12 @@ class _SchedulerStoreEncoding:
     text: str
     data: bytes
     components: tuple
+
+    @property
+    def earliest_due(self) -> float:
+        static_due, claims = self.components
+        claim_due = min((row[1] for row in claims.values()), default=0.0)
+        return min((value for value in (static_due, claim_due) if value), default=0.0)
 
 
 @dataclass(frozen=True)

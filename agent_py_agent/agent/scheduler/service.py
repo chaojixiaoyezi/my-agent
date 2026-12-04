@@ -22,6 +22,7 @@ from .active_run_closeout import settle_stale_waiting, waiting_completion_pendin
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
 from .recovery import fail_unstarted, prepare_repository
 from .repository import (
+    SchedulerClaimProjectionPending,
     SchedulerConflictError,
     SchedulerNotFoundError,
     SchedulerRepository,
@@ -64,6 +65,7 @@ class SchedulerRunClaim:
 class SchedulerWakeClaimResult:
     status: str
     claim: SchedulerRunClaim | None = None
+    reason_code: str = ""
 
 
 class SchedulerRunHeartbeat:
@@ -248,12 +250,17 @@ class SchedulerService:
             or str(getattr(signal, "root_task_id", "") or "") != run_id
         ):
             return SchedulerWakeClaimResult("stale")
-        claimed = self.repository.claim_run(
-            run_id,
-            lease_seconds=max(1, int(lease_seconds or 1)),
-            now=now,
-            wake_signal_id=wake_id,
-        )
+        try:
+            claimed = self.repository.claim_run(
+                run_id,
+                lease_seconds=max(1, int(lease_seconds or 1)),
+                now=now,
+                wake_signal_id=wake_id,
+            )
+        except SchedulerClaimProjectionPending as exc:
+            logger.info("SCHEDULER_CLAIM_PROJECTION_PENDING reason_code=%s source=%s effect_outcome=%s",
+                        exc.error_code, exc.details["lock_kind"], exc.details["effect_outcome"])
+            return SchedulerWakeClaimResult("busy", reason_code=exc.error_code)
         if claimed is None:
             return SchedulerWakeClaimResult("busy")
         try:

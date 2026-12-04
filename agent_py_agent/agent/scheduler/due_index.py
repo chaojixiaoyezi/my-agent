@@ -187,6 +187,19 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         self._notify_due_change((provider, owner_kind, owner_id), **options)
         return next_due_at
 
+    def owner_due_projection(self, owner: dict[str, object], *, deadline: float) -> tuple[float, float] | None:
+        """点查已发表到期与代次，派发租约单独保留，不作为原账覆盖证明。"""
+        try:
+            with closing(self._connect(deadline=deadline)) as conn:
+                row = conn.execute(
+                    "SELECT next_due_at, updated_at FROM scheduler_due_owners "
+                    "WHERE provider=? AND owner_kind=? AND owner_id=?",
+                    _owner_key(owner),
+                ).fetchone()
+        except (OSError, sqlite3.Error) as exc:
+            raise SchedulerDueIndexError("scheduler due projection read failed") from exc
+        return (float(row[0]), float(row[1])) if row is not None else None
+
     def publish_later_due(
         self, owner: dict[str, object], next_due_at: float, *, confirmed_at: float, deadline: float,
     ) -> bool:
@@ -709,11 +722,10 @@ def _due_components(
         status = str(raw.get("status") or "")
         if status == "waiting":
             continue
-        field = "dispatch_after" if status == "queued" else "claim_expires_at"
-        value = _positive_timestamp(raw.get(field)) or now
-        if status == 'queued' and isinstance(raw.get('execution_target'), dict):
-            from .schedule import monitor_dispatch_after
-            value = max(value, monitor_dispatch_after(raw, owner_id=(store.get('owner') or {}).get('id', '')))
+        if status == "queued":
+            candidates.append(_queued_due_at(raw, (store.get("owner") or {}).get("id", ""), now))
+            continue
+        value = _positive_timestamp(raw.get("claim_expires_at")) or now
         run_id = str(raw.get("run_id") or "")
         identity = raw.get("claim_id")
         if (status in {"claimed", "running"} and isinstance(identity, str) and identity
@@ -761,6 +773,15 @@ def _job_due_times(job: dict, job_id: str, active_jobs: set[str], active_rules: 
         offset = monitor_jitter_seconds((job.get('owner') or {}).get('id', ''), job_id)
         due = [value + offset for value in due]
     return [*due, *event_due_times(job, now)]
+
+
+def _queued_due_at(run: dict, owner_id: str, now: float) -> float:
+    ready = _positive_timestamp(run.get("dispatch_after")) or now
+    if isinstance(run.get("execution_target"), dict):
+        from .schedule import monitor_dispatch_after
+
+        ready = max(ready, monitor_dispatch_after(run, owner_id=owner_id))
+    return ready
 
 
 def _positive_timestamp(value: Any) -> float:
