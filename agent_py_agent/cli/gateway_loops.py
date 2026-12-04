@@ -3039,17 +3039,31 @@ class _GatewayStorageMigrationController:
         from ..agent.common.host_path_safety import is_real_directory_within
 
         root = paths.root
-        canonical = root.parts[-4:] == ("workspace", "runtime", "services", "gateway")
-        # 自定义 Gateway 目录仍由启动当前宿主的 owner 管理。
-        candidate = root.parents[3] if canonical else self._base_home
-        if candidate is None or not candidate.is_absolute() or self.owners_dir is None:
+        if self.owners_dir is None or not root.is_absolute() or ".." in root.parts:
             return None
         owners = Path(self.owners_dir)
-        try:
-            owner_identity_from_owner_id(candidate.relative_to(owners).as_posix())
-        except ValueError:
+        candidate = self._base_home
+        inside_owners = root.is_relative_to(owners)
+        # 先按配置路径归类，避免被链接移出 owners 的规范目录借用启动宿主的授权。
+        if inside_owners:
+            if root.parts[-4:] == ("workspace", "runtime", "services", "gateway"):
+                candidate = root.parents[3]
+            elif candidate is None or not root.is_relative_to(candidate):
+                return None
+        if candidate is None or not candidate.is_absolute():
             return None
-        if not is_real_directory_within(owners.parent, root if canonical else candidate):
+        try:
+            identity = owner_identity_from_owner_id(candidate.relative_to(owners).as_posix())
+            if resolve_owner_home_location(owners.parent, identity).owner_home_dir != candidate:
+                return None
+            if root.resolve(strict=True) != root:
+                return None
+            # 大小写不敏感的文件系统上，外置路径也可能指向同一个 owners 目录。
+            if not inside_owners and any(parent.samefile(owners) for parent in (root, *root.parents)):
+                return None
+            if not is_real_directory_within(owners.parent, root if inside_owners else candidate):
+                return None
+        except (OSError, RuntimeError, ValueError):
             return None
         return candidate
 

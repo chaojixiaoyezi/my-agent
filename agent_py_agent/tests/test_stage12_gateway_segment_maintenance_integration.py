@@ -22,7 +22,7 @@ from agent_py_agent.agent.gateway_parts.io import (
     write_json_file_atomic,
 )
 from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.observability import task_call_retention as telemetry
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
@@ -37,6 +37,10 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
     home_paths_with_owner,
+)
+from agent_py_agent.agent.user_space.runtime_paths import (
+    apply_runtime_paths_to_config,
+    resolve_runtime_paths_for_agent,
 )
 from agent_py_agent.agent.user_space.storage_migration import legacy_segment_unlink_guard
 from agent_py_agent.cli import gateway_loops
@@ -500,3 +504,149 @@ def test_host_pack_turn_keeps_both_channels_under_legal_hold(tmp_path, monkeypat
     for path, raw in originals.items():
         assert not path.exists()
         assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == raw
+
+
+def _configured_host_migration(tmp_path, host, gateway_root):
+    config_path = tmp_path / "explicit-gateway.yaml"
+    config_path.write_text(
+        f"gateway_workspace: {json.dumps(str(gateway_root))}\n"
+        "legacy_segment_unlink_grace_days: 0\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    resolution = resolve_runtime_paths_for_agent(config, tmp_path, host)
+    assert "gateway_workspace" in resolution.explicit_overrides
+    apply_runtime_paths_to_config(config, resolution)
+    agent = SimpleNamespace(config=config, home_paths=host, root=tmp_path)
+    paths = gateway_paths(agent)
+    assert paths.root == gateway_root
+    context = GatewayRunContext(agent=agent, paths=paths, config_path=config_path)
+    return paths, gateway_loops._GatewayStorageMigrationController(context)
+
+
+@pytest.mark.parametrize("suffix", ["gateway", "workspace/runtime/services/gateway"], ids=["short", "owner-suffix"])
+def test_external_gateway_uses_startup_owner_policy_for_both_channels(tmp_path, monkeypatch, suffix):
+    host = ensure_my_agent_home(tmp_path / "host")
+    scoped = ensure_owner_home(host.root, OwnerIdentity.provider_user("feishu", "ou-external"))
+    paths, migration = _configured_host_migration(tmp_path, host, tmp_path / "volume" / suffix)
+    paths.root.mkdir(parents=True, mode=0o700)
+    terminal.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
+
+    def set_hold(path, hold):
+        policy = json.loads(path.read_bytes())
+        write_owner_json(path, {**policy, "maintenance_enabled": True, "legal_hold": hold})
+
+    set_hold(scoped.retention_json, False)
+    set_hold(host.owner_retention_json, True)
+
+    def values_for_channel(paths, key):
+        submitted, response, receipt = _values(paths, key)
+        channel = key.split("-", 1)[0]
+        submitted["metadata"]["channel"] = channel
+        submitted["user_id"] = "main" if channel == "local" else "ou-external"
+        return submitted, response, replace(
+            receipt, prepared_request=submitted,
+            client_input_digest=delivery._prepared_request_digest(submitted),
+            prepared_payload_digest=delivery._prepared_payload_digest(submitted),
+        )
+
+    monkeypatch.setattr(gateway_fixtures, "_values", values_for_channel)
+    legacy, native, projections = {}, {}, {}
+    for channel in ("local", "feishu"):
+        for index in range(4):
+            key = f"{channel}-external-{index}"
+            is_native = index == 3
+            success = is_native or index % 2 == 0
+            primary = gateway_fixtures._finish(paths, key, new=is_native, success=success)
+            (native if is_native else legacy).update(primary)
+            folder = paths.done if success else paths.failed
+            marker = recovery._terminal_projection_marker_path(paths, key)
+            for path in (folder / f"{key}.json", marker):
+                projections[path.relative_to(paths.root).as_posix()] = path.read_bytes()
+    assert len(legacy) == 18 and len(native) == 6 and len(projections) == 16
+    assert all(not (paths.root / relative).exists() for relative in native)
+    gateway_fixtures._verify(paths, native)
+
+    now = gateway_fixtures._NOW + 366 * _DAY
+    reports = []
+    dispatch = gateway_loops._compact_legacy_slice
+
+    def observe_dispatch(kind, source, options, *, still_idle):
+        assert kind == "gateway_terminal" and source == paths
+        assert options["max_ms"] == 75 and migration.cpu_budget == 0.25
+        report = dispatch(kind, source, {**options, "now": now}, still_idle=still_idle)
+        assert report is not None and not report["errors"], report
+        reports.append((options["allow_unlink"], report))
+        return report
+
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", observe_dispatch)
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(**{**vars(time), "time": lambda: now}))
+
+    def sweep(allow_unlink):
+        reports.clear()
+        for _ in range(100):
+            migration._host_pack_turn()
+            assert reports
+            if reports[-1][1]["complete"]:
+                assert {allowed for allowed, _ in reports} == {allow_unlink}
+                return Counter({field: sum(report[field] for _, report in reports)
+                                for field in ("packed", "unlinked", "cohort_unlinked")})
+        pytest.fail(f"外置 Gateway 终态扫描未收尾: {reports}")
+
+    held = sweep(False)
+    assert held["packed"] == len(legacy)
+    assert held["unlinked"] == held["cohort_unlinked"] == 0
+    assert all((paths.root / relative).read_bytes() == raw for relative, raw in (legacy | projections).items())
+    gateway_fixtures._verify(paths, legacy | native)
+
+    # 让请求 owner 与启动宿主持相反状态，删除只应取启动宿主当前授权。
+    set_hold(scoped.retention_json, True)
+    set_hold(host.owner_retention_json, False)
+    thawed = sweep(True)
+    assert thawed["unlinked"] == len(legacy) and thawed["cohort_unlinked"] == len(projections)
+    assert all(not (paths.root / relative).exists() for relative in legacy | native | projections)
+    gateway_fixtures._verify(paths, legacy | native)
+    assert all(lookup_sealed_receipt(paths, relative) == raw for relative, raw in projections.items())
+    with terminal._segment_index(paths) as db:
+        assert db.execute("SELECT name FROM terminal_cohort").fetchall() == []
+
+
+@pytest.mark.parametrize(
+    "shape, allowed",
+    [
+        ("startup-custom", True),
+        ("other-owner-custom", False),
+        ("invalid-id", False),
+        ("normalized-id", False),
+        ("internal-symlink", False),
+        ("external-symlink", False),
+        ("parent-traversal", False),
+    ],
+)
+def test_gateway_host_policy_requires_unambiguous_owner_path(tmp_path, shape, allowed):
+    host = ensure_my_agent_home(tmp_path / "host")
+    other = ensure_owner_home(host.root, OwnerIdentity.provider_user("feishu", "ou-other"))
+    suffix = "workspace/runtime/services/gateway"
+    outside = tmp_path / "volume"
+    if shape == "startup-custom":
+        root = host.owner_workspace_dir / "custom-gateway"
+    elif shape == "other-owner-custom":
+        root = other.workspace_dir / "custom-gateway"
+    elif shape == "invalid-id":
+        root = host.owners_dir / "unknown-owner" / suffix
+    elif shape == "normalized-id":
+        root = host.owners_dir / "local" / "other-" / suffix
+    elif shape == "internal-symlink":
+        outside.mkdir()
+        link = host.owners_dir / "local" / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        root = link / suffix
+    elif shape == "external-symlink":
+        outside.symlink_to(other.home_dir, target_is_directory=True)
+        root = outside / "custom-gateway"
+    else:
+        outside.mkdir()
+        root = outside / ".." / other.home_dir.relative_to(tmp_path) / "custom-gateway"
+    root.mkdir(parents=True)
+    paths, migration = _configured_host_migration(tmp_path, host, root)
+    assert migration._host_pack_owner_root(paths) == (host.owner_home_dir if allowed else None)
