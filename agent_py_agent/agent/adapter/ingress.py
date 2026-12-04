@@ -1031,7 +1031,11 @@ class GatewayAdapterDeliveryWorker:
                 pools = ((False, ordinary, 4), (True, control, 1))
                 active = {False: {}, True: {}}
                 maintenance_at = 0.0
-                while not self._stop.is_set():
+                while True:
+                    # 后续阶段的提交或新入站可能发生在本轮查询期间，保留这些唤醒到下一轮。
+                    self._wake.clear()
+                    if self._stop.is_set():
+                        break
                     try:
                         now = time.time()
                         if now >= maintenance_at:
@@ -1049,11 +1053,13 @@ class GatewayAdapterDeliveryWorker:
                             free = capacity - len(running)
                             if not free:
                                 continue
-                            for record in self.store.due_lane_heads(now, urgent=urgent, limit=capacity):
+                            # 已完成 Future 的规范提交时间可能晚于维护开始时间。
+                            ready_at = time.time()
+                            for record in self.store.due_lane_heads(ready_at, urgent=urgent, limit=capacity):
                                 key, _ = ingress_lane(record)
                                 if key in running:
                                     continue
-                                future = executor.submit(self._process_record, record, now, steps=1)
+                                future = executor.submit(self._process_record, record, ready_at, steps=1)
                                 running[key] = future
                                 future.add_done_callback(lambda _: self._wake.set())
                                 free -= 1
@@ -1062,7 +1068,6 @@ class GatewayAdapterDeliveryWorker:
                     except OSError as exc:
                         _LOGGER.warning("gateway adapter delivery pass failed error_type=%s", type(exc).__name__)
                     self._wake.wait(self._poll_interval)
-                    self._wake.clear()
         finally:
             self.store.close()
 

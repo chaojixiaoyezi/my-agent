@@ -18,6 +18,7 @@ import pytest
 pytestmark = pytest.mark.usefixtures("gateway_client_credential")
 
 from agent_py_agent.agent.adapter.delivery import (
+    GatewayControlReceiptResult,
     GatewayReplyDeliveryStore,
     GatewayReplyDeliveryWorker,
     PendingGatewayReply,
@@ -340,6 +341,84 @@ def test_ingress_io_callbacks_run_without_holding_the_store_lock() -> None:
 
     assert worker.run_once() == 1
     assert callback_states == ["media", "post", "placeholder", "handoff"]
+
+
+@pytest.mark.parametrize("async_receipt", [False, True])
+def test_control_arriving_during_maintenance_is_due_on_the_same_pass(tmp_path, monkeypatch, async_receipt):
+    manager = ChannelManager(delivery_state_dir=tmp_path / "delivery", delivery_poll_interval=30)
+    _register_dummy(manager)
+    worker = manager._delivery_worker
+    store = worker.store
+    original_maintenance = store.maintenance
+    original_due_lane_heads = store.due_lane_heads
+    first_lane_head = []
+    queued = False
+    sent = threading.Event()
+    receipt_polls = []
+    reply_waits = []
+    reply_wake = manager._reply_delivery._wake
+    original_reply_wait = reply_wake.wait
+    message = _message(content="/btw 同一会话" if async_receipt else "/status")
+    operation_id = "operation-during-maintenance"
+    reply_text = "控制回执已完成"
+    if async_receipt:
+        submission = GatewayAskSubmission(
+            "", status="control", kind="btw", control_state="executing",
+            operation_id=operation_id, receipt_id=operation_id,
+        )
+    else:
+        submission = GatewayAskSubmission(
+            "", status="control", kind="status", message=reply_text,
+        )
+    expected_reply_id = operation_id if async_receipt else f"control-{message.message_id}"
+
+    def maintenance():
+        nonlocal queued
+        original_maintenance()
+        if not queued:
+            queued = True
+            # 模拟维护期间刚发表的新入站。查询必须在维护后取时间。
+            assert manager.route_message(message)
+
+    def due_lane_heads(now, *, urgent, limit):
+        rows = original_due_lane_heads(now, urgent=urgent, limit=limit)
+        if not urgent and not first_lane_head:
+            first_lane_head.append([row.provider_message_id for row in rows])
+        return rows
+
+    def poll_control(record):
+        assert async_receipt
+        assert record.operation_id == record.receipt_id == operation_id
+        assert record.watch_kind == "control_receipt"
+        receipt_polls.append(record.claim_epoch)
+        if len(receipt_polls) == 1:
+            return GatewayControlReceiptResult("executing", control_kind="btw")
+        return GatewayControlReceiptResult("completed", "accepted", reply_text, control_kind="btw")
+
+    def send_reply(_msg, request_id, text, *_args, **_kwargs):
+        assert request_id == expected_reply_id
+        assert text == reply_text
+        sent.set()
+        return True
+
+    def reply_wait(timeout):
+        reply_waits.append(timeout)
+        return original_reply_wait(timeout)
+
+    monkeypatch.setattr(store, "maintenance", maintenance)
+    monkeypatch.setattr(store, "due_lane_heads", due_lane_heads)
+    monkeypatch.setattr(manager, "_submit_gateway_payload", lambda *_: submission)
+    monkeypatch.setattr(manager._reply_delivery, "_poll_control_receipt", poll_control)
+    monkeypatch.setattr(reply_wake, "wait", reply_wait)
+    monkeypatch.setattr(manager, "_send_gateway_reply", send_reply)
+    worker.start()
+    try:
+        assert sent.wait(5)
+        assert first_lane_head == [[message.message_id]]
+        assert receipt_polls == ([1, 2] if async_receipt else [])
+        assert any(0 < timeout <= 0.1 for timeout in reply_waits) is async_receipt
+    finally:
+        worker.stop()
 
 
 def test_reply_poll_and_provider_callbacks_run_without_holding_store_lock() -> None:

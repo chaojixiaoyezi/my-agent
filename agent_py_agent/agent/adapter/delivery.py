@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from itertools import islice
 from pathlib import Path
@@ -42,6 +42,10 @@ _DEFAULT_CLAIM_TTL_SECONDS = 120.0
 # 投递循环同类异常日志的限频窗口 60 秒：轮询约每秒一轮，持续失败时同一异常在窗口内只记一次，
 # 既保留"还在失败"的可观测性，又不把日志刷爆。
 _LOOP_ERROR_LOG_INTERVAL_SECONDS = 60.0
+# 短重读取首次确认尚在执行的新回执，每轮只安排有限条目。
+_INITIAL_CONTROL_REPOLL_SECONDS = 0.1
+_INITIAL_CONTROL_MAX_AGE_SECONDS = 1.0
+_INITIAL_CONTROL_BATCH_LIMIT = 4
 _PENDING_WATCH_KINDS = frozenset(
     {"input_receipt", "request_result", "control_receipt", "host_delivery"}
 )
@@ -1316,7 +1320,9 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
     # Prepared/claimed/executing/unknown remain WAIT; only completed accepted/rejected may reach provider IO.
     # 终态回执的投递状态仍为 unknown 时只有 steer 继续等待对账，其它命令无正文收口为 unknown，不永久轮询。
     # 函数用途: 轮询 `/btw` 等控制操作的稳定回执，并在明确终态后更新原占位消息。
-    def _process_control_receipt(self, record: PendingGatewayReply) -> int:
+    def _process_control_receipt(
+        self, record: PendingGatewayReply, *, initial_controls: list[PendingGatewayReply] | None = None,
+    ) -> int:
         if self._poll_control_receipt is None:
             _LOGGER.error(
                 "gateway control receipt watcher has no poller operation_id=%s",
@@ -1376,11 +1382,16 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
             )
             return 0
         if result.control_state in {"prepared", "claimed", "executing", "stop_convergence_pending"}:
-            self.store.release_claim(
+            released = self.store.release_claim(
                 record,
                 owner=self._claim_owner,
                 epoch=record.claim_epoch,
             )
+            # 每条新操作只在首次确认正在执行时安排一次短重读，持久租约代次防止重启后重新加速。
+            if (initial_controls is not None and len(initial_controls) < _INITIAL_CONTROL_BATCH_LIMIT
+                    and released is not None and released.claim_epoch == 1
+                    and time.time() - released.created_at <= _INITIAL_CONTROL_MAX_AGE_SECONDS):
+                initial_controls.append(released)
             return 0
         if result.control_state == "physical_exit_unconfirmed" and result.delivery_status not in {"accepted", "rejected"}:
             # 退出未确认且取消送达也无从证明（旧回执）：结论不会再变，像 terminal_unknown 一样收口，不再轮询。
@@ -1724,7 +1735,7 @@ class GatewayReplyDeliveryWorker(
 
     # LLM: Maintenance runs after delivery under the existing worker lock; failures never change delivered count.
     # 函数用途: 投递完成后顺手跑一片共享维护，组合入口同样生效。
-    def run_once(self) -> int:
+    def run_once(self, *, initial_controls: list[PendingGatewayReply] | None = None) -> int:
         """Poll and deliver each currently ready record once. Useful for deterministic tests too."""
         if not self._run_lock.acquire(blocking=False):
             return 0
@@ -1733,15 +1744,7 @@ class GatewayReplyDeliveryWorker(
             self.store.maintain_pending()
             records, self._due_after = self.store.due_page(now, after=self._due_after)
             self._sync_hub_subscriptions(records)
-            delivered = 0
-            for record in records:
-                try:
-                    delivered += self._process_record(record, now)
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    # 这里只隔离当前规范项；未知外发意图留给原 claim/dispatch 恢复协议核验。
-                    self._log_record_error(record, exc, stage="processing", delivery_outcome="unknown")
+            delivered = self._process_ready_records(records, now, initial_controls=initial_controls)
             try:
                 self.store.maintain_sent_receipts(now=now)
             except InterruptedError:
@@ -1752,9 +1755,26 @@ class GatewayReplyDeliveryWorker(
         finally:
             self._run_lock.release()
 
+    def _process_ready_records(
+        self, records: Iterable[PendingGatewayReply], now: float, *,
+        initial_controls: list[PendingGatewayReply] | None = None,
+    ) -> int:
+        delivered = 0
+        for record in records:
+            try:
+                delivered += self._process_record(record, now, initial_controls=initial_controls)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                # 未知外发意图留给原 claim/dispatch 恢复协议核验。
+                self._log_record_error(record, exc, stage="processing", delivery_outcome="unknown")
+        return delivered
+
     # LLM: 外发意图在新 claim 后、所有轮询/渠道副作用前对账；旧进程未知时 claim 已短路。
     # 函数用途: 沿唯一 worker 入口恢复旧意图，再处理输入、控制或最终消息。
-    def _process_record(self, record: PendingGatewayReply, now: float) -> int:
+    def _process_record(
+        self, record: PendingGatewayReply, now: float, *, initial_controls: list[PendingGatewayReply] | None = None,
+    ) -> int:
         if record.watch_kind == 'host_delivery':
             return 0  # 显式宿主投递只由原操作续收，不让 IM watcher 猜测正文或自动重发。
         if self._stop.is_set() or record.next_delivery_at > now:
@@ -1779,7 +1799,7 @@ class GatewayReplyDeliveryWorker(
         if claimed.watch_kind == "input_receipt":
             return self._process_input_receipt(claimed)
         if claimed.watch_kind == "control_receipt":
-            return self._process_control_receipt(claimed)
+            return self._process_control_receipt(claimed, initial_controls=initial_controls)
         polled = self._poll_progress_then_response(claimed)
         if polled is None:
             return 0
@@ -1905,8 +1925,10 @@ class GatewayReplyDeliveryWorker(
     # 函数用途: 有通知提前对账，无通知按原间隔兜底，结束时释放全部订阅。
     def _run(self) -> None:
         try:
-            while not self._stop.is_set():
+            while True:
                 self._wake.clear()
+                if self._stop.is_set():
+                    break
                 # LLM: 单轮意外异常（例如持续落盘失败时 release_claim 抛错）不能让投递线程静默退出——
                 #   线程一死，之后所有通道回复都停了，而且没有任何信号。这里记 warning 并按轮询间隔退避后继续，
                 #   既保留可观测性又不打满 CPU；停止请求仍然生效。
@@ -1914,13 +1936,24 @@ class GatewayReplyDeliveryWorker(
                 #   KeyboardInterrupt/SystemExit 等 BaseException 同样穿过本兜底。BlockingIOError 不放行：
                 #   本项目用它表示“锁正忙”（json_io 非阻塞锁、目录锁），是临时状态——放行会让一次锁冲突
                 #   就永久停掉投递线程，所以按普通单轮异常记录（限频）后下一轮再试。
+                initial_controls: list[PendingGatewayReply] = []
                 try:
-                    self.run_once()
+                    self.run_once(initial_controls=(
+                        initial_controls if self._poll_interval > _INITIAL_CONTROL_REPOLL_SECONDS else None
+                    ))
                 except InterruptedError:
                     raise
                 except Exception as exc:  # noqa: BLE001 投递线程必须活着，异常只记录不上抛
                     self._log_loop_error(exc)
-                self._wake.wait(self._poll_interval)
+                next_poll_at = monotonic() + self._poll_interval
+                if (initial_controls and not self._wake.wait(_INITIAL_CONTROL_REPOLL_SECONDS)
+                        and self._run_lock.acquire(blocking=False)):
+                    try:
+                        # 事件先触发原全局轮询。超时只重读这几条，保留原扫描、维护和普通回复节拍。
+                        self._process_ready_records(initial_controls, time.time())
+                    finally:
+                        self._run_lock.release()
+                self._wake.wait(max(0.0, next_poll_at - monotonic()))
         finally:
             for _, subscription in self._hub_subscriptions.values():
                 subscription.close()
