@@ -42,16 +42,23 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from stat import S_ISDIR, S_ISLNK
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 
 from .common.bounded_byte_cache import ShardedByteBudgetCache
 from .common.capacity_profile import derived_cache_budget_bytes
-from .common.nofollow_fs import read_text_beneath
+from .common.json_io import check_io_deadline
+from .common.nofollow_fs import read_bytes_beneath, read_text_beneath
+from .contracts.storage_lane_budget import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+    STORAGE_LANE_SLICE_MS,
+)
 from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy, WakeSignal
 from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
@@ -909,6 +916,306 @@ def _dir_own_signature(root: Path) -> tuple[int, ...]:
         return (-1,)
 
 
+class OwnerRetirementState(Enum):
+    PRESENT = "present"
+    SETTLED = "settled"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class _RetirementRead:
+    deadline: float
+    entries: int = STORAGE_LANE_SLICE_ENTRIES
+    bytes_left: int = STORAGE_LANE_SLICE_BYTES
+    stamps: dict = field(default_factory=dict)
+    future_due: float = math.inf
+
+    def stamp(self, path, *, directory=False):
+        check_io_deadline(self.deadline)
+        key = (path, directory)
+        stamp = _retirement_source_stamp(path, directory=directory)
+        if self.stamps.setdefault(key, stamp) != stamp:
+            raise BlockingIOError("owner retirement source generation changed")
+        return stamp
+
+    def verify(self):
+        for path, directory in self.stamps:
+            self.stamp(path, directory=directory)
+        if time.time() >= self.future_due:
+            raise BlockingIOError("owner retirement deadline became due")
+        check_io_deadline(self.deadline)
+
+    def names(self, directory):
+        """只在观察到 EOF 后允许调用方证明无活跃记录。"""
+        check_io_deadline(self.deadline)
+        before = self.stamp(directory, directory=True)
+        if before is None:
+            return
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                self.entries -= 1
+                if self.entries < 0:
+                    raise BlockingIOError("owner retirement entry budget exhausted")
+                check_io_deadline(self.deadline)
+                yield entry.name
+        if before != self.stamp(directory, directory=True):
+            raise BlockingIOError("owner retirement inventory changed")
+
+    def json_object(self, parent, *parts):
+        check_io_deadline(self.deadline)
+        path = parent.joinpath(*parts)
+        before = self.stamp(path)
+        if before is None:
+            return None
+        raw = read_bytes_beneath(parent, parts, max_bytes=self.bytes_left)
+        if raw is None or before != self.stamp(path):
+            raise BlockingIOError("owner retirement record changed")
+        self.bytes_left -= len(raw)
+        check_io_deadline(self.deadline)
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("owner retirement record is not an object")
+        return value
+
+
+def _retirement_source_stamp(path, *, directory=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    valid = S_ISDIR(info.st_mode) if directory else S_ISREG(info.st_mode) and info.st_nlink == 1
+    if not valid:
+        raise OSError("owner retirement source type changed")
+    return _directory_metadata(info)
+
+
+def _runtime_retirement_present(home, read):
+    primary = runtime_db_path(home)
+    legacy = home / "data" / primary.name
+    sources = (primary, legacy)
+    stamps = tuple(read.stamp(path) for path in sources)
+    for path, stamp in zip(sources, stamps, strict=True):
+        wal = read.stamp(Path(f"{path}-wal"))
+        journal = read.stamp(Path(f"{path}-journal"))
+        if journal is not None or (wal is not None and stamp is None):
+            raise BlockingIOError("owner retirement runtime publication pending")
+    if not any(stamps):
+        return False
+    if all(stamps):
+        raise BlockingIOError("owner retirement runtime authority is ambiguous")
+
+    with _quiescent_probe_connection(home, deadline=read.deadline) as conn:
+        if conn is None:
+            raise BlockingIOError("owner retirement runtime authority unavailable")
+        conn.execute("BEGIN")
+        query = """SELECT
+            EXISTS(SELECT 1 FROM task_runs INDEXED BY idx_task_runs_closed_at WHERE closed_at=0)
+            OR EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_active_tree WHERE status IN ('', 'created'))
+            OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended
+                      WHERE status IN ('pending', 'running'))
+            OR EXISTS(SELECT 1 FROM wake_queue INDEXED BY idx_wake_queue_due WHERE status IN ('pending', 'claimed'))
+            OR EXISTS(SELECT 1 FROM outbox_entries INDEXED BY idx_outbox_status_retry
+                      WHERE status IN ('PENDING', 'FAILED', 'IN_FLIGHT'))
+        """
+        return bool(conn.execute(query).fetchone()[0])
+
+
+def _retirement_store_roots(home, read, current_store):
+    workspaces = home / "workspace" / "runtime" / "workspaces"
+    roots = dict.fromkeys((home / "conversations", home / "data" / "conversations"))
+    if current_store is not None:
+        roots[Path(current_store)] = None
+    with closing(read.names(workspaces)) as names:
+        for name in names:
+            workspace = workspaces / name
+            mode = workspace.lstat().st_mode
+            if S_ISLNK(mode):
+                raise OSError("owner retirement workspace projection is a symlink")
+            if S_ISDIR(mode):
+                roots[workspace / "conversations"] = None
+    return roots
+
+
+def _retirement_links_present(root, read):
+    directory = root / "tasks"
+    # 复用既有发现车道已完整确认的终态目录。权威写者原子替换链接，目录换代立即废弃。
+    before = read.stamp(directory, directory=True)
+    if before is None:
+        return False
+    key = f"{directory}:link:*.json"
+    if _DIRECTORY_SCAN_LOCK.acquire(blocking=False):
+        try:
+            cached = _FACT_DIRECTORY_CACHE.get(key)
+        finally:
+            _DIRECTORY_SCAN_LOCK.release()
+        if (cached is not None and cached.dir_fp == before and cached.terminal_links_verified
+                and not cached.live_names
+                and time.monotonic() - cached.verified_at < _HISTORY_REVERIFY_SECONDS
+                and before == read.stamp(directory, directory=True)):
+            return False
+    with closing(read.names(directory)) as names:
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            payload = read.json_object(directory, name)
+            if payload is None or payload.get("task_id") != Path(name).stem:
+                raise ValueError("owner retirement task-link identity is unconfirmed")
+            status = payload.get("status")
+            if status == THREAD_TASK_LINK_ACTIVE_STATUS:
+                return True
+            if not conversation_task_link_is_terminal(status):
+                raise ValueError("owner retirement task-link status is unconfirmed")
+    return False
+
+
+def _retirement_conversation_present(home, root, read, now):
+    if read.stamp(root, directory=True) is None:
+        return False
+    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",)):
+        read.stamp(root.joinpath(*parts), directory=True)
+    complete, signals, due = owner_wake_schedule(
+        home, _pending_owner_id(home), root, advance=False, deadline=read.deadline,
+    )
+    if complete:
+        if signals or (due is not None and due <= now):
+            return True
+        if due is not None:
+            read.future_due = min(read.future_due, due)
+    else:
+        for kind in ("urgent", "normal"):
+            with closing(read.names(root / "wake_queue" / kind)) as names:
+                for name in names:
+                    if name.endswith(".json"):
+                        if read.json_object(root, "wake_queue", kind, name) is None:
+                            raise BlockingIOError("owner retirement wake record disappeared")
+                        return True
+        with closing(read.names(root / "progress_policies")) as names:
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                policy = read.json_object(root, "progress_policies", name)
+                if policy is None:
+                    raise BlockingIOError("owner retirement progress policy disappeared")
+                due = policy.get("next_due_at")
+                if policy.get("enabled", True):
+                    if due is None:
+                        return True
+                    due = float(due)
+                    if not math.isfinite(due):
+                        raise ValueError("owner retirement policy deadline is not finite")
+                    if due <= now:
+                        return True
+                    read.future_due = min(read.future_due, due)
+    return _retirement_links_present(root, read)
+
+
+def _retirement_subagents_present(home, read):
+    agents = home / "agents"
+    read.stamp(agents, directory=True)
+    stamp = _agents_stamp(home)
+    if stamp is None:
+        return False
+    if not _small_agent_inventory(home, stamp):
+        receipt, pending, _ = _owner_pending_index(home).pending_wake_summary(deadline=read.deadline)
+        if (not receipt or not receipt["complete"] or receipt["stamp"] != stamp
+                or time.time() >= receipt["next_repair_at"] or pending_projection_changes(home, "wake")
+                or stamp != _agents_stamp(home)):
+            raise BlockingIOError("owner retirement subagent coverage unavailable")
+        return pending
+    with closing(read.names(agents)) as names:
+        for name in names:
+            try:
+                info = (agents / name).lstat()
+            except FileNotFoundError:
+                raise BlockingIOError("owner retirement subagent projection changed") from None
+            if S_ISLNK(info.st_mode):
+                raise OSError("owner retirement subagent projection is a symlink")
+            if not S_ISDIR(info.st_mode):
+                continue
+            state = read.json_object(agents, name, "state.json")
+            if state is None or not isinstance(state.get("status"), str):
+                raise ValueError("owner retirement subagent state unavailable")
+            status = state["status"].strip().upper()
+            if state.get("runtime_closeout_pending") or status in _UNFINISHED_RUN_STATUSES:
+                return True
+            if status not in _SETTLED_LEDGER_STATUSES:
+                raise ValueError("owner retirement subagent status is unconfirmed")
+    return False
+
+
+def _retirement_processes_present(home, read):
+    from .tooling.process_session_store import (
+        _REDO_FILE,
+        _completion_pending,
+        process_session_store_root,
+        validate_process_record,
+    )
+
+    root = process_session_store_root(home, home)
+    if read.stamp(root, directory=True) is None:
+        return False
+    if read.stamp(root / _REDO_FILE) is not None:
+        raise BlockingIOError("owner retirement process publication pending")
+    with closing(read.names(root)) as names:
+        for name in names:
+            if not fnmatchcase(name, "bg-*.json"):
+                continue
+            payload = read.json_object(root, name)
+            if payload is None:
+                raise BlockingIOError("owner retirement process record disappeared")
+            record = validate_process_record(payload)
+            if record["session_id"] != Path(name).stem:
+                raise ValueError("owner retirement process identity is unconfirmed")
+            if (record.get("activation_scope") is None and record.get("status") != "unknown"
+                    and _completion_pending(record)):
+                return True
+    return False
+
+
+def _retirement_scheduler_present(home, read, now):
+    from .assets.workspace_assets import _BATCH_FILE
+    from .scheduler.due_index import _earliest_due_at
+
+    if read.stamp(home / _BATCH_FILE) is not None:
+        raise BlockingIOError("owner retirement scheduler publication pending")
+    ledger = read.json_object(home, "data", "scheduler", "store.json")
+    if ledger is None:
+        return False
+    if (not isinstance(ledger.get("runs"), dict) or not isinstance(ledger.get("jobs"), dict)
+            or any(not isinstance(row, dict) or not isinstance(row.get("status"), str)
+                   for name in ("runs", "jobs") for row in ledger[name].values())):
+        raise ValueError("owner retirement scheduler ledger is malformed")
+    if any(row["status"] in {"queued", "claimed", "running", "waiting"} for row in ledger["runs"].values()):
+        return True
+    due = _earliest_due_at(ledger, now=now)
+    if due:
+        read.future_due = min(read.future_due, due)
+    return 0 < due <= now
+
+
+def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None) -> OwnerRetirementState:
+    """只读活跃权威及有界旧格式，覆盖不全一律保留 owner。"""
+    home = Path(home)
+    if deadline is None:
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    read = _RetirementRead(deadline)
+    now = time.time()
+    try:
+        if read.stamp(home, directory=True) is None:
+            return OwnerRetirementState.UNKNOWN
+        if (_runtime_retirement_present(home, read)
+                or any(_retirement_conversation_present(home, root, read, now)
+                       for root in _retirement_store_roots(home, read, current_store))
+                or _retirement_subagents_present(home, read)
+                or _retirement_processes_present(home, read)
+                or _retirement_scheduler_present(home, read, now)):
+            return OwnerRetirementState.PRESENT
+        read.verify()
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
+        return OwnerRetirementState.UNKNOWN
+    return OwnerRetirementState.SETTLED
+
+
 def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:
     from .business_spaces.gap158_w6_notify import notification_deadline
     from .conversation.process_events import owner_has_pending_process_completions
@@ -1344,7 +1651,7 @@ def _main_run_row_for_task(repo: RuntimeRepository, task_id: str):
 # LLM: 现行根目录权威优先，兼容data布局；不经写repo，由SQLite管理旁文件及并发读锁。
 # 函数用途: 为静止探针提供短时只读连接，读取期间权威变化或缺失时放弃静止证明。
 @contextmanager
-def _quiescent_probe_connection(owner_home: Path) -> Iterator[sqlite3.Connection | None]:
+def _quiescent_probe_connection(owner_home: Path, *, deadline: float | None = None) -> Iterator[sqlite3.Connection | None]:
     primary = db_path = runtime_db_path(owner_home)
     if not db_path.exists() and not db_path.is_symlink():
         db_path = owner_home / "data" / "runtime.db"
@@ -1362,14 +1669,20 @@ def _quiescent_probe_connection(owner_home: Path) -> Iterator[sqlite3.Connection
         yield None
         return
     address = sqlite_readonly_probe_uri(db_path)
+    timeout = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
     if not has_wal and not shm.exists():
         # 兼容冷 WAL 零旁文件合同：只借 SQLite 已管理的 FD 读头，DELETE 库仍保留正常读锁。
         near = lowest_free_descriptor()
-        with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)):
+        with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)):
             cold_wal = _opened_sqlite_header(db_path, near=near)[18:20] == b"\x02\x02"
         if cold_wal and not wal.exists() and not shm.exists():
             address += "&immutable=1"
-    with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=0.05)) as conn:
+    check_io_deadline(deadline)
+    if deadline is not None:
+        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+    with closing(open_budgeted_sqlite(db_path, address, uri=True, timeout=timeout)) as conn:
+        if deadline is not None:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         yield conn
@@ -1634,7 +1947,7 @@ def _repair_subagent_wake_page(owner_home, index, stamp, receipt, changes, now, 
     return verified != next_receipt or pending or bool(pending_projection_changes(owner_home, "wake"))
 
 
-def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True):
+def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True, deadline=None):
     """仅以覆盖完整的会话队列缩短规划；原消费入口继续验证信号资格。"""
     owner_home, store_root = Path(owner_home), Path(store_root)
     sources = (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
@@ -1646,7 +1959,7 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True):
         index = OwnerReadIndex(owner_home, owner_id=owner_id)
         key = "wake_schedule:" + hashlib.sha256(str(relative).encode()).hexdigest()
         stamp = [_pending_source_stamp(owner_home.joinpath(*source)) for source in parts]
-        old, pending, due = index.pending_schedule_summary(key)
+        old, pending, due = index.pending_schedule_summary(key, deadline=deadline)
         now = time.time()
         changes = pending_projection_changes(store_root, "schedule")
         if old and old["complete"] and old["stamp"] == stamp and now < old["next_repair_at"] and not changes:
@@ -1825,6 +2138,7 @@ class _DirectoryProjection:
     statuses: dict[str, frozenset[str]]
     signature: tuple[Any, ...]
     verified_at: float
+    terminal_links_verified: bool
 
 
 # LLM: ctime补足恢复mtime的原子替换；目录不可读仍由扫描层分别处理缺失和错误。
@@ -1907,8 +2221,13 @@ def _build_directory_projection(root, mode, fp, names, records, verified_at):
                 active.append((task_id, status, _scan_entry_path(root, name, mode)))
     blob = repr(tuple((name, records[name][0]) for name in names)).encode("utf-8", "surrogatepass")
     signature = (str(root), fp, len(names), hashlib.blake2b(blob, digest_size=16).hexdigest())
+    terminal_links_verified = mode == "link" and not live and all(
+        fields is not None and fields[0] == Path(name).stem
+        for name, (_file_fp, fields) in records.items()
+    )
     return _DirectoryProjection(fp, names, records, live, tuple(active),
-                                {key: frozenset(value) for key, value in statuses.items()}, signature, verified_at)
+                                {key: frozenset(value) for key, value in statuses.items()}, signature, verified_at,
+                                terminal_links_verified)
 
 
 # LLM: 投影读改写共用锁，防止旧投影覆盖新记录；目录上限4096，解析LRU独立限制131072。

@@ -48,12 +48,12 @@ def test_supervisor_dispatches_base_and_owner_lanes_during_slow_retirement(tmp_p
         for key in pool._last_used:
             pool._last_used[key] -= 120
 
-    def hard_facts(home):
+    def hard_facts(home, **_kwargs):
         assert get_ident() != main_thread
         facts.append(home)
         facts_started.set()
         assert release_facts.wait(5)
-        return False
+        return owner_wake_discovery.OwnerRetirementState.SETTLED
 
     def trim(pad):
         assert pad == 0 and get_ident() != main_thread
@@ -66,7 +66,7 @@ def test_supervisor_dispatches_base_and_owner_lanes_during_slow_retirement(tmp_p
             assert release_late.wait(5)
         return []
 
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", hard_facts)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", hard_facts)
     monkeypatch.setattr(owner_retention, "_glibc_malloc_trim", lambda: trim)
     monkeypatch.setattr(owner_retention.gc, "collect", lambda: gc_calls.append(get_ident()))
     monkeypatch.setattr(supervisor, "_maybe_seed_wake_pending_owners", lambda: None)

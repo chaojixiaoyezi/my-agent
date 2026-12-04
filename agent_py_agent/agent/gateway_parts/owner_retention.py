@@ -266,6 +266,7 @@ class _OwnerRetireMaintenance:
     checking: bool = False
     next_pool: int = 0
     kept_until: OrderedDict = field(default_factory=OrderedDict)
+    deferred: list[_OwnerIdleObservation] = field(default_factory=list)
 
 
 def _owner_retirement_busy(supervisor, agent_id):
@@ -314,9 +315,10 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
 
 
 def _verify_owner_retirement(observations, kept_until):
-    from ..owner_wake_discovery import _owner_has_hard_facts
+    from ..owner_wake_discovery import OwnerRetirementState, owner_retirement_readiness
 
     started = time.monotonic()
+    deadline = started + STORAGE_LANE_SLICE_MS / 1000
     regular = [candidate for candidate in observations if not candidate.early]
     early = [candidate for candidate in observations if candidate.early]
     gate = memory_admission_gate() if early else None
@@ -329,14 +331,20 @@ def _verify_owner_retirement(observations, kept_until):
     while kept_until and next(iter(kept_until.values())) <= started:
         kept_until.popitem(last=False)
     releasable = []
-    for candidate in regular:
+    observations.clear()
+    for index, candidate in enumerate(regular):
+        if time.monotonic() >= deadline:
+            # 先续上没有取证的候选，游标已经前进，直接丢弃会让固定位置长期饥饿。
+            observations.extend(regular[index:])
+            break
         home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
-        try:
-            if home and not _owner_has_hard_facts(Path(home)):
-                releasable.append(candidate)
-                continue
-        except Exception:  # noqa: BLE001 读不到持久事实时保留实例
-            pass
+        store = getattr(candidate.agent, "conversation_store", None)
+        current_store = getattr(getattr(store, "storage", None), "root", None)
+        if home and owner_retirement_readiness(
+            Path(home), current_store=current_store, deadline=deadline,
+        ) is OwnerRetirementState.SETTLED:
+            releasable.append(candidate)
+            continue
         # 常规空闲与压力逐出共用保留冷却。新活动更新 used_at 后重新复核。
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
@@ -430,13 +438,20 @@ def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
                 ready.set()
             return
         supervisor._next_owner_retire_at = result + _OWNER_RETIRE_PERIOD_SECONDS
-    if seconds <= 0 or now < supervisor._next_owner_retire_at:
+    if seconds <= 0:
+        if maintenance is not None:
+            maintenance.deferred.clear()
+        return
+    if now < supervisor._next_owner_retire_at:
         return
     if maintenance is None:
         maintenance = supervisor._owner_retire_maintenance = _OwnerRetireMaintenance(
             DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="bg-owner-retire"),
         )
-    candidates = _scan_owner_retirement(supervisor, maintenance, seconds, now)
+    candidates = maintenance.deferred
+    if not candidates:
+        candidates = _scan_owner_retirement(supervisor, maintenance, seconds, now)
+        maintenance.deferred = candidates
     if candidates:
         maintenance.checking = True
         maintenance.future = maintenance.executor.submit(_verify_owner_retirement, candidates, maintenance.kept_until)

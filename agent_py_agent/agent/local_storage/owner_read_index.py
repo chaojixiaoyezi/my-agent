@@ -935,10 +935,10 @@ class OwnerReadIndex:
             return None
         return receipt
 
-    def pending_wake_summary(self):
+    def pending_wake_summary(self, *, deadline=None):
         """同一读事务返回修复收据以及当前最早待处理时间。"""
         try:
-            with self._database() as connection:
+            with self._database(deadline=deadline) as connection:
                 connection.execute("BEGIN")
                 receipt = self._pending_meta(connection, "wake_coverage")
                 if receipt is None:
@@ -961,9 +961,9 @@ class OwnerReadIndex:
         except (_Issue, sqlite3.Error, OSError):
             return None
 
-    def pending_schedule_summary(self, key):
+    def pending_schedule_summary(self, key, *, deadline=None):
         try:
-            with self._database() as connection:
+            with self._database(deadline=deadline) as connection:
                 connection.execute("BEGIN")
                 receipt = self._pending_meta(connection, key)
                 if not isinstance(receipt, dict) or not receipt["complete"]:

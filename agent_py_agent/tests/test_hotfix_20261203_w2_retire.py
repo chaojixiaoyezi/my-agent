@@ -73,12 +73,12 @@ def test_single_flight_slow_owner_facts_close_and_trim_leave_main_tick_free(tmp_
     checked, trim_calls = [], []
     main_thread = get_ident()
 
-    def hard_facts(home):
+    def hard_facts(home, **_kwargs):
         assert get_ident() != main_thread
         checked.append(home.name)
         check_entered.set()
         assert allow_check.wait(5)
-        return False
+        return owner_wake_discovery.OwnerRetirementState.SETTLED
 
     def close_mcp():
         assert get_ident() != main_thread
@@ -92,7 +92,7 @@ def test_single_flight_slow_owner_facts_close_and_trim_leave_main_tick_free(tmp_
         assert allow_trim.wait(5)
 
     pool.peek(owners[0]).tools = SimpleNamespace(close_mcp_clients=close_mcp)
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", hard_facts)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", hard_facts)
     monkeypatch.setattr(owner_retention, "_glibc_malloc_trim", lambda: trim)
     monkeypatch.setattr(owner_retention.gc, "collect", lambda: pytest.fail("默认不能显式执行全量 GC"))
     try:
@@ -135,12 +135,12 @@ def test_owner_retirement_revalidates_after_slow_facts(tmp_path, monkeypatch, in
     clock.now = 200
     entered, allow = Event(), Event()
 
-    def hard_facts(_home):
+    def hard_facts(_home, **_kwargs):
         entered.set()
         assert allow.wait(5)
-        return False
+        return owner_wake_discovery.OwnerRetirementState.SETTLED
 
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", hard_facts)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", hard_facts)
     monkeypatch.setattr(owner_retention, "_glibc_malloc_trim", lambda: None)
     owner = owners[0]
     ordinary_agent = pool.peek(owner)
@@ -149,7 +149,7 @@ def test_owner_retirement_revalidates_after_slow_facts(tmp_path, monkeypatch, in
         stack.callback(allow.set)
         _tick(supervisor)
         assert entered.wait(5)
-        clock.now += 1
+        clock.now += 0.001
         if interleaving == "pin":
             stack.enter_context(pool.pin(ordinary_agent, touch=False))
         elif interleaving == "touch":
@@ -190,7 +190,7 @@ def test_pressure_trim_retains_short_interval_and_accounts_for_duration(tmp_path
                            note_owner_pressure_evictions=evictions.append)
     monkeypatch.setattr(owner_retention, "memory_admission_gate", lambda: gate)
     monkeypatch.setattr(owner_retention, "OWNER_MEMORY_PRESSURE_SCAN_COUNT", 1)
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", lambda _home: False)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", lambda _home, **_kwargs: owner_wake_discovery.OwnerRetirementState.SETTLED)
     clock.now = 200
 
     def trim(pad):
@@ -223,11 +223,11 @@ def test_retirement_page_shares_one_entry_budget_and_rotates_across_both_pools(t
     checked = []
     monkeypatch.setattr(owner_retention, "STORAGE_LANE_SLICE_ENTRIES", 3)
 
-    def keep(home):
+    def keep(home, **_kwargs):
         checked.append(home.name)
-        return True
+        return owner_wake_discovery.OwnerRetirementState.PRESENT
 
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", keep)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", keep)
     try:
         for now in (200, 205):
             clock.now = now
@@ -259,7 +259,7 @@ def test_cache_hit_publishes_touch_before_lock_external_home_check(tmp_path, mon
         return None
 
     monkeypatch.setattr(owner_scoped_pool, "_missing_owner_home", check_home)
-    monkeypatch.setattr(owner_wake_discovery, "_owner_has_hard_facts", lambda _home: False)
+    monkeypatch.setattr(owner_wake_discovery, "owner_retirement_readiness", lambda _home, **_kwargs: owner_wake_discovery.OwnerRetirementState.SETTLED)
     with ThreadPoolExecutor(max_workers=1) as callers:
         try:
             _tick(supervisor)
