@@ -243,8 +243,15 @@ def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
             PRIMARY KEY(owner_id,task_id,origin,path))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS legacy_dirs(
             path TEXT PRIMARY KEY, depth INTEGER NOT NULL, position INTEGER NOT NULL DEFAULT 0,
-            signature TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0)""")
+            signature TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,
+            cursor TEXT NOT NULL DEFAULT '')""")
         conn.execute("BEGIN IMMEDIATE")
+        if not any(row[1] == "cursor" for row in conn.execute("PRAGMA table_info(legacy_dirs)")):
+            conn.execute("ALTER TABLE legacy_dirs ADD COLUMN cursor TEXT NOT NULL DEFAULT ''")
+        conn.execute("""CREATE INDEX IF NOT EXISTS legacy_dirs_pending
+            ON legacy_dirs(depth DESC, path) WHERE done=0""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS task_refs_legacy_path
+            ON task_refs(path) WHERE origin='legacy'""")
         identity = scope.owner_root.stat()
         binding = f"{scope.owner_root}:{identity.st_dev}:{identity.st_ino}:{scope.owner_id}:{scope.source}"
         if task_ref_meta(conn, "binding") != binding:

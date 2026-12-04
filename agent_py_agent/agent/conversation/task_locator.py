@@ -5,13 +5,11 @@ import json
 import os
 import sqlite3
 import stat
-import threading
 import uuid
-from collections import OrderedDict
-from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.nofollow_fs import read_bytes_beneath
+from ..user_space.directory_paging import directory_page
 from ..user_space.home_indexes import (
     TaskRefLookupScope,
     is_sqlite_busy,
@@ -23,18 +21,6 @@ from ..user_space.home_indexes import (
 )
 
 TASK_LOCATOR_SCAN_MAX_FILES = 128
-_ENUM_CACHE_CAPACITY = 8
-_ENUM_LOCK = threading.Lock()
-
-
-@dataclass
-class _Enumeration:
-    iterator: object
-    position: int
-
-
-# 只缓存至多八个尚未读完的目录枚举器；重启后从耐久位置重放目录名，不重读旧 state。
-_ENUMERATIONS: OrderedDict[tuple[str, str], _Enumeration] = OrderedDict()
 
 
 def _directory_signature(root: Path, directory: Path) -> str:
@@ -47,47 +33,6 @@ def _directory_signature(root: Path, directory: Path) -> str:
             raise OSError("unsafe legacy task directory")
     info = directory.stat(follow_symlinks=False)
     return ":".join(str(v) for v in (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-
-
-def _directory_page(scope: TaskRefLookupScope, directory: Path, signature: str, position: int, limit: int) -> tuple[list, bool, int]:
-    key = (f"{scope.owner_root}:{scope.owner_id}:{directory}", signature)
-    replayed = 0
-    with _ENUM_LOCK:
-        entry = _ENUMERATIONS.pop(key, None)
-        if entry is not None and entry.position != position:
-            entry.iterator.close()
-            entry = None
-        if entry is None:
-            entry = _Enumeration(os.scandir(directory), 0)
-            while entry.position < position:
-                try:
-                    next(entry.iterator)
-                except StopIteration:
-                    entry.iterator.close()
-                    return [], True, replayed
-                entry.position += 1
-                replayed += 1
-        rows = []
-        done = False
-        try:
-            for _ in range(limit):
-                try:
-                    rows.append(next(entry.iterator))
-                    entry.position += 1
-                except StopIteration:
-                    done = True
-                    break
-        except BaseException:
-            entry.iterator.close()
-            raise
-        if done:
-            entry.iterator.close()
-        else:
-            _ENUMERATIONS[key] = entry
-            while len(_ENUMERATIONS) > _ENUM_CACHE_CAPACITY:
-                _, evicted = _ENUMERATIONS.popitem(last=False)
-                evicted.iterator.close()
-    return rows, done, replayed
 
 
 def _read_candidate(scope: TaskRefLookupScope, candidate: str | Path, task_id: str = "") -> tuple[Path | None, dict, str]:
@@ -130,13 +75,15 @@ def _reset_legacy(scope: TaskRefLookupScope, conn: sqlite3.Connection, signature
     conn.execute("DELETE FROM legacy_dirs")
     conn.execute("INSERT INTO legacy_dirs(path,depth) VALUES (?,0)", (str(scope.owner_root / "tasks"),))
     for key, value in (("legacy.signature", signature), ("legacy.generation", uuid.uuid4().hex),
-                       ("legacy.total", 0), ("legacy.errors", 0), ("legacy.done", 0), ("legacy.audit", "")):
+                       ("legacy.total", 0), ("legacy.errors", 0), ("legacy.done", 0), ("legacy.audit", ""),
+                       ("legacy.needs_audit", 0)):
         set_task_ref_meta(conn, key, value)
 
 
 def _forget_legacy_directory(conn: sqlite3.Connection, directory: Path) -> None:
     prefix = str(directory) + os.sep
-    conn.execute("DELETE FROM task_refs WHERE origin='legacy' AND substr(path,1,?)=?", (len(prefix), prefix))
+    end = str(directory) + chr(ord(os.sep) + 1)
+    conn.execute("DELETE FROM task_refs WHERE origin='legacy' AND path>=? AND path<?", (prefix, end))
 
 
 def _refresh_completed_directories(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> bool:
@@ -155,7 +102,7 @@ def _refresh_completed_directories(scope: TaskRefLookupScope, conn: sqlite3.Conn
             continue
         if signature != previous:
             _forget_legacy_directory(conn, directory)
-            conn.execute("UPDATE legacy_dirs SET position=0,signature=?,done=0 WHERE path=?", (signature, name))
+            conn.execute("UPDATE legacy_dirs SET position=0,signature=?,done=0,cursor='' WHERE path=?", (signature, name))
             changed = True
     last = rows[-1][0] if rows else after
     more = conn.execute("SELECT 1 FROM legacy_dirs WHERE depth=1 AND path>? LIMIT 1", (last,)).fetchone() is not None
@@ -170,8 +117,16 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
     except FileNotFoundError:
         return {"legacy_files_scanned": 0, "legacy_total_scanned": 0, "legacy_complete": True,
                 "legacy_errors": 0, "directory_entries_replayed": 0}
-    if task_ref_meta(conn, "legacy.signature") != signature:
+    previous_root = task_ref_meta(conn, "legacy.signature")
+    if not previous_root:
         _reset_legacy(scope, conn, signature)
+    elif previous_root != signature:
+        # 新增或移除日期目录时，只重列父目录；各日期已有位置继续用原签名验证。
+        conn.execute("""INSERT INTO legacy_dirs(path,depth) VALUES (?,0)
+            ON CONFLICT(path) DO UPDATE SET position=0,signature='',done=0,cursor=''""", (str(root),))
+        for key, value in (("legacy.signature", signature), ("legacy.generation", uuid.uuid4().hex),
+                           ("legacy.done", 0), ("legacy.audit", ""), ("legacy.needs_audit", 1)):
+            set_task_ref_meta(conn, key, value)
     was_done = task_ref_meta(conn, "legacy.done") == "1"
     if was_done:
         if int(task_ref_meta(conn, "legacy.errors", "0")):
@@ -182,6 +137,8 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
             # done 表示目录枚举追平，不代表分片 revision 复核已结束；不能因
             # 下一页没有待枚举目录就提前跳过尚未复核的日期目录。
             set_task_ref_meta(conn, "legacy.done", int(not pending))
+            if complete:
+                set_task_ref_meta(conn, "legacy.needs_audit", 0)
             if not pending:
                 return {"legacy_files_scanned": 0,
                         "legacy_total_scanned": int(task_ref_meta(conn, "legacy.total", "0")),
@@ -190,10 +147,10 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
     files = replayed = 0
     errors = int(task_ref_meta(conn, "legacy.errors", "0"))
     while remaining:
-        row = conn.execute("SELECT path,depth,position,signature FROM legacy_dirs WHERE done=0 ORDER BY depth DESC,path LIMIT 1").fetchone()
+        row = conn.execute("SELECT path,depth,position,signature,cursor FROM legacy_dirs WHERE done=0 ORDER BY depth DESC,path LIMIT 1").fetchone()
         if row is None:
             break
-        name, depth, position, previous = row
+        name, depth, position, previous, saved = row
         directory = Path(name)
         try:
             current = _directory_signature(scope.owner_root, directory)
@@ -203,19 +160,31 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
             remaining -= 1
             continue
         if previous and current != previous:
-            position = 0
+            position, saved = 0, ""
             _forget_legacy_directory(conn, directory)
-        entries, done, skipped = _directory_page(scope, directory, current, position, remaining)
-        replayed += skipped
-        remaining -= max(1, len(entries))
+        checkpoint = json.loads(saved) if saved else {}
+        if checkpoint.get("position") != position or checkpoint.get("signature") != current:
+            # 旧版本只写整数位置，无法从该数字恢复原生目录续点。已有位置投影保留。
+            position, checkpoint = 0, {}
+        entries, resume, done = directory_page(
+            scope.owner_root, directory.relative_to(scope.owner_root).parts,
+            checkpoint.get("cursor", {}), remaining, require_dir_fd=os.name != "nt",
+        )
+        scanned = resume.get("last_scanned", 0)
+        replayed += max(0, scanned - len(entries))
+        remaining -= max(1, scanned)
         for entry in entries:
-            if not entry.is_dir(follow_symlinks=False):
+            entry_path = directory / entry
+            try:
+                if not stat.S_ISDIR(entry_path.lstat().st_mode):
+                    continue
+            except FileNotFoundError:
                 continue
             if depth == 0:
-                conn.execute("INSERT OR IGNORE INTO legacy_dirs(path,depth) VALUES (?,1)", (entry.path,))
+                conn.execute("INSERT OR IGNORE INTO legacy_dirs(path,depth) VALUES (?,1)", (str(entry_path),))
                 continue
             files += 1
-            path, state, error = _read_candidate(scope, entry.path)
+            path, state, error = _read_candidate(scope, entry_path)
             if path is not None:
                 conn.execute("INSERT OR IGNORE INTO task_refs VALUES (?,?,?,'legacy')",
                              (scope.owner_id, state["task_id"], str(path)))
@@ -223,8 +192,10 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
                 errors += 1
         if _directory_signature(scope.owner_root, directory) != current:
             raise OSError("legacy task directory changed during slice")
-        conn.execute("UPDATE legacy_dirs SET position=?,signature=?,done=? WHERE path=?",
-                     (position + len(entries), current, int(done), name))
+        position += len(entries)
+        saved = json.dumps({"position": position, "signature": current, "cursor": resume}, separators=(",", ":"))
+        conn.execute("UPDATE legacy_dirs SET position=?,signature=?,done=?,cursor=? WHERE path=?",
+                     (position, current, int(done), saved, name))
     if _directory_signature(scope.owner_root, root) != signature:
         raise OSError("legacy task root changed during slice")
     complete = conn.execute("SELECT 1 FROM legacy_dirs WHERE done=0 LIMIT 1").fetchone() is None
@@ -233,7 +204,8 @@ def _legacy_slice(scope: TaskRefLookupScope, conn: sqlite3.Connection) -> dict:
     set_task_ref_meta(conn, "legacy.errors", errors)
     set_task_ref_meta(conn, "legacy.done", int(complete))
     return {"legacy_files_scanned": files, "legacy_total_scanned": total,
-            "legacy_complete": complete and not errors and not task_ref_meta(conn, "legacy.audit"),
+            "legacy_complete": (complete and not errors and not task_ref_meta(conn, "legacy.audit")
+                                and task_ref_meta(conn, "legacy.needs_audit") != "1"),
             "legacy_errors": errors, "directory_entries_replayed": replayed}
 
 
