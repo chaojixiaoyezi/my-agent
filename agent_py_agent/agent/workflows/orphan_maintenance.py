@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 
 from ..common.log_redaction import redact_sensitive_value
 from ..common.nofollow_fs import read_text_beneath, write_text_atomic_beneath
@@ -19,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 
 BUSINESS_ORPHAN_AFTER_DAYS = 30
 BUSINESS_MAINTENANCE_MAX_ROWS = 128
+_COMPLETED_OPERATION_LIMIT = 128  # 保留最近已完成的工作流维护幂等回执。
 _PARTS = ('data', 'workflow_maintenance.json')
 
 
@@ -34,7 +36,24 @@ def _record(store):
         'revision': 0, 'candidates': [], 'cursor': None, 'operations': {}, 'inflight': None}
 
 
+def _receipt_completion_time(receipt):
+    completed_at = receipt.get('completed_at')
+    if type(completed_at) is int or (type(completed_at) is float and math.isfinite(completed_at)):
+        return completed_at
+    return -math.inf
+
+
 def _save(store, value):
+    operations = value['operations']
+    if len(operations) > _COMPLETED_OPERATION_LIMIT:
+        active_identity = (value['inflight'] or {}).get('identity')
+        completed = [identity for identity in operations if identity != active_identity]
+        if len(completed) > _COMPLETED_OPERATION_LIMIT:
+            # 旧回执与同一时刻完成的回执沿账本原有写入顺序排名。
+            completed.sort(key=lambda identity: _receipt_completion_time(operations[identity]))
+            keep = set(completed[-_COMPLETED_OPERATION_LIMIT:])
+            keep.add(active_identity)
+            value['operations'] = {identity: receipt for identity, receipt in operations.items() if identity in keep}
     write_text_atomic_beneath(store.owner_home, _PARTS,
         json.dumps(value, ensure_ascii=False, allow_nan=False) + '\n', file_mode=0o600)
 
@@ -376,7 +395,7 @@ def _policy_action(service, action, request, revision, key):
             raise ValueError('INVALID_CLEANUP_POLICY')
         record.update(policy=dict(policy), revision=record['revision'] + 1)
         result = {'policy': record['policy'], 'revision': record['revision']}
-        record['operations'][identity] = {'fingerprint': fingerprint, 'result': result}
+        record['operations'][identity] = {'fingerprint': fingerprint, 'result': result, 'completed_at': service.clock()}
         _save(service.store, record)
         return result
 
@@ -465,7 +484,7 @@ def maintain_owner_workflows(service, *, actor, idempotency_key, resume_inflight
                 result = {'operation_id': identity, 'state': 'completed', 'counts': pending['counts'],
                           'next_cursor': json.dumps(cursor) if cursor else None}
                 record.update(cursor=cursor, inflight=None)
-                record['operations'][identity] = {'fingerprint': fingerprint, 'result': result}
+                record['operations'][identity] = {'fingerprint': fingerprint, 'result': result, 'completed_at': service.clock()}
                 _save(service.store, record)
                 return {**result, **maintenance}
         row = pending['rows'][position]

@@ -3904,11 +3904,13 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             getattr(self, "_executor", None),
             getattr(self, "_curator_executor", None),
             getattr(self, "_owner_warmup_executor", None),
+            getattr(self, "_scheduler_history_executor", None),
         )
         self._executor = None
         self._curator_executor = None
         # 冷 owner 预热只是缓存装配：停机撤销排队项；运行中的构建已登记为停机执行片（C7），由下方 wait 计入未结证明。
         self._owner_warmup_executor = None
+        self._scheduler_history_executor = None
         body_error = None
         try:
             shutdown_owner_retirement(self)
@@ -4036,6 +4038,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._learning_repair_scheduler = None
         self._learning_repair_pending = OrderedDict()
         self._scheduler_history_work = None
+        self._scheduler_history_executor = None
         self._scheduler_history_pending = OrderedDict()
         self._scheduler_history_results = {}
         self.poll_interval = _background_main_poll_interval()
@@ -4382,13 +4385,17 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         return scheduler
 
     def _advance_scheduler_history_repair(self, scheduler, deadline):
-        # 回填与游标提交可以跨过一个已开始的文件操作。规划只记待办，不等待工位。
+        # 规划只查账本元数据、收割和投递；规范账本和 SQLite 的证明仍由原仓库完成。
         deferred = {"complete": False, "status": "deferred"}
-        if self._shutdown_control.stopping:
+        if self._shutdown_control.stopping or time.monotonic() >= deadline:
             return deferred
+        current_key = id(scheduler)
+        watermark = self._scheduler_history_watermark(scheduler)
+        pending = self._scheduler_history_pending
+        results = self._scheduler_history_results
         work = self._scheduler_history_work
         if work is not None and work[1].done():
-            previous, future = work
+            previous, future, submitted = work
             self._scheduler_history_work = work = None
             try:
                 result = future.result()
@@ -4400,20 +4407,51 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     result["error"],
                 )
             if previous is self._base_scheduler or self._owner_schedulers.get(id(previous.runtime.agent)) is previous:
-                self._scheduler_history_results[id(previous)] = result
-        result = self._scheduler_history_results.pop(id(scheduler), deferred)
-        pending = self._scheduler_history_pending
-        if work is None or work[0] is not scheduler:
-            pending.setdefault(id(scheduler), scheduler)
-        budget = deadline - time.monotonic()
-        if work is None and budget > 0:
-            from ..agent.conversation.runtime import _wake_reconcile_discovery_executor
+                observed = watermark if previous is scheduler else self._scheduler_history_watermark(previous)
+                previous_key = id(previous)
+                complete = observed is not None and observed == submitted and result.get("complete", False)
+                if complete:
+                    results[previous_key] = observed, result, False
+                if not complete or result.get("cleanup_pending"):
+                    pending[previous_key] = previous, observed
 
-            _, selected = pending.popitem(last=False)
-            self._scheduler_history_work = selected, _wake_reconcile_discovery_executor().submit(
+        result = deferred
+        receipt = results.get(current_key)
+        if receipt is not None:
+            observed, checked, delivered = receipt
+            progress = getattr(scheduler.scheduler_service, "_tick_progress", None)
+            if observed != watermark or (delivered and getattr(progress, "history_pending", False)):
+                results.pop(current_key)
+            else:
+                result = checked
+                results[current_key] = observed, checked, True
+        if (result is deferred or result.get("cleanup_pending")) and (work is None or work[0] is not scheduler):
+            pending[current_key] = scheduler, watermark
+
+        budget = deadline - time.monotonic()
+        if work is None and pending and budget > 0:
+            executor = getattr(self, "_scheduler_history_executor", None)
+            if executor is None:
+                executor = self._scheduler_history_executor = DurableDaemonThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="scheduler-history",
+                )
+            key = next(iter(pending))
+            selected, submitted = pending[key]
+            future = executor.submit(
                 self._run_scheduler_history_repair, selected, min(budget, STORAGE_LANE_SLICE_MS / 1000.0),
             )
+            pending.pop(key)
+            self._scheduler_history_work = selected, future, submitted
         return result
+
+    @staticmethod
+    def _scheduler_history_watermark(scheduler):
+        from ..agent.scheduler.history_index import history_source_watermark
+
+        try:
+            return history_source_watermark(scheduler.scheduler_service.repository.history_path)
+        except OSError:
+            return None
 
     def _run_scheduler_history_repair(self, scheduler, budget):
         started = time.monotonic()
@@ -6176,6 +6214,7 @@ class _GatewaySchedulerDueController:
     def __init__(self, context: GatewayRunContext) -> None:
         self._startup_started_at = time.monotonic()
         self._legacy_repair_done = False
+        self._legacy_repair_retry_at = 0.0
         self._base_agent = _gateway_agent_from_context(context)
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         repository = getattr(self._base_agent, "scheduler_repository", None)
@@ -6206,13 +6245,14 @@ class _GatewaySchedulerDueController:
     # LLM: 失败不标完成，下一拍仍可重试；保护期不阻塞原 due 索引消费。
     # 函数用途: 保护期后补一次旧调度表索引。
     def _repair_legacy_once(self) -> None:
-        if getattr(self, "_legacy_repair_done", False) or _startup_grace_active(self):
+        if (self._legacy_repair_done or _startup_grace_active(self)
+                or time.monotonic() < self._legacy_repair_retry_at):
             return
         try:
             repaired = self._due_index.repair_legacy_owner_ledgers(
                 self._base_agent.home_paths.owners_dir
             )
-            self._legacy_repair_done = True
+            self._legacy_repair_done = repaired.get("completed") is True
             if int(repaired.get("scanned") or 0) or int(repaired.get("errors") or 0):
                 print(
                     "[gateway-scheduler-due] legacy repair "
@@ -6221,6 +6261,9 @@ class _GatewaySchedulerDueController:
                 )
         except Exception as exc:
             _print_gateway_loop_error("gateway_scheduler_due.repair", "scheduler-due", exc)
+        finally:
+            if not self._legacy_repair_done:
+                self._legacy_repair_retry_at = time.monotonic() + BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS
 
     # LLM: 登记表实际提供 snapshot；每次 record 前按同一身份键检查活跃状态，只抑制重复宣告不跳过登记刷新。
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。

@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from ..common.json_io import check_io_deadline
@@ -70,6 +70,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).expanduser().resolve(strict=False)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._legacy_retry: tuple[Path, list[_LegacyOwnerLedger]] | None = None
         self._ensure_schema()
 
     def add_due_listener(self, fn):
@@ -336,9 +337,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         """One-time projection rebuild for jobs created before this index existed."""
 
         if self._migration_complete(_LEGACY_SCAN_KEY):
+            self._legacy_retry = None
             return {"completed": True, "scanned": 0, "indexed": 0, "errors": 0}
+        root = Path(owners_dir)
+        pending = self._legacy_retry
         try:
-            rows, scanned, errors = _load_legacy_due_rows(owners_dir)
+            ledgers = pending[1] if pending is not None and pending[0] == root else _discover_legacy_owner_ledgers(root)
+            rows, failed = _load_legacy_due_rows(ledgers)
         except OSError as exc:
             raise SchedulerDueIndexError("scheduler due index legacy scan failed") from exc
         try:
@@ -361,10 +366,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     """,
                     rows,
                 )
-                if errors == 0:
-                    # An unreadable owner ledger cannot be silently forgotten.
-                    # Leave the migration unlatched so the next gateway restart
-                    # retries after an operator repairs that owner store.
+                if not failed:
                     conn.execute(
                         """
                         INSERT INTO scheduler_due_meta (key, value, updated_at)
@@ -378,13 +380,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler due index legacy repair failed") from exc
+        # 只在已提交的轮次推进续点。进程重启时仍由持久完成标记控制全量补扫。
+        self._legacy_retry = (root, failed) if failed else None
         for provider, kind, identity, due, _updated in rows:
             self._notify_due_change((provider, kind, identity), wake_before=due)
         return {
-            "completed": errors == 0,
-            "scanned": scanned,
+            "completed": not failed,
+            "scanned": len(ledgers),
             "indexed": len(rows),
-            "errors": errors,
+            "errors": len(failed),
         }
 
     # LLM: 快照仅返回已取出的行数据，原读取异常包装保持；退出事务后立即close，不依赖GC释放句柄。
@@ -511,18 +515,17 @@ def _create_due_schema(conn: sqlite3.Connection) -> None:
 
 
 def _load_legacy_due_rows(
-    owners_dir: str | Path,
-) -> tuple[list[tuple[str, str, str, float, float]], int, int]:
-    ledgers = _discover_legacy_owner_ledgers(owners_dir)
+    ledgers: list[_LegacyOwnerLedger],
+) -> tuple[list[tuple[str, str, str, float, float]], list[_LegacyOwnerLedger]]:
     rows: list[tuple[str, str, str, float, float]] = []
-    errors = 0
+    failed: list[_LegacyOwnerLedger] = []
     for ledger in ledgers:
-        row, failed = _read_legacy_due_row(ledger)
-        if failed:
-            errors += 1
+        row, unreadable = _read_legacy_due_row(ledger)
+        if unreadable:
+            failed.append(ledger)
         elif row is not None:
             rows.append(row)
-    return rows, len(ledgers), errors
+    return rows, failed
 
 
 def _discover_legacy_owner_ledgers(owners_dir: str | Path) -> list[_LegacyOwnerLedger]:
@@ -547,15 +550,15 @@ def _bucket_legacy_owner_ledgers(
     ledgers: list[_LegacyOwnerLedger] = []
     for owner_home in _child_directories(provider_dir / bucket):
         path = owner_home / "data" / "scheduler" / "store.json"
-        if path.is_file():
-            ledgers.append(
-                _LegacyOwnerLedger(
-                    provider=provider_dir.name,
-                    owner_kind=owner_kind,
-                    owner_id=owner_home.name,
-                    path=path,
-                )
-            )
+        try:
+            if not S_ISREG(path.stat().st_mode):
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # 暂时不可探测的旧账交给读取阶段登记重试。
+            pass
+        ledgers.append(_LegacyOwnerLedger(provider_dir.name, owner_kind, owner_home.name, path))
     return ledgers
 
 
@@ -563,10 +566,21 @@ def _read_legacy_due_row(
     ledger: _LegacyOwnerLedger,
 ) -> tuple[tuple[str, str, str, float, float] | None, bool]:
     try:
+        # 重试续点可能已被退役或换成软链。按初次发现的目录边界重新核验。
+        if not all(S_ISDIR(path.lstat().st_mode) for path in (ledger.path.parents[4], ledger.path.parents[2])):
+            return None, False
+        stat = ledger.path.stat()
+        if not S_ISREG(stat.st_mode):
+            return None, False
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    try:
         store = json.loads(ledger.path.read_text(encoding="utf-8"))
         if not isinstance(store, dict):
             raise ValueError("scheduler store must be an object")
-        updated_at = _positive_timestamp(store.get("updated_at")) or ledger.path.stat().st_mtime
+        updated_at = _positive_timestamp(store.get("updated_at")) or stat.st_mtime
         next_due_at = _earliest_due_at(store, now=updated_at)
     except (OSError, UnicodeError, ValueError):
         return None, True
@@ -614,14 +628,20 @@ class SchedulerClaimClock:
             raise SchedulerDueIndexError("scheduler claim clock is not a private regular file")
         return True
 
-    def connect(self, *, write: bool = False, timeout: float = 5.0) -> sqlite3.Connection:
+    def connect(
+        self, *, write: bool = False, timeout: float = 5.0, deadline: float | None = None,
+    ) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
         exists = self.exists()
         if write and not exists:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout)
+        check_io_deadline(deadline)
+        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+        if deadline is not None:
+            timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, **options)
 
     @contextmanager
     def write_scope(self, *, timeout: float = 5.0):
@@ -685,6 +705,48 @@ class SchedulerClaimClock:
                     }
         return store if result is None else {**store, "runs": result}
 
+    def apply_selected_renewals(
+        self, runs: Mapping[str, Any], claim_ids: Mapping[str, str], *, deadline: float,
+    ) -> Mapping[str, Any]:
+        """复核当前恢复片中的原 claim，一次连接内按主键查询。"""
+        from .repository import _claim_matches
+
+        check_io_deadline(deadline)
+        keys = {
+            key: identity for key, identity in claim_ids.items()
+            if isinstance(row := runs.get(key), Mapping)
+            and row.get("status") in {"claimed", "running"}
+            and _claim_matches(row, identity)
+        }
+        if not keys or not self.exists():
+            return runs
+        updates = {}
+
+        def set_remaining_timeout(conn):
+            check_io_deadline(deadline)
+            conn.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")
+
+        with closing(self.connect(deadline=deadline)) as conn:
+            set_remaining_timeout(conn)
+            if not conn.execute("PRAGMA user_version").fetchone()[0]:
+                check_io_deadline(deadline)
+                return runs
+            for key, identity in keys.items():
+                set_remaining_timeout(conn)
+                renewed = conn.execute(
+                    "SELECT expires_at, updated_at FROM claim_clock WHERE run_id=? AND claim_id=? AND renewed=1",
+                    (key, identity),
+                ).fetchone()
+                if renewed is not None:
+                    expiry, updated = renewed
+                    row = runs[key]
+                    updates[key] = {
+                        **row, "claim_expires_at": expiry,
+                        "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
+                    }
+            check_io_deadline(deadline)
+        return {**runs, **updates} if updates else runs
+
     @staticmethod
     def current_source(conn: sqlite3.Connection) -> str | None:
         row = conn.execute("SELECT source FROM claim_clock_state WHERE singleton = 1").fetchone()
@@ -692,32 +754,23 @@ class SchedulerClaimClock:
 
     def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None) -> None:
         static_due, claims = _due_components(store, now=now) if components is None else components
-        preserved = {
-            key: (identity, expiry, updated) for key, identity, expiry, updated in conn.execute(
-                "SELECT run_id, claim_id, expires_at, updated_at FROM claim_clock WHERE renewed = 1"
-            )
-        }
         existing = {key for key, in conn.execute("SELECT run_id FROM claim_clock")}
         conn.executemany("DELETE FROM claim_clock WHERE run_id=?", ((key,) for key in existing - claims.keys()))
-        rows = []
-        for key, (identity, expiry, updated) in claims.items():
-            previous = preserved.get(key)
-            if previous is not None and previous[0] == identity:
-                _, expiry, renewal_updated = previous
-                updated = max(updated, renewal_updated)
-                rows.append((key, identity, expiry, updated, 1))
-            else:
-                rows.append((key, identity, expiry, updated, 0))
+        # 续租只随原 claim 保留，由 SQLite 在原主键冲突处合并。
         conn.executemany("""
-            INSERT INTO claim_clock VALUES (?, ?, ?, ?, ?)
+            INSERT INTO claim_clock VALUES (?, ?, ?, ?, 0)
             ON CONFLICT(run_id) DO UPDATE SET
-                claim_id=excluded.claim_id, expires_at=excluded.expires_at,
-                updated_at=excluded.updated_at, renewed=excluded.renewed
+                claim_id=excluded.claim_id,
+                expires_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
+                                THEN claim_clock.expires_at ELSE excluded.expires_at END,
+                updated_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
+                               THEN MAX(claim_clock.updated_at, excluded.updated_at) ELSE excluded.updated_at END,
+                renewed=CASE WHEN claim_clock.claim_id=excluded.claim_id THEN claim_clock.renewed ELSE 0 END
             WHERE claim_clock.claim_id != excluded.claim_id
-               OR claim_clock.expires_at != excluded.expires_at
-               OR claim_clock.updated_at != excluded.updated_at
-               OR claim_clock.renewed != excluded.renewed
-        """, rows)
+               OR (claim_clock.renewed=0 AND (claim_clock.expires_at != excluded.expires_at
+                                              OR claim_clock.updated_at != excluded.updated_at))
+               OR (claim_clock.renewed=1 AND excluded.updated_at > claim_clock.updated_at)
+        """, ((key, identity, expiry, updated) for key, (identity, expiry, updated) in claims.items()))
         conn.execute("INSERT OR REPLACE INTO claim_clock_state VALUES (1, ?, ?)", (source, static_due))
 
     @staticmethod
@@ -841,9 +894,20 @@ def _positive_timestamp(value: Any) -> float:
 
 
 def _child_directories(root: Path) -> list[Path]:
-    if not root.is_dir():
+    try:
+        if not S_ISDIR(root.stat().st_mode):
+            return []
+        children = list(root.iterdir())
+    except FileNotFoundError:
         return []
-    return [path for path in root.iterdir() if path.is_dir() and not path.is_symlink()]
+    directories = []
+    for child in children:
+        try:
+            if S_ISDIR(child.lstat().st_mode):
+                directories.append(child)
+        except FileNotFoundError:
+            continue
+    return directories
 
 
 __all__ = [

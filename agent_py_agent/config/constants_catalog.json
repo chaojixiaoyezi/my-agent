@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1983,
+  "count": 1984,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14633,6 +14633,14 @@
       "value": 30,
       "unit": "天",
       "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_COMPLETED_OPERATION_LIMIT",
+      "file": "agent_py_agent/agent/workflows/orphan_maintenance.py",
+      "value": 128,
+      "unit": "",
+      "category": "比例阈值",
       "description": ""
     },
     {

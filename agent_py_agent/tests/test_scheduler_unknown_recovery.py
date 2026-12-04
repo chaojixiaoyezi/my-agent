@@ -6,6 +6,8 @@ from __future__ import annotations
 """
 
 import json
+import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -116,6 +118,83 @@ def test_dead_runner_after_running_becomes_unknown_not_requeued(tmp_path, monkey
     assert run_id not in store["runs"], "unknown 终态进入正常历史，不留在活动账本"
     history, errors = repo.history()
     assert errors == [] and history[0]["run_id"] == run_id and history[0]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("scope", ["local", "feishu"])
+@pytest.mark.parametrize("interference", ["renewed", "replaced_clock_row", "expired_budget"])
+def test_sliced_recovery_checks_original_claim_within_deadline(tmp_path, monkeypatch, scope, interference):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+
+    repo = SchedulerRepository(
+        tmp_path / "data" / "scheduler",
+        owner_provider=scope,
+        owner_kind="main" if scope == "local" else "user",
+        owner_id="local/main" if scope == "local" else "u-1",
+    )
+    run_id = _make_claimed_run(repo)
+    claim_id = repo.get_active_run(run_id)["claim_id"]
+    repo.mark_run_running(run_id, claim_id, now=1_063.0)
+    _force_crash_state(repo, run_id, pid=71)
+    monkeypatch.setattr(repository_module, "_process_state", lambda _pid: "dead")
+    clock = repo._claim_clock
+    original_connect = clock.connect
+    queries = []
+
+    def trace_clock(**kwargs):
+        conn = original_connect(**kwargs)
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    original_write = repo._owned_store_write
+    page = SchedulerTickPage(time.monotonic() + 5, 1)
+    injected = False
+
+    @contextmanager
+    def interleave(**kwargs):
+        nonlocal injected
+        if not injected:
+            injected = True
+            if interference == "renewed":
+                assert repo.heartbeat_run(run_id, claim_id, lease_seconds=100, now=1_006.0)
+            elif interference == "replaced_clock_row":
+                with clock.write_scope() as conn:
+                    conn.execute(
+                        "UPDATE claim_clock SET claim_id=?, expires_at=?, renewed=1 WHERE run_id=?",
+                        ("claim_2_replacement", 1_106.0, run_id),
+                    )
+                    conn.commit()
+            else:
+                page.deadline = time.monotonic() - 1
+        with original_write(**kwargs) as admission:
+            yield admission
+
+    monkeypatch.setattr(clock, "connect", trace_clock)
+    monkeypatch.setattr(repo, "_owned_store_write", interleave)
+    with repository_module.scheduler_tick_deadline(page.deadline):
+        recovered = repo.recover_interrupted_executions(now=1_006.0, page=page)
+
+    point_reads = [sql for sql in queries if sql.startswith("SELECT expires_at, updated_at FROM claim_clock")
+                   and "renewed=1" in sql]
+    assert len(point_reads) == (1 if interference == "expired_budget" else 2)
+    assert all(f"run_id='{run_id}'" in sql and f"claim_id='{claim_id}'" in sql for sql in point_reads)
+    assert not any("FROM claim_clock WHERE renewed = 1" in sql for sql in queries)
+
+    if interference == "renewed":
+        assert recovered == [] and page.after.pending == [run_id]
+        assert repo.get_active_run(run_id)["claim_expires_at"] == 1_106.0
+        assert repo.history()[0] == []
+        return
+    if interference == "expired_budget":
+        assert recovered == [] and page.after.pending == [run_id]
+        assert repo.history()[0] == []
+        followup = SchedulerTickPage(time.monotonic() + 5, 1, page.after)
+        with repository_module.scheduler_tick_deadline(followup.deadline):
+            recovered = repo.recover_interrupted_executions(now=1_006.0, page=followup)
+
+    assert recovered == [run_id]
+    assert repo.get_active_run(run_id) is None
+    history, errors = repo.history()
+    assert not errors and [(row["run_id"], row["status"]) for row in history] == [(run_id, "unknown")]
 
 
 def test_live_process_keeps_state_fail_closed(tmp_path, monkeypatch) -> None:

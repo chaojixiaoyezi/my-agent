@@ -7,10 +7,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -1675,3 +1678,452 @@ def test_r2_workspace_error_cannot_reuse_missing_cache(tmp_path, monkeypatch):
     assert locator.read_bytes() == before
     assert discovery._has_unfinished_subagent_run(home) is True
     assert discovery._owner_fact_kind(home) == "hard"
+
+
+def test_directory_projection_reads_state_outside_global_lock(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    root = tmp_path / "runs" / "2026-12-04"
+    state = root / "run-1" / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"task_id": "task-1", "status": "RUNNING"}))
+    read_record = discovery._directory_record
+
+    def assert_unlocked(path, mode):
+        assert not discovery._DIRECTORY_SCAN_LOCK._is_owned()
+        return read_record(path, mode)
+
+    monkeypatch.setattr(discovery, "_directory_record", assert_unlocked)
+    assert discovery._directory_scan(root, "ledger").active_rows[0][0] == "task-1"
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_resumes_after_deadline(tmp_path, monkeypatch, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "tasks")
+    now = [0.0]
+    read_record = discovery._directory_record
+    read_paths = []
+
+    def slow_record(path, mode):
+        read_paths.append(path)
+        now[0] += 1
+        return read_record(path, mode)
+
+    monkeypatch.setattr(discovery.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(discovery, "_directory_record", slow_record)
+    cursor = None
+    for turn in range(256):
+        scan = discovery.unfinished_task_ids_slice(
+            home, cursor=cursor, entry_limit=8, time_budget=0.5,
+        )
+        if scan.complete:
+            break
+        assert scan.cursor is not None
+        assert scan.task_ids == ()
+        cursor = scan.cursor
+    assert turn > 1
+    assert scan.complete
+    assert scan.task_ids == ("task-100",)
+    assert len(read_paths) == len(set(read_paths))
+
+
+def test_directory_projection_does_not_replace_newer_nested_state(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    _, state = _settled_history(tmp_path)
+    day = state.parents[2]
+    assert discovery._directory_scan(day, "ledger").active_rows
+    dates_stamp = discovery._directory_fp(day)
+    older_read = Event()
+    release_older = Event()
+    refresh = discovery._refresh_directory_projection
+
+    def pause_older(*args):
+        result = refresh(*args)
+        if result.active_rows:
+            older_read.set()
+            assert release_older.wait(5)
+        return result
+
+    monkeypatch.setattr(discovery, "_refresh_directory_projection", pause_older)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(discovery._directory_scan, day, "ledger")
+        try:
+            assert older_read.wait(5)
+            state.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
+            assert discovery._directory_fp(day) == dates_stamp
+            newer = discovery._directory_scan(day, "ledger")
+            assert newer.active_rows == ()
+        finally:
+            release_older.set()
+        assert older.result(timeout=5) is newer
+    assert discovery._directory_scan(day, "ledger").active_rows == ()
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path.joinpath(*owner_parts)
+    _, active = _settled_history(home, "tasks")
+    page = discovery.directory_page
+
+    def deny_date(root, *args, **kwargs):
+        if root == active.parents[2].resolve():
+            raise PermissionError("test: date directory temporarily unavailable")
+        return page(root, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery, "directory_page", deny_date)
+        scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert scan.stop_reason == "source_unreadable"
+    assert not scan.complete and scan.cursor is None and scan.task_ids == ()
+    recovered = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert recovered.complete and recovered.task_ids == ("task-100",)
+
+
+def test_unfinished_task_scan_detects_nested_generation_change(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    _, active = _settled_history(tmp_path)
+    day = active.parents[2]
+    dates_stamp = discovery._directory_fp(day)
+    read_record = discovery._directory_record
+
+    def replace_after_read(path, mode):
+        result = read_record(path, mode)
+        if path == active:
+            replacement = active.with_suffix(".tmp")
+            replacement.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
+            replacement.replace(active)
+            assert discovery._directory_fp(day) == dates_stamp
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery, "_directory_record", replace_after_read)
+        scan = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=1024, time_budget=5)
+    assert scan.stop_reason == "source_changed"
+    assert not scan.complete and scan.cursor is None and scan.task_ids == ()
+    recovered = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=1024, time_budget=5)
+    assert recovered.complete and recovered.task_ids == ()
+
+
+@pytest.mark.parametrize("existing_workspace", [False, True])
+def test_unfinished_task_closeout_guards_new_link_directory(tmp_path, monkeypatch, existing_workspace):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    task_id = "gwreq-new-link-directory"
+    created = repo.record_run_creation(
+        owner_id="local/main", goal="g", conversation_task_id=task_id, run_id=task_id, role="main",
+    )
+    repo.settle_agent_run(agent_run_id=created["agent_run_id"], status="done", attempt_id=created["attempt_id"])
+    workspaces = tmp_path / "workspace" / "runtime" / "workspaces"
+    workspaces.mkdir(parents=True)
+    conversations = workspaces / "ws-new" / "conversations"
+    if existing_workspace:
+        conversations.mkdir(parents=True)
+
+    settle = RuntimeRepository.settle_task_run_if_agent_tree_terminal
+    committed = []
+
+    def create_link_before_closeout(current, **kwargs):
+        task_dir = conversations / "tasks"
+        task_dir.mkdir(parents=True)
+        (task_dir / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "active"}))
+        result = settle(current, **kwargs)
+        committed.append(result["settled"])
+        return result
+
+    monkeypatch.setattr(RuntimeRepository, "settle_task_run_if_agent_tree_terminal", create_link_before_closeout)
+    scan = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=512, time_budget=5)
+    assert committed == [False]
+    assert scan.stop_reason == "source_changed"
+    assert not scan.complete and scan.cursor is None
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (created["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at == 0
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_keeps_independent_positive_with_bad_legacy_leaf(tmp_path, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "runs")
+    broken = home / "tasks" / "2026-09-01" / "old-run" / "work" / "state.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_text('{"task_id": "other-task", ')
+    repo = RuntimeRepository(home / "runtime.db")
+    orphan = repo.record_run_creation(
+        owner_id="/".join(owner_parts), goal="g", conversation_task_id="gwreq-terminal",
+        run_id="gwreq-terminal", role="main",
+    )
+    repo.settle_agent_run(agent_run_id=orphan["agent_run_id"], status="done", attempt_id=orphan["attempt_id"])
+
+    cursor = None
+    for turn in range(256):
+        scan = discovery.unfinished_task_ids_slice(
+            home, cursor=cursor, entry_limit=8, time_budget=5,
+        )
+        if scan.cursor is None:
+            break
+        assert not scan.complete and scan.task_ids == ()
+        cursor = scan.cursor
+    assert turn > 1
+    assert not scan.complete
+    assert scan.stop_reason == "source_unreadable"
+    assert scan.task_ids == ("task-100",)
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at == 0
+
+
+def _seed_disabled_policy_page(owner_home: Path, count: int) -> tuple[Path, set[Path]]:
+    store = owner_home / "workspace" / "runtime" / "workspaces" / "main" / "conversations"
+    policy_dir = store / "progress_policies"
+    policy_dir.mkdir(parents=True)
+    paths = {policy_dir / f"policy-{index:03}.json" for index in range(count)}
+    for path in sorted(paths):
+        path.write_text('{"enabled": false}', encoding="utf-8")
+    return store, paths
+
+
+def _record_policy_page_reads(discovery, monkeypatch) -> list[Path]:
+    reads: list[Path] = []
+    check = discovery._policy_due
+
+    def record(path, *args, **kwargs):
+        reads.append(path)
+        return check(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "_policy_due", record)
+    return reads
+
+
+def test_recovery_policy_pages_resume_across_257_interleaved_owners(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    homes_and_stores = []
+    for index in range(257):
+        home = (
+            tmp_path / "local" / "main" if index == 0
+            else tmp_path / "providers" / "feishu" / "users" / f"user-{index:03}"
+        )
+        store, paths = _seed_disabled_policy_page(home, 65)
+        reads.clear()
+        assert not discovery._has_enabled_progress_policy(store, owner_home=home)
+        assert len(reads) == 64
+        [tail] = paths.difference(reads)
+        tail.write_text('{"enabled": true}', encoding="utf-8")
+        homes_and_stores.append((home, store, tail))
+
+    for home, store, tail in homes_and_stores:
+        reads.clear()
+        assert discovery._has_enabled_progress_policy(store, owner_home=home) is True
+        assert reads == [tail]
+
+
+def test_recovery_policy_exact_page_then_empty_eof_does_not_restart(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 64)
+    partial_deadlines: list[float] = []
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path, deadline_out=partial_deadlines)
+    assert partial_deadlines
+    assert len(reads) == 64 and set(reads) == paths
+
+    reads.clear()
+    eof_deadlines: list[float] = []
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path, deadline_out=eof_deadlines) is False
+    assert reads == []
+    assert eof_deadlines == []
+
+
+def test_recovery_policy_match_retains_unconsumed_page_tail(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path)
+    assert len(reads) == 64
+    first, second = reads[:2]
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is False
+    assert len(reads) == 65 and set(reads) == paths
+
+    first.write_text('{"enabled": true}', encoding="utf-8")
+    second.write_text('{"enabled": true}', encoding="utf-8")
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [first]
+    first.write_text('{"enabled": false}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [second]
+
+
+def test_recovery_policy_page_survives_process_restart(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path / "providers" / "feishu" / "users" / "restart-owner"
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(home, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=home)
+    assert len(reads) == 64
+    [tail] = paths.difference(reads)
+    tail.write_text('{"enabled": true}', encoding="utf-8")
+
+    script = (
+        "from pathlib import Path\n"
+        "from sys import argv\n"
+        "from agent_py_agent.agent.owner_wake_discovery import _has_enabled_progress_policy\n"
+        "assert _has_enabled_progress_policy(Path(argv[1]), owner_home=Path(argv[2])) is True\n"
+    )
+    checked = subprocess.run(
+        [sys.executable, "-c", script, str(store), str(home)],
+        cwd=Path(discovery.__file__).resolve().parents[2], capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_recovery_policy_page_restarts_on_source_generation_change(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path)
+    assert len(reads) == 64
+    first = reads[0]
+    for path in paths:
+        if path != first:
+            path.unlink()
+    first.write_text('{"enabled": true}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [first]
+
+
+def test_recovery_wake_match_retains_unconsumed_page_tail(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path / "local" / "main"
+    store = home / "workspace" / "runtime" / "workspaces" / "main" / "conversations"
+    urgent = store / "wake_queue" / "urgent"
+    urgent.mkdir(parents=True)
+    for index in range(65):
+        (urgent / f"wake-{index:03}.json").write_text('{"blocked": true}', encoding="utf-8")
+    reads = []
+    record_matches = discovery._wake_record_matches
+
+    def track(owner_home, path):
+        reads.append(path)
+        return record_matches(owner_home, path)
+
+    monkeypatch.setattr(discovery, "_wake_record_matches", track)
+    monkeypatch.setattr(discovery, "_source_recovery_blocked", lambda _home, payload: payload.get("blocked", False))
+    assert not discovery._has_pending_wake_signal(store, owner_home=home)
+    assert len(reads) == 64
+    first, second = reads[:2]
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is False
+    assert len(reads) == 65
+
+    first.write_text('{"status": "pending"}', encoding="utf-8")
+    second.write_text('{"status": "pending"}', encoding="utf-8")
+    reads.clear()
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is True
+    assert reads == [first]
+    first.write_text('{"blocked": true}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is True
+    assert reads == [second]
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation_change(
+    tmp_path, monkeypatch, owner_parts,
+):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "runs")
+    changing = home / "tasks" / "2026-09-01" / "legacy-run" / "work" / "state.json"
+    changing.parent.mkdir(parents=True)
+    changing.write_text(json.dumps({"task_id": "changing-task", "status": "RUNNING"}))
+    _write_link(home, "changing-task", "active")
+    repo = RuntimeRepository(home / "runtime.db")
+    orphan = repo.record_run_creation(
+        owner_id="/".join(owner_parts), goal="g", conversation_task_id="gwreq-terminal",
+        run_id="gwreq-terminal", role="main",
+    )
+    repo.settle_agent_run(agent_run_id=orphan["agent_run_id"], status="done", attempt_id=orphan["attempt_id"])
+
+    state_fp = discovery._unfinished_task_state_fp
+    changing_read_count = 0
+
+    def replace_before_verification(path, mode):
+        nonlocal changing_read_count
+        if path == changing:
+            changing_read_count += 1
+            if changing_read_count == 2:
+                replacement = changing.with_suffix(".tmp")
+                replacement.write_text(json.dumps({"task_id": "changing-task", "status": "DONE"}))
+                replacement.replace(changing)
+        return state_fp(path, mode)
+
+    monkeypatch.setattr(discovery, "_unfinished_task_state_fp", replace_before_verification)
+    scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert changing_read_count >= 2
+    assert not scan.complete and scan.cursor is None
+    assert scan.stop_reason == "source_changed"
+    assert scan.task_ids == ("task-100",)
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at > 0
+
+
+def test_slow_wake_directory_page_publishes_unconsumed_names(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    store, names = _seed_disabled_policy_page(tmp_path, 65)
+    directory = store / "progress_policies"
+    clock = [10.0]
+    monkeypatch.setattr(discovery, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    def check_deadline(deadline):
+        if clock[0] >= deadline:
+            raise BlockingIOError("slice expired")
+
+    monkeypatch.setattr(discovery, "check_io_deadline", check_deadline)
+    observed = []
+
+    def slow_record(path):
+        observed.append(path)
+        clock[0] += discovery.STORAGE_LANE_SLICE_MS / 1000 * 0.75
+        return False
+
+    for _ in range(len(names) + 1):
+        matched, complete = discovery._recovery_source_page(tmp_path, directory, [], matches=slow_record)
+        assert not matched
+        if complete:
+            break
+    assert complete
+    assert len(observed) == len(names) and set(observed) == names
