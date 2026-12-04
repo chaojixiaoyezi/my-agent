@@ -7,6 +7,7 @@ import json
 import math
 import os
 import stat
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -17,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -45,6 +47,8 @@ _PROCESS_LOG_TAIL_BYTES = 64 * 1024
 _PROCESS_VIEW_DIR_CACHE_MAX_ENTRIES = 64
 # 后台进程只读视图最多缓存的单文件快照条数。
 _FILE_CACHE_MAX_ENTRIES = 2048
+# 进程内解码后的后台进程记录及其缓存键共享此字节预算，不随 owner 数放大。
+_FILE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 # 单个后台记录目录允许观察的记录数量上限，超限失败关闭。
 _MAX_DIRECTORY_RECORDS_COUNT = 4096
 # 后台静态快照必须重新核验的最长秒数，热命中不延长有效期。
@@ -74,25 +78,29 @@ class _SessionSnapshot:
     payload: dict | None = None
     error: str = ""
     mtime_ns: int = 0
-    cacheable: bool = False
     verified_at: float = 0.0
     stat_key: tuple[int, ...] = ()
     error_code: str = ""
     error_errno: int | None = None
 
 
-# 目录只按签名复用名单；快照引用交给单文件入口重新验证，不复制正文或缓存动态状态。
+# 目录只保留名单及代次，不延长被单文件缓存淘汰的正文寿命。
 @dataclass(frozen=True)
-class _ViewCacheEntry:
-    snapshots: tuple[_SessionSnapshot, ...]
+class _DirectoryCacheEntry:
     cached_at: float
-    dir_stat_key: tuple[int, ...] = ()
-    record_names: tuple[str, ...] = ()
+    dir_stat_key: tuple[int, ...]
+    record_names: tuple[str, ...]
 
 
-_DIRECTORY_CACHE: OrderedDict[tuple, _ViewCacheEntry] = OrderedDict()
-_FILE_CACHE: OrderedDict[tuple, _ViewCacheEntry] = OrderedDict()
-_VIEW_CACHE_LOCK = threading.Lock()
+_DIRECTORY_CACHE: OrderedDict[tuple[str, str], _DirectoryCacheEntry] = OrderedDict()
+_DIRECTORY_CACHE_LOCK = threading.Lock()
+_FILE_CACHE = ShardedByteBudgetCache(
+    "background_process_view",
+    shard_count=1,  # 保留全局 LRU，避免多个目录共用的预算被哈希片切小。
+    max_entries=lambda: cache_capacity.owners_scaled(_FILE_CACHE_MAX_ENTRIES),
+    max_bytes=lambda: _FILE_CACHE_MAX_BYTES,
+    register_health=False,
+)
 
 
 # LLM: 这些字段仅作展示，不授予进程输入、停止或完成通知消费权限。
@@ -177,32 +185,43 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
             "unrelated_errors": unrelated_errors, "unscoped_error_count": len(unrelated_errors)}
 
 
-# LLM: 只清本模块易失缓存，不读取Store、不恢复redo、不改盘；测试或宿主可明确失效两级快照。
-# 函数用途: 在线程锁内清空后台只读观察缓存。
 def _clear_background_process_view_cache() -> None:
-    with _VIEW_CACHE_LOCK:
+    with _DIRECTORY_CACHE_LOCK:
         _DIRECTORY_CACHE.clear()
-        _FILE_CACHE.clear()
+    _FILE_CACHE.clear()
 
 
-# LLM: 查找与LRU提级同锁，返回仅限模块内部使用；IO和深拷贝不占全局锁，调用方不得修改缓存对象。
-# 函数用途: 读取某代缓存项但不刷新其复核时间。
-def _lookup_view_cache(cache, key):
-    with _VIEW_CACHE_LOCK:
-        entry = cache.get(key)
+def _lookup_directory_cache(key):
+    with _DIRECTORY_CACHE_LOCK:
+        entry = _DIRECTORY_CACHE.get(key)
         if entry is not None:
-            cache.move_to_end(key)
+            _DIRECTORY_CACHE.move_to_end(key)
         return entry
 
 
-# 缓存持有模块内部快照，只有最终公开行在出口深拷贝；锁内仅发表引用和执行有界淘汰。
-def _store_view_cache(cache, key, snapshots, verified_at, limit, *, dir_stat_key=(), record_names=()):
-    entry = _ViewCacheEntry(snapshots, verified_at, dir_stat_key, tuple(record_names))
-    with _VIEW_CACHE_LOCK:
-        cache[key] = entry
-        cache.move_to_end(key)
-        while len(cache) > limit:
-            cache.popitem(last=False)
+def _store_directory_cache(key, verified_at, stat_key, names):
+    entry = _DirectoryCacheEntry(verified_at, stat_key, tuple(names))
+    limit = cache_capacity.owners_scaled(_PROCESS_VIEW_DIR_CACHE_MAX_ENTRIES)
+    with _DIRECTORY_CACHE_LOCK:
+        _DIRECTORY_CACHE[key] = entry
+        _DIRECTORY_CACHE.move_to_end(key)
+        while len(_DIRECTORY_CACHE) > limit:
+            _DIRECTORY_CACHE.popitem(last=False)
+
+
+def _snapshot_size(key: str, snapshot: _SessionSnapshot) -> int:
+    # JSON 树没有循环。重复引用按各位置计费，避免额外维护一份对象身份表。
+    total = sys.getsizeof(snapshot) + sys.getsizeof(vars(snapshot))
+    pending = [key, *vars(snapshot).values()]
+    while pending and total <= _FILE_CACHE_MAX_BYTES:
+        value = pending.pop()
+        total += sys.getsizeof(value)
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return total
 
 
 # LLM: 原nofollow入口只读打开真实根，权限/链接/类型错误不伪装成缺失；FD用完立即关闭。
@@ -254,7 +273,7 @@ def _directory_record_names(root: Path):
 # LLM: 目录级错误不得归属隔离；锁内移除失效投影，异常仅保留类型/errno，不保存正文或写磁盘。
 # 函数用途: 丢弃此目录旧缓存并报告超限、换代或明确权限拒绝。
 def _directory_projection_error(root, key, code, *, failure: OSError | None = None):
-    with _VIEW_CACHE_LOCK:
+    with _DIRECTORY_CACHE_LOCK:
         _DIRECTORY_CACHE.pop(key, None)
     return (_SessionSnapshot(str(root), error=type(failure).__name__ if failure is not None else code,
                              error_code=code, error_errno=failure.errno if failure is not None else None),)
@@ -294,7 +313,7 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         return ()
     now = time.monotonic()
     key = (str(home.resolve()), str(root.resolve()))
-    entry = _lookup_view_cache(_DIRECTORY_CACHE, key)
+    entry = _lookup_directory_cache(key)
     expired = entry is not None and not 0 <= now - entry.cached_at < _CACHE_RECHECK_SECONDS
     if entry is not None and entry.dir_stat_key == before and not expired:
         names = entry.record_names
@@ -302,10 +321,7 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         names = _directory_record_names(root)
         if names is None:
             return _directory_projection_error(root, key, "DIRECTORY_RECORD_LIMIT_EXCEEDED")
-    # 保留同一批静态引用，目录条目多于全局文件缓存时也只逐文件复核，不重新解析全部正文。
-    previous = {snapshot.session_id: snapshot for snapshot in entry.snapshots} if entry is not None else {}
-    snapshots = tuple(_file_snapshot(root, name[:-5], home, force_read=expired,
-                                    cached_snapshot=previous.get(name[:-5])) for name in names)
+    snapshots = tuple(_file_snapshot(root, name[:-5], home, force_read=expired) for name in names)
     after = _directory_stat_key(root)
     if after != before:
         oversized = _directory_record_names(root) is None
@@ -313,9 +329,7 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         return _directory_projection_error(root, key, code)
     observed_at = entry.cached_at if entry is not None and not expired else now
     verified_at = min(observed_at, min((item.verified_at for item in snapshots), default=observed_at))
-    _store_view_cache(_DIRECTORY_CACHE, key, snapshots, verified_at,
-                      cache_capacity.owners_scaled(_PROCESS_VIEW_DIR_CACHE_MAX_ENTRIES),
-                      dir_stat_key=before, record_names=names)
+    _store_directory_cache(key, verified_at, before, names)
     return snapshots
 
 
@@ -330,18 +344,18 @@ def _file_stat_key(path: Path) -> tuple[int, ...]:
 
 # LLM: 仅复用同代可信文件；owner专用异常保留结构化code及原归属，普通错误不误标权限，不缓存动态探活。
 # 函数用途: 读取真实记录并保留owner拒绝分类，让缓存和实时列表具有相同错误语义。
-def _file_snapshot(root: Path, session_id: str, home: Path, *, force_read: bool = False,
-                   cached_snapshot: _SessionSnapshot | None = None) -> _SessionSnapshot:
+def _file_snapshot(root: Path, session_id: str, home: Path, *,
+                   force_read: bool = False) -> _SessionSnapshot:
     path, now = root / f"{session_id}.json", time.monotonic()
+    # 归属校验使用原路径拼写，文件校验结果不可跨路径别名复用。
+    key = "\0".join((str(home), str(root), session_id))
     payload, before, trusted = None, None, False
     try:
         before = _file_stat_key(path)
         trusted = cache_entry_trustworthy(before[2])
-        key = (str(home), str(root), session_id, *before)
-        entry = _lookup_view_cache(_FILE_CACHE, key)
-        candidate = entry.snapshots[0] if entry is not None else cached_snapshot
-        if (trusted and not force_read and candidate is not None and candidate.cacheable
-                and candidate.stat_key == before and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS):
+        candidate = _FILE_CACHE.get(key) if trusted and not force_read else None
+        if (candidate is not None and candidate.stat_key == before
+                and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS):
             if _file_stat_key(path) == before:
                 return candidate
         raw = _read_session_payload(root, session_id)
@@ -360,9 +374,8 @@ def _file_snapshot(root: Path, session_id: str, home: Path, *, force_read: bool 
     if snapshot.error:
         snapshot = replace(snapshot, mtime_ns=after[2] if after else 0)
     if trusted and after == before:
-        snapshot = replace(snapshot, cacheable=True, stat_key=before)
-    if snapshot.cacheable:
-        _store_view_cache(_FILE_CACHE, key, (snapshot,), now, cache_capacity.owners_scaled(_FILE_CACHE_MAX_ENTRIES))
+        snapshot = replace(snapshot, stat_key=before)
+        _FILE_CACHE.put(key, snapshot, _snapshot_size(key, snapshot))
     return snapshot
 
 

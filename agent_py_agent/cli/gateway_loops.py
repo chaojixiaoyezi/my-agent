@@ -826,7 +826,7 @@ class _GatewayViewMaintenance:
         self._active_cycle = 0
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
-        self._view_marks: dict[str, tuple] = {}
+        self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
         self._owner_wake = threading.Event()
 
     # LLM: S4-5c：只登记本进程定位投影发布失败的唤醒（成功发布是写穿的，不需要维护）；注销函数可重复调用。
@@ -971,10 +971,12 @@ class _GatewayViewMaintenance:
                                          stop_requested=stop_event.is_set)
         marks = tuple((result.get("coverage"), result.get("generation"), result.get("publication_position"))
                       if isinstance(result, dict) else None for result in results)
-        previous = self._view_marks.get(owner)
-        if len(self._view_marks) >= _GATEWAY_VIEW_MARKS_MAX_COUNT and previous is None:
-            self._view_marks.clear()
-        self._view_marks[owner] = marks
+        # 标记属于实际库根。同名 owner 仍各自取证，超容量时只淘汰最久未访问的库。
+        root = store.storage.root
+        previous = self._view_marks.pop(root, None)
+        self._view_marks[root] = marks
+        if len(self._view_marks) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+            self._view_marks.popitem(last=False)
         return (bool(marks) and not stop_event.is_set() and previous == marks
                 and all(mark is not None and mark[0] == "complete" for mark in marks))
 

@@ -77,7 +77,7 @@ def test_scan_transient_boundary_recovers(tmp_path, monkeypatch, failure, failur
 @pytest.mark.parametrize("failure", _TRANSIENT_FAILURES)
 def test_scan_transient_exhaustion_returns_directory_changed(tmp_path, monkeypatch, failure):
     key = (str(tmp_path.resolve()), str(tmp_path.resolve()))
-    bg._DIRECTORY_CACHE[key] = bg._ViewCacheEntry((), 0.0)
+    bg._store_directory_cache(key, 0.0, (), ())
     result, _stable, calls, delays = scan_fixture(tmp_path, monkeypatch, failure, 100)
     assert result is not None and len(result) == 1
     assert result[0].error_code == "DIRECTORY_CHANGED_DURING_READ"
@@ -93,7 +93,7 @@ def test_scan_transient_exhaustion_returns_directory_changed(tmp_path, monkeypat
 ])
 def test_scan_permission_is_immediate_structured_failure(tmp_path, monkeypatch, failure):
     key = (str(tmp_path.resolve()), str(tmp_path.resolve()))
-    bg._DIRECTORY_CACHE[key] = bg._ViewCacheEntry((), 0.0)
+    bg._store_directory_cache(key, 0.0, (), ())
     result, _stable, calls, delays = scan_fixture(tmp_path, monkeypatch, failure, 100)
     assert result is not None and result[0].error_code == "PERMISSION_DENIED"
     assert result[0].error == type(failure).__name__
