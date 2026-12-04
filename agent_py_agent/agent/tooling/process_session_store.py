@@ -17,12 +17,12 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from ..common.bounded_walk import directory_page
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cancellation import raise_if_cancelled
 from ..common.directory_lock import locked_private_directory
@@ -86,6 +86,9 @@ PROCESS_SESSION_PAGE_MAX = 100
 _PROCESS_SESSION_RECORD_MAX_BYTES = 1024 * 1024
 # 进程会话列表迁移一次扫描最多可检查的记录数。
 _PROCESS_LIST_MIGRATION_MAX_ENTRIES = 2048
+# 维护片按小批发表，最后一条读盘跨过切片截止时仍可尝试一次短提交。
+_PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES = 16
+_PROCESS_LIST_COMMIT_GRACE_SECONDS = 0.01
 
 
 def _process_list_stamp(root: Path) -> str:
@@ -116,6 +119,16 @@ class _ProcessListBuild:
     cursor: str
     after: str
     discovered: bool
+
+    @property
+    def discovery_entries(self) -> int | None:
+        # 旧构建的 cursor 保存的是目录 cookie，只有新构建才有完整物理条数。
+        try:
+            cursor = json.loads(self.cursor)
+        except (TypeError, ValueError):
+            return None
+        entries = cursor.get("entries") if isinstance(cursor, dict) else None
+        return entries if type(entries) is int and entries >= 0 else None
 
     @classmethod
     def read(cls, db: sqlite3.Connection) -> _ProcessListBuild:
@@ -760,8 +773,9 @@ class ProcessSessionTransaction:
             except FileNotFoundError:
                 return bool(self.list_changes)
             with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
-                if _ProcessListBuild.read(db).stamp != before:
-                    return False
+                state = _ProcessListBuild.read(db)
+                if state.stamp != before:
+                    return bool(self.list_changes)
                 for session_id, record in self.list_changes.items():
                     # 只有已经发现、仍待读正文的名称，才可能被锁外旧读覆盖。
                     db.execute("""
@@ -775,6 +789,11 @@ class ProcessSessionTransaction:
                     else:
                         db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row)
                 db.execute("UPDATE build SET stamp=?", (stamp,))
+                entries = state.discovery_entries
+                return bool(self.list_changes) and (
+                    entries is None or entries <= _PROCESS_LIST_MIGRATION_MAX_ENTRIES
+                    or any(record is None for record in self.list_changes.values())
+                )
         except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
             # 摘要延迟只影响覆盖，不能把正文提交后失败解释为重派许可。
             _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
@@ -979,35 +998,40 @@ class ProcessSessionStore:
         workspace_only = (changed and self.root.name == "process_sessions"
                           and self.root == process_session_store_root(self.root.parent.parent))
         if seed or (workspace_only and not self.list_projection_current()):
-            # 保留小目录首次写入就能列表的合同。大目录只准首次探测一页，后续由维护车道推进。
             deadline = time.monotonic() + _PROCESS_SESSION_SCAN_BASE_MS / 1000
             caller_deadline = _PROCESS_COMPLETION_DEADLINE.get()
             if caller_deadline is not None:
                 deadline = min(deadline, caller_deadline)
             try:
-                # 无 owner 维护车道的历史工作区仍由原写口触发；各阶段分别保留旧扫描上限。
-                max_entries = 2 * _PROCESS_LIST_MIGRATION_MAX_ENTRIES + 1 if workspace_only else PROCESS_SESSION_PAGE_MAX
-                self.maintain_list_projection(max_entries=max_entries, deadline=deadline,
-                                              wait_check=wait_check, seed_only=not workspace_only)
+                self.maintain_list_projection(
+                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, deadline=deadline,
+                    max_bytes=_PROCESS_LIST_MIGRATION_MAX_ENTRIES * _PROCESS_SESSION_RECORD_MAX_BYTES,
+                    wait_check=wait_check, inline="workspace" if workspace_only else "managed",
+                )
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
                 _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
 
     def maintain_list_projection(
         self, *, max_entries: int, deadline: float, wait_check: Callable[[], None] | None = None,
         max_bytes: int = DEFAULT_RETENTION_SCAN_SLICE_BYTES, consumed_bytes: int = 0,
-        run_write: Callable | None = None, seed_only: bool = False,
+        run_write: Callable | None = None, projection_only: bool = False,
+        inline: Literal["workspace", "managed"] | None = None,
     ) -> tuple[Literal["complete", "pending", "blocked", "deferred"], int, int]:
-        """推一片持久化构建游标，锁外枚举名称与读取正文。"""
-        def check():
-            if wait_check is not None:
-                wait_check()
-            if time.monotonic() >= deadline:
-                raise BlockingIOError("process list build deadline")
+        """在一轮互斥内固定名称全集；正文分批锁外读、锁内核验发表。"""
+        def lock(until=deadline):
+            def check():
+                if wait_check is not None:
+                    wait_check()
+                if time.monotonic() >= until:
+                    raise BlockingIOError("process list build deadline")
 
-        def lock():
             return locked_private_directory(self.root, lock_name=".process-sessions.lock", wait_check=check)
 
-        remaining = max_entries
+        def commit_lock():
+            # 本片到期后不再启动新读；允许已读小批有一次短的代次校验与提交机会。
+            return lock(max(deadline, time.monotonic() + _PROCESS_LIST_COMMIT_GRACE_SECONDS))
+
+        remaining = min(max_entries, _PROCESS_LIST_MIGRATION_MAX_ENTRIES)
         visited = read_bytes = 0
         if remaining <= 0 or time.monotonic() >= deadline:
             return "deferred", visited, read_bytes
@@ -1017,67 +1041,61 @@ class ProcessSessionStore:
 
         def prepare():
             with lock():
-                before = _process_list_stamp(self.root)
-                recovered = recover_process_commit(self.root)
-                if recovered is not None:
-                    transaction = ProcessSessionTransaction(self.root)
-                    transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
-                    transaction.publish_list(before)
+                if projection_only:
+                    _raise_if_process_redo_pending(self.root)
+                else:
+                    before = _process_list_stamp(self.root)
+                    recovered = recover_process_commit(self.root)
+                    if recovered is not None:
+                        transaction = ProcessSessionTransaction(self.root)
+                        transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
+                        transaction.publish_list(before)
                 if self.list_projection_current():
-                    return True, None
-                return False, self._prepare_list_build(seed_only)
+                    return "complete", None, ()
+                build = self._prepare_list_build()
+                with closing(open_budgeted_sqlite(build, timeout=0)) as db:
+                    state = _ProcessListBuild.read(db)
+                    if not state.discovered:
+                        state = self._discover_list_names(db, state)
+                        entries = state.discovery_entries
+                        if inline == "managed" and entries is not None and entries > remaining:
+                            return "pending", None, ()
+                    elif inline == "managed":
+                        # 已发现的库可能已经增删过文件，按当前物理目录重新确认上限。
+                        with os.scandir(self.root) as entries:
+                            if next(islice(entries, remaining, None), None) is not None:
+                                return "pending", None, ()
+                    names = db.execute(
+                        "SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?", (remaining + 1,),
+                    ).fetchall()
+                return "pending", state, names
 
         try:
-            current, state = write(prepare)
-            if current or state is None:
-                return ("complete" if current else "deferred"), visited, read_bytes
-            if not state.discovered:
-                names, resume, complete = directory_page(
-                    self.root, (), json.loads(state.cursor), min(remaining, _PROCESS_LIST_MIGRATION_MAX_ENTRIES + 1),
-                    require_dir_fd=False,
-                )
-                visited = resume.get("last_scanned", 0)
-                remaining -= visited
-                candidates = [(name, state.discovery_stamp) for name in names
-                              if name.startswith("bg-") and name.endswith(".json")]
+            result, state, names = write(prepare)
+            if state is None:
+                return result, visited, read_bytes
+            if not names:
+                return write(lambda: self._finish_list_build(lock, state, 0, [])), visited, read_bytes
 
-                def save_names():
-                    with lock():
-                        with closing(open_budgeted_sqlite(_checked_list_build(self.root), timeout=0)) as db, db:
-                            if (_ProcessListBuild.read(db) != state
-                                    or _process_list_stamp(self.root) != state.discovery_stamp):
-                                return False
-                            db.executemany("INSERT OR REPLACE INTO names VALUES (?,?)", candidates)
-                            db.execute("UPDATE build SET cursor=?, discovered=?", (json.dumps(resume), complete))
-                            return True
-
-                if not write(save_names):
-                    return "deferred", visited, read_bytes
-                if not complete and not visited:
-                    return "deferred", visited, read_bytes
-                if not complete or remaining <= 0 or time.monotonic() >= deadline:
-                    return "pending", visited, read_bytes
-            remaining = min(remaining, _PROCESS_LIST_MIGRATION_MAX_ENTRIES)
-            with lock():
-                with closing(open_budgeted_sqlite(_checked_list_build(self.root), timeout=0)) as db:
-                    state = _ProcessListBuild.read(db)
-                    if not state.discovered or state.stamp != _process_list_stamp(self.root):
-                        return "deferred", visited, read_bytes
-                    names = db.execute("""
-                        SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?
-                    """, (remaining + 1,)).fetchall()
-            indexed = []
-            for name, discovery_stamp in names[:remaining]:
-                # 留出时间持久化本片前缀，避免每片都耗完预算后丢弃已做的工作。
-                if indexed and time.monotonic() >= deadline - 0.01:
-                    break
-                # 只读来自完整发现轮的名称；过期名称按相同预算退场。
-                row = None
-                valid = True
-                if discovery_stamp == state.discovery_stamp:
+            batch_size = PROCESS_SESSION_PAGE_MAX if inline else _PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES
+            limit = min(remaining, len(names))
+            result = "deferred"
+            for offset in range(0, limit, batch_size):
+                indexed = []
+                for name, discovery_stamp in names[offset:min(offset + batch_size, limit)]:
+                    if time.monotonic() >= deadline:
+                        break
+                    if discovery_stamp != state.discovery_stamp:
+                        # 升级前的旧构建可能留有已经失效的名称。
+                        indexed.append((name, None, True))
+                        continue
+                    row = None
+                    valid = True
                     try:
                         session_id = validate_session_id(name[:-len(".json")])
                         available = max_bytes - consumed_bytes - read_bytes
+                        if available <= 0:
+                            break
                         raw = read_bytes_beneath(
                             self.root, (name,), max_bytes=min(available, _PROCESS_SESSION_RECORD_MAX_BYTES),
                         )
@@ -1090,42 +1108,64 @@ class ProcessSessionStore:
                         valid = False
                     except (OSError, ValueError, TypeError, RecursionError):
                         valid = False
-                indexed.append((name, row, valid))
-                if not valid:
+                    indexed.append((name, row, valid))
+                    if not valid:
+                        break
+                if not indexed:
                     break
-            result = write(lambda: self._finish_list_build(lock, state, len(names), indexed))
-            return result, visited + len(indexed), read_bytes
+                visited += len(indexed)
+                result = write(lambda: self._finish_list_build(commit_lock, state, len(names) - offset, indexed))
+                if result != "pending" or len(indexed) != min(batch_size, limit - offset):
+                    break
+                state = replace(state, after=indexed[-1][0])
+            return result, visited, read_bytes
         except (BlockingIOError, FileNotFoundError, ProcessSessionRedoPending):
             # 竞争者可能已完成换代；截止或目录消失均无需另开事务。
             return ("complete" if self.list_projection_current() else "deferred"), visited, read_bytes
 
-    def _prepare_list_build(self, seed_only: bool) -> _ProcessListBuild | None:
+    def _discover_list_names(self, db: sqlite3.Connection, state: _ProcessListBuild) -> _ProcessListBuild:
+        """一次持锁枚举名称并提交完整清单，目录项不跨进程重放。"""
+        count = 0
+        stamp = _process_list_stamp(self.root)
+
+        def candidates(entries):
+            nonlocal count
+            for entry in entries:
+                count += 1
+                if entry.name.startswith("bg-") and entry.name.endswith(".json"):
+                    yield entry.name, stamp
+
+        with db:
+            # 丢弃旧版本未完成轮次留下的候选，所有正文由完整清单重新核验。
+            db.execute("DELETE FROM names")
+            db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM mutations")
+            with os.scandir(self.root) as entries:
+                db.executemany("INSERT INTO names VALUES (?,?)", candidates(entries))
+            if _process_list_stamp(self.root) != stamp:
+                raise BlockingIOError("process list discovery directory changed")
+            cursor = json.dumps({"entries": count})
+            db.execute("UPDATE build SET stamp=?, discovery_stamp=?, cursor=?, after_name='', discovered=1",
+                       (stamp, stamp, cursor))
+        return replace(state, stamp=stamp, discovery_stamp=stamp, cursor=cursor, after="", discovered=True)
+
+    def _prepare_list_build(self) -> Path:
         try:
             build = _checked_list_build(self.root)
         except FileNotFoundError:
-            build = _new_list_build(self.root)
-        else:
-            if seed_only:
-                return None
-            stamp = _process_list_stamp(self.root)
-            try:
-                with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
-                    state = _ProcessListBuild.read(db)
-                    if state.stamp == stamp:
-                        if not state.discovered and state.discovery_stamp != stamp:
-                            # 目录 cookie 只证明一次未发生目录变化的发现轮。
-                            db.execute("UPDATE build SET discovery_stamp=?, cursor='{}'", (stamp,))
-                            state = _ProcessListBuild.read(db)
-                        return state
-            except sqlite3.OperationalError as exc:
-                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
-                    raise
-            except (sqlite3.DatabaseError, TypeError):
-                pass
-            build.unlink()
-            build = _new_list_build(self.root)
-        with closing(open_budgeted_sqlite(build, timeout=0)) as db:
-            return _ProcessListBuild.read(db)
+            return _new_list_build(self.root)
+        stamp = _process_list_stamp(self.root)
+        try:
+            with closing(open_budgeted_sqlite(build, timeout=0)) as db:
+                if _ProcessListBuild.read(db).stamp == stamp:
+                    return build
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                raise
+        except (sqlite3.DatabaseError, TypeError):
+            pass
+        build.unlink()
+        return _new_list_build(self.root)
 
     def _finish_list_build(self, lock, state, count, indexed) -> Literal["complete", "pending", "blocked", "deferred"]:
         with lock():

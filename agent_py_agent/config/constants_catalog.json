@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1976,
+  "count": 1978,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13234,6 +13234,22 @@
       "unit": "天",
       "category": "其它",
       "description": "台账信息使用的默认保留天数，与维护通道 BACKGROUND_JOB_LOG_RETENTION_DAYS 保持一致。"
+    },
+    {
+      "name": "_PROCESS_LIST_COMMIT_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 0.01,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES",
+      "file": "agent_py_agent/agent/tooling/process_session_store.py",
+      "value": 16,
+      "unit": "条",
+      "category": "其它",
+      "description": "维护片按小批发表，最后一条读盘跨过切片截止时仍可尝试一次短提交。"
     },
     {
       "name": "_PROCESS_LIST_MIGRATION_MAX_ENTRIES",
