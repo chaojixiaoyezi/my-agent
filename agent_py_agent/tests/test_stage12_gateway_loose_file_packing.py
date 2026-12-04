@@ -592,3 +592,108 @@ def test_native_terminal_segment_cohort_retirement_at_366_days(paths):
     for path, original in expected.items():
         assert not path.exists()
         assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == original
+
+
+@pytest.mark.parametrize("failure", ("packed_frame", "legacy_frame", "busy_read"))
+def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, failure, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import owner_retention
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    def inspect(sql, args=()):
+        with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
+            return db.execute(sql, args).fetchone()
+
+    def scan_state():
+        return json.loads(inspect("SELECT state FROM scan WHERE id=1")[0])
+
+    def sweep_page():
+        return compact_legacy_gateway_terminal_slice(paths, now=aged, unlink_grace_seconds=0, max_ms=900)
+
+    def flip_byte(file, offset, length):
+        with file.open("r+b") as out:
+            out.seek(offset)
+            offset += out.read(length).index(b'"body":"') + len(b'"body":"')
+            out.seek(offset)
+            original = out.read(1)
+            out.seek(offset)
+            out.write(b"A" if original != b"A" else b"B")
+        return file, offset, original
+
+    # 两个请求在同一宿主、同一回放批；坏项排在健康项前。
+    bad, good = "a-replay-bad", "b-replay-healthy"
+    for key, success in ((bad, False), (good, True)):
+        _finish(paths, key, new=False, success=success, sealed_stream=True)
+        folder = paths.done if success else paths.failed
+        (folder / f"{key}.chunks.jsonl").write_bytes(
+            (json.dumps({"event": "delta", "text": key}) + "\n").encode()
+        )
+    assert _sweep(paths, _NOW, 0) == dict(packed=6, unlinked=6)
+    hot = {bad: paths.failed / f"{bad}.chunks.jsonl", good: paths.done / f"{good}.chunks.jsonl"}
+    relative = {key: source.relative_to(paths.root).as_posix() for key, source in hot.items()}
+    original = {key: source.read_bytes() for key, source in hot.items()}
+
+    aged = _NOW + 366 * 86400
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        initial = sweep_page()
+        assert not initial["errors"] and initial["cohort_replay_published"] == 0, initial
+        assert set(scan_state()["replay_pending"]) == {bad, good}
+
+        fault = None
+        with monkeypatch.context() as patch:
+            if failure == "packed_frame":
+                directory, name = relative[bad].rsplit("/", 1)
+                segment, offset, length, *_ = inspect(segments._ROW, (directory, name))
+                fault = flip_byte(paths.receipt_archive / "segments" / segment, offset, length)
+            elif failure == "legacy_frame":
+                owner_retention._publish_packed_chunk_replay_slice(
+                    paths, [(bad, [(relative[bad], original[bad])])], now=aged,
+                    rebuild_budget=(32, owner_retention._RECEIPT_MAX_SEGMENT_BYTES, None),
+                )
+                segment, offset, length, _ = owner_retention._sealed_receipt_row(paths, relative[bad])
+                fault = flip_byte(paths.root.joinpath(*owner_retention._receipt_segment_parts(segment)), offset, length)
+            else:
+                read_row = segments._read_row
+
+                def busy_on_one_request(paths, row, relpath, **kwargs):
+                    if relpath == relative[bad]:
+                        raise BlockingIOError("故障注入：仅该请求的段帧暂时不可读")
+                    return read_row(paths, row, relpath, **kwargs)
+
+                patch.setattr(segments, "_read_row", busy_on_one_request)
+
+            partial = sweep_page()
+            state = scan_state()
+            assert partial["cohort_replay_published"] == 1, partial
+            assert not hot[good].exists()
+            assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[good], deadline=None) == original[good]
+            assert hot[bad].read_bytes() == original[bad]
+            assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) == (1,)
+            if failure == "busy_read":
+                assert partial["errors"] == []
+                assert state["replay_pending"] == {bad: {relative[bad]: 2 * len(original[bad]) + 512}}
+            else:
+                assert state["replay_pending"] == {}
+                (error,) = partial["errors"]
+                assert error["request_id"] == bad
+                assert error["error_code"] == "GATEWAY_COHORT_REPLAY_ISOLATED"
+                assert error["stage"] == ("read_packed_stream" if failure == "packed_frame" else "publish_sealed_replay")
+                assert error["effect_outcome"] == "hot_stream_retained"
+
+        if fault is not None:
+            file, offset, byte = fault
+            with file.open("r+b") as out:
+                out.seek(offset)
+                out.write(byte)
+        repaired = list(_pages(paths, aged, grace=0))
+        assert all(not page["errors"] for page in repaired), repaired
+        if failure != "legacy_frame":
+            assert sum(page["cohort_replay_published"] for page in repaired) == 1
+        assert not hot[bad].exists()
+        assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[bad], deadline=None) == original[bad]
+        assert scan_state()["replay_pending"] == {}
+        assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) is None

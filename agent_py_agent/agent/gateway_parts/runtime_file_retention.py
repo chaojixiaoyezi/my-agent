@@ -25,6 +25,7 @@ from ..common.json_io import (
     locked_rooted_json_path,
     serialize_private_json_no_newline,
 )
+from ..common.log_redaction import redact_sensitive_value
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
     open_directory_beneath,
@@ -1335,7 +1336,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                     cost = 2 * len(snapshot.content) + 512  # 含 base64 与回执头的保守上界。
                     if (replay["bytes"] + cost <= _RECEIPT_MAX_SEGMENT_BYTES
                             and relative not in replay["pending"].get(request_id, ())):
-                        replay["pending"].setdefault(request_id, []).append(relative)
+                        replay["pending"].setdefault(request_id, {})[relative] = cost
                         replay["bytes"] += cost
                 with _legacy_unlink_permission([*primary_rows, *rows], unlink_guard) as allowed:
                     if not allowed:
@@ -1359,24 +1360,100 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
             db.execute("DELETE FROM terminal_cohort WHERE name=?", (name,))
 
 
-def _publish_cohort_replay(paths, db, pending, *, now, max_entries, deadline):
-    from .owner_retention import _RECEIPT_MAX_SEGMENT_BYTES, _publish_packed_chunk_replay_slice
+def _cohort_replay_transient(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(exc, (BlockingIOError, TimeoutError)) or (
+        type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    )
 
+
+def _isolate_cohort_replay(pending, isolated, result, request_id, stage, exc, relative=None):
+    pending.pop(request_id)
+    isolated.add(request_id)
+    # 异常说明保留协议原因。系统异常的路径不进入维护结果。
+    detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+    result["errors"].append({
+        "path": relative or "archive/receipts-index.sqlite3",
+        "request_id": request_id,
+        "stage": stage,
+        "error_code": "GATEWAY_COHORT_REPLAY_ISOLATED",
+        "reason": str(redact_sensitive_value(detail or type(exc).__name__))[:240],
+        "error_type": type(exc).__name__,
+        "effect_outcome": "hot_stream_retained",
+        "next_action": "修复对应段帧或旧回执定位记录，后续维护会重新验证并尝试发布。",
+    })
+
+
+def _publish_cohort_replay(paths, db, pending, ready, isolated, result, *, now, max_entries, deadline):
+    from .owner_retention import (
+        _RECEIPT_MAX_FILE_BYTES,
+        _RECEIPT_MAX_SEGMENT_BYTES,
+        _publish_packed_chunk_replay_slice,
+    )
+
+    errors = (ValueError, OSError, sqlite3.Error, DataCorruptionError)
     bundles = []
-    for request_id, relatives in pending.items():
-        members = []
-        for relative in relatives:
-            check_io_deadline(deadline)
-            directory, name = relative.rsplit("/", 1)
-            if directory not in _COHORT_STREAMS or name != f"{request_id}.chunks.jsonl":
-                raise DataCorruptionError("gateway_legacy_replay_pending_key_invalid")
-            row = db.execute(_ROW, (directory, name)).fetchone()
-            if row is None:
-                raise DataCorruptionError("gateway_legacy_replay_pending_record_missing")
-            members.append((relative, _read_row(paths, row, relative)))
+    for request_id, relatives in list(pending.items()):
+        if time.monotonic() >= deadline:
+            break
+        relative = None
+        try:
+            if not isinstance(relatives, dict) or not 0 < len(relatives) <= len(_COHORT_STREAMS):
+                raise DataCorruptionError("gateway_legacy_replay_pending_members_invalid")
+            members = []
+            for candidate in relatives:
+                check_io_deadline(deadline)
+                directory, _, name = candidate.rpartition("/")
+                if (directory not in _COHORT_STREAMS or name != f"{request_id}.chunks.jsonl"
+                        or not is_gateway_terminal_segment_key(directory, name)):
+                    raise DataCorruptionError("gateway_legacy_replay_pending_key_invalid")
+                relative = candidate
+                row = db.execute(_ROW, (directory, name)).fetchone()
+                if row is None:
+                    raise DataCorruptionError("gateway_legacy_replay_pending_record_missing")
+                if type(row[2]) is not int or not 0 < row[2] <= 2 * _RECEIPT_MAX_FILE_BYTES:
+                    raise DataCorruptionError("gateway_legacy_replay_pending_frame_size_invalid")
+                raw = _read_row(paths, row, relative)
+                if len(raw) > _RECEIPT_MAX_FILE_BYTES:
+                    raise DataCorruptionError("gateway_legacy_replay_pending_body_size_invalid")
+                members.append((relative, raw))
+                relatives[relative] = 2 * len(raw) + 512
+        except errors as exc:
+            if not _cohort_replay_transient(exc):
+                _isolate_cohort_replay(pending, isolated, result, request_id, "read_packed_stream", exc, relative)
+            continue
         bundles.append((request_id, members))
-    return _publish_packed_chunk_replay_slice(paths, bundles, now=now,
-                                              rebuild_budget=(max_entries, _RECEIPT_MAX_SEGMENT_BYTES, deadline))
+    if not bundles:
+        return
+
+    def publish(batch):
+        check_io_deadline(deadline)
+        published, verified = _publish_packed_chunk_replay_slice(
+            paths, batch, now=now, rebuild_budget=(max_entries, _RECEIPT_MAX_SEGMENT_BYTES, deadline),
+        )
+        result["cohort_replay_published"] += published
+        for request_id in verified:
+            ready.append(request_id)
+            del pending[request_id]
+
+    try:
+        publish(bundles)
+    except errors as exc:
+        if _cohort_replay_transient(exc):
+            return
+        if len(bundles) == 1:
+            _isolate_cohort_replay(pending, isolated, result, bundles[0][0], "publish_sealed_replay", exc)
+            return
+        # 批发布遇到一条坏旧回执时，最多按当前有界批次逐请求重试一次。
+        for bundle in bundles:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                publish([bundle])
+            except errors as item_error:
+                if not _cohort_replay_transient(item_error):
+                    _isolate_cohort_replay(pending, isolated, result, bundle[0], "publish_sealed_replay", item_error)
+
 
 
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
@@ -1417,31 +1494,37 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
             seed_after = state.get("seed_after", "")
             before = timestamp - _COHORT_RETENTION_SECONDS
             from .io import gateway_lock_writers_drained
+            from .owner_retention import _RECEIPT_MAX_FILE_BYTES
 
-            replay = {"pending": state.get("replay_pending", {}), "bytes": 0}
+            replay_pending = state.get("replay_pending", {})
             replay_time = state.get("replay_time", timestamp)
             replay_ready = state.get("replay_ready", [])
+            replay_isolated = set()
+            # 旧游标只有路径。验读前用合法单流上界记账，成功验读后以真实正文计算。
+            max_replay_cost = 2 * _RECEIPT_MAX_FILE_BYTES + 512
+            for request_id, relatives in list(replay_pending.items()):
+                if isinstance(relatives, list) and all(isinstance(relative, str) for relative in relatives):
+                    relatives = dict.fromkeys(relatives, max_replay_cost)
+                    replay_pending[request_id] = relatives
+                if not isinstance(relatives, dict) or any(
+                    type(cost) is not int or not 0 < cost <= max_replay_cost for cost in relatives.values()
+                ):
+                    _isolate_cohort_replay(replay_pending, replay_isolated, result, request_id, "read_pending_cursor",
+                                           DataCorruptionError("gateway_legacy_replay_pending_cost_invalid"))
             writers_drained = gateway_lock_writers_drained(paths)
-            if replay["pending"] and writers_drained:
-                try:
-                    result["cohort_replay_published"] = _publish_cohort_replay(
-                        paths, db, replay["pending"], now=replay_time, max_entries=max_entries, deadline=deadline,
-                    )
-                    replay_ready.extend(replay["pending"])
-                    replay["pending"] = {}
-                    replay_time = timestamp
-                except (ValueError, OSError, sqlite3.Error, DataCorruptionError) as exc:
-                    if not isinstance(exc, (BlockingIOError, TimeoutError)):
-                        result["errors"].append({"path": "archive/receipts-index.sqlite3", "reason": str(exc),
-                                                 "error_type": type(exc).__name__})
-            if replay["pending"]:
-                # 既有批次必须保持原边界，直到原回执写口完成重放。
-                from .owner_retention import _RECEIPT_MAX_SEGMENT_BYTES
-
-                replay["bytes"] = _RECEIPT_MAX_SEGMENT_BYTES
+            if replay_pending and writers_drained:
+                _publish_cohort_replay(paths, db, replay_pending, replay_ready, replay_isolated, result,
+                                       now=replay_time, max_entries=max_entries, deadline=deadline)
+            if not replay_pending:
+                replay_time = timestamp
+            replay = {"pending": replay_pending, "bytes": sum(
+                sum(costs.values()) for costs in replay_pending.values()
+            )}
 
             def retire_cohort(name, stream_only):
                 result["scanned_entries"] += 1
+                if stream_only and name[:-5] in replay_isolated:
+                    return True
                 try:
                     _key("requests/terminal", name)
                     with try_gateway_turn_transition(paths, name[:-5]) as acquired:

@@ -1912,22 +1912,33 @@ def _publish_packed_chunk_replay_slice(paths, bundles, *, now, rebuild_budget):
         locator = None
         if os.path.lexists(anchor.parent / 'receipts-manifest.json'):
             locator = held.enter_context(closing(_receipt_index(paths, writable=True, rebuild_budget=rebuild_budget)))
-        pending = []
+        pending, missing_by_request, verified = [], {}, []
         for request_id, members in bundles:
             missing = []
             for relative, raw in members:
                 check_io_deadline(deadline)
+                if len(raw) > _RECEIPT_MAX_FILE_BYTES:
+                    raise ValueError('gateway_legacy_chunk_replay_body_exceeds_1203_limit')
                 row = _receipt_locator_row(locator, relative) if locator is not None else None
                 sealed = _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
                 if sealed is None:
                     missing.append((relative, raw))
+                elif sealed != raw:
+                    raise DataCorruptionError('gateway_legacy_chunk_replay_conflict')
             if missing:
                 pending.append((request_id, missing))
+                missing_by_request[request_id] = {relative for relative, _ in missing}
+            else:
+                verified.append(request_id)
         if not pending:
-            return 0
+            return 0, verified
         check_io_deadline(deadline)
         published = _publish_receipt_segment(paths, pending, partition_time=now, rebuild_budget=rebuild_budget)
-        return len(published[3])
+        # 启动恢复可能只补完磁盘上已存在的上一批。仅返回所有成员均有定位证明的请求。
+        published_paths = {row[0] for row in published[3]}
+        verified.extend(request_id for request_id, missing in missing_by_request.items()
+                        if missing <= published_paths)
+        return len(published[3]), verified
 
 
 def _receipt_archive_generation(paths):
