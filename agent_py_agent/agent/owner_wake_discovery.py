@@ -1010,54 +1010,111 @@ def _retirement_unstarted_root(conn, agents, created_at, now):
             and _orphan_created_has_no_execution(conn, agent))
 
 
-def _runtime_task_retirement_debt(home, conn, read, generation):
-    """按页核验旧任务终态树及未启动单根。检查点只复用同一库代次。"""
-    key = (threading.get_ident(), str(home))
-    now = time.time()
-    with _RETIREMENT_RUNTIME_PAGES_LOCK:
-        progress = _RETIREMENT_RUNTIME_PAGES.get(key)
-    if progress is None or progress[0] != generation or progress[1] > now:
-        progress = (generation, now, None, False)
-    _, checked_at, cursor, complete = progress
-    if complete:
+@dataclass
+class _RetirementRuntimeProgress:
+    generation: tuple
+    checked_at: float
+    run_cursor: tuple[str, str, int] | None = None
+    runs_complete: bool = False
+    task_cursor: tuple[float, str] | None = None
+    tasks_complete: bool = False
+
+
+def _runtime_run_retirement_page(conn, read, cursor):
+    """先续同键的 rowid，再跳到下一索引键，避免大量重复键重扫前缀。"""
+    query = f"""SELECT run.run_id, run.task_run_id, run.rowid, run.status, task.closed_at
+                  FROM agent_runs run INDEXED BY idx_agent_runs_current_run
+                  LEFT JOIN task_runs task ON task.task_run_id=run.task_run_id
+                 WHERE {_RUN_OPEN.replace("status", "run.status")}"""
+    order = " ORDER BY run.run_id,run.task_run_id,run.rowid LIMIT ?"
+    limit = read.entries + 1
+    if cursor is None:
+        return conn.execute(query + order, (limit,)).fetchall()
+    run_id, task_run_id, rowid = cursor
+    same_key = conn.execute(
+        query + " AND run.run_id=? AND run.task_run_id=? AND run.rowid>?" + order,
+        (run_id, task_run_id, rowid, limit),
+    ).fetchall()
+    if len(same_key) < limit:
+        same_key.extend(conn.execute(
+            query + " AND run.run_id=? AND run.task_run_id>?" + order,
+            (run_id, task_run_id, limit - len(same_key)),
+        ).fetchall())
+    if len(same_key) < limit:
+        same_key.extend(conn.execute(
+            query + " AND run.run_id>?" + order,
+            (run_id, limit - len(same_key)),
+        ).fetchall())
+    return same_key
+
+
+def _runtime_unanchored_run_debt(conn, read, progress):
+    for run_id, task_run_id, rowid, status, closed_at in _runtime_run_retirement_page(conn, read, progress.run_cursor):
+        if read.entries <= 0 or time.monotonic() >= read.deadline:
+            return True
+        read.entries -= 1
+        if (type(run_id) is not str or type(task_run_id) is not str
+                or (status in ("", "created") and closed_at != 0)):
+            return True
+        progress.run_cursor = (run_id, task_run_id, rowid)
+    progress.runs_complete = True
+    return False
+
+
+def _runtime_task_retirement_debt(conn, read, progress, now):
+    """按页核验旧任务终态树及未启动单根。"""
+    if progress.tasks_complete:
         return False
+    cursor = progress.task_cursor
     after = " AND (created_at,task_run_id)>(?,?)" if cursor is not None else ""
     rows = conn.execute(
         "SELECT created_at, task_run_id FROM task_runs INDEXED BY idx_task_runs_open_page "
         f"WHERE closed_at=0{after} ORDER BY created_at,task_run_id LIMIT ?",
         (*(cursor or ()), read.entries + 1),
     ).fetchall()
+    for task in rows:
+        if read.entries <= 0 or time.monotonic() >= read.deadline:
+            break
+        created_at = task["created_at"]
+        if type(created_at) not in (float, int) or not math.isfinite(created_at) or created_at <= 0:
+            break
+        agents = conn.execute(
+            "SELECT ar.agent_run_id, ar.status, ar.status AS run_status, ar.current_attempt_id, "
+            "ar.current_attempt_generation, ar.parent_agent_run_id, ar.role, ar.created_at, "
+            "aa.status AS attempt_status, aa.agent_run_id AS attempt_run_id, aa.attempt_generation "
+            "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
+            "WHERE ar.task_run_id=? LIMIT ?",
+            (task["task_run_id"], read.entries + 1),
+        ).fetchall()
+        if len(agents) > read.entries:
+            break
+        read.entries -= max(1, len(agents))
+        if not (_retirement_runtime_tree_settled(conn, task["task_run_id"], agents)
+                or _retirement_unstarted_root(conn, agents, created_at, now)):
+            break
+        progress.task_cursor = (created_at, task["task_run_id"])
+    else:
+        progress.tasks_complete = True
+    return not progress.tasks_complete
+
+
+def _runtime_retirement_debt(home, conn, read, generation):
+    # 单个退役工位独占一个 owner 的续点。锁只保护有界 LRU，不跨 SQLite 读取。
+    key = (threading.get_ident(), str(home))
+    now = time.time()
+    with _RETIREMENT_RUNTIME_PAGES_LOCK:
+        progress = _RETIREMENT_RUNTIME_PAGES.pop(key, None)
+    if progress is None or progress.generation != generation or progress.checked_at > now:
+        progress = _RetirementRuntimeProgress(generation, now)
     try:
-        for task in rows:
-            if read.entries <= 0 or time.monotonic() >= read.deadline:
-                break
-            created_at = task["created_at"]
-            if type(created_at) not in (float, int) or not math.isfinite(created_at) or created_at <= 0:
-                break
-            agents = conn.execute(
-                "SELECT ar.agent_run_id, ar.status, ar.status AS run_status, ar.current_attempt_id, "
-                "ar.current_attempt_generation, ar.parent_agent_run_id, ar.role, ar.created_at, "
-                "aa.status AS attempt_status, aa.agent_run_id AS attempt_run_id, aa.attempt_generation "
-                "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
-                "WHERE ar.task_run_id=? LIMIT ?",
-                (task["task_run_id"], read.entries + 1),
-            ).fetchall()
-            if len(agents) > read.entries:
-                break
-            read.entries -= max(1, len(agents))
-            if not (_retirement_runtime_tree_settled(conn, task["task_run_id"], agents)
-                    or _retirement_unstarted_root(conn, agents, created_at, now)):
-                break
-            cursor = (created_at, task["task_run_id"])
-        else:
-            complete = True
+        if not progress.runs_complete and _runtime_unanchored_run_debt(conn, read, progress):
+            return True
+        return _runtime_task_retirement_debt(conn, read, progress, now)
     finally:
         with _RETIREMENT_RUNTIME_PAGES_LOCK:
-            _RETIREMENT_RUNTIME_PAGES[key] = (generation, checked_at, cursor, complete)
-            _RETIREMENT_RUNTIME_PAGES.move_to_end(key)
+            _RETIREMENT_RUNTIME_PAGES[key] = progress
             while len(_RETIREMENT_RUNTIME_PAGES) > _FACT_MAX_ENTRY_COUNT:
                 _RETIREMENT_RUNTIME_PAGES.popitem(last=False)
-    return not complete
 
 
 def _runtime_retirement_present(home, read):
@@ -1095,18 +1152,14 @@ def _runtime_retirement_present(home, read):
         if confirmed:
             return True
         # 历史未闭合行可能只剩投影。它们只阻止空闲证明，不单独证明当前有人执行。
-        unresolved = conn.execute(f"""SELECT
-            EXISTS(SELECT 1 FROM agent_runs run INDEXED BY idx_agent_runs_current_run
-                   WHERE {_RUN_OPEN} AND run.status IN ('', 'created')
-                     AND NOT EXISTS(SELECT 1 FROM task_runs task
-                                    WHERE task.task_run_id=run.task_run_id AND task.closed_at=0))
-            OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended
-                      WHERE status IN ('pending', 'running'))
-        """).fetchone()[0]
-        if unresolved:
+        unresolved = conn.execute(
+            "SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended "
+            "WHERE status IN ('pending', 'running') LIMIT 1"
+        ).fetchone()
+        if unresolved is not None:
             return None
         generation = tuple(read.stamps.items())
-        return None if _runtime_task_retirement_debt(home, conn, read, generation) else False
+        return None if _runtime_retirement_debt(home, conn, read, generation) else False
 
 
 def _retirement_store_roots(home, read, current_store):

@@ -277,15 +277,16 @@ def test_retirement_pages_unstarted_old_roots_and_resets_on_runtime_change(tmp_p
 
     readiness = owner_wake_discovery.owner_retirement_readiness
     states = owner_wake_discovery.OwnerRetirementState
-    assert readiness(tmp_path) is states.UNKNOWN
-    assert readiness(tmp_path) is states.SETTLED
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.SETTLED
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE closed_at=0").fetchone()[0] == 3
         assert conn.execute("SELECT COUNT(*) FROM agent_runs WHERE status='created'").fetchone()[0] == 3
     fresh = repo.create_task_run(task_id="fresh-id")
     repo.create_agent_run(task_run_id=fresh["task_run_id"], role="main", run_id="fresh-run")
-    assert readiness(tmp_path) is states.UNKNOWN
-    assert readiness(tmp_path) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
 
 
 def test_epoch_zero_open_task_remains_unknown(tmp_path):
@@ -329,3 +330,62 @@ def test_retirement_pages_terminal_trees_without_settling_runtime_rows(tmp_path,
                      (created["agent_run_id"], created["attempt_id"]))
     assert observe() is states.UNKNOWN
     assert observe() is states.UNKNOWN
+
+
+
+def test_retirement_prefix_pages_duplicate_run_keys_and_invalidates_on_writer_change(tmp_path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    anchored = repo.create_task_run(task_id="anchor")
+    for _ in range(5):
+        repo.create_agent_run(task_run_id=anchored["task_run_id"], role="main", run_id="duplicate")
+
+    # 用隔离原库的 SQLite 行号验证同键续点，页不能反复经过同一前缀。
+    read = owner_wake_discovery._RetirementRead
+    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+    def observe():
+        return owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
+
+    def progress():
+        key = (owner_wake_discovery.threading.get_ident(), str(tmp_path))
+        return owner_wake_discovery._RETIREMENT_RUNTIME_PAGES[key]
+
+    assert observe() is owner_wake_discovery.OwnerRetirementState.UNKNOWN
+    assert progress().run_cursor[2] == 2 and not progress().runs_complete
+    assert observe() is owner_wake_discovery.OwnerRetirementState.UNKNOWN
+    assert progress().run_cursor[2] == 4 and not progress().runs_complete
+    assert observe() is owner_wake_discovery.OwnerRetirementState.UNKNOWN
+    assert progress().run_cursor[2] == 5 and progress().runs_complete
+
+    # 已完成证明之后，较早键上的新无锚点运行使旧代次立即失效。
+    new = repo.create_task_run(task_id="closed")
+    repo.create_agent_run(task_run_id=new["task_run_id"], role="main", run_id="before-duplicate")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE task_runs SET closed_at=1 WHERE task_run_id=?", (new["task_run_id"],))
+    assert observe() is owner_wake_discovery.OwnerRetirementState.UNKNOWN
+    assert progress().run_cursor is None and not progress().runs_complete
+
+
+def test_retirement_run_cursor_seeks_past_duplicate_group_without_prefix_replay(tmp_path):
+    database = tmp_path / "runtime.db"
+    owner_wake_discovery.RuntimeRepository(database)
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("""WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4096)
+                        INSERT INTO agent_runs(agent_run_id,run_id,task_run_id,created_at,updated_at)
+                        SELECT printf('root-%d',i),'same','first',1,1 FROM seq""")
+        conn.execute("""INSERT INTO agent_runs(agent_run_id,run_id,task_run_id,created_at,updated_at)
+                        VALUES ('next-task','same','second',1,1),('next-run','then','first',1,1)""")
+        vm_steps = 0
+
+        def meter():
+            nonlocal vm_steps
+            vm_steps += 100
+            return int(vm_steps >= 1000)
+
+        conn.set_progress_handler(meter, 100)
+        read = owner_wake_discovery._RetirementRead(time.monotonic() + 2, entries=2)
+        page = owner_wake_discovery._runtime_run_retirement_page(conn, read, ("same", "first", 4095))
+        conn.set_progress_handler(None, 0)
+    assert [tuple(row[:3]) for row in page] == [
+        ("same", "first", 4096), ("same", "second", 4097), ("then", "first", 4098),
+    ]
