@@ -110,8 +110,8 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         job_facts.append({'name': name, 'job_id': job['job_id'], 'seconds': seconds,
                           'channel': channel, 'thread_id': thread.thread_id, 'asset_id': name,
                           'misfire_grace_seconds': job['misfire_grace_seconds']})
-    emit(lab, 'jobs_registered', owner=agent.home_paths.owner_id, jobs=job_facts, anchor=anchor,
-         period_seconds=period_seconds, preflight=preflight)
+    emit(lab, 'jobs_registered', dict(owner=agent.home_paths.owner_id, jobs=job_facts, anchor=anchor,
+         period_seconds=period_seconds, preflight=preflight))
     return job_facts
 
 
@@ -123,12 +123,12 @@ def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, 
     cmd = parse_conversation_control('/status', allow_scoped_stop=True)
     result = control.execute_chat_control(control.ChatControlExecution(cli, True, state), cmd, message_id=key)
     tui_ms = (time.monotonic() - started) * 1000
-    emit(lab, 'tui_status', ms=tui_ms, ok=result.ok,
+    emit(lab, 'tui_status', dict(ms=tui_ms, ok=result.ok,
          error_code=result.error_code, control_state=result.control_state,
          has_snapshot=result.status is not None, user_role=getattr(result.status, 'user_role', None),
          verbose_level=getattr(result.status, 'verbose_level', None),
          has_permission_mode=bool(getattr(result.status, 'permission_mode', '')),
-         has_im_task_status=bool(result.status and result.status.im_task_status), request_id=key)
+         has_im_task_status=bool(result.status and result.status.im_task_status), request_id=key))
     started = time.monotonic()
     status, callback = request(adapter_port, '/feishu/callback', event(key, token, conversation_id, feishu_actor))
     with changed:
@@ -138,9 +138,9 @@ def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, 
     lines = output.splitlines()
     route_visible = any(line.startswith('主控路由：') for line in lines)
     tasks_visible = any(line.startswith('独立后台任务：') for line in lines)
-    emit(lab, 'feishu_status', ms=feishu_ms, http_status=status, callback_code=callback.get('code'),
+    emit(lab, 'feishu_status', dict(ms=feishu_ms, http_status=status, callback_code=callback.get('code'),
          delivered=delivered, unknown='当前会话状态尚未发布' in output, route_visible=route_visible,
-         tasks_visible=tasks_visible, normal_user='用户身份：普通用户' in lines, request_id=key)
+         tasks_visible=tasks_visible, normal_user='用户身份：普通用户' in lines, request_id=key))
     if status != 200 or not delivered or not result.ok or not result.status or not tasks_visible:
         raise RuntimeError('状态协议验收失败，见 evidence.jsonl')
     if max(tui_ms, feishu_ms) > 10000:
@@ -158,14 +158,14 @@ def probe_tool(lab: Path, agent, channel: str) -> bool:
             arguments={'path': str(path), 'start_line': 1, 'end_line': 1})
         elapsed_ms = (time.monotonic() - started) * 1000
         ok = bool(reply.result.ok and output) and elapsed_ms <= 20000
-        emit(lab, 'foreground_tool', owner=agent.home_paths.owner_id, channel=channel,
+        emit(lab, 'foreground_tool', dict(owner=agent.home_paths.owner_id, channel=channel,
              path='host_tool_runtime', request_id=request_id, ok=ok, ms=elapsed_ms,
-             tool_error_code=reply.result.error_code)
+             tool_error_code=reply.result.error_code))
         return ok
     except (OSError, RuntimeError, ValueError) as error:
-        emit(lab, 'foreground_tool', owner=agent.home_paths.owner_id, channel=channel,
+        emit(lab, 'foreground_tool', dict(owner=agent.home_paths.owner_id, channel=channel,
              path='host_tool_runtime', request_id=request_id, ok=False, error_type=type(error).__name__,
-             ms=(time.monotonic() - started) * 1000)
+             ms=(time.monotonic() - started) * 1000))
         return False
 
 
@@ -181,10 +181,10 @@ def _wait_gateway(lab: Path, port: int, headers: dict, gateway) -> None:
             status, payload = request(port, '/status', headers=headers)
             if status == 200:
                 return
-            emit(lab, 'gateway_startup_probe', http_status=status, error_code=payload.get('error_code'))
+            emit(lab, 'gateway_startup_probe', dict(http_status=status, error_code=payload.get('error_code')))
         except (URLError, OSError) as error:
             if not isinstance(getattr(error, 'reason', error), ConnectionRefusedError):
-                emit(lab, 'gateway_startup_probe', ok=False, error_type=type(error).__name__)
+                emit(lab, 'gateway_startup_probe', dict(ok=False, error_type=type(error).__name__))
         time.sleep(0.25)
     raise RuntimeError(f'BENCH_GATEWAY_NOT_READY：隔离 Gateway 未就绪，子进程状态={gateway.poll()}，见 gateway.log')
 
@@ -192,23 +192,30 @@ def _wait_gateway(lab: Path, port: int, headers: dict, gateway) -> None:
 def _audited_http_open(lab: Path, client: str, port: int, transport):
     covered = False
 
-    def open_request(target, *args, **kwargs):
+    def open_request(target, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *, context=None):
         nonlocal covered
+        options = {}
+        if data is not None:
+            options['data'] = data
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            options['timeout'] = timeout
+        if context is not None:
+            options['context'] = context
         url = urlsplit(getattr(target, 'full_url', ''))
         if url.scheme != 'http' or url.netloc != f'127.0.0.1:{port}':
-            return transport(target, *args, **kwargs)
+            return transport(target, **options)
         route = url.path.partition('/')[2].partition('/')[0] or '/'
         try:
-            response = transport(target, *args, **kwargs)
+            response = transport(target, **options)
         except HTTPError as error:
-            emit(lab, 'client_http', client=client, route=route, http_status=error.code)
+            emit(lab, 'client_http', dict(client=client, route=route, http_status=error.code))
             raise
         except (URLError, OSError) as error:
-            emit(lab, 'client_http', client=client, route=route, ok=False, error_type=type(error).__name__)
+            emit(lab, 'client_http', dict(client=client, route=route, ok=False, error_type=type(error).__name__))
             raise
         status = response.status
         if status != 200 or not covered:
-            emit(lab, 'client_http', client=client, route=route, http_status=status)
+            emit(lab, 'client_http', dict(client=client, route=route, http_status=status))
             covered |= status == 200
         return response
 
@@ -240,7 +247,7 @@ def run(args, gateway_port: int, callback_port: int) -> None:
         with socket.create_connection(('127.0.0.1', 1), timeout=1):
             raise RuntimeError('隔离探测发现未授权连接成功')
     except PermissionError:
-        emit(lab, 'egress_denied', transport='127.0.0.1:1')
+        emit(lab, 'egress_denied', dict(transport='127.0.0.1:1'))
     cfg = load_config(lab / CONFIG_NAME)
     coverage = json.loads((lab / COVERAGE_NAME).read_text(encoding='utf-8'))
     if coverage['period_seconds'] != args.period_seconds:
@@ -264,7 +271,7 @@ def run(args, gateway_port: int, callback_port: int) -> None:
                 started = time.monotonic()
                 headers = {'X-Gateway-Token': cfg.gateway_auth_token}
                 _wait_gateway(lab, gateway_port, headers, gateway)
-                emit(lab, 'gateway_ready', pid=gateway.pid, ms=(time.monotonic() - started) * 1000)
+                emit(lab, 'gateway_ready', dict(pid=gateway.pid, ms=(time.monotonic() - started) * 1000))
                 agent = SimpleAgent(cfg, workspace, workspace_roots=[workspace], defer_mcp_connect=True)
                 if Path(agent.home_paths.owner_home_dir) != owner:
                     raise RuntimeError('Gateway 客户端 owner 与隔离副本不一致')
@@ -286,16 +293,16 @@ def run(args, gateway_port: int, callback_port: int) -> None:
                                     long_owner=args.long_owner, coverage=coverage, period_seconds=args.period_seconds)
             finally:
                 exit_facts = _stop_gateway(gateway)
-                emit(lab, 'gateway_exit', **exit_facts)
+                emit(lab, 'gateway_exit', exit_facts)
     except BaseException as error:
-        emit(lab, 'bench_failure', error_type=type(error).__name__)
+        emit(lab, 'bench_failure', dict(error_type=type(error).__name__))
         raise
     finally:
         audit = report_operational_audit(lab, exit_facts, client_capture_closed=client_log.closed)
     if outcome is not None:
         outcome['clean'] &= audit['clean']
-        emit(lab, 'round_window_complete', **outcome, operational_audit=audit,
-             full_gate_pass=outcome['eligible_for_full_gate'] and outcome['clean'])
+        emit(lab, 'round_window_complete', dict(**outcome, operational_audit=audit,
+             full_gate_pass=outcome['eligible_for_full_gate'] and outcome['clean']))
     if not audit['clean']:
         raise RuntimeError('BENCH_OPERATIONAL_AUDIT_BLOCKED：检查 operational-errors.jsonl 及 operational_audit 回执')
     if outcome is not None and not outcome['clean']:
@@ -321,9 +328,10 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
     got: dict[str, str] = {}
     changed = threading.Condition()
 
-    def reply(message_id, content, *_args, **_kw) -> bool:
+    def reply(message_id, text, idempotency_key='', *, reply_in_thread=None,
+              require_fragment_receipts=False, require_active=None, fragments=None) -> bool:
         with changed:
-            got[message_id] = str(content)
+            got[message_id] = str(text)
             changed.notify_all()
         return True
 
@@ -333,10 +341,15 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
     manager.register_adapter(adapter)
     original_server = feishu_module.GatewayBoundedHTTPServer
 
-    def loopback_server(address, *args, **kwargs):
-        if address != ('0.0.0.0', callback_port):
+    def loopback_server(server_address, request_handler_class, bind_and_activate=True, *,
+                        config=None, control_lane_workers=0, pending_connection_limit=0):
+        if server_address != ('0.0.0.0', callback_port):
             raise RuntimeError('飞书 webhook 监听参数与实验预留端口不一致')
-        return original_server(('127.0.0.1', callback_port), *args, **kwargs)
+        return original_server(
+            ('127.0.0.1', callback_port), request_handler_class, bind_and_activate,
+            config=config, control_lane_workers=control_lane_workers,
+            pending_connection_limit=pending_connection_limit,
+        )
 
     # 原真实服务器、回调和适配器生命周期照常运行，仅外层绑定在本机环回地址。
     try:
@@ -346,17 +359,17 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
             raise RuntimeError('飞书 webhook 未在本机环回地址启动')
         challenge_status, challenge = request(callback_port, '/feishu/callback', {'type': 'url_verification',
                                               'token': token, 'challenge': 'stage12-local'})
-        emit(lab, 'client_http', client='feishu_callback', route='callback_challenge', http_status=challenge_status)
+        emit(lab, 'client_http', dict(client='feishu_callback', route='callback_challenge', http_status=challenge_status))
         if challenge_status != 200 or challenge.get('challenge') != 'stage12-local':
             raise RuntimeError('本机飞书 webhook 握手失败')
         cid = 'oc_stage12_shared_status'
         thread_for(agent, 'chat', cid, 'local-agent')
         thread_for(scoped_agent, 'feishu', cid, feishu_actor)
-        emit(lab, 'wire_config', tui_owner=agent.home_paths.owner_id,
+        emit(lab, 'wire_config', dict(tui_owner=agent.home_paths.owner_id,
              feishu_owner=scoped_agent.home_paths.owner_id, conversation_id=cid,
              feishu='loopback webhook/adapter/Gateway/durable delivery/local sink', tui='normal control client',
              local_replay_verification_token=True, platform_login_exercised=False,
-             scheduler_interval_overlap_policy=overlap_policy)
+             scheduler_interval_overlap_policy=overlap_policy))
         probe_status(lab, callback_port, token, client, got, changed, cid, feishu_actor)
         if rounds == 0 and not preflight:
             return
@@ -393,8 +406,8 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                     pause_plan(scoped, jobs)
                 paused_at = time.time()
                 paused = True
-                emit(lab, 'registration_paused_after_final_slot', paused_at=paused_at,
-                     final_slot=final_slot, next_slot=final_slot + period_seconds)
+                emit(lab, 'registration_paused_after_final_slot', dict(paused_at=paused_at,
+                     final_slot=final_slot, next_slot=final_slot + period_seconds))
                 if paused_at >= final_slot + period_seconds:
                     raise RuntimeError('BENCH_SCHEDULER_PAUSE_LATE：暂停完成时下一周期已到，见 evidence.jsonl')
             for evidence in maintenance:
@@ -410,7 +423,7 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                 probe_status(lab, callback_port, token, client, got, changed, cid, feishu_actor)
             except (OSError, RuntimeError) as error:
                 status_failures += 1
-                emit(lab, 'foreground_probe_error', error_type=type(error).__name__)
+                emit(lab, 'foreground_probe_error', dict(error_type=type(error).__name__))
             now = time.time()
             if not paused and next_tool_probe <= now < stop_new_plans - 55:
                 tool_probe_results += [probe_tool(lab, agent, 'chat'), probe_tool(lab, scoped_agent, 'feishu')]
@@ -451,6 +464,6 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                     tool_samples=len(tool_probe_results))
     finally:
         result = manager.stop_all().get(adapter.adapter_name)
-        emit(lab, 'feishu_adapter_exit', ok=result is not None and result.status == 'exited',
+        emit(lab, 'feishu_adapter_exit', dict(ok=result is not None and result.status == 'exited',
              status=result.status if result is not None else 'exit_unconfirmed',
-             error_code=result.reason_code if result is not None else 'BENCH_FEISHU_EXIT_UNCONFIRMED')
+             error_code=result.reason_code if result is not None else 'BENCH_FEISHU_EXIT_UNCONFIRMED'))

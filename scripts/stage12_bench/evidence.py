@@ -75,7 +75,7 @@ def observe_skipped_slots(lab: Path, agent, jobs: list[dict], slots: tuple[float
                          observed_at=observed, last_run_at=ended, next_run_at=next_slot,
                          job_version=state['version'])
             proofs[key] = proof
-            emit(lab, 'scheduler_overlap_watermark', **proof)
+            emit(lab, 'scheduler_overlap_watermark', proof)
 
 
 def _report_slots(lab, owner, job_id, slots, rows, overlap_policy, skip_proofs, issues):
@@ -114,9 +114,9 @@ def _report_slots(lab, owner, job_id, slots, rows, overlap_policy, skip_proofs, 
         for row in matches:
             if row['started_at']:
                 earlier_run = row
-        emit(lab, 'scheduler_due_slot', owner=owner, job_id=job_id, scheduled_for=slot,
+        emit(lab, 'scheduler_due_slot', dict(owner=owner, job_id=job_id, scheduled_for=slot,
              expected=disposition, issue=slot_issue, run_ids=[row['run_id'] for row in matches],
-             overlapping_run_id=prior['run_id'] if overlaps else None)
+             overlapping_run_id=prior['run_id'] if overlaps else None))
 
 
 def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *, preflight: bool,
@@ -185,8 +185,8 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
                                    or type(measured.get(family)) is not int or measured[family] <= 0]
                         if missing:
                             issue_counts['missing_worker_family_observation'] += len(missing)
-                            emit(lab, 'worker_family_observation_missing', owner=owner, job_id=job_id,
-                                 run_id=row['run_id'], field=field, families=missing)
+                            emit(lab, 'worker_family_observation_missing', dict(owner=owner, job_id=job_id,
+                                 run_id=row['run_id'], field=field, families=missing))
             if post_slot_delay is not None and post_slot_delay > MAX_CLAIM_DELAY_SECONDS:
                 issue_counts['claim_delay_over_20_seconds'] += 1
             if row.get('use_llm') or row.get('model_call_count', 0):
@@ -194,7 +194,7 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
             if row.get('dispatch_admitted') and not row.get('wake_signal_id'):
                 issue_counts['admitted_without_wake'] += 1
             outcomes[row['status']] += 1
-            emit(lab, 'scheduler_terminal', owner=owner, job_id=job_id, run_id=row['run_id'],
+            emit(lab, 'scheduler_terminal', dict(owner=owner, job_id=job_id, run_id=row['run_id'],
                  status=row['status'], scheduled_for=row['scheduled_for'], started_at=row['started_at'],
                  planned_work_seconds=job['seconds'],
                  reservation_delay_seconds=row['created_at'] - row['scheduled_for'],
@@ -203,16 +203,16 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
                  waited_for_previous_run=waiting_for_prior, elapsed_seconds=duration,
                  error_code=row.get('error_code'), delivery_status=row.get('delivery_status'),
                  wake_signal_id=row.get('wake_signal_id'),
-                 model_call_count=row.get('model_call_count'), worker=metrics)
+                 model_call_count=row.get('model_call_count'), worker=metrics))
         for row in active.values():
             if row.get('job_id') == job_id:
                 issue_counts['still_active'] += 1
-                emit(lab, 'scheduler_unsettled', owner=owner, job_id=job_id, run_id=row.get('run_id'),
-                     status=row.get('status'), wake_signal_id=row.get('wake_signal_id'))
+                emit(lab, 'scheduler_unsettled', dict(owner=owner, job_id=job_id, run_id=row.get('run_id'),
+                     status=row.get('status'), wake_signal_id=row.get('wake_signal_id')))
     overview = dict(owner=owner, status_counts=outcomes, issue_counts=issue_counts,
                     successful_worker_durations=durations, job_count=len(jobs), preflight=preflight,
                     scheduler_interval_overlap_policy=overlap_policy)
-    emit(lab, 'scheduler_overview', **overview)
+    emit(lab, 'scheduler_overview', overview)
     return overview
 
 
@@ -261,7 +261,7 @@ class MaintenanceEvidence:
             if not isinstance(lanes, dict):
                 raise ValueError('storage_maintenance.lane_reports')
         except (OSError, ValueError, AttributeError) as error:
-            self._unverified('maintenance_receipt_unreadable', error_type=type(error).__name__)
+            self._unverified('maintenance_receipt_unreadable', details={'error_type': type(error).__name__})
             return
         if any(owner.get('owner_id', self.owner) != self.owner for owner in (receipt, storage)):
             self._unverified('maintenance_receipt_owner_mismatch', source=True)
@@ -301,20 +301,20 @@ class MaintenanceEvidence:
         if (receipt.get('apply_outcome') != 'applied' or receipt.get('legal_hold')
                 or storage.get('deferred_reason') or storage.get('errors')):
             self._unverified('owner_maintenance_not_applied', source=bool(storage.get('errors')),
-                             deferred_reason=storage.get('deferred_reason'),
-                             apply_outcome=receipt.get('apply_outcome'), errors=storage.get('errors'))
+                             details={'deferred_reason': storage.get('deferred_reason'),
+                                      'apply_outcome': receipt.get('apply_outcome'), 'errors': storage.get('errors')})
             return
         self.current = not self.source_issue
         self.read_issue = None
         if observe_lanes and self.current:
             self._record_lanes(lanes, epochs)
 
-    def _unverified(self, issue, *, source=False, **details) -> None:
+    def _unverified(self, issue, *, source=False, details: dict | None = None) -> None:
         self.current = False
         self.read_issue = issue
         if source:
             self.source_issue = issue
-        emit(self.lab, 'owner_maintenance_unverified', owner=self.owner, issue=issue, **details)
+        emit(self.lab, 'owner_maintenance_unverified', {'owner': self.owner, 'issue': issue, **(details or {})})
 
     def _record_lanes(self, lanes, epochs) -> None:
         for lane, fields in APPLIED_STORAGE_FIELDS.items():
@@ -346,10 +346,10 @@ class MaintenanceEvidence:
                             and cycle == self.local_event_cycle + 1):
                         self.local_event_cycle_complete = True
                     self.local_event_cycle = cycle
-            emit(self.lab, 'owner_maintenance_lane_slice', owner=self.owner, lane=lane, maintenance_epoch=epochs[1],
+            emit(self.lab, 'owner_maintenance_lane_slice', dict(owner=self.owner, lane=lane, maintenance_epoch=epochs[1],
                  retention_decision_epoch=epochs[0], pass_started_at=self.generation[0],
                  items=report.get('items'), applied_counts=counts, complete=report.get('complete'),
-                 deferred_reason=deferred, errors=report.get('errors'), cycle_generation=report.get('cycle_generation'))
+                 deferred_reason=deferred, errors=report.get('errors'), cycle_generation=report.get('cycle_generation')))
             if report.get('errors') or deferred not in tolerated or not counter_valid:
                 self.failed[lane] = deferred or ('storage_lane_errors' if report.get('errors')
                                                  else 'invalid_applied_storage_count')
@@ -363,10 +363,10 @@ class MaintenanceEvidence:
             physical = 'offline_vacuum_required'
         elif 'local_events' in verified and self.local_event_cycle_complete:
             physical = 'cycle_complete'
-        emit(self.lab, 'owner_maintenance', owner=self.owner, current=self.current, maintenance_epoch=self.epochs[1],
+        emit(self.lab, 'owner_maintenance', dict(owner=self.owner, current=self.current, maintenance_epoch=self.epochs[1],
              verified_lanes=sorted(verified), unverified_lanes=sorted(EXPECTED_STORAGE_LANES - verified),
              applied_lane_proofs=self.applied, failed_lanes=self.failed, issue=self.source_issue or self.read_issue,
-             physical_reclamation=physical)
+             physical_reclamation=physical))
         return dict(verified_lanes=verified, physical_reclamation=physical)
 
 
@@ -478,7 +478,7 @@ def report_operational_audit(lab: Path, exit_facts: dict, *, client_capture_clos
         coverage_issues.append('client_or_gateway_receipts_incomplete')
     result = dict(verified=not coverage_issues, clean=not counts and not coverage_issues,
                   fault_counts=dict(counts), coverage_issues=coverage_issues, ledger=ledger.name)
-    emit(lab, 'operational_audit', **result)
+    emit(lab, 'operational_audit', result)
     return result
 
 
@@ -503,7 +503,7 @@ def _audit_source(lab: Path, stream, name: str, observed: set, lifecycle: list, 
                 fault = _receipt_fault(event, receipt)
             else:
                 if timing := re.match(r'^GATEWAY_PREPARE_OPERATION_SLOW op=([^ ]+) elapsed_ms=(\d+)', line):
-                    emit(lab, 'gateway_prepare_slow', operation=timing[1], elapsed_ms=int(timing[2]))
+                    emit(lab, 'gateway_prepare_slow', dict(operation=timing[1], elapsed_ms=int(timing[2])))
                 if name == 'gateway.log':
                     if start := _GATEWAY_START.match(line):
                         lifecycle.append((start[1], int(start[2])))

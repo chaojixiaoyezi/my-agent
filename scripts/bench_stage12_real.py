@@ -43,7 +43,7 @@ DEFERRED_FAMILIES = (
 )
 
 
-def emit(lab: Path, kind: str, **fields) -> None:
+def emit(lab: Path, kind: str, fields: dict) -> None:
     with (lab / 'evidence.jsonl').open('a', encoding='utf-8') as stream:
         stream.write(json.dumps({'event': kind, 'time': time.time(), **fields}) + '\n')
 
@@ -76,7 +76,7 @@ def snapshot_jobs(scheduler: Path, lab: Path, owner_id: str) -> None:
         quarantine = lab / 'disabled-scheduler' / owner_id
         quarantine.mkdir(parents=True, exist_ok=True)
         child.rename(quarantine / child.name)
-    emit(lab, 'legacy_scheduler_isolated', owner=owner_id, **counts)
+    emit(lab, 'legacy_scheduler_isolated', dict(owner=owner_id, **counts))
 
 
 def prepare(lab: Path, sources: dict[str, Path], gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> dict:
@@ -374,7 +374,7 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
         copied.append(str(original.relative_to(source)))
     for original, target, body_deferred in store_pairs:
         adoption = rebind_localstore_clone(original, target)
-        emit(lab, 'local_fts_clone_adoption', owner=owner_id, source_store=str(original.relative_to(source)), **adoption)
+        emit(lab, 'local_fts_clone_adoption', dict(owner=owner_id, source_store=str(original.relative_to(source)), **adoption))
         if adoption['status'] == 'deferred_missing_body_snapshot' and not body_deferred:
             raise ValueError('BENCH_LOCAL_FTS_CLONE_MISSING_BODY_SNAPSHOT')
     if largest is not None:
@@ -393,10 +393,10 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['/bin/cp', '-cP', str(source / history), str(target)], check=True)
     snapshot_jobs(owner / 'data/scheduler', lab, owner_id)
-    emit(lab, 'snapshot_ready', owner=owner_id, runtime_bytes=(owner / 'runtime.db').stat().st_size,
+    emit(lab, 'snapshot_ready', dict(owner=owner_id, runtime_bytes=(owner / 'runtime.db').stat().st_size,
          scheduler_history_bytes=(owner / 'data/scheduler/history.jsonl').stat().st_size,
          workspace_local_db_bytes=(largest / 'local.db').stat().st_size if largest else 0,
-         deferred_families=deferred, copied_families=copied)
+         deferred_families=deferred, copied_families=copied))
     return copied
 
 
@@ -540,7 +540,7 @@ def freeze_harness(lab: Path) -> Path:
         contents = original.read_bytes()
         target.write_bytes(contents)
         checksums[str(relative)] = sha256(contents).hexdigest()
-    emit(lab, 'harness_source', sha256=checksums)
+    emit(lab, 'harness_source', dict(sha256=checksums))
     return output / entry.name
 
 
@@ -555,7 +555,7 @@ def freeze_product(lab: Path, revision: str) -> Path:
             package.extractall(product, filter='data')
         if archive.wait():
             raise RuntimeError('无法导出候选提交')
-    emit(lab, 'product_source', commit=commit, frozen=True)
+    emit(lab, 'product_source', dict(commit=commit, frozen=True))
     return product
 
 
@@ -588,7 +588,7 @@ def execute(args) -> None:
                              feishu_source=feishu_source, expected_provenance=expected)
     coverage['period_seconds'] = args.period_seconds
     (lab / COVERAGE_NAME).write_text(json.dumps(coverage), encoding='utf-8')
-    emit(lab, 'coverage_plan', **coverage, scheduler_interval_overlap_policy=args.overlap_policy)
+    emit(lab, 'coverage_plan', dict(**coverage, scheduler_interval_overlap_policy=args.overlap_policy))
     product = freeze_product(lab, args.product_revision)
     profile = lab / 'seatbelt.sb'
     profile.write_text(profile_for(lab, real_user_home, gateway_port, callback_port))

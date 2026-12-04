@@ -35,13 +35,13 @@ def operational_sources(harness, tmp_path):
         "interrupted_model_calls=0 surviving_background_sessions=0\n"
     )
     (tmp_path / "client.stderr.log").touch()
-    bench.emit(tmp_path, "gateway_ready", pid=9)
-    bench.emit(tmp_path, "tui_status", ok=True)
-    bench.emit(tmp_path, "feishu_status", delivered=True, http_status=200)
+    bench.emit(tmp_path, "gateway_ready", dict(pid=9))
+    bench.emit(tmp_path, "tui_status", dict(ok=True))
+    bench.emit(tmp_path, "feishu_status", dict(delivered=True, http_status=200))
     for client in ("tui", "feishu", "feishu_callback"):
-        bench.emit(tmp_path, "client_http", client=client, http_status=200)
-    bench.emit(tmp_path, "feishu_adapter_exit", ok=True, status="exited")
-    bench.emit(tmp_path, "gateway_exit", **facts)
+        bench.emit(tmp_path, "client_http", dict(client=client, http_status=200))
+    bench.emit(tmp_path, "feishu_adapter_exit", dict(ok=True, status="exited"))
+    bench.emit(tmp_path, "gateway_exit", facts)
     return bench, evidence, facts
 
 
@@ -59,9 +59,9 @@ def test_operational_audit_retains_real_gateway_and_client_faults_after_clean_st
             "COLLABORATION_INDEX_UNAVAILABLE error_type=BlockingIOError\n"
         )
     (tmp_path / "client.stderr.log").write_text("Traceback (most recent call last):\n")
-    bench.emit(tmp_path, "client_http", client="tui", http_status=503)
-    bench.emit(tmp_path, "client_http", client="tui", http_status=200)
-    bench.emit(tmp_path, "scheduler_terminal", owner="local/main", status="failed", error_code="TOOL_CONFLICT")
+    bench.emit(tmp_path, "client_http", dict(client="tui", http_status=503))
+    bench.emit(tmp_path, "client_http", dict(client="tui", http_status=200))
+    bench.emit(tmp_path, "scheduler_terminal", dict(owner="local/main", status="failed", error_code="TOOL_CONFLICT"))
     report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
     assert report["verified"] and not report["clean"]
     ledger = [json.loads(line) for line in (tmp_path / report["ledger"]).read_text().splitlines()]
@@ -82,7 +82,7 @@ def test_operational_audit_does_not_treat_lifecycle_or_payload_text_as_fault(tmp
                   '[gateway-reply] {"status":"done","content":"ERROR status=FAILED HTTP/1.1 503 BUSY"}\n'
                   'ERROR is one word used in the displayed content\n'
                   'CLIENT_VISIBLE status=completed message=ordinary status=FAILED reason=BUSY\n')
-    bench.emit(tmp_path, "scheduler_terminal", owner="local/main", status="cancelled", error_code="job_paused")
+    bench.emit(tmp_path, "scheduler_terminal", dict(owner="local/main", status="cancelled", error_code="job_paused"))
     report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
     assert report["verified"] and report["clean"]
     assert (tmp_path / report["ledger"]).read_text() == ""
@@ -109,8 +109,8 @@ def test_operational_audit_records_adapter_stop_and_unfinished_gateway_drain(tmp
     log = tmp_path / "gateway.log"
     log.write_text(log.read_text().replace("drain_complete=true", "drain_complete=false"))
     (tmp_path / "client.stderr.log").write_text("停止飞书运输失败 error_type=BlockingIOError\n")
-    bench.emit(tmp_path, "feishu_adapter_exit", ok=False, status="exit_unconfirmed",
-               error_code="CHANNEL_ADAPTER_STOP_FAILED")
+    bench.emit(tmp_path, "feishu_adapter_exit", dict(ok=False, status="exit_unconfirmed",
+               error_code="CHANNEL_ADAPTER_STOP_FAILED"))
     report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
     assert not report["clean"]
     assert report["fault_counts"] == {
