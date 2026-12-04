@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 
+from ...common import hot_json
 from ...common.fast_dataclass import fast_frozen
 from ...contracts.file_write_policy import BUILTIN_FILE_WRITE_POLICIES
 from ...contracts.tool_runtime_snapshot import ToolRuntimeSnapshot
@@ -86,7 +87,7 @@ def _json_tool(raw: str) -> str:
 
 @lru_cache(maxsize=128)
 def _json_key_pattern(parameters: tuple[str, ...]) -> str:
-    keys = "|".join(re.escape(json.dumps(name, ensure_ascii=False)) for name in parameters)
+    keys = "|".join(re.escape(hot_json.dumps(name, ensure_ascii=False)) for name in parameters)
     return rf"(?:{keys})\s*:\s*"
 
 
