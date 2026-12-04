@@ -19,8 +19,10 @@ import importlib
 import inspect
 import itertools
 import json
+import logging
 import os
 import socket
+import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -44,6 +46,7 @@ from ..common.cancellation import (
 from ..common.direct_socket_io import makefile_rb
 from ..common.fast_dataclass import fast_frozen
 from ..runtime_errors import runtime_error_report
+from ..settings.defaults import config_value_or_default
 from . import http_handlers, openai_compat_routes
 from .bounded_http_server import GatewayBoundedHTTPServer
 from .http_handlers import (
@@ -72,7 +75,9 @@ from .http_handlers import (
 from . import http_lanes
 from .io import (
     GatewayLockDeadlineExpired,
+    gateway_http_effect_reference,
     gateway_request_deadline_scope,
+    gateway_request_effect_started,
     gateway_request_remaining_seconds,
     gateway_request_response_committed,
     update_json_file_atomic,
@@ -87,6 +92,9 @@ if TYPE_CHECKING:
     from ..session.admin_query import AdminCrossChannelQuery
     from ..session.cross_channel import CrossChannelSession
     from .paths import GatewayPaths
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 # Global server instance for signal handler access
@@ -126,13 +134,38 @@ _CLIENT_DISCONNECT_ERRNOS = frozenset({
 
 # LLM: Only socket-close errno values qualify as routine client departure.
 # Do not broaden this to all OSError: disk, encoding and business I/O failures
-# must still reach the bounded server error path with their traceback.
+# must still reach the HTTP error path with their traceback.
 # 函数用途: 判断一次 HTTP 写回失败是否只是客户端已提前关闭连接。
 def _is_client_disconnect_error(exc: OSError) -> bool:
     return isinstance(
         exc,
         (BrokenPipeError, ConnectionAbortedError, ConnectionResetError),
     ) or exc.errno in _CLIENT_DISCONNECT_ERRNOS
+
+
+class _HTTPRequestBodyRejected(Exception):
+    """JSON 请求体在读取前被拒绝。"""
+
+    def __init__(self, *, limit: int | None = None):
+        self.status = 400 if limit is None else 413
+        self.payload = {
+            "ok": False,
+            "effect_outcome": "not_started",
+        }
+        if limit is None:
+            self.payload.update(
+                error_code="INVALID_CONTENT_LENGTH",
+                error="Content-Length 必须是单个可表示的 ASCII 非负十进制整数。",
+                next_action="请仅发送一个 Content-Length，并按请求体的字节数填写。",
+            )
+        else:
+            self.payload.update(
+                error_code="GATEWAY_REQUEST_BODY_TOO_LARGE",
+                error="JSON 请求体超过 Gateway 字节上限。",
+                next_action="请缩减请求体，或改用附件或产物传递大内容。",
+                limit=limit,
+            )
+        super().__init__(self.payload["error_code"])
 
 
 class HTTPReadDeadlineExpired(TimeoutError):
@@ -261,9 +294,27 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         self._send_payload(status, "application/json; charset=utf-8", payload)
 
     def _read_json(self) -> dict[str, Any]:
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length == 0:
+        lengths = self.headers.get_all("Content-Length")
+        if not lengths:
             return {}
+        value = lengths[0].strip(" \t")
+        if len(lengths) != 1 or not (value.isascii() and value.isdecimal()):
+            self.close_connection = True
+            raise _HTTPRequestBodyRejected()
+        value = value.lstrip("0")
+        if not value:
+            return {}
+
+        config = getattr(getattr(_server_instance, "agent", None), "config", None)
+        limit = config_value_or_default(config, "gateway_inbox_owner_pending_max_bytes")
+        # 单次 read 只接受 Py_ssize_t；先限制转换位数，避免解释器的十进制转换上限。
+        content_length = int(value) if len(value) <= len(str(sys.maxsize)) else sys.maxsize + 1
+        if 0 < limit < content_length:
+            self.close_connection = True
+            raise _HTTPRequestBodyRejected(limit=limit)
+        if content_length > sys.maxsize:
+            self.close_connection = True
+            raise _HTTPRequestBodyRejected()
         body = self.rfile.read(content_length)
         return json.loads(body.decode("utf-8", "replace"))
 
@@ -299,11 +350,51 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     # 流式响应已经发表，只能结束连接，不能再送一套 HTTP 状态行。
                     self.close_connection = True
                     return
+                self._headers_buffer = []
                 try:
                     send_gateway_lock_busy(self, error)
                 except OSError as exc:
                     if not _is_client_disconnect_error(exc):
                         raise
+            except _HTTPRequestBodyRejected as error:
+                if not self._headers_committed:
+                    self._headers_buffer = []
+                    self._send_json(error.status, error.payload)
+            except Exception as error:
+                self.close_connection = True
+                if isinstance(error, OSError) and _is_client_disconnect_error(error):
+                    return
+                _LOGGER.exception("Gateway HTTP 路由处理失败")
+                if not self._headers_committed:
+                    # 丢弃已经准备但尚未发送的状态行和响应头。
+                    self._headers_buffer = []
+                    self._send_route_failure()
+
+    def _send_route_failure(self) -> None:
+        started = gateway_request_effect_started()
+        payload = {
+            "ok": False,
+            "error_code": "GATEWAY_HTTP_ROUTE_FAILED",
+            "effect_outcome": "unknown" if started else "not_started",
+            "error": "Gateway 处理请求时发生异常。",
+            "next_action": ("请先核对原操作状态，再决定是否重试。" if started
+                            else "请检查 Gateway 运行日志，修复错误后重试原请求。"),
+        }
+        reference = gateway_http_effect_reference() if started else None
+        if reference is not None:
+            identifier_key, status_route = {
+                "control": ("operation_id", "/control-status/"),
+                "input": ("request_id", "/input-status/"),
+                "request": ("request_id", "/result/"),
+            }[reference.kind]
+            payload.update({
+                identifier_key: reference.identifier,
+                "status_path": status_route + reference.identifier,
+                "next_action": "请先查询 status_path 中的原操作状态，再决定是否重试。",
+            })
+            if reference.reconciliation_owner:
+                payload["reconciliation_owner"] = reference.reconciliation_owner
+        self._send_json(500, payload)
 
     def end_headers(self) -> None:
         self._headers_committed = True

@@ -37,7 +37,6 @@ from .common.cancellation import register_cancellation_callback
 from .common.fast_dataclass import fast_replace
 from .common.nofollow_fs import open_directory_beneath
 from .common.strict_json import load_strict_json
-from .gateway_parts.process_control import is_pid_alive
 from .plugin_activation_record import installation_tool_declarations, pinned_catalog_json_from_tools
 from .plugin_activation_ref import PluginActivationRef
 from .plugin_entry import FILES_DIRECTORY
@@ -94,9 +93,22 @@ from .tooling.models import (
     ToolInvocationContext,
 )
 from .tooling.observation_binding import ObservationBinding
-from .tooling.process_registry import process_registry
-from .tooling.process_session_cleanup import ProcessSessionCleanupError
-from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
+from .tooling.process_registry import (
+    ProcessTerminationReceipt,
+    _process_instance_terminated,
+    process_registry,
+    serialize_cleanup_receipt,
+)
+from .tooling.process_session_cleanup import ProcessSessionCleanupError, _extract_prior_obligations
+from .tooling.process_session_records import (
+    MANAGED_PROCESS_SESSION_SCHEMAS,
+    PROCESS_TERMINAL_STATUSES,
+)
+from .tooling.process_session_store import (
+    PROCESS_LOST_REASON,
+    ProcessSessionStore,
+    process_session_store_root,
+)
 from .user_space.task_credential_storage import CredentialInputError
 from .workspace_read_context import WORKSPACE_READ_EXTENSION, WORKSPACE_READ_VERSION
 from .workspace_write_context import WORKSPACE_WRITE_EXTENSION, WORKSPACE_WRITE_VERSION
@@ -895,6 +907,93 @@ def _require_legacy_policy_ready(owner, policy, host_exclusive_roots: tuple[Path
         raise SandboxUnavailableError(f"SANDBOX_UNAVAILABLE: {problem}")
 
 
+def _plugin_process_instance_gone(pid: int, birth: str) -> bool:
+    kind, _, token = birth.partition(":")
+    if not pid or not (
+        kind == "proc" and token.isascii() and token.isdecimal()
+        or kind == "host" and token.strip()
+        or kind == "kernel" and re.fullmatch(r"[0-9]+:[0-9]{6}", token)
+    ):
+        return False
+    if os.name == "posix":
+        try:
+            os.getpgid(pid)
+        except ProcessLookupError:
+            pass
+        else:
+            return False  # 即使出生标识已变化，复用的 PID 也可能仍属于原进程组。
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            return False
+    elif not _process_instance_terminated(pid, ""):
+        return False
+    return _process_instance_terminated(pid, birth)
+
+
+def _plugin_resource_unsettled(record, scope):
+    if record.get("activation_scope") != scope:
+        return False
+    cleanup = (record.get("termination") or {}).get("cleanup") or {}
+    return record["status"] == "unknown" or (
+        record.get("stop_requested") and cleanup.get("confirmed") is not True
+    )
+
+
+def _plugin_lost_resource_cleanup(record, termination, cleanup):
+    host, child = record["pid"], record["child_pid"]
+    if record["child_launch_started"] and (not child or os.name != "posix"):
+        return None
+    if not _plugin_process_instance_gone(host, record["pid_birth_token"]):
+        return None
+    if child and not _plugin_process_instance_gone(child, record["child_pid_birth_token"]):
+        return None
+    prior = _extract_prior_obligations(record, include_top_level_bare=True)
+    if prior.tree_incomplete or prior.bare_unresolved_pids:
+        return None
+    unresolved = {(entry["pid"], entry["birth_token"]) for entry in prior.unresolved_instances}
+    if child and not (cleanup.get("confirmed") is True and cleanup.get("tree_observation_complete") is True):
+        # PID 和进程组均空也不能证明曾脱离原进程组的后代已退出；沿原 host 发布的子树回执核对。
+        child_receipt = {key: value for key, value in termination.items() if key != "cleanup"}
+        if child_receipt.get("tree_observation_complete") is not True:
+            return None
+        if child_receipt.get("confirmed") is True:
+            if child_receipt.get("unresolved_instances") or child_receipt.get("unresolved_pids"):
+                return None
+        else:
+            child_prior = _extract_prior_obligations(
+                {"termination": child_receipt}, include_top_level_bare=True,
+            )
+            if child_prior.bare_unresolved_pids or not child_prior.unresolved_instances:
+                return None
+            unresolved.update((entry["pid"], entry["birth_token"]) for entry in child_prior.unresolved_instances)
+
+    if unresolved and (os.name != "posix" or any(
+        not _plugin_process_instance_gone(pid, birth) for pid, birth in sorted(unresolved)
+    )):
+        return None
+
+    instances = []
+    for receipt in cleanup.get("instances", []):
+        if receipt["confirmed"]:
+            instances.append(receipt)
+        elif receipt.get("tree_observation_complete") is not True or not receipt.get("unresolved_instances"):
+            return None
+    # 已确认的历史回执原样保留。已核销的身份追加新观察，符合确认回执不能带未决项的存储合同。
+    instances.extend(
+        serialize_cleanup_receipt(
+            ProcessTerminationReceipt("unresolved_instance_gone", True, None, 1, (), tree_observation_complete=True)
+        )
+        for _ in unresolved
+    )
+    settled = {**cleanup, "confirmed": True, "instances": instances}
+    if "unresolved_instances" in settled:
+        settled["unresolved_instances"] = []
+    return settled
+
+
 class PluginResourceUnsettledError(RuntimeError, ValueError):
     """Raised when plugin runtime previous generation resources remain unsettled."""
 
@@ -1294,47 +1393,63 @@ class PluginMCPClient(MCPStdioClient):
     # 函数用途: 在模型或显式命令建立业务连接前，核对这个激活留下的资源清理结果。
     def require_settled_previous_resources(self) -> None:
         owner = self.activation_ref.owner()
+        scope = asdict(self.activation_ref.scope)
         store = ProcessSessionStore(process_session_store_root(owner.home_dir, owner.home_dir))
         with store.transaction() as transaction:
             records, errors = transaction.list_records()
             if errors:
                 raise ValueError("插件原资源目录不可读")
-            unsettled: list[dict[str, Any]] = []
-            for record in records:
-                if record.get("activation_scope") != asdict(self.activation_ref.scope):
-                    continue
-                is_unsettled = record.get("status") == "unknown" or (
-                    record.get("stop_requested")
-                    and ((record.get("termination") or {}).get("cleanup") or {}).get("confirmed") is not True
+
+        unsettled = False
+        updates = {}
+        for record in records:
+            if not _plugin_resource_unsettled(record, scope):
+                continue
+            status = record["status"]
+            termination = record.get("termination") or {}
+            cleanup = termination.get("cleanup") or {}
+            if record["schema"] not in MANAGED_PROCESS_SESSION_SCHEMAS:
+                unsettled = True
+                continue
+            try:
+                settled_cleanup = _plugin_lost_resource_cleanup(record, termination, cleanup)
+            except (OSError, OverflowError, ValueError):
+                settled_cleanup = None
+            if settled_cleanup is None:
+                unsettled = True
+                continue
+
+            # 只补资源清理凭证，已有命令终态和原子进程回执继续保留。
+            updated = dict(record)
+            if status not in PROCESS_TERMINAL_STATUSES:
+                updated.update(
+                    status="exited" if record["child_launch_started"] else "not_started",
+                    reason=PROCESS_LOST_REASON,
+                    finished_at=time.time(),
+                    exit_code=None,
                 )
-                if not is_unsettled:
-                    continue
+            updated["termination"] = {**termination, "cleanup": settled_cleanup}
+            updates[record["session_id"]] = (record, updated)
 
-                host_pid = int(record.get("pid") or 0)
-                child_pid = int(record.get("child_pid") or 0)
-                host_alive = host_pid > 0 and is_pid_alive(host_pid)
-                child_alive = child_pid > 0 and is_pid_alive(child_pid)
+        if updates:
+            try:
+                with store.transaction() as transaction:
+                    current_records, errors = transaction.list_records()
+                    if errors:
+                        raise ValueError("插件原资源目录不可读")
+                    for current in current_records:
+                        if not _plugin_resource_unsettled(current, scope):
+                            continue
+                        update = updates.get(current["session_id"])
+                        if update is None or current != update[0]:
+                            unsettled = True
+                            continue
+                        transaction.write(update[1])
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PluginResourceUnsettledError("插件原资源退出确认未能持久化") from exc
 
-                if record.get("status") == "unknown" or host_alive or child_alive:
-                    unsettled.append(record)
-                else:
-                    # Provably dead: auto-clear by updating record in transaction if supported
-                    updated = dict(record)
-                    termination = dict(updated.get("termination") or {})
-                    cleanup = dict(termination.get("cleanup") or {})
-                    cleanup["confirmed"] = True
-                    termination["cleanup"] = cleanup
-                    updated["termination"] = termination
-                    if updated.get("status") in ("unknown", None) or updated.get("stop_requested"):
-                        updated["status"] = "stopped"
-                    try:
-                        if hasattr(transaction, "write"):
-                            transaction.write(updated)
-                    except Exception:
-                        pass
-
-            if unsettled:
-                raise PluginResourceUnsettledError("plugin runtime previous generation resources remain unsettled: 插件原资源退出尚未确认")
+        if unsettled:
+            raise PluginResourceUnsettledError("plugin runtime previous generation resources remain unsettled: 插件原资源退出尚未确认")
 
     # LLM: 完整分页来自固定 transport；名称、说明和规范 schema 全部相符才构造代理，任一坏项拒绝整包而非部分发布。
     # 函数用途: 验证当前服务确实提供所安装的工具，并沿原 MCP 代理生成受控能力。
