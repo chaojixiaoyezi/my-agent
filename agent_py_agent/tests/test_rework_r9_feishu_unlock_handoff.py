@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import pytest
 from agent_py_agent.agent.adapter import feishu, ingress
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.feishu_unlock_queue import FeishuUnlockQueue
-from agent_py_agent.agent.adapter.ingress import GatewayIngressAdvance
+from agent_py_agent.agent.adapter.ingress import GatewayIngressAdvance, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.manager import ChannelManager
 from agent_py_agent.agent.adapter.protocol import IncomingMessage
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
@@ -127,6 +128,105 @@ def test_card_failure_preserves_receipt_and_new_event_reuses_delivery_identity(t
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert [row.provider_message_id for row in store.records()] == ["om_card_failed", "om_activity_new_id"]
     assert not store.due(time.time())
+
+
+def test_restart_retries_card_in_one_background_slot_without_another_event(tmp_path, monkeypatch):
+    adapter, _, store = _channel(tmp_path)
+    attempts = []
+    sending, release, ordinary_prepared = threading.Event(), threading.Event(), threading.Event()
+
+    def provider(_adapter, actor, _card, *, idempotency_key, require_active=None):
+        attempts.append((actor, idempotency_key, threading.current_thread().name))
+        if len(attempts) == 1:
+            return {}
+        assert require_active is not None
+        require_active()
+        sending.set()
+        assert release.wait(5)
+        return {"message_id": "om_retry_card", "chat_id": CHAT}
+
+    monkeypatch.setattr(feishu, "_send_feishu_control_card", provider)
+    result = adapter._handle_feishu_event(_event("om_background_card"))
+    assert (result.reason_code, result.effect_outcome) == ("FEISHU_UNLOCK_CARD_SEND_FAILED", "committed")
+    original = store.records()[0]
+    with adapter._unlock.store._connect() as conn:
+        payload = json.loads(conn.execute(
+            "SELECT card_actor_json FROM private_chat_locks WHERE user_id=?", (USER,),
+        ).fetchone()[0])
+        payload["next_delivery_at"] = 0
+        conn.execute("UPDATE private_chat_locks SET card_actor_json=? WHERE user_id=?", (json.dumps(payload), USER))
+    adapter.stop(timeout=1)
+
+    restarted, manager, store = _channel(tmp_path)
+    worker = manager._delivery_worker
+    worker._poll_interval = 0.05
+    manager._lifecycle_started = True
+    prepared_ids = []
+
+    def prepare(row):
+        prepared_ids.append(row.provider_message_id)
+        ordinary_prepared.set()
+        return {"prompt": row.content}
+
+    monkeypatch.setattr(worker, "_prepare_payload", prepare)
+    monkeypatch.setattr(worker, "_submit_payload", lambda _row: {})
+    monkeypatch.setattr(worker, "_advance_submission", lambda _row: GatewayIngressAdvance("completed"))
+    worker.start()
+    try:
+        assert sending.wait(5)
+        worker.enqueue(build_gateway_ingress_record(
+            channel="other", user_id="other", conversation_id="other", provider_message_id="ordinary",
+            content="另一通道正常运行", metadata={}, timestamp=0,
+        ))
+        assert ordinary_prepared.wait(5)
+        assert prepared_ids == ["ordinary"]
+        assert store.pending_auth("feishu", USER, limit=1) == [original]
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with restarted._unlock.store._connect() as conn:
+                delivered = conn.execute(
+                    "SELECT card_message_id FROM private_chat_locks WHERE user_id=?", (USER,),
+                ).fetchone()[0]
+            if delivered:
+                break
+            time.sleep(0.01)
+        assert delivered == "om_retry_card"
+        manager._retry_feishu_pending_auth_card(original, lambda: True)
+        assert len(attempts) == 2 and attempts[0][:2] == attempts[1][:2]
+        assert attempts[1][2] == "gateway-im-auth-card"
+        assert store.pending_auth("feishu", USER, limit=1) == [original]
+    finally:
+        release.set()
+        manager.stop_all()
+
+
+def test_partial_auth_projection_refuses_fresh_unlocked_message_before_older_pending(tmp_path, monkeypatch):
+    adapter, _, store = _channel(tmp_path)
+    monkeypatch.setattr(adapter, "_send_password_card", lambda *_, **__: True)
+    assert adapter._handle_feishu_event(_event("om_older")).status == "accepted"
+    assert adapter._unlock.set_password(USER, PASSWORD, login_username="owner_user")[0]
+    assert not adapter._resume_pending_unlock_messages("ou_unrelated")
+    path = store._index.path
+    store.close()
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+    adapter, _, store = _channel(tmp_path)
+    blocked = adapter._handle_feishu_event(_event("om_next"))
+    assert (blocked.status, blocked.reason_code, blocked.effect_outcome) == (
+        "retryable", "FEISHU_UNLOCK_STORE_UNAVAILABLE", "not_started",
+    )
+    assert adapter._handle_feishu_event(_event("om_older")).status == "accepted"
+    assert [row.provider_message_id for row in store.records()] == ["om_older"]
+    assert not store.due(time.time())
+    # 原生目录游标分开读取条目块和 EOF。只有第二次维护核实 EOF 后，覆盖才完整。
+    store.maintenance()
+    store.maintenance()
+    assert adapter._handle_feishu_event(_event("om_next")).status == "accepted"
+    assert [(row.provider_message_id, row.state) for row in store.records()] == [
+        ("om_older", "prepared"), ("om_next", "prepared"),
+    ]
 
 
 def test_failed_promotion_keeps_fifo_and_recovery_retries_without_redelivery(tmp_path, monkeypatch):

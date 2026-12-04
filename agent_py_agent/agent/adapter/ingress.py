@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from queue import Empty, Queue
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
@@ -358,6 +359,10 @@ class GatewayIngressStore:
         self._ensure_dirs()
         assert self._index is not None
         return self._index.auth_users(channel, limit=limit)
+
+    def confirm_pending_auth(self, record: GatewayIngressRecord) -> bool:
+        self._ensure_dirs()
+        return record.state == INGRESS_PENDING_AUTH and self._project_id(record.ingress_id) == record
 
     def release_pending_auth(self, record: GatewayIngressRecord, owner_metadata: dict[str, object]) -> bool:
         if record.state != INGRESS_PENDING_AUTH:
@@ -898,7 +903,7 @@ class GatewayAdapterDeliveryWorker:
         handoff_reply: Callable[[GatewayIngressRecord], None],
         poll_interval: float = 1.0,
         lease: GatewayClaimLeaseConfig | None = None,
-        recover_auth: Callable[[], None] | None = None,
+        recover_auth: Callable[..., Callable[[Callable[[], bool]], None] | None] | None = None,
     ) -> None:
         lease = lease or GatewayClaimLeaseConfig()
         self.store = store
@@ -1090,6 +1095,25 @@ class GatewayAdapterDeliveryWorker:
 
     def _run(self) -> None:
         # 固定容量限住外部 I/O，停止操作专用槽不被普通会话占用。
+        auth_jobs: Queue[Callable[[Callable[[], bool]], None]] = Queue(maxsize=1)
+        auth_busy = threading.Event()
+        auth_stop = threading.Event()
+        auth_thread: threading.Thread | None = None
+
+        def run_auth_cards() -> None:
+            while not auth_stop.is_set():
+                try:
+                    retry = auth_jobs.get(timeout=min(1.0, self._poll_interval))
+                except Empty:
+                    continue
+                try:
+                    if not auth_stop.is_set():
+                        retry(lambda: not auth_stop.is_set() and not self._stop.is_set())
+                except Exception as exc:
+                    _LOGGER.warning("gateway auth card retry failed error_type=%s", type(exc).__name__)
+                finally:
+                    auth_busy.clear()
+
         try:
             with (
                 ThreadPoolExecutor(max_workers=4, thread_name_prefix="gateway-im-stage") as ordinary,
@@ -1109,7 +1133,14 @@ class GatewayAdapterDeliveryWorker:
                             maintenance_at = now + self._poll_interval
                             self.store.maintenance()
                             if self._recover_auth is not None:
-                                self._recover_auth()
+                                retry_card = self._recover_auth(card_slot_available=not auth_busy.is_set())
+                                if retry_card is not None and not auth_busy.is_set():
+                                    if auth_thread is None:
+                                        auth_thread = threading.Thread(target=run_auth_cards,
+                                                                       name="gateway-im-auth-card", daemon=True)
+                                        auth_thread.start()
+                                    auth_busy.set()
+                                    auth_jobs.put_nowait(retry_card)
                             self.store.prune_terminal_records(now=now)
                         for urgent, executor, capacity in pools:
                             running = active[urgent]
@@ -1138,6 +1169,7 @@ class GatewayAdapterDeliveryWorker:
                         _LOGGER.warning("gateway adapter delivery pass failed error_type=%s", type(exc).__name__)
                     self._wake.wait(self._poll_interval)
         finally:
+            auth_stop.set()
             self.store.close()
 
 

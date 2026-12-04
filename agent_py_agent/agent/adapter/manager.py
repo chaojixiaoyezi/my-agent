@@ -20,8 +20,10 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1297,8 +1299,13 @@ class ChannelManager:
             return "inactive" if only_if_waiting else "unavailable"
         if not store.durable:
             return "inactive" if only_if_waiting else "unavailable"
-        if only_if_waiting and not store.pending_auth(msg.channel, msg.user_id, limit=1):
-            return "inactive"
+        if only_if_waiting:
+            try:
+                if not store.pending_auth(msg.channel, msg.user_id, limit=1):
+                    return "inactive"
+            except IngressAuthCoverageError:
+                # 原仓仍可核对精确重投；覆盖未完成时，首次登记会明确拒绝。
+                pass
         metadata = self._gateway_ingress_metadata(msg, freeze_owner=freeze_owner, pending_auth=True)
         record = self._build_ingress_record(msg, metadata, state=INGRESS_PENDING_AUTH)
         try:
@@ -1337,11 +1344,37 @@ class ChannelManager:
             self._delivery_worker.wake()
         return promoted
 
-    def _recover_feishu_pending_auth(self) -> None:
+    def _recover_feishu_pending_auth(
+        self, *, card_slot_available: bool = False,
+    ) -> Callable[[Callable[[], bool]], None] | None:
         store = self._delivery_worker.store
         if store.durable and callable(getattr(self._adapters.get("feishu"), "pending_auth_allowed", None)):
             for user_id in store.pending_auth_users("feishu", limit=1):
                 self._resume_feishu_pending_auth(user_id)
+                if card_slot_available:
+                    records = store.pending_auth("feishu", user_id, limit=1)
+                    if records:
+                        return partial(self._retry_feishu_pending_auth_card, records[0])
+        return None
+
+    def _retry_feishu_pending_auth_card(self, selected: GatewayIngressRecord, active: Callable[[], bool]) -> None:
+        retry = getattr(self._adapters.get("feishu"), "retry_pending_auth_card", None)
+        if (not active() or not self._lifecycle_started or not callable(retry)
+                or self._inbound_media_agent is None):
+            return
+        store = self._delivery_worker.store
+        msg = _gateway_ingress_message(selected)
+
+        def pending() -> bool:
+            if (not active() or not self._lifecycle_started
+                    or store.pending_auth(selected.channel, selected.user_id, limit=1) != [selected]):
+                return False
+            return not selected.owner_id or all(
+                selected.metadata.get(key) == value for key, value in self._gateway_ingress_owner(msg).items()
+            )
+
+        if pending() and store.confirm_pending_auth(selected):
+            retry(msg, selected.created_at, pending)
 
     def get_adapter(self, name: str) -> BaseChannelAdapter | None:
         """获取指定名称的适配器。"""

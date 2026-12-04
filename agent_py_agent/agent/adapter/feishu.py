@@ -930,22 +930,37 @@ def _password_card_username_field(adapter: Any, user_id: str, mode: str, current
 
 def _send_session_password_card(
     adapter: Any, user_id: str, mode: str, *, require_username: bool = False, expected_chat_id: str = "",
+    pending_since: float | None = None, delivery_allowed: Callable[[], bool] | None = None,
 ) -> bool:
     try:
         from ..session_lock.feishu_cards import build_password_card
-        from .feishu_password_card_control import bind_password_card, prepare_password_card
+        from .feishu_password_card_control import (
+            bind_password_card,
+            password_card_delivery_pending,
+            prepare_password_card,
+        )
         current = adapter._unlock.store.login_username(user_id)
         username_field = _password_card_username_field(adapter, user_id, mode, current)
         if require_username and username_field == "optional":
             username_field = "required"
         prepared = prepare_password_card(adapter, user_id, mode,
-                                         username_field=username_field, expected_chat_id=expected_chat_id)
+                                         username_field=username_field, expected_chat_id=expected_chat_id,
+                                         pending_since=pending_since)
         if prepared is None:
             return True
         reference, payload = prepared
-        receipt=_send_feishu_control_card(adapter,user_id,build_password_card(mode=mode,user_id=user_id,reference=reference,
-            username_field=username_field, login_username=current),
-            idempotency_key=payload['nonce'])
+        card = build_password_card(mode=mode, user_id=user_id, reference=reference,
+                                   username_field=username_field, login_username=current)
+        if delivery_allowed is None:
+            receipt = _send_feishu_control_card(adapter, user_id, card, idempotency_key=payload['nonce'])
+        else:
+            def require_current() -> None:
+                if not delivery_allowed() or not password_card_delivery_pending(adapter, payload):
+                    raise RuntimeError("FEISHU_UNLOCK_CARD_RETRY_NO_LONGER_CURRENT")
+
+            require_current()
+            receipt = _send_feishu_control_card(adapter, user_id, card, idempotency_key=payload['nonce'],
+                                               require_active=require_current)
         if expected_chat_id and receipt.get('chat_id') != expected_chat_id:
             receipt = {}
         bind_password_card(adapter,payload,receipt)
@@ -1399,6 +1414,28 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
     def pending_auth_allowed(self, user_id: str) -> bool:
         return (not self._stop_event.is_set() and self._pending_auth is not None
                 and feishu_session_admission(self, user_id).allowed and self._session_lock_enabled)
+
+    def retry_pending_auth_card(
+        self, msg: IncomingMessage, pending_since: float, still_pending: Callable[[], bool],
+    ) -> None:
+        chat_id = msg.metadata.get("feishu_chat_id")
+        if (msg.channel != "feishu" or msg.metadata.get("feishu_chat_type") != "p2p"
+                or not isinstance(chat_id, str) or not chat_id or self._stop_event.is_set()):
+            return
+        admission = feishu_session_admission(self, msg.user_id)
+        mode = session_password_card_mode(admission)
+        if not self._session_lock_enabled or mode is None:
+            return
+
+        def delivery_allowed() -> bool:
+            if self._stop_event.is_set() or not still_pending():
+                return False
+            status = feishu_session_admission(self, msg.user_id)
+            return self._session_lock_enabled and not status.allowed and session_password_card_mode(status) == mode
+
+        if delivery_allowed():
+            _send_session_password_card(self, msg.user_id, mode, expected_chat_id=chat_id,
+                                        pending_since=pending_since, delivery_allowed=delivery_allowed)
 
     def _send_password_card(
         self, user_id: str, mode: str, *, require_username: bool = False, expected_chat_id: str = "",
@@ -1863,15 +1900,21 @@ def _start_feishu_progress(adapter: FeishuAdapter, user_id: str, text: str, *, r
 # 函数用途: 沿原认证、准确个人/群编号与稳定 UUID 发控制卡，保留精确回调来源。
 def _send_feishu_control_card(
     adapter: FeishuAdapter, user_id: str, card: dict, *, idempotency_key: str, uuid_value: str | None = None,
+    require_active: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     token = adapter._get_tenant_access_token()
     if not token:
         return {"error_code": "CHANNEL_CONTROL_AUTH_UNAVAILABLE", "effect_outcome": "not_started"}
     if uuid_value is None:
         uuid_value = _feishu_request_uuid(idempotency_key, component="control", index=0)
-    result = _feishu_msg_api_with_retry("POST", _message_send_path(user_id),
-        _message_body(receive_id=user_id, msg_type="interactive", content=json.dumps(card, ensure_ascii=False),
-                      uuid_value=uuid_value), token)
+    path = _message_send_path(user_id)
+    body = _message_body(receive_id=user_id, msg_type="interactive", content=json.dumps(card, ensure_ascii=False),
+                         uuid_value=uuid_value)
+    if require_active is None:
+        result = _feishu_msg_api_with_retry("POST", path, body, token)
+    else:
+        require_active()
+        result = _feishu_msg_api("POST", path, body, token)
     code = result.get("code")
     if isinstance(code, int) and not isinstance(code, bool) and code != 0:
         return {"error_code": "CHANNEL_CONTROL_PROVIDER_REJECTED", "provider_code": code, "effect_outcome": "not_started"}

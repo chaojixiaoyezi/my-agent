@@ -18,6 +18,9 @@ from ..user_space.interaction_actor_audit import (
 from ..user_space.interaction_refs import sign_interaction_reference, verify_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
+_CARD_TTL_SECONDS = 600
+_CARD_RETRY_INTERVAL_SECONDS = 30
+
 
 # LLM: 锁名只来自稳定user哈希，覆盖开卡/回执/提交/取消，服务内短SQL另开连接不会和长SQLite写锁互锁。
 # 函数用途: 跨进程串行同用户密码卡控制，不改变认证锁状态。
@@ -27,15 +30,16 @@ def _lock(store,user):
 
 # LLM: 新卡替换同用户旧nonce，签名固定个人owner/actor/mode；不自动解锁、首设或记录活跃。
 # 函数用途: 在原用户行登记一张待输入卡并返回签名，不发送网络请求。
-def prepare_password_card(adapter,user,mode,*,username_field=None,expected_chat_id=""):
+def prepare_password_card(adapter,user,mode,*,username_field=None,expected_chat_id="",pending_since=None):
     if mode not in PASSWORD_MODE_ACTIONS or not user:
         raise ValueError('密码卡模式无效')
     store=adapter._unlock.store
     owner={'provider':'feishu','owner_kind':'user','owner_id':user}
     home=resolve_owner_home(adapter.my_agent_home,OwnerIdentity(**owner)).home_dir
+    now = time.time()
     payload = {
         'kind': 'session_password', 'channel': 'feishu', 'owner': owner, 'actor_id': user,
-        'nonce': uuid.uuid4().hex, 'mode': mode, 'expires_at': time.time() + 600,
+        'nonce': uuid.uuid4().hex, 'mode': mode, 'expires_at': now + _CARD_TTL_SECONDS,
         'username_field': password_card_username_field(mode, username_field),
     }
     with _lock(store, user):
@@ -45,29 +49,54 @@ def prepare_password_card(adapter,user,mode,*,username_field=None,expected_chat_
         scope = {'username_field': payload['username_field'], 'expected_chat_id': expected_chat_id}
         if 'username_revision' in payload:
             scope['username_revision'] = payload['username_revision']
+        delivery_state = {**scope, 'next_delivery_at': now + _CARD_RETRY_INTERVAL_SECONDS}
         with store._connect() as conn:
             if expected_chat_id:
                 row = conn.execute(
                     "SELECT card_nonce, card_mode, card_status, card_expires_at, card_message_id, "
                     "card_chat_id, card_actor_json FROM private_chat_locks WHERE user_id=?", (user,),
                 ).fetchone()
-                if (row is not None and row['card_nonce'] and row['card_mode'] == mode
-                        and row['card_status'] in {'pending', 'failed'} and row['card_expires_at'] > time.time()
-                        and json.loads(row['card_actor_json']) == scope):
-                    if row['card_message_id'] and row['card_chat_id'] == expected_chat_id:
-                        return None
-                    payload['nonce'] = row['card_nonce']
-                    payload['expires_at'] = row['card_expires_at']
-                    return sign_interaction_reference(home, payload), payload
+                if row is not None and row['card_nonce']:
+                    previous = json.loads(row['card_actor_json'])
+                    next_delivery_at = previous.pop('next_delivery_at', 0)
+                    unexpired = row['card_expires_at'] > now
+                    same_card = row['card_mode'] == mode and previous == scope
+                    retriable = row['card_status'] in {'pending', 'failed'}
+                    if pending_since is not None:
+                        if unexpired and row['card_message_id'] and row['card_chat_id'] == expected_chat_id:
+                            return None
+                        if row['card_expires_at'] - _CARD_TTL_SECONDS >= pending_since and (
+                            not (unexpired and same_card and retriable) or next_delivery_at > now
+                        ):
+                            return None
+                    if unexpired and same_card and retriable:
+                        if row['card_message_id'] and row['card_chat_id'] == expected_chat_id:
+                            return None
+                        if pending_since is not None and next_delivery_at > now:
+                            return None
+                        payload['nonce'] = row['card_nonce']
+                        payload['expires_at'] = row['card_expires_at']
+                        conn.execute("UPDATE private_chat_locks SET card_actor_json=? WHERE user_id=?",
+                                     (json.dumps(delivery_state), user))
+                        return sign_interaction_reference(home, payload), payload
             conn.execute("INSERT INTO private_chat_locks(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (user,))
             conn.execute(
                 """UPDATE private_chat_locks
                    SET card_nonce=?, card_mode=?, card_status='pending', card_expires_at=?,
                        card_message_id='', card_chat_id='', card_actor_json=?
                    WHERE user_id=?""",
-                (payload['nonce'], mode, payload['expires_at'], json.dumps(scope), user),
+                (payload['nonce'], mode, payload['expires_at'], json.dumps(delivery_state), user),
             )
     return sign_interaction_reference(home, payload), payload
+
+
+def password_card_delivery_pending(adapter, payload) -> bool:
+    with adapter._unlock.store._connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM private_chat_locks WHERE user_id=? AND card_nonce=? AND card_mode=? "
+            "AND card_status IN ('pending','failed') AND card_expires_at>? AND card_message_id='' AND card_chat_id=''",
+            (payload['actor_id'], payload['nonce'], payload['mode'], time.time()),
+        ).fetchone() is not None
 
 
 # LLM: 回执只绑定本nonce，异步旧卡回执不能覆盖新卡；发送失败不声称卡片真实送达。

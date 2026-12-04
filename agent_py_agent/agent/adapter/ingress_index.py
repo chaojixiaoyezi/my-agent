@@ -145,6 +145,8 @@ class IngressIndex:
 
     def auth_keys(self, channel: str, user_id: str, *, limit: int) -> list[str]:
         with private_projection_connection(self.path, read_only=True) as db:
+            if db.execute("SELECT value FROM meta WHERE key = 'auth_coverage'").fetchone() != ("1",):
+                raise IngressAuthCoverageError("pending authentication projection is being rebuilt")
             return [row[0] for row in db.execute(
                 "SELECT ingress_id FROM ingress_auth WHERE channel = ? AND user_id = ? "
                 "ORDER BY created_at, ingress_id LIMIT ?", (channel, user_id, limit),
@@ -153,6 +155,8 @@ class IngressIndex:
     def auth_users(self, channel: str, *, limit: int) -> list[str]:
         key = f"auth_cursor:{channel}"
         with self.connect() as db:
+            if db.execute("SELECT value FROM meta WHERE key = 'auth_coverage'").fetchone() != ("1",):
+                return []
             row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             cursor = row[0] if row else ""
             users = [item[0] for item in db.execute(
