@@ -714,11 +714,18 @@ class SimpleAgent(
         else:
             with measure_restart_startup("mcp_spawn"):
                 self.tools = _build_tool_registry(self, config, defer_mcp_connect=defer_mcp_connect)
-        self.extensions = load_extension_registry(config.extension_plugins)
-        self.extensions.activate_agent(self)
-        _register_orchestration_tools(self)
-        for spec in self.tools.specs():
-            self.capability_router.register(from_tool_model_spec(spec))
+        try:
+            self.extensions = load_extension_registry(config.extension_plugins)
+            self.extensions.activate_agent(self)
+            _register_orchestration_tools(self)
+            for spec in self.tools.specs():
+                self.capability_router.register(from_tool_model_spec(spec))
+        except BaseException:
+            try:
+                self.tools.close_mcp_clients()
+            except Exception:
+                logging.getLogger(__name__).warning("AGENT_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
+            raise
 
     # LLM: 只在需要动态目录时触发实例连接；即使其他调用方已连接仍同步specs，目录登记不授予工具执行权限。
     # 函数用途: 将按需发现的工具补齐到代理自身及调用方提供的能力路由器。

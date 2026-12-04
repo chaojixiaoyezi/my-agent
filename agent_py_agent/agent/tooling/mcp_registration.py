@@ -45,6 +45,7 @@ from .mcp_client import (
     MCPToolInfo,
     redact_env_for_log,
     sanitize_credentials,
+    stop_owned_mcp_client,
 )
 from .mcp_declarations import (
     MCPDeclarationError,
@@ -546,38 +547,46 @@ def register_mcp_servers(
 
     factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
     clients: list[MCPStdioClient] = []
-    for config in configs:
-        config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
-                         host_identity_owner=_host_identity_owner(registry, config))
-        try:
-            client = factory(config)
-        except Exception as exc:
-            if mcp_client_factory is None:
-                raise
-            logger.warning("MCP server '%s' 客户端工厂构造失败，跳过（error_type=%s）",
-                           config.name, type(exc).__name__)
-            continue
-        clients.append(client)
-        transport = None
-        try:
-            transport = client.start()
-            registered = refresh_registered_mcp_client(registry, client, transport=transport)
-        except MCPError as exc:
-            _note_unavailable(client, exc)
-            logger.warning(
-                "MCP server '%s' 连接失败，跳过（command=%s env=%s）：%s",
-                config.name, config.command, redact_env_for_log(config.env), exc,
-            )
-            if transport is not None:
-                disconnect_failed_mcp_transport(client, transport)
-            continue
-        except Exception:  # 兜底：连接路径任何意外异常都不许崩主流程。
-            logger.exception("MCP server '%s' 连接出现未预期异常，跳过", config.name)
-            if transport is not None:
-                disconnect_failed_mcp_transport(client, transport)
-            continue
+    previous_tools = getattr(registry, "tools", {})
+    try:
+        for config in configs:
+            config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
+                             host_identity_owner=_host_identity_owner(registry, config),
+                             runtime_owner_id=getattr(registry, "operation_owner_id", ""))
+            try:
+                client = factory(config)
+            except Exception as exc:
+                if mcp_client_factory is None:
+                    raise
+                logger.warning("MCP server '%s' 客户端工厂构造失败，跳过（error_type=%s）",
+                               config.name, type(exc).__name__)
+                continue
+            clients.append(client)
+            transport = None
+            try:
+                transport = client.start()
+                registered = refresh_registered_mcp_client(registry, client, transport=transport)
+            except MCPError as exc:
+                _note_unavailable(client, exc)
+                logger.warning(
+                    "MCP server '%s' 连接失败，跳过（command=%s env=%s）：%s",
+                    config.name, config.command, redact_env_for_log(config.env), exc,
+                )
+                if transport is not None:
+                    disconnect_failed_mcp_transport(client, transport)
+                continue
+            except Exception:  # 兜底：连接路径任何意外异常都不许崩主流程。
+                logger.exception("MCP server '%s' 连接出现未预期异常，跳过", config.name)
+                if transport is not None:
+                    disconnect_failed_mcp_transport(client, transport)
+                continue
 
-        logger.info("MCP server '%s' 已连接，注册 %d 个工具", config.name, registered)
+            logger.info("MCP server '%s' 已连接，注册 %d 个工具", config.name, registered)
+    except BaseException:
+        registry.tools = previous_tools
+        for client in clients:
+            stop_owned_mcp_client(client)
+        raise
     return clients
 
 

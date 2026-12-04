@@ -1172,6 +1172,7 @@ class PluginMCPClient(MCPStdioClient):
             env={"MY_AGENT_PLUGIN_SETTINGS": settings, PLUGIN_DATA_DIR_ENV: str(data_dir), **host_api_env, **sandbox_env},
             host_credential_env_names=frozenset(host_credential_env_names),
             catalog_category="plugins",
+            runtime_owner_id=owner.owner_id,
         ), activation=self.activation_ref)
         if self.lazy:
             self.config.connect_timeout = _pack_connect_timeout(config)

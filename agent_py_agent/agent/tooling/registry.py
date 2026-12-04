@@ -1981,21 +1981,23 @@ def _ensure_registry_mcp_connected(registry: ToolRegistry) -> bool:
 # 函数用途: 关闭本注册表及其权限视图共用的 MCP 连接，避免旧视图再次重连。
 def _close_registry_clients(registry: ToolRegistry) -> None:
     registry._mcp_closed.set()
-    for client in tuple(getattr(registry, "_mcp_clients", ()) or ()):
-        try:
-            client.stop()
-        except Exception:  # 关闭尽力而为，单个失败不阻断其余清理。
-            pass
+    initial = tuple(getattr(registry, "_mcp_clients", ()) or ())
+    if initial:
+        from .mcp_client import stop_owned_mcp_client
+
+        for client in initial:
+            stop_owned_mcp_client(client)
+    initial_ids = {id(client) for client in initial}
     with registry._mcp_prepare_lock:
-        for client in registry._mcp_clients:
-            if not client.is_closed():
-                try:
-                    client.stop()
-                except Exception:
-                    pass
+        late = tuple(client for client in registry._mcp_clients if id(client) not in initial_ids)
         _unregister_registry_mcp_proxies(registry, registry._mcp_clients)
         registry._mcp_clients.clear()
         registry._mcp_retry_state.clear()
+    if late:
+        from .mcp_client import stop_owned_mcp_client
+
+        for client in late:
+            stop_owned_mcp_client(client)
 
 
 # LLM: 原锁内同步资源写Schema与连接；旧装配只恢复原客户端，退休资源不重连，旧快照不原位修改。
@@ -2385,6 +2387,10 @@ def _connect_mcp_servers(registry: ToolRegistry, mcp_servers: dict[str, Any] | N
     """
     if not mcp_servers:
         return []
+    from .mcp_client import stop_owned_mcp_client
+
+    clients = []
+    previous_tools = registry.tools
     try:
         from .mcp_registration import register_mcp_servers
 
@@ -2393,7 +2399,6 @@ def _connect_mcp_servers(registry: ToolRegistry, mcp_servers: dict[str, Any] | N
                     if (catalog := _mcp_server_catalog(raw)) is not None}
         if not declared:
             return register_mcp_servers(registry, mcp_servers, host_credential_env_names=env_names)
-        clients = []
         for name, raw in mcp_servers.items():
             if name in declared:
                 client = _register_declared_mcp_server(registry, str(name), raw, declared[name])
@@ -2402,7 +2407,12 @@ def _connect_mcp_servers(registry: ToolRegistry, mcp_servers: dict[str, Any] | N
             else:
                 clients.extend(register_mcp_servers(registry, {name: raw}, host_credential_env_names=env_names))
         return clients
-    except Exception:  # 兜底：连接子系统整体异常也不崩主流程。
+    except BaseException as exc:  # 兜底：连接子系统整体异常也不崩主流程。
+        registry.tools = previous_tools
+        for client in clients:
+            stop_owned_mcp_client(client)
+        if not isinstance(exc, Exception):
+            raise
         logging.getLogger(__name__).exception("MCP server 连接子系统初始化失败，已跳过")
         return []
 
@@ -2416,6 +2426,7 @@ def _register_declared_mcp_server(registry: ToolRegistry, name: str, raw: dict, 
     try:
         config = MCPServerConfig.from_mapping(name, raw)
         config.host_credential_env_names = frozenset(params.host_credential_env_names)
+        config.runtime_owner_id = registry.operation_owner_id
         tools = parse_declared_mcp_tools(catalog, server_name=name)
         client = DeclaredMCPClient(config, tools, runtime_repo=params.runtime_repo)
     except MCPError as exc:

@@ -429,13 +429,13 @@ def test_queue_clock_advance_never_passes_negative_timeout(monkeypatch):
 
 # LLM: 所有路径由 tmp_path 提供，服务是临时组件；生命周期用例显式即时连接，不连接真实用户 MCP 或修改真实 Gateway。
 # 函数用途: 构造原 ToolRegistry，验证共享权限视图和真实本地 MCP 进程的关系。
-def _registry(tmp_path, *, script=_ECHO_SERVER, defer_mcp_connect=False):
+def _registry(tmp_path, *, script=_ECHO_SERVER, defer_mcp_connect=False, operation_owner_id='local/main'):
     return ToolRegistry(ToolRegistryParams(
         workspace_root=tmp_path, max_chars=1000, max_entries=20, max_matches=10,
         web_max_chars=1000, http_timeout=10, catalog_limit=10, retrieval_limit=3,
         vector_search_enabled=False,
         mcp_servers={"echo": {"command": _config(script).command, "args": ["-c", script]}},
-        defer_mcp_connect=defer_mcp_connect,
+        defer_mcp_connect=defer_mcp_connect, operation_owner_id=operation_owner_id,
     ))
 
 
@@ -719,3 +719,239 @@ def test_opt6_worker_exit_closes_independent_tools(tmp_path, monkeypatch, condit
     if condition == "shared":
         assert tools._mcp_borrow_released and not parent._mcp_closed.is_set()
         parent.close_mcp_clients()
+
+
+@pytest.mark.parametrize("exit_error", [None, InterruptedError, TimeoutError, ValueError])
+def test_one_shot_cli_reaps_mcp_on_exit(tmp_path, monkeypatch, exit_error):
+    from agent_py_agent.cli import local_commands, resume_loop
+
+    agent = SimpleNamespace(tools=_registry(tmp_path))
+    client = agent.tools._mcp_clients[0]
+    process = client.connection().binding.process
+    monkeypatch.setattr(local_commands, "make_agent", lambda args: agent)
+    monkeypatch.setattr(local_commands, "print_run_result", lambda *args, **kwargs: None)
+
+    def run(*args, **kwargs):
+        assert process.returncode is None
+        if exit_error is not None:
+            raise exit_error("controlled run exit")
+        return SimpleNamespace(final_result=SimpleNamespace(runtime_status="ok"))
+
+    monkeypatch.setattr(resume_loop, "run_with_resume", run)
+    args = SimpleNamespace(prompt="test", inject=[], prompt_file=[], save=False, show_prompt=False)
+    try:
+        if exit_error is None:
+            assert local_commands.cmd_run(args) == 0
+        else:
+            with pytest.raises(exit_error, match="controlled run exit"):
+                local_commands.cmd_run(args)
+        assert process.returncode is not None
+        assert client.is_closed()
+    finally:
+        agent.tools.close_mcp_clients()
+
+
+def test_worker_builder_reaps_mcp_if_authorization_raises(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.runner import worker
+
+    agent = SimpleNamespace(tools=_registry(tmp_path), subagents=SimpleNamespace())
+    process = agent.tools._mcp_clients[0].connection().binding.process
+
+    def reject(*_args):
+        raise ValueError("controlled worker assembly failure")
+
+    monkeypatch.setattr(worker, "_construct_worker", lambda *_args: agent)
+    monkeypatch.setattr(worker, "authorize_operation", reject)
+    try:
+        with pytest.raises(ValueError, match="controlled worker assembly failure"):
+            worker._build_worker_agent(None, _opt6_worker_params(tmp_path))
+        assert process.returncode is not None
+    finally:
+        agent.tools.close_mcp_clients()
+
+
+def test_registry_reaps_process_after_unconfirmed_close(tmp_path, monkeypatch):
+    registry = _registry(tmp_path)
+    client = registry._mcp_clients[0]
+    transport = client.connection()
+    process = transport.binding.process
+    original = mcp_transport.terminate_process_tree
+    attempted, allow_retry, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def terminate(*args, **kwargs):
+        if not attempted.is_set():
+            attempted.set()
+            return ProcessTerminationReceipt("identity_unavailable", False, None, 0, (process.pid,))
+        assert allow_retry.wait(5)
+        receipt = original(*args, **kwargs)
+        finished.set()
+        return receipt
+
+    monkeypatch.setattr(mcp_transport, "terminate_process_tree", terminate)
+    before = mcp_client.active_mcp_subprocess_count("local/main")
+    try:
+        registry.close_mcp_clients()
+        assert attempted.is_set() and client.is_closed()
+        assert process.returncode is None
+        assert mcp_client.active_mcp_subprocess_count("local/main") == before
+        allow_retry.set()
+        assert finished.wait(5)
+        assert process.returncode is not None
+        assert mcp_client.active_mcp_subprocess_count("local/main") == before - 1
+    finally:
+        allow_retry.set()
+        client.stop()
+
+
+def test_status_counts_only_own_mcp_processes_without_double_counting_views(tmp_path):
+    from agent_py_agent.agent.conversation.control_commands import (
+        ConversationTaskStatus,
+        render_conversation_task_status,
+    )
+    from agent_py_agent.agent.gateway_parts.control_service import _snapshot_task_status
+
+    local_before = mcp_client.active_mcp_subprocess_count("local/main")
+    owner_id = "providers/feishu/users/mcp-status-test"
+    local = _registry(tmp_path / "local")
+    scoped = _registry(tmp_path / "scoped", operation_owner_id=owner_id)
+    view = local.with_access_policy(access_mode="full-access", path_access_mode="full-access", owner_scope_root="")
+    try:
+        local_status = ConversationTaskStatus()
+        assert local_status.active_mcp_subprocess_count is None
+        assert f"活跃 MCP 子进程：{local_before + 1}" in render_conversation_task_status(local_status)
+        assert "活跃 MCP 子进程" not in render_conversation_task_status(local_status, local_host=False)
+        scoped_status = _snapshot_task_status(
+            "idle", {"active_mcp_subprocess_count": mcp_client.active_mcp_subprocess_count(owner_id)},
+            details=dict.fromkeys(("subagents", "model_name", "im_task_status", "durable_work", "monitors")),
+        )
+        assert scoped_status.active_mcp_subprocess_count == 1
+        assert "活跃 MCP 子进程：1" in render_conversation_task_status(scoped_status)
+    finally:
+        view.close_mcp_clients()
+        local.close_mcp_clients()
+        scoped.close_mcp_clients()
+    assert mcp_client.active_mcp_subprocess_count("local/main") == local_before
+    assert mcp_client.active_mcp_subprocess_count(owner_id) == 0
+
+
+def test_interrupted_transport_construction_reaps_spawned_process(monkeypatch):
+    spawned = []
+
+    def interrupted(process, *args, **kwargs):
+        spawned.append(process)
+        raise KeyboardInterrupt("controlled transport construction interruption")
+
+    monkeypatch.setattr(mcp_client, "MCPTransport", interrupted)
+    client = MCPStdioClient(_config(_ECHO_SERVER))
+    try:
+        with pytest.raises(KeyboardInterrupt, match="controlled transport construction interruption"):
+            client.start()
+        assert len(spawned) == 1 and spawned[0].returncode is not None
+        assert all(stream is not None and stream.closed
+                   for stream in (spawned[0].stdin, spawned[0].stdout, spawned[0].stderr))
+    finally:
+        client.stop()
+
+
+def test_cleanup_captures_birth_after_initial_probe_misses(monkeypatch):
+    capture = mcp_transport.capture_process_birth_token
+    calls = []
+
+    def miss_once(pid):
+        calls.append(pid)
+        return "" if len(calls) == 1 else capture(pid)
+
+    monkeypatch.setattr(mcp_transport, "capture_process_birth_token", miss_once)
+    client = MCPStdioClient(_config(_ECHO_SERVER))
+    transport = client.start()
+    try:
+        assert transport.binding.birth_token == ""
+        assert client.stop().confirmed
+        assert transport.binding.process.returncode is not None
+        assert calls == [transport.binding.process.pid] * 2
+    finally:
+        client.stop()
+
+
+def test_managed_stop_does_not_retry_missing_store_authority(tmp_path, monkeypatch, caplog):
+    from agent_py_agent.agent.tooling import process_session_cleanup
+    from agent_py_agent.agent.tooling.mcp_managed_process import ManagedMCPProcess
+    from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
+    from agent_py_agent.agent.tooling.process_session_records import MANAGED_PROCESS_SESSION_SCHEMAS
+
+    def no_signal(*args, **kwargs):
+        pytest.fail("missing Store authority must never signal a process")
+
+    monkeypatch.setattr(process_session_cleanup, "terminate_process_tree", no_signal)
+    monkeypatch.setattr(mcp_transport, "terminate_process_tree", no_signal)
+    monkeypatch.setattr(mcp_client, "_MCP_REAPER_RUNNING", True)
+    process = SimpleNamespace(pid=1, returncode=None, stdin=None, stdout=None, stderr=None)
+    record = {"schema": next(iter(MANAGED_PROCESS_SESSION_SCHEMAS)),
+              "session_id": "bg-0123456789abcdef0123456789abcdef", "pid_birth_token": "test-birth"}
+    managed = ManagedMCPProcess(SimpleNamespace(process=process, record=record, store_root=tmp_path), None)
+    client = MCPStdioClient(_config(_ECHO_SERVER))
+    transport = mcp_transport.MCPTransport(
+        process, "missing-authority", max_line_chars=4096, connect_timeout=1, managed=managed,
+    )
+    client._transport = transport
+    try:
+        mcp_client.stop_owned_mcp_client(client)
+        assert isinstance(transport._receipt, ProcessSessionCleanup)
+        assert transport._receipt.authority_missing and not transport._receipt.confirmed
+        assert not transport.cleanup_has_retry_target()
+        assert client not in mcp_client._PENDING_MCP_CLEANUP
+        assert "MCP_CLEANUP_UNCONFIRMED" in caplog.text
+    finally:
+        with mcp_client._EXIT_HOOK_LOCK:
+            mcp_client._PENDING_MCP_CLEANUP.discard(client)
+
+
+def test_unclaimed_process_retries_exact_descendant_after_reaping_root(monkeypatch):
+    script = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()"])
+print(child.pid, flush=True)
+sys.stdin.read()
+"""
+    child_id = []
+    attempts = []
+    terminate_tree = mcp_transport.terminate_process_tree
+
+    def interrupted(process, *args, **kwargs):
+        pid = int(process.stdout.readline())
+        token = capture_process_birth_token(pid)
+        assert token
+        child_id.append((pid, token))
+        raise KeyboardInterrupt("controlled transport construction interruption")
+
+    def terminate(pid, process, *, expected_birth_token, grace_seconds):
+        attempts.append(pid)
+        if process is None:
+            return terminate_tree(
+                pid, None, expected_birth_token=expected_birth_token, grace_seconds=grace_seconds,
+            )
+        child_pid, child_birth = child_id[0]
+        process.terminate()
+        process.wait(timeout=5)
+        return ProcessTerminationReceipt(
+            "root_reaped", False, process.returncode, 2, (child_pid,),
+            tree_observation_complete=True,
+            unresolved_instances=({"pid": child_pid, "birth_token": child_birth},),
+        )
+
+    monkeypatch.setattr(mcp_client, "MCPTransport", interrupted)
+    monkeypatch.setattr(mcp_transport, "terminate_process_tree", terminate)
+    client = MCPStdioClient(_config(script))
+    try:
+        with pytest.raises(KeyboardInterrupt, match="controlled transport construction interruption"):
+            client.start()
+        root_pid = attempts[0]
+        child_pid, child_birth = child_id[0]
+        assert client.cleanup_has_retry_target()
+        assert client.stop().confirmed
+        assert attempts == [root_pid, child_pid]
+        assert _process_instance_terminated(child_pid, child_birth)
+    finally:
+        for pid, token in child_id:
+            if not _process_instance_terminated(pid, token):
+                terminate_tree(pid, None, expected_birth_token=token, grace_seconds=0)

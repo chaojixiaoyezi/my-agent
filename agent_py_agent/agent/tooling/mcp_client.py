@@ -30,23 +30,31 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import random
 import re
 import subprocess
 import threading
 import time
 import weakref
 from collections.abc import Callable
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common.log_redaction import redact_sensitive_output_text
+from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from .background_process_launch import BackgroundLaunchError
 from .mcp_declarations import MCPPublication, parse_tool_approvals, parse_tool_observations
 from .mcp_protocol import MCPError, bounded_mcp_lock
-from .mcp_transport import MCPCleanupReceipt, MCPTransport
+from .mcp_transport import (
+    MCPCleanupReceipt,
+    MCPTransport,
+    native_mcp_cleanup_has_retry_target,
+    terminate_native_mcp_process,
+)
 from .process_registry import ProcessTerminationReceipt
-from .process_session_cleanup import ProcessSessionCleanupError
+from .process_session_cleanup import ProcessSessionCleanup, ProcessSessionCleanupError
 
 if TYPE_CHECKING:
     from ..plugin_activation_ref import PluginActivationRef
@@ -174,6 +182,7 @@ class MCPServerConfig:
     host_identity_mode: str = "off"
     # 只由宿主 MCP 注册层按本 Agent 的规范 owner 注入；from_mapping 不读取，配置、插件与模型都不能指定。
     host_identity_owner: OwnerHomeResult | None = field(default=None, repr=False)
+    runtime_owner_id: str = field(default="", repr=False)
     # 部署者可选的接入面策略：allowed_surfaces 为 None 表示不限制（旧行为）；声明后只有列出的接入面能看到或搜索该服务工具。
     # eager_surfaces 中的接入面首轮直出该服务工具。两者只收窄目录或改变展示时机，不授予权限，也不改变 effect/approval。
     allowed_surfaces: tuple[str, ...] | None = None
@@ -448,20 +457,92 @@ def _parse_tool_info(item: object) -> MCPToolInfo:
 _Publication = TypeVar("_Publication")
 
 _LIVE_MCP_CLIENTS: weakref.WeakSet[MCPStdioClient] = weakref.WeakSet()
+_PENDING_MCP_CLEANUP: set[MCPStdioClient] = set()
 _EXIT_HOOK_LOCK = threading.Lock()
 _EXIT_HOOK_REGISTERED = False
+_MCP_REAPER_RUNNING = False
+
+
+def _reset_mcp_lifecycle_after_fork() -> None:
+    global _LIVE_MCP_CLIENTS, _PENDING_MCP_CLEANUP, _EXIT_HOOK_LOCK, _MCP_REAPER_RUNNING
+    _LIVE_MCP_CLIENTS = weakref.WeakSet()
+    _PENDING_MCP_CLEANUP = set()
+    _EXIT_HOOK_LOCK = threading.Lock()
+    _MCP_REAPER_RUNNING = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_mcp_lifecycle_after_fork)
+
+
+def active_mcp_subprocess_count(owner_id: str) -> int:
+    """统计本宿主当前 owner 已启动且尚未回收的 MCP 子进程。"""
+    if not owner_id:
+        return 0
+    with _EXIT_HOOK_LOCK:
+        clients = set(_LIVE_MCP_CLIENTS) | _PENDING_MCP_CLEANUP
+    return sum(client.has_unreaped_process() for client in clients if client.config.runtime_owner_id == owner_id)
 
 
 # LLM: 只在锁内快照弱引用，锁外逐个stop避免重入；退出收尾异常不能妨碍其余实例清理。
 # 函数用途: 进程退出时停止仍被业务持有的MCP客户端，不靠atexit延长实例寿命。
 def _stop_live_mcp_clients() -> None:
     with _EXIT_HOOK_LOCK:
-        clients = list(_LIVE_MCP_CLIENTS)
+        clients = set(_LIVE_MCP_CLIENTS) | _PENDING_MCP_CLEANUP
     for client in clients:
         try:
             client.stop()
         except Exception:
             pass
+
+
+def stop_owned_mcp_client(client: MCPStdioClient) -> None:
+    """永久撤销连接，若进程尚未确认退出则移交原客户端供后台继续回收。"""
+    global _MCP_REAPER_RUNNING
+    try:
+        receipt = client.stop()
+        if receipt is None or receipt.confirmed:
+            return
+        reason = ("authority_missing" if isinstance(receipt, ProcessSessionCleanup) and receipt.authority_missing
+                  else getattr(receipt, "method", type(receipt).__name__))
+    except Exception as exc:
+        # 托管启动/清理异常由原资源记录保留；该客户端会原样重抛，后台重复调用不能推进清理。
+        logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", type(exc).__name__)
+        return
+    logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", reason)
+    if not isinstance(client, MCPStdioClient) or not client.cleanup_has_retry_target():
+        return
+    with _EXIT_HOOK_LOCK:
+        _PENDING_MCP_CLEANUP.add(client)
+        if _MCP_REAPER_RUNNING:
+            return
+        _MCP_REAPER_RUNNING = True
+    try:
+        reaper = threading.Thread(target=_reap_pending_mcp_clients, name="mcp-reaper", daemon=True)
+        Context().run(reaper.start)
+    except RuntimeError as exc:
+        with _EXIT_HOOK_LOCK:
+            _MCP_REAPER_RUNNING = False
+        logging.getLogger(__name__).warning("MCP_REAPER_START_FAILED: %s", type(exc).__name__)
+
+
+def _reap_pending_mcp_clients() -> None:
+    global _MCP_REAPER_RUNNING
+    while True:
+        with _EXIT_HOOK_LOCK:
+            if not _PENDING_MCP_CLEANUP:
+                _MCP_REAPER_RUNNING = False
+                return
+            clients = tuple(_PENDING_MCP_CLEANUP)
+        for client in clients:
+            try:
+                if not client.stop().confirmed and client.cleanup_has_retry_target():
+                    continue
+            except Exception as exc:
+                logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", type(exc).__name__)
+            with _EXIT_HOOK_LOCK:
+                _PENDING_MCP_CLEANUP.discard(client)
+        time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS * random.uniform(0.5, 1.5))
 
 
 # LLM: 每次启动子进程各一份，撤销不可恢复；存活只看租约未撤销、客户端未永久关闭、本连接读端未EOF，不poll/wait子进程，
@@ -509,6 +590,10 @@ class MCPStdioClient:
         self._state_lock = threading.RLock()
         self._closed = threading.Event()
         self._starting = False
+        self._unclaimed_process: subprocess.Popen | None = None
+        self._unclaimed_birth_token = ""
+        self._unclaimed_receipt: ProcessTerminationReceipt | None = None
+        self._unclaimed_cleanup_lock = threading.Lock()
         self._launch_failure: BackgroundLaunchError | ProcessSessionCleanupError | None = None
         # 当前子进程的调用者身份凭据租约；只有宿主注册层绑定 owner 且部署者显式开启时才存在。
         self._identity_lease: _HostIdentityLease | None = None
@@ -525,6 +610,21 @@ class MCPStdioClient:
     def is_running(self) -> bool:
         with self._state_lock:
             return not self.is_closed() and self._transport is not None and self._transport.is_running()
+
+    def has_unreaped_process(self) -> bool:
+        with self._state_lock:
+            transport = self._transport
+            process = self._unclaimed_process if transport is None else transport.binding.process
+            # 状态只读取 Popen 事实，不能借 poll 提前回收原进程组长。
+            return process is not None and process.returncode is None
+
+    def cleanup_has_retry_target(self) -> bool:
+        with self._state_lock:
+            transport, unclaimed, starting = self._transport, self._unclaimed_process, self._starting
+            receipt = self._unclaimed_receipt
+        if transport is not None:
+            return transport.cleanup_has_retry_target()
+        return starting or (unclaimed is not None and native_mcp_cleanup_has_retry_target(unclaimed, receipt))
 
     # LLM: 通知计数属于当前 transport，旧 reader 不可改变这里的新连接投影。
     # 函数用途: 告诉注册层是否需要重新读取当前服务的工具目录。
@@ -563,6 +663,8 @@ class MCPStdioClient:
                     return self._transport
                 if self._transport is not None:
                     raise MCPError("MCP 旧连接已断开，须在运行边界重连", code="MCP_CONNECTION_CLOSED")
+                if self._unclaimed_process is not None:
+                    raise MCPError("MCP 启动进程清理尚未确认，须在运行边界重连", code="MCP_CLEANUP_UNKNOWN")
                 self._starting = True
                 with _EXIT_HOOK_LOCK:
                     _LIVE_MCP_CLIENTS.add(self)
@@ -581,6 +683,7 @@ class MCPStdioClient:
         transport = None
         managed = None
         lease = None
+        process = None
         try:
             if self._activation is not None:
                 from .mcp_managed_process import ManagedMCPProcess
@@ -622,6 +725,10 @@ class MCPStdioClient:
                     transport.terminate(grace_seconds=0)
                 elif managed is not None:
                     managed.close_unclaimed()
+                elif process is not None:
+                    with self._state_lock:
+                        self._unclaimed_process = process
+                    self._stop_unclaimed_process(process)
             except BaseException as cleanup_error:
                 failure = cleanup_error
                 raise
@@ -634,6 +741,29 @@ class MCPStdioClient:
             if isinstance(exc, OSError):
                 raise MCPError(f"MCP server '{self.config.name}' 启动失败：{exc}", code="MCP_SERVER_START_FAILED") from exc
             raise
+
+    def _stop_unclaimed_process(self, process: subprocess.Popen) -> ProcessTerminationReceipt:
+        """回收尚未交付给 transport 的直系进程及其管道。"""
+        with self._unclaimed_cleanup_lock:
+            with self._state_lock:
+                if self._unclaimed_process is not process:
+                    return ProcessTerminationReceipt("already_reaped", True, process.returncode, 0)
+                previous, birth = self._unclaimed_receipt, self._unclaimed_birth_token
+            try:
+                receipt, birth = terminate_native_mcp_process(
+                    process, birth, previous, grace_seconds=0,
+                )
+                with self._state_lock:
+                    self._unclaimed_birth_token, self._unclaimed_receipt = birth, receipt
+                    if receipt.confirmed:
+                        self._unclaimed_process = None
+                        self._unclaimed_birth_token = ""
+                        self._unclaimed_receipt = None
+                return receipt
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
 
     # LLM: 只有注册层绑定规范owner且部署者显式owner_readonly才发放；未绑定owner、群owner或宿主API未运行均不注入任何变量。
     #   每次启动都先换下并撤销旧租约（重连替换子进程即作废旧令牌），同一客户端任何时刻至多一枚有效凭据。
@@ -693,6 +823,7 @@ class MCPStdioClient:
         with self._state_lock:
             self._closed.set()
             transport, starting, failure = self._transport, self._starting, self._launch_failure
+            unclaimed = self._unclaimed_process
             self._revoke_host_identity(None)
             if transport is not None:
                 transport.revoke()
@@ -702,6 +833,8 @@ class MCPStdioClient:
                 with _EXIT_HOOK_LOCK:
                     _LIVE_MCP_CLIENTS.discard(self)
             return receipt
+        if unclaimed is not None:
+            return self._stop_unclaimed_process(unclaimed)
         if failure is not None:
             raise failure
         if not starting:
@@ -726,10 +859,13 @@ class MCPStdioClient:
                 return self.connection()
             with self._state_lock:
                 previous = self._transport
+                unclaimed = self._unclaimed_process
             if previous is not None:
                 receipt = self.disconnect(transport=previous)
                 if not receipt.confirmed:
                     raise MCPError("MCP 原连接进程清理尚未确认，拒绝重连", code="MCP_CLEANUP_UNKNOWN")
+            if unclaimed is not None and not self._stop_unclaimed_process(unclaimed).confirmed:
+                raise MCPError("MCP 启动进程清理尚未确认，拒绝重连", code="MCP_CLEANUP_UNKNOWN")
             with self._state_lock:
                 if self.is_closed():
                     raise MCPError("MCP 客户端已永久关闭", code="MCP_CONNECTION_CLOSED")

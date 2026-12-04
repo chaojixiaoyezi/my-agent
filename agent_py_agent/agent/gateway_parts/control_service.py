@@ -933,7 +933,7 @@ def _dispatch_gateway_conversation_control(
         with ExitStack() as leases:
             status = _gateway_task_status(agent, paths, scope, active, leases)
         diagnostics = lockdep_snapshot()
-        message = render_conversation_task_status(status, preserve_host_paths=preserve_host_paths)
+        message = render_conversation_task_status(status, preserve_host_paths=preserve_host_paths, local_host=False)
         if diagnostics["violations"] or diagnostics["handler_overruns"]:
             message += f"\n锁顺序违反：{diagnostics['violations']}；邮箱处理超时：{diagnostics['handler_overruns']}。"
         return ConversationControlResult(
@@ -4988,6 +4988,10 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     except (OSError, TypeError, ValueError, RuntimeError):
         pass
     task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
+    from ..tooling.mcp_client import active_mcp_subprocess_count
+
+    if home is not None:
+        task_status["active_mcp_subprocess_count"] = active_mcp_subprocess_count(home.owner_id)
     request_id = _record_id(active) or (background_target.turn_id if background_target else "")
     status = _snapshot_task_status(state, task_status,
         details=_snapshot_status_details(
@@ -4998,7 +5002,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
         ))
     wire_status = {key: value for key, value in asdict(status).items() if value is not None}
     wire_status.update({key: value for key, value in task_status.items() if key.startswith("background_roots_")})
-    return {**base, "ok": True, "request_id": request_id, "message": render_conversation_task_status(status),
+    return {**base, "ok": True, "request_id": request_id,
+            "message": render_conversation_task_status(status, local_host=False),
             "delivery_status": "accepted", "task_status": wire_status}, "partial"
 
 
@@ -5085,6 +5090,7 @@ def _snapshot_task_status(state, facts, *, details):
         model_timing=dict(facts.get("model_timing") or {}),
         model_usage=dict(facts.get("model_usage") or {}),
         background_roots=list(facts.get("background_roots") or []),
+        active_mcp_subprocess_count=facts.get("active_mcp_subprocess_count"),
     )
 
 
@@ -5097,6 +5103,7 @@ def _gateway_task_status(
     active: _GatewayRequestRecord | None,
     leases: ExitStack,
 ) -> ConversationTaskStatus:
+    from ..tooling.mcp_client import active_mcp_subprocess_count
     from .schedule_control import monitor_counts
 
     queued = [
@@ -5134,6 +5141,11 @@ def _gateway_task_status(
     is_executing = state in {"running", "stopping"}
     started_at = _request_started_at(payload) if is_executing else 0.0
     progress_request_id = _record_id(live_request or active)
+    owner_id = None
+    if scope.resolved_owner is not None:
+        root = getattr(getattr(base_agent, "home_paths", None), "root", None)
+        if root is not None:
+            owner_id = resolve_owner_home(root, scope.resolved_owner).owner_id
     return ConversationTaskStatus(
         state=state,
         task=_request_prompt(display_selected.payload) if display_selected is not None else "",
@@ -5158,6 +5170,7 @@ def _gateway_task_status(
         model_timing=facts['model_timing'],
         model_usage=facts['model_usage'],
         background_roots=_session_background_roots(owner_agent, scope),
+        active_mcp_subprocess_count=active_mcp_subprocess_count(owner_id) if owner_id else None,
     )
 
 

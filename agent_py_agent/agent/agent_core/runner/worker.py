@@ -255,11 +255,10 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
         if (refusal := _managed_generation_refusal(params)) is not None:
             return refusal
         worker = _build_worker_agent(params.worker_agent_type or SimpleAgent, params)
-        if generation is not None and params.worker_agent_type is None:
-            # 子worker沿父执行的同一原代次；其后续线程经provider/工具关口只收窄复核，不重新签发。
-            worker._managed_owner_generation = generation
-
         try:
+            if generation is not None and params.worker_agent_type is None:
+                # 子 worker 沿父执行的原代次复核，不能重新签发。
+                worker._managed_owner_generation = generation
             return _run_bound_subagent_worker(worker, params)
         finally:
             _close_worker_mcp_clients(worker)
@@ -470,11 +469,11 @@ def _build_worker_agent(simple_agent_cls, params: RunSubagentWorkerParams):
     try:
         return _build_worker_agent_in_scope(simple_agent_cls, params, pending)
     finally:
-        for worker in pending if params.worker_agent_type is not None else ():
+        for worker in pending:
             _close_worker_mcp_clients(worker)
 
 
-# LLM: Track unreturned workers through generation attachment; the caller closes successful returns, while default legacy assembly stays unchanged.
+# LLM: 交付前的异常由构造方清理，成功交付的实例由执行方清理。
 # 函数用途: 沿原授权与配置顺序装配worker，交付前记录待清理资源。
 def _build_worker_agent_in_scope(simple_agent_cls, params, pending):
     context = _worker_configuration_context(simple_agent_cls, params)
@@ -585,9 +584,13 @@ def _construct_worker(simple_agent_cls, params, config):
     if accepts_defer:
         options["defer_mcp_connect"] = True
     worker = simple_agent_cls(config, params.root, **options)
-    tools = getattr(worker, "tools", None)
-    if isinstance(tools, ToolRegistry):
-        tools.defer_declared_mcp_start()
+    try:
+        tools = getattr(worker, "tools", None)
+        if isinstance(tools, ToolRegistry):
+            tools.defer_declared_mcp_start()
+    except BaseException:
+        _close_worker_mcp_clients(worker)
+        raise
     return worker
 
 

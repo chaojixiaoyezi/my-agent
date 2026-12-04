@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ..plugin_installation import PluginInstallationError
@@ -24,7 +24,9 @@ from .mcp_protocol import (
 )
 from .process_registry import (
     ProcessTerminationReceipt,
+    _process_instance_terminated,
     capture_process_birth_token,
+    observe_owned_posix_root,
     terminate_process_tree,
 )
 from .process_session_cleanup import ProcessSessionCleanup, ProcessSessionCleanupError
@@ -34,6 +36,84 @@ if TYPE_CHECKING:
 
 MCPCleanupReceipt = ProcessTerminationReceipt | ProcessSessionCleanup
 
+
+def capture_unreaped_mcp_process_birth(process: subprocess.Popen) -> str:
+    """仅在直系子进程仍由原 Popen 固定时补采出生身份。"""
+    if os.name == "nt":
+        return capture_process_birth_token(process.pid) if process.poll() is None else ""
+    if observe_owned_posix_root(process) is None:
+        return ""
+    return capture_process_birth_token(process.pid)
+
+
+def native_mcp_cleanup_has_retry_target(
+    process: subprocess.Popen, receipt: ProcessTerminationReceipt | None,
+) -> bool:
+    if receipt is not None and receipt.confirmed:
+        return False
+    return process.returncode is None or bool(receipt and any(
+        item["pid"] != process.pid for item in receipt.unresolved_instances
+    ))
+
+
+def _managed_mcp_cleanup_has_retry_target(receipt: ProcessSessionCleanup, process: subprocess.Popen) -> bool:
+    if receipt.confirmed or receipt.authority_missing:
+        return False
+    termination = receipt.record.get("termination") or {}
+    cleanup = termination.get("cleanup") or {}
+    if cleanup.get("tree_observation_complete") is not False or process.returncode is None:
+        return True
+    # 已回收宿主的旧观察缺口留在 Store，只有尚未核销的准确实例能推进清理。
+    child_pid = receipt.record.get("child_pid")
+    child_birth = receipt.record.get("child_pid_birth_token")
+    if child_pid and child_birth and not _process_instance_terminated(child_pid, child_birth):
+        return True
+    return any(
+        not _process_instance_terminated(int(item["pid"]), str(item["birth_token"]))
+        for item in cleanup.get("unresolved_instances", ())
+    )
+
+
+def terminate_native_mcp_process(
+    process: subprocess.Popen, birth_token: str, previous: ProcessTerminationReceipt | None,
+    *, grace_seconds: float,
+) -> tuple[ProcessTerminationReceipt, str]:
+    """未交付子进程和正常连接沿同一树回执重试。"""
+    if previous is not None and process.returncode is not None:
+        return _retry_known_descendants(process, previous, grace_seconds), birth_token
+    birth = birth_token or capture_unreaped_mcp_process_birth(process)
+    return terminate_process_tree(
+        process.pid, process, grace_seconds=grace_seconds, expected_birth_token=birth,
+    ), birth
+
+
+def _retry_known_descendants(
+    process: subprocess.Popen, previous: ProcessTerminationReceipt, grace_seconds: float,
+) -> ProcessTerminationReceipt:
+    """组长已收尸时保留旧观察缺口，继续处置有身份的原后代。"""
+    instances = {int(item["pid"]): str(item["birth_token"]) for item in previous.unresolved_instances}
+    unresolved = set(previous.unresolved_pids) - instances.keys() - {process.pid}
+    next_instances: dict[int, str] = {}
+    complete = previous.tree_observation_complete is True
+    for pid, birth_token in instances.items():
+        if pid == process.pid or _process_instance_terminated(pid, birth_token):
+            continue
+        result = terminate_process_tree(
+            pid, None, grace_seconds=grace_seconds, expected_birth_token=birth_token,
+        )
+        if result.confirmed:
+            continue
+        if not _process_instance_terminated(pid, birth_token):
+            next_instances[pid] = birth_token
+        next_instances.update({int(item["pid"]): str(item["birth_token"]) for item in result.unresolved_instances})
+        unresolved.update(set(result.unresolved_pids) - next_instances.keys() - {pid})
+        complete = complete and result.tree_observation_complete is True
+    return ProcessTerminationReceipt(
+        "descendant_retry", complete and not unresolved and not next_instances,
+        process.returncode, previous.observed_processes, tuple(sorted(unresolved | next_instances.keys())),
+        tree_observation_complete=complete,
+        unresolved_instances=tuple({"pid": pid, "birth_token": birth} for pid, birth in next_instances.items()),
+    )
 
 # LLM: 托管引用保留原资源账和激活，不据进程名猜归属；清理不能重新查询 client.current 或只杀托管 host。
 # 类用途: 固定这条连接的进程出生身份及可选的原托管资源。
@@ -89,6 +169,16 @@ class MCPTransport:
         receipt = self._receipt
         return receipt is not None and not receipt.confirmed
 
+    def cleanup_has_retry_target(self) -> bool:
+        """组长回收后只重试有精确出生身份的未决后代。"""
+        with self.cleanup_lock:
+            if self._cleanup_error is not None:
+                return False
+            receipt = self._receipt
+            if isinstance(receipt, ProcessSessionCleanup):
+                return _managed_mcp_cleanup_has_retry_target(receipt, self.binding.process)
+            return native_mcp_cleanup_has_retry_target(self.binding.process, receipt)
+
     # LLM: 线程都绑定 self 的原进程和响应箱；不得从客户端读取后来替换的 transport。
     # 函数用途: 启动 stdout 与 stderr 的独立排空线程。
     def start_readers(self) -> None:
@@ -114,10 +204,11 @@ class MCPTransport:
                     if self.binding.managed is not None:
                         self._receipt = self.binding.managed.terminate()
                     else:
-                        self._receipt = terminate_process_tree(
-                            self.binding.process.pid, self.binding.process, grace_seconds=grace_seconds,
-                            expected_birth_token=self.binding.birth_token,
+                        self._receipt, birth = terminate_native_mcp_process(
+                            self.binding.process, self.binding.birth_token, self._receipt, grace_seconds=grace_seconds,
                         )
+                        if birth != self.binding.birth_token:
+                            self.binding = replace(self.binding, birth_token=birth)
                 except ProcessSessionCleanupError as exc:
                     self._cleanup_error = exc
                     close_finished_streams(self)

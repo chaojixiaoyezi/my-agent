@@ -131,6 +131,7 @@ class ConversationTaskStatus:
     model_timing: dict[str, int] = field(default_factory=dict)
     model_usage: dict[str, object] = field(default_factory=dict)
     background_roots: list[dict[str, object]] = field(default_factory=list)
+    active_mcp_subprocess_count: int | None = None
 
 
 # LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
@@ -189,6 +190,8 @@ class ConversationControlResult:
             payload["host_path_display"] = "full"
         if self.status is not None:
             task_status = asdict(self.status)
+            if self.kind != "status" or task_status["active_mcp_subprocess_count"] is None:
+                task_status.pop("active_mcp_subprocess_count", None)
             for key in ("task", "recent_progress"):
                 text = str(task_status.get(key) or "")
                 task_status[key] = text if self.host_path_display == "full" else redact_host_absolute_paths(text)
@@ -879,7 +882,9 @@ def conversation_compact_interrupt_name(
 # LLM: 状态仅渲染结构化运行事实；监控坏记录保留未知而不补零，guidance和历史正文不参与裁决。
 #   preserve_host_paths 只由宿主按本次查看者的 S12 事实传入（已核实管理员私聊 + full-access），缺省按 basename 展示。
 # 函数用途:把原任务状态、后台运行和不占执行资源的待输入整理成可读文本，不泄露内部命令、路径或秘密。
-def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_host_paths: bool = False) -> str:
+def render_conversation_task_status(
+    status: ConversationTaskStatus, *, preserve_host_paths: bool = False, local_host: bool = True,
+) -> str:
     keep = preserve_host_paths is True
     labels = {
         "idle": "空闲",
@@ -899,6 +904,13 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
     if status.recent_progress:
         lines.append(f"最近进展：{status.recent_progress if keep else redact_host_absolute_paths(status.recent_progress)}")
     lines.append(_execution_status_text(status))
+    mcp_count = status.active_mcp_subprocess_count
+    if mcp_count is None and local_host:
+        from ..tooling.mcp_client import active_mcp_subprocess_count
+
+        mcp_count = active_mcp_subprocess_count("local/main")
+    if mcp_count is not None:
+        lines.append(f"活跃 MCP 子进程：{mcp_count}")
     if status.queued_count:
         lines.append(f"等待中的消息：{status.queued_count}")
     if status.background_roots:

@@ -80,8 +80,16 @@ def cmd_timeline(args) -> int:
 # the command may not continue after an authoritative user-message persistence failure.
 # 函数用途: 执行一次 CLI Agent 请求，显示最终结果，并把模型或会话落账故障转成稳定中文退出信息。
 def _cmd_run(args, completion_status_ref: list[str]) -> int:
+    from ._dispatch import _close_agent_mcp_clients
 
     agent = make_agent(args)
+    try:
+        return _run_owned_agent(agent, args, completion_status_ref)
+    finally:
+        _close_agent_mcp_clients(agent)
+
+
+def _run_owned_agent(agent, args, completion_status_ref: list[str]) -> int:
     spinner = ThinkingSpinner()
     spinner.start()
     stream_state = {"seen": False, "text": ""}
