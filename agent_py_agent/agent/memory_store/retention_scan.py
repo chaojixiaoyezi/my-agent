@@ -4197,6 +4197,11 @@ def _tool_output_actions(
 
 # LLM: 旧 subagent scratch 清理继续使用同一 v2 plan/apply；只有子代理自身 terminal state 能授权删除。
 # 函数用途: 规划终态子代理的 inbox/outbox/compactions/tool_outputs 临时目录。
+def subagent_scratch_parent_terminal(state: dict) -> bool:
+    status = state.get("status")
+    return isinstance(status, str) and status.strip().upper() in TASK_TERMINAL_STATUSES
+
+
 def subagent_scratch_parent_pinned(state: dict, pinned_ids) -> bool:
     task_id = state.get("task_id")
     return ((isinstance(task_id, str) and task_id.strip() in pinned_ids)
@@ -4241,7 +4246,8 @@ def _subagent_scratch_actions(
             errors,
             code="MEMORY_RETENTION_TASK_STATE_INVALID",
         )
-        if (task_state is None or str(task_state.get("task_id") or "") in held_task_ids
+        if (task_state is None or not subagent_scratch_parent_terminal(task_state)
+                or str(task_state.get("task_id") or "") in held_task_ids
                 or subagent_scratch_parent_pinned(task_state, pinned_ids)):
             continue
         for run_root in sorted(path for path in agents_dir.iterdir() if path.is_dir()):

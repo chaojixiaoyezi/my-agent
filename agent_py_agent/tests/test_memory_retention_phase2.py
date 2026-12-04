@@ -1179,3 +1179,111 @@ def test_pin_file_watermark_advances_only_for_new_verified_bytes_of_same_source(
         for _ in range(5):
             read_window(reader)
             assert projection.pacing(False)["progress"] == reached
+
+
+@pytest.mark.parametrize("writer_first", [True, False])
+def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path, monkeypatch, writer_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from datetime import UTC, datetime
+    from threading import Event
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.memory_store import retention_apply as apply
+    from agent_py_agent.agent.subagents.models import SubAgentTask
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        build_agent_run_state,
+        write_agent_run_state,
+    )
+    from agent_py_agent.agent.user_space import run_workspace
+
+    home, candidates, service = runtime(tmp_path)
+    root = home.owner_tasks_dir / "2025-01-01" / "workspace"
+    old = NOW.timestamp() - 90 * 86400
+    old_iso = datetime.fromtimestamp(old, UTC).isoformat()
+    monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
+    incoming = run_workspace.EnsureRunWorkspaceRequest(
+        home=home.owner_home_dir, template="general", task_name="parent", user_prompt="",
+        task_id="task-key", run_id="terminal-run", owner_id="local/main", created_at=old_iso,
+    )
+    workspace = run_workspace.activate_run_workspace(root, incoming)
+    assert run_workspace.finish_run_workspace(run_workspace.FinishRunWorkspaceRequest(
+        root=root, run_id=incoming.run_id, task_id=incoming.task_id, finished_at=old_iso,
+    )) is not None
+
+    child = root / "work" / "agents" / "child-run"
+    write_agent_run_state(build_agent_run_state(SubAgentTask(
+        id="child-run", goal="run", thought="", plan=[], status="DONE", updated_at=old,
+        task_workspace_dir=str(root), agent_run_workspace_dir=str(child),
+    )))
+    payload = old_file(child / "inbox" / "original.txt", "preserve")
+    original = _complete_plan(service, now=NOW)
+    action = next(action for action in original.actions if action.path == payload.parent)
+    resume = replace(incoming, run_id="resumed-run")
+    start, attempted, finished = Event(), Event(), Event()
+    activation_contended = []
+    activate_state = run_workspace._activate_task_state
+
+    def observe_state_write(path, request):
+        if request.run_id == resume.run_id:
+            try:
+                with locked_json_path(path, blocking=False):
+                    activation_contended.append(False)
+            except BlockingIOError:
+                activation_contended.append(True)
+            attempted.set()
+        return activate_state(path, request)
+
+    def activate():
+        assert start.wait(10)
+        try:
+            return run_workspace.activate_run_workspace(root, resume)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(run_workspace, "_activate_task_state", observe_state_write)
+    if writer_first:
+        state_paths = apply._subagent_scratch_state_paths
+
+        def await_activation(home, candidate):
+            selected = state_paths(home, candidate)
+            if candidate.path == payload.parent and not start.is_set():
+                start.set()
+                assert finished.wait(10)
+            return selected
+
+        monkeypatch.setattr(apply, "_subagent_scratch_state_paths", await_activation)
+    else:
+        begin = apply._begin_trash
+
+        def await_blocked_writer(destination, *, action, payload, now):
+            start.set()
+            assert attempted.wait(10)
+            assert activation_contended == [True]
+            assert not finished.is_set()
+            return begin(destination, action=action, payload=payload, now=now)
+
+        monkeypatch.setattr(apply, "_begin_trash", await_blocked_writer)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(activate)
+        report = apply.execute_retention_plan(home=home, candidates=candidates,
+                                              plan=replace(original, actions=(action,)), now=NOW)
+        assert writer.result(timeout=10).state_json == workspace.state_json
+
+    result, = report.actions
+    assert json.loads(workspace.state_json.read_text())["status"] == "RUNNING"
+    if writer_first:
+        assert activation_contended == [False]
+        assert result.status == "state_changed"
+        assert payload.read_text() == "preserve"
+        assert all(item.path != payload.parent for item in _complete_plan(service, now=NOW).actions)
+        assert run_workspace.finish_run_workspace(run_workspace.FinishRunWorkspaceRequest(
+            root=root, run_id=resume.run_id, task_id=resume.task_id, finished_at=old_iso,
+        )) is not None
+        results = _complete_apply(service, now=NOW).actions
+        assert any(item.path == payload.parent and item.status == "trashed" for item in results)
+    else:
+        assert result.status == "trashed"
+        assert result.destination is not None
+        assert (result.destination / "payload/original.txt").read_text() == "preserve"
+    assert not payload.exists()

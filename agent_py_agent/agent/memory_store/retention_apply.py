@@ -92,6 +92,7 @@ from .retention_scan import (
     security_audit_segment_fingerprint,
     subagent_scratch_child_protected,
     subagent_scratch_parent_pinned,
+    subagent_scratch_parent_terminal,
     task_scratch_unlocked,
     trash_payload_pinned,
     tree_fingerprint,
@@ -656,10 +657,10 @@ def _finish_failed_trash(destination, *, action, payload, now, restored):
         pass
 
 
-def _subagent_scratch_unpinned(home, action, pinned_ids) -> bool:
+def _subagent_scratch_state_paths(home, action) -> tuple[Path, Path] | None:
     authority = action.authority_path
-    if authority is None or pinned_ids is None:
-        return False
+    if authority is None:
+        return None
     run_root = authority.parent
     work = run_root.parent.parent
     owner = Path(home.owner_home_dir)
@@ -669,14 +670,23 @@ def _subagent_scratch_unpinned(home, action, pinned_ids) -> bool:
             or work.name != "work" or run_root.parent.name != "agents"
             or action.path not in {run_root / relative for relative in _SUBAGENT_SCRATCH_PATHS}
             or _subagent_state_path(run_root) != authority):
+        return None
+    return work / "state.json", authority
+
+
+def _subagent_scratch_unpinned(home, action, pinned_ids, state_paths) -> bool:
+    if pinned_ids is None or _subagent_scratch_state_paths(home, action) != state_paths:
         return False
+    parent_path, authority = state_paths
+    owner = Path(home.owner_home_dir)
     try:
-        parent_bytes = read_bytes_beneath(owner, (work / "state.json").relative_to(owner).parts,
+        parent_bytes = read_bytes_beneath(owner, parent_path.relative_to(owner).parts,
                                           max_bytes=STORAGE_LANE_SLICE_BYTES)
         if parent_bytes is None:
             return False
         parent = json.loads(parent_bytes)
-        if not isinstance(parent, dict) or not parent or subagent_scratch_parent_pinned(parent, pinned_ids):
+        if (not isinstance(parent, dict) or not subagent_scratch_parent_terminal(parent)
+                or subagent_scratch_parent_pinned(parent, pinned_ids)):
             return False
         child_bytes = read_bytes_beneath(owner, authority.relative_to(owner).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
         if child_bytes is None or not _fingerprint_matches(
@@ -702,21 +712,33 @@ def _trash_tree(
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
         return replace(action, status="state_changed")
-    if action.category == "subagent_scratch" and not _subagent_scratch_unpinned(home, action, pinned_ids):
-        return replace(action, status="state_changed")
-    destination = _validated_destination(home, action)
-    payload = destination / "payload"
-    _begin_trash(destination, action=action, payload=payload, now=now)
-    moved = []
-    try:
-        _move_retention_payload(action.path, payload)
-        moved.append((action.path, payload))
-        _commit_trash(destination, action=action, payload=payload, now=now)
-    except Exception:
-        _finish_failed_trash(destination, action=action, payload=payload, now=now,
-                             restored=_rollback_retention_moves(moved))
-        raise
-    return replace(action, status="trashed")
+    with ExitStack() as locks:
+        if action.category == "subagent_scratch":
+            state_paths = _subagent_scratch_state_paths(home, action)
+            if state_paths is None:
+                return replace(action, status="state_changed")
+            parent, authority = state_paths
+            # 父→canonical→legacy；旧状态在役时也阻止 canonical 在移动前接管。
+            try:
+                for path in dict.fromkeys((parent, authority.with_name("canonical_state.json"), authority)):
+                    locks.enter_context(locked_json_path(path, blocking=False))
+            except BlockingIOError:
+                return replace(action, status="state_changed")
+            if not _subagent_scratch_unpinned(home, action, pinned_ids, state_paths):
+                return replace(action, status="state_changed")
+        destination = _validated_destination(home, action)
+        payload = destination / "payload"
+        _begin_trash(destination, action=action, payload=payload, now=now)
+        moved = []
+        try:
+            _move_retention_payload(action.path, payload)
+            moved.append((action.path, payload))
+            _commit_trash(destination, action=action, payload=payload, now=now)
+        except Exception:
+            _finish_failed_trash(destination, action=action, payload=payload, now=now,
+                                 restored=_rollback_retention_moves(moved))
+            raise
+        return replace(action, status="trashed")
 
 
 # LLM: 单文件摘要必须合法且相等；首次墓碑失败只删自有空目录，移动不复制，补偿失败保留payload。
