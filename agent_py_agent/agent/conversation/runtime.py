@@ -4552,7 +4552,7 @@ class _BackgroundSchedulerTickMixin:
                 if receipt.cursor is not None:
                     self._wake_reconcile_scan = (context, receipt.cursor)
                     return
-                if receipt.stop_reason != "source_unreadable" or not receipt.task_ids:
+                if receipt.stop_reason not in ("source_unreadable", "source_changed") or not receipt.task_ids:
                     return
             snapshot = _wake_reconcile_snapshot(repo, receipt)
         except Exception:
@@ -4604,7 +4604,7 @@ class _BackgroundSchedulerTickMixin:
                         job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
                         return
                     self._wake_reconcile_last_at = now
-                    if receipt.stop_reason != "source_unreadable" or not receipt.task_ids:
+                    if receipt.stop_reason not in ("source_unreadable", "source_changed") or not receipt.task_ids:
                         self._wake_reconcile_job = None
                         return
                 job.snapshot = _wake_reconcile_snapshot(repo, receipt)

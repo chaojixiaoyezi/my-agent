@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -1884,3 +1886,244 @@ def test_unfinished_task_scan_keeps_independent_positive_with_bad_legacy_leaf(tm
             "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
         ).fetchone()[0]
     assert closed_at == 0
+
+
+def _seed_disabled_policy_page(owner_home: Path, count: int) -> tuple[Path, set[Path]]:
+    store = owner_home / "workspace" / "runtime" / "workspaces" / "main" / "conversations"
+    policy_dir = store / "progress_policies"
+    policy_dir.mkdir(parents=True)
+    paths = {policy_dir / f"policy-{index:03}.json" for index in range(count)}
+    for path in sorted(paths):
+        path.write_text('{"enabled": false}', encoding="utf-8")
+    return store, paths
+
+
+def _record_policy_page_reads(discovery, monkeypatch) -> list[Path]:
+    reads: list[Path] = []
+    check = discovery._policy_due
+
+    def record(path, *args, **kwargs):
+        reads.append(path)
+        return check(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "_policy_due", record)
+    return reads
+
+
+def test_recovery_policy_pages_resume_across_257_interleaved_owners(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    homes_and_stores = []
+    for index in range(257):
+        home = (
+            tmp_path / "local" / "main" if index == 0
+            else tmp_path / "providers" / "feishu" / "users" / f"user-{index:03}"
+        )
+        store, paths = _seed_disabled_policy_page(home, 65)
+        reads.clear()
+        assert not discovery._has_enabled_progress_policy(store, owner_home=home)
+        assert len(reads) == 64
+        [tail] = paths.difference(reads)
+        tail.write_text('{"enabled": true}', encoding="utf-8")
+        homes_and_stores.append((home, store, tail))
+
+    for home, store, tail in homes_and_stores:
+        reads.clear()
+        assert discovery._has_enabled_progress_policy(store, owner_home=home) is True
+        assert reads == [tail]
+
+
+def test_recovery_policy_exact_page_then_empty_eof_does_not_restart(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 64)
+    partial_deadlines: list[float] = []
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path, deadline_out=partial_deadlines)
+    assert partial_deadlines
+    assert len(reads) == 64 and set(reads) == paths
+
+    reads.clear()
+    eof_deadlines: list[float] = []
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path, deadline_out=eof_deadlines) is False
+    assert reads == []
+    assert eof_deadlines == []
+
+
+def test_recovery_policy_match_retains_unconsumed_page_tail(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path)
+    assert len(reads) == 64
+    first, second = reads[:2]
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is False
+    assert len(reads) == 65 and set(reads) == paths
+
+    first.write_text('{"enabled": true}', encoding="utf-8")
+    second.write_text('{"enabled": true}', encoding="utf-8")
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [first]
+    first.write_text('{"enabled": false}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [second]
+
+
+def test_recovery_policy_page_survives_process_restart(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path / "providers" / "feishu" / "users" / "restart-owner"
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(home, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=home)
+    assert len(reads) == 64
+    [tail] = paths.difference(reads)
+    tail.write_text('{"enabled": true}', encoding="utf-8")
+
+    script = (
+        "from pathlib import Path\n"
+        "from sys import argv\n"
+        "from agent_py_agent.agent.owner_wake_discovery import _has_enabled_progress_policy\n"
+        "assert _has_enabled_progress_policy(Path(argv[1]), owner_home=Path(argv[2])) is True\n"
+    )
+    checked = subprocess.run(
+        [sys.executable, "-c", script, str(store), str(home)],
+        cwd=Path(discovery.__file__).resolve().parents[2], capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_recovery_policy_page_restarts_on_source_generation_change(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    reads = _record_policy_page_reads(discovery, monkeypatch)
+    store, paths = _seed_disabled_policy_page(tmp_path, 65)
+    assert not discovery._has_enabled_progress_policy(store, owner_home=tmp_path)
+    assert len(reads) == 64
+    first = reads[0]
+    for path in paths:
+        if path != first:
+            path.unlink()
+    first.write_text('{"enabled": true}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_enabled_progress_policy(store, owner_home=tmp_path) is True
+    assert reads == [first]
+
+
+def test_recovery_wake_match_retains_unconsumed_page_tail(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path / "local" / "main"
+    store = home / "workspace" / "runtime" / "workspaces" / "main" / "conversations"
+    urgent = store / "wake_queue" / "urgent"
+    urgent.mkdir(parents=True)
+    for index in range(65):
+        (urgent / f"wake-{index:03}.json").write_text('{"blocked": true}', encoding="utf-8")
+    reads = []
+    record_matches = discovery._wake_record_matches
+
+    def track(owner_home, path):
+        reads.append(path)
+        return record_matches(owner_home, path)
+
+    monkeypatch.setattr(discovery, "_wake_record_matches", track)
+    monkeypatch.setattr(discovery, "_source_recovery_blocked", lambda _home, payload: payload.get("blocked", False))
+    assert not discovery._has_pending_wake_signal(store, owner_home=home)
+    assert len(reads) == 64
+    first, second = reads[:2]
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is False
+    assert len(reads) == 65
+
+    first.write_text('{"status": "pending"}', encoding="utf-8")
+    second.write_text('{"status": "pending"}', encoding="utf-8")
+    reads.clear()
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is True
+    assert reads == [first]
+    first.write_text('{"blocked": true}', encoding="utf-8")
+
+    reads.clear()
+    assert discovery._has_pending_wake_signal(store, owner_home=home) is True
+    assert reads == [second]
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation_change(
+    tmp_path, monkeypatch, owner_parts,
+):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "runs")
+    changing = home / "tasks" / "2026-09-01" / "legacy-run" / "work" / "state.json"
+    changing.parent.mkdir(parents=True)
+    changing.write_text(json.dumps({"task_id": "changing-task", "status": "RUNNING"}))
+    _write_link(home, "changing-task", "active")
+    repo = RuntimeRepository(home / "runtime.db")
+    orphan = repo.record_run_creation(
+        owner_id="/".join(owner_parts), goal="g", conversation_task_id="gwreq-terminal",
+        run_id="gwreq-terminal", role="main",
+    )
+    repo.settle_agent_run(agent_run_id=orphan["agent_run_id"], status="done", attempt_id=orphan["attempt_id"])
+
+    state_fp = discovery._unfinished_task_state_fp
+    changing_read_count = 0
+
+    def replace_before_verification(path, mode):
+        nonlocal changing_read_count
+        if path == changing:
+            changing_read_count += 1
+            if changing_read_count == 2:
+                replacement = changing.with_suffix(".tmp")
+                replacement.write_text(json.dumps({"task_id": "changing-task", "status": "DONE"}))
+                replacement.replace(changing)
+        return state_fp(path, mode)
+
+    monkeypatch.setattr(discovery, "_unfinished_task_state_fp", replace_before_verification)
+    scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert changing_read_count >= 2
+    assert not scan.complete and scan.cursor is None
+    assert scan.stop_reason == "source_changed"
+    assert scan.task_ids == ("task-100",)
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at == 0
+
+
+def test_slow_wake_directory_page_publishes_unconsumed_names(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    store, names = _seed_disabled_policy_page(tmp_path, 65)
+    directory = store / "progress_policies"
+    clock = [10.0]
+    monkeypatch.setattr(discovery, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    def check_deadline(deadline):
+        if clock[0] >= deadline:
+            raise BlockingIOError("slice expired")
+
+    monkeypatch.setattr(discovery, "check_io_deadline", check_deadline)
+    observed = []
+
+    def slow_record(path):
+        observed.append(path)
+        clock[0] += discovery.STORAGE_LANE_SLICE_MS / 1000 * 0.75
+        return False
+
+    for _ in range(len(names) + 1):
+        matched, complete = discovery._recovery_source_page(tmp_path, directory, [], matches=slow_record)
+        assert not matched
+        if complete:
+            break
+    assert complete
+    assert len(observed) == len(names) and set(observed) == names

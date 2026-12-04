@@ -52,8 +52,14 @@ from typing import Any
 
 from .common.bounded_byte_cache import ShardedByteBudgetCache
 from .common.capacity_profile import derived_cache_budget_bytes
+from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
-from .common.nofollow_fs import read_bytes_beneath, read_text_beneath
+from .common.nofollow_fs import (
+    open_directory_beneath,
+    read_bytes_beneath,
+    read_text_beneath,
+    write_bytes_atomic_beneath,
+)
 from .contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_BYTES,
     STORAGE_LANE_SLICE_ENTRIES,
@@ -94,6 +100,7 @@ from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_work
 
 _LOGGER = logging.getLogger(__name__)
 _WAKE_REPAIR_TICK = ContextVar("owner_wake_repair_tick", default=None)
+_WAKE_SOURCE_PAGED = ContextVar("owner_wake_source_paged", default=False)
 
 # owner home 内会话存储根(conversations 目录)的已知形态。网关按 workspace root 跑时
 # 是 workspace/runtime/workspaces/<slug>/conversations;直连/历史部署可能落在
@@ -155,8 +162,6 @@ _OWNER_FACT_STATS: dict[str, int] = {
     "racing": 0,
     "unstable": 0,
 }
-_RECOVERY_SOURCE_SCANS: dict[tuple[int, str], Iterator] = {}
-_RECOVERY_SOURCE_SCAN_LOCK = threading.Lock()
 _ACTIVITY_BINDINGS = {}
 _ACTIVITY_BINDING_LOCK = threading.Lock()
 
@@ -695,12 +700,14 @@ def seed_registry_page_from_disk(
 # 函数用途: 判定一个 owner home 是否有待驱动的事实;贵的判定在文件没变时不再逐盘重读。
 def _owner_fact_kind(owner_home: Path) -> str:
     tick = _WAKE_REPAIR_TICK.set(False)
+    paged = _WAKE_SOURCE_PAGED.set(False)
     try:
         # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
         if _has_task_discovery_sources(owner_home):
             return _evaluate_owner_fact_kind(owner_home, [])
         return _owner_fact_kind_cached(owner_home)
     finally:
+        _WAKE_SOURCE_PAGED.reset(paged)
         _WAKE_REPAIR_TICK.reset(tick)
 
 
@@ -727,7 +734,7 @@ def _owner_fact_kind_cached(owner_home: Path) -> str:
     #      看不到新 wake。不一致时用新快照**有界**重判一次(最多一次,不是无界重试),仍不一致就
     #      只返回结论、不写缓存(下次调用照旧现读)。
     kind, elapsed = _probe_owner_fact_kind(owner_home)
-    if elapsed < _FACT_MIN_CACHED_SECONDS:
+    if _WAKE_SOURCE_PAGED.get() or kind == "unknown" or elapsed < _FACT_MIN_CACHED_SECONDS:
         _drop_owner_fact_kind(cache_key)
         _bump_fact_stat("cheap")
         return kind
@@ -742,6 +749,9 @@ def _owner_fact_kind_cached(owner_home: Path) -> str:
             _drop_owner_fact_kind(cache_key)
             return kind
         kind = rechecked
+        if _WAKE_SOURCE_PAGED.get() or kind == "unknown":
+            _drop_owner_fact_kind(cache_key)
+            return kind
         try:
             digest, file_count = _owner_fact_signature_digest(owner_home)
         except Exception:  # noqa: BLE001 签名不可读: 结论照常返回,只是不缓存
@@ -913,6 +923,10 @@ class OwnerRetirementState(Enum):
     UNKNOWN = "unknown"
 
 
+class _RetirementSlice(BlockingIOError):
+    """本片预算已用完，仍可保存已核验的前缀。"""
+
+
 @dataclass
 class _RetirementRead:
     deadline: float
@@ -920,46 +934,122 @@ class _RetirementRead:
     bytes_left: int = STORAGE_LANE_SLICE_BYTES
     stamps: dict = field(default_factory=dict)
     future_due: float = math.inf
+    home: Path | None = None
+    current_store: Path | None = None
+    proof: dict = field(default_factory=dict)
+    witnesses: dict = field(default_factory=dict)
+    incomplete: bool = False
 
-    def stamp(self, path, *, directory=False):
+    def location(self, path):
+        if self.home is not None and path.is_relative_to(self.home):
+            return "home:", self.home, path.relative_to(self.home)
+        if self.current_store is not None and path.is_relative_to(self.current_store):
+            return "store:", self.current_store, path.relative_to(self.current_store)
+        return None
+
+    def witness_path(self, key):
+        scope, relative = key.split(":", 1)
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("invalid owner retirement witness path")
+        root = self.home if scope == "home" else self.current_store if scope == "store" else None
+        if root is None:
+            raise ValueError("invalid owner retirement witness scope")
+        return root / path
+
+    def stamp(self, path, *, directory=False, witness=False):
         check_io_deadline(self.deadline)
         key = (path, directory)
         stamp = _retirement_source_stamp(path, directory=directory)
         if self.stamps.setdefault(key, stamp) != stamp:
             raise BlockingIOError("owner retirement source generation changed")
+        if path != self.home and (directory or witness):
+            location = self.location(path)
+            if location is not None:
+                scope, _, relative = location
+                observed = [directory, list(stamp) if stamp is not None else None]
+                if self.witnesses.setdefault(scope + relative.as_posix(), observed) != observed:
+                    raise BlockingIOError("owner retirement witness generation changed")
         return stamp
 
     def verify(self):
-        for path, directory in self.stamps:
+        for path, directory in tuple(self.stamps):
             self.stamp(path, directory=directory)
+        if self.home is not None:
+            for key, (directory, previous) in self.witnesses.items():
+                check_io_deadline(self.deadline)
+                path = self.witness_path(key)
+                if (path, directory) in self.stamps:
+                    continue
+                stamp = _retirement_source_stamp(path, directory=directory)
+                if previous != (list(stamp) if stamp is not None else None):
+                    raise BlockingIOError("owner retirement witness generation changed")
         if time.time() >= self.future_due:
             raise BlockingIOError("owner retirement deadline became due")
         check_io_deadline(self.deadline)
 
     def names(self, directory):
-        """只在观察到 EOF 后允许调用方证明无活跃记录。"""
-        check_io_deadline(self.deadline)
+        """仅在观察到 EOF 且前缀已经核验后允许证明目录安静。"""
         before = self.stamp(directory, directory=True)
         if before is None:
             return
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                self.entries -= 1
-                if self.entries < 0:
-                    raise BlockingIOError("owner retirement entry budget exhausted")
-                check_io_deadline(self.deadline)
-                yield entry.name
-        if before != self.stamp(directory, directory=True):
-            raise BlockingIOError("owner retirement inventory changed")
+        location = self.location(directory)
+        if location is None:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if self.entries == 0:
+                        raise BlockingIOError("owner retirement entry budget exhausted")
+                    self.entries -= 1
+                    check_io_deadline(self.deadline)
+                    yield entry.name
+            self.stamp(directory, directory=True)
+            return
 
-    def json_object(self, parent: Path, parts: tuple[str, ...]):
+        scope, root, relative = location
+        parts = relative.parts
+        key = scope + relative.as_posix()
+        page = self.proof.get(key, {})
+        while not page.get("eof") or page.get("pending"):
+            if self.entries == 0 or time.monotonic() + 0.005 >= self.deadline:
+                raise _RetirementSlice("owner retirement directory has more entries")
+            current = _directory_cursor_next(root, parts, page, self.entries)
+            self.stamp(directory, directory=True)
+            pending = current["pending"]
+            if current is not page:
+                self.entries -= max(0, current["cursor"].get("last_scanned", 0) - len(pending))
+            page = current
+            visited = 0
+            try:
+                for name in pending:
+                    if self.entries == 0 or time.monotonic() + 0.005 >= self.deadline:
+                        raise _RetirementSlice("owner retirement directory has more entries")
+                    self.entries -= 1
+                    yield name
+                    visited += 1
+            finally:
+                # 当前记录的判据抛异常时，生成器关闭仍保留尚未核验的记录。
+                self.proof[key] = {**page, "pending": pending[visited:]}
+            if not pending and not page["eof"]:
+                # 可移植游标在回放或流量受限时可以交出空的未完成页。
+                raise _RetirementSlice("owner retirement directory replay pending")
+            page = self.proof[key]
+        self.stamp(directory, directory=True)
+
+    def json_object(self, parent: Path, parts: tuple[str, ...], *, witness=False):
         check_io_deadline(self.deadline)
         path = parent.joinpath(*parts)
-        before = self.stamp(path)
+        if witness and self.home is not None and path.is_relative_to(self.home):
+            directory = path.parent
+            while directory != self.home:
+                self.stamp(directory, directory=True)
+                directory = directory.parent
+        before = self.stamp(path, witness=witness)
         if before is None:
             return None
+        if self.home is not None and before[4] > self.bytes_left and self.bytes_left < STORAGE_LANE_SLICE_BYTES:
+            raise _RetirementSlice("owner retirement byte budget exhausted")
         raw = read_bytes_beneath(parent, parts, max_bytes=self.bytes_left)
-        if raw is None or before != self.stamp(path):
+        if raw is None or before != self.stamp(path, witness=witness):
             raise BlockingIOError("owner retirement record changed")
         self.bytes_left -= len(raw)
         check_io_deadline(self.deadline)
@@ -1216,6 +1306,7 @@ def _retirement_store_roots(home, read, current_store):
     roots = dict.fromkeys((home / "conversations", home / "data" / "conversations"))
     if current_store is not None:
         roots[Path(current_store)] = None
+    yield from roots
     with closing(read.names(workspaces)) as names:
         for name in names:
             workspace = workspaces / name
@@ -1223,8 +1314,10 @@ def _retirement_store_roots(home, read, current_store):
             if S_ISLNK(mode):
                 raise OSError("owner retirement workspace projection is a symlink")
             if S_ISDIR(mode):
-                roots[workspace / "conversations"] = None
-    return roots
+                read.stamp(workspace, directory=True)
+                root = workspace / "conversations"
+                if root not in roots:
+                    yield root
 
 
 def _retirement_links_present(home, root, read):
@@ -1258,6 +1351,7 @@ def _retirement_links_present(home, root, read):
                 if result is True:
                     return True
                 incomplete |= result is None
+                read.incomplete |= result is None
             elif not conversation_task_link_is_terminal(status):
                 raise ValueError("owner retirement task-link status is unconfirmed")
     return None if incomplete else False
@@ -1265,13 +1359,16 @@ def _retirement_links_present(home, root, read):
 
 def _retirement_active_link(home, link, read):
     task_id = link["task_id"]
+    for database in (runtime_db_path(home), home / "data" / "runtime.db"):
+        for suffix in ("", "-wal", "-journal"):
+            read.stamp(Path(f"{database}{suffix}"), witness=True)
     authority = _read_discovery_task_authority(home, task_id, read.deadline)
     if authority is not True:
         return authority
     state_path = _discovery_state_path(home, link.get("task_path"))
     if state_path is None:
         state_path = _discovery_indexed_state_path(home, task_id, read)
-    state = read.json_object(home, state_path) if state_path is not None else None
+    state = read.json_object(home, state_path, witness=True) if state_path is not None else None
     if state is None or not _discovery_state_matches(home, state, task_id):
         return None
     status = str(state.get("status") or "").strip().upper()
@@ -1344,7 +1441,7 @@ def _retirement_subagents_present(home, read):
                 raise OSError("owner retirement subagent projection is a symlink")
             if not S_ISDIR(info.st_mode):
                 continue
-            state = read.json_object(agents, (name, "state.json"))
+            state = read.json_object(agents, (name, "state.json"), witness=True)
             if state is None or not isinstance(state.get("status"), str):
                 raise ValueError("owner retirement subagent state unavailable")
             status = state["status"].strip().upper()
@@ -1405,39 +1502,102 @@ def _retirement_scheduler_present(home, read, now):
     return 0 < due <= now
 
 
+def _retirement_receipt_parts(current_store):
+    scope = str(current_store) if current_store is not None else ""
+    key = hashlib.sha256(os.fsencode(scope)).hexdigest()
+    return (*_OWNER_SCAN_RECEIPT_DIR, "retire-" + key + ".json")
+
+
+def _restore_retirement_read(read, home, current_store, old, now):
+    read.home = home
+    read.current_store = None if current_store is None else Path(current_store)
+    if not old or not old.get("proof"):
+        return
+    try:
+        due = old.get("due")
+        if old["observed_at"] > now or (due is not None and (not math.isfinite(due) or due <= now)):
+            return
+        proof = {key: _validated_directory_cursor(value) for key, value in old["proof"].items()}
+        witnesses = {}
+        for key, (directory, stamp) in old["witnesses"].items():
+            if type(directory) is not bool or (stamp is not None and
+                    (len(stamp) != 6 or any(type(value) is not int for value in stamp))):
+                raise ValueError("invalid owner retirement witness")
+            read.witness_path(key)
+            witnesses[key] = [directory, stamp]
+        if any(not witnesses.get(key, [False])[0] for key in proof):
+            raise ValueError("owner retirement cursor lacks directory witness")
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return
+    read.proof = proof
+    read.witnesses = witnesses
+    read.future_due = math.inf if due is None else due
+    read.incomplete = old.get("incomplete") is not False
+
+
+def _finish_retirement_receipt(home, parts, old, read, now, *, partial=False):
+    if not partial and not (old and old.get("proof")):
+        return
+    updated = {}
+    if partial and read.proof:
+        updated = {"proof": read.proof, "witnesses": read.witnesses,
+                   "due": None if read.future_due == math.inf else read.future_due,
+                   "observed_at": now, "incomplete": read.incomplete}
+    _publish_scan_receipt(home, parts, old, updated, deadline=read.deadline)
+
+
 def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None) -> OwnerRetirementState:
-    """只读活跃权威及有界旧格式，覆盖不全一律保留 owner。"""
+    """只读活跃权威及有界旧格式；跨片证据完整且同代才允许退役。"""
     home = Path(home)
     if deadline is None:
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
     read = _RetirementRead(deadline)
     now = time.time()
+    parts = _retirement_receipt_parts(current_store)
+    old = None
     try:
         if read.stamp(home, directory=True) is None:
             return OwnerRetirementState.UNKNOWN
         if current_store is not None and read.stamp(Path(current_store), directory=True) is None:
             return OwnerRetirementState.UNKNOWN
+        old = _scan_receipt(home, parts)
+        _restore_retirement_read(read, home, current_store, old, now)
+        if current_store is not None:
+            read.stamp(Path(current_store), directory=True)
         runtime = _runtime_retirement_present(home, read)
         if runtime is True:
             return OwnerRetirementState.PRESENT
         unknown = runtime is None
-        for root in _retirement_store_roots(home, read, current_store):
-            result = _retirement_conversation_present(home, root, read, now)
-            if result is True:
-                return OwnerRetirementState.PRESENT
-            unknown |= result is None
+        with closing(_retirement_store_roots(home, read, current_store)) as roots:
+            for root in roots:
+                result = _retirement_conversation_present(home, root, read, now)
+                if result is True:
+                    return OwnerRetirementState.PRESENT
+                unknown |= result is None
         if (_retirement_subagents_present(home, read) or _retirement_processes_present(home, read)
                 or _retirement_scheduler_present(home, read, now)):
             return OwnerRetirementState.PRESENT
-        if unknown:
+        if unknown or read.incomplete:
             # 精确状态缺失时旧目录可以补正事实，部分覆盖不能签发负事实。
             if _has_unfinished_task_ledger(home, read=read) is True:
                 return OwnerRetirementState.PRESENT
-            return OwnerRetirementState.UNKNOWN
-        read.verify()
+            result = OwnerRetirementState.UNKNOWN
+        else:
+            read.verify()
+            result = OwnerRetirementState.SETTLED
+        _finish_retirement_receipt(home, parts, old, read, now)
+        return result
+    except _RetirementSlice:
+        try:
+            _finish_retirement_receipt(home, parts, old, read, now, partial=True)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError, sqlite3.Error):
-        return OwnerRetirementState.UNKNOWN
-    return OwnerRetirementState.SETTLED
+        try:
+            _finish_retirement_receipt(home, parts, old, read, now)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+    return OwnerRetirementState.UNKNOWN
 
 
 def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool | None:
@@ -1448,6 +1608,7 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
     if notify_due is not None:
         _add_deadline(deadline_out, notify_due)
         return True
+    partial = False
     for store_root in _store_roots(owner_home):
         complete, has_signals, due = owner_wake_schedule(
             owner_home, _pending_owner_id(owner_home), store_root, advance=False,
@@ -1456,14 +1617,19 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
             if due is not None:
                 _add_deadline(deadline_out, due)
             continue
-        if (_has_pending_wake_signal(store_root, owner_home=owner_home, deadline_out=deadline_out)
-                or _has_enabled_progress_policy(store_root, owner_home=owner_home, deadline_out=deadline_out)):
+        wake = _has_pending_wake_signal(store_root, owner_home=owner_home, deadline_out=deadline_out)
+        if wake is True:
             return True
+        policy = _has_enabled_progress_policy(store_root, owner_home=owner_home, deadline_out=deadline_out)
+        if policy is True:
+            return True
+        partial |= wake is None or policy is None
     if (owner_has_pending_process_completions(owner_home)
             or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
             or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)):
         return True
-    return _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
+    ledger = _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
+    return None if ledger is False and partial else ledger
 
 
 def _owner_has_soft_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:
@@ -2677,11 +2843,12 @@ def _unfinished_task_scan_steps(cursor):
     links_root = home.joinpath(*_TASK_DISCOVERY_WORKSPACE)
     extra = _configured_task_links_dir(links_root, cursor.conversation_tasks_dir)
     links_by_task: dict[str, Path] = {}
-    matching_ids: dict[str, None] = {}
+    link_generations: dict[str, tuple[int, ...]] = {}
+    matching_ledgers: dict[str, tuple[Path, tuple[int, ...]]] = {}
     link_dirs: list[Path] = []
     namespace: dict[Path, tuple[int, ...]] = {}
     observed_epoch = hashlib.blake2b()
-    complete = True
+    stop_reason = "complete"
     for verify in (False, True):
         epoch = hashlib.blake2b() if verify else observed_epoch
         folders = None if verify else link_dirs
@@ -2695,26 +2862,40 @@ def _unfinished_task_scan_steps(cursor):
                     if record_generation is not None and record_generation != generation:
                         raise _UnfinishedTaskSourceChanged()
                     if record_generation is None or fields is None or not all(fields):
-                        complete = False
+                        stop_reason = "source_unreadable"
                         yield
                         continue
                     task_id, status = fields
                     if mode == "link" and task_id != path.stem:
-                        complete = False
+                        stop_reason = "source_unreadable"
                         yield
                         continue
                     if mode == "link" and status.lower() == THREAD_TASK_LINK_ACTIVE_STATUS:
                         old = links_by_task.get(task_id)
                         if old is None or str(path) > str(old):
                             links_by_task[task_id] = path
+                            link_generations[task_id] = generation
                     elif mode == "ledger" and status.upper() in _UNFINISHED_RUN_STATUSES and task_id in links_by_task:
-                        matching_ids[task_id] = None
+                        matching_ledgers.setdefault(task_id, (path, generation))
             yield
         if verify and epoch.digest() != observed_epoch.digest():
-            raise _UnfinishedTaskSourceChanged()
+            stop_reason = "source_changed"
 
+    complete = stop_reason == "complete"
     filtered = []
-    for task_id in matching_ids:
+    for task_id, (ledger_path, ledger_generation) in matching_ledgers.items():
+        if not complete:
+            # 目录全量代次不再可用时，单独核对每个候选的正向证据。
+            link_generation, link = _directory_record(links_by_task[task_id], "link")
+            yield
+            if (link_generation != link_generations[task_id] or link is None
+                    or link[0] != task_id or link[1].lower() != THREAD_TASK_LINK_ACTIVE_STATUS):
+                continue
+            current_generation, ledger = _directory_record(ledger_path, "ledger")
+            yield
+            if (current_generation != ledger_generation or ledger is None
+                    or ledger[0] != task_id or ledger[1].upper() not in _UNFINISHED_RUN_STATUSES):
+                continue
         filtered.extend(_filter_by_runtime_authority(home, [task_id], links_by_task, positive_only=not complete))
         yield
     repo = _runtime_repo_for_owner(home) if complete else None
@@ -2729,7 +2910,7 @@ def _unfinished_task_scan_steps(cursor):
             raise _UnfinishedTaskSourceChanged()
         yield
     return UnfinishedTaskScan(
-        task_ids=tuple(filtered), complete=complete, stop_reason="complete" if complete else "source_unreadable",
+        task_ids=tuple(filtered), complete=complete, stop_reason=stop_reason,
     )
 
 
@@ -3604,45 +3785,116 @@ def _source_recovery_blocked(owner_home: Path | None, payload: dict) -> bool:
     return RuntimeRepository(str(database), read_only=True).main_agent_recovery_block_for_task(task_id) is not None
 
 
-# LLM: 只读且逐任务过滤，旧无owner调用仍按存在性发布候选；阻塞来源不消费，不阻断健康任务。
-# 函数用途: 有界检查待唤醒来源，未完游标在下一拍续读。
-def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=None) -> bool:
-    # wake_queue/{urgent,normal} 里的文件即待处理(处理过的会被挪进 handled/)。
+_OWNER_SCAN_RECEIPT_DIR = ("cache", "owner_wake_scan")
+_OWNER_SCAN_RECEIPT_SCHEMA = "owner-wake-scan.v1"
+
+
+def _scan_receipt(home, parts):
+    raw = read_bytes_beneath(home, parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    if isinstance(payload, dict) and payload.get("schema") == _OWNER_SCAN_RECEIPT_SCHEMA:
+        return payload
+    return None
+
+
+def _publish_scan_receipt(home, parts, expected, updated, *, deadline):
+    if updated == expected:
+        return
+    check_io_deadline(deadline)
+    data = json.dumps({**updated, "schema": _OWNER_SCAN_RECEIPT_SCHEMA}, allow_nan=False).encode()
+    if len(data) > STORAGE_LANE_SLICE_BYTES:
+        raise ValueError("owner scan receipt exceeds bounded size")
+    os.close(open_directory_beneath(home, parts[:-1], create=True))
+    with locked_private_directory(
+        home, lock_name=".cursor.lock", relative_parts=parts[:-1],
+        wait_check=lambda: check_io_deadline(deadline),
+    ):
+        if _scan_receipt(home, parts) == expected:
+            check_io_deadline(deadline)
+            write_bytes_atomic_beneath(home, parts, data)
+
+
+def _directory_cursor_next(home, parts, page, limit):
+    if page.get("pending") or page.get("eof"):
+        return page
+    names, cursor, eof = directory_page(
+        home, parts, page.get("cursor", {}), limit, require_dir_fd=False,
+    )
+    return {"cursor": cursor, "pending": names, "eof": eof}
+
+
+def _validated_directory_cursor(page):
+    if not isinstance(page, dict):
+        raise ValueError("owner scan cursor is not an object")
+    pending = page.get("pending", [])
+    cursor = page.get("cursor", {})
+    if (not isinstance(pending, list) or len(pending) > STORAGE_LANE_SLICE_ENTRIES
+            or any(type(name) is not str or not name or name in {".", ".."}
+                   or any(ch in name for ch in ("/", chr(92), chr(0))) for name in pending)
+            or not isinstance(cursor, dict)
+            or type(page.get("eof", False)) is not bool):
+        raise ValueError("invalid owner scan cursor")
+    return page
+
+
+def _wake_source_json(path, owner_home=None):
+    root = path.parent if owner_home is None else Path(owner_home)
+    raw = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+    if raw is None:
+        raise FileNotFoundError(path)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _wake_record_matches(owner_home, path):
+    if not path.name.endswith(".json"):
+        return False
+    try:
+        payload = _wake_source_json(path, owner_home)
+        if not isinstance(payload, dict):
+            raise ValueError(f"wake record must be an object; actual_type={type(payload).__name__}")
+    except (OSError, ValueError) as exc:
+        # 单条坏来源只保留待核，不得吞掉同页其它准确唤醒；复用有界诊断去重。
+        if _OwnerHomeDiagnosticLedger.claim(f"wake-unreadable:{path}:{type(exc).__name__}"):
+            detail = (exc.msg if isinstance(exc, json.JSONDecodeError) else
+                      exc.reason if isinstance(exc, UnicodeError) else
+                      exc.strerror if isinstance(exc, OSError) else str(exc))
+            _LOGGER.warning(
+                "OWNER_WAKE_RECORD_UNREADABLE path=%s error_type=%s reason=%s line=%s column=%s side_effects=not_started "
+                "next_action=保留并核对该记录，同页健康唤醒继续发现", path, type(exc).__name__, detail,
+                getattr(exc, 'lineno', None), getattr(exc, 'colno', None),
+                extra={"owner_wake_diagnostic": {"code": "OWNER_WAKE_RECORD_UNREADABLE",
+                    "path": str(path), "error_type": type(exc).__name__, "reason": detail,
+                    "line": getattr(exc, 'lineno', None), "column": getattr(exc, 'colno', None),
+                    "side_effects": "not_started", "next_action": "核对或修复该记录；健康唤醒继续发现"}},
+            )
+        return False
+    return not _source_recovery_blocked(owner_home, payload)
+
+
+def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=None) -> bool | None:
+    partial = False
     for kind in ("urgent", "normal"):
         directory = store_root / "wake_queue" / kind
-        try:
-            if owner_home is None:
+        if owner_home is None:
+            try:
                 with os.scandir(directory) as entries:
                     if any(entry.name.endswith(".json") for entry in entries):
                         return True
-            for path in _recovery_source_page(directory, deadline_out):
-                if not path.name.endswith(".json"):
-                    continue
-                try:
-                    payload = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(payload, dict):
-                        raise ValueError(f"wake record must be an object; actual_type={type(payload).__name__}")
-                except (OSError, ValueError) as exc:
-                    # 单条坏来源只保留待核，不得吞掉同页其它准确唤醒；复用有界诊断去重。
-                    if _OwnerHomeDiagnosticLedger.claim(f"wake-unreadable:{path}:{type(exc).__name__}"):
-                        detail = (exc.msg if isinstance(exc, json.JSONDecodeError) else
-                                  exc.reason if isinstance(exc, UnicodeError) else
-                                  exc.strerror if isinstance(exc, OSError) else str(exc))
-                        _LOGGER.warning(
-                            "OWNER_WAKE_RECORD_UNREADABLE path=%s error_type=%s reason=%s line=%s column=%s side_effects=not_started "
-                            "next_action=保留并核对该记录，同页健康唤醒继续发现", path, type(exc).__name__, detail,
-                            getattr(exc, 'lineno', None), getattr(exc, 'colno', None),
-                            extra={"owner_wake_diagnostic": {"code": "OWNER_WAKE_RECORD_UNREADABLE",
-                                "path": str(path), "error_type": type(exc).__name__, "reason": detail,
-                                "line": getattr(exc, 'lineno', None), "column": getattr(exc, 'colno', None),
-                                "side_effects": "not_started", "next_action": "核对或修复该记录；健康唤醒继续发现"}},
-                        )
-                    continue
-                if not _source_recovery_blocked(owner_home, payload):
-                    return True
-        except (OSError, ValueError):
-            continue
-    return False
+            except (OSError, ValueError):
+                continue
+        else:
+            matched, complete = _recovery_source_page(
+                owner_home, directory, deadline_out, matches=lambda path: _wake_record_matches(owner_home, path),
+            )
+            if matched:
+                return True
+            partial |= not complete
+    return None if partial else False
 
 
 def _has_enabled_progress_policy(
@@ -3650,74 +3902,92 @@ def _has_enabled_progress_policy(
     *,
     deadline_out: list[float] | None = None,
     owner_home=None,
-) -> bool:
-    """只认「已启用且已到期」的 policy(看 next_due_at,与 runtime._runnable_due_policies 同尺)。
-
-    LLM: 旧实现只查 enabled 字段,退休/未到期 policy 的 owner 也会被当有活挂起,
-    与真到期语义相悖;到期判定移到 _policy_due,发现层只做轻量筛选。
-    ``deadline_out`` 收集未到期 policy 的 next_due_at(到点这一刻结论会翻转);不传参时行为与
-    旧实现逐字一致。"""
+) -> bool | None:
+    """只接受已到期、未被恢复条件阻塞的策略，并记录最早的未来到期点。"""
     now = time.time()
     upcoming: list[float] = []
     directory = store_root / "progress_policies"
-    paths = (directory.glob("*.json") if owner_home is None else _recovery_source_page(directory, deadline_out))
-    for path in paths:
-        if path.suffix != ".json":
-            continue
-        if _policy_due(path, now, deadline_out=upcoming):
-            if owner_home is not None:
-                try:
-                    payload = json.loads(path.read_text(encoding="utf-8"))
-                    if _source_recovery_blocked(owner_home, payload):
-                        continue
-                except (OSError, ValueError):
-                    continue
+
+    def matches(path):
+        if path.suffix != ".json" or not _policy_due(path, now, deadline_out=upcoming, owner_home=owner_home):
+            return False
+        if owner_home is None:
             return True
-    if upcoming and deadline_out is not None:
-        deadline_out.append(min(upcoming))
-    return False
+        try:
+            payload = _wake_source_json(path, owner_home)
+            return not _source_recovery_blocked(owner_home, payload)
+        except (OSError, ValueError):
+            return False
+
+    if owner_home is None:
+        matched, complete = any(matches(path) for path in directory.glob("*.json")), True
+    else:
+        matched, complete = _recovery_source_page(owner_home, directory, deadline_out, matches=matches)
+    if upcoming:
+        _add_deadline(deadline_out, min(upcoming))
+    return True if matched else (False if complete else None)
 
 
-# LLM: 查询位置按读取线程隔离，锁内完整取一页后释放；消费者提前return不留下半页，淘汰会关闭FD，不形成执行权。
-# 函数用途: 每个目录每次最多检查64个条目，保证并发读者不会取走彼此候选，未完页一秒内续扫。
-def _recovery_source_page(directory, deadline_out):
-    key = (threading.get_ident(), str(directory))
-    page = []
-    with _RECOVERY_SOURCE_SCAN_LOCK:
-        iterator = _RECOVERY_SOURCE_SCANS.get(key)
-        # 恰好64项的上页可能已到EOF；不让下一拍把这个空尾页当作无活，尚未消耗条目预算时重开一次。
-        for attempt in range(2):
-            if iterator is None:
-                try:
-                    iterator = _RECOVERY_SOURCE_SCANS[key] = os.scandir(directory)
-                except FileNotFoundError:
-                    break
-            for _ in range(64):
-                entry = next(iterator, None)
-                if entry is None:
-                    _RECOVERY_SOURCE_SCANS.pop(key, None)
-                    iterator.close()
-                    iterator = None
-                    break
-                page.append(Path(entry.path))
-            if page or iterator is not None or attempt:
+def _recovery_source_page(home, directory, deadline_out, *, matches):
+    """读取一页，保存首个正事实之后尚未消费的目录项。"""
+    home, directory = Path(home), Path(directory)
+    matched = False
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    try:
+        parts = directory.relative_to(home).parts
+        generation = _pending_source_stamp(directory)
+        if generation is None:
+            return False, True
+        source = hashlib.sha256(os.fsencode(str(Path(*parts)))).hexdigest()
+        receipt_path = (*_OWNER_SCAN_RECEIPT_DIR, source + ".json")
+        old = _scan_receipt(home, receipt_path)
+        if old and old.get("page"):
+            _WAKE_SOURCE_PAGED.set(True)
+        page = {}
+        if old and old.get("generation") == generation:
+            try:
+                page = _validated_directory_cursor(old.get("page"))
+            except ValueError:
+                pass
+        page = _directory_cursor_next(home, parts, page, 64)
+        pending = page["pending"]
+        for index, name in enumerate(pending):
+            if index and time.monotonic() + 0.005 >= deadline:
+                pending = pending[index:]
                 break
-        if key in _RECOVERY_SOURCE_SCANS:
-            _add_deadline(deadline_out, time.time() + 1.0)
-        while len(_RECOVERY_SOURCE_SCANS) > 256:
-            old = _RECOVERY_SOURCE_SCANS.pop(next(iter(_RECOVERY_SOURCE_SCANS)))
-            old.close()
-    return tuple(page)
+            if matches(directory / name):
+                matched = True
+                pending = pending[index + 1:]
+                break
+        else:
+            pending = []
+        if generation != _pending_source_stamp(directory):
+            raise BlockingIOError("owner wake directory generation changed")
+        complete = page["eof"] and not pending
+        if not complete:
+            _WAKE_SOURCE_PAGED.set(True)
+        if not complete or (old and old.get("page")):
+            following = {} if complete else {"generation": generation, "page": {**page, "pending": pending}}
+            _publish_scan_receipt(
+                home, receipt_path, old, following, deadline=max(deadline, time.monotonic() + 0.005),
+            )
+        if complete:
+            return matched, True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error):
+        # 不完整的游标不提供静默证据。已核实的正事实仍会沿原消费入口再验。
+        pass
+    _add_deadline(deadline_out, time.time() + 1.0)
+    return matched, False
 
 
-def _policy_due(path: Path, now: float, *, deadline_out: list[float] | None = None) -> bool:
+def _policy_due(path: Path, now: float, *, deadline_out: list[float] | None = None, owner_home=None) -> bool:
     """单条 policy 是否到期。
 
     LLM: ``deadline_out`` 只在"已启用但尚未到期"时追加 next_due_at(该时刻结论会翻转);
     坏 JSON / enabled=false / 无 next_due_at 都不产生时间边界(它们的翻转只由文件变化驱动)。
     """
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = _wake_source_json(path, owner_home)
     except (OSError, UnicodeError, ValueError):
         return False
     if not isinstance(payload, dict) or not bool(payload.get("enabled", True)):

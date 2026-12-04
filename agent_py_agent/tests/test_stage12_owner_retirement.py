@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -453,3 +454,56 @@ def test_retirement_terminal_tree_rejects_detached_cycle(tmp_path):
                      (right["agent_run_id"], left["agent_run_id"]))
     assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
             is owner_wake_discovery.OwnerRetirementState.UNKNOWN)
+
+
+@pytest.mark.parametrize("parts", [("local", "main"), ("providers", "feishu", "users", "owner")])
+@pytest.mark.parametrize("external_store", [False, True])
+def test_retirement_resumes_terminal_link_directory(tmp_path, parts, external_store):
+    home = tmp_path.joinpath("owners", *parts)
+    home.mkdir(parents=True)
+    store = tmp_path / "configured-store" if external_store else home / "conversations"
+    links = store / "tasks"
+    links.mkdir(parents=True)
+    for index in range(owner_wake_discovery.STORAGE_LANE_SLICE_ENTRIES + 1):
+        task_id = f"historical-{index}"
+        (links / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done"}), encoding="utf-8",
+        )
+
+    def observe():
+        return owner_wake_discovery.owner_retirement_readiness(
+            home, current_store=store, deadline=time.monotonic() + 2,
+        )
+
+    states = owner_wake_discovery.OwnerRetirementState
+    assert observe() is states.UNKNOWN
+    assert observe() is states.SETTLED
+
+
+@pytest.mark.parametrize("parts", [("local", "main"), ("providers", "feishu", "users", "owner")])
+def test_retirement_invalidates_saved_nested_task_state(tmp_path, parts):
+    home = tmp_path.joinpath("owners", *parts)
+    links = home / "conversations" / "tasks"
+    links.mkdir(parents=True)
+    for index in range(owner_wake_discovery.STORAGE_LANE_SLICE_ENTRIES + 1):
+        task_id = f"historical-{index}"
+        (links / f"{task_id}.json").write_text(
+            json.dumps({"task_id": task_id, "status": "done"}), encoding="utf-8",
+        )
+
+    names, _, _ = owner_wake_discovery.directory_page(home, ("conversations", "tasks"), {}, 1)
+    link = links / names[0]
+    run_root = home / "tasks" / "2026-12-04" / link.stem
+    state = run_root / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    link.write_text(json.dumps({"task_id": link.stem, "status": "active", "task_path": str(run_root)}), encoding="utf-8")
+    state.write_text(json.dumps({"task_id": link.stem, "status": "DONE"}), encoding="utf-8")
+
+    def observe():
+        return owner_wake_discovery.owner_retirement_readiness(home, deadline=time.monotonic() + 2)
+
+    states = owner_wake_discovery.OwnerRetirementState
+    assert observe() is states.UNKNOWN
+    state.write_text(json.dumps({"task_id": link.stem, "status": "RUNNING"}), encoding="utf-8")
+    assert observe() is states.UNKNOWN
+    assert observe() is states.PRESENT

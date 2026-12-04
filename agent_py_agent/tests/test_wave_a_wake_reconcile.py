@@ -233,7 +233,9 @@ def test_reconcile_writer_busy_retries_next_tick_without_sqlite_wait(tmp_path, m
 
 
 @pytest.mark.parametrize("channel", ["local/main", "feishu/tenant-user"])
-def test_incomplete_scan_only_inserts_positively_verified_goal_wake(tmp_path, monkeypatch, channel):
+@pytest.mark.parametrize("reason", ["source_unreadable", "source_changed"])
+@pytest.mark.parametrize("gateway", [False, True], ids=["direct", "gateway"])
+def test_incomplete_scan_only_inserts_positively_verified_goal_wake(tmp_path, monkeypatch, channel, reason, gateway):
     owner_home = tmp_path / Path(channel)
     repo = RuntimeRepository(owner_home / "runtime.db")
     protected = dict(repo.upsert_wake(root_task_id="terminal", next_due_at=5000.0))
@@ -244,7 +246,7 @@ def test_incomplete_scan_only_inserts_positively_verified_goal_wake(tmp_path, mo
     scheduler._task_has_active_goal = lambda task_id: True
     scheduler._task_work_kind = lambda task_id: "task"
     monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids_slice", lambda *args, **kwargs: SimpleNamespace(
-        complete=False, task_ids=("goal", "stale"), cursor=None, stop_reason="source_unreadable",
+        complete=False, task_ids=("goal", "stale"), cursor=None, stop_reason=reason,
     ))
 
     def no_input_reconcile(*args, **kwargs):
@@ -252,7 +254,12 @@ def test_incomplete_scan_only_inserts_positively_verified_goal_wake(tmp_path, mo
 
     monkeypatch.setattr(input_dependencies, "task_has_waiting_input", lambda *_args: False)
     monkeypatch.setattr(input_dependencies, "reconcile_input_dependencies", no_input_reconcile)
-    scheduler._reconcile_wake_queue(now=1000.0)
+    if gateway:
+        monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", _ImmediateExecutor)
+        scheduler._advance_wake_reconcile(now=1000.0, deadline=float("inf"))
+        scheduler._advance_wake_reconcile(now=1001.0, deadline=float("inf"))
+    else:
+        scheduler._reconcile_wake_queue(now=1000.0)
 
     assert repo.read_runtime_wake(protected["wake_id"]) == protected
     rows = {row["root_task_id"]: row for row in repo.list_pending_wakes()}
