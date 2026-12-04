@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 
 from ..contracts.tool_approval import ToolApprovalDecision
@@ -26,6 +27,10 @@ from .permission_bridge import wake_approval_path
 
 _KIND = 'private_tool_approval'
 _ACTION_VERSION = 'gateway_private_tool_approval.v1'
+
+
+class _ApprovalInputLockBusy(BlockingIOError):
+    """审批输入写入前未取得记录锁。"""
 
 
 # LLM: 只验证同账结构，不验证MAC或当前scope；schema/action是输入而非授权，禁止fields/Params/writer及任意附加字段。
@@ -86,6 +91,10 @@ def _submit_local(agent, paths, receipt):
             write_json_file_atomic(ops.gateway_control_operation_path(paths, receipt.operation_id), current.to_dict())
             try:
                 input_path = _submit_approval_input(agent, current)
+            except _ApprovalInputLockBusy:
+                # 仍持原操作锁，保留首次点击及摘要，交由同一点击重试。
+                write_json_file_atomic(ops.gateway_control_operation_path(paths, receipt.operation_id), receipt.to_dict())
+                raise
             except BaseException as error:
                 _settle_input_failure_locked(agent, paths, current, error)
                 raise
@@ -98,8 +107,7 @@ def _submit_local(agent, paths, receipt):
 
 
 def _submit_approval_input(agent, receipt):
-    from ..common.json_io import locked_json_path
-    from ..common.json_io import write_json_file_atomic as write_row
+    from ..common.json_io import locked_json_path, write_json_file_atomic_unlocked
     from ..conversation.agent_tool_approval import _transition_path
     from .private_interaction_service import validated_private_interaction_from_config
     action = require_private_approval_action(receipt.private_approval)
@@ -110,14 +118,19 @@ def _submit_approval_input(agent, receipt):
     if locked is not None:
         raise ValueError('private approval user identity is unavailable')
     path, _scope, _request, _row = _permission_record(agent.conversation_store, agent.home_paths.root, receipt)
-    with locked_json_path(_transition_path(path), blocking=False):
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(locked_json_path(_transition_path(path), blocking=False))
+            locks.enter_context(locked_json_path(path, blocking=False))
+        except BlockingIOError as error:
+            raise _ApprovalInputLockBusy('原审批记录锁繁忙，输入尚未写入') from error
         _path, _scope, _request, row = _permission_record(agent.conversation_store, agent.home_paths.root, receipt)
         _require_delivered_approval(agent.conversation_store, agent.home_paths.root, receipt)
         expected = _decision_input(receipt)
         if row.get('decision_input') not in (None, expected):
             raise ops.GatewayControlOperationConflict('private approval already has different input')
         if row.get('decision_input') is None:
-            write_row(path, {**row, 'decision_input': expected}, blocking=False)
+            write_json_file_atomic_unlocked(path, {**row, 'decision_input': expected})
     return path
 
 
@@ -234,8 +247,6 @@ def approval_input_callbacks(agent, handle):
 # LLM: 批准仍原执行短门→op→permission，unknown先赢不应用，已决定先赢只读；此入口不再承担纯退休写入。
 # 函数用途: 仅原等待线程在所有实际权限门通过后处理同一个输入。
 def _consume_input_locked(agent, handle, paths, raw):
-    from contextlib import ExitStack
-
     from ..common.json_io import locked_json_path
     from ..conversation.agent_tool_approval import (
         _decision_from_payload,

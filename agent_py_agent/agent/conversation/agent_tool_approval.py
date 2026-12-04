@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import (
@@ -857,12 +858,12 @@ class _BoundedJsonDirectoryScan:
 
     # LLM: visitor每次只消费一项；预算检查覆盖非JSON前缀，出错时释放本目录原生句柄。
     # 函数用途: 在共同绝对deadline内推进一片，返回是否已扫到真实目录尾。
-    def scan(self, directory, visitor, *, deadline: float, max_entries: int, work=None):
+    def scan(self, directory, visitor, *, deadline: float, max_entries: int, work=None, scan_key=None, on_entry_error=None):
         if max_entries <= 0 or time.monotonic() >= deadline:
             return False
         if not self._lock.acquire(blocking=False):
             return False
-        key = str(directory)
+        key = str(directory) if scan_key is None else scan_key
         try:
             now = time.monotonic()
             for old_key, (iterator, touched) in list(self._slices.items()):
@@ -887,7 +888,16 @@ class _BoundedJsonDirectoryScan:
                     return True
                 if work is not None:
                     work["entries"] = work.get("entries", 0) + 1
-                if entry.name.endswith(".json") and not entry.name.startswith(".") and entry.is_file(follow_symlinks=False):
+                if not entry.name.endswith(".json") or entry.name.startswith("."):
+                    continue
+                try:
+                    regular = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    if on_entry_error is None:
+                        raise
+                    on_entry_error()
+                    continue
+                if regular:
                     visitor(Path(entry.path))
             return False
         except BaseException:
@@ -898,10 +908,10 @@ class _BoundedJsonDirectoryScan:
         finally:
             self._lock.release()
 
-    def discard(self, directory):
+    def discard(self, directory=None, *, scan_key=None):
         """代次变化或调用方LRU淘汰时释放本目录游标，不影响其它消费者。"""
         with self._lock:
-            row = self._slices.pop(str(directory), None)
+            row = self._slices.pop(str(directory) if scan_key is None else scan_key, None)
             if row is not None:
                 row[0].close()
 
@@ -938,7 +948,7 @@ def _approval_directory_stamp(directory):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _strict_pending_approval(agent, root, path):
+def _strict_pending_approval(agent, root, path, *, require_known_status=False):
     from ..common.nofollow_fs import read_bytes_beneath
 
     try:
@@ -948,12 +958,15 @@ def _strict_pending_approval(agent, root, path):
         row = json.loads(raw)
         if not isinstance(row, dict):
             raise ValueError("approval is not an object")
-        if row.get("status") != "pending":
+        status = row.get("status")
+        if status != "pending":
+            if require_known_status and status != "decided":
+                raise ValueError("approval record status is missing or unrecognized")
             return None
         if row.get("schema_version") != AGENT_TOOL_APPROVAL_SCHEMA or row.get("root_task_id") != root:
             raise ValueError("pending approval identity is invalid")
         return _public_pending_record(agent, root, row, strict=True)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, OverflowError) as error:
         raise AgentToolApprovalDiscoveryUnavailable("approval record or execution is unreadable") from error
 
 
@@ -1024,6 +1037,105 @@ def list_pending_agent_tool_approvals_report(agent, *, root_task_id, deadline, s
         raise
     finally:
         _pending_discovery_lock.release()
+
+
+@dataclass
+class _ApprovalPageScan:
+    cursor: str
+    directory_stamp: tuple
+    touched: float
+    unreadable: bool = False
+    changed: bool = False
+
+
+# 交互式续页有独立租约，不能让界面翻页消费退休或其他严格读口的目录位置。
+_approval_page_scans = _BoundedJsonDirectoryScan()
+_approval_page_sessions = {}
+_approval_page_lock = threading.Lock()
+
+
+def close_pending_agent_tool_approval_pages(view_scope):
+    """离开原视图时释放本视图的空闲续页租约，正在读的租约由空闲超时回收。"""
+    if not _approval_page_lock.acquire(blocking=False):
+        return
+    try:
+        for key in tuple(_approval_page_sessions):
+            if key[1] == view_scope:
+                _approval_page_sessions.pop(key)
+                _approval_page_scans.discard(scan_key=key)
+    finally:
+        _approval_page_lock.release()
+
+
+def scan_pending_agent_tool_approvals_page(agent, *, root_task_id, view_scope, cursor, deadline):
+    """单页仅给正向证据；稳定扫描到目录尾时，整轮各页的并集才可证明缺席。"""
+    root = validate_opaque_id(root_task_id, kind="root_task_id")
+    directory = _approval_root(agent, root)
+    key = (str(directory), view_scope)
+    if time.monotonic() >= deadline or not _approval_page_lock.acquire(blocking=False):
+        return [], False, cursor, "APPROVAL_SCAN_BUSY"
+    rows = []
+    try:
+        now = time.monotonic()
+        for old_key, session in tuple(_approval_page_sessions.items()):
+            if now - session.touched >= _approval_page_scans._IDLE_SECONDS:
+                _approval_page_sessions.pop(old_key)
+                _approval_page_scans.discard(scan_key=old_key)
+        session = _approval_page_sessions.get(key)
+        if cursor is not None and (session is None or cursor != session.cursor):
+            return [], False, None, "APPROVAL_CURSOR_STALE"
+
+        stamp = _approval_directory_stamp(directory)
+        if cursor is None:
+            if session is None and len(_approval_page_sessions) >= _approval_page_scans._ROOT_LIMIT:
+                return [], False, None, "APPROVAL_SCAN_BUSY"
+            if session is not None:
+                _approval_page_sessions.pop(key)
+                _approval_page_scans.discard(scan_key=key)
+            if stamp is None:
+                return [], True, None, None
+            session = _ApprovalPageScan(uuid4().hex, stamp, now)
+            _approval_page_sessions[key] = session
+        elif stamp is None or stamp[:2] != session.directory_stamp[:2]:
+            _approval_page_sessions.pop(key)
+            _approval_page_scans.discard(scan_key=key)
+            return [], False, None, "APPROVAL_DIRECTORY_CHANGED"
+        session.changed |= stamp != session.directory_stamp
+
+        def mark_unreadable():
+            session.unreadable = True
+
+        def collect(path):
+            try:
+                row = _strict_pending_approval(agent, root, path, require_known_status=True)
+            except AgentToolApprovalDiscoveryUnavailable:
+                mark_unreadable()
+            else:
+                if row is not None:
+                    rows.append(row)
+
+        finished = _approval_page_scans.scan(directory, collect, deadline=deadline,
+            max_entries=AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT, scan_key=key, on_entry_error=mark_unreadable)
+        after = _approval_directory_stamp(directory)
+        if after is None or after[:2] != stamp[:2]:
+            _approval_page_sessions.pop(key)
+            _approval_page_scans.discard(scan_key=key)
+            return [], False, None, "APPROVAL_DIRECTORY_CHANGED"
+        session.changed |= after != session.directory_stamp
+        reason = ("APPROVAL_RECORD_UNREADABLE" if session.unreadable else
+                  "APPROVAL_DIRECTORY_CHANGED" if session.changed else None)
+        if finished:
+            _approval_page_sessions.pop(key)
+            return rows, reason is None, None, reason
+        session.cursor = uuid4().hex
+        session.touched = time.monotonic()
+        return rows, False, session.cursor, reason
+    except (OSError, AgentToolApprovalDiscoveryUnavailable):
+        _approval_page_sessions.pop(key, None)
+        _approval_page_scans.discard(scan_key=key)
+        return rows, False, None, "APPROVAL_DIRECTORY_UNREADABLE"
+    finally:
+        _approval_page_lock.release()
 
 
 # LLM: 有界列表只投影 owner 的一个 root 目录；每行重验原始请求及当前归属，返回公开字段与展示标签。

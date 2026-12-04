@@ -311,3 +311,81 @@ def test_original_root_notice_poll_cannot_erase_selected_background_interest_pan
     runtime.sync_agent_permission_requests([], decision_writer=lambda *_: {'ok': False}, interest_id='selected-view')
     assert runtime._permission_coordinator.active_controller() is not None
     assert runtime._permission_coordinator.active_controller() is not original
+
+
+def test_real_wire_cursor_continues_the_original_authorized_view(background_http):
+    from agent_py_agent.agent.conversation import agent_tool_approval as approvals
+
+    _, agent = background_http
+    agent_id = target(background_http)
+    store = agent.conversation_store
+    store.tasks.bind({'thread_id': agent_id, 'task_id': 'root-wire-page', 'status': 'active', 'goal': '原任务'})
+    store.tasks.select_workspace_task({'thread_id': agent_id, 'task_id': 'root-wire-page'})
+    directory = approvals._approval_root(agent, 'root-wire-page')
+    directory.mkdir(parents=True, exist_ok=True)
+    for i in range(64):
+        (directory / f'history-{i:02d}.json').write_text('{"status":"decided"}')
+
+    path = '/client/agent-approval-view'
+    body = {'conversation_id': 'view-source', 'operation': 'observe',
+            'view': {'agent_id': agent_id, 'view_id': 'wire-page-a'}}
+    status, first = call(background_http, path, body)
+    assert status == 200 and first['coverage'] == 'partial' and first['next_cursor'], first
+    continuation = {**body, 'cursor': first['next_cursor']}
+    wrong_view = {**continuation, 'view': {**body['view'], 'view_id': 'wire-page-b'}}
+    status, result = call(background_http, path, wrong_view)
+    assert status == 200 and result['incomplete_reason'] == 'APPROVAL_CURSOR_STALE', result
+    for _ in range(10):
+        status, result = call(background_http, path, continuation)
+        assert status == 200 and result['root_task_id'] == 'root-wire-page', result
+        if result['coverage'] == 'complete':
+            assert result['next_cursor'] is None
+            break
+        assert result['next_cursor']
+        continuation['cursor'] = result['next_cursor']
+    else:
+        pytest.fail('原授权视图续页未到达目录尾')
+
+
+@pytest.mark.parametrize('failed_read', [1, 2])
+def test_real_wire_unavailable_task_link_is_not_a_complete_empty_view(background_http, monkeypatch, failed_read):
+    from agent_py_agent.agent.gateway_parts import background_approval_view as approvals
+
+    _, agent = background_http
+    agent_id = target(background_http)
+    store = agent.conversation_store
+    store.tasks.bind({'thread_id': agent_id, 'task_id': 'root-wire-unavailable', 'status': 'active', 'goal': '原任务'})
+    store.tasks.select_workspace_task({'thread_id': agent_id, 'task_id': 'root-wire-unavailable'})
+    path = '/client/agent-approval-view'
+    body = {'conversation_id': 'view-source', 'operation': 'observe',
+            'view': {'agent_id': agent_id, 'view_id': 'wire-unavailable'}}
+    status, first = call(background_http, path, body)
+    assert status == 200 and first['coverage'] == 'complete' and first['root_task_id'] == 'root-wire-unavailable', first
+
+    read_root = approvals._current_root
+    reads = 0
+
+    def read_with_transient_failure(owner_agent, thread):
+        nonlocal reads
+        reads += 1
+        if reads != failed_read:
+            return read_root(owner_agent, thread)
+        with monkeypatch.context() as fault:
+            fault.setattr(owner_agent.conversation_store.tasks, 'load_report',
+                lambda _: (None, {'error_type': 'OSError'}))
+            return read_root(owner_agent, thread)
+
+    monkeypatch.setattr(approvals, '_current_root', read_with_transient_failure)
+    status, failed = call(background_http, path, body)
+    assert status == 503 and failed['error_code'] == 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', failed
+    assert 'coverage' not in failed and views.receiving(agent, agent_id)
+    status, recovered = call(background_http, path, body)
+    assert status == 200 and recovered['root_task_id'] == first['root_task_id'], recovered
+
+    reads = failed_read - 1
+    status, rejected = call(background_http, '/client/agent-permission', {
+        'conversation_id': body['conversation_id'],
+        'background_view': {**body['view'], 'root_task_id': first['root_task_id']},
+        'run_id': 'must-not-reach-approval-engine', 'request': {}, 'decision': {},
+    })
+    assert status == 503 and rejected['error_code'] == 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', rejected

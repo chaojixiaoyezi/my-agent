@@ -117,7 +117,8 @@ def test_default_mailbox_roundtrip_and_event_order(tmp_path, decision, explicit_
     ]
     assert cache.is_approved("scope:w7", "probe:hash:w7") == (decision == "approved_session")
     assert grants == (["probe:mode=write"] if decision == "approved_owner" else [])
-    assert not permission_bridge.gateway_permission_decision_path(chunk, request).exists()
+    receipt_path = permission_bridge.gateway_permission_decision_path(chunk, request)
+    assert json.loads(receipt_path.read_text())["state"] == "consumed"
 
 
 # LLM: 捕获后仍调用原等待入口，断言原路径、取消令牌和选项没有丢失。
@@ -267,7 +268,7 @@ def test_mailbox_waiters_still_reject_wrong_binding(tmp_path, field_name, custom
     assert result["permission_id"] == request.permission_id
     assert [event["kind"] for event in events] == ["permission_requested", "permission_resolved"]
     assert not cache.is_approved("scope:w7", "probe:hash:w7") and not grants
-    assert not path.exists()
+    assert path.exists(), "无法核验的首决文件保留，以免重写已有决定"
 
 
 # LLM: 插件强制确认时不得读取作用域或自主 provider，也不得新记缓存或长期授权。

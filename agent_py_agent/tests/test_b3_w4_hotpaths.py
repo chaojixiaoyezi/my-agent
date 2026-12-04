@@ -261,17 +261,19 @@ def _approval_request(*, lifetime=60):
 @pytest.mark.parametrize("signal", ["decision", "cancel", "consumer_exit"])
 def test_gateway_approval_uses_notifications_before_recheck(tmp_path, monkeypatch, signal):
     entered = threading.Event()
-    reports = []
-    original = permission_bridge.read_json_file_report
+    original = permission_bridge.approval_wait_wake
 
+    @contextmanager
     def observe(*args, **kwargs):
-        report = original(*args, **kwargs)
-        reports.append(report)
-        entered.set()
-        return report
+        with original(*args, **kwargs) as wake:
+            def wait(timeout):
+                entered.set()
+                return wake.wait(timeout)
+
+            yield SimpleNamespace(clear=wake.clear, wait=wait)
 
     request = _approval_request()
-    monkeypatch.setattr(permission_bridge, "read_json_file_report", observe)
+    monkeypatch.setattr(permission_bridge, "approval_wait_wake", observe)
     monkeypatch.setattr(permission_bridge, "approval_recheck_delay", lambda _delay: 60.0)
     token = CancellationToken()
     chunk = tmp_path / "request.chunks.jsonl"
@@ -290,7 +292,6 @@ def test_gateway_approval_uses_notifications_before_recheck(tmp_path, monkeypatc
                 token.cancel()
             expected = {"decision": "approved", "cancel": "cancelled", "consumer_exit": "unavailable"}
             assert waiting.result(timeout=2)["decision"] == expected[signal]
-            assert len(reports) == (2 if signal == "decision" else 1)
         finally:
             token.cancel()
 

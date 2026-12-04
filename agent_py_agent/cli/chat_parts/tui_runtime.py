@@ -31,6 +31,7 @@ from ...agent.gateway_parts.response_renderer import StreamEventDisposition
 from .tui_events import JournalAppendResult, TuiEventSequencer
 from .tui_identity_window import TuiIdentityWindow
 from .tui_permission_queue import (
+    ExternalPermissionObservation,
     ExternalTuiPermissionOwner,
     TuiPermissionCoordinator,
     TuiPermissionRuntimeMixin,
@@ -2225,11 +2226,14 @@ class TuiRuntime(_TuiSessionRuntimeMixin):
             object,
         ],
         interest_id: str = "",
+        complete: bool = True,
+        observation: ExternalPermissionObservation | None = None,
     ) -> bool:
         return self._permission_coordinator.sync_external(
             value,
             decision_writer=decision_writer,
             controller_factory=_TuiPermissionController, interest_id=interest_id,
+            complete=complete, observation=observation,
         )
 
     # LLM: 统一 publish 锁住 sequencer+store，任何来源都不能让较大 seq 先进入 journal。

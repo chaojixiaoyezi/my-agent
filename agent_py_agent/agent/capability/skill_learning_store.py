@@ -15,6 +15,7 @@ import re
 import stat
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -47,6 +48,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaChange,
     owner_quota_enforcer_from_policy,
 )
+from .skill_learning_prompt import SkillLearningDecision
 from .skill_snapshot import skill_content_sha256
 from .skills import MAX_SKILL_BYTES
 
@@ -80,6 +82,8 @@ CODE_QUEUE_FULL = "SKILL_LEARNING_QUEUE_FULL"
 # 用户要求总结的会话任务，收尾时那次运行不合格（后台续跑、不落盘等），没能入队。
 CODE_USER_REQUEST_INELIGIBLE = "SKILL_LEARNING_USER_REQUEST_INELIGIBLE"
 CODE_REQUEST_CORRUPT = "SKILL_LEARNING_REQUEST_CORRUPT"
+CODE_REQUEST_UNREADABLE = "SKILL_LEARNING_REQUEST_UNREADABLE"
+CODE_STORAGE_LIMIT = "SKILL_LEARNING_STORAGE_LIMIT"
 CODE_REGISTRY_CORRUPT = "SKILL_LEARNING_REGISTRY_CORRUPT"
 CODE_EVIDENCE_INCOMPLETE = "SKILL_LEARNING_EVIDENCE_INCOMPLETE"
 CODE_MAINTENANCE_OBSERVE_ONLY = "SKILL_LEARNING_OBSERVE_ONLY"
@@ -130,6 +134,13 @@ _LIFECYCLE_OP_REQUIRED = frozenset({
     "versions_rel",
     "created_at",
 })
+
+
+_PUBLISH_INTENT_FILENAME = "publish_intent.json"
+_PUBLISH_INTENT_REQUIRED = _LIFECYCLE_OP_REQUIRED | {
+    "candidate_revision", "candidate_sha256", "reason_code", "publish_record",
+    "publish_assets", "publish_old_binding", "publish_new_binding",
+}
 
 
 # LLM: code 是唯一机器判断字段；登记表损坏时 fail closed，调用方不能把它当成空登记表继续写。
@@ -314,6 +325,19 @@ class SkillLearningEvent:
         }
 
 
+@dataclass(frozen=True)
+class _RequestRead:
+    status: str
+    request: dict[str, object] | None = None
+    parts: tuple[str, str] | None = None
+    identity: tuple[int, ...] | None = None
+    error: OSError | None = None
+
+
+def _request_file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 # LLM: 只认同一规范owner根的原配额准入对象；他owner准入或任意对象都不能借道免取本owner配额锁。
 # 函数用途: 校验调用方传入的配额准入属于本学习存储所在owner。
 def _same_owner_admission(admission: object, owner_root: Path) -> bool:
@@ -341,10 +365,14 @@ class SkillLearningStore:
         self.overflow_requests_dir = self.directory / "requests_overflow"
         self.archived_dir = self.directory / "archived"
         self.registry_path = self.directory / "registry.json"
+        self.publish_intent_path = self.directory / _PUBLISH_INTENT_FILENAME
         self.ledger_path = self.directory / "ledger.jsonl"
         self.versions_dir = self.directory / "versions"
         self.removed_dir = self.directory / "removed"
         self._quota_admission = ContextVar("skill_learning_quota", default=None)
+        self._deferred_request_reads: ContextVar[Collection[str]] = ContextVar(
+            "skill_learning_deferred_reads", default=frozenset(),
+        )
         self._usage_runtime_provider = usage_runtime_provider
 
     # LLM: 与 SkillProposalService 同一推导：数据目录来自 owner_skill_learning_dir，Skill 根是 owner_home/skills；
@@ -420,6 +448,14 @@ class SkillLearningStore:
     def run_lock(self):
         return locked_json_path(self.directory / ".run", blocking=False)
 
+    @contextmanager
+    def defer_request_reads(self, deferred: Collection[str]):
+        token = self._deferred_request_reads.set(deferred)
+        try:
+            yield
+        finally:
+            self._deferred_request_reads.reset(token)
+
     def lesson_completion(self, request: dict[str, object]) -> dict[str, object] | None:
         """按候选版本点查终态；终态回执不受展示账本轮转影响。"""
         ref = lesson_candidate_completion_ref(request)
@@ -445,7 +481,8 @@ class SkillLearningStore:
                 CODE_REQUEST_CORRUPT,
                 f"候选版本 {ref} 的完成回执无法读取或身份不匹配；请核对原回执再重放。",
             ) from exc
-        return row
+        # 旧版本会将配额故障落成耐久终态；保留原凭据用于追溯，允许该候选重新进入队列。
+        return None if row.get("code") == CODE_STORAGE_LIMIT else row
 
     def _record_lesson_completion_locked(self, request, row):
         ref = lesson_candidate_completion_ref(request)
@@ -460,7 +497,7 @@ class SkillLearningStore:
         return receipt
 
     def record_lesson_completion(self, request, event: SkillLearningEvent) -> None:
-        if not lesson_candidate_completion_ref(request):
+        if event.code == CODE_STORAGE_LIMIT or not lesson_candidate_completion_ref(request):
             return
         with self.state_lock():
             if self.lesson_completion(request) is None:
@@ -483,6 +520,7 @@ class SkillLearningStore:
                 and row.get("event") in {"published", "updated", "skipped", "rejected", "failed", "proposed", "ineffective"}
                 and row.get("code") not in {
                     "SKILL_PROPOSAL_SOURCE_MISSING", "SKILL_PROPOSAL_SOURCE_UNREADABLE", "SKILL_CARRIER_INELIGIBLE",
+                    CODE_STORAGE_LIMIT,
                 }
             ):
                 return self._record_lesson_completion_locked(request, row)
@@ -599,13 +637,13 @@ class SkillLearningStore:
 
     # LLM: 默认只读全局FIFO投影；纯溢出返回完整排序路径，hot_only仅限物理热区；显式refill才在短门与state锁内写。
     # 函数用途: 发现可消费的学习请求，可选严格热区视图或执行崩溃收敛与溢出回填。
-    def pending_requests(self, *, refill: bool = False, hot_only: bool = False) -> list[Path]:
-        if not refill:
-            return self._projected_requests(hot_only=hot_only)
-        if self._needs_recovery_or_refill():
+    def pending_requests(
+        self, *, refill: bool = False, hot_only: bool = False, include_overflow: bool = False,
+    ) -> list[Path]:
+        if refill and self._needs_recovery_or_refill():
             with self.state_lock():
                 self._recover_requests_locked()
-        return self._request_paths("requests")
+        return self._projected_requests(hot_only=hot_only, include_overflow=include_overflow)
 
     # LLM: 只列本owner固定目录中的宿主请求名，不跟随目录链接；不执行回填或修改队列。
     # 函数用途: 返回溢出缓冲的FIFO路径，供去重、报告与恢复使用。
@@ -620,7 +658,7 @@ class SkillLearningStore:
 
     # LLM: 只读扫描两区并按宿主文件名保留同键/上下文最新材料；旧布局也按全局FIFO，纯溢出完整返回，不写盘建锁。
     # 函数用途: 计算崩溃后或正常运行时的去重投影，允许显式限制在物理热区。
-    def _projected_requests(self, *, hot_only: bool = False) -> list[Path]:
+    def _projected_requests(self, *, hot_only: bool = False, include_overflow: bool = False) -> list[Path]:
         hot = self._request_paths("requests")
         overflow = self.overflow_requests()
         if not hot and not overflow:
@@ -628,7 +666,7 @@ class SkillLearningStore:
         surviving, _superseded = self._classify_requests([*hot, *overflow])
         if hot_only:
             return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS]
-        return surviving[:MAX_PENDING_REQUESTS] if hot else surviving
+        return surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving
 
     # LLM: 只读比较物理热区与全局FIFO前20条，覆盖旧布局的更老溢出、未满热区以及任意规模中断重复。
     # 函数用途: 判断消费端refill=True是否需要进入短写事务收敛磁盘状态。
@@ -645,25 +683,33 @@ class SkillLearningStore:
         seen_names: set[str] = set()
         seen_keys: set[str] = set()
         kept_payloads: list[dict] = []
-        kept_reversed: list[Path] = []
+        surviving: list[tuple[Path, bool]] = []
         superseded: list[Path] = []
+        deferred = self._deferred_request_reads.get()
         for path in reversed(ordered):
             check_io_deadline(deadline)
-            if path.name in seen_names:
-                superseded.append(path)
+            if path.name in deferred:
+                surviving.append((path, False))
                 continue
-            payload = self.read_request(path)
-            req_key = str((payload or {}).get("request_key") or path.stem.rsplit("-", 1)[-1])
-            if req_key in seen_keys or any(_mergeable_requests(payload or {}, kept) for kept in kept_payloads):
+            observed = self.inspect_request(path, follow_transfer=False)
+            payload = observed.request
+            if payload is None:
+                if observed.status != "missing":
+                    surviving.append((path, False))
+                continue
+            req_key = str(payload["request_key"])
+            if path.name in seen_names or req_key in seen_keys or any(
+                _mergeable_requests(payload, kept) for kept in kept_payloads
+            ):
                 superseded.append(path)
                 continue
             seen_names.add(path.name)
-            if req_key:
-                seen_keys.add(req_key)
-            kept_payloads.append(payload or {})
-            kept_reversed.append(path)
-        kept_reversed.reverse()
-        return kept_reversed, superseded
+            seen_keys.add(req_key)
+            kept_payloads.append(payload)
+            surviving.append((path, True))
+        # 同名副本先处理未核验的一份，避免健康副本收尾时删掉仍不明的原件。
+        surviving.sort(key=lambda item: (item[0].name, item[1]))
+        return [path for path, _readable in surviving], superseded
 
     # LLM: 保持13位毫秒前缀文件名协议；同一毫秒突发入队时按既有最大前缀递增1，确保文件名严格单调体现FIFO。
     # 函数用途: 为新入队请求生成严格单调递增的请求文件名。
@@ -694,7 +740,7 @@ class SkillLearningStore:
                                ('completion_identity', 'trajectory_digest', 'trajectory_fingerprint'))
                     return ('duplicate' if same else 'conflict'), None
             # 原账本先记结果再删FIFO；重启重放沿原request_key去重，不另建完成或权限账。
-            if any(row.get('request_key') == key and row.get('event') in
+            if any(row.get('request_key') == key and row.get('code') != CODE_STORAGE_LIMIT and row.get('event') in
                    {'published', 'updated', 'skipped', 'rejected', 'failed', 'proposed'} for row in self.events(limit=0)):
                 return 'duplicate', None
         if any(path.name.endswith(f"-{key}.json") for path in all_paths):
@@ -730,7 +776,8 @@ class SkillLearningStore:
     # LLM: 只在原state/配额事务内写固定目录；新记录先原子落盘，不改变请求正文协议或确认权限。
     # 函数用途: 安全写入一条热请求或重试记录。
     def _write_request_locked(self, folder: str, name: str, request: dict[str, object]) -> None:
-        text = json.dumps(request, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        frozen_no_merge = request.get("stage") == "draft" and request.get("merge_target") == {"candidates": []}
+        text = json.dumps(request, ensure_ascii=False, indent=None if frozen_no_merge else 2, sort_keys=True) + "\n"
         self.check_write(self.directory / folder / name, text)
         write_text_atomic_beneath(self.directory, (folder, name), text)
 
@@ -765,21 +812,26 @@ class SkillLearningStore:
             check_io_deadline(deadline)
             if old_path.parent.name in ("requests", "requests_overflow"):
                 other = "requests_overflow" if old_path.parent.name == "requests" else "requests"
-                other_text = read_text_beneath(self.directory, (other, old_path.name))
-                own_text = read_text_beneath(self.directory, (old_path.parent.name, old_path.name))
+                try:
+                    other_text = read_text_beneath(self.directory, (other, old_path.name))
+                    own_text = read_text_beneath(self.directory, (old_path.parent.name, old_path.name))
+                except (OSError, UnicodeError):
+                    continue
                 if other_text is not None and own_text is not None and other_text != own_text:
                     raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "conflicting buffered request")
             unlink_file_beneath(self.directory, (old_path.parent.name, old_path.name))
-        desired_hot = surviving[:MAX_PENDING_REQUESTS]
-        desired_overflow = surviving[MAX_PENDING_REQUESTS:]
-        for path in desired_overflow:
-            check_io_deadline(deadline)
-            if path.parent.name != "requests_overflow":
-                self._transfer_request_locked(path, "requests_overflow")
-        for path in desired_hot:
-            check_io_deadline(deadline)
-            if path.parent.name != "requests":
-                self._transfer_request_locked(path, "requests")
+        remaining_copies = Counter(path.name for path in surviving)
+        deferred = self._deferred_request_reads.get()
+        for folder, paths in (("requests_overflow", surviving[MAX_PENDING_REQUESTS:]),
+                              ("requests", surviving[:MAX_PENDING_REQUESTS])):
+            for path in paths:
+                check_io_deadline(deadline)
+                if path.parent.name != folder and remaining_copies[path.name] == 1 and path.name not in deferred:
+                    try:
+                        self._transfer_request_locked(path, folder)
+                    except (OSError, UnicodeError):
+                        # 单条暂不可移动时，后续记录仍可由两区队列投影消费。
+                        continue
 
     # LLM: 请求路径必须是本owner两个固定目录的单个宿主文件名，拒绝外部路径、遍历段及任意目录。
     # 函数用途: 将可信队列路径转换为nofollow读写使用的相对分量。
@@ -789,21 +841,80 @@ class SkillLearningStore:
             raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "invalid request path")
         return parts
 
-    # LLM: nofollow读取同owner精确请求；原路径刚轮转时找同名缓冲，坏内容/身份不符仍返回None，不读其它键。
-    # 函数用途: 读取一条请求。
     def read_request(self, path: Path) -> dict[str, object] | None:
-        try:
-            folder, name = self._request_parts(path)
-            text = read_text_beneath(self.directory, (folder, name))
-            if text is None:
-                other = "requests_overflow" if folder == "requests" else "requests"
-                text = read_text_beneath(self.directory, (other, name))
-            payload = json.loads(text) if text is not None else None
-        except (OSError, ValueError):
-            return None
-        if not isinstance(payload, dict) or payload.get("schema_version") != REQUEST_SCHEMA_VERSION:
-            return None
-        return _learning_request_progress(payload, name)
+        return self.inspect_request(path).request
+
+    def inspect_request(self, path: Path, *, follow_transfer: bool = True) -> _RequestRead:
+        folder, name = self._request_parts(path)
+        other = "requests_overflow" if folder == "requests" else "requests"
+        for location in (folder, other) if follow_transfer else (folder,):
+            parts = (location, name)
+            try:
+                parent_fd = open_directory_beneath(self.directory, (location,), require_dir_fd=True)
+                try:
+                    handle = _openat_file(parent_fd, name, os.O_RDONLY, 0o600)
+                    with os.fdopen(handle, "rb") as stream:
+                        identity = _request_file_identity(os.fstat(stream.fileno()))
+                        content = stream.read()
+                        if _request_file_identity(os.fstat(stream.fileno())) != identity:
+                            return _RequestRead("unreadable", parts=parts)
+                finally:
+                    os.close(parent_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return _RequestRead("unreadable", parts=parts, error=exc)
+            try:
+                payload = json.loads(content.decode("utf-8"))
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("schema_version") == REQUEST_SCHEMA_VERSION
+                    and payload.get("request_key") == name[14:-5]
+                ):
+                    request = _learning_request_progress(payload, name)
+                    if (
+                        request["stage"] in (0, "draft_pending", "draft", "merge_ready", "merge_inflight",
+                                             "merge_done", "publish_ready")
+                        and isinstance(request["attempt_id"], str)
+                        and request["attempt_id"]
+                        and learning_source_version(request) == request["source_version"]
+                    ):
+                        stage = request["stage"]
+                        if request.get("draft") is not None or stage not in (0, "draft_pending"):
+                            verified_learning_draft(request, "draft", "verified_draft_digest")
+                        if request.get("merge_draft") is not None or stage == "merge_done":
+                            verified_learning_draft(request, "merge_draft", "merge_digest")
+                        return _RequestRead("readable", request, parts, identity)
+            except (ValueError, RecursionError, SkillLearningStoreError):
+                pass
+            return _RequestRead("damaged", parts=parts, identity=identity)
+        return _RequestRead("missing")
+
+    def isolate_damaged_request(self, observed: _RequestRead) -> bool:
+        if observed.status != "damaged" or observed.parts is None:
+            return False
+        folder, name = observed.parts
+        quarantine = ("requests_quarantine", name[14:16])
+        target = f"{name[:-5]}-{uuid.uuid4().hex}.json"
+        with self.state_lock() as admission, ExitStack() as stack:
+            try:
+                source_fd = open_directory_beneath(self.directory, (folder,), require_dir_fd=True)
+                stack.callback(os.close, source_fd)
+                info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if _request_file_identity(info) != observed.identity:
+                return False
+            parent_fd = open_directory_beneath(self.directory, quarantine, create=True, require_dir_fd=True)
+            stack.callback(os.close, parent_fd)
+            admission.check([
+                OwnerQuotaChange(self.directory / folder / name, None),
+                OwnerQuotaChange(self.directory.joinpath(*quarantine, target), info.st_size),
+            ])
+            os.rename(name, target, src_dir_fd=source_fd, dst_dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            os.fsync(source_fd)
+        return True
 
     # LLM: 重试只改原键，已轮转时写同名缓冲，已被同类新请求替代时不复活旧请求。
     # 函数用途: 原子覆盖一条请求。
@@ -846,7 +957,16 @@ class SkillLearningStore:
         try:
             if report.load_error is not None:
                 raise ValueError("unreadable registry")
-            registry = _registry_from(report.payload)
+            payload = report.payload
+            legacy_intent = payload.get("pending_operation")
+            if isinstance(legacy_intent, dict) and legacy_intent.get("kind") == "publish":
+                _validate_publish_intent(legacy_intent)
+                payload = {**payload, "pending_operation": None}
+                registry = _registry_from(payload)
+                if self._quota_admission.get() is not None:
+                    self._migrate_publish_intent_locked(payload, legacy_intent, registry)
+            else:
+                registry = _registry_from(payload)
             # 旧登记没有高水位：只从受管版本目录已有版本文件名恢复编号，不跟随链接、不重用回滚前编号。
             records = report.payload.get("skills", {})
             migrated: dict[str, LearnedSkill] = {}
@@ -864,8 +984,92 @@ class SkillLearningStore:
     # LLM: 调用方必须已持 state_lock；原子替换整份登记表。
     # 函数用途: 写回登记表。
     def save_registry(self, registry: SkillLearningRegistry) -> None:
-        self.check_write(self.registry_path, json.dumps(registry.to_record(),ensure_ascii=False,indent=2,sort_keys=True)+"\n")
-        write_json_file_atomic_unlocked(self.registry_path, registry.to_record())
+        payload = registry.to_record()
+        text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        self.check_write(self.registry_path, text)
+        if self.has_publish_intent():
+            # 登记必须先刷盘，成功后才能删除耐久的发布意图。
+            write_text_atomic_beneath(self.directory, ("registry.json",), text)
+        else:
+            write_json_file_atomic_unlocked(self.registry_path, payload)
+
+    def has_publish_intent(self) -> bool:
+        return self.publish_intent_path.exists() or self.publish_intent_path.is_symlink()
+
+    def load_publish_intent(self) -> dict | None:
+        try:
+            text = read_text_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,))
+            if text is None:
+                return None
+            intent = json.loads(text)
+            _validate_publish_intent(intent)
+            return intent
+        except (OSError, TypeError, ValueError) as exc:
+            raise SkillLearningStoreError(
+                CODE_EVIDENCE_INCOMPLETE, "发布意图无法读取或校验，请保留原文件并核对发布现场。",
+                detail={"effect_outcome": "unknown"},
+            ) from exc
+
+    def save_publish_intent(self, intent: dict) -> None:
+        _validate_publish_intent(intent)
+        text = json.dumps(intent, ensure_ascii=False, sort_keys=True) + "\n"
+        self.check_write(self.publish_intent_path, text)
+        write_text_atomic_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,), text)
+
+    def clear_publish_intent(self) -> None:
+        admission = self._quota_admission.get()
+        if admission is None:
+            raise RuntimeError("清理发布意图缺少原配额事务")
+        admission.check([OwnerQuotaChange(self.publish_intent_path, None)])
+        unlink_file_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,))
+
+    def _migrate_publish_intent_locked(self, registry_payload, intent, registry) -> None:
+        record = registry.skills.get(intent["skill_name"])
+        if (intent["reason_code"] == "update" and "expected_record_digest" not in intent
+                and record is not None and record.revision == intent["expected_revision"]
+                and record.sha256 == intent["expected_sha256"]):
+            intent = {**intent, "expected_record_digest": publication_record_digest(record)}
+        current = self.load_publish_intent()
+        if current is not None and current != intent:
+            raise SkillLearningStoreError(
+                CODE_EVIDENCE_INCOMPLETE, "两份发布意图不一致，请保留现场并核对原操作。",
+                detail={"effect_outcome": "unknown"},
+            )
+        self._migrate_legacy_publish_request_locked(intent["operation_id"])
+        registry_text = json.dumps(registry_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        changes = [OwnerQuotaChange(self.registry_path, len(registry_text.encode("utf-8")))]
+        if current is None:
+            intent_text = json.dumps(intent, ensure_ascii=False, sort_keys=True) + "\n"
+            changes.append(OwnerQuotaChange(self.publish_intent_path, len(intent_text.encode("utf-8"))))
+        self._quota_admission.get().check(changes)
+        # 先持久化意图。若在两次替换间中断，下次只移除登记表中多余的副本。
+        if current is None:
+            write_text_atomic_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,), intent_text)
+        write_text_atomic_beneath(self.directory, ("registry.json",), registry_text)
+
+    def _migrate_legacy_publish_request_locked(self, operation_id: str) -> None:
+        # 只在迁出旧发布意图时扫现有两级有界队列。
+        paths = [
+            *self._request_paths("requests")[:MAX_PENDING_REQUESTS],
+            *self.overflow_requests()[:MAX_OVERFLOW_REQUESTS],
+        ]
+        for path in paths:
+            request = self.inspect_request(path, follow_transfer=False).request
+            if (request is None or request["stage"] != "publish_ready"
+                    or learning_attempt_token(request) != operation_id):
+                continue
+            folder, name = self._request_parts(path)
+            other = "requests_overflow" if folder == "requests" else "requests"
+            duplicate = read_text_beneath(self.directory, (other, name))
+            if duplicate is not None:
+                if duplicate != read_text_beneath(self.directory, (folder, name)):
+                    continue
+                # 先清理经字节核验的重复副本，崩溃时仍有一份完整请求与原登记意图。
+                self._quota_admission.get().check([OwnerQuotaChange(self.directory / other / name, None)])
+                unlink_file_beneath(self.directory, (other, name))
+            migrated = {**request, "stage": "draft", "merge_target": {"candidates": []}}
+            self._write_request_locked(folder, name, migrated)
+            return
 
     # LLM: 原state锁内发请求前扣额度，失败也计数；UTC快照和30天历史同步，拒绝额度不产生新计数。
     # 函数用途: 尝试占用今天的一次总结调用额度，返回是否成功。
@@ -950,8 +1154,8 @@ class SkillLearningStore:
         *,
         include_archived: bool = False,
     ) -> dict[str, LearnedSkill]:
-        pending = registry.pending_operation
-        if pending is not None and pending.get("phase") in {"prepared", "moved"}:
+        pending = registry.pending_operation or self.load_publish_intent()
+        if pending is not None and pending.get("phase") in {"prepared", "moved", "discarding"}:
             raise SkillLearningStoreError(
                 CODE_EVIDENCE_INCOMPLETE,
                 f"unrecovered pending lifecycle operation {pending.get('operation_id')}",
@@ -1105,6 +1309,11 @@ class SkillLearningStore:
     ) -> tuple[SkillLearningRegistry, dict[str, object]]:
         op = registry.pending_operation
         if op is None:
+            intent = self.load_publish_intent()
+            if intent is not None:
+                from .skill_learning_publish import _recover_publication_locked
+
+                return _recover_publication_locked(self, registry, intent)
             return registry, {
                 "status": "idle",
                 "resumed": False,
@@ -1176,15 +1385,21 @@ class SkillLearningStore:
         *,
         now: float | None = None,
         maintenance_mode: str = "",
+        publish_operation_id: str = "",
     ) -> SkillLearningRegistry:
         current = registry
-        while current.pending_operation is not None:
+        while current.pending_operation is not None or self.has_publish_intent():
             current, outcome = self._recover_lifecycle_locked(current, now=now, maintenance_mode=maintenance_mode)
+            if (outcome.get("kind") == "publish" and outcome.get("handoff") and publish_operation_id
+                    and outcome.get("operation_id") == publish_operation_id):
+                from .skill_learning_publish import CODE_USER_MODIFIED, SkillLearningGateError
+
+                raise SkillLearningGateError(CODE_USER_MODIFIED, {"skill_name": outcome["skill_name"]})
             if outcome.get("remaining") and outcome.get("actions", 0) == 0:
                 raise SkillLearningStoreError(
                     CODE_EVIDENCE_INCOMPLETE,
-                    f"pending lifecycle operation {current.pending_operation.get('operation_id')} blocked",
-                    detail={"operation_id": current.pending_operation.get("operation_id")},
+                    f"pending lifecycle operation {outcome.get('operation_id')} blocked",
+                    detail={"operation_id": outcome.get("operation_id")},
                 )
         return current
 
@@ -2726,6 +2941,21 @@ _REQUEST_PROGRESS_FIELDS = frozenset({
 })
 
 
+def learning_draft_digest(draft):
+    return hashlib.sha256(json.dumps(draft, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def verified_learning_draft(request, field, digest_field):
+    draft = request.get(field)
+    try:
+        if learning_draft_digest(draft) != request.get(digest_field):
+            raise ValueError("学习草稿与原检查点摘要不符")
+        decision = SkillLearningDecision(**{**draft["decision"], "tags": tuple(draft["decision"]["tags"])})
+        return decision, draft["binding"]
+    except (KeyError, TypeError, ValueError) as error:
+        raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "学习草稿检查点无法核对") from error
+
+
 def learning_source_version(request):
     source = {key: value for key, value in request.items() if key not in _REQUEST_PROGRESS_FIELDS}
     return hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -2998,6 +3228,61 @@ def _prepared_lifecycle_operation(
         "created_at": created_at,
         "reason_code": reason_code,
     }
+
+
+def publication_record_digest(record: LearnedSkill) -> str:
+    payload = record.to_record()
+    # 固定与撤销固定不改变发布正文，可随升级后的登记一并保留。
+    payload["maintenance"].pop("pinned", None)
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _validate_publish_intent(raw: object) -> None:
+    if (not isinstance(raw, dict)
+            or not (_PUBLISH_INTENT_REQUIRED <= raw.keys() <= _PUBLISH_INTENT_REQUIRED | {"expected_record_digest"})
+            or raw["kind"] != "publish"
+            or not all(isinstance(raw[key], str) and raw[key]
+                       for key in ("operation_id", "skill_name", "source_rel", "target_rel", "versions_rel"))
+            or not _is_nonneg_num(raw["created_at"])
+            or not _is_nonneg_int(raw["candidate_revision"])
+            or not _is_nonneg_int(raw["expected_revision"])
+            or not isinstance(raw["expected_sha256"], str)
+            or ("expected_record_digest" in raw and (
+                not isinstance(raw["expected_record_digest"], str)
+                or not _SHA256_RE.fullmatch(raw["expected_record_digest"])
+            ))):
+        raise ValueError("invalid publication intent")
+    record = LearnedSkill.from_record(raw.get("publish_record"))
+    creating = raw.get("reason_code") == "create"
+    if (raw.get("reason_code") not in {"create", "update"}
+            or raw["phase"] not in ({"prepared", "discarding"} if creating else {"prepared"})
+            or record.name != raw["skill_name"] or record.sha256 != raw.get("candidate_sha256")
+            or record.version != record.revision or record.revision != raw.get("candidate_revision")
+            or record.last_operation_id != raw["operation_id"]
+            or (creating and (record.layout != "learned" or record.revision != 1
+                             or raw["expected_sha256"] != "" or raw["expected_revision"] != 0))
+            or (not creating and (raw["expected_revision"] < 1
+                                  or not _SHA256_RE.fullmatch(raw["expected_sha256"])
+                                  or record.revision != raw["expected_revision"] + 1))):
+        raise ValueError("pending publication record does not match its operation")
+    for field in ("publish_old_binding", "publish_new_binding"):
+        binding = raw.get(field)
+        if creating and field == "publish_old_binding" and binding is None:
+            continue
+        if (not isinstance(binding, list) or len(binding) != 2
+                or any(not isinstance(pair, list) or len(pair) != 2
+                       or not all(_is_nonneg_int(item) for item in pair) for pair in binding)):
+            raise ValueError("pending publication file identity is invalid")
+    assets = raw.get("publish_assets")
+    if (not isinstance(assets, dict) or len(assets) > 1
+            or any(not isinstance(key, str) or not _SHA256_RE.fullmatch(key)
+                   or not isinstance(row, dict) or row.get("identity_sha256") != key
+                   or row.get("asset_id") != "owner:" + record.name or row.get("kind") != "skill"
+                   or row.get("sha256") != record.sha256 or row.get("state") != "trial"
+                   or not isinstance(row.get("provenance"), list)
+                   or any(not isinstance(source, dict) for source in row["provenance"])
+                   for key, row in assets.items())):
+        raise ValueError("pending publication asset evidence is invalid")
 
 
 # LLM: 严格校验 LifecycleOperation（additionalProperties=false）；保证崩溃恢复不会信任损坏意图。
@@ -3276,7 +3561,7 @@ def _version_name_number(name: str) -> int:
 
 # LLM: 发布与回滚共用：同目录临时文件同步后原子替换，拒绝链接且保留其它文件；替换后OSError标记正文已发布。
 # 函数用途: 原子替换一个 SKILL.md 文件。
-def replace_skill_file(path: Path, text: str) -> None:
+def replace_skill_file(path: Path, text: str, *, before_replace=None) -> None:
     if path.is_symlink() or path.parent.is_symlink():
         raise NoFollowPathError("refusing to replace symlinked skill file")
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -3286,6 +3571,12 @@ def replace_skill_file(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+            if before_replace is not None:
+                staged = os.fstat(handle.fileno())
+                before_replace(tmp, (staged.st_dev, staged.st_ino))
+                named = tmp.lstat()
+                if (named.st_dev, named.st_ino) != (staged.st_dev, staged.st_ino):
+                    raise NoFollowPathError("staged skill file identity changed")
         os.replace(tmp, path)
         published = True
         if hasattr(os, "O_DIRECTORY"):
