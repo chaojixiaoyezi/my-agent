@@ -871,3 +871,238 @@ def test_verified_shadow_fence_timeout_resumes_only_exact_source_generation(lega
         assert db.stat().st_ino == verified_inode
         assert Path(resumed["backup_path"]).stat().st_ino == old_inode
     _assert_clean(store)
+
+
+@pytest.mark.parametrize("stop", ["foreground", "hard_interrupt", "source_changed"])
+def test_automatic_shadow_keeps_committed_fts_pages_on_interrupt(legacy_store, monkeypatch, stop):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild, "STORAGE_LANE_SLICE_ENTRIES", 1)
+    foreground = Event()
+    index_page = rebuild._index_fts_page
+
+    def interrupt_index(conn, records, after, window):
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert conn.execute("PRAGMA cache_size").fetchone()[0] == -(rebuild.SHADOW_REBUILD_CACHE_BYTES // 1024)
+        with monkeypatch.context() as context:
+            if stop == "foreground" and after is not None:
+                index_body = rebuild._shadow_fts_body
+
+                def interrupt_during_batch(records, row, window):
+                    content = index_body(records, row, window)
+                    if row["id"] == "preview":
+                        foreground.set()
+                    return content
+
+                context.setattr(rebuild, "STORAGE_LANE_SLICE_ENTRIES", 2)
+                context.setattr(rebuild, "_shadow_fts_body", interrupt_during_batch)
+            index_page(conn, records, after, window)
+        if stop == "hard_interrupt":
+            raise SimulatedCrash("after_fts_page")
+        if stop == "source_changed":
+            foreground.set()
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_index_fts_page", interrupt_index)
+        context.setattr(rebuild, "SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT", 1)
+        if stop == "hard_interrupt":
+            with pytest.raises(SimulatedCrash, match="after_fts_page"):
+                _automatic_call(store)
+        else:
+            pending = _automatic_call(store, is_idle=lambda: not foreground.is_set())
+            assert pending["reason"] == "shadow_foreground_active" and pending["candidate_retained"]
+    state = rebuild._load(db)
+    assert state["phase"] == "converting"
+    candidate, _ = rebuild._artifacts(db, state)
+    candidate_inode = candidate.stat().st_ino
+    assert not rebuild._side(candidate, "-wal").exists()
+    with closing(sqlite3.connect(candidate)) as observer:
+        assert observer.execute("SELECT id FROM records_fts").fetchall() == [("first",)]
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "conversion_candidate_pending"
+
+    if stop == "source_changed":
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("UPDATE records SET title='new source title' WHERE id='last'")
+
+    monkeypatch.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("resume repeated the source snapshot"))
+    resumed = _automatic_call(store)
+    if stop == "source_changed":
+        assert resumed["reason"] == "source_changed"
+        with closing(sqlite3.connect(db)) as observer:
+            assert observer.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("new source title",)
+    else:
+        assert resumed["status"] == "switched", resumed
+        assert db.stat().st_ino == candidate_inode
+        with closing(sqlite3.connect(db)) as observer:
+            assert observer.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+            assert observer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert observer.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert observer.execute("SELECT id FROM records_fts ORDER BY rowid").fetchall() == [
+                ("first",), ("last",), ("preview",),
+            ]
+            assert observer.execute("SELECT id FROM records_fts WHERE records_fts MATCH 'retained'").fetchall() == [
+                ("preview",),
+            ]
+            assert observer.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'shadow_source_*'").fetchall() == []
+        with closing(sqlite3.connect(resumed["backup_path"])) as backup:
+            assert backup.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    _assert_clean(store)
+
+
+def test_verified_shadow_resumes_when_only_persisted_device_numbers_change(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    foreground = Event()
+    notify = rebuild._notify
+
+    def observe_phase(hook, phase):
+        if phase == "after_verify":
+            foreground.set()
+        notify(hook, phase)
+
+    monkeypatch.setattr(rebuild, "_notify", observe_phase)
+    pending = _automatic_call(store, is_idle=lambda: not foreground.is_set())
+    assert pending["reason"] == "shadow_verified_candidate_deferred", pending
+    state = rebuild._load(db)
+    proof = state["resume_proof"]
+    for stamps in (proof["source_stamp"], proof["shadow_stamp"]):
+        for stamp in stamps.values():
+            if stamp is not None:
+                stamp[0] += 1
+    records = rebuild._OfflineRecords(db.parent, store.files_dir)
+    prior_parts = [
+        (name, (generation[0] + 1, *generation[1:]))
+        for name, generation in rebuild._fts_directory_parts(records)
+    ]
+    proof["body_facts"] = rebuild._fts_directory(records, prior_parts)
+    rebuild._save(db, state, "verified_ready")
+
+    resumed = _automatic_call(store)
+    assert resumed["status"] == "switched", resumed
+    _assert_clean(store)
+
+
+def test_verified_resume_rejects_candidate_changed_after_saved_stamp_check(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    active = Event()
+    notify = rebuild._notify
+
+    def defer_switch(hook, phase):
+        if phase == "after_verify":
+            active.set()
+        notify(hook, phase)
+
+    monkeypatch.setattr(rebuild, "_notify", defer_switch)
+    deferred = _automatic_call(store, is_idle=lambda: not active.is_set())
+    assert deferred["reason"] == "shadow_verified_candidate_deferred"
+    shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+    compare = rebuild._same_resume_stamp
+
+    def mutate_after_match(path, current, saved):
+        matches = compare(path, current, saved)
+        if matches and path == shadow:
+            with closing(sqlite3.connect(shadow)) as writer, writer:
+                writer.execute("UPDATE records SET title='changed after verification' WHERE id='last'")
+        return matches
+
+    monkeypatch.setattr(rebuild, "_same_resume_stamp", mutate_after_match)
+    refused = _automatic_call(store)
+    assert refused["detail"] == "shadow_candidate_changed_after_verification", refused
+    with closing(sqlite3.connect(db)) as original:
+        assert original.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("last",)
+    _assert_clean(store)
+
+
+def test_conversion_deferral_before_resume_check_keeps_prior_candidate_stamp(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    active = Event()
+    index = rebuild._index_fts_page
+
+    def defer_conversion(*args):
+        index(*args)
+        active.set()
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_index_fts_page", defer_conversion)
+        deferred = _automatic_call(store, is_idle=lambda: not active.is_set())
+    assert deferred["reason"] == "shadow_foreground_active" and deferred["candidate_retained"]
+    state = rebuild._load(db)
+    saved = state["conversion_proof"]["shadow_stamp"]
+    shadow, _ = rebuild._artifacts(db, state)
+    with closing(sqlite3.connect(shadow)) as writer, writer:
+        writer.execute("UPDATE records SET title='changed during deferral' WHERE id='last'")
+    assert rebuild._resume_file_stamp(shadow) != saved
+    active.clear()
+    resume = rebuild._resume_conversion
+
+    def interrupt_before_resume_check(*args):
+        active.set()
+        return resume(*args)
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_resume_conversion", interrupt_before_resume_check)
+        deferred = _automatic_call(store, is_idle=lambda: not active.is_set())
+    assert deferred["reason"] == "shadow_foreground_active" and deferred["candidate_retained"]
+    assert rebuild._load(db)["conversion_proof"]["shadow_stamp"] == saved
+    refused = _automatic_call(store)
+    assert refused["reason"] == "source_changed", refused
+    with closing(sqlite3.connect(db)) as original:
+        assert original.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("last",)
+    _assert_clean(store)
+
+
+def test_shadow_resumes_after_committed_fts_segment_merge(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    for number in range(5):
+        record_id = f"merge-{number}"
+        store.upsert_record(source_type="fixture", source_id=record_id, title=record_id,
+                            content=f"merge proof document {number}", record_id=record_id)
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild, "STORAGE_LANE_SLICE_ENTRIES", 1)
+    active = Event()
+    merge = rebuild._merge_fts_page
+    merged_segments = []
+
+    def interrupt_after_merge(conn, after):
+        before = conn.execute("SELECT count(DISTINCT segid) FROM records_fts_idx").fetchone()[0]
+        changes = conn.total_changes
+        merge(conn, after)
+        remaining = conn.execute("SELECT count(DISTINCT segid) FROM records_fts_idx").fetchone()[0]
+        if remaining < before:
+            assert conn.total_changes - changes >= 2
+            merged_segments.append(remaining)
+            active.set()
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_merge_fts_page", interrupt_after_merge)
+        interrupted = _automatic_call(store, is_idle=lambda: not active.is_set())
+    assert interrupted["reason"] == "shadow_foreground_active" and interrupted["candidate_retained"], interrupted
+    assert merged_segments
+    candidate, _ = rebuild._artifacts(db, rebuild._load(db))
+    candidate_inode = candidate.stat().st_ino
+    with closing(sqlite3.connect(candidate)) as observer:
+        assert observer.execute("SELECT count(DISTINCT segid) FROM records_fts_idx").fetchone() == (merged_segments[0],)
+    monkeypatch.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("merge recovery repeated the source snapshot"))
+    resumed = _automatic_call(store)
+    assert resumed["status"] == "switched", resumed
+    assert db.stat().st_ino == candidate_inode
+    with closing(sqlite3.connect(db)) as published:
+        assert dict(published.execute(
+            "SELECT k,v FROM records_fts_config WHERE k IN ('automerge','crisismerge')"
+        )) == {"automerge": 4, "crisismerge": 16}
+        assert published.execute(
+            "SELECT id FROM records_fts WHERE records_fts MATCH 'merge' ORDER BY id"
+        ).fetchall() == [(f"merge-{number}",) for number in range(5)]
+    _assert_clean(store)
