@@ -410,7 +410,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         try:
             future = self._request_executor.submit(self._run_deferred_http, response)
         except (RuntimeError, OSError, ValueError):
-            self._request_slots.release()
+            self._release_request_slot()
             self._reject_deferred_http(response)
             return
         except BaseException:
@@ -460,7 +460,7 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             self.shutdown_request(response.connection)
         finally:
             if not getattr(response, "private_binding_delivery", False):
-                self._request_slots.release()
+                self._release_request_slot()
             self._deferred.finished(response)
 
     # LLM: A queued request cancelled during shutdown never reaches the worker,

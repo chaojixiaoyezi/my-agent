@@ -10,6 +10,8 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from concurrent.futures import Future
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 
@@ -916,6 +918,84 @@ def test_body_waiting_before_original_deadline_uses_newly_freed_mixed_capacity(p
         assert server.received[-1] == b'{}'
     finally:
         blocker.close()
+
+
+@pytest.mark.parametrize('private', [False, True], ids=['general', 'binding'])
+@pytest.mark.parametrize('submit_fails', [False, True], ids=['completion', 'submit-failure'])
+def test_parked_response_resume_wakes_only_for_a_returned_general_slot(server, monkeypatch, private, submit_fails):
+    from agent_py_agent.agent.gateway_parts.http_body_readiness import HTTP_READY_PREFIX_BYTES
+
+    lanes = server._lanes
+    shard = http_lanes._ReadinessShard(lanes)
+    slots = server._request_slots
+    held_slots = server.max_outstanding_requests - int(not private)
+    for _ in range(held_slots):
+        assert slots.acquire(blocking=False)
+
+    def submit(worker, parked):
+        submissions.append((worker, parked))
+        assert not slots.acquire(blocking=False)
+        shard._register_incoming()
+        key, item = next(iter(shard.pending.items()))
+        while item.registered:
+            events = shard._selector.select(0)
+            assert events
+            for event, _ in events:
+                if event.data == key:
+                    shard._read_ready(key, item)
+                else:
+                    shard._drain_wake()
+        assert shard.waiting == {key: item}
+        assert len(item.prefix) == HTTP_READY_PREFIX_BYTES
+        assert not shard._selector.select(0)
+        if submit_fails:
+            raise RuntimeError('测试注入的提交拒绝')
+        return future
+
+    future = Future()
+    submissions = []
+    executor = server._binding_delivery_executor if private else server._request_executor
+    monkeypatch.setattr(executor, 'submit', submit)
+    try:
+        with ExitStack() as sockets:
+            parked_socket, parked_client = (sockets.enter_context(sock) for sock in socket.socketpair())
+            body_socket, body_client = (sockets.enter_context(sock) for sock in socket.socketpair())
+            parked = bounded_http_server._DeferredHTTPResponse(
+                parked_socket, ('127.0.0.1', 0), bytearray(b'replay'), 'parked-owner', ('parked-owner',),
+                object(), time.monotonic() + 5, private_binding_delivery=private,
+            )
+            assert server._deferred.reserve(parked)
+            # 在正式派发边界停住 reactor，随后手动推进一次已就绪票据。
+            with server._deferred._lock:
+                server._deferred._waiting[parked_socket] = parked
+            assert server._deferred._take(parked, running=True)
+
+            headers = b'POST /ordinary HTTP/1.1\r\nContent-Length: 9000\r\n\r\n'
+            body_client.sendall(headers + b'x' * (HTTP_READY_PREFIX_BYTES - len(headers)))
+            assert lanes._pending_slots.acquire(blocking=False)
+            assert shard.add(http_lanes._Pending(body_socket, ('127.0.0.1', 0), time.monotonic() + 5))
+
+            server._resume_deferred_http(parked)
+            if not submit_fails:
+                assert server._deferred.counts() == (0, 1)
+                future.set_result(None)
+            worker = server._run_binding_delivery if private else server._run_deferred_http
+            assert submissions == [(worker, parked)]
+            assert server._deferred.counts() == (0, 0)
+            assert parked.prefix == b''
+            assert parked_socket.fileno() == -1
+            if submit_fails:
+                parked_client.settimeout(1)
+                assert b'HTTP_RESUME_UNAVAILABLE' in response(parked_client)
+
+            assert slots._value == int(not private)
+            assert bool(shard._selector.select(0)) is not private
+    finally:
+        for key, item in tuple(shard.pending.items()):
+            shard._drop(key, item)
+        shard._close_selector()
+        for _ in range(held_slots):
+            slots.release()
 
 
 def test_replay_factory_never_reconstructs_or_detaches_native_socket(monkeypatch):
