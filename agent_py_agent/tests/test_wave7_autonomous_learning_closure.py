@@ -1374,6 +1374,8 @@ def test_r2_uncommitted_version_removed_and_different_retry_succeeds(tmp_path, m
     # LLM: 只有目标版本真实落盘后才抛错，避免在save_version之前失败而漏测残留。
     # 函数用途: 精确命中版本已写、登记未提交的事务窗口。
     def fail_registry(registry):
+        if registry.pending_operation is not None or registry == before:
+            return original(registry)
         assert store.read_version(request.decision.name, revision) is not None
         visited.append(True)
         raise OSError('registry unavailable after version write')
@@ -1626,6 +1628,7 @@ def test_r2_version_cleanup_preserves_foreign_or_existing_bytes(tmp_path, monkey
         with store.state_lock():
             store.save_version(request.decision.name, 1, text if case == 'existing_same' else foreign)
     original = store.save_version
+    original_registry = store.save_registry
 
     # LLM: 先调用真实save_version，只有目标落盘后才失败。
     # 函数用途: 覆盖版本写入返回前的异常也会撤销本次新版本。
@@ -1636,6 +1639,8 @@ def test_r2_version_cleanup_preserves_foreign_or_existing_bytes(tmp_path, monkey
     # LLM: 不提交registry；可选改动已写版本内容，回滚不得将这份变动后的内容当成本次原文。
     # 函数用途: 覆盖登记失败与未提交叶被改变两个窗口。
     def fail_registry(registry):
+        if registry.pending_operation is not None or request.decision.name not in registry.skills:
+            return original_registry(registry)
         if case == 'changed_after_write':
             (store.versions_dir / request.decision.name / 'v1.md').write_text(foreign)
         raise OSError('registry rejected')

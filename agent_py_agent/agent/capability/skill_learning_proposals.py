@@ -31,7 +31,6 @@ from .skill_learning_publish import (
     render_learned_skill,
 )
 from .skill_learning_store import SkillLearningEvent
-from .skill_snapshot import skill_content_sha256
 
 # 单个用户待确认经验提案队列的软上限。
 MAX_PENDING_PROPOSALS = 20
@@ -562,12 +561,11 @@ def resolve_learning_proposal(store, proposal_id, expected_revision, *, decision
             draft = dict(row['decision'])
             draft['tags'] = tuple(draft.get('tags',[]))
             request = {**row['request'], 'operation_id':proposal_id}
-            record = store.load_registry().skills.get(draft['name'])
-            if record and record.last_operation_id == proposal_id and record.sha256 == skill_content_sha256(render_learned_skill(SkillLearningDecision(**draft))):
-                event = SkillLearningEvent('published' if draft['decision']=='create' else 'updated',skill_name=record.name,version=record.version,sha256=record.sha256)
-            else:
-                event = publish_learned_skill(_ProposalPublishStore(store,admission),PublishRequest(SkillLearningDecision(**draft),request,frozenset(row['taken_names']),
-                    row['max_skills'],guard_config,row['expected_revision'],row['expected_sha256']))
+            event = publish_learned_skill(
+                _ProposalPublishStore(store, admission),
+                PublishRequest(SkillLearningDecision(**draft), request, frozenset(row["taken_names"]),
+                               row["max_skills"], guard_config, row["expected_revision"], row["expected_sha256"]),
+            )
             if row.get('redacted'):
                 event = replace(event,code='SKILL_LEARNING_REDACTED')
             store._append_event_with_admission(event, admission)

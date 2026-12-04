@@ -107,12 +107,10 @@ def _propose_or_promote_locked(store, publish, verifier, autonomous_verified, co
         CODE_LEARNING_DISABLED,
         CODE_LIMIT_REACHED,
         SkillLearningGateError,
-        _event,
         _family_record_locked,
-        _owned_record,
         _registered_capacity_available,
+        _replay_publication,
         _resolve_live_policy,
-        render_learned_skill,
     )
     from .skill_learning_store import (
         CODE_EVIDENCE_INCOMPLETE,
@@ -149,13 +147,12 @@ def _propose_or_promote_locked(store, publish, verifier, autonomous_verified, co
         raise SkillLearningGateError(CODE_LEARNING_DISABLED, {"enable_self_learning": False})
     identity = asset_identity('skill', asdict(publish.decision), store.skills_root.parent)
     with store.state_lock():
-        registry = store._prepare_clean_registry_locked(store.load_registry())
-        recorded = registry.skills.get(publish.decision.name)
-        if (recorded is not None and req.get('operation_id') and recorded.last_operation_id == req['operation_id']
-                and recorded.sha256 == skill_content_sha256(render_learned_skill(publish.decision))):
-            _owned_record(store, registry, recorded.name)
-            kind = 'updated' if publish.decision.decision == 'update' else 'published'
-            return _event(kind, recorded, publish, '')
+        registry = store._prepare_clean_registry_locked(
+            store.load_registry(), publish_operation_id=str(req.get("operation_id") or ""),
+        )
+        replay = _replay_publication(store, registry, publish)
+        if replay is not None:
+            return replay
         live = 0
         if not _registered_capacity_available(registry, effective_max):
             try:

@@ -7,7 +7,6 @@
 # 模块用途: 原作用域消费有界学习队列并轮转候选，未确认候选不阻断后续总结，正式发布仍需用户准确确认。
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
@@ -59,23 +58,28 @@ from .skill_learning_request import (
 from .skill_learning_store import (
     CODE_QUEUE_FULL,
     CODE_REQUEST_CORRUPT,
+    CODE_REQUEST_UNREADABLE,
+    CODE_STORAGE_LIMIT,
     CODE_USER_REQUEST_INELIGIBLE,
     EVENT_DROPPED,
     EVENT_FAILED,
     EVENT_REJECTED,
     EVENT_SKIPPED,
+    MAX_OVERFLOW_REQUESTS,
+    MAX_PENDING_REQUESTS,
     MAX_REQUEST_ATTEMPT_COUNT,
     SkillLearningEvent,
     SkillLearningRegistry,
     SkillLearningStore,
     SkillLearningStoreError,
     learning_attempt_token,
-    learning_source_version,
+    learning_draft_digest,
     lesson_candidate_completion_ref,
     owner_layout_exempt,
     request_key,
     skill_family_fingerprint,
     utc_now,
+    verified_learning_draft,
 )
 from .skill_learning_validation import default_machine_promotion_verifier, verify_machine_candidate
 from .skill_snapshot import skill_content_sha256
@@ -315,26 +319,11 @@ def _user_request(request: dict[str, object], focus: str) -> dict[str, object]:
             "requested_by": "user", "user_focus": bounded_text(focus, FOCUS_LIMIT_CHARS)}
 
 
-def _draft_digest(draft):
-    return hashlib.sha256(json.dumps(draft, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
 def _draft_checkpoint(decision, material):
     target = next((item for item in material.updatable_skills if item['name'] == decision.update_target), None)
     binding = [target['revision'], target['sha256']] if target is not None else None
     draft = json.loads(json.dumps({'decision': asdict(decision), 'binding': binding}, ensure_ascii=False))
     return draft if redact_sensitive_value(draft, code_file=True) == draft else None
-
-
-def _saved_draft(request, field, digest_field):
-    draft = request.get(field)
-    try:
-        if _draft_digest(draft) != request.get(digest_field):
-            raise ValueError("学习草稿与原检查点摘要不符")
-        decision = SkillLearningDecision(**{**draft['decision'], 'tags': tuple(draft['decision']['tags'])})
-        return decision, draft['binding']
-    except (KeyError, TypeError, ValueError) as error:
-        raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "学习草稿检查点无法核对") from error
 
 
 # LLM: 有界表：放进去后超过上限就丢最早放进去的。只改内存。
@@ -360,6 +349,7 @@ class SkillLearningService:
         if usage_provider is not None and getattr(store, "_usage_runtime_provider", None) is None:
             store._usage_runtime_provider = usage_provider
         self._user = _UserRequests()
+        self._request_read_retry_at: dict[str, float] = {}
 
     def _validate_lesson_source(self, request: dict[str, object]) -> None:
         """重读同一候选权威记录；确定性失效拒绝，暂时不可读保留请求等待重试。"""
@@ -735,11 +725,6 @@ class SkillLearningService:
                 self.store._request_parts(expected_request_path)
             except (ValueError, SkillLearningStoreError):
                 return SkillLearningRunResult(STATUS_BUSY)
-            pending = self.store.pending_requests()
-            if not pending:
-                return SkillLearningRunResult(STATUS_IDLE)
-            if pending[0].name != expected_request_path.name:
-                return SkillLearningRunResult(STATUS_BUSY)
         try:
             if live_settings.maintenance_mode == "autonomous":
                 lesson_provider = getattr(self.runtime, "lesson_provider", None)
@@ -795,18 +780,27 @@ class SkillLearningService:
             if self._quarantine_scan_due(live_settings):
                 with self.store.run_lock():
                     self._recover_quarantined_sources(live_settings)
-            if maintenance_only or not self.store.has_requests() or not self.store.pending_requests():
+            if maintenance_only or not self.store.has_requests():
                 return SkillLearningRunResult(STATUS_IDLE)
             if foreground_model_active(getattr(self.runtime, "backend", None)):
                 return SkillLearningRunResult(STATUS_BUSY)
-            with self.store.run_lock():
+            with self.store.run_lock(), self.store.defer_request_reads(self._request_read_retry_at):
                 return self._run_first(expected_request_path=expected_request_path)
         except BlockingIOError:
             return SkillLearningRunResult(STATUS_BUSY)
         except SkillLearningStoreError as exc:
             return SkillLearningRunResult(EVENT_FAILED, exc.code, reason=type(exc).__name__, effect_outcome="unknown")
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
-            return SkillLearningRunResult(EVENT_FAILED, "SKILL_LEARNING_STORAGE_LIMIT")
+            try:
+                operation = self.store.load_registry().pending_operation or {}
+            except SkillLearningStoreError:
+                operation = {}
+            if operation.get("kind") == "publish":
+                return SkillLearningRunResult(
+                    STATUS_RETRY, CODE_STORAGE_LIMIT, str(operation["skill_name"]),
+                    reason="原发布操作已保留，owner 可用容量恢复后将接续登记。",
+                )
+            return SkillLearningRunResult(EVENT_FAILED, CODE_STORAGE_LIMIT)
 
     # LLM: 原.run锁内显式回填后按同owner文件名再核FIFO，旧overflow源移动不误判；预算与实际未知原对象传播保持。
     # 函数用途: 在运行锁内处理一条请求。
@@ -814,22 +808,44 @@ class SkillLearningService:
         enabled, live_settings = self._live_state()
         if not enabled:
             return SkillLearningRunResult(STATUS_IDLE)
-        pending = self.store.pending_requests(refill=True)
+        now = time.monotonic()
+        for name, retry_at in list(self._request_read_retry_at.items()):
+            if retry_at <= now:
+                self._request_read_retry_at.pop(name, None)
+        pending = self.store.pending_requests(refill=True, include_overflow=True)
         if not pending:
             return SkillLearningRunResult(STATUS_IDLE)
-        path = pending[0]
-        if expected_request_path is not None and path.name != expected_request_path.name:
-            return SkillLearningRunResult(STATUS_BUSY)
-        request = self.store.read_request(path)
-        if request is None:
-            self.store.discard_request(path)
-            return self._finish(path, {}, SkillLearningEvent(EVENT_DROPPED, CODE_REQUEST_CORRUPT))
-        if (request['stage'] not in (0, 'draft_pending', 'draft', 'merge_ready', 'merge_inflight', 'merge_done')
-                or not isinstance(request['attempt_id'], str) or not request['attempt_id']
-                or learning_source_version(request) != request['source_version']):
-            return self._finish(
-                path, request, _request_event(EVENT_DROPPED, CODE_REQUEST_CORRUPT, request), record_completion=False,
-            )
+        deferred = None
+        for path in pending:
+            if path.name in self._request_read_retry_at:
+                continue
+            if expected_request_path is not None and path.name != expected_request_path.name:
+                return SkillLearningRunResult(STATUS_BUSY)
+            observed = self.store.inspect_request(path)
+            if observed.request is not None:
+                request = observed.request
+                break
+            if observed.status == "missing":
+                continue
+            key = path.stem.rsplit("-", 1)[-1]
+            error = observed.error
+            if observed.status == "damaged":
+                try:
+                    isolated = self.store.isolate_damaged_request(observed)
+                except OSError as exc:
+                    error = exc
+                else:
+                    if isolated:
+                        event = SkillLearningEvent(EVENT_DROPPED, CODE_REQUEST_CORRUPT, request_key=key)
+                        self.store.append_event(event)
+                        return SkillLearningRunResult(event.event, event.code, request_key=key)
+            result = self._defer_request_read(path, key, error)
+            if expected_request_path is not None:
+                return result
+            if deferred is None:
+                deferred = result
+        else:
+            return deferred or SkillLearningRunResult(STATUS_BUSY)
         from .skill_proposals import CODE_SOURCE_UNREADABLE
 
         if request.get("candidate_id") or request.get("source_candidate_id"):
@@ -912,15 +928,18 @@ class SkillLearningService:
         except SkillLearningStoreError as exc:
             if exc.code == CODE_SOURCE_UNREADABLE:
                 return self._retry_source_read(path, request, exc)
-            if exc.code != CODE_REQUEST_CORRUPT:
-                raise
-            return self._finish(path, request, _request_event(EVENT_DROPPED, exc.code, request), record_completion=False)
+            raise
         except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
                 OwnerQuotaExceeded, OwnerQuotaUnavailable):
             raise
         except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
             return self._retry_or_drop(path, request, exc, code="SKILL_LEARNING_PROCESSING_FAILED")
         if event.event == STATUS_RETRY:
+            if event.code == CODE_STORAGE_LIMIT:
+                return SkillLearningRunResult(
+                    STATUS_RETRY, event.code, event.skill_name, request['request_key'],
+                    reason=event.reason,
+                )
             attempts = int(request.get("attempts") or 0) + 1
             if attempts < MAX_REQUEST_ATTEMPT_COUNT:
                 try:
@@ -930,6 +949,18 @@ class SkillLearningService:
                 return SkillLearningRunResult(STATUS_RETRY, event.code, event.skill_name, request['request_key'])
             event = replace(event, event=EVENT_REJECTED)
         return self._finish(path, request, event)
+
+    def _defer_request_read(
+        self, path: Path, key: str, error: OSError | None,
+    ) -> SkillLearningRunResult:
+        if len(self._request_read_retry_at) >= MAX_PENDING_REQUESTS + MAX_OVERFLOW_REQUESTS:
+            self._request_read_retry_at.pop(next(iter(self._request_read_retry_at)))
+        self._request_read_retry_at[path.name] = time.monotonic() + 1.0
+        return SkillLearningRunResult(
+            STATUS_RETRY, CODE_REQUEST_UNREADABLE, request_key=key,
+            reason="原请求已保留，队列将在退避后重试。",
+            source_errno=error.errno if error is not None else None,
+        )
 
     def _learning_model_ready(self):
         from ..settings.curator_profile import auxiliary_profile_cooldown_remaining
@@ -1057,14 +1088,14 @@ class SkillLearningService:
         binding = None
         try:
             if progress.get("draft") is not None:
-                decision, binding = _saved_draft(progress, "draft", "verified_draft_digest")
+                decision, binding = verified_learning_draft(progress, "draft", "verified_draft_digest")
             else:
                 decision = parse_skill_learning_decision(text, updatable)
                 draft = _draft_checkpoint(decision, material) if run_path is not None else None
                 if draft is not None:
                     self._save_continuation(
                         run_path, progress, {"stage": "draft", "draft": draft,
-                                             "verified_draft_digest": _draft_digest(draft)},
+                                             "verified_draft_digest": learning_draft_digest(draft)},
                         model_response=True,
                     )
                     binding = draft["binding"]
@@ -1073,7 +1104,7 @@ class SkillLearningService:
         if decision.decision == DECISION_SKIP:
             return replace(_request_event(EVENT_SKIPPED, "", request), reason=decision.reason)
         if progress.get("stage") == "merge_done":
-            decision, binding = _saved_draft(progress, "merge_draft", "merge_digest")
+            decision, binding = verified_learning_draft(progress, "merge_draft", "merge_digest")
         elif progress.get("stage") == "merge_inflight":
             return replace(_request_event(EVENT_REJECTED, CODE_MERGE_DEFERRED, request), skill_name=decision.name,
                            effect_outcome="unknown",
@@ -1081,6 +1112,7 @@ class SkillLearningService:
         elif (
             decision.decision == DECISION_CREATE
             and request.get("requested_by") != "user"
+            and progress.get("stage") != "publish_ready"
             and (active_settings.merge_similarity_percent > 0 or progress.get("stage") == "merge_ready")
             and MAX_MERGE_RETRY_COUNT > 0
         ):
@@ -1114,6 +1146,8 @@ class SkillLearningService:
             )
         if decision.decision == DECISION_INEFFECTIVE:
             return self._record_ineffective_decision(decision, request, maintenance_mode=revalidated_settings.maintenance_mode)
+        if run_path is not None and progress.get("stage") == "draft":
+            self._save_continuation(run_path, progress, {"stage": "publish_ready"})
         source = 'user' if request.get('requested_by') == 'user' else 'auto'
         publish_request = {**request, 'requested_by': source} if run_path is not None else request
         if progress.get('attempt_id'):
@@ -1162,7 +1196,11 @@ class SkillLearningService:
                 commit(lambda: retain_proposed_business_source(self.store, publish))
             return event
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
-            return _request_event(EVENT_REJECTED, "SKILL_LEARNING_STORAGE_LIMIT", request)
+            return replace(
+                _request_event(STATUS_RETRY, CODE_STORAGE_LIMIT, request),
+                skill_name=decision.name,
+                reason="草稿和原操作已保留，owner 可用容量恢复后将续跑发布。",
+            )
         except SkillLearningGateError as exc:
             rejected = _request_event(EVENT_REJECTED, exc.code, request)
             detail_reason = str(exc.detail.get("next_action") or "").strip() if isinstance(exc.detail, dict) else ""
@@ -1244,7 +1282,7 @@ class SkillLearningService:
         draft = _draft_checkpoint(decision, retry_material) if run_path is not None else None
         if draft is not None:
             self._save_continuation(
-                run_path, progress, {"stage": "merge_done", "merge_draft": draft, "merge_digest": _draft_digest(draft)},
+                run_path, progress, {"stage": "merge_done", "merge_draft": draft, "merge_digest": learning_draft_digest(draft)},
                 model_response=True,
             )
         return retry_material, decision, None
