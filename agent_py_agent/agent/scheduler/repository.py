@@ -285,6 +285,19 @@ class SchedulerStoreBusyError(SchedulerStateError, RecoverableRuntimeError):
     """资产事务锁暂忙，调度账本尚未读取，可以稍后重试。"""
 
 
+class SchedulerTickBudgetExhausted(SchedulerStateError):
+    """本阶段的账本变更还未开始，下一拍可直接接续。"""
+
+
+def _check_scheduler_write_budget(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SchedulerTickBudgetExhausted(
+            "调度分片期限已到，本次账本变更尚未开始。",
+            error_code="SCHEDULER_TICK_BUDGET_EXHAUSTED",
+            details={"effect_outcome": "not_started", "next_action": "下一拍从原续点重试，不增加锁退避。"},
+        )
+
+
 # LLM: 只读快照/投影在根共享锁内仍见资产批量文件=崩溃遗留待恢复；沿用既有恢复码，不在读路径上恢复。
 # 函数用途: 构造读路径上 asset_batch_pending 的结构化错误。
 def _asset_batch_pending_error() -> SchedulerStateError:
@@ -1897,8 +1910,8 @@ class _SchedulerStoreSupport:
             raise SchedulerStoreBusyError(
                 "资产事务锁繁忙，调度读取暂不可用",
                 error_code="SCHEDULER_STORE_BUSY",
-                details={"error_type": type(exc).__name__, "effect_outcome": "not_started",
-                         "next_action": "等待当前资产写入结束后重试读取"},
+                details={"lock_kind": "asset_batch_read_gate", "error_type": type(exc).__name__,
+                         "effect_outcome": "not_started", "next_action": "等待当前资产写入结束后重试读取"},
             ) from exc
 
     @contextmanager
@@ -1962,12 +1975,15 @@ class _SchedulerStoreSupport:
         from ..assets import asset_root_lock, asset_root_lock_held
 
         deadline = _SCHEDULER_TICK_DEADLINE.get()
+        _check_scheduler_write_budget(deadline)
         quota_options = {} if deadline is None else {"blocking": False}
         lock_options = {} if deadline is None else {"deadline_s": deadline}
         with self.quota_enforcer.admission(**quota_options) as admission, ExitStack() as locks:
             home = self.root.parent.parent
+            _check_scheduler_write_budget(deadline)
             if asset_lock and self.root.parts[-2:] == ('data', 'scheduler') and not asset_root_lock_held(home):
                 locks.enter_context(asset_root_lock(home))
+            _check_scheduler_write_budget(deadline)
             try:
                 locks.enter_context(locked_json_path(self.store_path, **lock_options))
             except BlockingIOError as exc:
@@ -1976,7 +1992,8 @@ class _SchedulerStoreSupport:
                 raise SchedulerStoreBusyError(
                     "调度账本锁繁忙，本次变更尚未开始。",
                     error_code="SCHEDULER_STORE_BUSY",
-                    details={"effect_outcome": "not_started", "next_action": "保留调度续点，退避后重新读取。"},
+                    details={"lock_kind": "scheduler_store_leaf", "effect_outcome": "not_started",
+                             "next_action": "保留调度续点，退避后重新读取。"},
                 ) from exc
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
@@ -3419,6 +3436,7 @@ def _read_store_bytes(path: Path) -> bytes | None:
                 "owner scheduler snapshot could not be read",
                 error_code="SCHEDULER_STORE_BUSY",
                 details={
+                    "source": "atomic_store_snapshot",
                     "error_type": type(exc).__name__,
                     "errno": exc.errno,
                     "effect_outcome": "not_started",

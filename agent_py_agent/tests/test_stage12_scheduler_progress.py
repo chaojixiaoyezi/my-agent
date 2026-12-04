@@ -120,6 +120,8 @@ def test_learning_repair_keeps_page_items_after_deadline(tmp_path, monkeypatch):
         task = session_tasks.SessionTask(task_id, "sender", "target", "test", status="done",
                                         metadata={"task_learning_enqueue": {"status": "pending"}})
         store.session_tasks._path(task_id).write_text(json.dumps(task.to_dict()))
+    # 此用例只验证已读页的消费续点。先独立建立两条欠账的原索引。
+    assert len(store.session_tasks.pending_learning_page()["items"]) == 2
     deadline = time.monotonic() + 20
     clock = [deadline - 1]
     calls = []
@@ -295,3 +297,111 @@ def test_slow_scheduler_stages_correlate_without_logging_raw_identity(tmp_path, 
     assert any("stage=claim" in row and "wake_bound=True" in row for row in logs)
     assert all(f"owner_ref={owner_ref}" in row for row in logs)
     assert all(job["job_id"] not in row and run["run_id"] not in row and job["name"] not in row for row in logs)
+
+
+def test_dispatch_context_uses_canonical_leaf_without_unrelated_asset_gate(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.assets import asset_root_lock
+    from agent_py_agent.agent.assets.workspace_assets import _canonical_locks
+    from agent_py_agent.agent.common.json_io import write_json_file_atomic_unlocked
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerStateError,
+        SchedulerStoreBusyError,
+        scheduler_tick_deadline,
+    )
+
+    store, thread, _ = _setup(tmp_path)
+    home = tmp_path / "owner"
+    repository = SchedulerRepository(home / "data" / "scheduler", owner_provider="feishu",
+                                     owner_kind="user", owner_id="user-1")
+    SchedulerService(repository, conversation_store=store)
+    first = _create(repository, thread.thread_id, name="independent asset gate")
+    second = _create(repository, thread.thread_id, name="competing leaf publisher")
+    runs = {run["job_id"]: run for run in repository.reserve_due_runs(now=1000)}
+    jobs = {job["job_id"]: repository.get_job(job["job_id"]) for job in (first, second)}
+    state = Event()
+    release = Event()
+
+    def hold_gate():
+        with asset_root_lock(home):
+            state.set()
+            assert release.wait(5)
+
+    def update_job():
+        with asset_root_lock(home), _canonical_locks(home, [("data", "scheduler", "store.json")]):
+            state.set()
+            assert release.wait(5)
+            payload = repository._load_store_unlocked(recover=False)
+            updated = payload["jobs"][second["job_id"]]
+            updated["version"] += 1
+            write_json_file_atomic_unlocked(repository.store_path, payload)
+
+    def prepare(job):
+        job_id = job["job_id"]
+        run = runs[job_id]
+        return repository.prepare_run_context(
+            run["run_id"], {"frozen": True}, expected_queued=run, expected_job=jobs[job_id],
+        )
+
+    with ThreadPoolExecutor(1) as workers:
+        held = workers.submit(hold_gate)
+        try:
+            assert state.wait(3)
+            with scheduler_tick_deadline(time.monotonic() + 1):
+                assert prepare(first)["execution_context"] == {"frozen": True}
+        finally:
+            release.set()
+        held.result(3)
+        journal = home / ".asset-batch.json"
+        journal.write_text("{}")
+        try:
+            with pytest.raises(SchedulerStateError) as error:
+                with scheduler_tick_deadline(time.monotonic() + 1):
+                    prepare(second)
+            assert error.value.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED"
+        finally:
+            journal.unlink()
+        state.clear()
+        release.clear()
+        writer = workers.submit(update_job)
+        try:
+            assert state.wait(3)
+            with pytest.raises(SchedulerStoreBusyError) as error:
+                with scheduler_tick_deadline(time.monotonic() + 0.04):
+                    prepare(second)
+            assert error.value.details["lock_kind"] == "scheduler_store_leaf"
+        finally:
+            release.set()
+        writer.result(3)
+
+    with scheduler_tick_deadline(time.monotonic() + 1):
+        assert prepare(second) is None
+    assert repository.get_active_run(runs[second["job_id"]]["run_id"]).get("execution_context") is None
+
+
+def test_expired_dispatch_budget_preserves_cursor_without_lock_backoff(tmp_path, monkeypatch, caplog):
+    import time
+
+    from agent_py_agent.agent.scheduler import dispatch
+    from agent_py_agent.agent.scheduler.repository import scheduler_tick_deadline
+
+    _, _, repository = _setup(tmp_path)
+    service = SchedulerService(repository, conversation_store=SimpleNamespace())
+    progress = service._tick_progress
+    progress.phase = 7  # dispatch 配置中的原有相位
+    marker = object()
+
+    def expired(_service, *, now, limit, page):
+        page.after = marker
+        with scheduler_tick_deadline(time.monotonic()):
+            with repository._owned_store_write(asset_lock=False):
+                pytest.fail("expired write admitted")
+
+    monkeypatch.setattr(dispatch, "_dispatch_queued_runs", expired)
+    service.prepare_tick_slice(now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+    assert progress.after["dispatch"] is marker
+    assert progress.phase == 7 and not progress._phase_waits
+    assert "SCHEDULER_TICK_HELD" not in caplog.text

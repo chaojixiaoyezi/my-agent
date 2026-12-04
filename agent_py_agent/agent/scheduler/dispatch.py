@@ -17,6 +17,7 @@ from .repository import (
     SchedulerNotFoundError,
     SchedulerStateError,
     SchedulerStoreBusyError,
+    SchedulerTickBudgetExhausted,
     scheduler_tick_deadline,
 )
 from .schedule import log_scheduler_latency, monitor_dispatch_after, scheduler_due_owner_key
@@ -150,6 +151,9 @@ class SchedulerTickProgress:
                     self._phase_waits.pop(name, None)
                 except ToolCancelled:
                     raise
+                except SchedulerTickBudgetExhausted as exc:
+                    outcome = exc.error_code
+                    return
                 except (AssetLockBusy, SchedulerStoreBusyError) as exc:
                     reason = getattr(exc, "error_code", None)
                     outcome = reason or "SCHEDULER_STORE_BUSY"
@@ -224,14 +228,18 @@ class SchedulerTickProgress:
         current = time.monotonic()
         reason = getattr(exc, "error_code", None) or getattr(exc, "reason_code", None) or code
         previous, next_log_at = self._held_log_at.get(phase, (None, 0.0))
-        signature = (reason, type(exc).__name__)
+        details = getattr(exc, "details", {})
+        source = details.get("lock_kind") or details.get("source")
+        if source is None and isinstance(exc, AssetLockBusy):
+            source = "asset_root_gate"
+        signature = (reason, type(exc).__name__, source)
         if signature == previous and current < next_log_at:
             return
         self._held_log_at[phase] = (signature, current + _PHASE_MAX_RETRY_SECONDS)
         _LOGGER.warning(
-            "SCHEDULER_TICK_HELD phase=%s reason_code=%s error_type=%s next_retry_s=%.1f "
+            "SCHEDULER_TICK_HELD phase=%s reason_code=%s error_type=%s source=%s next_retry_s=%.1f "
             "effect_outcome=recheck_persisted_state next_action=retry_phase_from_saved_progress",
-            phase, reason, type(exc).__name__, retry_seconds,
+            phase, reason, type(exc).__name__, source or "-", retry_seconds,
         )
 
 

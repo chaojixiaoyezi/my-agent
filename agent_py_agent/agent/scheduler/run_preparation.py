@@ -61,7 +61,10 @@ class SchedulerRunPreparation:
     ) -> dict | None:
         from .repository import SchedulerConflictError
 
-        with self._mutation_scope() as (store, admission):
+        # 普通后台准备只冻结 scheduler run。资产发布修改同一 job 时共用原账本叶锁；
+        # 跳过根锁仍要经过挂起批量日志闸门和事务内的完整 job/run CAS。
+        options = {"asset_lock": False} if expected_queued is not None and origin_migration is None else {}
+        with self._mutation_scope(**options) as (store, admission):
             if expected_queued is None:
                 run, _error = self._parse_run(store["runs"].get(run_id))
                 if run is None:
