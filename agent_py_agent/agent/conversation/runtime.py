@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from contextvars import ContextVar
 from dataclasses import field, replace
 from functools import partial
@@ -112,6 +113,7 @@ from .models import (
     SESSION_TASK_WAKE_REASON,
     SUBAGENT_LIFECYCLE_WAKE_REASONS,
     THREAD_TASK_LINK_ACTIVE_STATUS,
+    THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES,
     ConversationThread,
     ObservationEvent,
     WakeSignal,
@@ -3069,9 +3071,7 @@ _TASK_RESUME_COOLDOWN_SECONDS = 900
 _WAKE_RECONCILE_INTERVAL_SECONDS = 300.0
 # R1-03 孤儿 attempt 回收频率：tick ~2min 一次，回收 5min 一趟
 _ORPHAN_RECLAIM_INTERVAL_SECONDS = 300
-# LLM: RF-W3（20-TUI P1-1）：低频对账拆成两段。发现段（unfinished_task_ids 全量扫目录，可能写 task_run.closed）只在这个
-#   进程级单线程守护执行器上跑，绝不占用 Gateway 规划 tick；提交时不复制调用方 contextvars，规划线程激活的持久 SQLite
-#   作用域不会被带进工人线程。应用段在 tick 内按 retention_scan_slice_entries / retention_scan_slice_ms 分片推进。
+# Gateway 规划拍在单线程守护执行器上发现，完整发现后才在规划线程分片应用。
 _WAKE_RECONCILE_DISCOVERY_EXECUTOR = None
 _WAKE_RECONCILE_DISCOVERY_LOCK = threading.Lock()
 
@@ -3188,40 +3188,90 @@ def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budg
 # 类用途: 应用段开始时冻结的一份对账快照：未完成任务、待处理字条涉及的任务、输入期限字条涉及的任务与排好序的候选。
 @dataclass(frozen=True)
 class _WakeReconcileSnapshot:
+    complete: bool
     unfinished: frozenset[str]
-    pending_tasks: frozenset[str]
+    pending_wakes: dict[str, list[dict]]
     deadline_tasks: frozenset[str]
     candidates: tuple[str, ...]
 
 
 # 类用途: 运行时对象上唯一在途的唤醒对账作业：发现段 future、应用段快照与游标；运行时重建即丢弃，从头再来。
 class _WakeReconcileJob:
-    __slots__ = ("future", "snapshot", "cursor")
+    __slots__ = ("context", "future", "snapshot", "cursor")
 
-    def __init__(self, future) -> None:
+    def __init__(self, context, future) -> None:
+        self.context = context
         self.future = future
         self.snapshot: _WakeReconcileSnapshot | None = None
         self.cursor = 0
 
 
-# LLM: 与原全量对账同一读口：待处理字条取 list_pending_wakes(limit=1000)，输入期限字条按 kind=task_input_deadline 识别；
-#   候选 = 未完成 ∪ 字条涉及任务（含期限字条），排序后供游标分片。只读，不写字条。
-# 函数用途: 在发现段结果上冻结一份应用段快照。
-def _wake_reconcile_snapshot(repo, unfinished) -> _WakeReconcileSnapshot:
-    pending = repo.list_pending_wakes(limit=1000)
-    pending_tasks = frozenset(str(row.get("root_task_id") or "") for row in pending) - {""}
-    deadline_tasks = frozenset(
-        str(row.get("root_task_id") or "")
-        for row in pending
-        if row.get("kind") == "task_input_deadline" and row.get("root_task_id")
-    )
-    unfinished_ids = frozenset(str(task_id) for task_id in unfinished if str(task_id or ""))
+def _wake_reconcile_snapshot(repo, receipt) -> _WakeReconcileSnapshot:
+    pending_wakes: dict[str, list[dict]] = {}
+    deadline_tasks = set()
+    pending = repo.list_pending_wakes(limit=1000) if receipt.complete else ()
+    for row in pending:
+        task_id = str(row.get("root_task_id") or "")
+        if task_id and row.get("status") == "pending":
+            pending_wakes.setdefault(task_id, []).append(row)
+            if row.get("kind") == "task_input_deadline":
+                deadline_tasks.add(task_id)
+    unfinished_ids = frozenset(str(task_id) for task_id in receipt.task_ids if str(task_id or ""))
     return _WakeReconcileSnapshot(
+        complete=receipt.complete,
         unfinished=unfinished_ids,
-        pending_tasks=pending_tasks,
-        deadline_tasks=deadline_tasks,
-        candidates=tuple(sorted(unfinished_ids | pending_tasks | deadline_tasks)),
+        pending_wakes=pending_wakes,
+        deadline_tasks=frozenset(deadline_tasks),
+        candidates=tuple(sorted(unfinished_ids | pending_wakes.keys())),
     )
+
+
+def _scan_wake_reconcile(context, cursor):
+    from ..owner_wake_discovery import unfinished_task_ids_slice
+
+    agent, _repo, owner_home, tasks_dir = context
+    config = getattr(agent, "config", None)
+    return unfinished_task_ids_slice(
+        Path(owner_home),
+        cursor=cursor,
+        entry_limit=_wake_reconcile_slice_setting(config, "retention_scan_slice_entries"),
+        time_budget=_wake_reconcile_slice_setting(config, "retention_scan_slice_ms") / 1000.0,
+        conversation_tasks_dir=tasks_dir,
+    )
+
+
+def _wake_reconcile_write_repo(repo):
+    from ..runtime_db.repository import RuntimeRepository
+
+    return RuntimeRepository(repo.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
+
+
+def _retire_reconciled_wakes(repo, wakes, thread_id: str) -> bool:
+    from ..runtime_db.input_lifecycle import _same_wake
+
+    removed = False
+    with _wake_reconcile_write_repo(repo).transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for wake in wakes:
+            if (wake["status"] == "pending" and wake["root_thread_id"] in ("", thread_id)
+                    and _same_wake(conn, wake)):
+                conn.execute("DELETE FROM wake_queue WHERE wake_id = ?", (wake["wake_id"],))
+                removed = True
+    return removed
+
+
+def _insert_missing_goal_wake(repo, task_id: str, next_due_at: float) -> None:
+    # 未出现于有界 pending 页并不能证明任务没有待处理或已认领的字条。
+    created_at = time.time()
+    with _wake_reconcile_write_repo(repo).transaction() as conn:
+        inserted = conn.execute(
+            "INSERT INTO wake_queue (wake_id, root_task_id, kind, next_due_at, created_at, updated_at) "
+            "SELECT ?, ?, 'goal_tick', ?, ?, ? WHERE NOT EXISTS "
+            "(SELECT 1 FROM wake_queue WHERE root_task_id = ? AND status != 'woke')",
+            (uuid.uuid4().hex, task_id, next_due_at, created_at, created_at, task_id),
+        ).rowcount
+    if inserted:
+        repo._wake_changed()
 
 
 # 函数用途: 读唤醒对账应用段的正整数切片配置；布尔、非数字或非正数按 AgentConfig 默认值，只读不改配置。
@@ -4392,7 +4442,7 @@ class _BackgroundSchedulerTickMixin:
 
     # LLM: 合并探针为假才跳过本拍回收与消费，缺失/错误走原步骤；低频三源对账不受开关影响。
     #   RF-W3：带 deadline（Gateway 规划拍）时低频对账改走两段式作业 _advance_wake_reconcile，发现段不在本线程跑；
-    #   不带 deadline 的直接调度器与测试仍按原单次全量 _reconcile_wake_queue。
+    #   不带 deadline 的直接调度器逐拍在调用线程续扫。
     # 函数用途: 消费实时到期唤醒并定期补齐未完成任务的闹钟，不延迟原提交或取消。
     def _enqueue_unfinished_task_resume_wakes(self, *, now: float, deadline: float | None = None) -> None:
         """扫描治理(2026-08-17 owner 拍板): 热层消费到期字条 + 低频三源对账。
@@ -4416,8 +4466,8 @@ class _BackgroundSchedulerTickMixin:
             self._advance_wake_reconcile(now=now, deadline=deadline)
             return
         last = getattr(self, "_wake_reconcile_last_at", 0.0)
-        if now - last >= _WAKE_RECONCILE_INTERVAL_SECONDS:
-            self._wake_reconcile_last_at = now
+        if (self.__dict__.get("_wake_reconcile_scan") is not None
+                or now - last >= _WAKE_RECONCILE_INTERVAL_SECONDS):
             self._reconcile_wake_queue(now=now)
 
 
@@ -4487,24 +4537,24 @@ class _BackgroundSchedulerTickMixin:
         except Exception:
             _HEARTBEAT_LOGGER.warning("wake queue consume scan failed", exc_info=True)
 
-    # LLM: 低频对账也是基础 owner 补关历史 TaskRun 的入口（unfinished_task_ids 内的 C12c 重放）；会话关联目录取本 agent
-    #   实际会话存储的 storage.tasks_dir，不另推路径。改扫描范围要同步 owner_wake_discovery._conversation_task_link_scan
-    #   与 test_owner_wake_discovery_task_run_no_link.py。副作用：可能写 wake 字条、清字条、写 task_run.closed。
-    #   单次全量版（直接调度器与测试）；Gateway 规划拍走 _advance_wake_reconcile，两者逐候选共用 _reconcile_wake_candidate。
-    # 函数用途: 每五分钟对账原唤醒与任务；输入期限读准确refs恢复，不能被有界列表遗漏后的Goal补醒覆盖。
     def _reconcile_wake_queue(self, *, now: float) -> None:
-        """低频三源对账: 同步"等待者名单"(wake_queue)与任务档案。"""
+        """直接调度器同步推进一片发现，扫描不完整时保留已有字条。"""
+        scan = self.__dict__.pop("_wake_reconcile_scan", None)
         try:
             context = self._wake_reconcile_context()
             if context is None:
                 return
-            agent, repo, owner_home, tasks_dir = context
-            from ..owner_wake_discovery import unfinished_task_ids
-
-            # 会话存储位置可配置（conversation_workspace）：把本 agent 实际在用的关联目录交给扫描，
-            # 配在默认布局之外时补关也能看到关联文件，不会当成"根本没有会话任务"误关。
-            snapshot = _wake_reconcile_snapshot(
-                repo, unfinished_task_ids(Path(owner_home), conversation_tasks_dir=tasks_dir))
+            agent, repo, _owner_home, _tasks_dir = context
+            cursor = scan[1] if scan is not None and scan[0] == context else None
+            self._wake_reconcile_last_at = now
+            receipt = _scan_wake_reconcile(context, cursor)
+            if not receipt.complete:
+                if receipt.cursor is not None:
+                    self._wake_reconcile_scan = (context, receipt.cursor)
+                    return
+                if receipt.stop_reason != "source_unreadable" or not receipt.task_ids:
+                    return
+            snapshot = _wake_reconcile_snapshot(repo, receipt)
         except Exception:
             _HEARTBEAT_LOGGER.warning("wake queue reconcile failed", exc_info=True)
             return
@@ -4521,55 +4571,54 @@ class _BackgroundSchedulerTickMixin:
         tasks_dir = getattr(getattr(getattr(agent, "conversation_store", None), "storage", None), "tasks_dir", None)
         return agent, repo, owner_home, tasks_dir
 
-    # LLM: RF-W3 两段式对账（仅 Gateway 规划拍带 deadline 时走这里）。发现段：间隔到期且无在途作业才提交，每个运行时最多
-    #   一个在途 future；tick 只用 done() 轮询、从不等待；发现失败记日志，下个间隔重试。应用段：按快照游标分片，每片最多
-    #   retention_scan_slice_entries 个候选、墙钟止于 min(deadline, 片起点 + retention_scan_slice_ms)，但至少完成一个候选；
-    #   发现与应用之间任务可能已结束，由逐候选的 load_report 判定兜住。upsert/cancel 幂等；运行时重建后作业从头再来。
-    # 函数用途: 在一拍里推进一次唤醒对账作业，不在 tick 线程上跑全量发现。
     def _advance_wake_reconcile(self, *, now: float, deadline: float) -> None:
+        context = self._wake_reconcile_context()
         job = self.__dict__.get("_wake_reconcile_job")
+        if job is not None and job.context != context:
+            # 旧运行时仍占发现槽时只观察完成状态。
+            if not job.future.done():
+                return
+            self._wake_reconcile_job = None
+            job = None
+        if context is None:
+            return
         if job is None:
             if now - getattr(self, "_wake_reconcile_last_at", 0.0) < _WAKE_RECONCILE_INTERVAL_SECONDS:
                 return
             self._wake_reconcile_last_at = now
-            job = self._submit_wake_reconcile_discovery()
-            if job is None:
+            try:
+                future = self._submit_wake_reconcile_discovery(context, None)
+            except Exception:
+                _HEARTBEAT_LOGGER.warning("wake queue reconcile discovery submit failed", exc_info=True)
                 return
-            self._wake_reconcile_job = job
-        context = self._wake_reconcile_context()
-        if context is None:
-            self._wake_reconcile_job = None
+            self._wake_reconcile_job = _WakeReconcileJob(context, future)
             return
         agent, repo, _owner_home, _tasks_dir = context
         if job.snapshot is None:
             if not job.future.done():
                 return
-            self._wake_reconcile_job = None
             try:
-                job.snapshot = _wake_reconcile_snapshot(repo, job.future.result())
+                receipt = job.future.result()
+                if not receipt.complete:
+                    if receipt.cursor is not None:
+                        job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
+                        return
+                    self._wake_reconcile_last_at = now
+                    if receipt.stop_reason != "source_unreadable" or not receipt.task_ids:
+                        self._wake_reconcile_job = None
+                        return
+                job.snapshot = _wake_reconcile_snapshot(repo, receipt)
             except Exception:
+                self._wake_reconcile_last_at = now
+                self._wake_reconcile_job = None
                 _HEARTBEAT_LOGGER.warning("wake queue reconcile discovery failed", exc_info=True)
                 return
-            self._wake_reconcile_job = job
         self._apply_wake_reconcile_slice(agent, repo, job, now=now, deadline=deadline)
         if job.cursor >= len(job.snapshot.candidates):
             self._wake_reconcile_job = None
 
-    # 函数用途: 把本 owner 的 unfinished_task_ids 发现提交到发现执行器，返回新作业；提交失败记日志并返回 None。
-    def _submit_wake_reconcile_discovery(self) -> _WakeReconcileJob | None:
-        context = self._wake_reconcile_context()
-        if context is None:
-            return None
-        _agent, _repo, owner_home, tasks_dir = context
-        from ..owner_wake_discovery import unfinished_task_ids
-
-        try:
-            future = _wake_reconcile_discovery_executor().submit(
-                partial(unfinished_task_ids, Path(owner_home), conversation_tasks_dir=tasks_dir))
-        except Exception:
-            _HEARTBEAT_LOGGER.warning("wake queue reconcile discovery submit failed", exc_info=True)
-            return None
-        return _WakeReconcileJob(future)
+    def _submit_wake_reconcile_discovery(self, context, cursor):
+        return _wake_reconcile_discovery_executor().submit(partial(_scan_wake_reconcile, context, cursor))
 
     # 函数用途: 沿作业游标对账一片候选；条数与墙钟双上限先到先停，但至少处理一个候选。
     def _apply_wake_reconcile_slice(self, agent, repo, job: _WakeReconcileJob, *, now: float, deadline: float) -> None:
@@ -4583,23 +4632,24 @@ class _BackgroundSchedulerTickMixin:
             if processed and time.monotonic() >= stop_at:
                 break
             task_id = candidates[job.cursor]
+            if not self._reconcile_wake_candidate_safely(agent, repo, task_id, job.snapshot, now=now):
+                break
             job.cursor += 1
             processed += 1
-            self._reconcile_wake_candidate_safely(agent, repo, task_id, job.snapshot, now=now)
 
-    # LLM: 单候选失败只记日志并跳过该候选（下个间隔重来），不中断同片其它候选；不吞 BaseException。
-    # 函数用途: 带异常隔离地对账一个候选任务。
+    # SQLite 写锁竞争保留当前游标，下一拍重试。其它单任务错误留到下轮。
     def _reconcile_wake_candidate_safely(self, agent, repo, task_id: str, snapshot: _WakeReconcileSnapshot, *,
-                                         now: float) -> None:
+                                         now: float) -> bool:
+        from ..runtime_db.recovery_guard import classify_sqlite_operational_error
+
         try:
             self._reconcile_wake_candidate(agent, repo, task_id, snapshot, now=now)
-        except Exception:
+        except Exception as exc:
+            if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                return False
             _HEARTBEAT_LOGGER.warning("wake queue reconcile failed task=%s", task_id, exc_info=True)
+        return True
 
-    # LLM: 逐候选保持原三步语义：先读任务关联（非"文件不存在"的读错按"仍在等输入"保守处理，不清字条），带输入依赖 refs 的
-    #   按准确 refs 补排期限；未完成任务里等输入的补输入期限，其余只给没有字条、有 active goal 的非 audit 任务补 goal_tick；
-    #   不在未完成集合也不在等输入的旧字条清掉。副作用：可能写/清 wake 字条、补输入期限。
-    # 函数用途: 对一个候选任务执行与原全量对账相同的补字条/清字条判定。
     def _reconcile_wake_candidate(self, agent, repo, task_id: str, snapshot: _WakeReconcileSnapshot, *,
                                   now: float) -> None:
         from .input_dependencies import (
@@ -4608,42 +4658,52 @@ class _BackgroundSchedulerTickMixin:
             task_has_waiting_input,
         )
 
-        active_input = False
-        if task_id in snapshot.unfinished or task_id in snapshot.deadline_tasks:
-            tasks_store = getattr(getattr(agent, "conversation_store", None), "tasks", None)
-            if tasks_store is not None and callable(getattr(tasks_store, "load_report", None)):
-                link, link_error = tasks_store.load_report(task_id)
-                if link_error:
-                    active_input = link_error.get("error_type") != "FileNotFoundError"
-                else:
-                    if link is not None and getattr(link, "input_dependency_refs", ()):
-                        reconcile_input_dependencies(agent, task_id=task_id, now=now, schedule=True)
-                    active_input = bool(
-                        link is not None
-                        and link.status == THREAD_TASK_LINK_ACTIVE_STATUS
-                        and task_has_waiting_input(agent, task_id)
-                    )
-        if task_id in snapshot.unfinished:
-            # EXEC-39(owner 拍板): 普通任务不自动续跑——字条只给有 active goal
-            # 授权的任务补(goal 任务自动续跑合法, 与 _auto_resume_authorized
-            # 同源); 普通任务只在模型自己 sleep 时短期待机, 不靠对账自动唤醒。
-            # 旧审计任务保留记录，不能再补排续跑。
-            # 已有 pending 字条的任务不重写到期时间——否则每 5min 对账都会把
-            # 闹钟往后推, 永远不响(对账只补缺失, 不续命)。
-            if active_input or task_has_waiting_input(agent, task_id):
+        tasks_store = getattr(getattr(agent, "conversation_store", None), "tasks", None)
+        link = None
+        if tasks_store is not None and callable(getattr(tasks_store, "load_report", None)):
+            link, error = tasks_store.load_report(task_id)
+            if error:
+                self._record_task_probe_report("wake_reconcile", task_id, error)
+                return
+        if link is not None and link.status in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES:
+            wakes = snapshot.pending_wakes.get(task_id)
+            if not wakes:
+                return
+            # 终态探针与精确字条 CAS 之间沿用停止、完成、显式恢复共用的任务锁。
+            with tasks_store.transition_guard(task_id, blocking=False):
+                link, error = tasks_store.load_report(task_id)
+                if (error or link is None
+                        or link.status not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES):
+                    return
+                removed = _retire_reconciled_wakes(repo, wakes, link.thread_id)
+            if removed:
+                repo._wake_changed()
+            return
+
+        active_link = link is not None and link.status == THREAD_TASK_LINK_ACTIVE_STATUS
+        if active_link and snapshot.complete and getattr(link, "input_dependency_refs", ()) and (
+            task_id in snapshot.unfinished or task_id in snapshot.deadline_tasks
+        ):
+            reconcile_input_dependencies(agent, task_id=task_id, now=now, schedule=True)
+        if task_id not in snapshot.unfinished:
+            return
+        if active_link and task_has_waiting_input(agent, task_id):
+            if snapshot.complete:
                 _schedule_input_deadline(agent, task_id)
-            elif (
-                task_id not in snapshot.pending_tasks
-                and self._task_has_active_goal(task_id)
-                and self._task_work_kind(task_id) != "audit"
-            ):
-                repo.upsert_wake(
-                    root_task_id=task_id,
-                    next_due_at=now + _TASK_RESUME_COOLDOWN_SECONDS,
-                    kind="goal_tick",
-                )
-        elif task_id in snapshot.pending_tasks and not active_input:
-            repo.cancel_wakes_for_task(task_id)  # 已终结 → 清字条(僵尸不累积)
+        elif (
+            (active_link or (snapshot.complete and link is None))
+            and task_id not in snapshot.pending_wakes
+            and self._task_has_active_goal(task_id)
+            and self._task_work_kind(task_id) != "audit"
+        ):
+            # 保留原目标授权；只补缺失闹钟，避免定期对账顺延原到期时间。
+            with tasks_store.transition_guard(task_id, blocking=False):
+                current, error = tasks_store.load_report(task_id)
+                if error or (
+                    current is not None and current.status != THREAD_TASK_LINK_ACTIVE_STATUS
+                ) or (current is None and not (snapshot.complete and link is None)):
+                    return
+                _insert_missing_goal_wake(repo, task_id, now + _TASK_RESUME_COOLDOWN_SECONDS)
 
     _TASK_PROBE_WARN_LIMIT = 256
 

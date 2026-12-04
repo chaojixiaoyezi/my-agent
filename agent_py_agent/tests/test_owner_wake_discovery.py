@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -1675,3 +1676,211 @@ def test_r2_workspace_error_cannot_reuse_missing_cache(tmp_path, monkeypatch):
     assert locator.read_bytes() == before
     assert discovery._has_unfinished_subagent_run(home) is True
     assert discovery._owner_fact_kind(home) == "hard"
+
+
+def test_directory_projection_reads_state_outside_global_lock(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    root = tmp_path / "runs" / "2026-12-04"
+    state = root / "run-1" / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"task_id": "task-1", "status": "RUNNING"}))
+    read_record = discovery._directory_record
+
+    def assert_unlocked(path, mode):
+        assert not discovery._DIRECTORY_SCAN_LOCK._is_owned()
+        return read_record(path, mode)
+
+    monkeypatch.setattr(discovery, "_directory_record", assert_unlocked)
+    assert discovery._directory_scan(root, "ledger").active_rows[0][0] == "task-1"
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_resumes_after_deadline(tmp_path, monkeypatch, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "tasks")
+    now = [0.0]
+    read_record = discovery._directory_record
+    read_paths = []
+
+    def slow_record(path, mode):
+        read_paths.append(path)
+        now[0] += 1
+        return read_record(path, mode)
+
+    monkeypatch.setattr(discovery.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(discovery, "_directory_record", slow_record)
+    cursor = None
+    for turn in range(256):
+        scan = discovery.unfinished_task_ids_slice(
+            home, cursor=cursor, entry_limit=8, time_budget=0.5,
+        )
+        if scan.complete:
+            break
+        assert scan.cursor is not None
+        assert scan.task_ids == ()
+        cursor = scan.cursor
+    assert turn > 1
+    assert scan.complete
+    assert scan.task_ids == ("task-100",)
+    assert len(read_paths) == len(set(read_paths))
+
+
+def test_directory_projection_does_not_replace_newer_nested_state(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    _, state = _settled_history(tmp_path)
+    day = state.parents[2]
+    assert discovery._directory_scan(day, "ledger").active_rows
+    dates_stamp = discovery._directory_fp(day)
+    older_read = Event()
+    release_older = Event()
+    refresh = discovery._refresh_directory_projection
+
+    def pause_older(*args):
+        result = refresh(*args)
+        if result.active_rows:
+            older_read.set()
+            assert release_older.wait(5)
+        return result
+
+    monkeypatch.setattr(discovery, "_refresh_directory_projection", pause_older)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(discovery._directory_scan, day, "ledger")
+        try:
+            assert older_read.wait(5)
+            state.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
+            assert discovery._directory_fp(day) == dates_stamp
+            newer = discovery._directory_scan(day, "ledger")
+            assert newer.active_rows == ()
+        finally:
+            release_older.set()
+        assert older.result(timeout=5) is newer
+    assert discovery._directory_scan(day, "ledger").active_rows == ()
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    home = tmp_path.joinpath(*owner_parts)
+    _, active = _settled_history(home, "tasks")
+    page = discovery.directory_page
+
+    def deny_date(root, *args, **kwargs):
+        if root == active.parents[2].resolve():
+            raise PermissionError("test: date directory temporarily unavailable")
+        return page(root, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery, "directory_page", deny_date)
+        scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert scan.stop_reason == "source_unreadable"
+    assert not scan.complete and scan.cursor is None and scan.task_ids == ()
+    recovered = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
+    assert recovered.complete and recovered.task_ids == ("task-100",)
+
+
+def test_unfinished_task_scan_detects_nested_generation_change(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+
+    _, active = _settled_history(tmp_path)
+    day = active.parents[2]
+    dates_stamp = discovery._directory_fp(day)
+    read_record = discovery._directory_record
+
+    def replace_after_read(path, mode):
+        result = read_record(path, mode)
+        if path == active:
+            replacement = active.with_suffix(".tmp")
+            replacement.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
+            replacement.replace(active)
+            assert discovery._directory_fp(day) == dates_stamp
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery, "_directory_record", replace_after_read)
+        scan = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=1024, time_budget=5)
+    assert scan.stop_reason == "source_changed"
+    assert not scan.complete and scan.cursor is None and scan.task_ids == ()
+    recovered = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=1024, time_budget=5)
+    assert recovered.complete and recovered.task_ids == ()
+
+
+@pytest.mark.parametrize("existing_workspace", [False, True])
+def test_unfinished_task_closeout_guards_new_link_directory(tmp_path, monkeypatch, existing_workspace):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    task_id = "gwreq-new-link-directory"
+    created = repo.record_run_creation(
+        owner_id="local/main", goal="g", conversation_task_id=task_id, run_id=task_id, role="main",
+    )
+    repo.settle_agent_run(agent_run_id=created["agent_run_id"], status="done", attempt_id=created["attempt_id"])
+    workspaces = tmp_path / "workspace" / "runtime" / "workspaces"
+    workspaces.mkdir(parents=True)
+    conversations = workspaces / "ws-new" / "conversations"
+    if existing_workspace:
+        conversations.mkdir(parents=True)
+
+    settle = RuntimeRepository.settle_task_run_if_agent_tree_terminal
+    committed = []
+
+    def create_link_before_closeout(current, **kwargs):
+        task_dir = conversations / "tasks"
+        task_dir.mkdir(parents=True)
+        (task_dir / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "active"}))
+        result = settle(current, **kwargs)
+        committed.append(result["settled"])
+        return result
+
+    monkeypatch.setattr(RuntimeRepository, "settle_task_run_if_agent_tree_terminal", create_link_before_closeout)
+    scan = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=512, time_budget=5)
+    assert committed == [False]
+    assert scan.stop_reason == "source_changed"
+    assert not scan.complete and scan.cursor is None
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (created["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at == 0
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
+def test_unfinished_task_scan_keeps_independent_positive_with_bad_legacy_leaf(tmp_path, owner_parts):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    home = tmp_path.joinpath(*owner_parts)
+    _settled_history(home, "runs")
+    broken = home / "tasks" / "2026-09-01" / "old-run" / "work" / "state.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_text('{"task_id": "other-task", ')
+    repo = RuntimeRepository(home / "runtime.db")
+    orphan = repo.record_run_creation(
+        owner_id="/".join(owner_parts), goal="g", conversation_task_id="gwreq-terminal",
+        run_id="gwreq-terminal", role="main",
+    )
+    repo.settle_agent_run(agent_run_id=orphan["agent_run_id"], status="done", attempt_id=orphan["attempt_id"])
+
+    cursor = None
+    for turn in range(256):
+        scan = discovery.unfinished_task_ids_slice(
+            home, cursor=cursor, entry_limit=8, time_budget=5,
+        )
+        if scan.cursor is None:
+            break
+        assert not scan.complete and scan.task_ids == ()
+        cursor = scan.cursor
+    assert turn > 1
+    assert not scan.complete
+    assert scan.stop_reason == "source_unreadable"
+    assert scan.task_ids == ("task-100",)
+    with repo._runtime_connection() as conn:
+        closed_at = conn.execute(
+            "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
+        ).fetchone()[0]
+    assert closed_at == 0

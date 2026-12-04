@@ -135,6 +135,15 @@ def _verify_exact_source(path, handle, snapshot):
             raise BlockingIOError(errno.EAGAIN, "scheduler history changed during exact read")
 
 
+def history_source_watermark(path: Path) -> tuple[int, ...]:
+    """只取规范账本元数据，为已经核验的维护回执检查来源是否变化。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 # LLM: 索引只有查询和重放进度；原owner/schema解析器仍是行可信度裁决，所有连接均短借用并关闭。
 # 类用途: 按run_id点查及job/时间顺序分页，按有界批次重建旧JSONL。
 @dataclass(frozen=True)
@@ -356,8 +365,7 @@ class SchedulerHistoryIndex:
                 self._report_deferred_append(records, exc)
 
     def _append_bounded(self, records, deadline, expected_source):
-        # 原事务已经进入提交区。争用时立即退出，成功取锁后先完成规范追加，
-        # 再让本轮剩余时间决定是否更新可重建的 SQLite 投影。
+        # 持源锁提交规范追加后，只尝试更新本批投影；截止后 SQLite 争用时不等待。
         with ExitStack() as locks:
             try:
                 locks.enter_context(locked_json_path(self.source, blocking=False))
@@ -372,7 +380,6 @@ class SchedulerHistoryIndex:
             sealed = _snapshot(self.source)
             append_private_jsonl_records_unlocked(self.source, records)
             try:
-                check_io_deadline(deadline)
                 with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
                     conn.execute("BEGIN IMMEDIATE")
                     state, start, position = self._index_appended_rows(conn, records, sealed)
@@ -497,9 +504,19 @@ class SchedulerHistoryIndex:
                               ("complete", "cursor", "size", "generation", "rebuilt_at", "stale") if key in result})
                 if not result["bytes"] and not result["purged"]:
                     break
-            if (total["complete"] and not result.get("purged") and not result.get("legacy_retired")
-                    and (io_deadline is None or time.monotonic() < io_deadline)):
-                total["retired"] = self._retire_legacy(conn, **backfill_options)
+            if total["complete"]:
+                total["cleanup_pending"] = bool(result["purged"] or not result["legacy_retired"])
+                if (not result["purged"] and not result["legacy_retired"]
+                        and (io_deadline is None or time.monotonic() < io_deadline)):
+                    try:
+                        retired = self._retire_legacy(conn, **backfill_options)
+                    except BlockingIOError:
+                        if io_deadline is None or time.monotonic() < io_deadline:
+                            raise
+                    else:
+                        if retired is not None:
+                            total["retired"] = retired
+                            total["cleanup_pending"] = False
         return total
 
     # LLM: 只在v2投影完整且与当前来源快照逐项一致时执行一次；只退役旧版写者会拒绝的原地ALTER派生库
@@ -511,7 +528,9 @@ class SchedulerHistoryIndex:
                 conn.execute(f"PRAGMA busy_timeout={int(_sqlite_timeout(deadline) * 1000)}")
             conn.execute("BEGIN IMMEDIATE")
             state = self._state(conn)
-            if state.get("legacy_retired") or not self._complete(state, _snapshot(self.source)):
+            if not self._complete(state, _snapshot(self.source)):
+                return None
+            if state.get("legacy_retired"):
                 return []
             names = []
             if self._legacy_rejects_older_writer(**_deadline_options(deadline)):

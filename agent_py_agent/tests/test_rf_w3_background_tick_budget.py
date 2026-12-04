@@ -3,7 +3,7 @@
 20-TUI 实测（2026-11-22）：Gateway 规划拍里 prepare_tick 的低频唤醒对账同步跑 unfinished_task_ids 全量扫目录，
 单拍占满 owner 窗口；慢日志只给出段名，看不出是哪个准备步骤或哪一阶段；历史修复段的 SQLITE_BUSY 只打出异常类型。
 本文件钉住：发现段只在独立执行器上跑、每个间隔一次；应用段按 retention_scan_slice_entries/ms 分片推进、
-结果与原单次全量对账逐项一致；中途异常与运行时重建都不丢不重；慢准备步骤按名字打日志；车道慢日志带阶段计时；
+结果与单次完整对账的参考结果逐项一致；中途异常与运行时重建都不丢不重；慢准备步骤按名字打日志；车道慢日志带阶段计时；
 历史修复段错误行带脱敏的存储类、阶段与尝试次数。全部用内存假仓库与 tmp_path，不启动 Gateway 或模型。
 """
 
@@ -14,6 +14,7 @@ import logging
 import sqlite3
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,7 +48,7 @@ class _Repo:
         self.rows: dict[tuple[str, str], dict] = {}
         self.calls: list[tuple] = []
         for row in rows:
-            self.rows[(row["root_task_id"], row["kind"])] = dict(row)
+            self.rows[(row["root_task_id"], row["kind"])] = dict(row, status="pending")
 
     def wakes_need_attention(self, *, now):
         return False
@@ -57,19 +58,30 @@ class _Repo:
 
     def upsert_wake(self, *, root_task_id, next_due_at, kind="goal_tick", **_extra):
         self.calls.append(("upsert", root_task_id, kind, next_due_at))
-        self.rows[(root_task_id, kind)] = {"root_task_id": root_task_id, "kind": kind, "next_due_at": next_due_at}
+        self.rows[(root_task_id, kind)] = {"root_task_id": root_task_id, "kind": kind, "next_due_at": next_due_at, "status": "pending"}
 
-    def cancel_wakes_for_task(self, task_id):
-        self.calls.append(("cancel", task_id))
-        for key in [key for key in self.rows if key[0] == task_id]:
-            del self.rows[key]
+    def retire_wakes(self, wakes):
+        removed = False
+        for row in wakes:
+            key = (row["root_task_id"], row["kind"])
+            if self.rows.get(key) == row:
+                self.calls.append(("cancel", row["root_task_id"]))
+                del self.rows[key]
+                removed = True
+        return removed
+
+    def _wake_changed(self):
+        pass
 
 
 # 函数用途: 合成任务关联读口：按编号给出关联、文件不存在或不可读三种结果。
 class _Links:
+    def transition_guard(self, task_id, *, blocking):
+        return nullcontext()
+
     def load_report(self, task_id):
         if task_id.startswith("gone-"):
-            return None, {"error_type": "FileNotFoundError"}
+            return SimpleNamespace(status="completed", thread_id="thread"), None
         number = _number(task_id)
         if number % 19 == 0 or task_id.startswith("locked-"):
             return None, {"error_type": "PermissionError", "message": "denied"}
@@ -137,7 +149,14 @@ def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
             assert gate.wait(10.0)
         return _unfinished()
 
-    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids", discover)
+    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids_slice",
+                        lambda owner_home, **_kw: _complete_scan(discover(owner_home)))
+    monkeypatch.setattr(conversation_runtime, "_retire_reconciled_wakes",
+                        lambda repo, wakes, thread_id: repo.retire_wakes(wakes))
+    monkeypatch.setattr(conversation_runtime, "_insert_missing_goal_wake",
+                        lambda repo, task_id, next_due_at: repo.upsert_wake(
+                            root_task_id=task_id, next_due_at=next_due_at,
+                        ))
     monkeypatch.setattr(input_dependencies, "task_has_waiting_input",
                         lambda agent, task_id: _number(task_id) % 13 == 0)
     monkeypatch.setattr(input_dependencies, "_schedule_input_deadline",
@@ -148,9 +167,12 @@ def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
     return seen
 
 
-# LLM: 冻结的旧版单次全量对账（279a7b9 runtime._reconcile_wake_queue 的三段循环逐字搬来），作为分片结果的比对基准。
-# 函数用途: 用旧算法在同一份替身数据上跑一遍，返回其写入。
-def _legacy_oracle(tick: _TickFake, agent, *, now: float) -> None:
+def _complete_scan(task_ids):
+    return SimpleNamespace(task_ids=task_ids, complete=True, cursor=None)
+
+
+# 单次完整发现的参考算法。终态按具体字条版本回收。
+def _reference_reconcile(tick: _TickFake, agent, *, now: float) -> None:
     from agent_py_agent.agent.conversation.input_dependencies import (
         _schedule_input_deadline,
         reconcile_input_dependencies,
@@ -158,18 +180,18 @@ def _legacy_oracle(tick: _TickFake, agent, *, now: float) -> None:
     )
 
     repo = agent.subagents.runtime_db
-    unfinished = set(owner_wake_discovery.unfinished_task_ids(Path(agent.home_paths.owner_home_dir)))
+    unfinished = set(_unfinished())
     pending = repo.list_pending_wakes(limit=1000)
     pending_tasks = {str(row.get("root_task_id") or "") for row in pending}
     deadline_tasks = {str(row.get("root_task_id") or "") for row in pending
                       if row.get("kind") == "task_input_deadline" and row.get("root_task_id")}
     tasks_store = agent.conversation_store.tasks
     active_input_tasks: set[str] = set()
+    unreadable_tasks: set[str] = set()
     for candidate_id in unfinished | deadline_tasks:
         link, link_error = tasks_store.load_report(candidate_id)
         if link_error:
-            if link_error.get("error_type") != "FileNotFoundError":
-                active_input_tasks.add(candidate_id)
+            unreadable_tasks.add(candidate_id)
             continue
         if link is not None and getattr(link, "input_dependency_refs", ()):
             reconcile_input_dependencies(agent, task_id=candidate_id, now=now, schedule=True)
@@ -177,7 +199,9 @@ def _legacy_oracle(tick: _TickFake, agent, *, now: float) -> None:
                 agent, candidate_id):
             active_input_tasks.add(candidate_id)
     for task_id in unfinished:
-        if task_id in active_input_tasks or task_has_waiting_input(agent, task_id):
+        if task_id in unreadable_tasks:
+            continue
+        if task_id in active_input_tasks:
             _schedule_input_deadline(agent, task_id)
             continue
         if task_id in pending_tasks:
@@ -191,7 +215,9 @@ def _legacy_oracle(tick: _TickFake, agent, *, now: float) -> None:
     for row in pending:
         tid = str(row.get("root_task_id") or "")
         if tid and tid not in unfinished and tid not in active_input_tasks:
-            repo.cancel_wakes_for_task(tid)
+            link, error = tasks_store.load_report(tid)
+            if not error and link is not None and link.status == "completed":
+                repo.retire_wakes([row])
 
 
 def _effects(repo: _Repo, seen: dict) -> dict:
@@ -235,11 +261,11 @@ def _drive(tick: _TickFake, *, now: float = _NOW, budget: float = 0.5, limit_sec
     raise AssertionError("唤醒对账作业没有在时限内完成")
 
 
-def test_t3_1_sliced_reconcile_matches_legacy_oracle_within_tick_budget(tmp_path, monkeypatch):
+def test_t3_1_sliced_reconcile_matches_reference_reconcile_within_tick_budget(tmp_path, monkeypatch):
     oracle_repo = _Repo(_seed_rows())
     oracle_agent = _agent(tmp_path / "oracle", oracle_repo)
     oracle_seen = _install(monkeypatch)
-    _legacy_oracle(_tick(oracle_agent), oracle_agent, now=_NOW)
+    _reference_reconcile(_tick(oracle_agent), oracle_agent, now=_NOW)
     expected = _effects(oracle_repo, oracle_seen)
 
     repo = _Repo(_seed_rows())
@@ -261,8 +287,8 @@ def test_t3_1_time_budget_stops_between_candidates_but_always_completes_one(tmp_
     repo = _Repo()
     agent = _agent(tmp_path, repo, entries=1000, ms=25)
     _install(monkeypatch)
-    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids",
-                        lambda owner_home, **_kw: [f"task-{index:05d}" for index in range(1, 41)])
+    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids_slice",
+                        lambda owner_home, **_kw: _complete_scan([f"task-{index:05d}" for index in range(1, 41)]))
     tick = _tick(agent)
     original = tick._reconcile_wake_candidate
 
@@ -302,7 +328,7 @@ def test_t3_2_mid_slice_failure_and_runtime_restart_neither_lose_nor_duplicate(t
     oracle_repo = _Repo(_seed_rows())
     oracle_agent = _agent(tmp_path / "oracle", oracle_repo)
     _install(monkeypatch)
-    _legacy_oracle(_tick(oracle_agent), oracle_agent, now=_NOW)
+    _reference_reconcile(_tick(oracle_agent), oracle_agent, now=_NOW)
     expected_rows = sorted(oracle_repo.rows)
 
     # 中途异常：该候选本轮跳过并记日志，同片其它候选照常；下个间隔补齐，且不重复写。

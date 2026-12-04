@@ -73,7 +73,8 @@ def test_reconcile_does_not_replace_input_deadline_when_pending_page_omits_root(
     create_input_dependency(background.agent,root_scope,input_id='root-input',provider='synthetic',expires_at=expiry)
     arm_input_dependency(background.agent,'root-input')
     assert background.task_id not in {row['root_task_id'] for row in repo.list_pending_wakes(limit=1000)}
-    monkeypatch.setattr('agent_py_agent.agent.owner_wake_discovery.unfinished_task_ids',lambda *_args,**_kwargs:[background.task_id])
+    monkeypatch.setattr('agent_py_agent.agent.owner_wake_discovery.unfinished_task_ids_slice',
+        lambda *_args, **_kwargs: SimpleNamespace(task_ids=(background.task_id,), complete=True, cursor=None))
     runtime = BackgroundMainAgentRuntime(agent=background.agent,store=background.store)
     scheduler = BackgroundMainAgentScheduler({'runtime':runtime,'store':background.store})
     monkeypatch.setattr(scheduler,'_task_has_active_goal',lambda _task:True)

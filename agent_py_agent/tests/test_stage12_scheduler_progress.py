@@ -859,6 +859,7 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
 
     from agent_py_agent.agent.conversation import runtime
     from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+    from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.scheduler import history_index
     from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
     from agent_py_agent.cli import gateway_loops
@@ -866,7 +867,23 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
     class OwnerScheduler(SimpleNamespace):
         pass
 
-    history_store, history_thread, repository = _setup(tmp_path / "history")
+    def setup_owner(root, *, scoped):
+        if scoped:
+            return _setup(root)
+        store = ConversationStore(root / "conversations")
+        thread = store.threads.get_or_create({
+            "canonical_user_id": "local/main",
+            "channel": "cli",
+            "channel_conversation_id": "local-main-chat",
+            "channel_user_id": "local/main",
+            "now": 900.0,
+        })
+        repo = SchedulerRepository(
+            root / "scheduler", owner_provider="local", owner_kind="main", owner_id="local/main",
+        )
+        return store, thread, repo
+
+    history_store, history_thread, repository = setup_owner(tmp_path / "history", scoped=scoped_history)
     _create(repository, history_thread.thread_id, name="existing history")
     historical, = repository.reserve_due_runs(now=1000)
     claim = repository.claim_run(historical["run_id"], lease_seconds=30, now=1001)
@@ -875,7 +892,8 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
     index.path.unlink()
     index._install()
     assert not index.checkpoint().complete
-    unrelated_store, thread, unrelated_repo = _setup(tmp_path / "other")
+    due = _create(repository, history_thread.thread_id, name="dispatch after history catch-up")
+    unrelated_store, thread, unrelated_repo = setup_owner(tmp_path / "other", scoped=not scoped_history)
     _create(unrelated_repo, thread.thread_id, name="independent dispatch")
     prepare = SchedulerService(unrelated_repo, conversation_store=unrelated_store)
     with_history = OwnerScheduler(runtime=SimpleNamespace(agent=object()),
@@ -909,7 +927,15 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
     monkeypatch.setattr(history_index, "_snapshot", stalled_snapshot)
     with ThreadPoolExecutor(1) as worker:
         monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: worker)
+        discovery_entered, discovery_release = Event(), Event()
+
+        def stalled_discovery():
+            discovery_entered.set()
+            assert discovery_release.wait(10)
+
+        discovery = worker.submit(stalled_discovery)
         try:
+            assert discovery_entered.wait(3)
             with_history.scheduler_service.prepare_tick_slice(
                 now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None,
             )
@@ -923,12 +949,106 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
             wake, = unrelated_store.wakes.pending()
             assert unrelated_repo.get_active_run(wake.root_task_id)["wake_signal_id"] == wake.wake_signal_id
             assert supervisor._scheduler_history_work[1] is first and not first.done()
+            assert not discovery.done()
+            release.set()
+            assert first.result(5)["complete"]
+            assert supervisor._advance_scheduler_history_repair(with_history, time.monotonic() + 1)["complete"]
+            for _ in range(16):
+                with_history.scheduler_service.prepare_tick_slice(
+                    now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None,
+                )
+                history_pending = history_store.wakes.pending()
+                if history_pending and repository.get_active_run(history_pending[0].root_task_id)["wake_signal_id"]:
+                    break
+            history_wake, = history_store.wakes.pending()
+            run = repository.get_active_run(history_wake.root_task_id)
+            assert run["job_id"] == due["job_id"] and run["wake_signal_id"] == history_wake.wake_signal_id
+            assert not discovery.done()
         finally:
             release.set()
-        assert first.result(5)["complete"]
-        assert supervisor._advance_scheduler_history_repair(with_history, time.monotonic() + 1)["complete"]
+            discovery_release.set()
+            executor = getattr(supervisor, "_scheduler_history_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
     rows, errors = repository.history()
     assert not errors and [row["run_id"] for row in rows] == [historical["run_id"]]
+
+
+@pytest.mark.parametrize("lagged_is_local", [False, True])
+def test_scheduler_history_repair_round_robin_skips_caught_up_owners(monkeypatch, lagged_is_local):
+    import time
+    from concurrent.futures import Future
+
+    from agent_py_agent.cli import gateway_loops
+
+    class RepairSlot:
+        def __init__(self):
+            self.future = None
+            self.selected = []
+
+        def submit(self, _operation, scheduler, _budget):
+            assert self.future is None or self.future.done()
+            self.selected.append(scheduler)
+            self.future = Future()
+            return self.future
+
+    owners = [
+        SimpleNamespace(
+            runtime=SimpleNamespace(agent=object()),
+            scheduler_service=SimpleNamespace(_tick_progress=SimpleNamespace(history_pending=False)),
+            watermark=(index,),
+        )
+        for index in range(53)
+    ]
+    supervisor = gateway_loops._BackgroundMainSupervisor.__new__(gateway_loops._BackgroundMainSupervisor)
+    supervisor._base_scheduler = owners[0]
+    supervisor._owner_schedulers = {id(owner.runtime.agent): owner for owner in owners[1:]}
+    supervisor._shutdown_control = SimpleNamespace(stopping=False)
+    supervisor._scheduler_history_work = None
+    supervisor._scheduler_history_pending = OrderedDict()
+    supervisor._scheduler_history_results = {}
+    slot = supervisor._scheduler_history_executor = RepairSlot()
+    monkeypatch.setattr(supervisor, "_scheduler_history_watermark", lambda owner: owner.watermark)
+
+    def tick(owner):
+        result = supervisor._advance_scheduler_history_repair(owner, time.monotonic() + 1)
+        owner.scheduler_service._tick_progress.history_pending = not result["complete"]
+        return result
+
+    for owner in owners:
+        tick(owner)
+    for owner in owners:
+        assert slot.selected[-1] is owner
+        slot.future.set_result({"complete": True})
+        assert tick(owner)["complete"]
+    assert slot.selected == owners
+    assert supervisor._scheduler_history_work is None
+
+    lagged = owners[0 if lagged_is_local else -1]
+    lagged.watermark += (1,)
+    assert not tick(lagged)["complete"]
+    for _ in range(4):
+        slot.future.set_result({"complete": False})
+        for owner in owners:
+            assert tick(owner)["complete"] == (owner is not lagged)
+        assert slot.selected[-1] is lagged
+    assert slot.selected[len(owners):] == [lagged] * 5
+
+    # 回执在新写入前启动，不能结清新水位；投影完整后还要续跑旧索引清理。
+    lagged.watermark += (2,)
+    slot.future.set_result({"complete": True})
+    assert not tick(lagged)["complete"]
+    slot.future.set_result({"complete": True, "cleanup_pending": True})
+    assert tick(lagged)["complete"]
+    assert slot.selected[-1] is lagged
+    slot.future.set_result({"complete": True})
+    assert tick(lagged)["complete"]
+    assert supervisor._scheduler_history_work is None
+
+    # 后续阶段可在规范源水位不变时发现派生索引欠账。
+    lagged.scheduler_service._tick_progress.history_pending = True
+    assert not tick(lagged)["complete"]
+    assert slot.selected[-1] is lagged
 
 
 def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monkeypatch):

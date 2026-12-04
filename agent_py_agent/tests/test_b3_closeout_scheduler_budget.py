@@ -769,11 +769,12 @@ def test_paged_recovery_revalidates_late_claim_clock_renewal(tmp_path, monkeypat
     assert not repo.history_path.exists()
 
 
-def test_bounded_history_canonical_lock_and_expired_projection_resume(tmp_path, monkeypatch, caplog):
+def test_bounded_history_canonical_lock_and_expired_projection_commits(tmp_path, monkeypatch, caplog):
     import json
     from threading import Event, Thread
 
     from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.scheduler import history_index
     from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 
     store, thread, repo = _setup(tmp_path)
@@ -817,26 +818,25 @@ def test_bounded_history_canonical_lock_and_expired_projection_resume(tmp_path, 
             worker.join(5)
     assert not worker.is_alive()
 
-    replace_source = repo._history_index._append_bounded
+    append_canonical = history_index.append_private_jsonl_records_unlocked
 
-    def append_after_deadline(records, deadline, expected_source):
+    def expire_after_append(*args, **kwargs):
+        append_canonical(*args, **kwargs)
         clock[0] += 0.030
-        assert clock[0] >= deadline
-        return replace_source(records, deadline, expected_source)
 
     with monkeypatch.context() as controlled:
-        controlled.setattr(repo._history_index, "_append_bounded", append_after_deadline)
+        controlled.setattr(history_index, "append_private_jsonl_records_unlocked", expire_after_append)
         tick()
     canonical = [json.loads(line) for line in repo.history_path.read_text().splitlines()]
     assert [(row["run_id"], row["status"]) for row in canonical] == [(expected_id, "skipped")]
     assert repo.store_path.read_bytes() != before
     assert not store.wakes.pending()
-    assert any("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended" in r.message for r in caplog.records)
+    assert not any("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended" in r.message for r in caplog.records)
     assert not any(r.exc_info for r in caplog.records)
 
     reopened = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
-    receipt = reopened._advance_history_index_slice(deadline=clock[0] + 0.025)
-    assert receipt["complete"] and receipt["cursor"] == repo.history_path.stat().st_size
+    receipt = reopened._history_index.checkpoint()
+    assert receipt.complete and receipt.cursor == repo.history_path.stat().st_size
     rows, errors = reopened.history()
     assert [row["run_id"] for row in rows] == [expected_id] and not errors
     assert len(repo.history_path.read_text().splitlines()) == 1
