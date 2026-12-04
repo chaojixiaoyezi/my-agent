@@ -529,7 +529,13 @@ def legacy_sweep_page(home, shard, budget):
             and _DIGEST.fullmatch(name[:-5])]
 
 
-def unlink_expired_legacy(home, digest, cutoff, now):
+def validate_unlink_grace(seconds: float | None) -> None:
+    if seconds is not None and (not math.isfinite(seconds) or seconds < 0):
+        raise ValueError("工具结果冷静期须为有限非负秒数")
+
+
+def unlink_expired_legacy(home, digest, cutoff, now, *, unlink_grace_seconds: float | None = None):
+    validate_unlink_grace(unlink_grace_seconds)
     # 保留通道也必须遵守迁移冷静期。即使 runtime.db 无引用，尚未合包的旧正文仍可回滚。
     try:
         with os.fdopen(_open_read(home, legacy_parts(digest)), "rb") as stream:
@@ -539,8 +545,14 @@ def unlink_expired_legacy(home, digest, cutoff, now):
             if fcntl is not None:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with _try_file_lock(home, (*SEGMENTS, "writer.lock")), _index(home, write=True) as db:
-                row = db.execute("SELECT b.* FROM blobs b,migration m WHERE m.id=1 AND b.sha256=? "
-                                 "AND ? - b.legacy_at >= m.grace", (digest, now)).fetchone()
+                grace = unlink_grace_seconds
+                if grace is None:
+                    policy = db.execute("SELECT grace FROM migration WHERE id=1").fetchone()
+                    if policy is None:
+                        return False, 0, None
+                    grace = policy["grace"]
+                row = db.execute("SELECT * FROM blobs WHERE sha256=? AND ? - legacy_at >= ?",
+                                 (digest, now, grace)).fetchone()
                 if row is None:
                     return False, 0, None
                 size = _unlink_verified_copy(home, row, stream)

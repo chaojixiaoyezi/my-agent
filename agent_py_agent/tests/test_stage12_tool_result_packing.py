@@ -233,3 +233,41 @@ def test_existing_segment_starts_legacy_grace_at_discovery_and_survives_sweep(ho
         assert path.read_bytes() == blob.data and segments.read_packed(home, blob.digest) == blob.data
         blobs.sweep_tool_result_blobs(runtime, home, cursor=shard, max_files=16, now=start + 7 * DAY)
     assert not path.exists() and segments.read_packed(home, blob.digest) == blob.data
+
+
+@pytest.mark.parametrize(("delete_day", "live_grace"), [(30, 30 * DAY), (8, 0)])
+def test_sweep_uses_live_legacy_grace(home, delete_day, live_grace):
+    queued, scanned = body(69)[2], body(70)[2]
+    assert queued.digest[:2] != scanned.digest[:2]
+    start = time.time()
+    old = start - 2 * DAY
+    for blob in (queued, scanned):
+        path = legacy_path(home, blob)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob.data)
+        os.utime(path, (old, old))
+    assert cycle(home, start, 7 * DAY)["packed"] == 2
+    with closing(sqlite3.connect(home / "runtime.db")) as runtime:
+        runtime.executescript("""
+            CREATE TABLE tool_operation_result_blobs(operation_id TEXT PRIMARY KEY,blob_ref TEXT,bytes INTEGER);
+            CREATE TABLE tool_operation_result_blob_orphans(blob_ref TEXT PRIMARY KEY,orphaned_at REAL);
+        """)
+
+        def sweep(at, grace):
+            with runtime:
+                runtime.execute("INSERT OR REPLACE INTO tool_operation_result_blob_orphans VALUES(?,?)",
+                                (queued.ref, old))
+            return blobs.sweep_tool_result_blobs(runtime, home, cursor=int(scanned.digest[:2], 16),
+                                                 max_files=8, now=at, unlink_grace_seconds=grace)
+
+        # 合包切片仍记着 7 天。孤儿队列与目录扫描在同一拍都必须使用调用方的实时值。
+        for invalid in (-1, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="有限非负"):
+                sweep(start + 8 * DAY, invalid)
+        assert sweep(start + 8 * DAY, 30 * DAY)[3] == 0
+        assert all(legacy_path(home, blob).read_bytes() == blob.data for blob in (queued, scanned))
+        if delete_day == 30:
+            assert sweep(start + delete_day * DAY - 1, live_grace)[3] == 0
+        assert sweep(start + delete_day * DAY, live_grace)[3] == 2
+    assert all(not legacy_path(home, blob).exists() for blob in (queued, scanned))
+    assert all(segments.read_packed(home, blob.digest) == blob.data for blob in (queued, scanned))

@@ -262,10 +262,12 @@ def _referenced(conn, refs) -> set[str]:
     return found
 
 
-def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, float | None]:
+def _unlink_stale(home: Path, digest: str, cutoff: float, *,
+                  unlink_grace_seconds: float | None = None) -> tuple[bool, int, float | None]:
     """返回 (是否删掉, 释放字节, 宽限期内的 mtime)：mtime 仍在宽限期内（刚写入或刚被复用）时不删并带回该 mtime，
     已不在返回 (False, 0, None)，删掉返回 (True, 字节数, None)。"""
-    return segments.unlink_expired_legacy(home, digest, cutoff, cutoff + TOOL_RESULT_BLOB_GRACE_SECONDS)
+    return segments.unlink_expired_legacy(home, digest, cutoff, cutoff + TOOL_RESULT_BLOB_GRACE_SECONDS,
+                                         unlink_grace_seconds=unlink_grace_seconds)
 
 
 # LLM: 候选查询、分片目录枚举、分片跨进程锁下的引用复查与 lstat/unlink 均在 BEGIN IMMEDIATE 写锁之外执行；
@@ -273,7 +275,8 @@ def _unlink_stale(home: Path, digest: str, cutoff: float) -> tuple[bool, int, fl
 #   或出队孤儿行（若调用方已在外部开启写事务，则保持原事务边界）。引用表缺失时一个都不删。游标=轮次*256+分片。
 # 函数用途: 回收一批无引用的过期 blob，返回 (游标, 待回收队列是否已清空, 检查数, 删除数, 释放字节)。
 def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_files: int,
-                            now: float) -> tuple[int, bool, int, int, int]:
+                            now: float, unlink_grace_seconds: float | None = None) -> tuple[int, bool, int, int, int]:
+    segments.validate_unlink_grace(unlink_grace_seconds)
     if not _ref_table_present(conn):
         return cursor, True, 0, 0, 0
     if conn.in_transaction:
@@ -305,7 +308,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
                 if ref in live_refs:
                     queue_deletes.append((ref,))
                     continue
-                removed, size, refreshed = _unlink_stale(home, digest, cutoff)
+                removed, size, refreshed = _unlink_stale(home, digest, cutoff,
+                                                         unlink_grace_seconds=unlink_grace_seconds)
                 if refreshed is not None:
                     # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
                     #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
@@ -327,7 +331,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
                     for digest in candidates:
                         if "sha256:" + digest in live_refs:
                             continue
-                        removed, size, _refreshed = _unlink_stale(home, digest, cutoff)
+                        removed, size, _refreshed = _unlink_stale(home, digest, cutoff,
+                                                                 unlink_grace_seconds=unlink_grace_seconds)
                         deleted, released = deleted + removed, released + size
         cursor += 1
     if refreshed_updates or queue_deletes:
