@@ -196,14 +196,15 @@ def test_recovery_at_every_phase_boundary(legacy_store, boundary):
     with pytest.raises(SimulatedCrash, match=boundary):
         _run(legacy_store, phase_hook=interrupt)
     assert not runtime_db_recovery_pending(db)
+    switched = boundary in {"after_backup_before_replace", "after_replace"}
     if boundary == "after_backup_before_replace":
         assert not db.exists()
-        with pytest.raises(RuntimeDatabaseDeferred, match="local_store_shadow_switch_pending"):
-            LocalStore(db)
-        assert not db.exists()
-    recovered = rebuild.recover_interrupted_shadow_rebuild(db)
-    switched = boundary in {"after_backup_before_replace", "after_replace"}
-    assert recovered == {"recovered": True, "outcome": "switch_completed" if switched else "not_started_cleaned"}
+        reopened = LocalStore(db)
+        assert reopened.db_path == db and db.exists()
+        assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "no_pending_rebuild"
+    else:
+        recovered = rebuild.recover_interrupted_shadow_rebuild(db)
+        assert recovered == {"recovered": True, "outcome": "switch_completed" if switched else "not_started_cleaned"}
     assert _facts(db) == expected
     assert (db.stat().st_ino != original) is switched
     assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "no_pending_rebuild"
@@ -487,4 +488,194 @@ def test_offline_realign_retires_only_candidate_fts_companions(legacy_store, int
         restarted = store.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
         assert restarted["job_id"] != old_job_id and restarted["progressed"], restarted
     assert [result.id for result in store.search("replayed original")] == ["first"]
+    _assert_clean(store)
+
+
+def _automatic_call(store, **overrides):
+    options = dict(min_free_page_ratio=0.01, deadline=rebuild.time.monotonic() + 30,
+                   is_idle=lambda: True, fence_window_seconds=2, disk_free_fn=_enough_space)
+    options.update(overrides)
+    return rebuild.automatic_shadow_rebuild_step(store.db_path, **options)
+
+
+def _add_free_pages(store):
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("CREATE TABLE historical_deleted_pages (body BLOB)")
+        conn.execute("INSERT INTO historical_deleted_pages VALUES (zeroblob(262144))")
+        conn.execute("DROP TABLE historical_deleted_pages")
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+
+
+def test_automatic_shadow_preflight_keeps_source_untouched(legacy_store, monkeypatch, tmp_path):
+    store = legacy_store
+    _add_free_pages(store)
+    old_inode = store.db_path.stat().st_ino
+    assert _automatic_call(store)["reason"] == "shadow_background_below_size"
+    assert _automatic_call(store, is_idle=lambda: False)["reason"] == "shadow_foreground_active"
+    assert _automatic_call(store, deadline=0)["reason"] == "shadow_background_budget_exhausted"
+    parent_alias = tmp_path / "aliased-parent"
+    parent_alias.symlink_to(store.db_path.parent, target_is_directory=True)
+    result = rebuild.automatic_shadow_rebuild_step(
+        parent_alias / store.db_path.name, min_free_page_ratio=0.01,
+        deadline=rebuild.time.monotonic() + 30, is_idle=lambda: True, fence_window_seconds=2,
+    )
+    assert result["reason"] == "shadow_background_path_unavailable"
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    assert _automatic_call(store, files_dir=tmp_path / "external")["reason"] == "shadow_background_files_scope_unverified"
+    assert _automatic_call(store, files_dir=parent_alias, owner_root=tmp_path)["reason"] == "shadow_background_path_unavailable"
+    assert _automatic_call(store, min_free_page_ratio=1)["reason"] == "shadow_background_below_free_page_ratio"
+    disk = _automatic_call(store, disk_free_fn=lambda _: 0)
+    assert (disk["reason"], disk["required_bytes"]) == ("insufficient_disk", (store.db_path.stat().st_size * 5 + 1) // 2)
+    assert store.db_path.stat().st_ino == old_inode
+    _assert_clean(store)
+
+
+@pytest.mark.parametrize("foreground_returns", [False, True])
+def test_automatic_vacuum_keeps_wal_readable_and_rechecks_idle(legacy_store, monkeypatch, foreground_returns):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    old_inode = db.stat().st_ino
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    store._content_file("preview").write_text("preview retained when the body is absent", encoding="utf-8")
+    vacuum_started = Event()
+    read_finished = Event()
+    open_db = rebuild._open
+    notify = rebuild._notify
+
+    def open_with_vacuum_observation(path, *, writable=False):
+        conn = open_db(path, writable=writable)
+        if path == db and not writable:
+            def observe(statement):
+                if statement.startswith("VACUUM INTO"):
+                    vacuum_started.set()
+                    read_finished.wait(5)
+            conn.set_trace_callback(observe)
+        return conn
+
+    read_facts = []
+
+    def read_during_build():
+        if vacuum_started.wait(5):
+            with readonly_sqlite_connection(db, stable_wal_snapshot=True) as reader:
+                read_facts.append(reader.execute("SELECT title FROM records WHERE id='last'").fetchone()[0])
+            read_finished.set()
+
+    foreground = Event()
+
+    def observe_phase(hook, phase):
+        if phase == "after_verify" and foreground_returns:
+            foreground.set()
+        notify(hook, phase)
+
+    monkeypatch.setattr(rebuild, "_open", open_with_vacuum_observation)
+    monkeypatch.setattr(rebuild, "_notify", observe_phase)
+    reader = Thread(target=read_during_build)
+    reader.start()
+    try:
+        result = _automatic_call(store, is_idle=lambda: not foreground.is_set())
+    finally:
+        reader.join(timeout=6)
+    assert not reader.is_alive()
+    assert read_facts == ["last"]
+    if foreground_returns:
+        assert result["reason"] == "shadow_foreground_active", result
+        assert db.stat().st_ino == old_inode
+        assert not list(db.parent.glob(db.name + ".bak-*"))
+    else:
+        assert result["status"] == "switched", result
+        assert db.stat().st_ino != old_inode
+        backup = Path(result["backup_path"])
+        assert backup.stat().st_ino == old_inode
+        with closing(sqlite3.connect(db)) as active, closing(sqlite3.connect(backup)) as original:
+            assert active.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+            assert original.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    _assert_clean(store)
+
+
+def test_automatic_shadow_interrupts_sql_build_when_foreground_resumes(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    old_inode = db.stat().st_ino
+    expected = _facts(db)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    foreground = Event()
+    open_db = rebuild._open
+
+    def open_with_vacuum_observation(path, *, writable=False):
+        conn = open_db(path, writable=writable)
+        if path == db and not writable:
+            def observe(statement):
+                if statement.startswith("VACUUM INTO"):
+                    foreground.set()
+            conn.set_trace_callback(observe)
+        return conn
+
+    monkeypatch.setattr(rebuild, "_open", open_with_vacuum_observation)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_SQL_PROGRESS_OPS", 1)
+    result = _automatic_call(store, is_idle=lambda: not foreground.is_set())
+    assert foreground.is_set()
+    assert (result["reason"], result["phase"], result["performed"]) == ("shadow_foreground_active", "vacuum_into", False)
+    assert db.stat().st_ino == old_inode
+    assert _facts(db) == expected
+    _assert_clean(store)
+
+
+def test_switch_only_recovery_preserves_unpublished_build(legacy_store):
+    db = legacy_store.db_path
+
+    class SimulatedCrash(Exception):
+        pass
+
+    def crash_after_build(phase):
+        if phase == "after_vacuum_into":
+            raise SimulatedCrash
+
+    no_journal = rebuild.recover_interrupted_shadow_rebuild(db, switch_only=True, deadline=0)
+    assert no_journal["outcome"] == "no_pending_rebuild"
+    assert not list(db.parent.glob(db.name + ".rebuild-control*"))
+    with pytest.raises(SimulatedCrash):
+        _run(legacy_store, phase_hook=crash_after_build)
+    shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+    refused = rebuild.recover_interrupted_shadow_rebuild(
+        db, switch_only=True, deadline=rebuild.time.monotonic() + 1,
+    )
+    assert refused["reason"] == "shadow_build_not_switching"
+    assert shadow.exists() and rebuild._journal(db).exists()
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["recovered"]
+    _assert_clean(legacy_store)
+
+
+
+@pytest.mark.parametrize("missing_scope", [False, True])
+def test_automatic_refuses_missing_body_and_preserves_exact_active_fts(legacy_store, monkeypatch, missing_scope):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    hidden_term = "unindexedbythepreview"
+    full_text = ("visible text " * 1500) + hidden_term
+    store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
+                        title="preview", content=full_text)
+    if missing_scope:
+        store.files_dir.rename(store.files_dir.with_name("inaccessible-files"))
+    else:
+        store._content_file("preview").unlink()
+
+    def fts_facts():
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            assert hidden_term not in conn.execute("SELECT content_preview FROM records WHERE id='preview'").fetchone()[0]
+            indexed = conn.execute("SELECT rowid,id,title,CAST(content AS BLOB) FROM records_fts ORDER BY rowid").fetchall()
+            hits = conn.execute("SELECT id FROM records_fts WHERE records_fts MATCH ?", (hidden_term,)).fetchall()
+            return indexed, hits
+
+    original, before = db.stat().st_ino, fts_facts()
+    assert before[1] == [("preview",)]
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    result = _automatic_call(store)
+    assert (result["reason"], result["performed"], result.get("phase")) == (
+        "shadow_background_fts_body_missing", False, None if missing_scope else "converting",
+    ), result
+    assert db.stat().st_ino == original and fts_facts() == before
+    assert not list(db.parent.glob(db.name + ".bak-*"))
     _assert_clean(store)

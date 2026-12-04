@@ -2750,6 +2750,7 @@ class _GatewayStorageMigrationController:
         self._cursor: OwnerWakeCursor | None = None
         self._owner_idle_slices = 0
         self._pass_progress = False
+        self._agent = agent
 
     # LLM: owner 发现与推进都在守卫内：任何异常（含 owner 目录发现的 OSError）计入 loop_health、限流打印，按
     #   max(空闲间隔, 退避) 等一拍后继续；线程只随 stop_event 退出，否则一次发现失败就让迁移线程永久消失，
@@ -2759,6 +2760,21 @@ class _GatewayStorageMigrationController:
         while self._ready_event is not None and not self._ready_event.is_set():
             if stop_event.wait(0.2):
                 return
+        if stop_event.is_set():
+            return
+        upgrader = None
+        if self._ready_event is not None:
+            from ..agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+            worker = AutomaticStorageUpgrade(self._agent, self.owners_dir, self._base_home, self._idle_seconds)
+            upgrader = start_gateway_loop_thread("gateway-storage-upgrade", worker.run, (stop_event,))
+        try:
+            self._run_cold_slices(stop_event)
+        finally:
+            if upgrader is not None:
+                upgrader.join(timeout=2)
+
+    def _run_cold_slices(self, stop_event: threading.Event) -> None:
         backoff = LoopErrorBackoff()
         while not stop_event.is_set():
             try:

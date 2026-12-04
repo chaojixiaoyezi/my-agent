@@ -450,6 +450,59 @@ def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_qui
     assert gateway_loops._start_storage_migration_loop(SimpleNamespace(cold_start_ready_event=ready), stop) is None
 
 
+def test_gateway_ready_idle_installs_legacy_indexes_on_both_owner_paths(tmp_path, monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.runtime_db.operation_index_contract import (
+        TOOL_OPERATION_CREATED_INDEX,
+    )
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+    from agent_py_agent.cli import gateway_loops
+
+    owners = tmp_path / "owners"
+    local = owners / "local/main"
+    feishu = owners / "providers/feishu/users/ou_stage12_auto"
+    repositories = {}
+    installed = {home: Event() for home in (local, feishu)}
+    for home in installed:
+        home.mkdir(parents=True)
+        repository = repositories[home] = RuntimeRepository(home / "runtime.db")
+        with repository.transaction() as conn:
+            conn.execute(f"DROP INDEX {TOOL_OPERATION_CREATED_INDEX}")
+
+    def report(owner, operation, result):
+        if operation == "runtime_index" and result["status"] == "installed":
+            installed[owner].set()
+
+    monkeypatch.setattr(AutomaticStorageUpgrade, "_report", staticmethod(report))
+    monkeypatch.setattr(gateway_loops._GatewayStorageMigrationController, "_run_cold_slices",
+                        lambda _controller, stop: stop.wait(10))
+    agent = SimpleNamespace(
+        config=AgentConfig(owner_maintenance_scan_interval_seconds=1, local_store_shadow_rebuild_budget_seconds=0),
+        home_paths=SimpleNamespace(owners_dir=owners, owner_home_dir=local),
+    )
+    ready, stop = Event(), Event()
+    context = SimpleNamespace(agent=agent, cold_start_ready_event=ready)
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    thread = Thread(target=controller.run, args=(stop,))
+    thread.start()
+    try:
+        assert not installed[local].wait(0.05)
+        with sm.foreground_activity():
+            ready.set()
+            assert not installed[local].wait(0.05)
+        for home, done in installed.items():
+            assert done.wait(8), home
+            assert repositories[home].operations_created_page(start=0, end=1, limit=1) == []
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+
+
 def test_gateway_controller_counts_only_sealed_progress_and_survives_slice_failures(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

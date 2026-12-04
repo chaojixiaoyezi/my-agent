@@ -23,7 +23,7 @@ import os
 import socket
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from operator import attrgetter
@@ -336,11 +336,18 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     )
                 if rejected:
                     return
-        handler_accessor = _ROUTE_HANDLER_ACCESSORS[route.handler_name]
-        if route.handler_module:
-            handler_accessor(_route_module(route.handler_module))(self, _server_instance)
-            return
-        handler_accessor(self)()
+        foreground = nullcontext()
+        if middleware is not None and route.access_tier in {"credential", "admin"}:
+            # 只有实际通过宿主来源门的业务路由才占前台。公开探活和指标保留原读取路径。
+            from ..user_space.storage_migration import foreground_activity
+
+            foreground = foreground_activity()
+        with foreground:
+            handler_accessor = _ROUTE_HANDLER_ACCESSORS[route.handler_name]
+            if route.handler_module:
+                handler_accessor(_route_module(route.handler_module))(self, _server_instance)
+                return
+            handler_accessor(self)()
 
     def _handle_status(self) -> None:
         handle_status(self, _server_instance)

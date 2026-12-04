@@ -1842,7 +1842,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         args=args,
         restart_marker=restart_marker,
     )
-    cold_ready_event = threading.Event() if cold_settled_ttl > 0 else None
+    cold_ready_event = threading.Event()
     _attach_cold_start_settled_intent(
         run_context,
         ttl_seconds=cold_settled_ttl,

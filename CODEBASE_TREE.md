@@ -3,9 +3,10 @@
 ```text
 agent_py_agent/agent/
 |-- common/host_path_safety.py             # 宿主可信根与候选路径预检
-|-- history/event_segments.py              # 事件原始分段的隔离复制与精确回读
+|-- local_storage/events.py               # 原生事件写入、冷段轮转和精确回读
 |-- local_storage/fts_downgrade_flat.py    # FTS 离线回切时核验旧版正文目标与有界续点
 |-- runtime_db/operation_index_contract.py # 工具操作时间索引的共享定义和结构校验
+|-- user_space/automatic_storage_upgrade.py # Gateway 就绪后自动升级旧库
 `-- user_space/cold_segments.py            # 冷段发布、定位和续点
 scripts/
 |-- bench_stage12_real.py                  # 隔离真实数据与双渠道运行入口
@@ -3691,6 +3692,7 @@ agent_py_agent/
 |   |   |-- owner_admin_controls.py    # 管理员对每个 owner 的 Jev/审计开关与本人跨用户审计许可（tool_policy.json 的 admin_controls，失败关闭）
 |   |   |-- owner_quota.py             # 显式非零磁盘上限的跨进程配额锁；0 时退出热路径
 |   |   |-- home_retention.py          # 结构化终态/时间清理、二次校验、trash tombstone 与 legal hold
+|   |   |-- automatic_storage_upgrade.py # 就绪低峰的受管数据库自动升级协调
 |   |   `-- owner_maintenance.py       # owner 维护间隔、状态记录与自动执行控制
 |   |-- memory_store/                  # owner 长期事实、候选、每日经历、策展、晋升与维护的唯一主链
 |   |   |-- candidate_models.py       # Candidate v2 Schema、来源/scope/状态枚举与稳定 ID

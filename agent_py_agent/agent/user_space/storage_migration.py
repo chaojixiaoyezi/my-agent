@@ -243,6 +243,20 @@ def foreground_active() -> bool:
         return _FOREGROUND["active"] > 0
 
 
+
+def idle_foreground_window() -> Callable[[], bool] | None:
+    """只承认同一段零前台活动的窗口，短请求结束后旧窗口也不能恢复。"""
+    with _STATE_LOCK:
+        if _FOREGROUND["active"]:
+            return None
+        arrivals = _FOREGROUND["arrivals"]
+
+    def still_idle() -> bool:
+        with _STATE_LOCK:
+            return _FOREGROUND["active"] == 0 and _FOREGROUND["arrivals"] == arrivals
+
+    return still_idle
+
 # 函数用途: 取某域源文件的廉价签名（大小与修改时间），不存在的文件记为空。
 def _source_signature(owner_root: Path, domain: str) -> tuple:
     parts = []

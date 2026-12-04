@@ -30,6 +30,7 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     _LOCAL_CONNECTION_TIMEOUT,
@@ -282,11 +283,25 @@ def _wait_for_local_shadow_fence(db_path):
     return deadline
 
 
+def _recover_missing_shadow_source(path):
+    """正式库缺位时只续已有的切换日志，且在取得 SQLite 共享连接之前执行。"""
+    if os.path.lexists(path):
+        return False
+    from .shadow_rebuild import _journal, recover_interrupted_shadow_rebuild
+
+    if not os.path.lexists(_journal(path)):
+        return False
+    deadline = time.monotonic() + DEFAULT_RETENTION_SCAN_SLICE_MS / 1000
+    result = recover_interrupted_shadow_rebuild(path, deadline=deadline, switch_only=True)
+    return result.get("recovered") is True and os.path.lexists(path)
+
+
 # LLM: 只重试取得连接之前的明确延期；进入业务体后原样传播错误，绝不重放事务。
 # 函数用途: 将本进程等待与跨进程代次冲突后的窄重试接入原连接入口。
 @contextmanager
 def _shadow_aware_connection(path, open_connection):
     retry_deadline = None
+    recovery_attempted = False
     with ExitStack() as stack:
         while True:
             waited_until = _wait_for_local_shadow_fence(path)
@@ -299,6 +314,10 @@ def _shadow_aware_connection(path, open_connection):
                 if isinstance(error, FileNotFoundError) or reason in {
                     "generation_busy", "local_store_shadow_switch_pending", "projection_file_missing",
                 }:
+                    if not recovery_attempted:
+                        recovery_attempted = True
+                        if _recover_missing_shadow_source(path):
+                            continue
                     from .shadow_rebuild import _active_fence_seconds
 
                     remaining = _active_fence_seconds(path)
@@ -326,9 +345,9 @@ def _private_sqlite_files(path, *, create=False):
         with _SQLITE_BIRTH_LOCK:
             if not os.path.lexists(path):
                 # 主库只在切换中途可能暂缺；此时不能把暂缺解释为首次建库。
-                from .shadow_rebuild import _shadow_switch_unsettled
+                from .shadow_rebuild import _journal
 
-                if _shadow_switch_unsettled(path):
+                if os.path.lexists(_journal(path)):
                     raise RuntimeDatabaseDeferred("local_store_shadow_switch_pending", effect_outcome="not_started")
                 _create_private_sqlite_file(path)
     for suffix in ("", "-wal", "-shm"):

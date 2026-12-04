@@ -186,7 +186,8 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     return max(float(due), 0.0)
 
 
-def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False):
+def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False,
+               inspect_candidate=local_store_database_candidate_exists):
     """最多核三个固定库和一个目录项；游标仅负责发现，job仍在原库内。"""
     cursor.pop('_discovery_complete', None)
     selected = cursor.pop('selected', None)
@@ -200,7 +201,7 @@ def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=Fal
                 and not any(char in parts[3] for char in ('/', '\\', '\x00'))):
             raise ValueError('invalid FTS maintenance selection')
         path = home / selected
-        if local_store_database_candidate_exists(home, path):
+        if inspect_candidate(home, path):
             return path
         cursor.pop('selected', None)
     if selected_only:
@@ -211,7 +212,7 @@ def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=Fal
     for index in range(position, len(_FIXED)):
         cursor['fixed'] = index + 1
         path = home / _FIXED[index]
-        if local_store_database_candidate_exists(home, path):
+        if inspect_candidate(home, path):
             cursor['selected'] = _FIXED[index]
             return path
     names, state, complete = directory_page(home, _WORKSPACES, cursor.get('directory', {}), 1,
@@ -223,10 +224,18 @@ def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=Fal
         cursor['_discovery_complete'] = True
     for name in names:
         path = home.joinpath(*_WORKSPACES, name, 'local_store', 'local.db')
-        if local_store_database_candidate_exists(home, path):
+        if inspect_candidate(home, path):
             cursor['selected'] = path.relative_to(home).as_posix()
             return path
     return None
+
+
+def next_owner_local_store_database(home: Path, cursor: dict, *, directory_page: DirectoryPage,
+                                    inspect_candidate=local_store_database_candidate_exists) -> tuple[Path | None, bool]:
+    """给其他维护车道复用原有目录页和规范库候选，游标各自携带。"""
+    cursor.pop('selected', None)
+    path = _candidate(home, cursor, directory_page=directory_page, inspect_candidate=inspect_candidate)
+    return path, bool(cursor.get('_discovery_complete'))
 
 
 def _retain_pending_store(cursor, relative):
