@@ -1866,6 +1866,10 @@ def _handle_persistent_control_operation(
         )
         return
     payload = gateway_control_operation_status_payload(receipt)
+    if receipt.submission_refusal is not None:
+        # 副作用尚未开始；让原投递方按同一消息身份重试，避免进入只读回执轮询。
+        handler._send_json(503, payload)
+        return
     status = 202 if (
         receipt.state != "completed"
         or str(payload.get("delivery_status") or "") == "unknown"

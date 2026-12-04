@@ -196,7 +196,9 @@ def test_p2a_preflight_does_not_mask_hard_failures(tmp_path, monkeypatch, failur
 def test_p2a_manual_control_bypasses_automatic_cooldown(tmp_path, monkeypatch):
     import time
 
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
     from agent_py_agent.agent.gateway_parts import control_service as control
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 
     agent = _agent(tmp_path, context_tokens=1_000_000)
     agent.backend = _SummaryBackend()
@@ -207,10 +209,11 @@ def test_p2a_manual_control_bypasses_automatic_cooldown(tmp_path, monkeypatch):
         agent.conversation_store.threads.record_compact_failure(
             context.thread_id, failure_code="COMPACT_TEST_FAILURE", expected_generation=0, now=time.time())
     thread = agent.conversation_store.threads.require(context.thread_id)
-    monkeypatch.setattr(control, "_live_window_request", lambda *a: None)
     monkeypatch.setattr(control, "_request_agent_for_scope", lambda *a: agent)
     monkeypatch.setattr(control, "_conversation_thread_for_scope", lambda *a: thread)
-    result = control._execute_registered_compact_control(agent, None, SimpleNamespace(value=""), SimpleNamespace())
+    command = parse_conversation_control("/compact")
+    scope = control.GatewayControlScope("local-agent", "local", "manual-create")
+    result = control._execute_registered_compact_control(agent, gateway_paths(agent), command, scope)
     assert result.ok, (result.error_code, result)
     stored = agent.conversation_store.threads.require(context.thread_id)
     assert stored.compact_generation == 1 and stored.compact_consecutive_failures == 0

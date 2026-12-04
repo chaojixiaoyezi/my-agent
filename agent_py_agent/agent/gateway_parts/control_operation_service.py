@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -85,6 +85,7 @@ _CONTROL_OPERATION_STATES = frozenset({
 })
 # 不再推进的回执状态：保留期到后可退役，客户端据此停止轮询。
 _CONTROL_SETTLED_STATES = frozenset({"completed", "terminal_unknown", "physical_exit_unconfirmed"})
+_CONTROL_PREFLIGHT_KINDS = frozenset({"new", "compact", "steer"})
 # 带冻结清单的 stop 回执仍在收敛中的状态；只有这两种状态需要停止义务驱动。
 _STOP_IN_PROGRESS_STATES = frozenset({"executing", "stop_convergence_pending"})
 # stop 回执里同 ID 重试与后台车道可以继续推进的状态。
@@ -180,6 +181,8 @@ class GatewayControlOperationReceipt:
     target_thread_ids: tuple[str, ...] = ()
     # S1-4：stop 首次受理时冻结的候选目标与实际停止的目标；不参与输入摘要，旧回执没有该字段。
     stop_manifest: object = None
+    # 仅返回本次提交未进入副作用边界的结果，磁盘上的 prepared 仍允许同 ID 重试。
+    submission_refusal: ConversationControlResult | None = field(default=None, compare=False, repr=False)
 
     # LLM: 只持久化脱敏正文及可选原命令哈希，绝不保存密码明文；旧无密码回执字节不变。
     # 函数用途: 保存规范控制回执及可选私卡动作，不序列化AGENTS、Memory封印、RunParams或writer。
@@ -613,8 +616,8 @@ def gateway_control_operation_identity(
     return operation_id, input_digest
 
 
-# LLM: The prepare row is committed before the executing marker and before any command-specific
-# mutation. Existing completed/unknown rows are replayed without touching the effect service.
+# 首次持久回执先于业务写入。停止回执持久化时已经冻结本次的目标。
+# 已结回执重放沿原结果，不重复执行命令。
 # 密码明文仅随内存command交执行；持久化脱敏正文，以原命令SHA256绑定摘要，使不同密码不能重放旧成功。
 # 事件中心（B6 观察计数）由调用方放进 scope.event_hub 带进来；它是只读展示依赖，不落盘、不参与身份判定。
 # 函数用途: 幂等执行一条控制命令，并把崩溃边界保存为 completed 或 terminal_unknown。
@@ -651,8 +654,9 @@ def execute_gateway_control_operation(
                 raise GatewayControlOperationConflict(
                     "gateway control message id was reused with different input"
                 )
-            return observed
-    # 只有首次操作取得锁、尚未写 prepared 时会看不到回执；该极短窗口才允许等待并复用同一状态机。
+            if observed.command_kind not in _CONTROL_PREFLIGHT_KINDS or observed.state != "prepared":
+                return observed
+    # 首次回执或准入预检尚未完成时等待原锁，避免把需要重投的提交交给只读对账。
     with gateway_control_operation_transition(paths, operation_id):
         return _execute_gateway_control_operation_locked(
             agent,
@@ -674,7 +678,7 @@ def _execute_gateway_control_operation_locked(
     command: ConversationControlCommand,
     scope: GatewayControlScope,
 ) -> GatewayControlOperationReceipt:
-    receipt = _load_or_prepare_control_operation_locked(
+    receipt, existing = _load_or_prepare_control_operation_locked(
         agent, paths,
         operation_id=operation_id,
         operation_input=operation_input,
@@ -682,7 +686,7 @@ def _execute_gateway_control_operation_locked(
         scope=scope,
     )
     if receipt.command_kind == "stop" and (receipt.state in _STOP_CONTINUABLE_STATES
-            or receipt.state == "prepared" and receipt.stop_manifest is not None):
+            or receipt.state == "prepared" and existing):
         # S1-4：同 ID 的 stop 重试只推进首次受理时冻结的目标，不再把 executing 永久写成 terminal_unknown。
         if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
                 and "stop_requests" in receipt.stop_manifest and receipt.stop_manifest["acted"] is not None):
@@ -699,7 +703,6 @@ def _execute_gateway_control_operation_locked(
         return _reconcile_control_operation_locked(agent, paths, receipt)
     if command.kind == "stop":
         return _execute_first_stop_locked(agent, paths, receipt, command, scope)
-    receipt = _with_control_conversation_thread(agent, receipt, scope)
     if receipt.state == "executing":
         uncertain = replace(
             receipt,
@@ -715,12 +718,37 @@ def _execute_gateway_control_operation_locked(
             uncertain.to_dict(),
         )
         return _reconcile_control_operation_locked(agent, paths, uncertain)
+    effect_scope = _receipt_scope(receipt, scope.event_hub)
+    with ExitStack() as leases:
+        execution_options = {}
+        refusal = None
+        if command.kind == "new":
+            from .control_service import prepare_gateway_new_session
+
+            new_session_owner, refusal = prepare_gateway_new_session(agent, paths, effect_scope, leases)
+            if new_session_owner is not None:
+                execution_options["new_session_owner"] = new_session_owner
+        elif command.kind in _CONTROL_PREFLIGHT_KINDS:
+            from .control_service import prepare_gateway_control_activity
+
+            activity, refusal = prepare_gateway_control_activity(agent, paths, command, effect_scope)
+            if activity is not None:
+                execution_options["control_activity"] = activity
+        if refusal is not None:
+            return replace(receipt, submission_refusal=refusal)
+        receipt = _with_control_conversation_thread(agent, receipt, scope)
+        return _execute_prepared_control_locked(
+            agent, paths, receipt, command, scope, effect_scope, execution_options,
+        )
+
+
+def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effect_scope, execution_options):
+    operation_id = receipt.operation_id
     executing = replace(receipt, state="executing", updated_at=time.time())
     _write_control_operation_json(
         gateway_control_operation_path(paths, operation_id),
         executing.to_dict(),
     )
-    effect_scope = _receipt_scope(receipt, scope.event_hub)
     if command.kind == "agents":
         from .agents_control_service import bind_agents_effect_scope
         effect_scope = bind_agents_effect_scope(scope, effect_scope, command)
@@ -728,7 +756,7 @@ def _execute_gateway_control_operation_locked(
         from .memory_candidate_control import bind_memory_effect_scope
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
-        result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
+        result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
     except GatewayLockDeadlineExpired:
         # 已提交 executing；原 status 对账将它结为 unknown，无需再次执行命令。
         raise
@@ -932,13 +960,12 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     queue_deadline = now + _first_stop_wait_seconds(
         STOP_FIRST_CONVERGENCE_WAIT_SECONDS, reserve_response_margin=False,
     ) if fence else None
-    manifest = receipt.stop_manifest or freeze_stop_manifest(
+    manifest = freeze_stop_manifest(
         agent, paths, effect_scope, prepare_fence=fence, queue_deadline=queue_deadline)
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
     keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
     if keep_prepared:
-        if receipt.stop_manifest is None:
-            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
+        _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
     executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
                                    deadline=wait_until)
@@ -949,7 +976,9 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     manifest = observe_stop_ptys(agent, effect_scope, executing.stop_manifest, operation_id=executing.operation_id)
     with stop_targets_scope(manifest, stop_id=executing.operation_id) as targets:
         try:
-            result = execute_gateway_conversation_control(agent, paths, command, effect_scope)
+            result = execute_gateway_conversation_control(
+                agent, paths, command, _frozen_stop_execution_scope(effect_scope, manifest),
+            )
         except StopRequestLockBusy:
             result = ConversationControlResult("stop", False, "已登记原停止，原代次仍待送达。", delivery_status="unknown")
         except GatewayLockDeadlineExpired:
@@ -1028,8 +1057,8 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
 
     manifest = receipt.stop_manifest
     acknowledge_stop_pty_proofs(receipt)
-    if manifest is None:
-        if receipt.state != "executing":
+    if _legacy_stop_cannot_redrive(receipt):
+        if receipt.state == "physical_exit_unconfirmed":
             return receipt
         unconfirmed = _legacy_stop_unconfirmed(paths, receipt)
         _stop_receipt_write(paths, unconfirmed)
@@ -1115,7 +1144,9 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
             command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
             try:
                 with stop_targets_scope(delivery_manifest, stop_id=receipt.operation_id) as targets:
-                    outcome = execute_gateway_conversation_control(agent, paths, command, scope).to_dict()
+                    outcome = execute_gateway_conversation_control(
+                        agent, paths, command, _frozen_stop_execution_scope(scope, manifest),
+                    ).to_dict()
             except StopRequestLockBusy:
                 pass  # 本拍已提交的目标仍经 acted/evidence 对账，未获准项由原清单补送。
             except GatewayLockDeadlineExpired:
@@ -1202,6 +1233,8 @@ def _late_stop_proof_deadline(manifest) -> float:
 
 
 def _stop_needs_drive(receipt) -> bool:
+    if receipt.state == "physical_exit_unconfirmed" and _legacy_stop_cannot_redrive(receipt):
+        return False
     if receipt.state == "prepared":
         return receipt.stop_manifest is not None
     if receipt.state == "physical_exit_unconfirmed":
@@ -1517,8 +1550,19 @@ def _past_deadline_stop_projection(agent, paths, receipt):
                    result=_stop_convergence_result(manifest, base, convergence, state))
 
 
-# LLM: 旧回执没有冻结清单，不能补签目标；只核验它记下的精确回合，其余部分如实保持未确认。GET 只投影它，不写回。
-# 函数用途: 为没有冻结清单的旧 executing stop 回执构造 physical_exit_unconfirmed 回执。
+def _legacy_stop_cannot_redrive(receipt):
+    manifest = receipt.stop_manifest
+    if manifest is None:
+        return True
+    if "stop_request_generations" in manifest or not any(manifest["candidates"].values()):
+        return False
+    command = parse_conversation_control(receipt.command_text, reject_unknown_slash=True)
+    # 旧 /interrupt 的候选 ID 本身不能证明当前执行尝试仍是受理时的原代。
+    return command is not None and command.operation == "interrupt"
+
+
+# 旧回执缺少原始证据时，只核验它记下的精确回合。GET 只投影，不写回。
+# 函数用途: 为缺少原目标代次证明的旧 stop 回执构造 physical_exit_unconfirmed 回执。
 def _legacy_stop_unconfirmed(paths, receipt):
     from .stop_convergence import request_missing_proofs
 
@@ -1527,7 +1571,7 @@ def _legacy_stop_unconfirmed(paths, receipt):
              if receipt.expected_turn_id else [])
     result = {
         "kind": "stop", "ok": False, "request_id": receipt.expected_turn_id, "delivery_status": "unknown",
-        "message": "上一次停止尝试中途结束；这条旧回执没有冻结目标清单，无法证明全部目标已退出。"
+        "message": "上一次停止尝试中途结束；这条旧回执缺少原目标及其代次的完整证据，无法证明全部目标已退出。"
                    "系统不会自动重复停止，请用 /status 核实。",
         "error_code": "STOP_PHYSICAL_EXIT_UNCONFIRMED",
         "details": {"convergence": {"state": "physical_exit_unconfirmed", "manifest_complete": False,
@@ -1700,9 +1744,8 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
             _write_control_operation_json(gateway_control_operation_path(paths, operation_id), updated.to_dict())
         return updated
     if receipt.command_kind == "stop":
-        # S1-4：stop 的 GET 只读。没有冻结清单的旧 executing 回执只投影为 physical_exit_unconfirmed，不写回；
-        #   带清单的进行中回执由后台收敛车道或同 ID 重试推进。
-        if receipt.state == "executing" and receipt.stop_manifest is None:
+        # GET 只投影缺少原目标证据的旧停止；可核对原代的回执由后台车道或同 ID 重试推进。
+        if receipt.state in {"prepared", "executing", "stop_convergence_pending"} and _legacy_stop_cannot_redrive(receipt):
             return _legacy_stop_unconfirmed(paths, receipt)
         if (receipt.stop_manifest is not None
                 and _stop_needs_drive(receipt)):
@@ -1773,7 +1816,11 @@ def gateway_control_operation_status_payload(
         "status": "control",
         "disposition": "system_command",
     }
-    if receipt.result:
+    if receipt.submission_refusal is not None:
+        refusal = receipt.submission_refusal.to_dict()
+        payload.update({key: refusal[key] for key in _CONTROL_RESULT_PROJECTION_FIELDS if key in refusal})
+        payload.update(effect_outcome="not_started", retryable=True)
+    elif receipt.result:
         payload.update(
             {
                 key: receipt.result[key]
@@ -1896,7 +1943,7 @@ def _load_or_prepare_control_operation_locked(
     operation_input: _ControlOperationInput,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
-) -> GatewayControlOperationReceipt:
+) -> tuple[GatewayControlOperationReceipt, bool]:
     existing = read_gateway_control_operation(paths, operation_id)
     if existing is not None:
         if not control_input_matches_receipt(existing, scope,
@@ -1905,7 +1952,7 @@ def _load_or_prepare_control_operation_locked(
             raise GatewayControlOperationConflict(
                 "gateway control message id was reused with different input"
             )
-        return existing
+        return existing, True
     digest = operation_input.input_digest
     if _control_input_version(scope) == 6:
         from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -1914,13 +1961,17 @@ def _load_or_prepare_control_operation_locked(
         base = agent.home_paths
         home = home_paths_with_owner(base, resolve_owner_home(base.root, scope.resolved_owner))
         store = owner_conversation_store(agent, home, initialize=False)
-        scope = freeze_turn_stop_scope(store, scope)
+        scope = freeze_turn_stop_scope(
+            store, scope, expected_owner=(home.owner_id, str(home.owner_home_dir)),
+        )
         digest = _control_operation_input_digest(scope, operation_input.command_text, version=6)
     receipt = _new_control_operation_receipt(scope, command.kind, operation_input.command_text,
         operation_id, digest, secret_command_sha256=operation_input.secret_command_sha256)
     _validate_control_operation_receipt(receipt)
-    _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
-    return receipt
+    # 停止首次上盘必须同时见证原目标，进程在冻结前退出时没有已确认受理的回执。
+    if command.kind != "stop":
+        _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
+    return receipt, False
 
 
 # LLM: 普通命令/私卡仍用原版本，密码命令只加原文哈希以重算输入；任何字段都不能从JSON恢复执行源。
@@ -1963,8 +2014,14 @@ def _new_control_operation_receipt(scope, command_kind, command_text, operation_
     )
 
 
-def freeze_turn_stop_scope(store, scope):
-    return replace(scope, metadata={**scope.metadata, "target_thread_ids": resolve_turn_stop_targets(store, scope)})
+def freeze_turn_stop_scope(store, scope, *, expected_owner=None):
+    targets = resolve_turn_stop_targets(store, scope, expected_owner=expected_owner)
+    return replace(scope, metadata={**scope.metadata, "target_thread_ids": targets})
+
+
+def _frozen_stop_execution_scope(scope, manifest):
+    # 空元组也是首拍观测，只用于本次投递，不改原输入摘要或显式停止路由。
+    return replace(scope, metadata={**scope.metadata, "frozen_stop_thread_ids": tuple(manifest["thread_ids"])})
 
 
 # LLM: 从已校验回执恢复首次身份、目录和目标，供执行及只读对账；当前 HTTP 输入不能重定向旧操作。

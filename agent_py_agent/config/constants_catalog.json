@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1979,
+  "count": 1980,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7426,6 +7426,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "处理进程心跳仍可作为存活依据的最大时间差。"
+    },
+    {
+      "name": "_MAX_PROCESSING_ACTIVITY_CANDIDATES",
+      "file": "agent_py_agent/agent/gateway_parts/processing_activity.py",
+      "value": 128,
+      "unit": "",
+      "category": "上限预算",
+      "description": "单次控制活动核对最多读取的候选数；超限按覆盖不全处理。"
     },
     {
       "name": "_ANCHOR_STRIDE_LINE_COUNT",

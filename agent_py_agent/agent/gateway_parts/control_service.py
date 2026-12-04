@@ -212,6 +212,11 @@ class _GatewayRequestRecord:
     linked_request: _GatewayRequestRecord | None = None
 
 
+class _PreparedNewSession(NamedTuple):
+    owner_agent: object
+    busy: bool
+
+
 # LLM: 承接本次控制锁内的整树停止准备；错误保留固定清单，接纳不等于资源已退出。
 # 类用途: 让控制应答与后台清理共享同一份准备结果，包括部分失败。
 @dataclass(frozen=True)
@@ -231,6 +236,14 @@ class _SteerReceiptState:
     status: str
     entry: GuidanceEntry
     input_matches: bool = True
+
+
+@dataclass(frozen=True)
+class _PreparedControlActivity:
+    scope: GatewayControlScope
+    active: _GatewayRequestRecord | None = None
+    steer_receipt: _SteerReceiptState | None = None
+    result: ConversationControlResult | None = None
 
 
 # LLM: 通道消息在同一所有者及线程内唯一；回执保存经验证的准确回合身份，即使回合消失，仍可沿这个查找身份找到回执。
@@ -482,9 +495,15 @@ def execute_gateway_conversation_control(
     paths: GatewayPaths,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
+    *,
+    new_session_owner: _PreparedNewSession | None = None,
+    control_activity: _PreparedControlActivity | None = None,
 ) -> ConversationControlResult:
     keep = _control_reply_keeps_host_paths(agent, scope)
-    result = _dispatch_gateway_conversation_control(agent, paths, command, scope, preserve_host_paths=keep)
+    result = _dispatch_gateway_conversation_control(
+        agent, paths, command, scope, preserve_host_paths=keep, new_session_owner=new_session_owner,
+        control_activity=control_activity,
+    )
     stopped = command.kind == "stop" and command.operation != "interrupt"
     switched = command.kind == "new" and (result.details or {}).get("binding_confirmed") is True
     verbose_changed = command.kind == "verbose" and bool(command.value)
@@ -518,6 +537,8 @@ def _dispatch_gateway_conversation_control(
     scope: GatewayControlScope,
     *,
     preserve_host_paths: bool = False,
+    new_session_owner: _PreparedNewSession | None = None,
+    control_activity: _PreparedControlActivity | None = None,
 ) -> ConversationControlResult:
     if not command.valid:
         return ConversationControlResult(command.kind, False, command.usage)
@@ -578,7 +599,7 @@ def _dispatch_gateway_conversation_control(
     if command.kind == "context":
         return _execute_context_control(agent, command, scope)
     if command.kind == "compact":
-        return _execute_compact_control(agent, paths, command, scope)
+        return _execute_compact_control(agent, paths, command, scope, control_activity=control_activity)
     if command.kind == "effort":
         return _execute_effort_control(agent, command, scope)
     if command.kind == "recover":
@@ -615,7 +636,13 @@ def _dispatch_gateway_conversation_control(
 
         return execute_plugin_control(agent, command, scope, event_hub=scope.event_hub)
     if command.kind == "new":
-        return _execute_gateway_new_session(agent, paths, command, scope)
+        if new_session_owner is not None:
+            return _execute_gateway_new_session(new_session_owner, command, scope)
+        with ExitStack() as leases:
+            prepared, failure = prepare_gateway_new_session(agent, paths, scope, leases)
+            if failure is not None:
+                return failure
+            return _execute_gateway_new_session(prepared, command, scope)
     if command.kind in {"dir", "fork"}:
         return _execute_gateway_workspace_control(agent, command, scope, is_admin=access.is_admin)
     if command.kind in {"space", "team"}:
@@ -875,35 +902,19 @@ def _dispatch_gateway_conversation_control(
             )
 
         return _dispatch_business_control()
-    steer_receipt: _SteerReceiptState | None = None
-    if command.kind == "steer":
-        try:
-            steer_receipt = _active_turn_steer_receipt(agent, command, scope)
-        except Exception:
-            return ConversationControlResult(
-                "steer",
-                False,
-                "补充消息的持久回执暂时无法确认；系统会继续使用同一消息 ID 对账。",
-                delivery_status="unknown",
-            )
-        if steer_receipt is not None and (
-            not steer_receipt.input_matches
-            or steer_receipt.status in {"consumed", "rejected"}
-        ):
-            return _control_result_from_steer_receipt(steer_receipt)
     if command.kind == "stop":
         return _execute_stop(agent, paths, scope, command)
-    active = _active_control_target(agent, paths, scope)
+    active = None
     if command.kind == "steer":
-        target, executing = resolve_execution_control(agent, paths, scope)
-        if target is not None and executing is not None:
-            bound = bind_execution_scope(scope, target)
-            if bound is None and steer_receipt is None:
-                return _execution_changed_result("steer", _steer_expected_turn_id(scope))
-            active = executing
-            scope = bound or scope
-        elif "expected_execution" in scope.metadata and steer_receipt is None:
-            return _execution_changed_result("steer", _steer_expected_turn_id(scope))
+        if control_activity is None:
+            control_activity, refusal = prepare_gateway_control_activity(agent, paths, command, scope)
+            if refusal is not None:
+                return refusal
+        if control_activity.result is not None:
+            return control_activity.result
+        scope = control_activity.scope
+        active = control_activity.active
+        steer_receipt = control_activity.steer_receipt
         expected_turn_id = _steer_expected_turn_id(scope)
         receipt_turn_id = (
             str(steer_receipt.entry.metadata.get("expected_turn_id") or "").strip()
@@ -930,6 +941,7 @@ def _dispatch_gateway_conversation_control(
     if command.kind == "status":
         from ..concurrency.lock_order import lockdep_snapshot
 
+        active = _active_control_target(agent, paths, scope)
         with ExitStack() as leases:
             status = _gateway_task_status(agent, paths, scope, active, leases)
         diagnostics = lockdep_snapshot()
@@ -1021,7 +1033,7 @@ def execute_client_turn_stop(handler_context: object, body: dict) -> Conversatio
 # LLM: 前任记录干净缺失（读无错误且记录为 None，如 threads.delete/归档后）是已核验链的边界，不是损坏：返回逐环核过的
 #   线程并带 lineage_complete=False 供状态诊断；读错误、成环、跨 owner、发表指针不符仍拒绝。
 # 函数用途: 返回认证会话逐环核验的线程链及链是否完整。
-def _session_stop_threads(store, scope):
+def _session_stop_threads(store, scope, *, target_thread_id="", expected_owner=None):
     """只沿原线程继任事务确认的通道链回读，拒绝跨 owner 或中断的链。"""
     from ..conversation.store_threads import thread_publication_matches
 
@@ -1033,12 +1045,20 @@ def _session_stop_threads(store, scope):
     if current is None:
         return (), True
     binding = [scope.channel, scope.user_id, scope.conversation_id]
+    if target_thread_id and (
+        (expected_owner is not None and (current.owner_id, current.owner_home) != expected_owner)
+        or _control_channel_binding(current, scope) is None
+    ):
+        raise TurnStopTargetUnavailable("当前线程的渠道绑定或归属无法确认。")
     lineage = {current.thread_id: current}
-    while current.metadata.get("predecessor_binding") == binding:
+    while current.thread_id != target_thread_id and current.metadata.get("predecessor_binding") == binding:
         prior_id = current.metadata.get("predecessor_thread_id")
         if not isinstance(prior_id, str) or prior_id in lineage:
             raise TurnStopTargetUnavailable("会话继任记录存在冲突。")
-        prior, error = store.threads.load_report(prior_id)
+        if target_thread_id:
+            prior, error = store.threads.load_published_predecessor_report(current, binding)
+        else:
+            prior, error = store.threads.load_report(prior_id)
         if error is None and prior is None:
             return tuple(lineage.values()), False
         if (error or prior is None or (prior.owner_id, prior.owner_home) != (current.owner_id, current.owner_home)
@@ -1048,11 +1068,13 @@ def _session_stop_threads(store, scope):
     return tuple(lineage.values()), True
 
 
-def resolve_turn_stop_targets(store, scope: GatewayControlScope) -> tuple[str, ...]:
+def resolve_turn_stop_targets(store, scope: GatewayControlScope, *, expected_owner=None) -> tuple[str, ...]:
     requested = scope.metadata.get("target_thread_id")
     execution = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
     if requested or scope.metadata["stop_scope"] == "session":
-        threads, _complete = _session_stop_threads(store, scope)
+        threads, _complete = _session_stop_threads(
+            store, scope, target_thread_id=requested or "", expected_owner=expected_owner,
+        )
     else:
         current = _conversation_thread_for_scope(store, scope)
         threads = (current,) if current is not None else ()
@@ -1072,12 +1094,9 @@ def _control_stop_thread(store, scope):
     if thread_id not in scope.metadata.get("target_thread_ids", ()):
         return None
     thread = store.threads.load(thread_id)
-    if thread is None:
+    if thread is None or _control_channel_binding(thread, scope) is None:
         return None
-    if any((binding.channel, binding.channel_user_id, binding.channel_conversation_id)
-           == (scope.channel, scope.user_id, scope.conversation_id) for binding in thread.channel_bindings):
-        return thread
-    return None
+    return thread
 
 
 def _stop_request_thread_id(payload):
@@ -1196,23 +1215,40 @@ def _stop_queued_turns(
 
 
 def _execute_stop(agent, paths, scope, command):
-    if command.operation == "interrupt":
-        return _stop_targeted_manual_compact(scope) or _execute_current_stop(agent, paths, scope, command)
+    interrupt = command.operation == "interrupt"
+    frozen_threads = scope.metadata.get("frozen_stop_thread_ids")
+    if interrupt:
+        compact_stop = _stop_targeted_manual_compact(scope)
+        if compact_stop is not None:
+            return compact_stop
+        if frozen_threads is None:
+            return _execute_current_stop(agent, paths, scope, command)
     new_route = "stop_scope" in scope.metadata
     owner = _request_agent_for_scope(agent, scope)
     store = getattr(owner, "conversation_store", None)
-    if store is None and not new_route:
+    if store is None and not new_route and frozen_threads is None:
         return _stop_targeted_manual_compact(scope) or _execute_current_stop(agent, paths, scope, command)
-    current = _conversation_thread_for_scope(store, scope)
+    current = _conversation_thread_for_scope(store, scope) if store is not None else None
     current_id = current.thread_id if current is not None else ""
-    thread_ids = tuple(scope.metadata.get("target_thread_ids", ())) if new_route else (
-        (current_id,) if current_id else ()
-    )
+    if new_route:
+        thread_ids = tuple(scope.metadata.get("target_thread_ids", ()))
+    elif frozen_threads is not None:
+        thread_ids = frozen_threads
+    else:
+        thread_ids = (current_id,) if current_id else ()
     scoped = fast_replace(scope, metadata={**scope.metadata,
         "target_thread_ids": thread_ids,
         "include_unbound_stop_turns": current_id in thread_ids or (not current_id and not thread_ids),
         "unbound_stop_thread_id": current_id,
     })
+    frozen_unbound = (new_route or frozen_threads is not None) and bool(current_id) and not thread_ids
+    if interrupt:
+        if frozen_unbound:
+            return ConversationControlResult("stop", False, "首次受理时没有绑定线程。")
+        scoped = fast_replace(scoped, metadata={**scoped.metadata,
+            "selected_stop_thread_id": thread_ids[0] if thread_ids else "",
+        })
+        return _execute_current_stop(agent, paths, scoped, command)
     queued = _stop_queued_turns(paths, scoped, thread_ids, conversation_store=store)
     compact_stop = _stop_targeted_manual_compact(scope)
     if compact_stop is not None:
@@ -1224,7 +1260,7 @@ def _execute_stop(agent, paths, scope, command):
     else:
         selected = thread_ids[0] if thread_ids else ""
         scoped = fast_replace(scoped, metadata={**scoped.metadata, "selected_stop_thread_id": selected})
-        if new_route and current_id != selected and not selected:
+        if frozen_unbound:
             result = ConversationControlResult("stop", False, "首次受理时没有绑定线程。")
         else:
             result = _execute_current_stop(agent, paths, scoped, command)
@@ -1387,15 +1423,35 @@ def _durable_stop_schedules(owner, thread_ids):
             for job in jobs if (thread_id := job.get("source_thread_id") or job.get("thread_id")) in selected]
 
 
-# LLM: 调用方已完成目录鉴权；/new只检查准确前台请求，不经stop/资源取消；新绑定仍由原ThreadStore事务提交。
-# 函数用途: 为Feishu、HTTP和TUI的同一控制入口创建空白后继，前台运行时明确拒绝。
-def _execute_gateway_new_session(base_agent, paths, command, scope):
+def prepare_gateway_new_session(
+    base_agent: object, paths: GatewayPaths, scope: GatewayControlScope, leases: ExitStack,
+) -> tuple[_PreparedNewSession | None, ConversationControlResult | None]:
+    """在写执行回执前取得并保留原 owner 租约，核实前台活动。"""
+    from ..owner_scoped_pool import PoolCapacityExceededError
+    from .request_worker import _resolve_request_agent_for_owner
+
+    scope = bind_gateway_control_scope_owner(base_agent, scope)
+    try:
+        owner_agent = _resolve_request_agent_for_owner(base_agent, scope.resolved_owner, leases)
+    except PoolCapacityExceededError:
+        return None, ConversationControlResult(
+            "new", False, "当前网关的用户执行池已满，本次未切换会话，请稍后重试。",
+            delivery_status="rejected", error_code="OWNER_POOL_CAPACITY_EXCEEDED",
+            details={"effect_outcome": "not_started", "retryable": True},
+        )
+    processing, gap = _indexed_control_processing(paths, scope)
+    if gap:
+        return None, _unavailable_control_activity("new", gap)
+    return _PreparedNewSession(owner_agent, any(_request_accepts_active_input(row) for row in processing)), None
+
+
+def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
     from ..conversation.new_session import new_session_result
 
-    if _live_window_requests(paths, scope):
+    if prepared.busy:
         return ConversationControlResult("new", False, "前台回合仍在运行；请等待完成或先 /stop 再 /new。",
                                          error_code="NEW_SESSION_BUSY")
-    agent = _request_agent_for_scope(base_agent, scope)
+    agent = prepared.owner_agent
     home = getattr(agent, "home_paths", None)
     store = agent.conversation_store
     current, error = store.threads.resolve_report(channel=scope.channel,
@@ -1409,7 +1465,7 @@ def _execute_gateway_new_session(base_agent, paths, command, scope):
             metadata_workspace_unbound=True)
     if home is not None and (current.owner_id != home.owner_id or current.owner_home != str(home.owner_home_dir)):
         return ConversationControlResult("new", False, "会话不属于当前用户。", error_code="THREAD_SUCCESSOR_OWNER_MISMATCH")
-    binding = _new_session_binding(current, scope)
+    binding = _control_channel_binding(current, scope)
     if binding is None and current.channel_bindings:
         # 2.9：通道索引已解析到本线程却缺本窗口的绑定行时，先在同线程补记本窗口绑定（不改路由），
         # 不让继任事务从别的窗口绑定里猜（单个他人绑定会把新会话建给别的窗口，多个则报歧义）。
@@ -1417,15 +1473,15 @@ def _execute_gateway_new_session(base_agent, paths, command, scope):
             "thread_id": current.thread_id, "channel": scope.channel, "channel_user_id": scope.user_id,
             "channel_conversation_id": scope.conversation_id, "canonical_user_id": scope.user_id,
         })
-        binding = _new_session_binding(current, scope)
+        binding = _control_channel_binding(current, scope)
     roots = _session_background_roots(agent, scope, include_current=True)
     result = new_session_result(store, current.thread_id, title=command.value, binding=binding,
                                 background_root_count=len(roots))
-    return _confirm_new_session_binding(store, scope, current, result)
+    return _confirm_control_channel_binding(store, scope, current, result)
 
 
-# 函数用途: 取当前线程上与本次认证窗口（通道、用户、会话）完全相同的绑定行。
-def _new_session_binding(thread, scope):
+# 函数用途: 取线程上与本次认证窗口（通道、用户、会话）完全相同的绑定行。
+def _control_channel_binding(thread, scope):
     return next((row for row in thread.channel_bindings if row.channel == scope.channel
         and row.channel_user_id == scope.user_id and row.channel_conversation_id == scope.conversation_id), None)
 
@@ -1433,7 +1489,7 @@ def _new_session_binding(thread, scope):
 # LLM: 60-TUI 2.9：/new 只有在本窗口的通道绑定确实解析到新建的继任线程（绑定回执）后才报告成功，
 #   客户端据此清屏并把下一回合发往新会话；解析不到时如实报告未确认，不让客户端切到网关不会路由的线程。
 # 函数用途: 复核本窗口绑定已指向实际继任线程，成功时在结果里标记 binding_confirmed。
-def _confirm_new_session_binding(store, scope, current, result):
+def _confirm_control_channel_binding(store, scope, current, result):
     if not result.ok:
         return result
     details = dict(result.details or {})
@@ -1447,7 +1503,7 @@ def _confirm_new_session_binding(store, scope, current, result):
         and (resolved.owner_id, resolved.owner_home) == (current.owner_id, current.owner_home)
         and resolved.metadata.get("predecessor_thread_id") == current.thread_id
         and resolved.metadata.get("predecessor_binding") == binding_scope
-        and _new_session_binding(resolved, scope) is not None
+        and _control_channel_binding(resolved, scope) is not None
     ):
         return fast_replace(result, details={**details, "binding_confirmed": True})
     return ConversationControlResult(
@@ -1922,9 +1978,7 @@ def _execute_context_control(
         )
 
 
-# LLM: Manual Compact is a first-class cancellable turn like 会话运行时's Compact task.  Register the
-# authenticated conversation plus original control message before any admission check so a TUI Esc
-# can target only this operation and provider transport can close its exact socket.
+# 手动压缩在进入摘要车道前登记原消息身份，TUI Esc 只中断该操作及其模型连接。
 # status只读同一线程且不注册摘要；比例设置只改metadata，reset/default清除覆盖，锁定错误保留结构化码。
 # 函数用途: 设置当前线程比例，或为手动摘要建立精确中断身份。
 def _execute_compact_control(
@@ -1932,6 +1986,8 @@ def _execute_compact_control(
     paths: GatewayPaths,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
+    *,
+    control_activity: _PreparedControlActivity | None = None,
 ) -> ConversationControlResult:
     if command.operation == "status":
         from ..conversation.compact_threshold_policy import compact_status_result
@@ -1980,10 +2036,7 @@ def _execute_compact_control(
     try:
         with register_interruptible(interrupt_name):
             return _execute_registered_compact_control(
-                base_agent,
-                paths,
-                command,
-                scope,
+                base_agent, paths, command, scope, control_activity=control_activity,
             )
     finally:
         _MANUAL_COMPACT_ADMISSION.leave()
@@ -2026,16 +2079,23 @@ def _execute_registered_compact_control(
     paths: GatewayPaths,
     command: ConversationControlCommand,
     scope: GatewayControlScope,
+    *,
+    control_activity: _PreparedControlActivity | None = None,
 ) -> ConversationControlResult:
     from .io import GatewayLockDeadlineExpired, gateway_slow_control_action_scope
 
-    if _live_window_request(paths, scope) is not None:
+    if control_activity is None:
+        control_activity, refusal = prepare_gateway_control_activity(base_agent, paths, command, scope)
+        if refusal is not None:
+            return refusal
+    if control_activity.active is not None:
         return ConversationControlResult(
             "compact",
             False,
             "当前任务仍在运行；请等本轮完成或先使用 /stop，再执行 /compact。",
             error_code="COMPACT_TURN_ACTIVE",
         )
+    scope = control_activity.scope
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         store = owner_agent.conversation_store
@@ -2322,8 +2382,10 @@ def _active_control_target(
     base_agent: object,
     paths: GatewayPaths,
     scope: GatewayControlScope,
+    *,
+    processing: list[_GatewayRequestRecord] | None = None,
 ) -> _GatewayRequestRecord | None:
-    processing = _active_request(paths, scope)
+    processing = _active_request(paths, scope, processing=processing)
     linked_task_id = _linked_conversation_task_id(processing)
     if linked_task_id:
         durable = _linked_active_task_record(base_agent, processing, scope, linked_task_id)
@@ -2371,10 +2433,12 @@ def _linked_active_task_record(
 
 # LLM: 请求选择只使用结构化所有者、通道及会话事实，不使用消息正文。
 # 函数用途:找到当前会话唯一的 processing 请求；同会话单飞时通常只有一个。
-def _active_request(paths: GatewayPaths, scope: GatewayControlScope) -> _GatewayRequestRecord | None:
+def _active_request(
+    paths: GatewayPaths, scope: GatewayControlScope, *, processing: list[_GatewayRequestRecord] | None = None,
+) -> _GatewayRequestRecord | None:
     records = [
         record
-        for record in _matching_requests(paths.processing, scope)
+        for record in (_matching_requests(paths.processing, scope) if processing is None else processing)
         if (not record.payload.get("system_task") and not _request_is_detached(record)
             and _request_accepts_active_input(record))
     ]
@@ -2399,15 +2463,64 @@ def _request_accepts_active_input(record: _GatewayRequestRecord) -> bool:
     )
 
 
-# LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
-# 函数用途: 取得精确的活动回合请求，包括已分离任务对应的入站回合。
-def _live_window_request(
-    paths: GatewayPaths,
-    scope: GatewayControlScope,
-) -> _GatewayRequestRecord | None:
-    """Return the sole exact live turn, including a detached task's ingress turn."""
-    records = _live_window_requests(paths, scope)
-    return records[0] if len(records) == 1 else None
+def prepare_gateway_control_activity(base_agent, paths, command, scope):
+    if command.kind == "steer":
+        return _prepare_steer_activity(base_agent, paths, command, scope)
+    if command.kind != "compact" or command.operation in {"status", "threshold"}:
+        return None, None
+
+    scope = bind_gateway_control_scope_owner(base_agent, scope)
+    processing, gap = _indexed_control_processing(paths, scope)
+    if gap:
+        return None, _unavailable_control_activity(command.kind, gap)
+    active = next((row for row in processing if _request_accepts_active_input(row)), None)
+    return _PreparedControlActivity(scope, active=active), None
+
+
+def _prepare_steer_activity(agent, paths, command, scope):
+    try:
+        receipt = _active_turn_steer_receipt(agent, command, scope)
+    except Exception:
+        result = ConversationControlResult(
+            "steer", False, "补充消息的持久回执暂时无法确认；系统会继续使用同一消息 ID 对账。",
+            delivery_status="unknown",
+        )
+        return _PreparedControlActivity(scope, result=result), None
+    if receipt is not None and (not receipt.input_matches or receipt.status in {"consumed", "rejected"}):
+        return _PreparedControlActivity(scope, result=_control_result_from_steer_receipt(receipt)), None
+
+    scope = bind_gateway_control_scope_owner(agent, scope)
+    target, active = resolve_execution_control(agent, paths, scope)
+    if target is not None and active is not None:
+        bound = bind_execution_scope(scope, target)
+        if receipt is None and bound is None:
+            result = _execution_changed_result("steer", _steer_expected_turn_id(scope))
+            return _PreparedControlActivity(scope, result=result), None
+        return _PreparedControlActivity(bound or scope, active=active, steer_receipt=receipt), None
+    if receipt is not None:
+        return _PreparedControlActivity(scope, steer_receipt=receipt), None
+    if "expected_execution" in scope.metadata:
+        result = _execution_changed_result("steer", _steer_expected_turn_id(scope))
+        return _PreparedControlActivity(scope, result=result), None
+    processing, gap = _indexed_control_processing(paths, scope)
+    if gap:
+        return None, _unavailable_control_activity("steer", gap)
+    return _PreparedControlActivity(scope, active=_active_control_target(agent, paths, scope, processing=processing)), None
+
+
+def _indexed_control_processing(paths, scope):
+    from .processing_activity import read_processing_activity
+
+    rows, gap = read_processing_activity(paths, scope)
+    return [_GatewayRequestRecord(path, payload) for path, payload in rows if _request_matches_scope(payload, scope)], gap
+
+
+def _unavailable_control_activity(command_kind, gap):
+    return ConversationControlResult(
+        command_kind, False, "暂时无法核实本会话的活动请求，命令尚未执行，请稍后重试。",
+        delivery_status="rejected", error_code="GATEWAY_CONTROL_ACTIVITY_UNAVAILABLE",
+        details={"effect_outcome": "not_started", "retryable": True, "activity_error_code": gap},
+    )
 
 
 # LLM: 停止及状态选择暴露所有匹配的未关闭回合，让调用方遇恢复冲突时失败关闭，不能把最新时间戳臆造为选择权威。
@@ -3269,6 +3382,15 @@ def _load_open_exact_turn(
     payload = dict(report.payload)
     request_id = str(payload.get("id") or record.path.stem).strip()
     if request_id != str(expected_turn_id or "").strip():
+        return None
+    if any(payload.get(key, default) != record.payload.get(key, default) for key, default in (
+        ("execution_attempt_id", ""), ("lease_epoch", 0),
+    )):
+        return None
+    owner = frozen_request_owner(payload)
+    if owner != frozen_request_owner(record.payload) or (
+        owner is not None and scope.resolved_owner is not None and owner != scope.resolved_owner
+    ):
         return None
     fresh = _GatewayRequestRecord(record.path, payload)
     if not _request_matches_scope(payload, scope) or not _request_accepts_active_input(fresh):

@@ -1273,6 +1273,26 @@ class ThreadStore:
             return None, None
         return self._load_path_report(self.storage.thread_path(thread_id), thread_id=thread_id)
 
+    def load_published_predecessor_report(
+        self, successor: ConversationThread, binding: list[str]
+    ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
+        """从已核实的后继沿同通道回读一跳，到达目标时无需再读取更早的线程。"""
+        if successor.metadata.get("predecessor_binding") != binding:
+            return None, None
+        prior_id = successor.metadata.get("predecessor_thread_id")
+        try:
+            prior, error = _read_thread_record_report(self.storage.thread_path(prior_id), thread_id=prior_id)
+            if error is not None or prior is None:
+                return prior, error
+            if ((prior.owner_id, prior.owner_home) != (successor.owner_id, successor.owner_home)
+                    or not _has_succession_binding(prior, binding)
+                    or not _has_succession_binding(successor, binding)
+                    or not thread_publication_matches(successor.thread_id, prior, binding)):
+                raise ValueError("THREAD_PREDECESSOR_IDENTITY_MISMATCH")
+        except (TypeError, ValueError) as exc:
+            return None, runtime_error_report(exc, context="conversation.thread.predecessor")
+        return prior, None
+
     def load_background_identity(self, thread_id: str, *, owner_id: str) -> BackgroundAgentIdentity | None:
         """复核规范文件和继任发表，只返回不可变后台身份，不向调用方暴露缓存线程。"""
         if not thread_id:
