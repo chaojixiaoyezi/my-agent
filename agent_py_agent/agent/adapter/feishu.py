@@ -722,7 +722,7 @@ def _session_message_lock_disposition(
         status = feishu_session_admission(adapter, user_id)
         mode = session_password_card_mode(status)
         if not status.allowed and mode is None:
-            return FeishuEventDisposition('retryable', status.reason_code)
+            return FeishuEventDisposition('retryable', status.reason_code, 'not_started')
         if mode and command and command[0].casefold() == "/help":
             from ..command_catalog import CommandAccessContext, render_command_help
 
@@ -883,14 +883,14 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
         header = payload.get("header")
         observed_at = message.get("create_time") or (header.get("create_time") if isinstance(header, dict) else None)
         if not _remember_feishu_actor_name(adapter, sender_id.get("open_id"), feishu_actor_display_name(sender), observed_at):
-            return FeishuEventDisposition("retryable", _FEISHU_IDENTITY_NAME_WRITE_BUSY)
+            return FeishuEventDisposition("retryable", _FEISHU_IDENTITY_NAME_WRITE_BUSY, "not_started")
     if message.get('chat_type') == 'group' and adapter.group_require_bot_mention:
         decision = bot_mention_decision(message, bot)
         facts.update(mention_gate='matched' if decision.allowed else 'unmatched' if decision.verified else 'unverified',
                      mentions_count=decision.mentions_count, post_at_count=decision.post_at_count)
         if not decision.allowed:
             if not decision.verified:
-                return FeishuEventDisposition('retryable', decision.reason_code)
+                return FeishuEventDisposition('retryable', decision.reason_code, 'not_started')
             from .feishu_observations import admit_user_observation
             return admit_user_observation(adapter, payload, bot)
     msg = feishu_to_incoming(payload, bot_open_id=bot)
@@ -1781,14 +1781,15 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
         if card_action is not None:
             result = adapter._handle_card_action(card_action) if adapter.my_agent_home else None
             if isinstance(result, dict) and result.get("error_code") == _FEISHU_IDENTITY_NAME_WRITE_BUSY:
-                release_webhook_replay(decode)
+                if result.get("status") == "retryable" and result.get("effect_outcome") == "not_started":
+                    release_webhook_replay(decode)
                 self._write_json(503, result)
                 return
             self._write_json(200, result if isinstance(result, dict) else {"code": 0})
             return
 
         result = adapter._handle_feishu_event(payload)
-        if result.status == 'retryable' and result.reason_code == _FEISHU_IDENTITY_NAME_WRITE_BUSY:
+        if result.status == 'retryable' and result.effect_outcome == 'not_started':
             release_webhook_replay(decode)
         receipt = {'status': result.status, 'reason_code': result.reason_code}
         if result.effect_outcome:

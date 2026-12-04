@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import time
@@ -11,6 +12,7 @@ from urllib.error import HTTPError
 import pytest
 
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter, _FeishuCallbackHandler
+from agent_py_agent.agent.adapter.feishu_crypto import FeishuSignParts, compute_signature
 from agent_py_agent.agent.adapter.feishu_mentions import bot_mention_decision
 from agent_py_agent.agent.adapter.feishu_ws import FeishuWsClient
 from agent_py_agent.agent.adapter.manager import ChannelManager, GatewayAskSubmission
@@ -178,6 +180,52 @@ def test_webhook_failure_uses_retry_status_and_replay_can_accept(monkeypatch):
     handler.rfile = BytesIO(b'{}')
     handler.do_POST()
     assert [code for code, _ in responses] == [503, 200]
+
+
+@pytest.mark.parametrize('bot_unavailable', [True, False])
+def test_same_signed_webhook_retries_only_when_dispatch_has_not_started(tmp_path, bot_unavailable):
+    key = 'synthetic-webhook-key'
+    adapter = FeishuAdapter({'my_agent_home': str(tmp_path), 'feishu_connection_mode': 'webhook',
+                             'feishu_encrypt_key': key, 'feishu_session_lock_enabled': False}, callback_port=0)
+    bot = ['' if bot_unavailable else 'ou_bot']
+    adapter._resolve_bot_open_id = lambda: bot[0]
+    delivered = []
+
+    def dispatch(message):
+        delivered.append(message.message_id)
+        return bot_unavailable
+
+    adapter.on_message(dispatch)
+    body = json.dumps(_payload()).encode()
+    stamp, nonce = str(int(time.time())), 'one-signed-envelope'
+    headers = {'X-Lark-Request-Timestamp': stamp, 'X-Lark-Request-Nonce': nonce,
+               'X-Lark-Signature': compute_signature(FeishuSignParts(stamp, nonce, key, body))}
+
+    def post():
+        conn = http.client.HTTPConnection('127.0.0.1', adapter._server.server_address[1], timeout=6)
+        try:
+            conn.request('POST', '/feishu/callback', body, headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    adapter.start()
+    try:
+        status, receipt = post()
+        assert status == 503
+        bot[0] = 'ou_bot'
+        if bot_unavailable:
+            assert receipt == {'status': 'retryable', 'reason_code': 'FEISHU_BOT_IDENTITY_UNAVAILABLE',
+                               'effect_outcome': 'not_started'}
+            assert delivered == []
+            assert post()[0] == 200
+        else:
+            assert receipt == {'status': 'retryable', 'reason_code': 'FEISHU_INGRESS_UNAVAILABLE'}
+        assert post()[0] == 403
+        assert delivered == ['om_synthetic']
+    finally:
+        adapter.stop()
 
 
 def test_stable_unaddressed_and_at_all_do_not_dispatch_or_retry():
