@@ -12,6 +12,8 @@ scripts/
 |-- build_prod_scale_fixture.py            # 真实库克隆和放大入口
 |-- prod_scale_fixture/                    # 放大记录身份与关系验证
 `-- stage12_bench/                        # 监控、协议探针与隔离运行证据
+agent_py_agent/cli/
+`-- restore_runtime_archive.py            # 离线逐段复核与补回旧版运行操作
 ```
 
 历史原始字节通过领域归档合同保留，读方精确查定位。放大和验收脚本只能操作隔离数据。宿主预检的归属及升级与回滚见 [Stage 12 存储合同](docs/design/STAGE12_STORAGE_CONTRACTS.md)。
