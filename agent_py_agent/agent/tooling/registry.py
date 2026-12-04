@@ -2079,8 +2079,8 @@ def _ensure_registry_mcp_connected(registry: ToolRegistry) -> bool:
 def _close_registry_clients(registry: ToolRegistry) -> None:
     from .mcp_client import stop_owned_mcp_client
 
+    registry._mcp_closed.set()
     with registry._mcp_prepare_lock, registry._tool_catalog_lock:
-        registry._mcp_closed.set()
         clients = tuple(registry._mcp_clients)
         for client in clients:
             _revoke_registry_connection(registry, client)
