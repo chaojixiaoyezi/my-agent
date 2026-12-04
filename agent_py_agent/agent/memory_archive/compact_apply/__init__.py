@@ -46,6 +46,7 @@ from ..schema import (
 from .work_state import (
     WorkStateSnapshotRequest,
     build_work_state_snapshot,
+    incomplete_task_location,
     restore_refs_summary,
     work_state_summary,
 )
@@ -60,6 +61,10 @@ COMPACT_SELF_CHECK_FAILURE_SCHEMA = RuntimeMemorySchemaOptions("compact_apply_se
 
 class IncompleteCompactSources(ValueError):
     """自动来源缺失或原窗口失效；不得改读历史前缀获得完整性。"""
+
+    def __init__(self, reason: str, *, source_error: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.source_error = source_error
 
 
 # LLM: 默认actor标识新入口，显式传入值原样保留；仅apply_memory_compact负责落盘。
@@ -121,9 +126,8 @@ def apply_memory_compact(root: str | Path, options: MemoryCompactApplyOptions) -
     now = _utc_now()
     paths, payload = _prepare_apply_metadata(_PrepareApplyMetadataRequest(workspace, plan, options, now))
     context = render_compact_context_markdown(payload, plan)
-    _write_text(paths["context_md"], context)
     restore_refs, work_state, _, _ = _write_apply_state_documents(
-        plan, payload, paths, now, scoped_activity_reader=options.plan_options.scoped_activity_reader,
+        plan, payload, paths, now, context=context, scoped_activity_reader=options.plan_options.scoped_activity_reader,
     )
     apply_bundle = apply_bundle_payload(payload, restore_refs, work_state, paths)
     _write_json(paths["apply_bundle_json"], apply_bundle)
@@ -162,10 +166,10 @@ def _write_apply_state_documents(
     paths: dict[str, Path],
     now: str,
     *,
+    context: str,
     scoped_activity_reader=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
     restore_refs = restore_refs_payload(payload, plan, paths, now)
-    _write_json(paths["restore_refs_json"], restore_refs)
     # 当前回合的日文件 refs 只作精确恢复定位；旧工作状态 reader 不得为推断正文重新整读日历史。
     state_refs = restore_refs
     if plan.get("source_scope", {}).get("mode") == "current_turn":
@@ -173,6 +177,15 @@ def _write_apply_state_documents(
     work_state = build_work_state_snapshot(
         WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"], scoped_activity_reader)
     )
+    if source_error := incomplete_task_location(work_state):
+        raise IncompleteCompactSources(
+            f"{source_error['error_code']}: task_id={source_error['task_id']} "
+            f"reason={source_error['reason']} error_type={source_error.get('error_type', '')} "
+            f"effect_outcome={source_error['effect_outcome']}。{source_error['next_action']}",
+            source_error=source_error,
+        )
+    _write_text(paths["context_md"], context)
+    _write_json(paths["restore_refs_json"], restore_refs)
     _write_json(paths["work_state_snapshot_json"], work_state)
     compaction_state = build_compaction_state(CompactionStateRequest(payload, restore_refs, work_state, paths))
     handoff_summary = render_compaction_handoff_summary(compaction_state)

@@ -58,7 +58,19 @@ def build_work_state_snapshot(request: WorkStateSnapshotRequest) -> dict[str, An
     snapshot["completeness"] = _work_state_completeness(snapshot, request.restore_refs)
     snapshot["missing_fields"] = _missing_fields(snapshot["completeness"])
     snapshot["source_quality"] = _source_quality(snapshot, request.restore_refs)
+    if incomplete_task_location(snapshot):
+        # 任务引用未覆盖时，字段为空只说明还没读到。独立的恢复来源核查仍是确定的。
+        deferred = [field for field in snapshot["missing_fields"] if field != "restore_refs"]
+        snapshot["missing_fields"] = [field for field in snapshot["missing_fields"] if field == "restore_refs"]
+        snapshot["source_quality"].update(
+            status="partial", missing_fields=snapshot["missing_fields"], deferred_fields=deferred,
+        )
     return snapshot
+
+
+def incomplete_task_location(work_state: dict[str, Any]) -> dict[str, Any] | None:
+    return next((error for error in work_state["source_load_errors"]
+                 if error.get("context") == "compact_work_state.task_location"), None)
 
 
 def work_state_summary(work_state: dict[str, Any]) -> dict[str, Any]:
@@ -173,7 +185,10 @@ def _work_state_snapshot_payload(request: WorkStateSnapshotPayloadRequest) -> di
         "run_intent": field_sources.run_intent,
         "target_coverage": field_sources.target_coverage,
         "runtime_handoff": field_sources.runtime_handoff,
-        "source_load_errors": _source_load_errors(source_state),
+        "source_load_errors": [
+            *_source_load_errors(source_state),
+            *([field_sources.task_location_error] if field_sources.task_location_error else []),
+        ],
     }
 
 

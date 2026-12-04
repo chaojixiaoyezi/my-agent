@@ -74,8 +74,11 @@ def run_memory_compact_auto_cycle(root: str | Path, options: MemoryCompactAutoCy
     try:
         apply_result = apply_memory_compact(workspace, MemoryCompactApplyOptions(
             plan_options=options.plan_options, main_context_bundle_ref=options.main_context_bundle_ref))
-    except IncompleteCompactSources:
-        return _cycle_payload(_AutoCyclePayloadOptions(workspace, options, suggestion, "blocked_incomplete_sources"))
+    except IncompleteCompactSources as exc:
+        blocked = _cycle_payload(_AutoCyclePayloadOptions(workspace, options, suggestion, "blocked_incomplete_sources"))
+        if exc.source_error is not None:
+            blocked["source_load_errors"] = [exc.source_error]
+        return blocked
     resume = build_memory_compact_resume(
         workspace,
         MemoryCompactResumeOptions(

@@ -4,7 +4,8 @@
 The scanner only reads known fact files under the current workspace and scoped
 task/run/agent roots. Missing acceptance, constraints, or tests are represented
 as ``not_recorded`` so compact resume can continue ordinary work without
-inventing requirements or scanning unrelated project files.
+inventing requirements or scanning unrelated project files. Incomplete task
+location coverage cannot establish that a field is missing.
 """
 
 from __future__ import annotations
@@ -59,10 +60,12 @@ class WorkStateFieldSources:
     desired_outputs: dict[str, Any]
     run_intent: dict[str, Any]
     target_coverage: dict[str, Any]
+    task_location_error: dict[str, Any] | None
 
 
 def build_work_state_field_sources(request: WorkStateFieldSourceRequest) -> WorkStateFieldSources:
-    roots = _candidate_fact_roots(request)
+    roots, task_location_error = _candidate_fact_roots(request)
+    partial_source = task_location_error is not None
     task_roots = _task_fact_roots(request, roots)
     ids = _scoped_ids(request)
     workspace = Path(str(request.plan["workspace_root"])).resolve()
@@ -70,9 +73,11 @@ def build_work_state_field_sources(request: WorkStateFieldSourceRequest) -> Work
     items = partial(_field_items, reader=reader, workspace=workspace if reader is not None else None)
     goal = _first_item(items(task_roots, ("task.json",), json_keys=("goal",)))
     next_actions = items(task_roots, ("task.json", "next_actions.json"), json_keys=("next_actions",))
-    acceptance = _field_payload(items(roots, _ACCEPTANCE_FILES, json_keys=("acceptance_checks", "acceptance")))
-    constraints = _field_payload(items(roots, _CONSTRAINT_FILES, json_keys=("constraints", "hard_constraints")))
-    latest_tests = _test_payload(items(roots, _TEST_FILES, json_keys=("latest_tests", "failing_tests")))
+    field_payload = partial(_field_payload, partial_source=partial_source)
+    acceptance = field_payload(items(roots, _ACCEPTANCE_FILES, json_keys=("acceptance_checks", "acceptance")))
+    constraints = field_payload(items(roots, _CONSTRAINT_FILES, json_keys=("constraints", "hard_constraints")))
+    latest_tests = _test_payload(items(roots, _TEST_FILES, json_keys=("latest_tests", "failing_tests")),
+                                 partial_source=partial_source)
     read_files = dedupe_strings([*acceptance["source_paths"], *constraints["source_paths"], *latest_tests["source_paths"]])
     task_progress = _first_task_progress([workspace, *roots], ids)
     if reader is not None:
@@ -83,9 +88,12 @@ def build_work_state_field_sources(request: WorkStateFieldSourceRequest) -> Work
         )
     else:
         runtime_handoff = build_runtime_handoff(workspace, ids)
-    desired_outputs = _field_payload(items(task_roots, ("task.json",), json_keys=("desired_outputs",)))
+    desired_outputs = field_payload(items(task_roots, ("task.json",), json_keys=("desired_outputs",)))
     run_intent = compact_run_intent_payload(task_roots, reader=reader)
-    target_coverage = _object_payload(_field_objects(task_roots, ("task.json",), json_keys=("target_coverage",), reader=reader))
+    target_coverage = _object_payload(
+        _field_objects(task_roots, ("task.json",), json_keys=("target_coverage",), reader=reader),
+        partial_source=partial_source,
+    )
     return WorkStateFieldSources(
         goal,
         list(next_actions["items"]),
@@ -98,30 +106,64 @@ def build_work_state_field_sources(request: WorkStateFieldSourceRequest) -> Work
         desired_outputs,
         run_intent,
         target_coverage,
+        task_location_error,
     )
 
 
-def _candidate_fact_roots(request: WorkStateFieldSourceRequest) -> list[Path]:
+def _candidate_fact_roots(request: WorkStateFieldSourceRequest) -> tuple[list[Path], dict[str, Any] | None]:
     workspace = Path(str(request.plan["workspace_root"]))
     ids = _scoped_ids(request)
     roots = [_path_root(workspace, item) for item in request.source_state["content_paths"]]
+    location_error = None
     if _current_turn(request):
-        from ...conversation.task_locator import validate_task_location
-        from ...user_space.home_indexes import lookup_task_ref
-
         for item_id in ids:
             roots.extend(_direct_id_roots(workspace, item_id))
         task_id = str(request.plan["scope"].get("task_id") or "")
         if task_id:
-            try:
-                candidates = lookup_task_ref(workspace, task_id, busy_retries=0)["paths"]
-            except (OSError, ValueError, sqlite3.Error):
-                candidates = []
-            roots.extend(path for item in candidates if (path := validate_task_location(workspace, item, task_id)))
-        return _existing_dirs(_dedupe_paths(roots), workspace)
-    for item_id in ids:
-        roots.extend(_id_roots(workspace, item_id))
-    return _existing_dirs(_dedupe_paths(roots), workspace)
+            candidates, location_error = _indexed_fact_roots(workspace, task_id)
+            roots.extend(candidates)
+    else:
+        for item_id in ids:
+            roots.extend(_id_roots(workspace, item_id))
+    return _existing_dirs(_dedupe_paths(roots), workspace), location_error
+
+
+def _indexed_fact_roots(workspace: Path, task_id: str) -> tuple[list[Path], dict[str, Any] | None]:
+    from ...conversation.task_locator import validate_task_location
+    from ...user_space.home_indexes import is_sqlite_busy, lookup_task_ref
+
+    try:
+        located = lookup_task_ref(workspace, task_id, busy_retries=0)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        reason = "sqlite_busy" if is_sqlite_busy(exc) else "task_ref_lookup_failed"
+        return [], _task_location_error(task_id, reason, {"index_complete": False}, type(exc).__name__)
+    candidates = [path for item in located["paths"] if (path := validate_task_location(workspace, item, task_id))]
+    coverage = located["coverage"]
+    if located["status"] == "partial" or coverage.get("index_complete") is not True:
+        return candidates, _task_location_error(task_id, "index_backfill_deferred", coverage)
+    return candidates, None
+
+
+def _task_location_error(task_id: str, reason: str, coverage: dict[str, Any], error_type: str = "") -> dict[str, Any]:
+    next_action = {
+        "sqlite_busy": "等待任务引用索引的写事务释放后重试 Compact。",
+        "index_backfill_deferred": "等待任务引用索引追平后重试 Compact；索引可沿已保存偏移继续推进。",
+        "task_ref_lookup_failed": "核对任务引用账本和索引的可读性及错误类型后重试 Compact。",
+    }[reason]
+    report = {
+        "context": "compact_work_state.task_location",
+        "error_code": "COMPACT_TASK_LOCATION_INCOMPLETE",
+        "status": "partial",
+        "task_id": task_id,
+        "reason": reason,
+        "coverage": dict(coverage),
+        "operation": "compact_apply_publication",
+        "effect_outcome": "not_started",
+        "next_action": next_action,
+    }
+    if error_type:
+        report["error_type"] = error_type
+    return report
 
 
 def _task_fact_roots(
@@ -199,10 +241,16 @@ def _field_items(roots: list[Path], file_names: tuple[str, ...], *, json_keys: t
     }
 
 
-def _field_payload(source: dict[str, Any]) -> dict[str, Any]:
+def _source_status(value: Any, partial_source: bool) -> str:
+    if value:
+        return "recorded"
+    return "partial" if partial_source else "not_recorded"
+
+
+def _field_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, Any]:
     return {
         "items": list(source["items"]),
-        "source_status": "recorded" if source["items"] else "not_recorded",
+        "source_status": _source_status(source["items"], partial_source),
         "source_paths": list(source["source_paths"]),
     }
 
@@ -227,12 +275,12 @@ def _parsed_object(path: Path, json_keys: tuple[str, ...], *, reader: Callable |
     return {}, str(path)
 
 
-def _object_payload(source: dict[str, Any]) -> dict[str, Any]:
+def _object_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, Any]:
     objects = source.get("objects") if isinstance(source.get("objects"), list) else []
     payload = dict(objects[0]) if objects and isinstance(objects[0], dict) else {}
     return {
         "payload": payload,
-        "source_status": "recorded" if payload else "not_recorded",
+        "source_status": _source_status(payload, partial_source),
         "source_paths": list(source["source_paths"]),
     }
 
@@ -241,9 +289,9 @@ def _first_item(source: dict[str, Any]) -> str:
     return next((item for item in source["items"] if item), "")
 
 
-def _test_payload(source: dict[str, Any]) -> dict[str, Any]:
+def _test_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, Any]:
     return {
-        "status": "recorded" if source["items"] else "not_recorded",
+        "status": _source_status(source["items"], partial_source),
         "items": list(source["items"]),
         "source_paths": list(source["source_paths"]),
     }
