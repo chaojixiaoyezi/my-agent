@@ -190,6 +190,8 @@ class _Pass:
                     cursor[key] = request.cursor[key]
             if request.cursor.get("archive_reap_completed") is True:
                 cursor["archive_reap_completed"] = True
+            if request.cursor.get("list_projection_pending") is True:
+                cursor["list_projection_pending"] = True
         if not self.invalid_cursor and phase != "reap_hosts" and self.ledger_generation is None and offset:
             # 无代际的旧续点只能重放，不能把当前台账前缀直接认作已消费。
             self.result["cursor"].update(log_offset=0, phase="logs")
@@ -442,30 +444,51 @@ def _orphan_candidates(directory, now):
 # LLM: 旧积压使用原试锁/身份协议的一次批次；有 dir_fd 才固定完整父链，portable 仍走原跨平台清扫器。
 # 函数用途: 有真实候选时经协调写门清扫一个目录的孤儿锁。
 def _locks(p, directory):
+    if directory == p.root:
+        store = ProcessSessionStore(p.root)
+        cursor = p.result["cursor"]
+        cursor.pop("list_projection_pending", None)
+        if not store.list_projection_current():
+            remaining = p.budget.max_items - p.result["items"]
+            state, visited, read_bytes = store.maintain_list_projection(
+                max_entries=remaining, deadline=p.budget.deadline, run_write=p.request.run_write,
+                max_bytes=p.budget.max_bytes, consumed_bytes=p.result["bytes"],
+            )
+            p.result["items"] += visited
+            p.result["bytes"] += read_bytes
+            if state == "blocked":
+                p.skip("list_projection_record_unavailable")
+            elif state == "deferred":
+                p.skip("list_projection_deferred")
+                cursor["list_projection_pending"] = True
+            elif state == "pending":
+                cursor["list_projection_pending"] = True
+                return True
+            if not p.available():
+                return state in {"blocked", "deferred"}
     try:
         count = _orphan_candidates(directory, p.request.now)
     except FileNotFoundError:
         return True
-    needs_list_publication = directory == p.root and not ProcessSessionStore(p.root).list_projection_current()
-    if not count and not needs_list_publication:
+    if not count:
         return True
     p.result["backlog"] += count  # 首轮遗留积压在清扫前计量，不把它误报为稳态单条工作。
     # 与 prune 一样只在阶段入口检查预算，首轮旧积压按规格作为一个原子维护批次。
     def operation():
         with p.transaction() as transaction:
-            transaction.list_maintenance = directory == p.root
-            if not count:
-                return 0
             if not _real_directories(directory):
                 raise OSError("process_session_lock_directory_unsafe")
             if _OPEN_STAT_BY_DIR_FD:
                 descriptor = open_directory_beneath(directory.anchor, directory.parts[1:])
                 try:
-                    return cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True,
-                                                     directory_fd=descriptor)
+                    removed = cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True,
+                                                        directory_fd=descriptor)
                 finally:
                     os.close(descriptor)
-            return cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True)
+            else:
+                removed = cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True)
+            transaction.list_directory_known = directory == p.root
+            return removed
 
     p.result["deleted_items"] += p.request.run_write(operation)
     p.result["items"] += 1
@@ -796,7 +819,8 @@ def maintain_process_sessions_lane(request: StorageLaneRequest) -> dict:
             if not _compact(p):
                 return p.result
             p.set_phase("prune")
-            if "prune_directory" in p.result["cursor"]:
+            if ("prune_directory" in p.result["cursor"]
+                    or p.result["cursor"].get("list_projection_pending")):
                 return p.result
             p.result["complete"] = True
             generation = lane_cycle_generation(p.result["cursor"], wrapped=True)

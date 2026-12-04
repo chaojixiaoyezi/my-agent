@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
@@ -21,16 +22,19 @@ from agent_py_agent.agent.tooling import background_process_host as host
 from agent_py_agent.agent.tooling import process_session_commit as commit_module
 from agent_py_agent.agent.tooling import process_session_store as store_module
 from agent_py_agent.agent.tooling.process_registry import ProcessTerminationReceipt
-from agent_py_agent.agent.tooling.process_scope import ProcessExecutionScope
+from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, ProcessExecutionScope
 from agent_py_agent.agent.tooling.process_session_commit import ProcessSessionCommitPendingError
 from agent_py_agent.agent.tooling.process_session_records import (
     LEGACY_PROCESS_SESSION_SCHEMA,
     PROCESS_SESSION_SCHEMA,
 )
+from agent_py_agent.agent.tooling.process_session_retention import maintain_process_sessions_lane
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionRevisionConflict,
     ProcessSessionStore,
+    process_session_store_root,
 )
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
 
 SCOPE = ProcessExecutionScope("/owners/example", "thread-a", "task-a", "run-a", "attempt-a")
 
@@ -268,6 +272,193 @@ def _running(session_id: str = "bg-a", **changes: object) -> dict[str, object]:
             **changes,
         },
     )
+
+
+def _large_legacy_process_directory(tmp_path):
+    owner = tmp_path.resolve() / "owner"
+    owner.mkdir()
+    store = ProcessSessionStore(process_session_store_root(owner, owner))
+    store.root.mkdir(parents=True)
+    tui = ProcessAccessScope("local/main", "session-a", str(owner))
+    feishu = ProcessAccessScope("feishu:member-a", "chat-a", str(owner))
+    expected = {tui: {}, feishu: {}}
+    for index in range(1152):
+        scope = tui if index % 2 == 0 else feishu
+        session_id = f"bg-legacy-{index:04d}"
+        changes = {"revision": 1, "access_scope": asdict(scope),
+                   "execution_scope": {**asdict(SCOPE), "owner_home": str(owner), "thread_id": scope.conversation_id}}
+        if index == 0:
+            changes.update(status="exited", finished_at=3.0, exit_code=0)
+        record = _running(session_id, **changes)
+        store.record_path(session_id).write_text(json.dumps(record), encoding="utf-8")
+        (store.root / f"{session_id}.json.lock").touch()
+        expected[scope][session_id] = record
+    (store.root / ".legacy-metadata").mkdir()
+    return owner, store, tui, feishu, expected
+
+
+def _legacy_list_maintenance_request(owner):
+    return StorageLaneRequest(
+        "process_sessions", SimpleNamespace(owner_home_dir=owner), time.time(), {"phase": "root_locks"},
+        StorageLaneBudget(256, None, None), False, False, None, None,
+    )
+
+
+def test_large_legacy_list_projection_converges_through_maintenance_with_live_changes(tmp_path, monkeypatch):
+    owner, store, tui, feishu, expected = _large_legacy_process_directory(tmp_path)
+    initial = store.list_page(tui, limit=64)
+    assert not initial.records and initial.load_errors
+    request = _legacy_list_maintenance_request(owner)
+    page_ready, writer_finished = threading.Event(), threading.Event()
+    directory_page = store_module.directory_page
+
+    def paused_page(*args, **kwargs):
+        page = directory_page(*args, **kwargs)
+        if not page_ready.is_set():
+            page_ready.set()
+            assert writer_finished.wait(5), "等待并发写入超时"
+        return page
+
+    def change_records():
+        added = store.write(_running(
+            "bg-live-new", access_scope=asdict(tui),
+            execution_scope={**asdict(SCOPE), "owner_home": str(owner), "thread_id": tui.conversation_id},
+        ))
+        updated = store.write({**store.load("bg-legacy-0001").record, "stop_requested": True})
+        with store.transaction() as transaction:
+            assert transaction.archive_session(transaction.load("bg-legacy-0000"))
+        return added, updated
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as workers:
+        patch.setattr(store_module, "directory_page", paused_page)
+        maintenance = workers.submit(maintain_process_sessions_lane, request)
+        try:
+            assert page_ready.wait(5), "后台维护未读取目录页"
+            assert not store.list_projection_current()
+            added, updated = workers.submit(change_records).result(timeout=3)
+        finally:
+            writer_finished.set()
+        assert not maintenance.result(timeout=5)["errors"]
+    expected[tui][added["session_id"]] = added
+    expected[feishu][updated["session_id"]] = updated
+    del expected[tui]["bg-legacy-0000"]
+    assert store.list_page(feishu, limit=64).load_errors
+
+    # 每个分片用新解释器继续后台维护，确保游标只能从磁盘恢复。
+    script = """
+import os
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from agent_py_agent.agent.tooling.process_session_retention import maintain_process_sessions_lane
+from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore, process_session_store_root
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+owner = Path(sys.argv[1])
+store = ProcessSessionStore(process_session_store_root(owner, owner))
+request = StorageLaneRequest(
+    "process_sessions", SimpleNamespace(owner_home_dir=owner), time.time(), {"phase": "root_locks"},
+    StorageLaneBudget(256, None, None), False, False, None, None,
+)
+result = maintain_process_sessions_lane(request)
+assert not result["errors"], result
+if not store.list_projection_current():
+    remaining = int(sys.argv[2]) - 1
+    assert remaining > 0, "large legacy process list did not converge across maintenance slices"
+    os.execv(sys.executable, [sys.executable, "-c", sys.argv[3], str(owner), str(remaining), sys.argv[3]])
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(owner), "32", script], capture_output=True, text=True, timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert store.list_projection_current()
+
+    for scope, expected_records in expected.items():
+        cursor, actual = "", {}
+        for _ in range(12):
+            page = store.list_page(scope, limit=64, cursor=cursor)
+            assert not page.load_errors
+            for record in page.records:
+                session_id = record["session_id"]
+                assert session_id not in actual
+                actual[session_id] = record
+            cursor = page.next_cursor
+            if not cursor:
+                break
+        assert not cursor
+        assert set(actual) == set(expected_records)
+        for session_id, record in actual.items():
+            original = expected_records[session_id]
+            assert record["access_scope"] == asdict(scope)
+            assert record["revision"] == original["revision"]
+            assert record["stop_requested"] == original["stop_requested"]
+
+
+def test_large_legacy_list_rebuild_recovers_writer_exit_before_index_commit(tmp_path):
+    owner, store, _, feishu, _ = _large_legacy_process_directory(tmp_path)
+    first = maintain_process_sessions_lane(_legacy_list_maintenance_request(owner))
+    assert not first["errors"] and first["items"] > 0
+    assert not store.list_projection_current()
+
+    script = """
+import os
+import sys
+from pathlib import Path
+from agent_py_agent.agent.tooling import process_session_store as module
+store = module.ProcessSessionStore(Path(sys.argv[1]))
+target = store.load("bg-legacy-0001").record
+open_sqlite = module.open_budgeted_sqlite
+candidate = module._process_list_build_path(store.root)
+def exit_before_projection_commit(path, *args, **kwargs):
+    if path == candidate:
+        os._exit(23)
+    return open_sqlite(path, *args, **kwargs)
+module.open_budgeted_sqlite = exit_before_projection_commit
+store.write({**target, "stop_requested": True})
+"""
+    child = subprocess.run([sys.executable, "-c", script, str(store.root)], capture_output=True, text=True, timeout=10)
+    assert child.returncode == 23, child.stderr
+    committed = store.load("bg-legacy-0001").record
+    assert committed["revision"] == 2 and committed["stop_requested"]
+    partial = store.list_page(feishu, limit=64)
+    assert not partial.records and partial.load_errors
+
+    for _ in range(32):
+        result = maintain_process_sessions_lane(_legacy_list_maintenance_request(owner))
+        assert not result["errors"], result
+        if store.list_projection_current():
+            break
+    assert store.list_projection_current()
+    page = store.list_page(feishu, limit=64)
+    assert not page.load_errors
+    assert [record for record in page.records if record["session_id"] == committed["session_id"]] == [committed]
+
+
+def test_ownerless_legacy_list_keeps_first_write_pagination(tmp_path):
+    workspace = tmp_path.resolve()
+    store = ProcessSessionStore(process_session_store_root(workspace))
+    assert store.root == workspace / ".background_jobs" / "process_sessions"
+    store.root.mkdir(parents=True)
+    scope = ProcessAccessScope("local/main", "session-a")
+    legacy_ids = [f"bg-legacy-{index:04d}" for index in range(128)]
+    for session_id in reversed(legacy_ids):
+        record = _running(session_id, schema=LEGACY_PROCESS_SESSION_SCHEMA, access_scope=asdict(scope))
+        record.pop("execution_scope")
+        store.record_path(session_id).write_text(json.dumps(record), encoding="utf-8")
+
+    added = store.write(_running(
+        "bg-live-new", access_scope=asdict(scope),
+        execution_scope={**asdict(SCOPE), "owner_home": "", "thread_id": scope.conversation_id},
+    ))
+    assert store.list_projection_current()
+    first = store.list_page(scope, limit=64)
+    assert not first.load_errors and first.next_cursor
+    second = store.list_page(scope, limit=64, cursor=first.next_cursor)
+    assert not second.load_errors and second.next_cursor
+    last = store.list_page(scope, limit=64, cursor=second.next_cursor)
+    assert not last.load_errors and not last.next_cursor
+    assert [row["session_id"] for row in first.records + second.records] == legacy_ids
+    assert last.records == [added]
 
 
 def test_explicit_preparation_cleanup_includes_terminal_but_stays_in_exact_scope(tmp_path):
