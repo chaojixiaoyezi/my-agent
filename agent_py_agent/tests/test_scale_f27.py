@@ -446,3 +446,37 @@ def test_pending_learning_sql_budget_includes_pagination_probe(tmp_path, monkeyp
     else:
         pytest.fail("bounded learning traversal did not finish")
     assert set(seen) == expected
+
+
+def test_populated_legacy_pending_references_use_resumable_primary_key_cleanup(tmp_path):
+    import time
+
+    root = tmp_path / "conversations"
+    tasks = ConversationStore(root).session_tasks
+    task = SessionTask("zz-keep", "a", "b", "method", status="done",
+                       metadata={"task_learning_enqueue": {"status": "pending"}})
+    tasks._path(task.task_id).write_text(json.dumps(task.to_dict()))
+    assert [row.task_id for row in tasks.pending_learning_page()["items"]] == [task.task_id]
+    pending = tasks._learning_index()
+    with pending._connection() as conn:
+        conn.execute("DROP INDEX task_references_generation")
+        conn.executemany("INSERT INTO task_references VALUES (?, ?, ?)",
+                         [(f"old-{n:03}.json", "old", 0) for n in range(40)])
+        pending._put_meta(conn, "reference_probe_after", "old-999.json")
+
+    after = ""
+    for remaining in (24, 8, 0):
+        tasks = ConversationStore(root).session_tasks
+        page = tasks.pending_learning_page(deadline=time.monotonic() + 1)
+        assert [row.task_id for row in page["items"]] == [task.task_id]
+        index = tasks._learning_index()
+        with index._read_connection() as conn:
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_references_generation'").fetchone() is None
+            assert conn.execute("SELECT COUNT(*) FROM task_references WHERE generation=0").fetchone()[0] == remaining
+            cursor = index._meta(conn, "reference_cleanup_after")
+            assert cursor > after
+            after = cursor
+        if remaining:
+            # 保留常规身份探测位置，只观察旧代清理的独立续点。
+            with index._connection() as conn:
+                index._put_meta(conn, "reference_probe_after", "old-999.json")

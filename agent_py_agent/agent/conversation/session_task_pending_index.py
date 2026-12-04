@@ -64,9 +64,10 @@ class SessionTaskPendingIndex(SessionListIndex):
             self._put_meta(conn, "reference_probe_after", "")
 
     def _install_subclass_schema(self, conn) -> None:
-        conn.execute("CREATE TABLE IF NOT EXISTS task_references "
-                     "(path TEXT PRIMARY KEY, stamp TEXT, generation INTEGER)")
-        conn.execute("CREATE INDEX IF NOT EXISTS task_references_generation ON task_references(generation,path)")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_references'").fetchone() is None:
+            conn.execute("CREATE TABLE task_references (path TEXT PRIMARY KEY, stamp TEXT, generation INTEGER)")
+            # 空表可以建索引。存量引用沿原路径主键分片，避免首次打开同步扫旧表。
+            conn.execute("CREATE INDEX task_references_generation ON task_references(generation,path)")
         self._migrate_references_schema(conn)
 
     def _ensure_projection_state(self, conn) -> None:
@@ -89,11 +90,38 @@ class SessionTaskPendingIndex(SessionListIndex):
         if complete and (budget is None or not budget.exhausted()):
             generation = int(self._meta(conn, "generation", "0"))
             limit = 16 if budget is None else max(1, min(16, budget.max_entries - budget.entries))
-            conn.execute(
-                "DELETE FROM task_references WHERE path IN (SELECT path FROM task_references "
-                "WHERE generation<? ORDER BY generation,path LIMIT ?)", (generation, limit),
-            )
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                            "AND name='task_references_generation'").fetchone() is not None:
+                conn.execute(
+                    "DELETE FROM task_references WHERE path IN (SELECT path FROM task_references "
+                    "WHERE generation<? ORDER BY generation,path LIMIT ?)", (generation, limit),
+                )
+            else:
+                self._cleanup_legacy_references(conn, generation, limit=limit, budget=budget)
         return complete
+
+    def _cleanup_legacy_references(self, conn, generation, *, limit, budget):
+        """旧库按现有路径主键检查一页，清理位置随同一事务持久化。"""
+        if self._meta(conn, "reference_cleanup_complete") == str(generation):
+            return
+        after = ""
+        if self._meta(conn, "reference_cleanup_generation") == str(generation):
+            after = self._meta(conn, "reference_cleanup_after")
+        rows = conn.execute("SELECT path,generation FROM task_references WHERE path>? ORDER BY path LIMIT ?",
+                            (after, limit)).fetchall()
+        for row in rows:
+            if budget is not None and budget.exhausted():
+                break
+            if row["generation"] is not None and row["generation"] < generation:
+                conn.execute("DELETE FROM task_references WHERE path=?", (row["path"],))
+            after = row["path"]
+            if budget is not None:
+                budget.charge(entries=1)
+        else:
+            if len(rows) < limit:
+                self._put_meta(conn, "reference_cleanup_complete", generation)
+        self._put_meta(conn, "reference_cleanup_generation", generation)
+        self._put_meta(conn, "reference_cleanup_after", after)
 
     # LLM: 非 owed 文件也可能被旧写者原位改成 owed；每页只探测两个定位，变化才读 canonical。
     # 函数用途: 用持久化 keyset 游标跨实例轮询全量引用，保留原候选分页与 revision 语义。
