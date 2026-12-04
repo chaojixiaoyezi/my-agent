@@ -46,6 +46,7 @@ from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_b
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
 from .io import (
+    _transient_read_failure,
     locked_file_transition,
     release_moved_lock_sidecar,
     retire_gateway_turn_transition,
@@ -1366,7 +1367,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
 
 def _cohort_replay_transient(exc):
     code = getattr(exc, "sqlite_errorcode", None)
-    return isinstance(exc, (BlockingIOError, TimeoutError)) or (
+    return isinstance(exc, TimeoutError) or _transient_read_failure(exc) or (
         type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
     )
 
@@ -1540,7 +1541,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                                            allow_unlink=allow_unlink, unlink_scope=unlink_scope,
                                                            deadline=deadline, result=result, replay=replay)
                 except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError) as exc:
-                    if isinstance(exc, (BlockingIOError, TimeoutError)):
+                    if _cohort_replay_transient(exc):
                         if time.monotonic() >= deadline:
                             return False
                     else:

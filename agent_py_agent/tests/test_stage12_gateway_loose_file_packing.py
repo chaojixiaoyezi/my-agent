@@ -594,11 +594,12 @@ def test_native_terminal_segment_cohort_retirement_at_366_days(paths):
         assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == original
 
 
-@pytest.mark.parametrize("failure", ("packed_frame", "legacy_frame", "busy_read"))
+@pytest.mark.parametrize("failure", ("packed_frame", "legacy_frame", "busy_read", "wrapped_busy_read"))
 def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, failure, monkeypatch):
     from agent_py_agent.agent.gateway_parts import owner_retention
     from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
     from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
     def inspect(sql, args=()):
@@ -676,6 +677,10 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
 
                 def busy_on_one_request(paths, row, relpath, **kwargs):
                     if relpath == relative[bad]:
+                        if failure == "wrapped_busy_read":
+                            raise ProjectionReadUnavailableError(
+                                "故障注入：仅该请求的投影读取超时", reason="projection_read_deadline", retryable=True,
+                            )
                         raise BlockingIOError("故障注入：仅该请求的段帧暂时不可读")
                     return read_row(paths, row, relpath, **kwargs)
 
@@ -689,7 +694,7 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
             assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[good], deadline=None) == original[good]
             assert hot[bad].read_bytes() == original[bad]
             assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) == (1,)
-            if failure == "busy_read":
+            if failure in ("busy_read", "wrapped_busy_read"):
                 assert partial["errors"] == []
                 assert state["replay_pending"] == {bad: {relative[bad]: 2 * len(original[bad]) + 512}}
             else:
