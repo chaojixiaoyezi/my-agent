@@ -97,7 +97,7 @@ _VALID_MAINT_STATES = frozenset({"trial", "active", "cooled", "archived", "disab
 _VALID_MAINT_QUALITIES = frozenset({"trial", "established", "unreliable"})
 _VALID_USAGE_COVERAGES = frozenset({"exact", "lower_bound", "unknown"})
 _VALID_OWNERSHIPS = frozenset({"machine", "user_modified", "owner_layout", "unknown"})
-_VALID_OP_KINDS = frozenset({"archive", "restore", "displace_publish", "displace_restore", "evict", "remove", "rollback", "publish"})
+_VALID_OP_KINDS = frozenset({"archive", "restore", "displace_publish", "displace_restore", "evict", "remove", "rollback"})
 _VALID_OP_PHASES = frozenset({"prepared", "moved", "committed", "cleanup"})
 _VALID_CURSOR_PHASES = frozenset({"recover", "usage", "ownership", "lifecycle", "versions", "receipts", "done"})
 _STABLE_VERSION_KEYS = frozenset({"version", "revision", "sha256", "established_at"})
@@ -121,10 +121,6 @@ _LIFECYCLE_OP_KEYS = frozenset({
     "event_id",
     "created_at",
     "reason_code",
-    "publish_record",
-    "publish_assets",
-    "publish_old_binding",
-    "publish_new_binding",
 })
 _LIFECYCLE_OP_REQUIRED = frozenset({
     "operation_id",
@@ -138,6 +134,13 @@ _LIFECYCLE_OP_REQUIRED = frozenset({
     "versions_rel",
     "created_at",
 })
+
+
+_PUBLISH_INTENT_FILENAME = "publish_intent.json"
+_PUBLISH_INTENT_REQUIRED = _LIFECYCLE_OP_REQUIRED | {
+    "candidate_revision", "candidate_sha256", "reason_code", "publish_record",
+    "publish_assets", "publish_old_binding", "publish_new_binding",
+}
 
 
 # LLM: code 是唯一机器判断字段；登记表损坏时 fail closed，调用方不能把它当成空登记表继续写。
@@ -362,6 +365,7 @@ class SkillLearningStore:
         self.overflow_requests_dir = self.directory / "requests_overflow"
         self.archived_dir = self.directory / "archived"
         self.registry_path = self.directory / "registry.json"
+        self.publish_intent_path = self.directory / _PUBLISH_INTENT_FILENAME
         self.ledger_path = self.directory / "ledger.jsonl"
         self.versions_dir = self.directory / "versions"
         self.removed_dir = self.directory / "removed"
@@ -772,7 +776,8 @@ class SkillLearningStore:
     # LLM: 只在原state/配额事务内写固定目录；新记录先原子落盘，不改变请求正文协议或确认权限。
     # 函数用途: 安全写入一条热请求或重试记录。
     def _write_request_locked(self, folder: str, name: str, request: dict[str, object]) -> None:
-        text = json.dumps(request, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        frozen_no_merge = request.get("stage") == "draft" and request.get("merge_target") == {"candidates": []}
+        text = json.dumps(request, ensure_ascii=False, indent=None if frozen_no_merge else 2, sort_keys=True) + "\n"
         self.check_write(self.directory / folder / name, text)
         write_text_atomic_beneath(self.directory, (folder, name), text)
 
@@ -952,7 +957,16 @@ class SkillLearningStore:
         try:
             if report.load_error is not None:
                 raise ValueError("unreadable registry")
-            registry = _registry_from(report.payload)
+            payload = report.payload
+            legacy_intent = payload.get("pending_operation")
+            if isinstance(legacy_intent, dict) and legacy_intent.get("kind") == "publish":
+                _validate_publish_intent(legacy_intent)
+                payload = {**payload, "pending_operation": None}
+                registry = _registry_from(payload)
+                if self._quota_admission.get() is not None:
+                    self._migrate_publish_intent_locked(payload, legacy_intent, registry)
+            else:
+                registry = _registry_from(payload)
             # 旧登记没有高水位：只从受管版本目录已有版本文件名恢复编号，不跟随链接、不重用回滚前编号。
             records = report.payload.get("skills", {})
             migrated: dict[str, LearnedSkill] = {}
@@ -973,11 +987,89 @@ class SkillLearningStore:
         payload = registry.to_record()
         text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         self.check_write(self.registry_path, text)
-        if (registry.pending_operation or {}).get("kind") == "publish":
-            # 崩溃前要先持久化意图，再触碰正式正文。
+        if self.has_publish_intent():
+            # 登记必须先刷盘，成功后才能删除耐久的发布意图。
             write_text_atomic_beneath(self.directory, ("registry.json",), text)
         else:
             write_json_file_atomic_unlocked(self.registry_path, payload)
+
+    def has_publish_intent(self) -> bool:
+        return self.publish_intent_path.exists() or self.publish_intent_path.is_symlink()
+
+    def load_publish_intent(self) -> dict | None:
+        try:
+            text = read_text_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,))
+            if text is None:
+                return None
+            intent = json.loads(text)
+            _validate_publish_intent(intent)
+            return intent
+        except (OSError, TypeError, ValueError) as exc:
+            raise SkillLearningStoreError(
+                CODE_EVIDENCE_INCOMPLETE, "发布意图无法读取或校验，请保留原文件并核对发布现场。",
+                detail={"effect_outcome": "unknown"},
+            ) from exc
+
+    def save_publish_intent(self, intent: dict) -> None:
+        _validate_publish_intent(intent)
+        text = json.dumps(intent, ensure_ascii=False, sort_keys=True) + "\n"
+        self.check_write(self.publish_intent_path, text)
+        write_text_atomic_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,), text)
+
+    def clear_publish_intent(self) -> None:
+        admission = self._quota_admission.get()
+        if admission is None:
+            raise RuntimeError("清理发布意图缺少原配额事务")
+        admission.check([OwnerQuotaChange(self.publish_intent_path, None)])
+        unlink_file_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,))
+
+    def _migrate_publish_intent_locked(self, registry_payload, intent, registry) -> None:
+        record = registry.skills.get(intent["skill_name"])
+        if (intent["reason_code"] == "update" and "expected_record_digest" not in intent
+                and record is not None and record.revision == intent["expected_revision"]
+                and record.sha256 == intent["expected_sha256"]):
+            intent = {**intent, "expected_record_digest": publication_record_digest(record)}
+        current = self.load_publish_intent()
+        if current is not None and current != intent:
+            raise SkillLearningStoreError(
+                CODE_EVIDENCE_INCOMPLETE, "两份发布意图不一致，请保留现场并核对原操作。",
+                detail={"effect_outcome": "unknown"},
+            )
+        self._migrate_legacy_publish_request_locked(intent["operation_id"])
+        registry_text = json.dumps(registry_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        changes = [OwnerQuotaChange(self.registry_path, len(registry_text.encode("utf-8")))]
+        if current is None:
+            intent_text = json.dumps(intent, ensure_ascii=False, sort_keys=True) + "\n"
+            changes.append(OwnerQuotaChange(self.publish_intent_path, len(intent_text.encode("utf-8"))))
+        self._quota_admission.get().check(changes)
+        # 先持久化意图。若在两次替换间中断，下次只移除登记表中多余的副本。
+        if current is None:
+            write_text_atomic_beneath(self.directory, (_PUBLISH_INTENT_FILENAME,), intent_text)
+        write_text_atomic_beneath(self.directory, ("registry.json",), registry_text)
+
+    def _migrate_legacy_publish_request_locked(self, operation_id: str) -> None:
+        # 只在迁出旧发布意图时扫现有两级有界队列。
+        paths = [
+            *self._request_paths("requests")[:MAX_PENDING_REQUESTS],
+            *self.overflow_requests()[:MAX_OVERFLOW_REQUESTS],
+        ]
+        for path in paths:
+            request = self.inspect_request(path, follow_transfer=False).request
+            if (request is None or request["stage"] != "publish_ready"
+                    or learning_attempt_token(request) != operation_id):
+                continue
+            folder, name = self._request_parts(path)
+            other = "requests_overflow" if folder == "requests" else "requests"
+            duplicate = read_text_beneath(self.directory, (other, name))
+            if duplicate is not None:
+                if duplicate != read_text_beneath(self.directory, (folder, name)):
+                    continue
+                # 先清理经字节核验的重复副本，崩溃时仍有一份完整请求与原登记意图。
+                self._quota_admission.get().check([OwnerQuotaChange(self.directory / other / name, None)])
+                unlink_file_beneath(self.directory, (other, name))
+            migrated = {**request, "stage": "draft", "merge_target": {"candidates": []}}
+            self._write_request_locked(folder, name, migrated)
+            return
 
     # LLM: 原state锁内发请求前扣额度，失败也计数；UTC快照和30天历史同步，拒绝额度不产生新计数。
     # 函数用途: 尝试占用今天的一次总结调用额度，返回是否成功。
@@ -1062,7 +1154,7 @@ class SkillLearningStore:
         *,
         include_archived: bool = False,
     ) -> dict[str, LearnedSkill]:
-        pending = registry.pending_operation
+        pending = registry.pending_operation or self.load_publish_intent()
         if pending is not None and pending.get("phase") in {"prepared", "moved", "discarding"}:
             raise SkillLearningStoreError(
                 CODE_EVIDENCE_INCOMPLETE,
@@ -1217,6 +1309,11 @@ class SkillLearningStore:
     ) -> tuple[SkillLearningRegistry, dict[str, object]]:
         op = registry.pending_operation
         if op is None:
+            intent = self.load_publish_intent()
+            if intent is not None:
+                from .skill_learning_publish import _recover_publication_locked
+
+                return _recover_publication_locked(self, registry, intent)
             return registry, {
                 "status": "idle",
                 "resumed": False,
@@ -1274,10 +1371,6 @@ class SkillLearningStore:
             )
         if kind == "rollback":
             return self._recover_rollback_locked(registry, op, ts=ts)
-        if kind == "publish":
-            from .skill_learning_publish import _recover_publication_locked
-
-            return _recover_publication_locked(self, registry, op)
         raise SkillLearningStoreError(
             CODE_REGISTRY_CORRUPT,
             f"unsupported pending operation kind {kind}",
@@ -1295,7 +1388,7 @@ class SkillLearningStore:
         publish_operation_id: str = "",
     ) -> SkillLearningRegistry:
         current = registry
-        while current.pending_operation is not None:
+        while current.pending_operation is not None or self.has_publish_intent():
             current, outcome = self._recover_lifecycle_locked(current, now=now, maintenance_mode=maintenance_mode)
             if (outcome.get("kind") == "publish" and outcome.get("handoff") and publish_operation_id
                     and outcome.get("operation_id") == publish_operation_id):
@@ -1305,8 +1398,8 @@ class SkillLearningStore:
             if outcome.get("remaining") and outcome.get("actions", 0) == 0:
                 raise SkillLearningStoreError(
                     CODE_EVIDENCE_INCOMPLETE,
-                    f"pending lifecycle operation {current.pending_operation.get('operation_id')} blocked",
-                    detail={"operation_id": current.pending_operation.get("operation_id")},
+                    f"pending lifecycle operation {outcome.get('operation_id')} blocked",
+                    detail={"operation_id": outcome.get("operation_id")},
                 )
         return current
 
@@ -3137,7 +3230,28 @@ def _prepared_lifecycle_operation(
     }
 
 
-def _validate_publish_operation(raw: dict) -> None:
+def publication_record_digest(record: LearnedSkill) -> str:
+    payload = record.to_record()
+    # 固定与撤销固定不改变发布正文，可随升级后的登记一并保留。
+    payload["maintenance"].pop("pinned", None)
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _validate_publish_intent(raw: object) -> None:
+    if (not isinstance(raw, dict)
+            or not (_PUBLISH_INTENT_REQUIRED <= raw.keys() <= _PUBLISH_INTENT_REQUIRED | {"expected_record_digest"})
+            or raw["kind"] != "publish"
+            or not all(isinstance(raw[key], str) and raw[key]
+                       for key in ("operation_id", "skill_name", "source_rel", "target_rel", "versions_rel"))
+            or not _is_nonneg_num(raw["created_at"])
+            or not _is_nonneg_int(raw["candidate_revision"])
+            or not _is_nonneg_int(raw["expected_revision"])
+            or not isinstance(raw["expected_sha256"], str)
+            or ("expected_record_digest" in raw and (
+                not isinstance(raw["expected_record_digest"], str)
+                or not _SHA256_RE.fullmatch(raw["expected_record_digest"])
+            ))):
+        raise ValueError("invalid publication intent")
     record = LearnedSkill.from_record(raw.get("publish_record"))
     creating = raw.get("reason_code") == "create"
     if (raw.get("reason_code") not in {"create", "update"}
@@ -3147,7 +3261,9 @@ def _validate_publish_operation(raw: dict) -> None:
             or record.last_operation_id != raw["operation_id"]
             or (creating and (record.layout != "learned" or record.revision != 1
                              or raw["expected_sha256"] != "" or raw["expected_revision"] != 0))
-            or (not creating and record.revision != raw["expected_revision"] + 1)):
+            or (not creating and (raw["expected_revision"] < 1
+                                  or not _SHA256_RE.fullmatch(raw["expected_sha256"])
+                                  or record.revision != raw["expected_revision"] + 1))):
         raise ValueError("pending publication record does not match its operation")
     for field in ("publish_old_binding", "publish_new_binding"):
         binding = raw.get(field)
@@ -3162,7 +3278,7 @@ def _validate_publish_operation(raw: dict) -> None:
             or any(not isinstance(key, str) or not _SHA256_RE.fullmatch(key)
                    or not isinstance(row, dict) or row.get("identity_sha256") != key
                    or row.get("asset_id") != "owner:" + record.name or row.get("kind") != "skill"
-                   or row.get("sha256") != record.sha256
+                   or row.get("sha256") != record.sha256 or row.get("state") != "trial"
                    or not isinstance(row.get("provenance"), list)
                    or any(not isinstance(source, dict) for source in row["provenance"])
                    for key, row in assets.items())):
@@ -3184,13 +3300,11 @@ def _validate_lifecycle_operation(raw: object) -> dict[str, object] | None:
             raise ValueError(f"pending_operation.{key} must be a non-empty string")
     if not LEARNED_SKILL_NAME_RE.fullmatch(str(raw["skill_name"])):
         raise ValueError("pending_operation.skill_name invalid")
-    discarding_publish = raw["kind"] == "publish" and raw["phase"] == "discarding"
-    if raw["kind"] not in _VALID_OP_KINDS or (raw["phase"] not in _VALID_OP_PHASES and not discarding_publish):
+    if raw["kind"] not in _VALID_OP_KINDS or raw["phase"] not in _VALID_OP_PHASES:
         raise ValueError("pending_operation kind/phase invalid")
-    creating = raw["kind"] == "publish" and raw.get("reason_code") == "create"
-    if not _is_nonneg_int(raw["expected_revision"]) or raw["expected_revision"] < (0 if creating else 1):
+    if not _is_nonneg_int(raw["expected_revision"]) or int(raw["expected_revision"]) < 1:
         raise ValueError("pending_operation.expected_revision invalid")
-    if not isinstance(raw["expected_sha256"], str) or (not creating and not _SHA256_RE.fullmatch(raw["expected_sha256"])):
+    if not isinstance(raw["expected_sha256"], str) or not _SHA256_RE.fullmatch(raw["expected_sha256"]):
         raise ValueError("pending_operation.expected_sha256 invalid")
     if not _is_nonneg_num(raw["created_at"]):
         raise ValueError("pending_operation.created_at invalid")
@@ -3212,10 +3326,6 @@ def _validate_lifecycle_operation(raw: object) -> dict[str, object] | None:
         raw.get(key) for key in ("candidate_name", "candidate_revision", "candidate_sha256", "candidate_rel")
     ):
         raise ValueError("pending_operation displace_restore target evidence missing")
-    if raw["kind"] == "publish":
-        _validate_publish_operation(raw)
-    elif keys & {"publish_record", "publish_assets", "publish_old_binding", "publish_new_binding"}:
-        raise ValueError("publication evidence on unrelated lifecycle operation")
     return dict(raw)
 
 

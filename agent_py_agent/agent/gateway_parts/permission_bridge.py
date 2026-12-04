@@ -4,17 +4,33 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
+import os
 import random
+import re
+import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from ..common.bounded_walk import directory_page
 from ..common.json_io import (
+    decode_json_document,
     read_json_object_report,
     write_private_json_file_atomic_no_newline_unlocked,
 )
+from ..common.nofollow_fs import (
+    _read_snapshot_leaf,
+    _supports_dir_fd,
+    open_directory_beneath,
+    read_bytes_beneath,
+    read_tail_snapshot_beneath,
+)
+from ..common.opaque_id import is_opaque_id
 from ..contracts.tool_approval import (
     ToolApprovalDecision,
     ToolApprovalRequest,
@@ -22,8 +38,230 @@ from ..contracts.tool_approval import (
     approval_deadline,
     plugin_gate_required,
 )
-from .io import _mark_gateway_request_started, locked_file_transition
+from .io import (
+    _mark_gateway_request_started,
+    locked_file_transition,
+    try_existing_file_transition_at,
+    try_locked_file_transition,
+)
+from .paths import gateway_chunk_path_candidates
 from .request_event_hub import publish_request_wake, subscribe_request_wake
+
+# 每次触达各审批根目录允许推进的目录项数。
+_APPROVAL_SWEEP_MAX_ENTRIES = 16
+# 进程内同时保留的审批根目录续点数。
+_APPROVAL_SWEEP_MAX_CURSOR_COUNT = 8
+# 从旧审批事件日志末尾核对原请求截止点时的读取上限。
+_APPROVAL_LEGACY_CHUNK_TAIL_BYTES = 65536
+# 回收扫描读取单份审批回执时的字节上限。
+_APPROVAL_RECEIPT_BYTES = 4 * 1024 * 1024
+_APPROVAL_BUCKET = re.compile(r"[0-9a-f]{24}")
+_COMMAND_OWNER_BUCKET = re.compile(r"[0-9a-f]{64}")
+_APPROVAL_LEAF = re.compile(r"[0-9a-f]{24}\.json(?:\.lock)?")
+_SWEEP_LOCK = threading.Lock()
+_SWEEP_CURSORS: OrderedDict[Path, list[tuple[tuple[str, ...], dict]]] = OrderedDict()
+
+
+def _remove_empty_approval_directory(bucket: Path) -> None:
+    try:
+        bucket.rmdir()
+    except OSError:
+        # 同桶的新审批可以已创建其原转换锁；rmdir 只删除真正的空目录。
+        pass
+
+
+def _retire_windows_approval_lock(target: Path) -> None:
+    # CRT 的原锁句柄不共享删除，Windows 会拒绝删除任何持锁方或排队方打开的文件。
+    lock_path = target.with_suffix(".json.lock")
+    try:
+        info = lock_path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not os.path.lexists(target):
+            lock_path.unlink()
+    except OSError:
+        # 共享冲突留待后续维护片重试。
+        pass
+
+
+@contextmanager
+def _approval_transition(target: Path):
+    # 清理与创建撞在父目录 FD 打开之后时，只重试取锁，绝不重试临界区正文。
+    retire = False
+
+    def request_retirement() -> None:
+        nonlocal retire
+        retire = True
+
+    try:
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(locked_file_transition(target))
+            except FileNotFoundError:
+                locks.enter_context(locked_file_transition(target))
+            try:
+                yield request_retirement
+            finally:
+                if retire and os.name != "nt":
+                    # 原锁仍在手里。删除锁后不能再访问本叶的业务数据。
+                    try:
+                        target.with_suffix(".json.lock").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    finally:
+        if retire:
+            if os.name == "nt":
+                _retire_windows_approval_lock(target)
+            _remove_empty_approval_directory(target.parent)
+
+
+def _approval_sweep_descend(name: str, depth: int, *, command_root: bool) -> bool:
+    if not command_root:
+        return depth == 0 and _APPROVAL_BUCKET.fullmatch(name) is not None
+    if depth == 0:
+        return _COMMAND_OWNER_BUCKET.fullmatch(name) is not None
+    if depth == 1:
+        return is_opaque_id(name, kind="host_command_request")
+    if depth == 2:
+        return name == ".approvals"
+    return depth == 3 and _APPROVAL_BUCKET.fullmatch(name) is not None
+
+
+def _approval_sweep_page(root: Path, *, command_root: bool = False) -> list[Path]:
+    if not _SWEEP_LOCK.acquire(blocking=False):
+        return []
+    try:
+        stack = _SWEEP_CURSORS.pop(root, None) or [((), {})]
+        targets = []
+        for _ in range(_APPROVAL_SWEEP_MAX_ENTRIES):
+            if not stack:
+                break
+            parts, cursor = stack[-1]
+            try:
+                names, cursor, complete = directory_page(root, parts, cursor, 1, require_dir_fd=False)
+            except OSError:
+                stack.pop()
+                continue
+            if complete:
+                stack.pop()
+                if parts:
+                    _remove_empty_approval_directory(root.joinpath(*parts))
+                continue
+            stack[-1] = parts, cursor
+            for name in names:
+                if _approval_sweep_descend(name, len(parts), command_root=command_root):
+                    stack.append(((*parts, name), {}))
+                elif len(parts) == (4 if command_root else 1) and _APPROVAL_LEAF.fullmatch(name):
+                    targets.append(root.joinpath(*parts, name.removesuffix(".lock")))
+        if stack:
+            _SWEEP_CURSORS[root] = stack
+            if len(_SWEEP_CURSORS) > _APPROVAL_SWEEP_MAX_CURSOR_COUNT:
+                _SWEEP_CURSORS.popitem(last=False)
+        return list(dict.fromkeys(targets))
+    finally:
+        _SWEEP_LOCK.release()
+
+
+def _legacy_approval_deadline(target: Path, receipt: Mapping[str, object]) -> float | None:
+    request_id = receipt.get("request_id")
+    if not isinstance(request_id, str) or Path(request_id).name != request_id or "\\" in request_id:
+        return None
+    chunk = target.parent.parent.parent / f"{request_id}.chunks.jsonl"
+    for candidate in gateway_chunk_path_candidates(chunk):
+        try:
+            snapshot = read_tail_snapshot_beneath(
+                candidate.parent, (candidate.name,), max_bytes=_APPROVAL_LEGACY_CHUNK_TAIL_BYTES,
+            )
+        except OSError:
+            continue
+        if snapshot is None:
+            continue
+        lines = snapshot.content.splitlines()
+        if snapshot.stat.st_size > len(snapshot.content):
+            lines = lines[1:]
+        for line in reversed(lines):
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict) or event.get("kind") != "permission_requested":
+                    continue
+                value = event.get("permission")
+                if not isinstance(value, dict) or "requested_at" not in value:
+                    continue
+                request = ToolApprovalRequest.from_mapping(value)
+                if (_verified_gateway_decision(request, receipt) is not None
+                        and gateway_permission_decision_path(chunk, request) == target):
+                    return approval_deadline(request)
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                continue
+    return None
+
+
+def _approval_receipt_can_retire(target: Path, raw: bytes | None, now: float) -> bool:
+    if raw is None:
+        return True
+    receipt = decode_json_document(raw)
+    if not isinstance(receipt, dict) or receipt.get("state") != "consumed":
+        return False
+    expires = receipt.get("expires_at")
+    if expires is None:
+        expires = _legacy_approval_deadline(target, receipt)
+    return type(expires) in (int, float) and math.isfinite(expires) and 0 < expires <= now
+
+
+def _sweep_portable_approval_receipt(target: Path, now: float) -> None:
+    bucket = target.parent
+    windows = os.name == "nt"
+    # Windows 上写者有可能在孤儿复查和删除之间完整写入并退出，留下无锁回执。
+    # 再次触达这种回执时在原路径创建转换锁，仍须在锁内重验记录。
+    with try_locked_file_transition(target, create=windows and os.path.lexists(target)) as acquired:
+        if not acquired:
+            return
+        raw = read_bytes_beneath(bucket.parent, (bucket.name, target.name), max_bytes=_APPROVAL_RECEIPT_BYTES)
+        if not _approval_receipt_can_retire(target, raw, now):
+            return
+        if raw is not None:
+            target.unlink()
+        if not windows:
+            target.with_suffix(".json.lock").unlink()
+    if windows:
+        _retire_windows_approval_lock(target)
+    _remove_empty_approval_directory(bucket)
+
+
+def _sweep_approval_receipt(target: Path, now: float) -> None:
+    if not _supports_dir_fd():
+        _sweep_portable_approval_receipt(target, now)
+        return
+    bucket = target.parent
+    descriptor = open_directory_beneath(bucket.parent, (bucket.name,), require_dir_fd=True)
+    try:
+        with try_existing_file_transition_at(descriptor, target) as acquired:
+            if not acquired:
+                return
+            raw = _read_snapshot_leaf(descriptor, target.name, _APPROVAL_RECEIPT_BYTES, allow_missing=True)
+            if not _approval_receipt_can_retire(target, raw, now):
+                return
+            if raw is not None:
+                os.unlink(target.name, dir_fd=descriptor)
+            # 原取锁方在 flock 后校验 inode。已排队的旧 FD 不会获得执行权。
+            os.unlink(target.name + ".lock", dir_fd=descriptor)
+    finally:
+        os.close(descriptor)
+    _remove_empty_approval_directory(bucket)
+
+
+def _sweep_gateway_approvals(target: Path) -> None:
+    now = time.time()
+    root = target.parent.parent
+    if root.parent.parent.parent.name == ".commands":
+        root = root.parent.parent.parent.parent / ".approvals"
+    candidates = _approval_sweep_page(root)
+    if root.parent.name == "processing":
+        candidates.extend(_approval_sweep_page(root.parent / ".commands", command_root=True))
+    for candidate in candidates:
+        try:
+            _sweep_approval_receipt(candidate, now)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            # 单一坏文件不阻断其它回执，也不影响正常审批。
+            continue
 
 
 def wake_approval_path(path: Path) -> None:
@@ -88,15 +326,18 @@ def write_gateway_permission_decision(
     decision = _approval_decision(decision_value)
     target = gateway_permission_decision_path(chunk_path, request)
     deadline = approval_deadline(request)
+    _sweep_gateway_approvals(target)
     if time.time() >= deadline and not target.exists():
         raise ValueError("gateway permission request expired")
-    with locked_file_transition(target):
+    with _approval_transition(target) as retire:
         if decision.permission_id != request.permission_id:
             raise ValueError("gateway permission decision id mismatch")
         report = read_json_object_report(target, context="gateway.permission.decision.read")
         if time.time() >= deadline:
             if report.payload and _verified_gateway_decision(request, report.payload) is not None:
                 target.unlink(missing_ok=True)
+            if not target.exists():
+                retire()
             raise ValueError("gateway permission request expired")
         if report.load_error is not None:
             raise OSError("gateway permission decision receipt unreadable")
@@ -110,6 +351,10 @@ def write_gateway_permission_decision(
                 raise AgentControlError(
                     409, "APPROVAL_DECISION_CONFLICT",
                     "本次审批已有不同决定，本次选择未写入。请查看原审批结果。",
+                )
+            if report.payload.get("state") == "consumed" and "expires_at" not in report.payload:
+                write_private_json_file_atomic_no_newline_unlocked(
+                    target, {**report.payload, "expires_at": deadline}, durable=True,
                 )
             return target
         _mark_gateway_request_started()
@@ -138,14 +383,16 @@ def wait_for_gateway_permission_decision(
     mode_decision_provider = options.mode_decision_provider
     target = gateway_permission_decision_path(chunk_path, request)
     deadline = approval_deadline(request)
+    _sweep_gateway_approvals(target)
     with approval_wait_wake(cancellation_token, (target, chunk_path), request_scope=(chunk_path, request.request_id)) as wake:
         while True:
             wake.clear()
             stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)
             if stopped is not None:
                 if stopped.reason_code == "APPROVAL_TIMEOUT" and target.exists():
-                    with locked_file_transition(target):
+                    with _approval_transition(target) as retire:
                         target.unlink(missing_ok=True)
+                        retire()
                 return stopped
             if target.exists():
                 decision = _consume_gateway_decision(target, request, deadline, cancellation_token, consumer_closed)
@@ -166,12 +413,13 @@ def _consume_gateway_decision(
     target: Path, request: ToolApprovalRequest, deadline: float, cancellation_token: object | None,
     consumer_closed: Callable[[], bool] | None, *, automatic: ToolApprovalDecision | None = None,
 ) -> ToolApprovalDecision | None:
-    with locked_file_transition(target):
+    with _approval_transition(target) as retire:
         report = read_json_object_report(target, context="gateway.permission.decision.read")
         stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)
         if stopped is not None:
             if stopped.reason_code == "APPROVAL_TIMEOUT":
                 target.unlink(missing_ok=True)
+                retire()
             return stopped
         if report.load_error is not None:
             return ToolApprovalDecision(request.permission_id, "unavailable")
@@ -182,11 +430,14 @@ def _consume_gateway_decision(
                 return ToolApprovalDecision(request.permission_id, "unavailable")
         else:
             if automatic is None:
+                retire()
                 return None
             decision = automatic
             receipt = _gateway_decision_receipt(request, decision)
         # 等待者只消费一次。自主决定也在原锁下与人工首决竞争。
-        write_private_json_file_atomic_no_newline_unlocked(target, {**receipt, "state": "consumed"}, durable=True)
+        write_private_json_file_atomic_no_newline_unlocked(
+            target, {**receipt, "state": "consumed", "expires_at": deadline}, durable=True,
+        )
         return decision
 
 

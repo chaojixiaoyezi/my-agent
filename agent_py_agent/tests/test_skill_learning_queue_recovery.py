@@ -14,7 +14,11 @@ from agent_py_agent.agent.capability.skill_learning_request import (
 from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaProjection
+from agent_py_agent.agent.user_space.owner_quota import (
+    OwnerQuotaAdmission,
+    OwnerQuotaExceeded,
+    OwnerQuotaProjection,
+)
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
@@ -258,7 +262,7 @@ def test_publication_quota_resumes_same_candidate_and_operation(learning_owner, 
 
     def limit_version(path, text):
         if path == version_path:
-            pending = store.load_registry().pending_operation
+            pending = store.load_publish_intent()
             quota_operations.append(pending["operation_id"])
             raise OwnerQuotaExceeded(OwnerQuotaProjection(30, 42, 32))
         return real_check(path, text)
@@ -270,7 +274,8 @@ def test_publication_quota_resumes_same_candidate_and_operation(learning_owner, 
         assert store.lesson_completion(request) is None
     saved = store.read_request(head)
     assert saved["attempt_id"] == original["attempt_id"]
-    assert saved["stage"] == "publish_ready" and saved["verified_draft_digest"]
+    assert saved["stage"] == "draft" and saved["merge_target"] == {"candidates": []}
+    assert saved["verified_draft_digest"] == skill_learning_store.learning_draft_digest(saved["draft"])
     assert saved.get("attempts", 0) == original.get("attempts", 0)
     assert store.enqueue(request) == "duplicate"
     assert len(store.events(limit=0)) == int(legacy_receipt)
@@ -287,3 +292,69 @@ def test_publication_quota_resumes_same_candidate_and_operation(learning_owner, 
     assert store.load_registry().skills[NAME].name == NAME
     assert store.lesson_completion(request)["event"] == "published"
     assert store.enqueue(request) == "consumed" and not store.has_requests()
+
+
+def test_full_quota_legacy_publication_compacts_queue_before_sidecar(learning_owner, monkeypatch):
+    backend = _FakeBackend(_output())
+    service = _service(learning_owner, backend)
+    store = service.store
+    request = _lesson(learning_owner)
+    assert store.enqueue(request) == "queued"
+    [head] = store.pending_requests()
+    version = store.versions_dir / NAME / "v1.md"
+    check_write = store.check_write
+
+    def deny_version(path, text):
+        if path == version:
+            raise OwnerQuotaExceeded(OwnerQuotaProjection(30, 42, 32))
+        return check_write(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "check_write", deny_version)
+        assert service.run_pending().status == "retry"
+
+    saved = store.read_request(head)
+    intent = store.load_publish_intent()
+    registry = store.load_registry().to_record()
+    legacy_request = json.dumps({**saved, "stage": "publish_ready", "merge_target": None}, indent=2).encode()
+    head.write_bytes(legacy_request)
+    duplicate = store.overflow_requests_dir / head.name
+    duplicate.parent.mkdir(exist_ok=True)
+    duplicate.write_bytes(legacy_request)
+    store.registry_path.write_text(json.dumps({**registry, "pending_operation": intent}, indent=2))
+    store.publish_intent_path.unlink()
+
+    def size(path):
+        return path.stat().st_size if path.exists() else 0
+
+    tracked = (head, duplicate, store.registry_path, store.publish_intent_path)
+    limit = sum(map(size, tracked))
+
+    def check_exact_capacity(_admission, changes):
+        used = sum(map(size, tracked))
+        growth = sum((change.final_size or 0) - size(change.path) for change in changes)
+        if growth > 0 and used + growth > limit:
+            raise OwnerQuotaExceeded(OwnerQuotaProjection(used, used + growth, limit))
+
+    real_write = skill_learning_store.write_text_atomic_beneath
+
+    def interrupt_registry(root, parts, text):
+        if parts == ("registry.json",):
+            raise KeyboardInterrupt
+        return real_write(root, parts, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OwnerQuotaAdmission, "check", check_exact_capacity)
+        with monkeypatch.context() as interruption:
+            interruption.setattr(skill_learning_store, "write_text_atomic_beneath", interrupt_registry)
+            with store.state_lock(), pytest.raises(KeyboardInterrupt):
+                store.load_registry()
+        assert not duplicate.exists()
+        assert len(head.read_bytes()) < len(legacy_request)
+        assert store.read_request(head) == saved
+        assert store.load_publish_intent() == intent
+        with store.state_lock():
+            assert store.load_registry().pending_operation is None
+    assert json.loads(store.registry_path.read_bytes()) == registry
+    assert service.run_pending().status == "published"
+    assert len(backend.prompts) == 1

@@ -39,6 +39,7 @@ from .skill_learning_store import (
     _prepared_lifecycle_operation,
     is_proven_stable_version,
     owner_layout_exempt,
+    publication_record_digest,
     replace_skill_file,
     skill_family_fingerprint,
     utc_now,
@@ -275,15 +276,12 @@ def _create_locked(
                              prepared=prepared, new_binding=binding)
 
     def begin_discard():
-        pending = store.load_registry()
-        op = pending.pending_operation
-        if op is None:
-            return
-        _mark_create_discard(store, pending, operation_id=record.last_operation_id)
+        if store.has_publish_intent():
+            _mark_create_discard(store, operation_id=record.last_operation_id)
 
     binding = _stage_check_and_move(store, publish, text, target,
                                     prepare=prepare, begin_discard=begin_discard)
-    _commit_publication(store, registry, next_registry, record, text, binding, target)
+    _commit_publication(store, next_registry, record, text, binding, target)
     return _event(EVENT_PUBLISHED, record, publish, CODE_REDACTED if redacted else "", binding=binding)
 
 
@@ -344,7 +342,7 @@ def _update_locked(store: SkillLearningStore, registry: SkillLearningRegistry,
         replace_skill_file(path, text, before_replace=prepare)
     except OSError as exc:
         raise SkillLearningGateError(CODE_INSTALL_FAILED, {"error": type(exc).__name__}) from exc
-    _commit_publication(store, registry, next_registry, record, text, new_binding, path.parent,
+    _commit_publication(store, next_registry, record, text, new_binding, path.parent,
                         previous=old_binding[0])
     return _event(EVENT_UPDATED, record, publish, CODE_REDACTED if redacted else "", binding=new_binding)
 
@@ -361,17 +359,25 @@ def _prepare_publication(store, registry, current, next_registry, record, target
         candidate_revision=record.revision,
         candidate_sha256=record.sha256,
         publish_record=record.to_record(),
-        publish_assets={key: value for key, value in next_registry.assets.items()
-                        if registry.assets.get(key) != value},
+        publish_assets={
+            key: {
+                **value,
+                "provenance": [source for source in value["provenance"]
+                               if source not in registry.assets.get(key, {}).get("provenance", ())],
+            }
+            for key, value in next_registry.assets.items() if registry.assets.get(key) != value
+        },
         publish_old_binding=[list(item) for item in old_binding] if old_binding else None,
         publish_new_binding=[list(item) for item in new_binding],
     )
     if current is None:
         op.update(expected_revision=0, expected_sha256="")
-    store.save_registry(replace(registry, pending_operation=op))
+    else:
+        op["expected_record_digest"] = publication_record_digest(current)
+    store.save_publish_intent(op)
 
 
-def _commit_publication(store, registry, next_registry, record, text, binding, target, *, previous=None):
+def _commit_publication(store, next_registry, record, text, binding, target, *, previous=None):
     try:
         with ExitStack() as rollback:
             if _read_skill_binding(store, record.name, record=record) != (text, *binding):
@@ -381,6 +387,7 @@ def _commit_publication(store, registry, next_registry, record, text, binding, t
                 raise SkillLearningGateError(CODE_USER_MODIFIED, {"skill_name": record.name})
             store.save_registry(next_registry)
             rollback.pop_all()
+        store.clear_publish_intent()
     except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
         # 正式正文已经安装，保留原意图供配额恢复后继续登记。
         raise
@@ -390,22 +397,20 @@ def _commit_publication(store, registry, next_registry, record, text, binding, t
             try:
                 if _read_skill_binding(store, record.name, record=record) == (text, *binding):
                     if previous is None:
-                        pending = store.load_registry()
-                        _mark_create_discard(store, pending, operation_id=record.last_operation_id)
+                        _mark_create_discard(store, operation_id=record.last_operation_id)
                         if not _rollback_created_skill(store, target, binding, record.sha256):
                             raise SkillLearningGateError(CODE_USER_MODIFIED, {"skill_name": record.name})
                     else:
                         def prepare_restore(_path, file_identity):
-                            pending = store.load_registry()
-                            op = pending.pending_operation
+                            op = store.load_publish_intent()
                             if (not op or op["operation_id"] != record.last_operation_id
                                     or _read_skill_binding(store, record.name, record=record) != (text, *binding)):
                                 raise SkillLearningGateError(CODE_USER_MODIFIED, {"skill_name": record.name})
                             restored = {**op, "publish_old_binding": [list(binding[0]), list(file_identity)]}
-                            store.save_registry(replace(pending, pending_operation=restored))
+                            store.save_publish_intent(restored)
 
                         replace_skill_file(target / "SKILL.md", previous, before_replace=prepare_restore)
-                    store.save_registry(registry)
+                    store.clear_publish_intent()
             except Exception as rollback_error:
                 exc.add_note("installed_skill_rollback_failed:" + type(rollback_error).__name__)
         if isinstance(exc, SkillLearningGateError) or not isinstance(exc, (OSError, SkillLearningStoreError)):
@@ -414,14 +419,14 @@ def _commit_publication(store, registry, next_registry, record, text, binding, t
                                      {"error": type(exc).__name__, "committed": committed}) from exc
 
 
-def _mark_create_discard(store, registry, *, operation_id):
-    op = registry.pending_operation
+def _mark_create_discard(store, *, operation_id):
+    op = store.load_publish_intent()
     if (not op or op["kind"] != "publish" or op["reason_code"] != "create"
             or op["operation_id"] != operation_id):
         raise SkillLearningGateError(CODE_USER_MODIFIED, {"operation_id": operation_id})
     if op["phase"] != "discarding":
         # 恢复再次中断时，目录缺失由已登记的清理解释。
-        store.save_registry(replace(registry, pending_operation={**op, "phase": "discarding"}))
+        store.save_publish_intent({**op, "phase": "discarding"})
 
 
 def _recover_publication_locked(store, registry, op):
@@ -440,32 +445,57 @@ def _recover_publication_locked(store, registry, op):
     }
 
     def finish(next_registry):
-        next_registry = replace(next_registry, pending_operation=None)
-        store.save_registry(next_registry)
+        if next_registry != registry:
+            store.save_registry(next_registry)
+        store.clear_publish_intent()
         return next_registry, outcome
 
-    def conflict(reason):
-        return store._handoff_corrupt_op_locked(registry, op, ownership="user_modified", reason=reason)
+    def conflict(reason, *, block_name=False):
+        original = registry
+        if block_name:
+            original = replace(registry, blocked_names=(*registry.blocked_names, name))
+        handed_off = store._handoff_corrupt_op_locked(original, op, ownership="user_modified", reason=reason)
+        store.clear_publish_intent()
+        return handed_off
 
-    if (op["target_rel"] != expected_target or op["versions_rel"] != f"versions/{name}"
-            or name in registry.blocked_names
+    if op["target_rel"] != expected_target or op["versions_rel"] != f"versions/{name}":
+        raise SkillLearningStoreError(CODE_EVIDENCE_INCOMPLETE, "发布意图的目标路径不匹配，请核对原文件。")
+
+    committed = (current is not None and current.last_operation_id == op["operation_id"]
+                 and current.revision == record.revision and current.sha256 == record.sha256)
+
+    expected_digest = op.get("expected_record_digest")
+    if not committed and (name in registry.blocked_names
+            or record.maintenance.get("task_family_fingerprint") in registry.blocked_task_families
             or (creating and current is not None)
             or (not creating and (current is None or current.layout != record.layout
                                   or current.revision != op["expected_revision"]
-                                  or current.sha256 != op["expected_sha256"]))):
-        raise SkillLearningGateError(CODE_USER_MODIFIED, {"skill_name": name, "phase": "recover_registry"})
+                                  or current.sha256 != op["expected_sha256"]
+                                  or current.maintenance.get("ownership") in {"user_modified", "unknown"}
+                                  or current.maintenance.get("state") in {"archived", "disabled"}
+                                  or (expected_digest and publication_record_digest(current) != expected_digest)))):
+        # 兼容版本可能已经变更登记，保留它的决定与磁盘正文。
+        _discard_prepared_publication(store, op, target)
+        outcome["handoff"] = "registry_changed"
+        return finish(registry)
+
+    if current is not None:
+        maintenance = dict(record.maintenance)
+        maintenance.pop("pinned", None)
+        if "pinned" in current.maintenance:
+            maintenance["pinned"] = current.maintenance["pinned"]
+        record = replace(record, maintenance=maintenance)
 
     try:
         text, dir_id, file_id = _read_skill_binding(store, name, record=record)
     except FileNotFoundError:
+        if committed:
+            return conflict("publish_committed_target_missing")
         if creating and not target.exists() and not target.is_symlink():
-            if _discard_prepared_publication(store, op, target, registry=registry):
+            if _discard_prepared_publication(store, op, target):
                 return finish(registry)
             # 正式目录和原暂存都不在时，无法证明从未安装过；保留删除选择。
-            return store._handoff_corrupt_op_locked(
-                replace(registry, blocked_names=(*registry.blocked_names, name)), op,
-                ownership="user_modified", reason="publish_create_target_and_stage_missing",
-            )
+            return conflict("publish_create_target_and_stage_missing", block_name=True)
         if creating and op["phase"] == "discarding":
             expected = tuple(tuple(item) for item in op["publish_new_binding"])
             if _rollback_created_skill(store, target, expected, record.sha256, allow_empty=True):
@@ -476,6 +506,10 @@ def _recover_publication_locked(store, registry, op):
 
     binding = [list(dir_id), list(file_id)]
     digest = skill_content_sha256(text)
+    if committed:
+        if digest != record.sha256 or binding != op["publish_new_binding"]:
+            return conflict("publish_committed_target_changed")
+        return finish(registry)
     if not creating and digest == op["expected_sha256"] and binding == op["publish_old_binding"]:
         return finish(registry) if _discard_prepared_publication(store, op, target) else conflict("publish_stage_changed")
     if digest != record.sha256 or binding != op["publish_new_binding"]:
@@ -497,11 +531,15 @@ def _recover_publication_locked(store, registry, op):
         for source in row["provenance"]:
             if source not in provenance:
                 provenance.append(source)
-        assets[key] = {**previous, **row, "provenance": provenance[-10:]}
+        assets[key] = {
+            **row, **previous,
+            "asset_id": row["asset_id"], "sha256": row["sha256"],
+            "state": row["state"], "provenance": provenance[-10:],
+        }
     return finish(replace(registry, skills={**registry.skills, name: record}, assets=assets))
 
 
-def _discard_prepared_publication(store, op, target, *, registry=None):
+def _discard_prepared_publication(store, op, target):
     from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
     from .asset_promotion import _StageFDStack
 
@@ -515,7 +553,7 @@ def _discard_prepared_publication(store, op, target, *, registry=None):
         expected = tuple(tuple(item) for item in op["publish_new_binding"])
 
         def begin_discard():
-            _mark_create_discard(store, registry, operation_id=op["operation_id"])
+            _mark_create_discard(store, operation_id=op["operation_id"])
 
         return _rollback_created_skill(
             store, prepared, expected, op["candidate_sha256"],
@@ -874,7 +912,7 @@ def _registered_capacity_available(registry: SkillLearningRegistry, limit: int) 
     """登记中的未知条目也计占位；有可证空位时无需核验或选择任何旧条目。"""
     if limit <= 0:
         return True
-    if registry.pending_operation is not None and registry.pending_operation.get('phase') in {'prepared', 'moved', 'discarding'}:
+    if registry.pending_operation is not None and registry.pending_operation.get('phase') in {'prepared', 'moved'}:
         return False
     return sum(record.maintenance.get('state') != 'archived'
                for record in registry.skills.values()) < limit

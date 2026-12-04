@@ -700,6 +700,8 @@ class SkillLearningService:
     def _registry_maintenance_due(self, live_settings: SkillLearningSettings) -> bool:
         from .skill_learning_maintenance import learning_reconcile_due, pending_third_strike_due
 
+        if self.store.has_publish_intent():
+            return True
         if not self.store.registry_path.is_file():
             return False
         try:
@@ -734,12 +736,16 @@ class SkillLearningService:
                         batch_count=live_settings.retention_scan_slice_entries,
                         interval_seconds=live_settings.maintenance_interval_seconds,
                     )
+                publication_pending = self.store.has_publish_intent()
+                if publication_pending and not self.store.has_requests():
+                    self.store.recover_lifecycle(maintenance_mode=live_settings.maintenance_mode)
+                    publication_pending = self.store.has_publish_intent()
                 has_surface = (
                     self.store.registry_path.is_file()
                     or self.store.learned_root.is_dir()
                     or (self.store.directory / "proposals").is_dir()
                 )
-                if has_surface and (
+                if has_surface and not publication_pending and (
                     not self.store.registry_path.is_file() or self._registry_maintenance_due(live_settings)
                 ):
                     from .skill_learning_maintenance import maintain_learning
@@ -792,7 +798,7 @@ class SkillLearningService:
             return SkillLearningRunResult(EVENT_FAILED, exc.code, reason=type(exc).__name__, effect_outcome="unknown")
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
             try:
-                operation = self.store.load_registry().pending_operation or {}
+                operation = self.store.load_publish_intent() or {}
             except SkillLearningStoreError:
                 operation = {}
             if operation.get("kind") == "publish":
@@ -846,6 +852,12 @@ class SkillLearningService:
                 deferred = result
         else:
             return deferred or SkillLearningRunResult(STATUS_BUSY)
+        if request["stage"] == "publish_ready":
+            # 旧 Wave I 队列在读取时已核对草稿及摘要；改写保留原尝试与来源。
+            migrated = {**request, "stage": "draft", "merge_target": {"candidates": []}}
+            if not self.store.rewrite_request(path, migrated, expected=request):
+                return SkillLearningRunResult(STATUS_BUSY, request_key=request["request_key"])
+            request = migrated
         from .skill_proposals import CODE_SOURCE_UNREADABLE
 
         if request.get("candidate_id") or request.get("source_candidate_id"):
@@ -1112,7 +1124,6 @@ class SkillLearningService:
         elif (
             decision.decision == DECISION_CREATE
             and request.get("requested_by") != "user"
-            and progress.get("stage") != "publish_ready"
             and (active_settings.merge_similarity_percent > 0 or progress.get("stage") == "merge_ready")
             and MAX_MERGE_RETRY_COUNT > 0
         ):
@@ -1146,8 +1157,9 @@ class SkillLearningService:
             )
         if decision.decision == DECISION_INEFFECTIVE:
             return self._record_ineffective_decision(decision, request, maintenance_mode=revalidated_settings.maintenance_mode)
-        if run_path is not None and progress.get("stage") == "draft":
-            self._save_continuation(run_path, progress, {"stage": "publish_ready"})
+        if run_path is not None and progress.get("stage") == "draft" and not progress.get("merge_target"):
+            # 两个版本都把已冻结的空候选清单视为无需再调用合并模型。
+            self._save_continuation(run_path, progress, {"merge_target": {"candidates": []}})
         source = 'user' if request.get('requested_by') == 'user' else 'auto'
         publish_request = {**request, 'requested_by': source} if run_path is not None else request
         if progress.get('attempt_id'):

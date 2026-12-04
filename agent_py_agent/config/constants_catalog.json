@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1987,
+  "count": 1991,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7434,6 +7434,38 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "终态回执单个不可变归档段允许累积的最大字节数。"
+    },
+    {
+      "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "从旧审批事件日志末尾核对原请求截止点时的读取上限。"
+    },
+    {
+      "name": "_APPROVAL_RECEIPT_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": "回收扫描读取单份审批回执时的字节上限。"
+    },
+    {
+      "name": "_APPROVAL_SWEEP_MAX_CURSOR_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "进程内同时保留的审批根目录续点数。"
+    },
+    {
+      "name": "_APPROVAL_SWEEP_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
+      "value": 16,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "每次触达各审批根目录允许推进的目录项数。"
     },
     {
       "name": "PORTAL_USERNAME_MAX_CHARS",

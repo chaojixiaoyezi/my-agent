@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,10 @@ from agent_py_agent.agent.capability.skill_learning_publish import (
     publish_learned_skill,
     render_learned_skill,
 )
-from agent_py_agent.agent.capability.skill_learning_store import SkillLearningStore
+from agent_py_agent.agent.capability.skill_learning_store import (
+    SkillLearningStore,
+    SkillLearningStoreError,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.tests.test_wave7_autonomous_learning_closure import decision
 
@@ -29,19 +33,28 @@ from agent_py_agent.tests.test_wave_i_skill_publish_recovery import _publication
 store = SkillLearningStore(sys.argv[1], sys.argv[2])
 save_version = store.save_version
 save_registry = store.save_registry
+save_intent = store.save_publish_intent
+
+def interrupt_intent(intent):
+    save_intent(intent)
+    if sys.argv[4] == "prepared_only":
+        os._exit(91)
 
 def interrupt_registry(registry):
     save_registry(registry)
-    if sys.argv[4] == "prepared_only" and registry.pending_operation is not None:
+    if sys.argv[4] == "after_registry":
         os._exit(91)
 
 def interrupt(*args):
-    if sys.argv[4] == "after_version":
+    if sys.argv[4] in {"after_version", "after_registry"}:
         save_version(*args)
+        if sys.argv[4] == "after_registry":
+            return
     os._exit(91)
 
 store.save_version = interrupt
 store.save_registry = interrupt_registry
+store.save_publish_intent = interrupt_intent
 publish_learned_skill(store, _publication(store, sys.argv[3]))
 """
 
@@ -86,7 +99,7 @@ def _publication(store, kind):
 @pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "learned-user")],
                          ids=["local-main", "feishu-scoped"])
 @pytest.mark.parametrize("kind", ["create", "update"])
-@pytest.mark.parametrize("interruption", ["prepared_only", "before_version", "after_version", "user_edit", "replaced_inode", "replaced_old_inode", "user_delete"])
+@pytest.mark.parametrize("interruption", ["prepared_only", "before_version", "after_version", "after_registry", "user_edit", "replaced_inode", "replaced_old_inode", "user_delete"])
 def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind, interruption):
     home = ensure_owner_home(tmp_path, owner).home_dir
     store = SkillLearningStore(home / "data" / "skill_learning", home / "skills")
@@ -103,11 +116,12 @@ def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind
     name = source.decision.name
     installed = reopened.skill_path(name)
     wanted = render_learned_skill(source.decision)
-    pending = reopened.load_registry().pending_operation
+    pending = reopened.load_publish_intent()
+    assert reopened.load_registry().pending_operation is None
     assert pending["operation_id"] == source.request["operation_id"]
     version = 1 if kind == "create" else 2
     assert pending["candidate_revision"] == version
-    assert reopened.read_version(name, version) == (wanted if interruption == "after_version" else None)
+    assert reopened.read_version(name, version) == (wanted if interruption in {"after_version", "after_registry"} else None)
 
     if interruption == "prepared_only":
         if kind == "create":
@@ -119,7 +133,7 @@ def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind
         recovered = reopened.recover_lifecycle()
         assert recovered["completed"] and recovered["kind"] == "publish"
         assert not prepared.exists()
-        assert reopened.load_registry().pending_operation is None
+        assert reopened.load_publish_intent() is None
         event = publish_learned_skill(reopened, source)
     elif interruption == "user_delete":
         assert installed.read_text() == wanted
@@ -156,17 +170,18 @@ def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind
             assert conflict.value.code == CODE_USER_MODIFIED
         assert installed.read_text() == user_text
         assert reopened.read_version(name, version) is None
-        assert reopened.load_registry().pending_operation is None
+        assert reopened.load_publish_intent() is None
         return
     else:
         assert installed.read_text() == wanted
-        if interruption == "after_version":
+        if interruption in {"after_version", "after_registry"}:
             recovered = reopened.recover_lifecycle()
             assert recovered["completed"] and recovered["kind"] == "publish"
         event = propose_or_promote_skill(reopened, source)
     assert (event.event, event.version) == ("published" if kind == "create" else "updated", version)
     registered = reopened.load_registry()
     assert registered.pending_operation is None
+    assert reopened.load_publish_intent() is None
     assert registered.skills[name].last_operation_id == source.request["operation_id"]
     assert registered.skills[name].sha256 == event.sha256
     assert reopened.read_version(name, version) == wanted
@@ -193,7 +208,7 @@ def test_restart_after_interrupted_create_discard_allows_original_retry(tmp_path
         capture_output=True, text=True, check=False, timeout=30,
     )
     assert discarded.returncode == 92, discarded.stderr
-    pending = store.load_registry().pending_operation
+    pending = store.load_publish_intent()
     assert pending["phase"] == "discarding"
     assert not (home / pending["source_rel"]).exists()
     assert not store.skill_path(source.decision.name).exists()
@@ -252,7 +267,7 @@ def test_create_install_failure_discards_under_the_same_durable_intent(tmp_path,
         with pytest.raises(SkillLearningGateError, match="INSTALL_FAILED"):
             publish_learned_skill(store, source)
 
-    pending = store.load_registry().pending_operation
+    pending = store.load_publish_intent()
     assert pending["operation_id"] == source.request["operation_id"]
     assert pending["phase"] == "discarding"
     assert not target.exists()
@@ -273,7 +288,7 @@ def test_create_discard_preserves_user_attachment_added_after_crash(tmp_path, ow
         capture_output=True, text=True, check=False, timeout=30,
     )
     assert interrupted.returncode == 92, interrupted.stderr
-    assert store.load_registry().pending_operation["phase"] == "discarding"
+    assert store.load_publish_intent()["phase"] == "discarding"
     installed = store.skill_path(source.decision.name)
     attachment = installed.with_name("notes.md")
     attachment.write_text("用户添加的说明。")
@@ -283,4 +298,49 @@ def test_create_discard_preserves_user_attachment_added_after_crash(tmp_path, ow
     assert attachment.read_text() == "用户添加的说明。"
     assert installed.read_text() == render_learned_skill(source.decision)
     assert store.load_registry().pending_operation is None
+    assert store.load_publish_intent() is None
     assert store.read_version(source.decision.name, 1) is None
+
+
+@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "learned-user")],
+                         ids=["local-main", "feishu-scoped"])
+def test_recovery_migrates_legacy_intent_and_keeps_pin_change(tmp_path, owner):
+    home = ensure_owner_home(tmp_path, owner).home_dir
+    store = SkillLearningStore(home / "data" / "skill_learning", home / "skills")
+    publish_learned_skill(store, _publication(store, "create"))
+    source = _publication(store, "update")
+    name = source.decision.name
+    interrupted = subprocess.run(
+        [sys.executable, "-c", _CRASH_PUBLISH, str(store.directory), str(store.skills_root), "update", "before_version"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert interrupted.returncode == 91, interrupted.stderr
+    intent = store.load_publish_intent()
+    legacy = {key: value for key, value in intent.items() if key != "expected_record_digest"}
+    payload = store.load_registry().to_record()
+    store.registry_path.write_text(json.dumps({**payload, "pending_operation": legacy}))
+
+    valid_sidecar = store.publish_intent_path.read_bytes()
+    with store.state_lock():
+        store.save_publish_intent({**intent, "created_at": intent["created_at"] + 1})
+    different_sidecar = store.publish_intent_path.read_bytes()
+    legacy_registry = store.registry_path.read_bytes()
+    with pytest.raises(SkillLearningStoreError, match="两份发布意图不一致"):
+        store.recover_lifecycle()
+    assert store.publish_intent_path.read_bytes() == different_sidecar
+    assert store.registry_path.read_bytes() == legacy_registry
+    store.publish_intent_path.unlink()
+
+    with store.state_lock():
+        registry = store.load_registry()
+    assert store.publish_intent_path.read_bytes() == valid_sidecar
+    assert json.loads(store.registry_path.read_bytes()) == payload
+    record = registry.skills[name]
+    with store.state_lock():
+        store.save_registry(replace(
+            registry, skills={name: replace(record, maintenance={**record.maintenance, "pinned": True})},
+        ))
+    assert store.recover_lifecycle()["completed"]
+    assert store.load_registry().skills[name].maintenance["pinned"] is True
+    assert store.skill_path(name).read_text() == render_learned_skill(source.decision)
+    assert store.load_publish_intent() is None

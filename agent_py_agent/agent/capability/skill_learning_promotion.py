@@ -146,36 +146,42 @@ def _propose_or_promote_locked(store, publish, verifier, autonomous_verified, co
     if policy_enable is False:
         raise SkillLearningGateError(CODE_LEARNING_DISABLED, {"enable_self_learning": False})
     identity = asset_identity('skill', asdict(publish.decision), store.skills_root.parent)
-    with store.state_lock():
-        registry = store._prepare_clean_registry_locked(
-            store.load_registry(), publish_operation_id=str(req.get("operation_id") or ""),
-        )
-        replay = _replay_publication(store, registry, publish)
-        if replay is not None:
-            return replay
-        live = 0
-        if not _registered_capacity_available(registry, effective_max):
-            try:
-                managed = store.managed_records(registry, include_archived=False)
-            except SkillLearningStoreError as exc:
-                if exc.code == CODE_EVIDENCE_INCOMPLETE:
-                    raise SkillLearningGateError(CODE_EVIDENCE_INCOMPLETE, exc.detail) from exc
-                raise
-            live = registry.live_count(managed_names=managed.keys())
-        if (publish.decision.decision == 'create' and effective_max > 0
-                and live >= effective_max and publish.decision.name not in registry.skills):
-            if policy_mode == 'observe':
-                raise SkillLearningGateError(
-                    CODE_MAINTENANCE_OBSERVE_ONLY,
-                    {"limit": effective_max, "live": live, "mode": "observe"},
-                )
-            # 预检只做保守验证，绝不在 preflight 淘汰现役技能；
-            # 若存在实时 protection_provider，最终准入与 R-2 置换统一延迟到 publish_learned_skill 短锁内完成。
-            if not (autonomous_verified and publish.protection_provider is not None):
-                raise SkillLearningGateError(CODE_LIMIT_REACHED, {"limit": effective_max, "live": live})
-        reusable = _family_record_locked(store, registry, publish) if publish.decision.decision == 'create' else None
-    if reusable is not None:
-        return SkillLearningEvent('skipped', 'SKILL_LEARNING_FAMILY_REUSED', skill_name=reusable.name)
+    def preflight():
+        with store.state_lock():
+            registry = store._prepare_clean_registry_locked(
+                store.load_registry(), maintenance_mode=policy_mode, publish_operation_id=str(req.get("operation_id") or ""),
+            )
+            replay = _replay_publication(store, registry, publish)
+            if replay is not None:
+                return replay
+            live = 0
+            if not _registered_capacity_available(registry, effective_max):
+                try:
+                    managed = store.managed_records(registry, include_archived=False)
+                except SkillLearningStoreError as exc:
+                    if exc.code == CODE_EVIDENCE_INCOMPLETE:
+                        raise SkillLearningGateError(CODE_EVIDENCE_INCOMPLETE, exc.detail) from exc
+                    raise
+                live = registry.live_count(managed_names=managed.keys())
+            if (publish.decision.decision == 'create' and effective_max > 0
+                    and live >= effective_max and publish.decision.name not in registry.skills):
+                if policy_mode == 'observe':
+                    raise SkillLearningGateError(
+                        CODE_MAINTENANCE_OBSERVE_ONLY,
+                        {"limit": effective_max, "live": live, "mode": "observe"},
+                    )
+                # 预检只做保守验证，绝不在 preflight 淘汰现役技能；
+                # 若存在实时 protection_provider，最终准入与 R-2 置换统一延迟到 publish_learned_skill 短锁内完成。
+                if not (autonomous_verified and publish.protection_provider is not None):
+                    raise SkillLearningGateError(CODE_LIMIT_REACHED, {"limit": effective_max, "live": live})
+            reusable = _family_record_locked(store, registry, publish) if publish.decision.decision == 'create' else None
+        if reusable is not None:
+            return SkillLearningEvent('skipped', 'SKILL_LEARNING_FAMILY_REUSED', skill_name=reusable.name)
+        return None
+
+    preflight_event = _commit(commit, preflight)
+    if preflight_event is not None:
+        return preflight_event
     outcome = {}
     if autonomous_verified and req.get('requested_by') == 'auto':
         event = promote_verified_skill(store, publish, verifier, commit=commit, outcome_sink=outcome.update)
