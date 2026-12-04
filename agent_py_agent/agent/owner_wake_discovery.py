@@ -76,11 +76,13 @@ from .local_storage.owner_read_index import (
 )
 from .memory_store import curator_models as _curator_models
 from .runtime_db.current_obligations import _RUN_OPEN
-from .runtime_db.operations import exec_lock_scope
+from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.repository import (
+    _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS,
     _QUIESCENT_ATTEMPT_STATUSES,
     AGENT_RUN_TERMINAL_STATUSES,
     RuntimeRepository,
+    _orphan_created_has_no_execution,
     _quiescent_nonterminal_agent_runs,
 )
 from .runtime_db.schema import runtime_db_path
@@ -977,6 +979,60 @@ def _retirement_source_stamp(path, *, directory=False):
     return _directory_metadata(info)
 
 
+_RETIREMENT_RUNTIME_PAGES: OrderedDict = OrderedDict()
+_RETIREMENT_RUNTIME_PAGES_LOCK = threading.Lock()
+
+
+def _runtime_unstarted_debt(home, conn, read, generation):
+    """只跳过已证明未执行的单根旧任务。检查点只复用同一库代次。"""
+    key = (threading.get_ident(), str(home))
+    now = time.time()
+    with _RETIREMENT_RUNTIME_PAGES_LOCK:
+        progress = _RETIREMENT_RUNTIME_PAGES.get(key)
+    if progress is None or progress[0] != generation or progress[1] > now:
+        progress = (generation, now, None, False)
+    _, checked_at, cursor, complete = progress
+    if complete:
+        return False
+    after = " AND (created_at,task_run_id)>(?,?)" if cursor is not None else ""
+    rows = conn.execute(
+        "SELECT created_at, task_run_id FROM task_runs INDEXED BY idx_task_runs_open_page "
+        f"WHERE closed_at=0{after} ORDER BY created_at,task_run_id LIMIT ?",
+        (*(cursor or ()), read.entries + 1),
+    ).fetchall()
+    try:
+        for task in rows:
+            if read.entries <= 0 or time.monotonic() >= read.deadline:
+                break
+            read.entries -= 1
+            created_at = task["created_at"]
+            if type(created_at) not in (float, int) or not math.isfinite(created_at) or created_at <= 0:
+                break
+            agents = conn.execute(
+                "SELECT agent_run_id, status AS run_status, current_attempt_id, parent_agent_run_id, "
+                "role, created_at, NULL AS attempt_status FROM agent_runs WHERE task_run_id=? LIMIT 2",
+                (task["task_run_id"],),
+            ).fetchall()
+            if len(agents) != 1 or agents[0]["parent_agent_run_id"] or agents[0]["role"] != "main":
+                break
+            agent = agents[0]
+            started_at = agent["created_at"]
+            if (type(started_at) not in (float, int) or not math.isfinite(started_at) or started_at <= 0
+                    or now - max(created_at, started_at) < _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS
+                    or not _orphan_created_has_no_execution(conn, agent)):
+                break
+            cursor = (created_at, task["task_run_id"])
+        else:
+            complete = True
+    finally:
+        with _RETIREMENT_RUNTIME_PAGES_LOCK:
+            _RETIREMENT_RUNTIME_PAGES[key] = (generation, checked_at, cursor, complete)
+            _RETIREMENT_RUNTIME_PAGES.move_to_end(key)
+            while len(_RETIREMENT_RUNTIME_PAGES) > _FACT_MAX_ENTRY_COUNT:
+                _RETIREMENT_RUNTIME_PAGES.popitem(last=False)
+    return not complete
+
+
 def _runtime_retirement_present(home, read):
     primary = runtime_db_path(home)
     legacy = home / "data" / primary.name
@@ -996,17 +1052,34 @@ def _runtime_retirement_present(home, read):
         if conn is None:
             raise BlockingIOError("owner retirement runtime authority unavailable")
         conn.execute("BEGIN")
-        query = f"""SELECT
-            EXISTS(SELECT 1 FROM task_runs INDEXED BY idx_task_runs_closed_at WHERE closed_at=0)
-            OR EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_current_run
-                      WHERE {_RUN_OPEN} AND status IN ('', 'created'))
-            OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended
-                      WHERE status IN ('pending', 'running'))
+        confirmed = conn.execute("""SELECT
+            EXISTS(SELECT 1 FROM resource_locks lock INDEXED BY idx_resource_locks_lease
+                   JOIN agent_attempts attempt ON attempt.attempt_id=lock.attempt_id
+                   JOIN agent_runs run ON run.agent_run_id=attempt.agent_run_id
+                   WHERE lock.lease_expires_at>? AND lock.canonical_scope=?||run.agent_run_id
+                     AND lock.attempt_generation=run.current_attempt_generation
+                     AND lock.attempt_id=run.current_attempt_id
+                     AND lock.workspace_epoch=run.workspace_epoch
+                     AND attempt.status IN ('pending', 'running') AND run.status IN ('', 'created'))
             OR EXISTS(SELECT 1 FROM wake_queue INDEXED BY idx_wake_queue_due WHERE status IN ('pending', 'claimed'))
             OR EXISTS(SELECT 1 FROM outbox_entries INDEXED BY idx_outbox_status_retry
                       WHERE status IN ('PENDING', 'FAILED', 'IN_FLIGHT'))
-        """
-        return bool(conn.execute(query).fetchone()[0])
+        """, (time.time(), EXEC_LOCK_SCOPE_PREFIX)).fetchone()[0]
+        if confirmed:
+            return True
+        # 历史未闭合行可能只剩投影。它们只阻止空闲证明，不单独证明当前有人执行。
+        unresolved = conn.execute(f"""SELECT
+            EXISTS(SELECT 1 FROM agent_runs run INDEXED BY idx_agent_runs_current_run
+                   WHERE {_RUN_OPEN} AND run.status IN ('', 'created')
+                     AND NOT EXISTS(SELECT 1 FROM task_runs task
+                                    WHERE task.task_run_id=run.task_run_id AND task.closed_at=0))
+            OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended
+                      WHERE status IN ('pending', 'running'))
+        """).fetchone()[0]
+        if unresolved:
+            return None
+        generation = tuple(read.stamps.items())
+        return None if _runtime_unstarted_debt(home, conn, read, generation) else False
 
 
 def _retirement_store_roots(home, read, current_store):
@@ -1025,7 +1098,7 @@ def _retirement_store_roots(home, read, current_store):
     return roots
 
 
-def _retirement_links_present(root, read):
+def _retirement_links_present(home, root, read):
     directory = root / "tasks"
     # 复用既有发现车道已完整确认的终态目录。权威写者原子替换链接，目录换代立即废弃。
     before = read.stamp(directory, directory=True)
@@ -1042,6 +1115,7 @@ def _retirement_links_present(root, read):
                 and time.monotonic() - cached.verified_at < _HISTORY_REVERIFY_SECONDS
                 and before == read.stamp(directory, directory=True)):
             return False
+    incomplete = False
     with closing(read.names(directory)) as names:
         for name in names:
             if not name.endswith(".json"):
@@ -1051,10 +1125,30 @@ def _retirement_links_present(root, read):
                 raise ValueError("owner retirement task-link identity is unconfirmed")
             status = payload.get("status")
             if status == THREAD_TASK_LINK_ACTIVE_STATUS:
-                return True
-            if not conversation_task_link_is_terminal(status):
+                result = _retirement_active_link(home, payload, read)
+                if result is True:
+                    return True
+                incomplete |= result is None
+            elif not conversation_task_link_is_terminal(status):
                 raise ValueError("owner retirement task-link status is unconfirmed")
-    return False
+    return None if incomplete else False
+
+
+def _retirement_active_link(home, link, read):
+    task_id = link["task_id"]
+    authority = _read_discovery_task_authority(home, task_id, read.deadline)
+    if authority is not True:
+        return authority
+    state_path = _discovery_state_path(home, link.get("task_path"))
+    if state_path is None:
+        state_path = _discovery_indexed_state_path(home, task_id, read)
+    state = read.json_object(home, *state_path) if state_path is not None else None
+    if state is None or not _discovery_state_matches(home, state, task_id):
+        return None
+    status = str(state.get("status") or "").strip().upper()
+    if status in _UNFINISHED_RUN_STATUSES:
+        return True
+    return False if status in _SETTLED_LEDGER_STATUSES else None
 
 
 def _retirement_conversation_present(home, root, read, now):
@@ -1095,7 +1189,7 @@ def _retirement_conversation_present(home, root, read, now):
                     if due <= now:
                         return True
                     read.future_due = min(read.future_due, due)
-    return _retirement_links_present(root, read)
+    return _retirement_links_present(home, root, read)
 
 
 def _retirement_subagents_present(home, read):
@@ -1194,13 +1288,23 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
             return OwnerRetirementState.UNKNOWN
         if current_store is not None and read.stamp(Path(current_store), directory=True) is None:
             return OwnerRetirementState.UNKNOWN
-        if (_runtime_retirement_present(home, read)
-                or any(_retirement_conversation_present(home, root, read, now)
-                       for root in _retirement_store_roots(home, read, current_store))
-                or _retirement_subagents_present(home, read)
-                or _retirement_processes_present(home, read)
+        runtime = _runtime_retirement_present(home, read)
+        if runtime is True:
+            return OwnerRetirementState.PRESENT
+        unknown = runtime is None
+        for root in _retirement_store_roots(home, read, current_store):
+            result = _retirement_conversation_present(home, root, read, now)
+            if result is True:
+                return OwnerRetirementState.PRESENT
+            unknown |= result is None
+        if (_retirement_subagents_present(home, read) or _retirement_processes_present(home, read)
                 or _retirement_scheduler_present(home, read, now)):
             return OwnerRetirementState.PRESENT
+        if unknown:
+            # 精确状态缺失时旧目录可以补正事实，部分覆盖不能签发负事实。
+            if _has_unfinished_task_ledger(home, read=read) is True:
+                return OwnerRetirementState.PRESENT
+            return OwnerRetirementState.UNKNOWN
         read.verify()
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError, sqlite3.Error):
         return OwnerRetirementState.UNKNOWN
@@ -2928,19 +3032,24 @@ def _discovery_indexed_state_path(home, task_id, read):
     return None
 
 
+def _discovery_state_matches(home, state, task_id):
+    if state.get("task_id") != task_id:
+        return False
+    if not state.get("owner_id"):
+        return True
+    from .user_space.home_indexes import task_ref_lookup_scope
+
+    return state["owner_id"] == task_ref_lookup_scope(home).owner_id
+
+
 def _task_discovery_candidate(home, read, link_path, state_path, state=None):
     link = _active_discovery_link(home, link_path, read)
     if link is None:
         return False
     state = read.json_object(home, *state_path) if state is None else state
-    if (state is None or state.get("task_id") != link["task_id"]
+    if (state is None or not _discovery_state_matches(home, state, link["task_id"])
             or str(state.get("status") or "").strip().upper() not in _UNFINISHED_RUN_STATUSES):
         return False
-    if state.get("owner_id"):
-        from .user_space.home_indexes import task_ref_lookup_scope
-
-        if state["owner_id"] != task_ref_lookup_scope(home).owner_id:
-            return False
     authority = _read_discovery_task_authority(home, link["task_id"], read.deadline)
     read.verify()
     return authority
@@ -2954,8 +3063,9 @@ def _probe_task_discovery_page(home, scan, read):
         scan.positive = None
     if scan.retry_at > time.monotonic():
         return None
-    for _ in range(read.entries):
+    while read.entries > 0:
         check_io_deadline(read.deadline)
+        read.entries -= 1
         if scan.pending_path is None:
             if scan.links_exhausted and scan.legacy_paths is None:
                 scan.retry_at = time.monotonic() + _HISTORY_REVERIFY_SECONDS
@@ -2999,6 +3109,7 @@ def _probe_task_discovery_page(home, scan, read):
                     try:
                         state_path = _discovery_indexed_state_path(home, link["task_id"], read)
                     except (OSError, RuntimeError, sqlite3.Error):
+                        check_io_deadline(read.deadline)
                         scan.incomplete = True
                 if state_path is not None:
                     present = _task_discovery_candidate(home, read, path, state_path)
@@ -3017,17 +3128,19 @@ def _probe_task_discovery_page(home, scan, read):
         except BlockingIOError:
             raise
         except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
-            # 坏记录不覆盖同页可证明的活跃任务。
+            # 到期重试同一位置，坏记录才让出本页后续健康候选。
+            check_io_deadline(read.deadline)
             scan.incomplete = True
         scan.pending_path = None
     return None
 
 
-def _has_unfinished_task_ledger(home, *, deadline_out=None):
+def _has_unfinished_task_ledger(home, *, deadline_out=None, read=None):
     """当前路径或旧目录按 owner/源代次续读，不在发现车道提交全树对账。"""
     if not _has_task_discovery_sources(home):
         return False
-    read = _RetirementRead(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+    if read is None:
+        read = _RetirementRead(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
     key = (threading.get_ident(), str(home))
     scan = None
     try:

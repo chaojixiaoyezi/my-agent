@@ -248,6 +248,22 @@ _QUIESCENT_ATTEMPT_STATUSES = _ATTEMPT_TERMINAL_STATUSES - {ATTEMPT_STATUS_UNKNO
 #   task_run.closed 留证。判定可逆：静止子 run 之后 create_attempt 会经 _reopen_task_run_for_attempt_conn 重开 TaskRun。
 #   改判据要同步 test_task_run_settle_quiescent_children。
 # 函数用途: 判断一棵代理树是否都已结束或静止，并列出靠“attempt 已结算且无锁”判定的子 run。
+_ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS = 3600
+
+
+def _orphan_created_has_no_execution(conn, row) -> bool:
+    """未启动孤儿的结构化事实。调用者持有自己的 SQLite 快照或写事务。"""
+    if row["current_attempt_id"] or row["attempt_status"] is not None or row["run_status"] != "created":
+        return False
+    run_id = row["agent_run_id"]
+    return not any(conn.execute(sql, (value,)).fetchone() for sql, value in (
+        ("SELECT 1 FROM agent_attempts WHERE agent_run_id=?", run_id),
+        ("SELECT 1 FROM tool_operations WHERE agent_run_id=?", run_id),
+        ("SELECT 1 FROM resource_locks WHERE canonical_scope=?", exec_lock_scope(run_id)),
+        ("SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')", run_id),
+    ))
+
+
 def _task_tree_has_unsettled_effects(conn, task_run_id):
     """历史未知效果须保留；只认可准确恢复事件覆盖之前的操作，晚到更新仍保护。"""
     return conn.execute(
@@ -1591,7 +1607,7 @@ class RuntimeRepository(
             for row in rows:
                 if row["attempt_status"] not in (None, "unknown"):
                     continue
-                age = max(max(0.0, float(older_than_seconds)), 86400 if row["attempt_status"] == "unknown" else 3600)
+                age = max(max(0.0, float(older_than_seconds)), 86400 if row["attempt_status"] == "unknown" else _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS)
                 eligible_at = float(row["started_at"] or 0.0) + age
                 if eligible_at > current:
                     revisit_at = min(revisit_at, eligible_at) if revisit_at else eligible_at
@@ -1601,17 +1617,9 @@ class RuntimeRepository(
     # LLM: 没有 attempt、op、资源锁或子运行才证明未执行；非空悬空指针是损坏，绝不当孤儿取消。
     # 函数用途: 事务内复核并取消从未开始的孤儿，写结构化原因与运维确认事件。
     def _settle_orphan_created(self, conn, row, now: float, actor: str) -> bool:
-        run_id = row["agent_run_id"]
-        if row["current_attempt_id"] or row["attempt_status"] is not None or row["run_status"] != "created":
+        if not _orphan_created_has_no_execution(conn, row):
             return False
-        for sql, value in (
-            ("SELECT 1 FROM agent_attempts WHERE agent_run_id=?", run_id),
-            ("SELECT 1 FROM tool_operations WHERE agent_run_id=?", run_id),
-            ("SELECT 1 FROM resource_locks WHERE canonical_scope=?", exec_lock_scope(run_id)),
-            ("SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')", run_id),
-        ):
-            if conn.execute(sql, (value,)).fetchone():
-                return False
+        run_id = row["agent_run_id"]
         changed = conn.execute(
             "UPDATE agent_runs SET status='cancelled', updated_at=? WHERE agent_run_id=? AND status='created' "
             "AND COALESCE(current_attempt_id,'')=''", (now, run_id)
@@ -1627,7 +1635,7 @@ class RuntimeRepository(
     # 函数用途: 取消并解锁安全可结清的旧运行，保留abandoned及原状态审计，允许后续新attempt。
     def _settle_stale_runtime_row(self, conn, row, now: float, actor: str, automatic: bool) -> bool:
         if row["attempt_status"] is None:
-            if automatic and now - row["started_at"] < 3600:
+            if automatic and now - row["started_at"] < _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS:
                 return False
             return self._settle_orphan_created(conn, row, now, actor)
         meta = _json_object(row["metadata_json"])

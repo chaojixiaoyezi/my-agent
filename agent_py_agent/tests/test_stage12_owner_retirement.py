@@ -1,4 +1,5 @@
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
@@ -58,11 +59,11 @@ def test_readiness_reads_native_active_runtime_without_tree_walk(tmp_path, monke
 
     monkeypatch.setattr(owner_wake_discovery.os, "scandir", guard_scandir)
     monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids", forbid_reconcile)
-    assert owner_wake_discovery.owner_retirement_readiness(home) is owner_wake_discovery.OwnerRetirementState.PRESENT
+    assert owner_wake_discovery.owner_retirement_readiness(home, deadline=time.monotonic() + 2) is owner_wake_discovery.OwnerRetirementState.UNKNOWN
     assert repo.get_task_run(run["task_run_id"])["closed_at"] == 0
     with closing(sqlite3.connect(database)) as conn, conn:
         conn.execute("UPDATE task_runs SET closed_at=1 WHERE task_run_id=?", (run["task_run_id"],))
-    assert owner_wake_discovery.owner_retirement_readiness(home) is owner_wake_discovery.OwnerRetirementState.SETTLED
+    assert owner_wake_discovery.owner_retirement_readiness(home, deadline=time.monotonic() + 2) is owner_wake_discovery.OwnerRetirementState.SETTLED
 
 
 def test_legacy_records_must_receive_complete_valid_readiness_proof(tmp_path, monkeypatch):
@@ -72,19 +73,26 @@ def test_legacy_records_must_receive_complete_valid_readiness_proof(tmp_path, mo
     link = links / "legacy.json"
     readiness = owner_wake_discovery.owner_retirement_readiness
     states = owner_wake_discovery.OwnerRetirementState
-    assert readiness(tmp_path) is states.SETTLED
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.SETTLED
     link.write_text('{"task_id":"legacy","status":"active"}', encoding="utf-8")
-    assert readiness(tmp_path) is states.PRESENT
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
+    state = tmp_path / "tasks" / "2026-08-08" / "legacy" / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"task_id":"legacy","status":"RUNNING"}', encoding="utf-8")
+    link.write_text('{"task_id":"legacy","status":"active","task_path":"tasks/2026-08-08/legacy"}', encoding="utf-8")
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.PRESENT
+    state.write_text('{"task_id":"legacy","status":"DONE"}', encoding="utf-8")
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.SETTLED
     link.write_text('{"task_id":"legacy","status":"done"}', encoding="utf-8")
-    assert readiness(tmp_path) is states.SETTLED
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.SETTLED
     link.write_text('{"task_id":"mismatch","status":"done"}', encoding="utf-8")
-    assert readiness(tmp_path) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
     link.unlink()
 
     read = owner_wake_discovery._RetirementRead
     monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=0))
     link.write_text('{"task_id":"legacy","status":"done"}', encoding="utf-8")
-    assert readiness(tmp_path) is states.UNKNOWN
+    assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
 
 
 def test_concurrent_wake_publication_invalidates_settled_read(tmp_path, monkeypatch):
@@ -176,7 +184,9 @@ def test_cold_wake_discovery_reuses_positive_task_locator(tmp_path, monkeypatch)
         return original(root, links=links)
 
     monkeypatch.setattr(owner_wake_discovery, "_task_discovery_paths", indexed_only)
-    assert any(owner_wake_discovery._has_unfinished_task_ledger(home) for _ in range(4))
+    assert any(owner_wake_discovery._has_unfinished_task_ledger(
+        home, read=owner_wake_discovery._RetirementRead(time.monotonic() + 2),
+    ) for _ in range(4))
 
 
 
@@ -228,3 +238,63 @@ def test_failed_discovery_iterator_cannot_publish_empty_proof(tmp_path, monkeypa
     monkeypatch.setattr(owner_wake_discovery, "directory_page", directory_page)
     assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is None
     assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is True
+
+
+
+def test_only_current_execution_lease_confirms_raw_run_activity(tmp_path):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    created = repo.record_run_creation(owner_id="local/main", run_id="lease-test")
+    readiness = owner_wake_discovery.owner_retirement_readiness
+    states = owner_wake_discovery.OwnerRetirementState
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("DELETE FROM resource_locks")
+    assert readiness(tmp_path) is states.UNKNOWN
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("""INSERT INTO resource_locks(lock_id, canonical_scope, holder_instance, attempt_id,
+                     attempt_generation, workspace_epoch, lease_expires_at, created_at, updated_at)
+                     SELECT 'lock-for-current-run', ?, 'test', current_attempt_id, current_attempt_generation,
+                            workspace_epoch, unixepoch()+60, unixepoch(), unixepoch()
+                     FROM agent_runs WHERE agent_run_id=?""",
+                     (owner_wake_discovery.exec_lock_scope(created["agent_run_id"]), created["agent_run_id"]))
+    assert readiness(tmp_path) is states.PRESENT
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE resource_locks SET attempt_generation=attempt_generation-1")
+    assert readiness(tmp_path) is states.UNKNOWN
+
+
+def test_retirement_pages_unstarted_old_roots_and_resets_on_runtime_change(tmp_path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    for number in range(3):
+        task = repo.create_task_run(task_id=f"legacy-id-{number}")
+        repo.create_agent_run(task_run_id=task["task_run_id"], role="main", run_id=f"legacy-run-{number}")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE task_runs SET created_at=1")
+        conn.execute("UPDATE agent_runs SET created_at=1, status='created'")
+    read = owner_wake_discovery._RetirementRead
+    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+
+    readiness = owner_wake_discovery.owner_retirement_readiness
+    states = owner_wake_discovery.OwnerRetirementState
+    assert readiness(tmp_path) is states.UNKNOWN
+    assert readiness(tmp_path) is states.SETTLED
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE closed_at=0").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM agent_runs WHERE status='created'").fetchone()[0] == 3
+    fresh = repo.create_task_run(task_id="fresh-id")
+    repo.create_agent_run(task_run_id=fresh["task_run_id"], role="main", run_id="fresh-run")
+    assert readiness(tmp_path) is states.UNKNOWN
+    assert readiness(tmp_path) is states.UNKNOWN
+
+
+def test_epoch_zero_open_task_remains_unknown(tmp_path):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    task = repo.create_task_run(task_id="legacy-zero")
+    repo.create_agent_run(task_run_id=task["task_run_id"], role="main", run_id="zero")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE task_runs SET created_at=0")
+        conn.execute("UPDATE agent_runs SET created_at=1, status='created'")
+    assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
+            is owner_wake_discovery.OwnerRetirementState.UNKNOWN)
