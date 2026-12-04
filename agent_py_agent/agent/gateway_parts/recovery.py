@@ -383,7 +383,14 @@ def recover_gateway_processing_slice(
         from .runtime_file_retention import start_gateway_terminal_packing
 
         try:
-            start_gateway_terminal_packing(paths, deadline=deadline)
+            from ..settings.config import AgentConfig
+
+            config = getattr(context.agent, "config", None)
+            start_gateway_terminal_packing(
+                paths, deadline=deadline, loose_grace_seconds=getattr(
+                    config, "gateway_terminal_loose_grace_seconds", AgentConfig.gateway_terminal_loose_grace_seconds,
+                ),
+            )
         except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
             _report_gateway_side_effect_error("start_gateway_terminal_packing", "", exc)
     context = replace(

@@ -727,11 +727,17 @@ class BackgroundShutdown:
 
     # LLM: future只是原提交责任之一；原claim/attempt和模型worker也必须核收。轮询不启动新执行或重试业务。
     # 函数用途: 在第一次停止的绝对期限内等待原工作返回，超时保留准确阻塞。
-    def wait(self):
-        scope = nullcontext() if self._restart_deadline is None else gateway_terminal_cleanup_scope(deadline=self.deadline)
+    def wait(self, *, deadline: float | None = None):
+        with self.lock:
+            cutoff = self.deadline if deadline is None else min(self.deadline, deadline)
+            scoped = deadline is not None or self._restart_deadline is not None
+        scope = gateway_terminal_cleanup_scope(deadline=cutoff) if scoped else nullcontext()
         with scope:
-            while (blockers := self.blockers()) and time.monotonic() < self.deadline:
-                time.sleep(min(.01, max(0.0, self.deadline-time.monotonic())))
+            while blockers := self.blockers():
+                remaining = cutoff - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(.01, remaining))
             return blockers
 
     # LLM: 仅消费原supervisor的future和本片原观察；不把未开始future取消当运行中job物理退出证明。

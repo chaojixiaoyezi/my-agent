@@ -12,11 +12,13 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import OrderedDict
+import weakref
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from io import DEFAULT_BUFFER_SIZE
+from itertools import islice
 from pathlib import Path
 
 from ..common.json_io import (
@@ -746,6 +748,33 @@ _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
 _COMMIT_PREFIX = b'{"published":'
 # 单个 Gateway 终态段的默认体积上限。
 _DEFAULT_BYTES = 50 * 1024 * 1024
+# 单个 Gateway 根可保留的待回收终态散件对数。
+_TERMINAL_LOOSE_QUEUE_ENTRIES = 4096
+# 单次完成最多访问的旧散件对数，包含队列满时的淘汰。
+_TERMINAL_LOOSE_DUE_BATCH_COUNT = 4
+_terminal_loose_roots_lock = threading.Lock()
+_terminal_loose_roots: dict[Path, _TerminalLooseQueue] = {}
+
+
+class _TerminalLooseQueue:
+    def __init__(self, grace_seconds: float):
+        self.grace_seconds = grace_seconds
+        self.policy_ready = False
+        self.lock = threading.Lock()
+        self.entries: deque[tuple[float, str]] = deque(maxlen=_TERMINAL_LOOSE_QUEUE_ENTRIES)
+        self.names: set[str] = set()
+
+    def remember(self, due: float, name: str) -> bool:
+        with self.lock:
+            if name in self.names:
+                return True
+            if len(self.names) == self.entries.maxlen:
+                return False
+            self.entries.append((due, name))
+            self.names.add(name)
+            return True
+
+
 _MAX_BODY = _DEFAULT_BYTES
 _MAX_FRAME = 2 * _MAX_BODY
 _ROW = ("SELECT segment,offset,length,sha256,original_relpath,packed_at,is_legacy "
@@ -852,11 +881,41 @@ def gateway_terminal_packing_policy(paths, *, deadline=None):
         return db.execute("SELECT period,max_bytes FROM policy WHERE id=1").fetchone() if db else None
 
 
-def start_gateway_terminal_packing(paths, *, deadline):
-    """在 Gateway 开始受理前初始化新终态写口。重启保留集成维护片已经发表的参数。"""
+def _release_terminal_loose_root(root, queue):
+    with _terminal_loose_roots_lock:
+        if _terminal_loose_roots.get(root) is queue:
+            del _terminal_loose_roots[root]
+
+
+def start_gateway_terminal_packing(paths, *, deadline, loose_grace_seconds=0.0):
+    """在 Gateway 开始受理前初始化终态写口与重启后的散件回收队列。"""
+    with _terminal_loose_roots_lock:
+        queue = _terminal_loose_roots.get(paths.root)
+        seed = queue is None
+        if seed:
+            queue = _TerminalLooseQueue(loose_grace_seconds)
+            _terminal_loose_roots[paths.root] = queue
+            # 路径别名共享队列，生命周期归持有启动路径的 Gateway。
+            weakref.finalize(paths, _release_terminal_loose_root, paths.root, queue).atexit = False
+        if queue.policy_ready:
+            return
+    if seed:
+        try:
+            with os.scandir(paths.terminal) as entries:
+                # 每份规范散件可对应一个 .lock，给目录项留出配对槽位。
+                for entry in islice(entries, 2 * _TERMINAL_LOOSE_QUEUE_ENTRIES):
+                    if is_gateway_terminal_segment_key("requests/terminal", entry.name) and entry.is_file(follow_symlinks=False):
+                        # 到期以 canonical 的完成时间为准，逐件核验以保持启动扫描有界。
+                        if not queue.remember(0.0, entry.name):
+                            break
+        except FileNotFoundError:
+            pass
+    # 启动时索引暂忙不影响后续完成请求读取本次配置；下一启动片仍可重试原索引。
     if gateway_terminal_packing_policy(paths, deadline=deadline) is None:
         with _segment_index(paths, write=True, deadline=deadline) as db, db:
             db.execute("INSERT OR IGNORE INTO policy VALUES(1,?,?)", ("day", _DEFAULT_BYTES))
+    with _terminal_loose_roots_lock:
+        queue.policy_ready = True
 
 
 def _decode(frame, *, deadline=None):
@@ -1101,7 +1160,7 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
 
 
 def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink=True, unlink_guard=None,
-                      unlink_scope=None, deadline=None, database=None):
+                      unlink_scope=None, deadline=None, database=None, loose_grace=0.0, defer_loose=None):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .owner_retention import _aged_archived_terminal
     from .recovery import _same_terminal_response, _terminal_projection_current_marker
@@ -1139,6 +1198,10 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlin
         members = [(directory, name, raw, snap.stat.st_mtime_ns) for directory, _, snap, raw in hot]
         rows, created = _publish(paths, members, legacy=legacy, now=now, period=period, max_bytes=max_bytes,
                                  deadline=deadline, database=database, cohort=(name, terminal["completed_at"]))
+        if not legacy and loose_grace > 0:
+            due = float(terminal["completed_at"]) + loose_grace
+            if due > now and (defer_loose is None or defer_loose(due)):
+                return created, 0
         if not allow_unlink or any(row[-1] and (grace is None or now - row[-2] < grace) for row in rows):
             return created, 0
         _verify_publication(paths, members, rows)
@@ -1215,16 +1278,96 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
     return True
 
 
+def _retry_loose_terminal(paths, entry, *, now, period, max_bytes, grace):
+    due, name = entry
+    deferred = []
+
+    def remember(retry_at):
+        deferred.append(retry_at)
+        return True
+
+    try:
+        with try_gateway_turn_transition(paths, name[:-5]) as acquired:
+            if not acquired or _in_flight(paths, name):
+                return due
+            _, unlinked = _pack_pair_locked(
+                paths, name, now=now, period=period, max_bytes=max_bytes, grace=None,
+                loose_grace=grace, defer_loose=remember,
+            )
+            if deferred:
+                return deferred[0]
+            if not unlinked and due > 0 and _present(paths.terminal / name):
+                # 已跟踪的原件仍在，保留清理资格给下一轮验证。
+                return due
+    except (BlockingIOError, TimeoutError):
+        return due
+    except (OSError, sqlite3.Error):
+        return due
+    except (ValueError, DataCorruptionError) as exc:
+        logger.warning("gateway_terminal_loose_reclaim_rejected error_type=%s", type(exc).__name__)
+    return None
+
+
+def _settle_loose_candidate(paths, queue, entry, *, now, period, max_bytes, grace):
+    retry = _retry_loose_terminal(paths, entry, now=now, period=period, max_bytes=max_bytes, grace=grace)
+    with queue.lock:
+        if retry is None:
+            queue.names.remove(entry[1])
+        else:
+            queue.entries.append((retry, entry[1]))
+
+
+def _reclaim_due_loose_terminals(paths, queue, *, now, period, max_bytes, limit):
+    with queue.lock:
+        due = []
+        for _ in range(limit):
+            if not queue.entries or queue.entries[0][0] > now:
+                break
+            due.append(queue.entries.popleft())
+    for entry in due:
+        _settle_loose_candidate(paths, queue, entry, now=now, period=period, max_bytes=max_bytes,
+                                grace=queue.grace_seconds)
+
+
+def _make_loose_queue_room(paths, queue, name, *, now, period, max_bytes) -> int:
+    with queue.lock:
+        if name in queue.names or len(queue.names) < queue.entries.maxlen or not queue.entries:
+            return 0
+    if not _present(paths.terminal / name):
+        return 0
+    with queue.lock:
+        if name in queue.names or len(queue.names) < queue.entries.maxlen or not queue.entries:
+            return 0
+        oldest = queue.entries.popleft()
+    _settle_loose_candidate(paths, queue, oldest, now=now, period=period, max_bytes=max_bytes, grace=0.0)
+    return 1
+
+
 def pack_completed_gateway_terminal(paths: GatewayPaths, request_id: str, *, period: str = "day",
                                     max_bytes: int = _DEFAULT_BYTES, now: float | None = None) -> tuple[int, int]:
     """供新请求投影结清后的生产者调用。老记录由维护按当前宽限期回收。"""
     name = request_id + ".json"
     _key("requests/terminal", name)
+    timestamp = time.time() if now is None else now
+    with _terminal_loose_roots_lock:
+        queue = _terminal_loose_roots.get(paths.root)
+    limit = _TERMINAL_LOOSE_DUE_BATCH_COUNT
+    if queue is not None:
+        limit -= _make_loose_queue_room(paths, queue, name, now=timestamp, period=period, max_bytes=max_bytes)
+
+    def defer_loose(due):
+        # 队头暂忙时，新件仍持原请求转移锁及完整的发表核验，可就地落回立即清理。
+        return queue.remember(due, name)
+
     with try_gateway_turn_transition(paths, request_id) as acquired:
-        if not acquired:
-            return 0, 0
-        return _pack_pair_locked(paths, name, now=time.time() if now is None else now,
-                                 period=period, max_bytes=max_bytes, grace=None)
+        outcome = (0, 0)
+        if acquired:
+            outcome = _pack_pair_locked(paths, name, now=timestamp, period=period, max_bytes=max_bytes, grace=None,
+                                        loose_grace=queue.grace_seconds if queue is not None else 0.0,
+                                        defer_loose=defer_loose if queue is not None else None)
+    if queue is not None:
+        _reclaim_due_loose_terminals(paths, queue, now=timestamp, period=period, max_bytes=max_bytes, limit=limit)
+    return outcome
 
 
 def _seed_terminal_cohort(paths, db, name):
@@ -1470,13 +1613,16 @@ def _publish_cohort_replay(paths, db, pending, ready, isolated, result, *, now, 
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
+                                          loose_grace_seconds: float = 0.0,
                                           now: float | None = None,
                                           allow_unlink: bool = True,
                                           unlink_guard: Callable[[float | None], AbstractContextManager[bool]] | None = None) -> dict:
     """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。"""
     timestamp = time.time() if now is None else now
     cold_segment_bucket(period, timestamp)
-    if min(max_entries, max_ms, max_bytes, unlink_grace_seconds) < 0 or not math.isfinite(unlink_grace_seconds):
+    if (min(max_entries, max_ms, max_bytes, unlink_grace_seconds) < 0
+            or not math.isfinite(unlink_grace_seconds)
+            or loose_grace_seconds < 0 or not math.isfinite(loose_grace_seconds)):
         raise ValueError("invalid_gateway_terminal_slice_budget")
     deadline = time.monotonic() + max_ms / 1000
     result = dict(scanned_entries=0, packed=0, unlinked=0, cohort_packed=0, cohort_unlinked=0, cohort_replay_published=0,
@@ -1627,10 +1773,12 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                             result["skipped"] += 1
                             continue
                         operation = _pack_input_locked if idx == 0 else _pack_pair_locked
+                        grace_options = {"loose_grace": loose_grace_seconds} if idx != 0 else {}
                         packed, unlinked = operation(paths, name, now=timestamp, period=period,
                                                      max_bytes=max_bytes, grace=unlink_grace_seconds, deadline=None,
                                                      database=db, allow_unlink=allow_unlink,
-                                                     unlink_guard=unlink_guard, unlink_scope=unlink_scope)
+                                                     unlink_guard=unlink_guard, unlink_scope=unlink_scope,
+                                                     **grace_options)
                         result["packed"] += packed
                         result["unlinked"] += unlinked
                         result["skipped"] += int(not packed and not unlinked)

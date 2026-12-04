@@ -258,6 +258,9 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
         bind_blockers = getattr(stop_event, "bind_foreground_blockers", None)
         if callable(bind_blockers):
             bind_blockers(dispatcher.foreground_drain_blockers)
+        bind_escalation = getattr(stop_event, "bind_drain_escalation", None)
+        if callable(bind_escalation):
+            bind_escalation(dispatcher.escalate_drain)
         # 清扫线程寿命跟派发循环绑定：派发循环无论正常停止还是异常退出，都只停清扫线程，不替别的循环置全局停止。
         sweeper_stop = threading.Event()
         sweeper_thread = _start_lock_sidecar_sweeper(context, paths, sweeper_stop)
@@ -2232,6 +2235,9 @@ class _RequestDispatcher:
             if not future.done() or future.cancelled() or future.exception() is not None
         ]
 
+    def escalate_drain(self) -> None:
+        self._continuations.drain(cancel_active=True)
+
     def shutdown(self, *, cancel_active: bool = False) -> None:
         self._processing_recovery_scan.close()
         # 保留执行池处理原请求的关停续片，直到在途物理执行返回。
@@ -3284,6 +3290,7 @@ class _GatewayStorageMigrationController:
             elif kind == "gateway_terminal":
                 owner_root = self._host_pack_owner_root(source)
                 options["allow_unlink"] = owner_root is not None and legacy_segment_owner_allows_unlink(owner_root)
+                options["loose_grace_seconds"] = config.gateway_terminal_loose_grace_seconds
 
             def unlink_guard(packed_at):
                 # 新格式没有旧件冷静期，仍须持同一最新 owner 授权直到删除提交。

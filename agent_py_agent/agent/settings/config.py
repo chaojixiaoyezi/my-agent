@@ -962,6 +962,12 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         metadata={"bounds": (0, None), "unit": "天", "deployment": True, "model_read_only": True,
                   "effect": "immediate", "live_policy": "runtime", "catalog_range": True},
     )
+    gateway_terminal_loose_grace_seconds: float = field(
+        default=60.0,
+        kw_only=True,
+        metadata={"bounds": (0.0, 3600.0), "unit": "秒", "deployment": True, "model_read_only": True,
+                  "catalog_range": True},
+    )
     runtime_db_operation_index_budget_ms: int = field(
         default=30000,
         kw_only=True,

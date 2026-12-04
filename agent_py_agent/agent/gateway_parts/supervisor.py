@@ -451,8 +451,12 @@ def _wait_for_gateway_start(supervisor, process) -> int | None:
 
 # LLM: 原角色/出生门保持；PID先移除时由原状态补充三值等待，末核后才TERM/KILL，未知拒止。
 # 函数用途: 关停准确旧Gateway，包括先清PID但尚未退出的单进程，保留TERM成功短路与原强停门。
-def stop_gateway(supervisor, timeout: float = 20.0, *, expected_identity: dict | None = None) -> bool:
+def stop_gateway(supervisor, timeout: float | None = None, *, expected_identity: dict | None = None) -> bool:
     supervisor._resolve_agent_and_paths()
+    if timeout is None:
+        from ..settings.config import AgentConfig
+
+        timeout = getattr(supervisor._agent.config, "gateway_stop_timeout", AgentConfig.gateway_stop_timeout)
     report = get_running_pid_report(supervisor._paths.pid, cleanup_stale=False)
     if report.load_error is not None:
         return False
@@ -729,7 +733,7 @@ def _restart_gateway_attempt(supervisor) -> bool:
     supervisor._log_warn(
         f"Gateway unhealthy. Restarting (attempt {supervisor._restart_count}/{supervisor.max_restart_attempts})..."
     )
-    if not supervisor._stop_gateway(timeout=10.0):
+    if not supervisor._stop_gateway():
         supervisor._log_error("原Gateway未确认停止，拒绝启动第二个进程。")
         return False
     gateway_pid = supervisor._start_gateway()
@@ -934,7 +938,7 @@ def _adapter_restart_channel(state: dict) -> str:
 # 函数用途: 停止监护前请求原Gateway退出，保留其自身终态与排空信息。
 def _finish_supervisor_run(supervisor, supervisor_pid_path: Path) -> None:
     supervisor._log_info("Supervisor shutting down...")
-    stopped = supervisor._stop_gateway(timeout=15.0)
+    stopped = supervisor._stop_gateway()
     remove_pid_file_if_owned(supervisor_pid_path)
     _write_supervisor_state(supervisor, build_process_identity(), "stopped" if stopped else "stop_unconfirmed")
     supervisor._log_info("Supervisor stopped")
@@ -1170,7 +1174,7 @@ class GatewaySupervisor:
 
     # LLM: 只运输原stop参数及可选冻结身份，默认调用保持原语义，不授关闭证明。
     # 函数用途: 让恢复沿同一停止入口保持准确旧代。
-    def _stop_gateway(self, timeout: float = 20.0, *, expected_identity: dict | None = None) -> bool:
+    def _stop_gateway(self, timeout: float | None = None, *, expected_identity: dict | None = None) -> bool:
         return stop_gateway(self, timeout=timeout, expected_identity=expected_identity)
 
     # LLM: 保留同一维护/冷却/代际关闭门，不旁路原停止流程。

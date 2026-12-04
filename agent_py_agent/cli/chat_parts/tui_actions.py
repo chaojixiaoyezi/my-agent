@@ -779,11 +779,12 @@ def _ensure_active_input_reconciler(
         )
         runtime.set_notice("Current turn ended · queued next", duration_seconds=1.8)
 
-    # LLM: Explicit rejection proves no Gateway side effect; only then may the ordinary queue create
-    # a new request for the same visible text.
-    # 函数用途: 明确拒绝时撤下等待项并安全排到下一轮。
+    # 拒绝回执确认 Gateway 未接纳，允许本地接回。去重凭据跨 /new 生效。
     def on_rejected(entry) -> None:
-        if runtime.cancel_active_turn_input(entry.message_id):
+        attachment_id = f"steer-requeue:{entry.message_id}"
+        if not runtime.claim_gateway_job_attachment(attachment_id):
+            return
+        try:
             admitted = _tui_enqueue_job(
                 params,
                 entry.text,
@@ -792,8 +793,11 @@ def _ensure_active_input_reconciler(
                 inject_complete=True,
             )
             if not admitted:
-                runtime.enqueue_active_turn_input(entry.message_id, entry.display_text)
                 raise Full("CHAT_QUEUE_FULL：本地观察队列已满，等待原消息重试。")
+        except Exception:
+            runtime.release_gateway_job_attachment(attachment_id)
+            raise
+        runtime.cancel_active_turn_input(entry.message_id)
         runtime.set_notice("Current turn ended · queued next", duration_seconds=1.8)
 
     def on_payload_too_large(entry, limit: int | None) -> None:

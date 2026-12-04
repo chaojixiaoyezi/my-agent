@@ -400,12 +400,14 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             "foreground_request_attached": self._handle_foreground_request_attached,
         }
 
-    # LLM: 只消费服务端确认的重置事件；保留模型偏好和真实待处理审批显示，不调用业务、关闭进程或取消后台任务。
+    # LLM: 只消费服务端确认的重置事件，保留模型偏好、待处理审批和仍在队列中的输入预览。
     # 函数用途: 清空旧会话显示与去重索引，并将状态绑定到已确认的新线程。
     def _handle_conversation_reset(self, event: TuiEvent) -> None:
         selected, permission = self.selected_model_name, self.permission
+        queued_inputs = self.queued_inputs
         self.__init__(max_diagnostics=self.max_diagnostics, max_stable_blocks=self.max_stable_blocks)
         self.selected_model_name, self.permission = selected, permission
+        self.queued_inputs = queued_inputs
         self.status = replace(self.status, thread_id=str(event.payload.get("thread_id") or ""))
 
     # LLM: Only typed foreground provenance selects disposable observer copies. Keep stable seen IDs
