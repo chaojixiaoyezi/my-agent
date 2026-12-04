@@ -50,7 +50,7 @@ _INITIAL_CONTROL_MAX_AGE_SECONDS = 1.0
 _INITIAL_CONTROL_BATCH_COUNT = 4
 _INTERRUPTED_CLEANUP = "interrupted_cleanup"
 # 供应商始终拒绝清理时，记录未确认回执并释放后台重试名额。
-_INTERRUPTED_CLEANUP_MAX_ATTEMPTS = 8
+_INTERRUPTED_CLEANUP_MAX_ATTEMPT_COUNT = 8
 _PENDING_WATCH_KINDS = frozenset(
     {"input_receipt", "request_result", "control_receipt", "host_delivery", _INTERRUPTED_CLEANUP}
 )
@@ -1976,7 +1976,7 @@ class GatewayReplyDeliveryWorker(
                                 _record_key(claimed.stable_id)[:16], type(exc).__name__)
                 reaction_done, card_done = False, False
             attempts = claimed.delivery_attempts + 1
-            if reaction_done and card_done or attempts >= _INTERRUPTED_CLEANUP_MAX_ATTEMPTS:
+            if reaction_done and card_done or attempts >= _INTERRUPTED_CLEANUP_MAX_ATTEMPT_COUNT:
                 self.store.finish_interrupted_cleanup(claimed, reaction_done=reaction_done, card_done=card_done)
                 if not (reaction_done and card_done):
                     _LOGGER.warning("gateway stop feedback cleanup unconfirmed request_ref=%s",

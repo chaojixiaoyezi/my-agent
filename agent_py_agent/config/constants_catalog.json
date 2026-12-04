@@ -36,10 +36,10 @@
       "description": "首次确认尚在执行的控制回执定向重读前最多等待的秒数。"
     },
     {
-      "name": "_INTERRUPTED_CLEANUP_MAX_ATTEMPTS",
+      "name": "_INTERRUPTED_CLEANUP_MAX_ATTEMPT_COUNT",
       "file": "agent_py_agent/agent/adapter/delivery.py",
       "value": 8,
-      "unit": "",
+      "unit": "个",
       "category": "重试",
       "description": "供应商始终拒绝清理时，记录未确认回执并释放后台重试名额。"
     },
@@ -169,7 +169,7 @@
       "value": 30,
       "unit": "秒",
       "category": "重试",
-      "description": ""
+      "description": "同一密码卡的后台补发间隔。"
     },
     {
       "name": "_CARD_TTL_SECONDS",
@@ -177,7 +177,7 @@
       "value": 600,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "原密码卡签名的有效期。"
     },
     {
       "name": "_FEISHU_PROFILE_TIMEOUT_SECONDS",
