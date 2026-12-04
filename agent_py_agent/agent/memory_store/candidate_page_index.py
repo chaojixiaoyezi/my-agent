@@ -465,7 +465,7 @@ def _old_legacy_generation(conn, generation):
 def _retire_legacy_projection_rows(conn, generation, budget):
     stale = _old_legacy_generation(conn, generation)
     if stale is None or budget.exhausted():
-        return
+        return False
     old = stale[0]
     deleted = conn.execute("""
         DELETE FROM rows WHERE (generation, candidate_id) IN
@@ -475,6 +475,8 @@ def _retire_legacy_projection_rows(conn, generation, budget):
     if conn.execute("SELECT 1 FROM rows WHERE generation=? LIMIT 1", (old,)).fetchone() is None:
         conn.execute("DELETE FROM counter WHERE generation=?", (old,))
         conn.execute("DELETE FROM watermark WHERE generation=?", (old,))
+        return True
+    return deleted.rowcount > 0
 
 
 def advance_legacy_index(path, source, *, budget, commit_projection):
@@ -482,7 +484,7 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
     from collections import Counter
 
     from ..user_space.owner_quota import OwnerQuotaChange
-    from .candidates import CandidateStoreCorruptError
+    from .candidates import CandidateIndexAdvance, CandidateStoreCorruptError
 
     database = legacy_projection_path(path)
     generation = _source_key(source)
@@ -490,7 +492,7 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
         with _legacy_connection(database) as conn:
             saved = _legacy_checkpoint(conn, generation)
             if saved and saved[1] and not _old_legacy_generation(conn, generation):
-                return True
+                return CandidateIndexAdvance.READY
     except FileNotFoundError:
         saved = None
     except ProjectionReadUnavailableError as error:
@@ -506,24 +508,28 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
                 verify()
 
             commit_projection(source, [], repair_directory)
-        return False
+        return CandidateIndexAdvance.STALLED
 
     if saved and saved[1]:
         # 大账整片消耗完读预算时，沿同一维护入口继续有界回收上一代索引。
-        retired = False
+        result = CandidateIndexAdvance.STALLED
 
         def cleanup():
-            nonlocal retired
+            nonlocal result
             with _legacy_connection(database, write=True) as conn, conn:
-                _retire_legacy_projection_rows(conn, generation, budget)
+                advanced = _retire_legacy_projection_rows(conn, generation, budget)
                 retired = not _old_legacy_generation(conn, generation)
+            if retired:
+                result = CandidateIndexAdvance.READY
+            elif advanced:
+                result = CandidateIndexAdvance.ADVANCED
 
         commit_projection(source, [], cleanup)
-        return retired
+        return result
     offset = 0 if saved is None else saved[0]
     rows, end = _legacy_records(path, source, offset, budget)
     if end == offset and end != source[1]:
-        return False
+        return CandidateIndexAdvance.STALLED
     counts = Counter((dimension, value) for row in rows for dimension, value in
                      (("statuses", row[2]), ("types", row[3])))
     # 起始建表和各主/副索引可能分裂；准入按计划行个数给 B-tree 分裂余量。
@@ -531,10 +537,10 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
     size = 0 if info is None else info.st_size
     changes = [OwnerQuotaChange(database, size + (8 + 4 * len(rows)) * _SQLITE_PAGE_BYTES)]
 
-    ready = False
+    result = CandidateIndexAdvance.STALLED
 
     def commit():
-        nonlocal ready
+        nonlocal result
         with _legacy_connection(database, write=True) as conn:
             if _legacy_checkpoint(conn, generation) != saved:
                 raise CandidateIndexUnavailableError.changed()
@@ -545,7 +551,7 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
                 if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                     _legacy_make_schema(conn)
                     conn.execute("PRAGMA user_version=1")
-                _retire_legacy_projection_rows(conn, generation, budget)
+                retired_rows = _retire_legacy_projection_rows(conn, generation, budget)
                 conn.executemany("INSERT INTO rows VALUES (?,?,?,?,?,?,?)",
                                  ((generation, *record) for record in rows))
                 conn.executemany("""
@@ -555,12 +561,17 @@ def advance_legacy_index(path, source, *, budget, commit_projection):
                 conn.execute("INSERT OR REPLACE INTO watermark VALUES (?,?,?)",
                              (generation, end, int(end == source[1])))
                 ready = end == source[1] and not _old_legacy_generation(conn, generation)
+        # SQLite 已提交当前代续点或旧代回收结果，才算本片推进。
+        if ready:
+            result = CandidateIndexAdvance.READY
+        elif end > offset or retired_rows:
+            result = CandidateIndexAdvance.ADVANCED
 
     try:
         commit_projection(source, changes, commit)
     except sqlite3.IntegrityError as error:
         raise CandidateStoreCorruptError("candidate legacy ledger contains a duplicate identity") from error
-    return ready
+    return result
 
 
 def _legacy_counts(conn, generation):

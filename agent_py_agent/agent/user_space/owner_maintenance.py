@@ -326,7 +326,10 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
     due = next_upgrade_at(home, previous, current)
-    return (due is not None and due <= current) or _retention_maintenance_due(home, now=current)
+    if due is not None and due <= current:
+        return True
+    retention_due = owner_retention_maintenance_at(home, now=current, marker=previous)
+    return retention_due is not None and retention_due <= current
 
 
 def _retention_maintenance_due(
@@ -334,6 +337,18 @@ def _retention_maintenance_due(
     *,
     now: float | None = None,
 ) -> bool:
+    current = float(now if now is not None else time.time())
+    due = owner_retention_maintenance_at(owner_home, now=current)
+    return due is not None and due <= current
+
+
+def owner_retention_maintenance_at(
+    owner_home: str | Path,
+    *,
+    now: float | None = None,
+    marker: dict[str, Any] | None = None,
+) -> float | None:
+    """返回留存维护的绝对到期时间，包含已提交的停滞续片期限。"""
     from .owner_quota import owner_quota_reconcile_pending
 
     home = Path(owner_home)
@@ -342,35 +357,39 @@ def _retention_maintenance_due(
         context="owner_maintenance.policy",
     ).payload
     if not bool(policy.get("maintenance_enabled", True)):
-        return False
+        return None
     interval = _positive_interval(policy.get("maintenance_interval_seconds"))
     if interval <= 0:
-        return False
-    marker = read_json_object_report(
-        _maintenance_state_path(home),
-        context="owner_maintenance.state",
-    ).payload
+        return None
+    if marker is None:
+        marker = read_json_object_report(
+            _maintenance_state_path(home),
+            context="owner_maintenance.state",
+        ).payload
     maintenance_fence(marker)
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
+    daily_at = max(current, last_attempt + interval) if last_attempt > 0 else current
     pin_held = _pin_scan_held(marker, current, interval)
     if pin_held and not _retention_policy_matches(home, marker):
-        return True
-    if _partial_continuation_due(marker, current, last_attempt, pin_held=pin_held):
-        return True
+        return current
+    retry_at = _partial_retry_at(marker, last_attempt)
+    partial_at = _partial_continuation_at(marker, current, retry_at, pin_held=pin_held)
+    if partial_at is not None and partial_at <= current:
+        return current
     # 新出现的配额欠账可以独立到期。已经尝试且停滞的配额欠账沿同一退避，避免锁忙时绕过它。
     storage = marker.get('storage_maintenance', {})
     pending = storage.get('pending_kinds')
     quota = storage.get('quota_reconciliation')
     quota_waiting = ((isinstance(pending, list) and 'cache_tmp_trash' in pending)
                      or (isinstance(quota, dict) and quota.get('complete') is False))
-    if (not (quota_waiting and _partial_retry_held(marker, current, last_attempt))
-            and owner_quota_reconcile_pending(home, require_ledger=True)):
-        return True
+    quota_at = retry_at if quota_waiting and retry_at is not None and current < retry_at else None
+    if quota_at is None and owner_quota_reconcile_pending(home, require_ledger=True):
+        return current
     if _maintenance_pressure_due(home, marker, current, last_attempt):
-        return True
-    return last_attempt <= 0 or current - last_attempt >= interval
+        return current
+    return min(at for at in (daily_at, partial_at, quota_at) if at is not None)
 
 
 def _maintenance_pressure_due(home: Path, marker: dict, current: float, last_attempt: float) -> bool:
@@ -492,23 +511,26 @@ def _independent_maintenance_pending(marker: dict) -> bool:
 
 # LLM: 上轮partial确有推进（或旧状态无该键）照旧逐拍续作；连续两轮续点全同的partial距上次尝试满压力重排间隔才再续，
 #   不改partial本身、配额待续或日周期规则。
-# 函数用途: 判断已提交的未完成维护本拍是否该续作。
-def _partial_continuation_due(marker: dict[str, Any], current: float, last_attempt: float, *, pin_held=False) -> bool:
+# 函数用途: 返回已提交的未完成维护下次可续的绝对时间。
+def _partial_continuation_at(
+    marker: dict[str, Any], current: float, retry_at: float | None, *, pin_held: bool,
+) -> float | None:
     if marker.get('maintenance_partial') is not True:
-        return False
+        return None
     if pin_held:
         if not _independent_maintenance_pending(marker):
-            return False
+            return None
         if (marker['retention_pin_pacing'].get('candidate_pending') is True
                 and not isinstance(marker.get('candidate_node_continuation'), dict)):
-            return True
-    return not _partial_retry_held(marker, current, last_attempt)
+            return current
+    return retry_at if retry_at is not None else current
 
 
-def _partial_retry_held(marker: dict[str, Any], current: float, last_attempt: float) -> bool:
+def _partial_retry_at(marker: dict[str, Any], last_attempt: float) -> float | None:
+    if marker.get('maintenance_partial_stalled') is not True:
+        return None
     partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
-    return (marker.get('maintenance_partial_stalled') is True
-            and current - max(last_attempt, partial_attempt) < _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
+    return max(last_attempt, partial_attempt) + _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
 
 
 # LLM: 只取本轮可观察的推进事实：保留扫描游标、动作数、storage各通道游标/完成集/待续集/本轮计数与三类分页维护回执；
@@ -536,6 +558,13 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
                                                   'local_store_events_maintenance', 'workflow_maintenance')}}
+    storage = facts.get('storage_maintenance')
+    index = storage.get('candidate_read_index') if isinstance(storage, dict) else None
+    if isinstance(index, dict):
+        # 单片回执会在推进和锁忙之间变化，待续状态才属于跨片比较。
+        facts['storage_maintenance'] = {
+            **storage, 'candidate_read_index': {key: value for key, value in index.items() if key != 'advance_status'},
+        }
     candidate = payload.get('candidate_node_continuation')
     if retention is None and isinstance(candidate, dict):
         facts['candidate_node_continuation'] = candidate
@@ -544,10 +573,14 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
 
 
 def _record_partial_progress(retention, payload, previous, current, *, opaque_progress=False):
+    from ..memory_store.candidates import CandidateIndexAdvance
+
     # 日周期仍以原留存尝试为锚点，重复欠账以实际最近续扫为退避起点。
     progress = _partial_progress_token(retention, payload) if payload.get('maintenance_partial') is True else ''
+    index = payload.get('storage_maintenance', {}).get('candidate_read_index') or {}
+    advanced = opaque_progress or index.get('advance_status') == CandidateIndexAdvance.ADVANCED
     payload['maintenance_partial_progress'] = progress
-    payload['maintenance_partial_stalled'] = (not opaque_progress and bool(progress)
+    payload['maintenance_partial_stalled'] = (not advanced and bool(progress)
                                                and progress == previous.get('maintenance_partial_progress'))
     payload['maintenance_partial_attempt_at'] = current
 
@@ -1387,6 +1420,7 @@ def _timestamp(value: object) -> float:
 __all__ = [
     "OwnerMaintenanceResult",
     "owner_maintenance_due",
+    "owner_retention_maintenance_at",
     "run_owner_retention_if_due",
     "owner_lock_sidecar_dirs",
     "reclaim_owner_orphan_lock_files",
@@ -1654,7 +1688,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
 
     from ..common.global_write_commit import execute_global_write, global_write_commit_scope
     from ..contracts.diagnostics import redact_diagnostic_text
-    from ..memory_store.candidates import CandidateStoreCorruptError
+    from ..memory_store.candidates import CandidateIndexAdvance, CandidateStoreCorruptError
     from ..memory_store.owner_resources import build_owner_candidates, build_owner_memory_quota
     from ..memory_store.retention_scan_budget import RetentionScanBudget
     from .owner_policy import resolve_effective_owner_policy
@@ -1675,14 +1709,16 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
         quota = build_owner_memory_quota(home, resolve_effective_owner_policy(home))
         if commit_transition is None:
             service = build_owner_candidates(home, quota)
-            ready = service.advance_read_index(budget=RetentionScanBudget.default(config))
+            advance = service.advance_read_index_progress(budget=RetentionScanBudget.default(config))
         else:
             with global_write_commit_scope(commit_transition):
                 service = execute_global_write(lambda: build_owner_candidates(home, quota), require_scope=True)
-                ready = service.advance_read_index(budget=RetentionScanBudget.default(config),
-                                                   commit=partial(execute_global_write, require_scope=True))
+                advance = service.advance_read_index_progress(
+                    budget=RetentionScanBudget.default(config),
+                    commit=partial(execute_global_write, require_scope=True),
+                )
     except (BlockingIOError, OwnerQuotaLockContention):
-        return {"pending": True}
+        advance = CandidateIndexAdvance.CONTENDED
     except (CandidateStoreCorruptError, OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable, sqlite3.Error) as exc:
         if raise_on_error:
             raise
@@ -1694,7 +1730,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
             "side_effects": "projection_only",
             "next_action": "检查候选清单、私有索引和当前配额。修复报告的原因后等待下一次 owner 维护。",
         }
-    return {"pending": not ready}
+    return {"pending": not advance.ready, "advance_status": advance.value}
 
 
 # LLM: 在日周期内仅推进配额对账或剩余storage_maintenance适配器并刷新宿主目录行，不重跑apply_owner_retention与七项日维护步骤。
@@ -1824,13 +1860,11 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         pins = lanes.get('subagents', {})
         tools = lanes.get('tool_outputs', {})
         idle = storage.get('background_agent_idle') or {}
-        candidate_index = storage.get('candidate_read_index') or {}
         opaque_progress = (
             (pins.get('deferred_reason') == 'pins_incomplete'
              and not pins.get('errors') and not pins.get('skipped', {}).get('pin_lock_busy'))
             or (tools.get('deferred_reason') in ('tool_output_offset_pages', 'tool_output_index_compaction')
                 and not tools.get('errors'))
-            or candidate_index.get('pending') is True
             or (idle.get('pending') is True and not idle.get('unavailable')
                 and (idle.get('pending_reason') or idle.get('task_projection')))
         )

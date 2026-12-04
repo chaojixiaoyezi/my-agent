@@ -117,7 +117,7 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
     broken = '{"broken":\n'
     bad.owner_memory_candidates_jsonl.write_text(broken)
     healthy.owner_memory_candidates_jsonl.write_text(raw)
-    actual_advance = CandidateService.advance_read_index
+    actual_advance = CandidateService.advance_read_index_progress
     actual_parse = candidates._parse_candidate_line
     attempts, parsed = [], []
     now = 0.0
@@ -136,7 +136,7 @@ def test_broken_source_is_reported_once_and_next_owner_can_finish(tmp_path, monk
 
     monkeypatch.setattr(retention_scan_budget, 'time', SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(candidates, '_parse_candidate_line', count_body)
-    monkeypatch.setattr(CandidateService, 'advance_read_index', count)
+    monkeypatch.setattr(CandidateService, 'advance_read_index_progress', count)
     monkeypatch.setattr(gateway_loops, '_maintain_gateway_history_repairs', lambda: None)
     dispatcher = _dispatcher(bad)
     for home in (bad, healthy):

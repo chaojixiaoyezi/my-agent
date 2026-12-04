@@ -119,6 +119,7 @@ from ..agent.settings.thread_model_selection import (
 from ..agent.user_space.owner_maintenance import (
     OwnerMaintenanceResult,
     owner_maintenance_due,
+    owner_retention_maintenance_at,
     run_owner_retention_if_due,
 )
 from ..agent.user_space.owner_resolver import (
@@ -2738,35 +2739,29 @@ class _OwnerWakeHints:
             self.due_index.mark_source_discovery_complete(expected_epoch=self._source_repair_epoch)
         self._source_repair_failed = False
 
-    def note_maintenance(self, owner, home, *, not_before=None):
-        from ..agent.user_space.owner_maintenance import _maintenance_state_path, _positive_interval
+    def note_maintenance(self, owner, home, *, not_before=None, startup_not_before=None):
+        from ..agent.local_storage.fts_upgrade import next_upgrade_at
+        from ..agent.user_space.owner_maintenance import (
+            _maintenance_state_path,
+            _read_fts_maintenance_state,
+        )
 
         current = time.time()
-        def read(path):
-            try:
-                value = json.loads(Path(path).read_bytes().decode("utf-8"))
-            except FileNotFoundError:
-                return {}
-            if not isinstance(value, dict):
-                raise ValueError("maintenance source must be an object")
-            return value
-
-        policy = read(Path(home) / "retention.json")
-        marker = read(_maintenance_state_path(Path(home)))
-        interval = _positive_interval(policy.get("maintenance_interval_seconds"))
-        due = None
-        if policy.get("maintenance_enabled", True) and interval > 0:
-            due = current if owner_maintenance_due(home, now=current) else float(marker.get("last_attempt_at") or 0) + interval
+        marker = _read_fts_maintenance_state(_maintenance_state_path(Path(home)))
+        due = owner_retention_maintenance_at(home, now=current, marker=marker)
+        if due is not None:
             # 积压通道游标确有前进的续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
             continuation = self._continuation_due(owner, marker, current)
             if continuation is not None and due <= current:
                 due = continuation
-        from ..agent.local_storage.fts_upgrade import next_upgrade_at
         index_due = next_upgrade_at(Path(home), marker, current)
         if index_due is not None:
+            # FTS 预算只延后索引，owner 续作仍按自己的到期时间唤醒。
+            if not_before is not None:
+                index_due = max(index_due, not_before)
             due = index_due if due is None else min(due, index_due)
-        if due is not None and not_before is not None:
-            due = max(due, not_before)
+        if due is not None and startup_not_before is not None:
+            due = max(due, startup_not_before)
         with self._notice_lock:
             if not self._closed:
                 self._publish(owner, "maintenance", due)
@@ -2893,13 +2888,15 @@ def _run_hinted_controller(controller, stop_event, site):
                 hints.refresh_scheduler(made_progress=hints._scheduler_changes > before)
             else:
                 hints.note_maintenance_tick(_thread_time() - cpu_started, time.monotonic() - wall_started)
-                not_before = None
+                startup_not_before = None
                 if _startup_grace_active(controller):
-                    not_before = time.time() + max(0, STARTUP_GRACE_WINDOW_SECONDS - (time.monotonic() - controller._startup_started_at))
-                fts_not_before = getattr(controller, '_fts_hint_not_before', None)
-                if fts_not_before is not None:
-                    not_before = fts_not_before if not_before is None else max(not_before, fts_not_before)
-                hints.note_maintenance(("local", "main", "main"), controller._base_home.owner_home_dir, not_before=not_before)
+                    startup_not_before = time.time() + max(
+                        0, STARTUP_GRACE_WINDOW_SECONDS - (time.monotonic() - controller._startup_started_at))
+                hints.note_maintenance(
+                    ("local", "main", "main"), controller._base_home.owner_home_dir,
+                    not_before=getattr(controller, '_fts_hint_not_before', None),
+                    startup_not_before=startup_not_before,
+                )
         except Exception:
             hints._hint_failures += 1
         publish_history = getattr(controller, "_publish_scheduler_history_continuation", None)

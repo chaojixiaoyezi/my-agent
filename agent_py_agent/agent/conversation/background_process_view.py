@@ -321,7 +321,16 @@ def _directory_snapshot_attempt(root: Path, home: Path, *, allow_initial_missing
         names = _directory_record_names(root)
         if names is None:
             return _directory_projection_error(root, key, "DIRECTORY_RECORD_LIMIT_EXCEEDED")
-    snapshots = tuple(_file_snapshot(root, name[:-5], home, force_read=expired) for name in names)
+    session_ids = tuple(name[:-5] for name in names)
+    cached: dict[str, _SessionSnapshot] = {}
+    # 先复核本轮命中的快照，避免加载缺失项时淘汰尚未读取的有效快照。
+    if not expired:
+        for session_id in session_ids:
+            snapshot = _cached_file_snapshot(root, session_id, home)
+            if snapshot is not None:
+                cached[session_id] = snapshot
+    snapshots = tuple(cached.get(session_id) or _file_snapshot(root, session_id, home, force_read=True)
+                      for session_id in session_ids)
     after = _directory_stat_key(root)
     if after != before:
         oversized = _directory_record_names(root) is None
@@ -342,21 +351,48 @@ def _file_stat_key(path: Path) -> tuple[int, ...]:
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size, metadata.st_ctime_ns
 
 
+def _file_cache_key(root: Path, session_id: str, home: Path) -> str:
+    # 归属校验使用原路径拼写，文件校验结果不可跨路径别名复用。
+    return "\0".join((str(home), str(root), session_id))
+
+
+def _verified_file_snapshot(path: Path, candidate: _SessionSnapshot | None,
+                            before: tuple[int, ...], now: float) -> _SessionSnapshot | None:
+    if (candidate is not None and candidate.stat_key == before
+            and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS
+            and _file_stat_key(path) == before):
+        return candidate
+    return None
+
+
+def _cached_file_snapshot(root: Path, session_id: str, home: Path) -> _SessionSnapshot | None:
+    candidate = _FILE_CACHE.get(_file_cache_key(root, session_id, home))
+    if candidate is None:
+        return None
+    path, now = root / f"{session_id}.json", time.monotonic()
+    try:
+        before = _file_stat_key(path)
+        if cache_entry_trustworthy(before[2]):
+            return _verified_file_snapshot(path, candidate, before, now)
+    except OSError:
+        # 读取缺失项时统一生成逐文件诊断，复核阶段不解码正文或缓存新条目。
+        pass
+    return None
+
+
 # LLM: 仅复用同代可信文件；owner专用异常保留结构化code及原归属，普通错误不误标权限，不缓存动态探活。
 # 函数用途: 读取真实记录并保留owner拒绝分类，让缓存和实时列表具有相同错误语义。
 def _file_snapshot(root: Path, session_id: str, home: Path, *,
                    force_read: bool = False) -> _SessionSnapshot:
     path, now = root / f"{session_id}.json", time.monotonic()
-    # 归属校验使用原路径拼写，文件校验结果不可跨路径别名复用。
-    key = "\0".join((str(home), str(root), session_id))
+    key = _file_cache_key(root, session_id, home)
     payload, before, trusted = None, None, False
     try:
         before = _file_stat_key(path)
         trusted = cache_entry_trustworthy(before[2])
-        candidate = _FILE_CACHE.get(key) if trusted and not force_read else None
-        if (candidate is not None and candidate.stat_key == before
-                and 0 <= now - candidate.verified_at < _CACHE_RECHECK_SECONDS):
-            if _file_stat_key(path) == before:
+        if trusted and not force_read:
+            candidate = _verified_file_snapshot(path, _FILE_CACHE.get(key), before, now)
+            if candidate is not None:
                 return candidate
         raw = _read_session_payload(root, session_id)
         payload = raw if isinstance(raw, dict) else None

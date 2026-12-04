@@ -201,6 +201,63 @@ def test_decoded_records_release_on_generation_change_and_shared_budget_eviction
         assert bg._FILE_CACHE.total_bytes <= budget
 
 
+@pytest.mark.parametrize("identity", [
+    OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "process-cache-owner"),
+])
+def test_finished_poll_verifies_hits_before_loading_at_byte_boundary(tmp_path, monkeypatch, identity):
+    owner = resolve_owner_home(tmp_path, identity)
+    home = owner.home_dir
+    finished = bg.process_session_store_root(home, home) / "finished"
+    budget = 32 * 1024 * 1024
+    ids = []
+    padding = "x" * (28 * 1024)
+    # 用实际解码计费定位 N−1 边界，兼容不同 Python 对象尺寸。
+    for index in range(bg._MAX_DIRECTORY_RECORDS_COUNT):
+        session_id = f"bg-boundary-{index:04d}"
+        write_record(finished, session_id, owner_id=owner.owner_id, unused=padding)
+        ids.append(session_id)
+        assert not bg._file_snapshot(finished, session_id, home).error
+        if len(bg._FILE_CACHE) < len(ids):
+            break
+
+    def check_budget():
+        stats = bg._FILE_CACHE.stats()
+        assert stats["entries"] == len(ids) - 1 < stats["max_entries"]
+        assert stats["max_bytes"] == budget
+        assert 0 < stats["bytes"] <= budget
+
+    assert 1000 <= len(ids) < bg._MAX_DIRECTORY_RECORDS_COUNT
+    check_budget()
+    reads = count_json_reads(monkeypatch)
+
+    def observe(owner_id=owner.owner_id):
+        return bg.list_background_processes(home, thread_id="scale-thread", expected_owner_id=owner_id)
+
+    decoded = []
+    for _ in range(2):
+        reads.clear()
+        result = observe()
+        assert result["projection_ok"] and result["total"] == len(ids)
+        assert [item["session_id"] for item in result["items"]] == ids
+        decoded.append(len(reads))
+        check_budget()
+    assert decoded == [1, 1]
+
+    # 已缓存的当前线程记录被原位改写后，不能继续返回旧 owner 的成功帧。
+    foreign_owner = "foreign-observation-owner"
+    assert observe(foreign_owner)["errors"] == [
+        {"error_code": "OWNER_MISMATCH", "reason_code": "OWNER_MISMATCH"},
+    ]
+    write_record(finished, ids[-1], command="foreign generation", owner_id=foreign_owner, unused=padding)
+    result = observe()
+    assert not result["projection_ok"] and result["unrelated_errors"] == []
+    assert [item["session_id"] for item in result["items"]] == ids[:-1]
+    assert [(error["session_id"], error["error_code"]) for error in result["errors"]] == [
+        (ids[-1], "OWNER_MISMATCH"),
+    ]
+    assert bg._FILE_CACHE.total_bytes <= budget
+
+
 @pytest.mark.parametrize("finished_exists", [False, True])
 def test_active_view_never_scans_finished_and_full_view_uses_file_cache(tmp_path, monkeypatch, finished_exists):
     home = tmp_path / "owner"

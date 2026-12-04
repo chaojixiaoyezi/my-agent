@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.memory_store.candidates import (
+    CandidateIndexAdvance,
     CandidateService,
     CandidateStoreCorruptError,
 )
@@ -24,7 +25,7 @@ def _owner(tmp_path):
 def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, monkeypatch):
     home = _owner(tmp_path)
     calls = []
-    ready = iter((False, True))
+    ready = iter((CandidateIndexAdvance.ADVANCED, CandidateIndexAdvance.READY))
 
     def advance(service, *, budget):
         assert budget.max_entries == 512 and budget.max_bytes == 100 * 1024**2
@@ -32,7 +33,7 @@ def test_owner_storage_slice_advances_index_once_and_carries_partial(tmp_path, m
         calls.append(service.path)
         return next(ready)
 
-    monkeypatch.setattr(CandidateService, "advance_read_index", advance, raising=False)
+    monkeypatch.setattr(CandidateService, "advance_read_index_progress", advance, raising=False)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     options = dict(now=200_000, state_locked=True,
                    config=SimpleNamespace(retention_scan_slice_entries=512, retention_scan_slice_bytes=100 * 1024**2,
@@ -54,7 +55,7 @@ def test_corrupt_candidate_index_reports_domain_failure_without_pinning_schedule
     def corrupt(_service, *, budget):
         raise CandidateStoreCorruptError("candidate header unreadable")
 
-    monkeypatch.setattr(CandidateService, "advance_read_index", corrupt, raising=False)
+    monkeypatch.setattr(CandidateService, "advance_read_index_progress", corrupt, raising=False)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     state = owner_maintenance.run_owner_storage_maintenance_slice(
         home, {}, retention, now=200_000, state_locked=True)
@@ -74,7 +75,7 @@ def test_absent_candidate_ledger_never_starts_migration(tmp_path, monkeypatch):
     def no_advance(_service, *, budget):
         pytest.fail("absent candidate ledger must not start index migration")
 
-    monkeypatch.setattr(CandidateService, "advance_read_index", no_advance, raising=False)
+    monkeypatch.setattr(CandidateService, "advance_read_index_progress", no_advance, raising=False)
     retention = SimpleNamespace(applied=False, legal_hold=False, load_errors=[])
     absent = owner_maintenance.run_owner_storage_maintenance_slice(
         home, {}, retention, now=200_000, state_locked=True)

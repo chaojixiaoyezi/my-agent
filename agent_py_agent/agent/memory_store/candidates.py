@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -403,6 +404,23 @@ class CandidateStoreCorruptError(RuntimeError):
     pass
 
 
+class CandidateIndexAdvance(StrEnum):
+    """候选索引单片维护回执。"""
+
+    READY = "ready"
+    ADVANCED = "advanced"
+    STALLED = "stalled"
+    CONTENDED = "contended"
+
+    @property
+    def ready(self) -> bool:
+        return self is CandidateIndexAdvance.READY
+
+    @property
+    def advanced(self) -> bool:
+        return self is CandidateIndexAdvance.ADVANCED
+
+
 # LLM: 状态机错误要和存储损坏、找不到候选区分，调用方不得自然语言猜修复动作。
 # 类用途: 表示一次不在统一状态图中的非法审核或晋升转换。
 class CandidateTransitionError(RuntimeError):
@@ -548,9 +566,16 @@ class CandidateService:
             raise CandidateIndexUnavailableError.changed()
 
     def advance_read_index(self, *, budget: RetentionScanBudget | None = None, commit=None) -> bool:
-        """维护入口只补一片旧排序树。争用时立即返回，继续下一次维护拍。"""
+        """兼容只检查索引是否维护完毕的调用方。"""
+        return self.advance_read_index_progress(budget=budget, commit=commit).ready
+
+    def advance_read_index_progress(
+        self, *, budget: RetentionScanBudget | None = None, commit=None,
+    ) -> CandidateIndexAdvance:
+        """只推进一片索引，区分已发表的续点、停滞和争用。"""
         import sqlite3
 
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
         from ..io.sqlite_connection import sqlite_error_details
 
         source = None
@@ -558,45 +583,52 @@ class CandidateService:
             source = candidate_projection_stamp(self.path)
             manifest = read_manifest(self.path)
             if candidate_projection_stamp(self.path) != source:
-                return False
+                return CandidateIndexAdvance.STALLED
             options = {"birth_commit": commit} if commit is not None else {}
             build_lock = legacy_projection_path(self.path)
             if manifest is None:
                 if source is None or source[1] == 0:
-                    return True
+                    return CandidateIndexAdvance.READY
                 if budget is None:
                     budget = RetentionScanBudget.default()
                 if budget.exhausted():
-                    return False
+                    return CandidateIndexAdvance.STALLED
                 # 同一代昂贵正文的准备单飞，并且不占用候选读写/配额锁。
                 with locked_json_path(build_lock, blocking=False, **options):
                     return advance_legacy_index(self.path, source, budget=budget, commit_projection=partial(self._commit_legacy_projection, commit=commit))
             rows = CandidateRows(self.path, manifest)
             start = page_index_progress(rows)
             if start == len(rows) and not legacy_index_leaves_present(self.path):
-                return candidate_projection_stamp(self.path) == source
+                if candidate_projection_stamp(self.path) == source:
+                    return CandidateIndexAdvance.READY
+                return CandidateIndexAdvance.STALLED
             if budget is None:
                 budget = RetentionScanBudget.default()
             if budget.exhausted():
-                return False
+                return CandidateIndexAdvance.STALLED
             if start == len(rows):
                 return self._commit_v2_projection(source, rows, commit=commit)
             with locked_json_path(build_lock, blocking=False, **options):
                 if candidate_projection_stamp(self.path) != source:
-                    return False
+                    return CandidateIndexAdvance.STALLED
                 prepare_index_window(rows, start, budget)
                 if rows.page_build_end == start:
-                    return False
+                    return CandidateIndexAdvance.STALLED
                 return self._commit_v2_projection(source, rows, commit=commit)
-        except (BlockingIOError, CandidateIndexUnavailableError, OwnerQuotaLockContention):
-            return False
+        except (BlockingIOError, OwnerQuotaLockContention):
+            return CandidateIndexAdvance.CONTENDED
+        except CandidateIndexUnavailableError as error:
+            cause = error.__cause__
+            if isinstance(cause, ProjectionReadUnavailableError) and cause.reason == "sqlite_read_busy":
+                return CandidateIndexAdvance.CONTENDED
+            return CandidateIndexAdvance.STALLED
         except sqlite3.Error as error:
             category = sqlite_error_details(error).get("category")
             if category in {"locked", "busy"}:
-                return False
+                return CandidateIndexAdvance.CONTENDED
             if category == "structural":
                 if candidate_projection_stamp(self.path) != source:
-                    return False
+                    return CandidateIndexAdvance.STALLED
                 raise CandidateStoreCorruptError("candidate legacy index is damaged") from error
             raise
         except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as error:
@@ -607,30 +639,32 @@ class CandidateService:
                     raise
                 changed = False
             if changed:
-                return False
+                return CandidateIndexAdvance.STALLED
             if isinstance(error, OSError) and getattr(error, "reason", None) != "immutable_index_corrupt":
                 raise
             if isinstance(error, CandidateStoreCorruptError):
                 raise
             raise CandidateStoreCorruptError("candidate index source is damaged") from error
 
-    def _commit_v2_projection(self, source, rows, *, commit):
+    def _commit_v2_projection(self, source, rows, *, commit) -> CandidateIndexAdvance:
         with (
             _quota_admission(self.quota_enforcer, blocking=False, birth_commit=commit) as admission,
             self._locked_candidates(blocking=False, birth_commit=commit),
         ):
             if candidate_projection_stamp(self.path) != source:
-                return False
+                return CandidateIndexAdvance.STALLED
             publish = commit or (lambda operation: operation())
             if not retire_legacy_index(self.path, admission=admission, publish=publish):
-                return False
+                return CandidateIndexAdvance.CONTENDED
             if not hasattr(rows, "page_build_end"):
-                return True
+                return CandidateIndexAdvance.READY
             _write_incremental_candidates(
                 self.path, rows, admission=admission,
                 cold_changes=None, cold_redaction=None, projection_only=True, commit=commit,
             )
-            return rows.page_build_end == len(rows)
+            if rows.page_build_end == len(rows):
+                return CandidateIndexAdvance.READY
+            return CandidateIndexAdvance.ADVANCED
 
     def _commit_legacy_projection(self, source, changes, operation, *, commit):
         with (
