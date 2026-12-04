@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,22 +42,24 @@ def paths(tmp_path, request):
     return gateway_paths_from_root(root)
 
 
-def _values(paths, key):
-    channel = "feishu" if "feishu" in paths.root.parts else "local"
-    submitted = {"id": key, "kind": "ask", "user_id": "w4-user", "prompt": "终态回读",
+def _values(paths, key, *, channel=None, completed_at=_NOW):
+    user_id = "main" if channel == "local" else "w4-user"
+    channel = channel or ("feishu" if "feishu" in paths.root.parts else "local")
+    submitted = {"id": key, "kind": "ask", "user_id": user_id, "prompt": "终态回读",
                  "metadata": {"channel": channel, "client_input_digest": key}}
-    response = {"id": key, "ok": True, "status": "done", "ended_at": _NOW, "output": key}
+    response = {"id": key, "ok": True, "status": "done", "ended_at": completed_at, "output": key}
     receipt = delivery.GatewayInputReceipt(
         request_id=key, client_input_digest=delivery._prepared_request_digest(submitted),
         client_message_id=key, state="consumed", prepared_request=submitted,
         prepared_payload_digest=delivery._prepared_payload_digest(submitted),
-        guidance_dedupe_key=key, target_turn_id=key, updated_at=_NOW,
+        guidance_dedupe_key=key, target_turn_id=key, updated_at=completed_at,
     )
     return submitted, response, receipt
 
 
-def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False, output=None):
-    submitted, response, receipt = _values(paths, key)
+def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False, output=None,
+            channel=None, completed_at=_NOW):
+    submitted, response, receipt = _values(paths, key, channel=channel, completed_at=completed_at)
     if output is not None:
         response["output"] = output
     if sealed_stream:
@@ -592,6 +597,130 @@ def test_native_terminal_segment_cohort_retirement_at_366_days(paths):
     for path, original in expected.items():
         assert not path.exists()
         assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == original
+
+
+def _process_descriptor_count():
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.GetProcessHandleCount.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        count = wintypes.DWORD()
+        assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
+        return count.value
+    directory = "/proc/self/fd" if Path("/proc/self/fd").is_dir() else "/dev/fd"
+    return len(os.listdir(directory))
+
+
+@pytest.mark.parametrize("large_channel,small_channel", [("local", "feishu"), ("feishu", "local")])
+@pytest.mark.parametrize("expire_large", [False, True], ids=["default-budget", "expired-cursor"])
+def test_aged_large_native_cohort_does_not_starve_other_channel(
+    tmp_path, monkeypatch, large_channel, small_channel, expire_large, record_property,
+):
+    from agent_py_agent.agent.common.json_io import write_json_file_atomic as write_owner_json
+    from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.cli import gateway_loops
+    from agent_py_agent.cli.models import GatewayRunContext
+
+    base = ensure_my_agent_home(tmp_path / "home")
+    policy = json.loads(base.owner_retention_json.read_bytes())
+    policy.update(maintenance_enabled=True, legal_hold=False)
+    write_owner_json(base.owner_retention_json, policy)
+    paths = gateway_paths_from_root(base.owner_workspace_dir / "runtime/services/gateway")
+    paths.root.mkdir(parents=True, mode=0o700)
+    config_path = tmp_path / "agent.yaml"
+    config_path.write_bytes((Path(__file__).resolve().parents[1] / "config/agent_config.yaml").read_bytes())
+    config = load_config(config_path)
+    context = GatewayRunContext(agent=SimpleNamespace(config=config, home_paths=base),
+                                paths=paths, config_path=config_path)
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    assert controller.cpu_budget == 0.25
+
+    assert _sweep(paths, _NOW) == dict(packed=0, unlinked=0)
+    originals, projections = {}, {}
+    for key, channel, completed_at, size in (
+        ("large", large_channel, _NOW, 13_599_000),
+        ("small", small_channel, _NOW + 1, 7_600),
+    ):
+        line = "模型回答：双渠道终态回读。"
+        output = line * (size // len(line.encode()))
+        originals.update(_finish(paths, key, new=True, channel=channel, completed_at=completed_at, output=output))
+        members = paths.done / f"{key}.json", recovery._terminal_projection_marker_path(paths, key)
+        projections[key] = {path: path.read_bytes() for path in members}
+    assert 13_500_000 <= len(projections["large"][paths.done / "large.json"]) <= 13_700_000
+    assert not _hot_files(paths)
+    index = paths.receipt_archive / "terminal-segments.sqlite3"
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute("SELECT name FROM terminal_cohort ORDER BY completed_at, name").fetchall() == [
+            ("large.json",), ("small.json",),
+        ]
+
+    aged = _NOW + 366 * 86400
+    dispatch = gateway_loops._compact_legacy_slice
+    receipts = []
+    retired_at = {}
+    expiry_turns = []
+    offset = 0.0
+
+    if expire_large:
+        retire = segments._retire_terminal_cohort_locked
+
+        def expire_large_until_small_turn(paths, db, name, **kwargs):
+            nonlocal offset
+            if name == "large.json" and "small" not in retired_at:
+                # 大件取得转换锁后才使本片超时，确保该游标必须越过它才能看到小件。
+                offset = 0.075
+                expiry_turns.append(len(receipts) + 1)
+                raise BlockingIOError("切片已到期")
+            return retire(paths, db, name, **kwargs)
+
+        monkeypatch.setattr(segments, "_retire_terminal_cohort_locked", expire_large_until_small_turn)
+        monkeypatch.setattr(segments, "time", SimpleNamespace(
+            time=time.time, time_ns=time.time_ns, monotonic=lambda: time.monotonic() + offset,
+        ))
+
+    def observe_dispatch(kind, source, options, *, still_idle):
+        nonlocal offset
+        offset = 0.0
+        assert kind == "gateway_terminal" and source is paths
+        assert options["max_ms"] == 75 and options["allow_unlink"]
+        receipt = dispatch(kind, source, {**options, "now": aged}, still_idle=still_idle)
+        receipts.append(receipt)
+        return receipt
+
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", observe_dispatch)
+    fd_before = _process_descriptor_count()
+    for turn in range(1, 21):
+        assert controller._host_pack_turn()
+        assert len(receipts) == turn and receipts[-1] is not None
+        assert not receipts[-1]["errors"], receipts[-1]
+        for key, members in projections.items():
+            if all(not path.exists() for path in members):
+                retired_at.setdefault(key, turn)
+        if len(retired_at) == len(projections):
+            break
+        time.sleep(controller._pack_pause)
+
+    fd_after = _process_descriptor_count()
+    assert fd_after == fd_before
+    record_property("file_descriptors", f"{fd_before}->{fd_after}")
+    record_property("cohort_retired_at", retired_at)
+    slice_progress = [receipt["cohort_unlinked"] for receipt in receipts]
+    assert retired_at.get("small", 21) <= 3, (retired_at, slice_progress)
+    assert "large" in retired_at, slice_progress
+    if expire_large:
+        assert expiry_turns and expiry_turns[-1] < retired_at["small"] < retired_at["large"]
+    assert sum(receipt["cohort_unlinked"] for receipt in receipts) == 4
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute("SELECT COUNT(*) FROM terminal_cohort").fetchone() == (0,)
+    for members in projections.values():
+        for path, raw in members.items():
+            assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == raw
+    _verify(paths, originals)
 
 
 @pytest.mark.parametrize("failure", ("packed_frame", "legacy_frame", "busy_read", "wrapped_busy_read"))
