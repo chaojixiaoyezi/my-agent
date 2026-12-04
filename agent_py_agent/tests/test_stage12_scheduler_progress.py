@@ -364,14 +364,18 @@ def test_slow_scheduler_stages_correlate_without_logging_raw_identity(tmp_path, 
     assert all(job["job_id"] not in row and run["run_id"] not in row and job["name"] not in row for row in logs)
 
 
-def test_dispatch_context_uses_canonical_leaf_without_unrelated_asset_gate(tmp_path):
+def test_dispatch_context_uses_canonical_leaf_without_unrelated_asset_gate(tmp_path, monkeypatch):
     import time
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from agent_py_agent.agent.assets import asset_root_lock
     from agent_py_agent.agent.assets.workspace_assets import _canonical_locks
-    from agent_py_agent.agent.common.json_io import write_json_file_atomic_unlocked
+    from agent_py_agent.agent.common.json_io import (
+        locked_json_path,
+        write_json_file_atomic_unlocked,
+    )
+    from agent_py_agent.agent.scheduler import repository as scheduler_repository
     from agent_py_agent.agent.scheduler.repository import (
         SchedulerStateError,
         SchedulerStoreBusyError,
@@ -434,8 +438,16 @@ def test_dispatch_context_uses_canonical_leaf_without_unrelated_asset_gate(tmp_p
         writer = workers.submit(update_job)
         try:
             assert state.wait(3)
-            with pytest.raises(SchedulerStoreBusyError) as error:
-                with scheduler_tick_deadline(time.monotonic() + 0.04):
+            deadline = time.monotonic() + 5
+
+            def try_held_leaf(path, *, deadline_s):
+                assert path == repository.store_path and deadline_s == deadline
+                # 在真实叶锁上立即试锁，避免依赖宿主能在几十毫秒内到达取锁点。
+                return locked_json_path(path, blocking=False)
+
+            with monkeypatch.context() as contention:
+                contention.setattr(scheduler_repository, "locked_json_path", try_held_leaf)
+                with pytest.raises(SchedulerStoreBusyError) as error, scheduler_tick_deadline(deadline):
                     prepare(second)
             assert error.value.details["lock_kind"] == "scheduler_store_leaf"
         finally:
