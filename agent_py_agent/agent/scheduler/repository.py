@@ -1243,7 +1243,8 @@ class _SchedulerRunOperations:
                 "dispatch_admitted": True,
                 "updated_at": time.time(),
             }
-            self._write_store_unlocked(store, admission)
+            # 仅排队挂接不改到期时间、运行状态或领取时钟输入。
+            self._write_store_unlocked(store, admission, publish_due=not options or run["status"] != "queued")
 
     # LLM: 原owner事务先复核本run已持久终态；未命中仍按原job/claim/PID合同领取，不授第二份执行权。
     # 函数用途: 拒绝历史已完成的旧副本，再原子领取任务唯一执行权。
@@ -2304,6 +2305,7 @@ class _SchedulerStoreSupport:
         source_changed_job_ids: tuple[str, ...] = (),
         prepared: _SchedulerStoreEncoding | None = None,
         history_proof: tuple | None = None,
+        publish_due: bool = True,
     ) -> None:
         if prepared is None:
             store["updated_at"] = time.time()
@@ -2345,16 +2347,14 @@ class _SchedulerStoreSupport:
         # before the owner ledger so a failed index update cannot return a false
         # "scheduled" success; a stale projection from a later owner-write
         # failure is harmless because execution always revalidates store.json.
-        if prepared is None:
-            self._sync_due_index_unlocked(store, refresh_clock=False)
-        elif self.due_index is not None:
-            static_due, claims = prepared.components
-            earliest = min((value for value in (
-                static_due, min((row[1] for row in claims.values()), default=0.0),
-            ) if value), default=0.0)
-            self.due_index.publish_due(
-                self.due_owner, earliest, now=time.time(), deadline=_SCHEDULER_TICK_DEADLINE.get(),
-            )
+        if publish_due and self.due_index is not None:
+            earliest = None
+            if prepared is not None:
+                static_due, claims = prepared.components
+                earliest = min((value for value in (
+                    static_due, min((row[1] for row in claims.values()), default=0.0),
+                ) if value), default=0.0)
+            self._sync_due_index_unlocked(store, refresh_clock=False, prepared_due=earliest)
         source_jobs = [store['jobs'].get(job_id) for job_id in source_changed_job_ids]
         source_changed = self.due_index is not None and any(job and job.get('event_source_state') for job in source_jobs)
         if source_changed:
@@ -2402,7 +2402,9 @@ class _SchedulerStoreSupport:
                 # 规范提交已成功；旧路由最多导致额外核验，不能倒称订阅写入失败。
                 logging.getLogger(__name__).warning('SCHEDULER_SOURCE_PROJECTION_RETIRE_DEFERRED')
 
-    def _sync_due_index_unlocked(self, store: dict[str, Any], *, refresh_clock: bool = True) -> None:
+    def _sync_due_index_unlocked(
+        self, store: dict[str, Any], *, refresh_clock: bool = True, prepared_due: float | None = None,
+    ) -> None:
         if refresh_clock:
             self._refresh_claim_clock(store)
         if self.due_index is not None:
@@ -2410,7 +2412,10 @@ class _SchedulerStoreSupport:
             _check_scheduler_write_budget(deadline)
             options = {} if deadline is None else {"deadline": deadline}
             try:
-                self.due_index.sync_owner(self.due_owner, store, **options)
+                if prepared_due is None:
+                    self.due_index.sync_owner(self.due_owner, store, **options)
+                else:
+                    self.due_index.publish_due(self.due_owner, prepared_due, now=time.time(), **options)
             except SchedulerDueIndexError as exc:
                 cause = exc.__cause__
                 if isinstance(cause, BlockingIOError):
@@ -3143,7 +3148,8 @@ class SchedulerRepository(
                     "updated_at": _now(now),
                 }
                 store["runs"][run_id] = run
-                self._write_store_unlocked(store, admission)
+                # 预留派发只改准入标记，排队运行原有的到期时间仍然有效。
+                self._write_store_unlocked(store, admission, publish_due=_SCHEDULER_TICK_DEADLINE.get() is None)
             frozen = deepcopy(run)
             return frozen if job is None else _DispatchAdmission(frozen, deepcopy(job))
 

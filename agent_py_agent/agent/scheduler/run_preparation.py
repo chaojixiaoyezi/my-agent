@@ -59,7 +59,7 @@ class SchedulerRunPreparation:
         self, run_id: str, context: dict, *, origin_migration: dict | None = None,
         expected_queued=None, expected_job=None,
     ) -> dict | None:
-        from .repository import SchedulerConflictError
+        from .repository import _SCHEDULER_TICK_DEADLINE, SchedulerConflictError
 
         # 普通后台准备只冻结 scheduler run。资产发布修改同一 job 时共用原账本叶锁；
         # 跳过根锁仍要经过挂起批量日志闸门和事务内的完整 job/run CAS。
@@ -106,7 +106,9 @@ class SchedulerRunPreparation:
                     raise SchedulerConflictError('旧定时来源迁移证明与原运行不一致')
                 updated['origin_thread_id'] = origin_migration['to_thread_id']
             store["runs"][run_id] = updated
-            self._write_store_unlocked(store, admission)
+            # 普通排队上下文冻结不改任何到期事实，避免重复发布全局索引。
+            publish_due = not options or _SCHEDULER_TICK_DEADLINE.get() is None
+            self._write_store_unlocked(store, admission, publish_due=publish_due)
         return deepcopy(updated)
 
     # LLM: 当前 claim 独占预检结果，重放沿原结果而不重跑工具；checkpoint 在工作成功前保持不动。

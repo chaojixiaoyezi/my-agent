@@ -407,7 +407,7 @@ def test_expired_dispatch_budget_preserves_cursor_without_lock_backoff(tmp_path,
     assert "SCHEDULER_TICK_HELD" not in caplog.text
 
 
-def test_dispatch_due_projection_contention_uses_original_absolute_deadline(tmp_path):
+def test_due_projection_contention_blocks_reservation_but_not_dispatch_metadata(tmp_path):
     import sqlite3
     import time
     from contextlib import closing
@@ -421,7 +421,6 @@ def test_dispatch_due_projection_contention_uses_original_absolute_deadline(tmp_
     store, thread, repository = _setup(tmp_path)
     due = repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
     _create(repository, thread.thread_id, name="due sqlite contention")
-    run, = repository.reserve_due_runs(now=1000)
     before = repository.store_path.read_bytes()
     projection_before = due.next_due_at(repository.due_owner)
     with closing(sqlite3.connect(due.path, timeout=0, isolation_level=None)) as writer:
@@ -430,7 +429,7 @@ def test_dispatch_due_projection_contention_uses_original_absolute_deadline(tmp_
         try:
             with scheduler_tick_deadline(started + 0.15):
                 with pytest.raises(SchedulerStoreBusyError) as error:
-                    repository.admit_run_dispatch(run["run_id"], now=1001, expected_queued=run)
+                    repository.reserve_due_runs(now=1000)
             assert time.monotonic() - started < 1.0
             assert error.value.details["lock_kind"] == "due_projection_sqlite"
             assert repository.store_path.read_bytes() == before
@@ -438,13 +437,65 @@ def test_dispatch_due_projection_contention_uses_original_absolute_deadline(tmp_
         finally:
             writer.rollback()
 
+    with scheduler_tick_deadline(time.monotonic() + 1):
+        run, = repository.reserve_due_runs(now=1000)
+    projection_before = due.next_due_at(repository.due_owner)
+
     service = SchedulerService(repository, conversation_store=store)
-    for _ in range(16):
-        service.prepare_tick_slice(now=1002, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
-        row = repository.get_active_run(run["run_id"])
-        if row["wake_signal_id"]:
-            break
-    else:
-        pytest.fail("retry did not attach the original queued run")
+    with closing(sqlite3.connect(due.path, timeout=0, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            for _ in range(16):
+                service.prepare_tick_slice(now=1002, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+                row = repository.get_active_run(run["run_id"])
+                if row["wake_signal_id"]:
+                    break
+            else:
+                pytest.fail("metadata-only changes did not attach the original queued run")
+            assert due.next_due_at(repository.due_owner) == projection_before
+        finally:
+            writer.rollback()
     wake, = store.wakes.pending()
     assert wake.root_task_id == run["run_id"] and wake.wake_signal_id == row["wake_signal_id"]
+
+
+def test_prepared_due_projection_expiry_resumes_original_reservation(tmp_path, monkeypatch, caplog):
+    import time
+
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+
+    store, thread, repository = _setup(tmp_path)
+    due = repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    _create(repository, thread.thread_id, name="prepared due projection")
+    before = repository.store_path.read_bytes()
+    service = SchedulerService(repository, conversation_store=store)
+    original_connect = due._connect
+    clock = [time.monotonic()]
+    interrupted = []
+
+    def connect(*, deadline=None):
+        if deadline is not None and not interrupted:
+            interrupted.append(deadline)
+            clock[0] = deadline
+        return original_connect(deadline=deadline)
+
+    with monkeypatch.context() as expired:
+        expired.setattr(time, "monotonic", lambda: clock[0])
+        expired.setattr(due, "_connect", connect)
+        service.prepare_tick_slice(now=1000, deadline=clock[0] + 1, limit=16, notify=lambda: None)
+
+    assert interrupted and repository.store_path.read_bytes() == before
+    assert due.next_due_at(repository.due_owner) == 1000
+    progress = service._tick_progress
+    reserved, = progress.after["due"].draft.reserved
+    assert progress.phase == 5 and not progress._phase_waits
+    assert "SCHEDULER_TICK_HELD" not in caplog.text
+
+    for _ in range(16):
+        service.prepare_tick_slice(now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+        wake = next(iter(store.wakes.pending()), None)
+        if wake and repository.get_active_run(reserved["run_id"])["wake_signal_id"]:
+            break
+    else:
+        pytest.fail("original reservation did not resume")
+    assert wake.root_task_id == reserved["run_id"]
