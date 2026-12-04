@@ -576,3 +576,66 @@ def test_prepared_due_projection_expiry_resumes_original_reservation(tmp_path, m
     else:
         pytest.fail("original reservation did not resume")
     assert wake.root_task_id == reserved["run_id"]
+
+
+@pytest.mark.parametrize(("rebuild", "lease_seconds"), [(False, 30), (True, 30), (False, 5)])
+def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, monkeypatch, rebuild, lease_seconds):
+    import sqlite3
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex, SchedulerDueIndexError
+    from agent_py_agent.agent.scheduler.repository import scheduler_tick_deadline
+
+    _, thread, repository = _setup(tmp_path)
+    due = repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    _create(repository, thread.thread_id, name="running heartbeat")
+    _create(repository, thread.thread_id, name="competing dispatch")
+    first, second = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(first["run_id"], lease_seconds=30, now=1001)
+    repository.mark_run_running(first["run_id"], claim["claim_id"], now=1001)
+    # 把第二条留到领取以后，避免无关排队项抢占此处的全局到期最小值。
+    with repository._mutation_scope() as (state, admission):
+        state["runs"][second["run_id"]]["dispatch_after"] = 1200
+        repository._write_store_unlocked(state, admission)
+    second = repository.get_active_run(second["run_id"])
+    if rebuild:
+        with closing(sqlite3.connect(repository._claim_clock.path)) as clock, clock:
+            clock.execute("UPDATE claim_clock_state SET source='old-source'")
+    assert due.next_due_at(repository.due_owner) == 1031
+    entered = Event()
+    publish = due.publish_due
+
+    def observe_publish(*args, **kwargs):
+        entered.set()
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(due, "publish_due", observe_publish)
+    before_commit = rebuild or lease_seconds == 5
+    with ThreadPoolExecutor(1) as workers, closing(sqlite3.connect(due.path, timeout=0, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        renew = workers.submit(repository.heartbeat_run, first["run_id"], claim["claim_id"],
+                               lease_seconds=lease_seconds, now=1010)
+        try:
+            assert entered.wait(3)
+            with scheduler_tick_deadline(time.monotonic() + 1):
+                assert repository.admit_run_dispatch(second["run_id"], now=1010, expected_queued=second)
+            if before_commit:
+                with pytest.raises(SchedulerDueIndexError):
+                    renew.result(1)
+            else:
+                assert renew.result(1) is True
+            assert due.next_due_at(repository.due_owner) == 1031
+        finally:
+            writer.rollback()
+    assert repository.get_active_run(first["run_id"])["claim_expires_at"] == (1031 if before_commit else 1040)
+    hints = []
+    remove_listener = due.add_due_listener(lambda _owner, next_due, _revision: hints.append(next_due))
+    try:
+        assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=lease_seconds, now=1011)
+        assert due.next_due_at(repository.due_owner) == 1011 + lease_seconds
+        assert hints[-1] == 1011 + lease_seconds
+    finally:
+        remove_listener()

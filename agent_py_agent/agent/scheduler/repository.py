@@ -2075,12 +2075,18 @@ class _SchedulerStoreSupport:
                 size = clock.logical_bytes(conn)
                 if size > old_size:
                     admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
+                # 续租仍持 owner 账本叶锁，不能让其它 owner 的 SQLite 写事务长时间阻塞它。
+                due_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+                tick_deadline = _SCHEDULER_TICK_DEADLINE.get()
+                if tick_deadline is not None:
+                    due_deadline = min(due_deadline, tick_deadline)
                 if self.due_index is not None and (rebuilding or next_due < previous_due):
-                    self.due_index.publish_due(self.due_owner, min(previous_due, next_due), now=time.time())
+                    self.due_index.publish_due(self.due_owner, min(previous_due, next_due),
+                                               now=time.time(), deadline=due_deadline)
                 conn.commit()
                 if self.due_index is not None and next_due > previous_due:
                     try:
-                        self.due_index.publish_due(self.due_owner, next_due, now=time.time())
+                        self.due_index.publish_due(self.due_owner, next_due, now=time.time(), deadline=due_deadline)
                     except SchedulerDueIndexError:
                         # 较早旧唤醒可被执行端重新核验，续租事实已经提交。
                         _LOGGER.warning("SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED", exc_info=True)
