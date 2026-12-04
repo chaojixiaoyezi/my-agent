@@ -12417,7 +12417,7 @@
       "value": 65536,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "发布锁内读取单个派生发表水位文件的字节上限。"
     },
     {
       "name": "_RUN_INDEX_MAINTENANCE_WORKERS_COUNT",
