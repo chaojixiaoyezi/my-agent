@@ -586,6 +586,7 @@ class _GatewayRequestDeadline:
     cleanup: bool = False
     effect_reference: GatewayHTTPEffectReference | None = None
     post_action_commit_deadline: float | None = None
+    post_action_commit_seconds: float | None = None
     slow_action_commit_seconds: float | None = None
 
 
@@ -663,17 +664,20 @@ def gateway_post_action_commit_scope(
     seconds: float | None = None,
     *,
     config: object | None = None,
+    action_committed: bool = False,
 ):
     """为后置元数据/检查点/索引提交启用一个独立且严格单调递减的有界短期限。
 
-    进入时若不在慢控制作用域内仍核对初始 HTTP 截止；进入后整个提交段共享同一单调截止时间，
-    退出时同步刷新外层 HTTP 收尾回执期限。"""
+    默认仍核对初始 HTTP 截止；只有已经确认主操作提交的调用方才可在初始期限后进入。
+    整个提交段共享同一单调截止时间，退出时同步刷新外层 HTTP 收尾回执期限。"""
     record = _gateway_request_deadline()
     if record is None or not record.http:
         yield record
         return
-    if record.slow_action_commit_seconds is None and time.monotonic() >= record.deadline:
+    if not action_committed and record.slow_action_commit_seconds is None and time.monotonic() >= record.deadline:
         raise GatewayLockDeadlineExpired()
+    if seconds is None and config is None:
+        seconds = record.post_action_commit_seconds
     budget = _resolve_post_action_commit_seconds(seconds, config=config)
     commit_deadline = time.monotonic() + budget
     previous = record.post_action_commit_deadline

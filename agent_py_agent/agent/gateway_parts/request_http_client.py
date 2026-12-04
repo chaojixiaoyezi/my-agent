@@ -1,27 +1,29 @@
 # LLM: 正式本地提交只经原认证HTTP/ask让宿主冻结owner；ID与callback先于effect，unknown只留同ID，不向文件队列fallback。
-# 模块用途: 运输完整原输入与执行快照；受理未知立即保ID结束本地等待，既不构造Agent，也不签host owner/route或改宿主业务状态。
+# 模块用途: 运输完整原输入与执行快照；受理未知保留原ID供调用方观察，既不构造Agent，也不签host owner/route或改宿主业务状态。
 from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from typing import TYPE_CHECKING
 
+from ..common.authenticated_http import open_authenticated_request
 from ..settings.defaults import config_value_or_default
 from .client_credentials import gateway_client_credentials
 from .input_identity import http_input_identity
-from .io import gateway_response_path, new_gateway_request_id
+from .io import STREAM_CHUNK_READ_MAX_BYTES, gateway_response_path, new_gateway_request_id
 
 if TYPE_CHECKING:
     from .request_client import GatewayAskParams
 
 
 # LLM: 此异常只说明客户端运输受理未确认，request_id仍原幂等身份；不能倒写宿主任务失败、取消、生成新ID或自动重投。
-# 类用途: 让原CLI/TUI错误出口明确结束本地等待，同时保留用户查询原请求的编号。
+# 类用途: 保留客户端查询和续接观察所需的原请求编号。
 class GatewayAskSubmissionUnconfirmed(TimeoutError):
     error_code = "INPUT_DISPOSITION_UNCONFIRMED"
 
-    # LLM: 只保存既有请求身份与固定原因码，不保存HTTP正文/凭据；原TUI prepare_error/finally负责结束本地spinner。
     # 函数用途: 告诉用户这次提交是否已被宿主受理仍不确定，应保留ID查询而不要重发。
     def __init__(self, request_id: str):
         self.request_id = request_id
@@ -123,31 +125,29 @@ def post_gateway_ask(agent, payload):
     port = int(getattr(agent.config, "gateway_port", 0) or 0)
     if port <= 0:
         raise ValueError("本地Gateway端口未配置，未发送请求。")
-    headers = {
-        "Content-Type": "application/json",
-        "X-User-Id": str(payload["user_id"]),
-        "X-Channel": str(payload["channel"]),
-        **gateway_client_credentials(agent).headers(),
-    }
     metadata = payload["metadata"]
-    if metadata.get("channel_chat_type") and metadata.get("channel_chat_id"):
-        headers["X-Channel-Chat-Type"] = metadata["channel_chat_type"]
-        headers["X-Channel-Chat-Id"] = metadata["channel_chat_id"]
+    headers = _local_gateway_headers(agent, {
+        "user_id": payload["user_id"],
+        "channel": payload["channel"],
+        "channel_chat_type": metadata.get("channel_chat_type"),
+        "channel_chat_id": metadata.get("channel_chat_id"),
+    })
+    headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/ask",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers=headers,
     )
-    cap = float(config_value_or_default(agent.config, "gateway_submission_timeout_cap_seconds"))
-    timeout = min(cap, max(0.1, float(config_value_or_default(agent.config, "gateway_request_timeout"))))
+    timeout = gateway_submission_timeout(agent)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = json.loads(response.read().decode("utf-8"))
             return int(response.status), body if isinstance(body, dict) else {}
     except urllib.error.HTTPError as error:
         try:
-            body = json.loads(error.read().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError):
+            with error:
+                body = json.loads(error.read().decode("utf-8"))
+        except (OSError, UnicodeError, ValueError, HTTPException):
             body = {}
         return error.code, body if isinstance(body, dict) else {}
     except urllib.error.URLError as error:
@@ -156,5 +156,43 @@ def post_gateway_ask(agent, payload):
         return 0, {}
     except ConnectionRefusedError:
         raise ConnectionError("Gateway连接被拒绝，请确认原服务已启动；请求未发送。") from None
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, HTTPException):
+        return 0, {}
+
+
+def gateway_submission_timeout(agent) -> float:
+    cap = float(config_value_or_default(agent.config, "gateway_submission_timeout_cap_seconds"))
+    return min(cap, max(0.1, float(config_value_or_default(agent.config, "gateway_request_timeout"))))
+
+
+def gateway_input_status_path(request_id: str) -> str:
+    return f"/input-status/{urllib.parse.quote(request_id, safe='')}"
+
+
+def _local_gateway_headers(agent, identity) -> dict[str, str]:
+    headers = {
+        "X-User-Id": str(identity["user_id"]),
+        "X-Channel": str(identity["channel"]),
+        **gateway_client_credentials(agent).headers(),
+    }
+    if identity.get("channel_chat_type") and identity.get("channel_chat_id"):
+        headers["X-Channel-Chat-Type"] = identity["channel_chat_type"]
+        headers["X-Channel-Chat-Id"] = identity["channel_chat_id"]
+    return headers
+
+
+def get_local_gateway_input_status(agent, identity, request_id, *, timeout):
+    """沿本地 POST 相同的身份和凭据只读原输入回执。"""
+    port = int(getattr(agent.config, "gateway_port", 0) or 0)
+    headers = _local_gateway_headers(agent, identity)
+    request = urllib.request.Request(f"http://127.0.0.1:{port}" + gateway_input_status_path(request_id), headers=headers)
+    try:
+        with open_authenticated_request(request, timeout=timeout) as response:
+            raw = response.read(STREAM_CHUNK_READ_MAX_BYTES + 1)
+            value = json.loads(raw) if len(raw) <= STREAM_CHUNK_READ_MAX_BYTES else {}
+            return response.status, value if isinstance(value, dict) else {}
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, {}
+    except (OSError, UnicodeError, ValueError, HTTPException):
         return 0, {}

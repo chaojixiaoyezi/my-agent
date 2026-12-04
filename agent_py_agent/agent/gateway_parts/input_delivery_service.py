@@ -48,10 +48,12 @@ from .input_turn_retention import turn_ref_birth
 from .io import (
     GatewayHTTPEffectReference,
     GatewayJsonReadReport,
+    GatewayLockDeadlineExpired,
     _json_file_version,
     _read_json_dict_unlocked_report,
     bind_gateway_http_effect_reference,
     gateway_cleanup_deadline,
+    gateway_post_action_commit_scope,
     gateway_request_deadline_scope,
     gateway_response_path,
     gateway_turn_transition,
@@ -483,8 +485,17 @@ def queue_gateway_input_locked(
         updated_at=time.time(),
         reconcile_error={},
     )
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
-                           durability="admission")
+    # 规范请求已经可靠写入或核实存在，回执提交获得独立的短时窗口。
+    with gateway_post_action_commit_scope(action_committed=True) as budget:
+        deadline = budget.post_action_commit_deadline if budget is not None else None
+        try:
+            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                                   durability="admission", deadline=deadline)
+        except BlockingIOError as exc:
+            if (not isinstance(exc, GatewayLockDeadlineExpired) and exc.errno is None
+                    and deadline is not None and time.monotonic() >= deadline):
+                raise GatewayLockDeadlineExpired() from exc
+            raise
     return updated, created
 
 
@@ -1142,26 +1153,26 @@ def reconcile_gateway_input_receipts(
     should_yield: Callable[[], bool] | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """在源截止前发现、结算并确认有界的一页输入，批尾单独保存扫描位置。"""
+    """发现并结算一页有界输入，批尾单独保存扫描位置。"""
+    settle_seconds = None if deadline is None else max(0.0, deadline - time.monotonic())
     budget = (nullcontext() if deadline is None
               else gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True))
     # 本页领取版本只用于本次结算和确认，退出时归还给外层调用方。
     token = _receipt_page_versions.set(None)
     try:
         with budget:
-            return _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield)
+            return _reconcile_input_receipt_slice(
+                paths, agent, limit, quarantine_after_failures, should_yield, settle_seconds,
+            )
     finally:
         _receipt_page_versions.reset(token)
 
 
-def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield):
+def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield, settle_seconds):
     deadline = gateway_cleanup_deadline()
 
     def time_expired():
         return deadline is not None and time.monotonic() >= deadline
-
-    def should_stop():
-        return time_expired() or (should_yield is not None and should_yield())
 
     summary: dict[str, Any] = {
         "checked": 0, "consumed": 0, "queued": 0, "terminal_unknown": 0, "errors": 0,
@@ -1178,8 +1189,6 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
     if time_expired():
         summary["yielded"] = True
         return summary
-    last_path: Path | None = None
-    pending_error: BaseException | None = None
     token = _receipt_consumer_ack.set(True)
     try:
         # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
@@ -1201,9 +1210,27 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         return summary
     finally:
         _receipt_consumer_ack.reset(token)
-    if time_expired():
+    if not page and time_expired():
         summary["yielded"] = True
         return summary
+    # 候选扫描与结算各用原配置的一片时间；已领取的有限页不会被扫描耗尽结算机会。
+    budget = (nullcontext() if not page or settle_seconds is None
+              else gateway_request_deadline_scope(settle_seconds, cleanup=True))
+    with budget:
+        return _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield)
+
+
+def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield):
+    deadline = gateway_cleanup_deadline()
+
+    def time_expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    def should_stop():
+        return time_expired() or (should_yield is not None and should_yield())
+
+    last_path: Path | None = None
+    pending_error: BaseException | None = None
     busy_token = _periodic_reconcile_busy_skip.set(True)
     try:
         hot_stamp = _hot_area_stamp(paths)

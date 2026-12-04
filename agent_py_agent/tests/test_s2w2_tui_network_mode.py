@@ -113,7 +113,7 @@ def test_real_sse_twenty_thousand_chars_reconnect(live_gateway, monkeypatch, rin
         server.request_event_hub.publish(("request", "r"), "chunk", "r", {})
     import agent_py_agent.agent.common.authenticated_http as transport
     actual_open = transport.open_authenticated_request
-    opened, consumed = [], []
+    opened, consumed, observed_input_status = [], [], []
     class Disconnect:
         def __init__(self, raw):
             self.raw, self.frames = raw, 0
@@ -135,6 +135,9 @@ def test_real_sse_twenty_thousand_chars_reconnect(live_gateway, monkeypatch, rin
                 self.frames += 1
             return line
     def opener(request, *, timeout):
+        if "/input-status/" in request.full_url:
+            observed_input_status.append((request.get_method(), request.full_url))
+            return actual_open(request, timeout=timeout)
         opened.append(request)
         raw = actual_open(request, timeout=timeout)
         return Disconnect(raw) if len(opened) == 1 else raw
@@ -145,12 +148,13 @@ def test_real_sse_twenty_thousand_chars_reconnect(live_gateway, monkeypatch, rin
         consumed.append(event)
         return True
     request = GatewayChunkPollRequest(gateway_chunk_path(paths, "r"), paths.terminal / "r.json", time.time() + 15,
-        lambda text: None, [0], [0], on_event=consume)
+        lambda text: None, [0], [0], on_event=consume, is_wait_cancelled=lambda: False)
     observed = prohibit_client_files(monkeypatch, paths.root)
     result = observer(request)
     assert result["ok"] is True
     assert result["response"] == text
     assert len(opened) == 2
+    assert observed_input_status == [("GET", f"http://127.0.0.1:{state['port']}/input-status/r")]
     resumed = opened[1].get_header("Last-event-id")
     assert resumed and resumed.startswith("v1:r:attempt-a:")
     assert "".join(str(e.get("text", "")) for e in consumed if e["kind"] == "assistant_text_delta") == text
