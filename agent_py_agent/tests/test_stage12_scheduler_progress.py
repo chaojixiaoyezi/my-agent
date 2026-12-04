@@ -168,3 +168,75 @@ def test_learning_queue_repair_does_not_wait_for_held_state(tmp_path):
         finally:
             release.set()
         future.result(5)
+
+
+def test_orphan_prepare_does_not_wait_and_coalesces_worker_admission(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import BoundedSemaphore, Event
+
+    from agent_py_agent.agent.conversation import runtime
+
+    scheduler = runtime._BackgroundSchedulerTickMixin()
+    peer = runtime._BackgroundSchedulerTickMixin()
+    started, release = Event(), Event()
+    calls = []
+
+    def slow_settle(owner_home, sweep, budget):
+        calls.append((owner_home, sweep))
+        started.set()
+        assert release.wait(5)
+        return runtime._OrphanReclaimSweep(sweep.now, None, ("next-attempt",))
+
+    slot = BoundedSemaphore(1)
+    monkeypatch.setattr(runtime, "_ORPHAN_RECLAIM_SLOT", slot)
+    monkeypatch.setattr(runtime, "_run_orphan_reclaim_slice", slow_settle)
+    with ThreadPoolExecutor(1) as worker:
+        monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: worker)
+        try:
+            scheduler._advance_orphan_reclaim(tmp_path, now=1000, deadline=time.monotonic() + 3)
+            assert started.wait(3)
+            inflight = scheduler._orphan_reclaim_future
+            scheduler._advance_orphan_reclaim(tmp_path, now=2000, deadline=time.monotonic() + 3)
+            peer._advance_orphan_reclaim(tmp_path / "peer", now=2000, deadline=time.monotonic() + 3)
+            assert scheduler._orphan_reclaim_future is inflight
+            assert not hasattr(peer, "_orphan_reclaim_future")
+            assert len(calls) == 1
+        finally:
+            release.set()
+        inflight.result(3)
+        assert slot.acquire(timeout=3)
+        slot.release()
+        scheduler._advance_orphan_reclaim(tmp_path, now=2001, deadline=time.monotonic() + 3)
+        assert scheduler._orphan_reclaim_sweep.pending == ("next-attempt",)
+        scheduler._advance_orphan_reclaim(tmp_path, now=2002, deadline=time.monotonic() + 3)
+        scheduler._orphan_reclaim_future.result(3)
+        assert calls[1][1].pending == ("next-attempt",)
+
+
+def test_orphan_worker_retains_unsettled_page_tail(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import runtime
+    from agent_py_agent.agent.runtime_db import repository
+
+    (tmp_path / "runtime.db").touch()
+    clock = [500.0]
+    calls = []
+
+    class Authority:
+        def find_orphaned_attempts_page(self, *, now, after, limit, deadline):
+            assert (now, after, deadline) == (1000, "", 501.0)
+            assert limit >= 2
+            return [{"attempt_id": "first"}, {"attempt_id": "second"}], None
+
+        def reclaim_orphaned_attempt(self, attempt_id, *, operator, reason):
+            calls.append(attempt_id)
+            clock[0] += 2.0
+            return {"reclaimed": True}
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(repository, "RuntimeRepository", lambda path, *, existing_only: Authority())
+    state = runtime._run_orphan_reclaim_slice(tmp_path, runtime._OrphanReclaimSweep(1000), 1.0)
+    assert calls == ["first"]
+    assert state == runtime._OrphanReclaimSweep(1000, None, ("second",))
+    assert runtime._run_orphan_reclaim_slice(tmp_path, state, 1.0) is None
+    assert calls == ["first", "second"]

@@ -3088,6 +3088,64 @@ def _wake_reconcile_discovery_executor():
         return _WAKE_RECONCILE_DISCOVERY_EXECUTOR
 
 
+# SQLite 结算和关闭可能跨越整拍。整个进程最多向原维护执行器投递一个孤儿回收片。
+_ORPHAN_RECLAIM_SLOT = threading.BoundedSemaphore(1)
+
+
+@dataclass(frozen=True)
+class _OrphanReclaimSweep:
+    now: float
+    after: str | None = ""
+    pending: tuple[str, ...] = ()
+
+
+def _settle_orphan_attempt(repo, attempt_id: str) -> None:
+    from ..runtime_db.operations import RuntimeConflictError
+
+    try:
+        result = repo.reclaim_orphaned_attempt(
+            attempt_id, operator="wake-tick-orphan-reclaim", reason="orphan_reclaim_tick",
+        )
+    except RuntimeConflictError as exc:
+        _HEARTBEAT_LOGGER.info("orphan reclaim skipped: %s", exc)
+        return
+    if result.get("reclaimed"):
+        _HEARTBEAT_LOGGER.info("orphan attempt reclaimed: %s -> %s", attempt_id, result.get("status"))
+
+
+def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budget: float):
+    from ..runtime_db.recovery_guard import classify_sqlite_operational_error
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import runtime_db_path
+
+    path = runtime_db_path(owner_home)
+    if not path.is_file():
+        return None
+    repo = RuntimeRepository(path, existing_only=True)
+    deadline = time.monotonic() + budget
+    pending, after = sweep.pending, sweep.after
+    if not pending:
+        try:
+            rows, after = repo.find_orphaned_attempts_page(
+                now=sweep.now, after=after, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,
+            )
+        except Exception as exc:
+            if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                return sweep
+            raise
+        pending = tuple(str(row["attempt_id"]) for row in rows)
+    for index, attempt_id in enumerate(pending):
+        if time.monotonic() >= deadline:
+            return _OrphanReclaimSweep(sweep.now, after, pending[index:])
+        try:
+            _settle_orphan_attempt(repo, attempt_id)
+        except Exception as exc:
+            if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                return _OrphanReclaimSweep(sweep.now, after, pending[index:])
+            _HEARTBEAT_LOGGER.warning("orphan reclaim deferred attempt=%s", attempt_id, exc_info=True)
+    return None if after is None else _OrphanReclaimSweep(sweep.now, after)
+
+
 # 类用途: 应用段开始时冻结的一份对账快照：未完成任务、待处理字条涉及的任务、输入期限字条涉及的任务与排好序的候选。
 @dataclass(frozen=True)
 class _WakeReconcileSnapshot:
@@ -4231,76 +4289,57 @@ class _BackgroundSchedulerTickMixin:
         才可接管）。reclaim 内部有副作用门（有外部副作用且无 effect_key →
         停手交人工，fail-closed），普通 wake tick 绝不构成绕过。
         """
-        last = getattr(self, "_orphan_reclaim_last_at", 0.0)
-        sweep = getattr(self, "_orphan_reclaim_sweep", None) if deadline is not None else None
-        if sweep is None and now - last < _ORPHAN_RECLAIM_INTERVAL_SECONDS:
-            return
-        if deadline is not None and time.monotonic() >= deadline:
-            return
-        if sweep is None:
-            self._orphan_reclaim_last_at = now
         home = getattr(getattr(self, "runtime", None), "agent", None)
         owner_home = getattr(getattr(home, "home_paths", None), "owner_home_dir", None)
         if not owner_home:
             return
+        if deadline is not None:
+            self._advance_orphan_reclaim(Path(owner_home), now=now, deadline=deadline)
+            return
+        if now - getattr(self, "_orphan_reclaim_last_at", 0.0) < _ORPHAN_RECLAIM_INTERVAL_SECONDS:
+            return
+        self._orphan_reclaim_last_at = now
         try:
             from ..owner_wake_discovery import _runtime_repo_for_owner
-            from ..runtime_db.operations import RuntimeConflictError
-            from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 
-            if deadline is None:
-                repo = _runtime_repo_for_owner(Path(owner_home))
-            else:
-                # 同一规范库只按既有模式打开，锁忙即让步，不在规划线程建库、升级或自动修复。
-                from ..runtime_db.repository import RuntimeRepository
-                from ..runtime_db.schema import runtime_db_path
-
-                path = runtime_db_path(Path(owner_home))
-                repo = RuntimeRepository(path, existing_only=True) if path.is_file() else None
-            if repo is None:
-                return
-            if deadline is None:
-                attempts = repo.find_orphaned_attempts(now=now)
-            else:
-                if sweep is None:
-                    sweep = self._orphan_reclaim_sweep = {"after": "", "rows": [], "now": now}
-                if not sweep["rows"]:
-                    rows, sweep["after"] = repo.find_orphaned_attempts_page(
-                        now=sweep["now"], after=sweep["after"],
-                        limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,
-                    )
-                    sweep["rows"] = rows
-                attempts = tuple(sweep["rows"])
-            for attempt in attempts:
-                if deadline is not None and time.monotonic() >= deadline:
-                    return
-                try:
-                    result = repo.reclaim_orphaned_attempt(
-                        str(attempt["attempt_id"]),
-                        operator="wake-tick-orphan-reclaim",
-                        reason="orphan_reclaim_tick",
-                    )
-                    if result.get("reclaimed"):
-                        _HEARTBEAT_LOGGER.info(
-                            "orphan attempt reclaimed: %s -> %s",
-                            attempt["attempt_id"],
-                            result.get("status"),
-                        )
-                except RuntimeConflictError as exc:
-                    # 竞态：刚被接管/已 settle——下一趟自然跳过，不重试不刷屏
-                    _HEARTBEAT_LOGGER.info("orphan reclaim skipped: %s", exc)
-                except Exception as exc:
-                    if sweep is None:
-                        raise
-                    if classify_sqlite_operational_error(exc) == "bounded_backoff":
-                        return
-                    _HEARTBEAT_LOGGER.warning("orphan reclaim deferred attempt=%s", attempt["attempt_id"], exc_info=True)
-                if sweep is not None:
-                    del sweep["rows"][0]
-            if sweep is not None and sweep["after"] is None:
-                self._orphan_reclaim_sweep = None
+            repo = _runtime_repo_for_owner(Path(owner_home))
+            if repo is not None:
+                for attempt in repo.find_orphaned_attempts(now=now):
+                    _settle_orphan_attempt(repo, str(attempt["attempt_id"]))
         except Exception:
             _HEARTBEAT_LOGGER.warning("orphan reclaim scan failed", exc_info=True)
+
+    def _advance_orphan_reclaim(self, owner_home: Path, *, now: float, deadline: float) -> None:
+        future = getattr(self, "_orphan_reclaim_future", None)
+        if future is not None:
+            if not future.done():
+                return
+            self._orphan_reclaim_future = None
+            try:
+                self._orphan_reclaim_sweep = future.result()
+            except Exception:
+                self._orphan_reclaim_sweep = None
+                _HEARTBEAT_LOGGER.warning("orphan reclaim scan failed", exc_info=True)
+            # 只接收结果；新分片在下拍与其他 owner 一起竞争工位。
+            return
+        sweep = getattr(self, "_orphan_reclaim_sweep", None)
+        if sweep is None and now - getattr(self, "_orphan_reclaim_last_at", 0.0) < _ORPHAN_RECLAIM_INTERVAL_SECONDS:
+            return
+        budget = deadline - time.monotonic()
+        if budget <= 0 or not _ORPHAN_RECLAIM_SLOT.acquire(blocking=False):
+            return
+        try:
+            future = _wake_reconcile_discovery_executor().submit(
+                _run_orphan_reclaim_slice, owner_home, sweep or _OrphanReclaimSweep(now), budget,
+            )
+        except Exception:
+            _ORPHAN_RECLAIM_SLOT.release()
+            _HEARTBEAT_LOGGER.warning("orphan reclaim submit failed", exc_info=True)
+            return
+        self._orphan_reclaim_future = future
+        if sweep is None:
+            self._orphan_reclaim_last_at = now
+        future.add_done_callback(lambda _: _ORPHAN_RECLAIM_SLOT.release())
 
     # LLM: 合并探针为假才跳过本拍回收与消费，缺失/错误走原步骤；低频三源对账不受开关影响。
     #   RF-W3：带 deadline（Gateway 规划拍）时低频对账改走两段式作业 _advance_wake_reconcile，发现段不在本线程跑；
