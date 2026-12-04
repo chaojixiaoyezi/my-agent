@@ -7436,10 +7436,10 @@
       "description": "处理进程心跳仍可作为存活依据的最大时间差。"
     },
     {
-      "name": "_MAX_PROCESSING_ACTIVITY_CANDIDATES",
+      "name": "_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/processing_activity.py",
       "value": 128,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
       "description": "单次控制活动核对最多读取的候选数；超限按覆盖不全处理。"
     },
@@ -12401,7 +12401,7 @@
       "value": 65536,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "读取已提交投影版本标记时允许的最大字节数。"
     },
     {
       "name": "_RUN_INDEX_MAINTENANCE_WORKERS_COUNT",
@@ -13281,7 +13281,7 @@
       "value": 0.01,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "切片到期后，只给已读批次的代次核对和提交预留此时长。"
     },
     {
       "name": "_PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES",

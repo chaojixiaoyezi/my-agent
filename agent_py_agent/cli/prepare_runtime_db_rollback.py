@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""为已停写的离线 owner 副本执行 tool_result_blob.v1 降级预览或受控还原。"""
+"""为已停写的离线 owner 副本预览或执行旧版回退准备。"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sqlite3
+import stat
 from collections.abc import Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -26,6 +28,11 @@ from ..agent.io.sqlite_probe import (
     _require_no_local_database_handles,
     sqlite_connections_locked_out,
 )
+from ..agent.observability.task_call_retention import (
+    _PACK_INDEX,
+    _SEGMENTS,
+    downgrade_task_call_pack_for_rollback,
+)
 from ..agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_generation_guard,
@@ -44,7 +51,7 @@ from .bootstrap import configure_stdio
 def build_parser() -> argparse.ArgumentParser:
     """构造离线 runtime.db 回退准备命令的参数解析器。"""
     parser = argparse.ArgumentParser(
-        description="离线预览或按主键分页还原 runtime.db 中的 tool_result_blob.v1 外置工具结果。",
+        description="离线预览或还原 runtime.db 外置工具结果、Gateway 投影和任务调用包。",
     )
     parser.add_argument(
         "--owner-home",
@@ -60,25 +67,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="分批还原结果并恢复 schema_generation，再将 Gateway 投影切回 DELETE（默认仅只读预览）",
+        help="分批还原外置结果并恢复 schema_generation，再切回 Gateway 的 DELETE 日志并展开任务调用包（默认仅只读预览）",
     )
     parser.add_argument(
         "--max-pages",
         type=int,
         default=None,
-        help="本次最多处理的页数（不指定则处理全部剩余页）",
+        help="本次最多处理的 runtime.db 页数（不指定则处理全部剩余页）",
     )
     parser.add_argument(
         "--page-size",
         type=int,
         default=None,
-        help="每页处理的主键条数（默认沿用 retention_scan_slice_entries）",
+        help="runtime.db 每页处理的主键条数（默认沿用 retention_scan_slice_entries）",
     )
     parser.add_argument(
         "--max-bytes",
         type=int,
         default=None,
-        help="本次处理的近似字节预算上限（可选）",
+        help="本次处理 runtime.db 外置结果的近似字节预算上限（可选）",
     )
     return parser
 
@@ -250,6 +257,80 @@ def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, re
         receipt["next_action"] += " Gateway 投影已检查点并切回 DELETE 日志。"
 
 
+def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
+    """只检查当前 owner 的活动包入口；不打开 SQLite 或创建遥测目录。"""
+    path = owner_home.absolute().joinpath(*_PACK_INDEX)
+    segments = owner_home.absolute().joinpath(*_SEGMENTS)
+    with ExitStack() as stack:
+        try:
+            parent_fd, verify = stack.enter_context(
+                _projection_directory(path, read_only=True, require_private_directory=False),
+            )
+        except FileNotFoundError:
+            return False
+        verify()
+        identity = _regular_identity(path, require_owner=True)
+        if any(_projection_sidecar_identities(path, require_owner=True)):
+            # pack 索引归档只移动主库，必须先保全并清退 SQLite 侧车。
+            raise RuntimeDatabaseDeferred("task_pack_index_sidecar_present")
+        if runtime_db_recovery_pending(path):
+            raise RuntimeDatabaseDeferred("recovery_pending")
+        options = {"dir_fd": parent_fd} if parent_fd is not None else {}
+        try:
+            segments_info = os.stat(segments.name if options else segments, follow_symlinks=False, **options)
+        except FileNotFoundError:
+            segments_info = None
+        if segments_info is not None and (
+            not stat.S_ISDIR(segments_info.st_mode)
+            or (os.name != "nt" and segments_info.st_uid != os.geteuid())
+        ):
+            raise RuntimeDatabaseDeferred("task_pack_segments_unsafe")
+        if apply and identity is not None:
+            with sqlite_connections_locked_out(path):
+                pass
+        verify()
+        if _regular_identity(path, require_owner=True) != identity:
+            raise RuntimeDatabaseDeferred("connection_generation_conflict")
+        return identity is not None or segments_info is not None
+
+
+def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> None:
+    """在 runtime.db 和 Gateway 投影就绪后展开任务调用包并归档 pack。"""
+    started = False
+    try:
+        if not _task_call_pack_present(owner_home, apply=apply):
+            return
+        if not apply:
+            receipt["task_call_pack"] = {"state": "preview"}
+            receipt.update(state="preview")
+            receipt["next_action"] += " 检测到任务调用包，确认 owner 已停写后传 --apply 完整展开并归档。"
+            return
+        started = True
+        result = downgrade_task_call_pack_for_rollback(owner_home)
+        receipt["task_call_pack"] = result
+        if result["complete"] and not _task_call_pack_present(owner_home, apply=False):
+            receipt.update(effect_outcome="committed")
+            receipt["next_action"] += " 任务调用包已展开并归档。"
+            return
+        started = bool(result["restored"] or result["complete"])
+        reason = "task_pack_active_after_downgrade" if result["complete"] else "task_pack_unpack_incomplete"
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        pack_code = str(exc).partition(":")[0]
+        reason = (
+            getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None)
+            or (pack_code if re.fullmatch(r"TASK_PACK_[A-Z_]+", pack_code) else type(exc).__name__)
+        )
+    receipt.update(
+        state="refused",
+        error_code="TASK_CALL_PACK_ROLLBACK_BLOCKED",
+        effect_outcome="partial" if started or receipt["effect_outcome"] == "committed" else "not_started",
+        next_action=(
+            f"任务调用包回退受阻（{reason}）。请保留离线副本及 SQLite 侧车，"
+            "停止使用该 owner 的进程并核查包、散件和权限，再运行原命令复查。"
+        ),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数、调用 prepare_runtime_db_rollback 并输出 JSON 回执。"""
     configure_stdio()
@@ -281,8 +362,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     receipt = prepare_runtime_db_rollback(args.owner_home, budget=budget or None, apply=bool(args.apply))
     if args.apply and receipt["state"] == "ready":
         _prepare_gateway_projections(args.owner_home, gateway_root, receipt)
+        if receipt["state"] == "ready":
+            _prepare_task_call_pack(args.owner_home, receipt, apply=True)
     elif not args.apply and receipt["state"] in {"ready", "preview"}:
         _preview_gateway_projections(args.owner_home, gateway_root, receipt)
+        if receipt["state"] in {"ready", "preview"}:
+            _prepare_task_call_pack(args.owner_home, receipt, apply=False)
     print(json.dumps(receipt, ensure_ascii=False))
     return 2 if receipt.get("state") == "refused" else 0
 

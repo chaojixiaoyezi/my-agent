@@ -343,7 +343,7 @@ def _active_turn_steer_receipt(
         return None
     owner_agent = _request_agent_for_scope(base_agent, scope)
     store = owner_agent.conversation_store
-    thread = store.threads.resolve(**_control_channel_binding(scope))
+    thread = store.threads.resolve(**_control_scope_binding_fields(scope))
     if thread is None:
         return None
     key = active_turn_guidance_dedupe_key(scope)
@@ -691,7 +691,7 @@ def _dispatch_gateway_conversation_control(
                 store = getattr(owner_agent, "conversation_store", None)
                 if store is None:
                     raise HostAPIError("HOST_NOT_READY", 503)
-                binding = _control_channel_binding(scope)
+                binding = _control_scope_binding_fields(scope)
                 source, load_error = store.threads.resolve_report(**binding)
                 if load_error:
                     raise HostAPIError("HOST_NOT_READY", 503)
@@ -753,7 +753,7 @@ def _dispatch_gateway_conversation_control(
                     if not services.ready("sessions.space.set"):
                         raise HostAPIError("HOST_NOT_READY", 503)
                     binding = {
-                        **_control_channel_binding(scope),
+                        **_control_scope_binding_fields(scope),
                         "canonical_user_id": scope.user_id,
                         "owner_id": owner_id,
                         "owner_home": owner_home,
@@ -1017,7 +1017,7 @@ def _session_stop_threads(store, scope, *, target_thread_id="", expected_owner=N
     """只沿原线程继任事务确认的通道链回读，拒绝跨 owner 或中断的链。"""
     from ..conversation.store_threads import thread_publication_matches
 
-    current, error = store.threads.resolve_report(**_control_channel_binding(scope))
+    current, error = store.threads.resolve_report(**_control_scope_binding_fields(scope))
     if error:
         raise TurnStopTargetUnavailable("会话绑定不可读。")
     if current is None:
@@ -1025,7 +1025,7 @@ def _session_stop_threads(store, scope, *, target_thread_id="", expected_owner=N
     binding = [scope.channel, scope.user_id, scope.conversation_id]
     if target_thread_id and (
         (expected_owner is not None and (current.owner_id, current.owner_home) != expected_owner)
-        or _control_channel_binding(current, scope) is None
+        or _matching_control_thread_binding(current, scope) is None
     ):
         raise TurnStopTargetUnavailable("当前线程的渠道绑定或归属无法确认。")
     lineage = {current.thread_id: current}
@@ -1072,7 +1072,7 @@ def _control_stop_thread(store, scope):
     if thread_id not in scope.metadata.get("target_thread_ids", ()):
         return None
     thread = store.threads.load(thread_id)
-    if thread is None or _control_channel_binding(thread, scope) is None:
+    if thread is None or _matching_control_thread_binding(thread, scope) is None:
         return None
     return thread
 
@@ -1432,7 +1432,7 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
     agent = prepared.owner_agent
     home = getattr(agent, "home_paths", None)
     store = agent.conversation_store
-    current, error = store.threads.resolve_report(**_control_channel_binding(scope))
+    current, error = store.threads.resolve_report(**_control_scope_binding_fields(scope))
     if error:
         return ConversationControlResult("new", False, "会话绑定不可读，未切换。", error_code="THREAD_BINDING_UNAVAILABLE")
     if current is None:
@@ -1442,7 +1442,7 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
             metadata_workspace_unbound=True)
     if home is not None and (current.owner_id != home.owner_id or current.owner_home != str(home.owner_home_dir)):
         return ConversationControlResult("new", False, "会话不属于当前用户。", error_code="THREAD_SUCCESSOR_OWNER_MISMATCH")
-    binding = _control_channel_binding(current, scope)
+    binding = _matching_control_thread_binding(current, scope)
     if binding is None and current.channel_bindings:
         # 2.9：通道索引已解析到本线程却缺本窗口的绑定行时，先在同线程补记本窗口绑定（不改路由），
         # 不让继任事务从别的窗口绑定里猜（单个他人绑定会把新会话建给别的窗口，多个则报歧义）。
@@ -1450,7 +1450,7 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
             "thread_id": current.thread_id, "channel": scope.channel, "channel_user_id": scope.user_id,
             "channel_conversation_id": scope.conversation_id, "canonical_user_id": scope.user_id,
         })
-        binding = _control_channel_binding(current, scope)
+        binding = _matching_control_thread_binding(current, scope)
     roots = _session_background_roots(agent, scope, include_current=True)
     result = new_session_result(store, current.thread_id, title=command.value, binding=binding,
                                 background_root_count=len(roots))
@@ -1458,7 +1458,7 @@ def _execute_gateway_new_session(prepared: _PreparedNewSession, command, scope):
 
 
 # 函数用途: 取线程上与本次认证窗口（通道、用户、会话）完全相同的绑定行。
-def _control_channel_binding(thread, scope):
+def _matching_control_thread_binding(thread, scope):
     return next((row for row in thread.channel_bindings if row.channel == scope.channel
         and row.channel_user_id == scope.user_id and row.channel_conversation_id == scope.conversation_id), None)
 
@@ -1471,7 +1471,7 @@ def _confirm_control_channel_binding(store, scope, current, result):
         return result
     details = dict(result.details or {})
     successor = str(details.get("thread_id") or "")
-    resolved, error = store.threads.resolve_report(**_control_channel_binding(scope))
+    resolved, error = store.threads.resolve_report(**_control_scope_binding_fields(scope))
     binding_scope = [scope.channel, scope.user_id, scope.conversation_id]
     if (
         error is None and resolved is not None and successor == resolved.thread_id
@@ -1479,7 +1479,7 @@ def _confirm_control_channel_binding(store, scope, current, result):
         and (resolved.owner_id, resolved.owner_home) == (current.owner_id, current.owner_home)
         and resolved.metadata.get("predecessor_thread_id") == current.thread_id
         and resolved.metadata.get("predecessor_binding") == binding_scope
-        and _control_channel_binding(resolved, scope) is not None
+        and _matching_control_thread_binding(resolved, scope) is not None
     ):
         return fast_replace(result, details={**details, "binding_confirmed": True})
     return ConversationControlResult(
@@ -1498,7 +1498,7 @@ def _execute_gateway_workspace_control(base_agent, command, scope, *, is_admin: 
     store = owner_agent.conversation_store
     home = getattr(owner_agent, "home_paths", None)
     owner_home = Path(getattr(home, "owner_home_dir", "") or store.storage.root.parent)
-    thread = store.threads.resolve(**_control_channel_binding(scope))
+    thread = store.threads.resolve(**_control_scope_binding_fields(scope))
     if thread is None:
         if command.kind == "fork":
             return ConversationControlResult("fork", False, "当前还没有可分叉的会话。", error_code="WORKSPACE_CONTROL_INVALID")
@@ -1790,7 +1790,7 @@ def _execute_goal_control(
                 "owner_home": str(
                     getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", "") or ""
                 ),
-                **_control_channel_binding(scope),
+                **_control_scope_binding_fields(scope),
                 "title": command.value[:80] or "持续目标",
             }
         )
@@ -1824,7 +1824,7 @@ def _settings_thread(owner_agent: object, scope: GatewayControlScope) -> object:
             "canonical_user_id": scope.user_id,
             "owner_id": str(getattr(home_paths, "owner_id", "") or ""),
             "owner_home": str(getattr(home_paths, "owner_home_dir", "") or ""),
-            **_control_channel_binding(scope),
+            **_control_scope_binding_fields(scope),
             **initial_verbose_settings(getattr(owner_agent, "config", None), scope.metadata, channel=scope.channel),
             "title": "会话设置",
         }
@@ -2318,7 +2318,7 @@ def _render_effort(owner_agent: object, thread: object | None, command: Conversa
     return "\n".join(lines)
 
 
-def _control_channel_binding(scope: GatewayControlScope) -> dict[str, str]:
+def _control_scope_binding_fields(scope: GatewayControlScope) -> dict[str, str]:
     return {
         "channel": scope.channel,
         "channel_conversation_id": scope.conversation_id,
@@ -2329,7 +2329,7 @@ def _control_channel_binding(scope: GatewayControlScope) -> dict[str, str]:
 # LLM: 上下文控制只解析准确认证通道绑定；查询或手动压缩不得顺带创建线程，也不能回落到其他会话。
 # 函数用途: 按用户、通道和会话 id 读取当前唯一 thread，找不到就返回空。
 def _conversation_thread_for_scope(store: object, scope: GatewayControlScope):
-    return store.threads.resolve(**_control_channel_binding(scope))
+    return store.threads.resolve(**_control_scope_binding_fields(scope))
 
 
 # LLM: 恢复只更新已有任务投影，绝不登记第二个任务身份。
@@ -3594,12 +3594,12 @@ def _control_thread_id(
         direct = str(runtime.get("thread_id") or "").strip()
         if direct:
             return direct
-    thread = store.threads.resolve(**_control_channel_binding(scope))
+    thread = store.threads.resolve(**_control_scope_binding_fields(scope))
     if thread is None:
         thread = store.threads.get_or_create(
             {
                 "canonical_user_id": scope.user_id,
-                **_control_channel_binding(scope),
+                **_control_scope_binding_fields(scope),
                 "title": "当前会话",
             }
         )
@@ -3854,7 +3854,7 @@ def _stop_unpromoted_main(
                 freeze_task_resources,
             )
 
-            thread = store.threads.resolve(**_control_channel_binding(scope))
+            thread = store.threads.resolve(**_control_scope_binding_fields(scope))
             if thread is None:
                 raise ValueError("停止请求的会话身份无法确认")
             if store.tasks.load(binding["task_id"]) is not None:
@@ -5639,7 +5639,7 @@ def _scope_request_payload(scope: GatewayControlScope) -> dict[str, object]:
         "user_id": scope.user_id,
         "metadata": metadata,
         "conversation": {
-            **_control_channel_binding(scope),
+            **_control_scope_binding_fields(scope),
             "canonical_user_id": scope.user_id,
         },
     }

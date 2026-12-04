@@ -8,7 +8,7 @@ from .recovery_pending_index import projection_file_stamp, projection_key
 from .request_owner_binding import frozen_request_owner
 
 # 单次控制活动核对最多读取的候选数；超限按覆盖不全处理。
-_MAX_PROCESSING_ACTIVITY_CANDIDATES = 128
+_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT = 128
 
 
 def read_processing_activity(paths, scope):
@@ -25,13 +25,13 @@ def read_processing_activity(paths, scope):
     # 无法从原件恢复归属的登记项也属于覆盖范围；读失败不能推断当前会话空闲。
     shards = (*shards, "unreadable:", "corrupt:")
     for _ in range(2):
-        view = active_index.read_active_shards(paths.inbox, shards, limit=_MAX_PROCESSING_ACTIVITY_CANDIDATES)
+        view = active_index.read_active_shards(paths.inbox, shards, limit=_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT)
         if view.gap:
             active_index.wake_active_index_after_failure(paths.inbox)
             if view.gap == "STATUS_ACTIVE_INDEX_MISSING" and active_index.active_spool_is_known_empty(paths.inbox):
                 return (), ""
             return (), view.gap
-        if len(view.names) > _MAX_PROCESSING_ACTIVITY_CANDIDATES:
+        if len(view.names) > _MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT:
             active_index.wake_active_index_after_failure(paths.inbox)
             return (), "STATUS_ACTIVE_INDEX_SHARD_TRUNCATED"
         records, gap = _read_processing_members(paths, scope.resolved_owner, view.names)
