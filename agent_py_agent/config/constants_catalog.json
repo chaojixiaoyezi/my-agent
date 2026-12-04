@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1978,
+  "count": 1977,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7172,14 +7172,6 @@
       "description": "网关入队达到容量上限时建议客户端等待的时间。"
     },
     {
-      "name": "_LEDGER_RETURN_WAIT_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
-      "value": 0.12,
-      "unit": "秒",
-      "category": "其它",
-      "description": "退还入队容量时等待账本连接和写入的最长时间。"
-    },
-    {
       "name": "_LEDGER_WAIT_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/inbox_fairness.py",
       "value": 2.0,
@@ -7628,14 +7620,6 @@
       "description": "网关终态请求目录候选列表缓存的最大目录数。"
     },
     {
-      "name": "_TERMINAL_CURSOR_CHECKPOINT_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
-      "value": 0.01,
-      "unit": "秒",
-      "category": "其它",
-      "description": "终态页的后置预算只允许发表访问游标，不能补做业务结算。"
-    },
-    {
       "name": "_TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 8192,
@@ -7650,6 +7634,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。"
+    },
+    {
+      "name": "_TERMINAL_RECOVERY_FINAL_IO_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 0.01,
+      "unit": "秒",
+      "category": "其它",
+      "description": "终态片最后一次有界 IO 只允许发表游标或探查旧索引的一个主键。"
     },
     {
       "name": "_TERMINAL_RETRY_CACHE_MAX_COUNT",
@@ -7898,14 +7890,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "读原件不持写锁，留出短 CAS、提交及发表后复核的时间。"
-    },
-    {
-      "name": "_READY_TIMED_PAGE_ENTRIES",
-      "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
-      "value": 4,
-      "unit": "条",
-      "category": "其它",
-      "description": "有截止时间的切片从每个就绪候选来源最多读取的条数。"
     },
     {
       "name": "_READY_WRITE_BATCH_ENTRIES",
@@ -11868,6 +11852,14 @@
       "description": "用户一般不用改（2026-09-27 用户：参数要默认就合理，99% 的人不会手动调）。"
     },
     {
+      "name": "DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 0.12,
+      "unit": "秒",
+      "category": "其它",
+      "description": "移出待领队列后，归还入队账本容量的独立等待预算。"
+    },
+    {
       "name": "DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS",
       "file": "agent_py_agent/agent/settings/defaults.py",
       "value": 7,
@@ -11921,7 +11913,7 @@
       "value": 500,
       "unit": "毫秒",
       "category": "超时",
-      "description": "前台等待工具归档索引的默认预算，单位毫秒。"
+      "description": "归档索引尚未就绪时，前台等待准备和定位的最长默认时间。"
     },
     {
       "name": "MODEL_OUTPUT_WINDOW_DIVISOR",
