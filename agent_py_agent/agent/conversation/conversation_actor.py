@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from sys import getsizeof
 
 from ..concurrency import DurableDaemonThreadPoolExecutor
@@ -53,6 +54,14 @@ class ActorDecision:
     seq: int = 0
     action: str = ""
     expected_seq: int = 0
+
+
+class ActorCurrency(Enum):
+    CURRENT = auto()
+    LOCK_BUSY = auto()
+    SUPERSEDED = auto()
+    ACTIVE_VERSION_ADVANCED = auto()
+    STOP_PENDING_OR_ACCEPTED = auto()
 
 
 class ConversationSequencer:
@@ -138,14 +147,29 @@ class ConversationSequencer:
             return "admit"
         raise TypeError("unknown conversation command")
 
-    def check_still_current(self, conversation_key: str, expected_seq: int) -> bool:
-        if expected_seq < 0 or not self._lock.acquire(blocking=False):
-            return False
+    def check_currency(
+        self, conversation_key: str, expected_seq: int, *, target: tuple[str, str, int] | None = None,
+    ) -> ActorCurrency:
+        if expected_seq < 0:
+            return ActorCurrency.SUPERSEDED
+        if not self._lock.acquire(blocking=False):
+            return ActorCurrency.LOCK_BUSY
         try:
             box = self._conversations.get(conversation_key)
-            return box is not None and box.version == expected_seq
+            if box is None or (target is not None and box.active != target):
+                return ActorCurrency.SUPERSEDED
+            if target is not None and target[0] in box.stopped:
+                return ActorCurrency.STOP_PENDING_OR_ACCEPTED
+            if box.version == expected_seq:
+                return ActorCurrency.CURRENT
+            if target is not None:
+                return ActorCurrency.ACTIVE_VERSION_ADVANCED
+            return ActorCurrency.SUPERSEDED
         finally:
             self._lock.release()
+
+    def check_still_current(self, conversation_key: str, expected_seq: int) -> bool:
+        return self.check_currency(conversation_key, expected_seq) is ActorCurrency.CURRENT
 
     def enqueue(self, msg):
         envelope, previous = self.put(msg)

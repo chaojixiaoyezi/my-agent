@@ -14,9 +14,10 @@ if TYPE_CHECKING:
 
 import math
 import sqlite3
+import stat
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,8 @@ class GatewayClaim:
     execution_attempt_id: str
     lease_epoch: int
     lease_owner: str
+    source_identity: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
+    source_payload: dict | None = field(default=None, compare=False, repr=False)
 
     @property
     def stem(self) -> str:
@@ -113,6 +116,22 @@ class GatewayClaim:
     @property
     def name(self) -> str:
         return self.path.name
+
+
+def claimed_file_identity(path: Path) -> tuple[int, int, int] | None:
+    try:
+        source = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(source.st_mode):
+        return None
+    # Darwin 部分 Python 构建只提供秒数。统一为纳秒单位，保留平台已有精度。
+    generation = getattr(source, "st_birthtime_ns", None)
+    if generation is None:
+        birth_time = getattr(source, "st_birthtime", None)
+        # 缺出生代次时用 ctime 保守拒绝发生变化的原件。
+        generation = round(birth_time * 1_000_000_000) if birth_time is not None else source.st_ctime_ns
+    return source.st_dev, source.st_ino, generation
 
 
 # LLM: Worker closeout must distinguish a stale execution fence from a committed terminal fact,
@@ -359,6 +378,7 @@ def claim_request(
         )
     processing_path = paths.processing / request_path.name
     claim: GatewayClaim | None = None
+    malformed_response = None
     # Per-request serialization is enforced by gateway_turn_transition (LockLevel.T:
     # per-request weak path_thread_lock -> OS flock) before any request JSON body lock;
     # unrelated requests never wait on a shared process-global claim lock.
@@ -368,31 +388,18 @@ def claim_request(
             return None
         options = {} if admission_snapshot is None else {"blocking": False}
         report = read_json_file_report(request_path, context="gateway.claim.request.read", **options)
-        if admission_snapshot is not None:
-            from .request_worker import gateway_admission_snapshot_matches
-
-            if report.lock_busy:
-                raise GatewayLockDeadlineExpired("队列记录正在被更新，本次未领取；稍后重新核对同一请求。")
-            if not gateway_admission_snapshot_matches(request_path, admission_snapshot, report.payload):
-                return None
+        if report.lock_busy and admission_snapshot is not None:
+            raise GatewayLockDeadlineExpired("队列记录正在被更新，本次未领取；稍后重新核对同一请求。")
+        if report.lock_busy or report.transient:
+            return None
         if report.load_error is not None or not report.payload:
-            from .owner_retention import gateway_terminal_exists
-            if gateway_terminal_exists(paths, request_path.name):
-                return None
-            try:
-                move_pending_request(request_path, processing_path)
-                sync_moved_source(processing_path)
-                sync_moved_source(request_path)
-            except OSError as exc:
-                _report_gateway_side_effect_error("claim_gateway_request", request_path.stem, exc)
-                return None
-            _report_gateway_side_effect_error(
-                "claim_gateway_request",
-                request_path.stem,
-                OSError(f"gateway claim payload is unreadable: {request_path.stem}"),
-            )
-            claim = GatewayClaim(processing_path, processing_path.stem, "", 0, "")
+            malformed_response = _terminalize_unreadable_pending(paths, request_path)
         else:
+            if admission_snapshot is not None:
+                from .request_worker import gateway_admission_snapshot_matches
+
+                if not gateway_admission_snapshot_matches(request_path, admission_snapshot, report.payload):
+                    return None
             pending_payload = report.payload
             require_standalone_request(pending_payload)
             if claim_mode == "queue_worker" and _is_inline_plugin_execution_record(pending_payload):
@@ -486,9 +493,19 @@ def claim_request(
                 ).strip(),
                 lease_epoch=_gateway_claim_epoch(claimed_payload),
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
+                source_identity=claimed_file_identity(processing_path),
+                source_payload=claimed_payload,
             )
         if claim is not None:
             release_gateway_inbox(paths, claim.request_id)
+    if malformed_response is not None:
+        from . import request_timeline
+        from .request_event_hub import notify_committed
+        from .request_worker import _publish_claimed_terminal_projections
+
+        request_timeline.complete(request_path.stem)
+        notify_committed(paths, request_path.stem, "terminal")
+        _publish_claimed_terminal_projections(paths, request_path.stem, malformed_response)
     if claim is not None:
         from ..observability.concurrency_metrics import gateway_request_claimed
 
@@ -506,6 +523,38 @@ def claim_request(
         notify_committed(paths, claim.request_id, "claimed", payload=committed_payload,
                          ref={"attempt_id": claim.execution_attempt_id})
     return claim
+
+
+def _terminalize_unreadable_pending(paths: GatewayPaths, request_path: Path) -> dict | None:
+    """调用方持原回合锁，直接封存从未领取的坏件。"""
+    from .io import _gateway_json_load_error
+    from .owner_retention import gateway_terminal_exists
+    from .recovery import _commit_gateway_terminal_request, _terminal_gateway_request_payload
+    from .request_errors import gateway_request_load_error_response
+
+    if request_path != paths.inbox / request_path.name or gateway_terminal_exists(paths, request_path.name):
+        return None
+    try:
+        (paths.processing / request_path.name).lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+    identity = claimed_file_identity(request_path)
+    if identity is None:
+        return None
+    context = "gateway.claim.request.recheck"
+    report = read_json_file_report(request_path, context=context, blocking=False)
+    if report.lock_busy or report.transient or report.payload or claimed_file_identity(request_path) != identity:
+        return None
+    load_error = report.load_error or _gateway_json_load_error(
+        request_path, DataCorruptionError("gateway pending request does not contain a request object"), context,
+    )
+    response = gateway_request_load_error_response(request_path, load_error)
+    response["final_request_load_error"] = load_error
+    terminal = _terminal_gateway_request_payload(request_path.stem, {}, response)
+    _commit_gateway_terminal_request(paths, request_path, paths.failed, request_path.stem, terminal)
+    return response
 
 
 # 此围栏与搬运共用请求锁，保留单进程身份、租约代次与初次心跳。

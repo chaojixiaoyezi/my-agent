@@ -28,9 +28,11 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import chain, repeat
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from types import SimpleNamespace
@@ -42,7 +44,7 @@ from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.memory_headroom import memory_gate_for_new_work, refresh_memory_admission_gate
 from ..concurrency.interrupt import register_interruptible
-from ..concurrency.work_item_pool import MODEL_CALL_POOL, TOOL_WAIT_POOL
+from ..concurrency.work_item_pool import MODEL_CALL_POOL, TOOL_WAIT_POOL, ParkedFutureGroup
 from ..conversation import agent_activity, agent_tool_approval, conversation_actor, run_claim
 from ..conversation.agent_tool_approval import (
     ApprovalRetirementUnconfirmedError,
@@ -51,7 +53,7 @@ from ..conversation.agent_tool_approval import (
 from ..conversation.control_commands import (
     conversation_request_interrupt_name,
 )
-from ..conversation.conversation_actor import Admit, TurnFinished
+from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability import health_metrics
@@ -65,6 +67,7 @@ from ..owner_scoped_pool import PoolCapacityExceededError
 from ..plugin_host import errors as worker_errors
 from ..runtime_db.repository import request_stage_timing_scope
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..settings.defaults import config_value_or_default, default_config_int
 from ..user_space import (
     admin_channel_identity,
     admin_password,
@@ -90,6 +93,7 @@ from . import (
     request_errors,
     request_event_hub,
     request_execution,
+    request_timeline,
     terminal_closeout_due,
     terminal_closeout_intent,
 )
@@ -349,6 +353,7 @@ class GatewayInboxScanGate:
         self.note_inbox_changed: Callable[[], None] | None = None
         self._ready_index_changed = threading.Event()
         self._folders_checked_at: float | None = None
+        self._next_pin_maintenance_at = 0.0
 
     # LLM: S4-5e：只供派发空闲拍使用；单调钟，新门首个调用即到期，到期即记下本次时刻（失败也按此节拍重试）。
     # 函数用途: 判断空闲拍是否到了补建 Gateway 目录的有界复查时刻。
@@ -433,7 +438,7 @@ class GatewayAdmission:
         self._per_user: dict[str, int] = {}
         self._per_conversation: dict[str, int] = {}
         self._total = 0
-        self._pins: dict[str, ConversationPin] = {}
+        self._pins: OrderedDict[str, ConversationPin] = OrderedDict()
 
     def try_acquire(
         self,
@@ -567,11 +572,23 @@ class GatewayAdmission:
             del self._pins[conversation_key]
             return True
 
-    # LLM: 只拷贝内存字典；调用方在锁外核对原请求是否仍在队列，再用 drop_stale_pins 按原对象复核后删除。
-    # 函数用途: 返回当前全部会话钉住的快照。
-    def conversation_pins(self) -> dict[str, ConversationPin]:
+    def conversation_pins(self, conversations: set[str] | None = None) -> dict[str, ConversationPin]:
         with self._lock:
-            return dict(self._pins)
+            if conversations is None:
+                return dict(self._pins)
+            return {key: self._pins[key] for key in conversations if key in self._pins}
+
+    def pin_maintenance_count(self) -> int:
+        with self._lock:
+            return len(self._pins)
+
+    def next_pin_for_maintenance(self) -> tuple[str, ConversationPin] | None:
+        with self._lock:
+            if not self._pins:
+                return None
+            key = next(iter(self._pins))
+            self._pins.move_to_end(key)
+            return key, self._pins[key]
 
     # LLM: 锁外判定的过期钉住只有在仍是同一记录时才删除（版本复核），期间被重新登记的新钉住保留。
     # 函数用途: 删除锁外确认原请求已不在 inbox/processing 的钉住，返回删除条数。
@@ -686,12 +703,12 @@ class AdmissionLimits:
     global_inflight: int
     owner_inflight: int = 0
     pool_can_acquire: Callable[[dict], bool] | None = field(default=None, compare=False, repr=False)
+    pin_maintenance_entries: int = field(default_factory=lambda: default_config_int("retention_scan_slice_entries"))
+    pin_maintenance_ms: int = field(default_factory=lambda: default_config_int("retention_scan_slice_ms"))
 
     @classmethod
     def from_config(cls, config: object, *, agent: object | None = None) -> AdmissionLimits:
         """显式 owner 上限优先，零值沿用 owner 池的容量。"""
-        from ..settings.defaults import config_value_or_default, default_config_int
-
         def limit(key: str) -> int:
             value = _positive_int(config_value_or_default(config, key), 0)
             return value or default_config_int(key)
@@ -702,6 +719,8 @@ class AdmissionLimits:
             global_inflight=limit("gateway_global_inflight_limit"),
             owner_inflight=owner_inflight or limit("owner_agent_pool_max_agents"),
             pool_can_acquire=partial(_request_pool_has_capacity, agent) if agent is not None else None,
+            pin_maintenance_entries=limit("retention_scan_slice_entries"),
+            pin_maintenance_ms=limit("retention_scan_slice_ms"),
         )
 
 
@@ -772,6 +791,7 @@ def dispatch_pending_requests(
         #   其余目录在下一次扫描、写者自建父目录或 30 s 有界复查时补建。
         if scan_gate.folders_recheck_due():
             ensure_gateway_folders(paths)
+        _maintain_conversation_pins(paths, limits, scan_gate)
         return 0
     ensure_gateway_folders(paths)
     if scan_gate is not None:
@@ -835,6 +855,7 @@ def dispatch_pending_requests(
             paths.inbox, processed=claimed, deferred_present=deferred_present or blocked > 0
         )
     gateway_admission_blocked_set(blocked)
+    _maintain_conversation_pins(paths, limits, scan_gate)
     return claimed
 
 
@@ -852,19 +873,13 @@ def _dispatch_pending_request(paths: GatewayPaths, request: _PendingGatewayReque
     return _admit_and_submit(paths, request, lane)
 
 
-# LLM: L01 钉住表的派发前对账，全部在 GatewayAdmission 锁外完成：先按 processing→inbox 顺序 stat 原请求，
-#   原请求已不在两处的钉住按“同一记录”复核后删除；再把本轮 pending 中带写前车道绑定的请求补登为钉住
-#   （只在该会话没有钉住时补登，重启后重建同一依赖）。返回本轮仍持钉住的会话快照。
-# 函数用途: 让过期钉住不永久扣住后继，同时让重启后的扫描先于后继认出原请求。
 def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGatewayRequest], *,
                                 durable_pins: tuple[ReadyConversationPin, ...] = ()) -> dict[str, ConversationPin]:
+    conversations = {key for request in requests if (key := request_conversation_key(request.payload))}
     pending_ids = {request.path.stem for request in requests}
-    stale = []
-    for conversation_key, pin in admission.conversation_pins().items():
-        if pin.request_id not in pending_ids and _pin_request_missing(paths, pin.request_id):
-            stale.append((conversation_key, pin))
-    if stale:
-        admission.drop_stale_pins(stale)
+    for key, pin in admission.conversation_pins(conversations).items():
+        if pin.request_id not in pending_ids:
+            _prune_conversation_pin(paths, key, pin)
     for pin in durable_pins:
         admission.pin_conversation(
             pin.conversation, ConversationPin(pin.request_id, pin.lease_epoch, pin.thread_id, pin.execution_attempt_id),
@@ -878,31 +893,46 @@ def _reconcile_conversation_pins(paths: GatewayPaths, requests: list[_PendingGat
             pin_gateway_conversation(request.payload, request_id, thread_id=str(binding.get("thread_id") or ""), replace=False)
         elif request.payload.get("id") == request_id and _pending_admission_attempt_id(request.payload):
             pin_gateway_conversation(request.payload, request_id, replace=False)
-    return admission.conversation_pins()
+    return admission.conversation_pins(conversations)
 
 
-def _pin_request_missing(paths: GatewayPaths, request_id: str) -> bool:
-    name = f"{request_id}.json"
-    try:
-        # 已存在的原请求足以保留阻挡提示；仅确认双处缺失才尝试取原 T。
+def _maintain_conversation_pins(paths: GatewayPaths, limits: AdmissionLimits, scan_gate: GatewayInboxScanGate | None) -> None:
+    now = time.monotonic()
+    if scan_gate is not None:
+        if now < scan_gate._next_pin_maintenance_at:
+            return
+        scan_gate._next_pin_maintenance_at = now + GATEWAY_LANE_DEFER_SECONDS
+    deadline = now + limits.pin_maintenance_ms / 1000
+    for _ in range(min(admission.pin_maintenance_count(), limits.pin_maintenance_entries)):
+        if time.monotonic() >= deadline:
+            break
+        item = admission.next_pin_for_maintenance()
+        if item is None:
+            break
+        _prune_conversation_pin(paths, *item)
+
+
+def _prune_conversation_pin(paths: GatewayPaths, key: str, pin: ConversationPin) -> None:
+    name = f"{pin.request_id}.json"
+
+    def present() -> bool:
         for directory in (paths.processing, paths.inbox):
             try:
                 (directory / name).lstat()
+                return True
             except FileNotFoundError:
                 continue
-            return False
-        with try_gateway_turn_transition(paths, request_id) as acquired:
-            if not acquired:
-                return False
-            for directory in (paths.processing, paths.inbox):
-                try:
-                    (directory / name).stat()
-                except FileNotFoundError:
-                    continue
-                return False
-            return True
-    except OSError:
         return False
+
+    try:
+        if present():
+            return
+        # 原回合锁内确认双处缺失，再按内存版本删除，避免搬运或重登期间误清钉住。
+        with try_gateway_turn_transition(paths, pin.request_id) as acquired:
+            if acquired and not present():
+                admission.drop_stale_pins([(key, pin)])
+    except OSError:
+        return
 
 
 # LLM: L04 只调整扫描内顺序，不改准入上限：到期、可运行、从未因处理租约失败（processing_failure_count==0，
@@ -1828,32 +1858,30 @@ def _process_claimed_gateway_request_path_steps(
     claim: GatewayClaim | None = None,
     park=True,
 ):
-    scheduler = gateway_conversation_scheduler(paths, agent)
-    request_report = read_json_file_report(processing_path, context="gateway.worker.request.read")
-    if request_report.load_error is not None:
-        request_id = processing_path.stem
-        response = gateway_request_load_error_response(processing_path, request_report.load_error)
-        _finish_claimed_gateway_request(paths, processing_path, request_id, response)
-        return True
-    request_payload = request_report.payload
-    require_standalone_request(request_payload)
-    request_id = str(request_payload.get("id") or processing_path.stem)
-    request_payload.setdefault("id", request_id)
-    expected_attempt_id = (
-        claim.execution_attempt_id
-        if claim is not None
-        else str(request_payload.get("execution_attempt_id") or "").strip()
-    )
-    expected_lease_epoch = (
-        claim.lease_epoch if claim is not None else _request_lease_epoch(request_payload)
-    )
-    if claim is not None and (
-        request_id != claim.request_id
-        or str(request_payload.get("execution_attempt_id") or "").strip()
-        != claim.execution_attempt_id
-        or _request_lease_epoch(request_payload) != claim.lease_epoch
-    ):
+    if (claim is None or processing_path != claim.path
+            or processing_path != paths.processing / f"{claim.request_id}.json"
+            or not claim.execution_attempt_id or claim.lease_epoch <= 0):
         return False
+    request_id = claim.request_id
+    expected_attempt_id, expected_lease_epoch = claim.execution_attempt_id, claim.lease_epoch
+    scheduler = gateway_conversation_scheduler(paths, agent)
+    retry = _claim_retry_steps(park)
+    while True:
+        request_report = read_json_file_report(processing_path, context="gateway.worker.request.read", blocking=False)
+        if request_report.lock_busy or request_report.transient:
+            yield from next(retry)
+            continue
+        if request_report.load_error is not None:
+            settled = _close_unreadable_claim(paths, claim)
+            if settled is None:
+                yield from next(retry)
+                continue
+            return settled
+        request_payload = request_report.payload
+        if not _matches_worker_claim(request_payload, request_id, expected_attempt_id, expected_lease_epoch, claim.lease_owner):
+            return False
+        break
+    require_standalone_request(request_payload)
     identity_error = request_payload.get("request_identity_error")
     if isinstance(identity_error, dict):
         response = gateway_request_identity_error_response(
@@ -1891,8 +1919,6 @@ def _process_claimed_gateway_request_path_steps(
             )
         return True
 
-    timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
-        at=float(request_payload.get("lease_started_at") or time.time()))
     with ExitStack() as leases:
         try:
             request_agent = _resolve_request_agent(agent, request_payload, leases, **(
@@ -1912,38 +1938,84 @@ def _process_claimed_gateway_request_path_steps(
 
         epoch_binding = _stamp_claim_owner_epoch(request_agent, processing_path, request_payload, expected_attempt_id)
         captured_epoch = epoch_binding[1] if epoch_binding is not None else 0
-        decision = None
-        conversation_key = request_conversation_key(request_payload) or request_id
         if scheduler is not None:
-            decision = scheduler.sequencer.decide(Admit(request_user_key(request_payload), conversation_key,
-                request_id, expected_attempt_id, captured_epoch))
-            if decision.action != "admit":
-
-                active = scheduler.sequencer.snapshot(conversation_key)["active"]
-                if active == (request_id, "", 0):
-                    scheduler.post(TurnFinished(request_user_key(request_payload), conversation_key, request_id))
+            candidate = Admit(request_user_key(request_payload), request_conversation_key(request_payload) or request_id,
+                              request_id, expected_attempt_id, captured_epoch)
+            for delay in (*_WAIT_POLL_STEPS_SECONDS, None):
+                decision = scheduler.sequencer.decide(candidate)
+                if decision.action != "retry":
+                    break
+                if delay is None:
+                    break
+                yield from _wait_claim_retry(delay, park)
+            if decision.action == "already_running":
                 return False
-        admitted = False
+            if decision.action != "admit":
+                provisional = (request_id, "", 0)
+                if decision.action in ("defer", "retry"):
+                    return (yield from _requeue_actor_deferred(paths, claim, request_payload, provisional, retry))
+                # Stop 持有原请求的收尾权，拒绝该回合时不能让它重新进入业务车道。
+                _release_claimed_gateway_actor(paths, processing_path, request_payload, expected_attempt_id,
+                                               actor_target=provisional)
+                return False
+        else:
+            candidate = None
+            decision = None
+
+        actor_target = (request_id, expected_attempt_id, captured_epoch)
+        currency = ActorCurrency.LOCK_BUSY
         try:
-            with gateway_turn_transition(paths, request_id):
-                admitted = scheduler is None or scheduler.sequencer.check_still_current(conversation_key, decision.expected_seq)
-                if admitted and epoch_binding is not None and getattr(request_agent.config, "owner_epoch_fence_enabled", False):
-                    require_current(epoch_binding[0], captured_epoch)
+            for delay in (*_WAIT_POLL_STEPS_SECONDS, None):
+                permanent_read_error = False
+                try:
+                    with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS), gateway_turn_transition(paths, request_id):
+                        current = read_json_file_report(processing_path, context="gateway.worker.actor.claim", blocking=False)
+                        if current.load_error is None:
+                            same_claim = _matches_worker_claim(current.payload, request_id, expected_attempt_id,
+                                                               expected_lease_epoch, claim.lease_owner)
+                            if not same_claim:
+                                currency = ActorCurrency.SUPERSEDED
+                            elif scheduler is not None:
+                                currency = scheduler.sequencer.check_currency(
+                                    candidate.conversation_key, decision.expected_seq, target=actor_target,
+                                )
+                            else:
+                                currency = ActorCurrency.CURRENT
+                            if currency is not ActorCurrency.LOCK_BUSY:
+                                if (currency is ActorCurrency.CURRENT and epoch_binding is not None
+                                        and getattr(request_agent.config, "owner_epoch_fence_enabled", False)):
+                                    require_current(epoch_binding[0], captured_epoch)
+                                break
+                        else:
+                            permanent_read_error = not (current.lock_busy or current.transient)
+                except BlockingIOError:
+                    currency = ActorCurrency.LOCK_BUSY
+                if permanent_read_error:
+                    settled = _close_unreadable_claim(paths, claim, actor_target=actor_target)
+                    if settled is not None:
+                        if not settled:
+                            _release_claimed_gateway_actor(paths, processing_path, request_payload, expected_attempt_id,
+                                                           actor_target=actor_target)
+                        return settled
+                if delay is not None:
+                    yield from _wait_claim_retry(delay, park)
         except BaseException:
-            if scheduler is not None:
-
-                scheduler.post(TurnFinished(request_user_key(request_payload), conversation_key,
-                    request_id, expected_attempt_id, captured_epoch))
+            if candidate is not None:
+                scheduler.post(TurnFinished(candidate.owner_key, candidate.conversation_key,
+                                             request_id, expected_attempt_id, captured_epoch))
             raise
-        if not admitted:
-            if scheduler is not None:
-
-                scheduler.post(TurnFinished(request_user_key(request_payload), conversation_key,
-                    request_id, expected_attempt_id, captured_epoch))
+        if currency in (ActorCurrency.ACTIVE_VERSION_ADVANCED, ActorCurrency.LOCK_BUSY):
+            return (yield from _requeue_actor_deferred(paths, claim, request_payload, actor_target, retry))
+        if currency is not ActorCurrency.CURRENT:
+            _release_claimed_gateway_actor(paths, processing_path, request_payload, expected_attempt_id,
+                                           actor_target=actor_target)
             return False
+
+        timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
+            at=float(request_payload.get("lease_started_at") or time.time()))
         context = _ClaimedGatewayRequestContext(
             request_agent, processing_path, request_payload, request_id,
-            str((claim.lease_owner if claim is not None else "") or request_payload.get("lease_owner") or worker_id),
+            claim.lease_owner or worker_id,
             captured_epoch,
         )
         with (request_epoch_scope(*epoch_binding) if epoch_binding is not None else nullcontext()):
@@ -1951,6 +2023,97 @@ def _process_claimed_gateway_request_path_steps(
             if park:
                 return (yield from _execute_claimed_gateway_request_steps(context, paths, timing, expected))
             return _execute_claimed_gateway_request(context, paths, timing, expected)
+
+
+def _close_unreadable_claim(paths, claim, *, actor_target=None):
+    """只有仍指向领取原件的永久坏件可由这名 worker 结清。"""
+    with try_gateway_turn_transition(paths, claim.request_id) as acquired:
+        if not acquired:
+            return None
+        report = read_json_file_report(claim.path, context="gateway.worker.request.recheck", blocking=False)
+        if report.lock_busy or report.transient:
+            return None
+        if report.load_error is None:
+            return None if _matches_worker_claim(report.payload, claim.request_id, claim.execution_attempt_id,
+                                                  claim.lease_epoch, claim.lease_owner) else False
+        payload = claim.source_payload
+        if (payload is None or claim.source_identity is None
+                or queue_service.claimed_file_identity(claim.path) != claim.source_identity):
+            # 保留原占位直到恢复器处理坏件，旧 Future 无权替恢复器挑选当前代次。
+            return None
+        if gateway_terminal_exists(paths, claim.path.name):
+            return False
+        response = gateway_request_load_error_response(claim.path, report.load_error)
+        response["final_request_load_error"] = report.load_error
+        terminal = recovery._terminal_gateway_request_payload(claim.request_id, payload, response)
+        # 先按现有格式封存到原热件。终态发布中断时，恢复器看到的仍是这份确切代次。
+        write_json_file_atomic(claim.path, terminal, durability="state")
+        recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, claim.request_id, terminal)
+    from ..backends.provider_backoff import release_provider_backoff_probe
+
+    release_provider_backoff_probe(claim.request_id, wake=True)
+    request_timeline.complete(claim.request_id)
+    request_event_hub.notify_committed(paths, claim.request_id, "terminal", ref={"attempt_id": claim.execution_attempt_id})
+    _release_claimed_gateway_actor(paths, claim.path, payload, claim.execution_attempt_id, terminal=True,
+                                   actor_target=actor_target)
+    _publish_claimed_terminal_projections(paths, claim.request_id, response)
+    return True
+
+
+def _matches_worker_claim(payload, request_id, attempt_id, epoch, owner=None) -> bool:
+    return bool(attempt_id and epoch and payload.get("status") == "processing" and payload.get("id") == request_id
+                and payload.get("execution_attempt_id") == attempt_id and type(payload.get("lease_epoch")) is int
+                and payload["lease_epoch"] == epoch
+                and (owner is None or payload.get("lease_owner") == owner))
+
+
+def _claim_retry_steps(park):
+    # 保留原 Future 和准入占位。正常派发让出执行工位，由既有续片计时器唤醒。
+    for delay in chain(_WAIT_POLL_STEPS_SECONDS, repeat(GATEWAY_LANE_DEFER_SECONDS)):
+        yield _wait_claim_retry(delay, park)
+
+
+def _wait_claim_retry(delay, park):
+    if park:
+        wait = ParkedFutureGroup([Future()])
+        wait.deadline = time.monotonic() + delay
+        yield wait
+    else:
+        time.sleep(delay)
+
+
+def _requeue_actor_deferred(paths, claim, payload, actor_target, retry):
+    transition = request_binding.GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
+    while True:
+        try:
+            with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+                requeued = recovery.requeue_current_processing_request(
+                    paths, claim, transition, not_before_at=time.time() + GATEWAY_LANE_DEFER_SECONDS,
+                    preserve_priority=True, deferred_reason="conversation_busy",
+                    preserve_pin_identity=True, lane_deferred=True,
+                )
+        except (OSError, DataCorruptionError):
+            current = read_json_file_report(claim.path, context="gateway.worker.actor.requeue", blocking=False)
+            if current.load_error is None:
+                row = current.payload
+                pending_transport = (row.get("status") == "pending" and row.get("id") == claim.request_id
+                                     and row.get("lease_epoch") == claim.lease_epoch
+                                     and _pending_admission_attempt_id(row) == claim.execution_attempt_id)
+                if not pending_transport and (
+                    not _matches_worker_claim(row, claim.request_id, claim.execution_attempt_id,
+                                              claim.lease_epoch, claim.lease_owner)
+                    or row.get("cancel_requested") is True
+                ):
+                    _release_claimed_gateway_actor(paths, claim.path, payload, claim.execution_attempt_id,
+                                                   actor_target=actor_target)
+                    return False
+            yield from next(retry)
+            continue
+        if requeued:
+            # 已入邮箱的控制先提交，再释放原领取的精确占位。
+            _release_claimed_gateway_actor(paths, claim.path, payload, claim.execution_attempt_id,
+                                           actor_target=actor_target)
+        return requeued
 
 
 def _requeue_history_preparation(context, paths, pending):
@@ -2531,7 +2694,7 @@ def _close_claimed_parent_capabilities(
 
 # LLM: 调用方已确认终态或持久回队成功才可释放精确attempt；仅canonical终态消费Stop，回队保留tombstone及持久P3。
 # 函数用途: 共用actor交接出口，仅清理本attempt绑定；迟到完成不得释放新attempt或非零epoch预留。
-def _release_claimed_gateway_actor(paths, processing_path, payload, attempt_id, *, terminal=False):
+def _release_claimed_gateway_actor(paths, processing_path, payload, attempt_id, *, terminal=False, actor_target=None):
     request_id = str(payload.get("id") or processing_path.stem)
     epoch_binding = _finish_epoch_binding(processing_path, request_id, attempt_id)
     with _CLAIM_EPOCH_LOCK:
@@ -2540,9 +2703,11 @@ def _release_claimed_gateway_actor(paths, processing_path, payload, attempt_id, 
     if scheduler is not None:
 
         conversation_key = request_conversation_key(payload) or request_id
-        target = (request_id, attempt_id, epoch_binding[1] if epoch_binding else 0)
-        if scheduler.sequencer.snapshot(conversation_key)["active"] == (request_id, "", 0):
-            target = (request_id, "", 0)
+        target = actor_target
+        if target is None:
+            target = (request_id, attempt_id, epoch_binding[1] if epoch_binding else 0)
+            if scheduler.sequencer.snapshot(conversation_key)["active"] == (request_id, "", 0):
+                target = (request_id, "", 0)
         scheduler.post(conversation_actor.TurnFinished(request_user_key(payload), conversation_key, *target),
             handler=(lambda *_: scheduler.sequencer.retire_terminal(conversation_key, request_id)) if terminal else None)
 
@@ -2731,7 +2896,6 @@ def _publish_claimed_gateway_terminal(
         allow_deferred=bool(expected_execution_attempt_id and expected_lease_epoch),
     )
     target_folder = gateway_terminal_projection_folder(paths, response)
-    response_path = gateway_response_path(paths, request_id)
     try:
         if epoch_binding is not None and getattr(epoch_binding[2], "owner_epoch_fence_enabled", False):
             archive_result = _archive_epoch_fenced(paths, processing_path, target_folder, request_id,
@@ -2750,10 +2914,14 @@ def _publish_claimed_gateway_terminal(
         return
     _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
 
+    _publish_claimed_terminal_projections(paths, request_id, response)
+
+
+def _publish_claimed_terminal_projections(paths, request_id, response):
     try:
         recovery.repair_gateway_chunk_projection(paths, request_id, response)
         display = recovery.gateway_terminal_response_projection(paths, request_id, response)
-        write_json_file_atomic(response_path, display)
+        write_json_file_atomic(gateway_response_path(paths, request_id), display)
     except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
 
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
@@ -2803,45 +2971,40 @@ def terminalize_unhandled_claimed_gateway_request(
         if binding is not None:
             _observe_stale_owner_epoch(binding, processing_path, processing_path.stem, expected_execution_attempt_id, error)
         return
-    report = read_json_file_report(
-        processing_path,
-        context="gateway.worker.unhandled_request.read",
-    )
-    if report.load_error is not None:
-        response = gateway_request_load_error_response(processing_path, report.load_error)
-        request_id = processing_path.stem
-    else:
-        request = report.payload
-        try:
-            require_standalone_request(request)
-        except StandaloneSourceUnproven as unsupported:
-            _report_unsupported_request(processing_path, unsupported)
-            return
-        request_id = str(request.get("id") or processing_path.stem)
-        expected = (processing_path.stem, expected_execution_attempt_id, expected_lease_epoch)
-
-        if (request_errors.recorded_bounded_request_unknown(error, request, expected)
-                or request_errors.recorded_heartbeat_request_unknown(error, request, expected)):
-            return
-        if request_errors.request_resource_exit_unconfirmed(error):
-
-            # 来源已失效或未能原位观察时仅保守未结；不从旧Call/心跳或相同错误码补事件、终态或释放许可。
-            side_effect_logging._report_gateway_side_effect_error("unattributed_resource_execution_unknown", request_id, error)
-            return
-        response = gateway_unhandled_worker_error_response(
-            processing_path,
-            request,
-            error,
-            request_id=request_id,
+    for delay in _WAIT_POLL_STEPS_SECONDS:
+        report = read_json_file_report(
+            processing_path, context="gateway.worker.unhandled_request.read", blocking=False,
         )
+        if not (report.lock_busy or report.transient):
+            break
+        time.sleep(delay)
+    if report.load_error is not None:
+        return
+    request = report.payload
+    request_id = processing_path.stem
+    if not _matches_worker_claim(request, request_id, expected_execution_attempt_id, expected_lease_epoch):
+        return
+    try:
+        require_standalone_request(request)
+    except StandaloneSourceUnproven as unsupported:
+        _report_unsupported_request(processing_path, unsupported)
+        return
+    expected = (request_id, expected_execution_attempt_id, expected_lease_epoch)
+    if (request_errors.recorded_bounded_request_unknown(error, request, expected)
+            or request_errors.recorded_heartbeat_request_unknown(error, request, expected)):
+        return
+    if request_errors.request_resource_exit_unconfirmed(error):
+        # 来源已失效或未能原位观察时保留未结事实。
+        side_effect_logging._report_gateway_side_effect_error("unattributed_resource_execution_unknown", request_id, error)
+        return
+    response = gateway_unhandled_worker_error_response(processing_path, request, error, request_id=request_id)
     with ExitStack() as leases:
         _finish_claimed_gateway_request(
             paths,
             processing_path,
             request_id,
             response,
-            conversation_store=(_conversation_store_for_request(agent, request, paths, leases)
-                                if report.load_error is None else None),
+            conversation_store=_conversation_store_for_request(agent, request, paths, leases),
             expected_execution_attempt_id=expected_execution_attempt_id,
             expected_lease_epoch=expected_lease_epoch,
         )
