@@ -97,10 +97,14 @@ def cmd_gateway(args) -> int:
 
 # LLM: 显式paths原样复用；缺省仅解析轻上下文，原factory注入仍保留并在退出时关闭其资源。
 # 函数用途: 不创建完整Agent地确认Gateway启动，保持原存活观察及错误返回。
+def _gateway_client_context(args):
+    args._defer_mcp_connect = True
+    return make_lightweight_cli_agent_context(args, factory=make_agent)
+
+
 def ensure_gateway_started(args, paths=None) -> int:
     if paths is None:
-        args._defer_mcp_connect = True
-        agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+        agent = _gateway_client_context(args)
         try:
             paths = gateway_paths(agent)
         finally:
@@ -344,8 +348,7 @@ def _gateway_ask_context(args, agent, paths, submitted: GatewaySubmittedAsk) -> 
 # LLM: 轻上下文保留原owner/path/HTTP认证与未知回执语义，不构造模型、工具或业务存储。
 # 函数用途: 按原协议提交并观察Gateway请求，只在服务端执行真实任务。
 def cmd_gateway_ask(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _gateway_client_context(args)
     paths = gateway_paths(agent)
     pid, alive = wait_for_gateway_running(
         paths,
@@ -380,8 +383,7 @@ def cmd_gateway_ask(args) -> int:
 # LLM: 轻上下文只定位canonical终态；responses投影不能授权、完成或替代请求，不初始化完整Agent。
 # 函数用途: 按请求ID只读显示已封存的Gateway最终结果。
 def cmd_gateway_result(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _gateway_client_context(args)
     paths = gateway_paths(agent)
     terminal_path = paths.terminal / f"{args.request_id}.json"
     payload = read_gateway_terminal_response_file(

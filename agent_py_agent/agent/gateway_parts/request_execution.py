@@ -1991,12 +1991,11 @@ def _handle_gateway_request_steps(
     _record_gateway_stage(stage_timings, "request_read_ms", started_mono)
     response = context["response"]
     response["owner_id"] = _executing_owner_id(agent)
-    if context.get("skip_execution"):
-        _finalize_gateway_response(context, response)
-        _complete_gateway_request_audit(agent, context, request_path, response)
-        return response
-    if request_binding.gateway_cancel_requested(request_path, context["request_id"]):
+    skip_execution = context.get("skip_execution")
+    if not skip_execution and request_binding.gateway_cancel_requested(request_path, context["request_id"]):
         _apply_cancelled_gateway_response(response)
+        skip_execution = True
+    if skip_execution:
         _finalize_gateway_response(context, response)
         _complete_gateway_request_audit(agent, context, request_path, response)
         return response

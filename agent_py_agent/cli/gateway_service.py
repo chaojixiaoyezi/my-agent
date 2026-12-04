@@ -294,6 +294,12 @@ def _service_scope_label(system: bool) -> str:
     return "system" if system else "user"
 
 
+def _write_service_definition(path: Path, text: str, *, config_path: str | Path, home: Path) -> None:
+    _service_working_directory(config_path, home_root=home).mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
 # LLM: systemd refuses a missing WorkingDirectory before Python starts. Create exactly the
 # canonical neutral directory before writing/enabling the unit; never create a source alias.
 # 函数用途: 安装 systemd 服务，并预先建立不会遮蔽 wheel 的服务工作目录。
@@ -311,9 +317,7 @@ def install_systemd(system: bool = False, force: bool = False, *, config_path: s
     print(f"Installing {scope} systemd service to: {unit_path}")
     selected, home = _service_runtime_paths(config_path)
     text = _render_systemd_unit(system, selected, home)
-    _service_working_directory(selected, home_root=home).mkdir(parents=True, exist_ok=True)
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
-    unit_path.write_text(text, encoding="utf-8")
+    _write_service_definition(unit_path, text, config_path=selected, home=home)
 
     try:
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
@@ -385,9 +389,7 @@ def install_launchd(force: bool = False, *, config_path: str | Path | None = Non
     print(f"Installing launchd service to: {plist_path}")
     selected, home = _service_runtime_paths(config_path)
     text = _render_launchd_plist(selected, home)
-    _service_working_directory(selected, home_root=home).mkdir(parents=True, exist_ok=True)
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
-    plist_path.write_text(text, encoding="utf-8")
+    _write_service_definition(plist_path, text, config_path=selected, home=home)
 
     try:
         subprocess.run(

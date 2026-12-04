@@ -24,7 +24,8 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,7 @@ from .daemon_metadata import (
     complete_process_identity,
     process_host_id,
 )
-from .io import gateway_request_counts, read_json_snapshot
+from .io import GatewayJsonReadReport, gateway_request_counts, read_json_snapshot
 from .paths import GatewayPaths, gateway_chunk_path
 from .process_control import is_pid_alive
 
@@ -189,6 +190,15 @@ def snapshot_status_model_name(config, home, thread) -> str | None:
     return str(selected.model_name or "")
 
 
+def _status_record_reports(
+    paths: GatewayPaths, *, context: str,
+) -> tuple[GatewayJsonReadReport, GatewayJsonReadReport]:
+    return (
+        read_json_snapshot(paths.state, context=f"{context}.state.read"),
+        read_json_snapshot(paths.heartbeat, context=f"{context}.heartbeat.read"),
+    )
+
+
 # LLM: 健康只读原PID/state/heartbeat/queue；默认日志摘要不变，显式tail才附有界脱敏文本，不能授ready/权限/终态。
 # 函数用途: 从规范Gateway生成健康事实、默认安全摘要及可选双日志尾采样，不遍历全日志。
 def gateway_runtime_snapshot(
@@ -216,11 +226,7 @@ def gateway_runtime_snapshot(
     if include_queue_entries and (queue_scope not in ("owner", "all_owners") or type(queue_limit) is not int or not 1 <= queue_limit <= 100):
         raise ValueError("queue_scope requires owner/all_owners; queue_limit requires integer 1..100")
     running = gateway_running_report(paths)
-    state_report = read_json_snapshot(paths.state, context="gateway.runtime_snapshot.state.read")
-    heartbeat_report = read_json_snapshot(
-        paths.heartbeat,
-        context="gateway.runtime_snapshot.heartbeat.read",
-    )
+    state_report, heartbeat_report = _status_record_reports(paths, context="gateway.runtime_snapshot")
     state = state_report.payload
     heartbeat = heartbeat_report.payload
     heartbeat_at = _float_value(heartbeat.get("updated_at"))
@@ -376,13 +382,17 @@ def _gateway_runtime_base_snapshot(
     }
 
 
+def _gateway_log_sources(log_source: str, log_scope: str) -> tuple[str, ...]:
+    if log_source not in ("gateway", "supervisor", "both") or log_scope not in ("current_lifecycle", "full_file"):
+        raise ValueError("日志来源或范围无效")
+    return ("gateway", "supervisor") if log_source == "both" else (log_source,)
+
+
 # LLM: 仅原规范两日志名；来源共用32KiB采样/返文字节，行数每源1..200，查询只覆盖有界尾窗，不修改状态。
 # 函数用途: 为显式请求生成gateway/supervisor脱敏日志尾，不把full_file误当整文件遍历。
 def _gateway_log_tails(paths: GatewayPaths, state: dict, *, log_source: str, log_scope: str,
                        log_tail_lines: int, log_query: str) -> dict:
-    if log_source not in ("gateway", "supervisor", "both") or log_scope not in ("current_lifecycle", "full_file"):
-        raise ValueError("日志来源或范围无效")
-    sources = ("gateway", "supervisor") if log_source == "both" else (log_source,)
+    sources = _gateway_log_sources(log_source, log_scope)
     limit = max(1, min(200, int(log_tail_lines)))
     byte_limit = _GATEWAY_LOG_TAIL_MAX_BYTES // len(sources)
     return {source: _service_log_tail(paths.log if source == "gateway" else paths.root / "supervisor.log",
@@ -400,9 +410,7 @@ def gateway_log_page(paths: GatewayPaths, state: dict[str, object], *, log_sourc
                      log_until: float | None = None, log_cursor: str = "", line_limit: int = 80,
                      byte_limit: int = _GATEWAY_LOG_TAIL_MAX_BYTES) -> dict[str, object]:
     """按真实字节推进有界页；游标仅携带已校验来源、代次、过滤器及固定窗口。"""
-    if log_source not in ("gateway", "supervisor", "both") or log_scope not in ("current_lifecycle", "full_file"):
-        raise ValueError("日志来源或范围无效")
-    sources = ("gateway", "supervisor") if log_source == "both" else (log_source,)
+    sources = _gateway_log_sources(log_source, log_scope)
     budget = max(1, min(_GATEWAY_LOG_TAIL_MAX_BYTES, int(byte_limit)))
     if budget < len(sources):
         raise ValueError("log_byte_budget_requires_at_least_one_byte_per_source")
@@ -449,13 +457,7 @@ def _forward_log_source(path, source, state, *, scope, query, offset, since, unt
     if scope == "current_lifecycle" and source == "supervisor" and _float_value(state.get("started_at")) <= 0:
         return {**result, "status": "lifecycle_unconfirmed"}, {}
     try:
-        before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise OSError("service_log_not_single_regular_file")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        try:
-            opened = os.fstat(descriptor)
-            _require_same_log_file(before, opened, path.lstat())
+        with _open_service_log(path) as (descriptor, opened):
             generation = [opened.st_dev, opened.st_ino]
             if previous:
                 if (previous.get("generation") != generation or type(previous.get("end")) is not int
@@ -497,8 +499,6 @@ def _forward_log_source(path, source, state, *, scope, query, offset, since, unt
             _require_same_log_file(opened, os.fstat(descriptor), path.lstat())
             if os.fstat(descriptor).st_size < end:
                 raise OSError("service_log_truncated_during_read")
-        finally:
-            os.close(descriptor)
         result["sampled_bytes"] += len(raw)
         consumed, used = 0, 0
         for chunk in raw.splitlines(keepends=True):
@@ -568,9 +568,8 @@ def _log_line_timestamp(line: str) -> float | None:
             pass
     return None
 
-# LLM: 原FD前后核单链接regular叶；截窗时从同一预算预留1字节确认行界，不额外超读，也不以叶检查冒充祖先全链保护。
-# 函数用途: 有界读原日志，保留已确认完整的首行，丢弃失去凭据标签的首段；不创建或替换文件。
-def _read_log_tail_sample(path: Path, offset: int, limit: int) -> tuple[bytes, dict]:
+@contextmanager
+def _open_service_log(path: Path) -> Iterator[tuple[int, os.stat_result]]:
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise OSError("service_log_not_single_regular_file")
@@ -578,6 +577,15 @@ def _read_log_tail_sample(path: Path, offset: int, limit: int) -> tuple[bytes, d
     try:
         opened = os.fstat(descriptor)
         _require_same_log_file(before, opened, path.lstat())
+        yield descriptor, opened
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 原FD前后核单链接regular叶；截窗时从同一预算预留1字节确认行界，不额外超读，也不以叶检查冒充祖先全链保护。
+# 函数用途: 有界读原日志，保留已确认完整的首行，丢弃失去凭据标签的首段；不创建或替换文件。
+def _read_log_tail_sample(path: Path, offset: int, limit: int) -> tuple[bytes, dict]:
+    with _open_service_log(path) as (descriptor, opened):
         size = opened.st_size
         lifecycle_start = offset if offset <= size else 0
         probe_bytes = int(size - lifecycle_start > limit)
@@ -586,8 +594,6 @@ def _read_log_tail_sample(path: Path, offset: int, limit: int) -> tuple[bytes, d
         os.lseek(descriptor, read_start, os.SEEK_SET)
         raw = os.read(descriptor, min(limit, max(0, size - read_start)))
         _require_same_log_file(opened, os.fstat(descriptor), path.lstat())
-    finally:
-        os.close(descriptor)
     metadata = {"current_size_bytes": size, "lifecycle_start_offset_bytes": lifecycle_start,
         "sample_start_offset_bytes": sample_start, "sampled_bytes": len(raw), "boundary_probe_bytes": probe_bytes,
         "sample_truncated": sample_start > lifecycle_start, "rotation_detected": offset > size}
@@ -904,12 +910,8 @@ def _record_replaces(
 def _gateway_ready_for_pid(paths: GatewayPaths, pid: int, *, not_before: float = 0.0) -> bool:
     record = read_pid_record_report(paths.pid).payload or {}
     _, _, identity = _resolve_readiness_process(record, int(pid), True)
-    records = (
-        (_GATEWAY_SOURCE_STATE, read_json_snapshot(paths.state, context="gateway.readiness.state.read").payload),
-        (_GATEWAY_SOURCE_HEARTBEAT, read_json_snapshot(
-            paths.heartbeat, context="gateway.readiness.heartbeat.read",
-        ).payload),
-    )
+    state_report, heartbeat_report = _status_record_reports(paths, context="gateway.readiness")
+    records = ((_GATEWAY_SOURCE_STATE, state_report.payload), (_GATEWAY_SOURCE_HEARTBEAT, heartbeat_report.payload))
     return _gateway_record_facts(records, int(pid), float(not_before or 0.0), observed_identity=identity).ready
 
 
@@ -960,8 +962,7 @@ def gateway_readiness(
 ) -> GatewayReadiness:
     record = read_pid_record_report(paths.pid).payload or {}
     resolved_pid, alive, identity = _resolve_readiness_process(record, pid, process_alive)
-    state_report = read_json_snapshot(paths.state, context="gateway.readiness.state.read")
-    heartbeat_report = read_json_snapshot(paths.heartbeat, context="gateway.readiness.heartbeat.read")
+    state_report, heartbeat_report = _status_record_reports(paths, context="gateway.readiness")
     load_errors = {source: report.load_error for source, report in (
         (_GATEWAY_SOURCE_STATE, state_report), (_GATEWAY_SOURCE_HEARTBEAT, heartbeat_report),
     ) if report.load_error is not None}
@@ -1146,8 +1147,7 @@ def gateway_running_report(paths: GatewayPaths) -> GatewayRunningReport:
 
 def render_gateway_status(agent: SimpleAgent, paths: GatewayPaths) -> list[str]:
     running_report = gateway_running_report(paths)
-    state_report = read_json_snapshot(paths.state, context="gateway.status.state.read")
-    heartbeat_report = read_json_snapshot(paths.heartbeat, context="gateway.status.heartbeat.read")
+    state_report, heartbeat_report = _status_record_reports(paths, context="gateway.status")
     heartbeat = heartbeat_report.payload
     heartbeat_at = float(heartbeat.get("updated_at", 0) or 0)
     heartbeat_facts = GatewayHeartbeatFacts(heartbeat_at, time.time() - heartbeat_at if heartbeat_at else 0)

@@ -166,6 +166,28 @@ def _with_client_identity(
     return normalized
 
 
+def _child_agent_target(session_id: str, run_id: str) -> dict[str, object]:
+    # 已认证 transport 仍负责按当前 owner 改写原本机默认身份。
+    return {
+        "user_id": "local-agent",
+        "channel": "chat",
+        "conversation_id": str(session_id or "default"),
+        "run_id": str(run_id or "").strip(),
+    }
+
+
+def _submit_child_agent_command(
+    post_gateway_json, path: str, payload: dict[str, object], *, timeout: float,
+) -> dict[str, object]:
+    """为子代理写操作保留服务端回执和实际 HTTP 状态。"""
+    status, body = post_gateway_json(path, payload, timeout=timeout)
+    return {**body, "http_status": status} if body else {
+        "ok": False,
+        "http_status": status,
+        "error_code": "GATEWAY_UNAVAILABLE",
+    }
+
+
 # LLM: 薄客户端标记不授权服务端操作；HTTP 沿原身份入口带宿主凭据，读取失败按 G2b 开关降级或拒绝，
 #   不初始化第二份 Agent。
 # 类用途: 保存界面配置和路径，通过带凭据的原 Gateway 请求完成操作；秘密不进入可见状态。
@@ -386,10 +408,7 @@ class GatewayChatClientAgent:
         status, body = self.post_gateway_json(
             "/client/agent-view",
             {
-                "user_id": "local-agent",
-                "channel": "chat",
-                "conversation_id": str(session_id or "default"),
-                "run_id": str(run_id or "").strip(),
+                **_child_agent_target(session_id, run_id),
                 "event_after": max(0, int(event_after or 0)),
             },
             timeout=5.0,
@@ -420,23 +439,16 @@ class GatewayChatClientAgent:
         message: str,
         message_id: str,
     ) -> dict[str, object]:
-        status, body = self.post_gateway_json(
+        return _submit_child_agent_command(
+            self.post_gateway_json,
             "/client/agent-guidance",
             {
-                "user_id": "local-agent",
-                "channel": "chat",
-                "conversation_id": str(session_id or "default"),
-                "run_id": str(run_id or "").strip(),
+                **_child_agent_target(session_id, run_id),
                 "message": str(message or ""),
                 "message_id": str(message_id or "").strip(),
             },
             timeout=2.0,
         )
-        return {**body, "http_status": status} if body else {
-            "ok": False,
-            "http_status": status,
-            "error_code": "GATEWAY_UNAVAILABLE",
-        }
 
     # LLM: Child approval submission carries the exact server-projected request
     # and typed decision to its dedicated endpoint. It never retries as chat text
@@ -450,23 +462,16 @@ class GatewayChatClientAgent:
         request: dict[str, object],
         decision: dict[str, object],
     ) -> dict[str, object]:
-        status, body = self.post_gateway_json(
+        return _submit_child_agent_command(
+            self.post_gateway_json,
             "/client/agent-permission",
             {
-                "user_id": "local-agent",
-                "channel": "chat",
-                "conversation_id": str(session_id or "default"),
-                "run_id": str(run_id or "").strip(),
+                **_child_agent_target(session_id, run_id),
                 "request": dict(request),
                 "decision": dict(decision),
             },
             timeout=2.0,
         )
-        return {**body, "http_status": status} if body else {
-            "ok": False,
-            "http_status": status,
-            "error_code": "GATEWAY_UNAVAILABLE",
-        }
 
     # LLM: Esc in a child view maps to one exact owner-scoped cancellation request; the client
     # never selects a process, pid, role name, or visible row index. The Gateway acknowledges
@@ -479,22 +484,15 @@ class GatewayChatClientAgent:
         run_id: str,
         operation_id: str,
     ) -> dict[str, object]:
-        status, body = self.post_gateway_json(
+        return _submit_child_agent_command(
+            self.post_gateway_json,
             "/client/agent-stop",
             {
-                "user_id": "local-agent",
-                "channel": "chat",
-                "conversation_id": str(session_id or "default"),
-                "run_id": str(run_id or "").strip(),
+                **_child_agent_target(session_id, run_id),
                 "operation_id": str(operation_id or "").strip(),
             },
             timeout=10.0,
         )
-        return {**body, "http_status": status} if body else {
-            "ok": False,
-            "http_status": status,
-            "error_code": "GATEWAY_UNAVAILABLE",
-        }
 
     # LLM: Ordinary TUI input carries both 会话运行时 expected turn id and an opaque client id.
     # Only a typed rejected response permits queue fallback; transport failure remains UNKNOWN so

@@ -521,22 +521,15 @@ def _validate_object(
         key = str(raw_key)
         child_schema = properties.get(key)
         child_path = _child_path(path, key)
+        if not isinstance(child_schema, dict):
+            if additional is False:
+                issues.append(ToolInputIssue("additionalProperties", child_path, False, _json_type(child),
+                    _unknown_property_details(key, properties, root_schema, path)))
+            child_schema = additional
         if isinstance(child_schema, dict):
             _validate_node(
                 child,
                 child_schema,
-                root_schema=root_schema,
-                path=child_path,
-                depth=depth + 1,
-                issues=issues,
-            )
-        elif additional is False:
-            issues.append(ToolInputIssue("additionalProperties", child_path, False, _json_type(child),
-                _unknown_property_details(key, properties, root_schema, path)))
-        elif isinstance(additional, dict):
-            _validate_node(
-                child,
-                additional,
                 root_schema=root_schema,
                 path=child_path,
                 depth=depth + 1,

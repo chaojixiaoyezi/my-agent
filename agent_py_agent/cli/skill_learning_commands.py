@@ -110,6 +110,12 @@ def _run(args: Any, command: str, operation: Callable[[_LearnedCommandContext, A
 # 函数用途: 按配置找到当前 owner 的自学存储。
 def _owner_context(args: Any) -> _LearnedCommandContext:
     from ..agent.capability.skill_learning_store import SkillLearningStore
+    config, scoped, owner_id = _resolve_skill_owner(args.config)
+    return _LearnedCommandContext(SkillLearningStore.for_home(scoped), owner_id, config)
+
+
+def _resolve_skill_owner(config_path):
+    """解析 Skill 管理命令的 owner 路径，保留只读启动。"""
     from ..agent.settings import load_config
     from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
     from ..agent.user_space.home_layout import home_paths
@@ -120,11 +126,11 @@ def _owner_context(args: Any) -> _LearnedCommandContext:
         resolve_owner_home,
     )
 
-    config = apply_runtime_config_environment(load_config(args.config))
+    config = apply_runtime_config_environment(load_config(config_path))
     base = home_paths(configured_home_root(config))
     owner = resolve_owner_home(base.root, owner_identity_from_config(config))
     scoped = home_paths_with_owner(base, owner)
-    return _LearnedCommandContext(SkillLearningStore.for_home(scoped), owner.owner_id, config)
+    return config, scoped, owner.owner_id
 
 
 # LLM: 事实推导在 skill_learning_report（与聊天 /skills learned 共用），这里只补 ok 与 owner。

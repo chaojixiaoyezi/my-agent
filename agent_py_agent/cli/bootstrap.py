@@ -77,3 +77,9 @@ def deferred_cli_handler(module: str, name: str):
 
     invoke.__name__ = name
     return invoke
+
+
+def bind_json_cli_handler(parser, module: str, name: str) -> None:
+    """登记机器可读输出选项和对应的延迟处理器。"""
+    parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+    parser.set_defaults(func=deferred_cli_handler(module, name))

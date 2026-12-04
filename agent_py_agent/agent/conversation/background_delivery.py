@@ -114,16 +114,10 @@ def record_background_response(
             local_transcript_only=local_transcript_only, tool_call_count=tool_call_count,
             goal_slice_facts=goal_slice_facts)
         multi = record_alert_delivery(delivery, request, delivery_context, internal_content,
-            record_one=_record_background_owner_response, options=options)
+            record_one=_record_background_owner_response, options=options.copy())
         if multi is not None:
             return multi
-        return _record_background_owner_response(
-            delivery, request, delivery_context, internal_content, public_receipt=public_receipt,
-            delivery_artifacts=delivery_artifacts, operation_verification=operation_verification,
-            assistant_commentaries=assistant_commentaries, display_snapshot=display_snapshot,
-            deliver=deliver, delivery_reason=delivery_reason, route_supports_transcript=route_supports_transcript,
-            frozen_retry=frozen_retry, local_transcript_only=local_transcript_only, tool_call_count=tool_call_count,
-            goal_slice_facts=goal_slice_facts)
+        return _record_background_owner_response(delivery, request, delivery_context, internal_content, **options)
     finally:
         if sink is not None:
             sink.abandon_publication()
@@ -654,23 +648,14 @@ def _commit_background_response(
     has_body = bool(str(committed_content or "").strip()) or bool(
         message_metadata.get("delivery_artifacts")
     )
-    if status == "suppressed":
-        # 投递层判定这是内部协议正文：既不外发，也不能落成用户消息。
+    if status == "suppressed" or (status != "sent" and (not canonical_record or not has_body)):
+        # 内部协议被抑制；无可交付正文或无本地归属时只保留冻结重投事实。
+        commit_kind = "suppressed" if status == "suppressed" else "outbox_pending" if outbox_frozen else "none"
         return BackgroundDeliveryCommit(
             content=committed_content,
             delivery_status=status,
             persisted=False,
-            commit_kind="suppressed",
-            transcript_route=transcript_route,
-            outbox_frozen=outbox_frozen,
-        )
-    if status != "sent" and (not canonical_record or not has_body):
-        # 没有可交付正文，或这条路线既不能外发也没有本地归属：只保留冻结重投事实。
-        return BackgroundDeliveryCommit(
-            content=committed_content,
-            delivery_status=status,
-            persisted=False,
-            commit_kind="outbox_pending" if outbox_frozen else "none",
+            commit_kind=commit_kind,
             transcript_route=transcript_route,
             outbox_frozen=outbox_frozen,
         )

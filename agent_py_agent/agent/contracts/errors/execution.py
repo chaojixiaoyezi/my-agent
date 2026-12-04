@@ -1,7 +1,10 @@
 """工具协议、模型调用、执行隔离和结果核验。"""
 
+from functools import partial as _partial
+
 from ..recovery import RecoveryAction
 from .models import ErrorContract
+from .models import error_entry as _error_entry
 
 _MANAGED_DELETE_RECOVERY_HINT = (
     "若要删除允许写入范围内的单个文本文件，使用 apply_patch 的 *** Delete File。"
@@ -14,64 +17,110 @@ _MANAGED_DELETE_RECOVERY_HINT = (
 )
 
 
+def _contracts(
+    category: str,
+    action: RecoveryAction,
+    entries: tuple[tuple[str, str], ...],
+    *,
+    retryable: bool = False,
+) -> tuple[ErrorContract, ...]:
+    """按原登记顺序为同一恢复策略生成错误合同。"""
+    return tuple(
+        _error_entry(code, category, action, hint, retryable=retryable)
+        for code, hint in entries
+    )
+
+
+_validation_repair_tool_arguments = _partial(
+    _error_entry, category="validation", action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+)
+
+_state_change_strategy = _partial(
+    _error_entry, category="state", action=RecoveryAction.CHANGE_STRATEGY,
+)
+
+_runtime_report_blocker = _partial(
+    _error_entry, category="runtime", action=RecoveryAction.REPORT_BLOCKER,
+)
+
+_state_report_blocker = _partial(
+    _error_entry, category="state", action=RecoveryAction.REPORT_BLOCKER,
+)
+
+_state_manual_review = _partial(
+    _error_entry, category="state", action=RecoveryAction.MANUAL_REVIEW,
+)
+
+_permission_request_permission = _partial(
+    _error_entry, category="permission", action=RecoveryAction.REQUEST_PERMISSION,
+)
+
+_permission_change_strategy = _partial(
+    _error_entry, category="permission", action=RecoveryAction.CHANGE_STRATEGY,
+)
+
+
 CONTRACTS: tuple[ErrorContract, ...] = (
-    ErrorContract(
-        code="CURSOR_SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="续读来源或查询已变化，文件未写入。重新发起查询或读取，再按回执的末条位置定位。",
+    _state_change_strategy(
+        code="CURSOR_SOURCE_CHANGED",
+        hint="续读来源或查询已变化，文件未写入。重新发起查询或读取，再按回执的末条位置定位。",
     ),
-    ErrorContract(
-        code="CURSOR_EXPIRED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原游标已失效；丢弃该cursor，在同一已授权space/project及原asset/version范围重新请求第一页取得新快照。不要切到latest、原样重试旧游标、把失效解释成数据为空或扩大范围。",
+    _state_change_strategy(
+        code="CURSOR_EXPIRED",
+        hint="原游标已失效；丢弃该cursor，在同一已授权space/project及原asset/version范围重新请求第一页取得新快照。不要切到latest、原样重试旧游标、把失效解释成数据为空或扩大范围。",
     ),
-    ErrorContract(
-        code="BINARY_CONTENT", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该确切业务资产版本不是可按UTF-8读取的文本；沿原授权下载入口取得同一固定版本，使用支持其MIME的读取方式。不要读取物理path、丢弃版本钉、强制解码或把空文本当成功。",
+    _error_entry(
+        code="BINARY_CONTENT",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="该确切业务资产版本不是可按UTF-8读取的文本；沿原授权下载入口取得同一固定版本，使用支持其MIME的读取方式。不要读取物理path、丢弃版本钉、强制解码或把空文本当成功。",
     ),
-    ErrorContract(
-        code="INTERNAL_ERROR", category="execution", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主或工具内部执行出现未预期异常；核对结构化错误摘要与副作用状态，不原样盲目重放调用。",
+    _error_entry(
+        code="INTERNAL_ERROR",
+        category="execution",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="宿主或工具内部执行出现未预期异常；核对结构化错误摘要与副作用状态，不原样盲目重放调用。",
     ),
-    ErrorContract(
-        code="POST_TOOL_BOOKKEEPING_WARNING", category="execution", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="工具主体已执行，仅后置记账或钩子出现非致命异常；保留已有执行结果，禁止重放原副作用调用。",
+    _error_entry(
+        code="POST_TOOL_BOOKKEEPING_WARNING",
+        category="execution",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="工具主体已执行，仅后置记账或钩子出现非致命异常；保留已有执行结果，禁止重放原副作用调用。",
     ),
-    ErrorContract(
-        code="RUNTIME_DB_RECOVERY_DEFERRED", category="resource", retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="运行时数据库代次或恢复协调暂时繁忙，本次执行前拒绝的工具没有运行；保留同一执行身份并按宿主原短暂退避重试，不换工具绕过权威门。",
+    _error_entry(
+        code="RUNTIME_DB_RECOVERY_DEFERRED",
+        category="resource",
+        action=RecoveryAction.RETRY,
+        hint="运行时数据库代次或恢复协调暂时繁忙，本次执行前拒绝的工具没有运行；保留同一执行身份并按宿主原短暂退避重试，不换工具绕过权威门。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="RUNTIME_DB_RECOVERY_REQUIRED", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint=(
+    _error_entry(
+        code="RUNTIME_DB_RECOVERY_REQUIRED",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint=(
             "运行时数据库存在结构性损坏且自动抢救未安全完成；本次执行前拒绝的工具没有运行，历史 UNKNOWN 动作仍须独立核对。已保留原始库与恢复回执，禁止原样盲重试或绕过权威账本；由宿主离线核验，"
             "使用 scripts/runtime_db_salvage.py 指定 --source 只读原 runtime.db 与 --target 全新目标路径完成离线抢救。"
         ),
     ),
-    ErrorContract(
-        code="SINGLE_AGENT_HANDOFF_NOT_NEEDED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前为单代理独立执行，无需创建跨代理交接单；请改用 todo 工具管理个人待办或直接执行目标任务。",
+    _error_entry(
+        code="SINGLE_AGENT_HANDOFF_NOT_NEEDED",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="当前为单代理独立执行，无需创建跨代理交接单；请改用 todo 工具管理个人待办或直接执行目标任务。",
     ),
-    ErrorContract(
-        code="ANALYSIS_BLOCKED_NO_DATA", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="输入携带analysis_blocked，本次分析未派发；核对原查询健康与数据来源，修复数据后显式恢复，不换模型或把无数据当有效结论。",
+    _state_change_strategy(
+        code="ANALYSIS_BLOCKED_NO_DATA",
+        hint="输入携带analysis_blocked，本次分析未派发；核对原查询健康与数据来源，修复数据后显式恢复，不换模型或把无数据当有效结论。",
     ),
-    ErrorContract(
-        code="SOURCE_MISSING", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="声明的数据来源缺失或不可取得；核对原来源记录和授权，不补造来源、把未知当零结果或越权扩大查询。",
+    _state_report_blocker(
+        code="SOURCE_MISSING",
+        hint="声明的数据来源缺失或不可取得；核对原来源记录和授权，不补造来源、把未知当零结果或越权扩大查询。",
     ),
-    *(ErrorContract(
-        code=code, category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原参数或能力声明不满足合同；核对结构化错误及准确schema，修正后沿原入口提交，不删约束、改身份或盲目重试。",
+    *(_error_entry(
+        code=code, category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="原参数或能力声明不满足合同；核对结构化错误及准确schema，修正后沿原入口提交，不删约束、改身份或盲目重试。",
     )
       for code in (
         "DISPLAY_REF_INVALID",
@@ -82,10 +131,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "PARAMETER_BOUNDARY",
         "TEST_UNSUPPORTED",
     )),
-    *(ErrorContract(
-        code=code, category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原状态、版本或目标与当前请求不一致；读取准确记录并保留已有执行事实，修正后由原入口继续，不补造状态或重放旧控制。",
+    *(_error_entry(
+        code=code, category="state",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="原状态、版本或目标与当前请求不一致；读取准确记录并保留已有执行事实，修正后由原入口继续，不补造状态或重放旧控制。",
     )
       for code in (
         "EXPIRED_TARGET_TURN",
@@ -93,19 +142,19 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "PROCESS_SESSION_NOT_FOUND",
         "RESOURCE_NOT_FOUND",
     )),
-    *(ErrorContract(
-        code=code, category="execution", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原执行、投递、写入或退出结果需要核实；沿准确调用读取原回执及实际状态，确认前不重放、补写成功或擅自释放资源。",
+    *(_error_entry(
+        code=code, category="execution",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="原执行、投递、写入或退出结果需要核实；沿准确调用读取原回执及实际状态，确认前不重放、补写成功或擅自释放资源。",
     )
       for code in (
         "OUTCOME_UNKNOWN",
         "TARGET_DELIVERY_IO_ERROR",
     )),
-    *(ErrorContract(
-        code=code, category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
+    *(_error_entry(
+        code=code, category="state",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
     )
       for code in (
         "CLIENT_HISTORY_LOAD_FAILED",
@@ -114,1085 +163,994 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "HOST_V2_REQUIRED",
         "SANDBOX_RESOURCE_GUARD_FAILED",
     )),
-    *(ErrorContract(
-        code=code, category='contract', retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value, recovery_hint=hint,
+    *(_error_entry(
+        code=code, category='contract',
+        action=RecoveryAction.CHANGE_STRATEGY, hint=hint,
     )
       for code, hint in (
         ('HOST_EXCLUSIVE_ROOT_REQUIRED', '宿主来源投影缺少可信规范数据根；由原宿主提供布局，不猜 HOME 或当前目录。'),
         ('HOST_EXCLUSIVE_SOURCE_INVALID', '宿主配置来源路径不合法；核对原来源引用，不能通过忽略保护路径继续执行。'),
     )),
-    ErrorContract(
-        code="BOT_TOOL_BUDGET_EXCEEDED", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="Bot本次请求的工具额度已耗尽；使用现有证据交付并说明未完成项，不拆请求、换身份或修改运行策略绕过预算。",
+    _error_entry(
+        code="BOT_TOOL_BUDGET_EXCEEDED",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="Bot本次请求的工具额度已耗尽；使用现有证据交付并说明未完成项，不拆请求、换身份或修改运行策略绕过预算。",
     ),
-    ErrorContract(
-        code="BOT_TOOL_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="当前Bot模式或宿主冻结的工具策略不允许此调用；由原授权者核对准确能力，不换Bot、普通代理或其他身份绕过。",
+    _permission_request_permission(
+        code="BOT_TOOL_DENIED",
+        hint="当前Bot模式或宿主冻结的工具策略不允许此调用；由原授权者核对准确能力，不换Bot、普通代理或其他身份绕过。",
     ),
-    ErrorContract(
-        code="COMMAND_ADMIN_REQUIRED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="该管理命令需要真实本机管理员；请原管理员通过受控入口操作，不从参数自报管理员、借其他账号或改底层文件绕过。",
+    _permission_request_permission(
+        code="COMMAND_ADMIN_REQUIRED",
+        hint="该管理命令需要真实本机管理员；请原管理员通过受控入口操作，不从参数自报管理员、借其他账号或改底层文件绕过。",
     ),
-    ErrorContract(
-        code="HOST_NOT_READY", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原宿主接线、身份或领域能力尚不可用；核对同一入口的就绪与原回执，不降级到旧协议、不补造来源或假定失败前没有副作用。",
+    _state_report_blocker(
+        code="HOST_NOT_READY",
+        hint="原宿主接线、身份或领域能力尚不可用；核对同一入口的就绪与原回执，不降级到旧协议、不补造来源或假定失败前没有副作用。",
     ),
-    ErrorContract(
-        code="GLOBAL_WRITE_SERVICE_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原协调者没有可用的全局写服务，本次请求未交给该写者；由部署者核对原入口接线，不改用直接写入或补造授权。",
+    _state_report_blocker(
+        code="GLOBAL_WRITE_SERVICE_UNAVAILABLE",
+        hint="原协调者没有可用的全局写服务，本次请求未交给该写者；由部署者核对原入口接线，不改用直接写入或补造授权。",
     ),
-    ErrorContract(
-        code="BOUNDED_CALL_EXIT_UNCONFIRMED", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原调用或取消清理尚未确认退出；核对原请求、调用编号、实际副作用及退出回执，确认前保留责任，不清空占用、不把它当未执行或自动重放。",
+    _state_manual_review(
+        code="BOUNDED_CALL_EXIT_UNCONFIRMED",
+        hint="原调用或取消清理尚未确认退出；核对原请求、调用编号、实际副作用及退出回执，确认前保留责任，不清空占用、不把它当未执行或自动重放。",
     ),
-    ErrorContract(
-        code="EXECUTION_CONTEXT_REQUIRED", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前进程缺少原请求执行上下文，本次短操作未进入；由宿主核对入口来源，不自动重试、不补造claim或权限。",
+    _state_report_blocker(
+        code="EXECUTION_CONTEXT_REQUIRED",
+        hint="当前进程缺少原请求执行上下文，本次短操作未进入；由宿主核对入口来源，不自动重试、不补造claim或权限。",
     ),
-    ErrorContract(
-        code="GLOBAL_WRITE_REJECTED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="全局写的认证、身份、资源或原操作合同未满足；占位或结清失败时可能已写入，核对C原请求及操作回执，不自动重放、不补造新键或权限。",
+    _error_entry(
+        code="GLOBAL_WRITE_REJECTED",
+        category="contract",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="全局写的认证、身份、资源或原操作合同未满足；占位或结清失败时可能已写入，核对C原请求及操作回执，不自动重放、不补造新键或权限。",
     ),
-    ErrorContract(
-        code="NATIVE_EXECUTION_DOMAIN_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原内核执行域能力或引用不可用；核对原预留、创建窗口与清理回执，不扩大运行权限、不退回未约束的进程启动。",
+    _state_report_blocker(
+        code="NATIVE_EXECUTION_DOMAIN_UNAVAILABLE",
+        hint="原内核执行域能力或引用不可用；核对原预留、创建窗口与清理回执，不扩大运行权限、不退回未约束的进程启动。",
     ),
-    ErrorContract(
-        code="NEW_SESSION_BUSY", category="state", retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="原会话仍有未完成的前台回合或副作用占用，未切换新会话；等待当前回合收口或显式停止后再重试 /new。",
+    _error_entry(
+        code="NEW_SESSION_BUSY",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="原会话仍有未完成的前台回合或副作用占用，未切换新会话；等待当前回合收口或显式停止后再重试 /new。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="EXECUTOR_COORDINATOR_DELEGATE_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前原协调者没有可用的受管执行委托，启动未放行；核对原请求和实际委托端口，不伪造委托、回退裸进程或自动重放。",
+    _state_report_blocker(
+        code="EXECUTOR_COORDINATOR_DELEGATE_UNAVAILABLE",
+        hint="当前原协调者没有可用的受管执行委托，启动未放行；核对原请求和实际委托端口，不伪造委托、回退裸进程或自动重放。",
     ),
-    ErrorContract(
-        code="EXECUTOR_NATIVE_CLIENT_REQUIRED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前执行缺少原生宿主客户端，未放行本次启动；由宿主核对原请求端口，不补造客户端或回退其它启动路径。",
+    _error_entry(
+        code="EXECUTOR_NATIVE_CLIENT_REQUIRED",
+        category="contract",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前执行缺少原生宿主客户端，未放行本次启动；由宿主核对原请求端口，不补造客户端或回退其它启动路径。",
     ),
-    ErrorContract(
-        code="EXECUTOR_NATIVE_PARENT_MISMATCH", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原生宿主客户端的父执行身份与当前请求不一致；保留原绑定并核对当前来源，不更换父身份、跨执行者调用或自动重放。",
+    _error_entry(
+        code="EXECUTOR_NATIVE_PARENT_MISMATCH",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原生宿主客户端的父执行身份与当前请求不一致；保留原绑定并核对当前来源，不更换父身份、跨执行者调用或自动重放。",
     ),
-    ErrorContract(
-        code="EXECUTOR_SCOPE_SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="捕获的原执行来源已改变或失效，本次操作被拒绝；核对原请求与来源生命周期，不重新包装旧引用、补造身份或自动重放。",
+    _state_report_blocker(
+        code="EXECUTOR_SCOPE_SOURCE_CHANGED",
+        hint="捕获的原执行来源已改变或失效，本次操作被拒绝；核对原请求与来源生命周期，不重新包装旧引用、补造身份或自动重放。",
     ),
-    ErrorContract(
-        code="EXECUTOR_SCOPE_SOURCE_INVALID", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="执行来源不是当前受信类型或完整绑定不合法；核对原宿主构造链，不从请求参数、磁盘记录或角色声明补造权限。",
+    _error_entry(
+        code="EXECUTOR_SCOPE_SOURCE_INVALID",
+        category="contract",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="执行来源不是当前受信类型或完整绑定不合法；核对原宿主构造链，不从请求参数、磁盘记录或角色声明补造权限。",
     ),
-    ErrorContract(
-        code="EXECUTOR_TOOL_CALL_REQUIRED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="本次执行缺少原 ToolExecutor 冻结的工具调用编号；核对规范调用绑定，不从命令文本或临时参数生成身份后重放。",
+    _error_entry(
+        code="EXECUTOR_TOOL_CALL_REQUIRED",
+        category="contract",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="本次执行缺少原 ToolExecutor 冻结的工具调用编号；核对规范调用绑定，不从命令文本或临时参数生成身份后重放。",
     ),
-    ErrorContract(
-        code="GLOBAL_WRITE_IN_WORKER", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="该事实只能由原协调者管理入口写入；worker直接写已在副作用前拒绝，保留原权限与审批，不重试裸写、不伪造C或管理员身份。",
+    _error_entry(
+        code="GLOBAL_WRITE_IN_WORKER",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="该事实只能由原协调者管理入口写入；worker直接写已在副作用前拒绝，保留原权限与审批，不重试裸写、不伪造C或管理员身份。",
     ),
-    ErrorContract(
-        code="GLOBAL_WRITE_IN_EXECUTOR", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="托管执行器不能直接修改协调者全局事实；原动作在副作用前拒绝，交原C管理入口处理，不借worker或管理员身份绕行。",
+    _error_entry(
+        code="GLOBAL_WRITE_IN_EXECUTOR",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="托管执行器不能直接修改协调者全局事实；原动作在副作用前拒绝，交原C管理入口处理，不借worker或管理员身份绕行。",
     ),
-    ErrorContract(
-        code="EXECUTOR_CONTEXT_REQUIRED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前受管执行缺少同一进程的原启动上下文；在副作用前拒绝，核对原请求与登记入口，不补造身份、不回退裸执行或自动重放。",
+    *_contracts(
+        "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        (
+            (
+                "EXECUTOR_CONTEXT_REQUIRED",
+                "当前受管执行缺少同一进程的原启动上下文；在副作用前拒绝，核对原请求与登记入口，不补造身份、不回退裸执行或自动重放。",
+            ),
+            (
+                "EXECUTOR_CONTEXT_CONFLICT",
+                "原 worker 分区与宿主注入的执行上下文冲突；核对同一请求和启动代次，不改分区、冒充其它执行者或自动重放。",
+            ),
+            (
+                "EXECUTOR_TOOL_CALL_INVALID",
+                "当前工具调用编号不是规范的非空编号或超过上限；核对原 ToolExecutor 绑定，不用工具参数或临时编号补造执行身份。",
+            ),
+            (
+                "EXECUTOR_PLATFORM_UNSUPPORTED",
+                "当前内部登记执行模式不支持此平台；保留原请求和拒绝事实，不回退其它 shell、裸进程或自动重放。",
+            ),
+            (
+                "MULTIPROCESS_RECORD_INVALID",
+                "多进程记录的版本、字段、绑定或状态迁移无效；保留原事实并报告字段原因，不回退默认记录或改写原预留。",
+            ),
+        ),
     ),
-    ErrorContract(
-        code="EXECUTOR_CONTEXT_CONFLICT", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原 worker 分区与宿主注入的执行上下文冲突；核对同一请求和启动代次，不改分区、冒充其它执行者或自动重放。",
+    _state_report_blocker(
+        code="EXECUTOR_RESERVATION_FAILED",
+        hint="执行者预留、登记或放行收尾未得到可信完整回执，命令可能已经执行；保留原预留及unknown事实并核对创建窗口，禁止自动重放或先执行再补账。",
     ),
-    ErrorContract(
-        code="EXECUTOR_TOOL_CALL_INVALID", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前工具调用编号不是规范的非空编号或超过上限；核对原 ToolExecutor 绑定，不用工具参数或临时编号补造执行身份。",
+    _state_report_blocker(
+        code="ADMISSION_RESERVATION_CONFLICT",
+        hint="原准入预留与请求、会话或冻结路由冲突；核对原预留和规范终态，不枚举目录重算占用、不补造新预留或投影释放。",
     ),
-    ErrorContract(
-        code="EXECUTOR_PLATFORM_UNSUPPORTED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前内部登记执行模式不支持此平台；保留原请求和拒绝事实，不回退其它 shell、裸进程或自动重放。",
+    _error_entry(
+        code="PATH_AGENTS_SOURCE_PROTECTION_INVALID",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="AGENTS来源保护的原定位、配置或文件身份不可核验；本次写入仍拒绝，由宿主修复同一来源事实，不删除保护或扩大写范围。",
     ),
-    ErrorContract(
-        code="MULTIPROCESS_RECORD_INVALID", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="多进程记录的版本、字段、绑定或状态迁移无效；保留原事实并报告字段原因，不回退默认记录或改写原预留。",
+    _error_entry(
+        code="PROVIDER_QUEUE_TIMEOUT",
+        category="transient",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="模型接口排队超时或队列已满；稍后继续，不代表额度用尽，不重放已执行工具。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="EXECUTOR_RESERVATION_FAILED", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="执行者预留、登记或放行收尾未得到可信完整回执，命令可能已经执行；保留原预留及unknown事实并核对创建窗口，禁止自动重放或先执行再补账。",
+    _error_entry(
+        code="EDIT_TARGET_MISMATCH",
+        category="state",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="当前文件无法唯一匹配旧文本；文件未修改。按结果的 recovery 参数先 read_file，再合并修改；不要原样重试或自动放宽匹配。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="ADMISSION_RESERVATION_CONFLICT", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原准入预留与请求、会话或冻结路由冲突；核对原预留和规范终态，不枚举目录重算占用、不补造新预留或投影释放。",
+    _error_entry(
+        code="STALE_VERSION",
+        category="state",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="文件版本已变化；重新 read_file，合并其他修改，并使用新版本号。不要直接重放旧写入。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="PATH_AGENTS_SOURCE_PROTECTION_INVALID", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="AGENTS来源保护的原定位、配置或文件身份不可核验；本次写入仍拒绝，由宿主修复同一来源事实，不删除保护或扩大写范围。",
+    _state_manual_review(
+        code="STALE_OWNER_EPOCH",
+        hint="当前执行携带的owner代次已失效；核对原请求、执行身份和当前激活代次，保留原责任及未知副作用，由原恢复流程确认接管，不刷新旧执行的代次、不自动重放或补写终态。",
     ),
-    ErrorContract(
-        code="PROVIDER_QUEUE_TIMEOUT", category="transient", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="模型接口排队超时或队列已满；稍后继续，不代表额度用尽，不重放已执行工具。",
+    _state_manual_review(
+        code="EXECUTION_TARGET_CHANGED",
+        hint="原执行目标已换片或结束，本次控制未提交；先读取最新状态并核对准确目标，不自动把旧停止或引导重放到后来回合。",
     ),
-    ErrorContract(
-        code="EDIT_TARGET_MISMATCH", category="state", retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前文件无法唯一匹配旧文本；文件未修改。按结果的 recovery 参数先 read_file，再合并修改；不要原样重试或自动放宽匹配。",
+    _error_entry(
+        code="PTY_UNAVAILABLE",
+        category="tool",
+        action=RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        hint="当前平台没有交互终端后端；非交互命令可用 run_command，不要反复创建 PTY。",
     ),
-    ErrorContract(
-        code="STALE_VERSION", category="state", retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="文件版本已变化；重新 read_file，合并其他修改，并使用新版本号。不要直接重放旧写入。",
+    _error_entry(
+        code="PTY_WRITE_FAILED",
+        category="tool",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="交互终端写入失败；先读取终端状态与 bytes_written，避免重复发送已部分执行的输入。",
     ),
-    ErrorContract(
-        code="STALE_OWNER_EPOCH", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="当前执行携带的owner代次已失效；核对原请求、执行身份和当前激活代次，保留原责任及未知副作用，由原恢复流程确认接管，不刷新旧执行的代次、不自动重放或补写终态。",
-    ),
-    ErrorContract(
-        code="EXECUTION_TARGET_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原执行目标已换片或结束，本次控制未提交；先读取最新状态并核对准确目标，不自动把旧停止或引导重放到后来回合。",
-    ),
-    ErrorContract(
-        code="PTY_UNAVAILABLE", category="tool", retryable=False,
-        recommended_action=RecoveryAction.CHOOSE_REGISTERED_TOOL.value,
-        recovery_hint="当前平台没有交互终端后端；非交互命令可用 run_command，不要反复创建 PTY。",
-    ),
-    ErrorContract(
-        code="PTY_WRITE_FAILED", category="tool", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="交互终端写入失败；先读取终端状态与 bytes_written，避免重复发送已部分执行的输入。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="PATH_INVALID",
         category="path",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH.value,
-        recovery_hint="修正路径，优先读取结构化 refs，不要从自然语言摘要里猜路径。",
+        action=RecoveryAction.FIX_PATH,
+        hint="修正路径，优先读取结构化 refs，不要从自然语言摘要里猜路径。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_OUTSIDE_WORKSPACE",
         category="path",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="修正路径到允许工作区内；如果确实需要新目录，走能力/权限申请链路。",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="修正路径到允许工作区内；如果确实需要新目录，走能力/权限申请链路。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_NOT_FOUND",
         category="path",
+        action=RecoveryAction.RETRY,
+        hint="目标路径不存在；优先使用工具返回的 candidate_paths，或者用 list_files/search_text 重新定位。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="目标路径不存在；优先使用工具返回的 candidate_paths，或者用 list_files/search_text 重新定位。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_IS_DIRECTORY",
         category="path",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="目标是目录而不是文件；先用 list_files 查看目录，再选择具体文件 read_file。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="目标是目录而不是文件；先用 list_files 查看目录，再选择具体文件 read_file。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_RESOLUTION_FAILED",
         category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="路径无法规范化；检查路径语法，改用工作区内可解析的路径后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="路径无法规范化；检查路径语法，改用工作区内可解析的路径后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_ACCESS_DENIED",
         category="path",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="路径访问策略未放行；改用当前 owner 工作区或 shared 公共区内的路径。",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="路径访问策略未放行；改用当前 owner 工作区或 shared 公共区内的路径。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_SYMLINK_ESCAPE_BLOCKED",
         category="path",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="路径经符号链接解析后逃逸出允许根；改用允许根内不逃逸的真实路径。",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="路径经符号链接解析后逃逸出允许根；改用允许根内不逃逸的真实路径。",
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="PATH_CREDENTIAL_FILE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标是凭据文件；不要读取或改写真实凭据，查看结构时改用 .env.example 等安全模板。",
+        hint="目标是凭据文件；不要读取或改写真实凭据，查看结构时改用 .env.example 等安全模板。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_OWNER_SCOPE_BLOCKED",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint=("当前 owner 只能访问自己的目录和 shared 公共区；改用本 owner 的工作区路径。若你是子代理，"
-                       "读不到父级给的墙外路径时请回报父级，由父级复制到你的工作区或 shared 区后再给新路径；不要换路径写法重试。"),
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint=(
+            "当前 owner 只能访问自己的目录和 shared 公共区；改用本 owner 的工作区路径。若你是子代理，"
+            "读不到父级给的墙外路径时请回报父级，由父级复制到你的工作区或 shared 区后再给新路径；不要换路径写法重试。"
+        ),
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_CROSS_OWNER_BLOCKED",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="禁止跨用户或跨群组读取其他 owner 的数据；只使用当前 owner 或 shared 的路径。",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="禁止跨用户或跨群组读取其他 owner 的数据；只使用当前 owner 或 shared 的路径。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PATH_ADMIN_GRANTS_BLOCKED",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="普通 owner 不能访问管理员授权事实源；停止该访问，不得尝试自行授权。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="普通 owner 不能访问管理员授权事实源；停止该访问，不得尝试自行授权。",
     ),
-    ErrorContract(
-        code="PATH_HOST_MANAGED_STORE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标在宿主托管存储（插件、私密交互或整机通道队列）里，模型工具不能直接读写；能力包内容只经宿主的能力工具读取，"
-        "停用或换代后的旧内容不能再用。",
+    *_contracts(
+        "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        (
+            (
+                "PATH_HOST_MANAGED_STORE_BLOCKED",
+                (
+                    "目标在宿主托管存储（插件、私密交互或整机通道队列）里，模型工具不能直接读写；能力包内容只经宿主的能力工具读取，"
+                    "停用或换代后的旧内容不能再用。"
+                ),
+            ),
+            (
+                "PATH_HOST_CONFIG_WRITE_BLOCKED",
+                (
+                    "宿主配置目录对模型工具只读：改设置用 user_config（参数中心，带边界检查、修改记录和撤销），"
+                    "改模型和服务商用 manage_models；不要换别的工具或命令去写这些文件。"
+                ),
+            ),
+            (
+                "PATH_HOST_STATE_WRITE_BLOCKED",
+                (
+                    "目标是宿主运行状态（runtime.db、Owner级 skills/ 目录、能力包核验记录等），只由宿主写；"
+                    "项目/工作区普通 Skill 请直接写到 <workspace>/.agents/skills/<skill_id>/SKILL.md（或经 skill_summarize 生成自学习候选）；"
+                    "固化脚本与工作流请直接调用 scripts / workflows 工具（切勿对普通 Skill/工作流调用 package_build）；不要换别的工具或命令去写宿主目录。"
+                ),
+            ),
+            (
+                "PATH_HOST_CREDENTIAL_BLOCKED",
+                (
+                    "目标是宿主凭据（用户配置、模型档案、管理员密码、密钥目录），文件工具不能读写；看设置用 user_config，"
+                    "看模型和服务商用 manage_models，它们给的是脱敏视图。"
+                ),
+            ),
+        ),
     ),
-    ErrorContract(
-        code="PATH_HOST_CONFIG_WRITE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="宿主配置目录对模型工具只读：改设置用 user_config（参数中心，带边界检查、修改记录和撤销），"
-        "改模型和服务商用 manage_models；不要换别的工具或命令去写这些文件。",
-    ),
-    ErrorContract(
-        code="PATH_HOST_STATE_WRITE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标是宿主运行状态（runtime.db、Owner级 skills/ 目录、能力包核验记录等），只由宿主写；"
-        "项目/工作区普通 Skill 请直接写到 <workspace>/.agents/skills/<skill_id>/SKILL.md（或经 skill_summarize 生成自学习候选）；"
-        "固化脚本与工作流请直接调用 scripts / workflows 工具（切勿对普通 Skill/工作流调用 package_build）；不要换别的工具或命令去写宿主目录。",
-    ),
-    ErrorContract(
-        code="PATH_HOST_CREDENTIAL_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标是宿主凭据（用户配置、模型档案、管理员密码、密钥目录），文件工具不能读写；看设置用 user_config，"
-        "看模型和服务商用 manage_models，它们给的是脱敏视图。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="PATH_DANGEROUS_ROOT_BLOCKED",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="目标位于宿主危险根；改在 owner 工作区内完成，确需宿主权限时走显式管理员授权。",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="目标位于宿主危险根；改在 owner 工作区内完成，确需宿主权限时走显式管理员授权。",
     ),
-    ErrorContract(
+    _permission_request_permission(
         code="WRITE_FORBIDDEN",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="工具未执行。保留用户指定的目标，不得静默换目录后声称完成；子代理用 capability_request 申请准确工具和目标目录，"
-                      "由直属父代理沿原权限裁决。主代理可明确分配已授权写根或自己完成写入；跨 owner、宿主状态和危险路径不能借申请绕过。",
+        hint=(
+            "工具未执行。保留用户指定的目标，不得静默换目录后声称完成；子代理用 capability_request 申请准确工具和目标目录，"
+            "由直属父代理沿原权限裁决。主代理可明确分配已授权写根或自己完成写入；跨 owner、宿主状态和危险路径不能借申请绕过。"
+        ),
     ),
-    ErrorContract(
+    _error_entry(
         code="APPROVAL_REQUIRED",
         category="permission",
+        action=RecoveryAction.REQUEST_APPROVAL,
+        hint="当前动作需要审批；先走审批链路，或者改成不需要高危权限的安全动作。",
         retryable=True,
-        recommended_action=RecoveryAction.REQUEST_APPROVAL.value,
-        recovery_hint="当前动作需要审批；先走审批链路，或者改成不需要高危权限的安全动作。",
     ),
-    ErrorContract(
-        code="APPROVAL_MODE_UNAVAILABLE", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前用户的执行策略无法验证，未执行；请部署者修复配置。",
-    ),
-    ErrorContract(
-        code="APPROVAL_REJECTED",
+    _error_entry(
+        code="APPROVAL_MODE_UNAVAILABLE",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="用户已拒绝当前精确工具调用；不要重复同一动作，按反馈改用安全方案或停止。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前用户的执行策略无法验证，未执行；请部署者修复配置。",
     ),
-    ErrorContract(
-        code="APPROVAL_TIMEOUT", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="本次确认已超时且未执行；不要重新等待同一操作，改用已授权方案或结束任务。",
+    _permission_change_strategy(
+        code="APPROVAL_REJECTED",
+        hint="用户已拒绝当前精确工具调用；不要重复同一动作，按反馈改用安全方案或停止。",
     ),
-    ErrorContract(
-        code="APPROVAL_NONINTERACTIVE", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前群或无人值守任务不能等待人工确认；本次操作已拒绝，未执行。",
+    _permission_change_strategy(
+        code="APPROVAL_TIMEOUT",
+        hint="本次确认已超时且未执行；不要重新等待同一操作，改用已授权方案或结束任务。",
     ),
-    ErrorContract(
-        code="APPROVAL_UNAVAILABLE", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="没有可处理本次确认的用户入口；本次操作已拒绝，未执行。",
+    *_contracts(
+        "permission",
+        RecoveryAction.REPORT_BLOCKER,
+        (
+            (
+                "APPROVAL_NONINTERACTIVE",
+                "当前群或无人值守任务不能等待人工确认；本次操作已拒绝，未执行。",
+            ),
+            (
+                "APPROVAL_UNAVAILABLE",
+                "没有可处理本次确认的用户入口；本次操作已拒绝，未执行。",
+            ),
+            (
+                "APPROVAL_TRANSPORT_FAILED",
+                "确认卡未成功送达；本次操作已拒绝，未执行。",
+            ),
+            (
+                "APPROVAL_SCOPE_INVALID",
+                "原执行、线程或审批绑定缺失/失效，工具未执行；请刷新当前执行与审批状态，不得复用旧请求。",
+            ),
+        ),
     ),
-    ErrorContract(
-        code="APPROVAL_TRANSPORT_FAILED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="确认卡未成功送达；本次操作已拒绝，未执行。",
+    _error_entry(
+        code="APPROVAL_STORAGE_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原审批账本读取或写入失败，工具未执行；请检查原账本状态，不得盲重试该工具调用。",
     ),
-    ErrorContract(
-        code="APPROVAL_SCOPE_INVALID", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原执行、线程或审批绑定缺失/失效，工具未执行；请刷新当前执行与审批状态，不得复用旧请求。",
-    ),
-    ErrorContract(
-        code="APPROVAL_STORAGE_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原审批账本读取或写入失败，工具未执行；请检查原账本状态，不得盲重试该工具调用。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="APPROVAL_BINDING_MISMATCH",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="审批与当前 run、operation、参数或幂等键不匹配；不能复用该审批，必须重新发起准确绑定的审批。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="审批与当前 run、operation、参数或幂等键不匹配；不能复用该审批，必须重新发起准确绑定的审批。",
     ),
-    ErrorContract(
-        code="APPROVAL_RETIREMENT_UNCONFIRMED", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint=(
+    _state_manual_review(
+        code="APPROVAL_RETIREMENT_UNCONFIRMED",
+        hint=(
             "原审批等待已退出，但取消、超时或失活的负向记录尚未确认保存；保留原执行和清理责任。"
             "只沿原完成器重核同一记录，不重新批准、重放工具、假称任务已取消或直接释放执行占用。"
         ),
     ),
-    ErrorContract(
-        code="UNKNOWN_CONVERSATION_CONTROL", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
+    _error_entry(
+        code="UNKNOWN_CONVERSATION_CONTROL",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint=(
             "会话控制类型不受支持；核对正式命令目录和调用方，改用已声明的控制。"
             "不要原样重试、转成模型消息或默认执行停止。"
         ),
     ),
-    ErrorContract(
-        code="INVALID_COMMAND_ARGUMENTS", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="按命令声明修正动作、选项、引号或缺失参数；不要转成聊天、Shell 或原样重试。",
+    _error_entry(
+        code="INVALID_COMMAND_ARGUMENTS",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="按命令声明修正动作、选项、引号或缺失参数；不要转成聊天、Shell 或原样重试。",
     ),
-    ErrorContract(
-        code="UNKNOWN_PLUGIN", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="核对宿主可见的插件 ID；不自动安装、启用或猜测替代插件。",
+    _error_entry(
+        code="UNKNOWN_PLUGIN",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="核对宿主可见的插件 ID；不自动安装、启用或猜测替代插件。",
     ),
-    ErrorContract(
-        code="HOST_COMMAND_PREPARATION_FAILED", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主管理请求在执行器入口前准备失败；查看原回执，不自动重试。",
+    _state_report_blocker(
+        code="HOST_COMMAND_PREPARATION_FAILED",
+        hint="宿主管理请求在执行器入口前准备失败；查看原回执，不自动重试。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="ACTIVE_TURN_OUTCOME_UNCERTAIN",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原工作片已有操作但终态未确认；先核对原操作回执与外部事实，不得重复执行整个任务。",
+        hint="原工作片已有操作但终态未确认；先核对原操作回执与外部事实，不得重复执行整个任务。",
     ),
-    ErrorContract(
+    _state_change_strategy(
         code="RUNTIME_CONFLICT",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="权威运行库状态冲突（执行权、换代或版本失配）；先读取最新运行状态再决定，不要原样重放同一请求。",
+        hint="权威运行库状态冲突（执行权、换代或版本失配）；先读取最新运行状态再决定，不要原样重放同一请求。",
     ),
-    ErrorContract(
+    _error_entry(
         code="END_TASK_ADMIN_ONLY",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="只有本机管理员（或已绑定为管理员的 IM 身份）可以用 /endtask 结束定时会话任务；请联系管理员处理。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="只有本机管理员（或已绑定为管理员的 IM 身份）可以用 /endtask 结束定时会话任务；请联系管理员处理。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="END_TASK_NOT_WAITING_RUN",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="目标不是等待中的定时执行（已结算、正在执行或不是定时任务）；用 /endtask 查看当前候选，不要换别的任务重试。",
+        hint="目标不是等待中的定时执行（已结算、正在执行或不是定时任务）；用 /endtask 查看当前候选，不要换别的任务重试。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="END_TASK_NOT_ACTIVE",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="会话任务已不是 active，无需结束；它堵住的定时执行会由定时对账按任务终态结算。",
+        hint="会话任务已不是 active，无需结束；它堵住的定时执行会由定时对账按任务终态结算。",
     ),
-    ErrorContract(
+    _error_entry(
         code="END_TASK_LIVE_ATTEMPT",
         category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="任务的执行树里还有没结束的执行；等它结束后再用 /endtask <任务ID> 预览，不要强行结束正在跑的工作。",
         retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="任务的执行树里还有没结束的执行；等它结束后再用 /endtask <任务ID> 预览，不要强行结束正在跑的工作。",
     ),
-    ErrorContract(
+    _error_entry(
         code="END_TASK_RUNTIME_UNAVAILABLE",
         category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="运行库暂时读不到，无法确认没有正在执行的工作，没有做任何改动；稍后重试，持续失败时查看运行诊断。",
         retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="运行库暂时读不到，无法确认没有正在执行的工作，没有做任何改动；稍后重试，持续失败时查看运行诊断。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="END_TASK_STATE_CHANGED",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="核对之后任务状态被别处改变，/endtask 没有覆盖它；重新输入 /endtask <任务ID> 查看最新状态再决定。",
+        hint="核对之后任务状态被别处改变，/endtask 没有覆盖它；重新输入 /endtask <任务ID> 查看最新状态再决定。",
     ),
-    ErrorContract(
+    _state_report_blocker(
         code="SYSTEM_COMMAND_ROUTING_ERROR",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
+        hint=(
             "系统斜杠命令误入了普通请求执行链；不得把命令交给模型解释或重试任务。"
             "由命令入口处理该请求，或修复产生该旧请求的调用方。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="CANNOT_REMOVE_NON_LEARNED_SKILL",
         category="capability",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint=(
             "该技能不是当前身份由自主学习发布的托管 Skill，不能通过 skill_feedback 归档移除；"
             "若回执中提供了本用户可访问的 manual_path，请提示用户按需手动处理，不要自行猜测或删除。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="SANDBOX_UNAVAILABLE",
         category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint=(
             "当前执行节点未通过强制 sandbox 自检；不要在同一节点重试 shell，也不要请求未隔离执行。"
             "可以继续不依赖 shell 的工作，由内部调度把执行任务放到 sandbox-ready 节点。"
         ),
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="DELEGATED_SCOPE_DENIED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="仅可使用冻结快照中的只读工具；写入操作需要原宿主另行授权。",
+        hint="仅可使用冻结快照中的只读工具；写入操作需要原宿主另行授权。",
     ),
-    ErrorContract(
+    _error_entry(
         code="DELEGATED_SCOPE_INVALID",
         category="validation",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="请核对受信任入口的只读委托字段类型，修正后提交新请求。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="请核对受信任入口的只读委托字段类型，修正后提交新请求。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROTOCOL_VIOLATION",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="响应违反本 run 固定工具协议；按已选协议重新生成完整结构化调用，正文不能取得执行权威。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="响应违反本 run 固定工具协议；按已选协议重新生成完整结构化调用，正文不能取得执行权威。",
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="REQUIRED_ACTION_TOOL_NOT_ALLOWED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具不能为当前 required action 提供证据；改用 allowed_tools 中的工具或结构化报告阻塞。",
+        hint="该工具不能为当前 required action 提供证据；改用 allowed_tools 中的工具或结构化报告阻塞。",
     ),
-    ErrorContract(
+    _error_entry(
         code="REQUIRED_ACTION_EFFECT_CEILING_EXCEEDED",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint="动作副作用超过 required action 允许上限；不得升级执行，需改用更安全方案或请求用户确认。",
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint="动作副作用超过 required action 允许上限；不得升级执行，需改用更安全方案或请求用户确认。",
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="COMMAND_CLASSIFICATION_UNKNOWN",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="命令不在内置分类表也不在部署 unknown_command_allowlist 白名单中，已拒绝；改用白名单内命令或可证明只读的结构化操作。",
+        hint="命令不在内置分类表也不在部署 unknown_command_allowlist 白名单中，已拒绝；改用白名单内命令或可证明只读的结构化操作。",
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="COMMAND_DANGEROUS_DENIED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="命令被确定为危险且策略禁止执行；停止该命令，改用安全、范围受限的方案。",
+        hint="命令被确定为危险且策略禁止执行；停止该命令，改用安全、范围受限的方案。",
     ),
-    ErrorContract(
+    _permission_change_strategy(
         code="PATH_URL_COMMAND_DENIED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="路径、URL 或命令联合安全门拒绝了调用；按结构化 findings 修正目标或更换方案。",
+        hint="路径、URL 或命令联合安全门拒绝了调用；按结构化 findings 修正目标或更换方案。",
     ),
-    ErrorContract(
+    _error_entry(
         code="OFFSET_OUT_OF_RANGE",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="读取 offset 超出文件末尾；根据 total_chars 改用更小 offset，或确认该文件已经读完。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="读取 offset 超出文件末尾；根据 total_chars 改用更小 offset，或确认该文件已经读完。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_FAILED",
         category="tool",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="shell 命令返回非零状态；读取 stdout/stderr，修正命令或换成更可靠的专用工具。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="shell 命令返回非零状态；读取 stdout/stderr，修正命令或换成更可靠的专用工具。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_TOO_LONG",
         category="tool",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="旧版本 run_command 曾因命令长度上限拒绝；先核对运行版本，或将脚本写入文件再执行，不要反复修改参数格式。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="旧版本 run_command 曾因命令长度上限拒绝；先核对运行版本，或将脚本写入文件再执行，不要反复修改参数格式。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_EMPTY",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="命令为空；提供非空 argv 或 command 后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="命令为空；提供非空 argv 或 command 后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_ARGV_INVALID",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="命令 argv 含空项、NUL 或非法结构；重建合法的字符串参数列表。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="命令 argv 含空项、NUL 或非法结构；重建合法的字符串参数列表。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_PARSE_FAILED",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="命令无法解析；修正未闭合引号、转义或 shell 语法后重新调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="命令无法解析；修正未闭合引号、转义或 shell 语法后重新调用。",
     ),
-    ErrorContract(
-        code="COMMAND_DANGEROUS_PATTERN_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "命令命中破坏性模式；不得原样重试。" + _MANAGED_DELETE_RECOVERY_HINT
+    *_contracts(
+        "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        (
+            (
+                "COMMAND_DANGEROUS_PATTERN_BLOCKED",
+                "命令命中破坏性模式；不得原样重试。" + _MANAGED_DELETE_RECOVERY_HINT,
+            ),
+            (
+                "COMMAND_DESTRUCTIVE_DELETE_BLOCKED",
+                (
+                    "shell 删除命令不属于普通命令执行主链；不得改写参数或换 rm/rmdir/unlink 重试。"
+                    + _MANAGED_DELETE_RECOVERY_HINT
+                ),
+            ),
+            (
+                "COMMAND_NESTED_DEPTH_EXCEEDED",
+                (
+                    "命令嵌套的 shell 程序层数超过解析上限，宿主无法确认实际执行内容；"
+                    "拆成更少层的独立调用，不得原样重试。"
+                ),
+            ),
+            (
+                "COMMAND_NESTED_SOURCE_TOO_LARGE",
+                (
+                    "作为程序传入的文本超过解析上限，宿主无法确认实际执行内容；"
+                    "拆成更小的独立命令，不得原样重试。"
+                ),
+            ),
+            (
+                "COMMAND_SOURCE_TOO_LARGE",
+                (
+                    "整条命令超过长度上限，解析前即被拒绝；大段内容请改用 write_file 写文件，"
+                    "命令里只引用文件，不要原样重试。"
+                ),
+            ),
+            (
+                "COMMAND_XARGS_UNKNOWN_OPTION",
+                (
+                    "xargs 选项不在宿主已知选项表里（含长选项缩写），宿主无法确认它是否吃掉下一个词、"
+                    "也就无法确认实际执行的命令；改用完整写法 `--选项=值`，或在命令前加 `--` 终止符，"
+                    "不得原样重试。"
+                ),
+            ),
+            (
+                "COMMAND_WRAPPER_UNKNOWN_OPTION",
+                (
+                    "前缀运行器（sudo/env/nice/timeout/stdbuf 等）带了不在宿主已知选项表里的选项，"
+                    "宿主无法确认它是否吃掉下一个词、也就无法确认实际执行的命令；"
+                    "去掉该选项或在命令前加 `--` 终止符，不得原样重试。"
+                ),
+            ),
+            (
+                "COMMAND_SHELL_OPERATOR_BLOCKED",
+                "当前执行边界不允许 shell 操作符；拆成独立、可审计的命令调用。",
+            ),
+            (
+                "COMMAND_DANGEROUS_EXECUTABLE_BLOCKED",
+                "命令包含禁止的危险可执行文件；停止该做法，改用安全工具或显式管理员流程。",
+            ),
         ),
     ),
-    ErrorContract(
-        code="COMMAND_DESTRUCTIVE_DELETE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "shell 删除命令不属于普通命令执行主链；不得改写参数或换 rm/rmdir/unlink 重试。"
-            + _MANAGED_DELETE_RECOVERY_HINT
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_NESTED_DEPTH_EXCEEDED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "命令嵌套的 shell 程序层数超过解析上限，宿主无法确认实际执行内容；"
-            "拆成更少层的独立调用，不得原样重试。"
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_NESTED_SOURCE_TOO_LARGE",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "作为程序传入的文本超过解析上限，宿主无法确认实际执行内容；"
-            "拆成更小的独立命令，不得原样重试。"
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_SOURCE_TOO_LARGE",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "整条命令超过长度上限，解析前即被拒绝；大段内容请改用 write_file 写文件，"
-            "命令里只引用文件，不要原样重试。"
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_XARGS_UNKNOWN_OPTION",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "xargs 选项不在宿主已知选项表里（含长选项缩写），宿主无法确认它是否吃掉下一个词、"
-            "也就无法确认实际执行的命令；改用完整写法 `--选项=值`，或在命令前加 `--` 终止符，"
-            "不得原样重试。"
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_WRAPPER_UNKNOWN_OPTION",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "前缀运行器（sudo/env/nice/timeout/stdbuf 等）带了不在宿主已知选项表里的选项，"
-            "宿主无法确认它是否吃掉下一个词、也就无法确认实际执行的命令；"
-            "去掉该选项或在命令前加 `--` 终止符，不得原样重试。"
-        ),
-    ),
-    ErrorContract(
-        code="COMMAND_SHELL_OPERATOR_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前执行边界不允许 shell 操作符；拆成独立、可审计的命令调用。",
-    ),
-    ErrorContract(
-        code="COMMAND_DANGEROUS_EXECUTABLE_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="命令包含禁止的危险可执行文件；停止该做法，改用安全工具或显式管理员流程。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="USE_WAIT_FOR_DELAY",
         category="tool",
+        action=RecoveryAction.WAIT,
+        hint="纯延迟等待不要通过 shell 执行；使用 wait 登记进度查看提醒，避免本地进程阻塞。",
         retryable=True,
-        recommended_action=RecoveryAction.WAIT.value,
-        recovery_hint="纯延迟等待不要通过 shell 执行；使用 wait 登记进度查看提醒，避免本地进程阻塞。",
     ),
-    ErrorContract(
+    _error_entry(
         code="WAIT_ACTIONABLE_INPUT_PENDING",
         category="orchestration",
-        retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint=(
             "当前持久任务已有可立即处理的未签收输入；不要再次 wait。"
             "根据任务目标自行处理或委派，已有真实后台执行者时直接结束本轮等待完成事件。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="PROCESS_NOT_FOUND",
         category="tool",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint=(
             "当前用户会话中没有这个 session_id 的后台进程；先用 process_session "
             "的 list 动作查看，再用正确的 session_id 调 status/wait/stop。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="WRONG_STATUS_SURFACE",
         category="orchestration",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="当前工具不是这个对象的状态面；按返回的 suggested_tool_call 改用正确状态工具。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="当前工具不是这个对象的状态面；按返回的 suggested_tool_call 改用正确状态工具。",
     ),
-    ErrorContract(
+    _error_entry(
         code="RATE_LIMITED",
         category="model",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="请求触发速率限制；退避后重试，或切换可用后端。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="请求触发速率限制；退避后重试，或切换可用后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="QUOTA_EXCEEDED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.SWITCH_BACKEND.value,
-        recovery_hint="配额耗尽；切换可用模型/账号，或请求补充配额。",
+        action=RecoveryAction.SWITCH_BACKEND,
+        hint="配额耗尽；切换可用模型/账号，或请求补充配额。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_QUOTA_EXHAUSTED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.SWITCH_BACKEND.value,
-        recovery_hint="当前模型供应商额度已耗尽；不要用同一凭据原地重试，切换已配置的可用后端。",
+        action=RecoveryAction.SWITCH_BACKEND,
+        hint="当前模型供应商额度已耗尽；不要用同一凭据原地重试，切换已配置的可用后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_NOT_CONFIGURED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint=(
             "尚未配置模型：普通用户用 /model 选择管理员共享的模型；如果是本机管理员本人在飞书等 IM 私聊里使用，"
             "先在该私聊发 /admin <管理员密码> 绑定管理员身份，之后按管理员的模型运行。不发送探针、不自动切换其它模型。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_PROFILE_INVALID",
         category="model",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint=(
             "模型目录校验拒绝，尚未落盘；按错误文案修正 manage_models 参数"
             "（编辑已有记录需 editing=true，先 list 取精确 id）后重试。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_PROFILE_NO_THREAD",
         category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="当前上下文没有会话，select 不可用；改用 manage_models action=set_default 设置新会话默认模型。",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="当前上下文没有会话，select 不可用；改用 manage_models action=set_default 设置新会话默认模型。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_PROBE_FAILED",
         category="network",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint=(
             "服务商未返回正常回复；把 provider_message 转告用户，核对地址、协议、模型名和密钥后"
             "用 editing=true 修正再探测一次，不要反复重试。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_DISCOVER_FAILED",
         category="network",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="服务商模型列表接口不可用；请用户直接给出模型名和上下文窗口，改用 save_model 手动保存。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="服务商模型列表接口不可用；请用户直接给出模型名和上下文窗口，改用 save_model 手动保存。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_CONFIGURATION_INVALID",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="模型供应商配置无效；检查已脱敏的端点、模型名与凭据来源后再启动请求。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="模型供应商配置无效；检查已脱敏的端点、模型名与凭据来源后再启动请求。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_CAPABILITY_MISMATCH",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="请求未发送；核对所选模型支持的思考档位和工具选择，修正设置后再发起请求。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="请求未发送；核对所选模型支持的思考档位和工具选择，修正设置后再发起请求。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_CONNECTION_FAILED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="无法建立模型供应商连接；检查网络和服务状态，不要把连接失败当成任务完成。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="无法建立模型供应商连接；检查网络和服务状态，不要把连接失败当成任务完成。",
     ),
-    ErrorContract(
-        code="PROVIDER_OFF_LIST_TOOL_REJECTED", category="model", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具尚未执行，供应商拒绝了表外名称；从原请求读取当前授权和工具发现回执，由宿主核准后加载原生定义。",
+    _error_entry(
+        code="PROVIDER_OFF_LIST_TOOL_REJECTED",
+        category="model",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="工具尚未执行，供应商拒绝了表外名称；从原请求读取当前授权和工具发现回执，由宿主核准后加载原生定义。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REQUEST_REJECTED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="模型供应商明确拒绝了请求；按结构化错误修正请求或切换后端，不要原样重放。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="模型供应商明确拒绝了请求；按结构化错误修正请求或切换后端，不要原样重放。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REJECTION_RATE_LIMITED",
         category="model",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="供应商限流（HTTP 429）；按诊断里的 retry-after 等待后重试，不要缩短间隔连打。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="供应商限流（HTTP 429）；按诊断里的 retry-after 等待后重试，不要缩短间隔连打。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REJECTION_QUOTA",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="供应商账户额度不足（HTTP 402）；补充额度或切换可用配置后重试。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="供应商账户额度不足（HTTP 402）；补充额度或切换可用配置后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REJECTION_AUTH",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="供应商鉴权失败（HTTP 401）；检查凭据是否有效、是否属于该端点，不要原样重放。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="供应商鉴权失败（HTTP 401）；检查凭据是否有效、是否属于该端点，不要原样重放。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REJECTION_FORBIDDEN_UNKNOWN",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="供应商拒绝（HTTP 403）且白名单头没有更多线索；查看诊断里的请求编号/边缘编号与服务商核对，不要原样重放。",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="供应商拒绝（HTTP 403）且白名单头没有更多线索；查看诊断里的请求编号/边缘编号与服务商核对，不要原样重放。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_REQUEST_SHAPE_INVALID",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="发送前的协议检查发现请求消息结构不合规，请求没有发出；这是请求组装缺陷，按 details 的协议和规则名上报，不要原样重放。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="发送前的协议检查发现请求消息结构不合规，请求没有发出；这是请求组装缺陷，按 details 的协议和规则名上报，不要原样重放。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_RESPONSE_TOO_LARGE",
         category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="供应商响应超过当前请求的字节上限；缩小响应范围或调整已授权的请求配置，不原样重试。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="供应商响应超过当前请求的字节上限；缩小响应范围或调整已授权的请求配置，不原样重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MAINTENANCE",
         category="model",
+        action=RecoveryAction.WAIT,
+        hint="上游处于维护窗口；等待恢复或切换后端。",
         retryable=True,
-        recommended_action=RecoveryAction.WAIT.value,
-        recovery_hint="上游处于维护窗口；等待恢复或切换后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="TOO_MANY_REDIRECTS",
         category="network",
-        retryable=False,
-        recommended_action=RecoveryAction.CHOOSE_VALID_PUBLIC_URL.value,
-        recovery_hint="重定向次数过多（疑似重定向环或绕过企图）；换直达的可信公开 URL，不要继续跟随。",
+        action=RecoveryAction.CHOOSE_VALID_PUBLIC_URL,
+        hint="重定向次数过多（疑似重定向环或绕过企图）；换直达的可信公开 URL，不要继续跟随。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SYSTEM_LEDGER_WRITE_BLOCKED",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="系统运行账本不能用普通文件写入工具覆盖；改用对应专用工具更新，例如 task_progress。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="系统运行账本不能用普通文件写入工具覆盖；改用对应专用工具更新，例如 task_progress。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_UPSTREAM_FAILED",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型上游失败；可重试，连续失败时切换模型或暂停等待。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型上游失败；可重试，连续失败时切换模型或暂停等待。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_SCHEMA_INVALID",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型没有按强制结构化 schema 返回唯一结果；可以重试一次，连续失败时切换模型或后端。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型没有按强制结构化 schema 返回唯一结果；可以重试一次，连续失败时切换模型或后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MISSING_ARTIFACT_REF",
         category="artifact",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="read_artifact 缺少 artifact_ref 参数；补全 ref 后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="read_artifact 缺少 artifact_ref 参数；补全 ref 后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="INVALID_TOOL_OUTPUT_ARTIFACT",
         category="artifact",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标文件不是 tool_output 内容文件；改用其他有效 ref 或 read_file。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="目标文件不是 tool_output 内容文件；改用其他有效 ref 或 read_file。",
     ),
-    ErrorContract(
+    _error_entry(
         code="INVALID_READ_MODE",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="read_artifact 的 mode 非法（仅支持 slice/head/tail/search）；改正 mode 后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="read_artifact 的 mode 非法（仅支持 slice/head/tail/search）；改正 mode 后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MISSING_SEARCH_QUERY",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="mode=search 需要 query 参数；补上 query 后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="mode=search 需要 query 参数；补上 query 后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STAGED_ARTIFACT_MISSING",
         category="artifact",
+        action=RecoveryAction.MATERIALIZE_CHECKPOINT,
+        hint="阶段产物缺失；先真实写出 checkpoint，再继续后续 builder 或最终产物。",
         retryable=True,
-        recommended_action=RecoveryAction.MATERIALIZE_CHECKPOINT.value,
-        recovery_hint="阶段产物缺失；先真实写出 checkpoint，再继续后续 builder 或最终产物。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STAGED_ARTIFACT_EMPTY",
         category="artifact",
+        action=RecoveryAction.REWRITE_CHECKPOINT,
+        hint="阶段产物为空；补齐最小有效内容后，再继续后续阶段。",
         retryable=True,
-        recommended_action=RecoveryAction.REWRITE_CHECKPOINT.value,
-        recovery_hint="阶段产物为空；补齐最小有效内容后，再继续后续阶段。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STAGED_JSON_INVALID",
         category="artifact",
+        action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON,
+        hint="阶段 JSON 无法解析或已截断；先修成完整可解析 JSON，再继续后续阶段。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 无法解析或已截断；先修成完整可解析 JSON，再继续后续阶段。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STAGED_JSON_NO_ROWS",
         category="artifact",
+        action=RecoveryAction.WRITE_NON_EMPTY_STRUCTURED_ROWS,
+        hint="阶段 JSON 没有有效 rows/sheets 数据；先补齐非空结构化数据，再继续 builder。",
         retryable=True,
-        recommended_action=RecoveryAction.WRITE_NON_EMPTY_STRUCTURED_ROWS.value,
-        recovery_hint="阶段 JSON 没有有效 rows/sheets 数据；先补齐非空结构化数据，再继续 builder。",
     ),
-    ErrorContract(
-        code="STAGED_JSON_DUPLICATE_SHEET_NAMES",
-        category="artifact",
+    *_contracts(
+        "artifact",
+        RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON,
+        (
+            (
+                "STAGED_JSON_DUPLICATE_SHEET_NAMES",
+                "阶段 JSON 的表格 sheet 身份重复；修正为唯一 sheet 后再继续 builder。",
+            ),
+            (
+                "STAGED_JSON_TABLE_SHAPE_INVALID",
+                "阶段 JSON 的表格结构不一致；修正 sheets、columns、rows 后再继续 builder。",
+            ),
+            (
+                "STAGED_JSON_REQUIRED_COLUMNS_MISSING",
+                "阶段 JSON 缺少合同声明的必需列；补齐 required_columns 后再继续 builder。",
+            ),
+            (
+                "STAGED_JSON_REQUIRED_COLUMN_EMPTY_VALUES",
+                "阶段 JSON 的必填列存在空值；补齐 required_columns 的非空值后再继续 builder。",
+            ),
+        ),
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 的表格 sheet 身份重复；修正为唯一 sheet 后再继续 builder。",
     ),
-    ErrorContract(
-        code="STAGED_JSON_TABLE_SHAPE_INVALID",
-        category="artifact",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 的表格结构不一致；修正 sheets、columns、rows 后再继续 builder。",
-    ),
-    ErrorContract(
-        code="STAGED_JSON_REQUIRED_COLUMNS_MISSING",
-        category="artifact",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 缺少合同声明的必需列；补齐 required_columns 后再继续 builder。",
-    ),
-    ErrorContract(
-        code="STAGED_JSON_REQUIRED_COLUMN_EMPTY_VALUES",
-        category="artifact",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 的必填列存在空值；补齐 required_columns 的非空值后再继续 builder。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="API_JSON_EMPTY_EVIDENCE_FIELD",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="API 映射出的证据字段为空；为该字段补 default/default_template，或改成非空来源路径后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="API 映射出的证据字段为空；为该字段补 default/default_template，或改成非空来源路径后重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STAGED_JSON_TOO_FEW_SHEETS",
         category="artifact",
+        action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON,
+        hint="阶段 JSON 的 sheet 数少于合同要求；补齐 sheets 后再继续 builder。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="阶段 JSON 的 sheet 数少于合同要求；补齐 sheets 后再继续 builder。",
     ),
-    ErrorContract(
-        code="EVIDENCE_SOURCE_UNREADABLE",
-        category="evidence",
+    *_contracts(
+        "evidence",
+        RecoveryAction.REPAIR_EVIDENCE_REFS,
+        (
+            (
+                "EVIDENCE_SOURCE_UNREADABLE",
+                "证据来源缺少可审计的 source_id、uri 或 artifact_ref；补齐结构化 source_refs 后再继续。",
+            ),
+            (
+                "EVIDENCE_CLAIM_UNSOURCED",
+                "证据 claim 没有关联 source_ids；把关键字段 claim 绑定到结构化来源后再继续。",
+            ),
+            (
+                "EVIDENCE_SOURCE_MISSING",
+                "证据 claim 引用了不存在的 source_id；修正 source_refs 和 claim.source_ids 后再继续。",
+            ),
+            (
+                "EVIDENCE_CLAIM_UNVERIFIED",
+                "关键 claim 尚未标记 VERIFIED；完成可审计验证并更新 verification_status 后再继续。",
+            ),
+            (
+                "EVIDENCE_REQUIRED_FIELD_MISSING",
+                "必需字段缺少结构化 claim；为 required_fields 补齐 claims/source_ids 后再继续。",
+            ),
+        ),
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="证据来源缺少可审计的 source_id、uri 或 artifact_ref；补齐结构化 source_refs 后再继续。",
     ),
-    ErrorContract(
-        code="EVIDENCE_CLAIM_UNSOURCED",
-        category="evidence",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="证据 claim 没有关联 source_ids；把关键字段 claim 绑定到结构化来源后再继续。",
-    ),
-    ErrorContract(
-        code="EVIDENCE_SOURCE_MISSING",
-        category="evidence",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="证据 claim 引用了不存在的 source_id；修正 source_refs 和 claim.source_ids 后再继续。",
-    ),
-    ErrorContract(
-        code="EVIDENCE_CLAIM_UNVERIFIED",
-        category="evidence",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="关键 claim 尚未标记 VERIFIED；完成可审计验证并更新 verification_status 后再继续。",
-    ),
-    ErrorContract(
-        code="EVIDENCE_REQUIRED_FIELD_MISSING",
-        category="evidence",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="必需字段缺少结构化 claim；为 required_fields 补齐 claims/source_ids 后再继续。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="TARGET_PENDING_WRITE",
         category="artifact",
+        action=RecoveryAction.WRITE_TARGET_ARTIFACT,
+        hint="目标文件尚未写出；用 write_file 或 apply_patch 写出目标文件后再读取或验收。",
         retryable=True,
-        recommended_action=RecoveryAction.WRITE_TARGET_ARTIFACT.value,
-        recovery_hint="目标文件尚未写出；用 write_file 或 apply_patch 写出目标文件后再读取或验收。",
     ),
-    ErrorContract(
+    _error_entry(
         code="ACCEPTANCE_FAILED",
         category="acceptance",
+        action=RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
+        hint="验收未通过；按 findings 修复后重新测试和验收。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS.value,
-        recovery_hint="验收未通过；按 findings 修复后重新测试和验收。",
     ),
-    ErrorContract(
+    _error_entry(
         code="CONTEXT_COMPACT_DEFERRED",
         category="compact",
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint="当前上下文需要先 compact/resume；这个工具调用已经登记为未执行，恢复后再从同一目标继续。",
         retryable=True,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint="当前上下文需要先 compact/resume；这个工具调用已经登记为未执行，恢复后再从同一目标继续。",
     ),
-    ErrorContract(
+    _error_entry(
         code="RUNTIME_TRANSITION_DEFERRED",
         category="runtime",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="前一个工具改变了耐久运行上下文；从新快照重新生成并发起这个尚未执行的调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="前一个工具改变了耐久运行上下文；从新快照重新生成并发起这个尚未执行的调用。",
     ),
-    ErrorContract(
+    _error_entry(
         code="ORCHESTRATION_CALL_DEFERRED",
         category="orchestration",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="同一轮前一个编排动作已改变任务树；先读取它返回的真实 run_id，下一轮再调用依赖这些 id 的编排工具。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="同一轮前一个编排动作已改变任务树；先读取它返回的真实 run_id，下一轮再调用依赖这些 id 的编排工具。",
     ),
-    ErrorContract(
+    _error_entry(
         code="NO_PROGRESS",
         category="orchestration",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="连续多轮没有新进展；不要原样重复，改策略、缩小范围、换工具，或者明确阻塞后停下。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="连续多轮没有新进展；不要原样重复，改策略、缩小范围、换工具，或者明确阻塞后停下。",
     ),
-    ErrorContract(
+    _error_entry(
         code="NO_PROGRESS_FUSE",
         category="orchestration",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="子代理无进展熔断来自结构化运行记录；不要原样重试，改策略、接管或拆分后继续。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="子代理无进展熔断来自结构化运行记录；不要原样重试，改策略、接管或拆分后继续。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_TIMEOUT",
         category="model",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="模型接口超时来自 typed provider error；退避后继续当前未完成部分，不要把它当成任务成功或业务失败。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="模型接口超时来自 typed provider error；退避后继续当前未完成部分，不要把它当成任务成功或业务失败。",
     ),
-    ErrorContract(
+    _error_entry(
         code="PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
         category="model",
-        retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint=(
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint=(
             "模型接口持续不可用，本轮自动重试已到总时长上限并停止；稍后重试或改用其它模型，"
             "不要把它当成任务成功或业务失败。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_CALL_ABANDONED_BEFORE_SEND",
         category="model",
-        retryable=True,
-        recommended_action=RecoveryAction.CONTINUE.value,
-        recovery_hint=(
+        action=RecoveryAction.CONTINUE,
+        hint=(
             "这次物理模型调用在发出前已被守卫放弃（墙钟超时或用户停止），请求根本没有发出，"
             "不是供应商失败也不是任务失败；墙钟超时的重试由放弃方自动进行，用户停止则按停止处理，不要据此报阻塞或放弃任务。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_CALL_ADMISSION_CLOSED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint=(
+        action=RecoveryAction.STOP,
+        hint=(
             "宿主（Gateway）正在停机，本进程已关闭模型调用准入，这次模型调用没有登记、请求根本没有发出；"
             "不是供应商失败也不是任务失败，不要在本进程里重试或换模型重发。重启后：子代理 run 不自动重跑，"
             "记为 model_call_admission_closed，由父级按 recovery_decision 用同一 run 续派"
@@ -1200,2804 +1158,2312 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             "和随进程消失的回合一样自动续跑，用户会看到“已自动续跑”的提示。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="HOST_SHUTDOWN_INTERRUPTED",
         category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint=(
+        action=RecoveryAction.STOP,
+        hint=(
             "宿主（Gateway）停机时这个子代理的执行器还在运行，随进程退出、没有返回结果；不是任务失败也不是代码错误，"
             "重启后不会自动重跑：父级按 recovery_decision 用同一 run 续派，不要把它当成已完成"
             "（仍有持久工作的 Audit 来源保持 PENDING，重启后照常接续）。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="HOST_SHUTDOWN_TOOL_NOT_STARTED",
         category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint=(
+        action=RecoveryAction.STOP,
+        hint=(
             "宿主（Gateway）正在停机，本进程已关闭模型调用准入；这条工具调用排在关门之后（例如停机后才收到的模型响应里的调用），"
             "宿主没有执行它，没有任何副作用，不是工具失败。本进程里不要再发起动作；重启后如果还需要，按当前状态重新判断再调用。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="EMBEDDING_HOST_DIFFERS",
         category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint=(
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint=(
             "这个向量模型和当前默认对话模型不是同一服务商主机，设置它等于把记忆发给另一家服务商，所以没有修改。"
             "请用户自己在 /model → 选择模型 → 向量模型 里选；不要换参数重试，也不要改走别的入口绕过。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="UNSUPPORTED_OPERATION",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="当前对象或后端不支持该操作；读取能力事实并改用受支持的参数或工具。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="当前对象或后端不支持该操作；读取能力事实并改用受支持的参数或工具。",
     ),
-    ErrorContract(
+    _error_entry(
         code="TRANSIENT_ERROR",
         category="model",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="模型接口临时失败来自 typed provider error；按退避计划重试，保留已完成状态和产物。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="模型接口临时失败来自 typed provider error；按退避计划重试，保留已完成状态和产物。",
     ),
-    ErrorContract(
+    _error_entry(
         code="API_ERROR",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型 API 失败来自结构化 runner 状态；先看 provider error 详情，再决定重试或切换后端。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型 API 失败来自结构化 runner 状态；先看 provider error 详情，再决定重试或切换后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_ERROR",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型错误来自结构化 runner 状态；保留已完成产物，修复请求或重试未完成部分。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型错误来自结构化 runner 状态；保留已完成产物，修复请求或重试未完成部分。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MISSING_CAPABILITY",
         category="permission",
+        action=RecoveryAction.REQUEST_CAPABILITY,
+        hint="缺少能力来自结构化能力检查；申请能力或改用已有工具。",
         retryable=True,
-        recommended_action=RecoveryAction.REQUEST_CAPABILITY.value,
-        recovery_hint="缺少能力来自结构化能力检查；申请能力或改用已有工具。",
     ),
-    ErrorContract(
+    _permission_request_permission(
         code="WRITE_PERMISSION_BLOCKED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="写权限阻断来自结构化路径/权限门；请求授权或改写到允许位置。",
+        hint="写权限阻断来自结构化路径/权限门；请求授权或改写到允许位置。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MISSING_EVIDENCE",
         category="evidence",
+        action=RecoveryAction.REPAIR_EVIDENCE_REFS,
+        hint="子代理结果缺少证据；补齐结构化 evidence refs 或由主代理接管验收。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint="子代理结果缺少证据；补齐结构化 evidence refs 或由主代理接管验收。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STRUCTURED_OUTPUT_PARSE_ERROR",
         category="tool",
+        action=RecoveryAction.REPAIR_TOOL_CALL,
+        hint="子代理结构化输出解析失败；重新产出有效协议输出，不要从自然语言正文猜结果。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="子代理结构化输出解析失败；重新产出有效协议输出，不要从自然语言正文猜结果。",
     ),
-    ErrorContract(
+    _error_entry(
         code="VERIFICATION_FAILED",
         category="acceptance",
+        action=RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS,
+        hint="验收失败来自结构化 verification 状态；按 findings 修复后重新验收。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_AGAINST_ACCEPTANCE_FINDINGS.value,
-        recovery_hint="验收失败来自结构化 verification 状态；按 findings 修复后重新验收。",
     ),
-    ErrorContract(
+    _error_entry(
         code="TAKEOVER_CHAIN_EXHAUSTED",
         category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.TAKEOVER.value,
-        recovery_hint="接管链路已耗尽；停止自动重派，由主代理汇总现状并决定人工处理或重新拆分。",
+        action=RecoveryAction.TAKEOVER,
+        hint="接管链路已耗尽；停止自动重派，由主代理汇总现状并决定人工处理或重新拆分。",
     ),
-    ErrorContract(
+    _error_entry(
         code="CANCELLED",
         category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint="子代理已被结构化取消；不要继续当作活跃任务调度。",
+        action=RecoveryAction.STOP,
+        hint="子代理已被结构化取消；不要继续当作活跃任务调度。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="STATE_STATUS_INVALID",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="运行状态不是当前结构化协议值；不要按旧别名或自然语言文本推进，先修正状态来源。",
+        hint="运行状态不是当前结构化协议值；不要按旧别名或自然语言文本推进，先修正状态来源。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="STATE_VERIFICATION_STATUS_INVALID",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="验收状态不是当前结构化协议值；不要从文本别名推断验收结果，先修正状态来源。",
+        hint="验收状态不是当前结构化协议值；不要从文本别名推断验收结果，先修正状态来源。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="STATE_CHANNEL_STATUS_INVALID",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="通道状态不是当前结构化协议值；不要把未知字符串当作健康通道，先修正状态来源。",
+        hint="通道状态不是当前结构化协议值；不要把未知字符串当作健康通道，先修正状态来源。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SPREADSHEET_SOURCE_MISSING",
         category="artifact",
+        action=RecoveryAction.WRITE_STRUCTURED_SOURCE_DATA,
+        hint="表格源数据缺失；写出任意声明的机器可读 JSON，或直接传 sheets，再重新生成 workbook。",
         retryable=True,
-        recommended_action=RecoveryAction.WRITE_STRUCTURED_SOURCE_DATA.value,
-        recovery_hint="表格源数据缺失；写出任意声明的机器可读 JSON，或直接传 sheets，再重新生成 workbook。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SPREADSHEET_SOURCE_INVALID",
         category="artifact",
+        action=RecoveryAction.REPAIR_STRUCTURED_SOURCE_JSON,
+        hint="表格源 JSON 无法解析；修复 JSON 结构后重新生成 workbook。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_SOURCE_JSON.value,
-        recovery_hint="表格源 JSON 无法解析；修复 JSON 结构后重新生成 workbook。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SPREADSHEET_SOURCE_NO_ROWS",
         category="artifact",
+        action=RecoveryAction.COLLECT_NON_EMPTY_ROWS,
+        hint="表格源数据没有非空行；先补齐 rows/sheets 数据，再用通用代码生成 workbook。",
         retryable=True,
-        recommended_action=RecoveryAction.COLLECT_NON_EMPTY_ROWS.value,
-        recovery_hint="表格源数据没有非空行；先补齐 rows/sheets 数据，再用通用代码生成 workbook。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MARKDOWN_SOURCE_MISSING",
         category="artifact",
+        action=RecoveryAction.WRITE_MARKDOWN_SOURCE,
+        hint="Markdown 源文档缺失；先写出源文档，再用通用代码生成目标文档。",
         retryable=True,
-        recommended_action=RecoveryAction.WRITE_MARKDOWN_SOURCE.value,
-        recovery_hint="Markdown 源文档缺失；先写出源文档，再用通用代码生成目标文档。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MARKDOWN_SOURCE_EMPTY",
         category="artifact",
+        action=RecoveryAction.WRITE_NON_EMPTY_MARKDOWN_SOURCE,
+        hint="Markdown 源文档为空；补齐正文后再用通用代码生成目标文档。",
         retryable=True,
-        recommended_action=RecoveryAction.WRITE_NON_EMPTY_MARKDOWN_SOURCE.value,
-        recovery_hint="Markdown 源文档为空；补齐正文后再用通用代码生成目标文档。",
     ),
-    ErrorContract(
-        code="SOURCE_ENVELOPE_INVALID",
-        category="source",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="数据源的记录数组或游标结构无法唯一确定；核对接口结构并显式提供记录字段、游标字段和游标语义后重试。",
-    ),
-    ErrorContract(
-        code="SOURCE_ADAPTER_INVALID",
-        category="source",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "动态来源缺少已验证的请求、适配器或 Audit 归属，或适配器结构不合法；"
-            "回到来源准备阶段修正并重新发布结构化来源配置，不能由工作者猜测协议。"
+    *_contracts(
+        "source",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        (
+            (
+                "SOURCE_ENVELOPE_INVALID",
+                "数据源的记录数组或游标结构无法唯一确定；核对接口结构并显式提供记录字段、游标字段和游标语义后重试。",
+            ),
+            (
+                "SOURCE_ADAPTER_INVALID",
+                (
+                    "动态来源缺少已验证的请求、适配器或 Audit 归属，或适配器结构不合法；"
+                    "回到来源准备阶段修正并重新发布结构化来源配置，不能由工作者猜测协议。"
+                ),
+            ),
+            (
+                "SOURCE_RECORD_KEYS_REQUIRED",
+                (
+                    "来源适配器必须为每条完整记录提供一一对应、非空且唯一的来源位置键；"
+                    "修正适配器的 record_keys 映射后再重试。"
+                ),
+            ),
         ),
-    ),
-    ErrorContract(
-        code="SOURCE_RECORD_KEYS_REQUIRED",
-        category="source",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "来源适配器必须为每条完整记录提供一一对应、非空且唯一的来源位置键；"
-            "修正适配器的 record_keys 映射后再重试。"
-        ),
     ),
-    ErrorContract(
+    _state_change_strategy(
         code="SOURCE_RECORD_KEY_MISMATCH",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
+        hint=(
             "当前采集批次的记录与持久来源位置键不能一一对应；保持游标不提交，"
             "修复来源适配器或重新绑定来源后再继续，不能按数组下标猜键。"
         ),
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_RECORD_INDEX_UNAVAILABLE",
         category="state",
-        retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint=(
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint=(
             "来源记录去重索引暂时不可用；保持当前游标和批次不提交，恢复索引后安全重试，"
             "不得绕过去重账继续消费。"
         ),
+        retryable=True,
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_REQUEST_INVALID",
         category="source",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="数据源请求配置缺失、冲突或无法构造；重新查看该来源文档或试通结果，修正 method、游标/页长绑定或请求体后重试，不要猜接口规则。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="数据源请求配置缺失、冲突或无法构造；重新查看该来源文档或试通结果，修正 method、游标/页长绑定或请求体后重试，不要猜接口规则。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_SECRET_UNAVAILABLE",
         category="permission",
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint="来源凭据没有当前原授权；核对本人文件读取范围、原任务或监控活动授权。宿主 env 引用须改用 request_credentials 私人引用，不复制秘密或盲重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="来源凭据没有当前原授权；核对本人文件读取范围、原任务或监控活动授权。宿主 env 引用须改用 request_credentials 私人引用，不复制秘密或盲重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_CURSOR_STALLED",
         category="source",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="来源声明仍有数据但游标没有可证明的进展；不要原样重试，先修正来源协议或游标语义。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="来源声明仍有数据但游标没有可证明的进展；不要原样重试，先修正来源协议或游标语义。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_RECORD_TOO_LARGE",
         category="source",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="单条完整来源记录超过安全上限；不能静默截断或拆成伪记录，需调整来源侧单条格式或显式处理该异常记录。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="单条完整来源记录超过安全上限；不能静默截断或拆成伪记录，需调整来源侧单条格式或显式处理该异常记录。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_FRAGMENT_UNAVAILABLE",
         category="source",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="持续文件的未完成记录片段缺失或校验失败；保持原游标，先恢复对应片段或人工确认来源后再继续。",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="持续文件的未完成记录片段缺失或校验失败；保持原游标，先恢复对应片段或人工确认来源后再继续。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_FRAGMENT_PERSIST_FAILED",
         category="source",
+        action=RecoveryAction.RETRY,
+        hint="未完成记录片段未能持久化，因此游标没有提交；检查 owner 存储后可安全重试。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="未完成记录片段未能持久化，因此游标没有提交；检查 owner 存储后可安全重试。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_FRAGMENT_SOURCE_CHANGED",
         category="source",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="存在未完成记录时来源文件被替换或截断；不要拼接新旧数据，先人工确认轮转边界。",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="存在未完成记录时来源文件被替换或截断；不要拼接新旧数据，先人工确认轮转边界。",
     ),
-    ErrorContract(
+    _error_entry(
         code="SOURCE_FRAGMENT_MISMATCH",
         category="source",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="来源文件当前字节与已保存的未完成片段不一致；保持原游标，先核对文件轮转或改写情况。",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="来源文件当前字节与已保存的未完成片段不一致；保持原游标，先核对文件轮转或改写情况。",
     ),
-    ErrorContract(
-        code="PROCESS_SESSION_AUTHORITY_UNREADABLE",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="后台进程的持久记录暂时读不出，进程实际状态无法确认；保留原 session_id 稍后再查，不要重新启动同一命令。",
+    *_contracts(
+        "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        (
+            (
+                "PROCESS_SESSION_AUTHORITY_UNREADABLE",
+                "后台进程的持久记录暂时读不出，进程实际状态无法确认；保留原 session_id 稍后再查，不要重新启动同一命令。",
+            ),
+            (
+                "PROCESS_SESSION_CLEANUP_UNCONFIRMED",
+                "停止或清理后台进程时持久记录没写完，已发出的信号不会撤回；用原 session_id 核对进程是否还在，不要重复停止或重启。",
+            ),
+            (
+                "PROCESS_STOP_UNCONFIRMED",
+                "已请求停止后台进程，但进程树退出没有确认；用原 session_id 查看状态，确认仍在运行再决定是否再次停止。",
+            ),
+            (
+                "PTY_CLOSE_UNCONFIRMED",
+                "已请求关闭终端会话，但进程树退出没有确认，会话仍保留；先查看会话状态，再决定是否再次关闭。",
+            ),
+        ),
     ),
-    ErrorContract(
-        code="PROCESS_SESSION_CLEANUP_UNCONFIRMED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="停止或清理后台进程时持久记录没写完，已发出的信号不会撤回；用原 session_id 核对进程是否还在，不要重复停止或重启。",
-    ),
-    ErrorContract(
-        code="PROCESS_STOP_UNCONFIRMED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="已请求停止后台进程，但进程树退出没有确认；用原 session_id 查看状态，确认仍在运行再决定是否再次停止。",
-    ),
-    ErrorContract(
-        code="PTY_CLOSE_UNCONFIRMED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="已请求关闭终端会话，但进程树退出没有确认，会话仍保留；先查看会话状态，再决定是否再次关闭。",
-    ),
-    ErrorContract(
+    _error_entry(
         code="GATE_PIPELINE_DEPENDENCY_UNSATISFIED",
         category="contract",
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_GATE_PIPELINE_ORDER.value,
-        recovery_hint="强制门禁依赖顺序不满足；修复管线顺序后才能执行。",
+        action=RecoveryAction.REPAIR_GATE_PIPELINE_ORDER,
+        hint="强制门禁依赖顺序不满足；修复管线顺序后才能执行。",
     ),
-    ErrorContract(
+    _error_entry(
         code="GATE_PIPELINE_SPEC_MISSING",
         category="contract",
-        retryable=False,
-        recommended_action=RecoveryAction.REGISTER_GATE_PIPELINE.value,
-        recovery_hint="高风险阶段缺少门禁管线声明；注册完整管线后才能执行。",
+        action=RecoveryAction.REGISTER_GATE_PIPELINE,
+        hint="高风险阶段缺少门禁管线声明；注册完整管线后才能执行。",
     ),
-    ErrorContract(
+    _error_entry(
         code="GATE_PIPELINE_REQUIRED_GATE_MISSING",
         category="contract",
-        retryable=False,
-        recommended_action=RecoveryAction.REGISTER_REQUIRED_GATE.value,
-        recovery_hint="强制门禁实现未注册；补齐该门后才能执行。",
+        action=RecoveryAction.REGISTER_REQUIRED_GATE,
+        hint="强制门禁实现未注册；补齐该门后才能执行。",
     ),
-    ErrorContract(
+    _error_entry(
         code="GATE_PIPELINE_EMPTY",
         category="contract",
-        retryable=False,
-        recommended_action=RecoveryAction.REGISTER_GATE_PIPELINE.value,
-        recovery_hint="高风险阶段的门禁管线为空；注册强制步骤后才能执行。",
+        action=RecoveryAction.REGISTER_GATE_PIPELINE,
+        hint="高风险阶段的门禁管线为空；注册强制步骤后才能执行。",
     ),
-    ErrorContract(
+    _error_entry(
         code="GATE_PIPELINE_CHILD_BLOCKED",
         category="contract",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="子门禁拒绝动作但没有提供精确 finding；记录管线诊断并修复门禁实现。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="子门禁拒绝动作但没有提供精确 finding；记录管线诊断并修复门禁实现。",
     ),
-    ErrorContract(
+    _error_entry(
         code="STATE_TRANSITION_DISALLOWED",
         category="state",
+        action=RecoveryAction.RERUN_ACCEPTANCE_AFTER_REPAIR,
+        hint="请求的状态迁移不满足状态机条件；按 required_condition 修复后重新迁移。",
         retryable=True,
-        recommended_action=RecoveryAction.RERUN_ACCEPTANCE_AFTER_REPAIR.value,
-        recovery_hint="请求的状态迁移不满足状态机条件；按 required_condition 修复后重新迁移。",
     ),
-    ErrorContract(
+    _error_entry(
         code="RUNTIME_GATE_DENIED",
         category="tool",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="工具调用被某个运行时门拦下；查看 findings 看具体原因,换等价工具/换参数继续,不要因单次被拦就放弃整个任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具调用被某个运行时门拦下；查看 findings 看具体原因,换等价工具/换参数继续,不要因单次被拦就放弃整个任务。",
     ),
-    ErrorContract(
+    _error_entry(
         code="OPERATION_VERIFICATION_FAILED",
         category="execution",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="核对原请求的逐项操作核验和副作用回执，只在确认安全后处理尚未完成的单项，勿重发整个请求。",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="核对原请求的逐项操作核验和副作用回执，只在确认安全后处理尚未完成的单项，勿重发整个请求。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_CONTEXT_WINDOW_EXCEEDED",
         category="model",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="上下文超出模型窗口；先压缩/归档历史或拆小任务范围，再继续，不要原样重发整段历史。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="上下文超出模型窗口；先压缩/归档历史或拆小任务范围，再继续，不要原样重发整段历史。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_EMPTY_RESPONSE",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型返回空响应；可重试一次，连续为空时换后端或缩小单轮输出规模。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型返回空响应；可重试一次，连续为空时换后端或缩小单轮输出规模。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_INCOMPLETE_RESPONSE",
         category="model",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="模型因输出长度上限只返回了半截响应；不要执行不完整工具调用，缩小单轮范围、分阶段继续，或切换到允许更大输出的后端。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="模型因输出长度上限只返回了半截响应；不要执行不完整工具调用，缩小单轮范围、分阶段继续，或切换到允许更大输出的后端。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_RESPONSE_NOT_DECODABLE",
         category="model",
+        action=RecoveryAction.RETRY,
+        hint="模型接口返回了无法解码或非 JSON 的响应体（常为网关/代理临时返回错误页或坏字节）；可重试，持续出现则换后端或检查 api_base/代理。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="模型接口返回了无法解码或非 JSON 的响应体（常为网关/代理临时返回错误页或坏字节）；可重试，持续出现则换后端或检查 api_base/代理。",
     ),
-    ErrorContract(
+    _error_entry(
         code="MODEL_RESPONSE_FAILED",
         category="model",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="服务商在 Responses 流里明确返回了失败事件，错误码不属于上下文超限、额度、限流或临时故障；宿主不自动重试，请按运行诊断里的服务商错误码（provider_error.code／type）修正请求或换模型。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="服务商在 Responses 流里明确返回了失败事件，错误码不属于上下文超限、额度、限流或临时故障；宿主不自动重试，请按运行诊断里的服务商错误码（provider_error.code／type）修正请求或换模型。",
     ),
-    ErrorContract(
+    _error_entry(
         code="COMMAND_POLICY_BLOCKED",
         category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该 shell 命令被安全策略拦截；不要原样重试，换用专用工具或不触发策略的安全命令。",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="该 shell 命令被安全策略拦截；不要原样重试，换用专用工具或不触发策略的安全命令。",
     ),
-    ErrorContract(
+    _error_entry(
         code="UNKNOWN_ERROR",
         category="unknown",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="未知失败；记录诊断信息，避免盲目复读工具调用。",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="未知失败；记录诊断信息，避免盲目复读工具调用。",
     ),
-    ErrorContract(
+    _error_entry(
         code="APPROVAL_NOT_PENDING",
         category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint="本会话当前没有等待确认的工具操作（可能已被处理、已停止或已结束）；不要重复发送批准。",
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint="本会话当前没有等待确认的工具操作（可能已被处理、已停止或已结束）；不要重复发送批准。",
     ),
-    ErrorContract(
+    _state_manual_review(
         code="APPROVAL_AMBIGUOUS",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="本会话同时有多个等待确认的操作，系统不猜测目标；先用 /stop 收口当前回合，再重新发起。",
+        hint="本会话同时有多个等待确认的操作，系统不猜测目标；先用 /stop 收口当前回合，再重新发起。",
     ),
-    ErrorContract(
-        code="NESTED_SHELL_SANDBOX_UNAVAILABLE", category="tool", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="SANDBOX_UNAVAILABLE 的内因：bash/sh 固化脚本所需的路径范围约束只能由系统沙箱执行，本次沙箱未生效，子进程未启动；"
-                      "恢复系统沙箱后端后重试，或把脚本改写为 python3 后在同一范围内运行；不放宽执行环境，也不改用未受控 shell 绕过。",
+    _error_entry(
+        code="NESTED_SHELL_SANDBOX_UNAVAILABLE",
+        category="tool",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint=(
+            "SANDBOX_UNAVAILABLE 的内因：bash/sh 固化脚本所需的路径范围约束只能由系统沙箱执行，本次沙箱未生效，子进程未启动；"
+            "恢复系统沙箱后端后重试，或把脚本改写为 python3 后在同一范围内运行；不放宽执行环境，也不改用未受控 shell 绕过。"
+        ),
     ),
-    *(ErrorContract(code=code, category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="最终回复的真实调用来源或用途不可验证，未作为公开回执采用；核对原 request/run/task/attempt 与调用账，不重放已执行工具或从正文补身份。")
+    *(_error_entry(code=code, category="state",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="最终回复的真实调用来源或用途不可验证，未作为公开回执采用；核对原 request/run/task/attempt 与调用账，不重放已执行工具或从正文补身份。")
       for code in (
         "MODEL_RESPONSE_PROVENANCE_MISSING",
         "MODEL_RESPONSE_PROVENANCE_MISMATCH",
         "MODEL_RESPONSE_PURPOSE_MISMATCH",
     )),
-    ErrorContract(
-        code="GOVERNANCE_MIRROR_FAILED", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主权威治理策略已提交，但更新用户可见镜像失败；切勿当作未执行而盲目重放修改，先读取当前权威策略核对状态。",
+    _state_report_blocker(
+        code="GOVERNANCE_MIRROR_FAILED",
+        hint="宿主权威治理策略已提交，但更新用户可见镜像失败；切勿当作未执行而盲目重放修改，先读取当前权威策略核对状态。",
     ),
-    ErrorContract(
-        code="GOVERNANCE_STORE_INVALID", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主治理策略存储格式损坏或不可验证，未放宽或覆盖现有策略；请管理员核查权威治理文件。",
+    _state_report_blocker(
+        code="GOVERNANCE_STORE_INVALID",
+        hint="宿主治理策略存储格式损坏或不可验证，未放宽或覆盖现有策略；请管理员核查权威治理文件。",
     ),
-    ErrorContract(
-        code="ARCHIVE_ENTRY_REJECTED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="归档条目在解包前被拒绝；按 entry 与 reason 核对条目路径、类型和大小，修正归档后再提交。",
+    _error_entry(
+        code="ARCHIVE_ENTRY_REJECTED",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="归档条目在解包前被拒绝；按 entry 与 reason 核对条目路径、类型和大小，修正归档后再提交。",
     ),
-    ErrorContract(
-        code="TARGET_SCOPE_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="调用目标超出当前目标范围约束；核对原任务的有效范围，由有权用户明确授权，不扩大目标或借用其他身份。",
+    _permission_request_permission(
+        code="TARGET_SCOPE_DENIED",
+        hint="调用目标超出当前目标范围约束；核对原任务的有效范围，由有权用户明确授权，不扩大目标或借用其他身份。",
     ),
-    ErrorContract(
-        code="MAINTENANCE_BUSY", category="state", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="另一个维护或更新任务仍持有单运行锁；先查询该任务状态，待它释放后再提交，不强行清锁。",
+    _error_entry(
+        code="MAINTENANCE_BUSY",
+        category="state",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="另一个维护或更新任务仍持有单运行锁；先查询该任务状态，待它释放后再提交，不强行清锁。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="OUTBOUND_DOMAIN_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="目标主机不在出站域名允许列表中；由有权用户核对准确目标与部署规则，不用重定向或替代地址绕过。",
+    _permission_request_permission(
+        code="OUTBOUND_DOMAIN_DENIED",
+        hint="目标主机不在出站域名允许列表中；由有权用户核对准确目标与部署规则，不用重定向或替代地址绕过。",
     ),
-    ErrorContract(
-        code="STATE_CONFLICT", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="目标资源当前状态与请求操作冲突；先读取最新权威状态核对生命周期，再决定后续操作。",
+    _state_change_strategy(
+        code="STATE_CONFLICT",
+        hint="目标资源当前状态与请求操作冲突；先读取最新权威状态核对生命周期，再决定后续操作。",
     ),
-    ErrorContract(
-        code="FROZEN_INPUT_VERSION_MISMATCH", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="交接项冻结输入版本与当前权威记录不一致；请先读取最新交接项状态与版本号后再提交。",
+    _state_change_strategy(
+        code="FROZEN_INPUT_VERSION_MISMATCH",
+        hint="交接项冻结输入版本与当前权威记录不一致；请先读取最新交接项状态与版本号后再提交。",
     ),
-    ErrorContract(
-        code="INVALID_STATE_TRANSITION", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="请求的状态流转不符合当前实体生命周期约束；请先查询最新状态后执行合法动作。",
+    _state_change_strategy(
+        code="INVALID_STATE_TRANSITION",
+        hint="请求的状态流转不符合当前实体生命周期约束；请先查询最新状态后执行合法动作。",
     ),
-    ErrorContract(
-        code="PATH_TRAVERSAL_FORBIDDEN", category="path", retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="目标路径包含越界相对段或超出受管根目录；请改用受管工作区内的规范相对路径。",
+    _error_entry(
+        code="PATH_TRAVERSAL_FORBIDDEN",
+        category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="目标路径包含越界相对段或超出受管根目录；请改用受管工作区内的规范相对路径。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_CYCLE_DETECTED", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="检测到嵌套子工作流调用环路；请检查调用链并移除循环引用后再执行。",
+    _error_entry(
+        code="SUBWORKFLOW_CYCLE_DETECTED",
+        category="contract",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="检测到嵌套子工作流调用环路；请检查调用链并移除循环引用后再执行。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_DISABLED", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前运行配置未启用嵌套子工作流能力；请如实报告配置状态，不要重复重试。",
+    _error_entry(
+        code="SUBWORKFLOW_DISABLED",
+        category="configuration",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前运行配置未启用嵌套子工作流能力；请如实报告配置状态，不要重复重试。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_MAX_DEPTH_EXCEEDED", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="嵌套子工作流调用深度超过允许上限；请收敛工作流层级或改为平面步骤编排。",
+    _error_entry(
+        code="SUBWORKFLOW_MAX_DEPTH_EXCEEDED",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="嵌套子工作流调用深度超过允许上限；请收敛工作流层级或改为平面步骤编排。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_PIN_MISMATCH", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="子工作流固定版本摘要与当前定义不一致；请先核对目标工作流最新修订后再重新绑定。",
+    _state_change_strategy(
+        code="SUBWORKFLOW_PIN_MISMATCH",
+        hint="子工作流固定版本摘要与当前定义不一致；请先核对目标工作流最新修订后再重新绑定。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_REF_INVALID", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="子工作流引用标识缺失、格式不合法或目标不存在；请先列出可用工作流核对准确标识。",
+    _error_entry(
+        code="SUBWORKFLOW_REF_INVALID",
+        category="contract",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="子工作流引用标识缺失、格式不合法或目标不存在；请先列出可用工作流核对准确标识。",
     ),
-    ErrorContract(
-        code="SUBWORKFLOW_SCOPE_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="子工作流目标超出当前工作区或所有者授权范围；请使用本作用域内已授权的工作流定义。",
+    _permission_request_permission(
+        code="SUBWORKFLOW_SCOPE_DENIED",
+        hint="子工作流目标超出当前工作区或所有者授权范围；请使用本作用域内已授权的工作流定义。",
     ),
-    ErrorContract(
-        code="SYMLINK_FORBIDDEN", category="path", retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="受管目录与外部信箱适配路径禁止包含符号链接组件；请改用受管根目录内的真实普通文件路径。",
+    _error_entry(
+        code="SYMLINK_FORBIDDEN",
+        category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="受管目录与外部信箱适配路径禁止包含符号链接组件；请改用受管根目录内的真实普通文件路径。",
     ),
-    ErrorContract(
-        code="REFERENCE_NOT_FOUND", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前授权范围无法解析原结构化引用；从当前范围公开目录重新读取准确引用，不猜ID、不搜索其它用户路径或扩大范围。"),
-    ErrorContract(
-        code="RUNTIME_HISTORY_ARCHIVED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该条目的运行记录早于 details.archived_before（任务树已归档水位），可能已按保留策略归档；不要原样重试或换编号猜测，需要时按原会话、任务或目标对象的当前状态重新核对或发起。"),
-    ErrorContract(
-        code="HUMAN_RESPONSE_REQUIRED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="此准确动作与参数尚无有效人工确认；在原宿主审批入口等待有权用户确认，模型声明、其它动作的票据或换参数不能代替原批准。"),
-    ErrorContract(
-        code="DOMAIN_RESULT_INVALID", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="领域返回不符合动作结果合同；按原request_id与effect_outcome核对实际操作，由结果生产方修复所列字段，不把结果校验失败当作未写入或自动重放。"),
-    ErrorContract(
-        code="RESULT_LIMIT_EXCEEDED", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前结果超出该动作的有界返回限制；缩小当前授权范围的查询或使用原分页/引用入口继续，不重复全量读取或认定截断部分不存在。"),
-    ErrorContract(
-        code="UNSUPPORTED_ACTION", category="validation", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前宿主未提供该结构化动作；通过原工具发现或公开目录查询实际可用动作及schema，不能换名称猜调、绕过原权限或假称已经执行。"),
-    ErrorContract(
-        code="SERVICE_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="点名的宿主服务当前未就绪或不可用；请核查该具体服务的就绪状态与装配条件，不要原样重复提交。"),
-    ErrorContract(
+    _state_change_strategy(
+        code="REFERENCE_NOT_FOUND",
+        hint="当前授权范围无法解析原结构化引用；从当前范围公开目录重新读取准确引用，不猜ID、不搜索其它用户路径或扩大范围。",
+    ),
+    _state_change_strategy(
+        code="RUNTIME_HISTORY_ARCHIVED",
+        hint="该条目的运行记录早于 details.archived_before（任务树已归档水位），可能已按保留策略归档；不要原样重试或换编号猜测，需要时按原会话、任务或目标对象的当前状态重新核对或发起。",
+    ),
+    _permission_request_permission(
+        code="HUMAN_RESPONSE_REQUIRED",
+        hint="此准确动作与参数尚无有效人工确认；在原宿主审批入口等待有权用户确认，模型声明、其它动作的票据或换参数不能代替原批准。",
+    ),
+    _state_manual_review(
+        code="DOMAIN_RESULT_INVALID",
+        hint="领域返回不符合动作结果合同；按原request_id与effect_outcome核对实际操作，由结果生产方修复所列字段，不把结果校验失败当作未写入或自动重放。",
+    ),
+    _error_entry(
+        code="RESULT_LIMIT_EXCEEDED",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="当前结果超出该动作的有界返回限制；缩小当前授权范围的查询或使用原分页/引用入口继续，不重复全量读取或认定截断部分不存在。",
+    ),
+    _error_entry(
+        code="UNSUPPORTED_ACTION",
+        category="validation",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="当前宿主未提供该结构化动作；通过原工具发现或公开目录查询实际可用动作及schema，不能换名称猜调、绕过原权限或假称已经执行。",
+    ),
+    _state_change_strategy(
+        code="SERVICE_UNAVAILABLE",
+        hint="点名的宿主服务当前未就绪或不可用；请核查该具体服务的就绪状态与装配条件，不要原样重复提交。",
+    ),
+    _error_entry(
         code='ACTION_NOT_AVAILABLE',
         category='capability',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='ACTION_UNSUPPORTED',
         category='capability',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='ACTIVATION_REVOKED',
         category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
-        code='ACTIVE_AGENT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+    *_contracts(
+        'state',
+        RecoveryAction.CHANGE_STRATEGY,
+        (
+            (
+                'ACTIVE_AGENT',
+                '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+            ),
+            (
+                'ACTIVE_SUBSCRIPTION',
+                '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+            ),
+            (
+                'ACTIVE_TASK',
+                '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+            ),
+            (
+                'ACTIVE_WORKFLOW_RUN',
+                '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+            ),
+        ),
     ),
-    ErrorContract(
-        code='ACTIVE_SUBSCRIPTION',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    ErrorContract(
-        code='ACTIVE_TASK',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    ErrorContract(
-        code='ACTIVE_WORKFLOW_RUN',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
-    ErrorContract(
+    _error_entry(
         code='ADMISSION_LIMIT_REACHED',
         category='resource',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
-    ErrorContract(
+    _error_entry(
         code='ANALYZER_UNAVAILABLE',
         category='execution',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='APPROVAL_ACTION_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_APPROVAL.value,
-        recovery_hint='需要有效的宿主审批或预览确认；请先刷新预览/审批确认后再继续，禁止跳过确认流程。',
+        action=RecoveryAction.REQUEST_APPROVAL,
+        hint='需要有效的宿主审批或预览确认；请先刷新预览/审批确认后再继续，禁止跳过确认流程。',
     ),
-    ErrorContract(
+    _error_entry(
         code='APPROVAL_ALREADY_CONSUMED',
         category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_APPROVAL.value,
-        recovery_hint='需要有效的宿主审批或预览确认；请先刷新预览/审批确认后再继续，禁止跳过确认流程。',
+        action=RecoveryAction.REQUEST_APPROVAL,
+        hint='需要有效的宿主审批或预览确认；请先刷新预览/审批确认后再继续，禁止跳过确认流程。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='BINDING_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='BOT_FOREGROUND_TURN_BUSY',
         category='transient',
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
         retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='BOT_MODE_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='BOT_SESSION_ROLLED_OVER',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CALL_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='CANONICAL_HISTORY_EMPTY',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='CANONICAL_HISTORY_NOT_RECORDED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CHILD_EXECUTION_UNCONFIRMED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='CLAIM_UNREADABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='CLIENT_SESSION_CATALOG_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CLIENT_SESSION_LOAD_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CLOSING_HARD_TIMEOUT',
         category='network',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMMAND_CAPTURE_INCOMPLETE',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMMAND_CAPTURE_TRUNCATED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='COMPLETION_AUTHORITY_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='COMPLETION_CANDIDATE_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMPLETION_CLAIM_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='COMPLETION_CLAIM_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMPLETION_CONTEXT_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='COMPLETION_CONTEXT_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='COMPLETION_IDENTITY_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMPLETION_PROOF_INVALID',
         category='evidence',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='COMPLETION_STATE_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='COMPLETION_TOOL_ROUNDS_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='COMPLETION_WAKE_SCOPE_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CONTEXT_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='CONTEXT_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='CONTROLLER_IDENTITY_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CORRUPT_HISTORY',
         category='storage',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CORRUPT_PLUGIN_STATE',
         category='storage',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CORRUPT_THREAD',
         category='storage',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='CURSOR_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='CUTOFF_TASK_IDENTITY_MISMATCH',
         category='authorization',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_ADMIN_PROVISION_REQUIRED',
         category='authorization',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_AUTO_ACCEPT_FAILED',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_BLOCKED_BY_RECIPIENT',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_INSTALLATION_STATE_CHANGED',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_INTEGRITY_FAILED',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_NOT_FOUND',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_RECOVERY_REQUIRED',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='DELIVERY_SELF_TARGET_FORBIDDEN',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_STATE_CONFLICT',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_STORE_CORRUPT',
         category='storage',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_TARGET_INVALID',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DELIVERY_TARGET_NOT_FOUND',
         category='acceptance',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DISPLAY_ARCHIVE_EXPIRED',
         category='persistence',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='DISPLAY_ARCHIVE_INVALID',
         category='persistence',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='DISPLAY_PAGE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='DISPLAY_ROW_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='DISPLAY_SCOPE_DENIED',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='DISPLAY_THREAD_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EMPTY_PROMPT',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='ENTRYPOINT_MISSING',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='ERROR_CODE_NOT_RETRYABLE',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXECUTION_AUTHORITY_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='EXECUTION_AUTHORITY_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='EXECUTION_TIMEOUT',
         category='network',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXPECTED_REVISION_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='EXTRACTION_ALREADY_COMMITTED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='EXTRACTION_ASSET_ALREADY_EXISTS',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXTRACTION_CANDIDATES_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='EXTRACTION_DUPLICATE_ASSET',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXTRACTION_EMPTY_SELECTION',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXTRACTION_OPTIONS_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='EXTRACTION_PROPOSAL_EXPIRED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='EXTRACTION_PROPOSAL_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='EXTRACTION_REVISION_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='EXTRACTION_SCRIPT_LANGUAGE_INVALID',
         category='execution',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
-        code='EXTRACTION_SELECTION_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+    *_contracts(
+        'validation',
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        (
+            (
+                'EXTRACTION_SELECTION_INVALID',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'EXTRACTION_SKILL_BODY_INVALID',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'EXTRACTION_SKILL_FRONTMATTER_INVALID',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'EXTRACTION_TARGET_TYPES_INVALID',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'FORK_COMPACT_OWNER_REQUIRED',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'FORK_MAIN_THREAD_REQUIRED',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+        ),
     ),
-    ErrorContract(
-        code='EXTRACTION_SKILL_BODY_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='EXTRACTION_SKILL_FRONTMATTER_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='EXTRACTION_TARGET_TYPES_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='FORK_COMPACT_OWNER_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='FORK_MAIN_THREAD_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
+    _state_change_strategy(
         code='FORK_MESSAGE_NOT_FOUND',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='FORK_OWNER_MISMATCH',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='FORK_PERSONA_SYMLINK',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='FORK_TRANSCRIPT_INVALID',
         category='execution',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='GOVERNANCE_ACTION_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='GOVERNANCE_OPERATION_INCOMPLETE',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='GOVERNANCE_SCHEDULER_UNREADABLE',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='GOVERNANCE_TASKS_UNREADABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='GRANT_REVOKED',
         category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='GUIDANCE_QUEUE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='GUIDANCE_READ_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='GUIDANCE_TARGET_TYPE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='GUIDANCE_UNREADABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='HUMAN_TICKET_EXPIRED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='HUMAN_TICKET_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='HUMAN_TICKET_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='IDEMPOTENCY_KEY_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='INTERACTION_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='INTERACTION_EXPIRED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='INVALID_ARGUMENT',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='INVALID_CLEANUP_CURSOR',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='INVALID_CLEANUP_LIMIT',
         category='resource',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='INVALID_CLEANUP_POLICY',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='INVALID_CREDENTIALS',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='INVALID_FRONTMATTER',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='INVALID_MODEL_PROFILE',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='INVALID_PASSWORD_POLICY',
         category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint='需要当前用户本人输入或交互确认；请向用户说明所需信息并等待本人操作。',
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint='需要当前用户本人输入或交互确认；请向用户说明所需信息并等待本人操作。',
     ),
-    ErrorContract(
+    _error_entry(
         code='INVALID_PROFILE_ID',
         category='configuration',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
-        code='INVALID_SESSION',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+    *_contracts(
+        'validation',
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        (
+            (
+                'INVALID_SESSION',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'INVALID_WORKFLOW_ACTION',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'INVALID_WORKFLOW_HEALTH_PARAMETERS',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'INVALID_WORKFLOW_PARAMETERS',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'INVALID_WORKFLOW_REFERENCE',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'INVALID_WORKFLOW_SCOPE',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+            (
+                'JOB_RESULT_INVALID',
+                '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+            ),
+        ),
     ),
-    ErrorContract(
-        code='INVALID_WORKFLOW_ACTION',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='INVALID_WORKFLOW_HEALTH_PARAMETERS',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='INVALID_WORKFLOW_PARAMETERS',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='INVALID_WORKFLOW_REFERENCE',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='INVALID_WORKFLOW_SCOPE',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code='JOB_RESULT_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
+    _error_entry(
         code='JOB_TASK_FAILED',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='KERNEL_MESSAGE_CLOSED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='KERNEL_MESSAGE_COPIED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='KERNEL_MESSAGE_FORKED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='KERNEL_MESSAGE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='KERNEL_MESSAGE_IO',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='KERNEL_MESSAGE_MALFORMED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='KERNEL_MESSAGE_TIMEOUT',
         category='network',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='KERNEL_MESSAGE_TOO_LARGE',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='KERNEL_MESSAGE_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='KERNEL_MESSAGE_UNSUPPORTED_LOCATOR',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='LEDGER_GC_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='LIFECYCLE_SOURCE_GROUP_MISMATCH',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='LIMIT_EXCEEDED',
         category='resource',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='LIST_SNAPSHOT_EXPIRED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='LOAD_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='LOCAL_CLIENT_CREDENTIAL_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='LOCAL_CLIENT_CREDENTIAL_MISSING',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='LOCAL_CLIENT_CREDENTIAL_NO_DATA_ROOT',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='LOCAL_CLIENT_CREDENTIAL_PERMISSIONS',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='LOCAL_CLIENT_CREDENTIAL_UNREADABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='MAINTENANCE_EPOCH_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='MAINTENANCE_FENCE_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='MODEL_METADATA_BUSY',
         category='transient',
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
         retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='MODEL_PROFILE_NOT_FOUND',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='MODEL_PROFILE_REQUIRED',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='MODEL_PROFILE_UNAVAILABLE',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='MODEL_STREAM_INCOMPLETE',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _error_entry(
         code='NODE_EXECUTOR_UNAVAILABLE',
         category='execution',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='NON_TRANSIENT_ERROR',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='NOTIFICATION_RECORD_FAILED',
         category='persistence',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='NOTIFICATION_STORE_UNAVAILABLE',
         category='persistence',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='NO_PENDING_WAKE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='NO_PUBLIC_MESSAGES_IN_PAGE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='OPEN_SESSION_TASK',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='ORPHAN_EXPIRED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='OUTPUT_TARGET_NOT_WRITABLE',
         category='path',
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint='声明的输出目标不在子代理可写范围内；请将输出目标改派到子代理工作区/允许写根内，或改派给拥有该目标写权限的父级/集成步骤。',
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint='声明的输出目标不在子代理可写范围内；请将输出目标改派到子代理工作区/允许写根内，或改派给拥有该目标写权限的父级/集成步骤。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PATH_SCOPE_VIOLATION',
         category='path',
-        retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint='路径范围校验未通过；操作未执行或已安全中止，请修正为允许写根内的规范路径后重新调用。',
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint='路径范围校验未通过；操作未执行或已安全中止，请修正为允许写根内的规范路径后重新调用。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='PAYLOAD_TOO_LARGE',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PROBE_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PROCESS_LOG_READ_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='PROCESS_LOG_SCOPE_DENIED',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PROFILE_UNAVAILABLE',
         category='configuration',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PROVIDER_RATE_LIMITED',
         category='resource',
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint='遇到上游限流；未产生冲突副作用时，请按退避间隔稍后重试。',
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint='遇到上游限流；未产生冲突副作用时，请按退避间隔稍后重试。',
     ),
-    ErrorContract(
+    _error_entry(
         code='PROVIDER_UNAVAILABLE',
         category='model',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='PUBLIC_ONLY_FILTERED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='QUOTA_DENIED',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='RANGE_NOT_SATISFIABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='READ_FAILED',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='READ_ONLY',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_ACTION_TYPE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_OPTIONS_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='RECORDER_PARAMETER_DUPLICATE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_PARAMETER_NAME_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='RECORDER_PARAMETER_NOT_FOUND',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_RECORD_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='RECORDER_SELECTOR_CONTAINS_SECRET',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_SELECTOR_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='RECORDER_STATE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
-        code='RECORDER_STATE_NOT_RECORDING',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+    *_contracts(
+        'runtime',
+        RecoveryAction.REPORT_BLOCKER,
+        (
+            (
+                'RECORDER_STATE_NOT_RECORDING',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+            (
+                'RECORDER_STATE_NOT_STOPPED',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+            (
+                'RECORDER_UNSAFE_URL',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+            (
+                'RECORDER_UNSAFE_URL_SCHEME',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+            (
+                'REFERENCED_BY_SCHEDULE',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+            (
+                'REFERENCED_BY_SPACE',
+                '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+            ),
+        ),
     ),
-    ErrorContract(
-        code='RECORDER_STATE_NOT_STOPPED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    ErrorContract(
-        code='RECORDER_UNSAFE_URL',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    ErrorContract(
-        code='RECORDER_UNSAFE_URL_SCHEME',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    ErrorContract(
-        code='REFERENCED_BY_SCHEDULE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    ErrorContract(
-        code='REFERENCED_BY_SPACE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
-    ),
-    ErrorContract(
+    _error_entry(
         code='REFERENCED_BY_SUBWORKFLOW',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='REFERENCE_COVERAGE_UNKNOWN',
         category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='SENDER_RETURNED_FAILURE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_AUTHORITY_REQUIRED',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_EVENT_INVALID',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_INTENT_CONFLICT',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_INVALID',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_NOT_CONNECTED',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_PARTIAL',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_RECORD_INVALID',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_REPORT_MISSING',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_ROUTE_AMBIGUOUS',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_ROUTE_UNBOUND',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SOURCE_TRUNCATED',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='SSO_ASSERTION_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='SSO_DISABLED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='SSO_IDENTITY_UNMAPPED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='SSO_STATE_CAPACITY',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='SSO_STATE_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='SSO_STATE_REPLAYED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='STREAM_ALREADY_CONSUMED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='STRUCTURED_COMMAND_LOG_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='SUBWORKFLOW_COMPLETION_LINK_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='SUBWORKFLOW_RUN_FAILED',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
-    ErrorContract(
+    _permission_request_permission(
         code='TARGET_DENIED',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TARGET_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TELEMETRY_COLLECTION_MISSING',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='TELEMETRY_COLLECTION_UNAVAILABLE',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='TELEMETRY_RECORD_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TELEMETRY_RECORD_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='TELEMETRY_SOURCE_CHANGED',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TELEMETRY_TIMESTAMP_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='TOTP_ALREADY_ENABLED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='TOTP_CODE_REPLAYED',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TOTP_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='TOTP_NOT_CONFIGURED',
         category='configuration',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
-    ErrorContract(
+    _error_entry(
         code='TOTP_RATE_LIMITED',
         category='resource',
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint='遇到上游限流；未产生冲突副作用时，请按退避间隔稍后重试。',
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint='遇到上游限流；未产生冲突副作用时，请按退避间隔稍后重试。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='TOTP_REQUIRED',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='TREE_ROOT_NOT_FOUND',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _runtime_report_blocker(
         code='TREE_ROOT_OUTSIDE_OBSERVED_WINDOW',
-        category='runtime',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='UNASSIGNED_TASK_LINEAGE_CONTEXT_INVALID',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNASSIGNED_TASK_LINEAGE_CYCLE',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNASSIGNED_TASK_LINEAGE_LIMIT',
         category='resource',
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint='触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='UNASSIGNED_TASK_LINEAGE_MISMATCH',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNASSIGNED_TASK_LINEAGE_NOT_FOUND',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='UNASSIGNED_TASK_LINEAGE_SPACE_MISMATCH',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNASSIGNED_TASK_ORIGIN_INVALID',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='UNASSIGNED_TASK_OWNER_HOME_MISMATCH',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNASSIGNED_TASK_SOURCE_MISMATCH',
         category='source',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='UNASSIGNED_TASK_SPACE_CONFLICT',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _state_change_strategy(
         code='UNASSIGNED_TASK_TARGET_SPACE_MISMATCH',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNCERTAIN_EFFECT_REPLAY_FORBIDDEN',
         category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNKNOWN_WORKFLOW_ACTION',
         category='orchestration',
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint='操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
     ),
-    ErrorContract(
+    _validation_repair_tool_arguments(
         code='UNSUPPORTED_INTERACTION',
-        category='validation',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
-    ErrorContract(
+    _error_entry(
         code='UNSUPPORTED_KIND',
         category='capability',
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
-    ),
-    ErrorContract(
-        code="ATTEMPT_UNKNOWN", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="父级执行轮为 unknown，未结算能力请求；先核对原 attempt 的副作用，再沿原恢复入口明确处置，勿自动重放。",
-    ),
-    ErrorContract(
-        code="ATTEMPT_UNKNOWN_OR_ACTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="准确执行轮尚未终结或结果未知，未取消该运行；先查询原 attempt 状态，活动轮等待，未知轮沿原恢复入口核对。",
-    ),
-    ErrorContract(
-        code="AUTHORITY_MISSING", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="缺少该请求的规范父级执行身份，未结算；核对原 request/run/task/attempt 绑定，不能用正文或最新记录补造身份。",
-    ),
-    ErrorContract(
-        code="CANONICAL_INDEX_SOURCE_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="规范索引来源无法打开，未据此删除投影；核对原来源路径与权限后续扫，不能把读取失败当成来源消失。",
-    ),
-    ErrorContract(
-        code="CANONICAL_OWNER_SCOPE_REQUIRED", category="authorization", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="维护入口未取得与 owner_id 对应的规范 owner 根，未获准执行领域维护；修正 HomePaths 的 owner_id/root/owner_home_dir 一致性，勿扩大范围。",
-    ),
-    ErrorContract(
-        code="INVALID_PROJECTION_SOURCE_REVISIONS", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON.value,
-        recovery_hint="维护状态的投影证明格式无效：storage_maintenance.projection_source_revisions 必须为 JSON 对象，projection_check_pending 必须为已登记投影名称的有界列表；按回执字段路径、actual_type及count核对。本次存储车道尚未启动，先前维护动作以原回执为准。保留该 owner 的 maintenance.json，由宿主维护修复该派生游标；不要删除原账、记忆或原样盲重试。",
-    ),
-    ErrorContract(
-        code="TELEMETRY_PROJECTION_SOURCE_UNSAFE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="遥测活动卷不是普通单链接文件，本次代次探针未读取正文或写入投影；保留原账，核对回执路径的文件类型和链接数并修复来源布局，勿沿链接读取、删除原账或原样重试。",
-    ),
-    ErrorContract(
-        code="TELEMETRY_PROJECTION_SOURCE_CHANGED", category="state", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="读取固定遥测元数据期间目录成员代次发生变化，本次探针没有发布完成证明或写入投影；保留原游标，沿下一次有界维护重新核对当前来源，不重放工具或把覆盖当作完整。",
-    ),
-    ErrorContract(
-        code="CANONICAL_STATE_EXCEEDS_BUDGET", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="规范状态超过本页读取预算，未判定为可清理；沿原有界分页或提高显式单页预算重新核验，保留当前记录。",
-    ),
-    ErrorContract(
-        code="CURRENT_ATTEMPT_ACTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="当前执行轮仍活动，能力请求未提前结算；等待同一 attempt 终态后再核验，不因年龄或旧执行状态取消。",
-    ),
-    ErrorContract(
-        code="DURABLE_TASK_ACTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="规范 TaskLink 仍活动，本次未关闭执行账；先读取原任务及关联运行状态，等待明确终态，勿用模型完成文字代替。",
-    ),
-    ErrorContract(
-        code="INDEX_COMPACTION_GENERATION_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="索引压缩期间来源代次变化，候选未获准替换规范索引；保留原库，清空旧压缩游标后按新来源重新预览。",
-    ),
-    ErrorContract(
-        code="INDEX_COMPACTION_UNSAFE_STAGING_PATH", category="path", retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="索引压缩暂存路径未通过安全核验，未获准替换；检查规范 owner 目录及链接形状，使用原安全暂存地址重开压缩，不绕过 no-follow 门。",
-    ),
-    ErrorContract(
-        code="INDEX_COMPACT_ROW_EXCEEDS_SLICE_OR_INCOMPLETE", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="单条索引数据超过压缩片预算或来源未完整，候选未发布；检查准确行和来源覆盖，使用显式预算或恢复来源后重新预览。",
-    ),
-    ErrorContract(
-        code="INDEX_ROW_EXCEEDS_SLICE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="单条索引行超过整页字节预算，已向下一换行符跳过丢弃但未证明目标已删除；按错误回执中的 phase 与 offset 只读检查对应规范索引行，不要重放写入。",
-    ),
-    ErrorContract(
-        code="INDEX_SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="索引重建来源身份已变化，旧游标未应用到新来源；重新读取规范来源后从空游标预览，勿把旧覆盖结论带入新代。",
-    ),
-    ErrorContract(
-        code="INDEX_SOURCE_MISSING", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPAIR.value,
-        recovery_hint="规范索引来源确实缺失，本页未据此证明历史可删除；核对原目录是否被手动删除，并沿原索引重建入口恢复。",
-    ),
-    ErrorContract(
-        code="INDEX_SOURCE_UNREADABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="规范索引来源存在但无法读取，未当作空；检查错误类型及权限，修复来源可读性后沿原入口重建。",
-    ),
-    ErrorContract(
-        code="INDEX_TAIL_INCOMPLETE", category="storage", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="索引末尾行在冻结边界处缺少换行符（可能仍在写入），本轮已跳过且不构成删除证明；待下一轮完整遍历时从新游标重新读取核对。",
-    ),
-    ErrorContract(
-        code="INVALID_COMPACT_CURSOR", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="索引压缩游标格式或范围不匹配，未执行该游标；清空 cursor 重新预览，随后原样运输同 owner 的返回游标。",
-    ),
-    ErrorContract(
-        code="INVALID_COMPACT_FILE_CURSOR", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="文件压缩游标无效，未按该位置推进；清空 cursor 从规范 owner 文件源重新预览，不修改游标内字段。",
-    ),
-    ErrorContract(
-        code="INVALID_INDEX_CURSOR", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="索引维护游标无效或不属当前来源，未应用该页；从空 cursor 重新预览，同一来源后续页原样使用返回值。",
-    ),
-    ErrorContract(
-        code="INVALID_OWNER_ID", category="authorization", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="owner_id 不是合法规范身份，未跨 owner 维护；使用当前已认证 HomePaths.owner_id，勿使用任意路径或显示名。",
-    ),
-    ErrorContract(
-        code="LOG_CURSOR_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="日志窗口游标无效，未按该偏移读取；清空 cursor 重新选择有界窗口，后续原样使用返回游标。",
-    ),
-    ErrorContract(
-        code="LOG_SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="日志来源代次已变化，旧偏移未应用到新卷；清空 cursor 重新选择窗口，不合并不同日志代次的覆盖事实。",
-    ),
-    ErrorContract(
-        code="METADATA_ONLY_SUPPRESSES_LOG_PAGES", category="input", retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="传入 metadata_only=true 时会抑制日志分页参数（log_offset_bytes/log_since/log_until/log_cursor）且不返回日志页；去掉 metadata_only 后重试，日志正文在 log_pages.sources.<source>.lines。",
-    ),
-    ErrorContract(
-        code="OLDER_THAN_FILTER", category="state", retryable=False,
-        recommended_action=RecoveryAction.NONE.value,
-        recovery_hint="该能力请求未达到本次年龄过滤条件，未结算且不代表任务失败；保留原请求，需要核验时调整显式过滤条件，年龄仍不构成终态证明。",
-    ),
-    ErrorContract(
-        code="PROJECTION_INSPECTION_BUDGET_EXHAUSTED", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="投影检查达到本页字节或时限预算，未取得完整清理证明；缩小精确 run_ids 或沿返回游标继续，保留未核投影。",
-    ),
-    ErrorContract(
-        code="PROOF_INCOMPLETE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="父级终态或执行身份的证明不完整，未结算请求；核对回执缺失字段与原权威来源，unknown 保持保护，不用正文补证。",
-    ),
-    ErrorContract(
-        code="QUEUE_PAGE_CURSOR_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="队列页游标格式或作用域无效，未按该位置读取；清空 cursor 重新读取当前队列页，原样传回同过滤条件的后续游标。",
-    ),
-    ErrorContract(
-        code="QUEUE_PAGE_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="队列页读取失败，未取得该范围完整状态；检查结构化 cause 和原队列可用性，勿将返回空 entries 当作队列已清空。",
-    ),
-    ErrorContract(
-        code="RECONCILIATION_SOURCE_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="运行对账页的原来源不可读取，本页未完成核验；按 errors 的异常类型修复来源后使用原游标续作，禁止自动关闭未知记录。",
-    ),
-    ErrorContract(
-        code="ROOT_ACTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="根执行仍活动，子级能力请求未提前结算；等待根执行明确终态，不能只因子级结束或超龄而取消。",
-    ),
-    ErrorContract(
-        code="POSTCHECK_ROOT_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原执行目录身份无法确认，产物核验结果为 unknown。请检查运行记录及原目录，再决定是否重跑。",
-    ),
-    ErrorContract(
-        code="SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="本次操作的冻结来源与当前来源不一致，未获准沿旧快照提交；重新读取原来源代次后规划，不按异常文字猜可重试。",
-    ),
-    ErrorContract(
-        code="UNSAFE_CANONICAL_WORKSPACE_PATH", category="path", retryable=False,
-        recommended_action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS.value,
-        recovery_hint="规范工作区路径未通过安全边界核验，未读取或删除目标；检查原 owner 工作区的链接与父链，修复规范路径后重新预览。",
-    ),
-    ErrorContract(
-        code="UNVERIFIED_CREDENTIAL_FROZEN_DELIVERY", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="携卡后台回合的待投递快照缺少当前版本脱敏核验标记，已扣留且未外发；在当前版本核实安全正文后再生成业务结果投递，勿强制重放旧冻结快照。",
-    ),
-    ErrorContract(
-        code="EXECUTION_SCOPE_INACTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原任务执行范围已结束或不再是当前执行，未发本人授权卡；由用户在活跃的私人会话回合重新发起，不冒用其它任务或执行上下文。",
-    ),
-    ErrorContract(
-        code="OAUTH_CARD_DELIVERY_FAILED", category="network", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="本人授权卡没有可核验的送达回执；以effect_outcome和delivery阶段为准：已收口失败的核对私聊通道后再发起，结果未确认的保留原待处理请求，先查询状态由用户完成或撤销原卡，不直接重复发卡。",
-    ),
-    ErrorContract(
-        code="OAUTH_CONFIGURATION_UNAVAILABLE", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主本人OAuth开关、HTTPS回调、授权范围或应用凭据未有效配置，未发起授权；由部署者修正宿主配置，不让用户发送应用密钥或改用局部配置。",
-    ),
-    ErrorContract(
-        code="OAUTH_PENDING_REQUEST_EXISTS", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="已有未到期的本人授权请求，未重复发卡；请用户完成原登录卡，或先查询状态、必要时撤销原请求后再发起，不并行发送第二张卡。",
-    ),
-    ErrorContract(
-        code="PERSONAL_IDENTITY_UNAVAILABLE", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前owner没有可核验的本人飞书身份或管理员私人绑定已失效，未发起授权；在本人飞书私聊或恢复原管理员通道绑定后再授权，不按显示名或参数猜身份。",
-    ),
-    ErrorContract(
-        code="INVALID_ARGUMENTS", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="请求参数不符合接口契约，本次未执行；按接口声明修正字段或类型后再提交，不要原样重试。",
-    ),
-    ErrorContract(
-        code="INVALID_HANDOFF", category="compact", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="压缩候选的六段交接摘要未通过结构校验，未提交；宿主只在同一尝试预算内发出纠正请求，用完后保留旧检查点与覆盖游标，不把不完整交接当作摘要提交。",
-    ),
-    ErrorContract(
-        code="DELIVERY_EXECUTION_AUTHORITY_LOST", category="permission", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="当前持有者不再拥有投递执行权，本次工具未开始；由原任务的当前领取者核对动作回执后继续。",
-    ),
-    ErrorContract(
-        code="EGRESS_AUDIT_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="出站审计读写未确认；参数中的读写阶段及错误类型用于核对原审计目录。读可按原筛选重查，写只用原操作编号补记。",
-    ),
-    ErrorContract(
-        code="INTERRUPTED", category="execution", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="原回合收到中断；通过原请求号核对中断前工具结果和原停止回执，再决定是否开启新工作。",
-    ),
-    ErrorContract(
-        code="INVALID_CURSOR", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="分页游标无法验证，未读取下一页；保留相同 owner 和筛选，去掉无效游标从第一页重读。",
-    ),
-    ErrorContract(
-        code="MODEL_SELECTION_CONDITION_MISMATCH", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="模型设置的预期版本或选择条件已变化，本次未提交；先读取当前会话的模型档案和版本，再按新事实提交。",
-    ),
-    ErrorContract(
-        code="NETNS_CONFIG_INVALID", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPAIR.value,
-        recovery_hint="宿主网络命名空间参数无效，受管出站尚未就绪；按 readiness 返回的 field 修正宿主出站配置，再重查状态。",
-    ),
-    ErrorContract(
-        code="PROCESS_SESSION_LIST_INCOMPLETE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="进程列表覆盖不全，本次只读；依显式 reason 和 next_cursor 续读，核对已知进程请按同一 session_id 查询。",
-    ),
-    ErrorContract(
-        code="PROJECTION_READ_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="派生投影未能核实；先看结构化 reason、retryable 和源身份，只有明确暂态才重查同一页，不能用空值替代未知。",
-    ),
-    ErrorContract(
-        code="UNSUPPORTED_BUSINESS_COMMAND", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="当前宿主未提供此业务命令，未开始执行；查看该身份可用命令和参数后改用受支持入口。",
-    ),
-    ErrorContract(
-        code="APPROVAL_CONSUMER_CHANNEL_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前通道无法续租审批接收能力。请在原 chat 会话的客户端续接，审批状态保持原样。",
-    ),
-    ErrorContract(
-        code="APPROVAL_CONSUMER_SCOPE_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="审批接收续租未开始。只传 action=renew_consumer 和当前 conversation_id，删除请求中额外的任务或回合身份。",
-    ),
-    ErrorContract(
-        code="APPROVAL_CONSUMER_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="无法核实审批接收租约。先核对原会话、结构化 reason 和 effect_outcome，再由同一认证会话续租。",
-    ),
-    ErrorContract(
-        code="CANDIDATE_INDEX_MAINTENANCE_FAILED", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="候选索引维护失败。按 error_type 检查原候选清单、派生索引和生效配额，修复后等待原 owner 维护接续。",
-    ),
-    ErrorContract(
-        code="CONNECTION_REFUSED", category="network", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原工作流回执记载连接被拒。核对原目标的连接状态和该步骤效果，只有可靠的未开始证明才允许原步骤重试。",
-    ),
-    ErrorContract(
-        code="EGRESS_AUDIT_CLEANUP_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原策略已经生效且审计已写，审计意图待清理。核对原 operation_id 或通过原入口用完全相同的请求完成幂等清理。",
-    ),
-    ErrorContract(
-        code="EGRESS_AUDIT_INTENT_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="审计意图未确认持久发布，权限变更尚未开始。检查原意图存储和当前策略摘要后再提交。",
-    ),
-    ErrorContract(
-        code="EGRESS_AUDIT_RECOVERY_UNKNOWN", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="审计意图或权限代次无法核实。比对原操作、当前权限摘要与已存审计后再决定如何恢复。",
-    ),
-    ErrorContract(
-        code="HTTP_503_SERVICE_UNAVAILABLE", category="network", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="旧步骤回执记录上游暂不可用。先核对同一操作的原回执与效果，再决定是否继续原步骤。",
-    ),
-    ErrorContract(
-        code="HTTP_504_GATEWAY_TIMEOUT", category="network", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="旧步骤回执记录上游等待超时，实际执行状态未确认。先查询原操作回执和效果，再决定是否恢复。",
-    ),
-    ErrorContract(
-        code="INVALID_NETWORK_POLICY_REQUEST", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="管理请求格式或字段无效，尚未提交权限变更。按 field 修正结构和类型，再读取最新权限摘要。",
-    ),
-    ErrorContract(
-        code="INVALID_OWNER_IDENTITY", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="目标标识的格式无效，未执行操作。请复制规范 owner_id 或提供准确的用户标识。",
-    ),
-    ErrorContract(
-        code="LOGIN_USERNAME_TAKEN", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="登录账号名已被占用，未修改原账号。请选择其他账号名后重试。",
-    ),
-    ErrorContract(
-        code="INVALID_LOGIN_USERNAME", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="账号名须为 2–32 位 ASCII 字母、数字、点、下划线或连字符，且以字母或数字开头。请修正后重提。",
-    ),
-    ErrorContract(
-        code="LOGIN_USERNAME_REQUIRED", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint="本次提交缺少必填的登录账号名，凭据和锁状态未变。请本人在原飞书密码卡填写登录账号名后提交。",
-    ),
-    ErrorContract(
-        code="UNEXPECTED_LOGIN_USERNAME", category="validation", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="本次提交包含原飞书密码卡未提供的登录账号名字段，凭据和锁状态未变。请在飞书私聊发送 /account set 打开账号设置卡。",
-    ),
-    ErrorContract(
-        code="RESERVED_LOGIN_USERNAME", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="账号名属于系统保留词，未修改原账号。请换一个非保留账号名后重试。",
-    ),
-    ErrorContract(
-        code="MODEL_METADATA_OPERATION_FAILED", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="模型元数据操作异常，保存结果未确认。重读当前会话模型列表并核对档案、服务商和选择版本。",
-    ),
-    ErrorContract(
-        code="NOTICE_CURSOR_THREAD_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="通知请求的线程参数无法核验。请核对当前会话绑定的线程与原游标，再提交原范围内的查询。",
-    ),
-    ErrorContract(
-        code="NOTICE_VIEW_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="通知子视图无法读取。核对失败的 view 和同一会话标识，保留上次有效游标后重读该视图。",
-    ),
-    ErrorContract(
-        code="NOTICE_WAIT_OWNER_UNAVAILABLE", category="permission", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="通知等待时未通过原 owner 绑定核验。核对本人会话和当前认证绑定后，保留原游标重连。",
-    ),
-    ErrorContract(
-        code="OPEN_OBLIGATION_SOURCE_CHANGED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="归档前待履约来源版本变化，本次未开始归档。重读原空间履约状态并用原幂等键继续。",
-    ),
-    ErrorContract(
-        code="PROJECTION_PERMISSION_REPAIR_REQUIRED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPAIR.value,
-        recovery_hint="投影目录权限过宽，读取未开始且列表仍未知。请按原宿主修复入口收紧该 owner 目录权限后刷新。",
-    ),
-    ErrorContract(
-        code="READ_VIEW_BYTE_LIMIT", category="resource", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="新视图超出可发布字节预算。缩小当前查询的页面或字段范围，再获取该范围的视图。",
-    ),
-    ErrorContract(
-        code="READ_VIEW_STALE", category="state", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="原读帧的调度子视图未通过最新代次核验，覆盖保持部分。等待对应视图发布后重读该代理状态。",
-    ),
-    ErrorContract(
-        code="REFERENCE_VERSION_UNREADABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="事实来源的版本不可核验。核对原引用对应的权威版本和存储，恢复容量内的版本读取后继续。",
-    ),
-    ErrorContract(
-        code="STOP_PHYSICAL_EXIT_UNCONFIRMED", category="execution", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="原停止操作仍缺全部目标的物理退出证明。继续用同一 operation_id 查询原四项证明。",
-    ),
-    ErrorContract(
-        code="HOST_IDENTITY_SCOPE_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="MCP 身份凭据只允许调用 user_space.identity.resolve，本次请求未开始。其它宿主能力须使用插件授权令牌，不要用身份凭据重试。",
-    ),
-    ErrorContract(
-        code="HOST_IDENTITY_TARGET_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="MCP 身份凭据只能解析绑定账号本人，本次请求未开始。改用空 payload，并去掉 as_user 与 X-Plugin-User-Session 后重试。",
-    ),
-    ErrorContract(
-        code="INDEX_COMPACTION_PAGE_FAILED", category="storage", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="共享全局索引的一页压缩失败（reason 为异常类型），候选暂存已丢弃、规范索引保持原样；该索引进入冷却，到期后由同一压缩器自动重试。反复出现时按 reason 核对该索引文件与磁盘状态。",
-    ),
-    ErrorContract(
-        code="MY_PERMISSIONS_READ_ONLY", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="本人权限视图只接受 GET，未执行任何修改；改网络出站由管理员用 /admin/network-policies/update，改审批模式用 /client/permissions。",
-    ),
-    ErrorContract(
-        code="MY_PERMISSIONS_SELF_ONLY", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="本人权限视图只返回当前认证身份本人的权限，不接受 owner 选择或任何查询参数；去掉参数后用 GET 重试，未执行任何读取。",
-    ),
-    ErrorContract(
-        code="EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="子代理或隔离调用只能查看本调用冻结边界（self_map permissions 的 current 条目）；owner 级实时快照仅主会话与 GET /client/my-permissions 可读。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="模板修改请求形状不合法，未写入。按 field 修正 expected_revision 或 external/local 模板后重新提交。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="模板 egress 未通过 #195 规范校验，未写入。按 field 修正 mode、allow、deny 或 denied_ports 后重新提交。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="模板 allow 条目覆盖云 metadata、回环、未指定地址或 localhost 永久基线，未写入。删除或缩小该条目后重新提交。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_CONFLICT", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="模板修订号已变化，本次未写入。重新读取 /admin/network-policies/defaults，核对后用新的 revision 提交。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_BUSY", category="resource", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="另一项模板修改正在提交，本次未开始。稍后用同一请求重试。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE", category="storage", retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="宿主模板文档无法读取，新 owner 未初始化、模板未修改。检查宿主 config 目录权限与磁盘后重试。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_INVALID", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="宿主模板文档内容不合法，新 owner 初始化失败关闭。从备份恢复该文件，或删除后回到随包默认再重新提交模板。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_WRITE_UNCERTAIN", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="模板替换结果按 effect_outcome 报告。先读取当前 revision 与 last_change 核对，不用旧修订号提交其它内容。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="上一次模板修改的审计尚未确认入账，本次修改未开始。检查宿主出站审计存储可用后用同一请求重试。",
-    ),
-    ErrorContract(
-        code="NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="模板已生效，审计尚未确认入账。检查宿主出站审计存储后原样重发同一请求补记，不会再次修改模板。",
-    ),
-    ErrorContract(
-        code="ACTIVE_WRITER_PRESENT", category="resource", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="检测到活跃写入者或文件锁（如运行中的 Gateway 或未关闭连接），本次离线操作已拒绝或中止；请先停止所有写端并确认离线副本独占后再重试。",
-    ),
-    ErrorContract(
-        code="INVALID_BUDGET", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="budget 分页预算参数或字段类型不合法，本次未开始执行；请按结构化错误提示修正 page_size、max_pages、max_bytes、max_rows 或 cursor 后重试。",
-    ),
-    ErrorContract(
-        code="RUNTIME_DB_SCHEMA_MISSING", category="storage", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="目标 runtime.db 缺少 metadata 或 tool_operations 核心表，本次未开始转换；请核对是否传入了正确的离线 owner 副本路径或完整数据库文件。",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+    ),
+    _state_manual_review(
+        code="ATTEMPT_UNKNOWN",
+        hint="父级执行轮为 unknown，未结算能力请求；先核对原 attempt 的副作用，再沿原恢复入口明确处置，勿自动重放。",
+    ),
+    _error_entry(
+        code="ATTEMPT_UNKNOWN_OR_ACTIVE",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="准确执行轮尚未终结或结果未知，未取消该运行；先查询原 attempt 状态，活动轮等待，未知轮沿原恢复入口核对。",
+    ),
+    _state_report_blocker(
+        code="AUTHORITY_MISSING",
+        hint="缺少该请求的规范父级执行身份，未结算；核对原 request/run/task/attempt 绑定，不能用正文或最新记录补造身份。",
+    ),
+    _error_entry(
+        code="CANONICAL_INDEX_SOURCE_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="规范索引来源无法打开，未据此删除投影；核对原来源路径与权限后续扫，不能把读取失败当成来源消失。",
+    ),
+    _error_entry(
+        code="CANONICAL_OWNER_SCOPE_REQUIRED",
+        category="authorization",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="维护入口未取得与 owner_id 对应的规范 owner 根，未获准执行领域维护；修正 HomePaths 的 owner_id/root/owner_home_dir 一致性，勿扩大范围。",
+    ),
+    _error_entry(
+        code="INVALID_PROJECTION_SOURCE_REVISIONS",
+        category="validation",
+        action=RecoveryAction.REPAIR_STRUCTURED_CHECKPOINT_JSON,
+        hint="维护状态的投影证明格式无效：storage_maintenance.projection_source_revisions 必须为 JSON 对象，projection_check_pending 必须为已登记投影名称的有界列表；按回执字段路径、actual_type及count核对。本次存储车道尚未启动，先前维护动作以原回执为准。保留该 owner 的 maintenance.json，由宿主维护修复该派生游标；不要删除原账、记忆或原样盲重试。",
+    ),
+    _error_entry(
+        code="TELEMETRY_PROJECTION_SOURCE_UNSAFE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="遥测活动卷不是普通单链接文件，本次代次探针未读取正文或写入投影；保留原账，核对回执路径的文件类型和链接数并修复来源布局，勿沿链接读取、删除原账或原样重试。",
+    ),
+    _error_entry(
+        code="TELEMETRY_PROJECTION_SOURCE_CHANGED",
+        category="state",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="读取固定遥测元数据期间目录成员代次发生变化，本次探针没有发布完成证明或写入投影；保留原游标，沿下一次有界维护重新核对当前来源，不重放工具或把覆盖当作完整。",
+        retryable=True,
+    ),
+    _error_entry(
+        code="CANONICAL_STATE_EXCEEDS_BUDGET",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="规范状态超过本页读取预算，未判定为可清理；沿原有界分页或提高显式单页预算重新核验，保留当前记录。",
+    ),
+    _error_entry(
+        code="CURRENT_ATTEMPT_ACTIVE",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="当前执行轮仍活动，能力请求未提前结算；等待同一 attempt 终态后再核验，不因年龄或旧执行状态取消。",
+    ),
+    _error_entry(
+        code="DURABLE_TASK_ACTIVE",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="规范 TaskLink 仍活动，本次未关闭执行账；先读取原任务及关联运行状态，等待明确终态，勿用模型完成文字代替。",
+    ),
+    _state_change_strategy(
+        code="INDEX_COMPACTION_GENERATION_CHANGED",
+        hint="索引压缩期间来源代次变化，候选未获准替换规范索引；保留原库，清空旧压缩游标后按新来源重新预览。",
+    ),
+    _error_entry(
+        code="INDEX_COMPACTION_UNSAFE_STAGING_PATH",
+        category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="索引压缩暂存路径未通过安全核验，未获准替换；检查规范 owner 目录及链接形状，使用原安全暂存地址重开压缩，不绕过 no-follow 门。",
+    ),
+    _error_entry(
+        code="INDEX_COMPACT_ROW_EXCEEDS_SLICE_OR_INCOMPLETE",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="单条索引数据超过压缩片预算或来源未完整，候选未发布；检查准确行和来源覆盖，使用显式预算或恢复来源后重新预览。",
+    ),
+    _error_entry(
+        code="INDEX_ROW_EXCEEDS_SLICE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="单条索引行超过整页字节预算，已向下一换行符跳过丢弃但未证明目标已删除；按错误回执中的 phase 与 offset 只读检查对应规范索引行，不要重放写入。",
+    ),
+    _state_change_strategy(
+        code="INDEX_SOURCE_CHANGED",
+        hint="索引重建来源身份已变化，旧游标未应用到新来源；重新读取规范来源后从空游标预览，勿把旧覆盖结论带入新代。",
+    ),
+    _error_entry(
+        code="INDEX_SOURCE_MISSING",
+        category="storage",
+        action=RecoveryAction.REPAIR,
+        hint="规范索引来源确实缺失，本页未据此证明历史可删除；核对原目录是否被手动删除，并沿原索引重建入口恢复。",
+    ),
+    _error_entry(
+        code="INDEX_SOURCE_UNREADABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="规范索引来源存在但无法读取，未当作空；检查错误类型及权限，修复来源可读性后沿原入口重建。",
+    ),
+    _error_entry(
+        code="INDEX_TAIL_INCOMPLETE",
+        category="storage",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="索引末尾行在冻结边界处缺少换行符（可能仍在写入），本轮已跳过且不构成删除证明；待下一轮完整遍历时从新游标重新读取核对。",
+        retryable=True,
+    ),
+    _validation_repair_tool_arguments(
+        code="INVALID_COMPACT_CURSOR",
+        hint="索引压缩游标格式或范围不匹配，未执行该游标；清空 cursor 重新预览，随后原样运输同 owner 的返回游标。",
+    ),
+    _validation_repair_tool_arguments(
+        code="INVALID_COMPACT_FILE_CURSOR",
+        hint="文件压缩游标无效，未按该位置推进；清空 cursor 从规范 owner 文件源重新预览，不修改游标内字段。",
+    ),
+    _validation_repair_tool_arguments(
+        code="INVALID_INDEX_CURSOR",
+        hint="索引维护游标无效或不属当前来源，未应用该页；从空 cursor 重新预览，同一来源后续页原样使用返回值。",
+    ),
+    _error_entry(
+        code="INVALID_OWNER_ID",
+        category="authorization",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="owner_id 不是合法规范身份，未跨 owner 维护；使用当前已认证 HomePaths.owner_id，勿使用任意路径或显示名。",
+    ),
+    _validation_repair_tool_arguments(
+        code="LOG_CURSOR_INVALID",
+        hint="日志窗口游标无效，未按该偏移读取；清空 cursor 重新选择有界窗口，后续原样使用返回游标。",
+    ),
+    _state_change_strategy(
+        code="LOG_SOURCE_CHANGED",
+        hint="日志来源代次已变化，旧偏移未应用到新卷；清空 cursor 重新选择窗口，不合并不同日志代次的覆盖事实。",
+    ),
+    _error_entry(
+        code="METADATA_ONLY_SUPPRESSES_LOG_PAGES",
+        category="input",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="传入 metadata_only=true 时会抑制日志分页参数（log_offset_bytes/log_since/log_until/log_cursor）且不返回日志页；去掉 metadata_only 后重试，日志正文在 log_pages.sources.<source>.lines。",
+        retryable=True,
+    ),
+    _error_entry(
+        code="OLDER_THAN_FILTER",
+        category="state",
+        action=RecoveryAction.NONE,
+        hint="该能力请求未达到本次年龄过滤条件，未结算且不代表任务失败；保留原请求，需要核验时调整显式过滤条件，年龄仍不构成终态证明。",
+    ),
+    _error_entry(
+        code="PROJECTION_INSPECTION_BUDGET_EXHAUSTED",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="投影检查达到本页字节或时限预算，未取得完整清理证明；缩小精确 run_ids 或沿返回游标继续，保留未核投影。",
+    ),
+    _state_report_blocker(
+        code="PROOF_INCOMPLETE",
+        hint="父级终态或执行身份的证明不完整，未结算请求；核对回执缺失字段与原权威来源，unknown 保持保护，不用正文补证。",
+    ),
+    _validation_repair_tool_arguments(
+        code="QUEUE_PAGE_CURSOR_INVALID",
+        hint="队列页游标格式或作用域无效，未按该位置读取；清空 cursor 重新读取当前队列页，原样传回同过滤条件的后续游标。",
+    ),
+    _error_entry(
+        code="QUEUE_PAGE_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="队列页读取失败，未取得该范围完整状态；检查结构化 cause 和原队列可用性，勿将返回空 entries 当作队列已清空。",
+    ),
+    _error_entry(
+        code="RECONCILIATION_SOURCE_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="运行对账页的原来源不可读取，本页未完成核验；按 errors 的异常类型修复来源后使用原游标续作，禁止自动关闭未知记录。",
+    ),
+    _error_entry(
+        code="ROOT_ACTIVE",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="根执行仍活动，子级能力请求未提前结算；等待根执行明确终态，不能只因子级结束或超龄而取消。",
+    ),
+    _error_entry(
+        code="POSTCHECK_ROOT_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原执行目录身份无法确认，产物核验结果为 unknown。请检查运行记录及原目录，再决定是否重跑。",
+    ),
+    _state_change_strategy(
+        code="SOURCE_CHANGED",
+        hint="本次操作的冻结来源与当前来源不一致，未获准沿旧快照提交；重新读取原来源代次后规划，不按异常文字猜可重试。",
+    ),
+    _error_entry(
+        code="UNSAFE_CANONICAL_WORKSPACE_PATH",
+        category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="规范工作区路径未通过安全边界核验，未读取或删除目标；检查原 owner 工作区的链接与父链，修复规范路径后重新预览。",
+    ),
+    _state_manual_review(
+        code="UNVERIFIED_CREDENTIAL_FROZEN_DELIVERY",
+        hint="携卡后台回合的待投递快照缺少当前版本脱敏核验标记，已扣留且未外发；在当前版本核实安全正文后再生成业务结果投递，勿强制重放旧冻结快照。",
+    ),
+    _state_report_blocker(
+        code="EXECUTION_SCOPE_INACTIVE",
+        hint="原任务执行范围已结束或不再是当前执行，未发本人授权卡；由用户在活跃的私人会话回合重新发起，不冒用其它任务或执行上下文。",
+    ),
+    _error_entry(
+        code="OAUTH_CARD_DELIVERY_FAILED",
+        category="network",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="本人授权卡没有可核验的送达回执；以effect_outcome和delivery阶段为准：已收口失败的核对私聊通道后再发起，结果未确认的保留原待处理请求，先查询状态由用户完成或撤销原卡，不直接重复发卡。",
+    ),
+    _error_entry(
+        code="OAUTH_CONFIGURATION_UNAVAILABLE",
+        category="configuration",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="宿主本人OAuth开关、HTTPS回调、授权范围或应用凭据未有效配置，未发起授权；由部署者修正宿主配置，不让用户发送应用密钥或改用局部配置。",
+    ),
+    _error_entry(
+        code="OAUTH_PENDING_REQUEST_EXISTS",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="已有未到期的本人授权请求，未重复发卡；请用户完成原登录卡，或先查询状态、必要时撤销原请求后再发起，不并行发送第二张卡。",
+    ),
+    _error_entry(
+        code="PERSONAL_IDENTITY_UNAVAILABLE",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前owner没有可核验的本人飞书身份或管理员私人绑定已失效，未发起授权；在本人飞书私聊或恢复原管理员通道绑定后再授权，不按显示名或参数猜身份。",
+    ),
+    _error_entry(
+        code="INVALID_ARGUMENTS",
+        category="contract",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="请求参数不符合接口契约，本次未执行；按接口声明修正字段或类型后再提交，不要原样重试。",
+    ),
+    _error_entry(
+        code="INVALID_HANDOFF",
+        category="compact",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="压缩候选的六段交接摘要未通过结构校验，未提交；宿主只在同一尝试预算内发出纠正请求，用完后保留旧检查点与覆盖游标，不把不完整交接当作摘要提交。",
+    ),
+    _error_entry(
+        code="DELIVERY_EXECUTION_AUTHORITY_LOST",
+        category="permission",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="当前持有者不再拥有投递执行权，本次工具未开始；由原任务的当前领取者核对动作回执后继续。",
+    ),
+    _error_entry(
+        code="EGRESS_AUDIT_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="出站审计读写未确认；参数中的读写阶段及错误类型用于核对原审计目录。读可按原筛选重查，写只用原操作编号补记。",
+    ),
+    _error_entry(
+        code="INTERRUPTED",
+        category="execution",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="原回合收到中断；通过原请求号核对中断前工具结果和原停止回执，再决定是否开启新工作。",
+    ),
+    _error_entry(
+        code="INVALID_CURSOR",
+        category="contract",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="分页游标无法验证，未读取下一页；保留相同 owner 和筛选，去掉无效游标从第一页重读。",
+    ),
+    _state_change_strategy(
+        code="MODEL_SELECTION_CONDITION_MISMATCH",
+        hint="模型设置的预期版本或选择条件已变化，本次未提交；先读取当前会话的模型档案和版本，再按新事实提交。",
+    ),
+    _error_entry(
+        code="NETNS_CONFIG_INVALID",
+        category="configuration",
+        action=RecoveryAction.REPAIR,
+        hint="宿主网络命名空间参数无效，受管出站尚未就绪；按 readiness 返回的 field 修正宿主出站配置，再重查状态。",
+    ),
+    _error_entry(
+        code="PROCESS_SESSION_LIST_INCOMPLETE",
+        category="storage",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="进程列表覆盖不全，本次只读；依显式 reason 和 next_cursor 续读，核对已知进程请按同一 session_id 查询。",
+    ),
+    _error_entry(
+        code="PROJECTION_READ_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="派生投影未能核实；先看结构化 reason、retryable 和源身份，只有明确暂态才重查同一页，不能用空值替代未知。",
+    ),
+    _error_entry(
+        code="UNSUPPORTED_BUSINESS_COMMAND",
+        category="contract",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="当前宿主未提供此业务命令，未开始执行；查看该身份可用命令和参数后改用受支持入口。",
+    ),
+    _permission_change_strategy(
+        code="APPROVAL_CONSUMER_CHANNEL_DENIED",
+        hint="当前通道无法续租审批接收能力。请在原 chat 会话的客户端续接，审批状态保持原样。",
+    ),
+    _validation_repair_tool_arguments(
+        code="APPROVAL_CONSUMER_SCOPE_INVALID",
+        hint="审批接收续租未开始。只传 action=renew_consumer 和当前 conversation_id，删除请求中额外的任务或回合身份。",
+    ),
+    _state_manual_review(
+        code="APPROVAL_CONSUMER_UNAVAILABLE",
+        hint="无法核实审批接收租约。先核对原会话、结构化 reason 和 effect_outcome，再由同一认证会话续租。",
+    ),
+    _error_entry(
+        code="CANDIDATE_INDEX_MAINTENANCE_FAILED",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="候选索引维护失败。按 error_type 检查原候选清单、派生索引和生效配额，修复后等待原 owner 维护接续。",
+    ),
+    _error_entry(
+        code="CONNECTION_REFUSED",
+        category="network",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="原工作流回执记载连接被拒。核对原目标的连接状态和该步骤效果，只有可靠的未开始证明才允许原步骤重试。",
+    ),
+    _error_entry(
+        code="EGRESS_AUDIT_CLEANUP_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="原策略已经生效且审计已写，审计意图待清理。核对原 operation_id 或通过原入口用完全相同的请求完成幂等清理。",
+    ),
+    _error_entry(
+        code="EGRESS_AUDIT_INTENT_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="审计意图未确认持久发布，权限变更尚未开始。检查原意图存储和当前策略摘要后再提交。",
+    ),
+    _error_entry(
+        code="EGRESS_AUDIT_RECOVERY_UNKNOWN",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="审计意图或权限代次无法核实。比对原操作、当前权限摘要与已存审计后再决定如何恢复。",
+    ),
+    _error_entry(
+        code="HTTP_503_SERVICE_UNAVAILABLE",
+        category="network",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="旧步骤回执记录上游暂不可用。先核对同一操作的原回执与效果，再决定是否继续原步骤。",
+    ),
+    _error_entry(
+        code="HTTP_504_GATEWAY_TIMEOUT",
+        category="network",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="旧步骤回执记录上游等待超时，实际执行状态未确认。先查询原操作回执和效果，再决定是否恢复。",
+    ),
+    *_contracts(
+        "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        (
+            (
+                "INVALID_NETWORK_POLICY_REQUEST",
+                "管理请求格式或字段无效，尚未提交权限变更。按 field 修正结构和类型，再读取最新权限摘要。",
+            ),
+            (
+                "INVALID_OWNER_IDENTITY",
+                "目标标识的格式无效，未执行操作。请复制规范 owner_id 或提供准确的用户标识。",
+            ),
+            (
+                "LOGIN_USERNAME_TAKEN",
+                "登录账号名已被占用，未修改原账号。请选择其他账号名后重试。",
+            ),
+            (
+                "INVALID_LOGIN_USERNAME",
+                "账号名须为 2–32 位 ASCII 字母、数字、点、下划线或连字符，且以字母或数字开头。请修正后重提。",
+            ),
+        ),
+    ),
+    _error_entry(
+        code="LOGIN_USERNAME_REQUIRED",
+        category="validation",
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint="本次提交缺少必填的登录账号名，凭据和锁状态未变。请本人在原飞书密码卡填写登录账号名后提交。",
+    ),
+    _error_entry(
+        code="UNEXPECTED_LOGIN_USERNAME",
+        category="validation",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="本次提交包含原飞书密码卡未提供的登录账号名字段，凭据和锁状态未变。请在飞书私聊发送 /account set 打开账号设置卡。",
+    ),
+    _validation_repair_tool_arguments(
+        code="RESERVED_LOGIN_USERNAME",
+        hint="账号名属于系统保留词，未修改原账号。请换一个非保留账号名后重试。",
+    ),
+    _state_manual_review(
+        code="MODEL_METADATA_OPERATION_FAILED",
+        hint="模型元数据操作异常，保存结果未确认。重读当前会话模型列表并核对档案、服务商和选择版本。",
+    ),
+    _validation_repair_tool_arguments(
+        code="NOTICE_CURSOR_THREAD_INVALID",
+        hint="通知请求的线程参数无法核验。请核对当前会话绑定的线程与原游标，再提交原范围内的查询。",
+    ),
+    _error_entry(
+        code="NOTICE_VIEW_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="通知子视图无法读取。核对失败的 view 和同一会话标识，保留上次有效游标后重读该视图。",
+    ),
+    _error_entry(
+        code="NOTICE_WAIT_OWNER_UNAVAILABLE",
+        category="permission",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="通知等待时未通过原 owner 绑定核验。核对本人会话和当前认证绑定后，保留原游标重连。",
+    ),
+    _state_change_strategy(
+        code="OPEN_OBLIGATION_SOURCE_CHANGED",
+        hint="归档前待履约来源版本变化，本次未开始归档。重读原空间履约状态并用原幂等键继续。",
+    ),
+    _error_entry(
+        code="PROJECTION_PERMISSION_REPAIR_REQUIRED",
+        category="permission",
+        action=RecoveryAction.REPAIR,
+        hint="投影目录权限过宽，读取未开始且列表仍未知。请按原宿主修复入口收紧该 owner 目录权限后刷新。",
+    ),
+    _error_entry(
+        code="READ_VIEW_BYTE_LIMIT",
+        category="resource",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="新视图超出可发布字节预算。缩小当前查询的页面或字段范围，再获取该范围的视图。",
+    ),
+    _error_entry(
+        code="READ_VIEW_STALE",
+        category="state",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="原读帧的调度子视图未通过最新代次核验，覆盖保持部分。等待对应视图发布后重读该代理状态。",
+    ),
+    _error_entry(
+        code="REFERENCE_VERSION_UNREADABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="事实来源的版本不可核验。核对原引用对应的权威版本和存储，恢复容量内的版本读取后继续。",
+    ),
+    _error_entry(
+        code="STOP_PHYSICAL_EXIT_UNCONFIRMED",
+        category="execution",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="原停止操作仍缺全部目标的物理退出证明。继续用同一 operation_id 查询原四项证明。",
+    ),
+    _permission_change_strategy(
+        code="HOST_IDENTITY_SCOPE_DENIED",
+        hint="MCP 身份凭据只允许调用 user_space.identity.resolve，本次请求未开始。其它宿主能力须使用插件授权令牌，不要用身份凭据重试。",
+    ),
+    _error_entry(
+        code="HOST_IDENTITY_TARGET_DENIED",
+        category="permission",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="MCP 身份凭据只能解析绑定账号本人，本次请求未开始。改用空 payload，并去掉 as_user 与 X-Plugin-User-Session 后重试。",
+    ),
+    _error_entry(
+        code="INDEX_COMPACTION_PAGE_FAILED",
+        category="storage",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="共享全局索引的一页压缩失败（reason 为异常类型），候选暂存已丢弃、规范索引保持原样；该索引进入冷却，到期后由同一压缩器自动重试。反复出现时按 reason 核对该索引文件与磁盘状态。",
+        retryable=True,
+    ),
+    _permission_change_strategy(
+        code="MY_PERMISSIONS_READ_ONLY",
+        hint="本人权限视图只接受 GET，未执行任何修改；改网络出站由管理员用 /admin/network-policies/update，改审批模式用 /client/permissions。",
+    ),
+    _error_entry(
+        code="MY_PERMISSIONS_SELF_ONLY",
+        category="permission",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="本人权限视图只返回当前认证身份本人的权限，不接受 owner 选择或任何查询参数；去掉参数后用 GET 重试，未执行任何读取。",
+    ),
+    _permission_change_strategy(
+        code="EFFECTIVE_PERMISSIONS_FROZEN_BOUNDARY",
+        hint="子代理或隔离调用只能查看本调用冻结边界（self_map permissions 的 current 条目）；owner 级实时快照仅主会话与 GET /client/my-permissions 可读。",
+    ),
+    _validation_repair_tool_arguments(
+        code="NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID",
+        hint="模板修改请求形状不合法，未写入。按 field 修正 expected_revision 或 external/local 模板后重新提交。",
+    ),
+    _validation_repair_tool_arguments(
+        code="NEW_OWNER_NETWORK_DEFAULTS_EGRESS_INVALID",
+        hint="模板 egress 未通过 #195 规范校验，未写入。按 field 修正 mode、allow、deny 或 denied_ports 后重新提交。",
+    ),
+    _error_entry(
+        code="NEW_OWNER_NETWORK_DEFAULTS_BASELINE_PROTECTED",
+        category="permission",
+        action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        hint="模板 allow 条目覆盖云 metadata、回环、未指定地址或 localhost 永久基线，未写入。删除或缩小该条目后重新提交。",
+    ),
+    _state_change_strategy(
+        code="NEW_OWNER_NETWORK_DEFAULTS_CONFLICT",
+        hint="模板修订号已变化，本次未写入。重新读取 /admin/network-policies/defaults，核对后用新的 revision 提交。",
+    ),
+    _error_entry(
+        code="NEW_OWNER_NETWORK_DEFAULTS_BUSY",
+        category="resource",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="另一项模板修改正在提交，本次未开始。稍后用同一请求重试。",
+        retryable=True,
+    ),
+    _error_entry(
+        code="NEW_OWNER_NETWORK_DEFAULTS_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="宿主模板文档无法读取，新 owner 未初始化、模板未修改。检查宿主 config 目录权限与磁盘后重试。",
+        retryable=True,
+    ),
+    *_contracts(
+        "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        (
+            (
+                "NEW_OWNER_NETWORK_DEFAULTS_INVALID",
+                "宿主模板文档内容不合法，新 owner 初始化失败关闭。从备份恢复该文件，或删除后回到随包默认再重新提交模板。",
+            ),
+            (
+                "NEW_OWNER_NETWORK_DEFAULTS_WRITE_UNCERTAIN",
+                "模板替换结果按 effect_outcome 报告。先读取当前 revision 与 last_change 核对，不用旧修订号提交其它内容。",
+            ),
+            (
+                "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_UNAVAILABLE",
+                "上一次模板修改的审计尚未确认入账，本次修改未开始。检查宿主出站审计存储可用后用同一请求重试。",
+            ),
+            (
+                "NEW_OWNER_NETWORK_DEFAULTS_AUDIT_PENDING",
+                "模板已生效，审计尚未确认入账。检查宿主出站审计存储后原样重发同一请求补记，不会再次修改模板。",
+            ),
+        ),
+    ),
+    _error_entry(
+        code="ACTIVE_WRITER_PRESENT",
+        category="resource",
+        action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        hint="检测到活跃写入者或文件锁（如运行中的 Gateway 或未关闭连接），本次离线操作已拒绝或中止；请先停止所有写端并确认离线副本独占后再重试。",
+    ),
+    _validation_repair_tool_arguments(
+        code="INVALID_BUDGET",
+        hint="budget 分页预算参数或字段类型不合法，本次未开始执行；请按结构化错误提示修正 page_size、max_pages、max_bytes、max_rows 或 cursor 后重试。",
+    ),
+    _error_entry(
+        code="RUNTIME_DB_SCHEMA_MISSING",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="目标 runtime.db 缺少 metadata 或 tool_operations 核心表，本次未开始转换；请核对是否传入了正确的离线 owner 副本路径或完整数据库文件。",
     ),
 
     # 生产入口已发射并有独立恢复动作的错误。
-    ErrorContract(
-        code="BASELINE_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="Git 进度查询的基线提交不合法；从原登记仓库获取准确基线 SHA 后重新查询。",
+    _validation_repair_tool_arguments(
+        code="BASELINE_INVALID",
+        hint="Git 进度查询的基线提交不合法；从原登记仓库获取准确基线 SHA 后重新查询。",
     ),
-    ErrorContract(
-        code="GIT_ADAPTER_DISABLED", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="Git 进度读取适配器已关闭；请管理员核对原能力配置和允许的只读入口。",
+    _error_entry(
+        code="GIT_ADAPTER_DISABLED",
+        category="configuration",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="Git 进度读取适配器已关闭；请管理员核对原能力配置和允许的只读入口。",
     ),
-    ErrorContract(
-        code="GIT_CLEANUP_UNCONFIRMED", category="execution", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原 Git 查询子进程的退出未确认；核对进程组清理和原结果后再查询。",
+    _error_entry(
+        code="GIT_CLEANUP_UNCONFIRMED",
+        category="execution",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="原 Git 查询子进程的退出未确认；核对进程组清理和原结果后再查询。",
     ),
-    ErrorContract(
-        code="GIT_DESCENDANTS_LEFT", category="execution", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原 Git 查询返回后仍有后代进程；核对原进程组和宿主清理状态。",
+    _error_entry(
+        code="GIT_DESCENDANTS_LEFT",
+        category="execution",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="原 Git 查询返回后仍有后代进程；核对原进程组和宿主清理状态。",
     ),
-    ErrorContract(
-        code="GIT_FAILED", category="execution", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原 Git 查询命令失败；核对注册仓库、真实提交和原安全脱敏诊断。",
+    _error_entry(
+        code="GIT_FAILED",
+        category="execution",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原 Git 查询命令失败；核对注册仓库、真实提交和原安全脱敏诊断。",
     ),
-    ErrorContract(
-        code="GIT_HEAD_INVALID", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原注册仓库的 HEAD 无法校验为提交；检查仓库有效分支和 Git 元数据。",
+    _state_report_blocker(
+        code="GIT_HEAD_INVALID",
+        hint="原注册仓库的 HEAD 无法校验为提交；检查仓库有效分支和 Git 元数据。",
     ),
-    ErrorContract(
-        code="GIT_PLATFORM_UNSUPPORTED", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前平台不能提供 Git 进度适配器所需的执行隔离；请选用支持平台的已授权宿主。",
+    _error_entry(
+        code="GIT_PLATFORM_UNSUPPORTED",
+        category="capability",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前平台不能提供 Git 进度适配器所需的执行隔离；请选用支持平台的已授权宿主。",
     ),
-    ErrorContract(
-        code="GIT_REAPER_UNAVAILABLE", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前宿主无法提供 Git 查询所需的进程回收；恢复隔离执行设施后再查询。",
+    _error_entry(
+        code="GIT_REAPER_UNAVAILABLE",
+        category="capability",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前宿主无法提供 Git 查询所需的进程回收；恢复隔离执行设施后再查询。",
     ),
-    ErrorContract(
-        code="GIT_TIMEOUT", category="execution", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="Git 进度查询超时；核对仓库状态和进程清理，再发起一次有界查询。",
+    _error_entry(
+        code="GIT_TIMEOUT",
+        category="execution",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="Git 进度查询超时；核对仓库状态和进程清理，再发起一次有界查询。",
     ),
-    ErrorContract(
-        code="GIT_UNAVAILABLE", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主无法使用 Git 查询；核对原 Git 可执行文件和适配器配置。",
+    _error_entry(
+        code="GIT_UNAVAILABLE",
+        category="capability",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="宿主无法使用 Git 查询；核对原 Git 可执行文件和适配器配置。",
     ),
-    ErrorContract(
-        code="INVALID_PAGINATION", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="分页参数不符合查询合同；核对当前接口的 limit、游标和适用范围。",
+    _validation_repair_tool_arguments(
+        code="INVALID_PAGINATION",
+        hint="分页参数不符合查询合同；核对当前接口的 limit、游标和适用范围。",
     ),
-    ErrorContract(
-        code="INVALID_TIMEOUT", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="请求的超时参数超出接口范围；按当前动作的 schema 调整超时值。",
+    _validation_repair_tool_arguments(
+        code="INVALID_TIMEOUT",
+        hint="请求的超时参数超出接口范围；按当前动作的 schema 调整超时值。",
     ),
-    ErrorContract(
-        code="MODEL_TOOL_ARGUMENTS_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="模型给出的工具参数无法通过 schema；按本次工具声明与字段诊断修正参数。",
+    _validation_repair_tool_arguments(
+        code="MODEL_TOOL_ARGUMENTS_INVALID",
+        hint="模型给出的工具参数无法通过 schema；按本次工具声明与字段诊断修正参数。",
     ),
-    ErrorContract(
-        code="REPO_CONFIG_REDIRECT", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原注册仓库的 Git 配置会重定向实际读取位置；核对仓库登记与受控配置后重新读取。",
+    _error_entry(
+        code="REPO_CONFIG_REDIRECT",
+        category="permission",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="原注册仓库的 Git 配置会重定向实际读取位置；核对仓库登记与受控配置后重新读取。",
     ),
-    ErrorContract(
-        code="REPO_NOT_REGISTERED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="该仓库未登记在当前允许的查询范围；请管理员登记准确仓库后再查询。",
+    _permission_request_permission(
+        code="REPO_NOT_REGISTERED",
+        hint="该仓库未登记在当前允许的查询范围；请管理员登记准确仓库后再查询。",
     ),
 )

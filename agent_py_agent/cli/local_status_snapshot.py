@@ -262,21 +262,21 @@ def _subagent_board(agent, limit, coverage):
     generated = snapshot.get("generated_at")
     valid = (isinstance(summary, dict) and isinstance(hot, list) and isinstance(recent, list)
              and type(generated) in (int, float) and math.isfinite(generated))
-    if not valid and error and "observed_bytes" in error:
-        coverage["subagents"] = snapshot_issue(
-            "unavailable", "STATUS_SUBAGENT_BOARD_OVERSIZED",
-            "旧版看板快照超过状态读取上限；运行 my-agent subagents-board 重新生成有界快照后再查询 status。",
-            facts={"source": str(path), "observed_bytes": error["observed_bytes"], "max_bytes": error["max_bytes"]},
-        )
-        return SimpleNamespace(summary={}, hot_list=[], recent=[], shared_progress=[])
     if not valid:
-        coverage["subagents"] = _status_load_issue(
-            "STATUS_SUBAGENT_BOARD_UNAVAILABLE", error,
-            facts={
-                "source": str(path),
-                "reason": "invalid_board_shape" if snapshot else "board_snapshot_missing_or_unreadable",
-            },
-        )
+        if error and "observed_bytes" in error:
+            coverage["subagents"] = snapshot_issue(
+                "unavailable", "STATUS_SUBAGENT_BOARD_OVERSIZED",
+                "旧版看板快照超过状态读取上限；运行 my-agent subagents-board 重新生成有界快照后再查询 status。",
+                facts={"source": str(path), "observed_bytes": error["observed_bytes"], "max_bytes": error["max_bytes"]},
+            )
+        else:
+            coverage["subagents"] = _status_load_issue(
+                "STATUS_SUBAGENT_BOARD_UNAVAILABLE", error,
+                facts={
+                    "source": str(path),
+                    "reason": "invalid_board_shape" if snapshot else "board_snapshot_missing_or_unreadable",
+                },
+            )
         return SimpleNamespace(summary={}, hot_list=[], recent=[], shared_progress=[])
     coverage["subagents"] = snapshot_issue(
         "partial", "STATUS_SUBAGENT_BOARD_HISTORICAL",

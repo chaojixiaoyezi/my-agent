@@ -179,18 +179,14 @@ def _format_subagents_section(board, limit: int) -> None:
     hot = [item for item in board.hot_list if is_recent_board_item(item, now=now)]
     print("Subagents")
     historical_hot = max(0, len(board.hot_list) - len(hot))
-    if hot:
-        print("- current_summary=" + json.dumps(_visible_subagent_summary([*hot, *board.recent[:limit]]), ensure_ascii=False, sort_keys=True))
-        print("- history_summary=" + json.dumps(board.summary, ensure_ascii=False, sort_keys=True))
-        print(f"- hot={len(hot)} historical_hot={historical_hot}")
-        for item in hot[: limit]:
-            risks = getattr(item, "risk_flags", [])
-            flags = ",".join(str(risk) for risk in risks) if isinstance(risks, list) and risks else "ok"
-            print(f"  - {item.id} {item.status}/{item.verification_status} flags={flags} :: {_status_preview(item.goal)}")
-    else:
-        print("- current_summary=" + json.dumps(_visible_subagent_summary(board.recent[:limit]), ensure_ascii=False, sort_keys=True))
-        print("- history_summary=" + json.dumps(board.summary, ensure_ascii=False, sort_keys=True))
-        print(f"- hot=0 historical_hot={historical_hot}")
+    current = _visible_subagent_summary([*hot, *board.recent[:limit]])
+    print("- current_summary=" + json.dumps(current, ensure_ascii=False, sort_keys=True))
+    print("- history_summary=" + json.dumps(board.summary, ensure_ascii=False, sort_keys=True))
+    print(f"- hot={len(hot)} historical_hot={historical_hot}")
+    for item in hot[:limit]:
+        risks = getattr(item, "risk_flags", [])
+        flags = ",".join(str(risk) for risk in risks) if isinstance(risks, list) and risks else "ok"
+        print(f"  - {item.id} {item.status}/{item.verification_status} flags={flags} :: {_status_preview(item.goal)}")
     if board.recent:
         print("- recent:")
         for item in board.recent[: limit]:

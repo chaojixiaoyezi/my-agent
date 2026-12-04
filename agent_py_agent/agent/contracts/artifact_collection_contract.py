@@ -8,7 +8,14 @@ from pathlib import Path
 
 from ..common.value_parsing import sequence_strings
 from .artifact_acceptance_models import ArtifactFinding
-from .artifact_collection_evidence import item_evidence_findings
+from .artifact_acceptance_models import artifact_evidence_json as _compact_json
+from .artifact_acceptance_models import hard_artifact_finding as _finding
+from .artifact_collection_evidence import (
+    _groups,
+    _items_from_group,
+    _lookup_path,
+    item_evidence_findings,
+)
 from .artifact_collection_mapping import mapping_findings
 from .artifact_structured_contracts import positive_int
 
@@ -322,48 +329,11 @@ def _source_claim_count_findings(value: object, contract: dict[str, object], sou
     return findings
 
 
-def _groups(value: object, contract: dict[str, object]) -> list[object]:
-    groups_path = str(contract.get("groups_path") or "").strip()
-    if not groups_path and _items_path_is_missing(value, contract):
-        groups_path = "sheets"
-    if not groups_path:
-        return []
-    groups = _lookup_path(value, groups_path)
-    return list(groups) if isinstance(groups, list) else []
-
-
 def _all_items(value: object, contract: dict[str, object]) -> list[object]:
     groups = _groups(value, contract)
     if groups:
         return [item for group in groups for item in _items_from_group(group, contract)]
-    items_path = str(contract.get("items_path") or "rows")
-    items = _lookup_path(value, items_path)
-    if isinstance(items, list):
-        return list(items)
-    return list(value) if isinstance(value, list) else []
-
-
-def _items_from_group(group: object, contract: dict[str, object]) -> list[object]:
-    items_path = str(contract.get("items_path") or "rows")
-    items = _lookup_path(group, items_path)
-    if isinstance(items, list):
-        return list(items)
-    return list(group) if isinstance(group, list) else []
-
-
-def _items_path_is_missing(value: object, contract: dict[str, object]) -> bool:
-    items_path = str(contract.get("items_path") or "rows")
-    return not isinstance(_lookup_path(value, items_path), list)
-
-
-def _lookup_path(value: object, path: str) -> object:
-    current = value
-    for part in [item for item in path.split(".") if item]:
-        if isinstance(current, dict):
-            current = current.get(part)
-            continue
-        return None
-    return current
+    return _items_from_group(value, contract)
 
 
 def _workspace_path(ref: str, workspace_root: Path) -> Path:
@@ -413,13 +383,5 @@ def _group_location(source_ref: str, group: object, index: int) -> str:
     if isinstance(group, dict) and group.get("name"):
         return f"{source_ref}:{group.get('name')}"
     return f"{source_ref}#{index}"
-
-
-def _finding(code: str, message: str, location: str = "", value: str = "") -> ArtifactFinding:
-    return ArtifactFinding(code=code, severity="hard", message=message, location=location, value=value)
-
-
-def _compact_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 __all__ = ["collection_contract_finding_dicts", "collection_contract_findings"]

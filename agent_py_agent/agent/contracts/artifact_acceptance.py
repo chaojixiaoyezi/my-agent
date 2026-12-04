@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from .artifact_acceptance_models import (
@@ -72,12 +73,7 @@ def validate_html_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAccept
             *html_contract_findings(text, refs.resources, request.validation_contract),
         ]
     )
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind="html",
-        findings=findings,
-    )
+    return _report_with_findings(path, "html", findings)
 
 
 def validate_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAcceptanceReport:
@@ -277,12 +273,7 @@ def _validate_csv(path: Path, validation_contract: dict[str, object] | None = No
         )
         return _report_with_finding(path, "csv", finding)
     findings = csv_contract_findings(path, rows, contract)
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind="csv",
-        findings=findings,
-    )
+    return _report_with_findings(path, "csv", findings)
 
 
 def _csv_min_data_rows(validation_contract: dict[str, object]) -> int:
@@ -348,12 +339,7 @@ def _validate_via_plugin_opener(path: Path, kind: str, opener, contract: dict[st
     if getattr(opened, "finding", None) is not None:
         return _report_with_finding(path, kind, opened.finding)
     findings = _generic_view_findings(path, getattr(opened, "view", None), contract)
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind=kind,
-        findings=findings,
-    )
+    return _report_with_findings(path, kind, findings)
 
 
 def _validate_generic_structure(path: Path, kind: str, contract: dict[str, object]) -> ArtifactAcceptanceReport:
@@ -361,12 +347,7 @@ def _validate_generic_structure(path: Path, kind: str, contract: dict[str, objec
         return _report_with_finding(path, kind, ArtifactFinding("ARTIFACT_EMPTY", "hard", "Artifact is empty."))
     opened = open_fallback(path)
     findings = _generic_view_findings(path, opened.view, contract)
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind=kind,
-        findings=findings,
-    )
+    return _report_with_findings(path, kind, findings)
 
 
 def _generic_view_findings(path: Path, view: object, contract: dict[str, object]) -> list[ArtifactFinding]:
@@ -423,12 +404,7 @@ def _validate_json(path: Path, validation_contract: dict[str, object] | None = N
         return _report_with_finding(path, "json", opened.finding)
     value = opened.view.value if isinstance(opened.view, JsonView) else None
     findings = json_contract_findings(path, value, validation_contract or {})
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind="json",
-        findings=findings,
-    )
+    return _report_with_findings(path, "json", findings)
 
 
 def _validate_markdown(
@@ -451,120 +427,82 @@ def _validate_markdown(
     findings.extend(_required_text_findings(path, text, validation_contract or {}))
     findings.extend(_forbidden_text_findings(path, text, validation_contract or {}))
     findings.extend(document_quality_artifact_findings(path, validation_contract, workspace_root=workspace_root or path.parent))
-    return ArtifactAcceptanceReport(
-        ok=not any(item.severity == "hard" for item in findings),
-        artifact_ref=str(path),
-        artifact_kind="md",
-        findings=findings,
-    )
+    return _report_with_findings(path, "md", findings)
+
+
+@dataclass(frozen=True)
+class _TextRequirement:
+    prefix: str
+    expect_match: bool
+    literal_code: str
+    literal_message: str
+    regex_code: str
+    regex_message: str
+
+
+_REQUIRED_TEXT = _TextRequirement(
+    "required",
+    True,
+    "ARTIFACT_REQUIRED_TEXT_MISSING",
+    "Artifact text is missing a required string from validation_contract.",
+    "ARTIFACT_REQUIRED_REGEX_MISSING",
+    "Artifact text does not match a required regex from validation_contract.",
+)
+_FORBIDDEN_TEXT = _TextRequirement(
+    "forbidden",
+    False,
+    "ARTIFACT_FORBIDDEN_TEXT_PRESENT",
+    "Artifact text contains a forbidden string from validation_contract.",
+    "ARTIFACT_FORBIDDEN_REGEX_MATCHED",
+    "Artifact text matches a forbidden regex from validation_contract.",
+)
 
 
 def _required_text_findings(path: Path, text: str, validation_contract: dict[str, object]) -> list[ArtifactFinding]:
-    findings: list[ArtifactFinding] = []
-    for token in _required_string_items(validation_contract):
-        if token not in text:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_REQUIRED_TEXT_MISSING",
-                    severity="hard",
-                    message="Artifact text is missing a required string from validation_contract.",
-                    location=str(path),
-                    value=token[:200],
-                )
-            )
-    for pattern in _required_regex_items(validation_contract):
-        try:
-            matched = re.search(pattern, text, flags=re.MULTILINE) is not None
-        except re.error as exc:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_REQUIRED_REGEX_INVALID",
-                    severity="hard",
-                    message=f"validation_contract required regex is invalid: {exc}",
-                    location=str(path),
-                    value=pattern[:200],
-                )
-            )
-            continue
-        if not matched:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_REQUIRED_REGEX_MISSING",
-                    severity="hard",
-                    message="Artifact text does not match a required regex from validation_contract.",
-                    location=str(path),
-                    value=pattern[:200],
-                )
-            )
-    return findings
+    return _text_findings(path, text, validation_contract, _REQUIRED_TEXT)
 
 
 def _forbidden_text_findings(path: Path, text: str, validation_contract: dict[str, object]) -> list[ArtifactFinding]:
+    return _text_findings(path, text, validation_contract, _FORBIDDEN_TEXT)
+
+
+def _text_findings(
+    path: Path,
+    text: str,
+    contract: dict[str, object],
+    requirement: _TextRequirement,
+) -> list[ArtifactFinding]:
     findings: list[ArtifactFinding] = []
-    for token in _forbidden_string_items(validation_contract):
-        if token in text:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_FORBIDDEN_TEXT_PRESENT",
-                    severity="hard",
-                    message="Artifact text contains a forbidden string from validation_contract.",
-                    location=str(path),
-                    value=token[:200],
-                )
-            )
-    for pattern in _forbidden_regex_items(validation_contract):
+    for token in _string_items(contract, (f"{requirement.prefix}_strings",)):
+        if (token in text) != requirement.expect_match:
+            findings.append(ArtifactFinding(
+                code=requirement.literal_code,
+                severity="hard",
+                message=requirement.literal_message,
+                location=str(path),
+                value=token[:200],
+            ))
+    for pattern in _string_items(contract, (f"{requirement.prefix}_regex",)):
         try:
             matched = re.search(pattern, text, flags=re.MULTILINE) is not None
         except re.error as exc:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_FORBIDDEN_REGEX_INVALID",
-                    severity="hard",
-                    message=f"validation_contract forbidden regex is invalid: {exc}",
-                    location=str(path),
-                    value=pattern[:200],
-                )
-            )
+            findings.append(ArtifactFinding(
+                code=f"ARTIFACT_{requirement.prefix.upper()}_REGEX_INVALID",
+                severity="hard",
+                message=f"validation_contract {requirement.prefix} regex is invalid: {exc}",
+                location=str(path),
+                value=pattern[:200],
+            ))
             continue
-        if matched:
-            findings.append(
-                ArtifactFinding(
-                    code="ARTIFACT_FORBIDDEN_REGEX_MATCHED",
-                    severity="hard",
-                    message="Artifact text matches a forbidden regex from validation_contract.",
-                    location=str(path),
-                    value=pattern[:200],
-                )
-            )
+        if matched != requirement.expect_match:
+            findings.append(ArtifactFinding(
+                code=requirement.regex_code,
+                severity="hard",
+                message=requirement.regex_message,
+                location=str(path),
+                value=pattern[:200],
+            ))
     return findings
-
-
-def _required_string_items(validation_contract: dict[str, object]) -> list[str]:
-    return _string_items(
-        validation_contract,
-        ("required_strings",),
-    )
-
-
-def _required_regex_items(validation_contract: dict[str, object]) -> list[str]:
-    return _string_items(
-        validation_contract,
-        ("required_regex",),
-    )
-
-
-def _forbidden_string_items(validation_contract: dict[str, object]) -> list[str]:
-    return _string_items(
-        validation_contract,
-        ("forbidden_strings",),
-    )
-
-
-def _forbidden_regex_items(validation_contract: dict[str, object]) -> list[str]:
-    return _string_items(
-        validation_contract,
-        ("forbidden_regex",),
-    )
 
 
 def _string_items(validation_contract: dict[str, object], keys: tuple[str, ...]) -> list[str]:
@@ -740,6 +678,15 @@ def _finding_location(evidence: dict[str, object]) -> str:
     if isinstance(location, dict):
         return json.dumps(location, ensure_ascii=False, sort_keys=True)
     return ""
+
+
+def _report_with_findings(path: Path, kind: str, findings: list[ArtifactFinding]) -> ArtifactAcceptanceReport:
+    return ArtifactAcceptanceReport(
+        ok=not any(item.severity == "hard" for item in findings),
+        artifact_ref=str(path),
+        artifact_kind=kind,
+        findings=findings,
+    )
 
 
 def _report_with_finding(path: Path, kind: str, finding: ArtifactFinding) -> ArtifactAcceptanceReport:

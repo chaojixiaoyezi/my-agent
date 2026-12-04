@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..plugin_host.schemas import closed, text
+
 
 @dataclass(frozen=True)
 class V13Call:
@@ -34,3 +36,14 @@ class V13Action:
     idempotency_required: bool = False
     expected_revision_required: bool = False
     aliases: tuple[str, ...] = ()
+
+
+def closed_with_required(properties: dict, required: list[str]) -> dict:
+    # 冻结合同的字段顺序与必填项顺序独立，保留各自的原顺序。
+    schema = closed(properties)
+    schema['required'] = required
+    return schema
+
+
+def v13_identifier_schema() -> dict:
+    return text(128, minimum=1, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')

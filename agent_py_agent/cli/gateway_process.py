@@ -1494,6 +1494,10 @@ def _record_gateway_service_termination(
     failed = termination.status == "failed"
     if failed:
         payload["error_code"] = "GATEWAY_SERVICE_LOOP_UNEXPECTED_RETURN"
+    _publish_gateway_terminal_state(paths, payload, pid, context)
+
+
+def _publish_gateway_terminal_state(paths, payload: dict, pid: int, context: GatewayRunContext | None) -> None:
     if context is not None:
         payload.update(_gateway_termination_identity_fields(paths, context))
     _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
@@ -1575,18 +1579,14 @@ def _record_gateway_drain_failure(
 # 函数用途: 记录网关被键盘中断的终态。
 def _record_gateway_run_interrupted(paths, agent, pid: int, *, context: GatewayRunContext | None = None) -> None:
     payload = {"status": "interrupted", "pid": pid, "stopped_at": time.time()}
-    if context is not None:
-        payload.update(_gateway_termination_identity_fields(paths, context))
-    _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
+    _publish_gateway_terminal_state(paths, payload, pid, context)
 
 
 # LLM: 错误沿原事件口记录，state原子发布避免读者观察半截JSON。
 # 函数用途: 保存本次网关异常退出事实。
 def _record_gateway_run_failed(paths, agent, pid: int, exc: Exception, *, context: GatewayRunContext | None = None) -> None:
     payload = {"status": "failed", "pid": pid, "error": str(exc), "updated_at": time.time()}
-    if context is not None:
-        payload.update(_gateway_termination_identity_fields(paths, context))
-    _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
+    _publish_gateway_terminal_state(paths, payload, pid, context)
 
 
 # ---------------------------------------------------------------------------

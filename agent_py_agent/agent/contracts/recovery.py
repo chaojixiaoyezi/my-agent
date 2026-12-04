@@ -163,6 +163,15 @@ class CodePolicy:
     repair_action: str = ""
 
 
+def _code_policies(
+    codes: tuple[str, ...],
+    category: str,
+    disposition: str,
+    action: str = "",
+) -> dict[str, CodePolicy]:
+    return {code: CodePolicy(category, disposition, action) for code in codes}
+
+
 _EXACT_CODE_POLICIES: dict[str, CodePolicy] = {
     # 审批等待（需要用户输入）
     "APPROVAL_REQUIRED": CodePolicy("approval", "wait_user"),
@@ -192,30 +201,15 @@ _EXACT_CODE_POLICIES: dict[str, CodePolicy] = {
         "recovering",
         RecoveryAction.RETRY_AFTER_BACKOFF.value,
     ),
-    "AUDIT_DELIVERY_REF_INVALID": CodePolicy(
-        "validation",
-        "repairable",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-    ),
-    "AUDIT_VERDICT_IDENTITY_MODE_INVALID": CodePolicy(
-        "validation",
-        "repairable",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-    ),
-    "AUDIT_VERDICT_SHAPE_INVALID": CodePolicy(
-        "validation",
-        "repairable",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-    ),
-    "AUDIT_VERDICT_TOKEN_COVERAGE_INVALID": CodePolicy(
-        "validation",
-        "repairable",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-    ),
-    "AUDIT_EFFECTIVE_PROMPT_HOST_MARKER_FORBIDDEN": CodePolicy(
-        "validation",
-        "repairable",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+    **_code_policies(
+        (
+            "AUDIT_DELIVERY_REF_INVALID",
+            "AUDIT_VERDICT_IDENTITY_MODE_INVALID",
+            "AUDIT_VERDICT_SHAPE_INVALID",
+            "AUDIT_VERDICT_TOKEN_COVERAGE_INVALID",
+            "AUDIT_EFFECTIVE_PROMPT_HOST_MARKER_FORBIDDEN",
+        ),
+        "validation", "repairable", RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
     ),
     "AUDIT_RUN_EPOCH_MISMATCH": CodePolicy(
         "state",
@@ -272,32 +266,19 @@ _EXACT_CODE_POLICIES: dict[str, CodePolicy] = {
     "COMMAND_EMPTY": CodePolicy("tool", "repairable", RecoveryAction.REPAIR_TOOL_ARGUMENTS.value),
     "COMMAND_ARGV_INVALID": CodePolicy("tool", "repairable", RecoveryAction.REPAIR_TOOL_ARGUMENTS.value),
     "COMMAND_PARSE_FAILED": CodePolicy("tool", "repairable", RecoveryAction.REPAIR_TOOL_CALL.value),
-    "COMMAND_DANGEROUS_PATTERN_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "COMMAND_DESTRUCTIVE_DELETE_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "COMMAND_SHELL_OPERATOR_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "COMMAND_DANGEROUS_EXECUTABLE_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "COMMAND_POLICY_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "TOOL_GUARDRAIL_REPEAT_FAILURE_HINT": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "TOOL_GUARDRAIL_NO_PROGRESS_WARNING": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
-    ),
-    "TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED": CodePolicy(
-        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value
+    **_code_policies(
+        (
+            "COMMAND_DANGEROUS_PATTERN_BLOCKED",
+            "COMMAND_DESTRUCTIVE_DELETE_BLOCKED",
+            "COMMAND_SHELL_OPERATOR_BLOCKED",
+            "COMMAND_DANGEROUS_EXECUTABLE_BLOCKED",
+            "COMMAND_POLICY_BLOCKED",
+            "TOOL_GUARDRAIL_REPEAT_FAILURE_HINT",
+            "TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED",
+            "TOOL_GUARDRAIL_NO_PROGRESS_WARNING",
+            "TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED",
+        ),
+        "tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value,
     ),
     "WAIT_ACTIONABLE_INPUT_PENDING": CodePolicy(
         "orchestration", "repairable", RecoveryAction.CHANGE_STRATEGY.value
@@ -305,14 +286,13 @@ _EXACT_CODE_POLICIES: dict[str, CodePolicy] = {
     "TOOL_RATE_LIMIT_IDENTITY_MISSING": CodePolicy(
         "tool", "repairable", RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value
     ),
-    "TOOL_CIRCUIT_OPEN": CodePolicy(
-        "tool", "repairable", RecoveryAction.RETRY_AFTER_BACKOFF.value
-    ),
-    "TOOL_RATE_LIMIT_EXCEEDED": CodePolicy(
-        "tool", "repairable", RecoveryAction.RETRY_AFTER_BACKOFF.value
-    ),
-    "TOOL_OPERATION_STORE_UNAVAILABLE": CodePolicy(
-        "tool", "repairable", RecoveryAction.RETRY_AFTER_BACKOFF.value
+    **_code_policies(
+        (
+            "TOOL_CIRCUIT_OPEN",
+            "TOOL_RATE_LIMIT_EXCEEDED",
+            "TOOL_OPERATION_STORE_UNAVAILABLE",
+        ),
+        "tool", "repairable", RecoveryAction.RETRY_AFTER_BACKOFF.value,
     ),
     "TOOL_OPERATION_IDENTITY_CONFLICT": CodePolicy(
         "tool", "repairable", RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value
