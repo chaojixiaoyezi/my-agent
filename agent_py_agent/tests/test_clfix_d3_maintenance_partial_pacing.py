@@ -3,10 +3,12 @@ interval; a partial that advances, or an old marker without the new keys, still 
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
+from agent_py_agent.agent.memory_store.retention_scan import file_fingerprint
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import owner_quota
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -98,3 +100,158 @@ def test_old_partial_marker_without_progress_keys_stays_due(home, script):
         marker.pop(key)
     path.write_text(json.dumps(marker))
     assert _due(home, T0 + 1)
+
+
+@pytest.fixture(params=["local", "feishu"])
+def pin_home(tmp_path, monkeypatch, request):
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
+
+    base = ensure_my_agent_home(tmp_path)
+    identity = (OwnerIdentity.local_main() if request.param == "local"
+                else OwnerIdentity.provider_user("feishu", "scoped-owner"))
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+    policy = json.loads(home.owner_retention_json.read_text())
+    policy["maintenance_interval_seconds"] = 86_400
+    home.owner_retention_json.write_text(json.dumps(policy))
+    monkeypatch.setattr(maintenance, "_owner_pressure_for_root", lambda _root: None)
+    monkeypatch.setattr(owner_quota, "owner_quota_reconcile_pending", lambda *_args, **_kwargs: False)
+    return home
+
+
+@pytest.fixture
+def pin_reports(monkeypatch):
+    observations = []
+    deletion_gates = []
+
+    def retention(home, *, now=None, config=None, scan_budget=None):
+        fingerprint = file_fingerprint(home.owner_retention_json)
+        if json.loads(home.owner_retention_json.read_text()).get("legal_hold") is True:
+            return MemoryRetentionReport(applied=False, actions=(), legal_hold=True, policy_fingerprint=fingerprint)
+        return MemoryRetentionReport(applied=True, actions=(), scan_partial=True, scan_cursor=observations.pop(0),
+                                     policy_fingerprint=fingerprint)
+
+    def storage(home, previous, retention, **kwargs):
+        deletion_gates.append(maintenance._retention_deletion_safe(retention))
+        return {"schema_generation": 1, "partial": False, "continuation_pending": False,
+                "pending_kinds": [], "completed": ["local_events"], "items": 0, "bytes": 0}
+
+    monkeypatch.setattr(maintenance, "apply_owner_retention", retention)
+    monkeypatch.setattr(maintenance, "run_owner_storage_maintenance_slice", storage)
+    return observations, deletion_gates
+
+
+def _pin_cursor(*, token="build-a", validated=12, attempt=0, stale_source="workspace/threads", stale=True):
+    return {"pins:projection": {
+        "phase": "hot", "token": token, "stale": 7, "steps": attempt * 128, "slice_bytes": attempt * 4096,
+        "pacing": {"generation": token, "validated": validated, "stale_source": stale_source if stale else "",
+                   "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if stale else ""},
+    }}
+
+
+def test_stale_pin_backs_off_after_three_repeats_without_consuming_daily_tick(pin_home, pin_reports):
+    observations, _ = pin_reports
+    observations.extend(_pin_cursor(token=f"build-{turn}", attempt=turn) for turn in range(5))
+    times = (T0, T0 + 1, T0 + 1 + REDUE, T0 + 1 + 2 * REDUE)
+    for retry, at in enumerate(times):
+        result, marker = _run(pin_home, at)
+        assert result.ran and marker["retention_pin_pacing"]["retries"] == retry
+        assert marker["retention_scan_partial"] and marker["maintenance_partial"]
+        assert marker["retention_pin_pacing"]["parked"] is (retry == 3)
+    assert not _due(pin_home, times[-1] + REDUE)
+    assert not _due(pin_home, times[-1] + 86_399)
+    assert _due(pin_home, times[-1] + 86_400)
+    _run(pin_home, times[-1] + 86_400)
+    assert not observations
+
+
+@pytest.mark.parametrize("progress", ["validated", "source", "no_invalidation", "another_scan"])
+def test_pin_uses_accepted_progress_and_actual_invalidation(pin_home, pin_reports, progress):
+    observations, _ = pin_reports
+    start = _pin_cursor()
+    later = {
+        "validated": _pin_cursor(validated=13),
+        "source": _pin_cursor(stale_source="workspace/audit"),
+        "no_invalidation": _pin_cursor(stale=False),
+        "another_scan": {**_pin_cursor(), "snapshot:context_bundles": {"after": "done-2"}},
+    }[progress]
+    observations.extend([start, _pin_cursor(attempt=1), later])
+    _run(pin_home, T0)
+    _, repeated = _run(pin_home, T0 + 1)
+    assert repeated["retention_pin_pacing"]["retries"] == 1
+    at = T0 + 1 + REDUE
+    _, marker = _run(pin_home, at)
+    pacing = marker.get("retention_pin_pacing")
+    if progress == "another_scan":
+        assert pacing["pin_only"] is False
+    elif progress == "no_invalidation":
+        assert pacing is None
+    else:
+        assert pacing["retries"] == 0
+    assert _due(pin_home, at + 1)
+
+
+@pytest.mark.parametrize("trigger", ["quota", "pressure"])
+def test_parked_pins_do_not_reenter_on_independent_work(pin_home, pin_reports, monkeypatch, trigger):
+
+    observations, deletion_gates = pin_reports
+    observations.extend([_pin_cursor(), _pin_cursor(attempt=1), _pin_cursor(validated=13)])
+    config = SimpleNamespace(owner_maintenance_pin_stall_retry_count=1)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0, include_global_indexes=False, config=config)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0 + 1, include_global_indexes=False, config=config)
+    path = pin_home.owner_data_dir / "maintenance.json"
+    marker = json.loads(path.read_text())
+    assert marker["retention_pin_pacing"]["parked"] is True
+    if trigger == "quota":
+        marker["storage_maintenance"].update(continuation_pending=True, pending_kinds=["local_events"])
+        path.write_text(json.dumps(marker))
+        monkeypatch.setattr(owner_quota, "owner_quota_reconcile_pending", lambda *_args, **_kwargs: True)
+    else:
+        monkeypatch.setattr(maintenance, "_owner_pressure_for_root", lambda _root: {"level": "high"})
+    at = T0 + 1 + REDUE
+    result, marker = _run(pin_home, at)
+    assert result.carried is True
+    assert len(observations) == 1
+    assert marker["last_attempt_at"] == T0 + 1
+    assert marker["retention_scan_partial"] is True and marker["maintenance_partial"] is True
+    assert deletion_gates == [False, False, False]
+    if trigger == "pressure":
+        assert not _due(pin_home, at + 1)
+
+
+@pytest.mark.parametrize("node_status", ["complete", "partial", "cleanup"])
+def test_candidate_checkpoint_only_blocks_pin_parking_when_unresolved(pin_home, pin_reports, node_status):
+    observations, _ = pin_reports
+    observations.extend({
+        **_pin_cursor(token=f"build-{turn}", attempt=turn),
+        "candidate:immutable_nodes": {"status": node_status, "migrated": 17355, "removed": 2},
+    } for turn in range(2))
+    config = SimpleNamespace(owner_maintenance_pin_stall_retry_count=1)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0, include_global_indexes=False, config=config)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0 + 1, include_global_indexes=False, config=config)
+    marker = json.loads((pin_home.owner_data_dir / "maintenance.json").read_text())
+    assert marker["retention_pin_pacing"]["pin_only"] is (node_status == "complete")
+    assert _due(pin_home, T0 + 1 + REDUE) is (node_status != "complete")
+
+
+def test_policy_change_cancels_held_pin_before_carrying_quota_work(pin_home, pin_reports, monkeypatch):
+    observations, deletion_gates = pin_reports
+    observations.extend([_pin_cursor(), _pin_cursor(attempt=1)])
+    config = SimpleNamespace(owner_maintenance_pin_stall_retry_count=1)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0, include_global_indexes=False, config=config)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0 + 1, include_global_indexes=False, config=config)
+    assert not _due(pin_home, T0 + 2)
+
+    policy = json.loads(pin_home.owner_retention_json.read_text())
+    policy["legal_hold"] = True
+    pin_home.owner_retention_json.write_text(json.dumps(policy))
+    assert _due(pin_home, T0 + 2)
+    monkeypatch.setattr(owner_quota, "owner_quota_reconcile_pending", lambda *_args, **_kwargs: True)
+    result, marker = _run(pin_home, T0 + 2)
+    assert not result.carried and result.apply_outcome == "legal_hold"
+    assert marker["legal_hold"] is True and not marker["retention_scan_partial"]
+    assert "retention_pin_pacing" not in marker
+    assert deletion_gates == [False, False, False]

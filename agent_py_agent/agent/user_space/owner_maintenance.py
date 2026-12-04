@@ -354,12 +354,21 @@ def _retention_maintenance_due(
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
-    if _partial_continuation_due(marker, current, last_attempt) or owner_quota_reconcile_pending(home, require_ledger=True):
+    pin_held = _pin_scan_held(marker, current, interval)
+    if pin_held and not _retention_policy_matches(home, marker):
         return True
-    if (current - last_attempt >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
-            and (_owner_pressure_for_root(home) or {}).get('level') in ('high', 'critical')):
+    if (_partial_continuation_due(marker, current, last_attempt, pin_held=pin_held)
+            or owner_quota_reconcile_pending(home, require_ledger=True)):
+        return True
+    if _maintenance_pressure_due(home, marker, current, last_attempt):
         return True
     return last_attempt <= 0 or current - last_attempt >= interval
+
+
+def _maintenance_pressure_due(home: Path, marker: dict, current: float, last_attempt: float) -> bool:
+    pressure_attempt = max(last_attempt, _timestamp(marker.get('maintenance_independent_attempt_at')))
+    return (current - pressure_attempt >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
+            and (_owner_pressure_for_root(home) or {}).get('level') in ('high', 'critical'))
 
 
 # LLM: 续片只恢复本轮还没完成的通道。一条始终完成不了的通道（例如持续写入下的大线程索引重建：目录一变就从头扫）
@@ -378,11 +387,95 @@ def _storage_lane_pass_anchor(state: dict[str, Any], now: float) -> tuple[bool, 
     return False, float(started)
 
 
+def _pin_pacing(cursor: object) -> dict | None:
+    """只接受规划器发表的已核验进度与实际失效来源。"""
+    from ..memory_store.retention_scan import _PIN_CURSOR_KEY
+
+    pin = cursor.get(_PIN_CURSOR_KEY) if isinstance(cursor, dict) else None
+    pacing = pin.get('pacing') if isinstance(pin, dict) else None
+    if not isinstance(pacing, dict):
+        return None
+    validated = pacing.get('validated')
+    if type(validated) is not int or validated < 0:
+        return None
+    if not all(isinstance(pacing.get(key), str) and pacing[key]
+               for key in ('generation', 'stale_source', 'stale_code')):
+        return None
+    return pacing
+
+
+def _record_pin_pacing(retention, payload, previous, config):
+    from ..memory_store.retention_scan import (
+        _CANDIDATE_NODES_CURSOR_KEY,
+        _PIN_CURSOR_KEY,
+        valid_fingerprint,
+    )
+    from ..settings.defaults import default_config_int
+
+    cursor = getattr(retention, 'scan_cursor', {})
+    pacing = _pin_pacing(cursor) if payload.get('retention_scan_partial') is True else None
+    if pacing is None:
+        payload.pop('retention_pin_pacing', None)
+        return
+
+    source = pacing['stale_source']
+    code = pacing['stale_code']
+    prior = previous.get('retention_pin_pacing')
+    prior = prior if isinstance(prior, dict) else {}
+    fingerprint = payload.get('retention_policy_fingerprint')
+    same_invalidation = (valid_fingerprint(fingerprint) and fingerprint == previous.get('retention_policy_fingerprint')
+                         and source == prior.get('source') and code == prior.get('code'))
+    previous_validated = prior.get('validated')
+    advanced = (pacing['generation'] == prior.get('generation') and type(previous_validated) is int
+                and pacing['validated'] > previous_validated)
+    previous_retries = prior.get('retries', 0)
+    previous_retries = previous_retries if type(previous_retries) is int and previous_retries >= 0 else 0
+    limit = getattr(config, 'owner_maintenance_pin_stall_retry_count', None)
+    if type(limit) is not int or limit < 1:
+        limit = default_config_int('owner_maintenance_pin_stall_retry_count', minimum=1)
+    retries = min(limit, previous_retries + 1) if same_invalidation and not advanced else 0
+    # 候选节点完成后仍保留历史计数及 mark 证明，只有未结或未知状态才属于独立待续。
+    candidate = cursor.get(_CANDIDATE_NODES_CURSOR_KEY)
+    settled_keys = {_PIN_CURSOR_KEY}
+    if isinstance(candidate, dict) and candidate.get('status') == 'complete':
+        settled_keys.add(_CANDIDATE_NODES_CURSOR_KEY)
+    payload['retention_pin_pacing'] = {
+        'source': source, 'code': code, 'generation': pacing['generation'], 'validated': pacing['validated'],
+        'retries': retries, 'parked': retries >= limit,
+        'pin_only': cursor.keys() <= settled_keys,
+    }
+
+
+def _retention_policy_matches(home: Path, marker: dict) -> bool:
+    from ..memory_store.retention_scan import file_fingerprint, valid_fingerprint
+
+    fingerprint = marker.get('retention_policy_fingerprint')
+    return valid_fingerprint(fingerprint) and file_fingerprint(home / 'retention.json') == fingerprint
+
+
+def _pin_scan_held(marker: dict, current: float, interval: int) -> bool:
+    state = marker.get('retention_pin_pacing')
+    if (marker.get('retention_scan_partial') is not True or not isinstance(state, dict)
+            or state.get('pin_only') is not True or type(state.get('retries')) is not int or state['retries'] <= 0):
+        return False
+    last_attempt = _timestamp(marker.get('last_attempt_at'))
+    if last_attempt <= 0:
+        return False
+    delay = interval if state.get('parked') is True else min(interval, _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
+    return current - last_attempt < delay
+
+
+def _independent_maintenance_pending(marker: dict) -> bool:
+    storage = marker.get('storage_maintenance', {})
+    return (storage.get('continuation_pending', storage.get('partial')) is True
+            or marker.get('local_store_events_maintenance', {}).get('partial') is True)
+
+
 # LLM: 上轮partial确有推进（或旧状态无该键）照旧逐拍续作；连续两轮续点全同的partial距上次尝试满压力重排间隔才再续，
 #   不改partial本身、配额待续或日周期规则。
 # 函数用途: 判断已提交的未完成维护本拍是否该续作。
-def _partial_continuation_due(marker: dict[str, Any], current: float, last_attempt: float) -> bool:
-    if marker.get('maintenance_partial') is not True:
+def _partial_continuation_due(marker: dict[str, Any], current: float, last_attempt: float, *, pin_held=False) -> bool:
+    if marker.get('maintenance_partial') is not True or (pin_held and not _independent_maintenance_pending(marker)):
         return False
     partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
     return (marker.get('maintenance_partial_stalled') is not True
@@ -402,7 +495,15 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
             return [settled(item) for item in value]
         return value
 
-    facts = {'scan_cursor': getattr(retention, 'scan_cursor', {}), 'actions': len(getattr(retention, 'actions', ())),
+    scan_cursor = getattr(retention, 'scan_cursor', {})
+    pacing = _pin_pacing(scan_cursor)
+    if pacing is not None:
+        from ..memory_store.retention_scan import _PIN_CURSOR_KEY
+
+        scan_cursor = {**scan_cursor, _PIN_CURSOR_KEY: {
+            key: pacing[key] for key in ('validated', 'stale_source', 'stale_code')
+        }}
+    facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
                                                   'local_store_events_maintenance', 'workflow_maintenance')}}
     material = json.dumps(settled(facts), sort_keys=True, default=str, separators=(',', ':'))
@@ -506,7 +607,7 @@ def run_owner_retention_if_due(
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
             safe_to_delete=_retention_deletion_safe(retention),
             service=workflow_service, config=config)
-        return _write_maintenance_result(state_path, retention, previous, current, effects)
+        return _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
 
 
 # LLM: 全量拍与续作拍共用同一分页续点：上拍partial留下的cursor原样续扫，不从第一页重来；无欠账返回None从头开始。
@@ -671,7 +772,7 @@ def _local_store_database_paths(
 # 函数用途: 用原保留回执和附加维护事实更新同一个maintenance.json。
 # LLM: R1先核header，未知扩展保真；partial只由已确认的领域回执派生，不能被日周期吞掉。
 # 函数用途: 在原状态写者内保存扩展、来源游标及下一拍责任。
-def _write_maintenance_result(state_path, retention, previous, current, effects):
+def _write_maintenance_result(state_path, retention, previous, current, effects, *, config=None):
     from .home_retention import maintenance_fence, require_maintenance_fence
     from .owner_quota import refresh_owner_quota_host_rows
 
@@ -696,6 +797,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects)
         payload['maintenance_partial'] = True
     payload['retention_scan_partial'] = bool(getattr(retention, 'scan_partial', False))
     payload['retention_policy_fingerprint'] = getattr(retention, 'policy_fingerprint', '')
+    _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
     write_json_file_atomic_unlocked(state_path, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
@@ -1412,7 +1514,6 @@ def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
 # LLM: 日周期尚未到期且已有上一拍完整保留头与storage_maintenance状态时返回True；到日周期仍走完整维护。
 # 函数用途: 判断当前维护触发是否属于同一日周期内的存储/配额续扫。
 def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], current: float) -> bool:
-    from ..memory_store.retention_scan import file_fingerprint, valid_fingerprint
     from .storage_lanes import LANE_BINDINGS
 
     policy = read_json_object_report(owner_home / "retention.json", context="owner_maintenance.policy").payload
@@ -1422,6 +1523,11 @@ def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], cur
     last_attempt = _timestamp(previous.get("last_attempt_at"))
     if interval <= 0 or last_attempt <= 0 or current - last_attempt >= interval:
         return False
+    if _pin_scan_held(previous, current, interval):
+        # 配额和本库自证通道可以独立推进。续片携带原扫描未完事实，不复用全局删除许可。
+        return (_retention_policy_matches(owner_home, previous)
+                and previous.get("apply_outcome") in ("applied", "refused", "legal_hold")
+                and isinstance(previous.get("storage_maintenance"), dict))
     # 源扫描未完必须重新进入保留服务，不能只续配额后清掉它的partial责任。
     if previous.get('retention_scan_partial') is True:
         return False
@@ -1430,12 +1536,10 @@ def _quota_only_continuation_due(owner_home: Path, previous: dict[str, Any], cur
     # 跨拍领域欠账只能复用同一策略的安全结论；缺少来源指纹或策略变化须重新运行保留服务。
     storage = previous.get('storage_maintenance', {})
     if isinstance(storage, dict) and any(key in LANE_BINDINGS for key in storage.get('pending_kinds') or ()):
-        fingerprint = previous.get('retention_policy_fingerprint')
-        if not valid_fingerprint(fingerprint) or file_fingerprint(owner_home / 'retention.json') != fingerprint:
+        if not _retention_policy_matches(owner_home, previous):
             return False
     # 高水位提前到期是一轮新的维护，必须重新分派领域并刷新last_attempt节拍。
-    if (current - last_attempt >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
-            and (_owner_pressure_for_root(owner_home) or {}).get('level') in ('high', 'critical')):
+    if _maintenance_pressure_due(owner_home, previous, current, last_attempt):
         return False
     if previous.get("apply_outcome") not in ("applied", "refused", "legal_hold"):
         return False
@@ -1521,6 +1625,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     require_schema_generation(storage)
     expected = maintenance_fence(previous)
     require_maintenance_fence(storage, expected)
+    pin_pending = previous.get('retention_scan_partial') is True
     quota_only = (
         previous.get('maintenance_partial') is not True
         or storage.get('deferred_reason') in ('retention_not_safe', 'coordinator_adapter_protocol_required')
@@ -1543,11 +1648,17 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             and not previous.get('retention_scan_partial')
             and _retention_errors_path_scoped(previous.get('load_errors'))):
         quota_only = False
+    pressure_due = pin_pending and _maintenance_pressure_due(
+        home.owner_home_dir, previous, current, _timestamp(previous.get('last_attempt_at')),
+    )
+    if pressure_due:
+        quota_only = False
     if not quota_only:
         retention_stub = SimpleNamespace(
             load_errors=tuple(previous.get('load_errors') or ()),
             legal_hold=bool(previous.get('legal_hold', False)),
             applied=previous.get('apply_outcome') == 'applied',
+            scan_partial=pin_pending,
         )
         storage = run_owner_storage_maintenance_slice(
             home, previous, retention_stub, now=current,
@@ -1585,7 +1696,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                            continuation_pending=continuation)
 
     auxiliary = {}
-    applied = previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
+    applied = not pin_pending and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
     # S2-2：本地事件按"本库自证"闸门续作；派生记录仍只认全局保留结论。
     own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
                                 legal_hold=bool(previous.get('legal_hold', False)))
@@ -1606,12 +1717,14 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         canonical = read_json_object_report(state_path, context='owner_maintenance.fence').payload
         require_maintenance_fence(canonical, expected)
         payload = {**previous, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1,
-                   'schema_version': 'owner-maintenance.v1', 'maintenance_partial': continuation,
+                   'schema_version': 'owner-maintenance.v1', 'maintenance_partial': continuation or pin_pending,
                    'storage_maintenance': storage, **auxiliary}
+        if pressure_due:
+            payload['maintenance_independent_attempt_at'] = current
         # 锁争用和实际不可读沿原停滞节拍；可续构建不因游标静止而误判停滞。
         pin_receipts = [state.get('lane_reports', {}).get('subagents', {})
                         for state in (storage, previous.get('storage_maintenance', {}))]
-        if any(row.get('deferred_reason') == 'pins_incomplete'
+        if pin_pending or any(row.get('deferred_reason') == 'pins_incomplete'
                and (row.get('errors') or row.get('skipped', {}).get('pin_lock_busy'))
                for row in pin_receipts):
             _record_partial_progress(None, payload, previous, current)

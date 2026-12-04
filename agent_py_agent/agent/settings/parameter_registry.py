@@ -88,7 +88,7 @@ _CATEGORIES = (
     (("business_",), "业务空间"),
     (("prompt_runtime_",), "运行时快照"),
     (("assistant_",), "沟通与展示"),
-    (("cold_segment_",), "存储维护"),
+    (("cold_segment_", "owner_maintenance_pin_"), "存储维护"),
     (("max_tokens", "model_", "temperature", "top_p", "request_timeout", "stream_", "reasoning_", "anthropic_", "embedding_"),
      "模型请求"),
     (("memory_", "compact_", "user_profile_dream_"), "记忆与压缩"),

@@ -2025,6 +2025,11 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # owner retention 扫描控制器每拍只处理一个有界页，不创建 Agent、不调用 LLM。
     # 每个 owner 的 retention.json 另有日级执行节流；0 关闭网关自动扫描。
     owner_maintenance_scan_interval_seconds: int = field(default=60, metadata={"deployment": True})
+    owner_maintenance_pin_stall_retry_count: int = field(
+        default=3,
+        kw_only=True,
+        metadata={"bounds": (1, None), "unit": "片", "deployment": True, "model_read_only": True},
+    )
     # 常开定时器以外的磁盘发现兜底；默认保持原120秒节奏。
     background_owner_wake_rescan_seconds: int = field(
         default=120,

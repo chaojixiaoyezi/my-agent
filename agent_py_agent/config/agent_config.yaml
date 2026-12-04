@@ -713,6 +713,8 @@ input_image_max_pixels: 40000000
 # 该控制器只读结构化状态并执行清理，不创建 Agent、不调用 LLM。
 # 同时作为常开定时器的一致性兜底扫描与墙钟重采样间隔。
 owner_maintenance_scan_interval_seconds: 60
+# 引用核验连续停滞达到本片数后，等到该 owner 的下一正常维护周期再核验。按部署配置加载。
+owner_maintenance_pin_stall_retry_count: 3
 # 磁盘级 owner 唤醒发现整轮扫完后的休眠间隔（秒），30~86400，默认 120 与原行为一致。定时器提示常开，到期唤醒不靠这轮扫描，可调大（Cell 模板为 1800），扫描只做一致性兜底。改动需重启 Gateway。
 background_owner_wake_rescan_seconds: 120
 # CLI/TUI 等待 Gateway 就绪的最长秒数。TUI 会先显示连接状态再后台探测；默认 3 秒，
