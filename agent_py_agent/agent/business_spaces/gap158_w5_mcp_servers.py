@@ -205,10 +205,14 @@ def _facts(registry):
 
 def _tool_rows(registry, name):
     """只选该服务的已发布代理，名称和 effect 均来自原规格而非服务自报权限。"""
+    from ..tooling.registry import _MCP_SHARE_LOCK
+
     result = []
     owner = getattr(registry, '_mcp_catalog_owner', registry)
-    clients = {id(client) for client in _ordinary_clients(registry)}
-    for tool in tuple(owner.tools.values()):
+    with getattr(owner, '_tool_catalog_lock', _MCP_SHARE_LOCK):
+        clients = {id(client) for client in _ordinary_clients(registry)}
+        catalog = owner.tools.copy()
+    for tool in catalog.values():
         if (isinstance(tool, MCPProxyTool) and not isinstance(tool.client, PluginMCPClient)
                 and id(tool.client) in clients and tool.client.config.name == name):
             result.append({'name': tool.remote_tool, 'model_name': tool.model_spec.name,

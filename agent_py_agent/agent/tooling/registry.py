@@ -920,6 +920,8 @@ class ToolRegistry:
         self.owner_scope_root = params.owner_scope_root
         self.owner_type = str(params.owner_type or "main_agent").strip() or "main_agent"
         self._tool_catalog_lock = threading.RLock()
+        self._catalog_configuration_lock = threading.Lock()
+        self._plugin_projection_lock = threading.Lock()
         self.tools: dict[str, BaseTool] = {}
         self._live_tool_gates: dict[str, str] = {}
         self._live_tool_gate_readers: dict[str, Callable] = {}
@@ -1080,6 +1082,7 @@ class ToolRegistry:
     #   不传时按注册表自己的墙。它只决定工具说明按哪种读取范围渲染，不改变 schema_hash、snapshot_hash 或任何授权。
     #   同时复制创建时类别/默认折叠策略，self_map不从后续可变注册表重建展示事实。
     #   surface 缺省按宿主为本 run 绑定的接入面解析；接入面只隐藏 MCP 服务工具或让已授权工具首轮直出，不授予权限。
+    #   管理面可关闭 MCP 等待，只读取已发布的目录。
     # 函数用途: 固定一次 Agent run 可见、可搜、可调用及展示的工具事实，供全部工具表面复用。
     def runtime_snapshot(
         self,
@@ -1089,8 +1092,12 @@ class ToolRegistry:
         owner_scope_root: str | None = None,
         surface: str | None = None,
         mcp_deadline: float | None = None,
+        wait_for_mcp: bool = True,
     ) -> ToolRuntimeSnapshot:
-        _await_registry_mcp_dependencies(self, allowed_tools, mcp_deadline, run_id, surface)
+        if wait_for_mcp:
+            _await_registry_mcp_dependencies(self, allowed_tools, mcp_deadline, run_id, surface)
+        else:
+            _project_shared_mcp_tools(self)
         return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root, surface)
 
     # LLM: Lifecycle lock fences final close/reopen; do not hold prepare while stopping, since stop must interrupt blocked discovery.
@@ -1413,7 +1420,8 @@ def _ensure_registry_lifecycle_fields(registry: ToolRegistry) -> None:
             "_mcp_connected_state": [bool(getattr(registry, "_mcp_clients", ()))],
             "_mcp_servers_state": [None],
             "_mcp_connecting": {}, "_mcp_cleaning": set(), "_shared_mcp_catalog_generation": -1,
-            "_tool_catalog_lock": threading.RLock(),
+            "_tool_catalog_lock": threading.RLock(), "_plugin_projection_lock": threading.Lock(),
+            "_catalog_configuration_lock": threading.Lock(),
         }
         for name, value in defaults.items():
             registry.__dict__.setdefault(name, value)
@@ -1442,6 +1450,7 @@ def _registry_with_access_policy(registry, access_mode, path_access_mode, owner_
         view.path_access_mode = path_access_mode
         view.owner_scope_root = owner_scope_root
         view._tool_catalog_lock = threading.RLock()
+        view._plugin_projection_lock = threading.Lock()
         view.tools = {}
         view._live_tool_gates = {}
         view._live_tool_gate_readers = {}
@@ -1478,23 +1487,23 @@ def _share_registry_mcp_state(registry, source):
                 return False
             if registry._mcp_config_fingerprint() != source._mcp_config_fingerprint():
                 return False
-            registry._mcp_servers_state = source._mcp_servers_state
-            registry._mcp_prepare_lock = source._mcp_prepare_lock
-            registry._mcp_lifecycle_lock = source._mcp_lifecycle_lock
-            registry._mcp_closed = source._mcp_closed
-            registry._mcp_clients = source._mcp_clients
-            registry._mcp_connected_state = source._mcp_connected_state
-            registry._mcp_retry_state = source._mcp_retry_state
-            registry._mcp_connecting = source._mcp_connecting
-            registry._mcp_cleaning = source._mcp_cleaning
-            registry._mcp_catalog_owner = source._mcp_catalog_owner
-            registry._mcp_borrow_count = source._mcp_borrow_count
-            registry._mcp_borrowed = True
-            registry._mcp_borrow_released = False
+            with registry._tool_catalog_lock:
+                registry._mcp_servers_state = source._mcp_servers_state
+                registry._mcp_prepare_lock = source._mcp_prepare_lock
+                registry._mcp_lifecycle_lock = source._mcp_lifecycle_lock
+                registry._mcp_closed = source._mcp_closed
+                registry._mcp_clients = source._mcp_clients
+                registry._mcp_connected_state = source._mcp_connected_state
+                registry._mcp_retry_state = source._mcp_retry_state
+                registry._mcp_connecting = source._mcp_connecting
+                registry._mcp_cleaning = source._mcp_cleaning
+                registry._mcp_catalog_owner = source._mcp_catalog_owner
+                registry._mcp_borrow_count = source._mcp_borrow_count
+                registry._mcp_borrowed = True
+                registry._mcp_borrow_released = False
             _register_registry_borrow(registry)
-            if registry._mcp_connected_state[0]:
-                _project_shared_mcp_tools(registry)
-            return True
+    _project_shared_mcp_tools(registry)
+    return True
 
 
 def _name_allowed_in_grants(
@@ -1914,14 +1923,16 @@ def _close_registry_mcp_lifecycle(registry):
         owner = registry._mcp_catalog_owner
         if registry.owns_mcp_lifecycle():
             registry._mcp_deferred_close_requested = True
-        facade_clients = tuple(registry._mcp_clients)
+        with owner._tool_catalog_lock:
+            facade_clients = tuple(registry._mcp_clients)
         views = () if registry._mcp_is_permission_view else tuple(registry._mcp_permission_views)
         facades = tuple(view for view in views if not view._mcp_borrow_released)
         if registry._mcp_borrowed:
             facades = (*facades, registry)
         # 先撤销所有门面，再归还租约。最后一份归还可能需要打断正在运行的发现。
         for facade in facades:
-            facade._mcp_borrow_released = True
+            with facade._tool_catalog_lock:
+                facade._mcp_borrow_released = True
             if facade._mcp_borrow_finalizer is not None:
                 facade._mcp_borrow_finalizer.detach()
             facade._mcp_permission_views.discard(facade)
@@ -1941,9 +1952,10 @@ def _close_registry_mcp_lifecycle(registry):
         with registry._mcp_prepare_lock:
             clients = (*facade_clients, *owner._mcp_clients)
             for facade in facades:
-                _unregister_registry_mcp_proxies(facade, clients)
-                facade._mcp_clients = []
-                facade._mcp_connected_state = [False]
+                with facade._tool_catalog_lock:
+                    _unregister_registry_mcp_proxies(facade, clients)
+                    facade._mcp_clients = []
+                    facade._mcp_connected_state = [False]
 
 
 # LLM: Only the owner reopens, serialized with close/discovery; empty-pool proxies cannot collide with the next generation.
@@ -1952,7 +1964,7 @@ def _reopen_registry_mcp_lifecycle(registry):
     _ensure_registry_lifecycle_fields(registry)
     if not registry.owns_mcp_lifecycle():
         return
-    with registry._mcp_lifecycle_lock, registry._mcp_prepare_lock:
+    with registry._mcp_lifecycle_lock, registry._mcp_prepare_lock, registry._tool_catalog_lock:
         registry._mcp_deferred_close_requested = False
         registry._mcp_closed.clear()
         if not registry._mcp_clients:
@@ -2034,7 +2046,9 @@ def _initialize_registry_mcp(registry: ToolRegistry) -> bool:
     if not owner._mcp_clients:
         _unregister_registry_mcp_proxies(owner)
     servers = _current_registry_mcp_servers(owner)
-    owner._mcp_clients.extend(_connect_mcp_servers(owner, servers))
+    clients = _connect_mcp_servers(owner, servers)
+    with owner._tool_catalog_lock:
+        owner._mcp_clients.extend(clients)
     owner._mcp_servers_state[0] = servers
     owner._mcp_connected_state[0] = True
     return True
@@ -2058,8 +2072,7 @@ def _ensure_registry_mcp_connected(registry: ToolRegistry) -> bool:
     _run_registry_connections(registry, claims, asynchronous=False)
     for event in pending:
         event.wait()
-    with registry._mcp_prepare_lock:
-        _project_shared_mcp_tools(registry)
+    _project_shared_mcp_tools(registry)
     return initialized
 
 
@@ -2131,14 +2144,13 @@ def _prepare_registry_clients_for_run(registry: ToolRegistry, *, wait_for_mcp: b
             reconnect_clients.extend(declared_clients)
         claims = _claim_registry_connections(registry, reconnect_clients)
         pending = tuple(registry._mcp_connecting.values()) if wait_for_mcp else ()
-        _project_registry_run_tools(registry, plugin_owner)
 
+    _project_registry_run_tools(registry, plugin_owner)
     _run_registry_connections(registry, claims, asynchronous=not wait_for_mcp)
     for event in pending:
         event.wait()
     if pending:
-        with registry._mcp_prepare_lock:
-            _project_registry_run_tools(registry, plugin_owner)
+        _project_registry_run_tools(registry, plugin_owner)
     if worker_lazy:
         idle_clients.extend(declared_clients)
     now = time.monotonic()
@@ -2160,15 +2172,27 @@ def _project_registry_run_tools(registry, plugin_owner) -> None:
     if registry._mcp_closed.is_set() or registry._mcp_borrow_released:
         return
     _project_shared_mcp_tools(registry)
-    if plugin_owner is not None:
-        from ..plugin_runtime import PluginProxyTool
-        from .plugin_registration import project_plugin_tools
+    if plugin_owner is None:
+        return
+    from ..plugin_runtime import PluginProxyTool
+    from .plugin_registration import project_plugin_tools
 
+    owner = registry._mcp_catalog_owner
+    # 插件投影会读取激活状态，串行装配但只在复制和提交时持目录锁。
+    with registry._plugin_projection_lock:
         staged = _catalog_projection(registry)
+        with owner._tool_catalog_lock:
+            staged._mcp_clients = tuple(owner._mcp_clients)
         project_plugin_tools(staged)
-        _replace_tool_catalog_shard(registry, lambda tool: isinstance(tool, PluginProxyTool),
-                                    {name: tool for name, tool in staged.tools.items()
-                                     if isinstance(tool, PluginProxyTool)})
+        replacements = {name: tool for name, tool in staged.tools.items() if isinstance(tool, PluginProxyTool)}
+        with owner._tool_catalog_lock, registry._tool_catalog_lock:
+            if owner._mcp_closed.is_set() or registry._mcp_borrow_released:
+                return
+            _replace_tool_catalog_shard(
+                registry, lambda tool: isinstance(tool, PluginProxyTool),
+                {name: tool for name, tool in replacements.items()
+                 if not getattr(tool.client, "_registry_policy_retiring", False)},
+            )
 
 
 # LLM: 回调只生成配置；旧装配可省略新增可选参数；关闭工具时本轮不能连接普通 MCP，不把旧配置作为错误兜底。
@@ -2221,7 +2245,7 @@ def _synchronize_registry_mcp_servers(registry: ToolRegistry) -> None:
             receipt = client.stop()
             if not getattr(receipt, "confirmed", False):
                 raise RuntimeError("MCP configuration transition cleanup unconfirmed")
-            with owner._mcp_prepare_lock:
+            with owner._mcp_prepare_lock, owner._tool_catalog_lock:
                 if client in owner._mcp_clients:
                     owner._mcp_clients.remove(client)
     finally:
@@ -2234,9 +2258,11 @@ def _synchronize_registry_mcp_servers(registry: ToolRegistry) -> None:
         ordinary = [client for client in owner._mcp_clients if not isinstance(client, PluginMCPClient)]
         present = {client.config.name for client in ordinary}
         previous = owner._mcp_servers_state[0] or {}
-        owner._mcp_clients.extend(_connect_mcp_servers(owner, {
+        clients = _connect_mcp_servers(owner, {
             name: config for name, config in desired.items() if name not in present
-        }))
+        })
+        with owner._tool_catalog_lock:
+            owner._mcp_clients.extend(clients)
         # 尚在清理的服务保留已装配声明；配置回退也必须确认清理后才能重建。
         owner._mcp_servers_state[0] = {
             **desired, **{client.config.name: previous[client.config.name]
@@ -2254,19 +2280,20 @@ def _project_shared_mcp_tools(registry: ToolRegistry) -> None:
     def ordinary(tool):
         return isinstance(tool, MCPProxyTool) and not isinstance(tool.client, PluginMCPClient)
 
-    with owner._tool_catalog_lock:
+    with owner._tool_catalog_lock, registry._tool_catalog_lock:
         generation = getattr(owner, "_tool_registry_generation", 0)
-        if registry._shared_mcp_catalog_generation == generation:
+        if (registry._shared_mcp_catalog_generation >= generation or registry._mcp_borrow_released
+                or owner._mcp_closed.is_set()):
             return
-        shared = {name: tool for name, tool in owner.tools.copy().items() if ordinary(tool)}
-    _replace_tool_catalog_shard(registry, ordinary, shared)
-    registry._shared_mcp_catalog_generation = generation
+        shared = {name: tool for name, tool in owner.tools.items() if ordinary(tool)}
+        _replace_tool_catalog_shard(registry, ordinary, shared)
+        registry._shared_mcp_catalog_generation = generation
 
 
 def _revoke_registry_connection(owner, client) -> None:
     """调用方同时持准备锁和目录锁，使撤销与目录提交互斥。"""
     client._registry_policy_retiring = True
-    event = owner._mcp_connecting.pop(id(client), None)
+    event = getattr(owner, "_mcp_connecting", {}).pop(id(client), None)
     if event is not None:
         event.set()
     owner._mcp_retry_state.pop(id(client), None)
@@ -2289,7 +2316,8 @@ def _claim_registry_connections(registry, clients) -> list[tuple[Any, threading.
             continue
         attempts, retry_at = owner._mcp_retry_state.get(identity, (0, 0.0))
         if now >= retry_at:
-            event = owner._mcp_connecting[identity] = threading.Event()
+            with owner._tool_catalog_lock:
+                event = owner._mcp_connecting[identity] = threading.Event()
             claims.append((client, event, attempts, declared))
     return claims
 
@@ -2311,7 +2339,7 @@ def _run_registry_connections(registry, claims, *, asynchronous: bool) -> None:
 
 def _finish_registry_connection(owner, client, event, retry) -> None:
     identity = id(client)
-    with owner._mcp_prepare_lock:
+    with owner._mcp_prepare_lock, owner._tool_catalog_lock:
         if owner._mcp_connecting.get(identity) is event:
             owner._mcp_connecting.pop(identity)
             if retry is None:
@@ -2334,10 +2362,9 @@ def _reconnect_registry_client(registry, client, event, attempts, declared) -> N
         if declared:
             client.ensure_started()
             if isinstance(client, PluginMCPClient):
-                with owner._mcp_prepare_lock:
-                    _project_registry_run_tools(owner, getattr(owner, "_plugin_owner", None))
-                    if registry is not owner:
-                        _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
+                _project_registry_run_tools(owner, getattr(owner, "_plugin_owner", None))
+                if registry is not owner:
+                    _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
             return
         # 首次启动与恢复都使用被认领的客户端对象。
         transport = client.reconnect()
@@ -2346,10 +2373,9 @@ def _reconnect_registry_client(registry, client, event, attempts, declared) -> N
 
             if not event.is_set():
                 refresh_plugin_client(registry, client, transport)
-                with owner._mcp_prepare_lock:
-                    _project_registry_run_tools(owner, getattr(owner, "_plugin_owner", None))
-                    if registry is not owner:
-                        _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
+                _project_registry_run_tools(owner, getattr(owner, "_plugin_owner", None))
+                if registry is not owner:
+                    _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
         else:
             refresh_registered_mcp_client(
                 owner, client, transport=transport,
@@ -2379,58 +2405,64 @@ def _reconnect_registry_client(registry, client, event, attempts, declared) -> N
 
 
 def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, surface) -> None:
-    allowed = allowed_tool_set(allowed_tools)
-    owner = getattr(registry, "_mcp_catalog_owner", registry)
-    if not getattr(registry, "_mcp_connecting", None):
-        if owner is not registry and registry._shared_mcp_catalog_generation != getattr(owner, "_tool_registry_generation", 0):
-            with owner._mcp_prepare_lock:
-                _project_shared_mcp_tools(registry)
+    # 门面只允许采纳一次。若采纳发生在取锁前，用新 owner 的目录锁重新读取。
+    while True:
+        owner = registry._mcp_catalog_owner
+        with owner._tool_catalog_lock, registry._tool_catalog_lock:
+            if registry._mcp_catalog_owner is not owner:
+                continue
+            if registry._mcp_borrow_released or owner._mcp_closed.is_set():
+                return
+            connecting = owner._mcp_connecting.copy()
+            if connecting:
+                clients = tuple(owner._mcp_clients)
+                tools = owner.tools.copy()
+            break
+    if not connecting:
+        _project_shared_mcp_tools(registry)
         return
+
     from ..common.cancellation import cancellation_requested
     from .mcp_registration import mcp_tool_name
     from .mcp_surface import resolve_run_tool_surface, surface_policy_for, validated_surface
 
+    allowed = allowed_tool_set(allowed_tools)
     surface = resolve_run_tool_surface(run_id) if surface is None else (validated_surface(surface) if surface else "")
     if allowed is not None:
         allowed = allowed - registry.current_disabled_tool_names()
     start = time.monotonic()
-    with owner._mcp_prepare_lock, owner._tool_catalog_lock:
-        if registry._mcp_borrow_released or owner._mcp_closed.is_set():
-            return
-        pending = []
-        for client in owner._mcp_clients:
-            event = owner._mcp_connecting.get(id(client))
-            config = getattr(client, "config", None)
-            if event is None or config is None:
-                continue
-            visible, eager = surface_policy_for(config, surface)
-            if not visible:
-                continue
-            declared_tools = getattr(client, "pack_tools", ()) or getattr(client, "tools", ())
-            declared_names = {spec.name for tool in declared_tools
-                              if isinstance(spec := getattr(tool, "model_spec", None), ToolModelSpec)}
-            prefix = mcp_tool_name(config.name, "x")[:-1]
-            exact = any(
-                name in declared_names if declared_names else (
-                    name.startswith(prefix) and (
-                        name not in owner.tools or getattr(owner.tools[name], "client", None) is client
-                    )
-                ) for name in (allowed or ())
-            )
-            if exact or (allowed is None and eager):
-                pending.append((event, deadline if deadline is not None else start + config.connect_timeout))
+    pending = []
+    for client in clients:
+        event = connecting.get(id(client))
+        config = getattr(client, "config", None)
+        if event is None or config is None:
+            continue
+        visible, eager = surface_policy_for(config, surface)
+        if not visible:
+            continue
+        declared_tools = getattr(client, "pack_tools", ()) or getattr(client, "tools", ())
+        declared_names = {spec.name for tool in declared_tools
+                          if isinstance(spec := getattr(tool, "model_spec", None), ToolModelSpec)}
+        prefix = mcp_tool_name(config.name, "x")[:-1]
+        exact = any(
+            name in declared_names if declared_names else (
+                name.startswith(prefix) and (
+                    name not in tools or getattr(tools[name], "client", None) is client
+                )
+            ) for name in (allowed or ())
+        )
+        if exact or (allowed is None and eager):
+            pending.append((event, deadline if deadline is not None else start + config.connect_timeout))
     for event, expires_at in pending:
         while not event.is_set() and not cancellation_requested():
             remaining = expires_at - time.monotonic()
             if remaining <= 0:
                 break
             event.wait(min(remaining, 0.05))
-    if pending or owner is not registry:
-        with owner._mcp_prepare_lock:
-            if pending:
-                _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
-            else:
-                _project_shared_mcp_tools(registry)
+    if pending:
+        _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
+    else:
+        _project_shared_mcp_tools(registry)
 
 
 # LLM: 自适应折叠不覆盖显式工具表；没有search动作或搜索类别被收起时放弃折叠，不能依赖catalog找回Schema。

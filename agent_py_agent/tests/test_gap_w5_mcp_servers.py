@@ -392,7 +392,8 @@ def test_refresh_serializes_on_shared_catalog_owner(calls, monkeypatch):
     make, _, host = calls
     for name in ('one', 'two'):
         mcp.create(make('mcp_servers.create', {'name': name, 'entry': _entry()}))
-    owner = SimpleNamespace(tools={'one': 'old', 'two': 'old'}, _mcp_clients=[_client('one'), _client('two')])
+    owner = SimpleNamespace(tools={'one': 'old', 'two': 'old'}, _mcp_clients=[_client('one'), _client('two')],
+                            _tool_catalog_lock=threading.RLock(), _mcp_closed=threading.Event())
     first_entered, release_first, second_waiting = threading.Event(), threading.Event(), threading.Event()
     lock = threading.Lock()
 
@@ -407,6 +408,9 @@ def test_refresh_serializes_on_shared_catalog_owner(calls, monkeypatch):
     owner._mcp_prepare_lock = ObservedLock()
     host.tools._mcp_catalog_owner = owner
     host.tools._mcp_clients = owner._mcp_clients
+    host.tools._tool_catalog_lock = threading.RLock()
+    host.tools._mcp_borrow_released = False
+    host.tools._shared_mcp_catalog_generation = -1
     entered, errors = [], []
 
     def refresh(registry, client, *, transport):

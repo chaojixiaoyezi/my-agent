@@ -48,12 +48,12 @@ class _Catalog:
         self.tools = {}
         self.catalog_categories = []
         self.catalog_deferred_categories = []
-        self._mcp_prepare_lock = threading.RLock()
+        self._catalog_configuration_lock = threading.Lock()
         for name, category in (("read_a", "files"), ("read_b", "files"), ("status", "system")):
             spec = ToolModelSpec(name, "目录工具", {"type": "object"}, hints=ToolModelHints(category=category))
             self.tools[name] = SimpleNamespace(model_spec=spec)
 
-    def runtime_snapshot(self):
+    def runtime_snapshot(self, *, wait_for_mcp=True):
         specs = tuple(tool.model_spec for tool in self.tools.values())
         return SimpleNamespace(catalog_specs=specs, available_tool_names=frozenset(self.tools))
 

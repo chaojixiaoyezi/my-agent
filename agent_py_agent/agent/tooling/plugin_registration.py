@@ -121,10 +121,18 @@ def _client_activation_released(owner, client, rows) -> bool:
 # 函数用途: 将当前 owner 的已启用程序插件同步到原 MCP 集合；纯内容能力包不创建连接，撤销只影响准确旧连接。
 def synchronize_plugin_clients(registry) -> None:
     from ..user_space.owner_resolver import OwnerIdentity
+    from .registry import (
+        _MCP_SHARE_LOCK,
+        _revoke_registry_connection,
+        _unregister_registry_mcp_proxies,
+    )
 
     owner = getattr(registry, "_plugin_owner", registry._construction_params.plugin_owner)
     if owner is None:
         return
+    # 调用方持准备锁，目录锁只保护共享连接状态的写入。
+    catalog_owner = getattr(registry, "_mcp_catalog_owner", registry)
+    catalog_lock = getattr(catalog_owner, "_tool_catalog_lock", _MCP_SHARE_LOCK)
     config = getattr(registry._construction_params, "live_config", None)
     enabled = getattr(registry, "plugins_enabled", bool(getattr(config, "enable_plugins", True) and getattr(config, "enable_tools", True)))
     sandbox = getattr(registry, "plugin_process_sandbox", getattr(registry._construction_params, "plugin_process_sandbox", True))
@@ -145,18 +153,17 @@ def synchronize_plugin_clients(registry) -> None:
         previous_sandbox = getattr(client, "_registry_process_sandbox", getattr(client, "_source_sandbox_spec", None) is not None)
         if (client.activation_ref.scope.activation_id not in active or previous_sandbox != sandbox
                 or getattr(client, "_registry_policy_retiring", False)):
-            from .registry import _unregister_registry_mcp_proxies
-
             # 先撤销代理；未确认旧树退出时，本轮不得恢复或替换旧客户端。
-            client._registry_policy_retiring = True
+            with catalog_lock:
+                _revoke_registry_connection(catalog_owner, client)
             _unregister_registry_mcp_proxies(registry, (client,))
-            registry._mcp_retry_state.pop(id(client), None)
             try:
                 receipt = client.stop()
                 released = (isinstance(receipt, ProcessSessionCleanup) and receipt.authority_missing
                             and _client_activation_released(owner, client, rows))
                 if receipt.confirmed or released:
-                    registry._mcp_clients.remove(client)
+                    with catalog_lock:
+                        registry._mcp_clients.remove(client)
                 else:
                     unsettled = True
             except Exception as exc:  # noqa: BLE001 保留原客户端供下轮继续核实清理
@@ -186,7 +193,8 @@ def synchronize_plugin_clients(registry) -> None:
                                      config=config)
             client._registry_process_sandbox = sandbox
             client.require_settled_previous_resources()
-            registry._mcp_clients.append(client)
+            with catalog_lock:
+                registry._mcp_clients.append(client)
             if registry._mcp_closed.is_set():
                 client.stop()
         except (OSError, ValueError, RuntimeError, MCPError) as exc:
@@ -201,8 +209,12 @@ def synchronize_plugin_clients(registry) -> None:
 # LLM: 完整目录验收与名称冲突先于任何内存发布，既有普通 MCP/核心工具不能被插件覆盖。
 # 函数用途: 经原连接发布门一次保存候选代理，失败交回原 MCP 退避与精确清理链。
 def refresh_plugin_client(registry, client: PluginMCPClient, transport) -> None:
+    from .registry import _MCP_SHARE_LOCK
+
     tools = client.discover_tools(transport)
-    occupied = {name for name, tool in registry.tools.items() if not isinstance(tool, PluginProxyTool)}
+    with getattr(registry, "_tool_catalog_lock", _MCP_SHARE_LOCK):
+        catalog = registry.tools.copy()
+    occupied = {name for name, tool in catalog.items() if not isinstance(tool, PluginProxyTool)}
     for other in registry._mcp_clients:
         if isinstance(other, PluginMCPClient) and other is not client:
             other_tools = other.pack_tools if getattr(other, "lazy", False) else other.validated_tools
