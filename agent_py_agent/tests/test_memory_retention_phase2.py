@@ -457,11 +457,11 @@ def test_unreadable_task_discovery_is_incomplete(tmp_path, monkeypatch, level):
 
     original_members = scan._PinProjection._directory_members
 
-    def denied_members(self, path, stamp):
+    def denied_members(self, path, stamp, **kwargs):
         if level == "date" and path == blocked:
             calls.append(path)
             raise PermissionError(13, "denied", str(path))
-        yield from original_members(self, path, stamp)
+        yield from original_members(self, path, stamp, **kwargs)
 
     monkeypatch.setattr(scan._PinProjection, "_directory_members", denied_members)
     monkeypatch.setattr(Path, "stat", denied_stat)
@@ -907,9 +907,9 @@ def test_pin_projection_watches_only_authoritative_task_state_under_work(tmp_pat
         discoveries.append(True)
         return original_scan(projection, policy)
 
-    def check_directory(projection, path, stamp):
+    def check_directory(projection, path, stamp, **kwargs):
         assert path != work, "workspace sidecars are not a reference inventory"
-        return original(projection, path, stamp)
+        return original(projection, path, stamp, **kwargs)
 
     monkeypatch.setattr(scan._PinProjection, "_directory_members", check_directory)
     monkeypatch.setattr(scan._PinProjection, "_scan", count_discovery)
@@ -947,3 +947,86 @@ def test_pin_projection_watches_only_authoritative_task_state_under_work(tmp_pat
     assert complete and pins.protects(target, [])
     assert projection.pacing(True)["stale_source"] == ""
     assert not discoveries
+
+
+def test_pin_pacing_keeps_first_hot_source_when_transient_unit_recovers(tmp_path):
+    home, _candidates, _service = runtime(tmp_path)
+    a = old_file(home.owner_tasks_dir / "2025-01-01/a/work/state.json", '{"status":"DONE","task_id":"a"}')
+    b = old_file(home.owner_tasks_dir / "2025-01-01/b/work/state.json", '{"status":"DONE","task_id":"b"}')
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete
+    projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    unit_a = projection.units[next(iter(projection.source_units[a]))]
+    unit_b = projection.units[next(iter(projection.source_units[b]))]
+    for _ in range(scan._PIN_UNIT_HOT_ATTEMPT_COUNT):
+        projection._fail_unit(unit_a, attempt=True, invalidation=a)
+    projection._fail_unit(unit_b, attempt=True, invalidation=b)
+    first = projection.pacing(True)
+    assert first["stale_source"] == a.relative_to(home.owner_home_dir).as_posix()
+    list(projection._read_unit(unit_b, lambda pins: projection._task_unit(pins, b.parent.parent, MemoryRetentionPolicy())))
+    assert projection.pacing(True)["stale_source"] == first["stale_source"]
+
+
+def test_pin_progress_records_bounded_inventory_and_first_settled_scope_only(tmp_path, monkeypatch):
+    home, _candidates, _service = runtime(tmp_path)
+    _complete_pins(home, (), [], now=NOW)
+    projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    inventory = home.owner_data_dir / "paged-pin-inventory"
+    for index in range(11):
+        old_file(inventory / f"{index:02d}.json")
+    stamp = projection._stamp(inventory)
+    monkeypatch.setattr(projection, "_directory_page_limit", lambda: 2)
+    before = projection.pacing(False)
+    observations = []
+    for name, _ in projection._directory_members(inventory, stamp, verifying=True):
+        if name is None:
+            observations.append(projection.pacing(False))
+    assert len(observations) >= 4
+    assert len({row["progress"] for row in observations}) >= 4
+    assert all(row["validated"] == before["validated"] for row in observations)
+    progress = projection.pacing(False)["progress"]
+    list(projection._directory_members(inventory, stamp, verifying=True))
+    assert projection.pacing(False)["progress"] == progress
+    projection._remember_scope(inventory, "settled")
+    assert projection.pacing(False)["progress"] == progress + 1
+    projection._remember_scope(inventory, "settled")
+    assert projection.pacing(False)["progress"] == progress + 1
+
+
+@pytest.mark.parametrize(("namespace", "relative", "category"), [
+    ("tasks", "tmp", "task_tmp"),
+    ("tasks", "work/blobs/tool_outputs", "tool_output"),
+    ("runs", "work/tmp", "run_scratch"),
+])
+@pytest.mark.parametrize("legal_hold", [False, True])
+def test_recent_terminal_workspace_scratch_keeps_primary_run_references(
+    tmp_path, monkeypatch, namespace, relative, category, legal_hold,
+):
+    from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
+
+    home, candidates, service = runtime(tmp_path)
+    target = home.owner_home_dir / namespace / "2025-01-01/workspace-key"
+    directory = target / relative
+    output = old_file(directory / "result.txt", "preserve")
+    old_file(target / "work/state.json", json.dumps({
+        "task_id": "task-key", "primary_run_id": "protected-run",
+        "status": "DONE", "updated_at": NOW.timestamp() - 90 * 86400,
+    }))
+    original = _complete_plan(service, now=NOW)
+    assert any(action.path == directory and action.category == category for action in original.actions)
+
+    old_file(home.owner_tasks_dir / "2026-10-01/active/work/state.json", json.dumps({
+        "task_id": "active", "status": "RUNNING", "updated_at": NOW.timestamp(),
+        "source_refs": [{"run_id": "protected-run"}],
+    }))
+    if legal_hold:
+        home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold=True).to_dict()))
+    _after_hot_quiet(monkeypatch)
+    assert all(action.path != directory for action in _complete_plan(service, now=NOW).actions)
+    report = execute_retention_plan(home=home, candidates=candidates, plan=original, now=NOW)
+    if not legal_hold:
+        assert next(action for action in report.actions if action.path == directory).status == "state_changed"
+    else:
+        refused = next(action for action in report.actions if action.path == directory)
+        assert refused.status == "not_started" and "RETENTION_POLICY_CHANGED" in refused.reason
+    assert output.read_text() == "preserve"

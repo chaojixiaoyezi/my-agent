@@ -223,7 +223,7 @@ def test_parked_pins_do_not_reenter_on_independent_work(pin_home, pin_reports, m
 
 
 @pytest.mark.parametrize("node_status", ["complete", "partial", "cleanup"])
-def test_candidate_checkpoint_only_blocks_pin_parking_when_unresolved(pin_home, pin_reports, node_status):
+def test_candidate_checkpoint_never_reopens_pin_but_unresolved_remains_due(pin_home, pin_reports, node_status):
     observations, _ = pin_reports
     observations.extend({
         **_pin_cursor(token=f"build-{turn}", attempt=turn),
@@ -233,7 +233,8 @@ def test_candidate_checkpoint_only_blocks_pin_parking_when_unresolved(pin_home, 
     maintenance.run_owner_retention_if_due(pin_home, now=T0, include_global_indexes=False, config=config)
     maintenance.run_owner_retention_if_due(pin_home, now=T0 + 1, include_global_indexes=False, config=config)
     marker = json.loads((pin_home.owner_data_dir / "maintenance.json").read_text())
-    assert marker["retention_pin_pacing"]["pin_only"] is (node_status == "complete")
+    assert marker["retention_pin_pacing"]["pin_only"] is True
+    assert marker["retention_pin_pacing"]["candidate_pending"] is (node_status != "complete")
     assert _due(pin_home, T0 + 1 + REDUE) is (node_status != "complete")
 
 
@@ -255,3 +256,48 @@ def test_policy_change_cancels_held_pin_before_carrying_quota_work(pin_home, pin
     assert marker["legal_hold"] is True and not marker["retention_scan_partial"]
     assert "retention_pin_pacing" not in marker
     assert deletion_gates == [False, False, False]
+
+
+
+def test_validated_watermark_includes_discovery_progress_with_only_one_stale_source(pin_home, pin_reports):
+    observations, _ = pin_reports
+    for step in range(5):
+        cursor = _pin_cursor(attempt=step)
+        cursor["pins:projection"]["pacing"]["progress"] = 10 + step
+        observations.append(cursor)
+    for step in range(5):
+        result, marker = _run(pin_home, T0 + step)
+        assert result.ran and marker["retention_pin_pacing"]["retries"] == 0
+        assert _due(pin_home, T0 + step + 1)
+
+
+def test_parked_pin_lets_candidate_pages_advance_durable_cursor(pin_home, pin_reports, monkeypatch):
+    from agent_py_agent.agent.memory_store import retention, retention_scan_budget
+
+    observations, _ = pin_reports
+    candidate_key = "candidate:immutable_nodes"
+    cursor = {**_pin_cursor(), candidate_key: {"status": "partial", "migrated": 17_355, "removed": 0}}
+    observations.extend([cursor, cursor])
+    pages = []
+
+    def advance_candidate(home, *, now, config, scan_cursor):
+        page = len(pages) + 1
+        pages.append(scan_cursor)
+        return ({**scan_cursor, candidate_key: {
+            "status": "partial" if page < 2 else "complete", "migrated": 17_355 + page, "removed": 0,
+        }}, page < 2, ())
+
+    monkeypatch.setattr(retention, "advance_candidate_node_maintenance", advance_candidate)
+    retention_scan_budget.save_scan_cursor(pin_home, cursor)
+    config = SimpleNamespace(owner_maintenance_pin_stall_retry_count=1)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0, include_global_indexes=False, config=config)
+    maintenance.run_owner_retention_if_due(pin_home, now=T0 + 1, include_global_indexes=False, config=config)
+    for turn in range(2):
+        result, marker = _run(pin_home, T0 + 2 + turn)
+        assert result.carried and marker["retention_scan_partial"]
+        assert marker["retention_pin_pacing"]["parked"]
+    assert not observations and len(pages) == 2
+    saved = retention_scan_budget.load_scan_cursor(pin_home)
+    assert saved[candidate_key] == {"status": "complete", "migrated": 17357, "removed": 0}
+    assert saved["pins:projection"] == cursor["pins:projection"]
+    assert not marker["retention_pin_pacing"]["candidate_pending"]

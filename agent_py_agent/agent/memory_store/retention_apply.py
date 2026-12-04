@@ -413,7 +413,7 @@ def _apply_action(
                      if action.category in {"conversation", "completed_task", "tool_output", "subagent_scratch"} else
                      False if action.category == "trash"
                      else pins.protects(action.path, pin_errors))
-        if protected or (action.category == "completed_task"
+        if protected or (action.category in {"completed_task", "tool_output"}
                          and not _authority_still_eligible(action, completed_task_pinned_ids=pins.ids)):
             return replace(action, status="state_changed")
     if action.operation == "delete_file":

@@ -5,7 +5,10 @@ from __future__ import annotations
 # LLM: 所有 plan/apply 调用必须进入 MemoryRetentionService；旧 home-retention 只能作为同服务 CLI alias。
 # 模块用途: 唯一typed保留服务；默认锁内原路径，可选callback仅逐写短门，长扫描仍门外。
 
+import hashlib
 import inspect
+import json
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
@@ -26,9 +29,11 @@ from .retention_models import (
 )
 from .retention_scan import (
     _CANDIDATE_NODES_CURSOR_KEY,
+    _load_policy,
     advance_candidate_node_maintenance,
     build_retention_plan,
     file_fingerprint,
+    valid_fingerprint,
 )
 from .retention_scan_budget import RetentionScanBudget
 
@@ -140,7 +145,7 @@ class MemoryRetentionService:
         current = _normalize_now(now)
         from . import retention_scan_budget as budgets
 
-        lock_anchor = Path(self.home.owner_trash_dir) / ".memory-retention-v2"
+        lock_anchor = _retention_lock_anchor(self.home)
         if commit_transition is not None:
             from .retention_transition import RetentionPolicyChangedError, apply_with_transition
 
@@ -257,6 +262,45 @@ def apply_owner_retention(
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
     service = MemoryRetentionService(home_paths=home, candidates=candidates, config=config)
     return service.apply(now=now, scan_budget=scan_budget)
+
+
+def _retention_lock_anchor(home):
+    return Path(home.owner_trash_dir) / ".memory-retention-v2"
+
+
+def continue_candidate_node_retention(home, *, now, config, policy_fingerprint) -> dict:
+    """使用原留存锁及候选权威续点推进一片，挂起的引用投影不参与。"""
+    from .retention_scan_budget import load_scan_cursor, save_scan_cursor
+
+    policy_path = Path(home.owner_retention_json)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(locked_json_path(_retention_lock_anchor(home), blocking=False))
+        except BlockingIOError:
+            return {"pending": True, "deferred_reason": "retention_lock_busy"}
+        policy, error = _load_policy(policy_path)
+        if (error is not None or policy is None or policy.legal_hold or not policy.maintenance_enabled
+                or not valid_fingerprint(policy_fingerprint) or file_fingerprint(policy_path) != policy_fingerprint):
+            return {"pending": True, "deferred_reason": "retention_policy_changed"}
+        cursor = load_scan_cursor(home)
+        pending = cursor.get(_CANDIDATE_NODES_CURSOR_KEY)
+        if not isinstance(pending, dict):
+            return {"pending": True, "deferred_reason": "candidate_cursor_unavailable"}
+        if pending.get("status") == "complete":
+            return {"pending": False}
+        if pending.get("status") not in ("partial", "cleanup"):
+            return {"pending": True, "deferred_reason": "candidate_cursor_unavailable"}
+        updated, partial, errors = advance_candidate_node_maintenance(
+            home, now=now, config=config, scan_cursor=cursor,
+        )
+        if updated != cursor:
+            save_scan_cursor(home, updated)
+        checkpoint = json.dumps(updated.get(_CANDIDATE_NODES_CURSOR_KEY), sort_keys=True, separators=(",", ":"))
+        return {
+            "pending": partial,
+            "progress": hashlib.sha256(checkpoint.encode("utf-8")).hexdigest(),
+            "errors": [error.error_code for error in errors],
+        }
 
 
 # LLM: naive datetime 仅供测试并按 UTC 解释，避免本地时区让保留 cutoff 漂移。

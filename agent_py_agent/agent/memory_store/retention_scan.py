@@ -884,7 +884,7 @@ def _collect_retention_actions(context: _RetentionScanContext) -> list[MemoryRet
     actions = list(task_actions)
     actions.extend(_task_tmp_actions(context, selected_task_roots, protection))
     actions.extend(_run_scratch_actions(context, selected_task_roots, protection))
-    actions.extend(_protected_runtime_actions(context, selected_task_roots))
+    actions.extend(_protected_runtime_actions(context, selected_task_roots, protection))
     # 保留原类别错误顺序：任务权威错误在前，统一来源错误只发表一次。
     context.errors.extend(pin_errors)
     if protection[1] and not _discovery_pending(context.scan_cursor):
@@ -1113,9 +1113,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.full_pages = False
         self.retired = []
         self.last_change = None
-        self.last_change_key = None
-        self.last_change_source = ""
         self.validated = 0
+        self.pacing_invalidations = OrderedDict()
+        self.pacing_settled = set()
+        self.pacing_directories = {}
+        self.pacing_members = 0
         self.hot_count = 0
         self.assembled = None
         # 本投影最近一次完整发布所属的执行批令牌；同批后续动作删除前只做stat提交扫即复用发布结果。
@@ -1163,6 +1165,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.candidate_actions.clear()
                     self.candidate_errors.clear()
                     self.post_scopes.clear()
+                    self.pacing_invalidations.clear()
+                    self.pacing_settled.clear()
+                    self.pacing_directories.clear()
                     self.removed_roots.clear()
                     self.directory_removals.clear()
                     self.directory_additions.clear()
@@ -1357,7 +1362,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             yield block
         self._remember(path, stamp, digest.digest())
         if verifying:
-            self.post_scopes[path] = scope
+            self._remember_scope(path, scope)
 
     def _read(self, path):
         chunks = []
@@ -1526,7 +1531,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         # 页先关闭原生目录FD再交出成员；partial快照只保留有界名字和原生续点。
         total = count = 0
         scope = "settled" if reference_pins._is_settled(stamp) else self.contents["pass_token"]
-        with closing(self._directory_members(path, stamp)) as members:
+        with closing(self._directory_members(path, stamp, verifying=verifying)) as members:
             for name, member in members:
                 if name is None:
                     yield None, False
@@ -1579,18 +1584,32 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         else:
             self._remember(path, stamp, (total, count))
         if verifying:
-            self.post_scopes[path] = scope or self.contents["pass_token"]
+            self._remember_scope(path, scope or self.contents["pass_token"])
+
+    def _remember_scope(self, path, scope):
+        self.post_scopes[path] = scope
+        if scope == "settled":
+            self.pacing_settled.add(path)
+
+    def _remember_directory_position(self, path, verifying, seen, *, complete=False):
+        key = (path, verifying)
+        previous, finished = self.pacing_directories.get(key, (0, False))
+        if not finished:
+            high_water = max(previous, seen)
+            self.pacing_directories[key] = (high_water, complete)
+            self.pacing_members += high_water - previous
 
     def _directory_page_limit(self):
         if self.full_pages:
             return RETENTION_SCAN_SLICE_ENTRIES
         return max(1, min(RETENTION_SCAN_SLICE_ENTRIES, self.budget.max_entries - self.budget.entries))
 
-    def _directory_members(self, path, stamp):
+    def _directory_members(self, path, stamp, *, verifying=False):
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
         if _native_directory_supported():
             cursor, complete = {}, False
+            seen = 0
             while not complete:
                 self._check_parents(path)
                 if self._stamp(path) != stamp:
@@ -1613,13 +1632,18 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         # 成员已被真实写者移走时本代失效；下一片重建，绝不当作空目录发布。
                         raise _PinReadChanged(11, "pin directory member disappeared", str(path / name)) from exc
                     yield name, member
+                # 便携后端的 last_scanned 包含丢失目录句柄后的重放，只有 visited 是已前进位置。
+                visited = cursor.get("visited")
+                seen = visited if type(visited) is int else seen + cursor["last_scanned"]
+                self._remember_directory_position(path, verifying, seen, complete=complete)
                 yield None, None  # 原生页即使只有非权威侧车也计量，不能在单片内无界扫空名。
             return
         # 非原生平台保留原枚举及nofollow成员语义；所有拥有者显式close，不依赖GC。
         with os.scandir(path) as members:
-            scanned = 0
+            scanned = seen = 0
             for member in members:
                 scanned += 1
+                seen += 1
                 related = (path not in self.inventory or path == Path(self.home.owner_workspace_dir) / "runtime/workspaces"
                            or self._pin_related(path / member.name))
                 if related and (path not in self.thread_directories or member.name.endswith(".json")):
@@ -1627,7 +1651,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 # 已交还的成员可能跨片，按当前预算决定何时为过滤掉的成员交还控制。
                 if scanned >= self._directory_page_limit():
                     scanned = 0
+                    self._remember_directory_position(path, verifying, seen)
                     yield None, None
+            self._remember_directory_position(path, verifying, seen, complete=True)
 
     def _walk(self, root, *, recursive=True):
         with closing(self._entries(root)) as stream:
@@ -1644,7 +1670,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 and path not in self.directory_additions):
             raise _PinReadChanged(11, "pin source generation changed", str(path))
         if path in self.task_state_parents:
-            self.post_scopes[path] = "settled"
+            self._remember_scope(path, "settled")
         elif stamp is not None:
             if stat.S_ISDIR(stamp[2]):
                 # 复列与单元列目录同一同步上限：整页取满，上限内整份复列只计末尾一个条目；超出上限的成员恢复逐个计量。
@@ -1800,9 +1826,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         unit.state = "hot" if unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
         self.retry_units.add(unit.key)
         self.last_change = unit.kind
-        self.last_change_key = unit.key
         path = invalidation or next(iter(paths or unit.primary), None)
-        self.last_change_source = self._pacing_source(path)
+        source = self._pacing_source(path)
+        if source:
+            self.pacing_invalidations[unit.key] = source
 
     def _pacing_source(self, path):
         owner = Path(self.home.owner_home_dir)
@@ -1816,11 +1843,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if restart_source is not None:
             source = self._pacing_source(restart_source)
         else:
-            unit = self.units.get(self.last_change_key)
-            source = self.last_change_source if unit is not None and unit.state in ("stale", "hot") else ""
+            source = next(iter(self.pacing_invalidations.values()), "")
         return {
             "generation": self.token,
             "validated": self.validated,
+            "progress": self.validated + len(self.pacing_settled) + self.pacing_members,
             "stale_source": source if unresolved else "",
             "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if source and unresolved else "",
         }
@@ -1838,6 +1865,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # 函数用途: 把来源已被确认删除的单元移出单元表。
     def _retire_unit(self, key):
         unit = self.units.pop(key, None)
+        self.pacing_invalidations.pop(key, None)
         if unit is None:
             return
         self._drop_sources(unit)
@@ -1877,6 +1905,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if unit.kind == "task":
                 self._fail_unit(unit, attempt=True, paths=(missing,))
                 return
+            self.pacing_invalidations.pop(unit.key, None)
             self._drop_sources(self.units.pop(unit.key))
             parent = self.units.get(("dir", missing.parent))
             if parent is not None:
@@ -1887,6 +1916,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         # 每个单元只有首次成功读取才前进统计，反复读取同一失效单元不会冒充新发现。
         if unit.read_now is None:
             self.validated += 1
+        self.pacing_invalidations.pop(unit.key, None)
         unit.pins, unit.extra, unit.state, unit.read_now = pins, extra, "read", self.now
 
     # LLM: 热单元只按元数据探测：全部监视路径静默满阈值才清零失败并回到正常重读；探测本身不改贡献。
@@ -2211,8 +2241,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 copy.paths.add(path)
                 self.source_units.setdefault(path, set()).add(key)
         self.last_change = seed.last_change
-        self.last_change_key = seed.last_change_key
-        self.last_change_source = seed.last_change_source
+        self.pacing_invalidations.update(
+            (key, source) for key, source in seed.pacing_invalidations.items()
+            if key in self.units and self.units[key].state in ("stale", "hot")
+        )
+        self.pacing_invalidations = {
+            key: source for key, source in seed.pacing_invalidations.items()
+            if key in self.units and self.units[key].state in ("stale", "hot")
+        }
         self.published = True
 
     def _formal(self, pins):
@@ -2647,6 +2683,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if state.state in ("read", "valid"):
             yield from self._unit_step(deps, lambda pins: self._curator_dependencies(pins, state_path, state.extra))
         for key in [key for key, unit in self.units.items() if not unit.seen]:
+            self.pacing_invalidations.pop(key, None)
             self._drop_sources(self.units.pop(key))
 
     def _dir_step(self, path):
@@ -2749,7 +2786,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if stamp is not None and not stat.S_ISDIR(stamp[2]):
             raise OSError(22, "unsafe task state parent", str(work))
         self._remember(work, stamp, None)
-        self.post_scopes[work] = "settled"
+        self._remember_scope(work, "settled")
         if stamp is None or self._stamp(path) is None:
             self._remember(path, None, None)
             yield 1
@@ -3105,6 +3142,7 @@ def _unregister_pin_build(owner, build):
 def _protected_runtime_actions(
     context: _RetentionScanContext,
     selected_task_roots: frozenset[Path],
+    protection,
 ) -> list[MemoryRetentionAction]:
     common = {
         "home": context.home,
@@ -3114,7 +3152,7 @@ def _protected_runtime_actions(
         "now": context.now,
         "errors": context.errors,
     }
-    actions = _tool_output_actions(**common)
+    actions = _tool_output_actions(**common, pinned_ids=protection[0].ids)
     actions.extend(_subagent_scratch_actions(**common))
     if context.pin_projection is not None:
         actions.extend(context.pin_projection.candidate_actions)
@@ -3891,10 +3929,12 @@ def _task_tmp_actions(context, excluded, protection):
                 or not task_scratch_unlocked(context.home, root.parent, context.held_task_ids, context.now)):
             continue
         try:
-            digest, members = scratch_inventory(root, cutoff)
             state_path = root.parent / "work/state.json"
             state = _read_state(state_path, context.errors, code="MEMORY_RETENTION_TASK_STATE_INVALID") if state_path.exists() else {}
-            if state is None or scratch_tree_pinned(pins, root, members, context.errors, task_root=root.parent, state=state):
+            if state is None or completed_task_run_pinned(state, pins.ids):
+                continue
+            digest, members = scratch_inventory(root, cutoff)
+            if scratch_tree_pinned(pins, root, members, context.errors, task_root=root.parent, state=state):
                 continue
         except OSError:
             continue
@@ -3922,7 +3962,8 @@ def _run_scratch_actions(context, excluded, protection):
         if _inside_any(root, excluded):
             continue
         row = _read_state(authority, context.errors, code="MEMORY_RETENTION_TASK_STATE_INVALID")
-        if row is None or row.get("task_id") in context.held_task_ids:
+        if (row is None or row.get("task_id") in context.held_task_ids
+                or completed_task_run_pinned(row, pins.ids)):
             continue
         status = str(row.get("status") or "").upper()
         terminal = ((status, _timestamp(row.get("updated_at"))) if status in TASK_TERMINAL_STATUSES
@@ -3955,6 +3996,7 @@ def scratch_tree_pinned(pins, root, members, errors, *, task_root, state):
     identities = {task_root.name, str(state.get("task_id") or ""), str(state.get("run_id") or "")}
     identities.discard("")
     return bool(identities.intersection(pins.ids) or pins.protects(root, errors)
+                or completed_task_run_pinned(state, pins.ids)
                 or any(pins.protects(root / relative, errors) for relative, _identity in members))
 
 
@@ -4057,6 +4099,7 @@ def _tool_output_actions(
     selected_task_roots: frozenset[Path],
     now: datetime,
     errors: list[MemoryRetentionError],
+    pinned_ids,
 ) -> list[MemoryRetentionAction]:
     if policy.tool_output_days_after_terminal <= 0:
         return []
@@ -4082,6 +4125,7 @@ def _tool_output_actions(
         if (
             not task_id
             or task_id in held_task_ids
+            or completed_task_run_pinned(state, pinned_ids)
             or status not in TASK_TERMINAL_STATUSES
             or updated is None
             or updated >= cutoff

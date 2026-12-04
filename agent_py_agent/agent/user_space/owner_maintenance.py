@@ -395,13 +395,13 @@ def _pin_pacing(cursor: object) -> dict | None:
     pacing = pin.get('pacing') if isinstance(pin, dict) else None
     if not isinstance(pacing, dict):
         return None
-    validated = pacing.get('validated')
+    validated = pacing.get('progress', pacing.get('validated'))
     if type(validated) is not int or validated < 0:
         return None
     if not all(isinstance(pacing.get(key), str) and pacing[key]
                for key in ('generation', 'stale_source', 'stale_code')):
         return None
-    return pacing
+    return {**pacing, 'validated': validated}
 
 
 def _record_pin_pacing(retention, payload, previous, config):
@@ -437,12 +437,14 @@ def _record_pin_pacing(retention, payload, previous, config):
     # 候选节点完成后仍保留历史计数及 mark 证明，只有未结或未知状态才属于独立待续。
     candidate = cursor.get(_CANDIDATE_NODES_CURSOR_KEY)
     settled_keys = {_PIN_CURSOR_KEY}
-    if isinstance(candidate, dict) and candidate.get('status') == 'complete':
+    candidate_status = candidate.get('status') if isinstance(candidate, dict) else None
+    if candidate_status in ('complete', 'partial', 'cleanup'):
         settled_keys.add(_CANDIDATE_NODES_CURSOR_KEY)
     payload['retention_pin_pacing'] = {
         'source': source, 'code': code, 'generation': pacing['generation'], 'validated': pacing['validated'],
         'retries': retries, 'parked': retries >= limit,
         'pin_only': cursor.keys() <= settled_keys,
+        'candidate_pending': candidate_status in ('partial', 'cleanup'),
     }
 
 
@@ -468,15 +470,22 @@ def _pin_scan_held(marker: dict, current: float, interval: int) -> bool:
 def _independent_maintenance_pending(marker: dict) -> bool:
     storage = marker.get('storage_maintenance', {})
     return (storage.get('continuation_pending', storage.get('partial')) is True
-            or marker.get('local_store_events_maintenance', {}).get('partial') is True)
+            or marker.get('local_store_events_maintenance', {}).get('partial') is True
+            or marker.get('retention_pin_pacing', {}).get('candidate_pending') is True)
 
 
 # LLM: 上轮partial确有推进（或旧状态无该键）照旧逐拍续作；连续两轮续点全同的partial距上次尝试满压力重排间隔才再续，
 #   不改partial本身、配额待续或日周期规则。
 # 函数用途: 判断已提交的未完成维护本拍是否该续作。
 def _partial_continuation_due(marker: dict[str, Any], current: float, last_attempt: float, *, pin_held=False) -> bool:
-    if marker.get('maintenance_partial') is not True or (pin_held and not _independent_maintenance_pending(marker)):
+    if marker.get('maintenance_partial') is not True:
         return False
+    if pin_held:
+        if not _independent_maintenance_pending(marker):
+            return False
+        if (marker['retention_pin_pacing'].get('candidate_pending') is True
+                and not isinstance(marker.get('candidate_node_continuation'), dict)):
+            return True
     partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
     return (marker.get('maintenance_partial_stalled') is not True
             or current - max(last_attempt, partial_attempt) >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
@@ -506,6 +515,9 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
                                                   'local_store_events_maintenance', 'workflow_maintenance')}}
+    candidate = payload.get('candidate_node_continuation')
+    if retention is None and isinstance(candidate, dict):
+        facts['candidate_node_continuation'] = candidate
     material = json.dumps(settled(facts), sort_keys=True, default=str, separators=(',', ':'))
     return hashlib.sha256(material.encode('utf-8')).hexdigest()
 
@@ -797,6 +809,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
         payload['maintenance_partial'] = True
     payload['retention_scan_partial'] = bool(getattr(retention, 'scan_partial', False))
     payload['retention_policy_fingerprint'] = getattr(retention, 'policy_fingerprint', '')
+    payload.pop('candidate_node_continuation', None)
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
     write_json_file_atomic_unlocked(state_path, payload)
@@ -1711,6 +1724,17 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         if before.get('partial') is True and allowed():
             auxiliary[key] = operation(before.get('cursor'))
     continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
+
+    pin_state = previous.get('retention_pin_pacing', {})
+    if pin_pending and pin_state.get('candidate_pending') is True:
+        from ..memory_store.retention import continue_candidate_node_retention
+
+        candidate = continue_candidate_node_retention(
+            home, now=datetime.fromtimestamp(current, timezone.utc), config=config,
+            policy_fingerprint=previous.get('retention_policy_fingerprint'),
+        )
+        auxiliary['candidate_node_continuation'] = candidate
+        auxiliary['retention_pin_pacing'] = {**pin_state, 'candidate_pending': candidate['pending']}
 
     # 函数用途: 校验维护CAS前像并写入配额续扫后的维护状态。
     def finish():
