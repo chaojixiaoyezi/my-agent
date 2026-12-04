@@ -620,7 +620,11 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
     sample_status_once(handler, server)
     sample_status_once(handler, server)
     assert _stall_records(paths) == []
-    gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+    from agent_py_agent.agent.gateway_parts.io import gateway_queue_stats
+
+    gateway_loops._write_gateway_heartbeat(
+        paths, agent, status="running", pid=os.getpid(), queue_stats=gateway_queue_stats(paths),
+    )
     heartbeat = json.loads(paths.heartbeat.read_text(encoding="utf-8"))
     stalled = case in {"tick_wedged", "pending_starved"}
     expected_state = "stalled" if stalled else case if case in {"not_started", "exited"} else "running"

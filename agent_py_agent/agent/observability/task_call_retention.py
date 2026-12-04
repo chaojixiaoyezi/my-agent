@@ -2139,7 +2139,7 @@ class _UnlinkGate:
             issued = self.options
 
         def checked_unlink(receipt, now, directory=None):
-            _, _, grace, _, allowed, held = issued
+            (_, _, grace, allowed, held), _ = issued
             task_id, _ = _name_kind(receipt['name'])
             with self.lock:
                 if (
@@ -2169,13 +2169,13 @@ class _SliceWorkers:
         held = frozenset((held,) if isinstance(held, str) else held)
         if any(not isinstance(task_id, str) for task_id in held):
             raise ValueError('TASK_PACK_INVALID_HOLD_TASK_ID')
-        options = (period, max_bytes, grace, now, allowed, held)
+        options = (period, max_bytes, grace, allowed, held)
         with self.lock:
             gate = self.gates.get(owner)
             if gate is None:
                 gate = _UnlinkGate()
                 self.gates[owner] = gate
-            return options, gate.bind(options)
+            return options, gate.bind((options, now))
 
     def acquire(self, owner, options, operation):
         with self.lock:
@@ -2276,7 +2276,10 @@ def compact_legacy_task_calls_slice(
             _merge_slice(result, entry)
             break
         _merge_slice(result, entry)
-        result['complete'] = result['complete'] and issued == options
+        # 后台封段仅在旧目录不存在时直接完成。收取旧拍回执还需确认该目录没有出现。
+        result['complete'] = (
+            result['complete'] and issued == options and not owner.joinpath(*_LEGACY).is_dir()
+        )
         if result['complete'] or not entry['scanned']:
             break
     return result

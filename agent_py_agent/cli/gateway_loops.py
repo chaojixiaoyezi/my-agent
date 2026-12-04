@@ -56,8 +56,6 @@ from ..agent.delivery import DeliveryService
 from ..agent.gateway_parts import (
     GatewayInboxScanGate,
     GatewayPaths,
-    gateway_queue_ages,
-    gateway_request_counts,
     hang_diagnostics,
     write_json_file,
 )
@@ -6737,19 +6735,74 @@ class _RecoverThrottle:
 #   载荷字段与代际锚点见 _write_gateway_heartbeat。
 # 函数用途: Gateway 主进程的心跳线程主体，stop_event 置位后退出。
 def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
+    from ..agent.contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
+    from ..agent.gateway_parts.io import GatewayQueueStats, gateway_queue_stats
+
     paths = context.paths
     agent = getattr(context, "agent", None)
+    stats_lock = threading.Lock()
+    stats_stop = threading.Event()
+    stats = GatewayQueueStats(None)
+    last_stamp = None
+    reconcile_at = 0.0
+    slice_seconds = STORAGE_LANE_SLICE_MS / 1000.0
+
+    def sample() -> None:
+        nonlocal stats, last_stamp, reconcile_at
+        stamp = []
+        for directory in (paths.inbox, paths.processing):
+            info = directory.stat()
+            stamp.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+        if stamp == last_stamp and time.monotonic() < reconcile_at:
+            return
+
+        slice_end = time.monotonic() + slice_seconds
+        slice_entries = 0
+
+        def before_entry() -> bool:
+            nonlocal slice_end, slice_entries
+            if slice_entries >= STORAGE_LANE_SLICE_ENTRIES or time.monotonic() >= slice_end:
+                if stats_stop.wait(slice_seconds):
+                    return False
+                slice_end = time.monotonic() + slice_seconds
+                slice_entries = 0
+            slice_entries += 1
+            return not stats_stop.is_set()
+
+        observed = gateway_queue_stats(paths, before_entry=before_entry, require_readable=True)
+        if observed is not None and not stats_stop.is_set():
+            with stats_lock:
+                stats = observed
+            last_stamp = stamp
+            # processing 文件可原地更新时间，目录戳未变仍需定期核对。
+            reconcile_at = time.monotonic() + 2 * cadence(None)
 
     def tick() -> None:
-        _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid(), context=context)
+        with stats_lock:
+            observed = stats
+        _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid(), context=context, queue_stats=observed)
 
     def cadence(_unused: object) -> float:
         return max(1, GATEWAY_HEARTBEAT_INTERVAL_SECONDS)
 
-    # 心跳写失败(磁盘满/瞬时 IO 错)不能杀心跳线程:线程一死,外部把"心跳停更"当网关死。
-    # 心跳不退避：它的节奏本身就是限流（5 秒一次），退避只会把"磁盘腾出后重新被看见"推迟到 30 秒；打印照常限流、计数照常记。
+    # 统计线程只读队列。停机通知可结束分片，不等待慢磁盘调用，也不会覆盖终态心跳。
+    stats_site = _LoopSite("heartbeat-queue-stats", "gateway_heartbeat.queue_stats", "heartbeat-queue-stats")
+    if stop_event.is_set():
+        return
+    threading.Thread(
+        target=_run_periodic_ticks,
+        args=(stats_stop, sample, stats_site, cadence),
+        kwargs={"error_wait": cadence},
+        name="gateway-heartbeat-queue-stats",
+        daemon=True,
+    ).start()
+
+    # 心跳写失败仍按原节奏重试。
     site = _LoopSite("heartbeat", "gateway_heartbeat.write", "heartbeat")
-    _run_periodic_ticks(stop_event, tick, site, cadence, error_wait=cadence)
+    try:
+        _run_periodic_ticks(stop_event, tick, site, cadence, error_wait=cadence)
+    finally:
+        stats_stop.set()
 
 
 # 心跳优先运输本次运行上下文的出生身份和启动锚点。兼容调用只能继承同出生身份的已发布锚点。
@@ -6760,7 +6813,10 @@ def _write_gateway_heartbeat(
     status: str,
     pid: int,
     context: GatewayRunContext | None = None,
+    queue_stats=None,
 ) -> None:
+    from ..agent.gateway_parts.io import GatewayQueueStats
+
     if agent is None:
         raise RuntimeError("Gateway 心跳缺少已初始化的 agent")
     diagnostics = getattr(context, "exec_diagnostics", None)
@@ -6772,15 +6828,6 @@ def _write_gateway_heartbeat(
                 hang_diagnostics.write_exec_stall_record(paths.root, report)
         except Exception as exc:
             _print_gateway_loop_error("gateway.exec_stall_diagnostic", "heartbeat", exc)
-    counts = gateway_request_counts(paths, include_archives=False)
-    snapshot = loop_health.snapshot()
-    health = evaluate_dispatcher_stall(snapshot, pending_count=counts.get("pending", 0))
-    if loop_health.note_dispatcher_stall(bool(health["dispatcher_stalled"]) and status == "running"):
-        _record_dispatcher_stall(paths, health)
-    # 后台主循环卡死探测（仿派发线程）：60-TUI 实测后台主循环冻结 41 分钟没有任何告警或栈。
-    background = evaluate_background_main_stall(snapshot)
-    if loop_health.note_background_main_stall(bool(background["background_main_stalled"]) and status == "running"):
-        _record_background_main_stall(paths, background, snapshot.get("background_main_thread_ident"))
     from ..agent.gateway_parts.daemon_metadata import build_process_identity
     from ..agent.gateway_parts.io import gateway_lock_writers_drained
 
@@ -6790,6 +6837,30 @@ def _write_gateway_heartbeat(
     else:
         identity = build_process_identity(pid)
         started_at = _heartbeat_generation_started_at(paths, pid, identity)
+
+    observed = queue_stats if queue_stats is not None else GatewayQueueStats(None)
+    counts = observed.counts()
+    ages = observed.ages(now=time.time())
+    sampled_at = observed.sampled_at
+    if queue_stats is None and status not in {"starting", "running"}:
+        current = _read_json_payload(paths.heartbeat)
+        if (current.get("pid") == pid and current.get("process_identity") == identity
+                and current.get("started_at") == started_at):
+            if isinstance(current.get("request_counts"), dict):
+                counts = current["request_counts"]
+            if isinstance(current.get("queue_ages"), dict):
+                ages = current["queue_ages"]
+            sampled_at = current.get("queue_stats_sampled_at")
+
+    snapshot = loop_health.snapshot()
+    pending_count = counts.get("pending", 0)
+    health = evaluate_dispatcher_stall(snapshot, pending_count=pending_count if type(pending_count) is int else 0)
+    if loop_health.note_dispatcher_stall(bool(health["dispatcher_stalled"]) and status == "running"):
+        _record_dispatcher_stall(paths, health)
+    # 后台主循环卡死探测（仿派发线程）：60-TUI 实测后台主循环冻结 41 分钟没有任何告警或栈。
+    background = evaluate_background_main_stall(snapshot)
+    if loop_health.note_background_main_stall(bool(background["background_main_stalled"]) and status == "running"):
+        _record_background_main_stall(paths, background, snapshot.get("background_main_thread_ident"))
     _commit_gateway_heartbeat(
         paths,
         {
@@ -6803,7 +6874,8 @@ def _write_gateway_heartbeat(
             "subagent_workspace": str(agent.subagents.workspace),
             "task_continuation": "owner_scoped_event_driven",
             "request_counts": counts,
-            "queue_ages": gateway_queue_ages(paths),
+            "queue_ages": ages,
+            "queue_stats_sampled_at": sampled_at,
             # 两层限流在飞快照(全局 total + 每用户计数):压测/排障看"谁占着坑"。
             "inflight": admission.snapshot(),
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。

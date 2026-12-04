@@ -165,6 +165,7 @@ from .idle_notice_page import (
 from .im_dispatch_policy import IM_DISPATCH_KEY, capture_gateway_input_context
 from .inbox_fairness import GatewayInboxRefused, reserve_gateway_inbox
 from .input_delivery_service import (
+    GatewayInputSubmissionProgress,
     bind_gateway_input_active_locked,
     gateway_input_guidance_binding,
     gateway_input_transition,
@@ -172,6 +173,7 @@ from .input_delivery_service import (
     queue_gateway_input_locked,
     read_gateway_input_receipt,
     reconcile_gateway_input_request,
+    track_gateway_input_submission,
 )
 from .input_identity import http_input_identity
 from .io import (
@@ -1422,6 +1424,28 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
                              **gateway_http_workspace_projection(request_data)})
 
 
+def _send_input_submission_error(handler, progress: GatewayInputSubmissionProgress) -> None:
+    request_id = progress.request_id
+    outcome = progress.effect_outcome
+    payload = {"ok": False, "request_id": request_id, "effect_outcome": outcome,
+               "retryable": outcome == "not_started"}
+    if outcome == "not_started":
+        payload.update(error_code="INPUT_SUBMISSION_NOT_STARTED",
+                       message="准备输入时发生存储错误，本次未受理。",
+                       next_action="存储恢复后，保留原请求 ID 和原消息重新提交。")
+    else:
+        status_path = f"/input-status/{request_id}"
+        if outcome == "action_committed":
+            payload.update(error_code="INPUT_QUEUE_RECEIPT_FINALIZATION_FAILED",
+                           message="原请求已入队，提交输入回执时发生存储错误。")
+        else:
+            payload.update(error_code="INPUT_SUBMISSION_UNCONFIRMED",
+                           message="发生存储错误，原请求的受理状态待确认。")
+        payload.update(status_path=status_path, next_action=f"通过 {status_path} 查询原请求的输入状态。")
+    payload["error"] = payload["message"]
+    handler._send_json(500, payload)
+
+
 # LLM: 原client digest先核actor/metadata/media；原T内先读receipt，fresh才准备host owner/IM快照，重放不读新role/绑定/偏好。
 #   原完整prepared摘要和活动回合锁序不变，route不得后补字段；既有回执只有原恢复/排队能推进。
 def _handle_idempotent_ordinary_ask(
@@ -1461,7 +1485,10 @@ def _handle_idempotent_ordinary_ask(
     )
     guidance_key = active_turn_guidance_dedupe_key(scope)
     try:
-        with gateway_input_transition(server.paths, request_id):
+        with (
+            track_gateway_input_submission(request_id) as submission,
+            gateway_input_transition(server.paths, request_id),
+        ):
             receipt, created = load_or_prepare_gateway_input_locked(
                 server.paths,
                 request_id=request_id,
@@ -1549,8 +1576,8 @@ def _handle_idempotent_ordinary_ask(
         return
     except GatewayLockDeadlineExpired:
         raise
-    except OSError as exc:
-        handler._send_json(500, {"error": f"failed to persist input disposition: {exc}"})
+    except OSError:
+        _send_input_submission_error(handler, submission)
         return
     if receipt.state in {"pending", "active_pending", "terminal_unknown"}:
         try:

@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import write_private_text_file_atomic
+from ..common.json_io import locked_json_path, write_private_text_file_if_changed_unlocked
 
 
 @dataclass(frozen=True)
@@ -93,46 +95,115 @@ def append_session_token_usage(
     *,
     usage: TurnTokenUsage,
 ) -> dict[str, Any]:
-
-    path = token_ledger_dir(root) / f"{usage.session_id}.json"
-    if path.exists():
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            payload = {}
-    else:
-        payload = {}
-    turns = payload.get("turns", [])
-    if not isinstance(turns, list):
-        turns = []
-    turn_total = max(0, int(usage.input_tokens)) + max(0, int(usage.output_tokens)) + max(0, int(usage.tool_tokens))
-    turns.append(
-        {
-            "turn_id": str(usage.turn_id),
-            "created_at": str(usage.created_at),
-            "input_tokens": max(0, int(usage.input_tokens)),
-            "output_tokens": max(0, int(usage.output_tokens)),
-            "tool_tokens": max(0, int(usage.tool_tokens)),
-            "turn_total": turn_total,
-        }
-    )
-    cumulative = sum(int(item.get("turn_total", 0) or 0) for item in turns)
-    written = {
-        "session_id": str(usage.session_id),
-        "turn_count": len(turns),
-        "cumulative_tokens": cumulative,
-        "turns": turns,
+    session_id = str(usage.session_id)
+    if any(separator in session_id for separator in ("/", "\\")):
+        raise ValueError("会话 token 账本只接受单个会话标识")
+    path = token_ledger_dir(root) / f"{session_id}.json"
+    turn = {
+        "turn_id": str(usage.turn_id),
+        "created_at": str(usage.created_at),
+        "input_tokens": max(0, int(usage.input_tokens)),
+        "output_tokens": max(0, int(usage.output_tokens)),
+        "tool_tokens": max(0, int(usage.tool_tokens)),
     }
-    # LLM: 会话 token 账本属会话数据，落盘走私有原子写（0600/0700）；输出字节与原实现一致（无尾换行）。
-    write_private_text_file_atomic(path, json.dumps(written, ensure_ascii=False, indent=2, sort_keys=True))
+    turn["turn_total"] = turn["input_tokens"] + turn["output_tokens"] + turn["tool_tokens"]
+    # 事务是轮次权威。保持原路径锁直到旧读者投影发布，防止迟到的发布覆盖更新的累计值。
+    with locked_json_path(path):
+        turn_total, summary = _commit_token_turn(path, session_id, turn)
+        try:
+            write_private_text_file_if_changed_unlocked(
+                path, json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+            )
+        except OSError as exc:
+            raise OSError(
+                "TOKEN_LEDGER_PROJECTION_FAILED：轮次已提交，使用原 turn_id 重试以修复 JSON 读视图"
+            ) from exc
     return {
         "path": str(path),
-        "session_id": str(usage.session_id),
-        "turn_id": str(usage.turn_id),
+        "session_id": session_id,
+        "turn_id": turn["turn_id"],
         "turn_total": turn_total,
-        "cumulative_tokens": cumulative,
-        "turn_count": len(turns),
+        "cumulative_tokens": summary["cumulative_tokens"],
+        "turn_count": summary["turn_count"],
     }
+
+
+def _commit_token_turn(path: Path, session_id: str, turn: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    from ..common.nofollow_fs import open_private_lock_beneath_tightened
+    from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
+    database = path.with_suffix(".sqlite3")
+    os.close(open_private_lock_beneath_tightened(database.parent, (database.name,)))
+    uri = database.absolute().as_uri() + "?mode=rw"
+    with closing(open_budgeted_sqlite(database, uri, uri=True)) as db, db:
+        db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+        db.execute("PRAGMA synchronous=FULL")
+        ready = db.execute("PRAGMA user_version").fetchone()[0]
+        if not ready:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        db.execute("BEGIN IMMEDIATE")
+        if not ready:
+            _migrate_token_ledger(db, path, session_id)
+        count, cumulative, created_at = db.execute(
+            "SELECT turn_count, cumulative_tokens, created_at FROM token_summary"
+        ).fetchone()
+        # 旧账若已含重复 ID，原样保留历史和累计值，幂等重试固定命中第一条。
+        previous = db.execute(
+            "SELECT turn_total FROM token_turns WHERE turn_id = ? ORDER BY ordinal LIMIT 1",
+            (turn["turn_id"],),
+        ).fetchone()
+        if previous is None:
+            turn_total = turn["turn_total"]
+            count += 1
+            cumulative = str(int(cumulative) + turn_total)
+            created_at = max(created_at, turn["created_at"])
+            db.execute("INSERT INTO token_turns VALUES (?, ?, ?, ?)", _token_turn_row(count, turn))
+            db.execute("UPDATE token_summary SET turn_count = ?, cumulative_tokens = ?, created_at = ?",
+                       (count, cumulative, created_at))
+        else:
+            turn_total = int(previous[0])
+        latest = db.execute("SELECT payload FROM token_turns ORDER BY ordinal DESC LIMIT 1").fetchone()
+
+    return turn_total, {
+        "session_id": session_id,
+        "turn_count": count,
+        "cumulative_tokens": int(cumulative),
+        "created_at": created_at,
+        "turns": [json.loads(latest[0])],
+    }
+
+
+def _token_turn_row(ordinal: int, turn: dict[str, Any]) -> tuple[int, str, str, str]:
+    return (ordinal, str(turn.get("turn_id", "")), str(int(turn.get("turn_total", 0) or 0)),
+            json.dumps(turn, ensure_ascii=True))
+
+
+def _migrate_token_ledger(db, path: Path, session_id: str) -> None:
+    from ..common.nofollow_fs import read_text_beneath
+
+    content = read_text_beneath(path.parent, (path.name,))
+    legacy = json.loads(content) if content is not None else {}
+    if not isinstance(legacy, dict) or legacy.get("session_id", session_id) != session_id:
+        raise ValueError("TOKEN_LEDGER_LEGACY_SCOPE：核对原 JSON 对象及会话标识后重试")
+    turns = legacy.get("turns", [])
+    if not isinstance(turns, list) or any(not isinstance(turn, dict) for turn in turns):
+        raise ValueError("TOKEN_LEDGER_LEGACY_TURNS：核对原 JSON 的 turns 记录后重试")
+    cumulative = sum(int(turn.get("turn_total", 0) or 0) for turn in turns)
+    if (legacy.get("turn_count", len(turns)) != len(turns)
+            or legacy.get("cumulative_tokens", cumulative) != cumulative):
+        raise ValueError("TOKEN_LEDGER_LEGACY_TOTALS：核对原 JSON 的轮次数和累计用量后重试")
+    created_at = max((str(turn.get("created_at") or "") for turn in turns), default="")
+    # token 数用十进制文本保存，兼容原账的 Python 整数范围。序号保留原 JSON 的顺序。
+    db.execute("CREATE TABLE token_turns (ordinal INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, "
+               "turn_total TEXT NOT NULL, payload TEXT NOT NULL)")
+    db.execute("CREATE INDEX token_turn_by_id ON token_turns (turn_id, ordinal)")
+    db.execute("CREATE TABLE token_summary (turn_count INTEGER NOT NULL, cumulative_tokens TEXT NOT NULL, "
+               "created_at TEXT NOT NULL)")
+    db.executemany("INSERT INTO token_turns VALUES (?, ?, ?, ?)",
+                   (_token_turn_row(ordinal, turn) for ordinal, turn in enumerate(turns, start=1)))
+    db.execute("INSERT INTO token_summary VALUES (?, ?, ?)", (len(turns), str(cumulative), created_at))
+    db.execute("PRAGMA user_version=1")
 
 
 # LLM: 仅可证明有界的内置结构使用公开dumps；其它仍流式。先完成JSON再裁决UTF8错误，后续JSON失败必须保留旧str回退优先级。

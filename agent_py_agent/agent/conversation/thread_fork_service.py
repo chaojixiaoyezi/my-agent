@@ -173,16 +173,18 @@ def _validate_inherited_workspace(source: ConversationThread, home: Path | None)
 
 
 # LLM: 原始消息ID和字节游标属于旧文件，必须按新序列重新计算；序列化与后续写盘共用同一份字节。
-# 函数用途: 生成新消息正文及旧ID到新ID/新字节结束位置的映射，不写文件。
-def _message_copy(rows: list[MessageLogEntry], thread_id: str) -> tuple[str, dict[str, str], dict[str, int]]:
+# 函数用途: 生成新消息正文及旧ID到新ID、新字节范围的映射，不写文件。
+def _message_copy(rows: list[MessageLogEntry], thread_id: str) -> tuple[str, dict[str, str], dict[str, tuple[int, int]]]:
     clones = fork_message_prefix(rows, thread_id)
-    id_map, offsets, text, offset = {}, {}, [], 0
+    id_map, byte_ranges, text, offset = {}, {}, [], 0
     for original, clone in zip(rows, clones):
         line = json.dumps(clone.to_dict(), ensure_ascii=False, sort_keys=True) + "\n"
-        offset += len(line.encode("utf-8"))
+        end = offset + len(line.encode("utf-8"))
         text.append(line)
-        id_map[original.message_id], offsets[original.message_id] = clone.message_id, offset
-    return "".join(text), id_map, offsets
+        id_map[original.message_id] = clone.message_id
+        byte_ranges[original.message_id] = offset, end
+        offset = end
+    return "".join(text), id_map, byte_ranges
 
 
 # LLM: v3沿精确覆盖，旧v1沿原终点展开；只接受全线程且来源均在前缀内，不把局部或活动工具摘要跨任务继承。
@@ -194,8 +196,13 @@ def _checkpoint_sources(row: dict, rows: list[MessageLogEntry], id_map: dict[str
         ids = row.get("source_message_ids", [])
     elif row.get("schema") == "conversation_compact_checkpoint.v1":
         end = row.get("source_end_message_id")
-        positions = [index for index, item in enumerate(rows) if item.message_id == end]
-        ids = [item.message_id for item in rows[:positions[0] + 1]] if positions else []
+        if not isinstance(end, str) or end not in id_map:
+            return None
+        ids = []
+        for item in rows:
+            ids.append(item.message_id)
+            if item.message_id == end:
+                break
     else:
         return None
     if not ids or any(message_id not in id_map for message_id in ids):
@@ -205,24 +212,22 @@ def _checkpoint_sources(row: dict, rows: list[MessageLogEntry], id_map: dict[str
 
 # LLM: 所有层级的消息引用沿核验共用键规则重映射，再封印新thread/游标/前驱；普通正文和工具四元身份不改。
 # 函数用途: 将已验证检查点及嵌套消息引用重建为新线程候选，允许合法多级分叉。
-def _remap_checkpoint(row: dict, ids: list[str], branch: ConversationThread, id_map: dict, offsets: dict,
+def _remap_checkpoint(row: dict, ids: list[str], branch: ConversationThread, id_map: dict[str, str],
+                      byte_ranges: dict[str, tuple[int, int]],
                       checkpoint_map: dict) -> dict:
     mapped = copy.deepcopy(row)
     _remap_checkpoint_message_refs(mapped, id_map)
     previous = checkpoint_map.get(str(row.get("previous_checkpoint_id") or ""), "")
     base = row.get("summary_base_checkpoint_id", row.get("previous_checkpoint_id", ""))
     tail = [value for value in row.get("retained_tail_message_ids", []) if value in id_map]
-    ordered_ids = list(id_map)
-    first_index = ordered_ids.index(ids[0])
-    start_offset = offsets[ordered_ids[first_index - 1]] if first_index else 0
     mapped.update({
         "schema": "conversation_compact_checkpoint.v3", "thread_id": branch.thread_id,
         "scope": THREAD_COMPACT_SCOPE.to_dict(), "previous_checkpoint_id": previous,
         "summary_base_checkpoint_id": checkpoint_map.get(str(base), ""),
         "source_message_ids": [id_map[value] for value in ids], "source_tool_refs": mapped.get("source_tool_refs", []),
         "source_start_message_id": id_map[ids[0]], "source_end_message_id": id_map[ids[-1]],
-        "source_start_byte_offset": start_offset,
-        "source_end_byte_offset": offsets[ids[-1]], "retained_tail_message_ids": [id_map[value] for value in tail],
+        "source_start_byte_offset": byte_ranges[ids[0]][0],
+        "source_end_byte_offset": byte_ranges[ids[-1]][1], "retained_tail_message_ids": [id_map[value] for value in tail],
         "retained_tail_start_message_id": id_map[tail[0]] if tail else "",
         "retained_tail_end_message_id": id_map[tail[-1]] if tail else "",
         "retained_tail_messages": len(tail), "retained_tool_refs": mapped.get("retained_tool_refs", []),
@@ -262,7 +267,8 @@ def _remap_checkpoint_message_refs(mapped, id_map):
 # LLM: 原head链通过后仍核全部消息及裸ID/四元工具引用；四元身份缺证明即排除，不复制未来摘要或缺base的后继。
 # 函数用途: 重建同owner压缩链和线程投影，避免跨运行的同名工具引用误继承。
 def _compact_copy(source: ConversationThread, branch: ConversationThread, rows: list[MessageLogEntry],
-                  home: Path | None, id_map: dict, offsets: dict) -> tuple[ConversationThread, str]:
+                  home: Path | None, id_map: dict[str, str],
+                  byte_ranges: dict[str, tuple[int, int]]) -> tuple[ConversationThread, str]:
     if not source.compact_checkpoint_id and not source.compact_generation:
         return branch, ""
     if home is None:
@@ -275,11 +281,11 @@ def _compact_copy(source: ConversationThread, branch: ConversationThread, rows: 
     for row in chain:
         ids = _checkpoint_sources(row, rows, id_map)
         base = str(row.get("summary_base_checkpoint_id", row.get("previous_checkpoint_id", "")))
-        if ids is None or (base and base not in mapping) or not _checkpoint_provenance_matches(row, set(id_map), tool_ids, tool_refs):
+        if ids is None or (base and base not in mapping) or not _checkpoint_provenance_matches(row, id_map, tool_ids, tool_refs):
             continue
         candidate = {**row, "previous_checkpoint_id": next(reversed(mapping), ""),
                      "summary_base_checkpoint_id": base, "previous_generation": len(copied), "generation": len(copied) + 1}
-        mapped = _remap_checkpoint(candidate, ids, branch, id_map, offsets, mapping)
+        mapped = _remap_checkpoint(candidate, ids, branch, id_map, byte_ranges, mapping)
         mapping[str(row["checkpoint_id"])] = mapped["checkpoint_id"]
         copied.append(mapped)
     if not copied:
@@ -448,8 +454,8 @@ def fork_conversation_thread(
     prefix, adjusted = _safe_prefix(rows, up_to_message_id)
     home = _owner_home(source, owner_home)
     branch = _new_thread(source, prefix, title, workspace_dir, home, is_admin)
-    messages, id_map, offsets = _message_copy(prefix, branch.thread_id)
-    branch, compact = _compact_copy(source, branch, prefix, home, id_map, offsets)
+    messages, id_map, byte_ranges = _message_copy(prefix, branch.thread_id)
+    branch, compact = _compact_copy(source, branch, prefix, home, id_map, byte_ranges)
     if home is None:
         persona = None
         _publish(store, branch, home, messages, compact, persona)

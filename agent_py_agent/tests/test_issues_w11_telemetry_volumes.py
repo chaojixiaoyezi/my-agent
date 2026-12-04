@@ -7,7 +7,9 @@ import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,7 +78,7 @@ def test_retirement_ttl_only_touches_regular_matching_sealed_files(tmp_path, sma
     unrelated.write_text('asset')
     directory = root / f'tool_calls.{time.time_ns():019d}.jsonl'
     directory.mkdir()
-    module._NEXT_RETENTION_CHECK[str(tmp_path)] = 0
+    tmp_path.joinpath(*module._RETENTION_CHECK_PARTS).unlink()
     _record(ledger, 'check')
     assert not old.exists() and kept.read_text() == 'kept'
     assert unrelated.read_text() == 'asset' and directory.is_dir()
@@ -150,6 +152,105 @@ def test_append_does_not_list_volumes_before_next_check(tmp_path, small_volumes,
     assert ledger.get_tool_call('second') is not None
 
 
+def test_retention_scan_counts_across_5001_interleaved_owners(tmp_path, monkeypatch):
+    # 只替换存储 I/O，实际追加入口负责期限预约、封卷枚举与逐卷检查。
+    sidecars = {}
+    scans = Counter()
+    size_reads = Counter()
+    now = time.time()
+    initial_now = now
+    names = [f'tool_calls.{int(now * 1e9) - i:019d}.jsonl'
+             for i in range(module.TELEMETRY_TOTAL_MAX_BYTES // module.TELEMETRY_VOLUME_MAX_BYTES)]
+
+    def list_names(home, parts):
+        assert parts == module.PARTS
+        scans[home] += 1
+        return names
+
+    def volume_size(home, name):
+        size_reads[home] += 1
+        return module.TELEMETRY_VOLUME_MAX_BYTES
+
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(module, '_lock', lambda home: nullcontext())
+    monkeypatch.setattr(module, '_seal_tool_jsonl_tail_unlocked', lambda *args: False)
+    monkeypatch.setattr(module, '_append_stamp', lambda home: None)
+    monkeypatch.setattr(module, '_sync_active_directory', lambda home: None)
+    monkeypatch.setattr(module, 'append_text_beneath', lambda *args: None)
+    monkeypatch.setattr(module, 'read_bytes_beneath', lambda home, parts, **kw: sidecars.get((home, parts)))
+    monkeypatch.setattr(module, 'write_bytes_atomic_beneath',
+                        lambda home, parts, raw: sidecars.__setitem__((home, parts), raw))
+    monkeypatch.setattr(module, '_retention_stamp', lambda home: None)
+    monkeypatch.setattr(module, 'list_names_beneath', list_names)
+    monkeypatch.setattr(module, '_volume_size', volume_size)
+    owner_ids = ['local/main', *(f'providers/feishu/users/owner-{i}' for i in range(5000))]
+
+    for offset, expected_checks in [(0, 1), (1, 1), (module._TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS, 2)]:
+        now = initial_now + offset
+        for owner in owner_ids:
+            _record(ToolTelemetryLedger(tmp_path / owner, owner_id=owner), f'call-{offset}')
+        assert len(scans) == len(size_reads) == len(sidecars) == len(owner_ids)
+        assert set(scans.values()) == {expected_checks}
+        assert set(size_reads.values()) == {expected_checks * len(names)}
+
+
+@pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/owner-a'])
+def test_owner_retention_deadline_survives_new_ledger_and_rollover(tmp_path, monkeypatch, owner):
+    home = tmp_path / owner
+    home.mkdir(parents=True)
+    now = time.time()
+    initial_now = now
+    scans = []
+    original_list = module.list_names_beneath
+
+    def list_names(root, parts):
+        scans.append(root)
+        return original_list(root, parts)
+
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: now, time_ns=lambda: int(now * 1e9)))
+    monkeypatch.setattr(module, 'list_names_beneath', list_names)
+    _record(ToolTelemetryLedger(home, owner_id=owner), 'initial')
+    now += 1
+    _record(ToolTelemetryLedger(home, owner_id=owner), 'before-due')
+    assert scans == [home]
+    now = initial_now + module._TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS
+    _record(ToolTelemetryLedger(home, owner_id=owner), 'due')
+    assert scans == [home, home]
+
+    now -= 1
+    _record(ToolTelemetryLedger(home, owner_id=owner), 'clock-moved-back')
+    assert scans == [home, home, home]
+    monkeypatch.setattr(module, 'TELEMETRY_VOLUME_MAX_BYTES', 1)
+    _record(ToolTelemetryLedger(home, owner_id=owner), 'forced-rollover')
+    assert scans == [home, home, home, home]
+    assert Counter(row['call_id'] for row in _rows(home)) == Counter(
+        ['initial', 'before-due', 'due', 'clock-moved-back', 'forced-rollover'])
+
+
+def test_retention_reservation_write_failure_keeps_append_and_forced_scan(tmp_path, monkeypatch, caplog):
+    scans = []
+    original_list = module.list_names_beneath
+
+    def list_names(root, parts):
+        scans.append(root)
+        return original_list(root, parts)
+
+    def fail_reservation(root, parts, raw):
+        assert parts == module._RETENTION_CHECK_PARTS
+        raise OSError('synthetic reservation write failure')
+
+    monkeypatch.setattr(module, 'list_names_beneath', list_names)
+    monkeypatch.setattr(module, 'write_bytes_atomic_beneath', fail_reservation)
+    ledger = ToolTelemetryLedger(tmp_path, owner_id='local/main')
+    assert _record(ledger, 'ordinary').call_id == 'ordinary'
+    assert not scans
+    monkeypatch.setattr(module, 'TELEMETRY_VOLUME_MAX_BYTES', 1)
+    assert _record(ledger, 'forced').call_id == 'forced'
+    assert scans == [tmp_path]
+    assert {row['call_id'] for row in _rows(tmp_path)} == {'ordinary', 'forced'}
+    assert '封卷退休检查预约失败' in caplog.text
+
+
 # LLM: 超过预算的到期卷和指向资产的链接并存，逐个核对实际删除量。
 # 函数用途: 验证最多128次删除且不跟随软链接。
 def test_retirement_unlink_budget_and_symlink_protection(tmp_path, small_volumes):
@@ -164,7 +265,7 @@ def test_retirement_unlink_budget_and_symlink_protection(tmp_path, small_volumes
     protected.write_text('preserve')
     link = root / f'tool_calls.{stamp - 1:019d}.jsonl'
     link.symlink_to(protected)
-    module._NEXT_RETENTION_CHECK[str(tmp_path)] = 0
+    tmp_path.joinpath(*module._RETENTION_CHECK_PARTS).unlink()
     _record(ledger, 'check')
     assert sum(not path.exists() for path in old) == 128
     assert link.is_symlink() and protected.read_text() == 'preserve'

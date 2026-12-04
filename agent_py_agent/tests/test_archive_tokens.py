@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -149,6 +153,131 @@ class TestAppendSessionTokenUsage:
         )
 
         assert result["turn_total"] == 3500000
+
+
+@pytest.fixture(params=["local/main", "feishu/tenant/user"], ids=["tui", "feishu"])
+def token_owner(tmp_path, request):
+    return tmp_path / "owners" / request.param
+
+
+def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
+    from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.memory_archive import tokens
+    from agent_py_agent.agent.memory_archive.compact import _token_summary
+
+    path = tokens.token_ledger_dir(token_owner) / "session.json"
+    path.parent.mkdir(parents=True)
+    old_turns = [
+        {"turn_id": "previous", "turn_total": 31, "created_at": "2026-12-03T11:00:00Z"},
+        {"turn_id": "previous", "turn_total": 43, "created_at": "2026-12-03T10:00:00Z"},
+    ]
+    path.write_text(json.dumps({
+        "session_id": "session", "turn_count": 2, "cumulative_tokens": 74, "turns": old_turns,
+    }), encoding="utf-8")
+    current = tokens.TurnTokenUsage("session", "current", 4, 5, 6, "2026-12-03T09:00:00Z")
+    result = tokens.append_session_token_usage(token_owner, usage=current)
+    assert result == {
+        "path": str(path), "session_id": "session", "turn_id": "current",
+        "turn_total": 15, "turn_count": 3, "cumulative_tokens": 89,
+    }
+    summary = _token_summary(token_owner, "session")
+    assert summary["ledger_count"] == 1
+    assert summary["turn_count"] == 3
+    assert summary["cumulative_tokens"] == 89
+    assert summary["latest"][0]["created_at"] == "2026-12-03T11:00:00Z"
+    assert len(json.loads(path.read_text(encoding="utf-8"))["turns"]) == 1
+
+    def reject_legacy_read(*args, **kwargs):
+        pytest.fail("已迁移的旧账不得再次全量读取")
+
+    monkeypatch.setattr(nofollow_fs, "read_text_beneath", reject_legacy_read)
+    retry = tokens.TurnTokenUsage("session", "previous", 80, 0, 0, "2026-12-03T12:00:00Z")
+    receipt = tokens.append_session_token_usage(token_owner, usage=retry)
+    assert (receipt["turn_total"], receipt["turn_count"], receipt["cumulative_tokens"]) == (31, 3, 89)
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
+        rows = [json.loads(row[0]) for row in db.execute(
+            "SELECT payload FROM token_turns WHERE ordinal > ? ORDER BY ordinal LIMIT ?", (0, 2),
+        )]
+    assert rows == old_turns
+
+
+def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch):
+    from agent_py_agent.agent.memory_archive import tokens
+
+    publish = tokens.write_private_text_file_if_changed_unlocked
+    acquire = tokens.locked_json_path
+    writing_first = threading.Event()
+    allow_publish = threading.Event()
+    waiting_to_append = threading.Barrier(3)
+
+    def pause_first(path, content):
+        if json.loads(content)["turn_count"] == 1:
+            writing_first.set()
+            assert allow_publish.wait(timeout=5)
+        return publish(path, content)
+
+    @contextmanager
+    def observe_waiters(path):
+        if writing_first.is_set():
+            waiting_to_append.wait(timeout=5)
+        with acquire(path):
+            yield
+
+    monkeypatch.setattr(tokens, "write_private_text_file_if_changed_unlocked", pause_first)
+    monkeypatch.setattr(tokens, "locked_json_path", observe_waiters)
+    first = tokens.TurnTokenUsage("session", "first", 10, 0, 0, "2026-12-04")
+    retry = tokens.TurnTokenUsage("session", "first", 20, 0, 0, "2026-12-04")
+    next_turn = tokens.TurnTokenUsage("session", "second", 30, 0, 0, "2026-12-04")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        original = pool.submit(tokens.append_session_token_usage, token_owner, usage=first)
+        try:
+            assert writing_first.wait(timeout=5)
+            replayed = pool.submit(tokens.append_session_token_usage, token_owner, usage=retry)
+            distinct = pool.submit(tokens.append_session_token_usage, token_owner, usage=next_turn)
+            waiting_to_append.wait(timeout=5)
+        finally:
+            allow_publish.set()
+        assert original.result(timeout=5)["turn_total"] == 10
+        assert replayed.result(timeout=5)["turn_total"] == 10
+        latest = distinct.result(timeout=5)
+    assert (latest["turn_count"], latest["cumulative_tokens"]) == (2, 40)
+    written = json.loads(Path(latest["path"]).read_text(encoding="utf-8"))
+    assert (written["turn_count"], written["cumulative_tokens"]) == (2, 40)
+
+
+def test_failed_token_projection_preserves_committed_history(token_owner, monkeypatch):
+    from agent_py_agent.agent.memory_archive import tokens
+
+    path = tokens.token_ledger_dir(token_owner) / "session.json"
+    path.parent.mkdir(parents=True)
+    old_payload = json.dumps({"session_id": "session", "turn_count": 1, "cumulative_tokens": 11,
+                              "turns": [{"turn_id": "previous", "turn_total": 11}]})
+    path.write_text(old_payload, encoding="utf-8")
+    current = tokens.TurnTokenUsage("session", "current", 4, 5, 6, "2026-12-04")
+
+    def fail_publish(*args, **kwargs):
+        raise OSError("test interruption")
+
+    with monkeypatch.context() as patch_publish:
+        patch_publish.setattr(tokens, "write_private_text_file_if_changed_unlocked", fail_publish)
+        with pytest.raises(OSError, match="TOKEN_LEDGER_PROJECTION_FAILED"):
+            tokens.append_session_token_usage(token_owner, usage=current)
+    assert path.read_text(encoding="utf-8") == old_payload
+    database = path.with_suffix(".sqlite3")
+    assert not Path(f"{database}-journal").exists()
+    # 获取 SQLite 原生写锁，证明失败出口没有遗留事务或句柄占用。
+    db = sqlite3.connect(database, timeout=0)
+    try:
+        db.execute("BEGIN EXCLUSIVE")
+        assert db.execute("SELECT turn_id FROM token_turns ORDER BY ordinal").fetchall() == [
+            ("previous",), ("current",),
+        ]
+    finally:
+        db.close()
+    receipt = tokens.append_session_token_usage(token_owner, usage=current)
+    assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (2, 26)
+    assert json.loads(path.read_text(encoding="utf-8"))["cumulative_tokens"] == 26
 
 
 class TestPayloadEstimation:

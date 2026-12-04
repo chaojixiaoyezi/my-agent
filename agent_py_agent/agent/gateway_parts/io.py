@@ -1759,39 +1759,75 @@ def gateway_request_counts(
     return counts
 
 
-# LLM: Gateway 队列年龄只以 mtime 提供状态观测，不读正文、不授予调度或恢复权；修改字段须联查 heartbeat/status 消费方。
-# 函数用途: 展示等待队列和执行队列中最老文件的年龄。
-def gateway_queue_ages(paths: GatewayPaths) -> dict[str, float]:
-    """结构化队列年龄观测：最老 pending 等待秒数与最老 processing lease 年龄。
+@dataclass(frozen=True, slots=True)
+class GatewayQueueStats:
+    sampled_at: float | None
+    pending: int = 0
+    processing: int = 0
+    oldest_pending_mtime: float | None = None
+    oldest_processing_mtime: float | None = None
 
-    只用文件 mtime（结构化事实），不读文件内容；供 heartbeat / status 展示，
-    不参与任何调度或恢复决策。"""
-    now = time.time()
+    def counts(self) -> dict[str, int]:
+        return {"pending": self.pending, "processing": self.processing}
 
-    # LLM: Gateway 年龄观测复用外层同一 now；目录或 stat 失败保守返回零，不将展示值作为租约失效证明。
-    #   OPT-O13：scandir 的目录项类型免去 is_file 那次 stat，每个 JSON 只 stat 一次（跟随链接同原 Path.stat）；
-    #   列出后被认领或完成移走的文件跳过，与原 is_file() 判假一致。
-    # 函数用途: 读取目录中 JSON 的最早修改时间并换算秒数，不写入队列。
-    def oldest_age(path: Path) -> float:
-        mtimes = []
+    def ages(self, *, now: float | None = None) -> dict[str, float]:
+        reference = self.sampled_at if now is None else now
+
+        def age(mtime: float | None) -> float:
+            return round(reference - mtime, 3) if reference is not None and mtime is not None else 0.0
+
+        return {
+            "oldest_pending_age_seconds": age(self.oldest_pending_mtime),
+            "oldest_processing_age_seconds": age(self.oldest_processing_mtime),
+        }
+
+
+def gateway_queue_stats(
+    paths: GatewayPaths,
+    *,
+    before_entry: Callable[[], bool] | None = None,
+    require_readable: bool = False,
+) -> GatewayQueueStats | None:
+    """一次遍历同时取数量与最老 mtime，只用于观测。中断时丢弃未完成样本。"""
+    sampled_at = time.time()
+
+    def scan(path: Path) -> tuple[int, float | None] | None:
+        count = 0
+        oldest = None
         try:
             with os.scandir(path) as entries:
                 for entry in entries:
+                    if before_entry is not None and not before_entry():
+                        return None
                     if not entry.name.endswith(".json"):
                         continue
                     try:
-                        if entry.is_file():
-                            mtimes.append(entry.stat().st_mtime)
+                        info = entry.stat()
                     except FileNotFoundError:
                         continue
+                    if stat.S_ISREG(info.st_mode):
+                        count += 1
+                        oldest = info.st_mtime if oldest is None else min(oldest, info.st_mtime)
         except OSError:
-            return 0.0
-        return round(now - min(mtimes), 3) if mtimes else 0.0
+            if require_readable:
+                raise
+            return 0, None
+        return count, oldest
 
-    return {
-        "oldest_pending_age_seconds": oldest_age(paths.inbox),
-        "oldest_processing_age_seconds": oldest_age(paths.processing),
-    }
+    pending = scan(paths.inbox)
+    if pending is None:
+        return None
+    processing = scan(paths.processing)
+    if processing is None:
+        return None
+    return GatewayQueueStats(sampled_at, pending[0], processing[0], pending[1], processing[1])
+
+
+def gateway_queue_ages(paths: GatewayPaths) -> dict[str, float]:
+    """保留原独立年龄读口及其尽力读取行为。"""
+    stats = gateway_queue_stats(paths)
+    assert stats is not None
+    return stats.ages()
 
 
 # LLM: 请求队列文件也是宿主数据；tmp 与目标都按私有权限落盘（目录 0700、文件出生 0600、

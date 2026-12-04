@@ -9,9 +9,7 @@ import math
 import os
 import re
 import stat
-import threading
 import time
-from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -29,6 +27,7 @@ from agent_py_agent.agent.common.nofollow_fs import (
     open_directory_beneath,
     open_private_lock_beneath,
     open_readonly_file_beneath,
+    read_bytes_beneath,
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
@@ -60,14 +59,15 @@ TELEMETRY_RETENTION_DAYS = 30
 # 同一进程两次检查遥测封口卷到期的最短间隔秒数。
 _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS = 3600.0
 _SEALED = re.compile(r'^tool_calls\.(\d{19})\.jsonl$')
-_NEXT_RETENTION_CHECK: OrderedDict[str, float] = OrderedDict()
-_RETENTION_CACHE_LOCK = threading.Lock()
+# 与遥测卷分开，发布预约不改变读投影观察的目录代次。
+_RETENTION_CHECK_PARTS = ("data", ".tool_calls_retention_check")
 _LOGGER = logging.getLogger(__name__)
 
 
 # LLM: 调用者必须持有原.telemetry.lock；换代只动同owner目录，不回写读索引或重读历史正文。
 # 函数用途: 把活动卷封存并创建空的新卷，失败只告警，不能把已成功追加变成工具失败。
 def _seal_active_volume(home):
+    rotated = False
     try:
         if _RENAME_BY_DIR_FD:
             descriptor = open_directory_beneath(home, PARTS)
@@ -81,6 +81,7 @@ def _seal_active_volume(home):
                         break
                     stamp += 1
                 os.rename('tool_calls.jsonl', name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+                rotated = True
                 # rename已提交：先补活动卷，后面的目录同步失败也不能跳过它。
                 append_text_beneath(home, (*PARTS, 'tool_calls.jsonl'), '')
                 os.fsync(descriptor)
@@ -92,30 +93,32 @@ def _seal_active_volume(home):
             while (directory / f'tool_calls.{stamp:019d}.jsonl').exists():
                 stamp += 1
             os.rename(directory / 'tool_calls.jsonl', directory / f'tool_calls.{stamp:019d}.jsonl')
+            rotated = True
             append_text_beneath(home, (*PARTS, 'tool_calls.jsonl'), '')
     except OSError:
         _LOGGER.warning('遥测卷封存或目录同步失败，保留已完成的追加', exc_info=True)
+    return rotated
 
 
-def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
+def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None) -> bool:
     """复用原 JSONL 封尾规则：完整对象补 LF，残尾先耐久留档再截断；只读既有行预算。"""
     parts = (*PARTS, 'tool_calls.jsonl')
     try:
         descriptor = open_readonly_file_beneath(home, parts)
     except FileNotFoundError:
-        return
+        return False
     try:
         info = os.fstat(descriptor)
         stamp = _stamp(info)
         if not info.st_size or stamp == known_stamp:
-            return
+            return False
         last = os.pread(descriptor, 1, info.st_size - 1)
         if not last:
             last = os.pread(descriptor, 1, info.st_size - 1)
         if len(last) != 1:
             raise OSError('tool telemetry tail point read was short; append not started')
         if last == b'\n':
-            return
+            return False
         start = max(0, info.st_size - _OWNER_INDEX_MAX_ROW_BYTES - 1)
         suffix = os.pread(descriptor, info.st_size - start, start)
         if len(suffix) != info.st_size - start:
@@ -127,7 +130,7 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
             current = _append_stamp(home)
             if current is None or current[:2] == (info.st_dev, info.st_ino):
                 raise OSError('tool telemetry oversized tail sealing failed; original source retained')
-            return
+            return True
         end, tail = start + split, suffix[split:]
         try:
             completed = isinstance(json.loads(tail.decode('utf-8')), dict)
@@ -151,6 +154,7 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
             os.close(writer)
     finally:
         os.close(descriptor)
+    return False
 
 
 # LLM: 元数据只从原owner锚定的目录读取；软链接、多链接和非普通文件不获得退休资格。
@@ -164,16 +168,22 @@ def _volume_size(home, name):
         os.close(descriptor)
 
 
-def _retention_due(home, *, now, force):
-    key = str(home)
-    with _RETENTION_CACHE_LOCK:
-        if not force and now < _NEXT_RETENTION_CHECK.get(key, 0):
-            return False
-        _NEXT_RETENTION_CHECK[key] = now + _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS
-        _NEXT_RETENTION_CHECK.move_to_end(key)
-        while len(_NEXT_RETENTION_CHECK) > 4096:
-            _NEXT_RETENTION_CHECK.popitem(last=False)
-        return True
+def _reserve_retention_check_unlocked(home, *, now, force):
+    """同一写锁内预约定期检查，跨进程共用期限，检查中断后到期重试。"""
+    try:
+        if not force:
+            try:
+                raw = read_bytes_beneath(home, _RETENTION_CHECK_PARTS, max_bytes=32)
+                if raw is not None and 0 <= now - float(raw) < _TELEMETRY_RETENTION_CHECK_INTERVAL_SECONDS:
+                    return False
+            except ValueError:
+                # 可丢弃的预约内容损坏时，按到期重建。
+                pass
+        write_bytes_atomic_beneath(home, _RETENTION_CHECK_PARTS, repr(now).encode('ascii'))
+    except OSError:
+        _LOGGER.warning('遥测追加已提交，封卷退休检查预约失败', exc_info=True)
+        return force
+    return True
 
 
 def _sync_active_directory(home):
@@ -196,10 +206,8 @@ def _retention_stamp(home):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _retire_sealed_volumes(home, *, now, force):
+def _retire_sealed_volumes(home, *, now):
     """锁外枚举封卷；提交删除前用目录代次排除并发轮转或退休。"""
-    if not _retention_due(home, now=now, force=force):
-        return
     try:
         stamp = _retention_stamp(home)
         volumes = []
@@ -643,7 +651,7 @@ class ToolTelemetryLedger:
         item.args_summary = _sanitize(item.args_summary)
         payload = _encode(item.to_dict()).encode('utf-8')
         with _lock(self._home):
-            _seal_tool_jsonl_tail_unlocked(self._home, self._verified_tail_stamp)
+            rotated = _seal_tool_jsonl_tail_unlocked(self._home, self._verified_tail_stamp)
             before = _append_stamp(self._home)
             _LAST_APPEND_PRE_STAMP.set(None)
             append_text_beneath(self._home, (*PARTS, "tool_calls.jsonl"), payload)
@@ -654,8 +662,10 @@ class ToolTelemetryLedger:
             self._verified_tail_stamp = after
             sealed = after is not None and after[2] >= TELEMETRY_VOLUME_MAX_BYTES
             if sealed:
-                _seal_active_volume(self._home)
+                rotated = _seal_active_volume(self._home) or rotated
                 self._verified_tail_stamp = None
+            now = time.time()
+            check_retention = _reserve_retention_check_unlocked(self._home, now=now, force=rotated)
         # 索引见证是可丢弃的读侧优化。锁外只接受与锁内提交完全相同的 FD 快照。
         if before is not None and after is not None and not sealed:
             raw_after = None
@@ -667,7 +677,8 @@ class ToolTelemetryLedger:
                 except OSError:
                     _LOGGER.warning('遥测追加已提交，索引见证读取失败', exc_info=True)
             note_owner_append(self._home, (*PARTS, 'tool_calls.jsonl'), before, after, raw_after=raw_after)
-        _retire_sealed_volumes(self._home, now=time.time(), force=sealed)
+        if check_retention:
+            _retire_sealed_volumes(self._home, now=now)
         return item
 
     # LLM: 空字符串和None保持未指定口径，非空owner只匹配完全相同身份。
