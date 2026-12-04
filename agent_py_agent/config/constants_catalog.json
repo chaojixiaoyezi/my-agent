@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1977,
+  "count": 1979,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12370,6 +12370,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "子代理只读投影账本最多保留的行数，不替代原执行账本。"
+    },
+    {
+      "name": "MAX_PROJECTION_STATE_CHECK_BYTES",
+      "file": "agent_py_agent/agent/subagents/services/persistence/projections.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "发布锁内读取字节上限。旧格式 task.json 可直接保存完整规范状态，沿用同一读限。"
+    },
+    {
+      "name": "MAX_PROJECTION_WATERMARK_CHECK_BYTES",
+      "file": "agent_py_agent/agent/subagents/services/persistence/projections.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_RUN_INDEX_MAINTENANCE_WORKERS_COUNT",
