@@ -2,6 +2,7 @@
 # LLM: 仅在隔离 Ubuntu 20.04 构建根中运行；网络只用于构建期解析依赖，交付物安装不联网。
 # 模块用途: 从原 production wheel 安装完整 headless 依赖；编译与封装由 build.py 单独执行。
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/../sync_local_runtime.sh"
 root="${1:?传入构建目录}"
 source_dir="${2:?传入冻结源码目录}"
 "$root/bin/python3" -I -c 'import sys; sys.exit("离线发行需要 Python ≥3.14，请选择 Python 3.14 或 3.14t 运行时。") if sys.version_info < (3, 14) else None'
@@ -14,7 +15,7 @@ export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 "$python_bin" -m pip wheel --no-deps --no-build-isolation "$source_dir" --wheel-dir "$root/wheels"
 wheel="$root/wheels/my_agent-0.3.0-py3-none-any.whl"
 # 复用同版本运行时也要安装本次生成的 wheel，依赖仍按原 extra 增量解析。
-"$python_bin" -m pip install --no-compile --no-deps --force-reinstall "$wheel"
+reinstall_runtime_wheel "$python_bin" "$wheel"
 "$python_bin" -m pip install --no-compile "$wheel[scale,secrets]"
 "$python_bin" -m pip check
 # 两个 ABI 都验证纯 Python 驱动可加载系统 libpq。
