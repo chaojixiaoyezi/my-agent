@@ -2,11 +2,10 @@
 # 模块用途: 通过不可重定向认证接口构造长期设定确认卡，规范 SDK/webhook 的真实点击身份；USER/AGENTS 仍由 owner Agent 自主维护。
 #   (全程不阻塞主代理)。build_ 造卡片 JSON;send_ 发卡片(自取 tenant token,fail-open);
 #   extract_card_action / extract_webhook_card_action 把长连接对象或 webhook JSON 归一成同一结构;
-#   apply_card_action 是核心回调
-#   逻辑(纯函数、可单测):confirm→pop 待确认记录+append 进对应人格文件,decline/找不到→丢弃不写。
-#   幂等靠 persona_pending.pop 的原子领取(并发/重复回调只有一个能拿到记录→只写一次)。改动同步测试。
+#   apply_card_action 在原待确认记录保存领取和回执，由人格仓库的版本账本证明提交。
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import urllib.request
@@ -21,7 +20,6 @@ _API_BASE = "https://open.feishu.cn/open-apis"
 # 飞书卡片接口请求超时 10 秒：卡片交互要快，超时过长会让用户感觉卡顿。
 _FEISHU_CARD_TIMEOUT_SECONDS = 10.0
 _TARGET_LABEL = {"soul": "长期人设(SOUL)"}
-_TARGET_FIELD = {"soul": "soul_md"}
 
 
 # LLM: 按钮只携原pending token/明确choice，独立cancel不替确认、不扩大写权限。
@@ -204,93 +202,115 @@ def apply_card_action(
     my_agent_home: str | Path,
     operator_open_id: str = "",
 ) -> dict[str, Any]:
-    """核心回调逻辑(纯函数、可单测):按 {token, choice} 落写或取消。
-      - choice=confirm 且 token 有效 → 原子 pop 待确认记录 → 写入 owner 的 SOUL.md;
-      - choice=decline / token 找不到(过期/已处理/重复回调) → 丢弃、不写。
-    返回 {"wrote": bool, "owner_id": str|None, "reply_text": str}。幂等靠 pop 的原子领取(重复回调
-    第二次 pop 拿不到记录→不重复写)。全程 fail-open,不抛。"""
+    """核对发起人并保存确认回执。网络回送由调用方在记录锁外处理。"""
     from ..capability import persona_pending
 
     token = str((value or {}).get("token") or "").strip()
     choice = str((value or {}).get("choice") or "").strip().lower()
     if not token:
         return {"wrote": False, "owner_id": None, "reply_text": ""}
-    if choice=='cancel':
-        return persona_pending.cancel(my_agent_home,token,str(operator_open_id or '').strip())
-    pending = persona_pending.load(my_agent_home, token)
-    if pending is None:
-        return {
-            "wrote": False,
-            "owner_id": None,
-            "reply_text": "这条确认已经失效了(可能超时或已处理过),没有改动。",
-        }
     operator = str(operator_open_id or "").strip()
-    if not operator or operator != pending.owner_id:
+    owner_id = None
+    try:
+        if choice == 'cancel':
+            return persona_pending.cancel(my_agent_home, token, operator)
+        if choice == 'decline':
+            # 与旧卡一致，过期或已处理的拒绝按钮不重新领取原提案。
+            pending = persona_pending.load(my_agent_home, token)
+            if pending is not None:
+                return persona_pending.cancel(my_agent_home, token, operator)
+        with persona_pending.confirm(my_agent_home, token, operator) as confirmation:
+            if confirmation is None:
+                return {'wrote': False, 'owner_id': None,
+                        'reply_text': '这条确认已经失效了(可能超时或已处理过),没有改动。'}
+            if choice != 'confirm':
+                return {'wrote': False, 'owner_id': None, 'reply_text': '卡片动作无效，待确认内容没有改动。'}
+            owner_id = confirmation.record.owner_id
+            if confirmation.receipt is not None:
+                return {**confirmation.receipt, 'wrote': False}
+            return _confirm_persona(confirmation, my_agent_home, operator)
+    except persona_pending.PersonaConfirmationDenied:
         return {
             "wrote": False,
             "owner_id": None,
             "reply_text": "只有这条长期设定的发起人可以确认或取消；待确认内容没有改动。",
         }
-    if choice == "decline":
-        return persona_pending.cancel(my_agent_home,token,operator)
-    if choice != 'confirm':
-        return {'wrote':False,'owner_id':None,'reply_text':'卡片动作无效，待确认内容没有改动。'}
-    record = persona_pending.pop(my_agent_home, token)  # 原子领取(幂等基石)
-    if record is None:
-        return {
-            "wrote": False,
-            "owner_id": None,
-            "reply_text": "这条确认已经失效了(可能超时或已处理过),没有改动。",
-        }
+    except (OSError, RuntimeError, ValueError):
+        return _persona_result_pending(owner_id)
+
+
+def _persona_result_pending(owner_id):
+    return {'wrote': False, 'owner_id': owner_id, 'status': 'retryable', 'effect_outcome': 'unknown',
+            'error_code': 'FEISHU_PERSONA_CONFIRMATION_UNSETTLED',
+            'reply_text': '暂时无法核实人设保存结果，请稍后重试原卡。'}
+
+
+def _confirm_persona(confirmation, my_agent_home, operator):
+    from ..capability.persona_repository import (
+        PersonaConflictError,
+        PersonaMutationFence,
+        PersonaMutationRequest,
+        PersonaOperationSupersededError,
+        PersonaRepository,
+    )
     from ..user_space.interaction_actor_audit import (
         interaction_actor_text,
         interaction_audit_host,
         record_interaction_actor,
     )
-    owner={'provider':record.owner_provider,'owner_kind':record.owner_kind,'owner_id':record.owner_id}
-    facts=record_interaction_actor(interaction_audit_host(my_agent_home,owner),
-        {'kind':'persona','channel':'feishu','owner':owner,'input_id':record.token},decision='confirm',actor=operator)
-    if not _write_confirmed_persona(record, my_agent_home):
-        return {
-            "wrote": False,
-            "owner_id": record.owner_id,
-            "reply_text": "写入的时候出了点问题,没能保存,你可以再让我改一次。",
-        }
-    label = _TARGET_LABEL.get(record.target, "长期设定")
-    return {
-        "wrote": True,
-        "owner_id": record.owner_id,
-        "clicked_by":facts,
-        "reply_text": f"{interaction_actor_text(facts)} ✅ 已写进你的{label}:{record.content}",
-    }
-
-
-def _write_confirmed_persona(record: Any, my_agent_home: str | Path) -> bool:
-    """Resolve the token-bound owner and commit through the Persona repository."""
-    from ..capability.persona_repository import PersonaMutationRequest, PersonaRepository
     from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
-    if record.target not in _TARGET_FIELD:
-        return False
+    record = confirmation.record
     identity = _identity_from_record(record, OwnerIdentity)
-    owner = resolve_owner_home(my_agent_home, identity)
-    try:
-        repository = PersonaRepository.from_owner_result(owner)
-        repository.mutate(
-            PersonaMutationRequest(
-                target=str(record.target),
-                action=str(getattr(record, "action", "add") or "add"),
-                content=str(record.content or ""),
-                entry_id=str(getattr(record, "entry_id", "") or ""),
-                confirmed=True,
-                expected_sha256=str(getattr(record, "expected_sha256", "") or ""),
-                rollback_version=getattr(record, "rollback_version", None),
-                source="feishu_confirmation",
-            )
+    repository = PersonaRepository.from_owner_result(resolve_owner_home(my_agent_home, identity))
+    already_claimed = confirmation.claimed
+    if not already_claimed:
+        sha256, revision = repository.mutation_revision(record.target)
+        confirmation.claim(record.expected_sha256 or sha256,
+                           revision if record.expected_revision is None else record.expected_revision)
+        record = confirmation.record
+    facts = confirmation.clicked_by
+    if facts is None:
+        owner = {'provider': record.owner_provider, 'owner_kind': record.owner_kind, 'owner_id': record.owner_id}
+        facts = record_interaction_actor(
+            interaction_audit_host(my_agent_home, owner),
+            {'kind': 'persona', 'channel': 'feishu', 'owner': owner, 'input_id': record.token},
+            decision='confirm', actor=operator,
         )
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return True
+        confirmation.save_clicked_by(facts)
+    try:
+        result = repository.mutate(
+            PersonaMutationRequest(
+                target=record.target,
+                action=record.action,
+                content=record.content,
+                entry_id=record.entry_id,
+                confirmed=True,
+                expected_sha256=record.expected_sha256,
+                rollback_version=record.rollback_version,
+                source="feishu_confirmation",
+            ),
+            fence=PersonaMutationFence(hashlib.sha256(record.token.encode('utf-8')).hexdigest(), record.expected_revision),
+        )
+    except PersonaConflictError as exc:
+        if already_claimed and not isinstance(exc, PersonaOperationSupersededError):
+            # 上次进程可能停在正文写入与版本账本发表之间，CAS 冲突不能证明没有副作用。
+            return _persona_result_pending(record.owner_id)
+        receipt = {'wrote': False, 'owner_id': record.owner_id, 'status': 'conflict',
+                   'effect_outcome': 'not_started', 'error_code': 'PERSONA_VERSION_CONFLICT',
+                   'reply_text': '长期设定已变更，原提案未写入。请根据当前设定重新确认。'}
+        confirmation.complete(receipt)
+        return receipt
+
+    label = _TARGET_LABEL.get(record.target, '长期设定')
+    replayed = result.get('replayed') is True
+    committed = result.get('changed') is True or replayed
+    summary = f'✅ 已写进你的{label}:{record.content}' if committed else f'你的{label}已是这个设定，本次没有改动。'
+    receipt = {'wrote': committed, 'owner_id': record.owner_id, 'clicked_by': facts, 'status': 'completed',
+               'effect_outcome': 'committed' if committed else 'not_started',
+               'reply_text': f'{interaction_actor_text(facts)} {summary}'}
+    confirmation.complete(receipt)
+    return {**receipt, 'wrote': False} if replayed else receipt
 
 
 def _identity_from_record(record: Any, identity_cls: Any) -> Any:

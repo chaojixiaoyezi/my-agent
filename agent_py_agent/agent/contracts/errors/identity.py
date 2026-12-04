@@ -77,6 +77,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         recovery_hint="人格文件已有新版本；重新 list 读取当前哈希和条目，保留其他会话更新后再提交变更。",
     ),
     ErrorContract(
+        code="FEISHU_PERSONA_CONFIRMATION_UNSETTLED",
+        category="state",
+        retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="原卡保存效果暂未核实；稍后用原卡继续核对，避免创建重复提案。",
+    ),
+    ErrorContract(
         code="PERSONA_CONTENT_NOT_ATOMIC",
         category="tool",
         retryable=True,
