@@ -11,6 +11,7 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.gateway_parts import recovery_pending_index as recovery
+from agent_py_agent.agent.gateway_parts import request_active_index as active
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
 from agent_py_agent.agent.gateway_parts.request_ready_schema import initialize_ready_index
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
@@ -19,6 +20,8 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     RuntimeDatabaseRecoveryRequired,
     runtime_db_recovery_pending,
 )
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.cli.prepare_runtime_db_rollback import main as rollback_main
 
 
 @pytest.mark.parametrize("database", ["request-ready.sqlite3", "recovery_pending.sqlite3"])
@@ -171,3 +174,131 @@ os._exit(0)
     assert runtime_db_recovery_pending(path)
     assert not path.exists()
     assert [leaf.read_bytes() for leaf in leaves] == before
+
+
+def _retire_cold_wal(path):
+    discard_budgeted_writer(path)
+    with path.open("rb") as db_file:
+        db_file.seek(18)
+        assert db_file.read(2) == b"\x02\x02"
+    _assert_no_wal_sidecars(path)
+
+
+def _assert_no_wal_sidecars(path):
+    assert not path.with_name(path.name + "-wal").exists()
+    assert not path.with_name(path.name + "-shm").exists()
+
+
+def test_cold_wal_projections_keep_ready_active_and_recovery_reads(tmp_path):
+    inbox = tmp_path / "requests" / "pending"
+    inbox.mkdir(parents=True)
+    (inbox.parent / "processing").mkdir()
+    request = inbox / "queued.json"
+    payload = {"id": "queued", "kind": "ask", "status": "pending", "user_id": "user", "created_at": 1.0}
+    request.write_text(json.dumps(payload), encoding="utf-8")
+    ready.reconcile_ready_slice(inbox)
+    for _ in range(10):
+        if not active.reconcile_active_slice(inbox, wait=True):
+            break
+    else:
+        pytest.fail("活动索引维护未收敛")
+    ready_db = ready._database(inbox)
+    shards = (active.active_request_shard(payload),)
+    initial_frontiers = active.read_active_frontiers(inbox, shards)
+    assert initial_frontiers is not None
+    _retire_cold_wal(ready_db)
+
+    directory_mode = tmp_path.stat().st_mode & 0o777
+    tmp_path.chmod(0o500)
+    try:
+        assert [path for path, _ in ready.select_ready_requests(inbox).candidates] == [request]
+        assert active.read_active_frontiers(inbox, shards) == initial_frontiers
+        _assert_no_wal_sidecars(ready_db)
+    finally:
+        tmp_path.chmod(directory_mode)
+    deferrals = []
+    ready.reconcile_ready_slice(inbox, on_deferred=deferrals.append)
+    assert deferrals == []
+    assert [path for path, _ in ready.select_ready_requests(inbox).candidates] == [request]
+
+    receipts = tmp_path / "input_receipts"
+    receipts.mkdir()
+    index = recovery.RecoveryPendingIndex(tmp_path)
+    index.begin("receipt", "queued")
+    _retire_cold_wal(index.path)
+    assert [key for key, _ in index.page("receipt")] == ["queued"]
+    _assert_no_wal_sidecars(index.path)
+    (receipts / "discovered.json").write_text("{}", encoding="utf-8")
+    index.refresh("receipt", receipts, force=True)
+    _retire_cold_wal(index.path)
+    assert [key for key, _ in index.page("receipt")] == ["discovered", "queued"]
+    _assert_no_wal_sidecars(index.path)
+
+
+def test_offline_rollback_converts_only_gateway_projections_and_retries_after_reader_closes(tmp_path, capsys):
+    owner = tmp_path / "offline-owner"
+    owner.mkdir(mode=0o700)
+    RuntimeRepository(owner / "runtime.db")
+    gateway = tmp_path / "offline-gateway"
+    inbox = gateway / "requests" / "pending"
+    inbox.mkdir(parents=True)
+    ready_db = ready._database(inbox)
+    ready.reconcile_ready_slice(inbox)
+    _retire_cold_wal(ready_db)
+    index = recovery.RecoveryPendingIndex(gateway)
+    index.begin("receipt", "initial")
+    _retire_cold_wal(index.path)
+
+    # 另一个进程提交后直接退出，让新记录只保存在热 WAL 中。
+    code = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("INSERT INTO entries VALUES ('receipt', 'committed-in-wal', 2, 1, 'missing')")
+db.commit()
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", code, os.fspath(index.path)], check=True, timeout=15)
+    recovery_wal = index.path.with_name(index.path.name + "-wal")
+    assert recovery_wal.stat().st_size > 32
+    non_target = gateway / "other.sqlite3"
+    with closing(sqlite3.connect(non_target)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+
+    for invalid in (gateway / "missing", gateway / ".." / gateway.name):
+        assert rollback_main(["--owner-home", str(owner), "--gateway-root", str(invalid), "--apply"]) == 2
+        rejected = json.loads(capsys.readouterr().out)
+        assert (rejected["error_code"], rejected["effect_outcome"]) == (
+            "GATEWAY_ROLLBACK_ROOT_INVALID", "not_started",
+        )
+
+    args = ["--owner-home", str(owner), "--gateway-root", str(gateway)]
+    assert rollback_main(args) == 0
+    assert json.loads(capsys.readouterr().out)["effect_outcome"] == "not_started"
+    assert recovery_wal.stat().st_size > 32
+    with ready_db.open("rb") as db_file:
+        db_file.seek(18)
+        assert db_file.read(2) == b"\x02\x02"
+
+    # 持有原生热 WAL 只读事务时，前一个安全投影可完成，后一个必须拒绝。
+    with closing(sqlite3.connect(index.path.as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM entries").fetchone() == (2,)
+        assert rollback_main([*args, "--apply"]) == 2
+        receipt = json.loads(capsys.readouterr().out)
+        assert (receipt["state"], receipt["effect_outcome"]) == ("refused", "partial")
+        assert receipt["error_code"] == "GATEWAY_PROJECTION_ROLLBACK_BLOCKED"
+
+    assert rollback_main([*args, "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+    for path, query, expected in (
+        (ready_db, "SELECT COUNT(*) FROM requests", (0,)),
+        (index.path, "SELECT COUNT(*) FROM entries WHERE pending=1", (2,)),
+    ):
+        _assert_no_wal_sidecars(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as old_reader:
+            assert old_reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            assert old_reader.execute(query).fetchone() == expected
+        _assert_no_wal_sidecars(path)
+    with closing(sqlite3.connect(non_target)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
