@@ -1265,7 +1265,7 @@ class _SchedulerRunOperations:
     def attach_wake_signal(self, run_id: str, wake_signal_id: str) -> None:
         normalized_wake_id = str(wake_signal_id or "")
         options = {"asset_lock": False} if _SCHEDULER_TICK_DEADLINE.get() is not None else {}
-        with self._mutation_scope(**options) as (store, admission):
+        with self._mutation_scope(**options, include_clock=not options) as (store, admission):
             run = self._require_run(store, run_id)
             if run["status"] not in _ACTIVE_RUN_STATUSES:
                 return
@@ -1278,7 +1278,12 @@ class _SchedulerRunOperations:
                 "updated_at": time.time(),
             }
             # 仅排队挂接不改到期时间、运行状态或领取时钟输入。
-            self._write_store_unlocked(store, admission, publish_due=not options or run["status"] != "queued")
+            keep_projection = bool(options) and run["status"] == "queued"
+            if options and not keep_projection:
+                store = self._with_claim_clock(store)
+            self._write_store_unlocked(
+                store, admission, publish_due=not keep_projection, refresh_clock=not keep_projection,
+            )
 
     # LLM: 原owner事务先复核本run已持久终态；未命中仍按原job/claim/PID合同领取，不授第二份执行权。
     # 函数用途: 拒绝历史已完成的旧副本，再原子领取任务唯一执行权。
@@ -2084,16 +2089,20 @@ class _SchedulerStoreSupport:
     @contextmanager
     def _mutation_scope(
         self, *, asset_lock: bool = True, source: _SchedulerStoreSource | None = None,
+        include_clock: bool = True,
     ) -> Iterator[tuple[dict[str, Any], OwnerQuotaAdmission]]:
         current = source
         if current is None and _SCHEDULER_TICK_DEADLINE.get() is not None:
             current = self._tick_store_source(asset_lock=asset_lock)
         with self._owned_store_write(asset_lock=asset_lock) as admission:
             if current is None:
-                store = self._load_store_unlocked(recover=False)
+                store = self._load_store_unlocked(recover=False, include_clock=include_clock)
             else:
                 self._check_tick_write_source(current)
-                store = source.editable_rows() if source is not None else self._with_claim_clock(deepcopy(current.store))
+                if source is not None or not include_clock:
+                    store = current.editable_rows()
+                else:
+                    store = self._with_claim_clock(deepcopy(current.store))
             yield store, admission
 
     def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
@@ -2188,6 +2197,7 @@ class _SchedulerStoreSupport:
 
     def _refresh_claim_clock(
         self, store: dict[str, Any], *, admission: OwnerQuotaAdmission | None = None, components=None,
+        wait_for_clock: bool = True,
     ) -> None:
         clock = self._claim_clock
         if not clock.exists() and not any(
@@ -2202,7 +2212,7 @@ class _SchedulerStoreSupport:
             if admission is None:
                 return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
             admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
-        with clock.write_scope() as conn:
+        with clock.write_scope(**({} if wait_for_clock else {"timeout": 0.0})) as conn:
             if clock.current_source(conn) != source:
                 clock.sync(conn, source, store, now=time.time(), components=components)
                 if admission is not None:
@@ -2405,6 +2415,7 @@ class _SchedulerStoreSupport:
         prepared: _SchedulerStoreEncoding | None = None,
         history_proof: tuple | None = None,
         publish_due: bool = True,
+        refresh_clock: bool = True,
         due_deadline: float | None = None,
     ) -> None:
         if prepared is None:
@@ -2485,13 +2496,15 @@ class _SchedulerStoreSupport:
             else:
                 published = {**store, "jobs": dict(store["jobs"]), "runs": dict(store["runs"])}
                 self._bounded_store_source = _SchedulerStoreSource(generation, published, store_bytes)
-        try:
-            self._refresh_claim_clock(
-                store, admission=admission, components=prepared.components if prepared is not None else None,
-            )
-        except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled):
-            # 主账已提交。下次续租发现旧代次，会按当前身份修复时间索引。
-            _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED", exc_info=True)
+        if refresh_clock:
+            try:
+                self._refresh_claim_clock(
+                    store, admission=admission, components=prepared.components if prepared is not None else None,
+                    wait_for_clock=False,
+                )
+            except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled):
+                # 主账已提交。辅助时钟不等待其他 SQLite 写者，下次续租按当前身份修复。
+                _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED", exc_info=True)
         if source_changed:
             try:
                 self.due_index.settle_source_jobs(self.due_owner, source_changed_job_ids, source_jobs)
@@ -3228,7 +3241,8 @@ class SchedulerRepository(
         expected_queued: Mapping[str, object] | None = None,
     ) -> dict | _DispatchAdmission | None:
         history = self._dispatch_history_proof(run_id, expected_queued)
-        with self._mutation_scope(asset_lock=False) as (store, admission):
+        # 正常排队准入只看车道与原排队记录；若有历史终态需结算，仍读取续租时钟。
+        with self._mutation_scope(asset_lock=False, include_clock=history is None or history[1] is not None) as (store, admission):
             if expected_queued is None:
                 run = self._require_run(store, run_id)
             else:
@@ -3249,7 +3263,8 @@ class SchedulerRepository(
                 }
                 store["runs"][run_id] = run
                 # 预留派发只改准入标记，排队运行原有的到期时间仍然有效。
-                self._write_store_unlocked(store, admission, publish_due=_SCHEDULER_TICK_DEADLINE.get() is None)
+                publish_due = _SCHEDULER_TICK_DEADLINE.get() is None
+                self._write_store_unlocked(store, admission, publish_due=publish_due, refresh_clock=publish_due)
             frozen = deepcopy(run)
             return frozen if job is None else _DispatchAdmission(frozen, deepcopy(job))
 

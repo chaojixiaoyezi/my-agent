@@ -929,3 +929,77 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
         assert supervisor._advance_scheduler_history_repair(with_history, time.monotonic() + 1)["complete"]
     rows, errors = repository.history()
     assert not errors and [row["run_id"] for row in rows] == [historical["run_id"]]
+
+
+def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+
+    store, thread, repository = _setup(tmp_path)
+    due = repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    _create(repository, thread.thread_id, name="active with a renewed claim")
+    first, = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(first["run_id"], lease_seconds=30, now=1001)
+    _create(repository, thread.thread_id, name="ready for dispatch")
+    second, = repository.reserve_due_runs(now=1002)
+    assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=90, now=1003)
+    before = due.owner_due_projection(repository.due_owner, deadline=time.monotonic() + 1)
+    clock = repository._claim_clock
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("queued dispatch consulted the claim clock")
+
+    service = SchedulerService(repository, conversation_store=store)
+    service._tick_progress.phase = 7  # dispatch
+    with monkeypatch.context() as guard:
+        guard.setattr(clock, "apply_renewals", unexpected)
+        guard.setattr(clock, "write_scope", unexpected)
+        service.prepare_tick_slice(now=1004, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+    signal, = store.wakes.pending()
+    assert signal.root_task_id == second["run_id"]
+    assert repository.get_active_run(second["run_id"])["wake_signal_id"] == signal.wake_signal_id
+    assert due.owner_due_projection(repository.due_owner, deadline=time.monotonic() + 1) == before
+    assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1093
+    assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=90, now=1005)
+    assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1095
+
+
+def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path, caplog):
+    import sqlite3
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+    from agent_py_agent.agent.scheduler.repository import scheduler_tick_deadline
+
+    _, thread, repository = _setup(tmp_path)
+    repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    _create(repository, thread.thread_id, name="active while clock is busy")
+    first, = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(first["run_id"], lease_seconds=30, now=1001)
+    _create(repository, thread.thread_id, name="due despite a busy auxiliary clock")
+    assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=90, now=1002)
+
+    def reserve():
+        deadline = time.monotonic() + 2
+        with scheduler_tick_deadline(deadline):
+            return repository.reserve_due_runs(now=1003, page=SchedulerTickPage(deadline, limit=16))
+
+    with ThreadPoolExecutor(1) as pool, closing(sqlite3.connect(repository._claim_clock.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            reserved, = pool.submit(reserve).result(timeout=2)
+            with locked_json_path(repository.store_path, blocking=False):
+                assert reserved["status"] == "queued"
+            assert "SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED" in caplog.text
+        finally:
+            writer.rollback()
+
+    assert repository.get_active_run(reserved["run_id"])["status"] == "queued"
+    assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1092
+    assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=90, now=1005)
+    assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1095

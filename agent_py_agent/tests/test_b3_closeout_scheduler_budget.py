@@ -377,6 +377,7 @@ def test_paged_dispatch_cas_refuses_late_waiting_run_and_stale_preflight_failure
 
 
 def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler import repository as scheduler_repository
     from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, _dispatch_queued_runs
     from agent_py_agent.agent.scheduler.repository import (
         SchedulerRunFinish,
@@ -392,15 +393,15 @@ def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_pat
     job = _create(repo, thread.thread_id, name="slow durable dispatch")
     run_id = repo.reserve_manual_run(job["job_id"], now=900)["run_id"]
     clock = [runtime.time.monotonic()]
-    load = repo._with_claim_clock
+    write = scheduler_repository.write_text_file_atomic_unlocked
 
-    def slow_load(*args, **kwargs):
-        result = load(*args, **kwargs)
-        clock[0] += 0.030
-        return result
+    def slow_write(path, content):
+        write(path, content)
+        if path == repo.store_path:
+            clock[0] += 0.030
 
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(repo, "_with_claim_clock", slow_load)
+    monkeypatch.setattr(scheduler_repository, "write_text_file_atomic_unlocked", slow_write)
 
     after = None
 

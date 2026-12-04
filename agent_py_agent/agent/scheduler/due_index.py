@@ -614,19 +614,19 @@ class SchedulerClaimClock:
             raise SchedulerDueIndexError("scheduler claim clock is not a private regular file")
         return True
 
-    def connect(self, *, write: bool = False) -> sqlite3.Connection:
+    def connect(self, *, write: bool = False, timeout: float = 5.0) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
         exists = self.exists()
         if write and not exists:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None)
+        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout)
 
     @contextmanager
-    def write_scope(self):
+    def write_scope(self, *, timeout: float = 5.0):
         """初始化与首次数据写共用事务，配额拒绝时不提交新 schema。"""
-        with closing(self.connect(write=True)) as conn, conn:
+        with closing(self.connect(write=True, timeout=timeout)) as conn, conn:
             initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
             if initialize:
                 conn.execute(f"PRAGMA page_size={self.BOOTSTRAP_BYTES}")

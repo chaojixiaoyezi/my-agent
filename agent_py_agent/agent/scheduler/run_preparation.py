@@ -64,7 +64,8 @@ class SchedulerRunPreparation:
         # 普通后台准备只冻结 scheduler run。资产发布修改同一 job 时共用原账本叶锁；
         # 跳过根锁仍要经过挂起批量日志闸门和事务内的完整 job/run CAS。
         options = {"asset_lock": False} if expected_queued is not None and origin_migration is None else {}
-        with self._mutation_scope(**options) as (store, admission):
+        publish_due = not options or _SCHEDULER_TICK_DEADLINE.get() is None
+        with self._mutation_scope(**options, include_clock=publish_due) as (store, admission):
             if expected_queued is None:
                 run, _error = self._parse_run(store["runs"].get(run_id))
                 if run is None:
@@ -107,8 +108,7 @@ class SchedulerRunPreparation:
                 updated['origin_thread_id'] = origin_migration['to_thread_id']
             store["runs"][run_id] = updated
             # 普通排队上下文冻结不改任何到期事实，避免重复发布全局索引。
-            publish_due = not options or _SCHEDULER_TICK_DEADLINE.get() is None
-            self._write_store_unlocked(store, admission, publish_due=publish_due)
+            self._write_store_unlocked(store, admission, publish_due=publish_due, refresh_clock=publish_due)
         return deepcopy(updated)
 
     # LLM: 当前 claim 独占预检结果，重放沿原结果而不重跑工具；checkpoint 在工作成功前保持不动。
