@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
+import json
 import os
 import re
 import shutil
 import stat
 import sys
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -149,25 +152,31 @@ _SKIP_DIRS = {"node_modules", "__pycache__", "wake_queue", "background_claims", 
 _SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json"}
 
 
+def eligible_tree_name(name: str, family: str, *, preserve_state: bool, at_family_root: bool) -> bool:
+    if family in PROTECTED_FAMILIES:
+        return True
+    skipped_dirs = _SKIP_DIRS - ({"wake_queue", "background_claims", "by_turn", "state"} if preserve_state else set())
+    if family in {"tasks", "runs"}:
+        skipped_dirs = skipped_dirs - {"state"}
+    if _BLOCKED.search(name) or name in skipped_dirs:
+        return False
+    if not preserve_state and family == "events-daily" and name.endswith((".manifest.json", ".quarantine.json")):
+        return False
+    return not at_family_root or family != "scheduler" or name in _SCHEDULER_ROOT
+
+
 def clone_tree(
-    source: Path, target: Path, family: str, *, portable: bool, preserve_state=False, budget: ScanBudget | None = None,
+    source: Path, target: Path, family: str, *, portable: bool, preserve_state=False,
+    budget: ScanBudget | None = None, at_family_root=True,
 ):
     methods: dict[str, int] = {}
     budget = budget if budget is not None else ScanBudget(MAX_TREE_ENTRIES)
     protected = family in PROTECTED_FAMILIES
-    skipped_dirs = _SKIP_DIRS - ({"wake_queue", "background_claims", "by_turn", "state"} if preserve_state else set())
-    if family in {"tasks", "runs"}:
-        skipped_dirs = skipped_dirs - {"state"}
-
     def walk(source_fd: int, destination: Path, root: bool):
         if protected:
             destination.mkdir(parents=True, exist_ok=True)
         for name in bounded_names(source_fd, budget):
-            if not protected and (_BLOCKED.search(name) or name in skipped_dirs):
-                continue
-            if not preserve_state and family == "events-daily" and name.endswith((".manifest.json", ".quarantine.json")):
-                continue
-            if root and family == "scheduler" and name not in _SCHEDULER_ROOT:
+            if not eligible_tree_name(name, family, preserve_state=preserve_state, at_family_root=root):
                 continue
             try:
                 info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
@@ -187,5 +196,50 @@ def clone_tree(
 
     target.mkdir(parents=True, exist_ok=True)
     with open_dir(source) as fd:
-        walk(fd, target, True)
+        walk(fd, target, at_family_root)
     return methods
+
+
+def path_generation(path: Path):
+    with open_dir(path.parent) as parent:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        raise ValueError("SEALED_SOURCE_PATH_INVALID：只接受普通单链接文件和目录")
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def sync_directory(path: Path):
+    with open_dir(path) as fd:
+        os.fsync(fd)
+
+
+@contextmanager
+def open_capture_state(path: Path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    with open_dir(path) as fd:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("SEALED_CAPTURE_STATE_UNSAFE：恢复目录必须是当前用户的私有实目录")
+        lease = os.open("lease", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            lease_info = os.fstat(lease)
+            if not stat.S_ISREG(lease_info.st_mode) or lease_info.st_nlink != 1 or lease_info.st_uid != os.getuid():
+                raise ValueError("SEALED_CAPTURE_LEASE_UNSAFE：恢复锁必须是当前用户的普通单链接文件")
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(lease)
+
+
+def publish_json(path: Path, record: dict):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        private = Path(handle.name)
+        try:
+            json.dump(record, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(private, path)
+            sync_directory(path.parent)
+        finally:
+            private.unlink(missing_ok=True)

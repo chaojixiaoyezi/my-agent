@@ -18,6 +18,7 @@ from .databases import checkpoint, scale_database
 from .files import _scale_jsonl, scale_tree, tree_size
 from .remap import Remap
 from .snapshot import (
+    DB_SUFFIXES,
     MAX_TREE_ENTRIES,
     PROTECTED_FAMILIES,
     ScanBudget,
@@ -26,7 +27,13 @@ from .snapshot import (
     clone_database,
     clone_regular,
     clone_tree,
+    eligible_tree_name,
+    open_capture_state,
     open_dir,
+    path_generation,
+    publish_json,
+    regular_stamp,
+    sync_directory,
 )
 from .transcripts import verify_captured_compact
 
@@ -464,3 +471,223 @@ def _publish(output: Path, destination: Path, manifest: dict):
         json.dump(manifest, report, ensure_ascii=False, indent=2, sort_keys=True)
         report.write("\n")
     os.rename(output, destination)
+
+
+def _read_sealed_plan(path: Path, source: Path):
+    path = absolute_path(path)
+    with open_dir(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+                raise ValueError("SEALED_PLAN_INVALID：计划必须是 1 MiB 内的普通单链接 JSON 文件")
+            raw = handle.read(1024 * 1024 + 1)
+    plan = json.loads(raw)
+    if (not isinstance(plan, dict) or plan.get("schema") != "prod_scale_sealed_shards.v1"
+            or plan.get("source") != str(source) or not isinstance(plan.get("seal"), str)
+            or not plan["seal"].strip()):
+        raise ValueError("SEALED_PLAN_INVALID：核对 schema、绝对 source 和已封存来源证明 seal")
+    paths = plan.get("shards")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 4096:
+        raise ValueError("SEALED_PLAN_INVALID：shards 必须是 1 至 4096 个相对路径")
+    ordered = []
+    for field in paths:
+        if not isinstance(field, str):
+            raise ValueError("SEALED_PLAN_PATH_INVALID：分片路径必须是字符串")
+        leaf = Path(field)
+        if not leaf.parts or leaf.is_absolute() or ".." in leaf.parts or field != leaf.as_posix():
+            raise ValueError("SEALED_PLAN_PATH_INVALID：只接受规范相对路径")
+        ordered.append(leaf)
+    ordered.sort()
+    if any(right == left or right.is_relative_to(left) for left, right in zip(ordered, ordered[1:])):
+        raise ValueError("SEALED_PLAN_OVERLAP：分片不能重复或相互包含")
+    return hashlib.sha256(raw).hexdigest(), ordered
+
+
+def _bind_sealed_shards(source: Path, shards, families, *, allow_partial: bool):
+    assigned = {}
+    partitions: dict[Path, tuple[str, set[str], bool]] = {}
+    represented = set()
+    for shard in shards:
+        matches = [entry for entry in families if shard.is_relative_to(entry.path)]
+        if len(matches) != 1:
+            raise ValueError("SEALED_PLAN_SCOPE_INVALID：分片必须属于一个选定的权威数据族")
+        family = matches[0]
+        represented.add(family.path)
+        relative = shard.relative_to(family.path)
+        for index, part in enumerate(relative.parts):
+            parent = family.path.joinpath(*relative.parts[:index])
+            if not eligible_tree_name(part, family.name, preserve_state=True, at_family_root=index == 0):
+                raise ValueError("SEALED_PLAN_SCOPE_INVALID：分片含被排除的凭据、锁或派生缓存路径")
+            _, names, _ = partitions.setdefault(parent, (family.name, set(), index == 0))
+            names.add(part)
+        assigned[shard] = family
+    omitted = [str(entry.path) for entry in families if entry.path not in represented]
+    if omitted and not allow_partial:
+        raise ValueError("SEALED_PLAN_MISSING_FAMILIES：" + ", ".join(omitted))
+    budget = ScanBudget(MAX_TREE_ENTRIES)
+    generations = {}
+    for parent, (family, expected, at_root) in partitions.items():
+        actual = set()
+        generations[str(parent)] = path_generation(source / parent)
+        with open_dir(source / parent) as fd:
+            for name in bounded_names(fd, budget):
+                if eligible_tree_name(name, family, preserve_state=True, at_family_root=at_root):
+                    if name not in expected:
+                        raise ValueError("SEALED_PLAN_PARTITION_INCOMPLETE：分片遗漏父目录中的权威条目")
+                    actual.add(name)
+        if actual != expected or generations[str(parent)] != path_generation(source / parent):
+            raise ValueError("SEALED_PLAN_PARTITION_INCOMPLETE：分片未覆盖完整父目录或来源已变化")
+    return assigned, omitted, generations
+
+
+def _seal_generation(source: Path, assigned, parents: dict):
+    generations = {path: path_generation(source / path) for path in parents}
+    for shard, family in assigned.items():
+        generations[str(shard)] = path_generation(source / shard)
+        if family.name in _DB_FAMILIES:
+            with open_dir((source / shard).parent) as fd:
+                for suffix in DB_SUFFIXES[1:]:
+                    stamp = regular_stamp(fd, shard.name + suffix)
+                    generations[str(shard) + suffix] = list(stamp) if stamp is not None else None
+    return generations
+
+
+def capture_sealed_shards(
+    source: Path, destination: Path, plan: Path, *, owners, portable: bool, allow_partial: bool,
+    max_tree_entries: int, shards_per_pass: int, log=print,
+):
+    """从外部已经封存的分片计划捕获源状态。该产物只用于保全和后续核验。"""
+    if not owners or not 1 <= max_tree_entries <= MAX_TREE_ENTRIES or not 1 <= shards_per_pass <= 16:
+        raise ValueError("SEALED_CAPTURE_ARGUMENT_INVALID：提供明确 owner、有效条目限额和 1 至 16 个每轮分片")
+    source, destination = absolute_path(source), absolute_path(destination)
+    _validate_destination(source, destination)
+    live = absolute_path(Path.home() / ".my-agent")
+    try:
+        live_info = live.stat()
+    except FileNotFoundError:
+        live_info = None
+    if source.is_relative_to(live) or (live_info is not None and any(
+        (info.st_dev, info.st_ino) == (live_info.st_dev, live_info.st_ino)
+        for info in (path.stat() for path in (source, *source.parents))
+    )):
+        raise ValueError("SEALED_SOURCE_REQUIRED：分片恢复必须使用已隔离的只读来源")
+    digest, shards = _read_sealed_plan(plan, source)
+    selected = sorted({_owner_key(owner) for owner in owners})
+    for name in selected:
+        if not _directory(source / name):
+            raise ValueError("SEALED_CAPTURE_OWNER_MISSING：来源未包含选定的 owner")
+    state = destination.parent / (".sealed-capture-" + destination.name)
+    with open_capture_state(state):
+        binding_path = state / "binding.json"
+        if os.path.lexists(binding_path):
+            with open_dir(state) as state_fd:
+                binding_stamp = regular_stamp(state_fd, binding_path.name)
+                if binding_stamp is None or binding_stamp[2] > 8 * 1024 * 1024:
+                    raise ValueError("SEALED_CAPTURE_BINDING_INVALID：恢复计划记录缺失或过大")
+                fd = os.open(binding_path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=state_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    binding = json.load(handle)
+            if binding["plan_digest"] != digest or binding["owners"] != selected:
+                raise ValueError("SEALED_PLAN_CHANGED：继续使用原始计划和 owner，或为新计划选择空目标")
+            assigned = {
+                shard: Family(record["name"], Path(record["path"]), record["owner"])
+                for shard, record in zip(shards, binding["families"], strict=True)
+            }
+        else:
+            with open_dir(state) as state_fd:
+                if any(name != "lease" for name in bounded_names(state_fd, ScanBudget(1))):
+                    raise ValueError("SEALED_CAPTURE_STATE_UNOWNED：选择新的快照目标")
+            families = tuple(discover(source, [source / name for name in selected]))
+            assigned, omitted, parents = _bind_sealed_shards(source, shards, families, allow_partial=allow_partial)
+            generations = _seal_generation(source, assigned, parents)
+            if any(generations[name] != generation for name, generation in parents.items()):
+                raise ValueError("SEALED_SOURCE_CHANGED：封存目录在固定来源代次时发生变化")
+            binding = {
+                "plan_digest": digest, "owners": selected, "generations": generations, "parents": parents,
+                "omitted_family_paths": omitted,
+                "families": [{"name": entry.name, "path": str(entry.path), "owner": entry.owner}
+                             for entry in assigned.values()],
+            }
+            publish_json(binding_path, binding)
+        if binding["omitted_family_paths"] and not allow_partial:
+            raise ValueError("SEALED_PLAN_MISSING_FAMILIES：分片计划存在未纳入的权威数据族")
+        if _seal_generation(source, assigned, binding["parents"]) != binding["generations"]:
+            raise ValueError("SEALED_SOURCE_CHANGED：封存来源代次变化，不能复用已提交分片")
+        fragments = state / "fragments"
+        fragments.mkdir(exist_ok=True)
+        committed = [index for index in range(len(shards)) if (fragments / str(index) / "receipt.json").is_file()]
+        committed_set = set(committed)
+        pending = [index for index in range(len(shards)) if index not in committed_set]
+        budget = ScanBudget(max_tree_entries)
+        for index in pending[:shards_per_pass]:
+            shard = shards[index]
+            family = assigned[shard]
+            log(f"捕获封存分片 {index + 1}/{len(shards)} ({family.name})")
+            with tempfile.TemporaryDirectory(dir=state, prefix="work-") as current:
+                staged = Path(current) / "fragment"
+                staged.mkdir()
+                payload = staged / "payload"
+                original = source / shard
+                before = path_generation(original)
+                if before != binding["generations"][str(shard)]:
+                    raise ValueError("SEALED_SOURCE_CHANGED：分片来源代次变化")
+                if family.name in _DB_FAMILIES:
+                    clone_database(original, payload, portable=portable)
+                    checkpoint(payload)
+                    size = payload.stat()
+                    metrics = {"files": 1, "logical_bytes": size.st_size}
+                elif stat.S_ISDIR(before[2]):
+                    methods = clone_tree(
+                        original, payload, family.name, portable=portable, preserve_state=True,
+                        budget=budget, at_family_root=shard == family.path,
+                    )
+                    metrics = tree_size(payload, max_entries=max_tree_entries) | {"capture": methods}
+                else:
+                    budget.visit()
+                    with open_dir(original.parent) as fd:
+                        clone_regular(fd, original.name, payload, portable=portable)
+                    metrics = {"files": 1, "logical_bytes": payload.stat().st_size}
+                if path_generation(original) != before:
+                    raise ValueError("SEALED_SOURCE_CHANGED：捕获期间分片来源代次变化")
+                publish_json(staged / "receipt.json", {"path": str(shard), "family": family.name} | metrics)
+                os.rename(staged, fragments / str(index))
+                sync_directory(fragments)
+                committed_set.add(index)
+        if len(committed_set) != len(shards):
+            next_index = next(index for index in pending if index not in committed_set)
+            return {"status": "in_progress", "committed_shards": len(committed_set), "total_shards": len(shards),
+                    "next_shard_index": next_index + 1}
+        if _seal_generation(source, assigned, binding["parents"]) != binding["generations"]:
+            raise ValueError("SEALED_SOURCE_CHANGED：发表前校验失败，来源代次已发生变化")
+        assembled = state / "snapshot"
+        assembled.mkdir(exist_ok=True)
+        results = []
+        for index, shard in enumerate(shards):
+            fragment = fragments / str(index)
+            results.append(json.loads((fragment / "receipt.json").read_bytes()))
+            payload = fragment / "payload"
+            target = assembled / shard
+            if payload.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if os.path.lexists(target):
+                    raise ValueError("SEALED_CAPTURE_ASSEMBLY_CONFLICT：恢复中发现重复分片")
+                os.rename(payload, target)
+                sync_directory(target.parent)
+                sync_directory(fragment)
+            elif not target.exists():
+                raise ValueError("SEALED_CAPTURE_ASSEMBLY_MISSING：分片有效载荷缺失")
+        report = {
+            "schema": "prod_scale_sealed_capture.v1", "status": "published", "scale": 1,
+            "source": str(source), "owners": selected, "shards": results,
+            "omitted_family_paths": binding["omitted_family_paths"],
+            "acceptance": "preserved_sealed_source_only", "execution_safe": False,
+            "source_seal_contract": "externally_frozen_source_with_generation_checked_shard_roots",
+        }
+        manifest_path = assembled / "prod-scale-manifest.json"
+        publish_json(manifest_path, report)
+        if os.path.lexists(destination):
+            raise FileExistsError("封存快照目标已经存在")
+        os.rename(assembled, destination)
+        sync_directory(destination.parent)
+        return report

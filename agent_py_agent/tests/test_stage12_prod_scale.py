@@ -336,3 +336,86 @@ def test_capture_entry_budget_refuses_publication(tmp_path):
     with pytest.raises(ValueError, match="FIXTURE_SCAN_BUDGET_EXCEEDED"):
         build(source, tmp_path / "output", 1, portable=True, allow_partial=True, max_tree_entries=1)
     assert not (tmp_path / "output").exists()
+
+
+def test_sealed_shards_resume_without_recapturing_completed_paths(tmp_path, monkeypatch):
+    from scripts.prod_scale_fixture import build as builder
+
+    source = tmp_path / "source"
+    files = ["tasks/day-a/first.json", "tasks/day-b/second.json", "runs/day-c/third.json"]
+    for number, name in enumerate(files):
+        _json(source / name, {"number": number})
+    plan = tmp_path / "plan.json"
+    _json(plan, {"schema": "prod_scale_sealed_shards.v1", "source": str(source),
+                 "seal": "isolated-test", "shards": ["tasks/day-a", "tasks/day-b", "runs/day-c"]})
+    output = tmp_path / "published"
+    actual_clone = builder.clone_tree
+    visits = []
+
+    def trace(src, *args, **kwargs):
+        visits.append(src.relative_to(source).as_posix())
+        return actual_clone(src, *args, **kwargs)
+
+    monkeypatch.setattr(builder, "clone_tree", trace)
+    options = dict(owners=(".",), portable=True, allow_partial=False, max_tree_entries=2,
+                   shards_per_pass=1, log=lambda _: None)
+    first = builder.capture_sealed_shards(source, output, plan, **options)
+    assert first == {"status": "in_progress", "committed_shards": 1, "total_shards": 3, "next_shard_index": 2}
+    assert not output.exists()
+    assert builder.capture_sealed_shards(source, output, plan, **options)["committed_shards"] == 2
+    assert not output.exists()
+    assert builder.capture_sealed_shards(source, output, plan, **options)["status"] == "published"
+    assert visits == ["runs/day-c", "tasks/day-a", "tasks/day-b"]
+    for name in files:
+        assert (output / name).read_bytes() == (source / name).read_bytes()
+
+
+def test_sealed_shards_refuse_generation_change_and_incomplete_partition(tmp_path):
+    from scripts.prod_scale_fixture.build import capture_sealed_shards
+
+    source = tmp_path / "source"
+    for day in ("day-a", "day-b"):
+        _json(source / f"tasks/{day}/body.json", {"day": day})
+    plan, output = tmp_path / "plan.json", tmp_path / "published"
+    data = {"schema": "prod_scale_sealed_shards.v1", "source": str(source), "seal": "isolated-test"}
+    options = dict(owners=(".",), portable=True, allow_partial=False, max_tree_entries=10,
+                   shards_per_pass=1, log=lambda _: None)
+    _json(plan, data | {"shards": ["tasks/day-a"]})
+    with pytest.raises(ValueError, match="SEALED_PLAN_PARTITION_INCOMPLETE"):
+        capture_sealed_shards(source, output, plan, **options)
+    _json(plan, data | {"shards": ["tasks/day-a", "tasks/day-b"]})
+    assert capture_sealed_shards(source, output, plan, **options)["status"] == "in_progress"
+    _json(source / "tasks/day-b/late.json", {"late": True})
+    with pytest.raises(ValueError, match="SEALED_SOURCE_CHANGED"):
+        capture_sealed_shards(source, output, plan, **options)
+    assert not output.exists()
+
+
+def test_sealed_shards_recover_interrupted_assembly(tmp_path, monkeypatch):
+    from scripts.prod_scale_fixture import build as builder
+
+    source = tmp_path / "source"
+    for day in ("day-a", "day-b"):
+        _json(source / f"tasks/{day}/state.json", {"day": day})
+    plan, output = tmp_path / "plan.json", tmp_path / "published"
+    _json(plan, {"schema": "prod_scale_sealed_shards.v1", "source": str(source),
+                 "seal": "isolated-test", "shards": ["tasks/day-a", "tasks/day-b"]})
+    options = dict(owners=(".",), portable=True, allow_partial=False, max_tree_entries=2,
+                   shards_per_pass=1, log=lambda _: None)
+    assert builder.capture_sealed_shards(source, output, plan, **options)["status"] == "in_progress"
+    rename = builder.os.rename
+
+    def interrupt(src, dst, *args, **kwargs):
+        if Path(dst).name == "day-b":
+            raise InterruptedError("assembly interrupted")
+        return rename(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as reversible:
+        reversible.setattr(builder.os, "rename", interrupt)
+        with pytest.raises(InterruptedError):
+            builder.capture_sealed_shards(source, output, plan, **options)
+    assert not output.exists()
+    report = builder.capture_sealed_shards(source, output, plan, **options)
+    assert report["status"] == "published"
+    assert (output / "tasks/day-a/state.json").is_file()
+    assert (output / "tasks/day-b/state.json").is_file()
