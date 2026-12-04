@@ -141,6 +141,18 @@ def _native_source_matches(descriptor, state):
     return file_descriptor_change_ns(descriptor, os.fstat(descriptor)) == expected
 
 
+def _rebind_remounted_source(root, descriptor, state):
+    current = _seal(descriptor)
+    expected = state['source']
+    if current[0] == expected[0] or current[1:] != expected[1:]:
+        return
+    parent = root.joinpath(*anchors._ROOT_PARTS[:-1]).lstat()
+    if stat.S_ISDIR(parent.st_mode) and parent.st_dev == current[0]:
+        # 恢复只替换设备号，重开源名称后仍按本次打开的完整身份核验。
+        _verify_source(root, descriptor, {**state, 'source': current})
+        state['source'] = current
+
+
 class _Reader:
     """Small look-ahead buffer with byte-exact UTF-8 cursor and a hard read budget."""
 
@@ -337,6 +349,7 @@ def _finish_publish(root, state):
         publish_fence = False
         descriptor = _open_source(root)
         try:
+            _rebind_remounted_source(root, descriptor, state)
             if _seal(descriptor) == state['source']:
                 _verify_source(root, descriptor, state)
                 publish_fence = True
@@ -412,6 +425,7 @@ def migrate_legacy(owner_home, *, max_records=256, max_bytes=_MigrationLimits.MA
         if state['phase'] not in {'publish', 'complete'}:
             descriptor = _open_source(root)
             try:
+                _rebind_remounted_source(root, descriptor, state)
                 _verify_source(root, descriptor, state)
                 records, bytes_read = _parse_slice(root, descriptor, state, max_records, max_bytes)
                 _verify_source(root, descriptor, state)

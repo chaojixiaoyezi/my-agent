@@ -79,7 +79,7 @@ PROJECTION_PUBLICATION_FILE_NAME = ".projection_publication.json"
 PROJECTION_PENDING_DIR_NAME = ".projection_pending"
 # 发布锁内读取字节上限。旧格式 task.json 可直接保存完整规范状态，沿用同一读限。
 MAX_PROJECTION_STATE_CHECK_BYTES = 16 * 1024 * 1024
-# 读取已提交投影版本标记时允许的最大字节数。
+# 发布锁内读取单个已提交投影版本水位标记文件的字节上限。
 MAX_PROJECTION_WATERMARK_CHECK_BYTES = 64 * 1024
 
 _LOGGER = logging.getLogger(__name__)

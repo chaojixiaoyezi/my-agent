@@ -321,6 +321,32 @@ def test_changed_legacy_source_does_not_reset_migration(tmp_path):
         anchors._reserve_for_delivery(tmp_path, _key(99999), now='must-not-send')
 
 
+@pytest.mark.parametrize('before_cutover', [False, True])
+def test_legacy_source_device_drift_resumes_import_and_cutover(tmp_path, monkeypatch, before_cutover):
+    module = _migration()
+    path = _legacy(tmp_path, 50)
+    if before_cutover:
+        def stop_before_publish(root, state):
+            raise OSError('injected interruption before cutover')
+        with monkeypatch.context() as patch:
+            patch.setattr(module, '_finish_publish', stop_before_publish)
+            with pytest.raises(OSError, match='before cutover'):
+                module.migrate_legacy(tmp_path)
+    else:
+        assert not module.migrate_legacy(tmp_path, max_records=1)['complete']
+    state = module._load_progress(tmp_path)
+    assert state['cursor'] > 0
+    assert (state['phase'] == 'publish') is before_cutover
+    state['source'][0] += 1
+    module._save_progress(tmp_path, state)
+
+    _finish(tmp_path)
+
+    assert module._load_progress(tmp_path)['source'][0] == path.parent.stat().st_dev
+    row, first, dispatch = anchors._reserve_for_delivery(tmp_path, _key(49), now='replay')
+    assert row == _row(49) and first is False and dispatch == 'original-dispatch-49'
+
+
 # LLM: Invalid legacy data must remain unresolved, including corruption after valid imported rows.
 # 函数用途: 核验坏账本绝不被当作没有旧锚点。
 @pytest.mark.parametrize('damage', ['truncated', 'schema', 'state', 'tail', 'nan', 'trailing-comma'])

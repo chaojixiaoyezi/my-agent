@@ -25,6 +25,7 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import (
@@ -33,6 +34,11 @@ from ..runtime_db.recovery_guard import (
     suppress_close_checkpoint,
 )
 from ..runtime_db.salvage import _source_signature
+from ..settings.defaults import (
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
+)
 from . import schema
 from .maintenance import (
     _FTS_TABLES,
@@ -40,6 +46,7 @@ from .maintenance import (
     STEADY_STATE_EVENTS_MAX_DELETE,
     _fts_capture_sql,
     _fts_directory,
+    _fts_directory_parts,
     _fts_managed_path,
     _fts_retired_sql,
 )
@@ -65,7 +72,17 @@ SHADOW_REBUILD_FTS_SAMPLE_COUNT = 5
 SHADOW_REBUILD_AUTO_MIN_FILE_BYTES = 512 * 1024 * 1024
 # SQL 进度回调的协作让步频率，以 SQLite 虚拟机指令计。
 SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT = 16_384
+# 自动重建状态最多保存三个文件的代次证明及退避计数。
+SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES = 4096
 
+# 影子 SQLite 主库和临时库各自的页缓存上限（字节）。
+SHADOW_REBUILD_CACHE_BYTES = 8 * 1024 * 1024
+# 每次 FTS5 合并的目标输出页数。
+SHADOW_REBUILD_FTS_MERGE_PAGE_COUNT = 256
+# 禁止常规批次触发整级合并，由有界合并持续消化待合并段。
+SHADOW_REBUILD_FTS_CRISIS_SEGMENT_COUNT = 1024
+
+_CONVERT_STATE_KEY = "shadow_conversion_cursor"
 _JOURNAL_SCHEMA = "local_db_shadow_rebuild.v1"
 _BACKUP_RETENTION_SCHEMA = "local_db_shadow_backup_retention.v1"
 _BACKUP_RETENTION_SUFFIX = ".retention.json"
@@ -73,6 +90,7 @@ _OFFLINE_PRECONDITION = "unmanaged_external_sqlite_writers_excluded"
 _BUILD_PHASES = frozenset({"preparing", "vacuum_into", "converting", "verifying", "verified_ready", "fenced_sync"})
 _SWITCH_PHASES = frozenset({"switching", "switched"})
 _SIDECARS = ("-wal", "-shm", "-journal")
+_RESUME_SUFFIXES = ("", "-wal", "-journal")
 # FTS 样本：正文或标题中第一段至少三个字符且不含 NUL 的连续文本（NUL 会截断 FTS5 查询串）。
 _NON_NUL_RUN_RE = re.compile(r"[^\x00]{3,}")
 _KEY_COLUMNS = (
@@ -93,6 +111,9 @@ class _AutomaticWindow:
     parents: tuple[tuple[int, int], ...]
     files_dir: Path
     files_parents: tuple[tuple[int, int], ...] | None
+    backoff_initial_seconds: float
+    backoff_max_seconds: float
+    owner_quiet_seconds: float
 
     def check(self):
         if time.monotonic() >= self.deadline:
@@ -159,6 +180,89 @@ def _operation_lock(db):
 # 函数用途: 判断值是否为有限实数。
 def _is_finite_number(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _automatic_state_path(db):
+    return db.with_name(db.name + ".shadow-rebuild.automatic.json")
+
+
+def _validate_automatic_state(state):
+    if (not isinstance(state, dict) or state.keys() != {"failures", "next_attempt_at", "quiet_stamp", "quiet_since"}
+            or type(state["failures"]) is not int or state["failures"] < 0
+            or not _is_finite_number(state["next_attempt_at"]) or not _is_finite_number(state["quiet_since"])):
+        raise ValueError("local_db_shadow_automatic_state_invalid")
+    stamp = state["quiet_stamp"]
+    if stamp is not None and (
+        not isinstance(stamp, dict) or stamp.keys() != set(_RESUME_SUFFIXES) or stamp[""] is None
+        or not all(part is None or (isinstance(part, list) and len(part) == 5
+                                   and all(type(value) is int for value in part)
+                                   and all(value >= 0 for value in part[:3])) for part in stamp.values())
+    ):
+        raise ValueError("local_db_shadow_automatic_stamp_invalid")
+
+
+def _load_automatic_state(db):
+    path = _automatic_state_path(db)
+    raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES)
+    if raw is None:
+        return {"failures": 0, "next_attempt_at": 0, "quiet_stamp": None, "quiet_since": 0}
+    state = json.loads(raw)
+    _validate_automatic_state(state)
+    return state
+
+
+def _clear_automatic_state(db):
+    try:
+        _automatic_state_path(db).unlink()
+    except FileNotFoundError:
+        return
+    _sync_parent_directory(db)
+
+
+def _automatic_start_gate(db, window):
+    window.check()
+    window.verify_parents()
+    state = _load_automatic_state(db)
+    now = time.time()
+    if now < state["next_attempt_at"]:
+        return _not_started("shadow_background_backoff")
+    if window.owner_quiet_seconds == 0:
+        return None
+    stamp = _resume_file_stamp(db)
+    if stamp[""] is None:
+        return _not_started("shadow_background_path_unavailable")
+    if not _same_resume_stamp(db, stamp, state["quiet_stamp"]) or now < state["quiet_since"]:
+        state.update(quiet_stamp=stamp, quiet_since=now)
+        write_private_json_file_atomic_unlocked(_automatic_state_path(db), state)
+    if now - state["quiet_since"] < window.owner_quiet_seconds:
+        return _not_started("shadow_owner_recently_active")
+    return None
+
+
+def _prepare_automatic_discard(db, state):
+    if "automatic_backoff" not in state or "automatic_failure" in state:
+        return
+    initial, maximum = state["automatic_backoff"]
+    recorded = _load_automatic_state(db)
+    failures = recorded["failures"] + 1
+    try:
+        delay = min(maximum, math.ldexp(initial, failures - 1))
+    except OverflowError:
+        delay = maximum
+    recorded.update(failures=failures, next_attempt_at=time.time() + delay)
+    # 先撤销续跑证明，让旧版恢复也不会接管仅剩部分文件的候选。
+    prepared = {**state, "automatic_failure": recorded}
+    prepared.pop("conversion_proof", None)
+    prepared.pop("resume_proof", None)
+    _save(db, prepared, state["phase"])
+    state.clear()
+    state.update(prepared)
+
+
+def _publish_automatic_discard(db, state):
+    # 清理或回写中断后重放同一计数和时间，避免将一次丢弃计入两次。
+    if "automatic_failure" in state:
+        write_private_json_file_atomic_unlocked(_automatic_state_path(db), state["automatic_failure"])
 
 
 # LLM: 侧车路径随备份代次固定命名，便于崩溃恢复、回滚清理与过期清理共认同一事实。
@@ -247,6 +351,15 @@ def _load(db):
             or not isinstance(state.get("token"), str)
             or uuid.UUID(hex=state["token"]).hex != state["token"]):
         raise ValueError("local_db_shadow_journal_invalid")
+    if "automatic_backoff" in state:
+        policy = state["automatic_backoff"]
+        if (not isinstance(policy, list) or len(policy) != 2
+                or not all(_is_finite_number(seconds) and seconds > 0 for seconds in policy)):
+            raise ValueError("local_db_shadow_automatic_backoff_invalid")
+    if "automatic_failure" in state:
+        if "automatic_backoff" not in state:
+            raise ValueError("local_db_shadow_automatic_backoff_invalid")
+        _validate_automatic_state(state["automatic_failure"])
     if state["phase"] in _SWITCH_PHASES:
         if (type(state.get("old_epoch")) is not int or state["old_epoch"] < 1
                 or state.get("new_epoch") != state["old_epoch"] + 1
@@ -304,6 +417,57 @@ def _identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def _same_saved_device(path, current, saved):
+    if type(saved) is not int or saved < 0:
+        return False
+    if current == saved:
+        return True
+    parent = path.parent.lstat()
+    return stat.S_ISDIR(parent.st_mode) and parent.st_dev == current
+
+
+def _same_saved_identity(path, saved):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        isinstance(saved, list) and len(saved) == 2
+        and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        and info.st_ino == saved[1]
+        and _same_saved_device(path, info.st_dev, saved[0])
+    )
+
+
+def _same_file_stamp(path, current, saved):
+    if current is None or saved is None:
+        return current is None and saved is None
+    return (isinstance(saved, list) and len(current) == len(saved) and current[1:] == saved[1:]
+            and _same_saved_device(path, current[0], saved[0]))
+
+
+def _same_resume_stamp(path, current, saved):
+    return (
+        isinstance(saved, dict) and current.keys() == saved.keys()
+        and all(_same_file_stamp(_side(path, suffix), stamp, saved[suffix]) for suffix, stamp in current.items())
+    )
+
+
+def _same_body_facts(records, current, saved):
+    if current is None or saved is None:
+        return current is None and saved is None
+    if list(current) == saved:
+        return True
+    if (not isinstance(saved, list) or len(current) != len(saved) or current[1] == saved[1]
+            or current[2:] != tuple(saved[2:]) or not _same_saved_device(records.files_dir, current[1], saved[1])):
+        return False
+    parts = _fts_directory_parts(records)
+    if any(generation[0] != current[1] for _, generation in parts):
+        return False
+    normalized = [(name, (saved[1], *generation[1:])) for name, generation in parts]
+    return list(_fts_directory(records, normalized)) == saved
+
+
 # LLM: T8-06：经 open_budgeted_sqlite 计入统一连接额度（S3-4b），不另开直连；timeout=0 时额度不足立即拒绝
 #   （RuntimeDatabaseDeferred，入口按 not_started 结算），不排队等待。
 # 函数用途: 打开已经存在的普通库，调用者负责持有所需的代次门。
@@ -315,7 +479,8 @@ def _open(path, *, writable=False):
 
 # 函数用途: 读取单值 PRAGMA。
 def _scalar(conn, sql):
-    return conn.execute(sql).fetchone()[0]
+    with closing(conn.execute(sql)) as rows:
+        return rows.fetchone()[0]
 
 
 # 函数用途: 读取原库代号，缺失时采用建库协议的首代。
@@ -344,9 +509,10 @@ def _fingerprint(conn):
             digest.update(json.dumps(row, ensure_ascii=True, separators=(",", ":")).encode())
             digest.update(b"\n")
             count += 1
-        result[table] = count, digest.digest()
+        result[table] = [count, digest.hexdigest()]
     result["events_max_seq"] = _scalar(conn, "SELECT max(seq) FROM events")
-    result["events_highwater"] = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+    highwater = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+    result["events_highwater"] = None if highwater is None else highwater[0]
     result["fts"] = "records_fts" in tables
     return result
 
@@ -393,8 +559,9 @@ def _body_still_missing(db, conn, files_dir):
         previous = None if raw is None else json.loads(raw)
     except (OSError, ValueError):
         return False
-    if (not isinstance(previous, dict) or previous.get("identity") != _identity(db)
-            or previous.get("epoch") != _epoch(conn) or previous.get("source_stamp") != _resume_file_stamp(db)
+    if (not isinstance(previous, dict) or not _same_saved_identity(db, previous.get("identity"))
+            or previous.get("epoch") != _epoch(conn)
+            or not _same_resume_stamp(db, _resume_file_stamp(db), previous.get("source_stamp"))
             or type(previous.get("id")) is not str
             or type(previous.get("content_path")) is not str):
         return False
@@ -405,10 +572,10 @@ def _body_still_missing(db, conn, files_dir):
     if not stored:
         return True
     records = _OfflineRecords(db.parent, files_dir)
-    _fts_managed_path(records, {"id": row[0], "content_path": stored})
+    path = _fts_managed_path(records, {"id": row[0], "content_path": stored})
     try:
         with records._open_content(stored) as handle:
-            return _shadow_body_stamp(handle) == previous.get("body_stamp")
+            return _same_file_stamp(path, _shadow_body_stamp(handle), previous.get("body_stamp"))
     except FileNotFoundError:
         return True
 
@@ -427,7 +594,13 @@ def _shadow_fts_body(records, row, window):
         _fts_managed_path(records, row)
         with records._open_content(row["content_path"]) as handle:
             stamp = _shadow_body_stamp(handle)
-            encoded = handle.buffer.read()
+            if window is None:
+                encoded = handle.buffer.read()
+            else:
+                encoded = bytearray()
+                while chunk := handle.buffer.read(STORAGE_LANE_SLICE_BYTES):
+                    window.check()
+                    encoded.extend(chunk)
             if _shadow_body_stamp(handle) != stamp:
                 return None, None
     except FileNotFoundError:
@@ -449,77 +622,170 @@ def _shadow_fts_body(records, row, window):
         return None, stamp
 
 
-class _LegacyFTSText:
-    """从影子中仍未退役的原 FTS 取精确内容，错位库最多构建一次轻量行号映射。"""
-
-    def __init__(self, conn, aligned):
-        self.conn = conn
-        self.aligned = aligned
-        self.mapped = False
-
-    def _lookup(self, row):
-        if self.aligned:
-            match = self.conn.execute("SELECT id,content FROM shadow_source_records_fts WHERE rowid=?",
-                                      (row["rowid"],)).fetchone()
-            if match is not None and match[0] == row["id"]:
-                return match[1]
-        if not self.mapped:
-            self.conn.execute("CREATE TEMP TABLE shadow_source_fts_rows (id TEXT NOT NULL, rid INTEGER NOT NULL,"
-                              " PRIMARY KEY(id,rid)) WITHOUT ROWID")
-            self.conn.execute("INSERT INTO shadow_source_fts_rows SELECT id,rowid FROM shadow_source_records_fts"
-                              " WHERE typeof(id)='text'")
-            self.mapped = True
-        matches = self.conn.execute("SELECT rid FROM shadow_source_fts_rows WHERE id=? ORDER BY rid LIMIT 2",
-                                    (row["id"],)).fetchall()
-        if len(matches) != 1:
-            return None
-        return self.conn.execute("SELECT content FROM shadow_source_records_fts WHERE rowid=?",
-                                 (matches[0][0],)).fetchone()[0]
-
-    def content(self, row, body_stamp):
-        prior = self._lookup(row)
-        if type(prior) is str and prior:
-            return prior
-        preview = row["content_preview"]
-        if type(preview) is str and hashlib.sha256(preview.encode("utf-8")).hexdigest() == row["content_hash"]:
-            return _fts_index_text(preview)
-        raise _ShadowBodyMissing(row["id"], row["content_path"], body_stamp)
+def _record_page(conn, projection, table, after):
+    # NULL 游标表示第一页，保留显式负 rowid 及 SQLite 最小 rowid。
+    if after is None:
+        return conn.execute(f"SELECT {projection} FROM {table} ORDER BY rowid LIMIT ?",
+                            (STORAGE_LANE_SLICE_ENTRIES,))
+    return conn.execute(f"SELECT {projection} FROM {table} WHERE rowid>? ORDER BY rowid LIMIT ?",
+                        (after, STORAGE_LANE_SLICE_ENTRIES))
 
 
-# LLM: 仅在不可见的整库影子上退役旧派生索引，正文和 records 不修改。
-# 函数用途: 用原 LocalStore 正文语义和 rowid 写入方法完整重建 FTS。
-def _realign(conn, records, *, has_fts, window=None):
+def _legacy_fts_text(conn, row, body_stamp, aligned):
+    if aligned:
+        original = conn.execute("SELECT id,content FROM shadow_source_records_fts WHERE rowid=?",
+                                (row["rowid"],)).fetchone()
+        if original is not None and original[0] == row["id"]:
+            return _exact_legacy_text(row, body_stamp, original[1])
+    matches = conn.execute(
+        "SELECT rid FROM shadow_source_fts_rows WHERE id=? ORDER BY rid LIMIT 2", (row["id"],)
+    ).fetchall()
+    prior = None
+    if len(matches) == 1:
+        prior = conn.execute("SELECT content FROM shadow_source_records_fts WHERE rowid=?",
+                             (matches[0][0],)).fetchone()[0]
+    return _exact_legacy_text(row, body_stamp, prior)
+
+
+def _exact_legacy_text(row, body_stamp, prior):
+    if type(prior) is str and prior:
+        return prior
+    preview = row["content_preview"]
+    if type(preview) is str and hashlib.sha256(preview.encode("utf-8")).hexdigest() == row["content_hash"]:
+        return _fts_index_text(preview)
+    raise _ShadowBodyMissing(row["id"], row["content_path"], body_stamp)
+
+
+def _save_conversion_cursor(conn, phase, after=None):
+    schema._write_local_state(conn, _CONVERT_STATE_KEY, json.dumps([phase, after]))
+
+
+def _prepare_realign(conn, has_fts):
+    if has_fts and schema._newer_fts_version(schema._read_local_state(conn, schema._FTS_SCHEMA_VERSION_KEY)):
+        raise ValueError("local_db_fts_version_unsupported")
+    with conn:
+        schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "true")
+        for name in (*_fts_capture_sql(), *_fts_retired_sql()):
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        for name in ("maintenance_fts_shadow", "maintenance_fts_retired", "maintenance_fts_delta_pending",
+                     "maintenance_fts_verify_witness", *_FTS_TABLES):
+            conn.execute(f"DROP TABLE IF EXISTS {name}")
+        if has_fts:
+            conn.execute("ALTER TABLE records_fts RENAME TO shadow_source_records_fts")
+            conn.execute(schema._FTS_TABLE_SQL.format(tokenizer=schema._FTS_TOKENIZE))
+            conn.execute("INSERT INTO records_fts(records_fts, rank) VALUES('automerge', 0)")
+            conn.execute("INSERT INTO records_fts(records_fts, rank) VALUES('crisismerge', ?)",
+                         (SHADOW_REBUILD_FTS_CRISIS_SEGMENT_COUNT,))
+            conn.execute("CREATE TABLE shadow_source_fts_rows (id TEXT NOT NULL, rid INTEGER NOT NULL,"
+                         " PRIMARY KEY(id,rid)) WITHOUT ROWID")
+        _save_conversion_cursor(conn, "map" if has_fts else "compact")
+
+
+def _map_legacy_fts_page(conn, after, check):
+    previous, indexed_bytes = after, 0
+    with conn, closing(_record_page(conn, "rowid,id", "shadow_source_records_fts", after)) as rows:
+        for rid, record_id in rows:
+            check()
+            if type(record_id) is str:
+                size = len(record_id.encode("utf-8"))
+                if indexed_bytes and indexed_bytes + size > STORAGE_LANE_SLICE_BYTES:
+                    break
+                conn.execute("INSERT INTO shadow_source_fts_rows VALUES(?,?)", (record_id, rid))
+                indexed_bytes += size
+            after = rid
+        if previous == after:
+            _save_conversion_cursor(conn, "index")
+            return
+        _save_conversion_cursor(conn, "map", after)
+
+
+def _index_fts_page(conn, records, after, window):
+    previous, indexed_bytes = after, 0
     aligned = schema._read_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY) == "true"
-    schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "false")
-    schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "true")
-    for name in (*_fts_capture_sql(), *_fts_retired_sql()):
-        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-    # 影子已从原库独立；旧在线任务的增量待办和核验证明也随其派生索引退役。
-    for name in ("maintenance_fts_shadow", "maintenance_fts_retired", "maintenance_fts_delta_pending",
-                 "maintenance_fts_verify_witness", *_FTS_TABLES):
-        conn.execute(f"DROP TABLE IF EXISTS {name}")
-    if has_fts:
-        if schema._newer_fts_version(schema._read_local_state(conn, schema._FTS_SCHEMA_VERSION_KEY)):
-            raise ValueError("local_db_fts_version_unsupported")
-        conn.execute("ALTER TABLE records_fts RENAME TO shadow_source_records_fts")
-        conn.execute(schema._FTS_TABLE_SQL.format(tokenizer=schema._FTS_TOKENIZE))
-        legacy = _LegacyFTSText(conn, aligned)
-        for row in conn.execute("SELECT rowid,id,title,content_path,content_preview,content_hash FROM records ORDER BY rowid"):
+    projection = "rowid,id,title,content_path,content_preview,content_hash"
+    with conn, closing(_record_page(conn, projection, "records", after)) as rows:
+        for row in rows:
             content, body_stamp = _shadow_fts_body(records, row, window)
+            title = _fts_index_text(row["title"])
+            text = _legacy_fts_text(conn, row, body_stamp, aligned) if content is None else _fts_index_text(content)
+            # FTS5 接受整篇正文；按条数和字节切片，允许单篇完整文本独占一批。
+            size = len(title.encode("utf-8")) + len(text.encode("utf-8")) + len(row["id"].encode("utf-8"))
+            if indexed_bytes and indexed_bytes + size > STORAGE_LANE_SLICE_BYTES:
+                break
+            conn.execute("INSERT INTO records_fts(rowid,id,title,content) VALUES(?,?,?,?)",
+                         (row["rowid"], row["id"], title, text))
             if content is None:
-                prior = legacy.content(row, body_stamp)
-                conn.execute("INSERT INTO records_fts(rowid,id,title,content) VALUES(?,?,?,?)",
-                             (row["rowid"], row["id"], _fts_index_text(row["title"]), prior))
                 written = conn.execute("SELECT id,content FROM records_fts WHERE rowid=?", (row["rowid"],)).fetchone()
-                if tuple(written) != (row["id"], prior):
+                if tuple(written) != (row["id"], text):
                     raise ValueError("shadow_fts_legacy_text_mismatch")
-            else:
-                records._replace_fts_row_at(conn, row["rowid"], row["id"], row["title"], content)
+            indexed_bytes += size
+            after = row["rowid"]
+            if indexed_bytes >= STORAGE_LANE_SLICE_BYTES:
+                break
+        _save_conversion_cursor(conn, "retire" if previous == after else "merge", after)
+
+
+def _merge_fts_page(conn, after):
+    with conn:
+        before = conn.total_changes
+        conn.execute("INSERT INTO records_fts(records_fts, rank) VALUES('merge', ?)",
+                     (SHADOW_REBUILD_FTS_MERGE_PAGE_COUNT,))
+        if conn.total_changes - before < 2:
+            _save_conversion_cursor(conn, "index", after)
+
+
+def _retire_legacy_fts(conn):
+    with conn:
+        _save_conversion_cursor(conn, "compact")
         conn.execute("DROP TABLE shadow_source_records_fts")
-        schema._write_local_state(conn, schema._FTS_SCHEMA_VERSION_KEY, schema._FTS_SCHEMA_VERSION)
-        schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "true")
-    schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "false")
-    schema._write_local_state(conn, schema._FTS_ACTIVE_COMPLETE_KEY, "true" if has_fts else "false")
+        conn.execute("DROP TABLE shadow_source_fts_rows")
+        conn.execute("INSERT INTO records_fts(records_fts, rank) VALUES('automerge', 4)")
+        conn.execute("INSERT INTO records_fts(records_fts, rank) VALUES('crisismerge', 16)")
+
+
+def _realign(conn, records, *, has_fts, epoch, window):
+    check = window.check if window is not None else lambda: None
+    while True:
+        check()
+        value = schema._read_local_state(conn, _CONVERT_STATE_KEY)
+        if value is None:
+            _prepare_realign(conn, has_fts)
+            continue
+        phase, after = json.loads(value)
+        if phase == "map":
+            _map_legacy_fts_page(conn, after, check)
+        elif phase == "index":
+            _index_fts_page(conn, records, after, window)
+        elif phase == "merge":
+            _merge_fts_page(conn, after)
+        elif phase == "retire":
+            _retire_legacy_fts(conn)
+        elif phase == "compact":
+            if _scalar(conn, "PRAGMA freelist_count"):
+                # 逐片回收旧 FTS 留在影子的页。命令会返回多行，必须消费到结束。
+                with closing(conn.execute(f"PRAGMA incremental_vacuum({STORAGE_LANE_SLICE_ENTRIES})")) as pages:
+                    for _ in pages:
+                        pass
+                continue
+            with conn:
+                if has_fts:
+                    schema._write_local_state(conn, schema._FTS_SCHEMA_VERSION_KEY, schema._FTS_SCHEMA_VERSION)
+                schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "true" if has_fts else "false")
+                schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "false")
+                schema._write_local_state(conn, schema._FTS_ACTIVE_COMPLETE_KEY, "true" if has_fts else "false")
+                schema._write_local_state(conn, schema.LOCAL_DB_EPOCH_KEY, str(epoch))
+                conn.execute("DELETE FROM metadata WHERE key=?", (_CONVERT_STATE_KEY,))
+            return
+        else:
+            raise ValueError("shadow_conversion_cursor_invalid")
+
+
+def _bound_sqlite_cache(conn):
+    cache_kib = SHADOW_REBUILD_CACHE_BYTES // 1024
+    conn.execute(f"PRAGMA cache_size={-cache_kib}")
+    conn.execute("PRAGMA temp_store=FILE")
+    conn.execute(f"PRAGMA temp.cache_size={-cache_kib}")
+    conn.execute("PRAGMA threads=0").close()
 
 
 @contextmanager
@@ -527,22 +793,27 @@ def _candidate_connection(path, window, *, writable=False):
     with closing(_open(path, writable=writable)) as conn, (
         window.interruptible(conn) if window is not None else nullcontext()
     ):
+        _bound_sqlite_cache(conn)
         yield conn
 
 
-# 函数用途: 转换离线影子、重建索引并将 WAL 完整合入主文件。
+# 回滚日志只供私有候选使用；发布态仍采用 WAL。
 def _convert(shadow, records, *, has_fts, epoch, window=None):
     with _candidate_connection(shadow, window, writable=True) as conn:
         if _scalar(conn, "PRAGMA auto_vacuum") != 2:
-            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            conn.execute("VACUUM")
-        conn.execute("PRAGMA journal_mode=WAL")
+            raise ValueError("shadow_incremental_vacuum_required")
+        if _epoch(conn) != epoch:
+            if _scalar(conn, "PRAGMA journal_mode=DELETE") != "delete":
+                raise ValueError("shadow_offline_journal_mode_required")
+            conn.execute("PRAGMA secure_delete=OFF")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.row_factory = sqlite3.Row
+            _realign(conn, records, has_fts=has_fts, epoch=epoch, window=window)
+        if _scalar(conn, "PRAGMA journal_mode=WAL") != "wal":
+            raise ValueError("shadow_publish_journal_mode_required")
         schema._configure_local_wal_connection(conn)
-        conn.row_factory = sqlite3.Row
-        with conn:
-            _realign(conn, records, has_fts=has_fts, window=window)
-            schema._write_local_state(conn, schema.LOCAL_DB_EPOCH_KEY, str(epoch))
-        busy, frames, merged = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        with closing(conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")) as rows:
+            busy, frames, merged = rows.fetchone()
         if busy or frames != merged:
             raise RuntimeDatabaseDeferred("shadow_wal_checkpoint_incomplete", effect_outcome="not_started")
 
@@ -555,30 +826,30 @@ def _verify_fts(conn, records, *, window=None):
             or _scalar(conn, "SELECT count(*) FROM records_fts") != _scalar(conn, "SELECT count(*) FROM records")):
         raise ValueError("shadow_fts_coverage_mismatch")
     conn.row_factory = sqlite3.Row
-    samples = conn.execute(
-        "SELECT r.rowid,r.id,r.title,r.content_path,r.content_preview,r.content_hash,"
-        "f.title AS fts_title,f.content,f.id AS fts_id "
-        "FROM records r LEFT JOIN records_fts f ON r.rowid=f.rowid "
-        "WHERE r.content_preview<>'' OR r.title<>'' ORDER BY r.rowid LIMIT ?",
-        (SHADOW_REBUILD_FTS_SAMPLE_COUNT,),
-    ).fetchall()
-    for row in samples:
-        content, _ = _shadow_fts_body(records, row, window)
-        # 缺失外部正文已在转换事务内逐行回读比较；这里再核行身份及原文本仍可检索。
-        indexed = row["content"] if content is None else _fts_index_text(content)
-        if (row["fts_id"] != row["id"] or row["fts_title"] != _fts_index_text(row["title"])
-                or type(indexed) is not str or row["content"] != indexed):
-            raise ValueError("shadow_fts_row_identity_mismatch")
-        sample = _NON_NUL_RUN_RE.search(indexed) or _NON_NUL_RUN_RE.search(row["title"])
-        if sample is None:
-            continue
-        # 引号是 FTS 字符串转义；限定样本 rowid 可避免物化常见词的全部命中。
-        token = '"' + sample.group(0)[:3].replace('"', '""') + '"'
-        match = conn.execute(
-            "SELECT id FROM records_fts WHERE records_fts MATCH ? AND rowid=?", (token, row["rowid"]),
-        ).fetchone()
-        if match is None or match["id"] != row["id"]:
-            raise ValueError("shadow_fts_sample_mismatch")
+    with closing(conn.execute(
+            "SELECT r.rowid,r.id,r.title,r.content_path,r.content_preview,r.content_hash,"
+            "f.title AS fts_title,f.content,f.id AS fts_id "
+            "FROM records r LEFT JOIN records_fts f ON r.rowid=f.rowid "
+            "WHERE r.content_preview<>'' OR r.title<>'' ORDER BY r.rowid LIMIT ?",
+            (SHADOW_REBUILD_FTS_SAMPLE_COUNT,),
+    )) as samples:
+        for row in samples:
+            content, _ = _shadow_fts_body(records, row, window)
+            # 缺失外部正文已在转换事务内逐行回读比较；这里再核行身份及原文本仍可检索。
+            indexed = row["content"] if content is None else _fts_index_text(content)
+            if (row["fts_id"] != row["id"] or row["fts_title"] != _fts_index_text(row["title"])
+                    or type(indexed) is not str or row["content"] != indexed):
+                raise ValueError("shadow_fts_row_identity_mismatch")
+            sample = _NON_NUL_RUN_RE.search(indexed) or _NON_NUL_RUN_RE.search(row["title"])
+            if sample is None:
+                continue
+            # 引号是 FTS 字符串转义；限定样本 rowid 可避免物化常见词的全部命中。
+            token = '"' + sample.group(0)[:3].replace('"', '""') + '"'
+            match = conn.execute(
+                "SELECT id FROM records_fts WHERE records_fts MATCH ? AND rowid=?", (token, row["rowid"]),
+            ).fetchone()
+            if match is None or match["id"] != row["id"]:
+                raise ValueError("shadow_fts_sample_mismatch")
 
 
 # 函数用途: 验证完整性、日志模式、关键表、代号及索引样本。
@@ -591,13 +862,8 @@ def _verify(shadow, records, expected, epoch, *, window=None):
             raise ValueError("shadow_database_copy_mismatch")
         if expected["fts"]:
             _verify_fts(conn, records, window=window)
-    # 校验连接全部释放后同步候选；真实发布只消费此主文件。
-    descriptor = os.open(shadow, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    _sync_parent_directory(shadow)
+    # 发布只消费已验证且刷盘的候选主文件。
+    _sync_candidate(shadow)
 
 
 # 函数用途: 调用可选测试或进度观察钩子。
@@ -766,6 +1032,7 @@ def _switch(db, shadow, state, watcher, facts, records, deadline, now, hook, *, 
                     raise
                 _publish(db, shadow, backup, state, hook)
     _retire_artifact_guard(shadow)
+    _clear_automatic_state(db)
     _clear(db)
     return True
 
@@ -797,26 +1064,32 @@ def _discard(shadow, *, remove_retention=False, before_unlink=None):
     _retire_artifact_guard(shadow)
 
 
+def _discard_rebuild(db, shadow, state):
+    _prepare_automatic_discard(db, state)
+    _discard(shadow)
+    _publish_automatic_discard(db, state)
+
+
 # LLM: 主文件身份决定唯一恢复分支；缺主库时绝不对旧 WAL 视图执行 SQLite 查询。
 # 函数用途: 在原代次门内完成已决定的发布，或恢复原备份。
 def _resume_switch(db, shadow, backup, state, deadline):
     original, candidate = state["source_identity"], state["shadow_identity"]
     current = _identity(db)
-    if current == candidate:
+    if _same_saved_identity(db, candidate):
         with closing(_open(db)) as conn:
             if _epoch(conn) != state["new_epoch"]:
                 raise ValueError("shadow_published_epoch_changed")
-        if _identity(backup) != original:
+        if not _same_saved_identity(backup, original):
             raise ValueError("shadow_published_backup_missing")
         _ensure_backup_retention(backup, state)
         return "switch_completed"
-    if current == original and _identity(backup) is None:
+    if _same_saved_identity(db, original) and _identity(backup) is None:
         if state["phase"] == "switched":
             raise ValueError("shadow_published_source_replaced")
         _discard(shadow)
         _unlink_backup_retention(backup)
         return "not_started_cleaned"
-    if current is not None or _identity(backup) != original:
+    if current is not None or not _same_saved_identity(backup, original):
         raise ValueError("shadow_switch_source_identity_conflict")
 
     require_plain_sqlite_files(backup, beneath=db.parent)
@@ -832,7 +1105,8 @@ def _resume_switch(db, shadow, backup, state, deadline):
             _sync_parent_directory(db)
             _unlink_backup_retention(backup)
             return "backup_restored"
-        if present != candidate or _source_signature(shadow) != state["shadow_signature"]:
+        if (not _same_saved_identity(shadow, candidate)
+                or not _same_resume_stamp(shadow, _source_signature(shadow), state["shadow_signature"])):
             raise ValueError("shadow_switch_candidate_identity_conflict")
         require_plain_sqlite_files(shadow, beneath=db.parent)
         with (
@@ -862,8 +1136,10 @@ def _recover_locked(db, deadline=None, *, switch_only=False, preserve_verified=F
                     "next_action": "由后台维护核验并清理未发表的候选代次。"}
         if preserve_verified and _has_verified_candidate(state):
             return {"recovered": False, "outcome": "verified_candidate_pending"}
+        if preserve_verified and _has_conversion_candidate(state):
+            return {"recovered": False, "outcome": "conversion_candidate_pending"}
         if state["phase"] != "preparing":
-            _discard(shadow)
+            _discard_rebuild(db, shadow, state)
         outcome = "not_started_cleaned"
     else:
         fence_deadline = time.monotonic() + SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS
@@ -875,6 +1151,12 @@ def _recover_locked(db, deadline=None, *, switch_only=False, preserve_verified=F
             outcome = _resume_switch(db, shadow, backup, state, deadline)
         _retire_artifact_guard(shadow)
         _retire_artifact_guard(backup)
+        if outcome == "switch_completed":
+            _clear_automatic_state(db)
+        else:
+            # 切换阶段由库身份恢复，退避旁路必须等原库复位后再读写。
+            _prepare_automatic_discard(db, state)
+            _publish_automatic_discard(db, state)
     _clear(db)
     return {"recovered": True, "outcome": outcome}
 
@@ -924,7 +1206,7 @@ def _space_check(db, disk_free_fn):
 
 def _resume_file_stamp(path):
     stamp = {}
-    for suffix in ("", "-wal", "-journal"):
+    for suffix in _RESUME_SUFFIXES:
         try:
             info = _side(path, suffix).lstat()
         except FileNotFoundError:
@@ -938,6 +1220,7 @@ def _resume_file_stamp(path):
 
 def _has_verified_candidate(state):
     return (state is not None and state["phase"] in {"verified_ready", "fenced_sync"}
+            and "automatic_failure" not in state
             and isinstance(state.get("resume_proof"), dict))
 
 
@@ -955,20 +1238,96 @@ def _resumed_candidate_facts(db, shadow, watcher, records, state, window):
     version = _scalar(watcher, "PRAGMA data_version")
     signature = _source_signature(db)
     body = _directory_facts(records)
-    if (source_stamp != proof["source_stamp"] or _resume_file_stamp(shadow) != proof["shadow_stamp"]
+    shadow_stamp = _resume_file_stamp(shadow)
+    if (not _same_resume_stamp(db, source_stamp, proof["source_stamp"])
+            or not _same_resume_stamp(shadow, shadow_stamp, proof["shadow_stamp"])
             or source_stamp[""] is None or proof["shadow_stamp"][""] is None
-            or (None if body is None else list(body)) != proof["body_facts"]
+            or not _same_body_facts(records, body, proof["body_facts"])
             or _epoch(watcher) != state["old_epoch"] or _scalar(watcher, "PRAGMA auto_vacuum") != 0
             or _scalar(watcher, "PRAGMA journal_mode") != "wal"
             or _resume_file_stamp(db) != source_stamp):
         return None
-    return version, signature, body, _source_signature(shadow)
+    # 后续围栏严格比较同一次进程实际观察到的设备号。
+    proof.update(source_stamp=source_stamp, shadow_stamp=shadow_stamp, body_facts=body)
+    shadow_signature = {suffix: None if stamp is None else stamp[:4] for suffix, stamp in shadow_stamp.items()}
+    return version, signature, body, shadow_signature
 
 
-# LLM: VACUUM INTO 由源连接创建全新路径；原代次 SH 到影子校验完成为止。数据版本在同一 watcher 上二次核对。
-# 函数用途: 携带源库指纹产出已验收且耐久的离线候选。
+def _has_conversion_candidate(state):
+    return (state is not None and state["phase"] in {"converting", "verifying"}
+            and "automatic_failure" not in state
+            and isinstance(state.get("conversion_proof"), dict))
+
+
+def _sync_candidate(shadow):
+    descriptor = os.open(shadow, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    _sync_parent_directory(shadow)
+
+
+def _finish_build(db, shadow, watcher, records, state, facts, expected, hook, window):
+    version, signature, source_stamp, body_facts = facts
+    if state["phase"] == "converting":
+        try:
+            _convert(shadow, records, has_fts=expected["fts"], epoch=state["new_epoch"], window=window)
+        except _ShadowBodyMissing as error:
+            error.source_stamp = source_stamp
+            raise
+        _notify(hook, "after_convert")
+        _save(db, state, "verifying")
+    _verify(shadow, records, expected, state["new_epoch"], window=window)
+    verified_shadow = _source_signature(shadow)
+    if (window is not None and _scalar(watcher, "PRAGMA data_version") == version
+            and _source_signature(db) == signature and _resume_file_stamp(db) == source_stamp
+            and _directory_facts(records) == body_facts):
+        state["resume_proof"] = {"source_stamp": source_stamp, "shadow_stamp": _resume_file_stamp(shadow),
+                                 "body_facts": body_facts}
+        state.pop("conversion_proof", None)
+        _save(db, state, "verified_ready")
+    _notify(hook, "after_verify")
+    return version, signature, body_facts, verified_shadow
+
+
+def _resume_conversion(db, shadow, watcher, records, state, hook, window):
+    window.check()
+    window.verify_parents()
+    proof = state["conversion_proof"]
+    required = {"source_stamp", "shadow_identity", "body_facts", "expected"}
+    if (not required <= proof.keys() <= required | {"shadow_stamp"}
+            or type(state.get("old_epoch")) is not int or state["old_epoch"] < 1
+            or state.get("new_epoch") != state["old_epoch"] + 1
+            or not _is_finite_number(state.get("backup_retention_days"))
+            or state["backup_retention_days"] < 0
+            or not isinstance(proof.get("expected"), dict)
+            or type(proof["expected"].get("fts")) is not bool):
+        raise ValueError("shadow_conversion_proof_invalid")
+    source_stamp = _resume_file_stamp(db)
+    shadow_stamp = _resume_file_stamp(shadow)
+    version, signature = _scalar(watcher, "PRAGMA data_version"), _source_signature(db)
+    body_facts = _directory_facts(records)
+    if (not _same_resume_stamp(db, source_stamp, proof["source_stamp"])
+            or not _same_body_facts(records, body_facts, proof["body_facts"])
+            or not _same_saved_identity(shadow, proof["shadow_identity"])
+            or ("shadow_stamp" in proof and not _same_resume_stamp(shadow, shadow_stamp, proof["shadow_stamp"]))
+            or _epoch(watcher) != state["old_epoch"] or _scalar(watcher, "PRAGMA auto_vacuum") != 0
+            or _scalar(watcher, "PRAGMA journal_mode") != "wal"
+            or _resume_file_stamp(db) != source_stamp):
+        return None
+    if "shadow_stamp" in proof:
+        # 常规让步时复核完整候选代次；工作中硬中断由同一 inode 的 SQLite 原子批次恢复。
+        del proof["shadow_stamp"]
+        _save(db, state, state["phase"])
+    facts = version, signature, source_stamp, body_facts
+    return _finish_build(db, shadow, watcher, records, state, facts, proof["expected"], hook, window)
+
+
+# 源连接保留到切换。VACUUM INTO 直接生成增量库，完成后才记录可继续的候选。
 def _build(db, shadow, watcher, records, state, hook, *, window=None):
     with window.interruptible(watcher) if window is not None else nullcontext():
+        _bound_sqlite_cache(watcher)
         if window is not None and (
             _scalar(watcher, "PRAGMA auto_vacuum") != 0 or _scalar(watcher, "PRAGMA journal_mode") != "wal"
         ):
@@ -982,34 +1341,28 @@ def _build(db, shadow, watcher, records, state, hook, *, window=None):
         if any(os.path.lexists(_side(shadow, suffix)) for suffix in ("", *_SIDECARS)):
             raise ValueError("shadow_destination_already_exists")
         if window is not None:
-            window.check()
-            window.verify_parents()
-            # 源连接为 mode=ro，设置仅作用于 VACUUM INTO 生成的新库。
-            watcher.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            gate = _automatic_start_gate(db, window)
+            if gate is not None:
+                raise RuntimeDatabaseDeferred(gate["reason"], effect_outcome="not_started")
+            _body_block_stamp(db).unlink(missing_ok=True)
+        # mode=ro 设置只作用于 VACUUM INTO 的输出。
+        watcher.execute("PRAGMA auto_vacuum=INCREMENTAL")
         _save(db, state, "vacuum_into")
         watcher.execute("VACUUM INTO ?", (str(shadow),)).close()
     os.chmod(shadow, 0o600)
     _notify(hook, "after_vacuum_into")
+    if window is not None:
+        if (_scalar(watcher, "PRAGMA data_version") != version or _source_signature(db) != signature
+                or _resume_file_stamp(db) != source_stamp or _directory_facts(records) != body_facts):
+            return None
+        _sync_candidate(shadow)
+        state["conversion_proof"] = {
+            "source_stamp": source_stamp, "shadow_identity": _identity(shadow),
+            "body_facts": body_facts, "expected": expected,
+        }
     _save(db, state, "converting")
-    try:
-        _convert(shadow, records, has_fts=expected["fts"], epoch=state["new_epoch"], window=window)
-    except _ShadowBodyMissing as error:
-        # 绑定本轮读快照，避免把同时发生的原 FTS 修复误记成阻塞事实。
-        error.source_stamp = source_stamp
-        raise
-    _notify(hook, "after_convert")
-    _save(db, state, "verifying")
-    _verify(shadow, records, expected, state["new_epoch"], window=window)
-    verified_shadow = _source_signature(shadow)
-    if (window is not None and _scalar(watcher, "PRAGMA data_version") == version
-            and _source_signature(db) == signature and _resume_file_stamp(db) == source_stamp
-            and _directory_facts(records) == body_facts):
-        # 验证后的候选先刷盘，再发布只用于下一空闲窗续切的同代证明。
-        state["resume_proof"] = {"source_stamp": source_stamp, "shadow_stamp": _resume_file_stamp(shadow),
-                                 "body_facts": body_facts}
-        _save(db, state, "verified_ready")
-    _notify(hook, "after_verify")
-    return version, signature, body_facts, verified_shadow
+    facts = version, signature, source_stamp, body_facts
+    return _finish_build(db, shadow, watcher, records, state, facts, expected, hook, window)
 
 
 # LLM: 所有可预期错误都区分换代前和换代后；后者保留原日志供继续或还原。
@@ -1021,6 +1374,16 @@ def _build_failure(db, shadow, state, error):
                 "reason": "switch_interrupted", "error_type": type(error).__name__, "phase": phase,
                 "next_action": "调用 recover_interrupted_shadow_rebuild 继续原切换，保留备份和日志。"}
     try:
+        if (_has_conversion_candidate(state) and isinstance(error, RuntimeDatabaseDeferred)
+                and error.reason in {"shadow_foreground_active", "shadow_background_budget_exhausted"}):
+            proof = state["conversion_proof"]
+            if "shadow_stamp" not in proof:
+                proof["shadow_stamp"] = _resume_file_stamp(shadow)
+                _save(db, state, phase)
+            return _not_started(error.reason, {
+                "phase": phase, "candidate_retained": True,
+                "next_action": "下一空闲窗复核源库与影子后，从最后一次提交继续重建。",
+            })
         if _has_verified_candidate(state) and (
             isinstance(error, TimeoutError) or (isinstance(error, RuntimeDatabaseDeferred) and error.reason in {
                 "shadow_foreground_active", "shadow_background_budget_exhausted",
@@ -1032,7 +1395,7 @@ def _build_failure(db, shadow, state, error):
                 "next_action": "下一空闲窗复核同一源库与正文代次后继续切换。",
             })
         if phase != "preparing":
-            _discard(shadow)
+            _discard_rebuild(db, shadow, state)
         if isinstance(error, _ShadowBodyMissing):
             _save_body_block(db, state["old_epoch"], error)
         _clear(db)
@@ -1077,15 +1440,15 @@ def shadow_rebuild_local_store(
         raise ValueError("local_db_shadow_invalid_fence_or_retention") from error
     try:
         with locked_json_path(_operation_lock(db), blocking=False):
-            verified_pending = None
+            pending = None
             try:
                 if _window is None:
                     _recover_locked(db)
                 else:
                     _window.verify_parents()
                     saved = _load(db)
-                    if _has_verified_candidate(saved):
-                        verified_pending = saved
+                    if _has_verified_candidate(saved) or _has_conversion_candidate(saved):
+                        pending = saved
                     elif saved is not None:
                         return {"status": "recovery_pending", "performed": False,
                                 "reason": "shadow_background_recovery_pending",
@@ -1095,13 +1458,15 @@ def shadow_rebuild_local_store(
                         "error_type": type(error).__name__, "detail": str(error),
                         "next_action": "检查原重建日志并调用 recover_interrupted_shadow_rebuild。"}
             require_plain_sqlite_files(db, beneath=db.parent)
-            if verified_pending is None:
+            if pending is None:
+                if _window is not None:
+                    result = _automatic_start_gate(db, _window)
+                    if result is not None:
+                        return result
                 result = (_space_check(db, disk_free_fn) if _window is None
                           else _automatic_space_check(db, disk_free_fn, _window, _min_free_page_ratio))
                 if result is not None:
                     return result
-                if _window is not None:
-                    _body_block_stamp(db).unlink(missing_ok=True)
             if prune_first and not legal_hold:
                 if _store is None:
                     return _not_started("prune_requires_owning_store")
@@ -1111,13 +1476,17 @@ def shadow_rebuild_local_store(
             files_dir = (_store.files_dir if _store is not None else
                          _window.files_dir if _window is not None else db.parent / "files")
             records = _OfflineRecords(db.parent, files_dir)
-            state = verified_pending or {
+            state = pending or {
                 "schema": _JOURNAL_SCHEMA,
                 "token": uuid.uuid4().hex,
                 "backup_retention_days": float(backup_retention_days),
             }
             shadow, _ = _artifacts(db, state)
-            if verified_pending is None:
+            if _window is not None and "automatic_backoff" not in state:
+                state["automatic_backoff"] = [_window.backoff_initial_seconds, _window.backoff_max_seconds]
+                if pending is not None:
+                    _save(db, state, state["phase"])
+            if pending is None:
                 _save(db, state, "preparing")
             try:
                 before_bytes = db.stat().st_size
@@ -1126,9 +1495,12 @@ def shadow_rebuild_local_store(
                         watcher = watcher_lifetime.enter_context(closing(_open(db)))
                         if _window is not None:
                             suppress_close_checkpoint(watcher)
-                        facts = (_build(db, shadow, watcher, records, state, phase_hook, window=_window)
-                                 if verified_pending is None else
-                                 _resumed_candidate_facts(db, shadow, watcher, records, state, _window))
+                        if _has_verified_candidate(pending):
+                            facts = _resumed_candidate_facts(db, shadow, watcher, records, state, _window)
+                        elif _has_conversion_candidate(pending):
+                            facts = _resume_conversion(db, shadow, watcher, records, state, phase_hook, _window)
+                        else:
+                            facts = _build(db, shadow, watcher, records, state, phase_hook, window=_window)
                     start = time.monotonic()
                     deadline = start + min(fence_window_seconds, SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS)
                     if _window is not None:
@@ -1138,7 +1510,7 @@ def shadow_rebuild_local_store(
                     )
                     fence_elapsed = time.monotonic() - start
                 if not switched:
-                    _discard(shadow)
+                    _discard_rebuild(db, shadow, state)
                     _clear(db)
                     return _not_started("source_changed")
             except (OSError, sqlite3.Error, ValueError) as error:
@@ -1208,6 +1580,9 @@ def automatic_shadow_rebuild_step(
     db_path: Path, *, min_free_page_ratio: float, deadline: float, is_idle: Callable[[], bool],
     fence_window_seconds: float = SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS, files_dir: Path | None = None,
     owner_root: Path | None = None,
+    shadow_backoff_initial_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+    shadow_backoff_max_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+    shadow_owner_quiet_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
     disk_free_fn=None,
 ) -> dict:
     """后台专用入口。调用方须提供受管原路径及非阻塞空闲检查，禁止外部 SQLite 写端绕过产品代次门。"""
@@ -1216,7 +1591,10 @@ def automatic_shadow_rebuild_step(
     files_dir = canonical_files if files_dir is None else Path(os.path.abspath(files_dir))
     if not (_is_finite_number(min_free_page_ratio) and 0 <= min_free_page_ratio <= 1
             and _is_finite_number(deadline) and callable(is_idle)
-            and _is_finite_number(fence_window_seconds) and fence_window_seconds > 0):
+            and _is_finite_number(fence_window_seconds) and fence_window_seconds > 0
+            and _is_finite_number(shadow_backoff_initial_seconds) and shadow_backoff_initial_seconds > 0
+            and _is_finite_number(shadow_backoff_max_seconds) and shadow_backoff_max_seconds > 0
+            and _is_finite_number(shadow_owner_quiet_seconds) and shadow_owner_quiet_seconds >= 0):
         raise ValueError("local_db_shadow_background_invalid_window")
     try:
         if time.monotonic() >= deadline:
@@ -1249,7 +1627,10 @@ def automatic_shadow_rebuild_step(
         return _not_started("shadow_background_path_unavailable", {"error_type": type(error).__name__})
     return shadow_rebuild_local_store(
         db, fence_window_seconds=fence_window_seconds, disk_free_fn=disk_free_fn,
-        _window=_AutomaticWindow(deadline, is_idle, db, tuple(parents), files_dir, files_parents),
+        _window=_AutomaticWindow(
+            deadline, is_idle, db, tuple(parents), files_dir, files_parents,
+            shadow_backoff_initial_seconds, shadow_backoff_max_seconds, shadow_owner_quiet_seconds,
+        ),
         _min_free_page_ratio=min_free_page_ratio,
     )
 

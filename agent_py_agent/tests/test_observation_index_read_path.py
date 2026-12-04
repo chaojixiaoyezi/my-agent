@@ -1,6 +1,9 @@
 """观测与插话查询的无锁读口、稳态零写入和回放边界。"""
 from __future__ import annotations
 
+import json
+import os
+import shutil
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +17,8 @@ from agent_py_agent.agent.common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import guidance_pending_index as guidance_module
 from agent_py_agent.agent.conversation import observation_index as observation_module
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, _owner_home_dir
 
 
 def _index(store, kind):
@@ -352,3 +357,125 @@ def test_empty_recent_report_preserves_errors_without_ack_query(tmp_path, monkey
 
     monkeypatch.setattr(index, 'delivered_many', forbidden)
     assert store.guidance.recent_report('thread', 'target') == ([], errors)
+
+
+@pytest.mark.parametrize('owner', [
+    OwnerIdentity.local_main(),
+    OwnerIdentity.provider_user('feishu', 'scoped-user'),
+], ids=['local-main', 'feishu'])
+@pytest.mark.parametrize('append', [False, True], ids=['unchanged', 'append'])
+def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch, owner, append):
+    store = ConversationStore(_owner_home_dir(tmp_path, owner) / 'conversations')
+    index = store.observations._index
+    thread = store.threads.get_or_create({'canonical_user_id': 'u', 'channel': owner.provider,
+        'channel_conversation_id': 'c', 'channel_user_id': 'u', 'now': 1}).thread_id
+    first = store.observations.append({'thread_id': thread, 'requires_main_agent': True})
+    store.storage.observation_handled_path.write_text('{"legacy": 10}', encoding='utf-8')
+    index.ack(['journal'], 20)
+    assert index.maintenance()['coverage'] == 'complete'
+    assert [event.observation_id for event in index.pending(20)] == [first.observation_id]
+    source = store.storage.observation_path(thread)
+    source_size = source.stat().st_size
+    journal_size = index.journal_path.stat().st_size
+
+    # 仅模拟落盘的旧设备号。当前父目录、lstat / open / fstat 都经过真实文件系统。
+    new_dev = index.journal_path.lstat().st_dev
+    old_dev = new_dev + 1
+    with index._connection() as conn:
+        for key in ('journal_identity', 'journal_stamp', 'legacy_stamp'):
+            saved = json.loads(index._get(conn, key))
+            index._put(conn, key, json.dumps([old_dev, *saved[1:]]))
+        _, separator, suffix = index._get(conn, 'directory').partition(':')
+        index._put(conn, 'directory', f'{old_dev}{separator}{suffix}')
+        (saved_source,) = conn.execute('SELECT stamp FROM sources').fetchone()
+        conn.execute('UPDATE sources SET stamp=?', (json.dumps([old_dev, *json.loads(saved_source)[1:]]),))
+        expected_cursors = {key: index._get(conn, key) for key in (
+            'directory_offset', 'directory_complete', 'legacy_offset', 'legacy_complete',
+        )}
+
+    if append:
+        second = store.observations.append({'thread_id': thread, 'requires_main_agent': True})
+        index._append([('late', 30)])
+    else:
+        second = None
+
+    def no_discovery(*args, **kwargs):
+        pytest.fail('仅设备号变化不应重扫观察目录')
+
+    with monkeypatch.context() as checked:
+        checked.setattr(observation_module, '_legacy_slice', no_discovery)
+        checked.setattr(observation_module.os, 'scandir', no_discovery)
+        restarted = ConversationStore(store.storage.root, initialize=False).observations._index
+        work = restarted.maintenance()
+        assert work['coverage'] == 'complete', work
+        assert work['bytes_read'] == (
+            source.stat().st_size - source_size + restarted.journal_path.stat().st_size - journal_size
+        )
+    expected_events = {first.observation_id}
+    if second is not None:
+        expected_events.add(second.observation_id)
+    assert {event.observation_id for event in restarted.pending(20)} == expected_events
+    assert restarted.handled(['journal', 'legacy', 'late']) == (
+        {'journal': 20, 'legacy': 10, 'late': 30} if append else {'journal': 20, 'legacy': 10}
+    )
+    with restarted._connection() as conn:
+        assert {key: restarted._get(conn, key) for key in expected_cursors} == expected_cursors
+        assert int(restarted._get(conn, 'journal_offset')) == restarted.journal_path.stat().st_size
+        assert restarted._get(conn, 'directory').startswith(f'{new_dev}:')
+        for key in ('journal_identity', 'journal_stamp', 'legacy_stamp'):
+            assert json.loads(restarted._get(conn, key))[0] == new_dev
+        stamp, offset, complete = conn.execute('SELECT stamp, offset, complete FROM sources').fetchone()
+        assert json.loads(stamp)[0] == new_dev
+        assert (offset, complete) == (source.stat().st_size, 1)
+        # 未轮到该来源持久化时，只读调度仍能核实并复用已有行引用。
+        conn.execute('UPDATE sources SET stamp=?', (json.dumps([old_dev, *json.loads(stamp)[1:]]),))
+    events, cursor = restarted.planning_pending_page(20)
+    assert cursor is None
+    assert {event.observation_id for event in events} == expected_events
+    with restarted._connection() as conn:
+        assert json.loads(conn.execute('SELECT stamp FROM sources').fetchone()[0])[0] == old_dev
+    assert restarted.maintenance()['coverage'] == 'complete'
+    with restarted._connection() as conn:
+        assert conn.execute('SELECT stamp FROM sources').fetchone()[0] == stamp
+
+
+@pytest.mark.parametrize(('change', 'message'), [
+    ('replace', 'was replaced'),
+    ('truncate', 'was truncated'),
+    ('rewrite', 'changed without append'),
+    ('symlink', 'single regular file'),
+    ('hardlink', 'single regular file'),
+    ('copy-tree', 'was replaced'),
+])
+def test_observation_ack_rejects_ambiguous_or_unsafe_identity(tmp_path, change, message):
+    root = tmp_path / 'original'
+    store = ConversationStore(root / 'conversations')
+    index = store.observations._index
+    index.ack(['confirmed'], 10)
+    journal = index.journal_path
+    original = journal.lstat()
+    if change == 'copy-tree':
+        assert retire_idle_runtime_connections(index.path)
+        clone_root = tmp_path / 'clone'
+        shutil.copytree(root, clone_root)
+        reopened = ConversationStore(clone_root / 'conversations', initialize=False).observations._index
+        assert reopened.path.stat().st_ino != index.path.stat().st_ino
+        assert reopened.journal_path.stat().st_ino != original.st_ino
+    else:
+        sibling = journal.with_suffix('.copy')
+        if change == 'replace':
+            shutil.copy2(journal, sibling)
+            sibling.replace(journal)
+        elif change == 'truncate':
+            journal.write_bytes(b'')
+        elif change == 'rewrite':
+            journal.write_bytes(journal.read_bytes().replace(b'confirmed', b'different'))
+            os.utime(journal, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000))
+        elif change == 'symlink':
+            journal.rename(sibling)
+            journal.symlink_to(sibling)
+        else:
+            os.link(journal, sibling)
+        reopened = ConversationStore(store.storage.root, initialize=False).observations._index
+    with pytest.raises(observation_module.ObservationIndexError, match=message):
+        reopened.ack(['other'], 20)

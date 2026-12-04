@@ -87,6 +87,11 @@ def _real_directories(path):
     return True
 
 
+def _matches_remount_proof(row, parent, info):
+    return (stat.S_ISDIR(parent.st_mode) and parent.st_dev == info.st_dev
+            and row.get("remount_proof") == [parent.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+
+
 # LLM: 缺失与身份变化仅结束这条责任，不授权删除新文件；路径须来自合法台账且父链不含链接。
 # 函数用途: 取符合规范日志名、根及原始 inode 身份的普通单链接文件状态。
 def _log_identity(row):
@@ -100,10 +105,17 @@ def _log_identity(row):
         info = os.lstat(path)
     except FileNotFoundError:
         return None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or (info.st_dev, info.st_ino) != (row["dev"], row["ino"])):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_ino != row["ino"]:
         return None
-    return info
+    if info.st_dev == row["dev"]:
+        return info
+    try:
+        parent = path.parent.lstat()
+    except FileNotFoundError:
+        return None
+    if _matches_remount_proof(row, parent, info):
+        return info
+    return None
 
 
 # LLM: 只接受冻结 schema 及有限数值时间；坏行不能被当成过期，也不能跳过后丢失责任。
@@ -521,14 +533,16 @@ def _sync_log_parent(row):
 
 # LLM: 最后一次身份核验与 unlink 共用固定父 FD；portable 无 dir_fd 时复核原父链与单链接叶，不伪称同等竞态强度。
 # 函数用途: 删除仍绑定台账原始身份的一个日志，返回实际释放字节。
-def _unlink_log(row):
+def _unlink_log(row, expected):
     path = Path(row["output_file"])
     if _OPEN_UNLINK_STAT_BY_DIR_FD:
         descriptor = open_directory_beneath(path.anchor, path.parts[1:-1])
         try:
             info = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or (info.st_dev, info.st_ino) != (row["dev"], row["ino"])):
+                    or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)):
+                return None
+            if info.st_dev != row["dev"] and not _matches_remount_proof(row, os.fstat(descriptor), info):
                 return None
             os.unlink(path.name, dir_fd=descriptor)
             os.fsync(descriptor)
@@ -536,7 +550,7 @@ def _unlink_log(row):
         finally:
             os.close(descriptor)
     info = _log_identity(row)
-    if info is None:
+    if info is None or (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
         return None
     os.unlink(path)
     _sync_log_parent(row)
@@ -550,10 +564,11 @@ def _delete_log(p, row):
         with p.transaction():
             if _record_present(p.root, row["session_id"]):
                 return "protected", 0
-            if _log_identity(row) is None:
+            expected = _log_identity(row)
+            if expected is None:
                 return "changed", 0
             try:
-                size = _unlink_log(row)
+                size = _unlink_log(row, expected)
             except FileNotFoundError:
                 return "changed", 0
             return ("changed", 0) if size is None else ("deleted", size)

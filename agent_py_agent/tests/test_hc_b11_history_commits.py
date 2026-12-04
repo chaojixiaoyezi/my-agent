@@ -159,6 +159,69 @@ def test_existing_schema_upgrade_preserves_rows_and_duplicate_ack(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone() == (1,)
 
 
+def _set_previous_history_device(index):
+    info = index.paths.history.stat()
+    with index.connection() as conn:
+        index._set_meta(conn, "legacy_identity", f"{info.st_dev + 1}:{info.st_ino}")
+
+
+def test_legacy_history_remount_resumes_paused_large_row(tmp_path):
+    paths = gateway_paths_from_root(tmp_path)
+    index = history.GatewayHistoryIndex(paths)
+    large = {"id": "large", "payload": "x" * 300_000}
+    paths.history.write_text(json.dumps({"id": "first"}) + "\n" + json.dumps(large) + "\n", encoding="utf-8")
+    assert index.migrate_batch()["lines_read"] == 1
+    paused = index.migrate_batch()
+    assert not paused["complete"] and paused["lines_read"] == 0
+    with index.connection() as conn:
+        assert conn.execute("SELECT length(body) FROM migration_fragment").fetchone()[0] == paused["bytes_read"]
+        # 模拟旧版已在真实 SQLite 文件提交游标，但尚未保存前缀摘要。
+        conn.execute("DELETE FROM meta WHERE key='legacy_prefix_digest'")
+    _set_previous_history_device(index)
+
+    restarted = history.GatewayHistoryIndex(paths)
+    result = restarted.migrate_batch()
+    assert result["complete"] and result["lines_read"] == 1
+    assert result["bytes_read"] == paths.history.stat().st_size - paused["cursor"]
+    assert restarted.get("large") == large
+    with restarted.connection() as conn:
+        assert restarted._meta(conn, "legacy_identity") == restarted._legacy_source()[0]
+        assert restarted._meta(conn, "source_generation") == "0"
+        assert conn.execute("SELECT conflict FROM history WHERE request_id='first'").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM migration_fragment").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change", ["append", "prefix_rewrite", "same_volume_replacement"])
+def test_legacy_history_remount_checks_previous_prefix(tmp_path, change):
+    paths = gateway_paths_from_root(tmp_path)
+    index = history.GatewayHistoryIndex(paths)
+    initial = b'{"id":"first","value":1}\n'
+    appended = b'{"id":"next"}\n'
+    paths.history.write_bytes(initial)
+    assert index.migrate_batch()["complete"]
+    if change == "same_volume_replacement":
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_bytes(initial + appended)
+        replacement.replace(paths.history)
+    else:
+        _set_previous_history_device(index)
+        mode = "ab" if change == "append" else "wb"
+        with paths.history.open(mode) as stream:
+            if change == "prefix_rewrite":
+                stream.write(initial.replace(b":1", b":2"))
+            stream.write(appended)
+
+    restarted = history.GatewayHistoryIndex(paths)
+    result = restarted.migrate_batch()
+    reset = change != "append"
+    assert result["complete"]
+    assert result["bytes_read"] == len(appended) + (len(initial) if reset else 0)
+    with restarted.connection() as conn:
+        assert restarted._meta(conn, "source_generation") == str(int(reset))
+        assert conn.execute("SELECT conflict FROM history WHERE request_id='first'").fetchone()[0] == int(reset)
+    assert restarted.get("next") == {"id": "next"}
+
+
 def test_private_projection_new_writer_compacts_and_checkpoints_within_budget(tmp_path):
     path = tmp_path / "projection.sqlite3"
     with private_projection_connection(path) as db:

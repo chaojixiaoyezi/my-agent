@@ -235,9 +235,10 @@ class CollaborationHistoryIndex:
                 if complete != ("1",) or dirty:
                     raise HandoffCoverageError("全局覆盖尚未提交")
             else:
-                current = file_signature(self.root / "handoff_items" / (case_id + ".jsonl"))
+                parts = ("handoff_items", case_id + ".jsonl")
+                current = file_signature(self.root.joinpath(*parts))
                 indexed = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case_id,)).fetchone()
-                if (indexed is None and current) or (indexed is not None and indexed[0] != current):
+                if not _persisted_signature_matches(self.root, parts, indexed[0] if indexed else "", current):
                     raise HandoffCoverageError("该 case 的账本版本尚未提交")
             count = db.execute("SELECT n FROM handoff_counts WHERE scope=?", (scope,)).fetchone()
             rows = db.execute(
@@ -249,8 +250,9 @@ class CollaborationHistoryIndex:
                 for candidate in {row[0] for row in rows}:
                     signature = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?",
                                            (candidate,)).fetchone()
-                    current = file_signature(self.root / "handoff_items" / (candidate + ".jsonl"))
-                    if signature != (current,):
+                    parts = ("handoff_items", candidate + ".jsonl")
+                    current = file_signature(self.root.joinpath(*parts))
+                    if signature is None or not _persisted_signature_matches(self.root, parts, signature[0], current):
                         raise HandoffCoverageError("分页中的账本版本尚未提交")
             payloads = [json.loads(row[2]) for row in rows[:limit]]
         next_key = rows[limit - 1][:2] if len(rows) > limit else None
@@ -361,19 +363,25 @@ class CollaborationHistoryIndex:
     # LLM: 固定页迁移旧来源；已知来源整文件消失也完成一次 retire，空签名作耐久完成标记，保留身份和 open 责任。
     # 函数用途: 可重启迁移任意大小旧名册，原件不改，重复身份遵守最后旧行及 native 优先规则。
     def migrate_roster(self):
-        path = self.root / "agent_capabilities.json"
+        parts = ("agent_capabilities.json",)
+        path = self.root.joinpath(*parts)
         with locked_json_path(self.root / ".history-roster-migration"):
             signature = file_signature(path)
             with self.connect() as db:
                 meta = dict(db.execute("SELECT key,value FROM meta WHERE key LIKE 'roster_%'"))
-                if meta.get("roster_complete") == signature:
+                if _persisted_signature_matches(self.root, parts, meta.get("roster_complete"), signature):
+                    if meta["roster_complete"] != signature:
+                        db.execute("UPDATE meta SET value=? WHERE key='roster_complete'", (signature,))
                     return
                 if not signature and "roster_complete" not in meta and not meta.get("roster_work"):
                     return
-                offset = int(meta.get("roster_offset", "0")) if meta.get("roster_work") == signature else 0
-                if meta.get("roster_work") != signature:
+                same_work = _persisted_signature_matches(self.root, parts, meta.get("roster_work"), signature)
+                offset = int(meta.get("roster_offset", "0")) if same_work else 0
+                if not same_work:
                     db.execute("DELETE FROM roster_seen")
                     db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [("roster_work", signature), ("roster_offset", "0")])
+                elif meta["roster_work"] != signature:
+                    db.execute("UPDATE meta SET value=? WHERE key='roster_work'", (signature,))
             if signature:
                 descriptor = open_readonly_file_beneath(self.root, (path.name,))
                 page, count = [], 0
@@ -710,7 +718,39 @@ def file_signature(path):
         return ""
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("collaboration source must be a regular single-link file")
-    return _encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    return _encode(_source_version(info))
+
+
+def _source_version(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _persisted_signature_matches(root, parts, saved, current):
+    if saved == current:
+        return True
+    if not saved or not current:
+        return False
+    try:
+        before, now = json.loads(saved), json.loads(current)
+    except ValueError:
+        return False
+    if (not isinstance(before, list) or len(before) != len(now)
+            or any(type(value) is not int for value in before)
+            or before[0] == now[0] or before[1:] != now[1:]):
+        return False
+    # 仅耐久指纹允许设备号重绑定，并在受管父目录内复核刚才采样的文件。
+    with ExitStack() as stack:
+        if nofollow_fs._supports_dir_fd():
+            parent = open_directory_beneath(root, parts[:-1], require_dir_fd=True)
+            stack.callback(os.close, parent)
+            parent_info = os.fstat(parent)
+            leaf = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        else:
+            parent = nofollow_fs._portable_directory(root, parts[:-1], create=False)
+            parent_info = parent.lstat()
+            leaf = (parent / parts[-1]).lstat()
+        return (stat.S_ISDIR(parent_info.st_mode) and parent_info.st_dev == now[0]
+                and stat.S_ISREG(leaf.st_mode) and leaf.st_nlink == 1 and _source_version(leaf) == now)
 
 
 # LLM: 旧名册是一个 JSON 对象，不能按行拆或把全文件交 json.load；单值上界与固定读块避免累计整份历史。

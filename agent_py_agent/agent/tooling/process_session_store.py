@@ -857,6 +857,14 @@ def _append_log_retirement(root: Path, record: dict[str, object]) -> None:
            "output_file": str(output_file), "log_root": str(Path(output_file).parent),
            "dev": info.st_dev, "ino": info.st_ino, "finished_at": finished,
            "retire_after": finished + _LOG_RETIREMENT_DEFAULT_DAYS * 86400}
+    try:
+        parent = Path(output_file).parent.lstat()
+    except FileNotFoundError:
+        parent = None
+    if (parent is not None and stat.S_ISDIR(parent.st_mode) and parent.st_dev == info.st_dev
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        # 跨设备号恢复需要独立的目录身份和未变的日志元数据。
+        row["remount_proof"] = [parent.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     path = root / ".log_retirement.jsonl"
     try:
         before = path.lstat()

@@ -320,14 +320,36 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
     deployment_policy = {
         "gateway_exec_stall_seconds",
         "gateway_exec_stall_cpu_cores",
+        "gateway_inbox_ledger_return_wait_seconds",
         "cold_segment_period",
         "cold_segment_max_bytes",
         "legacy_segment_unlink_grace_days",
+        "local_store_shadow_rebuild_backoff_initial_seconds",
+        "local_store_shadow_rebuild_backoff_max_seconds",
+        "local_store_shadow_rebuild_owner_quiet_seconds",
         "scheduler_interval_overlap_policy",
         "owner_maintenance_pin_stall_retry_count",
     }
     assert deployment_policy <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
     assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | deployment_policy
+
+
+@pytest.mark.parametrize(("key", "expected", "minimum"), [
+    ("local_store_shadow_rebuild_backoff_initial_seconds", 900, 1),
+    ("local_store_shadow_rebuild_backoff_max_seconds", 86400, 1),
+    ("local_store_shadow_rebuild_owner_quiet_seconds", 600, 0),
+])
+def test_shadow_retry_configuration_is_registered_and_deployment_only(key, expected, minimum, defaults_snapshot):
+    raw, constructed, loaded, registry = defaults_snapshot
+    spec = registry[key]
+    assert raw[key] == getattr(constructed, key) == getattr(loaded, key) == spec.default == expected
+    assert (spec.category, spec.tier, spec.unit, spec.effect) == ("存储维护", "deployment", "秒", "restart_gateway")
+    assert spec.reader == "agent/user_space/automatic_storage_upgrade"
+    assert not spec.writable and "重启" in spec.description
+    assert getattr(AgentConfig(**{key: minimum}), key) == minimum
+    for invalid in (minimum - 1, True):
+        with pytest.raises(ValueError, match=key):
+            AgentConfig(**{key: invalid})
 
 
 @pytest.mark.parametrize(

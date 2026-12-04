@@ -103,9 +103,13 @@ def _retire_exit_marker(folder, descriptor, marker, owner_home, cutoff, on_unlin
                 or owner_home is not None and owner != owner_home
                 or not _business_closed(owner, row.get('run_ids', []), row.get('attempt_ids'))):
             return False
-        from ....io.bounded_process_log import capture_path, read_capture_report
+        from ....io.bounded_process_log import (
+            capture_path,
+            matches_log_identity,
+            read_capture_report,
+        )
         name = marker[:-len('.exit.json')] + '.log'
-        capture = read_capture_report(folder / name, row.get('identity', []))
+        capture = read_capture_report(folder / name, row.get('identity', []), allow_remount=True)
         if row.get('capture_expected'):
             if capture is None or not capture[0]['eof'] or capture[0]['error_types']:
                 return False
@@ -131,13 +135,14 @@ def _retire_exit_marker(folder, descriptor, marker, owner_home, cutoff, on_unlin
             info = os.fstat(log.fileno())
             latest = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or [info.st_dev, info.st_ino] != row.get('identity')
+                    or not matches_log_identity(info, row.get('identity', []),
+                                                remount_directory_dev=os.fstat(descriptor).st_dev)
                     or not os.path.samestat(info, latest)
                     or info.st_mtime > ended
                     or read_bytes_beneath(folder, (marker,), max_bytes=1048576, require_dir_fd=True) != raw):
                 return False
             if capture is not None:
-                current_capture = read_capture_report(folder / name, row['identity'])
+                current_capture = read_capture_report(folder / name, row['identity'], allow_remount=True)
                 if current_capture is None or current_capture[1] != capture[1]:
                     return False
             os.unlink(name, dir_fd=descriptor)

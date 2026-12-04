@@ -583,21 +583,33 @@ def test_automatic_upgrade_reclaims_expired_backup_in_the_same_store(tmp_path):
         assert conn.execute("SELECT SQL FROM sqlite_master WHERE name='retained'").fetchone()
 
 
-def test_missing_database_frontend_bounds_recovery_and_keeps_background_cutover_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner_scope", ["local/main", "providers/feishu/users/ou_stage12_auto"])
+def test_missing_database_frontend_bounds_recovery_and_keeps_background_cutover_window(
+    tmp_path, monkeypatch, owner_scope,
+):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.local_storage import schema, shadow_rebuild
+    from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.agent.settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
     from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
 
-    owner = tmp_path / "owner"
+    owners = tmp_path / "owners"
+    owner = owners / owner_scope
     db = owner / "data/local_store/local.db"
     db.parent.mkdir(parents=True)
     journal = shadow_rebuild._journal(db)
     journal.write_bytes(b"pending recovery")
     configured_scan_ms = 75
-    config = SimpleNamespace(retention_scan_slice_ms=configured_scan_ms, local_store_shadow_rebuild_budget_seconds=60)
-    worker = AutomaticStorageUpgrade(SimpleNamespace(config=config), tmp_path / "owners", None, 0.01)
+    config = AgentConfig(
+        retention_scan_slice_ms=configured_scan_ms,
+        runtime_db_operation_index_budget_ms=0,
+        local_store_shadow_rebuild_budget_seconds=60,
+        local_store_shadow_rebuild_backoff_initial_seconds=32,
+        local_store_shadow_rebuild_backoff_max_seconds=450,
+        local_store_shadow_rebuild_owner_quiet_seconds=0,
+    )
+    worker = AutomaticStorageUpgrade(SimpleNamespace(config=config), owners, owners / "local/main", 0.01)
     measured = []
 
     def recover(path, *, deadline, switch_only=False):
@@ -608,6 +620,10 @@ def test_missing_database_frontend_bounds_recovery_and_keeps_background_cutover_
 
     def rebuild(path, *, fence_window_seconds, **options):
         assert path == db and options["is_idle"]()
+        assert options["owner_root"] == owner
+        assert options["shadow_backoff_initial_seconds"] == 32
+        assert options["shadow_backoff_max_seconds"] == 450
+        assert options["shadow_owner_quiet_seconds"] == 0
         measured.append(("rebuild", False, fence_window_seconds))
         return {"status": "deferred"}
 
@@ -1334,7 +1350,10 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
 
     def pack(kind, source, options, *, still_idle):
         options = options.copy()
-        unlink_guards.append(options.pop("unlink_guard"))
+        guard = options.pop("unlink_guard")
+        unlink_guards.append(guard)
+        with guard(None) as allowed:
+            assert not allowed
         calls.append((kind, source, options))
         return {"complete": True}
 

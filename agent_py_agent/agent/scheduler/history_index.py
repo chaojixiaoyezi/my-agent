@@ -790,7 +790,9 @@ class SchedulerHistoryIndex:
             return {**unknown, "reason": "SCHEDULER_PROOF_READONLY_SQLITE_UNAVAILABLE",
                     "error_type": type(exc).__name__, "message": str(exc)}
         try:
-            with readonly_sqlite_connection(self.path, blocking=False, deadline=meter.deadline) as conn:
+            with readonly_sqlite_connection(
+                self.path, blocking=False, deadline=meter.deadline, require_private_directory=False,
+            ) as conn:
                 conn.row_factory = sqlite3.Row
                 conn.execute("BEGIN")
                 state, snapshot = self._state(conn), _snapshot(self.source, read_budget=meter)

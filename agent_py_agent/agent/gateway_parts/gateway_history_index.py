@@ -571,6 +571,7 @@ class GatewayHistoryIndex:
         self._set_meta(conn, "legacy_identity", identity)
         self._set_meta(conn, "legacy_limit", size)
         self._set_meta(conn, "legacy_observed_stamp", f"{size}:{stamp}")
+        self._set_meta(conn, "legacy_prefix_digest", "")
         self._set_meta(conn, "cursor", size)
 
     def _clear_export(self, conn, row):
@@ -648,8 +649,46 @@ class GatewayHistoryIndex:
 
     def _legacy_source_changed(self, conn, *, identity, size, stamp, offset, previous):
         observed = self._meta(conn, "legacy_observed_stamp")
-        return (identity != previous or size < offset
-                or observed.startswith(f"{size}:") and observed != f"{size}:{stamp}")
+        if size < offset or observed.startswith(f"{size}:") and observed != f"{size}:{stamp}":
+            return True
+        if identity == previous:
+            return False
+        device, _, inode = identity.partition(":")
+        previous_device, _, previous_inode = previous.partition(":")
+        observed_size, _, _ = observed.partition(":")
+        if not inode or inode != previous_inode or device == previous_device or not observed_size.isdecimal():
+            return True
+        old_size = int(observed_size)
+        if size < old_size or size == old_size and observed != f"{size}:{stamp}":
+            return True
+        digest = self._meta(conn, "legacy_prefix_digest")
+        if size > old_size > 0 and not digest:
+            return True
+        # 同长旧库可用原元数据证明；追加必须证明此前完整前缀未变。
+        current = self._legacy_prefix_digest(identity, size, stamp, old_size if digest else 0)
+        return current != (digest or hashlib.sha256(b"").hexdigest())
+
+    def _legacy_prefix_digest(self, identity, size, stamp, prefix_size):
+        if prefix_size > 256 * 1024 or not history_restore_supported():
+            return ""
+        observations = []
+        descriptor = open_readonly_file_beneath(
+            self.paths.root, self.paths.history.relative_to(self.paths.root).parts,
+            directory_observations=observations,
+        )
+        try:
+            info = os.fstat(descriptor)
+            if (f"{info.st_dev}:{info.st_ino}" != identity or info.st_dev != observations[-1][0]
+                    or info.st_size != size or info.st_mtime_ns != stamp):
+                return ""
+            raw = os.pread(descriptor, prefix_size, 0) if prefix_size else b""
+            after = os.fstat(descriptor)
+            if (len(raw) != prefix_size or after.st_size != size or after.st_mtime_ns != stamp
+                    or after.st_ctime_ns != info.st_ctime_ns or after.st_nlink != 1):
+                return ""
+            return hashlib.sha256(raw).hexdigest()
+        finally:
+            os.close(descriptor)
 
     def _migrate_batch(self, conn):
         offset = int(self._meta(conn, "cursor", "0"))
@@ -662,12 +701,17 @@ class GatewayHistoryIndex:
             # 自己的正常导出会一并发表身份。外部轮替及截断撤销旧查询窗口。
             offset, line_number = 0, 0
             conn.execute("DELETE FROM migration_fragment")
-            self._set_meta(conn, "legacy_identity", identity)
             self._set_meta(conn, "source_generation", int(self._meta(conn, "source_generation")) + 1)
+        if identity != previous:
+            self._set_meta(conn, "legacy_identity", identity)
         if size != limit:
             self._set_meta(conn, "compat", 0)
         limit = size
         self._set_meta(conn, "legacy_limit", limit)
+        if (self._meta(conn, "legacy_observed_stamp") != f"{size}:{stamp}"
+                or self._meta(conn, "legacy_prefix_digest", None) is None):
+            digest = self._legacy_prefix_digest(identity, size, stamp, size) if 0 < size <= 256 * 1024 else ""
+            self._set_meta(conn, "legacy_prefix_digest", digest)
         self._set_meta(conn, "legacy_observed_stamp", f"{size}:{stamp}")
         if offset < limit:
             with self.paths.history.open("rb") as handle:

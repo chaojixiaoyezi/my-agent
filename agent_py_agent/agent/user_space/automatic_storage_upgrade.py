@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..common.host_path_safety import is_real_directory_within
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
+from ..settings.defaults import config_value_or_default
 from .directory_paging import directory_page
 from .storage_lanes import StorageLaneBudget
 
@@ -145,6 +146,15 @@ class AutomaticStorageUpgrade:
                 result = automatic_shadow_rebuild_step(
                     db, files_dir=files, owner_root=owner, min_free_page_ratio=LOCAL_STORE_VACUUM_FREE_PERCENT / 100,
                     deadline=time.monotonic() + budget, fence_window_seconds=fence, is_idle=is_idle,
+                    shadow_backoff_initial_seconds=config_value_or_default(
+                        config, "local_store_shadow_rebuild_backoff_initial_seconds",
+                    ),
+                    shadow_backoff_max_seconds=config_value_or_default(
+                        config, "local_store_shadow_rebuild_backoff_max_seconds",
+                    ),
+                    shadow_owner_quiet_seconds=config_value_or_default(
+                        config, "local_store_shadow_rebuild_owner_quiet_seconds",
+                    ),
                 )
                 self._report(owner, "local_shadow", result)
             progress["backup_cursor"] = {}
@@ -225,6 +235,7 @@ class AutomaticStorageUpgrade:
         reason = result.get("reason")
         if status in {"already_present", "disabled", "missing", "no_pending_rebuild"} or reason in {
             "shadow_background_below_size", "shadow_background_below_free_page_ratio", "shadow_background_not_legacy",
+            "shadow_background_backoff", "shadow_owner_recently_active",
         }:
             return
         owner_ref = hashlib.sha256(os.fsencode(owner)).hexdigest()[:16]

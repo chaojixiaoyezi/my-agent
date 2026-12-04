@@ -295,3 +295,48 @@ def test_invalid_batch_budget_does_not_create_target(tmp_path, batch_rows):
     with pytest.raises(ValueError):
         salvage.salvage_runtime_db(source, target, batch_rows=batch_rows)
     assert not target.parent.exists()
+
+
+@pytest.mark.parametrize(("phase", "replaced"), [("publishing", False), ("publishing", True), ("published", True)])
+@pytest.mark.parametrize("conflict", [None, "candidate_digest", "source_stamp"])
+def test_publication_resumes_after_device_renumbering(tmp_path, phase, replaced, conflict):
+    db = _source(tmp_path / "runtime.db")
+    candidate = _source(db.with_name("runtime.db.salvage-fixture"), events=17)
+    source_identity = salvage.runtime_db_identity(db)
+    candidate_identity = salvage.runtime_db_identity(candidate)
+    assert source_identity[0] == candidate_identity[0]
+    previous_dev = source_identity[0] + 1000
+    signature = salvage._source_signature(db)
+    for stamp in signature.values():
+        if stamp is not None:
+            stamp[0] = previous_dev
+    if conflict == "source_stamp":
+        signature[""][3] += 1
+    candidate_digest = salvage._file_digest(candidate)
+    state = {
+        "candidate": candidate.name,
+        "identity": [previous_dev, source_identity[1]],
+        "source_signature": signature,
+        "candidate_identity": [previous_dev, candidate_identity[1]],
+        "candidate_digest": "0" * 64 if conflict == "candidate_digest" else candidate_digest,
+    }
+    salvage._save_state(db, state, phase)
+    if replaced:
+        candidate.replace(db)
+    marker = salvage._marker(db)
+    before = marker.read_bytes(), _snapshot(db)
+
+    result = salvage.recover_runtime_database(db, expected_identity=salvage.runtime_db_identity(db))
+
+    # 换名后原库已不存在，发布证明取自主文件的候选摘要。
+    if conflict == "candidate_digest" or (conflict == "source_stamp" and not replaced):
+        assert result["status"] == "deferred"
+        assert result["reason"] == ("source_contents_changed" if conflict == "source_stamp"
+                                    else "publication_candidate_device_remap_unverified")
+        assert (marker.read_bytes(), _snapshot(db)) == before
+        assert candidate.exists() is not replaced
+    else:
+        assert result["status"] == "recovered"
+        assert result["published_identity"] == candidate_identity
+        assert not marker.exists() and not candidate.exists()
+        assert _counts(db)["runtime_events"] == 17

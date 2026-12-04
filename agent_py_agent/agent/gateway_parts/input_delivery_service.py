@@ -930,7 +930,7 @@ def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: ob
     path = GatewayHistoryLedger(store).path
     if not path.is_file():
         return False
-    with readonly_sqlite_connection(path, blocking=False) as conn:
+    with readonly_sqlite_connection(path, blocking=False, require_private_directory=False) as conn:
         return bool(conn.execute(
             "SELECT 1 FROM facts WHERE thread=? AND request=? AND role='user' AND channel_message=? LIMIT 1",
             (metadata["thread_id"], receipt.request_id, receipt.client_message_id),

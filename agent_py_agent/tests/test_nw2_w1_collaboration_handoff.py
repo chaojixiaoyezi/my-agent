@@ -56,6 +56,82 @@ def _make_conversation_thread(tmp_path: Path):
     return conversation, thread
 
 
+def test_handoff_coverage_survives_persisted_device_renumbering(tmp_path):
+    root = tmp_path / "collaboration"
+    store = CollaborationStore(root)
+    service = HandoffBoardService(store=store, workspace_root=tmp_path / "workspace")
+    case = store.open_case({"title": "Handoff", "created_by": "coord"})
+    item = service.publish_item(
+        case_id=case.case_id, request_id="", responsible_actor="worker",
+        frozen_input_version="v1", idempotency_key="handoff-remount",
+    )
+    with store.history_index.connect() as db:
+        previous, = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case.case_id,)).fetchone()
+        saved = json.loads(previous)
+        saved[0] += 1
+        db.execute("UPDATE handoff_sources SET signature=? WHERE case_id=?", (json.dumps(saved), case.case_id))
+
+    reopened = CollaborationStore(root)
+    for scope in (None, case.case_id):
+        rows, total, _ = reopened.history_index.handoff_page(
+            case_id=scope, state="published", actor=None, after=("", 0), limit=200,
+        )
+        assert total == 1 and [row["item_id"] for row in rows] == [item.item_id]
+
+    source = store._handoff_items_path(case.case_id)
+    replacement = source.with_suffix(".replacement")
+    replacement.write_bytes(source.read_bytes())
+    replacement.replace(source)
+    for scope in (None, case.case_id):
+        with pytest.raises(HandoffCoverageError):
+            reopened.history_index.handoff_page(
+                case_id=scope, state="published", actor=None, after=("", 0), limit=200,
+            )
+
+
+def test_roster_device_renumbering_keeps_committed_checkpoint(tmp_path, monkeypatch):
+    root = tmp_path / "collaboration"
+    store = CollaborationStore(root)
+    path = root / "agent_capabilities.json"
+    expected = {f"legacy-{i}" for i in range(2048)}
+    path.write_text(json.dumps({ident: {"agent_id": ident} for ident in sorted(expected)}))
+    commit = store.history_index._roster_page
+    page_size = store.history_index.PAGE_SIZE
+
+    def interrupt_after_checkpoint(page, offset):
+        commit(page, offset)
+        raise OSError("interrupted after committed page")
+
+    monkeypatch.setattr(store.history_index, "_roster_page", interrupt_after_checkpoint)
+    with pytest.raises(OSError, match="interrupted after committed page"):
+        store.history_index.migrate_roster()
+    with store.history_index.connect() as db:
+        assert db.execute("SELECT value FROM meta WHERE key='roster_offset'").fetchone() == (str(page_size),)
+        stored, = db.execute("SELECT value FROM meta WHERE key='roster_work'").fetchone()
+        signature = json.loads(stored)
+        signature[0] += 1
+        db.execute("UPDATE meta SET value=? WHERE key='roster_work'", (json.dumps(signature),))
+
+    reopened = CollaborationStore(root)
+    offsets = []
+    commit = reopened.history_index._roster_page
+
+    def record_page(page, offset):
+        offsets.append(offset)
+        commit(page, offset)
+
+    monkeypatch.setattr(reopened.history_index, "_roster_page", record_page)
+    assert {row.agent_id for row in reopened.history_index.agents()} == expected
+    assert offsets == list(range(2 * page_size, len(expected) + 1, page_size))
+    with reopened.history_index.connect() as db:
+        db.execute("UPDATE meta SET value=? WHERE key='roster_complete'", (json.dumps(signature),))
+    offsets.clear()
+    assert {row.agent_id for row in reopened.history_index.agents()} == expected
+    assert offsets == []
+    with reopened.history_index.connect() as db:
+        assert db.execute("SELECT value FROM meta WHERE key='roster_complete'").fetchone() == (stored,)
+
+
 def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

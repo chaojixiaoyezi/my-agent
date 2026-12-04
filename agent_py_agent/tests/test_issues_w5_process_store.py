@@ -285,6 +285,24 @@ def test_owner_retention_override_retires_after_one_day(domain):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("proof", ["unchanged", "rewritten", "legacy"])
+def test_retire_log_after_device_drift_requires_corroboration(domain, proof):
+    home, store = domain
+    path = _log(home)
+    ledger = _retire(store, path)
+    row = json.loads(ledger.read_text())
+    row["dev"] += 1
+    if proof == "legacy":
+        del row["remount_proof"]
+    elif proof == "rewritten":
+        path.write_bytes(b"modified log")
+    ledger.write_text(json.dumps(row) + "\n")
+
+    _finish(home)
+
+    assert path.exists() is (proof != "unchanged")
+
+
 @pytest.mark.parametrize("change", ["replaced", "symlink", "outside", "hardlink", "parent_symlink", "missing"])
 def test_changed_or_unsafe_logs_are_kept_and_rows_complete(domain, tmp_path, monkeypatch, request, change):
     home, store = domain
@@ -432,7 +450,7 @@ def test_unlink_error_retries_same_row_without_losing_locator(domain, monkeypatc
     path = _log(home)
     ledger = _retire(store, path)
     original = retention._unlink_log
-    def fail(row):
+    def fail(row, expected):
         raise OSError("unlink unavailable")
     with monkeypatch.context() as patch:
         patch.setattr(retention, "_unlink_log", fail)

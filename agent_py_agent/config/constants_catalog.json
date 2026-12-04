@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1987,
+  "count": 1994,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9028,6 +9028,14 @@
       "description": "跨进程代次锁繁忙时的有界轮询间隔。"
     },
     {
+      "name": "SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "自动重建状态最多保存三个文件的代次证明及退避计数。"
+    },
+    {
       "name": "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES",
       "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
       "value": 536870912,
@@ -9052,12 +9060,36 @@
       "description": "切换完成后保留旧库的默认天数。"
     },
     {
+      "name": "SHADOW_REBUILD_CACHE_BYTES",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "其它",
+      "description": "影子 SQLite 主库和临时库各自的页缓存上限（字节）。"
+    },
+    {
       "name": "SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS",
       "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
       "value": 60.0,
       "unit": "秒",
       "category": "其它",
       "description": "两个连接门以及最终切换共同使用的最长围栏时间。"
+    },
+    {
+      "name": "SHADOW_REBUILD_FTS_CRISIS_SEGMENT_COUNT",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "其它",
+      "description": "禁止常规批次触发整级合并，由有界合并持续消化待合并段。"
+    },
+    {
+      "name": "SHADOW_REBUILD_FTS_MERGE_PAGE_COUNT",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": "每次 FTS5 合并的目标输出页数。"
     },
     {
       "name": "SHADOW_REBUILD_FTS_SAMPLE_COUNT",
@@ -11908,6 +11940,30 @@
       "description": "老散文件合包校验后保留原件的回滚冷静期。"
     },
     {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 900,
+      "unit": "秒",
+      "category": "其它",
+      "description": "自动影子重建丢弃一次尝试后的初始退避，单位秒。"
+    },
+    {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "自动影子重建连续丢弃后的退避上限，单位秒。"
+    },
+    {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "全新影子重建开始前，源库及 WAL 最短的连续静默秒数。"
+    },
+    {
       "name": "DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS",
       "file": "agent_py_agent/agent/settings/defaults.py",
       "value": 128000,
@@ -12425,7 +12481,7 @@
       "value": 65536,
       "unit": "字节",
       "category": "上限预算",
-      "description": "读取已提交投影版本标记时允许的最大字节数。"
+      "description": "发布锁内读取单个已提交投影版本水位标记文件的字节上限。"
     },
     {
       "name": "_RUN_INDEX_MAINTENANCE_WORKERS_COUNT",

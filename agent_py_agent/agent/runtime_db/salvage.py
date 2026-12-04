@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -402,19 +403,32 @@ def _publish_candidate(db, state):
     candidate = _artifact(db, state, "candidate")
     current = runtime_db_identity(db)
     candidate_identity = tuple(state["candidate_identity"])
+    source_identity = tuple(state["identity"])
+    remounted = (current is not None and state.get("phase") in {"publishing", "published"}
+                 and current[0] != source_identity[0] and current != candidate_identity)
+    if remounted:
+        state = _remap_publication(db, candidate, state, current)
+        candidate_identity = tuple(state["candidate_identity"])
+        source_identity = tuple(state["identity"])
     if current == candidate_identity:
         # replace 已完成但阶段写/进程退出落在之后，绝不把旧候选覆盖回来。
         return _complete_recovery(db, state, "recovered")
-    if current != tuple(state["identity"]):
+    if current != source_identity:
         return _complete_recovery(db, state, "superseded")
-    sqlite_probe.require_plain_sqlite_files(candidate)
-    if runtime_db_identity(candidate) != candidate_identity or _file_digest(candidate) != state["candidate_digest"]:
-        raise ValueError("runtime_db_candidate_identity_changed")
     # 候选门也须 EX：失败关闭的候选句柄不能在主文件换名后继续执行旧 WAL。
     with runtime_db_generation_guard(candidate, exclusive=True):
+        candidate_signature = None
+        if remounted:
+            candidate_signature = _require_remapped_candidate(candidate, candidate_identity, state["candidate_digest"])
+        else:
+            sqlite_probe.require_plain_sqlite_files(candidate)
+            if runtime_db_identity(candidate) != candidate_identity or _file_digest(candidate) != state["candidate_digest"]:
+                raise ValueError("runtime_db_candidate_identity_changed")
         with sqlite_probe.sqlite_connections_locked_out(db):
             if runtime_db_identity(db) != current:
                 raise RuntimeDatabaseDeferred("source_identity_changed")
+            if candidate_signature is not None and _source_signature(candidate) != candidate_signature:
+                raise RuntimeDatabaseDeferred("publication_candidate_device_remap_unverified")
             signature = _source_signature(db)
             expected = state["source_signature"]
             if (signature[""] != expected[""] or any(
@@ -429,6 +443,52 @@ def _publish_candidate(db, state):
             json_io._sync_parent_directory(db)
     _save_state(db, state, "published")
     return _complete_recovery(db, state, "recovered")
+
+
+def _remap_publication(db, candidate, state, current):
+    """仅在发布日志的文件证据与同目录新设备一致时，更新期望设备号。"""
+    source_dev, source_ino = state["identity"]
+    candidate_dev, candidate_ino = state["candidate_identity"]
+    dev, ino = current
+    parent = os.lstat(db.parent)
+    expected = state["source_signature"]
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_dev != dev or source_dev != candidate_dev
+            or source_ino == candidate_ino or ino not in (source_ino, candidate_ino)
+            or not expected[""] or tuple(expected[""][:2]) != (source_dev, source_ino)):
+        raise RuntimeDatabaseDeferred("publication_device_remap_unverified")
+
+    # 已换名时只能由主文件的完整摘要证明发布成功。候选旧路径再次出现时保留发布日志。
+    published = ino == candidate_ino
+    if state["phase"] == "published" and not published:
+        raise RuntimeDatabaseDeferred("published_device_remap_unverified")
+    if any(stamp is not None and stamp[0] != source_dev for stamp in expected.values()):
+        raise RuntimeDatabaseDeferred("publication_source_device_remap_unverified")
+    remapped = {suffix: None if stamp is None else [dev, *stamp[1:]] for suffix, stamp in expected.items()}
+    try:
+        sqlite_probe.require_plain_sqlite_files(db)
+    except (OSError, ValueError) as error:
+        raise RuntimeDatabaseDeferred("publication_source_device_remap_unverified") from error
+    if published:
+        # 不能在 POSIX SQLite 锁内关闭摘要 fd。先核摘要，再取锁复核同一物理版本。
+        signature = _require_remapped_candidate(db, current, state["candidate_digest"])
+        with sqlite_probe.sqlite_connections_locked_out(db):
+            if os.path.lexists(candidate) or _source_signature(db) != signature:
+                raise RuntimeDatabaseDeferred("published_device_remap_unverified")
+    return {**state, "identity": [dev, source_ino], "candidate_identity": [dev, candidate_ino],
+            "source_signature": remapped}
+
+
+def _require_remapped_candidate(path, identity, digest):
+    try:
+        sqlite_probe.require_plain_sqlite_files(path)
+        signature = _source_signature(path)
+        if (signature[""] is not None and tuple(signature[""][:2]) == identity
+                and signature["-wal"] is None and signature["-journal"] is None
+                and _file_digest(path) == digest and _source_signature(path) == signature):
+            return signature
+    except (OSError, ValueError) as error:
+        raise RuntimeDatabaseDeferred("publication_candidate_device_remap_unverified") from error
+    raise RuntimeDatabaseDeferred("publication_candidate_device_remap_unverified")
 
 
 def _recover_locked(db, state, expected_identity, batch_rows):

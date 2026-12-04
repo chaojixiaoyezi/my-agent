@@ -80,6 +80,7 @@ def _mailbox_file(root, parts, flags):
             named = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
         else:
             target = _portable_path(root, parts, create=create)
+            parent = target.parent
             try:
                 before = target.lstat()
             except FileNotFoundError:
@@ -92,7 +93,7 @@ def _mailbox_file(root, parts, flags):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, named):
             raise OSError(errno.EINVAL, "Mailbox leaf must be a stable regular single-link file")
-        yield fd, info
+        yield fd, info, parent
 
 
 def _read_window(stream, size):
@@ -115,19 +116,25 @@ def _legacy_offset(stream, lines, size, window):
     return 0
 
 
-def _resume_cursor(stream, info, previous, window, start_line):
+def _resume_cursor(stream, info, parent, previous, window, start_line):
     cursor = {
         "v": 2, "offset": 0, "st_dev": info.st_dev, "st_ino": info.st_ino, "generation": 0,
     }
-    fields = ("offset", "generation", "st_dev", "st_ino")
-    if previous.get("v") == 2 and all(type(previous.get(k)) is int and previous[k] >= 0 for k in fields):
+    if _valid_cursor(previous):
         generation = previous["generation"]
         offset = previous["offset"]
-        if ((previous["st_dev"], previous["st_ino"]) != (info.st_dev, info.st_ino)
-                or offset > info.st_size):
+        same_file = previous["st_ino"] == info.st_ino and offset <= info.st_size
+        if same_file and previous["st_dev"] != info.st_dev:
+            parent_info = os.fstat(parent) if isinstance(parent, int) else parent.lstat()
+            same_file = stat.S_ISDIR(parent_info.st_mode) and parent_info.st_dev == info.st_dev
+        if not same_file:
             cursor["generation"] = generation + 1
         else:
             cursor.update(offset=offset, generation=generation)
+            # 设备号可在重挂载后变化，既有回执仍按首次记录的设备号点查。
+            receipt_dev = _receipt_dev(previous)
+            if receipt_dev != info.st_dev:
+                cursor["receipt_dev"] = receipt_dev
             discard_start = previous.get("discard_start")
             if type(discard_start) is int and 0 <= discard_start < offset:
                 cursor["discard_start"] = discard_start
@@ -210,15 +217,20 @@ def _valid_cursor(cursor):
     return cursor.get("v") == 2 and all(type(cursor.get(k)) is int and cursor[k] >= 0 for k in fields)
 
 
+def _receipt_dev(cursor):
+    device = cursor.get("receipt_dev")
+    return device if type(device) is int and device >= 0 else cursor["st_dev"]
+
+
 def _receipt_namespace(cursor):
     # 每个收件箱代次一个命名空间：代次失活后可整体退役，而不必在混合桶里辨认归属。
-    key = json.dumps([cursor["st_dev"], cursor["st_ino"], cursor["generation"]])
+    key = json.dumps([_receipt_dev(cursor), cursor["st_ino"], cursor["generation"]])
     return "g" + hashlib.sha256(key.encode("ascii")).hexdigest()[:32]
 
 
 def _message_receipt(cursor, message_id):
     # 按身份、代次和消息 ID 做精确点查。分桶限制单目录大小，进程重启后仍可识别重复消息。
-    key = json.dumps([cursor["st_dev"], cursor["st_ino"], cursor["generation"], message_id])
+    key = json.dumps([_receipt_dev(cursor), cursor["st_ino"], cursor["generation"], message_id])
     digest = hashlib.sha256(key.encode("ascii")).hexdigest()
     return _SEEN_DIR, _receipt_namespace(cursor), digest[:2], digest[2:]
 
@@ -349,7 +361,7 @@ def _remove_entry(directory, name, budget):
 
 def _load_cursor(path):
     try:
-        with _mailbox_file(path.parent, (path.name,), os.O_RDONLY) as (fd, _):
+        with _mailbox_file(path.parent, (path.name,), os.O_RDONLY) as (fd, _, _):
             with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
                 saved = json.load(stream)
     except (FileNotFoundError, ValueError, RecursionError):
@@ -400,10 +412,10 @@ class ExternalMailboxAdapter:
         phase = "open_or_stat_failed"
         try:
             root, parts = self._confined_file(path)
-            with _mailbox_file(root, parts, os.O_RDONLY) as (fd, info):
+            with _mailbox_file(root, parts, os.O_RDONLY) as (fd, info, parent):
                 phase = "read_failed"
                 with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
-                    cursor = _resume_cursor(stream, info, previous, self.max_file_bytes, start_line)
+                    cursor = _resume_cursor(stream, info, parent, previous, self.max_file_bytes, start_line)
                     stream.seek(cursor["offset"])
                     data = _read_window(stream, min(self.max_file_bytes, info.st_size - cursor["offset"]))
             messages, quarantined = _parse_mailbox_window(data, cursor, self.max_file_bytes, start_line)
@@ -450,7 +462,7 @@ class ExternalMailboxAdapter:
         if not packet.get("message_id"):
             packet["message_id"] = uuid.uuid4().hex
         data = (json.dumps(packet, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        with locked_json_path(target), _mailbox_file(root, parts, os.O_WRONLY | os.O_APPEND | os.O_CREAT) as (fd, info):
+        with locked_json_path(target), _mailbox_file(root, parts, os.O_WRONLY | os.O_APPEND | os.O_CREAT) as (fd, info, _):
             written = os.write(fd, data)
             if written != len(data):
                 # 单写者锁内回收本次短写的尾部，保留此前已经追加的行。

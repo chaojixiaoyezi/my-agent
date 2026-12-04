@@ -1481,6 +1481,12 @@ runtime_db_operation_index_budget_ms: 30000
 # READY 后空闲时，符合磁盘和空闲页条件的旧 local.db 自动尝试影子重建。0 关闭，最大 3600 秒。
 # 此为一次尝试的协作预算，由正在执行的重建阶段在可中断位置检查。重启加载。
 local_store_shadow_rebuild_budget_seconds: 900.0
+# 自动影子重建丢弃一次尝试后的初始退避（秒）。连续丢弃时指数增长，按库持久化；重启加载。
+local_store_shadow_rebuild_backoff_initial_seconds: 900
+# 自动影子重建的单次退避上限（秒）；重启加载。
+local_store_shadow_rebuild_backoff_max_seconds: 86400
+# 每个 owner 的源库及 WAL 在全新影子重建前须持续不变的秒数。0 关闭静默等待；重启加载。
+local_store_shadow_rebuild_owner_quiet_seconds: 600
 # 旧数据无损封存（存储迁移）后台线程可用的 CPU 份额，单位为单核百分比，0..100，0 表示不启动迁移；READY 之后才运行。
 # 每片上限沿用 retention_scan_slice_entries/bytes/ms，前台请求进行或源被写入时按片让步；宿主参数，重启加载。
 # 同一份额也给 owner 维护的积压续片排拍：本拍有推进、且有通道因片预算用尽而停时，下一拍在本拍维护线程 CPU 按此份额
