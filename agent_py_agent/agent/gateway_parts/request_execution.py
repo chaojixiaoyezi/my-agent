@@ -1001,6 +1001,7 @@ def _run_gateway_turn_with_conversation_compact_steps(
                 run_params,
                 carried_archive_tool_calls,
                 observer=observer,
+                made_progress=made_progress,
             )
         except ConversationCompactCircuitOpenError as circuit_err:
             if run_params.compact_trigger_source == COMPACT_TRIGGER_PREFLIGHT:
@@ -1021,7 +1022,7 @@ def _run_gateway_turn_with_conversation_compact_steps(
 # 每次overflow清前一恢复载体，不借持久结果重建展示选择；唯一产品调用方始终提供observer。
 # 触发来源从 run_params.compact_trigger_source（调用方按溢出结果的 runtime_source 写入）透传给恢复宿主。
 # LLM: soft preflight不等同provider硬溢出；降级由共享恢复分类器执行，不能在Gateway裸重放已执行工具。
-#   原生carry也会仅含UserTurn；只有真实AssistantTurn/ToolResult或工具归档才算新活动，未提交预检再次溢出须强制裁决。
+#   只用 _GatewayCompactProgressCursor 的 made_progress 判断本片进展，未提交预检再次溢出且无进展时须强制裁决。
 # 函数用途: 按真实触发来源安装同轮恢复，缺来源时停止，摘要瞬断交给共享两级续跑。
 def _gateway_compact_overflowing_turn(
     context: request_context.GatewayAskRunContext,
@@ -1029,22 +1030,15 @@ def _gateway_compact_overflowing_turn(
     current: request_context.GatewayConversationContext,
     run_params: RunParams,
     carried_archive_tool_calls: list[dict[str, object]],
-    *, observer=None,
+    *, observer=None, made_progress: bool = False,
 ) -> request_context.GatewayConversationContext:
-    from ..backends.tool_ir import AssistantTurn, ToolResult
-
     request = context.request
-    carry = getattr(run_params, "native_compact_carry", None)
-    had_new_turn_activity = bool(
-        carried_archive_tool_calls
-        or (carry is not None and any(isinstance(item, (AssistantTurn, ToolResult)) for item in carry.history))
-    )
     prior_uncommitted = bool(
         observer is not None
         and observer.compact_recovery is not None
         and observer.compact_recovery.consumed
         and not observer.compact_recovery.committed
-        and not had_new_turn_activity
+        and not made_progress
     )
     if observer is not None:
         observer.compact_recovery = None
