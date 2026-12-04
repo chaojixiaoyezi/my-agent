@@ -676,14 +676,19 @@ def test_supports_dir_fd_throughput_with_sixteen_threads(request):
             spans = list(pool.map(sample, range(workers)))
         return sum(n for n, _, _ in spans) / (max(end for _, _, end in spans) - min(start for _, start, _ in spans))
 
-    # 固定时窗、同步启跑；同机交替方向取中位数，让共享 CI 的有效核心数由无锁对照实测。
-    actual, control = {}, {}
-    for call, rates in ((_supports_dir_fd, actual), (_reference_dir_fd, control)):
-        samples = {1: [], 16: []}
-        for order in ((1, 16), (16, 1), (1, 16)):
-            for workers in order:
+    # 每个线程数下相邻测量实现与对照，交替先后次序以降低共享 CI 的时段差异。
+    actual_samples, control_samples = defaultdict(list), defaultdict(list)
+    measurements = ((_supports_dir_fd, actual_samples), (_reference_dir_fd, control_samples))
+    for workers_order, call_order in (
+        ((1, 16), measurements),
+        ((16, 1), measurements[::-1]),
+        ((1, 16), measurements),
+    ):
+        for workers in workers_order:
+            for call, samples in call_order:
                 samples[workers].append(rate(call, workers))
-        rates.update({workers: median(values) for workers, values in samples.items()})
+    actual = {workers: median(values) for workers, values in actual_samples.items()}
+    control = {workers: median(values) for workers, values in control_samples.items()}
     speedup = actual[16] / actual[1]
     reference_speedup = control[16] / control[1]
     # 两端都核验实际调用率；仅无 GIL 的多核解释器应表现出并行加速。
@@ -696,8 +701,9 @@ def test_supports_dir_fd_throughput_with_sixteen_threads(request):
     if not getattr(sys, "_is_gil_enabled", lambda: True)():
         if (os.cpu_count() or 1) >= 4:
             assert reference_speedup > 1.5, control
-            # 同机无锁对照达到 2 倍时保留原下限，否则仍要求至少 1.5 倍加速。
-            absolute_floor = 2.0 if reference_speedup >= 2.0 else 1.5
+            # 给同机对照留出测量余量，折减后的对照达到 2 倍才要求实现也达到 2 倍。
+            measurement_tolerance = 0.05
+            absolute_floor = min(2.0, reference_speedup * (1 - measurement_tolerance))
             assert speedup >= max(absolute_floor, reference_speedup / 2), (actual, control)
         else:
             assert speedup >= reference_speedup / 2, (actual, control)

@@ -46,6 +46,7 @@ from agent_py_agent.agent.conversation.background_context import (
 from agent_py_agent.agent.io.sqlite_pool import invalidate as invalidate_sqlite_pool
 from agent_py_agent.agent.memory_archive import compact_tool_output_refs as refs
 from agent_py_agent.agent.observability import task_call_inspector as inspector_module
+from agent_py_agent.agent.observability import task_call_retention as retention
 from agent_py_agent.agent.observability import task_rounds as storage
 from agent_py_agent.agent.observability.telemetry_ledger import ToolTelemetryLedger, _encode
 from agent_py_agent.agent.plugin_activation import PluginActivationRequest
@@ -772,11 +773,11 @@ def test_append_io_is_independent_of_round_history(task, monkeypatch, count):
         patch.setattr(os, "read", counted_read)
         patch.setattr(os, "pread", counted_pread)
         patch.setattr(os, "write", counted_write)
-        patch.setattr(storage, "read_task_rounds", lambda *a: pytest.fail("append hydrated history"))
-        patch.setattr(storage, "OwnerReadIndex", lambda *a: pytest.fail("append opened read projection"))
+        patch.setattr(retention, "_read_round_rows", lambda *a, **k: pytest.fail("append hydrated history"))
+        patch.setattr(retention, "OwnerReadIndex", lambda *a: pytest.fail("append opened read projection"))
         assert task.append_round("t", _row("last"), include_rounds=False) is None
     assert counters["read"] < 4096 and counters["written"] < 4096, counters
-    metadata = json.loads((task._home / "data/telemetry/task_calls/t.json").read_text())
+    metadata = task._read("t")
     assert metadata["rounds"] == [] and metadata["token_usage"]["total_tokens"] == (count + 1) * 3
     detail = task.get_task_call_detail("t")
     assert len(detail["rounds"]) == count + 1 and detail["rounds_coverage"]["status"] == "complete"

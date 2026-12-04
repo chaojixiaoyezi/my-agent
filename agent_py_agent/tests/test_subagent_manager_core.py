@@ -585,16 +585,15 @@ def test_refreeze_preserves_task_identity_and_never_changes_published_task(tmp_p
     assert _prepared_tree_snapshot(tmp_path) == before
 
 
-# LLM: 只代理被测模块的平台视图，真实SQLite提交/回滚和FD关闭仍须成立。
-# 函数用途: 覆盖Windows有无fchmod时均保留0666的情况，不修改全局os.name。
 @pytest.mark.parametrize("kind", ["runs", "collaboration"])
 @pytest.mark.parametrize("has_fchmod", [True, False])
 @pytest.mark.parametrize("simulate_windows", [False, True], ids=["native", "windows"])
 def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind, has_fchmod, simulate_windows):
-    """使用真实SQLite；模拟Windows权限位并确认种子FD在连接前已经关闭。"""
+    """验证无目录 FD 时的权限、真实 SQLite 事务及种子 FD 生命周期。"""
     import os
     import sqlite3
     import stat
+    import tempfile
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -611,55 +610,73 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
                                     if has_fchmod or key != "fchmod"})
     if simulate_windows:
         platform_os.name = "nt"
+        platform_os.chmod = Mock()
         if has_fchmod:
             # 新版Windows虽有fchmod，但调用它也不会清除POSIX组/其他用户权限位。
             platform_os.fchmod = Mock()
     monkeypatch.setattr(module, "os", platform_os)
-    if simulate_windows or not has_fchmod:
+
+    def windows_mode(info):
+        values = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        values["st_mode"] = stat.S_IFMT(info.st_mode) | 0o666
+        return SimpleNamespace(**values)
+
+    if kind == "runs" and (simulate_windows or not has_fchmod):
         real_lstat = Path.lstat
 
-        def windows_mode(info):
-            values = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
-            values["st_mode"] = stat.S_IFMT(info.st_mode) | 0o666
-            return SimpleNamespace(**values)
-
-        def windows_lstat(path, *args, **kwargs):
+        def database_lstat(path, *args, **kwargs):
             info = real_lstat(path, *args, **kwargs)
             return windows_mode(info) if ".sqlite3" in path.name else info
 
-        monkeypatch.setattr(Path, "lstat", windows_lstat)
-        monkeypatch.setattr(platform_os, "fstat", lambda fd: windows_mode(os.fstat(fd)))
-    original_seed, original_connect = module.open_private_lock_beneath, sqlite3.connect
-    # S3-4b：协作历史索引改经预算打开口连接；同一"种子FD已关闭"检查也挂到 sqlite_pool.open_budgeted_sqlite。
-    original_budgeted = sqlite_pool.open_budgeted_sqlite
-    descriptors = []
+        monkeypatch.setattr(Path, "lstat", database_lstat)
+    if kind == "collaboration" and simulate_windows:
+        def database_stat(path, *args, **kwargs):
+            info = os.stat(path, *args, **kwargs)
+            return windows_mode(info) if ".sqlite3" in Path(path).name else info
 
-    def seed(*args, **kwargs):
-        descriptor = original_seed(*args, **kwargs)
-        descriptors.append(descriptor)
-        return descriptor
+        monkeypatch.setattr(platform_os, "stat", database_stat)
 
-    def seeds_closed():
-        for descriptor in descriptors:
-            with pytest.raises(OSError):
-                os.fstat(descriptor)
-        descriptors.clear()
+    original_mkstemp = tempfile.mkstemp
+    database_name = run_index.SubagentRunIndex.filename if kind == "runs" else ".history-index.sqlite3"
+    seed_descriptors = {}
+    checked_births = 0
 
-    def connect(*args, **kwargs):
-        seeds_closed()
-        return original_connect(*args, **kwargs)
+    def track_birth(*args, **kwargs):
+        descriptor, path = original_mkstemp(*args, **kwargs)
+        if Path(path).name.startswith(f".{database_name}.birth-"):
+            seed_descriptors[descriptor] = os.fstat(descriptor)
+        return descriptor, path
 
-    def budgeted_connect(*args, **kwargs):
-        seeds_closed()
-        return original_budgeted(*args, **kwargs)
+    def assert_birth_descriptors_closed():
+        nonlocal checked_births
+        for descriptor, seed_info in seed_descriptors.items():
+            try:
+                current = os.fstat(descriptor)
+            except OSError:
+                continue
+            # FD 号码可能已重用，核对是否仍持有原种子文件。
+            assert not os.path.samestat(seed_info, current)
+        checked_births += len(seed_descriptors)
+        seed_descriptors.clear()
 
-    monkeypatch.setattr(module, "open_private_lock_beneath", seed)
-    monkeypatch.setattr(module, "sqlite3", SimpleNamespace(connect=connect))
-    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", budgeted_connect)
+    monkeypatch.setattr(tempfile, "mkstemp", track_birth)
     if kind == "runs":
+        def connect(*args, **kwargs):
+            assert_birth_descriptors_closed()
+            return sqlite3.connect(*args, **kwargs)
+
+        monkeypatch.setattr(run_index, "sqlite3", SimpleNamespace(**(vars(sqlite3) | {"connect": connect})))
         manager = SubAgentManager(tmp_path)
         index = manager.persistence.run_index
     else:
+        original_budgeted = sqlite_pool.open_budgeted_sqlite
+
+        def budgeted_connect(path, *args, **kwargs):
+            if Path(path).name == database_name:
+                assert_birth_descriptors_closed()
+            return original_budgeted(path, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", budgeted_connect)
         store = CollaborationStore(tmp_path)
         index = store.history_index
     with index.connect() as db:
@@ -673,8 +690,12 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         assert db.execute("SELECT value FROM portable_probe").fetchall() == [("committed",)]
         if kind == "collaboration":
             assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
-    if simulate_windows and has_fchmod:
-        platform_os.fchmod.assert_not_called()
+    assert checked_births == 1
+    assert not seed_descriptors
+    if simulate_windows:
+        platform_os.chmod.assert_not_called()
+        if has_fchmod:
+            platform_os.fchmod.assert_not_called()
 
 
 # LLM: 使用真实锁FD及局部os视图，模拟0666且fchmod无POSIX效果；不修改宿主平台名。

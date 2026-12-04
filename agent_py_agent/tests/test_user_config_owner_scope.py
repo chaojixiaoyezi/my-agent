@@ -250,6 +250,8 @@ def test_background_idle_admin_settings_and_tool_refresh_only_bound_config(tmp_p
     other = load_config(other_path)
     refresh_live_switches(admin.config)
     refresh_live_switches(other)
+    assert getattr(admin.config, key) == 48
+    assert getattr(other, key) == 19
     admin_tool = UserConfigTool(admin)
     main = GatewayControlScope("main", "chat", "idle-admin", resolved_owner=OwnerIdentity.local_main())
     ordinary = GatewayControlScope("ou-alice", "chat", "idle-user",
@@ -262,14 +264,15 @@ def test_background_idle_admin_settings_and_tool_refresh_only_bound_config(tmp_p
     assert settings(f"/settings show {key}").ok
     assert admin_tool.execute({"action": "view", "key": key}).ok
     assert settings(f"/settings set {key} 6").ok
-    assert key in refresh_live_switches(admin.config)
+    # 参数事务提交时已刷新同源运行配置，后续刷新不会重复报告变化。
     assert getattr(admin.config, key) == 6
+    assert key not in refresh_live_switches(admin.config)
     assert getattr(other, key) == 19
 
     set_zero = admin_tool.execute({"action": "set", "key": key, "value": "0"})
     assert set_zero.ok
-    assert key in refresh_live_switches(admin.config)
     assert getattr(admin.config, key) == 0
+    assert key not in refresh_live_switches(admin.config)
 
     user = _agent(tmp_path, monkeypatch, owner_kind="user", owner_id="ou-alice", provider="feishu")
     user_tool = UserConfigTool(user)
