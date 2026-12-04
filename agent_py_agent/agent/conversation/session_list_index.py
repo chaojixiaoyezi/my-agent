@@ -1473,7 +1473,7 @@ class SessionListIndex:
 
 
     # LLM: 等价于对每个 key 各调一次 page(limit=limit, filter_key=key)（无游标）：同一连接只 _refresh 一次，
-    #   键行用一条 filter_key IN (...) 窗口查询各取前 limit+1，空键行另取一次全局前 limit+1，按原排序合并。
+    #   每个键直接从 list_order 取前 limit+1，在同一 SQL 快照内合并；空键行另取一次，按原排序合并。
     #   60-TUI 实测名册 N+1：每个助手一次独占锁+刷新，121/128 个 HTTP 工人卡在这里。
     # 函数用途: 一次取多个过滤键的首页，返回 {key: 与 page() 同形的页}。
     def first_pages(self, filter_keys, *, limit: int = 50, projection_only: bool = False) -> dict:
@@ -1497,16 +1497,7 @@ class SessionListIndex:
                     ready, probed_changes = self._readonly_index_ready(conn)
                     if ready:
                         fast_revision = self._meta(conn, "revision", "0")
-                        keyed_buf: dict[str, list] = {key: [] for key in keys}
-                        query_keys = [key for key in keys if key]
-                        for start in range(0, len(query_keys), 500):
-                            chunk = query_keys[start:start + 500]
-                            marks = ",".join("?" * len(chunk))
-                            for row in conn.execute(
-                                    "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY filter_key "
-                                    "ORDER BY sort_at DESC, path DESC) AS rank_in_key FROM entries "
-                                    f"WHERE filter_key IN ({marks})) WHERE rank_in_key<=?", (*chunk, limit + 1)):
-                                keyed_buf[row["filter_key"]].append(row)
+                        keyed_buf = self._keyed_first_page_rows(conn, keys, limit + 1)
                         fast_shared = conn.execute(
                             "SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
                             (limit + 1,),
@@ -1563,16 +1554,7 @@ class SessionListIndex:
             if self._sync_probed_changes(conn, probed_changes):
                 complete = False
             revision = self._meta(conn, "revision", "0")
-            keyed: dict[str, list] = {key: [] for key in keys}
-            query_keys = [key for key in keys if key]
-            for start in range(0, len(query_keys), 500):
-                chunk = query_keys[start:start + 500]
-                marks = ",".join("?" * len(chunk))
-                for row in conn.execute(
-                        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY filter_key "
-                        "ORDER BY sort_at DESC, path DESC) AS rank_in_key FROM entries "
-                        f"WHERE filter_key IN ({marks})) WHERE rank_in_key<=?", (*chunk, limit + 1)):
-                    keyed[row["filter_key"]].append(row)
+            keyed = self._keyed_first_page_rows(conn, keys, limit + 1)
             shared = conn.execute("SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
                                   (limit + 1,)).fetchall()
             generation = int(self._meta(conn, "generation", "0"))
@@ -1607,6 +1589,21 @@ class SessionListIndex:
             if any_changed:
                 self._put_meta(conn, "revision", int(revision) + 1)
             return pages
+
+    def _keyed_first_page_rows(self, conn, keys, count):
+        keyed = {key: [] for key in keys}
+        query_keys = [key for key in keys if key]
+        # 各分支按现有复合索引定点取页；共享 ?1 作为页大小，保持原分批和绑定参数上限。
+        branch = ("SELECT * FROM (SELECT * FROM entries WHERE filter_key=?{} "
+                  "ORDER BY sort_at DESC,path DESC LIMIT ?1)")
+        for start in range(0, len(query_keys), 500):
+            chunk = query_keys[start:start + 500]
+            # ?1 必须先绑定到页大小；各键以结构化参数按声明顺序传入。
+            sql = " UNION ALL ".join(branch.format(i) for i in range(2, len(chunk) + 2))
+            for row in conn.execute(sql, (count, *chunk)):
+                keyed[row["filter_key"]].append(row)
+        return keyed
+
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
         with self._connection(blocking=False, projection_page=True) as conn:

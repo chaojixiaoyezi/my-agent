@@ -72,6 +72,38 @@ def test_first_pages_uses_one_connection(tmp_path, monkeypatch):
     assert [len(pages[key]["items"]) for key in ("th-a", "th-b", "th-c")] == [3, 3, 3]
 
 
+def test_keyed_first_page_query_work_is_independent_of_key_history(tmp_path):
+    root = _task_dir(tmp_path, [])
+    index = SessionListIndex(root, kind="session_task", reader=_reader)
+    with index._connection() as conn:
+        count = 0
+
+        def meter():
+            nonlocal count
+            count += 1
+            return 0
+
+        def measure():
+            nonlocal count
+            count = 0
+            conn.set_progress_handler(meter, 16)
+            try:
+                rows = index._keyed_first_page_rows(conn, ["th-a", "th-b", ""], 4)
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert [row["sort_at"] for row in rows["th-a"]] == [4, 3, 2, 1]
+            assert [row["sort_at"] for row in rows["th-b"]] == [4, 3, 2, 1]
+            assert rows[""] == []
+            return count
+
+        conn.executemany("INSERT INTO entries VALUES(?, ?, ?, ?, ?)",
+                         [(f"{key}-{i}.json", i, key, "stamp", 1) for key in ("th-a", "th-b") for i in range(1, 5)])
+        sparse = measure()
+        conn.executemany("INSERT INTO entries VALUES(?, ?, ?, ?, ?)",
+                         [(f"{key}-older-{i}.json", -i, key, "stamp", 1) for key in ("th-a", "th-b") for i in range(2048)])
+        assert measure() <= sparse + 2
+
+
 class _Handler:
     def __init__(self, body):
         raw = json.dumps(body).encode()
