@@ -17,7 +17,13 @@ from typing import Any
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.capacity_profile import derived_cache_budget_bytes
-from ..common.json_io import jsonl_lines, locked_json_path, write_private_text_file_atomic
+from ..common.json_io import (
+    jsonl_lines,
+    locked_json_path,
+    workspace_pin_owner,
+    workspace_pin_publication,
+    write_private_text_file_atomic,
+)
 from ..gateway_parts.io import (
     locked_file_transition,
     update_json_file_atomic,
@@ -341,7 +347,11 @@ def sync_task_workspace_status(
                 )
                 _publish_task_workspace_index(task_root, Path(owner_path), existing_raw)
                 return
-        updated_state = update_json_file_atomic(state_path, updater, require_existing=True)
+        commit_scope = None
+        if workspace_pin_owner(state_path) == Path(owner_path).resolve():
+            def commit_scope():
+                return workspace_pin_publication(state_path)
+        updated_state = update_json_file_atomic(state_path, updater, require_existing=True, commit_scope=commit_scope)
         _sync_task_workspace_summary_status(
             task_root,
             state_path.parent / "summaries" / "current_summary.md",

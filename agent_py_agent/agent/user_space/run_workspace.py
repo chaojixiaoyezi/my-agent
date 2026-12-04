@@ -10,6 +10,7 @@ from pathlib import Path
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
+    workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
     write_private_text_file_atomic,
@@ -211,7 +212,8 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
         ):
             return paths
         updated = _finished_state_payload(current, request, terminal)
-        write_private_json_file_atomic_unlocked(paths.state_json, updated)
+        with workspace_pin_publication(paths.state_json):
+            write_private_json_file_atomic_unlocked(paths.state_json, updated)
         changed = True
     if changed:
         append_private_jsonl_records(
@@ -633,37 +635,41 @@ def _activate_task_state(path: Path, request: EnsureRunWorkspaceRequest) -> None
     """Keep the single workspace projection aligned with its current execution."""
 
     incoming = _task_state_payload(request)
-    if not path.exists():
-        write_private_json_file_atomic(path, incoming)
-        return
-    current = _read_json_object(path)
-    if not current:
-        # An unreadable projection is evidence worth preserving for doctor/query
-        # commands; do not silently erase it while activating a new run.
-        return
-    current_task_id = str(current.get("task_id") or "").strip()
-    incoming_task_id = str(incoming.get("task_id") or "").strip()
-    if current_task_id == incoming_task_id:
-        # EXEC-35c(真机 2026-08-16): 同 task 新一轮执行接管(自动续跑/run
-        # --resume)时, 旧终态字段(finished_at/progress/runtime_reason/
-        # finished_status)必须重置——否则 materialize_promoted_task_workspace
-        # 把 finished 投影当终态拒绝复用, 工具全被 BINDING_FAILED 拦。
-        # 只重置本轮执行投影字段, 不碰 artifact/evidence 历史。
-        for key in ("finished_at", "finished_status", "runtime_reason"):
-            current.pop(key, None)
-        current.update(
-            {
-                "task_id": incoming["task_id"],
-                "primary_run_id": incoming["primary_run_id"],
-                "status": incoming["status"],
-                "progress": incoming.get("progress", 0.0),
-                "verification_status": incoming.get("verification_status", ""),
-                "updated_at": incoming["updated_at"],
-            }
-        )
-        write_private_json_file_atomic(path, current)
-        return
-    write_private_json_file_atomic(path, incoming)
+    with locked_json_path(path):
+        if not path.exists():
+            with workspace_pin_publication(path):
+                write_private_json_file_atomic_unlocked(path, incoming)
+            return
+        current = _read_json_object(path)
+        if not current:
+            # An unreadable projection is evidence worth preserving for doctor/query
+            # commands; do not silently erase it while activating a new run.
+            return
+        current_task_id = str(current.get("task_id") or "").strip()
+        incoming_task_id = str(incoming.get("task_id") or "").strip()
+        if current_task_id == incoming_task_id:
+            # EXEC-35c(真机 2026-08-16): 同 task 新一轮执行接管(自动续跑/run
+            # --resume)时, 旧终态字段(finished_at/progress/runtime_reason/
+            # finished_status)必须重置——否则 materialize_promoted_task_workspace
+            # 把 finished 投影当终态拒绝复用, 工具全被 BINDING_FAILED 拦。
+            # 只重置本轮执行投影字段, 不碰 artifact/evidence 历史。
+            for key in ("finished_at", "finished_status", "runtime_reason"):
+                current.pop(key, None)
+            current.update(
+                {
+                    "task_id": incoming["task_id"],
+                    "primary_run_id": incoming["primary_run_id"],
+                    "status": incoming["status"],
+                    "progress": incoming.get("progress", 0.0),
+                    "verification_status": incoming.get("verification_status", ""),
+                    "updated_at": incoming["updated_at"],
+                }
+            )
+            with workspace_pin_publication(path):
+                write_private_json_file_atomic_unlocked(path, current)
+            return
+        with workspace_pin_publication(path):
+            write_private_json_file_atomic_unlocked(path, incoming)
 
 
 # LLM: 产物清单 JSON 走私有写（0600/0700）；结构不变。

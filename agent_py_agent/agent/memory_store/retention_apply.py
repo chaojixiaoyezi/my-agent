@@ -25,6 +25,8 @@ from ..common.json_io import (
     locked_json_path,
     path_thread_lock,
     read_json_object_report,
+    workspace_pin_commit,
+    workspace_pin_revision,
     write_private_json_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
@@ -59,6 +61,7 @@ from .retention_models import (
 from .retention_scan import (
     _DAY_SECONDS,
     _TRASH_COMMIT_PENDING,
+    _TRASH_PURGE_PAYLOAD,
     _conversation_ledger_active_paths,
     _conversation_ledger_member_paths,
     _conversation_related_paths,
@@ -409,6 +412,12 @@ def _apply_action(
     if action.category in {"completed_task", "tool_output", "subagent_scratch"} and not _authority_still_eligible(action):
         return replace(action, status="state_changed")
     pins = None
+    workspace_revision = None
+    if action.operation in {"trash_tree", "delete_tree"}:
+        try:
+            workspace_revision = workspace_pin_revision(Path(home.owner_home_dir))
+        except BlockingIOError:
+            return replace(action, status="state_changed")
     if action.category in {"daily", "compact", "curator_run", "trash", "conversation", "completed_task", "tool_output", "subagent_scratch"}:
         pin_errors: list[MemoryRetentionError] = []
         pins, complete = (pin_snapshot.current(pin_errors, target=action.path if action.category == "trash" else None) if pin_snapshot is not None else
@@ -440,7 +449,8 @@ def _apply_action(
             _prune_ephemeral_parents(root, action.path.parent, cutoff=action.cutoff_timestamp)
         return result
     if action.operation == "trash_tree":
-        return _trash_tree(home=home, action=action, now=now, pinned_ids=pins.ids if pins is not None else None)
+        return _trash_tree(home=home, action=action, now=now, pinned_ids=pins.ids if pins is not None else None,
+                           workspace_revision=workspace_revision)
     if action.operation == "trash_file":
         if action.category == "tool_manifest":
             referenced, complete = manifest_references or current_tool_manifest_references(home)
@@ -448,7 +458,7 @@ def _apply_action(
                 return replace(action, status="state_changed")
         return _trash_file(home=home, action=action, now=now)
     if action.operation == "delete_tree":
-        return _delete_tree(action, home=home, pins=pins, config=config)
+        return _delete_tree(action, home=home, pins=pins, config=config, workspace_revision=workspace_revision)
     if action.operation == "conversation_trash":
         return _trash_conversation(home=home, action=action, now=now,
                                    scan_budget=pin_snapshot.scan_budget if pin_snapshot is not None else None,
@@ -627,6 +637,17 @@ def _move_retention_payload(source, target):
         shutil.move(str(source), str(target), copy_function=_refuse_retention_copy)
 
 
+def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, target: Path) -> bool:
+    try:
+        with workspace_pin_commit(owner, revision) as current:
+            if not current:
+                return False
+            _move_retention_payload(source, target)
+    except BlockingIOError:
+        return False
+    return True
+
+
 # LLM: 补偿不能覆盖重新出现的源路径；逐件尽力恢复，任何失败都保留目标副本和未完成状态。
 # 函数用途: 逆序还原本次确已原子移走的文件，返回是否全部补偿成功。
 def _rollback_retention_moves(moved):
@@ -702,6 +723,7 @@ def _trash_tree(
     action: MemoryRetentionAction,
     now: datetime,
     pinned_ids=None,
+    workspace_revision=None,
 ) -> MemoryRetentionAction:
     if not action.path.exists():
         return replace(action, status="missing")
@@ -745,7 +767,9 @@ def _trash_tree(
         _begin_trash(destination, action=action, payload=payload, now=now)
         moved = []
         try:
-            _move_retention_payload(action.path, payload)
+            if not _workspace_pin_move(Path(home.owner_home_dir), workspace_revision, action.path, payload):
+                _finish_failed_trash(destination, action=action, payload=payload, now=now, restored=True)
+                return replace(action, status="state_changed")
             moved.append((action.path, payload))
             _commit_trash(destination, action=action, payload=payload, now=now)
         except Exception:
@@ -878,7 +902,8 @@ def _prune_empty_ephemeral_dirs(root: Path, *, now: float, min_age_seconds: floa
 
 # LLM: trash purge须核对合法tombstone和整棵容器摘要，任何坏成员拒绝永久删除。
 # 函数用途: 永久删除超过 trash_days 的 retention 容器。
-def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=None) -> MemoryRetentionAction:
+def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=None,
+                 workspace_revision=None) -> MemoryRetentionAction:
     if not action.path.exists():
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
@@ -909,6 +934,18 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             locks.enter_context(quiesce_transcript_derived(archived))
             if not _authority_still_eligible(action):
                 return replace(action, status="state_changed")
+        if tombstone.payload.get("category") in {"subagent_scratch", "tool_output"}:
+            owner = Path(home.owner_home_dir)
+            payload = action.path / "payload"
+            detached = action.path / _TRASH_PURGE_PAYLOAD
+            if detached.exists():
+                if payload.exists() or detached.is_symlink() or not detached.is_dir():
+                    return replace(action, status="state_changed")
+            elif payload.exists() and not _workspace_pin_move(owner, workspace_revision, payload, detached):
+                return replace(action, status="state_changed")
+            # 墓碑保留到最后。途中退出时下轮仍可用原来源身份和现有容器摘要继续核验。
+            if detached.exists():
+                shutil.rmtree(detached)
         shutil.rmtree(action.path)
     return replace(action, status="deleted")
 

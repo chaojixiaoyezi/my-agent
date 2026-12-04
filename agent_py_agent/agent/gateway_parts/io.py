@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from io import TextIOBase
@@ -432,6 +432,7 @@ def update_json_file_atomic(
     force_write: bool = False,
     blocking: bool = True,
     deadline: float | None = None,
+    commit_scope: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> dict:
     check_io_deadline(deadline)
     ready = ExitStack()
@@ -453,7 +454,9 @@ def update_json_file_atomic(
         check_io_deadline(deadline)
         with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback):
             _mark_gateway_request_started()
-            write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+            # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
+            with commit_scope() if commit_scope is not None else nullcontext():
+                write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
     ready.close()
     _return_inbox_after_receipt(path, updated)
     return updated

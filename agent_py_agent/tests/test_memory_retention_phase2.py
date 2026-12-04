@@ -1289,13 +1289,22 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
     assert not payload.exists()
 
 
-@pytest.mark.parametrize("phase", ["workspace", "purge"])
-@pytest.mark.parametrize("category", ["completed_task", "tool_output", "subagent_scratch"])
-def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monkeypatch, phase, category):
+@pytest.mark.parametrize(("category", "phase", "feishu"), [
+    *((category, phase, False) for category in ("completed_task", "tool_output", "subagent_scratch")
+      for phase in ("workspace", "purge")),
+    ("subagent_scratch", "resume_purge", False),
+    *(("subagent_scratch", phase, feishu)
+      for phase in ("late_move", "late_purge", "formal_purge", "formal_generation_purge")
+      for feishu in (False, True)),
+])
+def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monkeypatch, phase, category, feishu):
+    from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
     from datetime import UTC, datetime, timedelta
+    from threading import Event
 
     from agent_py_agent.agent.memory_archive.task_workspace import ensure_subagent_task_workspace
+    from agent_py_agent.agent.memory_store import retention_apply as apply
     from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
     from agent_py_agent.agent.subagents.models import SubAgentTask
     from agent_py_agent.agent.subagents.services.agent_run_state import (
@@ -1305,6 +1314,19 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     from agent_py_agent.agent.user_space import run_workspace
 
     home, candidates, service = runtime(tmp_path)
+    if feishu:
+        from agent_py_agent.agent.memory_store.candidates import CandidateService
+        from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+        from agent_py_agent.agent.user_space.owner_resolver import (
+            OwnerIdentity,
+            ensure_owner_home,
+            home_paths_with_owner,
+        )
+
+        scoped = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "retention-fixture"))
+        home = home_paths_with_owner(home, scoped)
+        candidates = CandidateService(home.owner_memory_candidates_jsonl)
+        service = MemoryRetentionService(home_paths=home, candidates=candidates)
     manager = tmp_path / "manager"
     task = home.owner_tasks_dir / "2025-01-01" / "workspace"
     parent_id, child_id = "parent-task", "retained-child"
@@ -1313,7 +1335,7 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
     parent = run_workspace.activate_run_workspace(task, run_workspace.EnsureRunWorkspaceRequest(
         home=home.owner_home_dir, template="general", task_name="parent", user_prompt="",
-        task_id=parent_id, run_id="terminal-run", owner_id="local/main", created_at=old_iso,
+        task_id=parent_id, run_id="terminal-run", owner_id=home.owner_id, created_at=old_iso,
     ))
     assert run_workspace.finish_run_workspace(run_workspace.FinishRunWorkspaceRequest(
         root=task, run_id="terminal-run", task_id=parent_id, finished_at=old_iso,
@@ -1337,10 +1359,19 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
         task_workspace_dir=str(ref_root), evidence_refs=[child_id + "-other"],
     )
     ensure_subagent_task_workspace(workspace=manager, task=holder)
+    memory = None
+    if phase in {"formal_purge", "formal_generation_purge"}:
+        from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
+
+        memory = JsonlMemory(home.owner_memory_long_term_jsonl)
+        if phase == "formal_generation_purge":
+            memory.add("user", "prior memory")
+            memory.migrate_tiers()
+            assert memory.path.with_name("memory.jsonl.manifest.json").exists()
     _after_hot_quiet(monkeypatch)
     original = _complete_plan(service, now=NOW)
     action = next(action for action in original.actions if action.category == category and action.path == source)
-    if phase == "workspace":
+    if phase in {"workspace", "late_move"}:
         now = NOW
         current_payload = member
     else:
@@ -1353,7 +1384,63 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
         action = next(action for action in original.actions if action.category == "trash" and action.path == moved.destination)
     assert current_payload.read_text() == "preserve"
 
-    ensure_subagent_task_workspace(workspace=manager, task=replace(holder, evidence_refs=[child_id]))
+    if phase == "resume_purge":
+        original_rmtree = apply.shutil.rmtree
+
+        def interrupt(detached, *args, **kwargs):
+            if detached.parent == action.path:
+                raise OSError("interrupted after atomic payload detachment")
+            return original_rmtree(detached, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(apply.shutil, "rmtree", interrupt)
+            attempted = execute_retention_plan(home=home, candidates=candidates,
+                                               plan=replace(original, actions=(action,)), now=now)
+        assert attempted.errors
+        assert not current_payload.exists()
+        assert (action.path / apply._TRASH_PURGE_PAYLOAD / "original.txt").read_text() == "preserve"
+        assert (action.path / "tombstone.json").is_file()
+        resumed = _complete_apply(service, now=now)
+        assert any(item.path == action.path and item.status == "deleted" for item in resumed.actions)
+        assert not action.path.exists()
+        return
+
+    def publish_reference():
+        if memory is not None:
+            memory.add("user", "formal evidence", attributes={"source_refs": [child_id]})
+            assert any(record.attributes == {"source_refs": [child_id]} for record in memory.all())
+            return
+        ensure_subagent_task_workspace(workspace=manager, task=replace(holder, evidence_refs=[child_id]))
+        assert json.loads((ref_root / "work/state.json").read_text())["evidence_refs"] == [child_id]
+
+    if phase in {"late_move", "late_purge", "formal_purge", "formal_generation_purge"}:
+        ready, published = Event(), Event()
+        before_commit = apply._workspace_pin_move
+        moving = action.path if phase == "late_move" else action.path / "payload"
+
+        def compete(owner, revision, source, target):
+            if source == moving:
+                ready.set()
+                assert published.wait(10)
+                assert current_payload.exists()
+            return before_commit(owner, revision, source, target)
+
+        def writer():
+            assert ready.wait(10)
+            publish_reference()
+            published.set()
+
+        monkeypatch.setattr(apply, "_workspace_pin_move", compete)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            writing = workers.submit(writer)
+            replay = execute_retention_plan(home=home, candidates=candidates,
+                                           plan=replace(original, actions=(action,)), now=now)
+            writing.result(timeout=10)
+        assert replay.actions[0].status == "state_changed"
+        assert current_payload.read_text() == "preserve"
+        return
+
+    publish_reference()
     assert all(item.path != action.path for item in _complete_plan(service, now=now).actions)
     replay = execute_retention_plan(home=home, candidates=candidates,
                                    plan=replace(original, actions=(action,)), now=now)

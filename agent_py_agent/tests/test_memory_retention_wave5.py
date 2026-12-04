@@ -1101,16 +1101,51 @@ def test_unreadable_conversation_discovery_is_not_zero_pins(tmp_path, monkeypatc
     root.mkdir(parents=True, exist_ok=True)
     original = scan._PinProjection._directory_members
     blocked_calls = []
-    def blocked(projection, target, stamp):
+    def blocked(projection, target, stamp, *, verifying=False):
         if target == root:
             blocked_calls.append(target)
             raise PermissionError(errno.EACCES, "denied", str(root))
-        yield from original(projection, target, stamp)
+        yield from original(projection, target, stamp, verifying=verifying)
     monkeypatch.setattr(scan._PinProjection, "_directory_members", blocked)
-    report = service.plan(now=NOW)
+    cursor = None
+    for _ in range(16):
+        report = service.plan(now=NOW, scan_cursor=cursor)
+        assert not [a for a in report.actions if a.path == path] and path.exists()
+        if blocked_calls or not report.scan_partial:
+            break
+        cursor = report.scan_cursor
     assert blocked_calls == [root]
     assert report.errors and report.errors[0].path == str(root)
-    assert not [a for a in report.actions if a.path == path] and path.exists()
+
+
+def test_buffered_checkpoint_records_advance_first_generation_only(tmp_path):
+    from contextlib import closing
+    from itertools import islice
+
+    home, _, _ = runtime(tmp_path)
+    _complete_pins(home, (), [], now=NOW)
+    projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    line = json.dumps({"source_refs": ["task-" + "a" * 112]}) + "\n"
+    source = old_file(home.owner_compact_dir / "buffered-checkpoint.jsonl", line * 1200)
+    budget = scan.RetentionScanBudget(128, 256 * 1024, float("inf"))
+    projection.budget = budget
+    with closing(projection._rows(source)) as records:
+        assert next(records) is None
+        # 同一底层读窗里连续使用五个 128 条处理切片。
+        before = projection.pacing(True)["progress"]
+        for step in range(1, 6):
+            assert len(list(islice(records, 128))) == 128
+            assert projection.pacing(True)["progress"] == before + 128 * step
+    reached = projection.pacing(True)["progress"]
+    for rewritten in (False, True):
+        if rewritten:
+            with source.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+        projection.budget = scan.RetentionScanBudget(128, 256 * 1024, float("inf"))
+        with closing(projection._rows(source)) as records:
+            assert next(records) is None
+            assert len(list(islice(records, 128 * 5))) == 128 * 5
+        assert projection.pacing(True)["progress"] == reached
 
 
 # LLM: 旧计划允许purge后再新增原路径/ID引用，执行仍保护实际payload。

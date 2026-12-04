@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.json_io import (
+    formal_pin_publication,
     locked_json_path,
     read_jsonl_objects_report,
     write_private_text_file_atomic_unlocked,
@@ -750,7 +751,8 @@ class _JsonlMemoryMutationMixin:
         history = [prior, replacement] if prior is not None else committed
         record, = _compact_memory_events(history, snapshot)
         def write(path, raw):
-            write_private_text_file_atomic_unlocked(path, raw, preserve_bytes=True)
+            with formal_pin_publication(path, self.path, store.manifest_path):
+                write_private_text_file_atomic_unlocked(path, raw, preserve_bytes=True)
 
         max_chars = self.memory_policy().active_library_max_chars
         pinned_ids = managed_locked_memory_ids(self.path)
@@ -3162,7 +3164,8 @@ def _write_compacted_memory(memory, history, events, pending, admission, *, comm
 
     if archived and (not archive_path.exists() or archive_path.read_text(encoding="utf-8") != archive_text):
         write(archive_path, archive_text)
-    write(memory.path, text)
+    with formal_pin_publication(memory.path, memory.path, memory.path):
+        write(memory.path, text)
 
 
 # LLM: 小历史不跨最后删除屏障保留旧正文，即使同批重新add；最新记录承接访问/hash。

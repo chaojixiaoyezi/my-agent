@@ -173,6 +173,7 @@ def migrate_tiers(memory, *, dry_run=False, retier=False):
 # 函数用途: 提交冷热代次，并将旧单文件降为阻止旧写者混写的schema标记。
 def publish_tier_generation(memory, records, *, admission=None, commit=None, redact_contents=None,
                             max_chars=None, quarantine=None):
+    from ..common.json_io import formal_pin_publication
     from ..user_space.managed_user_governance import managed_locked_memory_ids
     from . import jsonl
     from .generation_manifest import MemoryGenerationStore
@@ -180,13 +181,15 @@ def publish_tier_generation(memory, records, *, admission=None, commit=None, red
 
     # LLM: 仅固定单文件落盘操作进入原末门，编码、配额和目录扫描保持门外。
     # 函数用途: 为同代文件复用唯一私有原子写入口及测试故障注入点。
-    def write(path, raw):
-        if commit is None:
-            jsonl.write_private_text_file_atomic_unlocked(path, raw)
-        else:
-            commit(lambda: jsonl.write_private_text_file_atomic_unlocked(path, raw, replace_once=True))
-
     store = MemoryGenerationStore(memory.path)
+
+    def write(path, raw):
+        with formal_pin_publication(path, memory.path, store.manifest_path):
+            if commit is None:
+                jsonl.write_private_text_file_atomic_unlocked(path, raw)
+            else:
+                commit(lambda: jsonl.write_private_text_file_atomic_unlocked(path, raw, replace_once=True))
+
     if admission is not None:
         from ..user_space.owner_quota import OwnerQuotaChange
 

@@ -19,6 +19,8 @@ agent_py_agent/cli/
 
 历史原始字节通过领域归档合同保留，读方精确查定位。放大和验收脚本只能操作隔离数据。宿主预检的归属及升级与回滚见 [Stage 12 存储合同](docs/design/STAGE12_STORAGE_CONTRACTS.md)。
 
+受管 owner 的 `data/retention_workspace_pin_revision` 登记最新引用发布代次。回收移动在原动作确认后复核该代次。过期 scratch 和 tool output 容器采用同卷分离后清理，保留原墓碑供中途退出后核验。
+
 ## R9 Batch 4 导入层级与运行作用域
 
 ```text

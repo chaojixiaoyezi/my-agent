@@ -117,7 +117,7 @@ def _break_task_state(home) -> None:
     (work / "state.json").write_text("{broken", encoding="utf-8")
 
 
-# LLM: 保留既有隔离错误的精确种类与计数；基线的坏state同时触发两条任务错误及一条pin来源错误。
+# LLM: 同一损坏任务状态只登记一次任务错误，引用视图的独立失败必须保留。
 # 函数用途: 验证局部错误仍完整可见，且不会掩盖其余保留动作确实已执行。
 def test_applied_run_with_isolated_errors_is_not_masked(tmp_path: Path) -> None:
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
@@ -129,22 +129,20 @@ def test_applied_run_with_isolated_errors_is_not_masked(tmp_path: Path) -> None:
 
     # 旧口径不变：有路径级错误就还是 policy_unavailable，last_success_at 不前进。
     assert result.status == "policy_unavailable"
-    # 新字段说清执行事实：执行了、有被隔离的错误，其余动作照常执行。计数是错误条数、不是子树数：
-    #   解析不了的坏 state.json 会被 completed_task 与 tool_output 两个扫描器各报一次（既有行为），所以是 2；
-    #   同一个坏state还使已有pin来源不可读，额外隔离一条PIN_SOURCE_UNREADABLE；不能把这条真实错误隐藏掉。
-    assert (result.apply_outcome, result.isolated_error_count, result.failed_action_count) == ("applied", 3, 0)
+    # 同一文件登记任务状态损坏和引用来源不可读，两种原因都必须留在原回执。
+    assert (result.apply_outcome, result.isolated_error_count, result.failed_action_count) == ("applied", 2, 0)
     assert result.to_dict()["failed_action_count"] == 0
     assert not old_cache.exists()
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text(encoding="utf-8"))
     assert (marker["status"], marker["last_success_at"]) == ("policy_unavailable", 0.0)
-    assert (marker["apply_outcome"], marker["isolated_error_count"], marker["last_applied_at"]) == ("applied", 3, 200_000)
-    expected_codes = ["MEMORY_RETENTION_TASK_STATE_INVALID"] * 2 + ["MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"]
+    assert (marker["apply_outcome"], marker["isolated_error_count"], marker["last_applied_at"]) == ("applied", 2, 200_000)
+    expected_codes = ["MEMORY_RETENTION_TASK_STATE_INVALID", "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"]
     assert [error["error_code"] for error in marker["load_errors"]] == expected_codes
     assert [error["error_code"] for error in result.retention.to_dict()["isolated_errors"]] == expected_codes
     event = _retention_events(home)[-1]
     assert (event["applied"], event["ok"], event["errors"]) == (True, True, [])
     assert (event["isolated_error_count"], event["isolated_error_codes"]) == (
-        3, {"MEMORY_RETENTION_TASK_STATE_INVALID": 2, "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE": 1})
+        2, {"MEMORY_RETENTION_TASK_STATE_INVALID": 1, "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE": 1})
 
 
 def test_last_applied_at_survives_a_refused_run(tmp_path: Path) -> None:

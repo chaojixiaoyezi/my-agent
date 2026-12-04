@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...common.json_io import locked_json_path, write_private_json_file_atomic_unlocked
+from ...common.json_io import (
+    locked_json_path,
+    workspace_pin_publication,
+    write_private_json_file_atomic_unlocked,
+)
 from ...common.nofollow_fs import ensure_private_dir
 from ...common.path_segments import safe_path_segment
 from ..agent_run_workspace import (
@@ -232,13 +236,9 @@ def ensure_subagent_task_workspace(
     # shared path lock across the read, monotonic merge and atomic replace.
     with locked_json_path(paths.state_json):
         previous_state = read_json_object(paths.state_json)
-        write_private_json_file_atomic_unlocked(
-            paths.state_json,
-            next_task_state(
-                TaskStateMergeRequest(task_id, run_id, inputs.task, now, previous_state)
-            ),
-            sort_keys=False,
-        )
+        updated = next_task_state(TaskStateMergeRequest(task_id, run_id, inputs.task, now, previous_state))
+        with workspace_pin_publication(paths.state_json):
+            write_private_json_file_atomic_unlocked(paths.state_json, updated, sort_keys=False)
     if run_id == task_id:
         write_summary(paths.current_summary, task_id, run_id, inputs.task)
     elif not paths.current_summary.exists():

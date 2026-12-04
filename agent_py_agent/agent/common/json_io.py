@@ -24,11 +24,13 @@ from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from . import cache_freshness, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
+from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
     open_private_lock_beneath_tightened,
+    read_bytes_beneath,
     split_existing_anchor,
 )
 from .value_parsing import decode_json_document
@@ -1598,11 +1600,77 @@ def read_text_lines_cached(path: Path) -> tuple[str, ...]:
     return lines
 
 
+_WORKSPACE_PIN_REVISION = ("data", "retention_workspace_pin_revision")
+
+
+def _managed_pin_owner(owner: Path) -> bool:
+    boundary = next((parent for parent in owner.parents if parent.name == "owners"), None)
+    if boundary is None:
+        return False
+    scope = owner.relative_to(boundary).parts
+    return ((len(scope) == 2 and scope[0] == "local") or
+            (len(scope) == 4 and scope[0] == "providers" and scope[2] in {"users", "groups"}))
+
+
+def workspace_pin_owner(state_path: Path) -> Path | None:
+    """定位留存投影实际读入的 owner 规范任务状态。"""
+    state_path = state_path.absolute()
+    task = state_path.parent.parent
+    if state_path != task / "work/state.json":
+        return None
+    root = task.parent if task.parent.name == "audits" else task.parent.parent
+    owner = root.parent
+    if _managed_pin_owner(owner) and canonical_task_root(owner, task) == (root, task):
+        return owner
+    return None
+
+
+def formal_pin_publication(path: Path, formal: Path, authority: Path):
+    owner = formal.absolute().parent.parent.parent
+    managed = (path == authority and formal.absolute() == owner / "memory/long_term/memory.jsonl"
+               and _managed_pin_owner(owner))
+    return _pin_source_publication(owner if managed else None)
+
+
+def _workspace_pin_revision_bytes(owner: Path) -> bytes | None:
+    return read_bytes_beneath(owner, _WORKSPACE_PIN_REVISION, max_bytes=32)
+
+
+def workspace_pin_publication(state_path: Path):
+    """调用方先持源文件锁，再在同一 owner 的提交门内替换正式状态。"""
+    return _pin_source_publication(workspace_pin_owner(state_path))
+
+
+@contextmanager
+def _pin_source_publication(owner: Path | None):
+    if owner is None:
+        yield
+        return
+    marker = owner.joinpath(*_WORKSPACE_PIN_REVISION)
+    with locked_json_path(marker):
+        # 先持久化代次，再发表源。写入失败最多多一次复核，进程退出也不会复用旧代次。
+        write_private_text_file_atomic_unlocked(marker, uuid.uuid4().hex)
+        yield
+
+
+def workspace_pin_revision(owner: Path) -> bytes | None:
+    with locked_json_path(owner.joinpath(*_WORKSPACE_PIN_REVISION), blocking=False):
+        return _workspace_pin_revision_bytes(owner)
+
+
+@contextmanager
+def workspace_pin_commit(owner: Path, expected: bytes | None):
+    """只保护最终原子移动。批次的扫描、摘要与递归清理都在门外。"""
+    with locked_json_path(owner.joinpath(*_WORKSPACE_PIN_REVISION), blocking=False):
+        yield _workspace_pin_revision_bytes(owner) == expected
+
 __all__ = [
     "JsonObjectReadReport", "JsonlObjectsReadReport", "PrivateDirectoryChainResult",
     "append_jsonl_capped", "append_jsonl_records", "append_private_jsonl_capped",
     "append_private_jsonl_records", "append_private_jsonl_records_unlocked",
     "append_private_text", "append_private_text_unlocked", "check_io_deadline",
+    "formal_pin_publication", "workspace_pin_commit", "workspace_pin_owner",
+    "workspace_pin_publication", "workspace_pin_revision",
     "ensure_private_directory_chain", "jsonl_lines", "locked_json_path", "path_thread_lock",
     "read_json_object", "read_json_object_report", "read_jsonl_objects",
     "read_jsonl_objects_report", "read_jsonl_text_lines", "read_text_lines_cached",

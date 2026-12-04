@@ -107,6 +107,7 @@ _CONTEXT_BUNDLE_SNAPSHOT_DAYS = 30
 _CONTEXT_BUNDLE_LATEST_PREFIX = "latest_context_bundle"
 # 最后墓碑发布可能成功后才报fsync错误；此保护件在整个事务已确认后才移除。
 _TRASH_COMMIT_PENDING = ".retention-pending"
+_TRASH_PURGE_PAYLOAD = ".retention-purge-payload"
 _PIN_CURSOR_KEY = "pins:projection"
 _PIN_BUILDS = OrderedDict()
 _PIN_BUILDS_LOCK = threading.Lock()
@@ -1141,6 +1142,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.pacing_members = 0
         self.pacing_files = {}
         self.pacing_file_bytes = 0
+        self.pacing_file_records = 0
         self.hot_count = 0
         self.assembled = None
         # 本投影最近一次完整发布所属的执行批令牌；同批后续动作删除前只做stat提交扫即复用发布结果。
@@ -1311,7 +1313,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if not siblings:
                 self.source_children.pop(path.parent, None)
 
-    def _chunks(self, path, *, required=False, verifying=False):
+    def _chunks(self, path, *, required=False, verifying=False, bind_stamp=None):
         try:
             self._check_parents(path)
         except FileNotFoundError:
@@ -1327,6 +1329,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             return
         if not stat.S_ISREG(stamp[2]):
             raise OSError(22, "pin source is not a regular file", str(path))
+        if bind_stamp is not None:
+            bind_stamp(stamp)
         digest = hashlib.sha256()
         scope = None
         offset = 0
@@ -1504,7 +1508,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             yield row
             return
         pending = bytearray()
-        for raw in self._chunks(path, required=required):
+        observed_stamp = []
+        records = 0
+        for raw in self._chunks(path, required=required, bind_stamp=observed_stamp.append):
             pending.extend(raw)
             yield None
             start = 0
@@ -1515,6 +1521,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     row = json.loads(line.decode("utf-8"))
                     if not isinstance(row, dict):
                         raise ValueError("pin source contains non-object rows")
+                    records += 1
+                    self._remember_file_record(path, observed_stamp[0], records)
                     yield row
             del pending[:start]
         if pending and (strict_lines or pending.strip()):
@@ -1526,6 +1534,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if not allow_torn_tail:
                     raise
             else:
+                self._remember_file_record(path, observed_stamp[0], records + 1)
                 yield row
 
     def _verify_directory_leaf(self, path, member):
@@ -1627,12 +1636,20 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
 
     def _remember_file_position(self, path, verifying, stamp, offset, *, complete=False):
         key = (path, verifying)
-        original, previous, finished = self.pacing_files.get(key, (stamp, 0, False))
+        original, previous, finished, decoded = self.pacing_files.get(key, (stamp, 0, False, 0))
         # 重读前缀、转入沉降后的重验和自产追加均不能增加已观察来源的扫描水位。
         if original == stamp and not finished:
             high_water = max(previous, offset)
-            self.pacing_files[key] = (stamp, high_water, complete)
+            self.pacing_files[key] = (stamp, high_water, complete, decoded)
             self.pacing_file_bytes += high_water - previous
+
+    def _remember_file_record(self, path, stamp, position):
+        key = (path, False)
+        original, offset, finished, decoded = self.pacing_files[key]
+        # 一次读取的多片 JSONL 可持续消费缓冲记录。重读原位置或新代次不抬高本次水位。
+        if original == stamp and position > decoded:
+            self.pacing_files[key] = (original, offset, finished, position)
+            self.pacing_file_records += position - decoded
 
     def _directory_page_limit(self):
         if self.full_pages:
@@ -1882,7 +1899,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return {
             "generation": self.token,
             "validated": self.validated,
-            "progress": self.validated + len(self.pacing_settled) + self.pacing_members + self.pacing_file_bytes,
+            "progress": (self.validated + len(self.pacing_settled) + self.pacing_members
+                         + self.pacing_file_bytes + self.pacing_file_records),
             "stale_source": source if unresolved else "",
             "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if source and unresolved else "",
         }
