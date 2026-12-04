@@ -75,7 +75,8 @@ def cmd_local_doctor(args) -> int:
 
 
 def cmd_local_rebuild(args) -> int:
-    inverse_options = ("prepare_fts_downgrade", "target_fts_source", "target_fts_python", "expected_fts_job")
+    inverse_options = ("prepare_fts_downgrade", "target_fts_source", "target_fts_python",
+                       "expected_fts_job", "source_fts_db")
     if any(getattr(args, option, None) is not None for option in inverse_options):
         return _cmd_fts_downgrade(args)
     agent = make_agent(args)
@@ -93,11 +94,14 @@ def cmd_local_rebuild(args) -> int:
     return 0
 
 
-_FTS_DOWNGRADE_1203_COMMIT = "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e"
+_FTS_DOWNGRADE_TARGET_COMMITS = {
+    "1117": "3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c",
+    "1203": "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e",
+}
 _FTS_TARGET_PROBE_TIMEOUT_SECONDS = 30
 
 
-def _fts_target_fingerprint(source: str, python: str) -> str:
+def _fts_target_fingerprint(source: str, python: str, target: str = "1203") -> str:
     root = Path(source).expanduser().resolve(strict=True)
     executable = Path(python).expanduser().resolve(strict=True)
     git = ("git", "-C", str(root))
@@ -105,14 +109,15 @@ def _fts_target_fingerprint(source: str, python: str) -> str:
         (*git, "rev-parse", "--verify", "HEAD"), capture_output=True, check=True, text=True,
         timeout=_FTS_TARGET_PROBE_TIMEOUT_SECONDS,
     ).stdout.strip()
-    if head != _FTS_DOWNGRADE_1203_COMMIT:
-        raise ValueError(f"目标 HEAD 为 {head}，1203 要求 {_FTS_DOWNGRADE_1203_COMMIT}")
+    expected = _FTS_DOWNGRADE_TARGET_COMMITS[target]
+    if head != expected:
+        raise ValueError(f"目标 HEAD 为 {head}，{target} 要求 {expected}")
     status = subprocess.run(
         (*git, "status", "--porcelain", "--untracked-files=all", "--", "agent_py_agent"),
         capture_output=True, check=True, text=True, timeout=_FTS_TARGET_PROBE_TIMEOUT_SECONDS,
     ).stdout
     if status:
-        raise ValueError("1203 目标源码存在本地改动或未跟踪文件")
+        raise ValueError(f"{target} 目标源码存在本地改动或未跟踪文件")
     program = (
         "import sqlite3, sys; sys.path.insert(0, sys.argv[1]); "
         "db = sqlite3.connect(':memory:'); "
@@ -133,17 +138,19 @@ def _cmd_fts_downgrade(args) -> int:
     from ..agent.io.sqlite_probe import require_plain_sqlite_files
     from ..agent.local_storage.maintenance import _fts_downgrade_receipt
 
-    if args.prepare_fts_downgrade == "1117":
+    target = args.prepare_fts_downgrade
+    source_db = getattr(args, "source_fts_db", None)
+    if target == "1117" and source_db is None:
         result = _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_FLAT_LAYOUT_UNVERIFIED",
-            "1117 使用平铺正文。先在离线副本逐条验证正文路径、摘要和引用，再由旧版读取验收。")
-    elif (args.prepare_fts_downgrade != "1203" or args.source or args.reset
+            "1117 使用平铺正文。通过 --source-fts-db 指定已 checkpoint 且与目标分离的只读原像。")
+    elif (target not in _FTS_DOWNGRADE_TARGET_COMMITS or args.source or args.reset
+            or target == "1203" and source_db is not None
             or not all((args.workspace_root, args.target_fts_source, args.target_fts_python))):
         result = _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_ARGUMENTS_INVALID",
-            "指定 --prepare-fts-downgrade 1203、--workspace-root、--target-fts-source 和 --target-fts-python，"
-            "并移除 --reset 和 --source。")
+            "指定回退版本、--workspace-root、--target-fts-source 和 --target-fts-python，并移除 --reset 和 --source。")
     else:
         try:
-            target_fingerprint = _fts_target_fingerprint(args.target_fts_source, args.target_fts_python)
+            target_fingerprint = _fts_target_fingerprint(args.target_fts_source, args.target_fts_python, target)
             context = make_lightweight_cli_agent_context(args)
             paths = context.paths
             supervisor = read_supervisor_process_report(paths.supervisor_pid)
@@ -155,11 +162,25 @@ def _cmd_fts_downgrade(args) -> int:
             else:
                 db_path = context.runtime_paths["local_store_path"]
                 require_plain_sqlite_files(db_path, beneath=db_path.parent)
-                result = context.local_store.prepare_fts_downgrade_step(
-                    target=args.prepare_fts_downgrade, target_schema_fingerprint=target_fingerprint,
-                    expected_job_id=args.expected_fts_job,
-                )
-                result.update(target_commit=_FTS_DOWNGRADE_1203_COMMIT, target_schema_fingerprint=target_fingerprint)
+                if target == "1117":
+                    from ..agent.local_storage.fts_downgrade_flat import (
+                        prepare_fts_1117_flat_step,
+                        roots_overlap,
+                    )
+
+                    source_path = Path(source_db).expanduser().absolute()
+                    if roots_overlap(source_path.parent, db_path.parent):
+                        raise ValueError("1117 只读原像与目标库必须使用互不包含的目录")
+                    require_plain_sqlite_files(source_path, beneath=source_path.parent)
+                    result = prepare_fts_1117_flat_step(
+                        context.local_store, source_path, target_fingerprint, expected_job_id=args.expected_fts_job,
+                    )
+                else:
+                    result = context.local_store.prepare_fts_downgrade_step(
+                        target=target, target_schema_fingerprint=target_fingerprint, expected_job_id=args.expected_fts_job,
+                    )
+                result.update(target_commit=_FTS_DOWNGRADE_TARGET_COMMITS[target],
+                              target_schema_fingerprint=target_fingerprint)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             result = _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_PRECHECK_FAILED",
                 "核对目标源码、解释器及工作区可访问，源码须为干净的指定版本。",

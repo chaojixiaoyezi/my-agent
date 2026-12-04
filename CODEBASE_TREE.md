@@ -4,6 +4,7 @@
 agent_py_agent/agent/
 |-- common/host_path_safety.py             # 宿主可信根与候选路径预检
 |-- history/event_segments.py              # 事件原始分段的隔离复制与精确回读
+|-- local_storage/fts_downgrade_flat.py    # FTS 离线回切时核验旧版正文目标与有界续点
 |-- runtime_db/operation_index_contract.py # 工具操作时间索引的共享定义和结构校验
 `-- user_space/cold_segments.py            # 冷段发布、定位和续点
 scripts/

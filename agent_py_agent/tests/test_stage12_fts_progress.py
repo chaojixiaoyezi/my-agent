@@ -264,3 +264,151 @@ def test_fts_downgrade_retires_only_markers_and_can_reupgrade(tmp_path):
         assert [row[0] for row in conn.execute(
             "SELECT id FROM records_fts WHERE records_fts MATCH 'post downgrade'"
         )] == ['second']
+
+
+def test_fts_1117_flat_conversion_preserves_independent_hashed_backup(tmp_path, monkeypatch):
+    from shutil import copytree
+
+    from agent_py_agent.agent.local_storage import fts_downgrade_flat
+    from agent_py_agent.agent.local_storage.fts_downgrade_flat import prepare_fts_1117_flat_step
+    from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
+
+    source = LocalStore(tmp_path / 'source' / 'local.db')
+    for identifier in ('first', 'second', 'third'):
+        _write_record(source, identifier, f'body for {identifier}')
+    source.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
+    with source._connection() as conn:
+        initial = maintenance._fts_job(conn)
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    target_root = tmp_path / 'target'
+    copytree(source.root, target_root)
+    target = LocalStore(target_root / 'local.db')
+    options = dict(expected_job_id=initial['job_id'], max_rows=1)
+    fingerprint = _local_schema_fingerprint(True)
+
+    def after_leaf_before_path_commit(*_args):
+        raise BlockingIOError('deterministic interruption after a staged exact flat body')
+
+    with monkeypatch.context() as context:
+        context.setattr(fts_downgrade_flat, '_commit_flat', after_leaf_before_path_commit)
+        outcome = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, **options)
+    assert outcome['status'] == 'blocked' and outcome['effect_outcome'] == 'committed'
+    assert target._content_file('first').is_file() and target._legacy_content_file('first').is_file()
+
+    import os
+
+    registry = target.files_dir / '.fts-1117-name-claims'
+    required_fsyncs = {path.stat().st_ino for path in (target.files_dir, registry, registry / 'first.txt')}
+    synced = set()
+    native_fsync = os.fsync
+
+    def record_fsync(descriptor):
+        synced.add(os.fstat(descriptor).st_ino)
+        native_fsync(descriptor)
+
+    target = LocalStore(target_root / 'local.db')
+    with monkeypatch.context() as context:
+        context.setattr(os, 'fsync', record_fsync)
+        outcome = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=1)
+    assert outcome['status'] == 'retry' and required_fsyncs <= synced
+    for _ in range(16):
+        result = prepare_fts_1117_flat_step(
+            target, source.db_path, fingerprint, **options,
+        )
+        assert result['status'] != 'blocked', result
+        if result['ready']:
+            break
+    else:
+        raise AssertionError('flat body conversion did not reach ready')
+    for identifier in ('first', 'second', 'third'):
+        assert source._content_file(identifier).read_text() == f'body for {identifier}'
+        assert not target._content_file(identifier).exists()
+        assert target._legacy_content_file(identifier).read_text() == f'body for {identifier}'
+    with target._connection() as conn:
+        job = maintenance._fts_job(conn)
+        assert job['job_id'] == initial['job_id'] and job['ack'] == initial['ack']
+        assert maintenance._fts_pending_delta_schema(conn) is None
+        assert conn.execute('SELECT COUNT(*) FROM maintenance_fts_delta').fetchone()[0] == 3
+        assert [row[0] for row in conn.execute('SELECT content_path FROM records ORDER BY rowid')] == [
+            'files/first.txt', 'files/second.txt', 'files/third.txt',
+        ]
+
+
+@pytest.mark.parametrize(('missing_id', 'present_id'), [('MixedCase', 'mixedcase'), ('é', 'e\u0301')])
+def test_fts_1117_reserves_native_alias_for_missing_body(tmp_path, missing_id, present_id):
+    from shutil import copytree
+
+    from agent_py_agent.agent.local_storage.fts_downgrade_flat import prepare_fts_1117_flat_step
+    from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
+
+    probe = tmp_path / 'native-name-probe'
+    probe.mkdir()
+    (probe / f'{missing_id}.txt').touch()
+    aliased = (probe / f'{present_id}.txt').exists()
+
+    source = LocalStore(tmp_path / 'source' / 'local.db')
+    _write_record(source, missing_id, 'original missing preview')
+    _write_record(source, present_id, 'independent present body')
+    source._content_file(missing_id).unlink()
+    with source._connection() as conn:
+        previous = maintenance._fts_job(conn)
+    maintenance._fts_start(source, previous)
+    with source._connection() as conn:
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    target_root = tmp_path / 'target'
+    copytree(source.root, target_root)
+    target = LocalStore(target_root / 'local.db')
+    fingerprint = _local_schema_fingerprint(True)
+    first = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=1)
+    assert first['status'] == 'retry' and first['processed'] == 1
+    second = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=1)
+    if aliased:
+        assert second['status'] == 'blocked' and second['code'] == 'FTS_FLAT_NAME_COLLISION'
+        assert not target._legacy_content_file(missing_id).exists()
+        assert target._content_file(present_id).read_text() == 'independent present body'
+    else:
+        assert second['status'] == 'retry' and second['processed'] == 1
+        assert not target._legacy_content_file(missing_id).exists()
+        assert target._legacy_content_file(present_id).read_text() == 'independent present body'
+    assert source._content_file(present_id).read_text() == 'independent present body'
+
+
+def test_fts_1117_admits_one_body_above_normal_slice_limit(tmp_path):
+    import hashlib
+    from shutil import copytree
+
+    from agent_py_agent.agent.contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
+    from agent_py_agent.agent.local_storage.fts_downgrade_flat import prepare_fts_1117_flat_step
+    from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
+
+    source = LocalStore(tmp_path / 'source' / 'local.db')
+    _write_record(source, 'large', 'preview')
+    _write_record(source, 'next', 'second body')
+    raw = b'x' * (STORAGE_LANE_SLICE_BYTES + 1)
+    source._content_file('large').write_bytes(raw)
+    with source._content_file('next').open('r+b') as huge:
+        huge.truncate(maintenance._FTS_SYNC_SINGLE_MAX_BYTES + 1)
+    with source._connection() as conn:
+        conn.execute("UPDATE records SET content_hash=? WHERE id='large'", (hashlib.sha256(raw).hexdigest(),))
+        conn.commit()
+        prior = maintenance._fts_job(conn)
+    maintenance._fts_start(source, prior)
+    with source._connection() as conn:
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    target_root = tmp_path / 'target'
+    copytree(source.root, target_root)
+    target = LocalStore(target_root / 'local.db')
+    fingerprint = _local_schema_fingerprint(True)
+    first = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=8)
+    assert first['status'] == 'retry' and first['processed'] == 1
+    assert target._legacy_content_file('large').read_bytes() == raw
+    assert not target._legacy_content_file('next').exists()
+    second = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=8)
+    assert second['status'] == 'retry' and second['processed'] == 0
+    assert not target._content_file('large').exists()
+    assert not target._legacy_content_file('next').exists()
+    third = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, max_rows=8)
+    assert third['status'] == 'blocked' and third['code'] == 'FTS_FLAT_BODY_TOO_LARGE'
+    assert third['required_bytes'] == third['limit_bytes'] + 1
+    assert target._content_file('next').stat().st_size == third['required_bytes']
+    assert source._content_file('large').read_bytes() == raw

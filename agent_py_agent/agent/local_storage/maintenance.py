@@ -438,24 +438,15 @@ class LocalStoreMaintenanceMixin:
             return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_ROWS_INVALID",
                 "每片 max_rows 须为 1 到 256 的整数。")
 
-        from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
-        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
-        from .records import _derived_lock_path
-
         try:
-            require_plain_sqlite_files(self.db_path, beneath=self.db_path.parent)
-            with (locked_json_path(_derived_lock_path(self), blocking=False), _fts_rebuild_lock(self),
-                  runtime_db_generation_guard(self.db_path, exclusive=True, create_intent=False)):
-                # 同时核对绕过产品代次锁的已有 SQLite 连接。调用方仍须排除新外部连接。
-                with sqlite_connections_locked_out(self.db_path):
-                    pass
+            with _fts_downgrade_gate(self):
                 return _fts_transaction(self, lambda conn: _fts_downgrade_step(
                     self, conn, target_schema_fingerprint, expected_job_id, max_rows))
         except _FtsRebuildDeferred as exc:
             return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_FENCE_UNAVAILABLE",
                 "停止所有写端。按错误摘要核对重建锁、原任务代次和结构，再用同一 job_id 重试。",
                 error_type=type(exc).__name__, detail=str(exc))
-        except (RuntimeDatabaseDeferred, sqlite3.Error, OSError, ValueError) as exc:
+        except (sqlite3.Error, OSError, ValueError) as exc:
             details = sqlite_error_details(exc) if isinstance(exc, sqlite3.Error) else {}
             return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_OFFLINE_REQUIRED",
                 "确认 Gateway、监督进程及所有 SQLite 写端已停止。按错误摘要检查库代次后，再用同一 job_id 重试。",
@@ -1887,6 +1878,21 @@ def _fts_job(conn):
     return job
 
 
+@contextmanager
+def _fts_downgrade_gate(store):
+    from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
+    from ..runtime_db.recovery_guard import runtime_db_generation_guard
+    from .records import _derived_lock_path
+
+    require_plain_sqlite_files(store.db_path, beneath=store.db_path.parent)
+    with (locked_json_path(_derived_lock_path(store), blocking=False), _fts_rebuild_lock(store),
+          runtime_db_generation_guard(store.db_path, exclusive=True, create_intent=False)):
+        # 调用方须排除新的外部 SQLite 连接；这里拒绝已有非产品客户端。
+        with sqlite_connections_locked_out(store.db_path):
+            pass
+        yield
+
+
 def _fts_metadata_fingerprint(state, replacement):
     """仅替换 SQLite 结构摘要这一行，保留所有真实表、触发器和 FTS 状态围栏。"""
     match = [row for row in state if len(row) == 2 and row[0] == "sqlite_schema_fingerprint"]
@@ -1902,7 +1908,7 @@ def _fts_downgrade_receipt(status, code, next_action, *, changed=False, **facts)
             "next_action": next_action, **facts}
 
 
-def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_rows):
+def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_rows, *, target="1203"):
     job = _fts_job(conn)
     current_id = job["job_id"] if job is not None else None
     if expected_job_id is not None and expected_job_id != current_id:
@@ -1957,8 +1963,8 @@ def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_ro
     if witness is not None:
         conn.execute("DROP TABLE maintenance_fts_verify_witness")
     current = _fts_job(conn)
-    return _fts_downgrade_receipt("ready", "FTS_DOWNGRADE_1203_PREPARED",
-        "保持所有写端停止。用已核验的 1203 解释器重开同一库并验证一个维护片及写后检索。",
+    return _fts_downgrade_receipt("ready", f"FTS_DOWNGRADE_{target}_PREPARED",
+        f"保持所有写端停止。用已核验的 {target} 解释器重开同一库并验证一个维护片及写后检索。",
         changed=changed, job_id=current_id, generation=current["generation"], phase=current["phase"])
 
 
