@@ -130,10 +130,76 @@ def test_manifest_replacement_invalidates_partial_progress(tmp_path, monkeypatch
         paths.TOOL_OUTPUT_INDEX_DEADLINE.reset(token)
 
 
-def test_historical_lookup_advances_while_primary_appends_and_old_source_is_replaced(tmp_path, monkeypatch):
+def test_six_owners_resume_manifest_discovery_and_lookup_in_round_robin(tmp_path, monkeypatch):
+    requests = {}
+    for seq in range(6):
+        owner = tmp_path / ("local/main" if seq == 0 else f"feishu/owner-{seq}")
+        output = paths.tool_output_root(owner)
+        output.mkdir(parents=True)
+        manifest = output / paths.TOOL_OUTPUT_SEALED_MANIFEST_NAME
+        manifest.write_text('{"version":1,"segments":[' + " " * (9 * 1024 * 1024) + "]}")
+        group = owner / "runs" / "history"
+        group.mkdir(parents=True)
+        for attempt in range(1024):
+            (group / f"{attempt:06d}").mkdir()
+        source = paths.tool_output_root(group / "001023" / "work") / "index.jsonl"
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps({
+            "run_id": "run", "scoped_call_id": "run:call", "source_input": str(seq),
+        }) + "\n")
+        requests[seq] = reader.ReadToolOutputArtifactRequest(owner, "run:call", index_lookup_timeout_ms=10_000)
+
+    discovery_checks = scan_checks = 0
+    original_refresh = reader._ArtifactSourceScan.refresh
+
+    def slice_discovery():
+        nonlocal discovery_checks
+        discovery_checks += 1
+        if discovery_checks == 130:
+            raise paths.ToolOutputIndexLookupTimeout
+
+    def slice_scan(self, root, trusted_root, path):
+        nonlocal scan_checks
+        scan_checks += 1
+        if scan_checks == 130:
+            raise paths.ToolOutputIndexLookupTimeout
+        return original_refresh(self, root, trusted_root, path)
+
+    monkeypatch.setattr(paths, "check_tool_output_index_deadline", slice_discovery)
+    monkeypatch.setattr(reader._ArtifactSourceScan, "refresh", slice_scan)
+    unfinished = requests.copy()
+    for round_number in range(32):
+        for seq, request in tuple(unfinished.items()):
+            discovery_checks = scan_checks = 0
+            plan = reader.prepare_tool_output_artifact_read(request)
+            if plan.record is None:
+                assert plan.index_state == "lookup_incomplete"
+            else:
+                assert round_number > 0
+                assert plan.record["source_input"] == str(seq)
+                unfinished.pop(seq)
+        if not unfinished:
+            break
+    assert not unfinished
+
+
+def test_historical_lookup_advances_while_manifest_rotates_and_old_source_is_replaced(tmp_path, monkeypatch):
     primary = paths.tool_output_root(tmp_path) / "index.jsonl"
     primary.parent.mkdir(parents=True)
     primary.touch()
+    manifest = primary.parent / paths.TOOL_OUTPUT_SEALED_MANIFEST_NAME
+    entries = []
+
+    def rotate_manifest(seq):
+        leaf = f"index.sealed-20260101-20260101-{seq:06d}.jsonl"
+        body = json.dumps({"run_id": "other", "scoped_call_id": f"other:sealed-{seq}"}).encode() + b"\n"
+        (primary.parent / leaf).write_bytes(body)
+        entries.append({"name": leaf, "sha256": hashlib.sha256(body).hexdigest()})
+        replacement = manifest.with_suffix(".replacement")
+        replacement.write_text(json.dumps({"version": 1, "segments": entries}))
+        replacement.replace(manifest)
+
+    rotate_manifest(0)
     group = tmp_path / "runs" / "history"
     indexes = []
     for seq in range(16):
@@ -144,6 +210,8 @@ def test_historical_lookup_advances_while_primary_appends_and_old_source_is_repl
         }) + "\n" if seq in {1, 4} else "")
         indexes.append(index)
     real_refresh = reader._ArtifactSourceScan.refresh
+    real_records = reader._index_records
+    opened_seals = []
     calls = 0
 
     def sliced_refresh(self, root, trusted_root, path):
@@ -154,14 +222,21 @@ def test_historical_lookup_advances_while_primary_appends_and_old_source_is_repl
                 raise paths.ToolOutputIndexLookupTimeout
         return real_refresh(self, root, trusted_root, path)
 
+    def record_open(path, *args, **kwargs):
+        if paths.TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(path.name):
+            opened_seals.append(path.name)
+        return real_records(path, *args, **kwargs)
+
     monkeypatch.setattr(reader._ArtifactSourceScan, "refresh", sliced_refresh)
+    monkeypatch.setattr(reader, "_index_records", record_open)
     request = reader.ReadToolOutputArtifactRequest(tmp_path, "run:call", index_lookup_timeout_ms=10_000)
     first = reader.prepare_tool_output_artifact_read(request)
     assert first.index_state == "lookup_incomplete"
     replacement = indexes[4].with_suffix(".replacement")
     replacement.write_text("")
     replacement.replace(indexes[4])
-    for seq in range(12):
+    for seq in range(1, 13):
+        rotate_manifest(seq)
         with primary.open("a") as handle:
             handle.write(json.dumps({"run_id": "other", "scoped_call_id": f"other:{seq}"}) + "\n")
         calls = 0
@@ -169,6 +244,7 @@ def test_historical_lookup_advances_while_primary_appends_and_old_source_is_repl
         if result.record is not None:
             break
     assert result.record["source_input"] == "source-1"
+    assert opened_seals == [entry["name"] for entry in entries]
 
 
 def test_historical_nested_group_mutation_refreshes_only_affected_group(tmp_path, monkeypatch):
@@ -211,6 +287,34 @@ def test_changed_manifest_digest_rejects_warm_sealed_offset_page(tmp_path):
     replacement.write_text(json.dumps(changed))
     replacement.replace(manifest)
     assert _read(owner, "run:call-100005")["error_code"] == "artifact_unreadable"
+
+
+def test_manifest_replacement_rechecks_sealed_candidate_during_lookup_resume(tmp_path, monkeypatch):
+    output = paths.tool_output_root(tmp_path)
+    output.mkdir(parents=True)
+    leaf = "index.sealed-20260101-20260101-000001.jsonl"
+    body = b'{"run_id":"run","scoped_call_id":"run:call"}\n'
+    (output / leaf).write_bytes(body)
+    manifest = output / paths.TOOL_OUTPUT_SEALED_MANIFEST_NAME
+    payload = {"version": 1, "segments": [{"name": leaf, "sha256": hashlib.sha256(body).hexdigest()}]}
+    manifest.write_text(json.dumps(payload))
+    original = reader.historical_tool_output_index_paths
+
+    def rotate_after_sealed_scan(root):
+        replacement = manifest.with_suffix(".replacement")
+        payload["segments"][0]["sha256"] = "0" * 64
+        replacement.write_text(json.dumps(payload))
+        replacement.replace(manifest)
+        monkeypatch.setattr(reader, "historical_tool_output_index_paths", original)
+        raise paths.ToolOutputIndexLookupTimeout
+
+    monkeypatch.setattr(reader, "historical_tool_output_index_paths", rotate_after_sealed_scan)
+    request = reader.ReadToolOutputArtifactRequest(tmp_path, "run:call")
+    first = reader.prepare_tool_output_artifact_read(request)
+    assert first.record is None and first.index_state == "lookup_incomplete"
+    resumed = reader.prepare_tool_output_artifact_read(request)
+    assert resumed.record is None and resumed.index_state == "lookup_incomplete"
+    assert "摘要" in resumed.read_error
 
 
 def test_replaced_primary_is_checked_after_history_discovery(tmp_path, monkeypatch):
@@ -309,7 +413,7 @@ def test_first_historical_index_publish_after_initial_scan_is_detected(tmp_path,
 
     def publish_after_initial_scan(scan, root, trusted_root):
         assert index in scan.observations
-        assert scan.observations[index] is None
+        assert scan.observations[index] == (None, None)
         output.mkdir(parents=True)
         index.write_text('{"run_id":"run","scoped_call_id":"run:call","source_input":"first-publication"}\n')
         assert group.stat().st_mtime_ns == before

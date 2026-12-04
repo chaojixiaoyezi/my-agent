@@ -687,6 +687,7 @@ def _locator_has_manifest_tail(connection, manifest):
 
 
 _RECEIPT_ROW_SQL = 'SELECT segment,offset,length,digest FROM receipts WHERE path=?'
+_RECEIPT_COLUMNS = frozenset(('path', 'segment', 'offset', 'length', 'digest'))
 _RECEIPT_TABLE_SQL = ('CREATE TABLE IF NOT EXISTS receipts(path TEXT PRIMARY KEY, segment TEXT NOT NULL, '
                       'offset INTEGER NOT NULL, length INTEGER NOT NULL, digest TEXT NOT NULL)')
 
@@ -993,7 +994,7 @@ def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=N
                 connection.close()
             raise
         try:
-            if ({'path', 'segment', 'offset', 'length', 'digest'} <= columns
+            if (columns >= _RECEIPT_COLUMNS
                     and _locator_has_manifest_tail(connection, _read_receipt_manifest(paths))):
                 return connection
         except BaseException:
@@ -1021,6 +1022,11 @@ class GatewayArchiveCoveragePending(BlockingIOError):
         state = 'staged_partial' if consumed_bytes else 'not_started'
         super().__init__(errno.EAGAIN, f'GATEWAY_ARCHIVE_INDEX_PENDING: {reason}; '
                          f'effect_outcome={state}; next_action=retry after archive maintenance')
+
+
+class _ReceiptLocatorSchemaIncompatible(GatewayArchiveCoveragePending):
+    def __init__(self):
+        super().__init__('incompatible locator schema')
 
 
 def _receipt_read_deadline(deadline=None):
@@ -1073,8 +1079,8 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
             except sqlite3.OperationalError as exc:
                 if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_ERROR:
                     columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
-                    if not {'path', 'segment', 'offset', 'length', 'digest'} <= columns:
-                        raise GatewayArchiveCoveragePending('incompatible locator schema') from exc
+                    if not columns >= _RECEIPT_COLUMNS:
+                        raise _ReceiptLocatorSchemaIncompatible() from exc
                 raise
     except ProjectionReadUnavailableError as exc:
         if isinstance(exc.__cause__, FileNotFoundError):
@@ -1122,7 +1128,7 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadl
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 
-def _read_sealed_receipt_row(paths, relative, row, *, deadline):
+def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permission=False):
     if row is None:
         return None
     segment, offset, length, digest = row
@@ -1163,6 +1169,10 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline):
             raise DataCorruptionError('gateway_archive_record_hash_mismatch')
         check_io_deadline(deadline)
         return body
+    except PermissionError as error:
+        if isolate_permission:
+            raise _ReceiptArchiveRecordUnreadable(relative, error) from error
+        raise
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -1244,7 +1254,7 @@ def _materialize_maintenance_receipt(relative, load):
 
 def _read_maintenance_receipt_record(paths, relative, row, *, deadline):
     return _materialize_maintenance_receipt(
-        relative, lambda: _read_sealed_receipt_row(paths, relative, row, deadline=deadline))
+        relative, lambda: _read_sealed_receipt_row(paths, relative, row, deadline=deadline, isolate_permission=True))
 
 
 def _read_packed_maintenance_receipt(paths, relative, deadline):
@@ -1363,6 +1373,10 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
     try:
         with readonly_sqlite_connection(archive / 'receipts-index.sqlite3', blocking=False, deadline=deadline,
                                         require_private_directory=False) as connection:
+            connection.execute('BEGIN')
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(receipts)')}
+            if not columns >= _RECEIPT_COLUMNS:
+                raise _ReceiptLocatorSchemaIncompatible()
             entries = connection.execute(
                 'SELECT path FROM receipts WHERE path > ? AND path < ? ORDER BY path LIMIT ?',
                 (start, upper, max_entries + 1),
@@ -1385,13 +1399,14 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
         if len(entries) <= max_entries:
             result.update(complete=True, resume_after='')
     except (OSError, ValueError, sqlite3.DatabaseError, DataCorruptionError) as exc:
-        budget_expired = (isinstance(exc, BlockingIOError)
+        incompatible = isinstance(exc, _ReceiptLocatorSchemaIncompatible)
+        budget_expired = (isinstance(exc, BlockingIOError) and not incompatible
                           or isinstance(exc, ProjectionReadUnavailableError)
                           and exc.reason == 'projection_read_deadline')
         if budget_expired and time.monotonic() >= deadline:
             return result
         result['errors'].append({'error_type': type(exc).__name__, 'reason': 'archived_turn_lock_proof_unavailable'})
-        result['locator_unavailable'] = not loaded_locator
+        result['locator_unavailable'] = incompatible or not loaded_locator
     return result
 
 
@@ -1438,11 +1453,11 @@ def _snapshot_generation(snapshot):
     return snapshot.parents, _receipt_segment_stamp(snapshot.stat), snapshot.changed_ns
 
 
-def _receipt_generation(paths, parts):
-    return _receipt_generation_at(paths.root, parts)
+def _receipt_generation(paths, parts, *, archive_relative=None):
+    return _receipt_generation_at(paths.root, parts, archive_relative=archive_relative)
 
 
-def _receipt_generation_at(root, parts):
+def _receipt_generation_at(root, parts, *, archive_relative=None):
     parents = []
     try:
         directory = open_directory_beneath(root, parts[:-1], require_dir_fd=True, observations=parents)
@@ -1450,6 +1465,10 @@ def _receipt_generation_at(root, parts):
         return None
     try:
         return _receipt_leaf_generation(directory, parts[-1], tuple(parents))
+    except PermissionError as error:
+        if archive_relative is not None:
+            raise _ReceiptArchiveRecordUnreadable(archive_relative, error) from error
+        raise
     finally:
         os.close(directory)
 
@@ -2061,7 +2080,8 @@ def _receipt_archive_proof_current(paths, locator, bundle, archive_generation):
     if bundle.archive_generation != archive_generation:
         return False
     try:
-        if any(_receipt_generation(paths, _receipt_segment_parts(segment)) != generation
+        relative = bundle.canonical.relative_to(paths.root).as_posix()
+        if any(_receipt_generation(paths, _receipt_segment_parts(segment), archive_relative=relative) != generation
                for segment, generation in bundle.segments.items()):
             return False
     except DataCorruptionError:
@@ -2168,7 +2188,7 @@ def _committed_receipt_segment_generation(paths, relative, segment):
         position = bisect_right(ranges, segment_seq, key=lambda entry: entry[0])
         if segment != _receipt_segment_name(segment_seq, ranges[position - 1][1] if position else ''):
             raise DataCorruptionError('gateway_archive_record_segment_partition_conflict')
-        return _receipt_generation(paths, parts)
+        return _receipt_generation(paths, parts, archive_relative=relative)
 
     return _materialize_maintenance_receipt(relative, verify_segment)
 

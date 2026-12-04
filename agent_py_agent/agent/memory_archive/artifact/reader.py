@@ -36,12 +36,14 @@ from ...common.tool_index_stream import (
 )
 from ...common.tool_output_paths import (
     TOOL_OUTPUT_INDEX_DEADLINE,
+    TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS,
     TOOL_OUTPUT_SEALED_MANIFEST_NAME,
     TOOL_OUTPUT_SEALED_SEGMENT_RE,
     ToolOutputIndexLookupTimeout,
     check_tool_output_index_deadline,
     historical_tool_output_index_paths,
     revalidate_historical_tool_output_index_paths,
+    sealed_tool_output_index_digests_in,
     sealed_tool_output_index_paths_in,
     tool_output_index_paths_for_lookup,
 )
@@ -236,29 +238,68 @@ class _ArtifactSourceScan:
         self.query = _ArtifactIndexQuery(artifact_ref, None)
         self.observations = {}
         self.records = {}
-        self.owner_primary_identity = None
-        self.owner_paths = None
+        self.errors = {}
+        self.owner_witness = None
+        self.owner_digests = {}
+        self.owner_paths = ()
+        self.owner_pending = ()
         self.owner_position = 0
+        self.owner_validation_position = 0
         self.history_position = 0
         self.history = None
         self.validation_position = 0
         self.ordered_paths = None
         self.source_positions = None
 
+    def update_owner(self, digests, witness):
+        for path in self.owner_digests.keys() - digests.keys():
+            self.records.pop(path, None)
+            self.errors.pop(path, None)
+            self.observations.pop(path, None)
+        paths = tuple(digests)
+        if paths != self.owner_paths:
+            # 保留顺序未变的已核验前缀，历史游标独立于封存段。
+            for index, (before, after) in enumerate(zip(self.owner_paths, paths)):
+                if before != after:
+                    self.owner_validation_position = min(index, self.owner_validation_position)
+                    break
+            self.owner_validation_position = min(len(paths), self.owner_validation_position)
+            self.ordered_paths = None
+        self.owner_pending = tuple(
+            path for path, digest in digests.items()
+            if path not in self.observations or self.observations[path][1] != digest
+        )
+        self.owner_position = 0
+        self.owner_paths = paths
+        self.owner_digests = digests
+        self.owner_witness = witness
+
     def refresh(self, root, trusted_root, path):
         check_tool_output_index_deadline()
         before = _index_path_generation(path)
-        if path in self.observations and self.observations[path] == before:
+        digest = self.owner_digests.get(path)
+        observation = (before, digest)
+        if self.observations.get(path) == observation:
             return
-        rows = (_index_records(path, self.query, root=root, trusted_root=trusted_root)
+        query = replace(self.query, open_errors=[])
+        rows = (_index_records(path, query, root=root, trusted_root=trusted_root)
                 if _is_under_allowed_root(path, root) else [])
         if _index_path_generation(path) != before:
+            raise ToolOutputIndexLookupTimeout
+        # 段内按当前清单验摘要，发表前再确认它仍属于本轮清单。
+        if digest is not None and self.owner_witness[0] != _index_path_generation(
+            path.parent / TOOL_OUTPUT_SEALED_MANIFEST_NAME
+        ):
             raise ToolOutputIndexLookupTimeout
         if rows:
             self.records[path] = rows
         else:
             self.records.pop(path, None)
-        self.observations[path] = before
+        if query.open_errors:
+            self.errors[path] = query.open_errors[0]
+        else:
+            self.errors.pop(path, None)
+        self.observations[path] = observation
 
     def scan(self, root, trusted_root, paths, position_name):
         position = getattr(self, position_name)
@@ -268,9 +309,8 @@ class _ArtifactSourceScan:
             setattr(self, position_name, position)
 
     def validate(self, root, trusted_root):
-        while self.validation_position < len(self.ordered_paths):
-            self.refresh(root, trusted_root, self.ordered_paths[self.validation_position])
-            self.validation_position += 1
+        self.scan(root, trusted_root, self.owner_paths, "owner_validation_position")
+        self.scan(root, trusted_root, self.history, "validation_position")
 
 
 _ARTIFACT_SOURCE_SCANS = OrderedDict()
@@ -292,7 +332,7 @@ def _resume_artifact_source_scan(key, artifact_ref):
             scan = _ArtifactSourceScan(artifact_ref)
             _ARTIFACT_SOURCE_SCANS[key] = scan
         _ARTIFACT_SOURCE_SCANS.move_to_end(key)
-        if len(_ARTIFACT_SOURCE_SCANS) > 4:
+        if len(_ARTIFACT_SOURCE_SCANS) > TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS:
             _ARTIFACT_SOURCE_SCANS.popitem(last=False)
     if not scan.lock.acquire(blocking=False):
         raise ToolOutputIndexLookupTimeout
@@ -314,30 +354,28 @@ def _discard_artifact_source_scan(key, scan):
 
 def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref):
     directory = primary.parent
+    manifest = directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME
 
     def generations_now():
         return (
             (_index_path_generation(root) or ())[:2],
             (_index_path_generation(directory) or ())[:2],
-            *map(_index_path_generation, (directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME,
-                                          root / "runs", root / "tasks")),
+            *map(_index_path_generation, (root / "runs", root / "tasks")),
         )
+
+    def owner_witness_now():
+        return _index_path_generation(manifest), (_index_path_generation(primary) or ())[:2]
 
     generations = generations_now()
     key = trusted_root, root, artifact_ref, generations
     with _resume_artifact_source_scan(key, artifact_ref) as scan:
-        primary_identity = (_index_path_generation(primary) or ())[:2]
-        if scan.owner_paths is None or scan.owner_primary_identity != primary_identity:
-            sealed = sealed_tool_output_index_paths_in(directory, trusted_root=trusted_root)
-            if generations != generations_now() or primary_identity != (_index_path_generation(primary) or ())[:2]:
-                _discard_artifact_source_scan(key, scan)
+        witness = owner_witness_now()
+        if scan.owner_witness != witness:
+            sealed = sealed_tool_output_index_digests_in(directory, trusted_root=trusted_root)
+            if witness != owner_witness_now():
                 raise ToolOutputIndexLookupTimeout
-            if sealed != scan.owner_paths:
-                scan.owner_paths = sealed
-                scan.owner_position = scan.validation_position = 0
-                scan.ordered_paths = None
-            scan.owner_primary_identity = primary_identity
-        scan.scan(root, trusted_root, scan.owner_paths, "owner_position")
+            scan.update_owner(sealed, witness)
+        scan.scan(root, trusted_root, scan.owner_pending, "owner_position")
         if scan.history is None:
             scan.history = historical_tool_output_index_paths(root)
         absent_binding = None
@@ -357,7 +395,8 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
                 binding.generation == primary_before == _index_path_generation(primary)
             ):
                 scan.records.pop(primary, None)
-                scan.observations[primary] = primary_before
+                scan.errors.pop(primary, None)
+                scan.observations[primary] = primary_before, None
                 absent_binding = binding
         scan.scan(root, trusted_root, scan.history, "history_position")
         if scan.ordered_paths is None:
@@ -381,16 +420,16 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
         if generations != generations_now():
             _discard_artifact_source_scan(key, scan)
             raise ToolOutputIndexLookupTimeout
-        if primary_identity != (_index_path_generation(primary) or ())[:2]:
+        if witness != owner_witness_now():
             raise ToolOutputIndexLookupTimeout
         matching_paths = sorted(scan.records.keys() & scan.source_positions.keys(), key=scan.source_positions.__getitem__)
         records = [candidate for path in matching_paths for candidate in scan.records[path]]
         record = _select_index_record(records, scan.query, request)
         error = "" if record is not None else (
-            scan.query.open_errors[0] if scan.query.open_errors else _verify_trusted_artifact_root(trusted_root)
+            next(iter(scan.errors.values())) if scan.errors else _verify_trusted_artifact_root(trusted_root)
         )
         if (record is not None or scan.ordered_paths != (primary,)
-                or (absent_binding is not None and absent_binding.generation != scan.observations.get(primary))):
+                or (absent_binding is not None and (absent_binding.generation, None) != scan.observations.get(primary))):
             absent_binding = None
         return PreparedToolOutputArtifactRead(
             request, root, artifact_ref, scan.ordered_paths, record, read_error=error, primary_binding=absent_binding,

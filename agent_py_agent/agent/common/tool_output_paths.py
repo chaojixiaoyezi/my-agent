@@ -24,6 +24,8 @@ TOOL_OUTPUT_SEALED_MANIFEST_NAME = "index.sealed.manifest"
 TOOL_OUTPUT_SEALED_SEGMENT_RE = re.compile(r"index\.sealed-\d{8}-\d{8}-\d{6}\.jsonl")
 # 前台目录清单的解析边界，与派生索引单次读取字节额度同量级。
 _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES = 8 * 1024 * 1024
+# 前台工具产物查找中，每类进程内续读游标允许保留的最大数量。
+TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS = 256
 TOOL_OUTPUT_INDEX_DEADLINE: ContextVar[float | None] = ContextVar("tool_output_index_deadline", default=None)
 
 
@@ -193,7 +195,7 @@ def _load_sealed_manifest(handle, *, bounded: bool):
             state = _ManifestRead()
             _MANIFEST_READS[identity] = state
         _MANIFEST_READS.move_to_end(identity)
-        if len(_MANIFEST_READS) > 4:
+        if len(_MANIFEST_READS) > TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS:
             _MANIFEST_READS.popitem(last=False)
     if not state.lock.acquire(blocking=False):
         raise ToolOutputIndexLookupTimeout
@@ -339,14 +341,15 @@ def historical_tool_output_index_paths(root: Path) -> tuple[Path, ...]:
             state = _HistoricalDiscovery(root)
             _HISTORICAL_DISCOVERIES[key] = state
         _HISTORICAL_DISCOVERIES.move_to_end(key)
-        if len(_HISTORICAL_DISCOVERIES) > 4:
+        if len(_HISTORICAL_DISCOVERIES) > TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS:
             _HISTORICAL_DISCOVERIES.popitem(last=False)
     if not state.lock.acquire(blocking=False):
         raise ToolOutputIndexLookupTimeout
     try:
         result = _finish_historical_discovery(root, state)
         with _HISTORICAL_DISCOVERIES_LOCK:
-            _HISTORICAL_DISCOVERIES.pop(key, None)
+            if _HISTORICAL_DISCOVERIES.get(key) is state:
+                _HISTORICAL_DISCOVERIES.pop(key)
         return result
     finally:
         state.lock.release()
@@ -465,8 +468,18 @@ def _identity_pair(value: object) -> bool:
 def sealed_tool_output_index_paths_in(directory: str | Path, *, trusted_root=None) -> tuple[Path, ...]:
     base = Path(directory)
     manifest = read_tool_output_index_manifest(base, trusted_root=trusted_root)
+    return tuple(base / name for name in _visible_sealed_index_names(base, manifest)) if manifest is not None else ()
+
+
+def sealed_tool_output_index_digests_in(directory: Path, *, trusted_root: Path) -> dict[Path, str]:
+    manifest = read_tool_output_index_manifest(directory, trusted_root=trusted_root)
     if manifest is None:
-        return ()
+        return {}
+    digests = sealed_tool_output_manifest_digests(manifest)
+    return {directory / name: digests[name] for name in _visible_sealed_index_names(directory, manifest)}
+
+
+def _visible_sealed_index_names(base, manifest):
     names = (list(manifest.segments) if isinstance(manifest, _SealedManifest)
              else [item["name"] for item in manifest.get("segments") or []])
     pending = manifest.get("pending")
@@ -478,7 +491,7 @@ def sealed_tool_output_index_paths_in(directory: str | Path, *, trusted_root=Non
             visible = True
         if visible:
             names.extend(item["name"] for item in pending["segments"])
-    return tuple(base / name for name in dict.fromkeys(names))
+    return dict.fromkeys(names)
 
 
 # LLM: 回合开始只量明确来源（默认 owner 主索引），不枚举 runs/tasks；明确来源尚未创建时记零身份而不丢路径。

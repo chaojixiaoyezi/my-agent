@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1979,
+  "count": 1980,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4146,6 +4146,14 @@
       "unit": "",
       "category": "上限预算",
       "description": "页索引最多记录的分页点数；防止超长文件产生无界索引，超限时退化为顺序读取。"
+    },
+    {
+      "name": "TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS",
+      "file": "agent_py_agent/agent/common/tool_output_paths.py",
+      "value": 256,
+      "unit": "个游标",
+      "category": "上限预算",
+      "description": "前台工具产物查找中，每类进程内续读游标允许保留的最大数量。"
     },
     {
       "name": "_TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES",

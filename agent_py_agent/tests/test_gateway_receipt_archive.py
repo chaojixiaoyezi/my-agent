@@ -684,9 +684,9 @@ def test_gateway_receipt_archive_reuses_only_current_generation_proofs(tmp_path,
     original_verify = archive._read_sealed_receipt_row
     verified = []
 
-    def verify_then_expire(paths, relative, row, *, deadline):
+    def verify_then_expire(paths, relative, row, **kwargs):
         nonlocal now
-        value = original_verify(paths, relative, row, deadline=deadline)
+        value = original_verify(paths, relative, row, **kwargs)
         if row is not None:
             verified.append(relative)
             now += 0.026
@@ -1665,7 +1665,8 @@ def test_owner_maintenance_isolates_missing_archive_record(
             assert retirements.execute('SELECT request_id FROM retirements').fetchall() == [(bad_id,)]
 
 
-def test_archived_turn_lock_locator_loss_requires_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize('locator_fault', ['missing', 'missing_digest'])
+def test_archived_turn_lock_locator_loss_requires_recovery(tmp_path, monkeypatch, locator_fault):
     from agent_py_agent.agent.gateway_parts import io as gateway_io
 
     paths = gateway_paths_from_root(tmp_path / 'gateway')
@@ -1675,7 +1676,14 @@ def test_archived_turn_lock_locator_loss_requires_recovery(tmp_path, monkeypatch
         pass
     turn_lock = gateway_io._turn_transition_path(paths, key).with_suffix('.transition.lock')
     assert _sealer()(paths, before=100, max_ms=1000, remove_loose=False)['complete']
-    (paths.receipt_archive / 'receipts-index.sqlite3').unlink()
+    locator = paths.receipt_archive / 'receipts-index.sqlite3'
+    if locator_fault == 'missing':
+        locator.unlink()
+    else:
+        with closing(sqlite3.connect(locator)) as connection, connection:
+            connection.execute('ALTER TABLE receipts DROP COLUMN digest')
+            assert connection.execute('SELECT path FROM receipts WHERE path=?',
+                                      (f'requests/terminal/{key}.json',)).fetchone()
     monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
 
     after = 'requests/terminal/archived-prev.json'
@@ -1684,8 +1692,88 @@ def test_archived_turn_lock_locator_loss_requires_recovery(tmp_path, monkeypatch
     )
     assert report['locator_unavailable'] is True
     assert not report['complete'] and report['resume_after'] == after
+    assert report['scanned_entries'] == 0
     assert report['errors'] and not report['isolated_errors']
     assert turn_lock.exists() and (paths.terminal / f'{key}.json').is_file()
+
+    recovered = _sealer()(paths, before=100, max_ms=1000, rebuild_only=True)
+    assert recovered['complete'] and not recovered['errors']
+    assert archive.lookup_sealed_receipt(paths, f'requests/terminal/{key}.json') is not None
+    resumed = archive.retire_archived_gateway_turn_locks_slice(
+        paths, before=100, max_entries=1, max_ms=1000, resume_after=after,
+    )
+    assert resumed['complete'] and resumed['scanned_entries'] == 1 and not resumed['errors']
+
+
+@pytest.mark.parametrize('operation', ['leaf_open', 'leaf_stat', 'directory_open'])
+def test_receipt_archive_permission_error_distinguishes_selected_leaf(tmp_path, monkeypatch, operation):
+    import os
+
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    bad, good = 'a-denied', 'b-readable'
+    _, _, bad_chunk = _settled(paths, bad, sealed_chunk_replay=True)
+    partition_time = 1_700_000_000
+    published = _sealer()(paths, before=100, max_ms=1000, remove_loose=False, partition_time=partition_time)
+    assert published['complete'] and published['archived_requests'] == 1
+    segment, = (paths.receipt_archive / 'receipts-by-month').glob('*/receipts-seg-*.jsonl')
+    _settled(paths, good, sealed_chunk_replay=True)
+    published = _sealer()(paths, before=100, max_ms=1000, remove_loose=False,
+                          partition_time=partition_time + 40 * 86400)
+    assert published['complete'] and published['archived_requests'] == 1
+    for key in (bad, good):
+        with gateway_io.gateway_turn_transition(paths, key):
+            pass
+    bad_lock = gateway_io._turn_transition_path(paths, bad).with_suffix('.transition.lock')
+    originals = {path: path.read_bytes() for path in (
+        paths.terminal / f'{bad}.json', paths.done / f'{bad}.json',
+        paths.responses / f'{bad}.json', bad_chunk, segment, bad_lock,
+    )}
+    monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
+
+    with monkeypatch.context() as scope:
+        if operation == 'leaf_stat':
+            real_stat = os.stat
+
+            def deny_leaf(name, *args, **kwargs):
+                if name == segment.name and kwargs.get('dir_fd') is not None:
+                    raise PermissionError(errno.EACCES, 'denied archive leaf', name)
+                return real_stat(name, *args, **kwargs)
+
+            scope.setattr(os, 'stat', deny_leaf)
+            report = _sealer()(paths, before=100, max_ms=1000)
+        else:
+            real_open = os.open
+            denied_name = segment.name if operation == 'leaf_open' else segment.parent.name
+
+            def deny_open(name, flags, *args, dir_fd=None, **kwargs):
+                if name == denied_name and dir_fd is not None:
+                    raise PermissionError(errno.EACCES, 'denied archive path', name)
+                return real_open(name, flags, *args, dir_fd=dir_fd, **kwargs)
+
+            scope.setattr(os, 'open', deny_open)
+            report = archive.retire_archived_gateway_turn_locks_slice(
+                paths, before=100, max_entries=1, max_ms=1000,
+            )
+            if operation == 'leaf_open':
+                assert not report['complete']
+                assert report['resume_after'] == f'requests/terminal/{bad}.json'
+                resumed = archive.retire_archived_gateway_turn_locks_slice(
+                    paths, before=100, max_entries=1, max_ms=1000, resume_after=report['resume_after'],
+                )
+                assert resumed['complete'] and resumed['scanned_entries'] == 1 and not resumed['errors']
+
+    assert all(path.read_bytes() == body for path, body in originals.items())
+    if operation == 'directory_open':
+        assert not report['complete'] and report['resume_after'] == ''
+        assert not report['locator_unavailable'] and not report['isolated_errors']
+        assert [item['error_type'] for item in report['errors']] == ['PermissionError']
+    else:
+        assert not report['errors']
+        assert [(item['error_type'], item['reason'], item['effect_outcome']) for item in report['isolated_errors']] == [
+            ('PermissionError', 'receipt_archive_record_unreadable', 'not_started'),
+        ]
 
 
 def test_archived_receipt_transient_read_preserves_cursor_and_retries(tmp_path, monkeypatch):
@@ -1702,10 +1790,10 @@ def test_archived_receipt_transient_read_preserves_cursor_and_retries(tmp_path, 
     monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
     original_read = archive._read_sealed_receipt_row
 
-    def busy(current, relative, row, *, deadline):
+    def busy(current, relative, row, **kwargs):
         if relative == terminal.relative_to(paths.root).as_posix():
             raise BlockingIOError(errno.EAGAIN, 'temporary segment read contention')
-        return original_read(current, relative, row, deadline=deadline)
+        return original_read(current, relative, row, **kwargs)
 
     with monkeypatch.context() as scope:
         scope.setattr(archive, '_read_sealed_receipt_row', busy)
