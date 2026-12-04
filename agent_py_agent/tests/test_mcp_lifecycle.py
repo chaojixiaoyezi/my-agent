@@ -196,7 +196,7 @@ def test_discovery_cleanup_failure_does_not_break_other_servers(monkeypatch, ini
         finally:
             clients[1].stop()
     else:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert registry._mcp_retry_state[id(broken)][0] == 1
     assert broken.cleaned == [broken.transport]
 
@@ -457,7 +457,7 @@ def test_q4_refresh_keeps_live_mcp_client_and_transport(tmp_path):
     try:
         assert "mcp__echo__echo" in registry.tools
         transport.inbox.tools_changed = True
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert "mcp__echo__echo_v2" in registry.tools
         assert "mcp__echo__echo" not in registry.tools
         assert registry._mcp_clients == [client]

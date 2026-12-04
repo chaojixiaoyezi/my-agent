@@ -115,6 +115,26 @@ class _ClosedModelClaim(Exception):
     """停止、超时或取消已提交，保留原文件的每个字节。"""
 
 
+class _PreparedModelWaitChanged(Exception):
+    """原模型等待标记已删除或被替换，保留原文件的每个字节。"""
+
+
+def _clear_prepared_model_wait(claim: GatewayClaim, model_call_id: str) -> str:
+    def update(row):
+        if not _claim_matches(claim, row):
+            raise _UnmatchedModelClaim
+        marker = read_model_wait_closeout(row)
+        if marker is None or marker["model_call_id"] != model_call_id or marker["phase"] != "prepared":
+            raise _PreparedModelWaitChanged
+        row.pop(_MODEL_WAIT_CLOSEOUT_KEY)
+        return row
+
+    try:
+        return _update_model_wait(claim, update)
+    except _PreparedModelWaitChanged:
+        return "recorded"
+
+
 def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, shutdown: bool = False) -> str:
     marker = {"schema_version": _MODEL_WAIT_CLOSEOUT_SCHEMA, "request_id": claim.request_id,
               "execution_attempt_id": claim.execution_attempt_id, "lease_epoch": claim.lease_epoch,
@@ -154,6 +174,10 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
             return {**cleaned, _MODEL_WAIT_CLOSEOUT_KEY: record}
         return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record}
 
+    return _update_model_wait(claim, update)
+
+
+def _update_model_wait(claim: GatewayClaim, update) -> str:
     paths = gateway_paths_from_root(claim.path.parent.parent.parent)
     try:
         with continuation_interrupt_scope(None), try_gateway_turn_transition(paths, claim.request_id, create=False) as acquired:
@@ -203,6 +227,9 @@ class _RequestContinuation:
 
     def _record(self, phase: str) -> bool:
         status = _record_model_wait(self.claim, self.parked.model_call_id, phase, shutdown=self.shutdown_requested)
+        return self._model_wait_transition_ready(status)
+
+    def _model_wait_transition_ready(self, status: str) -> bool:
         if status == "retry":
             self.retry_at = time.monotonic() + _READ_RETRY_SECONDS
             return False
@@ -279,6 +306,9 @@ class _RequestContinuation:
             self.recorded_failure = True
         if not self.parked.exited():
             return False
+        if not phase:
+            status = _clear_prepared_model_wait(self.claim, self.parked.model_call_id)
+            return self._model_wait_transition_ready(status)
         return True
 
     def probe(self) -> bool:

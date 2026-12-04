@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1994,
+  "count": 1996,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -610,6 +610,22 @@
       "unit": "条",
       "category": "上限预算",
       "description": "复活账最多保留的 run 条目数，超过按最久未更新淘汰。"
+    },
+    {
+      "name": "_CANONICAL_PROGRESS_CACHE_MAX_COUNT",
+      "file": "agent_py_agent/agent/agent_core/orchestration/dispatch_progress_seed.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "进度读取只保留有限个已解析的规范子状态，跨 owner 和文件路径独立计键。"
+    },
+    {
+      "name": "_CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES",
+      "file": "agent_py_agent/agent/agent_core/orchestration/dispatch_progress_seed.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "大状态仍可参与进度对账，限制单条常驻的源文件字节数。"
     },
     {
       "name": "_MAX_BINDING_OPEN_TARGET_COUNT",

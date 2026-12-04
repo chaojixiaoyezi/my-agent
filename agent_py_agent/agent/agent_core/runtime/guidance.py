@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -476,6 +477,8 @@ def mark_injected_turn_input_submitted(
     *,
     provider_call_id: str = "",
     now: float | None = None,
+    accepting: Callable[[], bool] | None = None,
+    commit_if_current: Callable[[Callable[[], None]], bool] | None = None,
 ) -> int:
     state = getattr(params, "live_archive_state", None)
     store = getattr(agent, "conversation_store", None)
@@ -499,9 +502,20 @@ def mark_injected_turn_input_submitted(
         or str(getattr(params, "run_id", "") or "").strip()
         or turn_id
     )
-    # LLM: 原宿主转换锁内提交批次并绑定同次媒体句柄；对象不写canonical，只用于caller确认worker的出站结果。
-    # 函数用途: 提交已注入消息的批次并记录本次模型调用身份。
+    call_id = str(provider_call_id or "").strip()
+
+    def publish_submission() -> None:
+        if call_id:
+            state["_guidance_submission_id"] = call_id
+        state["_guidance_media_delivery"] = reset_input_media_delivery()
+
     def submit() -> int:
+        submission_options = {}
+        if commit_if_current is not None:
+            submission_options = {
+                "accepting": accepting,
+                "commit": lambda: commit_if_current(publish_submission),
+            }
         count = len(
             store.guidance.submissions.mark_submitted(
                 turn_id,
@@ -509,12 +523,11 @@ def mark_injected_turn_input_submitted(
                 attempt_id=attempt_id,
                 provider_call_id=provider_call_id,
                 now=now,
+                **submission_options,
             )
         )
-        if count and str(provider_call_id or "").strip():
-            state["_guidance_submission_id"] = str(provider_call_id).strip()
-        if count:
-            state["_guidance_media_delivery"] = reset_input_media_delivery()
+        if count and commit_if_current is None:
+            publish_submission()
         return count
 
     submitted = int(_run_active_turn_transition(params, "submit", submit))
