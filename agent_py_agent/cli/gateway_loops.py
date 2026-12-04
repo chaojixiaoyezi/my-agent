@@ -3095,7 +3095,9 @@ class _GatewayStorageMigrationController:
             logging.getLogger(__name__).warning(
                 "STORAGE_LEGACY_PACK_ERRORS domain=%s error_code=%s reasons=%s", kind, code, reasons,
             )
-        packed_or_unlinked = any(receipt.get(key) for key in ("packed", "unlinked", "cohort_packed", "cohort_unlinked"))
+        packed_or_unlinked = any(receipt.get(key) for key in (
+            "packed", "unlinked", "cohort_packed", "cohort_unlinked", "cohort_replay_published",
+        ))
         scanned = receipt.get("scanned_entries") or receipt.get("scanned") or receipt.get("visited")
         partial_scan = receipt.get("complete") is False and bool(scanned) and not (errors or failure)
         self._pass_progress |= packed_or_unlinked
