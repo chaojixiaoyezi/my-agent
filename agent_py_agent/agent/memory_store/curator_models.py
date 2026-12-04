@@ -396,8 +396,22 @@ class CuratorRunResult:
         return asdict(self)
 
 
-# LLM: state 类型验证独立于 IO，迁移、doctor 和测试都必须复用同一规则。
-# 函数用途: 拒绝未知 schema、负计数、坏游标和非法触发原因。
+# 单个 owner 的晋升游标最多保留的精确候选重试条目数。
+CANDIDATE_SCAN_MAX_RETRY_ENTRIES = 128
+
+
+def _valid_candidate_scan_retry(retry) -> bool:
+    from .curator_due import parse_time
+
+    return isinstance(retry, dict) and len(retry) <= CANDIDATE_SCAN_MAX_RETRY_ENTRIES and all(
+        isinstance(candidate_id, str) and candidate_id
+        and isinstance(item, dict) and set(item) == {"retry_at", "binding_only"}
+        and isinstance(item["retry_at"], str) and parse_time(item["retry_at"]) is not None
+        and type(item["binding_only"]) is bool
+        for candidate_id, item in retry.items()
+    )
+
+
 def validate_curator_state(state: MemoryCuratorState) -> None:
     if state.schema_version != CURATOR_STATE_SCHEMA_VERSION:
         raise ValueError("unsupported memory curator state schema_version")
@@ -409,7 +423,9 @@ def validate_curator_state(state: MemoryCuratorState) -> None:
     if (not isinstance(state.candidate_scan_cursor, dict)
             or len(json.dumps(state.candidate_scan_cursor)) > 32768
             or not isinstance(state.candidate_scan_cursor.get("pending", []), list)
-            or len(state.candidate_scan_cursor.get("pending", [])) > 128):
+            or len(state.candidate_scan_cursor.get("pending", [])) > 128
+            or not _valid_candidate_scan_retry(state.candidate_scan_cursor.get("retry", {}))
+            or type(state.candidate_scan_cursor.get("scan_active", False)) is not bool):
         raise ValueError("memory curator candidate scan cursor is invalid")
     if not isinstance(state.active_lease, dict):
         raise ValueError("memory curator active_lease must be an object")

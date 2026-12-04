@@ -15,7 +15,20 @@ from typing import TYPE_CHECKING
 
 from ..conversation.host_actor import HostActorError, model_long_term_scope
 from ..memory_store import recall
-from ..memory_store.candidate_models import _MAX_CONTENT_CHARS, CandidateObservation, MemoryScope
+from ..memory_store.candidate_models import (
+    _MAX_CONTENT_CHARS,
+    MEMORY_VALIDITY_CONFLICT,
+    CandidateObservation,
+    MemoryCandidate,
+    MemoryScope,
+)
+from ..memory_store.candidates import CandidateValidityConflictError
+from ..memory_store.promotion import (
+    MemoryPromotionResult,
+    current_promoted_add_record,
+    long_term_validity_matches,
+    validity_conflict_result,
+)
 from ..memory_store.promotion_remove_recovery import CommittedRemoval
 from ..memory_store.security import redact_memory_quote, scan_memory_content
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
@@ -330,10 +343,64 @@ class RememberTool(BaseTool):
 
         try:
             observed = observe_prepared(candidates, promotion, prepared)
+        except CandidateValidityConflictError as exc:
+            return _remember_candidate_validity_conflict(
+                action, exc, memory, scope, isolated=isolated, batch_incomplete=len(prepared) > 1,
+            )
         except Exception as exc:  # noqa: BLE001 - map repository failures to one stable tool result
             return _memory_error(f"候选写入失败: {exc}", "MEMORY_CANDIDATE_WRITE_FAILED")
-        promotion_results = [promote_prepared(promotion, candidate) for candidate in observed]
+        promotion_results = [
+            _remember_promote_prepared(promote_prepared, promotion, candidate, memory, scope, isolated=isolated)
+            for candidate in observed
+        ]
+        for result in promotion_results:
+            if result.get("reason_code") != MEMORY_VALIDITY_CONFLICT:
+                continue
+            memory_scope = result.get("memory_scope", {})
+            if isolated or (scope is not None and not scope.allows(
+                memory_scope.get("scope_type"), memory_scope.get("scope_key"),
+            )):
+                result.update(promotion_ref="")
+                result.pop("target_entry_id", None)
+                result.pop("target_entry_version", None)
         return _remember_write_result(action, promotion_results)
+
+
+def _visible_promoted_add_record(candidate, memory, scope, *, isolated):
+    if isolated or not isinstance(candidate, MemoryCandidate):
+        return None
+    target = current_promoted_add_record(memory, candidate)
+    if target is not None and (scope is None or recall.long_term_record_matches_scope(target, scope)):
+        return target
+    return None
+
+
+def _remember_promote_prepared(promote_prepared, promotion, candidate, memory, scope, *, isolated):
+    try:
+        target = _visible_promoted_add_record(candidate, memory, scope, isolated=isolated)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        result = MemoryPromotionResult(candidate.candidate_id, False, candidate.status, "MEMORY_AUTHORITY_UNREADABLE")
+        return _promotion_result_with_scope(result.to_dict(), candidate)
+    if target is not None and not long_term_validity_matches(target, candidate):
+        result = validity_conflict_result(candidate.candidate_id, target)
+        return _promotion_result_with_scope(result.to_dict(), candidate)
+    return promote_prepared(promotion, candidate)
+
+
+def _remember_candidate_validity_conflict(action, conflict, memory, scope, *, isolated, batch_incomplete):
+    candidate = conflict.candidate
+    try:
+        target = _visible_promoted_add_record(candidate, memory, scope, isolated=isolated)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        return _formal_read_error(exc)
+    if target is not None and long_term_validity_matches(target, conflict.observation):
+        result = MemoryPromotionResult(candidate.candidate_id, True, "promoted", "ALREADY_PROMOTED",
+                                       candidate.promotion_ref)
+    else:
+        result = validity_conflict_result(candidate.candidate_id, target)
+    item = _promotion_result_with_scope(result.to_dict(), candidate)
+    item["not_started"] = True
+    return _remember_write_result(action, [item], not_started=True, batch_incomplete=batch_incomplete)
 
 
 def _owner_runtime_db(agent: object):
@@ -441,12 +508,24 @@ def _remember_correction(agent, memory, params, scope) -> ToolHandlerOutcome:
 
 # LLM: 纯结果投影；只认显式变更事实，PROMOTED也可能只复用引用，历史清理不计本轮正式变更。
 # 函数用途: 把新增晋升和既有删除恢复的结构化结果装成统一工具回执。
-def _remember_write_result(action: str, promotion_results: list[dict[str, object]]) -> ToolHandlerOutcome:
+def _remember_write_result(
+    action: str, promotion_results: list[dict[str, object]], *,
+    not_started: bool = False, batch_incomplete: bool = False,
+) -> ToolHandlerOutcome:
     active_changed = any(item.get("formal_memory_changed") is True
                          for item in promotion_results)
     required_repairs = _remember_required_repairs(promotion_results)
     copy_commands = _remember_copy_commands(promotion_results)
-    hint = _remember_result_hint(action, active_changed, required_repairs, promotion_results)
+    hint = ("没记上，本次操作尚未写入候选或正式记忆。" if not_started and not _remember_saved(promotion_results) else
+            _remember_result_hint(action, active_changed, required_repairs, promotion_results))
+    window_conflicts = [item for item in promotion_results if item.get("reason_code") == MEMORY_VALIDITY_CONFLICT]
+    if window_conflicts:
+        if any(item.get("target_entry_id") for item in window_conflicts):
+            hint += " 更新有效期请对原条目用 remember(action=replace)，传入对应 target_entry_id 作为 entry_id 和新的时间区间。"
+        else:
+            hint += " 原候选的有效期不一致。请核对当前可见条目；已有正式条目时用 remember(action=replace) 更新有效期。"
+    if batch_incomplete:
+        hint += " 其余操作尚未写入候选，请单独重新提交。"
     pending_bindings = [item for item in promotion_results if item.get("project_binding_status") == "pending"]
     if any(item.get("promoted") is True for item in pending_bindings):
         hint += " 有工作区绑定待补写。可重试对应的记忆操作；已提交的正式记忆会去重。"
@@ -454,13 +533,15 @@ def _remember_write_result(action: str, promotion_results: list[dict[str, object
         hint += " 工作区绑定暂时无法核验，对应正式记忆尚未写入。退避结束后可用原参数重试。"
     body: dict[str, object] = {
         "ok": True,
-        "saved": _remember_saved(promotion_results),
+        "saved": not batch_incomplete and _remember_saved(promotion_results),
         "action": action,
         "active_memory_changed": active_changed,
         "results": promotion_results,
         "required_repairs": required_repairs,
         "hint": hint,
     }
+    if not_started:
+        body["not_started"] = True
     if len(copy_commands) == 1:
         body["copy_command"] = copy_commands[0]
     if copy_commands:

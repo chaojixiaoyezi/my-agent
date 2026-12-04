@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1995,
+  "count": 1996,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9826,6 +9826,14 @@
       "unit": "字符",
       "category": "其它",
       "description": "消息预览最多 6000 字符：多轮消息给足上下文又不过载。"
+    },
+    {
+      "name": "CANDIDATE_SCAN_MAX_RETRY_ENTRIES",
+      "file": "agent_py_agent/agent/memory_store/curator_models.py",
+      "value": 128,
+      "unit": "条",
+      "category": "重试",
+      "description": "单个 owner 的晋升游标最多保留的精确候选重试条目数。"
     },
     {
       "name": "CONFLICT_PIN_MAX_ENTRIES",

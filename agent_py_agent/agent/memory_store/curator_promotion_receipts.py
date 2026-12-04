@@ -11,6 +11,9 @@ def promotion_receipt(candidate_id: str, result: object) -> dict[str, object]:
     changed = bool(getattr(result, 'formal_memory_changed', False))
     receipt = dict(candidate_id=candidate_id, status=str(getattr(result, 'status', '') or ''),
                    promoted=promoted, reason_code=code, formal_memory_changed=changed)
+    binding_status = getattr(result, 'project_binding_status', '')
+    if binding_status:
+        receipt['project_binding_status'] = binding_status
     superseded = getattr(result, 'superseded', None)
     if isinstance(superseded, dict):
         # 自动同主题替换只留被替换旧条目的身份（ID/版本/内容哈希），不带正文。

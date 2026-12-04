@@ -81,6 +81,7 @@ from .candidate_models import (
     normalize_reference_list,
     normalize_string_list,
     normalize_target_entry_version,
+    normalized_validity_window,
     stable_candidate_id,
     stable_observation_key,
     utc_now_iso,
@@ -106,7 +107,7 @@ from .candidate_source_coverage import (
     source_coverage_projection,
 )
 from .candidate_target_binding import TargetEvidenceVersionBindings, binding_history
-from .operations import memory_content_hash
+from .operations import memory_content_hash, normalized_memory_content
 from .retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES, RetentionScanBudget
 from .scope_contract import canonical_scope_key
 
@@ -1176,6 +1177,15 @@ class CandidateIdentityConflictError(ValueError):
     pass
 
 
+class CandidateValidityConflictError(CandidateIdentityConflictError):
+    def __init__(self, candidate: MemoryCandidate, observation: CandidateObservation) -> None:
+        from .candidate_models import MEMORY_VALIDITY_CONFLICT
+
+        self.candidate = candidate
+        self.observation = observation
+        super().__init__(MEMORY_VALIDITY_CONFLICT)
+
+
 # LLM: 迭代器最多消费33项，超界在任何IO之前拒绝，不把无穷输入整表装入内存。
 # 函数用途: 为批准、晋升和终态提交共用固定批次上限。
 def bounded_candidate_batch(items):
@@ -1302,6 +1312,11 @@ def _merge_indexed_observation(result, by_id, by_observation, bindings, prepared
         existing = result[index]
         if not _rejected_draft(existing) and not _same_candidate_identity(existing, normalized):
             raise CandidateIdentityConflictError("candidate observation identity was reused for a different typed subject")
+        if (not _rejected_draft(existing) and normalized.proposed_action == "add"
+                and normalized_memory_content(existing.content) == normalized_memory_content(normalized.content)
+                and normalized_validity_window(existing.valid_from, existing.valid_until)
+                != normalized_validity_window(normalized.valid_from, normalized.valid_until)):
+            raise CandidateValidityConflictError(existing, normalized)
         candidate = _merge_candidate(existing, normalized, observation_key)
     # 验证绑定历史可能抛错，必须在任何共享状态变更之前完成。
     binding_history(normalized)

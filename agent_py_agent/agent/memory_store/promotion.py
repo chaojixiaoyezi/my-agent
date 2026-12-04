@@ -54,11 +54,13 @@ from ..user_space.owner_quota import (
 from . import project_bindings
 from .candidate_models import (
     _MAX_CONTENT_CHARS,
+    MEMORY_VALIDITY_CONFLICT,
     CandidateObservation,
     MemoryCandidate,
     MemoryScope,
     host_promotion_mode,
     normalize_reference_list,
+    normalized_validity_window,
     stable_candidate_id,
 )
 from .candidates import (
@@ -90,6 +92,7 @@ from .promotion_supersede import AUTO_SUPERSEDED_REASON, bind_same_subject_super
 from .security import redact_memory_quote
 
 # LLM: working_agreement 第 1 期起与事实/事件/项目同走唯一长期库（JSONL），不再写 AGENTS。
+_LONG_TERM_REF_PREFIX = "memory/long_term/memory.jsonl#"
 _LONG_TERM_TARGET_TYPES = frozenset({"long_term_fact", "event", "project", "working_agreement"})
 _AUTOMATIC_PROMOTION: ContextVar[tuple[int, str] | None] = ContextVar("automatic_memory_promotion", default=None)
 # 默认补全可与批准合并写；公开补全口被显式覆盖时仍须沿其原契约执行。
@@ -639,6 +642,8 @@ class MemoryPromotionResult:
     # 自动同主题替换时被替换的旧条目身份（entry_id/version/content_hash，不含正文）；其它情况为 None。
     superseded: dict[str, object] | None = None
     project_binding_status: str = ""
+    target_entry_id: str = ""
+    target_entry_version: int | None = None
 
     # LLM: 结果只序列化决策码和正式ref；未新增提交时省略变更标志、没有替换时省略 superseded，保持旧消费者字段兼容。
     # 函数用途: 将晋升结果转换为 CLI/Curator 可消费字典。
@@ -648,6 +653,10 @@ class MemoryPromotionResult:
             payload.pop("formal_memory_changed")
         if not self.project_binding_status:
             payload.pop("project_binding_status")
+        if not self.target_entry_id:
+            payload.pop("target_entry_id")
+        if self.target_entry_version is None:
+            payload.pop("target_entry_version")
         if self.superseded is None:
             payload.pop("superseded")
         return payload
@@ -745,10 +754,13 @@ class _PromotionCommitMixin:
         existing = _same_subject_scope(self.long_term.locate_for_promotion(
             entry_id=candidate.target_entry_id or _long_term_entry_id(candidate.candidate_id),
             subject_key=candidate.subject_key, scope=(scope.scope_type, scope.scope_key)), candidate)
-        same_content = _same_content_in(existing, candidate)
-        if same_content is not None and candidate.proposed_action == "add":
-            return _long_term_commit(self, candidate, same_content, changed=False)
         if candidate.proposed_action == "add":
+            same_content = _same_content_in(existing, candidate)
+            if same_content is not None:
+                if not long_term_validity_matches(same_content, candidate):
+                    raise _PromotionConflict(MEMORY_VALIDITY_CONFLICT, (same_content.entry_id,),
+                                             target=same_content)
+                return _long_term_commit(self, candidate, same_content, changed=False)
             return self._commit_long_term_add(candidate, existing, admission)
         return self._commit_long_term_existing(candidate, existing, admission)
 
@@ -805,7 +817,7 @@ class _PromotionCommitMixin:
                     _admission=admission)
             except MemoryVersionConflict:
                 raise _PromotionConflict("TARGET_ENTRY_CONCURRENT_WRITE", (target,)) from None
-            return _TargetCommit("memory/long_term/memory.jsonl#" + target + ":removed", True)
+            return _TargetCommit(_LONG_TERM_REF_PREFIX + target + ":removed", True)
         raise ValueError("long_term promotion proposed_action must be add/replace/remove/merge")
 
     # LLM: USER仍核user_explicit，SOUL仍需原确认；AGENTS最终提交一律拒绝，只能由用户 /agents 预览确认。
@@ -962,7 +974,7 @@ def _commit_with_exclusion_guard(
     except _PromotionConflict as exc:
         blocked = service.candidates.transition(exc.candidate or candidate, "blocked_conflict",
             reviewer=reviewer, review_note=exc.reason_code, conflicts_with=list(exc.conflicts_with))
-        raise _PromotionBlocked(blocked.status, exc.reason_code) from None
+        raise _PromotionBlocked(blocked.status, exc.reason_code, target=exc.target) from None
     except MemoryLibraryWriteCapExceeded as exc:
         # 写入硬帽拒绝（设计 §3.5.1）：候选保持原状态、不丢弃；结构化码原样上抛。
         raise _PromotionBlocked(candidate.status, exc.code) from None
@@ -1560,10 +1572,14 @@ class MemoryPromotionService(_PromotionCommitMixin):
     ) -> MemoryPromotionResult:
         token = _AUTOMATIC_PROMOTION.set((id(self), candidate_id) if automatic else None)
         try:
+            candidate = self.candidates.get(candidate_id)
+            if expected_candidate is not None and candidate != expected_candidate:
+                return MemoryPromotionResult(candidate_id, False, candidate.status, "CANDIDATE_CHANGED_AFTER_VERIFICATION")
+            if _has_promoted_project_binding(candidate):
+                return _replay_project_binding(self, candidate)
             with promotion_batch(long_term=self.long_term, candidates=self.candidates):
                 try:
-                    return self._promote_snapshot(candidate_id, reviewer=reviewer, automatic=automatic, confirmed=confirmed,
-                                                  expected_candidate=expected_candidate)
+                    return self._promote_snapshot(candidate, reviewer=reviewer, automatic=automatic, confirmed=confirmed)
                 except CandidateStateChangedError as exc:
                     return MemoryPromotionResult(candidate_id, False, exc.status, "CANDIDATE_CHANGED_AFTER_VERIFICATION")
         finally:
@@ -1592,6 +1608,8 @@ class MemoryPromotionService(_PromotionCommitMixin):
         _unique_candidate_batch(rows)
         if not str(reviewer or "").strip():
             raise ValueError("candidate reviewer is required")
+        if rows and all(_has_promoted_project_binding(candidate) for candidate in rows):
+            return tuple(_retry_verified_project_binding(self, candidate) for candidate in rows)
         from ._jsonl_indexing import RemovalCleanupError, vector_index_batch
 
         with promotion_batch(long_term=self.long_term, candidates=self.candidates):
@@ -1614,8 +1632,10 @@ class MemoryPromotionService(_PromotionCommitMixin):
                     except _PromotionConflict as exc:
                         conflicts.append((exc.candidate or candidate, "blocked_conflict", {"review_note": exc.reason_code,
                             "conflicts_with": list(exc.conflicts_with)}))
-                        results[candidate.candidate_id] = MemoryPromotionResult(candidate.candidate_id, False,
-                            "blocked_conflict", exc.reason_code)
+                        results[candidate.candidate_id] = (
+                            validity_conflict_result(candidate.candidate_id, exc.target) if exc.target is not None else
+                            MemoryPromotionResult(candidate.candidate_id, False, "blocked_conflict", exc.reason_code)
+                        )
                     except _PromotionBlocked as exc:
                         deferred[candidate.candidate_id] = exc.reason_code
                         _register_automatic_governance_review(self, candidate, exc.reason_code)
@@ -1651,26 +1671,24 @@ class MemoryPromotionService(_PromotionCommitMixin):
     # 函数用途: 准备默认落点与批准，持久保留通过核门后被暂态存储或CAS阻断的提交责任。
     def _promote_snapshot(
         self,
-        candidate_id: str,
+        candidate: MemoryCandidate,
         *,
         reviewer: str,
         automatic: bool,
         confirmed: bool,
-        expected_candidate: MemoryCandidate | None = None,
     ) -> MemoryPromotionResult:
         from .promotion_remove_recovery import recover_committed_update, recover_promotion_result
 
-        candidate = self.candidates.get(candidate_id)
-        if expected_candidate is not None and candidate != expected_candidate:
-            return MemoryPromotionResult(candidate_id, False, candidate.status, "CANDIDATE_CHANGED_AFTER_VERIFICATION")
+        candidate_id = candidate.candidate_id
+        validity_conflict = _replay_validity_conflict(self, candidate)
+        if validity_conflict is not None:
+            return validity_conflict
         recovery = recover_promotion_result(self, candidate, reviewer)
         if recovery is None:
             recovery = recover_committed_update(self, candidate, reviewer)
         if recovery is not None:
             return recovery
         early_result = _promotion_precheck(candidate, automatic)
-        if candidate.status == 'promoted':
-            early_result = _replay_project_binding(self, candidate, early_result)
         if early_result is not None:
             return early_result
         if (automatic and candidate.commit_obligation and candidate.obligation_retry_after
@@ -1832,6 +1850,13 @@ def _prepare_promotion_batch(service, rows, reviewer, automatic):
         if candidate != expected:
             results[cid] = MemoryPromotionResult(cid, False, candidate.status, "CANDIDATE_CHANGED_AFTER_VERIFICATION")
             continue
+        if _has_promoted_project_binding(candidate):
+            results[cid] = _replay_project_binding(service, candidate)
+            continue
+        validity_conflict = _replay_validity_conflict(service, candidate)
+        if validity_conflict is not None:
+            results[cid] = validity_conflict
+            continue
         recovery = recover_promotion_result(service, candidate, reviewer)
         if recovery is None:
             recovery = recover_committed_update(service, candidate, reviewer)
@@ -1839,8 +1864,6 @@ def _prepare_promotion_batch(service, rows, reviewer, automatic):
             results[cid] = recovery
             continue
         early = _promotion_precheck(candidate, automatic)
-        if candidate.status == 'promoted':
-            early = _replay_project_binding(service, candidate, early)
         if early is not None:
             results[cid] = early
             continue
@@ -2083,6 +2106,49 @@ def _same_content_in(
     )
 
 
+def long_term_validity_matches(record: MemoryRecord, request: MemoryCandidate | CandidateObservation) -> bool:
+    attributes = record.attributes or {}
+    current_start, current_until = normalized_validity_window(
+        attributes.get("valid_from"), attributes.get("valid_until"),
+    )
+    proposed_start, proposed_until = normalized_validity_window(request.valid_from, request.valid_until)
+    if record.expires_at:
+        return current_start == proposed_start and record.expires_at == _expiry_epoch(proposed_until)
+    return (current_start, current_until) == (proposed_start, proposed_until)
+
+
+def current_promoted_add_record(memory: JsonlMemory, candidate: MemoryCandidate) -> MemoryRecord | None:
+    if (candidate.status != "promoted" or candidate.proposed_action != "add"
+            or not candidate.promotion_ref.startswith(_LONG_TERM_REF_PREFIX)):
+        return None
+    entry_id = candidate.promotion_ref.removeprefix(_LONG_TERM_REF_PREFIX)
+    records = _same_subject_scope(memory.read_ids([entry_id]), candidate)
+    return _same_content_in(records, candidate)
+
+
+def validity_conflict_result(candidate_id: str, target: MemoryRecord | None, *,
+                             promotion_ref: str = "") -> MemoryPromotionResult:
+    if target is not None:
+        return MemoryPromotionResult(
+            candidate_id, False, "blocked_conflict", MEMORY_VALIDITY_CONFLICT,
+            _LONG_TERM_REF_PREFIX + target.entry_id,
+            target_entry_id=target.entry_id, target_entry_version=target.version,
+        )
+    return MemoryPromotionResult(candidate_id, False, "blocked_conflict", MEMORY_VALIDITY_CONFLICT,
+                                 promotion_ref)
+
+
+def _replay_validity_conflict(service, candidate: MemoryCandidate) -> MemoryPromotionResult | None:
+    if (candidate.status != "blocked_conflict" or candidate.proposed_action != "add"
+            or _promotion_target(candidate) != "long_term" or len(candidate.conflicts_with) != 1):
+        return None
+    existing = _same_subject_scope(service.long_term.read_ids(candidate.conflicts_with), candidate)
+    target = _same_content_in(existing, candidate)
+    if target is not None and not long_term_validity_matches(target, candidate):
+        return validity_conflict_result(candidate.candidate_id, target)
+    return None
+
+
 # LLM: 观察入口已拒绝脏值,但已落账的旧候选绕过入口仍会走到晋升边界,必须再校验一次。
 # 函数用途: add 候选必须使用可召回的规范 scope,非法即 blocked_conflict,不落任何字节。
 def _ensure_recallable_scope_for_add(candidate: MemoryCandidate) -> None:
@@ -2231,24 +2297,39 @@ def _deferred_project_binding_status(reason: str) -> str:
 
 def _long_term_commit(service, candidate, record, *, changed):
     return _TargetCommit(
-        "memory/long_term/memory.jsonl#" + record.entry_id, changed,
+        _LONG_TERM_REF_PREFIX + record.entry_id, changed,
         project_binding_status=_publish_project_binding(service, candidate, record),
     )
 
 
-def _replay_project_binding(service, candidate, result):
-    prefix = "memory/long_term/memory.jsonl#"
-    if (not candidate.promotion_ref.startswith(prefix) or candidate.proposed_action == "remove"
-            or not any(_project_binding_workspaces(candidate))):
-        return result
+def _has_promoted_project_binding(candidate: MemoryCandidate) -> bool:
+    return (candidate.status == "promoted" and candidate.proposed_action != "remove"
+            and candidate.promotion_ref.startswith(_LONG_TERM_REF_PREFIX)
+            and any(_project_binding_workspaces(candidate)))
+
+
+def _retry_verified_project_binding(service, expected: MemoryCandidate) -> MemoryPromotionResult:
     try:
-        records = service.long_term.read_ids([candidate.promotion_ref.removeprefix(prefix)])
-    except (OSError, UnicodeError, ValueError) as exc:
+        candidate = service.candidates.get(expected.candidate_id)
+    except KeyError:
+        return MemoryPromotionResult(expected.candidate_id, False, "missing", "CANDIDATE_CHANGED_AFTER_VERIFICATION")
+    if candidate != expected:
+        return MemoryPromotionResult(candidate.candidate_id, False, candidate.status,
+                                     "CANDIDATE_CHANGED_AFTER_VERIFICATION")
+    return _replay_project_binding(service, candidate)
+
+
+def _replay_project_binding(service, candidate):
+    result = MemoryPromotionResult(candidate.candidate_id, True, "promoted", "ALREADY_PROMOTED",
+                                   candidate.promotion_ref)
+    try:
+        records = service.long_term.read_ids([candidate.promotion_ref.removeprefix(_LONG_TERM_REF_PREFIX)])
+    except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
         _warn_project_binding(exc, "replay")
         return replace(result, project_binding_status="pending")
-    if records:
-        return replace(result, project_binding_status=_publish_project_binding(service, candidate, records[0]))
-    return result
+    if not records or records[0].source != f"candidate:{candidate.candidate_id}":
+        return replace(result, project_binding_status="superseded")
+    return replace(result, project_binding_status=_publish_project_binding(service, candidate, records[0]))
 
 
 # LLM: 长期事实 attributes 只保存短结构化 provenance/scope，不复制完整用户原话或工具输出。
@@ -2326,7 +2407,8 @@ class _PromotionConflict(RuntimeError):
     #   candidate 仅在冲突发生于已落盘的新快照（如替换绑定后重试）时给出，转 blocked_conflict 须用它做 CAS。
     # 函数用途: 构造一次不含正文的晋升冲突。
     def __init__(self, reason_code: str, conflicts_with: tuple[str, ...],
-                 candidate: MemoryCandidate | None = None) -> None:
+                 candidate: MemoryCandidate | None = None, *, target: MemoryRecord | None = None) -> None:
+        self.target = target
         self.reason_code = reason_code
         self.conflicts_with = conflicts_with
         self.candidate = candidate
@@ -2338,7 +2420,8 @@ class _PromotionConflict(RuntimeError):
 class _PromotionBlocked(RuntimeError):
     # LLM: 此异常只运输已迁移状态及稳定原因码，不执行额外状态变更，不携带候选正文。
     # 函数用途: 构造一次已迁移状态的晋升阻断。
-    def __init__(self, status: str, reason_code: str) -> None:
+    def __init__(self, status: str, reason_code: str, *, target: MemoryRecord | None = None) -> None:
+        self.target = target
         self.status = status
         self.reason_code = reason_code
         super().__init__(reason_code)
@@ -2378,6 +2461,8 @@ def _commit_promotion_result(service, candidate, reviewer, confirmed):
         return MemoryPromotionResult(candidate_id, False, candidate.status, "REMOVE_CLEANUP_PENDING",
                                      formal_memory_changed=exc.formal_memory_changed)
     except _PromotionBlocked as exc:
+        if exc.target is not None:
+            return validity_conflict_result(candidate_id, exc.target)
         if exc.status == candidate.status and candidate.status == "approved":
             result = _defer_promotion_failure(service, candidate, exc.reason_code)
         else:

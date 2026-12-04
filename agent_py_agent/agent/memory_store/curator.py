@@ -17,7 +17,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -68,6 +68,7 @@ from .curator_commit import (
     CuratorCommitRecoveryError,
 )
 from .curator_due import (
+    candidate_scan_cadence,
     interval_elapsed,
 )
 from .curator_due import (
@@ -88,6 +89,7 @@ from .curator_inputs import (
     split_message_load_errors,
 )
 from .curator_models import (
+    CANDIDATE_SCAN_MAX_RETRY_ENTRIES,
     CURATOR_MODEL_NOT_CONFIGURED,
     CURATOR_REPLAY_BREAKER_FAILURE_COUNT,
     CURATOR_REPLAY_BREAKER_OPEN,
@@ -981,20 +983,10 @@ class _CuratorLifecycleMixin:
         with curator_lease_interruption_guard(self.state_store, context.lease_id):
             try:
                 with curator_lease_heartbeat(self.state_store, context.lease_id, _lease_seconds(live_cfg)):
-                    next_cursor = {}
                     read_warnings = []
-                    identifiers = self._pending_promotable_candidate_ids(
-                        limit=32,
-                        lease_id=context.lease_id,
-                        scanned_at=context.started_at,
-                        cursor_out=next_cursor,
-                        warnings_out=read_warnings,
-                        effective_config=live_cfg,
+                    _, warnings, receipts = self._run_promotion_page(
+                        context, live_cfg, read_warnings=read_warnings,
                     )
-                    promoted, warnings, receipts = self._call_promote_eligible(
-                        identifiers, effective_config=live_cfg
-                    )
-                    self.state_store.advance_candidate_scan(context.lease_id, next_cursor)
                 release_curator_lease(self.state_store, context.lease_id)
                 from .curator_promotion_receipts import promotion_counts
                 return CuratorRunResult(run_id=context.run_id, status="succeeded", reason="interval",
@@ -1668,28 +1660,12 @@ class _CuratorExecutionMixin:
             and str(getattr(item, "promotion_target", "") or "").strip().lower()
             != "agents"
         ]
-        next_cursor = {}
-        read_warnings = []
-        backlog = (
-            self._pending_promotable_candidate_ids(
-                limit=32,
-                lease_id=context.lease_id,
-                scanned_at=context.started_at,
-                cursor_out=next_cursor,
-                warnings_out=read_warnings,
-                effective_config=live_cfg,
-            )
-            if self._promotion_backlog_enabled(effective_config=live_cfg)
-            else ()
-        )
-        promotable = list(dict.fromkeys((*promotable, *backlog)))
         from .curator_promotion_receipts import promotion_counts
 
-        promoted, promotion_warnings, receipts = self._call_promote_eligible(
-            promotable, effective_config=live_cfg
+        read_warnings = []
+        promoted, promotion_warnings, receipts = self._run_promotion_page(
+            context, live_cfg, read_warnings=read_warnings, new_ids=promotable,
         )
-        if next_cursor:
-            self.state_store.advance_candidate_scan(context.lease_id, next_cursor)
         self._refresh_conflict_pins(context, batch, committed, receipts)
         warnings = (
             *prepared.warnings,
@@ -1852,8 +1828,16 @@ def _append_promotion_receipt(receipts: list[dict], warnings: list[str], candida
     return bool(receipt['promoted'] and receipt['formal_memory_changed'])
 
 
-# LLM: 只消费持久账本和原提交结果；先结构过滤再三档稳定排序，不可补旧来源不占额，名单拒绝及正式证据/CAS门保持。
-# 类用途: 为Curator公平选择自动晋升候选并沿原回调提交，不创建第二套审核或写入路径。
+_RETRY_PROMOTION_CODES = frozenset({
+    "CANDIDATE_CHANGED_AFTER_VERIFICATION",
+    "COMMIT_OBLIGATION_BACKOFF",
+    "PROMOTION_IO_BLOCKED",
+    "PROMOTION_LOCK_BLOCKED",
+    "PROMOTION_CAPACITY_BLOCKED",
+})
+
+
+# 先结构过滤再三档稳定排序，最终审核与 CAS 仍由原晋升服务执行。
 class _CuratorPromotionMixin:
     # LLM: 只检查原消息引用是否有可回查线程；不证明消息真实或来源可学，不写来源/候选，最终晋升仍核原证据。
     # 函数用途: 让有会话仓库且带线程引用的空来源旧候选保留最低档回查机会。
@@ -1905,7 +1889,8 @@ class _CuratorPromotionMixin:
             eligible = [
                 row
                 for row in rows
-                if row.status in {"pending_review", "approved"} and _candidate_structurally_promotable(row)
+                if row.status in {"pending_review", "approved"} and row.candidate_id not in scan.get("retry", {})
+                and _candidate_structurally_promotable(row)
                 and (getattr(row, "status", "") != "approved" or _candidate_repetition_ready(
                     row, lesson_min_occurrences=lesson_min, hot_min_occurrences=hot_min))
                 and (projection_is_learnable(row.learning_source) if getattr(row, "learning_source", None)
@@ -1950,21 +1935,63 @@ class _CuratorPromotionMixin:
         return live_cfg.auto_promotion_policy != "manual_only" and (
             self.promotion_callback is not None or self._promotion_batch_callback is not None)
 
-    # LLM: 调用 _promote_eligible 前检查签名，兼容测试替身仅接收单参数 candidate_ids 的旧签名；避免吞掉真实参数异常。
-    # 函数用途: 兼容带或不带 effective_config 关键字参数的 _promote_eligible 实现或测试替身。
-    def _call_promote_eligible(
-        self,
-        candidate_ids: list[str],
-        *,
-        effective_config: MemoryCuratorConfig | None = None,
-    ) -> tuple[int, tuple[str, ...], tuple[dict, ...]]:
-        """兼容测试 monkeypatch 只接收 candidate_ids 的 _promote_eligible 签名。"""
+    def _run_promotion_page(self, context, config, *, read_warnings, new_ids=None):
+        if not self._promotion_backlog_enabled(effective_config=config):
+            return 0, (), ()
+        current = self.state_store.assert_lease(context.lease_id).candidate_scan_cursor
+        retry = dict(current.get("retry", {}))
+        started = _parse_time(context.started_at)
+        due = sorted(
+            (cid for cid, item in retry.items() if _parse_time(item["retry_at"]) <= started),
+            key=lambda cid: (retry[cid]["retry_at"], cid),
+        )[:PROMOTION_BATCH_MAX_COUNT]
+        # 持久队列满时先偿还欠账，避免为推进索引丢掉任何原候选。
+        free = CANDIDATE_SCAN_MAX_RETRY_ENTRIES - len(retry)
+        fresh = [cid for cid in dict.fromkeys(new_ids or ()) if cid not in retry]
+        identifiers = fresh[:free]
+        scan_active = current.get("scan_active", current.get("active"))
+        next_cursor = {}
+        scan_limit = min(PROMOTION_BATCH_MAX_COUNT, free - len(identifiers))
+        if scan_limit and (not current or scan_active or new_ids is not None):
+            backlog = self._pending_promotable_candidate_ids(
+                limit=scan_limit, lease_id=context.lease_id, scanned_at=context.started_at,
+                cursor_out=next_cursor, warnings_out=read_warnings, effective_config=config,
+            )
+            identifiers.extend(backlog)
+        cursor = next_cursor or {key: value for key, value in current.items() if key not in {"retry", "scan_active"}}
+        if not next_cursor and cursor:
+            cursor["active"] = bool(scan_active)
+        if len(fresh) > free:
+            cursor["active"] = True
         params = inspect.signature(self._promote_eligible).parameters
-        if "effective_config" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return self._promote_eligible(candidate_ids, effective_config=effective_config)
-        return self._promote_eligible(candidate_ids)
+        if "retry_out" not in params:
+            result = self._promote_eligible(list(dict.fromkeys((*identifiers, *due))))
+            if cursor:
+                self.state_store.advance_candidate_scan(context.lease_id, cursor)
+            return result
+
+        ids = list(dict.fromkeys((*identifiers, *due)))
+        retry_at = (started + timedelta(seconds=candidate_scan_cadence(config.interval_seconds))).isoformat()
+        binding_ids = {cid for cid in due if retry[cid]["binding_only"]}
+        retry_out = {}
+        if ids:
+            # 在正式提交前登记精确 ID，进程中断后可重读终态并只补写尚欠的绑定。
+            reserved = {**retry, **{cid: {"retry_at": retry_at, "binding_only": cid in binding_ids} for cid in ids}}
+            previous = {**current, "active": bool(scan_active or reserved),
+                        "scan_active": bool(not current or scan_active), "retry": reserved}
+            self.state_store.advance_candidate_scan(context.lease_id, previous)
+        result = self._promote_eligible(
+            ids, effective_config=config, retry_out=retry_out, due_ids=due, binding_ids=binding_ids,
+        )
+        for cid in ids:
+            retry.pop(cid, None)
+        retry.update({cid: {"retry_at": retry_at, "binding_only": binding_only}
+                      for cid, binding_only in retry_out.items()})
+        if retry:
+            cursor.update(scan_active=bool(cursor.get("active")), active=True, retry=retry)
+        if cursor or current:
+            self.state_store.advance_candidate_scan(context.lease_id, cursor)
+        return result
 
     # LLM: 晋升在同一租约内逐条重查排除；注入批量回调时按原序去重、以完整快照至多32条一批提交，绝不回退逐条执行；
     #   原短提交门的typed未知必须透传保欠账，不能变普通晋升警告。
@@ -1974,8 +2001,15 @@ class _CuratorPromotionMixin:
         candidate_ids: list[str],
         *,
         effective_config: MemoryCuratorConfig | None = None,
+        retry_out: dict[str, bool] | None = None,
+        due_ids: list[str] | tuple[str, ...] = (),
+        binding_ids: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[int, tuple[str, ...], tuple[dict, ...]]:
-        from .promotion import promotion_batch
+        from .promotion import (
+            _UNCERTAIN_PROMOTION_ERRORS,
+            _has_promoted_project_binding,
+            promotion_batch,
+        )
         from .promotion_supersede import automatic_promotion_policy
 
         live_cfg = effective_config or self._effective_config()
@@ -1986,88 +2020,139 @@ class _CuratorPromotionMixin:
         promoted = 0
         warnings: list[str] = []
         receipts: list[dict] = []
-        # 当前生效的自动晋升策略随这一段调用显式传给晋升服务（conservative_v2 才允许同主题自动替换）。
-        with promotion_batch(long_term=getattr(self.formal_memory_source, "long_term", None),
-                             candidates=self.candidate_service,
-                             ), \
-                automatic_promotion_policy(live_cfg.auto_promotion_policy):
+        retries = {} if retry_out is None else retry_out
+        # 中断可能发生在正式提交与回执确认之间，已授权的绑定只按终态快照补写。
+        binding_ids = set(binding_ids)
+        snapshots = {}
+        for cid in due_ids:
+            row = self._read_promotion_candidate(cid, cid in binding_ids, warnings, retries)
+            if row is None:
+                continue
+            if _has_promoted_project_binding(row):
+                binding_ids.add(cid)
+            elif cid in binding_ids or row.status not in {"pending_review", "approved"}:
+                continue
+            snapshots[cid] = row
+        unavailable = set(due_ids) - snapshots.keys()
+        candidate_ids = [cid for cid in dict.fromkeys(candidate_ids) if cid not in unavailable]
+        if due_ids and not candidate_ids:
+            return 0, tuple(dict.fromkeys(warnings)), ()
+        binding_only = bool(binding_ids) and all(cid in binding_ids for cid in candidate_ids)
+        batch_scope = nullcontext() if binding_only else promotion_batch(
+            long_term=getattr(self.formal_memory_source, "long_term", None),
+            candidates=self.candidate_service,
+        )
+        with batch_scope, automatic_promotion_policy(live_cfg.auto_promotion_policy):
             if batch_callback is not None:
-                promoted = self._promote_eligible_batches(candidate_ids, batch_callback, warnings, receipts)
+                promoted = self._promote_eligible_batches(
+                    candidate_ids, batch_callback, warnings, receipts, retries, binding_ids, snapshots,
+                )
             else:
                 for candidate_id in candidate_ids:
-                    skipped, skip_warnings = self._recheck_exclusion_before_promotion(candidate_id)
-                    warnings.extend(skip_warnings)
-                    if skipped:
-                        continue
+                    binding_only = candidate_id in binding_ids
                     try:
+                        if not binding_only:
+                            skipped, skip_warnings = self._recheck_exclusion_before_promotion(
+                                candidate_id, row=snapshots.get(candidate_id), retries=retries,
+                            )
+                            warnings.extend(skip_warnings)
+                            if skipped:
+                                continue
                         result = self.promotion_callback(candidate_id)
-                    except BoundedCallExitUnconfirmedError:
+                    except (*_UNCERTAIN_PROMOTION_ERRORS, CuratorLeaseLostError):
                         raise
+                    except KeyError:
+                        continue
                     except Exception:
+                        retries[candidate_id] = binding_only
                         warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
                         continue
                     promoted += _append_promotion_receipt(receipts, warnings, candidate_id, result)
+        for receipt in receipts:
+            cid = receipt["candidate_id"]
+            if receipt.get("project_binding_status") == "pending":
+                retries[cid] = receipt["status"] == "promoted"
+            elif receipt["status"] != "missing" and receipt["reason_code"] in _RETRY_PROMOTION_CODES:
+                retries[cid] = cid in binding_ids
         return promoted, tuple(dict.fromkeys(warnings)), tuple(receipts)
 
-    # LLM: 按输入顺序去重并逐条重查排除；读完整快照，凑满一批或输入结束才交批量回调，读取失败的候选只记警告跳过。
-    # 函数用途: 将合格候选按原序切成有界批次提交，返回本轮正式提交数。
-    def _promote_eligible_batches(self, candidate_ids, batch_callback, warnings, receipts) -> int:
+    def _read_promotion_candidate(self, candidate_id, binding_only, warnings, retries):
+        from .promotion import _UNCERTAIN_PROMOTION_ERRORS
+
+        try:
+            return self.candidate_service.get(candidate_id)
+        except (*_UNCERTAIN_PROMOTION_ERRORS, CuratorLeaseLostError):
+            raise
+        except KeyError:
+            return None
+        except Exception:
+            retries[candidate_id] = binding_only
+            warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
+            return None
+
+    def _promote_eligible_batches(
+        self, candidate_ids, batch_callback, warnings, receipts, retries, binding_ids, snapshots,
+    ) -> int:
         promoted, chunk = 0, []
-        for candidate_id in dict.fromkeys(candidate_ids):
-            skipped, skip_warnings = self._recheck_exclusion_before_promotion(candidate_id)
-            warnings.extend(skip_warnings)
-            if skipped:
+        for candidate_id in candidate_ids:
+            binding_only = candidate_id in binding_ids
+            row = snapshots.get(candidate_id)
+            if not binding_only:
+                skipped, skip_warnings = self._recheck_exclusion_before_promotion(candidate_id, row=row, retries=retries)
+                warnings.extend(skip_warnings)
+                if skipped:
+                    continue
+            if row is None:
+                row = self._read_promotion_candidate(candidate_id, binding_only, warnings, retries)
+            if row is None:
                 continue
-            try:
-                chunk.append(self.candidate_service.get(candidate_id))
-            except BoundedCallExitUnconfirmedError:
-                raise
-            except Exception:
-                warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
-                continue
+            chunk.append(row)
             if len(chunk) == PROMOTION_BATCH_MAX_COUNT:
-                promoted += self._promote_candidate_chunk(tuple(chunk), batch_callback, warnings, receipts)
+                promoted += self._promote_candidate_chunk(tuple(chunk), batch_callback, warnings, receipts, retries, binding_ids)
                 chunk = []
         if chunk:
-            promoted += self._promote_candidate_chunk(tuple(chunk), batch_callback, warnings, receipts)
+            promoted += self._promote_candidate_chunk(tuple(chunk), batch_callback, warnings, receipts, retries, binding_ids)
         return promoted
 
-    # LLM: 每批只调用一次批量回调；未结执行原样透传，普通失败或结果条数不符只记警告，绝不对该批回退逐条执行。
-    # 函数用途: 提交一批完整候选快照，并按输入顺序投影逐条回执。
-    def _promote_candidate_chunk(self, chunk, batch_callback, warnings, receipts) -> int:
+    def _promote_candidate_chunk(self, chunk, batch_callback, warnings, receipts, retries, binding_ids) -> int:
+        from .promotion import _UNCERTAIN_PROMOTION_ERRORS
+
         try:
             results = tuple(batch_callback(chunk))
             if len(results) != len(chunk):
                 raise ValueError("promotion batch result count mismatch")
-        except BoundedCallExitUnconfirmedError:
+        except (*_UNCERTAIN_PROMOTION_ERRORS, CuratorLeaseLostError):
             raise
         except Exception:
+            retries.update({row.candidate_id: row.candidate_id in binding_ids for row in chunk})
             warnings.append("CURATOR_AUTO_PROMOTION_FAILED")
             return 0
         return sum(_append_promotion_receipt(receipts, warnings, row.candidate_id, result)
-                   for row, result in zip(chunk, results))
+                   for row, result in zip(chunk, results, strict=True))
 
     # LLM: 名单不可读时不晋升（fail-closed）；命中候选补一次标记同步，让后续人工路径也看到排除；
     #   判定只看结构化 refs 与通道绑定，不解析正文（2907）。
     # 函数用途: 晋升前用最新名单复核一条候选，返回 (是否跳过, 警告)。
-    def _recheck_exclusion_before_promotion(self, candidate_id: str) -> tuple[bool, list[str]]:
+    def _recheck_exclusion_before_promotion(self, candidate_id: str, *, row=None, retries=None) -> tuple[bool, list[str]]:
         excluded_ids, unreadable = self._learning_exclusions_for_run()
         if unreadable:
+            if retries is not None:
+                retries[candidate_id] = False
             return True, ["learning_exclusions_unreadable"]
         if not excluded_ids:
             return False, []
-        try:
-            row = self.candidate_service.get(candidate_id)
-        except Exception as exc:
-            from .promotion import _UNCERTAIN_PROMOTION_ERRORS
-            if isinstance(exc, (*_UNCERTAIN_PROMOTION_ERRORS, CuratorLeaseLostError)):
-                raise
-            return True, ["CURATOR_AUTO_PROMOTION_FAILED"]
+        if row is None:
+            warnings = []
+            row = self._read_promotion_candidate(candidate_id, False, warnings, {} if retries is None else retries)
+            if row is None:
+                return True, warnings or ["CURATOR_AUTO_PROMOTION_FAILED"]
         from .learning_exclusions import candidate_exclusion_report
         report = candidate_exclusion_report(conversation_store=self.conversation_store, rows=[row],
                                             excluded_conversation_ids=excluded_ids)
         diagnostics = [item["code"] for item in report["errors"]]
         if candidate_id in report["unknown_candidate_ids"]:
+            if retries is not None:
+                retries[candidate_id] = False
             return True, diagnostics
         if candidate_id not in report["excluded_candidate_ids"]:
             return False, diagnostics

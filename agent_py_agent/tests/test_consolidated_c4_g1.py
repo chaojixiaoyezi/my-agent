@@ -4467,7 +4467,7 @@ def test_hot_and_routed_recall_read_only_selected_canonical_refs_across_500_live
     hot.path.write_text(_render_hot(hot_rules), encoding="utf-8")
 
     read_calls: list[list[str]] = []
-    orig_read_refs = LessonRepository.read_refs
+    orig_read_refs = LessonRepository.read_refs_for_recall
 
     def spy_read_refs(self, refs):
         batch = list(refs)
@@ -4479,7 +4479,7 @@ def test_hot_and_routed_recall_read_only_selected_canonical_refs_across_500_live
         "list",
         lambda self: (_ for _ in ()).throw(AssertionError("full lesson list() must not be called")),
     )
-    monkeypatch.setattr(LessonRepository, "read_refs", spy_read_refs)
+    monkeypatch.setattr(LessonRepository, "read_refs_for_recall", spy_read_refs)
 
     scope = MemoryRecallScope.from_runtime(task_id="alpha")
 
@@ -4496,7 +4496,7 @@ def test_hot_and_routed_recall_read_only_selected_canonical_refs_across_500_live
     assert [row.entry_id for row in routed] == [live[10].lesson_id, live[350].lesson_id]
     assert read_calls == [[live[350].path, live[10].path]]
 
-    # 3. HOT 只读取预算后去重的规范 ref（2 个去重 ref，而不是 500 个）
+    # 3. HOT 在预算前读取去重后的规范依赖（2 个去重 ref，而不是 500 个）
     read_calls.clear()
     hot_records = hot_memory_records(hot, lessons, scope=scope)
     assert [row.entry_id for row in hot_records] == ["hot-1", "hot-2", "hot-3"]
