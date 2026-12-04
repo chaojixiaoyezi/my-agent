@@ -2587,20 +2587,17 @@ class OwnerReadIndex:
     # LLM: 遥测按物理顺序；审计时间相等时始终保留原物理顺序。
     # 函数用途: 选择固定领域的稳定排序。
     def _order(self, domain, descending):
-        direction = "DESC" if descending else "ASC"
-        if domain == "audit":
-            return f"r.timestamp {direction},r.pos ASC"
-        if domain == "scheduler":
-            return (
-                "COALESCE(NULLIF(r.ended_at,''),r.created_at) "
-                f"{direction},r.run_id {direction},r.pos {direction}"
-            )
-        return f"r.pos {direction}"
+        return ",".join(
+            f"{expression} {'DESC' if reverse else 'ASC'}"
+            for expression, reverse in self._seek_keys(domain, descending)
+        )
 
     # LLM: 每页正文重新解码成独立对象，调用方修改不会污染下一次查询。
     # 函数用途: 从游标读取一个受输出字节上限保护的结果页。
     def _payloads(self, cursor):
-        rows = []
+        return [row for _, row in self._decoded_payloads(cursor)]
+
+    def _decoded_payloads(self, cursor):
         size = 0
         for record in cursor:
             payload = record["payload"]
@@ -2615,8 +2612,7 @@ class OwnerReadIndex:
                 raise _Issue("corrupt_cached_payload") from None
             if not isinstance(row, dict):
                 raise _Issue("corrupt_cached_payload")
-            rows.append(row)
-        return rows
+            yield record, row
 
     # LLM: 排序键只来自固定SQL白名单；审计同时间始终按物理位置升序，不丢掉并列行。
     # 函数用途: 给分页生成真实排序表达式与各键方向。
@@ -2705,12 +2701,13 @@ class OwnerReadIndex:
                         return dict(rows=[], total_count=None, scanned=0, scan_cursor=None, next_cursor=None,
                                     coverage=self._coverage(current))
                     selected = ','.join(f'{expression} AS _key{n}' for n, (expression, _) in enumerate(keys))
+                    order = self._order(current['domain'], descending)
                     # LIMIT 先截取候选窗口，稀疏谓词只在窗口内求值。
                     candidates = connection.execute(
                         f"WITH candidates AS (SELECT r.rowid AS _candidate_rowid FROM {table} r WHERE {condition}{seek} ORDER BY "
-                        + self._order(current['domain'], descending)
+                        + order
                         + " LIMIT ?) SELECT r.payload," + selected + ", (1" + extra
-                        + f") AS _match FROM candidates c JOIN {table} r ON r.rowid=c._candidate_rowid ORDER BY " + self._order(current['domain'], descending),
+                        + f") AS _match FROM candidates c JOIN {table} r ON r.rowid=c._candidate_rowid ORDER BY " + order,
                         [*args, *seek_args, scan_limit + 1, *filter_args])
                     records, scanned, last, more, size = [], 0, None, False, 0
                     byte_limited = False
@@ -2770,13 +2767,7 @@ class OwnerReadIndex:
                 }
             return result
         except (_Issue, OSError, sqlite3.Error, OverflowError, TypeError) as error:
-            status, reason = _failure(error)
-            if checked is None:
-                coverage = self._view(
-                    "", (), "", None, status, reason,
-                )
-            else:
-                coverage = self._coverage(checked, status, reason)
+            coverage = self._failure_coverage(checked, error)
             return {"rows": [], "total_count": None, "coverage": coverage, 'next_cursor': None, "scanned": 0, "scan_cursor": None}
 
     # LLM: 输入只保留本批 ID；超过上限显式拒绝，不构造或复制历史全集。
@@ -2801,14 +2792,38 @@ class OwnerReadIndex:
     # LLM: 失败的空集合不代表“不存在”，只有 complete coverage 才能用于负判断。
     # 函数用途: 生成批量 API 的一致失败信封。
     def _batch_failure(self, checked, error, *, lookup=False):
-        status, reason = _failure(error)
-        if checked is None:
-            coverage = self._view("", (), "", None, status, reason)
-        else:
-            coverage = self._coverage(checked, status, reason)
+        coverage = self._failure_coverage(checked, error)
         if lookup:
             return {"rows": {}, "coverage": coverage}
         return {"ids": frozenset(), "coverage": coverage}
+
+    def _identity_rows(self, connection, view, requested, *, lookup=False):
+        table, condition, args = self._visible(view)
+        identity = _ID_FIELDS[view["domain"]]
+        if lookup:
+            select = f"SELECT r.{identity} AS identity,r.payload"
+            suffix = (
+                f" AND r.pos=(SELECT MAX(n.pos) FROM {table} n"
+                " WHERE n.sid=r.sid AND n.generation=r.generation"
+                f" AND n.{identity}=r.{identity} AND n.stop<=?)"
+            )
+            suffix_args = [view["through"]]
+        else:
+            select = f"SELECT DISTINCT r.{identity} AS identity"
+            suffix = ""
+            suffix_args = []
+        for start in range(0, len(requested), 200):
+            batch = requested[start:start + 200]
+            placeholders = ",".join("?" for _ in batch)
+            yield from connection.execute(
+                f"{select} FROM {table} r WHERE {condition}"
+                f" AND r.{identity} IN ({placeholders}){suffix}",
+                [*args, *batch, *suffix_args],
+            )
+
+    def _batch_coverage(self, view):
+        status = view["captured_status"]
+        return self._coverage(view, status, "covered" if status == "complete" else view["reason"])
 
     # LLM: SQL 的 IN 只接收本批 ID；scheduler 不扫描再复制 lifetime Python set。
     # 函数用途: 返回固定 view 中命中的本批身份及覆盖状态。
@@ -2820,25 +2835,10 @@ class OwnerReadIndex:
             found = set()
             with self._reading(checked) as (current, connection, _checkpoint):
                 if connection is not None:
-                    table, condition, args = self._visible(current)
-                    identity = _ID_FIELDS[current["domain"]]
-                    for start in range(0, len(requested), 200):
-                        batch = requested[start:start + 200]
-                        placeholders = ",".join("?" for _ in batch)
-                        cursor = connection.execute(
-                            f"SELECT DISTINCT r.{identity} AS identity"
-                            f" FROM {table} r WHERE {condition}"
-                            f" AND r.{identity} IN ({placeholders})",
-                            [*args, *batch],
-                        )
-                        found.update(row["identity"] for row in cursor)
+                    found.update(row["identity"] for row in self._identity_rows(connection, current, requested))
                 result = {
                     "ids": frozenset(found),
-                    "coverage": self._coverage(
-                        current, current["captured_status"],
-                        "covered" if current["captured_status"] == "complete"
-                        else current["reason"],
-                    ),
+                    "coverage": self._batch_coverage(current),
                 }
             return result
         except (_Issue, OSError, sqlite3.Error) as error:
@@ -2852,46 +2852,14 @@ class OwnerReadIndex:
         try:
             checked, _ = self._validate_view(view)
             found = {}
-            size = 0
             with self._reading(checked) as (current, connection, _checkpoint):
                 if connection is not None:
-                    table, condition, args = self._visible(current)
-                    identity = _ID_FIELDS[current["domain"]]
-                    for start in range(0, len(requested), 200):
-                        batch = requested[start:start + 200]
-                        placeholders = ",".join("?" for _ in batch)
-                        cursor = connection.execute(
-                            f"SELECT r.{identity} AS identity,r.payload"
-                            f" FROM {table} r WHERE {condition}"
-                            f" AND r.{identity} IN ({placeholders})"
-                            f" AND r.pos=(SELECT MAX(n.pos) FROM {table} n"
-                            " WHERE n.sid=r.sid AND n.generation=r.generation"
-                            f" AND n.{identity}=r.{identity} AND n.stop<=?)",
-                            [*args, *batch, current["through"]],
-                        )
-                        for record in cursor:
-                            payload = record["payload"]
-                            if not isinstance(payload, str):
-                                raise _Issue("corrupt_cached_payload")
-                            size += len(payload.encode("utf-8"))
-                            if size > _OWNER_INDEX_MAX_RESULT_BYTES:
-                                raise _Issue("result_byte_budget", "partial")
-                            try:
-                                row = json.loads(
-                                    payload, parse_constant=_reject_constant,
-                                )
-                            except (ValueError, RecursionError):
-                                raise _Issue("corrupt_cached_payload") from None
-                            if not isinstance(row, dict):
-                                raise _Issue("corrupt_cached_payload")
-                            found[record["identity"]] = row
+                    records = self._identity_rows(connection, current, requested, lookup=True)
+                    for record, row in self._decoded_payloads(records):
+                        found[record["identity"]] = row
                 result = {
                     "rows": found,
-                    "coverage": self._coverage(
-                        current, current["captured_status"],
-                        "covered" if current["captured_status"] == "complete"
-                        else current["reason"],
-                    ),
+                    "coverage": self._batch_coverage(current),
                 }
             return result
         except (_Issue, OSError, sqlite3.Error) as error:
@@ -2964,22 +2932,19 @@ class OwnerReadIndex:
                     }
             return result
         except (_Issue, OSError, sqlite3.Error) as error:
-            status, reason = _failure(error)
-            coverage = (
-                self._coverage(checked, status, reason)
-                if checked is not None
-                else self._view("", (), "", None, status, reason)
-            )
-            return {"values": {}, "total_count": None, "coverage": coverage}
+            return {"values": {}, "total_count": None, "coverage": self._failure_coverage(checked, error)}
 
 
     # LLM: 聚合失败不带业务零计数，保留真实coverage类别。
     # 函数用途: 生成聚合错误信封。
     def _rollup_failure(self, checked, error):
+        return {'value': None, 'coverage': self._failure_coverage(checked, error)}
+
+    def _failure_coverage(self, checked, error):
         status, reason = _failure(error)
-        coverage = (self._coverage(checked, status, reason) if checked is not None
-                    else self._view('', (), '', None, status, reason))
-        return {'value': None, 'coverage': coverage}
+        if checked is None:
+            return self._view("", (), "", None, status, reason)
+        return self._coverage(checked, status, reason)
 
     # LLM: 仅 since/until/owner_id 过滤且分片聚合水位正好接上本 view 代次与检查点 sealed 时合并聚合：view 之后新发布行
     #   （含同位置旧版本）所在日与窗口两端不完整日按可见行补算（每日至多一天的行，耗时同样在内存分桶，整体口径一致），

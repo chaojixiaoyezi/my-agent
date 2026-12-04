@@ -152,14 +152,6 @@ def is_transient_sqlite_busy_error(exc: BaseException) -> bool:
     return False
 
 
-# LLM: 只重试“连接准入被拒、事务从未开始”的 RuntimeDatabaseDeferred（effect_outcome=not_started、仍是 deferred 且
-#   retryable）或提交前瞬态 SQLITE_BUSY：本线程持有事务时（admission_wait=skipped_in_transaction）等待只会拖住别人，
-#   不重试；取消或中断时立即放弃，交回原 UNKNOWN 收口。其它异常（冲突、结构损坏、真实写失败）原样上抛，语义不变。
-# 函数用途: 判断一次结算持久化失败是否属于可安全重放的准入延后或瞬态忙等。
-def _settle_admission_retryable(exc: BaseException) -> bool:
-    return is_transient_sqlite_busy_error(exc)
-
-
 # 函数用途: 在有界预算内对提交前瞬态 SQLITE_BUSY / 准入延后执行带抖动的指数退避重试。
 def retry_transient_sqlite_busy(
     operation: Callable[[], T],
@@ -198,6 +190,10 @@ def retry_transient_sqlite_busy(
                 raise
 
 
+# LLM: 只重试“连接准入被拒、事务从未开始”的 RuntimeDatabaseDeferred（effect_outcome=not_started、仍是 deferred 且
+#   retryable）或提交前瞬态 SQLITE_BUSY：本线程持有事务时（admission_wait=skipped_in_transaction）等待只会拖住别人，
+#   不重试；取消或中断时立即放弃，交回原 UNKNOWN 收口。其它异常（冲突、结构损坏、真实写失败）原样上抛，语义不变。
+# 函数用途: 判断一次结算持久化失败是否属于可安全重放的准入延后或瞬态忙等。
 # LLM: 退避沿 concurrency.retry.jittered_backoff，基数取连接池自身的准入等待上限 SQLITE_POOLED_CAPACITY_WAIT_SECONDS
 #   （每次重试仍先走池的“回收 + 有界 FIFO 等待”），抖动错开同秒重试；总时长不超过 SETTLE_ADMISSION_RETRY_BUDGET_SECONDS，
 #   到期把最后一次延后原样上抛。醒来后按退避前同一口径复核期限与取消/中断：退避期间到来的停止不能再换来一次重放。
@@ -213,12 +209,12 @@ def retry_settlement_admission(persist: Callable[[], T]) -> T:
             return persist()
         except Exception as exc:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not _settle_admission_retryable(exc):
+            if remaining <= 0 or not is_transient_sqlite_busy_error(exc):
                 raise
             attempt += 1
             time.sleep(min(remaining, jittered_backoff(attempt, base_delay=SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
                                                        max_delay=SETTLE_ADMISSION_RETRY_BUDGET_SECONDS)))
-            if deadline - time.monotonic() <= 0 or not _settle_admission_retryable(exc):
+            if deadline - time.monotonic() <= 0 or not is_transient_sqlite_busy_error(exc):
                 raise
 
 
@@ -561,6 +557,19 @@ def mark_runtime_connection_idle(conn, idle, detach=None):
             record["detach"] = detach
 
 
+def _release_confirmed_runtime_connection(record) -> None:
+    with _HELD_LOCK:
+        _HELD_CONNECTIONS.pop((record["pid"], id(record["conn"])), None)
+    try:
+        record["guard"].__exit__(None, None, None)
+    finally:
+        capacity = record.get("capacity")
+        if capacity is not None:
+            capacity.release()
+    # B5B：借出归还、停放逐出、过期清理与借出核对，均在确认关闭后复核代次；不持登记锁。
+    _prune_parked_epoch(record["path"])
+
+
 def release_closed_runtime_connection(conn):
     """只由创建线程确认 C 层连接已关闭；close 抛错前未关闭时保留 SH 和强引用。"""
     by_id, by_path = _records()
@@ -577,16 +586,7 @@ def release_closed_runtime_connection(conn):
         group.pop(id(conn))
         if not group:
             by_path.pop(record["path"])
-        with _HELD_LOCK:
-            _HELD_CONNECTIONS.pop((record["pid"], id(conn)), None)
-        try:
-            record["guard"].__exit__(None, None, None)
-        finally:
-            capacity = record.get("capacity")
-            if capacity is not None:
-                capacity.release()
-        # B5B：确认关闭后复核代次表项（退役时这条还借出着、归还走直接关闭的出口，原先不删表项）；不在任何锁内。
-        _prune_parked_epoch(record["path"])
+        _release_confirmed_runtime_connection(record)
         return True
     return False
 
@@ -853,14 +853,7 @@ def _close_parked(record) -> bool:
         with _PARKED_LOCK:
             _UNCLOSED_PARKED.append(record)
         return False
-    with _HELD_LOCK:
-        _HELD_CONNECTIONS.pop((record["pid"], id(conn)), None)
-    try:
-        record["guard"].__exit__(None, None, None)
-    finally:
-        record["capacity"].release()
-    # B5B：逐出、过期清理与借出核对关掉的停放记录同样复核代次表项；调用方都在停放锁外，这里也不持登记锁。
-    _prune_parked_epoch(record["path"])
+    _release_confirmed_runtime_connection(record)
     return True
 
 

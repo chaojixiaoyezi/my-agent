@@ -37,6 +37,11 @@ from .operations import (
     RuntimeConflictError,
 )
 
+_UPDATE_OUTBOX_SETTLEMENT = (
+    "UPDATE outbox_entries SET status = ?, provider_evidence_json = ?, "
+    "next_retry_at = ?, settled_at = ?, updated_at = ? WHERE outbox_id = ?"
+)
+
 
 # LLM: 该 mixin 只保存消息投递事实；TaskRun 终态由 RuntimeRepository 的
 # 执行生命周期入口负责，避免投递与任务收口互相卡死。
@@ -186,20 +191,9 @@ class RuntimeDeliveryMixin:
             merged = dict(json.loads(existing["provider_evidence_json"] or "{}"))
             merged.update({f"attempt_{int(row['attempts'])}": evidence})
             conn.execute(
-                """
-                UPDATE outbox_entries
-                SET status = ?, provider_evidence_json = ?, next_retry_at = ?,
-                    settled_at = ?, updated_at = ?
-                WHERE outbox_id = ?
-                """,
-                (
-                    final_status,
-                    json.dumps(merged, ensure_ascii=False, sort_keys=True),
-                    next_retry_at,
-                    now if final_status == OUTBOX_ACKED else 0,
-                    now,
-                    outbox_id,
-                ),
+                _UPDATE_OUTBOX_SETTLEMENT,
+                (final_status, json.dumps(merged, ensure_ascii=False, sort_keys=True), next_retry_at,
+                 now if final_status == OUTBOX_ACKED else 0, now, outbox_id),
             )
             conn.commit()
         return self.outbox_entry(outbox_id)
@@ -458,8 +452,7 @@ class RuntimeDeliveryMixin:
                      and row['attempts'] >= MAX_DELIVERY_ATTEMPT_COUNT else status)
             evidence = json.loads(row['provider_evidence_json'] or '{}')
             evidence['attempt_' + str(row['attempts'])] = dict(provider_evidence or {})
-            conn.execute('UPDATE outbox_entries SET status=?, provider_evidence_json=?, '
-                'next_retry_at=?, settled_at=?, updated_at=? WHERE outbox_id=?',
+            conn.execute(_UPDATE_OUTBOX_SETTLEMENT,
                 (final, json.dumps(evidence, ensure_ascii=False, sort_keys=True), next_retry_at,
                  current if final == OUTBOX_ACKED else 0, current, claim['outbox_id']))
         return self.outbox_entry(claim['outbox_id'])

@@ -33,18 +33,11 @@ from ..common.nofollow_fs import (
     open_private_lock_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,
+    write_chunks_atomic_beneath,
 )
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
-from ..local_storage.cold_segment_engine import (
-    append_chunks,
-    encode_json_frame,
-    segment_name,
-    sha256_hex,
-    sync_directory,
-    write_chunks_atomic_beneath,
-)
 from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_DOCUMENT_BYTES,
     _OWNER_INDEX_MAX_ROW_BYTES,
@@ -53,6 +46,7 @@ from ..local_storage.owner_read_index import (
 from ..memory_store.retention_models import MemoryRetentionPolicy
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import StorageLaneRequest
+from .segment_io import append_chunks, encode_json_frame, segment_name, sha256_hex, sync_directory
 from .telemetry_ledger import (
     PARTS,
     TELEMETRY_TOTAL_MAX_BYTES,

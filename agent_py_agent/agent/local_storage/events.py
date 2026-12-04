@@ -114,10 +114,11 @@ def _event_line_facts(line: bytes) -> tuple[str | None, str]:
         record = json.loads(line)
     except (ValueError, UnicodeError, RecursionError):
         return None, ""
-    if not isinstance(record, dict) or _coerce_datetime(record.get("created_at")) is None:
+    parsed = _coerce_datetime(record.get("created_at")) if isinstance(record, dict) else None
+    if parsed is None:
         return None, ""
     event_id = record.get("event_id")
-    return _date_key(record["created_at"]), event_id if isinstance(event_id, str) else ""
+    return parsed.date().isoformat(), event_id if isinstance(event_id, str) else ""
 
 
 def _event_line_day(line: bytes) -> str | None:
@@ -125,32 +126,43 @@ def _event_line_day(line: bytes) -> str | None:
     return _event_line_facts(line)[0]
 
 
+def _read_event_tail_line(handle, size, amount, cap, window, *, require_terminal_newline=False):
+    """回读有界尾窗，返回最后完整行、读取字节数及严格尾行是否缺换行。"""
+    offset = size - amount
+    handle.seek(offset)
+    buf = handle.read(amount)
+    scanned = len(buf)
+    end = buf.rfind(b"\n")
+    if require_terminal_newline and (end < 0 or end != len(buf) - 1):
+        return None, scanned, True
+    while True:
+        if end >= 0:
+            start = buf.rfind(b"\n", 0, end) + 1
+            if start > 0 or offset == 0:
+                return buf[start:end], scanned, False
+        if offset == 0 or scanned >= cap:
+            return None, scanned, False
+        step = min(window, offset, cap - scanned)
+        offset -= step
+        handle.seek(offset)
+        prefix = handle.read(step)
+        if not prefix:
+            # 严格模式保留 seek 已到文件起点的既有短读结果。
+            line = buf[:end] if require_terminal_newline and offset == 0 else None
+            return line, scanned, False
+        scanned += len(prefix)
+        buf = prefix + buf
+        end = end + len(prefix) if end >= 0 else prefix.rfind(b"\n")
+
+
 def _tail_complete_line(handle, size: int, *, max_scan_bytes: int = 64 * 1024) -> bytes | None:
     """在有界尾部窗口内找最后一个完整行；超过窗口上限仍无完整行返回 None。"""
     cap = min(size, max_scan_bytes)
     if cap <= 0:
         return None
-    step = min(64 * 1024, cap)
-    offset = size - step
-    handle.seek(offset)
-    buf = handle.read(step)
-    scanned = len(buf)
-    while True:
-        end = buf.rfind(b"\n")
-        if end >= 0:
-            start = buf.rfind(b"\n", 0, end) + 1
-            if start > 0 or offset == 0:
-                return buf[start:end]
-        if offset == 0 or scanned >= cap:
-            return None
-        chunk_size = min(64 * 1024, offset, cap - scanned)
-        offset -= chunk_size
-        handle.seek(offset)
-        prefix = handle.read(chunk_size)
-        if not prefix:
-            return None
-        scanned += len(prefix)
-        buf = prefix + buf
+    window = 64 * 1024
+    line, _, _ = _read_event_tail_line(handle, size, min(window, cap), cap, window)
+    return line
 
 
 # LLM: S2-1：调用方持原 JSONL 锁、刚 rename 完；只读新封存段的首尾有界窗口（常见 <=64KiB，单行超大时至多读到片预算）。

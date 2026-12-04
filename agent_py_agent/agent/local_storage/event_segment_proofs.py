@@ -28,7 +28,11 @@ from ..contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_ENTRIES,
 )
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
-from .events import EVENT_SEGMENT_MANIFEST_SCHEMA, event_segment_manifest_path
+from .events import (
+    EVENT_SEGMENT_MANIFEST_SCHEMA,
+    _read_event_tail_line,
+    event_segment_manifest_path,
+)
 
 _STAT_UNLINK_BY_DIR_FD = os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
 _SCANDIR_BY_FD = os.scandir in os.supports_fd
@@ -105,34 +109,18 @@ def segment_tail_facts(path: Path, max_bytes: int) -> tuple[tuple[str, float] | 
         amount = min(info.st_size, EVENT_SEGMENT_TAIL_WINDOW_BYTES)
         if amount > max_bytes:
             return None, 0
-        offset = info.st_size - amount
-        handle.seek(offset)
-        buf = handle.read(amount)
-        scanned = len(buf)
-        end = buf.rfind(b"\n")
-        if end < 0 or end != len(buf) - 1:
+        line, scanned, incomplete = _read_event_tail_line(
+            handle, info.st_size, amount, min(max_bytes, STORAGE_LANE_SLICE_BYTES),
+            EVENT_SEGMENT_TAIL_WINDOW_BYTES, require_terminal_newline=True,
+        )
+        if incomplete:
             error = EventSegmentCorrupt("incomplete event segment tail")
             error.scanned_bytes = scanned
             raise error
-        start = buf.rfind(b"\n", 0, end) + 1
-        cap = min(max_bytes, STORAGE_LANE_SLICE_BYTES)
-        while offset > 0 and start == 0:
-            if scanned >= cap:
-                return None, scanned
-            step = min(EVENT_SEGMENT_TAIL_WINDOW_BYTES, offset, cap - scanned)
-            offset -= step
-            handle.seek(offset)
-            prefix = handle.read(step)
-            if not prefix:
-                break
-            scanned += len(prefix)
-            buf = prefix + buf
-            end = len(buf) - 1
-            start = buf.rfind(b"\n", 0, end) + 1
-        if offset > 0 and start == 0:
+        if line is None:
             return None, scanned
     try:
-        event_id, created_at = _line_facts(buf[start:end])
+        event_id, created_at = _line_facts(line)
         if created_at is None:
             raise EventSegmentCorrupt("event segment tail has no valid created_at")
     except EventSegmentCorrupt as error:
