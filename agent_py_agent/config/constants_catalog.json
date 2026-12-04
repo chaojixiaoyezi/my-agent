@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1970,
+  "count": 1971,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10386,6 +10386,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "仅需概要时允许读取的旧版用量阶段账本的字节上限。"
+    },
+    {
+      "name": "_ROUND_SUMMARY_BUDGET_SECONDS",
+      "file": "agent_py_agent/agent/observability/message_stage_timeline.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "合包轮次概要只在此预算内核验索引与段水位。"
     },
     {
       "name": "_RUNTIME_SUMMARY_BUDGET_SECONDS",
