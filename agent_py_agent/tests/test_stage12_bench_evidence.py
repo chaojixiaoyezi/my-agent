@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from collections import Counter
 from importlib import import_module
@@ -281,6 +282,120 @@ def test_benchmark_rebinds_fts_after_second_clone(harness, tmp_path):
         if final["status"] == "complete":
             break
     assert final["status"] == "complete"
+
+
+@pytest.fixture
+def official_fts_capture(harness, tmp_path, monkeypatch, request):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.local_storage.store import LocalStore
+    from scripts.prod_scale_fixture.build import capture_sealed_shards
+    from scripts.prod_scale_fixture.databases import checkpoint
+
+    bench, _ = harness
+    monkeypatch.setattr(bench, "LAB_ROOT", tmp_path)
+    origin, sealed, clone = (tmp_path / name for name in ("origin", "sealed", "cloned"))
+    owner, keep_wal = getattr(request, "param", ("owners/local/main", False))
+    relative = Path(owner) / "data/local_store"
+    store = LocalStore(origin / relative / "local.db")
+    for identifier in ("first", "second", "third"):
+        store.upsert_record(source_type="memory", source_id=identifier, record_id=identifier,
+                            title=identifier, content=f"searchable {identifier}")
+    store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
+    checkpoint(store.db_path)
+    if keep_wal:
+        if sys.platform != "darwin":
+            pytest.skip("已有 WAL 的规范重放使用 APFS 写时复制")
+        writer = sqlite3.connect(store.db_path)
+        request.addfinalizer(writer.close)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA user_version=701")
+        assert store.db_path.with_suffix(".db-wal").stat().st_size > 0
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        old = conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone()
+        old_paths = tuple(row[0] for row in conn.execute("SELECT path FROM maintenance_fts_docs"))
+    assert old_paths and all(path.startswith(str(store.files_dir) + "/") for path in old_paths)
+    plan = tmp_path / "sealed-plan.json"
+    plan.write_text(json.dumps(dict(schema="prod_scale_sealed_shards.v1", source=str(origin), seal="fixture",
+                                    shards=[str(relative / leaf) for leaf in ("events.jsonl", "files", "local.db")])))
+    result = capture_sealed_shards(
+        origin, sealed, plan, owners=(owner,), portable=True, allow_partial=False,
+        max_tree_entries=64, shards_per_pass=3, log=lambda _: None,
+    )
+    assert result["status"] == "published"
+    shutil.copytree(sealed / relative, clone)
+    latest = sealed / relative / "local.db"
+    assert latest.stat().st_ino != store.db_path.stat().st_ino
+    return bench, store, sealed / relative, clone, old
+
+
+@pytest.mark.parametrize("official_fts_capture", [
+    ("owners/local/main", False),
+    ("owners/local/main", True),
+    ("owners/providers/feishu/users/ou_test", False),
+    ("owners/providers/feishu/users/ou_test", True),
+], indirect=True, ids=["tui-checkpointed", "tui-wal", "feishu-checkpointed", "feishu-wal"])
+def test_benchmark_rebinds_official_sealed_fts_from_proved_original(official_fts_capture):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    bench, store, source, clone, old = official_fts_capture
+    report = bench.rebind_localstore_clone(source, clone)
+    assert report["status"] == "adopted" and report["copied_documents"] == old[3]
+    assert report["source_binding"] == "sealed_original_checkpoint_bytes"
+    with closing(sqlite3.connect(clone / "local.db")) as conn:
+        rebound = conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone()
+        paths = conn.execute("SELECT path FROM maintenance_fts_docs").fetchall()
+    assert rebound[0] == old[0] and rebound[2:] == old[2:]
+    target_stat = (clone / "local.db").stat()
+    assert json.loads(rebound[1]) == [target_stat.st_dev, target_stat.st_ino]
+    assert paths and all(path.startswith("files/") for (path,) in paths)
+    for unmodified in (store.db_path, source / "local.db"):
+        with closing(sqlite3.connect(unmodified)) as conn:
+            assert conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone() == old
+    reopened = LocalStore(clone / "local.db")
+    for _ in range(25):
+        final = reopened.rebuild_fts_step(max_rows=4, max_ms=1000)
+        if final["status"] == "complete":
+            break
+    assert final["status"] == "complete"
+
+
+def test_benchmark_refuses_same_size_clone_byte_mismatch(official_fts_capture):
+    import sqlite3
+    from contextlib import closing
+
+    bench, _, source, clone, old = official_fts_capture
+    with closing(sqlite3.connect(clone / "local.db")) as conn:
+        conn.execute("PRAGMA user_version=7001")
+    assert (clone / "local.db").stat().st_size == (source / "local.db").stat().st_size
+    with pytest.raises(ValueError, match="BENCH_LOCAL_FTS_SEAL_CLONE_BYTES_MISMATCH"):
+        bench.rebind_localstore_clone(source, clone)
+    with closing(sqlite3.connect(clone / "local.db")) as conn:
+        assert conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone() == old
+
+
+def test_benchmark_refuses_missing_original_host_generation(official_fts_capture):
+    bench, store, source, clone, _ = official_fts_capture
+    modified = store.db_path.stat()
+    os.utime(store.db_path, ns=(modified.st_atime_ns, modified.st_mtime_ns - 1_000_000_000))
+    with pytest.raises(ValueError, match="BENCH_LOCAL_FTS_SEAL_ORIGIN_GENERATION_MISMATCH"):
+        bench.rebind_localstore_clone(source, clone)
+
+
+def test_benchmark_refuses_modified_manifest_without_matching_capture_receipt(official_fts_capture):
+    bench, _, source, clone, _ = official_fts_capture
+    manifest = source.parents[4] / "prod-scale-manifest.json"
+    data = json.loads(manifest.read_text())
+    shard = next(shard for shard in data["shards"] if shard["family"] == "local.db")
+    shard["extra_reference"] = "unbound"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="BENCH_LOCAL_FTS_SEAL_LEAF_UNPROVEN"):
+        bench.rebind_localstore_clone(source, clone)
 
 
 def test_benchmark_defers_active_fts_without_body_snapshot(harness, tmp_path):

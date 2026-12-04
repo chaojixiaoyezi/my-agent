@@ -12,9 +12,10 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -103,6 +104,162 @@ def prepare(lab: Path, sources: dict[str, Path], gateway_port: int, deferred: tu
 
 
 
+def _seal_record(path: Path, *, limit: int = 8 * 1024 * 1024) -> dict:
+    from scripts.prod_scale_fixture.snapshot import open_dir, regular_stamp
+
+    with open_dir(path.parent) as parent:
+        before = regular_stamp(parent, path.name)
+        if before is None or not 0 < before[2] <= limit:
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_RECORD_MISSING_OR_OVERSIZE')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=parent), 'rb') as file:
+            opened = os.fstat(file.fileno())
+            if ((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != before
+                    or opened.st_uid != os.getuid() or opened.st_mode & 0o077):
+                raise ValueError('BENCH_LOCAL_FTS_SEAL_RECORD_UNBOUND')
+            record = json.loads(file.read(limit + 1))
+        if regular_stamp(parent, path.name) != before or not isinstance(record, dict):
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_RECORD_UNBOUND')
+    return record
+
+
+def _stable_local_db_bytes(path: Path) -> str:
+    from scripts.prod_scale_fixture.snapshot import DB_SUFFIXES, open_dir, regular_stamp
+
+    with open_dir(path.parent) as parent:
+        before = {suffix: regular_stamp(parent, path.name + suffix) for suffix in DB_SUFFIXES}
+        if before[''] is None or any(stamp and stamp[2] for suffix, stamp in before.items() if suffix):
+            raise ValueError('BENCH_LOCAL_FTS_SEALED_DB_UNCHECKPOINTED')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=parent), 'rb') as file:
+            opened = os.fstat(file.fileno())
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != before['']:
+                raise ValueError('BENCH_LOCAL_FTS_CLONE_BYTES_CHANGED')
+            digest = file_digest(file, 'sha256').hexdigest()
+            closed = os.fstat(file.fileno())
+        after = {suffix: regular_stamp(parent, path.name + suffix) for suffix in DB_SUFFIXES}
+        if (after != before
+                or (closed.st_dev, closed.st_ino, closed.st_size, closed.st_mtime_ns, closed.st_ctime_ns) != before['']):
+            raise ValueError('BENCH_LOCAL_FTS_CLONE_BYTES_CHANGED')
+    return digest
+
+
+def _sealed_local_fts_prefix(source_db: Path, clone_db: Path, identity: object) -> str:
+    from scripts.prod_scale_fixture.databases import checkpoint
+    from scripts.prod_scale_fixture.snapshot import (
+        DB_SUFFIXES,
+        clone_database,
+        open_dir,
+        path_generation,
+        regular_stamp,
+    )
+
+    for root in source_db.parents:
+        if not root.is_relative_to(LAB_ROOT):
+            break
+        manifest_path = root / 'prod-scale-manifest.json'
+        if manifest_path.exists() or manifest_path.is_symlink():
+            break
+    else:
+        raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
+    if not root.is_relative_to(LAB_ROOT):
+        raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
+    manifest = _seal_record(manifest_path)
+    if (manifest.get('schema') != 'prod_scale_sealed_capture.v1' or manifest.get('status') != 'published'
+            or type(manifest.get('scale')) is not int or manifest['scale'] != 1
+            or manifest.get('acceptance') != 'preserved_sealed_source_only' or manifest.get('execution_safe') is not False
+            or manifest.get('source_seal_contract') != 'externally_frozen_source_with_generation_checked_shard_roots'):
+        raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
+    leaf = source_db.relative_to(root)
+    body = leaf.parent / 'files'
+    shards = manifest.get('shards')
+    if not isinstance(shards, list) or not 1 <= len(shards) <= 4096:
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_SHARDS_INVALID')
+    by_path = {}
+    for index, shard in enumerate(shards):
+        if not isinstance(shard, dict) or not isinstance(shard.get('path'), str):
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_SHARDS_INVALID')
+        path = Path(shard['path'])
+        if path.is_absolute() or not path.parts or '..' in path.parts or path.as_posix() != shard['path'] or path in by_path:
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_SHARDS_INVALID')
+        by_path[path] = (index, shard)
+    db_entry = by_path.get(leaf)
+    body_entries = [entry for path, entry in by_path.items() if path.is_relative_to(body)]
+    if db_entry is None or not body_entries:
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_LEAF_UNPROVEN')
+    index, db_shard = db_entry
+    if (db_shard.get('family') != 'local.db' or db_shard.get('files') != 1
+            or db_shard.get('logical_bytes') != path_generation(source_db)[3]):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_LEAF_UNPROVEN')
+    state = root.parent / ('.sealed-capture-' + root.name)
+    with open_dir(state) as fd:
+        stat = os.fstat(fd)
+        if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_STATE_UNBOUND')
+    binding = _seal_record(state / 'binding.json')
+    families = binding.get('families')
+    owners = binding.get('owners')
+    omitted = binding.get('omitted_family_paths')
+    if (not isinstance(families, list) or len(families) != len(shards)
+            or owners != manifest.get('owners') or not isinstance(owners, list)
+            or not isinstance(omitted, list) or omitted != manifest.get('omitted_family_paths')
+            or leaf.as_posix() in omitted or body.as_posix() in omitted
+            or not re.fullmatch(r'[0-9a-f]{64}', str(binding.get('plan_digest', '')))):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_STATE_UNBOUND')
+    family = families[index]
+    if not isinstance(family, dict):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_LEAF_UNPROVEN')
+    owner = family.get('owner')
+    if (family != {'name': 'local.db', 'path': leaf.as_posix(), 'owner': owner}
+            or not isinstance(owner, str) or owner not in owners or not leaf.is_relative_to(Path(owner))
+            or _seal_record(state / 'fragments' / str(index) / 'receipt.json') != db_shard):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_LEAF_UNPROVEN')
+    for body_index, body_shard in body_entries:
+        capture = body_shard.get('capture', {})
+        if (families[body_index] != {'name': 'files', 'path': body.as_posix(), 'owner': owner}
+                or body_shard.get('family') != 'files' or not isinstance(capture, dict)
+                or capture.get('excluded_links_or_special')
+                or _seal_record(state / 'fragments' / str(body_index) / 'receipt.json') != body_shard):
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_BODY_UNPROVEN')
+    origin_value = manifest.get('source')
+    if not isinstance(origin_value, str):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_ORIGIN_UNBOUND')
+    origin_root = Path(origin_value)
+    if (not origin_root.is_relative_to(LAB_ROOT) or '..' in origin_root.parts
+            or origin_root.is_relative_to(root) or root.is_relative_to(origin_root)):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_ORIGIN_UNBOUND')
+    origin = origin_root / leaf
+    generations = binding.get('generations')
+    if not isinstance(generations, dict):
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_ORIGIN_GENERATION_MISMATCH')
+
+    def check_origin() -> None:
+        generation = generations.get(leaf.as_posix())
+        if generation is None or path_generation(origin) != generation or identity != generation[:2]:
+            raise ValueError('BENCH_LOCAL_FTS_SEAL_ORIGIN_GENERATION_MISMATCH')
+        with open_dir(origin.parent) as parent:
+            for suffix in DB_SUFFIXES[1:]:
+                key = leaf.as_posix() + suffix
+                stamp = regular_stamp(parent, origin.name + suffix)
+                if key not in generations or (list(stamp) if stamp is not None else None) != generations[key]:
+                    raise ValueError('BENCH_LOCAL_FTS_SEAL_ORIGIN_GENERATION_MISMATCH')
+
+    check_origin()
+    # 发布回执没有 checkpoint 后摘要。有 WAL 时只用写时复制重放，避免读取原 SQLite 或整库复制。
+    if any((stamp := generations[leaf.as_posix() + suffix]) is not None and stamp[2] for suffix in DB_SUFFIXES[1:]):
+        with tempfile.TemporaryDirectory(prefix='.fts-seal-check-', dir=clone_db.parent) as scratch:
+            replay = Path(scratch) / 'local.db'
+            clone_database(origin, replay, portable=False)
+            checkpoint(replay)
+            origin_digest = _stable_local_db_bytes(replay)
+    else:
+        origin_digest = _stable_local_db_bytes(origin)
+    if _stable_local_db_bytes(source_db) != origin_digest or _stable_local_db_bytes(clone_db) != origin_digest:
+        raise ValueError('BENCH_LOCAL_FTS_SEAL_CLONE_BYTES_MISMATCH')
+    check_origin()
+    return str(origin.parent / 'files') + '/'
+
+
 def rebind_localstore_clone(source: Path, target: Path) -> dict:
     """核对具体 LocalStore 副本，并沿放大器原合同恢复在途 FTS。"""
     if str(REPO) not in sys.path:
@@ -136,9 +293,14 @@ def rebind_localstore_clone(source: Path, target: Path) -> dict:
         ).fetchall()
         if len(jobs) == 1 and jobs[0][0] == 'complete':
             return {'status': 'complete_unchanged'}
-        if len(jobs) != 1 or json.loads(jobs[0][1]) != [original.st_dev, original.st_ino]:
+        if len(jobs) != 1:
             raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
-        source_prefix = str(source / 'files') + '/'
+        identity = json.loads(jobs[0][1])
+        if not isinstance(identity, list) or len(identity) != 2 or any(type(value) is not int for value in identity):
+            raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
+        sealed_origin = identity != [original.st_dev, original.st_ino]
+        source_prefix = (_sealed_local_fts_prefix(original_db, cloned_db, identity) if sealed_origin
+                         else str(source / 'files') + '/')
         pairs = (('records', 'content_path'), ('maintenance_fts_docs', 'path'))
         with conn:
             # 保留影子与 delta。文件锚点搬迁属于副本准备，不能重复触发生产写者。
@@ -162,7 +324,10 @@ def rebind_localstore_clone(source: Path, target: Path) -> dict:
                 )
             for _, sql in triggers:
                 conn.execute(sql)
-            return _adopt_fts_job(conn, cloned_db, tables)
+            adoption = _adopt_fts_job(conn, cloned_db, tables)
+            if sealed_origin:
+                adoption['source_binding'] = 'sealed_original_checkpoint_bytes'
+            return adoption
 
 
 def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...], *,
