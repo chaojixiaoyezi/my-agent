@@ -88,27 +88,32 @@ class ResponseTickets:
             require_scope(context, authorized, "task", interaction["run_id"])
         kind = public_kind(interaction["kind"])
         action = "interactions.approvals.respond" if kind == "tool_approval" else "interactions.inputs.respond"
-        now = self.clock()
-        expiry = min(now + TICKET_TTL_SECONDS, float(interaction["expires_at"]))
-        if expiry <= now:
-            raise HostAPIError("INTERACTION_EXPIRED", 410)
-        record = HumanResponse(ticket_binding(authorized), resource_id(interaction["interaction_id"]),
-            interaction["thread_id"], interaction["revision"], action, expiry,
-            freeze(interaction), freeze(decision_payload), freeze(identity))
+        binding = ticket_binding(authorized)
+        identifier = resource_id(interaction["interaction_id"])
+        interaction, decision_payload, identity = freeze(interaction), freeze(decision_payload), freeze(identity)
+        card_expiry = float(interaction["expires_at"])
+        token = secrets.token_urlsafe(32)
         with self._lock:
-            self._tickets = {key: entry for key, entry in self._tickets.items() if entry["record"].expires_at > now}
+            now = self.clock()
+            expiry = min(now + TICKET_TTL_SECONDS, card_expiry)
+            if expiry <= now:
+                raise HostAPIError("INTERACTION_EXPIRED", 410)
+            # 领单中的票据保留到提交返回，避免签发其他票据时丢失其回填位置。
+            self._tickets = {key: entry for key, entry in self._tickets.items()
+                             if entry["state"] == "consuming" or entry["record"].expires_at > now}
             if len(self._tickets) >= MAX_TICKETS_COUNT:
                 raise HostAPIError("RATE_LIMITED", 429)
-            token = secrets.token_urlsafe(32)
+            record = HumanResponse(binding, identifier, interaction["thread_id"], interaction["revision"], action,
+                                   expiry, interaction, decision_payload, identity)
             self._tickets[token] = {"record": record, "state": "pending", "key": None, "result": None}
             return token
 
-    # LLM: 外层原receipt锁→短票据锁→原卡首决锁；backend必须在原CAS内核版本、scope、claim/attempt及到期。
+    # LLM: 领单后释放票据锁再进入原卡首决锁；backend须在原CAS内核版本、scope、claim/attempt及到期。
     # 未知写入后绝不重新调用backend；重启丢失票据失败关闭，原已提交receipt仍可重放。
     # 函数用途: 消费唯一人工决定并保存本宿主寿命内的提交回执。
     def consume(self, authorized, respond):
+        self.services.revalidate(authorized)
         with self._lock:
-            self.services.revalidate(authorized)
             entry = self._tickets.get(authorized.call.payload["response_ticket"])
             if entry is None:
                 raise HostAPIError("HUMAN_TICKET_INVALID", 403)
@@ -122,25 +127,38 @@ class ResponseTickets:
                 return {**entry["result"], "replayed": True}
             if self.clock() >= record.expires_at:
                 raise HostAPIError("HUMAN_TICKET_EXPIRED", 410)
+            entry.update(state="consuming", key=authorized.call.idempotency_key)
+
+        submitting = False
+        retryable = False
+        result = None
+        try:
             context = context_for(self.services, authorized)
             require_thread(context, authorized, record.thread_id)
             if record.interaction["run_id"]:
                 require_scope(context, authorized, "task", record.interaction["run_id"])
-            entry.update(state="consuming", key=authorized.call.idempotency_key)
-            try:
-                status = respond(authorized, record)
-            except HostAPIError as error:
-                # 已知写前拒绝不消耗真人决定；未知或已提交必须冻结，防止重复副作用。
-                if error.outcome == "not_started":
-                    entry.update(state="pending", key=None, result=None)
-                raise
-            except Exception:
-                raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown") from None
+            submitting = True
+            status = respond(authorized, record)
             if status not in {"decided", "submitted", "cancelled"}:
                 raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown")
             result = {"interaction_id": record.interaction_id, "status": status, "replayed": False}
-            entry.update(state="committed", result=result)
-            return result
+            return result.copy()
+        except HostAPIError as error:
+            retryable = error.outcome == "not_started"
+            raise
+        except Exception:
+            if not submitting:
+                raise
+            raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown") from None
+        finally:
+            with self._lock:
+                # 已知写前拒绝可重试，未能证明结果的提交始终冻结。
+                if result is not None:
+                    entry.update(state="committed", result=result)
+                elif retryable or not submitting:
+                    entry.update(state="pending", key=None)
+                else:
+                    entry.update(state="unknown")
 
     # LLM: 不先读取原卡，避免错误installation/owner的票据变成资源枚举器。
     # 函数用途: 在消费前验证完整绑定和精确内容版本。
@@ -161,9 +179,9 @@ class ResponseTickets:
                 raise HostAPIError('HUMAN_TICKET_INVALID', 403)
             if entry['state'] == 'pending' and self.clock() >= record.expires_at:
                 raise HostAPIError('HUMAN_TICKET_EXPIRED', 410)
-            canonical = canonical_business_approval(authorized)
-            self._check_binding(canonical, record)
-            return canonical
+        canonical = canonical_business_approval(authorized)
+        self._check_binding(canonical, record)
+        return canonical
 
     def _check_binding(self, authorized, record):
         payload = authorized.call.payload
@@ -250,6 +268,19 @@ def approval_revision(record):
     return (int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)) or 1
 
 
+def check_response_scope(services, store, authorized, ticket):
+    checked(services, authorized, "interactions.")
+    context = context_for(services, authorized)
+    # 宿主可为同一 owner 工作区重新构造 Store，原卡归属绑定规范存储根。
+    if store.storage.root != context.store.storage.root or ticket.binding != ticket_binding(authorized):
+        raise HostAPIError("TARGET_DENIED", 403)
+    require_thread(context, authorized, ticket.thread_id)
+    if ticket.interaction["kind"] == "tool_approval" or ticket.interaction["run_id"]:
+        require_scope(context, authorized, "task", ticket.interaction["run_id"])
+    if time.time() >= ticket.expires_at:
+        raise HostAPIError("HUMAN_TICKET_EXPIRED", 410)
+
+
 # LLM: 仅供原宿主backend消费HumanResponse，不接受插件JSON直接决定。
 # 函数用途: 把已签人工票据交回原审批首决锁。
 def respond_approval(services, agent, authorized, ticket):
@@ -258,14 +289,7 @@ def respond_approval(services, agent, authorized, ticket):
     # LLM: 此回调在原permission锁内执行，不重取同一锁；票据过期、撤权及原记录变化都先于写入。
     # 函数用途: 末核当前宿主授权、票据绑定和原首决内容版本。
     def guard(record):
-        checked(services, authorized, "interactions.")
-        context = context_for(services, authorized)
-        if agent.conversation_store is not context.store or ticket.binding != ticket_binding(authorized):
-            raise HostAPIError("TARGET_DENIED", 403)
-        require_thread(context, authorized, ticket.thread_id)
-        require_scope(context, authorized, "task", ticket.interaction["run_id"])
-        if time.time() >= ticket.expires_at:
-            raise HostAPIError("HUMAN_TICKET_EXPIRED", 410)
+        check_response_scope(services, agent.conversation_store, authorized, ticket)
         if approval_revision(record) != ticket.revision:
             raise HostAPIError("REVISION_CONFLICT", 409)
 
@@ -343,16 +367,9 @@ class NativeInputBackend:
         # 函数用途: 在原提交点核对owner、执行范围、票据期限及原卡完整版本。
         def guard(row):
             nonlocal entered
-            checked(self.services, authorized, "interactions.")
-            context = context_for(self.services, authorized)
-            if (ticket.binding != ticket_binding(authorized) or context.store is not self.context.inputs.store
-                    or context.owner != self.context.inputs.owner):
+            if self.context.inputs.owner != authorized.effective_owner:
                 raise HostAPIError("TARGET_DENIED", 403)
-            require_thread(context, authorized, ticket.thread_id)
-            if ticket.interaction["run_id"]:
-                require_scope(context, authorized, "task", ticket.interaction["run_id"])
-            if time.time() >= ticket.expires_at:
-                raise HostAPIError("HUMAN_TICKET_EXPIRED", 410)
+            check_response_scope(self.services, self.context.inputs.store, authorized, ticket)
             if approval_revision(row) != ticket.revision:
                 raise HostAPIError("REVISION_CONFLICT", 409)
             entered = True

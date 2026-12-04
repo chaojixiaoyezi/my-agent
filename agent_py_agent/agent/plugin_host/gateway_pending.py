@@ -34,7 +34,12 @@ from .contracts import resolve_read_context
 from .conversations import BoundCursor, digest
 from .errors import HostAPIError
 from .gateway_runtime import RUNTIME_RECORD_MAX_BYTES, runtime_rows
-from .interactions import approval_interaction, respond_approval
+from .interactions import (
+    approval_interaction,
+    approval_revision,
+    check_response_scope,
+    respond_approval,
+)
 from .schemas import PAGE_MAX_BYTES, canonical_json, strict_json, thaw
 
 _PENDING_STATUSES = {"task_credential": "pending", "model_configuration": "active", "feishu_oauth": "pending"}
@@ -557,32 +562,39 @@ def respond_interaction(services, authorized, ticket):
         raise HostAPIError("HOST_NOT_READY", 503)
     if ticket.interaction["kind"] == "tool_approval":
         return respond_approval(services, agent, authorized, ticket)
+    from ..capability.runtime_config_reload import deployment_capability_config
     from ..conversation.input_dependencies import input_dependency_owner_resources
     from ..gateway_parts.private_interaction_service import execute_plugin_input
     from ..user_space.owner_resolver import home_paths_with_owner
+    from ..user_space.task_credential_forms import CredentialFormValidationError
     resources = services.resources
     paths = resources.runtime_paths(context)
     inputs, repo = input_dependency_owner_resources(resources.store_for(context), context.identity,
         owner_home=context.owner_home.home_dir, subagent_workspace=paths["subagent_workspace"], commit=None, blocking=True)
-    from ..capability.runtime_config_reload import deployment_capability_config
-    native = SimpleNamespace(base=agent, inputs=inputs, home_paths=home_paths_with_owner(agent.home_paths, context.owner_home),
-        capability=deployment_capability_config(agent.home_paths))
+    entered = False
 
     # LLM: guard由原卡锁内调用，不能在提交前假装CAS已经通过。
     # 函数用途: 在原写门内再次核当前来源及原卡版本。
     def guard(row):
-        from .interactions import approval_revision
-        services.revalidate(authorized)
+        nonlocal entered
+        if inputs.owner != authorized.effective_owner:
+            raise HostAPIError("TARGET_DENIED", 403)
+        check_response_scope(services, inputs.store, authorized, ticket)
         if approval_revision(row) != ticket.revision:
             raise HostAPIError("REVISION_CONFLICT", 409)
+        entered = True
 
-    from ..user_space.task_credential_forms import CredentialFormValidationError
     try:
+        native = SimpleNamespace(base=agent, inputs=inputs,
+            home_paths=home_paths_with_owner(agent.home_paths, context.owner_home),
+            capability=deployment_capability_config(agent.home_paths))
         try:
-            execute_plugin_input(native, thaw(ticket.interaction["payload"]), thaw(ticket.decision_payload),
-                                 thaw(ticket.human_identity), guard)
-            return "cancelled" if ticket.decision_payload.get("decision") == "cancel" else "submitted"
+            result = execute_plugin_input(native, thaw(ticket.interaction["payload"]), thaw(ticket.decision_payload),
+                                          thaw(ticket.human_identity), guard)
         except CredentialFormValidationError:
             raise HostAPIError("INVALID_ARGUMENT", 400) from None
+        if not entered or result.get("ok") is not True:
+            raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown")
+        return "cancelled" if ticket.decision_payload.get("decision") == "cancel" else "submitted"
     finally:
         repo.close()
