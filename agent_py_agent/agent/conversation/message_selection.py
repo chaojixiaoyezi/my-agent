@@ -10,7 +10,7 @@ import os
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -95,6 +95,7 @@ class _PositionIndex:
     hasher: object = None
     generation: object = None
     persisted: tuple | None = None
+    validated: dict[str, Mapping[str, int]] = field(default_factory=dict, compare=False)
 
 
 # LLM: 必须在调用方冻结的范围内分块核对；不解析JSON，不信任仅尾锚，短读视为中途改写。
@@ -191,7 +192,7 @@ class _SelectionRow(MessageLogEntry):
 
 # LLM: 一条原行只解析一次；JSON错误与model错误分开，by_id不因别的行model错误改变旧读取合同。
 # 函数用途: 把原行转为轻量位置记录，坏行记账供各入口按原语义解释。
-def _position_line(path, raw, number, offset, errors):
+def _position_line(path, raw, number, offset, errors, light_remaining):
     address = MessageRowAddress(offset, len(raw), hashlib.sha256(raw).digest())
     try:
         text = raw.decode("utf-8")
@@ -207,24 +208,19 @@ def _position_line(path, raw, number, offset, errors):
         except Exception as exc:
             errors.append((number, jsonl_error(exc, "conversation.messages.by_id", path=path, line_number=number), True))
             return _Position(number, message_id, str(value.get("thread_id") or ""), address, None, False), 128
-        light_size = len(repr(row.metadata).encode("utf-8", "surrogatepass")) + 256 + len(message_id)
-        light = replace(row, content="") if light_size <= 4096 else None
         base_size = 256 + len(message_id.encode("utf-8", "surrogatepass")) + len(row.thread_id)
-        return _Position(number, message_id, row.thread_id, address, light, is_display_checkpoint(row)), base_size + (light_size if light is not None else 0)
+        light_limit = min(4096, light_remaining - base_size)
+        light, light_size = None, 0
+        # 轻量字段只加速选择器。大行保留原地址，避免为注定不缓存的元数据再生成完整字符串。
+        if 256 + len(message_id) <= light_limit and len(raw) - len(row.content) <= 4096:
+            estimate = len(repr(row.metadata).encode("utf-8", "surrogatepass")) + 256 + len(message_id)
+            if estimate <= light_limit:
+                light, light_size = replace(row, content=""), estimate
+        position = _Position(number, message_id, row.thread_id, address, light, is_display_checkpoint(row))
+        return position, base_size + light_size
     except UnicodeError as exc:
         errors.append((number, jsonl_error(exc, "conversation.messages.by_id", path=path, line_number=number), False))
         return None, 0
-
-
-# LLM: 轻量字段总预算固定128KiB，超预算保留完整地址并懒读字段，不截断metadata或伪造空值。
-# 函数用途: 限制消息字段驻留，防含native工具历史的metadata随文件体积增长。
-def _bounded_position(position: _Position, size: int, light_bytes: int):
-    if position.row is None:
-        return position, size, light_bytes
-    if light_bytes + size <= _LIGHT_FIELDS_MAX_BYTES:
-        return position, size, light_bytes + size
-    size = 256 + len(position.message_id.encode("utf-8", "surrogatepass")) + len(position.thread_id)
-    return replace(position, row=None), size, light_bytes
 
 
 # LLM: dev/ino绑定且完整旧前缀改变即重建；LRU锁内无I/O，文件数与行数按常驻容量推导，仍受16MiB预算约束。
@@ -244,6 +240,11 @@ def message_position_index(path: Path, through: int, interrupt_check=None, *, me
         if cached is not None and cached.through <= through:
             generation = _settled_generation(handle, cached, signature)
             if generation is not None:
+                if cached.through == through:
+                    with _POSITION_CACHE_LOCK:
+                        if _POSITION_CACHE.get(identity) is cached:
+                            _POSITION_CACHE.move_to_end(identity)
+                    return cached
                 digest = cached.hasher.copy()
             else:
                 digest = _prefix_hasher(handle, cached.through)
@@ -269,9 +270,11 @@ def message_position_index(path: Path, through: int, interrupt_check=None, *, me
                 raise _selection_source_changed("", "canonical transcript truncated during source scan")
             digest.update(raw)
             number += 1
-            position, row_size = _position_line(path, raw, number, offset, errors)
+            position, row_size = _position_line(path, raw, number, offset, errors,
+                                                _LIGHT_FIELDS_MAX_BYTES - light_bytes)
             if position is not None:
-                position, row_size, light_bytes = _bounded_position(position, row_size, light_bytes)
+                if position.row is not None:
+                    light_bytes += row_size
                 entries.append(position)
                 size += row_size
         for item in entries[reused:]:
@@ -444,21 +447,20 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
     if any(end not in positions for end in exclude_through_message_ids):
         raise OSError("legacy compact source boundary is missing from canonical history")
     covered_end = max((positions[end] for end in exclude_through_message_ids), default=-1)
-    predicate = selector_factory(MappingProxyType(positions)) if selector_factory is not None else None
+    predicate = selector_factory(positions) if selector_factory is not None else None
     if selector_factory is not None:
         _verify_selection_source(path, identity, through, index.digest, index, thread_id=thread_id)
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
-    from .transcript_coverage_proof import proven_covered_offsets
+    from .transcript_coverage_proof import pending_coverage_entries
 
-    # 提交时冻结的覆盖证明与本视图及当前行摘要链一致时，已证覆盖行本就被排除，不再逐行跑选择器与覆盖判定。
-    proven = proven_covered_offsets(exclude_message_ids, thread_id, index)
+    entries = pending_coverage_entries(exclude_message_ids, thread_id, index)
     with path.open("rb", buffering=0) as handle:
         candidates = []
-        for item in index.entries:
+        for item in entries:
             raise_if_compact_interrupted(interrupt_check)
-            if item.is_display or item.address.offset in proven:
+            if item.is_display:
                 continue
             allowed = predicate(_SelectionRow(handle, item)) if predicate is not None else True
             if type(allowed) is not bool:
@@ -522,7 +524,11 @@ def _verify_selection_source(path, identity, through, digest, index=None, *, thr
 
 # LLM: 仅无对象身份的JSON/UTF8坏行可跳过；model错误、跨thread、空ID及重复身份仍拒绝。
 # 函数用途: 构造完整非展示身份表，供范围锚点及legacy覆盖选择。
-def _validated_positions(index: _PositionIndex, thread_id: str) -> dict[str, int]:
+def _validated_positions(index: _PositionIndex, thread_id: str) -> Mapping[str, int]:
+    with _POSITION_CACHE_LOCK:
+        cached = index.validated.get(thread_id)
+    if cached is not None:
+        return cached
     if any(model_only for _, _, model_only in index.errors):
         raise DataCorruptionError("invalid canonical message row", record_family="conversation.messages",
                                   invariant="decodable_message_row", record_key=f"thread:{thread_id}")
@@ -541,7 +547,11 @@ def _validated_positions(index: _PositionIndex, thread_id: str) -> dict[str, int
                                       record_family="conversation.messages", invariant="unique_message_identity",
                                       record_key=f"thread:{thread_id}")
         positions[item.message_id] = len(positions)
-    return positions
+    result = MappingProxyType(positions)
+    if not index.errors and index.entries:
+        with _POSITION_CACHE_LOCK:
+            result = index.validated.setdefault(thread_id, result)
+    return result
 
 
 # LLM: 只观察文件身份，不拥有偏移/数据解析；读取EOF前后比较它，阻止新文件借用旧边界。

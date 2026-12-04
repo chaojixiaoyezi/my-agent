@@ -8,7 +8,9 @@ import json
 import logging
 import sqlite3
 import threading
+from bisect import bisect_left
 from collections import OrderedDict
+from itertools import chain
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
@@ -75,7 +77,7 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
 
 # LLM: 读方与写方续接共用同一完整校验：键集/模式/线程/热文件身份/边界/行数/行链一致，封印覆盖全部字段，未覆盖偏移须为
 #   边界内非display行起点且严格递增；任一不符返回None（读方回到完整选择，写方回到完整复核），绝不据坏证明省略消息。
-# 函数用途: 读取并校验热文件当前已发布的覆盖证明，返回(证明, 边界内条目, 未覆盖偏移集合)。
+# 函数用途: 读取并校验证明，返回证明、未覆盖条目、偏移集合与覆盖见证。
 def _verified_proof(root, thread_id, index):
     from ..common.nofollow_fs import read_bytes_beneath
     from .message_scan import TRANSCRIPT_MAX_SEGMENT_BYTES
@@ -115,32 +117,39 @@ def _verify_proof_bytes(raw, thread_id, index):
             or type(proof['uncovered']) is not list or any(type(item) is not int for item in proof['uncovered'])
             or proof['seal'] != _seal({key: value for key, value in proof.items() if key != 'seal'})):
         return None
-    entries = [entry for entry in index.entries if entry.address.offset < proof['through']]
+    end = bisect_left(index.entries, proof['through'], key=lambda entry: entry.address.offset)
+    entries = index.entries[:end]
     boundary = entries[-1].address.offset + entries[-1].address.length if entries else 0
     if (boundary != proof['through'] or len(entries) != proof['rows']
             or _row_chain(entries) != proof['chain_sha256']):
         return None
     uncovered = frozenset(proof['uncovered'])
-    rows = frozenset(entry.address.offset for entry in entries if not entry.is_display)
-    if proof['uncovered'] != sorted(uncovered) or not uncovered <= rows:
+    pending = []
+    witness = None
+    for entry in entries:
+        if entry.is_display:
+            continue
+        if entry.address.offset in uncovered:
+            pending.append(entry)
+        else:
+            witness = entry.message_id
+    if proof['uncovered'] != sorted(uncovered) or len(pending) != len(uncovered):
         return None
-    return proof, entries, uncovered
+    return proof, tuple(pending), uncovered, witness
 
 
-# LLM: 证明须通过完整校验，且与本次视图的checkpoint/覆盖根一致才采用；再以一个已证覆盖ID经原`in`协议复核覆盖对象
-#   （索引读错照常抛出）。读不到/坏证明一律返回空集，调用方按原路径完整选择，绝不据损坏证明省略原始消息。
-# 函数用途: 返回本次选择可直接视为已覆盖（无需选择器与覆盖判定）的热文件行偏移集合。
-def proven_covered_offsets(coverage, thread_id, index):
+# LLM: 只有校验通过且根与检查点相同的证明可以跳过覆盖前缀；用其最后一个已覆盖 ID 继续核查索引。
+# 函数用途: 按原顺序返回证明内未覆盖条目和证明后的追加行，证明不成立时保留原完整选择路径。
+def pending_coverage_entries(coverage, thread_id, index):
     root = getattr(getattr(coverage, 'index', None), 'root', None)
     checkpoint_id = getattr(coverage, 'checkpoint_id', None)
     if root is None or not checkpoint_id:
-        return frozenset()
+        return index.entries
     verified = _verified_proof(root, thread_id, index)
     if (verified is None or verified[0]['checkpoint_id'] != checkpoint_id
             or verified[0]['messages_root'] != getattr(coverage, 'reference', None)):
-        return frozenset()
-    _proof, entries, uncovered = verified
-    proven = [entry for entry in entries if not entry.is_display and entry.address.offset not in uncovered]
-    if proven and proven[-1].message_id not in coverage:
-        return frozenset()
-    return frozenset(entry.address.offset for entry in proven)
+        return index.entries
+    proof, pending, _uncovered, witness = verified
+    if witness is not None and witness not in coverage:
+        return index.entries
+    return chain(pending, index.entries[proof['rows']:])
