@@ -1,0 +1,285 @@
+"""在 Seatbelt 内驱动真实协议和调度器，记录独立验收回执。"""
+from __future__ import annotations
+
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from bench_stage12_real import (
+    CALLBACK_USER,
+    CONFIG_NAME,
+    FEISHU_OWNER,
+    emit,
+    event,
+    request,
+    wait_gateway,
+)
+from stage12_bench.evidence import report_gateway_log, report_maintenance, report_runs
+
+from agent_py_agent.agent.adapter import feishu as feishu_module
+from agent_py_agent.agent.adapter.feishu import FeishuAdapter
+from agent_py_agent.agent.adapter.manager import ChannelManager, configure_gateway_client
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.agent_core.tool_only_execution import execute_read_only_tool
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.settings import load_config
+from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+from agent_py_agent.cli.chat_parts import control_runtime as control
+
+
+def thread_for(agent, channel: str, conversation_id: str, actor: str):
+    return agent.conversation_store.threads.get_or_create({
+        'channel': channel, 'channel_conversation_id': conversation_id,
+        'channel_user_id': actor, 'canonical_user_id': actor,
+        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir),
+    })
+
+
+def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, long_jobs: int) -> list[dict]:
+    owner = Path(agent.home_paths.owner_home_dir)
+    source = Path(__file__).with_name('workload.py').read_text()
+    scan_data = owner / 'workspace/stage12-scan-data'
+    if not (scan_data / 'records.sqlite').is_file():
+        raise RuntimeError('未找到真实 Workspace LocalStore')
+    job_facts = []
+    store = ScriptStore(owner)
+    asset = 'stage12-production-monitor'
+    spec = AssetDescriptor(asset, 'script', '真实生产副本完整性监控')
+    definition = store.save_script(spec, source, timeout_seconds=900)
+    definition_ref = execution_definition_ref('script', asset, definition)
+    count = 1 if preflight else 15
+    for index in range(count):
+        name = f'stage12-{channel}-monitor-{index:02d}'
+        actor = 'local-agent' if channel == 'chat' else CALLBACK_USER
+        slot = name if channel == 'chat' else 'oc_' + name
+        thread = thread_for(agent, channel, slot, actor)
+        seconds = 120 if preflight else (660 if index < long_jobs else (120, 180, 300)[index % 3])
+        inputs = {'data_root': str(scan_data), 'owner_root': str(owner), 'name': name, 'seconds': seconds}
+        job, _ = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+            name=name, prompt='', thread_id=thread.thread_id,
+            schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': anchor, 'timezone': 'UTC'},
+            execution_target={'kind': 'script', 'asset_id': asset, 'input_ref': {'inputs': inputs},
+                              'execution_definition_ref': definition_ref},
+            delivery={'mode': 'none'},
+        ))
+        job_facts.append({'name': name, 'job_id': job['job_id'], 'seconds': seconds,
+                          'channel': channel, 'thread_id': thread.thread_id})
+    emit(lab, 'jobs_registered', owner=agent.home_paths.owner_id, jobs=job_facts, anchor=anchor,
+         period_seconds=600, preflight=preflight)
+    return job_facts
+
+
+def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, changed: threading.Condition,
+                 conversation_id: str) -> None:
+    key = 'om_stage12_' + uuid.uuid4().hex
+    started = time.monotonic()
+    state = control.ChatControlState(True, 0, '', 0., conversation_id)
+    cmd = parse_conversation_control('/status', allow_scoped_stop=True)
+    result = control.execute_chat_control(control.ChatControlExecution(cli, True, state), cmd, message_id=key)
+    tui_ms = (time.monotonic() - started) * 1000
+    emit(lab, 'tui_status', ms=tui_ms, ok=result.ok,
+         has_snapshot=result.status is not None, user_role=getattr(result.status, 'user_role', None),
+         verbose_level=getattr(result.status, 'verbose_level', None),
+         has_permission_mode=bool(getattr(result.status, 'permission_mode', '')),
+         has_im_task_status=bool(result.status and result.status.im_task_status), request_id=key)
+    started = time.monotonic()
+    status, callback = request(adapter_port, '/feishu/callback', event(key, token, conversation_id))
+    with changed:
+        delivered = changed.wait_for(lambda: key in received, timeout=15)
+        output = received.pop(key, '')
+    feishu_ms = (time.monotonic() - started) * 1000
+    lines = output.splitlines()
+    route_visible = any(line.startswith('主控路由：') for line in lines)
+    tasks_visible = any(line.startswith('独立后台任务：') for line in lines)
+    emit(lab, 'feishu_status', ms=feishu_ms, http_status=status, callback_code=callback.get('code'),
+         delivered=delivered, unknown='当前会话状态尚未发布' in output, route_visible=route_visible,
+         tasks_visible=tasks_visible, normal_user='用户身份：普通用户' in lines, request_id=key)
+    if status != 200 or not delivered or not result.ok or not result.status or not tasks_visible:
+        raise RuntimeError('状态协议验收失败，见 evidence.jsonl')
+    if max(tui_ms, feishu_ms) > 10000:
+        raise RuntimeError('状态协议验收失败，见 evidence.jsonl')
+
+
+def probe_tool(lab: Path, agent, channel: str) -> bool:
+    request_id = 'stage12-read-' + uuid.uuid4().hex
+    root = Path(agent.home_paths.owner_home_dir)
+    path = root / 'workspace/stage12-scan-data/data/scheduler/history.jsonl'
+    started = time.monotonic()
+    params = RunParams(request_id=request_id, run_id=request_id, save=True)
+    try:
+        reply, output = execute_read_only_tool(agent, params, tool_name='read_file',
+            arguments={'path': str(path), 'start_line': 1, 'end_line': 1})
+        elapsed_ms = (time.monotonic() - started) * 1000
+        ok = bool(reply.result.ok and output) and elapsed_ms <= 20000
+        emit(lab, 'foreground_tool', owner=agent.home_paths.owner_id, channel=channel,
+             path='host_tool_runtime', request_id=request_id, ok=ok, ms=elapsed_ms,
+             tool_error_code=reply.result.error_code)
+        return ok
+    except (OSError, RuntimeError, ValueError) as error:
+        emit(lab, 'foreground_tool', owner=agent.home_paths.owner_id, channel=channel,
+             path='host_tool_runtime', request_id=request_id, ok=False, error_type=type(error).__name__,
+             ms=(time.monotonic() - started) * 1000)
+        return False
+
+
+def pause_plan(agent, jobs: list[dict]) -> None:
+    for job in jobs:
+        agent.scheduler_repository.pause_job(job['job_id'], expected_version=None, reason='bench_window_elapsed')
+
+
+def run(args, gateway_port: int, callback_port: int) -> None:
+    lab = args.lab
+    home = lab / 'home'
+    owner = home / 'owners/local/main'
+    # 防止把内层参数直接传入脚本绕过隔离环境。
+    if Path(os.environ.get('HOME', '/')).resolve() != lab / 'os-home':
+        raise RuntimeError('仅允许在准备好的隔离进程入口执行')
+    try:
+        with socket.create_connection(('127.0.0.1', 1), timeout=1):
+            raise RuntimeError('隔离探测发现未授权连接成功')
+    except PermissionError:
+        emit(lab, 'egress_denied', transport='127.0.0.1:1')
+    cfg = load_config(lab / CONFIG_NAME)
+    workspace = owner
+    command = [sys.executable, '-m', 'agent_py_agent', '--config', str(lab / CONFIG_NAME),
+               'gateway', 'run', '--workspace-root', str(workspace)]
+    with (lab / 'gateway.log').open('w') as log, subprocess.Popen(
+        command, cwd=lab / 'product', stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    ) as gateway:
+        try:
+            # 等原宿主先完成部署凭据和层级初始化，再启动客户端与隔离适配器。
+            started = time.monotonic()
+            headers = {'X-Gateway-Token': cfg.gateway_auth_token}
+            wait_gateway(gateway_port, headers, gateway)
+            emit(lab, 'gateway_ready', pid=gateway.pid, ms=(time.monotonic() - started) * 1000)
+            agent = SimpleAgent(cfg, workspace, workspace_roots=[workspace], defer_mcp_connect=True)
+            if Path(agent.home_paths.owner_home_dir) != owner:
+                raise RuntimeError('Gateway 客户端 owner 与隔离副本不一致')
+            scoped_cfg = load_config(lab / CONFIG_NAME)
+            scoped_cfg.my_agent_owner_provider = 'feishu'
+            scoped_cfg.my_agent_owner_kind = 'user'
+            scoped_cfg.my_agent_owner_id = CALLBACK_USER
+            scoped_root = home / 'owners' / FEISHU_OWNER
+            scoped_agent = SimpleAgent(scoped_cfg, scoped_root, workspace_roots=[scoped_root], defer_mcp_connect=True)
+            if Path(scoped_agent.home_paths.owner_home_dir) != scoped_root:
+                raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
+            probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight, long_owner=args.long_owner)
+        finally:
+            if gateway.poll() is None:
+                gateway.terminate()
+                try:
+                    gateway.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    gateway.kill()
+                    gateway.wait()
+            emit(lab, 'gateway_exit', returncode=gateway.returncode)
+
+
+def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool, long_owner: str) -> None:
+    cfg = agent.config
+    token = secrets.token_hex(16)
+    manager = ChannelManager(cfg.gateway_port, delivery_state_dir=lab / 'feishu-delivery')
+    configure_gateway_client(manager, agent)
+    client = GatewayChatClientAgent(None, cfg, agent.root, [agent.root], agent.home_paths)
+    adapter = FeishuAdapter({
+        'my_agent_home': str(agent.home_paths.root), 'gateway_port': cfg.gateway_port,
+        'gateway_auth_token': cfg.gateway_auth_token, 'feishu_connection_mode': 'webhook',
+        'feishu_verification_token': token, 'feishu_session_lock_enabled': False,
+    }, callback_port=callback_port, workspace_root=agent.root, live_config=None)
+    got: dict[str, str] = {}
+    changed = threading.Condition()
+
+    def reply(message_id, content, *_args, **_kw) -> bool:
+        with changed:
+            got[message_id] = str(content)
+            changed.notify_all()
+        return True
+
+    adapter.reply_message = reply
+    adapter.send_message = lambda *_args, **_kw: False
+    adapter.on_message(manager.route_message)
+    manager.register_adapter(adapter)
+    original_server = feishu_module.GatewayBoundedHTTPServer
+
+    def loopback_server(address, *args, **kwargs):
+        if address != ('0.0.0.0', callback_port):
+            raise RuntimeError('飞书 webhook 监听参数与实验预留端口不一致')
+        return original_server(('127.0.0.1', callback_port), *args, **kwargs)
+
+    # 原真实服务器、回调和适配器生命周期照常运行，仅外层绑定在本机环回地址。
+    with patch.object(feishu_module, 'GatewayBoundedHTTPServer', loopback_server):
+        manager.start_all()
+    try:
+        if adapter._server is None or adapter._server.server_address[0] != '127.0.0.1':
+            raise RuntimeError('飞书 webhook 未在本机环回地址启动')
+        _, challenge = request(callback_port, '/feishu/callback', {'type': 'url_verification',
+                                'token': token, 'challenge': 'stage12-local'})
+        if challenge.get('challenge') != 'stage12-local':
+            raise RuntimeError('本机飞书 webhook 握手失败')
+        cid = 'oc_stage12_shared_status'
+        thread_for(agent, 'chat', cid, 'local-agent')
+        thread_for(scoped_agent, 'feishu', cid, CALLBACK_USER)
+        emit(lab, 'wire_config', tui_owner=agent.home_paths.owner_id,
+             feishu_owner=scoped_agent.home_paths.owner_id, conversation_id=cid,
+             feishu='loopback webhook/adapter/Gateway/durable delivery/local sink', tui='normal control client',
+             local_replay_verification_token=True, platform_login_exercised=False)
+        probe_status(lab, callback_port, token, client, got, changed, cid)
+        if rounds == 0 and not preflight:
+            return
+        anchor = time.time() + (50 if preflight else 120)
+        local_jobs = schedule(agent, lab, anchor, 'chat', preflight=preflight, long_jobs=1 + (long_owner == 'chat'))
+        feishu_jobs = schedule(scoped_agent, lab, anchor, 'feishu', preflight=preflight, long_jobs=1 + (long_owner == 'feishu'))
+        if time.time() >= anchor:
+            raise RuntimeError('注册完毕时起始周期已开始，无法判定首次准时率')
+        final_slot = anchor if preflight else anchor + (rounds - 1) * 600
+        deadline = final_slot + (230 if preflight else 660 + 120)
+        stop_new_plans = final_slot + (180 if preflight else 100)
+        tool_probe_results = []
+        status_failures = 0
+        paused = False
+        next_tool_probe = anchor + 30
+        while time.time() < deadline:
+            try:
+                probe_status(lab, callback_port, token, client, got, changed, cid)
+            except (OSError, RuntimeError) as error:
+                status_failures += 1
+                emit(lab, 'foreground_probe_error', error_type=type(error).__name__)
+            now = time.time()
+            if now >= next_tool_probe and not paused:
+                tool_probe_results += [probe_tool(lab, agent, 'chat'), probe_tool(lab, scoped_agent, 'feishu')]
+                next_tool_probe = now + 90
+            if now >= stop_new_plans and not paused:
+                pause_plan(agent, local_jobs)
+                pause_plan(scoped_agent, feishu_jobs)
+                paused = True
+                emit(lab, 'registration_paused_after_final_slot')
+            # 这里只调节前台采样频率，实际监控脚本的运行时间完全由真实工作填满。
+            time.sleep(25)
+        reports = [report_runs(lab, scoped, jobs, rounds, preflight=preflight)
+                   for scoped, jobs in ((agent, local_jobs), (scoped_agent, feishu_jobs))]
+        logs = report_gateway_log(lab)
+        maintenance = [report_maintenance(lab, scoped, anchor - 120) for scoped in (agent, scoped_agent)]
+        storage_verified = all(maintenance) and maintenance[0] == maintenance[1]
+        clean = (not any(logs.values()) and not status_failures and bool(tool_probe_results)
+                 and all(tool_probe_results) and all(not report['issue_counts'] for report in reports)
+                 and storage_verified)
+        emit(lab, 'round_window_complete', count=rounds, preflight=preflight, clean=clean,
+             status_failures=status_failures, storage_verified=storage_verified,
+             successful_tool_samples=sum(tool_probe_results),
+             tool_samples=len(tool_probe_results))
+        if not clean:
+            raise RuntimeError('真实周期验收存在缺失或失败，请检查 evidence.jsonl')
+    finally:
+        manager.stop_all()
