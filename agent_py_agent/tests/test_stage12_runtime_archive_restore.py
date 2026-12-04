@@ -14,6 +14,7 @@ from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPo
 from agent_py_agent.agent.runtime_db import runtime_archive
 from agent_py_agent.agent.runtime_db.operations import tool_operation_request_fingerprint
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.rollback_tool_results import prepare_runtime_db_rollback
 from agent_py_agent.agent.runtime_db.tool_result_blobs import (
     commit_tool_result_blob,
     externalize_tool_result,
@@ -255,3 +256,45 @@ def test_native_publisher_appended_lower_rowid_restores_with_original_offsets(tm
     result = _run(repo, segment, apply=True)
     assert result["state"] == "segment_restored" and result["missing_rows"] == 1
     assert [(rowid, key) for rowid, key, _ in _operations(repo)] == [(1, "op-1"), (2, "op-2"), (3, "op-3")]
+
+
+def test_retry_after_real_legacy_blob_converter_keeps_converted_and_restores_missing(published):
+    repo, _, segment, original_body = published
+    owner = repo.db_path.parent
+    records = [json.loads(line) for line in (owner / segment["relative_path"]).read_bytes().splitlines()]
+    source = next(record for record in records if record["payload"]["operation_id"] == "op-1")
+    _, blob = externalize_tool_result(original_body)
+    assert blob is not None
+    write_tool_result_blob(owner, blob)
+    columns = runtime_archive._COLUMNS
+    with repo.transaction() as conn:
+        conn.execute(
+            f"INSERT INTO tool_operations(rowid,{','.join(columns)}) VALUES ({','.join('?' for _ in range(len(columns) + 1))})",
+            (source["source_offset"], *(source["payload"][name] for name in columns)),
+        )
+        commit_tool_result_blob(conn, owner, "op-1", blob, shard_locked=True)
+    converted = prepare_runtime_db_rollback(owner, apply=True)
+    assert converted["state"] == "ready", converted
+    original = _operations(repo)
+    assert len(original) == 1 and original[0][1] == "op-1"
+    assert json.loads(original[0][2])["result"] == original_body
+    result = _run(repo, segment, apply=True)
+    assert result["state"] == "segment_restored" and result["missing_rows"] == 1
+    assert _operations(repo)[1] == original[0]
+
+
+@pytest.mark.parametrize("replace", [
+    lambda raw: raw.replace('"legacy":true', '"legacy":1'),
+    lambda raw: raw.replace('"legacy":true', '"legacy":false,"legacy":true'),
+])
+def test_retry_keeps_conflict_for_value_type_or_invalid_duplicate_key(published, replace):
+    repo, _, segment, _ = published
+    assert _run(repo, segment, apply=True)["state"] == "segment_restored"
+    before = _operations(repo)
+    changed = replace(before[1][2])
+    assert changed != before[1][2]
+    with repo.transaction() as conn:
+        conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id='op-1'", (changed,))
+    receipt = _run(repo, segment, apply=True)
+    assert receipt["error_code"] == "ARCHIVE_RESTORE_OPERATION_CONFLICT"
+    assert _operations(repo)[1][2] == changed

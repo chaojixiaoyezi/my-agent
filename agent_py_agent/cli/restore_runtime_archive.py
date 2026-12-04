@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..agent.common.json_io import locked_json_path
 from ..agent.common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ..agent.common.strict_json import load_strict_json
 from ..agent.contracts.optimization_contracts import StoreSchemaNewerError
 from ..agent.io import sqlite_probe
 from ..agent.io.readonly_sqlite import readonly_sqlite_connection
@@ -105,7 +106,7 @@ def _legacy_outcome(operation: dict, record: dict) -> str:
     outcome_raw = operation["outcome_json"]
     if not isinstance(outcome_raw, str) or not _immutable(operation["status"], operation["settled_at"], outcome_raw):
         raise _Refused("ARCHIVE_RESTORE_NONTERMINAL", "核对段中操作终态及结算证据。")
-    outcome = json.loads(outcome_raw)
+    outcome = load_strict_json(outcome_raw)
     if not isinstance(outcome, dict) or outcome.get("retention") == "slimmed":
         raise _Refused("ARCHIVE_RESTORE_OUTCOME_INCOMPLETE", "补齐原工具结果正文后重新审核封存段。")
     result = outcome.get("result")
@@ -124,7 +125,7 @@ def _legacy_outcome(operation: dict, record: dict) -> str:
     else:
         raise _Refused("ARCHIVE_RESTORE_BLOB_MISSING", "查找同一操作的完整补封版本并单独审核其摘要。")
     fields = ext.get("fields")
-    payload = json.loads(body_bytes)
+    payload = load_strict_json(body_bytes)
     if (ext.get("ref") != "sha256:" + hashlib.sha256(body_bytes).hexdigest()
             or type(ext.get("bytes")) is not int or len(body_bytes) != ext["bytes"]
             or not isinstance(fields, list) or not fields or any(field not in _FIELDS for field in fields)
@@ -201,6 +202,19 @@ def _verify_parents(conn, run, parent, task_run, confirmed, cap, deadline):
     confirmed.update(seen)
 
 
+def _same_outcome_json(existing: str, restored: str) -> bool:
+    if existing == restored:
+        return True
+    try:
+        left = load_strict_json(existing)
+        right = load_strict_json(restored)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    # Python 对象比较会误把 true 与 1 视为相同。只忽略 JSON 排版及键顺序。
+    options = {"sort_keys": True, "ensure_ascii": False, "separators": (",", ":"), "allow_nan": False}
+    return isinstance(left, dict) and isinstance(right, dict) and json.dumps(left, **options) == json.dumps(right, **options)
+
+
 def _candidate(conn, offset, operation, legacy_outcome, confirmed, max_rows, deadline):
     op_id, run, attempt = (operation[key] for key in ("operation_id", "agent_run_id", "attempt_id"))
     chain = conn.execute(
@@ -219,8 +233,10 @@ def _candidate(conn, offset, operation, legacy_outcome, confirmed, max_rows, dea
     ).fetchone()
     restored = {**operation, "outcome_json": legacy_outcome}
     if existing is not None:
-        if existing[0] != offset or not any(all(existing[key] == expected[key] for key in _COLUMNS)
-                                            for expected in (operation, restored)):
+        if (existing[0] != offset
+                or any(existing[key] != operation[key] for key in _COLUMNS if key != "outcome_json")
+                or not (existing["outcome_json"] == operation["outcome_json"]
+                        or _same_outcome_json(existing["outcome_json"], legacy_outcome))):
             raise _Refused("ARCHIVE_RESTORE_OPERATION_CONFLICT", "当前库的同编号操作不同，保留新写入并核对原证据。")
         return None
     # 1117 按尝试下的操作行数分配代数；仅补回已结束尝试，不修改仍可能续跑的权威链。
