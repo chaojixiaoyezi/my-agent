@@ -82,3 +82,17 @@ def test_unparseable_legacy_source_gets_an_actionable_warning(tmp_path):
     assert "CONFIG_PARSE_SCALAR" in diagnostic.message
     assert "private-raw-value" not in diagnostic.message
     assert old.is_file()
+
+
+def test_unhashable_legacy_mapping_key_does_not_prevent_startup(tmp_path):
+    workspace, home = tmp_path / "workspace", tmp_path / "home"
+    old_value = "target_scope_policy_enabled: {['legacy-private']: 0}\n"
+    old = _write_config(workspace, old_value)
+    current = _write_config(home, "target_scope_policy_enabled: true\n")
+
+    (diagnostic,) = deployment_approval_migration_diagnostics(workspace_root=workspace, home_root=home)
+    assert diagnostic.code == "APPROVAL_SWITCH_LEGACY_PARSE_ERROR"
+    assert "TypeError" in diagnostic.message and str(current) in diagnostic.message
+    assert "legacy-private" not in diagnostic.message
+    assert deployment_capability_config(SimpleNamespace(root=home)).target_scope_policy_enabled is True
+    assert old.read_text(encoding="utf-8") == old_value

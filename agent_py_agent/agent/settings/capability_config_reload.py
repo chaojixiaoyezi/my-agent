@@ -55,6 +55,12 @@ def deployment_approval_migration_diagnostics(
         raw = load_simple_yaml(legacy, diagnostics=parse_diagnostics)
     except FileNotFoundError:
         return ()
+    except TypeError as error:
+        return (notice(
+            "APPROVAL_SWITCH_LEGACY_PARSE_ERROR",
+            f"旧审批配置包含无法解析的字段（{type(error).__name__}），本次未迁移或写入配置。"
+            f"请核对旧字段及部署配置 {current} 中的审批开关。",
+        ),)
     except (OSError, UnicodeError, RuntimeError) as error:
         return (notice(
             "APPROVAL_SWITCH_LEGACY_UNREADABLE",
