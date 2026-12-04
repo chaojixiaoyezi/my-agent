@@ -26,6 +26,8 @@ DATA = (
     'workspace/runtime/services/gateway/input_receipts',
 )
 FEISHU_OWNER = f'providers/feishu/users/{CALLBACK_USER}'
+OWNERS = ('local/main', FEISHU_OWNER)
+COVERAGE_NAME = 'stage12-coverage.json'
 DEFERRED_FAMILIES = (
     'tasks', 'runs', 'compact', 'workspace_conversations', 'workspace_local_store_files',
     'second_workspace_local_store', 'data/conversations', 'data/telemetry', 'data/tool_operation_results',
@@ -69,14 +71,15 @@ def snapshot_jobs(scheduler: Path, lab: Path, owner_id: str) -> None:
     emit(lab, 'legacy_scheduler_isolated', owner=owner_id, **counts)
 
 
-def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> None:
+def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> dict:
     home = lab / 'home'
     for name in ('tmp', 'os-home'):
         (lab / name).mkdir()
-    for owner_id in ('local/main', FEISHU_OWNER):
+    snapshots = {}
+    for owner_id in OWNERS:
         owner = home / 'owners' / owner_id
         owner.mkdir(parents=True)
-        populate_owner(source, owner, lab, owner_id, deferred)
+        snapshots[owner_id] = populate_owner(source, owner, lab, owner_id, deferred)
     config = {
         'my_agent_home': str(home), 'gateway_port': gateway_port,
         'gateway_per_user_owner_scoping': True,
@@ -88,14 +91,16 @@ def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...
     }
     config_text = ''.join(f'{key}: {json.dumps(value)}\n' for key, value in config.items())
     (lab / CONFIG_NAME).write_text(config_text, encoding='utf-8')
+    return snapshots
 
 
 
-def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...]) -> None:
+def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...]) -> list[str]:
     from hashlib import sha1
 
     workspace_id = owner.name + '-' + sha1(str(owner).encode()).hexdigest()[:12]
-    local_store_dirs = list(source.glob('workspace/runtime/workspaces/*/local_store'))
+    local_store_dirs = [path for path in source.glob('workspace/runtime/workspaces/*/local_store')
+                        if (path / 'local.db').is_file()]
     largest = max(local_store_dirs, default=None, key=lambda path: (path / 'local.db').stat().st_size)
     paths = [(source / relative, owner / relative) for relative in DATA if relative not in deferred]
     for original in local_store_dirs:
@@ -142,6 +147,78 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
          scheduler_history_bytes=(owner / 'data/scheduler/history.jsonl').stat().st_size,
          workspace_local_db_bytes=(largest / 'local.db').stat().st_size if largest else 0,
          deferred_families=deferred, copied_families=copied)
+    return copied
+
+
+def source_coverage(source: Path) -> tuple[dict, set[Path]]:
+    """沿现有放大/封存清单绑定源作用域，缺清单时仍可收集诊断证据。"""
+    for base in (source, *source.parents):
+        if not base.is_relative_to(Path('/private/tmp')):
+            break
+        manifest_path = base / 'prod-scale-manifest.json'
+        if manifest_path.is_symlink():
+            return dict(verified=False, manifest=str(manifest_path), reason='source_manifest_symlink'), set()
+        if not manifest_path.is_file():
+            continue
+        scope = source.relative_to(base)
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            scale = manifest['scale']
+            if manifest['schema'] == 'prod_scale_sealed_capture.v1':
+                published = (scale == 1 and manifest['status'] == 'published'
+                             and str(scope) in manifest['owners'] and not manifest['omitted_family_paths'])
+                declared = [row['path'] for row in manifest['shards'] if row['logical_bytes'] > 0]
+            elif manifest['schema'] == 'prod_scale_fixture.v2':
+                published = (type(scale) is int and 2 <= scale <= 10 and manifest['execution_safe'] is True
+                             and manifest['overall_source_coverage'] == 'complete'
+                             and not manifest['overall_source_coverage_blockers']
+                             and not manifest['owner_coverage'][str(scope)]['missing_families']
+                             and not manifest['owner_coverage'][str(scope)]['integrity_blockers'])
+                declared = list(manifest['capture'])
+            else:
+                raise ValueError('未识别的生产来源清单版本')
+            declared = {Path(path) for path in declared}
+            if any(path.is_absolute() or '..' in path.parts for path in declared):
+                raise ValueError('生产来源清单存在越界路径')
+            selected = {path.relative_to(scope) for path in declared if path.is_relative_to(scope)}
+            return dict(verified=published and bool(selected), scale=scale, scope=str(scope),
+                        manifest=str(manifest_path)), selected
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return dict(verified=False, manifest=str(manifest_path), error_type=type(error).__name__), set()
+    return dict(verified=False, reason='source_manifest_missing'), set()
+
+
+def coverage_plan(source: Path, snapshots: dict[str, list[str]], *, preflight: bool, rounds: int,
+                  deferred: tuple[str, ...]) -> dict:
+    origin, declared = source_coverage(source)
+    required = {Path(path) for path in DATA if path != 'runtime.db-wal'}
+    local_stores = list(source.glob('workspace/runtime/workspaces/*/local_store/local.db'))
+    for database in local_stores:
+        store = database.parent.relative_to(source)
+        required.update((store / 'local.db', store / 'files', store.parent / 'conversations'))
+    seal_required = required - {Path('data/local_store'), Path('data/telemetry')}
+    unsealed = sorted(str(path) for path in seal_required
+                      if not any(entry.is_relative_to(path) or path.is_relative_to(entry) for entry in declared))
+    missing = {}
+    observed_files = {}
+    for owner in OWNERS:
+        copied = snapshots.get(owner, [])
+        cloned = {Path(path) for path in copied}
+        missing[owner] = sorted(str(path) for path in required | declared if
+                                not any(path.is_relative_to(entry) for entry in cloned)
+                                or not (source / path).exists())
+        files = set(copied) & {'conversations', 'tasks', 'runs'}
+        if 'data/scheduler' in copied:
+            files.add('scheduler_history')
+        observed_files[owner] = sorted(files)
+    eligible = (not preflight and rounds in (2, 3) and not deferred and len(local_stores) >= 2
+                and origin['verified'] and not unsealed
+                and set(snapshots) == set(OWNERS) and not any(missing.values()))
+    return dict(eligible_for_full_gate=eligible, deferred_families=deferred, source_provenance=origin,
+                source_workspace_local_store_count=len(local_stores),
+                source_owner_binding='one_source_owner_cloned_into_both_runtime_scopes',
+                missing_cloned_families=missing, unsealed_required_families=unsealed,
+                observed_workload_file_families=observed_files)
 
 
 def profile_for(lab: Path, private_home: Path, gateway: int, callback: int) -> str:
@@ -211,9 +288,10 @@ def execute(args) -> None:
     gateway_port, callback_port = reserve_ports()
     runner = freeze_harness(lab)
     deferred = tuple(sorted(set(args.defer_family)))
-    emit(lab, 'coverage_plan', deferred_families=deferred, eligible_for_full_gate=not deferred,
-         scheduler_interval_overlap_policy=args.overlap_policy)
-    prepare(lab, source, gateway_port, deferred, args.overlap_policy)
+    snapshots = prepare(lab, source, gateway_port, deferred, args.overlap_policy)
+    coverage = coverage_plan(source, snapshots, preflight=args.preflight, rounds=args.rounds, deferred=deferred)
+    (lab / COVERAGE_NAME).write_text(json.dumps(coverage), encoding='utf-8')
+    emit(lab, 'coverage_plan', **coverage, scheduler_interval_overlap_policy=args.overlap_policy)
     product = freeze_product(lab, args.product_revision)
     profile = lab / 'seatbelt.sb'
     profile.write_text(profile_for(lab, real_user_home, gateway_port, callback_port))
