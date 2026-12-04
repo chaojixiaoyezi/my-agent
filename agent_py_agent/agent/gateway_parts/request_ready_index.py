@@ -313,7 +313,10 @@ def _advance_managed_directory_stamp(
 
 
 def _requeue_without_ready_publication(source: Path, target: Path) -> None:
-    from ..common.json_io import shared_json_file_lock, write_private_json_file_atomic_no_newline_unlocked
+    from ..common.json_io import (
+        shared_json_file_lock,
+        write_private_json_file_atomic_no_newline_unlocked,
+    )
     from ..concurrency.lock_order import LockLevel
     from .io import _armed_request_deadline, _effective_request_lock_deadline
 
@@ -417,7 +420,10 @@ def _ready_order(path: Path, payload: dict, stamp: str) -> tuple[int, float, str
 
 
 def _ready_conversation_pin(path: Path, payload: dict, conversation: str) -> ReadyConversationPin | None:
-    from .request_worker import _pending_admission_attempt_id, gateway_conversation_execution_identity
+    from .request_worker import (
+        _pending_admission_attempt_id,
+        gateway_conversation_execution_identity,
+    )
 
     if not conversation:
         return None
