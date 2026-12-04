@@ -126,7 +126,8 @@ def test_dispatch_continues_prepare_and_attach_before_returning_to_first_phase(t
     monkeypatch.setattr(repo, "admit_run_dispatch", slow_admit)
     monkeypatch.setattr(store.wakes, "raise_signal", slow_raise)
     _tick(service, clock)
-    assert repo.get_active_run(run_id)["dispatch_admitted"]
+    assert repo.get_active_run(run_id)["dispatch_reserved"]
+    assert not repo.get_active_run(run_id).get("dispatch_admitted")
     assert not store.wakes.pending()
 
     _tick(service, clock)
@@ -172,12 +173,16 @@ def test_busy_logs_are_throttled_and_asset_recovery_restarts_from_phase_zero(tmp
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     effects = []
 
+    busy_calls = []
+
     def busy(**_kwargs):
+        busy_calls.append(clock[0])
         raise SchedulerStoreBusyError("busy", error_code="SCHEDULER_STORE_BUSY")
 
     monkeypatch.setattr(repo, "reserve_due_runs", busy)
     for _ in range(3):
         _tick(service, clock, lambda: effects.append("notify"))
+    assert busy_calls == [100.0]
     assert effects == ["notify"] * 3
     assert sum("reason_code=SCHEDULER_STORE_BUSY" in row.message for row in caplog.records) == 1
 
@@ -185,6 +190,7 @@ def test_busy_logs_are_throttled_and_asset_recovery_restarts_from_phase_zero(tmp
         raise SchedulerStateError("pending batch", error_code="SCHEDULER_ASSET_RECOVERY_REQUIRED")
 
     monkeypatch.setattr(repo, "reserve_due_runs", require_asset_recovery)
+    clock[0] += 1.0
     _tick(service, clock, lambda: effects.append("notify"))
     assert effects == ["notify"] * 3
     monkeypatch.setattr(repo, "recover_pending_asset_batch", lambda: effects.append("asset"))

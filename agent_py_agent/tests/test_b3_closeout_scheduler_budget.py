@@ -20,7 +20,7 @@ class _PrepareTick(runtime._BackgroundSchedulerThreadLaneMixin, runtime._Backgro
     def _enqueue_unfinished_task_resume_wakes(self, **_kwargs):
         pass
 
-    def _repair_completed_task_learning_wakes(self):
+    def _repair_completed_task_learning_wakes(self, **_kwargs):
         pass
 
 
@@ -53,7 +53,7 @@ def test_gateway_prepare_waiting_yields_before_next_phase_and_resumes_key(tmp_pa
         reserved.append(clock[0])
         return reserve_due(**kwargs)
 
-    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent: None)
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent, **_kwargs: None)
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(service, "reconcile_waiting_run", slow_waiting)
     monkeypatch.setattr(repo, "reserve_due_runs", record_due)
@@ -110,7 +110,7 @@ def test_cold_gateway_prepare_resumes_durable_history_without_canonical_scan(tmp
         )
 
     monkeypatch.setattr(scheduler_repository, "_history_membership_fallback", reject_full_scan)
-    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent: None)
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent, **_kwargs: None)
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
     cold = cold_repository()
     scheduler = _PrepareTick(SchedulerService(cold, conversation_store=store))
@@ -191,7 +191,7 @@ def test_event_reservation_keeps_second_batch_and_resumes_dispatch_after_deadlin
         clock[0] += 0.030
         return event_model_prompt(*args, **kwargs)
 
-    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent: None)
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent, **_kwargs: None)
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
     with monkeypatch.context() as slow:
         slow.setattr(event_source_repository, "event_model_prompt", slow_once)
@@ -240,7 +240,7 @@ def test_paged_death_recovery_never_requeues_started_run_or_repeats_terminal(tmp
         clock[0] += 0.030
         return "dead"
 
-    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent: None)
+    monkeypatch.setattr(process_events, "reconcile_process_completions", lambda _agent, **_kwargs: None)
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
     with monkeypatch.context() as slow:
         slow.setattr(scheduler_repository, "_process_state", slow_dead)
@@ -413,7 +413,8 @@ def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_pat
         return result
 
     assert dispatch_slice() == []
-    assert repo.get_active_run(run_id)["dispatch_admitted"]
+    assert repo.get_active_run(run_id)["dispatch_reserved"]
+    assert not repo.get_active_run(run_id).get("dispatch_admitted")
     assert not store.wakes.pending()
     assert dispatch_slice() == []
     pending, = store.wakes.pending()

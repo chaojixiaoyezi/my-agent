@@ -178,6 +178,52 @@ def settle_stale_waiting(
         return None
 
 
+def settle_deleted_waiting_without_task(service: SchedulerService, run, *, now):
+    """已删计划的等待记录需要两次无任务、无后续义务的肯定证据。"""
+    from ..conversation.task_follow_up import GRACE_BOUND_FACTS
+
+    current = float(time.time() if now is None else now)
+    run_id = str(run["run_id"])
+    if current - float(run.get("waiting_since") or 0.0) < _grace(service):
+        return None
+    if _waiting_pause_observed(current):
+        return None
+    try:
+        job = service.repository.get_job(str(run["job_id"]), include_deleted=True)
+    except SchedulerNotFoundError:
+        # 无可读墓碑的记录无法区分异常或损坏，留待原权威恢复。
+        return None
+    if job["status"] != "deleted":
+        return None
+    if _task_execution_claim_live_or_unknown(service, run, task_missing=True):
+        _absent_since.pop(run_id, None)
+        return None
+    if _throttled(_stale_checked_at, run_id, current, _STALE_CHECK_INTERVAL_SECONDS):
+        return None
+    facts = _follow_up(service, run, (), now=current)
+    absent = (facts is not None and not facts.unreadable
+              and not any(item not in GRACE_BOUND_FACTS for item in facts.present))
+    code = SCHEDULED_TASK_WAITING_WITHOUT_FOLLOW_UP if absent else ""
+    if not _absence_confirmed(run_id, code, current) or not absent:
+        return None
+    try:
+        if service.conversation_store.tasks.load(run_id) is not None:
+            return None
+    except Exception:  # noqa: BLE001 - 读取不明不能证明原任务已不存在。
+        return None
+    try:
+        return service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
+            status="cancelled", response=str(run.get("response") or ""),
+            delivery_status=str(run.get("delivery_status") or ""),
+            delivery_reason=str(run.get("delivery_reason") or ""),
+            error_code="SCHEDULED_DELETED_JOB_TASK_ABSENT",
+            error_message="已删除计划多次确认无对应任务、活跃执行者或待办回执，保留原运行历史。",
+            now=current,
+        ), expected_waiting=run, expected_deleted_job=job)
+    except (SchedulerConflictError, SchedulerNotFoundError):
+        return None
+
+
 # LLM: 单调样本只用于检测同进程暂停提示；无前样本或单调钟不可读时不推断暂停，执行者事实仍独立核验。
 #   样本更新与缺失确认重置同锁，避免并发对账在观察到暂停后仍消费旧确认时间。
 # 函数用途: 比较墙钟和单调钟增量，识别可能的系统暂停并重置缺失确认，不据此认定任何执行者已死亡。
@@ -274,27 +320,38 @@ def _claim_may_still_execute(
 
 # LLM: ClaimStore 是原始持久执行权；只检查当前 TaskLink 对应的 lane，不把同 thread 的其它 task claim 当作本 run。
 # 函数用途: 确认这个 waiting 任务有无存活或不可核验的当前执行者，读取错误一律按仍可能运行处理。
-def _task_execution_claim_live_or_unknown(service: SchedulerService, run: dict[str, object]) -> bool:
+def _task_execution_claim_live_or_unknown(
+    service: SchedulerService, run: dict[str, object], *, task_missing: bool = False,
+) -> bool:
     thread_id = str(run.get("thread_id") or "").strip()
     task_id = str(run.get("run_id") or "").strip()
-    claim_scope_id = _task_claim_scope(service, thread_id, task_id)
-    if claim_scope_id is None:
-        return True
+    if task_missing:
+        from ..conversation.run_claim import detached_task_claim_scope_id
+
+        detached_scope = detached_task_claim_scope_id(thread_id, task_id)
+        if not detached_scope:
+            return True
+        # 原任务记录明确缺失时复核两种车道，避免用缺失记录猜取消范围。
+        scopes = ("", detached_scope)
+    else:
+        claim_scope_id = _task_claim_scope(service, thread_id, task_id)
+        if claim_scope_id is None:
+            return True
+        scopes = (claim_scope_id,)
     claims = getattr(getattr(service, "conversation_store", None), "claims", None)
     loader = getattr(claims, "load_report", None)
     if not callable(loader):
         return True
-    try:
-        claim, load_error = loader(thread_id, claim_scope_id=claim_scope_id)
-    except Exception:  # noqa: BLE001 - claim 读取失败不能授权 stale 收口。
-        return True
-    if load_error is not None:
-        return True
-    if not isinstance(claim, dict):
-        return True
-    if not claim:
-        return False
-    return _claim_may_still_execute(claim, thread_id, task_id, claim_scope_id)
+    for scope in scopes:
+        try:
+            claim, load_error = loader(thread_id, claim_scope_id=scope)
+        except Exception:  # noqa: BLE001 - claim 读取失败不能授权 stale 收口。
+            return True
+        if load_error is not None or not isinstance(claim, dict):
+            return True
+        if claim and _claim_may_still_execute(claim, thread_id, task_id, scope):
+            return True
+    return False
 
 
 # LLM: TaskLink completed 只说明模型工作结束，不代表后台交付已提交；复用原 claim 和 FollowUpQuery 的 pending_wakes

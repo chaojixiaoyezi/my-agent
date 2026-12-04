@@ -163,6 +163,10 @@ class SchedulerService:
         self.follow_up = follow_up
         self.cancellation_handler = cancellation_handler
         self.cancel_retry_config_provider = cancel_retry_config_provider
+        if cancel_retry_config_provider is not None:
+            repository.interval_overlap_policy_provider = lambda: getattr(
+                cancel_retry_config_provider(), "scheduler_interval_overlap_policy", "backlog",
+            )
         self.read_bytes_provider = read_bytes_provider
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
@@ -209,6 +213,15 @@ class SchedulerService:
         run = self.repository.get_active_run(run_id)
         if run is None or str(run.get("job_id") or "") != job_id:
             return SchedulerWakeClaimResult("stale")
+        wake_id = str(getattr(signal, "wake_signal_id", "") or "").strip()
+        if not wake_id:
+            return SchedulerWakeClaimResult("stale")
+        bound_wake_id = str(run.get("wake_signal_id") or "")
+        if not bound_wake_id:
+            # 对端唤醒已经持久化，派发重试将按原去重键补齐绑定。
+            return SchedulerWakeClaimResult("busy")
+        if wake_id != bound_wake_id:
+            return SchedulerWakeClaimResult("stale")
         if not self.repository.event_run_is_current(run):
             self._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=float(time.time() if now is None else now), status='cancelled')
             return SchedulerWakeClaimResult('stale')
@@ -221,6 +234,7 @@ class SchedulerService:
             run_id,
             lease_seconds=max(1, int(lease_seconds or 1)),
             now=now,
+            wake_signal_id=wake_id,
         )
         if claimed is None:
             return SchedulerWakeClaimResult("busy")
@@ -495,6 +509,10 @@ class SchedulerService:
             link = self.conversation_store.tasks.load(selected)
         except Exception:  # noqa: BLE001 - unreadable task authority must keep the run active
             return None
+        if link is None:
+            from .active_run_closeout import settle_deleted_waiting_without_task
+
+            return settle_deleted_waiting_without_task(self, run, now=now)
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
         if run.get('cancel_requested_at'):

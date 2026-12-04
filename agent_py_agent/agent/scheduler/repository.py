@@ -1217,15 +1217,17 @@ class _SchedulerRunOperations:
     # 函数用途: 记录当前排队或等待中的定时运行所关联的唤醒信号编号。
     def attach_wake_signal(self, run_id: str, wake_signal_id: str) -> None:
         normalized_wake_id = str(wake_signal_id or "")
-        with self._mutation_scope() as (store, admission):
+        options = {"asset_lock": False} if _SCHEDULER_TICK_DEADLINE.get() is not None else {}
+        with self._mutation_scope(**options) as (store, admission):
             run = self._require_run(store, run_id)
             if run["status"] not in _ACTIVE_RUN_STATUSES:
                 return
             if str(run.get("wake_signal_id") or "") == normalized_wake_id:
                 return
             store["runs"][run_id] = {
-                **run,
+                **{key: value for key, value in run.items() if key != "dispatch_reserved"},
                 "wake_signal_id": normalized_wake_id,
+                "dispatch_admitted": True,
                 "updated_at": time.time(),
             }
             self._write_store_unlocked(store, admission)
@@ -1239,6 +1241,7 @@ class _SchedulerRunOperations:
         lease_seconds: int,
         now: float | None = None,
         expected_queued: Mapping[str, object] | None = None,
+        wake_signal_id: str | None = None,
     ) -> dict[str, object] | None:
         current = _now(now)
         history = self._dispatch_history_proof(run_id, expected_queued)
@@ -1255,6 +1258,8 @@ class _SchedulerRunOperations:
                 run, _error = self._parse_run(store["runs"].get(run_id))
                 if run is None:
                     return None
+            if wake_signal_id is not None and run.get("wake_signal_id") != wake_signal_id:
+                return None
             resolved = _resolve_expired_claim(run, current)
             if resolved is None:
                 return None
@@ -1392,13 +1397,16 @@ class _SchedulerRunOperations:
                     key for key in job["cancel_pending_run_ids"] if key != run["run_id"]
                 ]}
                 store["jobs"][job_id] = job
+            provider = self.interval_overlap_policy_provider
+            overlap_policy = provider() if provider is not None else "backlog"
             if job.get("rules") is not None:
                 from .monitor_state import finish_rule
 
-                store["jobs"][job_id] = finish_rule(job, terminal, now, store=store)
+                store["jobs"][job_id] = finish_rule(job, terminal, now, store=store,
+                                                   overlap_policy=overlap_policy)
             else:
                 matched = run_matches_definition(job, terminal)
-                updated_job = _job_after_run(job, terminal, now=now)
+                updated_job = _job_after_run(job, terminal, now=now, overlap_policy=overlap_policy)
                 store["jobs"][job_id] = _apply_failure_streak_and_followups(
                     store, updated_job, terminal, now=now, matched_definition=matched
                 )
@@ -1647,6 +1655,7 @@ class _SchedulerWaitingRunOperations:
         result: SchedulerRunFinish,
         *,
         expected_waiting: Mapping[str, object] | None = None,
+        expected_deleted_job: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         terminal_status = result.status
         if terminal_status not in _TERMINAL_RUN_STATUSES:
@@ -1660,6 +1669,10 @@ class _SchedulerWaitingRunOperations:
                 raise SchedulerConflictError("scheduler run is not waiting for task completion")
             if expected_waiting is not None and run != expected_waiting:
                 raise SchedulerConflictError("定时运行的等待状态已变化，请从当前任务与取消记录重新核对。")
+            if expected_deleted_job is not None:
+                job = self._require_job(store, str(run["job_id"]))
+                if job["status"] != "deleted" or job != expected_deleted_job:
+                    raise SchedulerConflictError("计划删除证明已变化，请重新核对原计划。")
             if bounded:
                 recorded = self._history_terminal_runs(store, run_id=run_id).get(run_id)
                 if recorded is not None:
@@ -1740,7 +1753,7 @@ class _SchedulerStoreSupport:
     def _tick_store_view(self):
         if _SCHEDULER_TICK_DEADLINE.get() is None:
             return self._store_snapshot(readonly=True, include_clock=False)
-        return self._tick_store_source().store
+        return self._tick_store_source(asset_lock=False).store
 
     def _release_tick_store_source(self):
         self._bounded_store_source = None
@@ -2974,6 +2987,7 @@ class SchedulerRepository(
         )
         self.due_index = due_index
         self.conversation_store = conversation_store
+        self.interval_overlap_policy_provider: Callable[[], str] | None = None
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
@@ -3075,7 +3089,7 @@ class SchedulerRepository(
         expected_queued: Mapping[str, object] | None = None,
     ) -> dict | _DispatchAdmission | None:
         history = self._dispatch_history_proof(run_id, expected_queued)
-        with self._mutation_scope() as (store, admission):
+        with self._mutation_scope(asset_lock=False) as (store, admission):
             if expected_queued is None:
                 run = self._require_run(store, run_id)
             else:
@@ -3088,8 +3102,12 @@ class SchedulerRepository(
                 self._write_store_unlocked(store, admission)
                 return None
             job = self._require_job(store, str(run["job_id"])) if expected_queued is not None else None
-            if not run.get("dispatch_admitted"):
-                run = {**run, "dispatch_admitted": True, "updated_at": _now(now)}
+            if not (run.get("dispatch_reserved") or run.get("wake_signal_id")):
+                run = {
+                    **{key: value for key, value in run.items() if key != "dispatch_admitted"},
+                    "dispatch_reserved": True,
+                    "updated_at": _now(now),
+                }
                 store["runs"][run_id] = run
                 self._write_store_unlocked(store, admission)
             frozen = deepcopy(run)
@@ -3099,7 +3117,9 @@ class SchedulerRepository(
 # LLM: queued带原wake或派发准入标记代表dispatched；claimed/running/waiting均未终结，不能靠时间猜完成。
 # 函数用途: 判断一条原运行是否已经占用job执行额度。
 def _run_holds_job(run):
-    return run["status"] != "queued" or bool(run.get("wake_signal_id") or run.get("dispatch_admitted"))
+    return run["status"] != "queued" or bool(
+        run.get("wake_signal_id") or run.get("dispatch_reserved") or run.get("dispatch_admitted")
+    )
 
 
 # LLM: 复合规则按(job_id, rule_id)分车道，单规则job按(job_id, "")互斥；与_job_has_active_run粒度完全一致。
@@ -4223,10 +4243,11 @@ def _job_after_run(
     run: dict[str, object],
     *,
     now: float,
+    overlap_policy: str = "backlog",
 ) -> dict[str, object]:
     if job.get("rules") is not None:
         from .monitor_state import finish_rule
-        return finish_rule(job, run, now)
+        return finish_rule(job, run, now, overlap_policy=overlap_policy)
     updated = {
         **job,
         "last_run_at": now,
@@ -4238,6 +4259,14 @@ def _job_after_run(
     if not run_matches_definition(job, run):
         return updated
     updated = apply_run_policy(updated, run, now=now)
+    schedule = updated["schedule"]
+    next_run = float(updated.get("next_run_at") or 0.0)
+    started = float(run.get("started_at") or 0.0)
+    # 只处理执行期间占住同一车道的到期周期。在原终态事务提交新时刻，重启无需另扫欠账。
+    if (overlap_policy in {"skip", "coalesce"} and updated["status"] == "active"
+            and schedule["kind"] == "every" and 0 < started <= next_run <= now):
+        next_slot = float(compute_next_run(schedule, after=now))
+        updated["next_run_at"] = next_slot if overlap_policy == "skip" else next_slot - int(schedule["every_seconds"])
     observation = run.get("precheck_observation") or {}
     if (run.get("status") == "done" and observation.get("status") == "changed"
             and run.get("precheck") == job.get("precheck")):

@@ -870,6 +870,15 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "catalog_range": True,
         },
     )
+    scheduler_interval_overlap_policy: str = field(
+        default="backlog",
+        kw_only=True,
+        metadata={
+            "choices": ("backlog", "skip", "coalesce"),
+            "deployment": True,
+            "model_read_only": True,
+        },
+    )
     background_report_settled_sample_entries: int = field(
         default=DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
         metadata={

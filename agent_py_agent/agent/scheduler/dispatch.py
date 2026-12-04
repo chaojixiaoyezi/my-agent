@@ -142,8 +142,14 @@ class SchedulerTickProgress:
                 except ToolCancelled:
                     raise
                 except (AssetLockBusy, SchedulerStoreBusyError) as exc:
-                    # 锁等待已有片预算，保留原续点，允许下一轮立即重新取锁。
-                    self._log_held(name, exc, code="SCHEDULER_STORE_BUSY", retry_seconds=0.0)
+                    reason = getattr(exc, "error_code", None)
+                    if reason == "SCHEDULER_STORE_CHANGED":
+                        # 正常并发换代只回原事务重核；它不是锁竞争。
+                        self._phase_waits.pop(name, None)
+                    else:
+                        delay = min(_PHASE_MAX_RETRY_SECONDS, max(1.0, interval * 2))
+                        self._phase_waits[name] = (time.monotonic() + delay, delay)
+                        self._log_held(name, exc, code="SCHEDULER_STORE_BUSY", retry_seconds=delay)
                 except Exception as exc:
                     delay = min(_PHASE_MAX_RETRY_SECONDS, max(1.0, interval * 2))
                     self._phase_waits[name] = (time.monotonic() + delay, delay)

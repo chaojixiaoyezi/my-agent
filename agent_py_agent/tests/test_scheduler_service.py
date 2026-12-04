@@ -555,7 +555,8 @@ def test_dispatch_interruption_keeps_singleflight_on_restart(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="wake not published"):
         service.enqueue_ready_runs(now=1000)
     run = repository.queued_runs(now=1000)[0]
-    assert run.get("dispatch_admitted") is True and not run["wake_signal_id"]
+    assert run["dispatch_reserved"] is True and not run["wake_signal_id"]
+    assert not run.get("dispatch_admitted")
     peer = _legacy_peer(repository, run)
     monkeypatch.setattr(store.wakes, "raise_signal", original)
     restarted = SchedulerRepository(repository.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")

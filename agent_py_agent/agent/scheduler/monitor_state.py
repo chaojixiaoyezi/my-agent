@@ -343,7 +343,7 @@ def record_start(job, run, now):
 
 # LLM: 旧版本运行不能改新规则定义；结果只来自已成功的工具 JSON，不从 LLM 文案猜条件。
 # 函数用途: 将真实终态和确认结果合回规则，原 history 仍保存每次完整运行。
-def finish_rule(job, run, now, *, store=None):
+def finish_rule(job, run, now, *, store=None, overlap_policy="backlog"):
     from .repository import _apply_failure_streak_and_followups, _job_after_run
 
     candidates = [rule for rule in job['rules'] if rule['id'] == run.get('rule_id')]
@@ -364,7 +364,7 @@ def finish_rule(job, run, now, *, store=None):
                 result.update(last_run_status=run['status'], last_error_code=run.get('error_code', ''))
                 return result
         return {**job, 'last_run_status': run['status'], 'last_error_code': run.get('error_code', '')}
-    updated = _job_after_run(view, run, now=now)
+    updated = _job_after_run(view, run, now=now, overlap_policy=overlap_policy)
     updated['last_run_at'] = candidates[0].get('last_run_at', 0)
     if run.get('structured_result') is not None and run['status'] == 'done':
         updated['result'] = {'value': deepcopy(run['structured_result']), 'confirmed_at': now,
