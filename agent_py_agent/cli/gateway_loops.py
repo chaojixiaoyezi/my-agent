@@ -3016,7 +3016,8 @@ class _GatewayStorageMigrationController:
 
     def _host_pack_turn(self) -> bool:
         paths = self._pack_paths
-        if not (self._pack_source_present(paths.terminal) or self._pack_source_present(paths.root / "input_receipts")):
+        if not any(self._pack_source_present(directory) for directory in
+                   (paths.terminal, paths.root / "input_receipts", paths.receipt_archive)):
             self._finish_host_turn(pending=False)
             return False
         result = self._pack_slice("gateway_terminal", paths)
@@ -3035,7 +3036,11 @@ class _GatewayStorageMigrationController:
 
     def _pack_slice(self, kind, source) -> bool | None:
         from ..agent.settings.live_switches import refresh_live_switches
-        from ..agent.user_space.storage_migration import idle_foreground_window
+        from ..agent.user_space.storage_migration import (
+            idle_foreground_window,
+            legacy_segment_owner_allows_unlink,
+            legacy_segment_unlink_guard,
+        )
 
         # 合包入口可能在单个对象内持有共享索引锁和同步写文件，因此只在安静窗口进入。
         still_idle = idle_foreground_window()
@@ -3053,6 +3058,16 @@ class _GatewayStorageMigrationController:
                 "max_ms": round(self._budget["slice_seconds"] * 1000),
                 "unlink_grace_seconds": grace_days * 86400,
             }
+            owner_root = None
+            if kind in _OWNER_LEGACY_PACK_KINDS:
+                # Compact 入口拿的是同一 owner 的 compact 子目录，工具结果入口直接拿 owner 根。
+                owner_root = source.parent if kind == "compact_evidence" else source
+                options["allow_unlink"] = legacy_segment_owner_allows_unlink(owner_root)
+
+            def unlink_guard(packed_at):
+                return legacy_segment_unlink_guard(config, owner_root, packed_at, now=time.time())
+
+            options["unlink_guard"] = unlink_guard
             if period := config.cold_segment_period:
                 options["period"] = period
             segment_max = config.cold_segment_max_bytes
@@ -3080,7 +3095,7 @@ class _GatewayStorageMigrationController:
             logging.getLogger(__name__).warning(
                 "STORAGE_LEGACY_PACK_ERRORS domain=%s error_code=%s reasons=%s", kind, code, reasons,
             )
-        packed_or_unlinked = bool(receipt.get("packed") or receipt.get("unlinked"))
+        packed_or_unlinked = any(receipt.get(key) for key in ("packed", "unlinked", "cohort_packed", "cohort_unlinked"))
         scanned = receipt.get("scanned_entries") or receipt.get("scanned") or receipt.get("visited")
         partial_scan = receipt.get("complete") is False and bool(scanned) and not (errors or failure)
         self._pass_progress |= packed_or_unlinked

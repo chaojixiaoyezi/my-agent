@@ -3,12 +3,14 @@
 import json
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import write_json_file_atomic as write_owner_json
 from agent_py_agent.agent.conversation import store_io as compact
 from agent_py_agent.agent.conversation.compact_checkpoint import _read_cold_payload
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
@@ -19,9 +21,10 @@ from agent_py_agent.agent.observability import task_call_retention as telemetry
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.settings.config import load_config
-from agent_py_agent.agent.settings.live_switches import live_config_write_scope
+from agent_py_agent.agent.settings.live_switches import live_config_write_scope, refresh_live_switches
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.agent.user_space.storage_migration import legacy_segment_unlink_guard
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayRunContext
 from agent_py_agent.tests.test_stage12_compact_evidence_packing import _raw, _ref
@@ -31,6 +34,48 @@ from agent_py_agent.tests.test_stage12_tool_result_packing import body, legacy_p
 
 _DAY = 86400
 _RECORDS = 1024
+
+
+@pytest.mark.parametrize("publish_hold", [False, True], ids=["deployed-grace", "owner-hold"])
+def test_legacy_unlink_guard_rechecks_policy_already_published(tmp_path, publish_hold):
+    base = ensure_my_agent_home(tmp_path / "home")
+    scoped = ensure_owner_home(base.root, OwnerIdentity.provider_user("feishu", "ou-stage12-policy"))
+    config_path = tmp_path / "agent.yaml"
+    config_path.write_text("legacy_segment_unlink_grace_days: 7\n", encoding="utf-8")
+    config = load_config(config_path)
+    refresh_live_switches(config)
+    now = time.time()
+
+    checked = Event()
+    continue_unlink = Event()
+
+    def unlink_when_authorized():
+        for home in (base.owner_home_dir, scoped.home_dir):
+            with legacy_segment_unlink_guard(config, home, now - 8 * _DAY, now=now) as allowed:
+                assert allowed
+        checked.set()
+        assert continue_unlink.wait(5)
+        allowed_after = []
+        for home in (base.owner_home_dir, scoped.home_dir):
+            with legacy_segment_unlink_guard(config, home, now - 8 * _DAY, now=now) as allowed:
+                allowed_after.append(allowed)
+        return allowed_after
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(unlink_when_authorized)
+        try:
+            assert checked.wait(5)
+            if publish_hold:
+                policy = json.loads(scoped.retention_json.read_bytes())
+                write_owner_json(scoped.retention_json, {**policy, "legal_hold": True})
+            else:
+                with live_config_write_scope((config_path,)):
+                    config_path.write_text("legacy_segment_unlink_grace_days: 30\n", encoding="utf-8")
+                # 受理者尚未应用，发布者已经完成新快照。
+                assert config.legacy_segment_unlink_grace_days == 7
+        finally:
+            continue_unlink.set()
+        assert pending.result(timeout=5) == [publish_hold, False]
 
 
 def _legacy_owner_files(owner, channel, start):
@@ -134,7 +179,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
             legal_hold=owner_hold,
             legal_hold_task_ids=["legacy-0000"],
         )
-        write_json_file_atomic(path, policy)
+        write_owner_json(path, policy)
 
     set_policy(base.owner_retention_json)
     set_policy(scoped.retention_json)
@@ -164,7 +209,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     now = start
     monotonic = time.monotonic
     monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(
-        **{**vars(time), "monotonic": lambda: monotonic() + offset}
+        **{**vars(time), "monotonic": lambda: monotonic() + offset, "time": lambda: now}
     ))
     migration = gateway_loops._GatewayStorageMigrationController(context)
     # 启动静默窗走真实判断，留存控制器本身使用真实单调时钟及跨模块的绝对截止时间。
@@ -182,6 +227,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     active_owner = None
     task_packed = Counter()
     task_unlinked = Counter()
+    receipt_errors = []
     dispatch = gateway_loops._compact_legacy_slice
     maintain = telemetry.maintain_task_call_telemetry_lane
     compact_tasks = telemetry._compact_legacy_slice
@@ -189,9 +235,9 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     def observe_dispatch(kind, source, options, *, still_idle):
         receipt = dispatch(kind, source, {**options, "now": now}, still_idle=still_idle)
         if receipt is not None:
-            assert not receipt.get("errors") and not receipt.get("error"), (kind, source, receipt)
-            assert kind in {"compact_evidence", "tool_result_blobs", "gateway_terminal"}
             key = kind, (source.root if kind == "gateway_terminal" else source)
+            if receipt.get("errors") or receipt.get("error"):
+                receipt_errors.append((*key, receipt))
             observation = (*key, options["unlink_grace_seconds"], now)
             migration_calls[observation] += 1
             migration_completed[observation] += receipt["complete"]
@@ -203,8 +249,9 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         nonlocal active_owner
         if request.cursor.get("phase") != "legacy_pack":
             return maintain(request)
-        assert request.kind == "task_call_telemetry" and not request.legal_hold
         active_owner = request.home.owner_home_dir
+        if request.kind != "task_call_telemetry" or request.legal_hold:
+            receipt_errors.append((request.kind, active_owner, "owner 留存授权不匹配", request.legal_hold))
         try:
             receipt = maintain(request)
             observation = active_owner, now
@@ -215,9 +262,11 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
             active_owner = None
 
     def observe_task_pack(owner, **kwargs):
-        assert owner == active_owner, "W3 仅能从 owner 留存通道进入"
+        if owner != active_owner:
+            receipt_errors.append(("W3 只能从对应 owner 的留存通道进入", owner, active_owner))
         receipt = compact_tasks(owner, **kwargs)
-        assert not receipt["errors"], (owner, receipt)
+        if receipt["errors"]:
+            receipt_errors.append(("task_call_telemetry", owner, receipt))
         owner_graces[owner, kwargs["unlink_grace_seconds"], now] += 1
         task_packed[owner] += receipt["packed"]
         task_unlinked[owner] += receipt["unlinked"]
@@ -244,6 +293,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         for _ in range(8_000):
             if advance_retention:
                 report = retention.tick(now=now)
+                assert not receipt_errors, receipt_errors
                 assert not report["failed"] and not report["refused"], report
             if advance_migration:
                 # 推进迁移车道的周期时钟。留存拍仍使用宿主截止时间。
@@ -253,6 +303,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
                     migration.tick()
                 finally:
                     offset = 0.0
+                assert not receipt_errors, receipt_errors
             if predicate():
                 return
         pytest.fail(
@@ -285,7 +336,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     print(f"第 8 天按实时 30 天配置完成复扫：双渠道保留 {len(originals)} 个原件")
 
-    # owner 保全应阻止飞书 W3 删除。解除后，仅两边的逐任务保全仍阻止回收。
+    # 整个 owner 的保全覆盖飞书 W1/W2/W3。解除后只剩两边的逐任务保全。
     set_policy(scoped.retention_json, owner_hold=True)
     publish_config(0)
     now += 2
@@ -296,15 +347,22 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     assert owner_graces[base.owner_home_dir, 0, now], owner_graces
     assert task_unlinked[scoped.home_dir] == 0
     assert json.loads((scoped.data_dir / "maintenance.json").read_bytes())["apply_outcome"] == "legal_hold"
-    periodic_until(lambda: migration_unlinked == expected, advance_retention=False)
+    scoped_sources = {("compact_evidence", scoped.home_dir / "compact"), ("tool_result_blobs", scoped.home_dir)}
+    expected_unheld = {key: value for key, value in expected.items() if key not in scoped_sources}
+    periodic_until(
+        lambda: migration_unlinked == expected_unheld
+        and all(migration_completed[kind, source, 0, now] for kind, source in scoped_sources),
+        advance_retention=False,
+    )
     assert all(path.read_bytes() == raw for path, raw in originals.items()
-               if path.is_relative_to(scoped.home_dir / "data/telemetry/task_calls"))
+               if path.is_relative_to(scoped.home_dir))
     set_policy(scoped.retention_json)
     now += 2
     periodic_until(
         lambda: task_unlinked[scoped.home_dir] == 2 * (_RECORDS - 1),
         advance_migration=False,
     )
+    periodic_until(lambda: migration_unlinked == expected, advance_retention=False)
     assert config.legacy_segment_unlink_grace_days == 0
     protected = {owner / "data/telemetry/task_calls" / name for owner, *_ in owners
                  for name in ("legacy-0000.json", "legacy-0000.rounds.jsonl")}

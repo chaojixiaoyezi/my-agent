@@ -4,13 +4,14 @@ from __future__ import annotations
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.json_io import shared_json_file_lock
 from .capability_config import CapabilityConfig
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .config_field_metadata import metadata_keys
@@ -550,6 +551,47 @@ def read_refreshed_live_config(config, keys: tuple[str, ...] = ()) -> RefreshedL
         changed = set()
         _apply_binding(config, binding, snapshot, {}, force=True, changed=changed)
         return RefreshedLiveConfig(bool(changed), {key: getattr(config, key) for key in keys})
+
+
+@contextmanager
+def guard_published_live_value(config, key: str, *, default=None):
+    """短写操作持有发布屏障。写者繁忙、来源变化或配置未知时返回 None。"""
+    raw_path = getattr(config, "config_path", "")
+    if not raw_path:
+        yield getattr(config, key, default)
+        return
+    binding = getattr(config, "_live_switch_binding", None)
+    if not isinstance(binding, _ConfigBinding) or binding.config() is not config or binding.raw_path != raw_path:
+        yield None
+        return
+    source = binding.source
+    with ExitStack() as locks:
+        value = None
+        try:
+            locks.enter_context(shared_json_file_lock(source.path, blocking=False))
+        except OSError:
+            pass
+        else:
+            # 文件锁 → 来源发布锁 → 进程配置锁，与原写入口同序，争用时让出本条。
+            if source.refresh_lock.acquire(blocking=False):
+                locks.callback(source.refresh_lock.release)
+                snapshot = source.snapshot
+                stamp, _, _ = _stat_stamp(source.path)
+                if (stamp is not None and stamp == snapshot.version[0][1]
+                        and _binding_failure(config, snapshot) is None
+                        and not any(item.severity == "error" for item in snapshot.fresh.config_parse_diagnostics)
+                        and _LOCK.acquire(blocking=False)):
+                    try:
+                        if config._live_switch_binding is binding and config.config_path == raw_path:
+                            current = getattr(config, key, default)
+                            # 发布与应用是两步。按原三方基线读取当前快照，保留显式作用域覆盖。
+                            value = (getattr(snapshot.fresh, key, default)
+                                     if config.config_sources.get(key, {}) in snapshot.file_sources
+                                     and _same_live_value(current, binding.applied.get(key, _MISSING))
+                                     else current)
+                    finally:
+                        _LOCK.release()
+        yield value
 
 
 # LLM: 纯读、无锁、无 IO；与 _apply_snapshot 判定一致：守卫对象与代次、来源元数据身份都未变，且开关已安定，

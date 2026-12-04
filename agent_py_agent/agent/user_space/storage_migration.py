@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import stat
@@ -21,7 +22,9 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
+    open_private_lock_beneath_tightened,
     open_readonly_file_beneath,
+    read_bytes_beneath,
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
@@ -59,6 +62,8 @@ STORE_SNAPSHOT_BINDING = "scheduler.history_archive:store_preimage_record"
 STORE_SNAPSHOT_SOURCES = (("data", "scheduler", "store.json"), ("data", "scheduler", "store.preimage.json"))
 # owner 留存策略相对 owner 根的位置（即 home_layout_v2 的 owner_retention_json）；冷运行段退役只读其 audit_days 与 legal hold。
 RETENTION_POLICY_PARTS = ("retention.json",)
+# 旧原件回收临界区只读有界的 owner 策略正文，防止异常大文件占住删除权限锁。
+_LEGACY_SEGMENT_RETENTION_POLICY_MAX_BYTES = 1024 * 1024
 # 冷段退役只针对运行域在 data/runtime/archive/<YYYY-MM>/ 下的封存段（user Decision 1）；其他域、其他目录一律不动。
 RETIRE_ARCHIVE_PARTS = ("data", "runtime", "archive")
 # 域源文件相对 owner 根的位置，只用于判断前台是否在两片之间写入（廉价 stat，不读内容）。
@@ -256,6 +261,55 @@ def idle_foreground_window() -> Callable[[], bool] | None:
             return _FOREGROUND["active"] == 0 and _FOREGROUND["arrivals"] == arrivals
 
     return still_idle
+
+
+def legacy_segment_owner_allows_unlink(owner_root: Path) -> bool:
+    """只接受同一规范 owner 已落盘、可读取的留存授权。"""
+    from ..memory_store.retention_models import MemoryRetentionPolicy
+
+    try:
+        body = read_bytes_beneath(owner_root, RETENTION_POLICY_PARTS,
+                                  max_bytes=_LEGACY_SEGMENT_RETENTION_POLICY_MAX_BYTES)
+        policy = MemoryRetentionPolicy.from_payload(json.loads(body)) if body is not None else None
+    except (OSError, TypeError, ValueError):
+        return False
+    return policy is not None and policy.maintenance_enabled and not policy.legal_hold
+
+
+@contextmanager
+def legacy_segment_unlink_guard(config, owner_root: Path | None, packed_at: float, *,
+                                now: float | None = None) -> Iterator[bool]:
+    """将已核实的段时间与当前删除授权复核到实际改名及删除提交。"""
+    from ..settings.defaults import DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS
+    from ..settings.live_switches import guard_published_live_value
+
+    with ExitStack() as locks:
+        if owner_root is not None:
+            policy_path = owner_root.joinpath(*RETENTION_POLICY_PARTS)
+            try:
+                locks.enter_context(locked_json_path(
+                    policy_path, blocking=False,
+                    birth_commit=lambda _open: open_private_lock_beneath_tightened(
+                        owner_root, (policy_path.name + ".lock",),
+                    ),
+                ))
+            except OSError:
+                yield False
+                return
+            if not legacy_segment_owner_allows_unlink(owner_root):
+                yield False
+                return
+        if config is None:
+            # 无部署绑定的扫尾调用沿已持有的段索引宽限期，仍须核验 owner 授权。
+            yield True
+            return
+        days = locks.enter_context(guard_published_live_value(
+            config, "legacy_segment_unlink_grace_days", default=DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS,
+        ))
+        current = time.time() if now is None else now
+        yield (type(days) is int and days >= 0 and math.isfinite(packed_at)
+               and packed_at <= current - days * _seal_day_seconds())
+
 
 # 函数用途: 取某域源文件的廉价签名（大小与修改时间），不存在的文件记为空。
 def _source_signature(owner_root: Path, domain: str) -> tuple:
