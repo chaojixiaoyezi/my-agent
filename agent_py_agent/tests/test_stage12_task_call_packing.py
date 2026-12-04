@@ -489,3 +489,70 @@ def test_preupgrade_cursor_resumes_after_unlink_with_old_watermark(tmp_path, own
     assert resumed["rows"] == [dict(round_id="2")] and resumed["scan_cursor"]
     last = ins.get_task_call_page("cursor", limit=10, cursor=resumed["next_cursor"])
     assert last["rows"] == [dict(round_id="3")] and last["next_cursor"] is None
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+@pytest.mark.parametrize("restriction", ["pack_only", "thirty_days", "task_hold"])
+def test_new_policy_revokes_inflight_delete_before_unlink(tmp_path, monkeypatch, owner_id, restriction):
+    import threading
+
+    home = tmp_path / "owners" / owner_id
+    legacy = home / "data/telemetry/task_calls"
+    legacy.mkdir(parents=True)
+    for task in ("a-protected", "b-free"):
+        old_task(legacy, owner_id, task, 1)
+    original = {p.name: p.read_bytes() for p in legacy.iterdir()}
+    now = START + WEEK
+
+    def finish(*, grace=WEEK, allowed=True, held=(), clock=now):
+        removed = packed = 0
+        for _ in range(500):
+            receipt = compact_legacy_task_calls_slice(
+                home, now=clock, unlink_grace_seconds=grace, allow_unlink=allowed, legal_hold_task_ids=held
+            )
+            removed += receipt['unlinked']
+            packed += receipt['packed']
+            if receipt['complete']:
+                return packed, removed
+        pytest.fail('迁移没有走完')
+
+    assert finish(clock=START, grace=0, allowed=False) == (4, 0)
+    assert all((legacy / name).read_bytes() == raw for name, raw in original.items())
+
+    # 使旧 7 天调用停在已选中可删原件、真正 unlink 之前，新策略在另一条调用内生效。
+    entered = threading.Event()
+    release = threading.Event()
+    prior = pack._remove_covered
+
+    def pause(owner, db, receipt, at, unlink):
+        if receipt['name'] == 'a-protected.json' and not entered.is_set():
+            assert threading.current_thread().name.startswith('managed-delete')
+            entered.set()
+            assert release.wait(10)
+        return prior(owner, db, receipt, at, unlink)
+
+    monkeypatch.setattr(pack, '_remove_covered', pause)
+    grace = 30 * 86400 if restriction == 'thirty_days' else WEEK
+    allowed = restriction != 'pack_only'
+    held = ('a-protected',) if restriction == 'task_hold' else ()
+    with ThreadPoolExecutor(1, thread_name_prefix='managed-delete') as calls:
+        old = calls.submit(compact_legacy_task_calls_slice, home, max_ms=5000, now=now)
+        try:
+            assert entered.wait(5)
+            compact_legacy_task_calls_slice(
+                home,
+                max_entries=0,
+                now=now,
+                unlink_grace_seconds=grace,
+                allow_unlink=allowed,
+                legal_hold_task_ids=held,
+            )
+        finally:
+            release.set()
+        assert old.result(timeout=5)['unlinked'] == 0
+    assert all((legacy / name).read_bytes() == raw for name, raw in original.items())
+    expected = 2 if restriction == 'task_hold' else 0
+    assert finish(grace=grace, allowed=allowed, held=held) == (0, expected)
+    remaining = {p.name for p in legacy.iterdir()}
+    assert remaining == ({k for k in original if k.startswith('a-protected.')} if expected else set(original))
+    assert finish(grace=0) == (0, len(remaining))

@@ -12,6 +12,8 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from functools import partial
@@ -135,6 +137,8 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         result.update(complete=True, deferred_reason='maintenance_disabled')
         return result
     if request.legal_hold or policy.legal_hold:
+        _slice_workers.permission(Path(request.home.owner_home_dir).absolute(), 'day', SEGMENT_BYTES, GRACE_SECONDS,
+                                  request.now, False, policy.legal_hold_task_ids)
         result.update(complete=True, deferred_reason='legal_hold')
         return result
     owner = Path(request.home.owner_home_dir)
@@ -153,11 +157,13 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         return _retire_segment(request, owner, policy, result)
     if phase == 'legacy_pack':
         remain = request.budget.remaining_ms()
-        packed = request.run_write(lambda: _compact_legacy_slice(owner,
-            max_entries=min(request.budget.max_items or 128,128), max_ms=min(75,int(remain) if math.isfinite(remain) else 75),
-            period=getattr(request.config,'cold_segment_period','day'),
-            max_bytes=getattr(request.config,'cold_segment_max_bytes',SEGMENT_BYTES),
-            unlink_grace_seconds=getattr(request.config,'unlink_grace_seconds',GRACE_SECONDS),now=request.now))
+        period=getattr(request.config,'cold_segment_period','day')
+        size=getattr(request.config,'cold_segment_max_bytes',SEGMENT_BYTES)
+        grace=getattr(request.config,'unlink_grace_seconds',GRACE_SECONDS)
+        _,unlink=_slice_workers.permission(owner.absolute(),period,size,grace,request.now,True,policy.legal_hold_task_ids)
+        packed=request.run_write(lambda: _compact_legacy_slice(owner,
+            max_entries=min(request.budget.max_items or 128,128),max_ms=min(75,int(remain) if math.isfinite(remain) else 75),
+            period=period,max_bytes=size,unlink_grace_seconds=grace,now=request.now,unlink=unlink))
         result.update(items=packed['scanned'], deleted_items=packed['unlinked'], protected=packed['skipped'])
         if packed['complete']:
             cursor.update(complete=True)
@@ -1384,7 +1390,7 @@ def _lock_legacy_file(fd, *, exclusive):
     fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
 
 
-def _remove_covered(owner, db, receipt):
+def _remove_covered(owner, db, receipt, now, unlink):
     from .telemetry_ledger import _encode
 
     name = receipt['name']
@@ -1407,7 +1413,8 @@ def _remove_covered(owner, db, receipt):
         try:
             if _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != stamp:
                 return 'changed'
-            os.unlink(name, dir_fd=directory)
+            if not unlink(receipt, now, directory):
+                return 'retained'
             os.fsync(directory)
         finally:
             os.close(directory)
@@ -1417,11 +1424,15 @@ def _remove_covered(owner, db, receipt):
         os.close(fd)
 
 
-def _advance_legacy(owner, db, now, grace, period, max_bytes):
+def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
     result = _slice_receipt()
     saved = db.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()
     state = json.loads(saved[0]) if saved else {}
     if state.get('phase') == 'unlink':
+        # 后台线程只封段。删原件必须交还仍在执行的当次调用及其写门。
+        if unlink is None:
+            result['needs_unlink'] = True
+            return result
         receipt = db.execute(
             'SELECT * FROM legacy WHERE name>? AND packed_at<=? ORDER BY name LIMIT 1',
             (state.get('after', ''), now - grace),
@@ -1431,13 +1442,18 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes):
             result['complete'] = True
             return result
         name = receipt['name']
+        version = [name, receipt['stamp']]
+        if state.get('verify_file') != version:
+            state.pop('verify_pos', None)
+        state['verify_file'] = version
         outcome = None
         try:
-            outcome = _purge_legacy(owner, db, receipt, state)
+            outcome = _purge_legacy(owner, db, receipt, state, now, unlink) if unlink(receipt, now) else 'retained'
             result[outcome] += 1
         except (ValueError, OSError, KeyError, TypeError) as exc:
             _record_error(result, name, exc)
         if outcome != 'partial':
+            state.pop('verify_file', None)
             state.pop('verify_pos', None)
             state['after'] = name
     else:
@@ -1500,6 +1516,7 @@ def _compact_legacy_slice(
     unlink_grace_seconds=GRACE_SECONDS,
     now=None,
     deadline=None,
+    unlink=None,
 ):
     """每笔事务只处理一个原件或字节片段，事务提交后才上报进度。"""
     _slice_options(now, unlink_grace_seconds, period, max_bytes, max_entries, max_ms)
@@ -1528,7 +1545,9 @@ def _compact_legacy_slice(
             ):
                 with _pack_db(owner, write=True, timeout=max(0, deadline - time.monotonic())) as db:
                     check_deadline()
-                    entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes)
+                    entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes, unlink)
+            if entry.get('needs_unlink'):
+                return entry
             _merge_slice(result, entry)
             if result['complete']:
                 break
@@ -1558,11 +1577,56 @@ def _slice_receipt():
 
 # 刷盘与 SQLite 的 COMMIT 不能中断。独立后台入口只交给线程一个已准入的原件，
 # 到时返回 pending；下一拍收取已提交回执。管理通道的同步授权回调始终在原线程执行。
+class _UnlinkGate:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.options = None
+
+    def bind(self, options):
+        # 每次变化都换代。旧调用即使在选中文件后被挂起，也不能在策略往返后重新取得删除权。
+        with self.lock:
+            if self.options != options:
+                self.options = options
+            issued = self.options
+
+        def checked_unlink(receipt, now, directory=None):
+            _, _, grace, _, allowed, held = issued
+            task_id, _ = _name_kind(receipt['name'])
+            with self.lock:
+                if (
+                    self.options is not issued
+                    or not allowed
+                    or task_id in held
+                    or now - receipt['packed_at'] < grace
+                ):
+                    return False
+                if directory is not None:
+                    os.unlink(receipt['name'], dir_fd=directory)
+                return True
+
+        return checked_unlink
+
+
 class _SliceWorkers:
     def __init__(self):
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='task-call-pack')
         self.pending = {}
+        self.gates = weakref.WeakValueDictionary()
+
+    def permission(self, owner, period, max_bytes, grace, now, allowed, held):
+        if type(allowed) is not bool:
+            raise ValueError('TASK_PACK_INVALID_UNLINK_POLICY')
+        held = frozenset((held,) if isinstance(held, str) else held)
+        if any(not isinstance(task_id, str) for task_id in held):
+            raise ValueError('TASK_PACK_INVALID_HOLD_TASK_ID')
+        options = (period, max_bytes, grace, now, allowed, held)
+        with self.lock:
+            gate = self.gates.get(owner)
+            if gate is None:
+                gate = _UnlinkGate()
+                self.gates[owner] = gate
+            return options, gate.bind(options)
 
     def acquire(self, owner, options, operation):
         with self.lock:
@@ -1606,12 +1670,16 @@ def compact_legacy_task_calls_slice(
     max_bytes: int = 50 * 1024 * 1024,
     unlink_grace_seconds: float = 7 * 86400,
     now: float | None = None,
+    allow_unlink: bool = True,
+    legal_hold_task_ids: Collection[str] = (),
 ) -> dict:
     """有界推进普通后台迁移；只报告已耐久提交的计数。pending 表示上拍的单项 I/O 尚在途。"""
     _slice_options(now, unlink_grace_seconds, period, max_bytes, max_entries, max_ms)
     result = _slice_receipt()
     owner = Path(owner_home).absolute()
-    options = period, max_bytes, unlink_grace_seconds, now
+    options, unlink = _slice_workers.permission(
+        owner, period, max_bytes, unlink_grace_seconds, now, allow_unlink, legal_hold_task_ids
+    )
     deadline = time.monotonic() + max_ms / 1000
     # 共享磁盘繁忙时，I/O 完成与线程重新获调度可能相隔数十毫秒。
     # 调用线程提早返回，已准入的单项仍使用原始截止时间。
@@ -1643,6 +1711,21 @@ def compact_legacy_task_calls_slice(
             raise
         if not _slice_workers.consume(owner, item):
             continue
+        if entry.get('needs_unlink'):
+            # 删除与原件复核在调用线程内完成，不把旧授权交给线程池或留到返回之后。
+            entry = _compact_legacy_slice(
+                owner,
+                max_entries=max_entries - result['scanned'],
+                max_ms=max_ms,
+                period=period,
+                max_bytes=max_bytes,
+                unlink_grace_seconds=unlink_grace_seconds,
+                now=now,
+                deadline=deadline,
+                unlink=unlink,
+            )
+            _merge_slice(result, entry)
+            break
         _merge_slice(result, entry)
         result['complete'] = result['complete'] and issued == options
         if result['complete'] or not entry['scanned']:
@@ -2155,7 +2238,7 @@ def _segment_stamp(owner, segment):
         os.close(fd)
 
 
-def _purge_legacy(owner, db, receipt, state):
+def _purge_legacy(owner, db, receipt, state, now, unlink):
     from .telemetry_ledger import _encode
 
     name = receipt['name']
@@ -2163,7 +2246,7 @@ def _purge_legacy(owner, db, receipt, state):
     if db.execute("SELECT 1 FROM task_calls WHERE task_id=? AND status='running'", (task_id,)).fetchone():
         return 'retained'
     if receipt['length']:
-        return _remove_covered(owner, db, receipt)
+        return _remove_covered(owner, db, receipt, now, unlink)
     pos = state.get('verify_pos', 0)
     if pos == 0:
         db.execute('DELETE FROM verified WHERE name=?', (name,))
@@ -2206,7 +2289,8 @@ def _purge_legacy(owner, db, receipt, state):
         try:
             if _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != stamp:
                 return 'changed'
-            os.unlink(name, dir_fd=directory)
+            if not unlink(receipt, now, directory):
+                return 'retained'
             os.fsync(directory)
         finally:
             os.close(directory)
