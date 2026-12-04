@@ -1,726 +1,629 @@
 """工具目录、调用协议、审批声明和工具结果。"""
 
 from ..recovery import RecoveryAction
-from .models import ErrorContract
+from .models import ErrorContract, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
-    *(ErrorContract(
-        code=code, category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
+    *(error_entry(
+        code, "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
     )
       for code in (
         "TOOL_REFERENCE_READ_FAILED",
     )),
-    ErrorContract(
-        code="TOOL_EXECUTION_DENIED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint="原Broker调用被可信执行器拒绝；核对准确授权与审批回执，不原样重试、不借其他工具或身份绕过。",
+    error_entry(
+        "TOOL_EXECUTION_DENIED", "permission",
+        RecoveryAction.REQUEST_PERMISSION,
+        "原Broker调用被可信执行器拒绝；核对准确授权与审批回执，不原样重试、不借其他工具或身份绕过。",
     ),
-    ErrorContract(
-        code="TOOL_EXECUTION_TIMEOUT", category="tool", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原Broker调用超时，副作用是否完成尚不能由此确定；核对原调用及退出/提交回执，确认前不自动重放或另起替身调用。",
+    error_entry(
+        "TOOL_EXECUTION_TIMEOUT", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "原Broker调用超时，副作用是否完成尚不能由此确定；核对原调用及退出/提交回执，确认前不自动重放或另起替身调用。",
     ),
-    ErrorContract(
-        code="TOOL_EXECUTION_ERROR", category="tool", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="原Broker执行器抛出异常，可能已有局部副作用；保留原调用并核实实际结果，不把异常当未执行或自动重放。",
+    error_entry(
+        "TOOL_EXECUTION_ERROR", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "原Broker执行器抛出异常，可能已有局部副作用；保留原调用并核实实际结果，不把异常当未执行或自动重放。",
     ),
-    ErrorContract(
-        code="TOOL_EXECUTION_INCOMPLETE", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原执行已暂停等待修复或恢复；读取原运行和断点，沿准确恢复入口处理，不把传输成功当业务完成或从头重跑。",
+    error_entry(
+        "TOOL_EXECUTION_INCOMPLETE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原执行已暂停等待修复或恢复；读取原运行和断点，沿准确恢复入口处理，不把传输成功当业务完成或从头重跑。",
     ),
-    ErrorContract(
-        code="TOOL_DISABLED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前 owner 工具策略禁用了该工具，不绕过禁用状态。",
+    error_entry(
+        "TOOL_DISABLED", "permission",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前 owner 工具策略禁用了该工具，不绕过禁用状态。",
     ),
-    ErrorContract(
-        code="TOOL_UNAVAILABLE",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_CAPABILITY.value,
-        recovery_hint="工具不可用；查看 ToolManifest，换可执行工具或申请能力。",
+    error_entry(
+        "TOOL_UNAVAILABLE", "tool",
+        RecoveryAction.REQUEST_CAPABILITY,
+        "工具不可用；查看 ToolManifest，换可执行工具或申请能力。",
     ),
-    ErrorContract(
-        code="TOOL_NOT_ALLOWED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_CAPABILITY.value,
-        recovery_hint="工具未授权；换用已授权工具，或通过能力/权限链路申请。",
+    error_entry(
+        "TOOL_NOT_ALLOWED", "permission",
+        RecoveryAction.REQUEST_CAPABILITY,
+        "工具未授权；换用已授权工具，或通过能力/权限链路申请。",
     ),
-    ErrorContract(
-        code="TOOL_PERMISSION_DENIED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_PERMISSION_DENIED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        (
             "当前工具对象不属于本任务或当前 owner；不得跨任务、跨用户继续访问，"
             "改用本任务返回的结构化引用。"
         ),
     ),
-    ErrorContract(
-        code="TOOL_NOT_REGISTERED",
-        category="tool",
+    error_entry(
+        "TOOL_NOT_REGISTERED", "tool",
+        RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        "工具名不在当前运行时注册表；按 suggested_tool_name 或当前工具清单选择已注册工具。",
         retryable=True,
-        recommended_action=RecoveryAction.CHOOSE_REGISTERED_TOOL.value,
-        recovery_hint="工具名不在当前运行时注册表；按 suggested_tool_name 或当前工具清单选择已注册工具。",
     ),
-    ErrorContract(
-        code="TOOL_INVALID_ARGUMENTS",
-        category="tool",
+    error_entry(
+        "TOOL_INVALID_ARGUMENTS", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "工具参数不合法；按工具 schema 修参数后可重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="工具参数不合法；按工具 schema 修参数后可重试。",
     ),
-    ErrorContract(
-        code="TOOL_INVOCATION_VALIDATOR_FAILED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="工具执行前校验器自身发生故障；本次调用未执行，保留参数和错误码并上报底座修复。",
+    error_entry(
+        "TOOL_INVOCATION_VALIDATOR_FAILED", "tool",
+        RecoveryAction.REPORT_BLOCKER,
+        "工具执行前校验器自身发生故障；本次调用未执行，保留参数和错误码并上报底座修复。",
     ),
-    ErrorContract(
-        code="TOOL_INVOCATION_VALIDATOR_CONTRACT_BROKEN",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="工具执行前校验器返回了非法合同结果；本次调用未执行，需修复校验器合同。",
+    error_entry(
+        "TOOL_INVOCATION_VALIDATOR_CONTRACT_BROKEN", "tool",
+        RecoveryAction.REPORT_BLOCKER,
+        "工具执行前校验器返回了非法合同结果；本次调用未执行，需修复校验器合同。",
     ),
-    ErrorContract(
-        code="TOOL_INTERNAL_PARAMETER_FORBIDDEN",
-        category="tool",
+    error_entry(
+        "TOOL_INTERNAL_PARAMETER_FORBIDDEN", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "调用包含仅供宿主注入的内部参数；删除该字段，按模型可见 schema 重新调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="调用包含仅供宿主注入的内部参数；删除该字段，按模型可见 schema 重新调用。",
     ),
-    ErrorContract(
-        code="TOOL_TRUSTED_PARAMETER_CONFLICT",
-        category="permission",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_TRUSTED_PARAMETER_CONFLICT", "permission",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        (
             "模型参数与本 run 的可信宿主绑定冲突；删除冲突字段，"
             "让宿主注入当前 owner、任务或来源范围后重新调用。"
         ),
-    ),
-    ErrorContract(
-        code="TOOL_SCHEMA_HASH_MISMATCH",
-        category="tool",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="调用使用的 schema 与本 run 固定快照不一致；按当前快照重新生成完整调用。",
     ),
-    ErrorContract(
-        code="TOOL_RUN_SNAPSHOT_MISMATCH",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="调用不属于当前 run 的工具快照；不得跨 run 重放，需在当前 run 重新生成调用。",
+    error_entry(
+        "TOOL_SCHEMA_HASH_MISMATCH", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "调用使用的 schema 与本 run 固定快照不一致；按当前快照重新生成完整调用。",
+        retryable=True,
     ),
-    ErrorContract(
-        code="TOOL_NOT_IN_RUNTIME_SNAPSHOT",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHOOSE_REGISTERED_TOOL.value,
-        recovery_hint="工具不在本 run 固定运行时快照中；只能选择当前快照已暴露的工具。",
+    error_entry(
+        "TOOL_RUN_SNAPSHOT_MISMATCH", "state",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "调用不属于当前 run 的工具快照；不得跨 run 重放，需在当前 run 重新生成调用。",
     ),
-    ErrorContract(
-        code="TOOL_NOT_MODEL_VISIBLE",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具是宿主内部能力，模型无权直接调用；改用模型可见工具或宿主工作流。",
+    error_entry(
+        "TOOL_NOT_IN_RUNTIME_SNAPSHOT", "permission",
+        RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        "工具不在本 run 固定运行时快照中；只能选择当前快照已暴露的工具。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_RUN_MISMATCH",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="协议快照与运行时快照不属于同一 run；停止执行并重建当前 run 快照。",
+    error_entry(
+        "TOOL_NOT_MODEL_VISIBLE", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具是宿主内部能力，模型无权直接调用；改用模型可见工具或宿主工作流。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_PROTOCOL_RUN_MISMATCH", "state",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "协议快照与运行时快照不属于同一 run；停止执行并重建当前 run 快照。",
+    ),
+    error_entry(
+        "TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        (
             "当前 provider/endpoint/model/stream 组合未证明支持配置的原生工具协议；"
             "显式改用已验证的 native 部署，或把该部署配置为 text 协议后新建 run。"
         ),
     ),
-    ErrorContract(
-        code="TOOL_CHOICE_VIOLATION",
-        category="tool",
+    error_entry(
+        "TOOL_CHOICE_VIOLATION", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "模型调用与宿主固定的 tool_choice 不一致；遵守 none/required/specific 约束重新生成。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="模型调用与宿主固定的 tool_choice 不一致；遵守 none/required/specific 约束重新生成。",
     ),
-    ErrorContract(
-        code="TOOL_GUARDRAIL_DENIED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="重复失败或无进展调用已被阻止；必须更换参数、工具或数据来源，不能原样重试。",
+    error_entry(
+        "TOOL_GUARDRAIL_DENIED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "重复失败或无进展调用已被阻止；必须更换参数、工具或数据来源，不能原样重试。",
     ),
-    ErrorContract(
-        code="TOOL_RATE_LIMIT_DENIED",
-        category="resource",
+    error_entry(
+        "TOOL_RATE_LIMIT_DENIED", "resource",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "工具调用超过当前速率或预算；等待结构化退避时间后再试，不能用别名绕过。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="工具调用超过当前速率或预算；等待结构化退避时间后再试，不能用别名绕过。",
     ),
-    ErrorContract(
-        code="TOOL_PARAMETER_REQUIRED",
-        category="tool",
+    error_entry(
+        "TOOL_PARAMETER_REQUIRED", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "缺少必填参数；按 findings 里列出的参数名补齐后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="缺少必填参数；按 findings 里列出的参数名补齐后重试。",
     ),
-    ErrorContract(
-        code="TOOL_PARAMETER_TYPE_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_PARAMETER_TYPE_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "参数类型不符；按 findings 里的 名:期望类型 改成正确类型后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="参数类型不符；按 findings 里的 名:期望类型 改成正确类型后重试。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_SCHEMA_VERSION_MISMATCH",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_SCHEMA_VERSION_MISMATCH", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用协议版本不匹配；按当前 schema_version 重新构造完整调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用协议版本不匹配；按当前 schema_version 重新构造完整调用。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_OPERATION_ID_REQUIRED",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_OPERATION_ID_REQUIRED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "工具调用缺少 operation_id；补齐稳定的调用身份后重试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="工具调用缺少 operation_id；补齐稳定的调用身份后重试。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_TOOL_NAME_REQUIRED",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_TOOL_NAME_REQUIRED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用缺少工具名；从当前注册清单选择工具并重建调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用缺少工具名；从当前注册清单选择工具并重建调用。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_IDEMPOTENCY_KEY_REQUIRED",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_IDEMPOTENCY_KEY_REQUIRED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "工具调用缺少框架生成的操作身份；重建 typed tool envelope，模型不得自行猜幂等键。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="工具调用缺少框架生成的操作身份；重建 typed tool envelope，模型不得自行猜幂等键。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_STATUS_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_STATUS_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用状态不是协议允许值；按当前协议重建调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用状态不是协议允许值；按当前协议重建调用。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_ERROR_REQUIRED_FOR_FAILED_RESULT",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_ERROR_REQUIRED_FOR_FAILED_RESULT", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "失败的工具结果缺少结构化 error；补齐错误类型、消息和恢复提示后重新提交结果。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="失败的工具结果缺少结构化 error；补齐错误类型、消息和恢复提示后重新提交结果。",
     ),
-    ErrorContract(
-        code="TOOL_PROTOCOL_ARTIFACT_REF_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_PROTOCOL_ARTIFACT_REF_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用中的 artifact_ref 不完整；按 finding 指出的索引补齐 artifact_id 和 path。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用中的 artifact_ref 不完整；按 finding 指出的索引补齐 artifact_id 和 path。",
     ),
-    ErrorContract(
-        code="TOOL_CALL_UNCLOSED",
-        category="tool",
+    error_entry(
+        "TOOL_CALL_UNCLOSED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用协议未闭合；重新输出一个完整工具调用，避免在 JSON 外混入正文。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用协议未闭合；重新输出一个完整工具调用，避免在 JSON 外混入正文。",
     ),
-    ErrorContract(
-        code="TOOL_INLINE_CONTENT_STREAM_ABORTED",
-        category="tool",
+    error_entry(
+        "TOOL_INLINE_CONTENT_STREAM_ABORTED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "流式工具调用里的 inline content 过长并被提前截断；改用 write_file append 小块、data_base64 或 apply_patch。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="流式工具调用里的 inline content 过长并被提前截断；改用 write_file append 小块、data_base64 或 apply_patch。",
     ),
-    ErrorContract(
-        code="TOOL_TIMEOUT",
-        category="tool",
+    error_entry(
+        "TOOL_TIMEOUT", "tool",
+        RecoveryAction.RETRY,
+        "工具超时；缩小读取/搜索范围，或使用更合适的超时配置。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="工具超时；缩小读取/搜索范围，或使用更合适的超时配置。",
     ),
-    ErrorContract(
-        code="TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED",
-        category="tool",
+    error_entry(
+        "TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "同一工具同一参数同类失败已经重复过多次；不要原样重试，先改参数、换工具、换来源或记录明确阻塞原因。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="同一工具同一参数同类失败已经重复过多次；不要原样重试，先改参数、换工具、换来源或记录明确阻塞原因。",
     ),
-    ErrorContract(
-        code="TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED",
-        category="tool",
+    error_entry(
+        "TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "同一只读工具同一参数连续返回相同结果；不要继续原样读取，先写 checkpoint、换参数或记录阻塞原因。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="同一只读工具同一参数连续返回相同结果；不要继续原样读取，先写 checkpoint、换参数或记录阻塞原因。",
     ),
-    ErrorContract(
-        code="TOOL_OUTPUT_REQUIRES_READ_ARTIFACT",
-        category="artifact",
-        retryable=False,
-        recommended_action=RecoveryAction.READ_ARTIFACT_REF.value,
-        recovery_hint="这是已外置工具输出；停止重试 read_file，照抄 suggested_tool_call 改用 read_artifact。",
+    error_entry(
+        "TOOL_OUTPUT_REQUIRES_READ_ARTIFACT", "artifact",
+        RecoveryAction.READ_ARTIFACT_REF,
+        "这是已外置工具输出；停止重试 read_file，照抄 suggested_tool_call 改用 read_artifact。",
     ),
-    ErrorContract(
-        code="TOOL_AUTHORITY_FENCE",
-        category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint="权威 fence 在 handler 前拒绝本次工具调用（attempt 已不是 current pointer 或代数失配）；本次调用不执行，等待权威链确认当前 attempt 后重试。",
+    error_entry(
+        "TOOL_AUTHORITY_FENCE", "orchestration",
+        RecoveryAction.STOP,
+        "权威 fence 在 handler 前拒绝本次工具调用（attempt 已不是 current pointer 或代数失配）；本次调用不执行，等待权威链确认当前 attempt 后重试。",
     ),
-    ErrorContract(
-        code="TOOL_RESULT_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_RESULT_MISSING", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具结果缺失来自结构化执行记录；重读工具记录或重新执行未完成工具。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具结果缺失来自结构化执行记录；重读工具记录或重新执行未完成工具。",
     ),
-    ErrorContract(
-        code="TOOL_ERROR",
-        category="tool",
+    error_entry(
+        "TOOL_ERROR", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "工具错误来自结构化工具结果；按 error_code 和参数修复，不要从输出正文猜状态。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="工具错误来自结构化工具结果；按 error_code 和参数修复，不要从输出正文猜状态。",
     ),
-    ErrorContract(
-        code="TOOL_FAILURE",
-        category="tool",
+    error_entry(
+        "TOOL_FAILURE", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "工具失败来自结构化工具结果；修正参数、路径或工具选择后再试。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="工具失败来自结构化工具结果；修正参数、路径或工具选择后再试。",
     ),
-    ErrorContract(
-        code="TOOL_OUTPUT_CONTEXT_OVERFLOW",
-        category="compact",
+    error_entry(
+        "TOOL_OUTPUT_CONTEXT_OVERFLOW", "compact",
+        RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        "工具输出超过上下文来自结构化记录；使用 artifact/chunk/cursor 继续读取，不要整块塞回模型。",
         retryable=True,
-        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
-        recovery_hint="工具输出超过上下文来自结构化记录；使用 artifact/chunk/cursor 继续读取，不要整块塞回模型。",
     ),
-    ErrorContract(
-        code="TOOL_OUTPUT_ARCHIVE_FAILED",
-        category="persistence",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="工具已经运行但输出归档失败；保留 operation 状态并报告阻塞，不要盲目重放可能产生副作用的调用。",
+    error_entry(
+        "TOOL_OUTPUT_ARCHIVE_FAILED", "persistence",
+        RecoveryAction.REPORT_BLOCKER,
+        "工具已经运行但输出归档失败；保留 operation 状态并报告阻塞，不要盲目重放可能产生副作用的调用。",
     ),
-    ErrorContract(
-        code="TOOL_PERSISTENCE_FAILED",
-        category="persistence",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="工具业务动作已进入持久化阶段但未能证明完整落盘；保留 operation 状态并核对后再决定，不要盲目重放。",
+    error_entry(
+        "TOOL_PERSISTENCE_FAILED", "persistence",
+        RecoveryAction.REPORT_BLOCKER,
+        "工具业务动作已进入持久化阶段但未能证明完整落盘；保留 operation 状态并核对后再决定，不要盲目重放。",
     ),
-    ErrorContract(
-        code="TOOL_ONE_SHOT_ALREADY_EXECUTED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CONTINUE.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_ONE_SHOT_ALREADY_EXECUTED", "tool",
+        RecoveryAction.CONTINUE,
+        (
             "同一轮（含子代理唤醒后的续跑）的一次性工具已经执行；读取前一个配对 ToolResult 继续，不要重复调用；"
             "确需接替已有子代理时在 replacement_for_run_ids 里写明被接替的 run_id。"
         ),
     ),
-    ErrorContract(
-        code="TOOL_ONE_SHOT_HISTORY_INCOMPLETE",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CONTINUE.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_ONE_SHOT_HISTORY_INCOMPLETE", "tool",
+        RecoveryAction.CONTINUE,
+        (
             "本轮（含子代理唤醒后的续跑）的工具历史没有读全，无法证明同内容派工没有做过；不要重复派工。"
             "确需接替已有子代理时在 replacement_for_run_ids 里写明被接替的 run_id。"
         ),
     ),
-    ErrorContract(
-        code="TOOL_CALL_MARKER_MALFORMED",
-        category="tool",
+    error_entry(
+        "TOOL_CALL_MARKER_MALFORMED", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用标记损坏（标签/分隔符不完整或未闭合）；重新输出一个完整、闭合的工具调用，JSON 之外不要混入正文。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用标记损坏（标签/分隔符不完整或未闭合）；重新输出一个完整、闭合的工具调用，JSON 之外不要混入正文。",
     ),
-    ErrorContract(
-        code="TOOL_CALL_JSON_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_CALL_JSON_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用 JSON 无法解析（语法错误或被截断）；重新输出语法完整的 JSON，确保引号、括号、转义都正确。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用 JSON 无法解析（语法错误或被截断）；重新输出语法完整的 JSON，确保引号、括号、转义都正确。",
     ),
-    ErrorContract(
-        code="TOOL_CALL_JSON_NOT_OBJECT",
-        category="tool",
+    error_entry(
+        "TOOL_CALL_JSON_NOT_OBJECT", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        '工具调用 JSON 顶层不是对象；用 {"tool":...,参数...} 形式的 JSON 对象重新表达，不要用数组或裸值。',
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint='工具调用 JSON 顶层不是对象；用 {"tool":...,参数...} 形式的 JSON 对象重新表达，不要用数组或裸值。',
     ),
-    ErrorContract(
-        code="TOOL_CALL_PAYLOAD_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_CALL_PAYLOAD_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL,
+        "工具调用 payload 结构不合法（缺 tool 名或字段类型错）；按工具 schema 重新构造一个完整调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL.value,
-        recovery_hint="工具调用 payload 结构不合法（缺 tool 名或字段类型错）；按工具 schema 重新构造一个完整调用。",
     ),
-    ErrorContract(
-        code="TOOL_EXECUTION_FAILED",
-        category="tool",
+    error_entry(
+        "TOOL_EXECUTION_FAILED", "tool",
+        RecoveryAction.RETRY,
+        "工具执行时发生可恢复异常；可原样重试一次，连续失败则换工具或换参数。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint="工具执行时发生可恢复异常；可原样重试一次，连续失败则换工具或换参数。",
     ),
-    ErrorContract(
-        code="TOOL_GUARDRAIL_REPEAT_FAILURE_HINT",
-        category="tool",
+    error_entry(
+        "TOOL_GUARDRAIL_REPEAT_FAILURE_HINT", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "相同工具调用已重复失败；先修正参数或换工具，不要原样重试。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="相同工具调用已重复失败；先修正参数或换工具，不要原样重试。",
     ),
-    ErrorContract(
-        code="TOOL_GUARDRAIL_NO_PROGRESS_WARNING",
-        category="tool",
+    error_entry(
+        "TOOL_GUARDRAIL_NO_PROGRESS_WARNING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "相同只读调用没有新增信息；复用已有结果、改变查询范围或推进下一步。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="相同只读调用没有新增信息；复用已有结果、改变查询范围或推进下一步。",
     ),
-    ErrorContract(
-        code="TOOL_REPEATED_SUCCESS_OBSERVATION",
-        category="tool",
+    error_entry(
+        "TOOL_REPEATED_SUCCESS_OBSERVATION", "tool",
+        RecoveryAction.REUSE_PREVIOUS_RESULT,
+        "相同参数已成功执行且结果相同；结果相同不代表完成，先复用已有结果或换能提供新信息的步骤。",
         retryable=True,
-        recommended_action=RecoveryAction.REUSE_PREVIOUS_RESULT.value,
-        recovery_hint="相同参数已成功执行且结果相同；结果相同不代表完成，先复用已有结果或换能提供新信息的步骤。",
     ),
-    ErrorContract(
-        code="TOOL_RATE_LIMIT_IDENTITY_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_RATE_LIMIT_IDENTITY_MISSING", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "限流账本缺少工具名或参数哈希；重建带完整调用身份的工具调用。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="限流账本缺少工具名或参数哈希；重建带完整调用身份的工具调用。",
     ),
-    ErrorContract(
-        code="TOOL_CIRCUIT_OPEN",
-        category="tool",
+    error_entry(
+        "TOOL_CIRCUIT_OPEN", "tool",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "相同调用连续失败后临时熔断；按 retry_after 等待，并先修正上次失败原因或换方案。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="相同调用连续失败后临时熔断；按 retry_after 等待，并先修正上次失败原因或换方案。",
     ),
-    ErrorContract(
-        code="TOOL_RATE_LIMIT_EXCEEDED",
-        category="tool",
+    error_entry(
+        "TOOL_RATE_LIMIT_EXCEEDED", "tool",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "相同调用超过频率上限；按 retry_after 等待，不要原地轮询。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="相同调用超过频率上限；按 retry_after 等待，不要原地轮询。",
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_STORE_UNAVAILABLE",
-        category="tool",
+    error_entry(
+        "TOOL_OPERATION_STORE_UNAVAILABLE", "tool",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "权威副作用账本未能在执行前建立占位；本次工具没有运行，待存储恢复后可重试。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="权威副作用账本未能在执行前建立占位；本次工具没有运行，待存储恢复后可重试。",
     ),
-    ErrorContract(
-        code="TOOL_RESOURCE_SCOPE_RESOLUTION_FAILED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="工具的资源作用域在 claim 前解析失败（实现缺陷），本次工具没有运行；上报该故障，禁止自行降级或无保护重试。",
+    error_entry(
+        "TOOL_RESOURCE_SCOPE_RESOLUTION_FAILED", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "工具的资源作用域在 claim 前解析失败（实现缺陷），本次工具没有运行；上报该故障，禁止自行降级或无保护重试。",
     ),
-    ErrorContract(
-        code="TOOL_AUTHORITY_CONTEXT_MISSING",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="MANAGED 权威链缺失（无权威库/run 未登记/attempt 为空），本次工具没有运行；修复装配后重试，禁止自行降级。",
+    error_entry(
+        "TOOL_AUTHORITY_CONTEXT_MISSING", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "MANAGED 权威链缺失（无权威库/run 未登记/attempt 为空），本次工具没有运行；修复装配后重试，禁止自行降级。",
     ),
-    ErrorContract(
-        code="TOOL_ACTION_NOT_REQUIRED",
-        category="permission",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint=(
+    error_entry(
+        "TOOL_ACTION_NOT_REQUIRED", "permission",
+        RecoveryAction.MANUAL_REVIEW,
+        (
             "宿主评估本条消息为信息性陈述(requires_action=false)，执行层拒绝执行工具调用；"
             "如需执行请由用户明确指示后重新发起。"
         ),
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_BUSY_CONFLICT",
-        category="tool",
+    error_entry(
+        "TOOL_OPERATION_BUSY_CONFLICT", "tool",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "另一执行者正在处理同一操作（执行权/资源锁冲突），稍后重试或等待其完成。",
         retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="另一执行者正在处理同一操作（执行权/资源锁冲突），稍后重试或等待其完成。",
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_IDENTITY_CONFLICT",
-        category="tool",
+    error_entry(
+        "TOOL_OPERATION_IDENTITY_CONFLICT", "tool",
+        RecoveryAction.REPAIR_TOOL_CALL_IDENTITY,
+        "同一 operation_id 绑定了不同结构化输入；修复调用身份，不能用新参数覆盖旧操作。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_CALL_IDENTITY.value,
-        recovery_hint="同一 operation_id 绑定了不同结构化输入；修复调用身份，不能用新参数覆盖旧操作。",
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_OUTCOME_UNKNOWN",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="先前操作可能已产生副作用但终态缺失；先核对外部事实，禁止自动重复执行。",
+    error_entry(
+        "TOOL_OPERATION_OUTCOME_UNKNOWN", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "先前操作可能已产生副作用但终态缺失；先核对外部事实，禁止自动重复执行。",
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_CANCELLED_NOT_STARTED",
-        category="tool",
-        retryable=False,
-        recommended_action=RecoveryAction.CONTINUE.value,
-        recovery_hint="操作从未启动(not_started, G.5 CANCELLED)，无副作用；任务层面可继续/重发。",
+    error_entry(
+        "TOOL_OPERATION_CANCELLED_NOT_STARTED", "tool",
+        RecoveryAction.CONTINUE,
+        "操作从未启动(not_started, G.5 CANCELLED)，无副作用；任务层面可继续/重发。",
     ),
-    ErrorContract(
-        code="TOOL_OPERATION_IN_FLIGHT",
-        category="tool",
+    error_entry(
+        "TOOL_OPERATION_IN_FLIGHT", "tool",
+        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        "同一 operation 仍在执行；等待并读取其终态，不要启动第二份副作用。",
         retryable=True,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="同一 operation 仍在执行；等待并读取其终态，不要启动第二份副作用。",
     ),
-    ErrorContract(
-        code="TOOL_MANIFEST_IDEMPOTENCY_POLICY_MISSING",
-        category="tool",
-        retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具的清单未声明幂等策略被运行时门拦下(工具配置问题,非你的参数错)；"
+    error_entry(
+        "TOOL_MANIFEST_IDEMPOTENCY_POLICY_MISSING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具的清单未声明幂等策略被运行时门拦下(工具配置问题,非你的参数错)；"
         "不要放弃整个任务,换一个等价工具或换参数继续推进(只读类可加 peek=true 预览)。",
-    ),
-    ErrorContract(
-        code="TOOL_MANIFEST_EFFECT_MISSING",
-        category="tool",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具清单缺少 effect 声明被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_MANIFEST_EFFECT_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_MANIFEST_EFFECT_MISSING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具清单缺少 effect 声明被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具清单 effect 取值非法被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_MANIFEST_SCHEMA_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_MANIFEST_EFFECT_INVALID", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具清单 effect 取值非法被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具清单缺少参数 schema 被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_MANIFEST_TIMEOUT_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_MANIFEST_SCHEMA_MISSING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具清单缺少参数 schema 被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具清单 timeout 非法被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_MANIFEST_NAME_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_MANIFEST_TIMEOUT_INVALID", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具清单 timeout 非法被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="该工具清单缺少名称被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_EFFECT_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_MANIFEST_NAME_MISSING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该工具清单缺少名称被运行时门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具 effect 声明缺失被效果门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_EFFECT_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_EFFECT_MISSING", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工具 effect 声明缺失被效果门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具 effect 取值非法被效果门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
     ),
-    ErrorContract(
-        code="TOOL_MODE_INVALID",
-        category="tool",
+    error_entry(
+        "TOOL_EFFECT_INVALID", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工具 effect 取值非法被效果门拦下(工具配置问题)；换等价工具或换参数继续,不要放弃任务。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="工具执行模式(mode)取值非法；改用 read_only/dry_run/real 之一,或省略 mode 让框架按 effect 取默认。",
     ),
-    ErrorContract(
-        code="TOOL_IDEMPOTENCY_KEY_MISSING",
-        category="tool",
+    error_entry(
+        "TOOL_MODE_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "工具执行模式(mode)取值非法；改用 read_only/dry_run/real 之一,或省略 mode 让框架按 effect 取默认。",
         retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="副作用工具缺少框架生成的 operation identity；重建 typed tool envelope，模型不得自行补写或复用业务键。",
     ),
-    *(ErrorContract(code=code, category='validation', retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value, recovery_hint=hint)
+    error_entry(
+        "TOOL_IDEMPOTENCY_KEY_MISSING", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "副作用工具缺少框架生成的 operation identity；重建 typed tool envelope，模型不得自行补写或复用业务键。",
+        retryable=True,
+    ),
+    *(error_entry(code, 'validation', RecoveryAction.REPORT_BLOCKER, hint)
       for code, hint in (
         ('TOOL_PROGRAM_INVALID', '有限只读程序缺少原执行上下文或结构无效；不能直调handler、换身份或执行任意代码。'),
         ('TOOL_PROGRAM_INCOMPLETE', '程序有失败、取消、权限拒绝或预算缺口；核对calls与coverage，不能把空页或部分结果当完整成功。'),
     )),
-    ErrorContract(
-        code="TOOL_SCHEMA_INVALID_MODE_COMBINATION", category="contract", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具模式与字段组合不符合当前schema；读取准确模式约束后修正参数，不删除有效校验、猜测旧模式或原样重试。",
+    error_entry(
+        "TOOL_SCHEMA_INVALID_MODE_COMBINATION", "contract",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工具模式与字段组合不符合当前schema；读取准确模式约束后修正参数，不删除有效校验、猜测旧模式或原样重试。",
     ),
-    ErrorContract(
-        code="TOOL_RUNTIME_ERROR", category="tool", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="工具运行时发生未预期错误；请先核对输入参数与目标资源状态，不要盲目原样重复调用。",
+    error_entry(
+        "TOOL_RUNTIME_ERROR", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工具运行时发生未预期错误；请先核对输入参数与目标资源状态，不要盲目原样重复调用。",
     ),
-    ErrorContract(
-        code="TOOL_POST_COMMIT_READBACK_FAILED", category="state", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="主写入动作已提交但后置回读失败；请先读取目标对象当前版本或原始操作回执核实状态，不要重复发起写入以修补账目。"),
-    ErrorContract(
-        code="TOOL_PARTIAL_COMMIT", category="tool", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="多文件或分步写入已发生部分落盘；请读取 files_modified 与 failed_path 核实实际变更，基于最新版本仅修复剩余部分，禁止原样整体重发。"),
-    ErrorContract(
-        code='TOOL_DENIED',
-        category='permission',
-        retryable=False,
-        recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
-        recovery_hint='权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+    error_entry(
+        "TOOL_POST_COMMIT_READBACK_FAILED", "state",
+        RecoveryAction.MANUAL_REVIEW,
+        "主写入动作已提交但后置回读失败；请先读取目标对象当前版本或原始操作回执核实状态，不要重复发起写入以修补账目。"),
+    error_entry(
+        "TOOL_PARTIAL_COMMIT", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "多文件或分步写入已发生部分落盘；请读取 files_modified 与 failed_path 核实实际变更，基于最新版本仅修复剩余部分，禁止原样整体重发。"),
+    error_entry(
+        'TOOL_DENIED', 'permission',
+        RecoveryAction.REQUEST_PERMISSION,
+        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
     ),
 
     # 生产入口已发射并有独立恢复动作的错误。
-    ErrorContract(
-        code="CHANGE_AMBIGUOUS", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="匹配到多条配置变更；列出变更历史后使用唯一变更标识。",
+    error_entry(
+        "CHANGE_AMBIGUOUS", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "匹配到多条配置变更；列出变更历史后使用唯一变更标识。",
     ),
-    ErrorContract(
-        code="CHANGE_MASKED", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原配置变更已被后续值覆盖；查看当前生效来源与变更历史，再决定是否修改。",
+    error_entry(
+        "CHANGE_MASKED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原配置变更已被后续值覆盖；查看当前生效来源与变更历史，再决定是否修改。",
     ),
-    ErrorContract(
-        code="CHANGE_NOT_FOUND", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="未找到该项配置变更记录；核对原变更标识、配置键与当前 owner。",
+    error_entry(
+        "CHANGE_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "未找到该项配置变更记录；核对原变更标识、配置键与当前 owner。",
     ),
-    ErrorContract(
-        code="CONFIG_INVALID", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="待修改的配置文件或值未通过解析；核对原文件和字段诊断后再预览。",
+    error_entry(
+        "CONFIG_INVALID", "configuration",
+        RecoveryAction.REPORT_BLOCKER,
+        "待修改的配置文件或值未通过解析；核对原文件和字段诊断后再预览。",
     ),
-    ErrorContract(
-        code="CONFIG_PATH_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="生效配置路径不满足宿主配置合同；请管理员核查原配置目录和实际数据来源。",
+    error_entry(
+        "CONFIG_PATH_INVALID", "validation",
+        RecoveryAction.REPORT_BLOCKER,
+        "生效配置路径不满足宿主配置合同；请管理员核查原配置目录和实际数据来源。",
     ),
-    ErrorContract(
-        code="CONFIG_REVISION_CONFLICT", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="配置修订已变化；重新读取当前配置与来源，基于新修订预览变更。",
+    error_entry(
+        "CONFIG_REVISION_CONFLICT", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "配置修订已变化；重新读取当前配置与来源，基于新修订预览变更。",
     ),
-    ErrorContract(
-        code="CONFIG_ROLLBACK_INCOMPLETE", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="配置回滚尚未完整确认；检查实际文件、运行态配置与变更账本，确认前勿重复回滚。",
+    error_entry(
+        "CONFIG_ROLLBACK_INCOMPLETE", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "配置回滚尚未完整确认；检查实际文件、运行态配置与变更账本，确认前勿重复回滚。",
     ),
-    ErrorContract(
-        code="HOST_TOOL_READ_UNAVAILABLE", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前宿主不能提供原工具的受控读取入口；核对工具可见性及该 owner 的宿主配置。",
+    error_entry(
+        "HOST_TOOL_READ_UNAVAILABLE", "capability",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前宿主不能提供原工具的受控读取入口；核对工具可见性及该 owner 的宿主配置。",
     ),
-    ErrorContract(
-        code="PACKAGES_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前可见能力包清单无法读取；核对同一 owner 的能力快照并刷新。",
+    error_entry(
+        "PACKAGES_UNAVAILABLE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前可见能力包清单无法读取；核对同一 owner 的能力快照并刷新。",
     ),
-    ErrorContract(
-        code="PARAMETER_INVALID", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="配置参数没有通过类型或范围校验；按参数登记的 schema 修正原值。",
+    error_entry(
+        "PARAMETER_INVALID", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "配置参数没有通过类型或范围校验；按参数登记的 schema 修正原值。",
     ),
-    ErrorContract(
-        code="PARAMETER_NOT_EFFECTIVE", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前参数修改没有成为所选运行态的生效值；核对实际配置来源与生效回执。",
+    error_entry(
+        "PARAMETER_NOT_EFFECTIVE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前参数修改没有成为所选运行态的生效值；核对实际配置来源与生效回执。",
     ),
-    ErrorContract(
-        code="PARAMETER_NOT_OVERRIDDEN", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前配置层没有该参数的覆盖值；检查实际生效配置层并选择有效动作。",
+    error_entry(
+        "PARAMETER_NOT_OVERRIDDEN", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前配置层没有该参数的覆盖值；检查实际生效配置层并选择有效动作。",
     ),
-    ErrorContract(
-        code="PARAMETER_SOURCE_READ_ONLY", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前参数来源是只读层；请授权管理员从该参数允许写入的入口修改。",
+    error_entry(
+        "PARAMETER_SOURCE_READ_ONLY", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前参数来源是只读层；请授权管理员从该参数允许写入的入口修改。",
     ),
-    ErrorContract(
-        code="PARAMETER_STRUCTURED", category="validation", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原参数是结构化配置，当前标量命令无法编辑；按原 schema 使用允许的结构化配置入口。",
+    error_entry(
+        "PARAMETER_STRUCTURED", "validation",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原参数是结构化配置，当前标量命令无法编辑；按原 schema 使用允许的结构化配置入口。",
     ),
-    ErrorContract(
-        code="PARAMETER_UNKNOWN", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="未找到该配置键；先列出当前参数目录并采用精确键名。",
+    error_entry(
+        "PARAMETER_UNKNOWN", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "未找到该配置键；先列出当前参数目录并采用精确键名。",
     ),
-    ErrorContract(
-        code="PROFILE_FIELD_UNKNOWN", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint="模型配置档字段无效；读取当前模型档案 schema 后修正字段名。",
+    error_entry(
+        "PROFILE_FIELD_UNKNOWN", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "模型配置档字段无效；读取当前模型档案 schema 后修正字段名。",
     ),
-    ErrorContract(
-        code="PROFILE_NOT_FOUND", category="state", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="当前设置中缺少目标模型档；列出可用档案并选择准确档案标识。",
+    error_entry(
+        "PROFILE_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前设置中缺少目标模型档；列出可用档案并选择准确档案标识。",
     ),
-    ErrorContract(
-        code="PROFILE_WRITE_FAILED", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="模型配置档写入失败；核对现行档案与原变更回执再决定是否提交。",
+    error_entry(
+        "PROFILE_WRITE_FAILED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "模型配置档写入失败；核对现行档案与原变更回执再决定是否提交。",
     ),
-    ErrorContract(
-        code="SYNTAX_DIAGNOSTIC_UNAVAILABLE", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="宿主语法检查不可用；核对指定文件格式的诊断器和读取权限。",
+    error_entry(
+        "SYNTAX_DIAGNOSTIC_UNAVAILABLE", "capability",
+        RecoveryAction.REPORT_BLOCKER,
+        "宿主语法检查不可用；核对指定文件格式的诊断器和读取权限。",
     ),
-    ErrorContract(
-        code="TOOLS_UNAVAILABLE", category="capability", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前执行体的工具目录不可读取；核对原运行和能力快照后刷新列表。",
+    error_entry(
+        "TOOLS_UNAVAILABLE", "capability",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前执行体的工具目录不可读取；核对原运行和能力快照后刷新列表。",
     ),
-    ErrorContract(
-        code="TOOL_PROGRAM_OUTPUT_INVALID", category="contract", retryable=False,
-        recommended_action=RecoveryAction.REPAIR_AGAINST_CONTRACT_FINDINGS.value,
-        recovery_hint="有限工具程序的输出不满足原协议；查看准确调用及结果合同后修正。",
+    error_entry(
+        "TOOL_PROGRAM_OUTPUT_INVALID", "contract",
+        RecoveryAction.REPAIR_AGAINST_CONTRACT_FINDINGS,
+        "有限工具程序的输出不满足原协议；查看准确调用及结果合同后修正。",
     ),
-    ErrorContract(
-        code="TOOL_WAIT_INPUT_CONTEXT_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="原工具等待输入上下文无法绑定；核对原工具调用、请求和线程后恢复。",
+    error_entry(
+        "TOOL_WAIT_INPUT_CONTEXT_UNAVAILABLE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "原工具等待输入上下文无法绑定；核对原工具调用、请求和线程后恢复。",
     ),
-    ErrorContract(
-        code="TOOL_WAIT_INPUT_REPLY_EMPTY_OR_REJECTED", category="validation", retryable=False,
-        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
-        recovery_hint="原等待输入回复为空或被拒绝；由原用户在关联会话提交满足要求的回复。",
+    error_entry(
+        "TOOL_WAIT_INPUT_REPLY_EMPTY_OR_REJECTED", "validation",
+        RecoveryAction.REQUEST_USER_INPUT,
+        "原等待输入回复为空或被拒绝；由原用户在关联会话提交满足要求的回复。",
     ),
-    ErrorContract(
-        code="USER_CONFIG_IS_PACKAGED", category="permission", retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint="原配置来自内置只读来源；请在授权的 owner 或部署配置入口设置覆盖值。",
+    error_entry(
+        "USER_CONFIG_IS_PACKAGED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原配置来自内置只读来源；请在授权的 owner 或部署配置入口设置覆盖值。",
     ),
-    ErrorContract(
-        code="USER_CONFIG_MISSING", category="configuration", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="当前用户配置文件缺失；核对该 owner 的配置路径和初始化状态。",
+    error_entry(
+        "USER_CONFIG_MISSING", "configuration",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前用户配置文件缺失；核对该 owner 的配置路径和初始化状态。",
     ),
-    ErrorContract(
-        code="USER_CONFIG_WRITE_FAILED", category="storage", retryable=False,
-        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
-        recovery_hint="用户配置写入失败或结果未核实；检查现行配置与原变更日志，确认后再修改。",
+    error_entry(
+        "USER_CONFIG_WRITE_FAILED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "用户配置写入失败或结果未核实；检查现行配置与原变更日志，确认后再修改。",
     ),
 )
