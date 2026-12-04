@@ -12,14 +12,19 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from contextvars import Context
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
+from ..common.nofollow_fs import open_directory_beneath
+from ..io.bounded_directory import directory_generation
 from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..runtime_errors import DataCorruptionError
 from .io import read_json_snapshot
@@ -54,6 +59,9 @@ ACTIVE_INDEX_ASSISTABLE_GAPS = frozenset({"STATUS_ACTIVE_INDEX_MISSING", "STATUS
 _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS = 0.2
 # 终态摘成员撞上写者提交或后台步占锁时，有界阻塞重试一次的等待上限（秒，B5B）；仍忙才交后台清理并唤醒它。
 _ACTIVE_INDEX_FORGET_WAIT_SECONDS = 0.05
+# Linux 每个启动核对最多持有一份目录流，进程总配额包含同步协助与后台核对。
+_ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT = 16
+_LINUX_SCAN_CAPACITY = threading.BoundedSemaphore(_ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT)
 _STATE_LOCK = threading.Lock()
 # 本进程各库的启动核对进度与后台线程；已有库在重启后必须重新核对，读者才认覆盖。
 _PASSES: dict[str, _Pass] = {}
@@ -64,7 +72,7 @@ _LANES_AGAIN: set[str] = set()
 # 类用途: 记录本进程对一个库的启动核对游标（代次、目录序号、目录游标）与成员清理游标。
 class _Pass:
     __slots__ = ("generation", "folder", "cookie", "done", "clean_after", "step_lock", "covered",
-                 "empty_birth", "birth_checked")
+                 "empty_birth", "birth_checked", "sources")
 
     def __init__(self) -> None:
         self.generation, self.folder, self.cookie, self.done, self.clean_after = "", 0, "", False, ""
@@ -72,6 +80,7 @@ class _Pass:
         #   3.14t 下也不会读到“新代次 + 旧完成标记”的半更新；其余游标只由持步锁的维护方读写。
         self.covered = ""
         self.empty_birth = self.birth_checked = ""
+        self.sources = None
         self.step_lock = threading.Lock()
 
 
@@ -484,6 +493,127 @@ def _valid_leaf(name: str) -> bool:
     return name.endswith(".json")
 
 
+def _unregistered_members(db, inbox, directory, names):
+    candidates = tuple(name for name in names if _valid_leaf(name))
+    members = set()
+    if candidates:
+        placeholders = ",".join("?" for _ in candidates)
+        members = {name for name, in db.execute(
+            f"SELECT name FROM active_members WHERE name IN ({placeholders})", candidates)}
+    observed = {}
+    for name in candidates:
+        if name in members:
+            continue
+        report = read_json_snapshot(directory / name, context="gateway.active_index.rebuild",
+                                    trusted_root=inbox.parent.parent)
+        if report.lock_busy or report.transient:
+            return None
+        if report.load_error is None and not report.payload:
+            continue  # 已被移走或删除
+        observed[name] = active_request_shard(report.payload if report.load_error is None else {})
+    return observed
+
+
+def _source_identities(inbox):
+    identities = [directory_generation(inbox.parent / folder) for folder in _FOLDERS]
+    return tuple(identity[:2] if identity is not None else None for identity in identities)
+
+
+class _LinuxScanSourceChanged(BlockingIOError):
+    """路径与实际打开的目录代次不一致，需要重新打开核对。"""
+
+
+class _LinuxActiveScan:
+    """目录位置绑定当前打开的目录流；原始页在事务确认后才移除。"""
+
+    def __init__(self, inbox):
+        self.inbox = inbox
+        self.sources = self.generation = None
+        self.folder = self.committed_pages = 0
+        self.entries = None
+        self.pages = deque()
+
+    def close(self):
+        entries, self.entries = self.entries, None
+        if entries is not None:
+            entries.close()
+
+    def reset(self, generation, sources):
+        self.close()
+        self.pages.clear()
+        self.folder = 0
+        self.generation, self.sources = generation, sources
+
+    def page(self, index):
+        if index < len(self.pages):
+            return self.pages[index]
+        folder = self.folder
+        identity = self.sources[folder]
+        if identity is None:
+            names = ()
+        else:
+            if self.entries is None:
+                try:
+                    fd = open_directory_beneath(self.inbox.parent, (_FOLDERS[folder],), require_dir_fd=True)
+                except FileNotFoundError as exc:
+                    raise _LinuxScanSourceChanged("Gateway active index source disappeared while opening") from exc
+                try:
+                    info = os.fstat(fd)
+                    if (info.st_dev, info.st_ino) != identity:
+                        raise _LinuxScanSourceChanged("Gateway active index source changed before reading its directory")
+                    self.entries = os.scandir(fd)
+                finally:
+                    os.close(fd)
+            try:
+                names = tuple(entry.name for entry in islice(self.entries, _ACTIVE_INDEX_PAGE_ENTRIES_COUNT))
+            except BaseException:
+                # scandir 失败前可能已取走部分名字，不能从该目录位置接着读。
+                self.reset(None, None)
+                raise
+        eof = len(names) < _ACTIVE_INDEX_PAGE_ENTRIES_COUNT
+        if eof:
+            self.close()
+            self.folder += 1
+        result = (folder, names, eof and self.folder == len(_FOLDERS))
+        self.pages.append(result)
+        return result
+
+    def read(self, db_path):
+        observed = {}
+        consumed = 0
+        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+            for index in range(_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT):
+                folder, names, eof = self.page(index)
+                directory = self.inbox.parent / _FOLDERS[folder]
+                page_observed = _unregistered_members(db, self.inbox, directory, names)
+                if page_observed is None:
+                    return consumed, False, observed
+                observed.update(page_observed)
+                consumed += 1
+                if eof or len(observed) >= _ACTIVE_INDEX_PAGE_ENTRIES_COUNT:
+                    return consumed, eof, observed
+        return consumed, False, observed
+
+    def commit(self, consumed):
+        for _ in range(consumed):
+            self.pages.popleft()
+        self.committed_pages += consumed
+
+
+@contextmanager
+def _linux_active_scan(inbox):
+    if not _LINUX_SCAN_CAPACITY.acquire(blocking=False):
+        raise BlockingIOError("Gateway active index directory scan capacity exhausted; retry on next wake")
+    scan = _LinuxActiveScan(inbox)
+    try:
+        yield scan
+    finally:
+        try:
+            scan.close()
+        finally:
+            _LINUX_SCAN_CAPACITY.release()
+
+
 # LLM: 读阶段不持库写锁：按目录游标翻名字页，已是成员的不读正文，未登记的 .json 读正文求分片；锁忙的正文本步不推进
 #   游标（下一步重读）。单步最多 _ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT 页，未登记读数到一页即停在页尾。
 #   B5A：暂时性读错误（EIO、描述符耗尽等）与锁忙同样处理——不把一份可能有效的原件记成不可读分片而在覆盖完成后漏掉；
@@ -499,23 +629,9 @@ def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, s
                 names, next_cookie, eof = directory_page(directory, cookie)
             except FileNotFoundError:
                 names, next_cookie, eof = (), "", True
-            candidates = tuple(name for name in names if _valid_leaf(name))
-            members = set()
-            if candidates:
-                placeholders = ",".join("?" for _ in candidates)
-                members = {name for name, in db.execute(
-                    f"SELECT name FROM active_members WHERE name IN ({placeholders})", candidates)}
-            page_observed = {}
-            for name in candidates:
-                if name in members:
-                    continue
-                report = read_json_snapshot(directory / name, context="gateway.active_index.rebuild",
-                                            trusted_root=inbox.parent.parent)
-                if report.lock_busy or report.transient:
-                    return folder, cookie, False, observed
-                if report.load_error is None and not report.payload:
-                    continue  # 已被移走或删除
-                page_observed[name] = active_request_shard(report.payload if report.load_error is None else {})
+            page_observed = _unregistered_members(db, inbox, directory, names)
+            if page_observed is None:
+                return folder, cookie, False, observed
             observed.update(page_observed)
             cookie = next_cookie
             if eof:
@@ -532,6 +648,13 @@ def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, s
 #   并只在本进程完成一整轮后才让读者认覆盖。wait=False 时步锁被占直接返回 True。
 # 函数用途: 执行一步活动索引重建/修复，返回是否还有剩余工作。
 def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
+    if sys.platform.startswith("linux"):
+        with _linux_active_scan(inbox) as scan:
+            return _reconcile_active_slice(inbox, wait=wait, scan=scan)
+    return _reconcile_active_slice(inbox, wait=wait)
+
+
+def _reconcile_active_slice(inbox: Path, *, wait: bool, scan: _LinuxActiveScan | None = None) -> bool:
     db_path = _database(inbox)
     state = _pass_state(db_path)
     if not state.step_lock.acquire(blocking=wait):
@@ -545,11 +668,29 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
             cleanup = [name for name, in db.execute(
                 "SELECT name FROM active_members WHERE name>? ORDER BY name LIMIT ?",
                 (state.clean_after, _ACTIVE_INDEX_PAGE_ENTRIES_COUNT))]
-        if state.generation != generation:
+        sources = _source_identities(inbox) if scan is not None else None
+        if state.generation != generation or state.sources != sources:
             state.covered = ""
+            if state.sources is not None and state.sources != sources:
+                state.empty_birth = ""
             state.generation, state.folder, state.cookie, state.done = generation, 0, "", False
-        folder, cookie, eof, observed = (state.folder, state.cookie, True, {}) if state.done else (
-            _scan_unregistered(inbox, db_path, state))
+            state.sources = sources
+        folder, cookie, consumed = state.folder, state.cookie, 0
+        if state.done:
+            eof, observed = True, {}
+        elif scan is not None:
+            if scan.generation != generation or scan.sources != sources:
+                scan.reset(generation, sources)
+            try:
+                consumed, eof, observed = scan.read(db_path)
+                if _source_identities(inbox) != sources:
+                    raise _LinuxScanSourceChanged("Gateway active index source changed while reading")
+            except _LinuxScanSourceChanged:
+                state.covered = state.empty_birth = ""
+                scan.reset(None, None)
+                raise
+        else:
+            folder, cookie, eof, observed = _scan_unregistered(inbox, db_path, state)
         with private_projection_connection(db_path, blocking=False) as db:
             if _active_schema(db) != generation:
                 return True
@@ -562,8 +703,14 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
             for name in cleanup:
                 _forget_finished(db, inbox, name, now=now)
             if eof and not state.done:
+                if scan is not None and _source_identities(inbox) != sources:
+                    state.covered = state.empty_birth = ""
+                    scan.reset(None, None)
+                    raise _LinuxScanSourceChanged("Gateway active index source changed before publishing coverage")
                 db.execute("UPDATE active_coverage SET complete=1 WHERE id=1 AND generation=?", (generation,))
-        progressed = bool(intents or observed or cleanup or (folder, cookie) != (state.folder, state.cookie)
+        if scan is not None:
+            scan.commit(consumed)
+        progressed = bool(intents or observed or cleanup or consumed or (folder, cookie) != (state.folder, state.cookie)
                           or (eof and not state.done))
         state.folder, state.cookie = folder, cookie
         state.done = state.done or eof
@@ -611,14 +758,48 @@ def wake_active_index_after_failure(inbox: Path) -> None:
 # LLM: 出错即退出，不重试、不睡眠；退出前在锁内复核是否有新唤醒，避免丢唤醒。
 # 函数用途: 后台线程主体：连续执行有界步直到无剩余工作且没有新的唤醒。
 def _run_lane(inbox: Path) -> None:
-    key = str(inbox)
-    while True:
+    if sys.platform.startswith("linux"):
         try:
-            more = reconcile_active_slice(inbox, wait=True)
-        except _READ_FAILURES:
+            with _linux_active_scan(inbox) as scan:
+                _run_lane_slices(inbox, scan)
+        except BlockingIOError:
+            _finish_lane(inbox)
+        return
+    _run_lane_slices(inbox, None)
+
+
+def _finish_lane(inbox):
+    key = str(inbox)
+    with _STATE_LOCK:
+        if _LANES.get(key) is threading.current_thread():
+            _LANES.pop(key, None)
+            _LANES_AGAIN.discard(key)
+
+
+def _run_lane_slices(inbox: Path, scan: _LinuxActiveScan | None) -> None:
+    key = str(inbox)
+    retry_frontier = -1
+    retry_until = 0.0
+    while True:
+        source_changed = False
+        try:
+            more = _reconcile_active_slice(inbox, wait=True, scan=scan)
+        except _READ_FAILURES as error:
             _log.debug("Gateway active index rebuild deferred for %s", inbox, exc_info=True)
             more = False
-        if more:
+            source_changed = isinstance(error, _LinuxScanSourceChanged)
+        if scan is not None and (scan.pages or source_changed):
+            # 未提交页或首次打开遇到代次争用时，只有实际提交一页才续期。
+            now = time.monotonic()
+            if retry_frontier != scan.committed_pages:
+                retry_frontier = scan.committed_pages
+                retry_until = now + _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS
+            if now < retry_until:
+                time.sleep(min(retry_until - now, _ACTIVE_INDEX_FORGET_WAIT_SECONDS))
+                continue
+            _finish_lane(inbox)
+            return
+        elif more:
             continue
         with _STATE_LOCK:
             if key not in _LANES_AGAIN:
