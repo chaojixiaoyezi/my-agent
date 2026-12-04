@@ -95,6 +95,14 @@ export PATH="$HOME/.local/bin:$PATH"
 不自动变更 Linux HOME、不迁移其它 my-agent 安装；安装服务器只切换该 prefix 的发行版本，不操作开发仓库。
 保留旧程序不等于数据库降级方案；本临时更新流程不承诺跨任意未来数据 schema 的自动回退。
 
+### 从 1117 或 1203 更新时核对审批开关
+
+旧版从工作区的 `config/capability_config.yaml` 读取 `command_approval_filter_enabled` 和
+`target_scope_policy_enabled`。新版从共享数据目录的 `<MY_AGENT_HOME>/config/capability_config.yaml`
+读取这两项。更新前由部署者逐项核对，把需要延续的布尔值写入共享文件。请保留共享文件中已有的其他配置，
+并在回滚窗口保留旧位置的同值设置。启动日志的 `APPROVAL_SWITCH_CONFIG_MOVED` 指出旧值和应检查的共享文件。
+更新后用隔离会话验证已配置的审批与目标范围约束，再恢复流量。
+
 ### 安装升代与版本激活的状态分离（`.runtime-db-generation-adoption.json`）
 
 离线更新严格区分**数据代际接管完成**（`data_adoption`）与**新程序激活完成**（`activation`），并在变更首个 owner 运行库前先将原 `current` 身份（`previous_release`）与待发布候选身份（`candidate_release`）写入 `<prefix>/.runtime-db-generation-adoption.json`：
@@ -163,6 +171,10 @@ export PATH="$HOME/.local/bin:$PATH"
 `prepare_runtime.sh` 最后一步打印运行时清单（Python 版本、SQLite 版本与 `sqlite_source_id()`）。
 内嵌 SQLite 落在 WAL-reset 损坏缺陷范围（3.7.0–3.51.2，3.44.6+/3.50.7+ 回移植除外）时，脚本以非零退出，拒绝产出运行时。
 基座解释器须换成内嵌 SQLite ≥3.51.3 的构建。Gateway 启动日志与 `/status` 的 `runtime_manifest` 报出同一组事实。
+
+要求自由线程 ABI 的发行线可向 `build.py` 传入 `--require-free-threaded`。该检查使用包内解释器，
+要求编译标志 `Py_GIL_DISABLED` 为 1，且隔离启动时 GIL 关闭。发行后还应核对 `release.json` 的
+`python_layout` 和 Gateway 加载生产依赖后的实际 GIL 状态。
 
 纯 Python 修复且依赖未变时，可从已校验上一版载荷复用 Ubuntu 20.04 同源 runtime/native；业务必须重新从准确 Git 提交构建 wheel，清理发行副本中的旧业务目录及旧 dist-info 后安装，不沿用旧业务 pyc。重生成清单前删除旧 release.json，防止它被纳入自身文件哈希。最终包继续执行 verify-only、原位置更新/数据字节保留、版本/新模块导入及 TUI smoke；复用运行时不等于跳过新包验证，也不把上一版三系统结果当本次重新验证。
 

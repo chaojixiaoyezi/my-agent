@@ -113,7 +113,9 @@ from ..agent.gateway_parts.status_rendering import (
     wait_for_gateway_readiness,
 )
 from ..agent.runtime_errors import runtime_error_report
+from ..agent.settings.capability_config_reload import deployment_approval_migration_diagnostics
 from ..agent.settings.config import AgentConfig
+from ..agent.settings.config_io import format_config_parse_diagnostic
 from .common import ROOT, make_agent, make_lightweight_cli_agent_context
 from .gateway_host_guard import mark_hosting_gateway_process, refuse_stopping_hosting_gateway
 from .gateway_loops import (
@@ -1823,6 +1825,10 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     except (GatewayLocalCredentialRequired, AuthConfigurationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    for diagnostic in deployment_approval_migration_diagnostics(
+        workspace_root=agent.root, home_root=agent.home_paths.root,
+    ):
+        print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
     restart_marker = take_restart_marker(paths)
     startup = getattr(run_context, "startup_recovery", None)
     try:

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from .capability_config import (
     CapabilityConfig,
+    InvalidCapabilityPolicySwitch,
+    _coerce_capability_value,
     _config_stat_key,
     bundled_capability_config_path,
     default_capability_config_path,
@@ -19,7 +21,9 @@ from .capability_config import (
     load_capability_config_report,
 )
 from .capability_config_models import CapabilityConfigReloadResult, CapabilityConfigSnapshot
+from .config_diagnostics import ConfigParseDiagnostic
 from .config_field_metadata import metadata_keys
+from .config_io import load_simple_yaml
 
 _LEGACY_WARNING_CACHE: OrderedDict[tuple, str | None] = OrderedDict()
 _LEGACY_WARNING_CACHE_LOCK = threading.RLock()
@@ -28,6 +32,59 @@ _LEGACY_WARNING_CACHE_MAX_SIZE = 64
 
 DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS = metadata_keys(CapabilityConfig, "action_policy")
 DEPLOYMENT_CAPABILITY_KEYS = metadata_keys(CapabilityConfig, "host_capability")
+
+
+def deployment_approval_migration_diagnostics(
+    *, workspace_root: str | Path, home_root: str | Path,
+) -> tuple[ConfigParseDiagnostic, ...]:
+    """启动时提示部署者核对 1117/1203 的审批开关旧位置；不改变配置来源或写入文件。"""
+    legacy = default_capability_config_path(workspace_root)
+    current = default_capability_config_path(home_root)
+    if legacy == current:
+        return ()
+
+    def notice(code: str, message: str) -> ConfigParseDiagnostic:
+        return ConfigParseDiagnostic(str(legacy), None, None, code, message, "warning", True)
+
+    try:
+        if not legacy.is_file():
+            return ()
+        if current.is_file() and legacy.samefile(current):
+            return ()
+        parse_diagnostics: list[ConfigParseDiagnostic] = []
+        raw = load_simple_yaml(legacy, diagnostics=parse_diagnostics)
+    except FileNotFoundError:
+        return ()
+    except (OSError, UnicodeError, RuntimeError) as error:
+        return (notice(
+            "APPROVAL_SWITCH_LEGACY_UNREADABLE",
+            f"旧审批配置读取失败（{type(error).__name__}），本次未迁移或写入配置。"
+            f"请人工核对旧配置及部署配置 {current} 中的审批开关。",
+        ),)
+
+    diagnostics = [notice(
+        "APPROVAL_SWITCH_LEGACY_PARSE_ERROR",
+        f"旧配置存在语法错误（{parse_diagnostics[0].code}，第 {parse_diagnostics[0].line} 行），"
+        f"本次未迁移或写入配置。请核对原文件和部署配置 {current}。",
+    )] if parse_diagnostics else []
+    for key in sorted(DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS & raw.keys()):
+        try:
+            value = _coerce_capability_value(key, raw[key])
+        except InvalidCapabilityPolicySwitch as error:
+            diagnostics.append(notice(
+                "APPROVAL_SWITCH_LEGACY_INVALID",
+                f"旧配置中的 {key} 为不支持的 {error.value_type} 值，本次未迁移或写入配置。"
+                f"请核实预期策略，并在部署配置 {current} 写入 true 或 false。",
+            ))
+            continue
+        yaml_value = "true" if value else "false"
+        diagnostics.append(notice(
+            "APPROVAL_SWITCH_CONFIG_MOVED",
+            f"旧配置中的 {key}: {yaml_value} 已不参与审批裁决，本次未迁移或写入配置。"
+            f"请在部署配置 {current} 核对该键，保留原策略时填入 {key}: {yaml_value}。"
+            "回滚旧版前保留旧文件中的同值设置。",
+        ))
+    return tuple(diagnostics)
 
 
 # LLM: 部署边界只读共享home的配置，owner局部快照不得覆盖；坏配置向上传递，调用方必须失败关闭。
