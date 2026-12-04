@@ -56,6 +56,7 @@ from .registry_workspace import (
     workspace_ref_from_boundary,
 )
 from .runtime_boundary import (
+    _resolved_path,
     canonicalize_owner_home_arguments,
     exact_read_boundary_error,
     exact_read_roots,
@@ -844,7 +845,7 @@ def _active_child_output_not_ready_result(
 ) -> ToolHandlerOutcome | None:
     if request.tool_name != "read_file" or not isinstance(request.write_boundary, dict):
         return None
-    target = _resolved_invocation_path(params.get("path"), request.workspace_root)
+    target = _resolved_path(params.get("path"), request.workspace_root)
     if target is None or target.exists():
         return None
     if not _path_matches_boundary_refs(target, request.write_boundary.get("locked_files"), request.workspace_root):
@@ -869,36 +870,10 @@ def _active_child_output_not_ready_result(
 def _path_matches_boundary_refs(target: Path, refs: object, workspace_root: Path) -> bool:
     values = refs if isinstance(refs, list) else []
     for ref in values:
-        resolved = _resolved_boundary_path(ref, workspace_root)
+        resolved = _resolved_path(ref, workspace_root)
         if resolved is not None and _is_same_path(target, resolved):
             return True
     return False
-
-
-def _resolved_invocation_path(raw: object, workspace_root: Path) -> Path | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            path = workspace_root / path
-        return path.resolve(strict=False)
-    except (OSError, RuntimeError):
-        return None
-
-
-def _resolved_boundary_path(raw: object, workspace_root: Path) -> Path | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            path = workspace_root / path
-        return path.resolve(strict=False)
-    except (OSError, RuntimeError):
-        return None
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:

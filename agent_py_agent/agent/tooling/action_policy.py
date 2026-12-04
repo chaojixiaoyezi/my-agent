@@ -545,6 +545,9 @@ def _task_boundary_decision(
         resolved_effect=effect,
     )
     if write_error:
+        gate = getattr(write_error, "gate", None)
+        if gate is not None:
+            return _deny(gate.finding_codes, effect=effect, evidence={"gate": gate.to_dict()})
         return _deny(
             write_boundary_error_code(write_error),
             effect=effect,

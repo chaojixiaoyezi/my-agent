@@ -81,3 +81,5 @@ def test_self_authorize_blocked_without_task_ctx(tmp_path, monkeypatch) -> None:
     )
     assert not admin_grant_path.exists()
     assert result.ok is False
+    assert result.error_code == "PATH_ADMIN_GRANTS_BLOCKED"
+    assert result.handler_executed is False

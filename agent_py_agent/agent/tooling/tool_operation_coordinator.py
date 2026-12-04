@@ -585,16 +585,8 @@ def _settle_reconciled_operation(
     )
     try:
         settled = request.store.finish_tool_operation(
-            ToolOperationCompletionRequest(
-                owner_id=claim.record.owner_id,
-                run_id=claim.record.run_id,
-                operation_id=claim.record.operation_id,
-                holder_id=claim.record.holder_id,
-                generation=claim.record.generation,
-                status=terminal_status,
-                result=_result_payload(reconciled_result, request.settled_effect_outcome, redacted_input=request.redacted_input),
-                error_code=reconciled_result.error_code,
-            )
+            _completion_request(request, claim.record, reconciled_result, terminal_status,
+                                settled_effect_outcome=request.settled_effect_outcome)
         )
     except Exception as exc:  # noqa: BLE001 - unknown remains authoritative on any store race
         if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
@@ -907,17 +899,9 @@ def _execute_claimed_operation(
         )
         try:
             settled = request.store.finish_tool_operation(
-                ToolOperationCompletionRequest(
-                    owner_id=claim.record.owner_id,
-                    run_id=claim.record.run_id,
-                    operation_id=claim.record.operation_id,
-                    holder_id=claim.record.holder_id,
-                    generation=claim.record.generation,
-                    status=operation_status,
-                    result=_result_payload(result, request.settled_effect_outcome, redacted_input=request.redacted_input),
-                    error_code=result.error_code,
-                    unknown_reason=unknown_reason,
-                )
+                _completion_request(request, claim.record, result, operation_status,
+                                    settled_effect_outcome=request.settled_effect_outcome,
+                                    unknown_reason=unknown_reason)
             )
         except Exception as exc:  # noqa: BLE001 - effect already happened; never invite retry
             if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
@@ -925,10 +909,7 @@ def _execute_claimed_operation(
             # LLM: 工具返回值只是提供方报告；权威账本没有保存终态时，成功与否都必须降级为 unknown，
             # 否则模型会把“提供方说成功”误当成可恢复、可收口的机器事实。
             # 函数用途: 返回不可自动重试的未知结果，同时只保留原结果的安全结构化旁证。
-            result = _completion_persistence_unknown_result(
-                request,
-                result,
-            )
+            result = _unknown_outcome_result(request, result, persistence_failed=True)
             _attach_operation_facts(
                 result,
                 request,
@@ -965,17 +946,8 @@ def _execute_claimed_operation(
         storage_error = exc
         try:
             request.store.finish_tool_operation(
-                ToolOperationCompletionRequest(
-                    owner_id=claim.record.owner_id,
-                    run_id=claim.record.run_id,
-                    operation_id=claim.record.operation_id,
-                    holder_id=claim.record.holder_id,
-                    generation=claim.record.generation,
-                    status=TOOL_OPERATION_UNKNOWN,
-                    result=_result_payload(fallback, redacted_input=request.redacted_input),
-                    error_code=fallback.error_code,
-                    unknown_reason=f"coordinator_post_execution_error:{diagnostic}",
-                )
+                _completion_request(request, claim.record, fallback, TOOL_OPERATION_UNKNOWN,
+                                    unknown_reason=f"coordinator_post_execution_error:{diagnostic}")
             )
         except Exception as persist_error:  # noqa: BLE001 - 任一已执行事实都不能因结算故障变成可重试。
             if isinstance(persist_error, (BoundedCallExitUnconfirmedError,
@@ -1028,43 +1000,6 @@ def _notify_operation_settled(
         if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         logger.warning("tool operation settlement cleanup failed", exc_info=True)
-
-
-# LLM: 权威终态写入失败后绝不能继续返回 ok=true；原工具报告只作为旁证，不能恢复执行权。
-# 函数用途: 把已调用工具的结果转换为不可自动重试的 unknown，并保留最小安全报告字段。
-def _completion_persistence_unknown_result(
-    request: ToolOperationExecutionRequest,
-    reported: ToolHandlerOutcome,
-) -> ToolHandlerOutcome:
-    envelope = dict(reported.result_envelope or {})
-    envelope["reported_tool_result"] = _reported_tool_result_facts(reported)
-    return ToolHandlerOutcome(
-        tool=request.tool_name,
-        ok=False,
-        output=hot_json.dumps(
-            {
-                "ok": False,
-                "error": (
-                    "工具已经返回，但权威副作用账本未能保存终态；"
-                    "操作可能已经生效，系统已阻止自动重做。"
-                ),
-                "error_code": "TOOL_OPERATION_OUTCOME_UNKNOWN",
-                "reported_ok": reported.ok,
-            },
-            ensure_ascii=False,
-        ),
-        call_id=reported.call_id,
-        result_envelope=envelope,
-        error_code="TOOL_OPERATION_OUTCOME_UNKNOWN",
-        reported_error_code=reported.reported_error_code or reported.error_code,
-        effect_outcome="unknown",
-        effect_source_ref=reported.effect_source_ref,
-        source_effect=reported.source_effect,
-        next_action=reported.next_action,
-        handler_executed=reported.handler_executed,
-        failure_stage=ToolFailureStage.PERSISTENCE.value,
-        duration_ms=reported.duration_ms,
-    )
 
 
 # LLM: 续租线程只运输同一活context/claim；actual异常槽只回传原对象，不是状态账；handler已有typed优先保原物理身份，否则原join后抛槽，普通故障不改结果。
@@ -1237,33 +1172,41 @@ def _bounded_unknown_output_preview(raw: object) -> str:
 def _unknown_outcome_result(
     request: ToolOperationExecutionRequest,
     reported: ToolHandlerOutcome,
+    *,
+    persistence_failed: bool = False,
 ) -> ToolHandlerOutcome:
-    reported_code = (
-        reported.reported_error_code
-        or reported.error_code
-        or "UNKNOWN_ERROR"
-    )
+    reported_code = reported.reported_error_code or reported.error_code
+    if not persistence_failed:
+        reported_code = reported_code or "UNKNOWN_ERROR"
     envelope = dict(reported.result_envelope or {})
     envelope["reported_tool_result"] = _reported_tool_result_facts(reported)
-    # 2026-08-15 3×3 cell1 真机: COMMAND_FAILED(写命令失败, handler 真实执行
-    # 过)被 UNKNOWN 包装时原始失败输出被丢弃——模型拿不到编译错误文本无法
-    # 修复, 任务 failed 死路。给模型的 output 保留有界摘要(头尾截取防大正文/
-    # 密钥同时保留末尾 traceback/exit code), 模型可见失败原因; 账本侧保持
-    # 不含 output 的安全归档不变。
-    reported_preview = _bounded_unknown_output_preview(reported.output)
+    if persistence_failed:
+        # 权威终态写入失败后不得返回 ok=true；原报告只保留为旁证。
+        payload = {
+            "ok": False,
+            "error": (
+                "工具已经返回，但权威副作用账本未能保存终态；"
+                "操作可能已经生效，系统已阻止自动重做。"
+            ),
+            "error_code": "TOOL_OPERATION_OUTCOME_UNKNOWN",
+            "reported_ok": reported.ok,
+        }
+        stage = ToolFailureStage.PERSISTENCE
+    else:
+        # 2026-08-15 3×3 cell1 真机暴露 COMMAND_FAILED 被 UNKNOWN 包装后丢失编译错误。
+        # 模型侧保留有界头尾摘要以核对编译错误或退出原因；账本的旁证仍不复制正文。
+        payload = {
+            "ok": False,
+            "error": "工具调用已结束等待，但副作用是否完成仍不确定；系统已阻止自动重做。",
+            "error_code": "TOOL_OPERATION_OUTCOME_UNKNOWN",
+            "reported_error_code": reported_code,
+            "reported_output_preview": _bounded_unknown_output_preview(reported.output),
+        }
+        stage = ToolFailureStage.EFFECT_RECONCILIATION
     return ToolHandlerOutcome(
         tool=request.tool_name,
         ok=False,
-        output=hot_json.dumps(
-            {
-                "ok": False,
-                "error": "工具调用已结束等待，但副作用是否完成仍不确定；系统已阻止自动重做。",
-                "error_code": "TOOL_OPERATION_OUTCOME_UNKNOWN",
-                "reported_error_code": reported_code,
-                "reported_output_preview": reported_preview,
-            },
-            ensure_ascii=False,
-        ),
+        output=hot_json.dumps(payload, ensure_ascii=False),
         call_id=reported.call_id,
         result_envelope=envelope,
         error_code="TOOL_OPERATION_OUTCOME_UNKNOWN",
@@ -1273,7 +1216,7 @@ def _unknown_outcome_result(
         source_effect=reported.source_effect,
         next_action=reported.next_action,
         handler_executed=reported.handler_executed,
-        failure_stage=ToolFailureStage.EFFECT_RECONCILIATION.value,
+        failure_stage=stage.value,
         duration_ms=reported.duration_ms,
     )
 
@@ -1347,6 +1290,28 @@ def _result_payload(
         "duration_ms": result.duration_ms,
         "redacted_input": resolved_redacted,
     }
+
+
+def _completion_request(
+    request: ToolOperationExecutionRequest,
+    record: ToolOperationRecord,
+    result: ToolHandlerOutcome,
+    status: str,
+    *,
+    settled_effect_outcome: str = "",
+    unknown_reason: str = "",
+) -> ToolOperationCompletionRequest:
+    return ToolOperationCompletionRequest(
+        owner_id=record.owner_id,
+        run_id=record.run_id,
+        operation_id=record.operation_id,
+        holder_id=record.holder_id,
+        generation=record.generation,
+        status=status,
+        result=_result_payload(result, settled_effect_outcome, redacted_input=request.redacted_input),
+        error_code=result.error_code,
+        unknown_reason=unknown_reason,
+    )
 
 
 def _operation_result_ref(result: ToolHandlerOutcome) -> str:
