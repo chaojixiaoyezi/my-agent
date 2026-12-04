@@ -265,7 +265,7 @@ class _OwnerRetireMaintenance:
     future: Future | None = None
     checking: bool = False
     next_pool: int = 0
-    pressure_kept: OrderedDict = field(default_factory=OrderedDict)
+    kept_until: OrderedDict = field(default_factory=OrderedDict)
 
 
 def _owner_retirement_busy(supervisor, agent_id):
@@ -305,13 +305,15 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
         if _owner_retirement_busy(supervisor, id(agent)):
             continue
         owner = ("local", "user", key[0]) if index else key
+        if maintenance.kept_until.get((owner, used_at), 0) > started:
+            continue
         observations.append(_OwnerIdleObservation(
             pool, key, owner, agent, version, used_at, started, used_at > started - seconds,
         ))
     return observations
 
 
-def _verify_owner_retirement(observations, pressure_kept):
+def _verify_owner_retirement(observations, kept_until):
     from ..owner_wake_discovery import _owner_has_hard_facts
 
     started = time.monotonic()
@@ -321,14 +323,11 @@ def _verify_owner_retirement(observations, pressure_kept):
     if gate is not None:
         gate.refresh()
     if gate is not None and gate.under_memory_pressure():
-        while pressure_kept:
-            first = next(iter(pressure_kept))
-            if started - pressure_kept[first] < OWNER_MEMORY_PRESSURE_RECHECK_SECONDS:
-                break
-            pressure_kept.popitem(last=False)
-        early = sorted((item for item in early if item.owner not in pressure_kept), key=lambda item: item.used_at)
+        early = sorted(early, key=lambda item: item.used_at)
         regular.extend(early[:OWNER_MEMORY_PRESSURE_SCAN_COUNT])
 
+    while kept_until and next(iter(kept_until.values())) <= started:
+        kept_until.popitem(last=False)
     releasable = []
     for candidate in regular:
         home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
@@ -338,8 +337,10 @@ def _verify_owner_retirement(observations, pressure_kept):
                 continue
         except Exception:  # noqa: BLE001 读不到持久事实时保留实例
             pass
-        if candidate.early:
-            pressure_kept[candidate.owner] = time.monotonic()
+        # 常规空闲与压力逐出共用保留冷却。新活动更新 used_at 后重新复核。
+        key = (candidate.owner, candidate.used_at)
+        kept_until.pop(key, None)
+        kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
     return releasable, gate, (time.monotonic() - started) * 1000
 
 
@@ -438,7 +439,7 @@ def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
     candidates = _scan_owner_retirement(supervisor, maintenance, seconds, now)
     if candidates:
         maintenance.checking = True
-        maintenance.future = maintenance.executor.submit(_verify_owner_retirement, candidates, maintenance.pressure_kept)
+        maintenance.future = maintenance.executor.submit(_verify_owner_retirement, candidates, maintenance.kept_until)
     else:
         supervisor._next_owner_retire_at = time.monotonic() + _OWNER_RETIRE_PERIOD_SECONDS
 
