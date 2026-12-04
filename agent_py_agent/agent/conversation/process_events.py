@@ -216,7 +216,7 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
         else:
             _LOG.warning("PROCESS_COMPLETION_STORE_ERRORS count=%s shown=%s omitted=%s details=%s",
                          len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
-    sent = sum(_reconcile_process_record(store, authority, payload) for payload in records)
+    sent = sum(_reconcile_process_record(store, authority, payload, root=root) for payload in records)
     _prune_consumed_process_records(store, authority)
     return sent
 
@@ -263,7 +263,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                 if time.monotonic() >= deadline:
                     return sent
                 if payload is not None and enabled:
-                    sent += _reconcile_process_record(store, authority, payload, deadline=deadline)
+                    sent += _reconcile_process_record(store, authority, payload, root=authority.root, deadline=deadline)
                 if (progress.prune and payload is not None and payload["status"] in PROCESS_TERMINAL_STATUSES):
                     if time.monotonic() >= deadline:
                         return sent
@@ -279,7 +279,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
     return sent
 
 
-def _reconcile_process_record(store, authority, payload, *, deadline=None) -> int:
+def _reconcile_process_record(store, authority, payload, *, root, deadline=None) -> int:
     if payload.get("activation_scope") is not None or payload.get("status") == "unknown":
         return 0
     target = payload.get("completion_target") or {}
@@ -294,13 +294,13 @@ def _reconcile_process_record(store, authority, payload, *, deadline=None) -> in
     session_id = str(payload["session_id"])
     try:
         if deadline is None:
-            summary = _process_completion_status(session_id, authority.root, payload=payload)
+            summary = _process_completion_status(session_id, root, payload=payload)
         else:
-            lock = process_registry._root_lock(str(authority.root))
+            lock = process_registry._root_lock(str(root))
             if not lock.acquire(blocking=False):
                 return 0  # 这条进程仍在同一活跃目录，下轮再次核实。
             try:
-                summary = _process_completion_status(session_id, authority.root, payload=payload)
+                summary = _process_completion_status(session_id, root, payload=payload)
             finally:
                 lock.release()
             if time.monotonic() >= deadline:
