@@ -23,6 +23,7 @@ from ..io.readonly_sqlite import (
     _projection_directory,
     _regular_file_stat,
     _regular_identity,
+    projection_read_failure,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
@@ -34,10 +35,14 @@ from ..runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
 )
 from .loop_health import segment_stage
+from .request_ready_schema import READY_INDEX_FILENAME
 
 _logger = logging.getLogger(__name__)
 # SQLite 收尾时终态投影索引允许保留的日志大小。
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
+_RECOVERY_INDEX_FILENAME = "recovery_pending.sqlite3"
+# 这两份索引可从规范文件重建，共用 SQLite 日志策略。
+_WAL_PROJECTION_FILENAMES = frozenset((READY_INDEX_FILENAME, _RECOVERY_INDEX_FILENAME))
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
 _CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
@@ -253,17 +258,21 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     if _has_projection_wal(old_sidecars) and old_sidecars[1:] != sidecars[1:]:
                         _request_projection_generation_review(path)
                         _require_projection_generation(path)
-                    # 每次借用共享本次锁截止时间，并从 FULL 开始。历史投影可按原合同自行降至 NORMAL。
+                    # 每次借用共享本次锁截止时间，synchronous 按连接设置。
                     timeout_ms = int(_projection_busy_timeout(blocking, deadline) * 1000)
                     db.execute(f"PRAGMA busy_timeout={timeout_ms}").close()
-                    db.execute("PRAGMA synchronous=FULL").close()
+                    is_wal_projection = path.name in _WAL_PROJECTION_FILENAMES
+                    synchronous = "NORMAL" if is_wal_projection else "FULL"
+                    db.execute(f"PRAGMA synchronous={synchronous}").close()
                     try:
                         with db:
                             check_io_deadline(deadline)
                             granted = health_metrics.monotonic()
                             health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
                             yield db
-                            check_io_deadline(deadline)
+                            # 两个 WAL 投影在下一阶段检查预算，已完成的发表须先提交。
+                            if not is_wal_projection:
+                                check_io_deadline(deadline)
                     except BlockingIOError as exc:
                         if exc.errno is not None or deadline is None or time.monotonic() < deadline:
                             raise
@@ -335,6 +344,11 @@ def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], No
         if size == 0:
             # 空库还没有数据页，可以在建表前设置增量回收。旧库需离线转换。
             db.execute("PRAGMA auto_vacuum=INCREMENTAL").close()
+        if path.name in _WAL_PROJECTION_FILENAMES and not projection_uses_wal(db):
+            # SQLite 先原生恢复旧回滚日志，再切换库头。写门中禁止清除或绕过热日志。
+            with closing(db.execute("PRAGMA journal_mode=WAL")) as cursor:
+                if cursor.fetchone() != ("wal",):
+                    raise BlockingIOError(errno.EBUSY, "projection WAL migration did not acquire SQLite write access")
         db.execute(f"PRAGMA journal_size_limit={_PROJECTION_JOURNAL_LIMIT}").close()
         db.execute("PRAGMA cache_size=-256").close()
         return db
@@ -348,6 +362,12 @@ def _projection_sidecar_identities(path: Path, *, require_owner: bool = False) -
         _regular_identity(path.with_name(path.name + suffix), require_owner=require_owner)
         for suffix in ("-journal", "-wal", "-shm")
     )
+
+
+def projection_uses_wal(db: sqlite3.Connection) -> bool:
+    with closing(db.execute("PRAGMA journal_mode")) as cursor:
+        cursor.row_factory = None
+        return cursor.fetchone() == ("wal",)
 
 
 def _has_projection_wal(sidecars: tuple | None) -> bool:
@@ -531,7 +551,7 @@ class RecoveryPendingIndex:
                  _initial_change: tuple[str, str] | None = None) -> None:
         self.root = Path(root)
         self.blocking, self.deadline = blocking, deadline
-        self.path = self.root / "projection_state" / "recovery_pending.sqlite3"
+        self.path = self.root / "projection_state" / _RECOVERY_INDEX_FILENAME
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -568,12 +588,9 @@ class RecoveryPendingIndex:
                     raise _recovery_read_failure("schema_unavailable", f"user_version={version}, expected=1")
                 yield db
             except sqlite3.Error as exc:
-                name = getattr(exc, "sqlite_errorname", type(exc).__name__)
-                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-                busy = code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                raise _recovery_read_failure(
-                    "sqlite_read_busy" if busy else "projection_query_unavailable", name, retryable=busy
-                ) from exc
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
+                    raise  # 交由通用只读边界保留扩展码与写端恢复指引。
+                raise projection_read_failure(exc, self.path, "started") from exc
 
     # LLM: 单个元数据值是游标提示，不是执行或结算裁决。
     # 函数用途: 在已持投影事务时读取持久位置。
@@ -687,17 +704,14 @@ class RecoveryPendingIndex:
                 try:
                     db.execute("BEGIN")
                     version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 1 and projection_uses_wal(db):
+                        return read_from(db)
                 except sqlite3.Error as exc:
-                    name = getattr(exc, "sqlite_errorname", type(exc).__name__)
-                    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-                    busy = code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                    raise _recovery_read_failure(
-                        "sqlite_read_busy" if busy else "projection_query_unavailable", name, retryable=busy
-                    ) from exc
-                if version == 1:
-                    return read_from(db)
+                    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
+                        raise
+                    raise projection_read_failure(exc, self.path, "started") from exc
         except ProjectionReadUnavailableError as exc:
-            if exc.reason not in {"projection_file_missing", "projection_permission_repair_required"}:
+            if exc.reason not in {"projection_file_missing", "projection_permission_repair_required", "sqlite_hot_journal"}:
                 if exc.retryable and not self.blocking:
                     raise BlockingIOError(errno.EBUSY, str(exc)) from exc
                 raise

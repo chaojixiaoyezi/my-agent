@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline
-from .sqlite_connection import TrackedSQLiteConnection
+from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
@@ -248,14 +248,19 @@ class ProjectionReadUnavailableError(OSError):
     error_code = "PROJECTION_READ_UNAVAILABLE"
     effect_scope = "projection_read"
 
-    def __init__(self, message, *, reason="unverified_read", retryable=False, effect_outcome="unknown"):
+    def __init__(self, message, *, reason="unverified_read", retryable=False, effect_outcome="unknown",
+                 database=None, operation=None, sqlite_errorcode=None, sqlite_errorname=None):
         super().__init__(message)
         self.reason = reason
         self.retryable = retryable
         self.effect_outcome = effect_outcome
+        self.database = database
+        self.operation = operation
+        self.sqlite_errorcode = sqlite_errorcode
+        self.sqlite_errorname = sqlite_errorname
 
 
-def _read_failure(exc, path, stage):
+def projection_read_failure(exc, path, stage):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,
@@ -263,6 +268,10 @@ def _read_failure(exc, path, stage):
 
     reason = "unverified_read"
     retryable = False
+    details = sqlite_error_details(exc)
+    code = details.get("sqlite_errorcode")
+    name = details.get("sqlite_errorname")
+    operation = "open" if stage == "not_started" else "query"
     if isinstance(exc, RuntimeDatabaseDeferred):
         reason, retryable = exc.reason, exc.retryable
     elif isinstance(exc, OSError) and exc.errno in {errno.EMFILE, errno.ENFILE}:
@@ -278,6 +287,8 @@ def _read_failure(exc, path, stage):
         reason = "projection_path_access_denied"
     elif isinstance(exc, ValueError):
         reason = "projection_path_unverified"
+    elif code == sqlite3.SQLITE_READONLY_ROLLBACK and details.get("category") != "structural":
+        reason, retryable = "sqlite_hot_journal", True
     elif classify_sqlite_operational_error(exc) == "bounded_backoff":
         reason, retryable = "sqlite_read_busy", True
     detail = str(getattr(exc, "strerror", None) or exc)
@@ -285,13 +296,17 @@ def _read_failure(exc, path, stage):
     detail = " ".join(detail.split())[:160]
     action = ("retry existing projection after backoff" if retryable
               else "retain unknown and inspect projection read diagnostics")
+    if reason == "sqlite_hot_journal":
+        action = "retry after the projection writer recovers the SQLite rollback journal"
     if reason == ProjectionPermissionRepairRequired.reason:
         action = ("retain unknown; restart the gateway to repair the default directory, or place a configured "
                   "database in a dedicated directory with mode 0700, then read again")
     return ProjectionReadUnavailableError(
         f"PROJECTION_READ_UNAVAILABLE: {reason}: {type(exc).__name__}: {detail}; "
+        f"database={path.name}; operation={operation}; sqlite_errorcode={code}; sqlite_errorname={name}; "
         f"effect_scope=projection_read; effect_outcome={stage}; next_action={action}",
         reason=reason, retryable=retryable, effect_outcome=stage,
+        database=path.name, operation=operation, sqlite_errorcode=code, sqlite_errorname=name,
     )
 
 
@@ -409,8 +424,14 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 stage = "started"
                 try:
                     yield db
-                except BaseException:
-                    caller_error = True
+                except BaseException as exc:
+                    # 同一 with 块可能还读取其他库，只为这条连接实际报告的热日志附上库名。
+                    physical = getattr(db, "_target", db)
+                    caller_error = not (
+                        isinstance(exc, sqlite3.Error)
+                        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK
+                        and getattr(physical, "_lease_error", None) is exc
+                    )
                     raise
                 check_read_cancelled()
                 check_io_deadline(deadline)
@@ -420,7 +441,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     except (OSError, ValueError, sqlite3.Error) as exc:
         if caller_error or classify_sqlite_operational_error(exc) == "integrity_review":
             raise
-        raise _read_failure(exc, path, stage) from exc
+        raise projection_read_failure(exc, path, stage) from exc
     finally:
         if directory_capacity is not None:
             directory_capacity.release()

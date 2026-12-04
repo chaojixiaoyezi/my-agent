@@ -13,10 +13,11 @@ _BACKOFF_PROJECTION_COLUMNS = (
 )
 ReadyBackoffSource = Literal["requests", "ready_backoff_rows"]
 ReadyBackoffState = Literal["legacy", "building", "requests", "ready_backoff_rows"]
+READY_INDEX_FILENAME = "request-ready.sqlite3"
 
 
 def ready_index_database(inbox: Path) -> Path:
-    return inbox.parent.parent / "request-ready.sqlite3"
+    return inbox.parent.parent / READY_INDEX_FILENAME
 
 
 def ready_backoff_state(db: sqlite3.Connection) -> ReadyBackoffState:

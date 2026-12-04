@@ -31,6 +31,7 @@ from .recovery_pending_index import (
     private_projection_connection,
     projection_file_stamp,
     projection_key,
+    projection_uses_wal,
 )
 from .request_active_index import (
     adopt_active_request,
@@ -678,6 +679,8 @@ class _ReadyDeadline:
             category = details.get("category")
             if self.interrupted and code == sqlite3.SQLITE_INTERRUPT and category != "structural":
                 return ReadyReconcileDeferral(self.phase, "deadline", code)
+            if code == sqlite3.SQLITE_READONLY_ROLLBACK and category != "structural":
+                return ReadyReconcileDeferral(self.phase, "contention", code)
             if category in {"busy", "locked"} and getattr(error, "retryable", True):
                 return ReadyReconcileDeferral(self.phase, "contention", code)
         elif isinstance(error, BlockingIOError):
@@ -715,21 +718,23 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
                      has_hints: bool, limit: int):
     page = None
     if db_path.exists():
-        with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-            if db.execute("PRAGMA user_version").fetchone() == (3,):
-                page = _ready_page_rows(db, current, now, has_hints, limit)
-                if _has_backoff_extension(db):
-                    return (*page, False)
+        try:
+            with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+                if db.execute("PRAGMA user_version").fetchone() == (3,):
+                    page = _ready_page_rows(db, current, now, has_hints, limit)
+                    if _has_backoff_extension(db) and projection_uses_wal(db):
+                        return (*page, False)
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason != "sqlite_hot_journal":
+                raise
 
-    # 主文件出生早于 schema 提交；正常读路径不借写连接。
+    # 未建表、旧日志模式或热回滚日志仅通过原维护写门处理。
     budget.check("initialize")
     with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
         with budget.sql(db):
-            _initialize(db)
-            budget.check()
             budget.check("migration")
+            _initialize(db)
             migrating = advance_backoff_migration(db)
-            budget.check()
     budget.check("snapshot")
     if page is not None:
         return (*page, migrating)
@@ -992,7 +997,6 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                             budget.check("checkpoint")
                             audit_advanced = _write_ready_checkpoint(db, sweep, next_sweep, audit, next_audit)
                             vacuum_due = audit_advanced and next_sweep[2] and next_audit_at > now
-                        budget.check("commit")
                 budget.observations.clear()
                 if raced:
                     enqueue_coalesced_ready_names(inbox, tuple(raced), wake=False)
