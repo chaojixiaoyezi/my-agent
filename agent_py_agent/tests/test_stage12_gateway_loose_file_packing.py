@@ -639,7 +639,22 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
     _write_stop_fact(paths, identity=identity)
     with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
         assert drained
-        initial = sweep_page()
+        healthy_marker = recovery._terminal_projection_marker_path(paths, good)
+        if failure == "packed_frame":
+            remove = segments._remove_verified
+
+            def delay_healthy_marker(paths, parts, snapshot):
+                if paths.root.joinpath(*parts) == healthy_marker:
+                    raise BlockingIOError("故障注入：流已入队，健康请求的完成标记仍待清理")
+                remove(paths, parts, snapshot)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(segments, "_remove_verified", delay_healthy_marker)
+                initial = sweep_page()
+            assert healthy_marker.exists()
+            assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (good + ".json",)) == (0,)
+        else:
+            initial = sweep_page()
         assert not initial["errors"] and initial["cohort_replay_published"] == 0, initial
         assert set(scan_state()["replay_pending"]) == {bad, good}
 
@@ -670,6 +685,7 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
             state = scan_state()
             assert partial["cohort_replay_published"] == 1, partial
             assert not hot[good].exists()
+            assert not healthy_marker.exists()
             assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[good], deadline=None) == original[good]
             assert hot[bad].read_bytes() == original[bad]
             assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) == (1,)

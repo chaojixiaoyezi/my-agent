@@ -1523,7 +1523,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
 
             def retire_cohort(name, stream_only):
                 result["scanned_entries"] += 1
-                if stream_only and name[:-5] in replay_isolated:
+                if name[:-5] in replay_isolated:
                     return True
                 try:
                     _key("requests/terminal", name)
@@ -1561,7 +1561,10 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     seed_after = None
             while time.monotonic() < deadline and result["scanned_entries"] < max_entries:
                 if replay_ready and writers_drained:
-                    if not retire_cohort(replay_ready[0] + ".json", True):
+                    name = replay_ready[0] + ".json"
+                    # 发布队列可先于关联件清理落盘。重试要沿当前阶段核对所有仍在位的成员。
+                    phase = db.execute("SELECT stream_only FROM terminal_cohort WHERE name=?", (name,)).fetchone()
+                    if phase is not None and not retire_cohort(name, phase[0]):
                         break
                     replay_ready.pop(0)
                     continue
