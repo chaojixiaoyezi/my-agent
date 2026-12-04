@@ -264,6 +264,70 @@ def _inbox_stamp(inbox: Path) -> str:
     return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
 
 
+def _ready_requeue_witness(inbox: Path) -> Path:
+    return inbox.with_name("processing") / ".request-ready.requeue"
+
+
+def pending_ready_directory_stamp(path: Path) -> tuple[str, str] | None:
+    """在创建原请求的锁文件之前取得已管理写入的起点。"""
+    from .io import try_locked_file_transition
+
+    if path.suffix == ".json" and path.parent.name == "pending" and path.parent.parent.name == "requests":
+        try:
+            witness = _ready_requeue_witness(path.parent)
+            processing = tuple(_inbox_stamp(witness.parent).split(":", 2)[:2])
+            lock = witness.with_name(witness.name + ".lock")
+            with try_locked_file_transition(witness, create=False) as acquired:
+                generation = projection_file_stamp(witness)
+                if generation == "invalid" or (
+                    not acquired and (generation != "missing" or projection_file_stamp(lock) != "missing")
+                ):
+                    return None
+                stamp = _inbox_stamp(path.parent)
+                if processing == tuple(_inbox_stamp(witness.parent).split(":", 2)[:2]):
+                    return stamp, ":".join((*processing, generation))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _advance_managed_directory_stamp(
+    db: sqlite3.Connection, before: tuple[str, str] | None, after: tuple[str, str] | None,
+) -> None:
+    # 规范写者只能为派发延续原覆盖至其审计截止，后台目录游标仍由实际扫描推进。
+    if before is None or after is None:
+        return
+    start, witness_before = before
+    end, witness_after = after
+    if (start != end and start.split(":", 2)[:2] == end.split(":", 2)[:2]
+            and witness_before == witness_after):
+        db.execute("""INSERT INTO ready_managed_coverage(id, stamp, expires_at)
+                      SELECT 1, ?, expires_at FROM (
+                          SELECT audit.next_at AS expires_at FROM sweep JOIN audit USING(id)
+                            WHERE sweep.id=1 AND sweep.complete=1 AND sweep.stamp=?
+                          UNION ALL
+                          SELECT expires_at FROM ready_managed_coverage WHERE id=1 AND stamp=?
+                      ) WHERE expires_at>? ORDER BY expires_at DESC LIMIT 1
+                      ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp, expires_at=excluded.expires_at""",
+                   (end, start, start, time.time()))
+
+
+def _requeue_without_ready_publication(source: Path, target: Path) -> None:
+    from ..common.json_io import shared_json_file_lock, write_private_json_file_atomic_no_newline_unlocked
+    from ..concurrency.lock_order import LockLevel
+    from .io import _armed_request_deadline, _effective_request_lock_deadline
+
+    # 合并重排保留零逐行 SQLite 写入。跨进程写者只能在重排见证版本不变时延续覆盖。
+    witness = _ready_requeue_witness(target.parent)
+    armed = _armed_request_deadline()
+    deadline = _effective_request_lock_deadline(armed) if armed is not None else None
+    with shared_json_file_lock(witness, category=LockLevel.SQLITE, deadline_s=deadline):
+        write_private_json_file_atomic_no_newline_unlocked(
+            witness, {"generation": uuid.uuid4().hex}, deadline=deadline, replace_once=True,
+        )
+        source.replace(target)
+
+
 def _number(value: object) -> float:
     try:
         number = float(value or 0)
@@ -338,17 +402,8 @@ def _history_dependency_waiting(payload: dict) -> bool:
     return payload.get("cancel_requested") is not True and history_preparation_waiting(payload)
 
 
-# LLM: S5-1：发布成功（行转为对派发可见）时同事务把请求名并入活动索引的 owner 分片，派发方看得见的待派发
-#   请求一定在某个 owner 分片里；其余就绪字段与 CAS 语义不变。
-# 函数用途: 按原正文计算就绪字段并按代次 CAS 发布一行，返回其到期时刻（CAS 失败返回 None）。
-def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str, *, terminal: bool, batch=None) -> float | None:
-    from .inbox_fairness import gateway_inbox_owner
+def _ready_order(path: Path, payload: dict, stamp: str) -> tuple[int, float, str]:
     from .recovery import GATEWAY_SAFE_RESTART_CAUSE
-    from .request_worker import (
-        _pending_admission_attempt_id,
-        gateway_conversation_execution_identity,
-        request_conversation_key,
-    )
 
     is_recovery = str(payload.get("priority") or "").strip().lower() == "recovery" or bool(payload.get("requeued_at"))
     marker = payload.get("active_turn_recovery")
@@ -358,6 +413,32 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                    if (value := _number(payload.get(key)))), 0.0)
     if not queued and stamp not in {"missing", "invalid"}:
         queued = int(stamp.split(":")[3]) / 1e9
+    return rank, queued, path.name
+
+
+def _ready_conversation_pin(path: Path, payload: dict, conversation: str) -> ReadyConversationPin | None:
+    from .request_worker import _pending_admission_attempt_id, gateway_conversation_execution_identity
+
+    if not conversation:
+        return None
+    binding = payload.get("conversation_claim")
+    claimed = (isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
+               and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}")
+    if not claimed and not (payload.get("id") == path.stem and _pending_admission_attempt_id(payload)):
+        return None
+    identity = gateway_conversation_execution_identity(payload)
+    return ReadyConversationPin(
+        conversation, path.stem, str(binding.get("thread_id") or "") if claimed else "",
+        str(identity["execution_attempt_id"]), int(identity["lease_epoch"]),
+    )
+
+
+def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str, *, terminal: bool, batch=None) -> float | None:
+    """按原件代次发表就绪行及 owner 成员，返回到期时间。"""
+    from .inbox_fairness import gateway_inbox_owner
+    from .request_worker import request_conversation_key
+
+    rank, queued, _ = _ready_order(path, payload, stamp)
     due = _number(payload.get("not_before_at"))
     history_wait = not terminal and _history_dependency_waiting(payload)
     if stamp == "invalid" or history_wait:
@@ -371,14 +452,7 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
         if retry_deadline > 0 and due > retry_deadline:
             due = retry_deadline
     conversation = request_conversation_key(payload)
-    binding = payload.get("conversation_claim")
-    claimed = (isinstance(binding, dict) and binding.get("schema_version") == "gateway_conversation_claim.v1"
-               and binding.get("request_id") == path.stem and binding.get("task_id") == f"gateway:{path.stem}")
-    pin = bool(conversation and (claimed or (payload.get("id") == path.stem and _pending_admission_attempt_id(payload))))
-    identity = gateway_conversation_execution_identity(payload) if pin else {}
-    pin_thread = str(binding.get("thread_id") or "") if claimed else ""
-    pin_attempt = str(identity.get("execution_attempt_id") or "")
-    pin_epoch = str(identity.get("lease_epoch") or 0)
+    pin = _ready_conversation_pin(path, payload, conversation)
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
     previous = _owner_lane(db, path.name)
     updated = db.execute("""UPDATE requests SET stamp=?, due=?, rank=?, queued=?, conversation=?, pin=?,
@@ -386,7 +460,8 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
                     backoff_key=?, backoff_generation=?, backoff_deferred=?, retry_deadline=?,
                     backoff_revision=?, dirty=0
                     WHERE name=? AND revision=?""",
-               (stamp, due, rank, queued, conversation, pin, pin_thread, pin_attempt, pin_epoch,
+               (stamp, due, rank, queued, conversation, pin is not None, pin.thread_id if pin else "",
+                pin.execution_attempt_id if pin else "", str(pin.lease_epoch) if pin else "0",
                 owner, history_wait, backoff_key, backoff_generation, backoff_deferred, retry_deadline,
                 revision, path.name, revision))
     if updated.rowcount:
@@ -455,7 +530,8 @@ def _register_pending_change(db: sqlite3.Connection, path: Path, revision: str,
 # 函数用途: 先登记变更，再执行原写入，写入后确认就绪索引并在转为就绪时通知派发。
 @contextmanager
 def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = True,
-                         deadline: float | None = None, after_ready=None):
+                         deadline: float | None = None, after_ready=None,
+                         directory_before: tuple[str, str] | None = None):
     """先登记变更，再执行原写入。异常或进程退出留下可恢复的登记。"""
     if path.suffix != ".json" or path.parent.parent.name != "requests" or path.parent.name not in {"pending", "terminal"}:
         yield
@@ -467,6 +543,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         if not path.exists():
             yield
             return
+    elif directory_before is None:
+        directory_before = pending_ready_directory_stamp(path)
     # 原写入者在释放规范 JSON 锁后通知。仅从不可见或退避状态转为就绪才需要唤醒。
     observe_readiness = after_ready is not None and payload is not None
     db_path = _database(path.parent)
@@ -492,6 +570,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     try:
         published_due = None
         stamp = projection_file_stamp(path)
+        directory_after = pending_ready_directory_stamp(path)
         terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
                             if payload is not None and stamp != "missing" else None)
         with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
@@ -499,9 +578,12 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
                 resolve_active_intent(db, path, intent, payload)
             if stamp == "missing":
                 _forget(db, path.name, revision)
+                _advance_managed_directory_stamp(db, directory_before, directory_after)
             elif payload is not None:
                 db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
                 published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
+                if published_due is not None:
+                    _advance_managed_directory_stamp(db, directory_before, directory_after)
         if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
             published_due = None
             _wake_ready_dirty(path.parent)
@@ -530,15 +612,25 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
 # 函数用途: 认领搬运 pending→processing：先提交脏行，再在投影写锁内 rename。
 def _move_claimed_pending_request(source: Path, target: Path) -> None:
     """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。"""
+    from .io import release_moved_lock_sidecar
+
     committed = moved = False
+    revision = uuid.uuid4().hex
+    directory_before = pending_ready_directory_stamp(source)
     try:
         with private_projection_connection(_database(source.parent), blocking=False) as db:
-            _register_pending_change(db, source, uuid.uuid4().hex)
+            _register_pending_change(db, source, revision)
             db.commit()
             committed = True
             source.replace(target)
             moved = True
+            release_moved_lock_sidecar(source)
+            _forget(db, source.name, revision)
+            _advance_managed_directory_stamp(db, directory_before, pending_ready_directory_stamp(source))
     except _RETRYABLE:
+        if moved:
+            _wake_ready_dirty(source.parent)
+            return
         if committed:
             raise  # 规范 rename 失败沿原调用方恢复，不能重试搬运。
         _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
@@ -573,7 +665,7 @@ def move_pending_request(
         and source.parent == target.parent.with_name("processing")
     )
     if coalesce and is_requeue and (_in_coalesce_scope(target.parent) or _has_ready_waker(target.parent)):
-        source.replace(target)
+        _requeue_without_ready_publication(source, target)
         if not _record_in_coalesce_scope(target.parent, target.name):
             enqueue_coalesced_ready_names(target.parent, (target.name,), wake=True)
     else:
@@ -586,7 +678,10 @@ def move_pending_request(
                 deferred = True
                 _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
             # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
-            source.replace(target)
+            if deferred and path == target and target.parent.parent.name == "requests":
+                _requeue_without_ready_publication(source, target)
+            else:
+                source.replace(target)
         if deferred:
             _wake_ready_dirty(path.parent)
     if payload is not None and payload.get("id") == target.stem and is_requeue:
@@ -1054,6 +1149,13 @@ class ReadySelection:
     dirty_names: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _RankedReadyPin:
+    order: tuple[int, float, str]
+    stamp: str
+    pin: ReadyConversationPin
+
+
 class PendingReadyRecheck:
     """用固定大小的原件页补核尚未进入就绪索引的请求。"""
 
@@ -1062,59 +1164,88 @@ class PendingReadyRecheck:
         self._scan_stamp = ""
         self._complete_stamp = ""
         self._unvisited: tuple[str, ...] = ()
+        self._pins: dict[str, _RankedReadyPin] = {}
+        self._pin_overflow = False
 
     def step(self, inbox: Path, page: ReadySelection, *, now: float, deadline: float,
              include_pins: bool) -> ReadySelection:
-        stamp = _inbox_stamp(inbox)
-        if not self._unvisited and (self._cookie or self._complete_stamp != stamp):
-            if not self._cookie:
-                self._scan_stamp = stamp
-            try:
-                found, cookie, complete = directory_page(
-                    inbox, self._cookie, limit=_READY_WRITE_BATCH_ENTRIES - len(self._unvisited),
-                )
-            except OSError as exc:
-                if exc.errno != errno.ENOTSUP:
-                    raise
-                found, cookie, complete = (), "", True
-            self._cookie = "" if complete else cookie
-            if complete:
-                self._complete_stamp = self._scan_stamp
-            self._unvisited = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
+        from .request_worker import request_conversation_key
 
-        chosen = {path.name for path, _ in page.candidates}
+        stamp = _inbox_stamp(inbox)
         hints = (*page.stale_names, *page.dirty_names, *_peek_coalesced_ready_names(
             inbox, limit=_READY_WRITE_BATCH_ENTRIES,
         ))
+        via_managed_hint = False
+        # 后台已核实当前目录代次且无待补条目时，直接沿权威索引放行，不在前台重扫大目录。
+        if self._complete_stamp != stamp and not hints:
+            try:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                    proof, = db.execute("""SELECT CASE
+                        WHEN EXISTS (SELECT 1 FROM requests WHERE dirty=1) THEN 0
+                        WHEN EXISTS (SELECT 1 FROM sweep WHERE id=1 AND complete=1 AND stamp=?) THEN 1
+                        WHEN EXISTS (SELECT 1 FROM ready_managed_coverage WHERE id=1 AND stamp=? AND expires_at>?) THEN 2
+                        ELSE 0 END""", (stamp, stamp, now)).fetchone()
+                if proof:
+                    via_managed_hint = proof == 2
+                    self._cookie, self._unvisited, self._scan_stamp = "", (), stamp
+                    if not via_managed_hint:
+                        self._complete_stamp = stamp
+                    self._pins.clear()
+                    self._pin_overflow = False
+            except _RETRYABLE:
+                pass
+
+        eof = self._complete_stamp == stamp or via_managed_hint or bool(self._unvisited and not self._cookie)
+        if (not via_managed_hint and time.monotonic() < deadline and not self._unvisited
+                and (self._cookie or self._scan_stamp != stamp or self._complete_stamp != stamp)):
+            if not self._cookie:
+                self._scan_stamp = stamp
+                self._pins.clear()
+                self._pin_overflow = False
+            try:
+                found, cookie, eof = directory_page(inbox, self._cookie, limit=_READY_WRITE_BATCH_ENTRIES)
+                if not eof and len(found) < _READY_WRITE_BATCH_ENTRIES and time.monotonic() < deadline:
+                    tail, cookie, eof = directory_page(inbox, cookie, limit=_READY_WRITE_BATCH_ENTRIES - len(found))
+                    found += tail
+            except OSError as exc:
+                if exc.errno != errno.ENOTSUP:
+                    raise
+                found, cookie, eof = (), "", False
+            self._cookie = "" if eof else cookie
+            self._unvisited = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
+
+        chosen = {path.name for path, _ in page.candidates}
         names = tuple(islice(dict.fromkeys((*self._unvisited, *hints)), _READY_WRITE_BATCH_ENTRIES))
-        if not names:
-            return ReadySelection((), bool(self._cookie), None)
         known = {}
-        try:
-            with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
-                known = dict(db.execute(
-                    f"SELECT name, stamp FROM requests WHERE dirty=0 AND name IN ({','.join('?' for _ in names)})",
-                    names,
-                ))
-        except _RETRYABLE:
-            # 库缺失或写锁占用时仍核实原件；会话钉住另外读取，读不到时保留候选待重查。
-            pass
+        if names:
+            try:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                    known = dict(db.execute(
+                        f"SELECT name, stamp FROM requests WHERE dirty=0 AND name IN ({','.join('?' for _ in names)})",
+                        names,
+                    ))
+            except _RETRYABLE:
+                # 库缺失或写锁占用时仍核实原件；会话钉住另外读取，读不到时保留候选待重查。
+                pass
 
         active_routes = provider_backoff_active_routes(wall_now=now)
         candidates = []
         visited = set()
         retry = set()
+        unpublished = set()
         next_due = math.inf
         for name in names:
             if time.monotonic() >= deadline:
                 break
             if name in chosen:
+                self._pins.pop(name, None)
                 visited.add(name)
                 continue
             path = inbox / name
             try:
                 current_stamp = projection_file_stamp(path)
                 if current_stamp in {"missing", "invalid"} or known.get(name) == current_stamp:
+                    self._pins.pop(name, None)
                     visited.add(name)
                     continue
                 observed = _observe(inbox, path, current_stamp, deadline=deadline)
@@ -1125,14 +1256,23 @@ class PendingReadyRecheck:
             except _RETRYABLE:
                 _log.debug("Gateway pending ID recheck deferred for %s", name, exc_info=True)
                 observed = None
-            visited.add(name)
             if observed is None:
                 retry.add(name)
                 continue
+            visited.add(name)
+            unpublished.add(name)
+            self._pins.pop(name, None)
             if observed[1].get("id") != path.stem:
                 continue
             payload = observed[1]
             terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+            if not terminal:
+                pin = _ready_conversation_pin(path, payload, request_conversation_key(payload))
+                if pin is not None:
+                    if len(self._pins) < _PAGE:
+                        self._pins[name] = _RankedReadyPin(_ready_order(path, payload, current_stamp), current_stamp, pin)
+                    else:
+                        self._pin_overflow = True
             if not terminal and payload.get("cancel_requested") is not True:
                 if _history_dependency_waiting(payload):
                     continue
@@ -1147,39 +1287,65 @@ class PendingReadyRecheck:
                     continue
             candidates.append((path, payload))
 
-        pins = ()
-        if include_pins and candidates:
-            from .request_worker import request_conversation_key
-
-            conversations = {key for _, payload in candidates if (key := request_conversation_key(payload))}
-            if conversations:
-                try:
-                    pins = _rechecked_conversation_pins(inbox, conversations, deadline)
-                except _RETRYABLE:
-                    # 续跑钉住可能只在持久投影里。库不可读时不让同会话的新请求越过它。
-                    deferred = {path.name for path, payload in candidates if request_conversation_key(payload)}
-                    candidates = [(path, payload) for path, payload in candidates if path.name not in deferred]
-                    retry.update(deferred)
         self._unvisited = tuple(name for name in self._unvisited if name not in visited)
-        if retry:
-            enqueue_coalesced_ready_names(inbox, tuple(retry), wake=True)
-        return ReadySelection(tuple(candidates), bool(self._cookie or self._unvisited or retry),
+        covered = (eof and not self._unvisited and not retry and not self._pin_overflow
+                   and all(name in visited for name in hints) and self._scan_stamp == _inbox_stamp(inbox))
+        if covered and not via_managed_hint:
+            self._complete_stamp = self._scan_stamp
+
+        combined = (*page.candidates, *candidates)
+        pins = ()
+        if include_pins and combined:
+            conversations = {key for _, payload in combined if (key := request_conversation_key(payload))}
+            pending_conversations = conversations if not covered else set()
+            if covered and conversations:
+                try:
+                    published = _rechecked_conversation_pins(inbox, conversations, deadline)
+                    earliest = {}
+                    for row in (*self._pins.values(), *published):
+                        conversation = row.pin.conversation
+                        if conversation not in conversations:
+                            continue
+                        if time.monotonic() >= deadline:
+                            pending_conversations = conversations
+                            break
+                        name = row.order[2]
+                        if projection_file_stamp(inbox / name) != row.stamp:
+                            if name not in self._pins or self._pins[name] is row:
+                                pending_conversations.add(conversation)
+                                retry.add(name)
+                            continue
+                        if conversation not in earliest or row.order < earliest[conversation].order:
+                            earliest[conversation] = row
+                    if _inbox_stamp(inbox) != self._scan_stamp:
+                        pending_conversations = conversations
+                    pins = tuple(row.pin for key, row in earliest.items() if key not in pending_conversations)
+                except _RETRYABLE:
+                    pending_conversations = conversations
+            combined = tuple((path, payload) for path, payload in combined
+                             if request_conversation_key(payload) not in pending_conversations)
+            retry.update(path.name for path, payload in candidates
+                         if request_conversation_key(payload) in pending_conversations)
+        if retry or unpublished:
+            enqueue_coalesced_ready_names(inbox, tuple(dict.fromkeys((*retry, *unpublished))), wake=True)
+        return ReadySelection(combined, not covered or bool(retry),
                               next_due if math.isfinite(next_due) else None, pins=pins)
 
 
-def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float) -> tuple[ReadyConversationPin, ...]:
+def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float) -> tuple[_RankedReadyPin, ...]:
     values = ",".join("(?)" for _ in conversations)
     with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
         rows = db.execute(f"""
             WITH selected(conversation) AS (VALUES {values})
-            SELECT pin.name, pin.stamp, pin.conversation, pin.pin_thread, pin.pin_attempt, pin.pin_epoch
+            SELECT pin.name, pin.stamp, pin.rank, pin.queued, pin.conversation, pin.pin_thread, pin.pin_attempt, pin.pin_epoch
             FROM selected JOIN requests AS pin
             ON pin.name=(SELECT name FROM requests WHERE dirty=0 AND pin=1
               AND conversation=selected.conversation ORDER BY rank,queued,name LIMIT 1)
         """, tuple(conversations)).fetchall()
-    return tuple(ReadyConversationPin(conversation, path.stem, thread, attempt, int(epoch))
-                 for previous, stamp, conversation, thread, attempt, epoch in rows
-                 if projection_file_stamp(path := inbox / projection_key(previous)) == stamp)
+    return tuple(_RankedReadyPin(
+        (rank, queued, projection_key(name)), stamp,
+        ReadyConversationPin(conversation, Path(name).stem, thread, attempt, int(epoch)),
+    ) for name, stamp, rank, queued, conversation, thread, attempt, epoch in rows)
 
 
 def _provider_backoff_row_deferred(

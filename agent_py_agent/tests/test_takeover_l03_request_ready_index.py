@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import io, request_worker
+from agent_py_agent.agent.gateway_parts import io, request_ready_index, request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_ready_index import (
     pending_ready_change,
@@ -33,6 +33,18 @@ def _payload(name, *, due=0, **extra):
 
 def _write(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.fixture
+def deterministic_dispatch_window(monkeypatch):
+    monkeypatch.setattr(request_worker, "GATEWAY_DISPATCH_LOCK_WAIT_SECONDS", 0.5)
+
+
+def test_ready_witness_sampling_does_not_create_missing_processing_directory(tmp_path):
+    paths = _paths(tmp_path)
+    paths.processing.rmdir()
+    assert request_ready_index.pending_ready_directory_stamp(paths.inbox / "request.json") is None
+    assert not paths.processing.exists()
 
 
 def test_discovery_keeps_opaque_cursor_and_repairs_interrupted_publication(tmp_path):
@@ -122,6 +134,266 @@ def test_background_dispatch_rechecks_dirty_request_ids_through_existing_claim(t
     assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key({
         "conversation": feishu,
     })].request_id == predecessor.stem
+
+
+@pytest.mark.parametrize("indexed_successor", [False, True])
+@pytest.mark.parametrize("waiting", ["future", "history"])
+@pytest.mark.usefixtures("deterministic_dispatch_window")
+def test_dirty_predecessor_pins_before_due_and_history_filters(tmp_path, monkeypatch, waiting, indexed_successor):
+    paths = _paths(tmp_path)
+    conversation = {"channel": "feishu", "canonical_user_id": "fs", "channel_conversation_id": "chat"}
+    predecessor = paths.inbox / "predecessor.json"
+    successor = paths.inbox / "successor.json"
+    successor_payload = _payload("successor", conversation=conversation, created_at=2.0)
+    blocked = ({"due": time.time() + 600} if waiting == "future"
+               else {"history_preparation_episode": {"status": "waiting"}})
+    payload = _payload(
+        predecessor.stem, conversation=conversation, lease_epoch=7, **blocked,
+        pending_admission_attempt={
+            "request_id": predecessor.stem, "execution_attempt_id": "first-attempt", "lease_epoch": 7,
+        },
+    )
+    with pytest.raises(RuntimeError, match="interrupted confirmation"):
+        with pending_ready_change(predecessor, payload):
+            _write(predecessor, payload)
+            raise RuntimeError("interrupted confirmation")
+    if indexed_successor:
+        successor_payload.update(lease_epoch=8, pending_admission_attempt={
+            "request_id": successor.stem, "execution_attempt_id": "later-attempt", "lease_epoch": 8,
+        })
+        io.write_json_file_atomic(successor, successor_payload)
+    else:
+        _write(successor, successor_payload)
+    other = paths.inbox / "local-ready.json"
+    local = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    io.write_json_file_atomic(other, _payload(other.stem, conversation=local))
+    monkeypatch.setattr(
+        request_ready_index, "directory_page",
+        lambda *_args, **_kwargs: ((predecessor.name, successor.name, other.name), "", True),
+    )
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    submitted = []
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(8, 32), lambda claim, *_: submitted.append(claim.request_id), gate,
+    ) == 1
+    assert submitted == [other.stem]
+    assert successor.is_file()
+    assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key(payload)] == (
+        request_worker.ConversationPin(predecessor.stem, 7, "", "first-attempt")
+    )
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.usefixtures("deterministic_dispatch_window")
+def test_background_dispatch_waits_for_cross_page_unknown_predecessor(tmp_path, monkeypatch, published):
+    paths = _paths(tmp_path)
+    local = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    successor = paths.inbox / "successor.json"
+    unrelated = paths.inbox / "other-feishu.json"
+    predecessor = paths.inbox / "unindexed-predecessor.json"
+    write = io.write_json_file_atomic if published else _write
+    write(successor, _payload(successor.stem, conversation=local, created_at=2.0))
+    write(unrelated, _payload(unrelated.stem, conversation={
+        "channel": "feishu", "canonical_user_id": "fs", "channel_conversation_id": "chat",
+    }))
+    if published:
+        while reconcile_ready_slice(paths.inbox):
+            pass
+    else:
+        # 建库但不发表前驱，测试只在原件中的会话身份。
+        with pending_ready_change(successor, None):
+            pass
+    _write(predecessor, _payload(
+        predecessor.stem, due=time.time() + 600, conversation=local, lease_epoch=2,
+        pending_admission_attempt={
+            "request_id": predecessor.stem, "execution_attempt_id": "old-attempt", "lease_epoch": 2,
+        },
+    ))
+    pages = {
+        "": ((successor.name, unrelated.name, *(f"metadata-{i}" for i in
+                                               range(request_ready_index._READY_WRITE_BATCH_ENTRIES - 2))), "next", False),
+        "next": ((predecessor.name,), "", True),
+    }
+    monkeypatch.setattr(request_ready_index, "directory_page", lambda _inbox, cookie, **_kwargs: pages[cookie])
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    submitted = []
+    limits = request_worker.AdmissionLimits(8, 32)
+
+    def submit(claim, *_):
+        submitted.append(claim.request_id)
+
+    assert request_worker.dispatch_pending_requests(paths, limits, submit, gate) == 0
+    assert not submitted
+    assert request_worker.dispatch_pending_requests(paths, limits, submit, gate) == 1
+    assert submitted == [unrelated.stem]
+    assert successor.is_file()
+    assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key({
+        "conversation": local,
+    })] == request_worker.ConversationPin(predecessor.stem, 2, "", "old-attempt")
+
+
+@pytest.mark.usefixtures("deterministic_dispatch_window")
+def test_managed_enqueue_and_claim_preserve_completed_multi_page_coverage(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    for index in range(request_ready_index._READY_WRITE_BATCH_ENTRIES * 2):
+        io.write_gateway_request(paths, _payload(f"future-{index}", due=time.time() + 600))
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    original_sweep = request_ready_index._inbox_stamp(paths.inbox)
+
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    submitted = []
+
+    def unexpected_directory_walk(*_args, **_kwargs):
+        with request_ready_index.private_projection_connection(
+            request_ready_index._database(paths.inbox), read_only=True,
+        ) as db:
+            stamp, complete = db.execute("SELECT stamp, complete FROM sweep WHERE id=1").fetchone()
+            dirty = db.execute("SELECT name FROM requests WHERE dirty=1").fetchall()
+        pytest.fail(f"submitted={submitted}, indexed={stamp}/{complete}, current="
+                    f"{request_ready_index._inbox_stamp(paths.inbox)}, dirty={dirty}, "
+                    f"hints={request_ready_index._peek_coalesced_ready_names(paths.inbox, limit=16)}")
+
+    monkeypatch.setattr(request_ready_index, "directory_page", unexpected_directory_walk)
+    for channel, user in (("local", "local/main"), ("feishu", "fs")):
+        name = f"{channel}-ready"
+        io.write_gateway_request(paths, _payload(name, conversation={
+            "channel": channel, "canonical_user_id": user, "channel_conversation_id": "main",
+        }))
+        assert request_worker.dispatch_pending_requests(
+            paths, request_worker.AdmissionLimits(8, 32), lambda claim, *_: submitted.append(claim.request_id), gate,
+        ) == 1
+    assert submitted == ["local-ready", "feishu-ready"]
+    with request_ready_index.private_projection_connection(
+        request_ready_index._database(paths.inbox), read_only=True,
+    ) as db:
+        assert db.execute("SELECT stamp FROM sweep WHERE id=1").fetchone() == (original_sweep,)
+        assert db.execute("SELECT stamp FROM ready_managed_coverage WHERE id=1").fetchone() == (
+            request_ready_index._inbox_stamp(paths.inbox),
+        )
+
+
+def test_background_sweep_still_discovers_raw_insert_overlapping_managed_hint(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    conversation = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    successor = paths.inbox / "successor.json"
+    write = io.write_private_json_file_atomic_no_newline_unlocked
+
+    def overlap(path, payload, **options):
+        if path == successor:
+            _write(paths.inbox / "raw-predecessor.json", _payload(
+                "raw-predecessor", due=time.time() + 600, conversation=conversation, lease_epoch=1,
+                pending_admission_attempt={
+                    "request_id": "raw-predecessor", "execution_attempt_id": "raw-attempt", "lease_epoch": 1,
+                },
+            ))
+        return write(path, payload, **options)
+
+    monkeypatch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", overlap)
+    io.write_gateway_request(paths, _payload(successor.stem, conversation=conversation, created_at=2.0))
+    assert not select_ready_requests(paths.inbox, include_pins=True).pins
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    assert select_ready_requests(paths.inbox, include_pins=True).blocked_names == {successor.name}
+
+
+@pytest.mark.usefixtures("deterministic_dispatch_window")
+def test_coalesced_requeue_invalidates_overlapping_managed_coverage(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    conversation = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    predecessor = _payload(
+        "predecessor", due=time.time() + 600, conversation=conversation, lease_epoch=2,
+        pending_admission_attempt={
+            "request_id": "predecessor", "execution_attempt_id": "first", "lease_epoch": 2,
+        },
+    )
+    processing = paths.processing / "predecessor.json"
+    io.write_json_file_atomic(processing, predecessor)
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    before = request_ready_index._inbox_stamp(paths.inbox)
+    write = io.write_private_json_file_atomic_no_newline_unlocked
+
+    def overlap(path, payload, **options):
+        if path == paths.inbox / "successor.json":
+            with request_ready_index.coalesce_ready_notifications(paths.inbox):
+                request_ready_index.move_pending_request(
+                    processing, paths.inbox / processing.name, predecessor, coalesce=True,
+                )
+        return write(path, payload, **options)
+
+    unregister = request_ready_index.register_ready_dirty_waker(paths.inbox, lambda: None)
+    try:
+        monkeypatch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", overlap)
+        io.write_gateway_request(paths, _payload("successor", conversation=conversation, created_at=2.0))
+        with request_ready_index.private_projection_connection(
+            request_ready_index._database(paths.inbox), read_only=True,
+        ) as db:
+            assert db.execute("SELECT stamp, complete FROM sweep WHERE id=1").fetchone() == (before, 1)
+        assert request_ready_index._inbox_stamp(paths.inbox) != before
+        monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+        gate = request_worker.GatewayInboxScanGate()
+        gate.ready_reconcile_in_background = True
+        assert request_worker.dispatch_pending_requests(
+            paths, request_worker.AdmissionLimits(8, 32), lambda *_: pytest.fail("successor claimed ahead of requeue"),
+            gate,
+        ) == 0
+        assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key(predecessor)] == (
+            request_worker.ConversationPin("predecessor", 2, "", "first")
+        )
+    finally:
+        unregister()
+
+
+def test_coalesced_requeue_witness_allows_two_mutators_to_overlap(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.common import json_io
+
+    paths = _paths(tmp_path)
+    first_marker, finish_first = Event(), Event()
+    first_worker = {}
+    writer = json_io.write_private_json_file_atomic_no_newline_unlocked
+
+    def overlap(path, payload, **options):
+        writer(path, payload, **options)
+        if path == paths.processing / ".request-ready.requeue" and not first_worker:
+            first_worker["paused"] = True
+            first_marker.set()
+            assert finish_first.wait(5)
+
+    for name in ("first", "second"):
+        io.write_json_file_atomic(paths.processing / f"{name}.json", _payload(name))
+    monkeypatch.setattr(json_io, "write_private_json_file_atomic_no_newline_unlocked", overlap)
+    unregister = request_ready_index.register_ready_dirty_waker(paths.inbox, lambda: None)
+
+    def requeue(name):
+        source = paths.processing / f"{name}.json"
+        target = paths.inbox / source.name
+        request_ready_index.move_pending_request(source, target, _payload(name), coalesce=True)
+        return target
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(requeue, "first")
+            try:
+                assert first_marker.wait(5)
+                assert pool.submit(requeue, "second").result(timeout=5).is_file()
+                assert not (paths.inbox / "first.json").exists()
+            finally:
+                finish_first.set()
+            assert first.result(timeout=5).is_file()
+    finally:
+        unregister()
 
 
 def test_only_one_aged_request_per_tick_uses_extended_claim_wait(tmp_path, monkeypatch):

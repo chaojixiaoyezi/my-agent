@@ -121,10 +121,16 @@ def advance_backoff_migration(db: sqlite3.Connection) -> bool:
     return False
 
 
+def _initialize_managed_coverage(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS ready_managed_coverage(
+        id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL, expires_at REAL NOT NULL)""")
+
+
 def initialize_ready_index(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA journal_size_limit=1048576")
     version, = db.execute("PRAGMA user_version").fetchone()
     if version == 3:
+        _initialize_managed_coverage(db)
         if ready_backoff_state(db) != "legacy":
             return
         db.execute("BEGIN IMMEDIATE")
@@ -141,6 +147,7 @@ def initialize_ready_index(db: sqlite3.Connection) -> None:
         db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
         _start_backoff_migration(db)
         db.execute("PRAGMA user_version=3")
+        _initialize_managed_coverage(db)
         return
     if version != 0:
         raise ValueError(f"unsupported Gateway ready schema version {version}")
@@ -179,6 +186,7 @@ def initialize_ready_index(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, next_at REAL NOT NULL,
         dirty_after TEXT NOT NULL)""")
     db.execute("INSERT OR IGNORE INTO audit VALUES(1, '', ?, '')", (time.time() + 30,))
+    _initialize_managed_coverage(db)
     db.execute("CREATE INDEX IF NOT EXISTS requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1")
     _ensure_backoff_columns(db)
     _create_backoff_indexes(db, "requests")

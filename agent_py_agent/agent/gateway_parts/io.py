@@ -166,7 +166,8 @@ def write_json_file(path: Path, payload: dict) -> None:
 #   S5-1：直接新建 processing 记录的写入同样先登记活动索引意图再写（登记失败原写入不进行）。
 # 函数用途: 沿原锁和序列化原子写入，拒绝覆盖当前进程不理解的存储代际。
 @contextmanager
-def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None, after_ready):
+def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadline: float | None, after_ready,
+                            directory_before: tuple[str, str] | None):
     from .request_active_index import processing_active_change
     from .request_ready_index import pending_ready_change
 
@@ -176,7 +177,8 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
         armed_deadline = _effective_request_lock_deadline(armed)
         effective = armed_deadline if deadline is None else min(deadline, armed_deadline)
     try:
-        with (pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready),
+        with (pending_ready_change(path, payload, blocking=blocking, deadline=effective, after_ready=after_ready,
+                                   directory_before=directory_before),
               processing_active_change(path, payload, blocking=blocking, deadline=effective)):
             yield
     except BlockingIOError as exc:
@@ -205,11 +207,14 @@ def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
     durability: str = "", inbox_paths: GatewayPaths | None = None,
 ) -> None:
+    from .request_ready_index import pending_ready_directory_stamp
+
     if (cleanup_deadline := gateway_cleanup_deadline()) is not None:
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     require_schema_generation(payload)
     ready = ExitStack()
+    directory_before = pending_ready_directory_stamp(path)
     with _private_json_lock(path, blocking=blocking):
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
@@ -227,7 +232,8 @@ def write_json_file_atomic(
                 raise GatewayLockDeadlineExpired() from error
         else:
             record_canonical_change(path, blocking=blocking, deadline=deadline)
-        with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback):
+        with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
+                                     directory_before=directory_before):
             # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
             _mark_gateway_request_started()
             check_io_deadline(deadline)
@@ -449,8 +455,11 @@ def update_json_file_atomic(
     deadline: float | None = None,
     commit_scope: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> dict:
+    from .request_ready_index import pending_ready_directory_stamp
+
     check_io_deadline(deadline)
     ready = ExitStack()
+    directory_before = pending_ready_directory_stamp(path)
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         if require_existing and not path.is_file():
@@ -467,7 +476,8 @@ def update_json_file_atomic(
             return updated
         options = {} if deadline is None else {"deadline": deadline}
         check_io_deadline(deadline)
-        with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback):
+        with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback,
+                                     directory_before=directory_before):
             _mark_gateway_request_started()
             # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
             with commit_scope() if commit_scope is not None else nullcontext():

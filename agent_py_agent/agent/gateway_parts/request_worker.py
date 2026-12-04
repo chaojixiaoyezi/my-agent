@@ -1275,7 +1275,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     after = scan_gate._ready_cursor if scan_gate else None
     now = time.time()
     try:
-        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins,
+        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins and not background,
                                      include_dirty=background)
         if page.stale_names:
             if background:
@@ -1289,20 +1289,23 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
             notify_stale(())
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
         page = ReadySelection((), True, None, after)
-    extra = ReadySelection((), False, None)
+    checked = page
     if background:
         try:
-            extra = scan_gate._ready_recheck.step(
+            checked = scan_gate._ready_recheck.step(
                 paths.inbox, page, now=now, deadline=time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS,
                 include_pins=include_pins,
             )
         except (OSError, ValueError, SQLiteError) as exc:
             logging.getLogger(__name__).debug("Gateway pending IDs unavailable (%s): %s", type(exc).__name__, exc)
+            if include_pins:
+                checked = ReadySelection(tuple((path, payload) for path, payload in page.candidates
+                                               if not request_conversation_key(payload)), True, None)
     if scan_gate is not None:
         scan_gate._ready_cursor = page.cursor
-        scan_gate._next_due = min((due for due in (page.next_due, extra.next_due) if due is not None), default=None)
+        scan_gate._next_due = min((due for due in (page.next_due, checked.next_due) if due is not None), default=None)
     requests = []
-    for path, payload in (*page.candidates, *extra.candidates):
+    for path, payload in checked.candidates:
         if not _lock_sidecar_is_safe(path):
             continue
         try:
@@ -1312,7 +1315,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
             continue
         requests.append(_PendingGatewayRequest(path, payload))
     requests.sort(key=_pending_request_entry_sort_key)
-    return requests, incomplete or page.more or extra.more, (*page.pins, *extra.pins)
+    return requests, incomplete or page.more or checked.more, checked.pins
 
 
 def _report_unsupported_request(path, error):
