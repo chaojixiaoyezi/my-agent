@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -22,29 +23,84 @@ from .recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_generation_guard,
     runtime_db_recovery_pending,
+    suppress_close_checkpoint,
 )
 from .schema import (
     RUNTIME_DB_FILENAME,
     TOOL_OPERATION_EQUIVALENT_INDEX_SQL,
     require_runtime_schema_generation,
+    runtime_db_path,
 )
 
 INDEX_NAME = "idx_tool_operations_equiv_unknown"
+
+
+class _IndexIdleProbeError(RuntimeError):
+    pass
 
 
 def install_operation_index(db_path: Path) -> str:
     return _install_index(db_path, deadline=None)
 
 
-def install_operation_created_index(db_path: Path, *, budget_ms: float) -> str:
+def install_operation_created_index(db_path: Path, *, budget_ms: float,
+                                    is_idle: Callable[[], bool] | None = None) -> str:
     """WAL 下读者可继续；写锁零等待且建索引超预算时原子回退。"""
     if not math.isfinite(budget_ms) or budget_ms <= 0:
         raise ValueError("budget_ms 必须为有限正数")
-    return _install_index(db_path, deadline=time.monotonic() + budget_ms / 1000)
+    return _install_index(db_path, deadline=time.monotonic() + budget_ms / 1000, is_idle=is_idle)
 
 
-def _install_index(db_path: Path, *, deadline: float | None) -> str:
+def advance_owner_operation_created_index(owner_root: Path, config, *, is_idle: Callable[[], bool]) -> dict:
+    """执行 READY 后由宿主选择的一次尝试；状态供调用方安排下一空闲窗。"""
+    from ..settings.defaults import config_value_or_default
+
+    budget = config_value_or_default(config, "runtime_db_operation_index_budget_ms")
+    receipt = {"index": TOOL_OPERATION_CREATED_INDEX, "effect_outcome": "not_started"}
+    if budget == 0:
+        return {**receipt, "status": "disabled", "reason": "index_budget_disabled"}
+    try:
+        status = install_operation_created_index(runtime_db_path(owner_root), budget_ms=budget, is_idle=is_idle)
+    except FileNotFoundError:
+        return {**receipt, "status": "missing", "reason": "runtime_database_missing"}
+    except RuntimeDatabaseDeferred as exc:
+        return {**receipt, "status": "deferred", "reason": exc.reason,
+                "effect_outcome": exc.effect_outcome, "error_code": exc.error_code}
+    except BlockingIOError as exc:
+        return {**receipt, "status": "deferred", "reason": "index_connection_busy", "error_code": type(exc).__name__}
+    except _IndexIdleProbeError as exc:
+        return {**receipt, "status": "deferred", "reason": "index_idle_probe_failed",
+                "error_code": str(exc), "next_action": "等待宿主恢复前台活动探测，再择空闲窗重试。"}
+    except (OSError, sqlite3.Error, ValueError, StoreSchemaNewerError) as exc:
+        return {**receipt, "status": "failed", "reason": "index_installation_failed", "effect_outcome": "unconfirmed",
+                "error_code": getattr(exc, "code", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__}
+    return {**receipt, "status": status, "effect_outcome": "committed" if status == "installed" else "not_started"}
+
+
+def _index_stop_reason(deadline: float, is_idle: Callable[[], bool] | None) -> str:
+    if is_idle is not None:
+        try:
+            idle = is_idle()
+        except Exception as exc:
+            raise _IndexIdleProbeError(type(exc).__name__) from exc
+        if idle is not True:
+            return "index_foreground_active"
+    if time.monotonic() >= deadline:
+        return "index_budget_exhausted"
+    return ""
+
+
+def _require_index_window(deadline: float, is_idle: Callable[[], bool] | None) -> None:
+    reason = _index_stop_reason(deadline, is_idle)
+    if reason:
+        raise RuntimeDatabaseDeferred(reason, effect_outcome="not_started")
+
+
+def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[], bool] | None = None) -> str:
     from ..io.sqlite_pool import open_budgeted_sqlite
+
+    if deadline is not None:
+        _require_index_window(deadline, is_idle)
     path = Path(os.path.abspath(db_path))
     if path.name != RUNTIME_DB_FILENAME:
         raise ValueError(f"数据库文件名必须为 {RUNTIME_DB_FILENAME}")
@@ -63,12 +119,16 @@ def _install_index(db_path: Path, *, deadline: float | None) -> str:
             with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=0)) as conn, conn:
                 try:
                     if deadline is not None:
-                        if time.monotonic() >= deadline:
-                            raise RuntimeDatabaseDeferred("index_budget_exhausted", effect_outcome="not_started")
+                        suppress_close_checkpoint(conn)
+                        _require_index_window(deadline, is_idle)
+                        require_runtime_schema_generation(conn)
+                        if tool_operation_created_index_present(conn):
+                            return "already_present"
                         if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                             raise RuntimeDatabaseDeferred("index_requires_wal", effect_outcome="not_started")
                         # 本连接不在发布 schema 时顺带执行可能很慢的 checkpoint。
                         conn.execute("PRAGMA wal_autocheckpoint=0")
+                        _require_index_window(deadline, is_idle)
                     conn.execute("BEGIN IMMEDIATE")
                     if not os.path.samestat(identity, path.lstat()):
                         raise RuntimeDatabaseDeferred("database_identity_changed")
@@ -82,7 +142,10 @@ def _install_index(db_path: Path, *, deadline: float | None) -> str:
                     if deadline is None:
                         present = _install_equivalent_index(conn)
                     else:
-                        present = _install_created_index(conn, deadline)
+                        present = _install_created_index(conn, deadline, is_idle)
+                        if not os.path.samestat(identity, path.lstat()):
+                            raise RuntimeDatabaseDeferred("database_identity_changed", effect_outcome="not_started")
+                        _require_index_window(deadline, is_idle)
                     conn.commit()
                 except RuntimeDatabaseDeferred:
                     raise
@@ -108,23 +171,36 @@ def _install_equivalent_index(conn: sqlite3.Connection) -> bool:
     return present is not None
 
 
-def _install_created_index(conn: sqlite3.Connection, deadline: float) -> bool:
+def _install_created_index(conn: sqlite3.Connection, deadline: float,
+                           is_idle: Callable[[], bool] | None) -> bool:
     if tool_operation_created_index_present(conn):
         return True
-    if time.monotonic() >= deadline:
-        raise RuntimeDatabaseDeferred("index_budget_exhausted", effect_outcome="not_started")
-    # SQLite CREATE INDEX 是一次性事务，使用 VM 进度回调在预算耗尽时取消扫描。
-    conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+    _require_index_window(deadline, is_idle)
+    # SQLite 无法分段提交建索引。前台进入或预算届满时取消并回滚，下个空闲窗重新扫描。
+    stop_reason = ""
+    callback_error = None
+
+    def should_interrupt():
+        nonlocal stop_reason, callback_error
+        try:
+            stop_reason = _index_stop_reason(deadline, is_idle)
+        except _IndexIdleProbeError as exc:
+            callback_error = exc
+            return True
+        return bool(stop_reason)
+
+    conn.set_progress_handler(should_interrupt, 1000)
     try:
         conn.execute(TOOL_OPERATION_CREATED_INDEX_SQL)
     except sqlite3.OperationalError as error:
         if getattr(error, "sqlite_errorcode", 0) == sqlite3.SQLITE_INTERRUPT:
-            raise RuntimeDatabaseDeferred("index_budget_exhausted", effect_outcome="not_started") from error
+            if callback_error is not None:
+                raise callback_error from error
+            if stop_reason:
+                raise RuntimeDatabaseDeferred(stop_reason, effect_outcome="not_started") from error
         raise
     finally:
         conn.set_progress_handler(None, 0)
-    if time.monotonic() >= deadline:
-        raise RuntimeDatabaseDeferred("index_budget_exhausted", effect_outcome="not_started")
     return False
 
 
@@ -187,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
         if query:
             next_action = "检查数据库路径或查询参数后重试。"
             if busy and error.reason == "tool_operation_created_index_missing":
-                next_action = "先对同一 --db 在写入低峰运行 --created-at-budget-ms <毫秒数>，安装后再查询。"
+                next_action = ("等待 Gateway 就绪后在空闲窗自动安装，若持续延期请核对 "
+                               "runtime_db_operation_index_budget_ms。隔离诊断可用 --created-at-budget-ms。")
         if isinstance(error, StoreSchemaNewerError):
             next_action = "使用支持该数据库代际的版本重新执行维护。"
         print(json.dumps({

@@ -1461,6 +1461,12 @@ retention_scan_slice_ms: 75
 cold_segment_period: day
 # 冷段大小上限（字节），默认 50 MiB，0 沿用各存储原有上限；单条不可拆记录按各存储合同处理。
 cold_segment_max_bytes: 52428800
+# READY 后空闲时自动为现有 runtime.db 建立工具操作时间索引。前台进入或达到单次预算（毫秒）时回滚并择机重试。
+# 0 关闭，最大 300000 毫秒；SQLite 的单次系统读写或提交可能越过截止点。重启加载。
+runtime_db_operation_index_budget_ms: 30000
+# READY 后空闲时，符合磁盘和空闲页条件的旧 local.db 自动尝试影子重建。0 关闭，最大 3600 秒。
+# 此为一次尝试的协作预算，由正在执行的重建阶段在可中断位置检查。重启加载。
+local_store_shadow_rebuild_budget_seconds: 900.0
 # 旧数据无损封存（存储迁移）后台线程可用的 CPU 份额，单位为单核百分比，0..100，0 表示不启动迁移；READY 之后才运行。
 # 每片上限沿用 retention_scan_slice_entries/bytes/ms，前台请求进行或源被写入时按片让步；宿主参数，重启加载。
 # 同一份额也给 owner 维护的积压续片排拍：本拍有推进、且有通道因片预算用尽而停时，下一拍在本拍维护线程 CPU 按此份额

@@ -3,17 +3,26 @@
 import json
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.runtime_db import operation_index_contract, schema
+from agent_py_agent.agent.runtime_db import (
+    operation_index_contract,
+    operation_index_maintenance,
+    schema,
+)
 from agent_py_agent.agent.runtime_db.current_obligations import _RUN_OPEN
 from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
+    advance_owner_operation_created_index,
     install_operation_created_index,
     main,
 )
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.settings.defaults import default_config_int
+from agent_py_agent.agent.settings.parameter_registry import parameter_registry
 
 
 def test_created_page_uses_covering_index_for_range_and_ties(tmp_path, monkeypatch):
@@ -187,3 +196,75 @@ def test_existing_runtime_opens_without_active_tree_index_build(tmp_path, monkey
         explain = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + active_query)]
         assert any("USING INDEX idx_agent_runs_current_run" in line for line in explain), explain
         assert conn.execute(active_query).fetchall() == [("unclosed",)]
+
+
+@pytest.mark.parametrize("stop_reason", ["index_foreground_active", "index_budget_exhausted", "index_idle_probe_failed"])
+def test_owner_index_automation_yields_during_ddl_and_retries_atomically(tmp_path, monkeypatch, stop_reason):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    with repo.transaction() as conn:
+        conn.execute(f"DROP INDEX {operation_index_contract.TOOL_OPERATION_CREATED_INDEX}")
+        # 让 CREATE INDEX 确实跑过 SQLite 进度回调；这是取消行为单测，并非容量验收。
+        conn.executemany(
+            "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+            "tool_operation_generation,operation_type,created_at,updated_at) VALUES(?,'run','attempt',1,1,'test',1,1)",
+            [(str(i),) for i in range(2000)],
+        )
+
+    checks = 0
+
+    def idle_until_sqlite_progress():
+        nonlocal checks
+        checks += 1
+        if checks < 5:
+            return True
+        if stop_reason == "index_idle_probe_failed":
+            raise RuntimeError("模拟活动探测失败")
+        return stop_reason != "index_foreground_active"
+
+    if stop_reason == "index_budget_exhausted":
+        # 开始、预检与进入 DDL 用同一时间；SQLite 首次进度回调时截止。
+        times = iter([0.0] * 5)
+        monkeypatch.setattr(operation_index_maintenance, "time",
+                            SimpleNamespace(monotonic=lambda: next(times, 10000.0)))
+
+    config = AgentConfig()
+    deferred = advance_owner_operation_created_index(tmp_path, config, is_idle=idle_until_sqlite_progress)
+    assert deferred["status"] == "deferred" and deferred["reason"] == stop_reason
+    assert deferred["effect_outcome"] == "not_started" and checks == 5
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert not operation_index_contract.tool_operation_created_index_present(conn)
+        assert conn.execute("SELECT COUNT(*) FROM tool_operations").fetchone()[0] == 2000
+
+    installed = advance_owner_operation_created_index(tmp_path, config, is_idle=lambda: True)
+    assert installed["status"] == "installed" and installed["effect_outcome"] == "committed"
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert operation_index_contract.tool_operation_created_index_present(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        # 已发布时只读 catalog，即使有人占 SQLite 写锁也不请求写入。
+        present = advance_owner_operation_created_index(tmp_path, config, is_idle=lambda: True)
+        assert present["status"] == "already_present" and present["effect_outcome"] == "not_started"
+
+
+def test_owner_index_automation_respects_registered_budget_and_existing_only(tmp_path):
+    key = "runtime_db_operation_index_budget_ms"
+    config = AgentConfig()
+    spec = parameter_registry()[key]
+    assert spec.default == default_config_int(key) == config.runtime_db_operation_index_budget_ms
+    assert spec.category == "存储维护" and spec.tier == "deployment"
+    shadow = parameter_registry()["local_store_shadow_rebuild_budget_seconds"]
+    assert shadow.default == config.local_store_shadow_rebuild_budget_seconds == 900.0
+    assert shadow.category == "存储维护" and shadow.tier == "deployment"
+    with pytest.raises(ValueError, match="runtime_db_operation_index_budget_ms"):
+        AgentConfig(runtime_db_operation_index_budget_ms=300001)
+    for invalid_shadow in (True, float("nan"), float("inf"), 3600.1):
+        with pytest.raises(ValueError, match="local_store_shadow_rebuild_budget_seconds"):
+            AgentConfig(local_store_shadow_rebuild_budget_seconds=invalid_shadow)
+    owner = tmp_path / "not-present"
+    disabled = advance_owner_operation_created_index(
+        owner, AgentConfig(runtime_db_operation_index_budget_ms=0), is_idle=lambda: pytest.fail("disabled idle probe"),
+    )
+    assert disabled["status"] == "disabled"
+    foreground = advance_owner_operation_created_index(owner, config, is_idle=lambda: False)
+    assert foreground["reason"] == "index_foreground_active"
+    missing = advance_owner_operation_created_index(owner, config, is_idle=lambda: True)
+    assert missing["status"] == "missing" and not owner.exists()
