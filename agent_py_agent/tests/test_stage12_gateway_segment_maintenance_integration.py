@@ -272,9 +272,10 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     publish_config(30)
     now = start + 8 * _DAY
     # 先独立运行 owner 拍，证明 W3 的部署配置刷新来自 owner 留存入口。
-    periodic_until(lambda: all(owner_calls[owner, now] for owner, *_ in owners), advance_migration=False)
-    assert all(owner_graces[owner, 30 * _DAY, now] for owner, *_ in owners), owner_graces
     periodic_until(lambda: all(owner_completed[owner, now] for owner, *_ in owners), advance_migration=False)
+    # 上轮已完成的 legacy_pack 游标会先恢复到 packed 阶段。只采用实际合包调用的策略。
+    observed_graces = {(owner, grace) for owner, grace, timestamp in owner_graces if timestamp == now}
+    assert observed_graces == {(owner, 30 * _DAY) for owner, *_ in owners}, owner_graces
     periodic_until(
         lambda: all(migration_completed[kind, source, 30 * _DAY, now] for kind, source in expected),
         advance_retention=False,
