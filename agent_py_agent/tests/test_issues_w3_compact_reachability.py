@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +17,13 @@ import pytest
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.compact_summary_view import resolve_compact_summary_view
-from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+from agent_py_agent.agent.conversation.store_io import (
+    CompactEvidenceIndex,
+    ImmutableJsonIndex,
+    compact_legacy_compact_evidence_slice,
+    read_packed,
+    retired_segment_path,
+)
 from agent_py_agent.agent.memory_store.retired_thread_journal import append_retired_thread
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
@@ -62,6 +71,27 @@ def aged(path, *, days=8):
     return path
 
 
+def age_packed(root, parts):
+    with closing(sqlite3.connect(root / 'segments' / 'index.sqlite3')) as database, database:
+        stamp = time.time() - 8 * 86400
+        result = database.execute('UPDATE graph SET touched=? WHERE path=?', (stamp, '/'.join(parts)))
+        assert result.rowcount == 1
+    return stamp
+
+
+def read_node(index, reference):
+    ref = reference['ref']
+    return read_packed(index.root, (*index.parts, ref['ref']), max_bytes=ref['byte_length'])
+
+
+def legacy_payload(root, tid, payload):
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode()
+    target = root / "evidence" / tid / (hashlib.sha256(raw).hexdigest() + '.json')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw)
+    return target
+
+
 def committed_pair(case):
     first, _, _ = _commit_transcript(
         case, scope=THREAD_COMPACT_SCOPE, summary="第一代", content="第一条", publish=True
@@ -91,7 +121,16 @@ def test_reusing_identical_content_refreshes_mtime(tmp_path, kind):
             return checkpoints._write_cold_payload(root, "thread-a", {"value": True})
 
         ref = save()
-        path = root / "evidence/thread-a" / ref["ref"]
+        parts = ('evidence', 'thread-a', ref['ref'])
+        packed = read_packed(root, parts, max_bytes=ref['byte_length'])
+        assert packed and json.loads(packed) == {'value': True}
+        old = age_packed(root, parts)
+        assert save() == ref
+        with closing(sqlite3.connect(root / 'segments' / 'index.sqlite3')) as database:
+            stamp, = database.execute('SELECT touched FROM graph WHERE path=?', ('/'.join(parts),)).fetchone()
+        assert stamp > old + 7 * 86400
+        assert read_packed(root, parts, max_bytes=ref['byte_length']) == packed
+        return
     else:
         row = {"thread_id": "thread-a", "checkpoint_id": "candidate-a"}
 
@@ -190,17 +229,17 @@ def test_compact_preserves_all_committed_generations_and_collects_only_orphan(co
     case = compact_case
     first, second = committed_pair(case)
     root = case.root / "compact"
-    index = ImmutableJsonIndex(root, ("evidence", case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(root, ("evidence", case.thread_id, "indexes"))
     old_row = checkpoints.load_latest_committed_compact_checkpoint(case.agent, first)
     old_roots = [
         old_row["carried_view"][key]
         for key in ("messages", "tools", "scope_heads", "readable_bases", "checkpoint_lineage")
     ]
-    old_nodes = mark_reachable_nodes(index, old_roots, max_nodes=2048).reachable
+    old_marks = mark_reachable_nodes(index, old_roots, max_nodes=2048)
+    assert old_marks.complete and old_marks.reachable
     orphan = index._save({"entries": {"uncommitted": True}})
-    orphan_path = root / "evidence" / case.thread_id / "indexes" / orphan["ref"]["ref"]
-    for path in root.rglob("*.json"):
-        aged(path)
+    assert read_node(index, orphan) is not None
+    age_packed(root, (*index.parts, orphan["ref"]["ref"]))
     ledger = root / "conversations" / f"{case.thread_id}.jsonl"
     before = ledger.read_bytes()
     archive = root / "archive" / case.thread_id
@@ -213,10 +252,8 @@ def test_compact_preserves_all_committed_generations_and_collects_only_orphan(co
         request_for(home_for(case), commit=lambda operation: (commits.append(True), operation())[1])
     )
     validate_lane_receipt(result)
-    assert result["deleted_items"] == 1 and not orphan_path.exists()
-    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
-    node_store = ImmutableNodeStore(index.root, index.parts)
-    assert all(node_store.read(name) is not None for name in old_nodes)
+    assert result["deleted_items"] == 1 and read_node(index, orphan) is None
+    assert mark_reachable_nodes(index, old_roots, max_nodes=2048) == old_marks
     assert ledger.read_bytes() == before and commits
     assert all(path.read_bytes() == b"preserved archive metadata\n" for path in sentinels)
     assert (
@@ -293,6 +330,7 @@ def test_retired_thread_requires_positive_journal_and_preserves_lock(compact_cas
     committed_pair(case)
     root = case.root / "compact"
     ledger = root / "conversations" / f"{case.thread_id}.jsonl"
+    assert retired_segment_path(root, case.thread_id) is not None
     lock = Path(str(ledger) + ".lock")
     home = home_for(case)
     case.store.threads.storage.thread_path(case.thread_id).unlink()
@@ -312,6 +350,7 @@ def test_retired_thread_requires_positive_journal_and_preserves_lock(compact_cas
         if result["complete"]:
             break
     assert result["complete"] and not ledger.exists()
+    assert retired_segment_path(root, case.thread_id) is None
     assert all(path.name.endswith('.lock') for path in (root / "evidence" / case.thread_id).rglob('*') if path.is_file())
     assert not (root / "archive" / case.thread_id).exists()
     assert lock.exists() and cursor["journal_offset"] > 0
@@ -329,9 +368,11 @@ def test_busy_ledger_is_retried_without_deleting(compact_case):
     case = compact_case
     committed_pair(case)
     path = case.root / "compact/conversations" / f"{case.thread_id}.jsonl"
-    index = ImmutableJsonIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
     reference = index._save({"entries": {"busy-lock-candidate": True}})
-    candidate = aged(index.root.joinpath(*index.parts, reference["ref"]["ref"]))
+    candidate = read_node(index, reference)
+    assert candidate is not None
+    age_packed(index.root, (*index.parts, reference["ref"]["ref"]))
     entered, release = Event(), Event()
 
     def hold():
@@ -345,7 +386,7 @@ def test_busy_ledger_is_retried_without_deleting(compact_case):
         try:
             result = maintain_compact_reachability_lane(request_for(home_for(case)))
             assert result["skipped"]["lock_busy"] == 1 and not result["complete"]
-            assert candidate.exists()
+            assert read_node(index, reference) == candidate
         finally:
             release.set()
         future.result(timeout=5)
@@ -358,16 +399,13 @@ def test_small_slices_advance_past_fresh_candidates_without_starving_old_orphans
 
     case = compact_case
     committed_pair(case)
-    index = ImmutableJsonIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
-    paths, references = [], []
-    for number in range(12):
-        reference = index._save({"entries": {"uncommitted": number}})
-        paths.append(index.root.joinpath(*index.parts, reference["ref"]["ref"]))
-        references.append(reference)
-    paths.sort()
-    old = paths[-2:]
-    for path in old:
-        aged(path)
+    index = CompactEvidenceIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
+    references = [index._save({'entries': {'uncommitted': number}}) for number in range(12)]
+    references.sort(key=lambda reference: reference['ref']['ref'])
+    fresh, old = references[:-2], references[-2:]
+    for reference in old:
+        assert read_node(index, reference) is not None
+        age_packed(index.root, (*index.parts, reference['ref']['ref']))
     cursor = {}
     for _ in range(30):
         result = maintain_compact_reachability_lane(
@@ -378,9 +416,8 @@ def test_small_slices_advance_past_fresh_candidates_without_starving_old_orphans
         cursor = result["cursor"]
         if result["complete"]:
             break
-    assert result["complete"] and all(not path.exists() for path in old)
-    fresh_names = {path.name for path in paths[:-2]}
-    assert all(index._load(reference)['entries'] for reference in references if reference['ref']['ref'] in fresh_names)
+    assert result["complete"] and all(read_node(index, reference) is None for reference in old)
+    assert all(index._load(reference)['entries'] for reference in fresh)
     assert len(json.dumps(cursor).encode()) < 16384
 
 
@@ -391,13 +428,13 @@ def test_legacy_tree_without_ledger_is_preserved_and_counted(compact_case):
 
     case = compact_case
     root = case.root / "compact"
-    reference = checkpoints._write_cold_payload(root, "legacy-thread", {"legacy": True})
-    target = aged(root / "evidence/legacy-thread" / reference["ref"])
+    target = aged(legacy_payload(root, 'legacy-thread', {'legacy': True}))
+    raw = target.read_bytes()
     commits = []
     result = maintain_compact_reachability_lane(
         request_for(home_for(case), commit=lambda operation: (commits.append(True), operation())[1])
     )
-    assert target.exists() and not commits
+    assert target.read_bytes() == raw and not commits
     assert result["skipped"]["untracked_trees"] == 1
 
 
@@ -408,8 +445,8 @@ def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_miss
 
     case = compact_case
     root = case.root / "compact"
-    reference = checkpoints._write_cold_payload(root, "retired-legacy", {"legacy": True})
-    target = root / "evidence/retired-legacy" / reference["ref"]
+    target = legacy_payload(root, "retired-legacy", {"legacy": True})
+    assert target.is_file()
     home = home_for(case)
     append_retired_thread(
         home,
@@ -420,12 +457,27 @@ def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_miss
         retired_at=time.time(),
     )
     cursor = {}
+    now = time.time()
+    assert checkpoints._read_cold_payload(
+        root, 'retired-legacy',
+        {'sha256': target.stem, 'byte_length': target.stat().st_size, 'ref': target.name},
+    ) == {'legacy': True}
+    before_migration = maintain_compact_reachability_lane(request_for(home, now=now))
+    assert not before_migration['complete'] and before_migration['deleted_items'] == 0
+    assert target.exists() and (root / "conversations/retired-legacy.jsonl.lock").exists()
+    # 先由封段迁移核验并保留旧原件，冷静期到期后才可完成退休回收。
+    first = compact_legacy_compact_evidence_slice(root, now=now)
+    assert first['packed'] == 1 and first['unlinked'] == 0 and target.is_file()
+    later = now + 7 * 86400
+    second = compact_legacy_compact_evidence_slice(root, now=later)
+    assert second['unlinked'] == 1 and not target.exists()
+    assert retired_segment_path(root, "retired-legacy") is not None
     for _ in range(20):
-        result = maintain_compact_reachability_lane(request_for(home, cursor=cursor))
+        result = maintain_compact_reachability_lane(request_for(home, cursor=cursor, now=later))
         if result["complete"]:
             break
         cursor = result["cursor"]
-    assert result["complete"] and not target.exists()
+    assert result["complete"] and retired_segment_path(root, "retired-legacy") is None
     assert (root / "conversations/retired-legacy.jsonl.lock").exists()
 
 
@@ -642,9 +694,10 @@ def test_one_item_slices_eventually_collect_compact_orphan(compact_case):
 
     case = compact_case
     committed_pair(case)
-    index = ImmutableJsonIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
+    index = CompactEvidenceIndex(case.root / "compact", ("evidence", case.thread_id, "indexes"))
     reference = index._save({"entries": {"one-item-budget": True}})
-    target = aged(index.root.joinpath(*index.parts, reference["ref"]["ref"]))
+    assert read_node(index, reference) is not None
+    age_packed(index.root, (*index.parts, reference["ref"]["ref"]))
     cursor = {}
     for _ in range(20):
         result = maintain_compact_reachability_lane(
@@ -654,7 +707,7 @@ def test_one_item_slices_eventually_collect_compact_orphan(compact_case):
         cursor = result["cursor"]
         if result["complete"]:
             break
-    assert result["complete"] and not target.exists()
+    assert result["complete"] and read_node(index, reference) is None
 
 
 def test_large_physical_retirement_row_is_not_undercharged_or_used_to_delete(compact_case):
@@ -664,6 +717,9 @@ def test_large_physical_retirement_row_is_not_undercharged_or_used_to_delete(com
 
     case = compact_case
     committed_pair(case)
+    root = case.root / 'compact'
+    packed = retired_segment_path(root, case.thread_id)
+    assert packed is not None and packed[0] == 'item'
     home = home_for(case)
     case.store.threads.storage.thread_path(case.thread_id).unlink()
     append_retired_thread(
@@ -682,7 +738,7 @@ def test_large_physical_retirement_row_is_not_undercharged_or_used_to_delete(com
     )
     assert result["bytes"] <= 1024 and result["deleted_items"] == 0
     assert result["cursor"]["journal_offset"] == 0
-    assert (case.root / "compact/evidence" / case.thread_id).exists()
+    assert retired_segment_path(root, case.thread_id) == packed
 
 
 def test_retired_lookahead_with_one_item_budget_keeps_progress(compact_case):
@@ -722,6 +778,9 @@ def test_retirement_generation_is_rechecked_inside_commit(compact_case):
 
     case = compact_case
     committed_pair(case)
+    root = case.root / 'compact'
+    packed = retired_segment_path(root, case.thread_id)
+    assert packed is not None and packed[0] == 'item'
     home = home_for(case)
     case.store.threads.storage.thread_path(case.thread_id).unlink()
     append_retired_thread(
@@ -756,7 +815,7 @@ def test_retirement_generation_is_rechecked_inside_commit(compact_case):
             break
         request = replace(request, cursor=result["cursor"])
     assert invoked
-    assert (case.root / "compact/evidence" / case.thread_id).exists()
+    assert retired_segment_path(root, case.thread_id) == packed
 
 
 def test_purged_record_with_no_remaining_objects_makes_zero_commits(compact_case):

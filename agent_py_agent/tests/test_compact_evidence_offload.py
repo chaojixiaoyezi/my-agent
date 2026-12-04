@@ -2,7 +2,11 @@
 # 模块用途: 核对操作证据、供应商密文的无损外置、封印、预算和损坏拒绝。
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
+import stat
+from contextlib import closing
 
 import pytest
 
@@ -11,6 +15,7 @@ from agent_py_agent.agent.conversation.compact_remote import provider_compaction
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.compact_summary_view import resolve_compact_summary_view
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
+from agent_py_agent.agent.conversation.store_io import read_packed, unpack_segments_to_legacy
 from agent_py_agent.tests.test_compact_scoped_checkpoint import (
     _checkpoint_path,
     _message,
@@ -55,8 +60,13 @@ def test_heavy_evidence_and_provider_payload_are_cold_and_lossless(compact_case)
     for name in ('operation_evidence_ref', 'provider_compaction_ref'):
         ref = raw[name]
         assert len(ref['sha256']) == 64 and ref['byte_length'] > 100_000
-        path = case.root / 'compact' / 'evidence' / case.thread_id / ref['ref']
-        assert path.stat().st_mode & 0o777 == 0o600
+        root = case.root / 'compact'
+        parts = ('evidence', case.thread_id, ref['ref'])
+        packed = read_packed(root, parts, max_bytes=ref['byte_length'])
+        assert len(packed) == ref['byte_length'] and hashlib.sha256(packed).hexdigest() == ref['sha256']
+        assert not root.joinpath(*parts).exists()
+    segments = list((root / 'segments').glob('*.cepack'))
+    assert segments and all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in segments)
     assert _checkpoint_path(case).stat().st_size < 16384
     full = checkpoints.committed_compact_checkpoint_chain(case.agent, thread)[-1]
     assert full['operation_evidence'] == evidence and full['provider_compaction'] == cipher
@@ -85,14 +95,29 @@ def test_cold_payload_fault_fails_closed(compact_case, fault):
     thread, raw, _, _ = _offloaded(case)
     assert 'provider_compaction_ref' in raw
     ref = raw['provider_compaction_ref']
-    path = case.root / 'compact' / 'evidence' / case.thread_id / ref['ref']
-    if fault == 'corrupt':
-        path.write_text('{}\n')
-    else:
+    root = case.root / 'compact'
+    parts = ('evidence', case.thread_id, ref['ref'])
+    name = '/'.join(parts)
+    packed = read_packed(root, parts, max_bytes=ref['byte_length'])
+    assert packed is not None
+    index = root / 'segments' / 'index.sqlite3'
+    with closing(sqlite3.connect(index)) as database:
+        volume, = database.execute('SELECT volume FROM items WHERE path=? AND sha=?', (name, ref['sha256'])).fetchone()
+    if fault == 'symlink':
+        # 验证回滚后只剩旧散文件时的 no-follow 拒绝。
+        assert unpack_segments_to_legacy(root)['restored'] >= 2
+        index.rename(index.with_suffix('.saved'))
+        path = root.joinpath(*parts)
         saved = path.with_suffix('.saved')
         path.rename(saved)
-        if fault == 'symlink':
-            path.symlink_to(saved)
+        path.symlink_to(saved)
+    else:
+        with closing(sqlite3.connect(root / 'segments' / volume)) as database, database:
+            if fault == 'corrupt':
+                result = database.execute('UPDATE records SET raw=zeroblob(size) WHERE original_relpath=?', (name,))
+            else:
+                result = database.execute('DELETE FROM records WHERE original_relpath=?', (name,))
+            assert result.rowcount == 1
     with pytest.raises(OSError):
         resolve_compact_summary_view(case.agent, thread, THREAD_COMPACT_SCOPE)
 
