@@ -91,6 +91,13 @@ from .normalize import (
 # 后台资源报告每轮最多读入的已终结工作流运行条数。
 DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES = 256
 
+# 普通入站沿用四个阶段槽位，部署配置可热调整。
+DEFAULT_IM_INGRESS_STAGE_WORKER_COUNT = 4
+# 单个适配器可以占用的普通入站阶段槽位上限。
+MAX_IM_INGRESS_STAGE_WORKER_COUNT = 64
+# 飞书入站媒体下载从认证、连接到正文读取共用的默认秒数。
+DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS = 30.0
+
 # 已封存的原恢复义务可用于到点交接，排空窗口最多三十秒。
 GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS = 30.0
 
@@ -2294,6 +2301,18 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     feishu_quoted_media_enabled: bool = field(default=True, metadata={"effect": 'immediate', "live": True})
     # 明确引用同聊天文字并触发机器人时，只把正文作为外部资料；当前引用者仍决定身份和权限。
     feishu_quoted_text_enabled: bool = field(default=True, metadata={"effect": 'immediate', "live": True})
+    im_ingress_stage_workers: int = field(
+        default=DEFAULT_IM_INGRESS_STAGE_WORKER_COUNT,
+        kw_only=True,
+        metadata={"bounds": (1, MAX_IM_INGRESS_STAGE_WORKER_COUNT), "unit": "个", "deployment": True,
+                  "model_read_only": True, "effect": "immediate", "live_policy": "runtime"},
+    )
+    feishu_media_download_timeout_seconds: float = field(
+        default=DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
+        kw_only=True,
+        metadata={"bounds": (1.0, 120.0), "unit": "秒", "deployment": True, "model_read_only": True,
+                  "effect": "immediate", "live_policy": "runtime"},
+    )
     # /verbose stream 整条过程正文的字符上限；只影响展示，不裁剪最终回复。
     im_stream_preview_max_chars: int = 100
     # 只初始化明确TUI客户端的新线程；已有线程和手动/verbose选择优先，不改变CLI/IM/插件。

@@ -108,9 +108,9 @@ class IngressIndex:
     # LLM: 首次传入legacy；缺meta表默认重建回填责任，每连接一次header探针，显式close合同不变。
     # 函数用途: 以耐久事务打开一个短生命周期连接。
     @contextmanager
-    def connect(self, *, legacy: bool = True):
+    def connect(self, *, legacy: bool = True, deadline: float | None = None):
         try:
-            with private_projection_connection(self.path) as db:
+            with private_projection_connection(self.path, deadline=deadline) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
                     self._install(db, legacy=legacy)
                     db.commit()
@@ -198,65 +198,100 @@ class IngressIndex:
                 db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, next_cursor))
         return users
 
-    def auth_projection_needs_sync(self, ingress_id: str, *, awaiting_auth: bool) -> bool:
-        with private_projection_connection(self.path, read_only=True) as db:
+    def auth_projection_needs_sync(
+        self, ingress_id: str, *, awaiting_auth: bool, deadline: float | None = None,
+    ) -> bool:
+        with private_projection_connection(self.path, read_only=True, deadline=deadline) as db:
             indexed, has_intent = db.execute(
                 "SELECT EXISTS(SELECT 1 FROM ingress_auth WHERE ingress_id = ?), "
                 "EXISTS(SELECT 1 FROM intents WHERE ingress_id = ?)", (ingress_id, ingress_id),
             ).fetchone()
             return (awaiting_auth and (not indexed or has_intent)) or (indexed and has_intent)
 
-    # LLM: 只能在持有同一规范路径锁并核读当前文件后调用，不允许旧投影覆盖新 CAS。
-    # 函数用途: 发布规范行的查找字段，并在同一事务确认责任标记。
-    def settle(self, ingress_id: str, record, *, unreadable: bool = False) -> None:
-        with self.connect() as db:
-            awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
-            if awaiting_auth:
-                self._upsert_auth(db, record)
-            elif not unreadable:
-                db.execute("DELETE FROM ingress_auth WHERE ingress_id = ?", (ingress_id,))
-            if record is None or awaiting_auth:
+    def settle(
+        self, ingress_id: str, record, *, unreadable: bool = False, check: bool = False, deadline: float | None = None,
+    ) -> None:
+        awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
+        auth = (record.channel, record.user_id, record.created_at) if awaiting_auth else None
+        ingress = correlation = lane = None
+        if record is not None and not awaiting_auth:
+            due = max(record.created_at, record.next_attempt_at, record.claim_expires_at if record.claim_owner else 0.0)
+            expires = record.updated_at + 7 * 24 * 60 * 60 if record.state == "completed" else None
+            ingress = (record.state, record.created_at, due, expires)
+            if not record.auth_expired:
+                from .protocol import provider_message_reference
+
+                submission = record.submission or {}
+                request_id = str(submission.get("request_id") or "")
+                correlation = (record.owner_id, provider_message_reference(record.provider_message_id),
+                               request_id, provider_message_reference(request_id),
+                               str(submission.get("target_turn_id") or ""))
+            if record.state != "completed":
+                scope, urgent = ingress_lane(record)
+                lane = (scope, urgent, ingress_due_at(record), record.created_at)
+
+        # 调用方持有规范路径锁。核对与修复在同一索引连接上，避免读写之间发布旧投影。
+        with self.connect(deadline=deadline) as db:
+            old_lane = db.execute("SELECT scope, urgent, due_at, created_at FROM ingress_lanes WHERE ingress_id = ?",
+                                  (ingress_id,)).fetchone()
+            scopes = {row[0] for row in (old_lane, lane) if row is not None}
+            if check:
+                current = (
+                    db.execute("SELECT state, created_at, due_at, expires_at FROM ingress WHERE ingress_id = ?",
+                               (ingress_id,)).fetchone(),
+                    db.execute("SELECT owner_id, message_ref, request_id, request_ref, target_turn_id "
+                               "FROM ingress_correlation WHERE ingress_id = ?", (ingress_id,)).fetchone(),
+                    db.execute("SELECT channel, user_id, created_at FROM ingress_auth WHERE ingress_id = ?",
+                               (ingress_id,)).fetchone(),
+                    db.execute("SELECT 1 FROM intents WHERE ingress_id = ?", (ingress_id,)).fetchone(),
+                )
+                expected = (ingress, correlation, current[2] if unreadable else auth, (1,) if unreadable else None)
+                if current == expected and old_lane == lane and all(
+                    db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lane_heads WHERE scope = ?",
+                               (scope,)).fetchone() == self._lane_head(db, scope)
+                    for scope in scopes
+                ):
+                    return
+            if not unreadable:
+                if auth is None:
+                    db.execute("DELETE FROM ingress_auth WHERE ingress_id = ?", (ingress_id,))
+                else:
+                    self._upsert_auth(db, record)
+            if ingress is None:
                 db.execute("DELETE FROM ingress WHERE ingress_id = ?", (ingress_id,))
             else:
-                due = max(record.created_at, record.next_attempt_at, record.claim_expires_at if record.claim_owner else 0.0)
-                expires = record.updated_at + 7 * 24 * 60 * 60 if record.state == "completed" else None
-                db.execute("INSERT INTO ingress(ingress_id,state,created_at,due_at,expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(ingress_id) "
-                    "DO UPDATE SET state=excluded.state, created_at=excluded.created_at, "
-                    "due_at=excluded.due_at, expires_at=excluded.expires_at",
-                    (ingress_id, record.state, record.created_at, due, expires))
-            if record is None or awaiting_auth or record.auth_expired:
+                db.execute(
+                    "INSERT INTO ingress(ingress_id,state,created_at,due_at,expires_at) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(ingress_id) DO UPDATE SET state=excluded.state, created_at=excluded.created_at, "
+                    "due_at=excluded.due_at, expires_at=excluded.expires_at", (ingress_id, *ingress),
+                )
+            if correlation is None:
                 db.execute("DELETE FROM ingress_correlation WHERE ingress_id = ?", (ingress_id,))
             else:
-                from .protocol import provider_message_reference
-                submission = record.submission or {}
-                request_id = str(submission.get('request_id') or '')
-                db.execute("INSERT OR REPLACE INTO ingress_correlation(ingress_id,owner_id,message_ref,request_id,request_ref,target_turn_id) VALUES (?,?,?,?,?,?)",
-                    (ingress_id, record.owner_id, provider_message_reference(record.provider_message_id), request_id,
-                     provider_message_reference(request_id), str(submission.get('target_turn_id') or '')))
-            self._settle_lane(db, ingress_id, None if awaiting_auth else record)
+                db.execute(
+                    "INSERT OR REPLACE INTO ingress_correlation"
+                    "(ingress_id,owner_id,message_ref,request_id,request_ref,target_turn_id) VALUES (?,?,?,?,?,?)",
+                    (ingress_id, *correlation),
+                )
+            if lane is None:
+                db.execute("DELETE FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,))
+            else:
+                db.execute("INSERT OR REPLACE INTO ingress_lanes VALUES (?, ?, ?, ?, ?)", (ingress_id, *lane))
+            for scope in scopes:
+                head = self._lane_head(db, scope)
+                if head is None:
+                    db.execute("DELETE FROM ingress_lane_heads WHERE scope = ?", (scope,))
+                else:
+                    db.execute("INSERT OR REPLACE INTO ingress_lane_heads VALUES (?, ?, ?, ?)", head)
             if unreadable:
                 db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (ingress_id,))
             else:
                 db.execute("DELETE FROM intents WHERE ingress_id = ?", (ingress_id,))
 
     @staticmethod
-    def _settle_lane(db, ingress_id, record) -> None:
-        previous = db.execute("SELECT scope FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,)).fetchone()
-        scopes = {previous[0]} if previous is not None else set()
-        if record is None or record.state == "completed":
-            db.execute("DELETE FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,))
-        else:
-            scope, urgent = ingress_lane(record)
-            scopes.add(scope)
-            db.execute("INSERT OR REPLACE INTO ingress_lanes VALUES (?, ?, ?, ?, ?)",
-                       (ingress_id, scope, urgent, ingress_due_at(record), record.created_at))
-        for scope in scopes:
-            head = db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lanes WHERE scope = ? "
-                              "ORDER BY created_at, ingress_id LIMIT 1", (scope,)).fetchone()
-            if head is None:
-                db.execute("DELETE FROM ingress_lane_heads WHERE scope = ?", (scope,))
-            else:
-                db.execute("INSERT OR REPLACE INTO ingress_lane_heads VALUES (?, ?, ?, ?)", head)
+    def _lane_head(db, scope: str):
+        return db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lanes WHERE scope = ? "
+                          "ORDER BY created_at, ingress_id LIMIT 1", (scope,)).fetchone()
 
     def lane_heads(self, *, now: float, urgent: bool, limit: int) -> list[str]:
         with private_projection_connection(self.path, read_only=True) as db:
@@ -289,19 +324,41 @@ class IngressIndex:
         with self.connect() as db:
             return [row[0] for row in db.execute(sql, args)]
 
-    # LLM: keyset 位置保存在库内；坏记录不会永久挡住字典序靠后的责任。
-    # 函数用途: 轮转领取固定数量的审计行或未决 intent。
-    def audit_ids(self, *, intents: bool = False, auth: bool = False, limit: int = 128) -> list[str]:
-        table, key = ("intents", "intent_cursor") if intents else (
-            ("ingress_auth", "auth_audit_cursor") if auth else ("ingress", "audit_cursor")
-        )
-        with self.connect() as db:
-            found = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-            cursor = found[0] if found else ""
-            rows = db.execute(f"SELECT ingress_id FROM {table} WHERE ingress_id > ? "
-                              "ORDER BY ingress_id LIMIT ?", (cursor, limit)).fetchall()
-            db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, rows[-1][0] if rows else ""))
-            return [row[0] for row in rows]
+    def audit_ids(
+        self, *, intents: bool = False, auth: bool = False, after: str = "", limit: int = 128,
+        deadline: float | None = None,
+    ) -> list[str]:
+        table = "intents" if intents else ("ingress_auth" if auth else "ingress")
+        with self.connect(deadline=deadline) as db:
+            return [row[0] for row in db.execute(
+                f"SELECT ingress_id FROM {table} WHERE ingress_id > ? ORDER BY ingress_id LIMIT ?",
+                (after, limit),
+            )]
+
+    def confirmed_terminal_ids(self, ids: list[str], *, deadline: float | None = None) -> set[str]:
+        if not ids:
+            return set()
+        placeholders = ",".join("?" for _ in ids)
+        with private_projection_connection(self.path, read_only=True, deadline=deadline) as db:
+            return {row[0] for row in db.execute(
+                f"SELECT ingress_id FROM ingress WHERE ingress_id IN ({placeholders}) "
+                "AND state = 'completed' AND expires_at IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM intents WHERE intents.ingress_id = ingress.ingress_id) "
+                "AND NOT EXISTS (SELECT 1 FROM ingress_lanes WHERE ingress_lanes.ingress_id = ingress.ingress_id) "
+                "AND NOT EXISTS (SELECT 1 FROM ingress_auth WHERE ingress_auth.ingress_id = ingress.ingress_id)", ids,
+            )}
+
+    def unprojected_ids(self, ids: list[str], *, deadline: float) -> list[str]:
+        if not ids:
+            return []
+        values = ",".join("(?)" for _ in ids)
+        with private_projection_connection(self.path, read_only=True, deadline=deadline) as db:
+            return [row[0] for row in db.execute(
+                f"WITH page(ingress_id) AS (VALUES {values}) SELECT ingress_id FROM page "
+                "WHERE NOT EXISTS (SELECT 1 FROM ingress WHERE ingress.ingress_id = page.ingress_id) "
+                "AND NOT EXISTS (SELECT 1 FROM ingress_auth WHERE ingress_auth.ingress_id = page.ingress_id) "
+                "AND NOT EXISTS (SELECT 1 FROM intents WHERE intents.ingress_id = page.ingress_id)", ids,
+            )]
 
     # LLM: 元数据仅保存维护位置，不作为消息执行许可。
     # 函数用途: 读取一个持久维护标记。

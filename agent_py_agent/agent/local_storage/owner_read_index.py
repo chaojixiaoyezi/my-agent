@@ -18,13 +18,12 @@ import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from operator import methodcaller
 from pathlib import Path
 
 from ..common.nofollow_fs import (
     NoFollowPathError,
-    create_private_file_beneath,
     open_directory_beneath,
     open_readonly_file_beneath,
 )
@@ -324,6 +323,11 @@ class _Issue(Exception):
         super().__init__(reason)
         self.reason = reason
         self.status = status
+
+
+class _ReseedCache(Exception):
+    def __init__(self, parents):
+        self.parents = tuple(parent[:2] for parent in parents)
 
 
 # LLM: 所有事实正文读取都经过本预算；无可信追加见证时复核全部已投影分块。
@@ -736,7 +740,7 @@ class OwnerReadIndex:
 
     # LLM: 各 prefix 均复用 strict no-follow 原语，不把一次 resolve 当安全打开。
     # 函数用途: 捕获 home 到指定父目录的身份及目录变更时间。
-    def _directories(self, parts):
+    def _directories(self, parts, *, private=False):
         result = []
         for length in range(len(parts) + 1):
             descriptor = open_directory_beneath(
@@ -744,6 +748,8 @@ class OwnerReadIndex:
             )
             try:
                 info = os.fstat(descriptor)
+                if private:
+                    self._private(info, directory=True)
                 result.append((info.st_dev, info.st_ino, info.st_ctime_ns))
             finally:
                 os.close(descriptor)
@@ -820,16 +826,20 @@ class OwnerReadIndex:
 
     # LLM: 主文件 FD 跨 connect 存活，目录和叶身份在 SQL 前再次核验。
     # 函数用途: 检查 SQLite 仍使用本次绑定的私有缓存位置。
-    def _check_database(self, descriptor, cache_fd, parents, expected, *, opening=False, target=None):
+    def _check_database(self, descriptor, cache_fd, parents, expected, *, opening=False, target=None,
+                        private_parents=False):
         directory, parts, cap, _schema = target or self._target()
-        self._private(os.fstat(cache_fd), directory=True)
+        cache = os.fstat(cache_fd)
+        self._private(cache, directory=True)
+        if (cache.st_dev, cache.st_ino) != parents[-1][:2]:
+            raise _Issue("cache_parent_changed")
         held = os.fstat(descriptor)
         self._private(held)
         if (held.st_dev, held.st_ino) != expected[:2]:
             raise _Issue("cache_changed")
         if held.st_size > cap:
             raise _Issue("cache_size_limit")
-        current_parents = self._directories(directory)
+        current_parents = self._directories(directory, private=private_parents)
         if parts != _DB_PARTS:
             # 分片目录由多个来源共享，其它来源建/删分片会改其目录时间：只核验该目录身份；home/cache 全量、本分片叶身份与侧文件仍逐项核验。
             current_parents = (*current_parents[:-1], current_parents[-1][:2])
@@ -1171,70 +1181,121 @@ class OwnerReadIndex:
                 f"(sid, generation, {field}, pos, stop)"
             )
 
+    def _device_rebound(self, stored, binding):
+        try:
+            previous = json.loads(stored)
+            root = previous["root"]
+            if (not isinstance(root, list) or len(root) != 2
+                    or any(type(value) is not int or value < 0 for value in root)
+                    or root[0] == binding["root"][0]):
+                return False
+            # 旧版只持久化 owner 根身份。路径、inode、分片与旧格式都必须精确一致。
+            prior_binding = {**binding, "root": [root[0], binding["root"][1]]}
+            return stored == _json(prior_binding)
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _unlink_cache(self, descriptor, cache_fd, parents, expected, target):
+        try:
+            import fcntl
+        except ImportError:
+            raise _Issue("cache_reseed_lock_unavailable") from None
+        # 锁住旧 inode，避免其它进程在同一叶名已重建后再删一次。
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _Issue("cache_busy", "partial") from None
+        self._check_database(
+            descriptor, cache_fd, parents, expected, opening=True, target=target,
+            private_parents=True,
+        )
+        os.unlink(target[1][-1], dir_fd=cache_fd)
+
+    def _discard_cache(self, descriptor, cache_fd, parents, expected, target):
+        self._unlink_cache(descriptor, cache_fd, parents, expected, target)
+        raise _ReseedCache(parents)
+
     # LLM: timeout 为零；无 ATTACH、无全库 VACUUM、无磁盘临时表或磁盘 journal。
     # 函数用途: 提供始终关闭的、带身份检查和执行预算的短 SQLite 连接。
     @contextmanager
     def _database(self, *, create=False, write=False, deadline=None, publish_schema=methodcaller("commit"),
-                  shard=None, source_bytes=None, reset=False):
+                  shard=None, source_bytes=None, reset=None):
+        deadline = deadline if deadline is not None else time.monotonic() + 1.5
+        with ExitStack() as stack:
+            options = dict(create=create, write=write, deadline=deadline, publish_schema=publish_schema,
+                           shard=shard, source_bytes=source_bytes)
+            try:
+                connection = stack.enter_context(self._open_database(**options, reset=reset, reseed=write))
+            except _ReseedCache as rebound:
+                connection = stack.enter_context(self._open_database(**options, rebound_parents=rebound.parents))
+            yield connection
+
+    @contextmanager
+    def _open_database(self, *, create, write, deadline, publish_schema, shard, source_bytes,
+                       reset=None, reseed=False, rebound_parents=None):
         from ..io.sqlite_pool import open_budgeted_sqlite
         target = self._target(shard, source_bytes)
         directory, parts, cap, schema = target
         cache_fd = descriptor = -1
         connection = None
         try:
+            create_directories = create and rebound_parents is None
             if shard is not None:
                 # 分片目录建在共享 cache 下：先按原口径核验 cache 本身不可被其它用户写入，再建/开分片目录。
-                parent = open_directory_beneath(self._home, ("cache",), create=create, require_dir_fd=True)
+                parent = open_directory_beneath(self._home, ("cache",), create=create_directories, require_dir_fd=True)
                 try:
                     self._private(os.fstat(parent), directory=True)
                 finally:
                     os.close(parent)
             cache_fd = open_directory_beneath(
-                self._home, directory, create=create, require_dir_fd=True,
+                self._home, directory, create=create_directories, require_dir_fd=True,
             )
-            self._private(os.fstat(cache_fd), directory=True)
-            for retry in (True, False):
+            cache = os.fstat(cache_fd)
+            self._private(cache, directory=True)
+            try:
+                descriptor = open_readonly_file_beneath(self._home, parts)
+            except FileNotFoundError:
+                if not create and rebound_parents is None:
+                    raise
+                attached = tuple(parent[:2] for parent in self._directories(directory))
+                if (attached[-1] != (cache.st_dev, cache.st_ino)
+                        or rebound_parents is not None and attached != rebound_parents):
+                    raise _Issue("cache_parent_changed") from None
+                self._reject_sidefiles(parts)
                 try:
-                    descriptor = open_readonly_file_beneath(self._home, parts)
-                except FileNotFoundError:
-                    if not create:
-                        raise
-                    try:
-                        seed = create_private_file_beneath(self._home, parts)
-                    except FileExistsError:
-                        pass
-                    else:
-                        os.close(seed)
-                        if shard is not None:
-                            # 新建本版分片即作废同 sid 的上一版分片（不读不转换，由本版分轮重建）；一次 unlink，有界。
-                            try:
-                                os.unlink(shard + _SHARD_STALE_SUFFIX, dir_fd=cache_fd)
-                            except FileNotFoundError:
-                                pass
-                    descriptor = open_readonly_file_beneath(self._home, parts)
-                held = os.fstat(descriptor)
-                self._private(held)
-                # 分片只属于一个来源：换代或已超出当前来源容量的旧分片整文件作废重建，不逐行删大旧代；只重试一次。
-                if (shard is None or not (create and write) or not retry or not held.st_size
-                        or not (reset or held.st_size > cap)):
-                    break
-                os.close(descriptor)
-                descriptor = -1
-                try:
-                    os.unlink(parts[-1], dir_fd=cache_fd)
-                except FileNotFoundError:
+                    seed = os.open(
+                        parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600, dir_fd=cache_fd,
+                    )
+                except FileExistsError:
                     pass
-            if held.st_size > cap:
+                else:
+                    os.close(seed)
+                    if shard is not None:
+                        # 同源旧版分片不再读取，首次创建新版分片时按原规则回收。
+                        try:
+                            os.unlink(shard + _SHARD_STALE_SUFFIX, dir_fd=cache_fd)
+                        except FileNotFoundError:
+                            pass
+                descriptor = open_readonly_file_beneath(self._home, parts)
+            held = os.fstat(descriptor)
+            self._private(held)
+            oversized = held.st_size > cap
+            discard_shard = reseed and create and shard is not None and (reset or oversized)
+            if oversized and not discard_shard:
                 raise _Issue("cache_size_limit")
+            # 超额分片仅开放一次元数据核验，丢弃前仍须确认绑定。
+            if oversized:
+                target = directory, parts, held.st_size, schema
             self._reject_sidefiles(parts)
             expected = _stamp(held)
             parents = self._directories(directory)
-            binding = {
-                "home": str(self._home), "root": list(parents[0][:2]),
-            }
+            if rebound_parents is not None and tuple(parent[:2] for parent in parents) != rebound_parents:
+                raise _Issue("cache_parent_changed")
+            binding = {"home": str(self._home), "root": list(parents[0][:2])}
             if shard is not None:
                 binding["shard"] = shard
-            binding = _json(binding)
+            encoded_binding = _json(binding)
             if held.st_size:
                 header = os.pread(descriptor, 20, 0)
                 if (
@@ -1260,7 +1321,6 @@ class OwnerReadIndex:
             connection.execute("PRAGMA mmap_size=0")
             connection.execute("PRAGMA cache_size=-2048")
             connection.execute("PRAGMA foreign_keys=ON")
-            deadline = deadline if deadline is not None else time.monotonic() + 1.5
             steps = 0
 
             # LLM: 执行中断是明确 partial，不被包装成查询成功零行。
@@ -1276,6 +1336,23 @@ class OwnerReadIndex:
                     sqlite3.SQLITE_LIMIT_LENGTH, _OWNER_INDEX_MAX_DOCUMENT_BYTES + 65536,
                 )
                 connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+            if held.st_size:
+                metadata = dict(
+                    connection.execute("SELECT key,value FROM ori_meta WHERE key IN ('schema','binding')").fetchall()
+                )
+                if metadata != {"schema": schema, "binding": encoded_binding}:
+                    if not (reseed and metadata.get("schema") == schema
+                            and self._device_rebound(metadata.get("binding"), binding)):
+                        raise _Issue("cache_binding_mismatch")
+                    self._discard_cache(descriptor, cache_fd, parents, expected, target)
+                if reset:
+                    generation = connection.execute(
+                        "SELECT generation FROM ori_sources WHERE sid=?", (shard,),
+                    ).fetchone()
+                    if generation is None or generation[0] != reset:
+                        raise _Issue("stale_generation", "partial")
+                if discard_shard:
+                    self._discard_cache(descriptor, cache_fd, parents, expected, target)
             if write:
                 mode = connection.execute("PRAGMA journal_mode=MEMORY").fetchone()[0]
                 if str(mode).lower() != "memory":
@@ -1286,13 +1363,7 @@ class OwnerReadIndex:
             if held.st_size == 0:
                 if not write:
                     raise _Issue("empty_cache")
-                self._initialize(connection, binding, publish_schema, schema)
-            else:
-                metadata = dict(
-                    connection.execute("SELECT key,value FROM ori_meta WHERE key IN ('schema','binding')").fetchall()
-                )
-                if metadata != {"schema": schema, "binding": binding}:
-                    raise _Issue("cache_binding_mismatch")
+                self._initialize(connection, encoded_binding, publish_schema, schema)
             if write:
                 page_size = connection.execute("PRAGMA page_size").fetchone()[0]
                 connection.execute(
@@ -1406,6 +1477,15 @@ class OwnerReadIndex:
 
     # 核验有界历史锚点，未索引增量SHA状态和尾窗摘要跨进程续接；所有拒绝均持久撤销旧见证。
     def _record_append_witness(self, parts, before, after, *, raw_after=None):
+        lock = _home_advance_lock(self._home)
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            return self._record_append_witness_locked(parts, before, after, raw_after=raw_after)
+        finally:
+            lock.release()
+
+    def _record_append_witness_locked(self, parts, before, after, *, raw_after):
         sid = self._source_id('telemetry', parts)
         with self._database(write=True, shard=sid, source_bytes=after[2]) as connection:
             connection.execute('BEGIN IMMEDIATE')
@@ -2137,22 +2217,7 @@ class OwnerReadIndex:
         sid = self._source_id(domain, parts)
         lock = _home_advance_lock(self._home)
         with lock:
-            # 来源分片整文件删除即回收；旧单文件里升级前的同源投影仍按原事务删除，保持旧版回滚可读。
-            removed = False
-            try:
-                directory = open_directory_beneath(self._home, _SHARD_PARTS, require_dir_fd=True)
-            except FileNotFoundError:
-                pass
-            else:
-                try:
-                    for name in (sid + _SHARD_SUFFIX, sid + _SHARD_STALE_SUFFIX):
-                        try:
-                            os.unlink(name, dir_fd=directory)
-                            removed = True
-                        except FileNotFoundError:
-                            pass
-                finally:
-                    os.close(directory)
+            # 先核验旧主库绑定，再处理分片，避免身份不符时先删分片。
             try:
                 with self._database(write=True, deadline=_Budget().deadline) as connection:
                     connection.execute("BEGIN IMMEDIATE")
@@ -2167,6 +2232,35 @@ class OwnerReadIndex:
                         raise
             except FileNotFoundError:
                 deleted = 0
+            # 来源分片整文件删除即回收；旧单文件里升级前的同源投影仍按原事务删除，保持旧版回滚可读。
+            removed = False
+            try:
+                directory = open_directory_beneath(self._home, _SHARD_PARTS, require_dir_fd=True)
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    _, shard_parts, cap, schema = self._target(sid)
+                    try:
+                        descriptor = open_readonly_file_beneath(self._home, shard_parts)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        try:
+                            expected = _stamp(os.fstat(descriptor))
+                            parents = self._directories(_SHARD_PARTS)
+                            target = _SHARD_PARTS, shard_parts, max(cap, expected[2]), schema
+                            self._unlink_cache(descriptor, directory, parents, expected, target)
+                            removed = True
+                        finally:
+                            os.close(descriptor)
+                    try:
+                        os.unlink(sid + _SHARD_STALE_SUFFIX, dir_fd=directory)
+                        removed = True
+                    except FileNotFoundError:
+                        pass
+                finally:
+                    os.close(directory)
             with self._lock:
                 self._seen.discard(sid)
                 self._revoked.pop(sid, None)
@@ -2235,7 +2329,7 @@ class OwnerReadIndex:
                 )
             self._mark(sid)
             document = domain == "usage" and parts[-1].lower().endswith(".json")
-            reset = False
+            reset = None
             while True:
                 with self._database(
                     create=True, write=True, deadline=budget.deadline,
@@ -2279,7 +2373,7 @@ class OwnerReadIndex:
                     if rebuild and old is not None and not reset:
                         # LLM: 分片只装本来源，换代时整文件作废后重开空分片从零发布；不在单事务里逐行删除
                         #   大旧代（会越过 SQLite 进度预算而永久回滚），旧代已在上方撤销，读者按代次拒绝。
-                        reset = True
+                        reset = old["generation"]
                         continue
                     if rebuild:
                         checkpoint = self._fresh(

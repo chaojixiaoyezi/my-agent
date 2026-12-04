@@ -563,29 +563,41 @@ def test_post_retirement_sidecar_error_reports_committed_receipt_deletion(tmp_pa
     assert failure['error_type'] == error_type.__name__ and failure['errno'] == 13
 
 
-def test_post_claim_failure_does_not_abort_sibling_delivery_or_clear_claim(tmp_path, caplog):
+def test_post_claim_failure_does_not_abort_sibling_delivery_or_clear_claim(tmp_path, caplog, monkeypatch):
     store = GatewayReplyDeliveryStore(tmp_path / 'reply')
     deliveries = []
-    bad = PendingGatewayReply('release-failure', 'fixture', 'user', 'm-bad', created_at=1)
-    good = PendingGatewayReply('healthy-after-release', 'fixture', 'user', 'm-good', created_at=2)
+    polled = set()
+    bad = PendingGatewayReply('commit-failure', 'fixture', 'user', 'm-bad', created_at=1)
+    good = PendingGatewayReply('healthy-after-failure', 'fixture', 'user', 'm-good', created_at=2)
+    pending = PendingGatewayReply('response-pending', 'fixture', 'user', 'm-pending', created_at=3)
+    real_claim = store.claim
 
     def poll(record):
-        if record.stable_id == bad.stable_id:
+        polled.add(record.stable_id)
+        return None if record.stable_id == pending.stable_id else 'ready response'
+
+    def claim_then_break_lock(record, *, owner, now, ttl):
+        claimed = real_claim(record, owner=owner, now=now, ttl=ttl)
+        if claimed is not None and claimed.stable_id == bad.stable_id:
             lock = store._pending_path(record.stable_id).with_suffix('.json.lock')
             lock.unlink()
-            lock.mkdir()  # 故障注入发生在真实 claim 提交之后、原 release CAS 之前。
-            return None
-        return 'healthy response'
+            lock.mkdir()  # 真实 claim 已落盘，外发意图的 CAS 将遇到目录锁。
+        return claimed
 
+    monkeypatch.setattr(store, 'claim', claim_then_break_lock)
     worker = GatewayReplyDeliveryWorker(store, poll_response=poll,
         deliver_response=lambda record, text: deliveries.append(record.stable_id) or True)
     worker.enqueue(bad)
     worker.enqueue(good)
+    worker.enqueue(pending)
     assert worker.run_once() == 1
     assert deliveries == [good.stable_id]
     current = PendingGatewayReply.from_dict(json.loads(store._pending_path(bad.stable_id).read_text()))
     assert current.claim_owner == worker._claim_owner and current.claim_epoch == 1
     assert not store.was_sent(bad.stable_id)
+    assert pending.stable_id in polled
+    current_pending = PendingGatewayReply.from_dict(json.loads(store._pending_path(pending.stable_id).read_text()))
+    assert current_pending.claim_owner == '' and current_pending.claim_epoch == 0
     messages = [item.message for item in caplog.records if 'GATEWAY_REPLY_RECORD_PROCESSING_FAILED' in item.message]
     assert len(messages) == 1 and 'delivery_outcome=unknown' in messages[0]
     assert 'storage_outcome=unknown' in messages[0]

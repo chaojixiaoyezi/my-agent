@@ -323,6 +323,8 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
         "gateway_inbox_ledger_return_wait_seconds",
         "cold_segment_period",
         "cold_segment_max_bytes",
+        "im_ingress_stage_workers",
+        "feishu_media_download_timeout_seconds",
         "legacy_segment_unlink_grace_days",
         "local_store_shadow_rebuild_backoff_initial_seconds",
         "local_store_shadow_rebuild_backoff_max_seconds",
@@ -332,6 +334,36 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
     }
     assert deployment_policy <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
     assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | deployment_policy
+
+
+@pytest.mark.parametrize(("key", "default", "minimum", "maximum", "override", "unit"), [
+    ("im_ingress_stage_workers", 4, 1, 64, 12, "个"),
+    ("feishu_media_download_timeout_seconds", 30.0, 1.0, 120.0, 6.5, "秒"),
+])
+def test_ingress_throughput_controls_are_deployment_only_and_live(
+    tmp_path, defaults_snapshot, key, default, minimum, maximum, override, unit,
+):
+    from agent_py_agent.agent.settings.live_switches import refresh_live_switches
+
+    raw, constructed, loaded, registry = defaults_snapshot
+    assert raw[key] == (str(default) if isinstance(default, float) else default)
+    spec = registry[key]
+    assert getattr(constructed, key) == getattr(loaded, key) == spec.default == default
+    assert spec.category == "IM 通道" and spec.tier == "deployment" and not spec.writable
+    assert spec.unit == unit and spec.effect == "immediate" and "热更新" in spec.description
+    for boundary in (minimum, maximum):
+        assert getattr(AgentConfig(**{key: boundary}), key) == boundary
+    for invalid in (True, minimum - 1, maximum + 1):
+        with pytest.raises(ValueError, match=key):
+            AgentConfig(**{key: invalid})
+
+    path = tmp_path / "agent.yaml"
+    path.write_text(f"{key}: {default}\n", encoding="utf-8")
+    running = load_config(path)
+    refresh_live_switches(running, force=True)
+    path.write_text(f"{key}: {override}\n", encoding="utf-8")
+    assert key in refresh_live_switches(running, force=True)
+    assert getattr(running, key) == override
 
 
 @pytest.mark.parametrize(("key", "expected", "minimum"), [

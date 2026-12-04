@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import inspect
 import json
 import logging
+import socket
 import sqlite3
 import threading
 import time
@@ -16,17 +18,26 @@ import urllib.error
 import urllib.request
 import weakref
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from ..common.authenticated_http import open_authenticated_request
+from ..common.authenticated_http import NoAuthenticatedRedirect
+from ..common.authenticated_http import open_authenticated_request as _open_authenticated_request
 from ..common.nofollow_fs import write_bytes_atomic_beneath
 from ..gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
-from ..settings.config import AgentConfig
+from ..settings.config import (
+    DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
+    MAX_IM_INGRESS_STAGE_WORKER_COUNT,
+    AgentConfig,
+)
 from ..settings.live_switches import refresh_live_switches
 from ..user_space.home_layout import home_paths
 from .base import BaseChannelAdapter
@@ -448,6 +459,138 @@ def _kwarg_accepted(target: Any, name: str) -> bool:
     )
 
 
+class FeishuMediaDeadlineExceeded(TimeoutError):
+    error_code = "FEISHU_MEDIA_DOWNLOAD_DEADLINE_EXCEEDED"
+    effect_outcome = "not_started"
+    action = "系统将自动重试附件下载；若持续失败，请检查飞书网络连接或重新发送较小的附件。"
+
+    def __init__(self) -> None:
+        super().__init__(f"{self.error_code} 飞书附件下载已超时，当前附件尚未落盘。{self.action}")
+
+
+_MEDIA_DEADLINE: ContextVar[float | None] = ContextVar("feishu_media_deadline", default=None)
+_MEDIA_RESOLVER_SLOTS = threading.BoundedSemaphore(MAX_IM_INGRESS_STAGE_WORKER_COUNT)
+
+
+def _media_time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FeishuMediaDeadlineExceeded()
+    return remaining
+
+
+def _resolve_media_address(address, deadline: float):
+    try:
+        return socket.getaddrinfo(*address, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
+    except socket.gaierror:
+        pass
+
+    # 系统 DNS 不支持取消，直到解析调用实际退出才释放并发名额。
+    if not _MEDIA_RESOLVER_SLOTS.acquire(timeout=_media_time_left(deadline)):
+        raise FeishuMediaDeadlineExceeded()
+    result = Future()
+
+    def resolve():
+        try:
+            result.set_result(socket.getaddrinfo(*address, type=socket.SOCK_STREAM))
+        except BaseException as exc:
+            result.set_exception(exc)
+        finally:
+            _MEDIA_RESOLVER_SLOTS.release()
+
+    try:
+        threading.Thread(target=resolve, name="feishu-media-dns", daemon=True).start()
+    except BaseException:
+        _MEDIA_RESOLVER_SLOTS.release()
+        raise
+    try:
+        return result.result(timeout=_media_time_left(deadline))
+    except TimeoutError as exc:
+        raise FeishuMediaDeadlineExceeded() from exc
+
+
+def _connect_media_socket(address, timeout: float, source_address, deadline: float):
+    error = OSError("No Feishu media addresses resolved")
+    for family, kind, protocol, _, endpoint in _resolve_media_address(address, deadline):
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.settimeout(min(timeout, _media_time_left(deadline)))
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(endpoint)
+            return sock
+        except OSError as exc:
+            sock.close()
+            error = exc
+    raise error
+
+
+@contextmanager
+def _open_media_request(request: urllib.request.Request, timeout: float, deadline: float):
+    def connection_factory(host, *, timeout, context=None):
+        if context is None:
+            connection = http.client.HTTPConnection(host, timeout=timeout)
+        else:
+            connection = http.client.HTTPSConnection(host, timeout=timeout, context=context)
+        connection._create_connection = connect
+        return connection
+
+    def connect(address, connect_timeout, source_address=None):
+        sock = _connect_media_socket(address, connect_timeout, source_address, deadline)
+        try:
+            # 保留同一连接的副本，TLS 接管原描述符后仍可在截止时中断读写。
+            interrupt_socket = sock.dup()
+            try:
+                watchdog = threading.Timer(_media_time_left(deadline), interrupt, args=(interrupt_socket,))
+                watchdog.start()
+            except BaseException:
+                interrupt_socket.close()
+                raise
+            connections.append((watchdog, interrupt_socket))
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    def interrupt(sock):
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    class HttpHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(connection_factory, req)
+
+    class HttpsHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(connection_factory, req, context=self._context)
+
+    connections = []
+    try:
+        opener = urllib.request.build_opener(NoAuthenticatedRedirect(), HttpHandler(), HttpsHandler())
+        with opener.open(request, timeout=min(timeout, _media_time_left(deadline))) as response:
+            _media_time_left(deadline)
+            yield response
+            _media_time_left(deadline)
+    except (OSError, http.client.HTTPException) as exc:
+        if time.monotonic() >= deadline:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            raise FeishuMediaDeadlineExceeded() from exc
+        raise
+    finally:
+        for watchdog, sock in connections:
+            watchdog.cancel()
+            watchdog.join()
+            sock.close()
+
+
+def open_authenticated_request(request: urllib.request.Request, *, timeout: float):
+    deadline = _MEDIA_DEADLINE.get()
+    if deadline is None:
+        return _open_authenticated_request(request, timeout=timeout)
+    return _open_media_request(request, timeout, deadline)
+
+
 # LLM: 原认证请求禁止重定向；实际读取有界，明确超限及主消息永久资源失效(400/404/410)抛typed输入错误，暂态/401/403仍返回None，不输出正文/token。
 # 函数用途: 从原消息资源API下载有界附件；图片可使用本条剩余额度，普通文件保留原类型上限。
 def _fetch_feishu_resource(
@@ -463,14 +606,26 @@ def _fetch_feishu_resource(
     req = urllib.request.Request(
         f"{_FEIHSU_API_BASE}/im/v1/messages/{quote(message_id, safe='')}/resources/{quote(key, safe='')}?type={kind}",
         headers={"Authorization": f"Bearer {token}"})
+    deadline = _MEDIA_DEADLINE.get()
+    scope = None
+    if deadline is None:
+        deadline = time.monotonic() + DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS
+        scope = _MEDIA_DEADLINE.set(deadline)
     try:
-        with open_authenticated_request(req, timeout=30) as resp:
+        with open_authenticated_request(req, timeout=_media_time_left(deadline)) as resp:
             limit = max_bytes if max_bytes is not None else MAX_IMAGE_BYTES if kind == 'image' else MAX_FILE_BYTES
-            data = resp.read(limit + 1)
-            if len(data) > limit:
-                raise InboundMediaInputError('附件大小超过本次输入上限，请压缩或减少附件后重新发送。')
-            return data
-    except InboundMediaInputError:
+            with BytesIO() as data:
+                while data.tell() <= limit:
+                    _media_time_left(deadline)
+                    chunk = resp.read(min(64 * 1024, limit + 1 - data.tell()))
+                    if not chunk:
+                        break
+                    data.write(chunk)
+                _media_time_left(deadline)
+                if data.tell() > limit:
+                    raise InboundMediaInputError('附件大小超过本次输入上限，请压缩或减少附件后重新发送。')
+                return data.getvalue()
+    except (FeishuMediaDeadlineExceeded, InboundMediaInputError):
         raise
     except Exception as exc:
         http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else 0
@@ -480,6 +635,9 @@ def _fetch_feishu_resource(
         if strict_resource and http_status in {400, 404, 410}:
             raise InboundMediaInputError('附件已撤回、过期或无法读取，请重新发送有效附件。') from exc
         return None
+    finally:
+        if scope is not None:
+            _MEDIA_DEADLINE.reset(scope)
 
 
 # LLM: 目录由原owner解析，实际下载上限贯穿HTTP；原子私有写不跟随链接，路径失败不能降级为坏图回执。
@@ -1665,6 +1823,24 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
 
     supports_bounded_inbound_media = True
 
+    @contextmanager
+    def _media_request_deadline(self):
+        try:
+            _refresh_feishu_live_config(self)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.debug("飞书附件超时配置刷新失败 error_type=%s", type(exc).__name__)
+        raw_timeout = getattr(
+            self._live_config,
+            "feishu_media_download_timeout_seconds",
+            self.config.get("feishu_media_download_timeout_seconds", DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS),
+        )
+        deadline = time.monotonic() + float(raw_timeout)
+        scope = _MEDIA_DEADLINE.set(deadline)
+        try:
+            yield deadline
+        finally:
+            _MEDIA_DEADLINE.reset(scope)
+
     # LLM: message_id来自原当前或已核parent，max_bytes只承载宿主预算；不改变认证/重定向或owner边界。
     # 函数用途: 使用原资源源消息有界下载到当前owner私有目录，返回安全文件名。
     def fetch_media_to(
@@ -1677,24 +1853,32 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         strict_resource: bool = False,
     ) -> str | None:
         """下载入站媒体到 dest_dir,返回文件名;无媒体/失败 None。"""
-        token = self._get_tenant_access_token()
-        return (
-            _fetch_media_to_dir(
-                message_id,
-                media,
-                dest_dir,
-                token,
-                max_bytes=max_bytes,
-                strict_resource=strict_resource,
-            )
-            if token
-            else None
-        )
+        try:
+            with self._media_request_deadline() as deadline:
+                token = self._get_tenant_access_token()
+                _media_time_left(deadline)
+                if not token:
+                    return None
+                return _fetch_media_to_dir(
+                    message_id,
+                    media,
+                    dest_dir,
+                    token,
+                    max_bytes=max_bytes,
+                    strict_resource=strict_resource,
+                )
+        except FeishuMediaDeadlineExceeded as exc:
+            logger.warning("飞书媒体下载超时 error_code=%s effect_outcome=%s action=%s",
+                           exc.error_code, exc.effect_outcome, exc.action)
+            raise
 
     # LLM: 只读取明确 message_id，不查历史或递归 root；caller 必须核验返回 exact ID/chat/deleted/topic 再下载。
     # 函数用途: 用宿主 token 单次查取被引用消息；认证失败只返回结构化原因，不暴露凭据。
     def fetch_message(self, message_id: str) -> dict[str, Any]:
-        return _fetch_message_by_id(self, message_id)
+        with self._media_request_deadline() as deadline:
+            result = _fetch_message_by_id(self, message_id)
+            _media_time_left(deadline)
+            return result
 
     # LLM: 凭据仍沿原有效期缓存，失败日志只exceptiontype，不以异常正文形成用户回复。
     # 函数用途: 按原周期获取飞书token，失败明确不可发送。
@@ -1716,7 +1900,11 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                 state.inflight = True
                 state.done.clear()
         if not leader:
-            if not state.done.wait(11.0):
+            deadline = _MEDIA_DEADLINE.get()
+            wait = 11.0 if deadline is None else min(11.0, _media_time_left(deadline))
+            if not state.done.wait(wait):
+                if deadline is not None:
+                    _media_time_left(deadline)
                 return None
             if key != (self.app_id, self.config_generation):
                 return None
@@ -1729,6 +1917,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             if result.get("code") == 0:
                 token = str(result.get('tenant_access_token') or '') or None
                 expires_at = time.time() + float(result.get('expire', 7200))
+        except FeishuMediaDeadlineExceeded:
+            raise
         except Exception as exc:
             logger.error('获取飞书 token 失败 error_type=%s', type(exc).__name__)
         finally:

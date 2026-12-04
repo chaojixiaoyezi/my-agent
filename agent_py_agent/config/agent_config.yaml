@@ -807,6 +807,10 @@ feishu_quoted_media_enabled: true
 # 同群/话题核验与当前用户权限保持。最多带入16000字符，超长明确标注截断，未知或缺失资料说明覆盖。
 # 与附件开关独立，复用同一次引用消息查询；两项都关闭则不查。需要群消息读取权限，重启飞书通道生效。
 feishu_quoted_text_enabled: true
+# 适配器普通入站阶段的并发槽位，1～64，默认 4。保存后热更新，只影响后续派发，停止命令走独立槽位。
+im_ingress_stage_workers: 4
+# 飞书入站媒体获取的总时限，从认证到正文读取共用，1～120 秒，默认 30 秒。保存后热更新，对新下载生效。
+feishu_media_download_timeout_seconds: 30.0
 # /verbose stream 同一条过程消息每次最多展示多少字符，默认 100；有效范围 1～8000，最终答复不受影响。
 im_stream_preview_max_chars: 100
 # 明确TUI客户端新线程的过程显示默认档位：off/on/full/stream；已有线程及手动/verbose优先。

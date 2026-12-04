@@ -306,6 +306,9 @@ def test_legacy_backfill_converges_in_fixed_batches_and_closes_fds(tmp_path, mon
     baseline = _fd_count()
     store = GatewayIngressStore(tmp_path)
     store.maintenance()
+    with store._index.connect() as db:
+        before_restart = {row[0] for row in db.execute("SELECT ingress_id FROM ingress")}
+    assert 0 < len(before_restart) <= 128
     store.close()
     assert _fd_count() == baseline
     store = GatewayIngressStore(tmp_path)
@@ -320,7 +323,8 @@ def test_legacy_backfill_converges_in_fixed_batches_and_closes_fds(tmp_path, mon
         if store._index.get("legacy") == "0" and not store._scans:
             break
     assert max(counts) <= 256
-    assert set(visits) == {r.ingress_id for r in rows}
+    assert not before_restart.intersection(visits)
+    assert before_restart | set(visits) == {r.ingress_id for r in rows}
     assert len(store.records()) == 300
     store.close()
     assert _fd_count() == baseline
