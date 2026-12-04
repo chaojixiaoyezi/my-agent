@@ -1445,8 +1445,8 @@ runner_role_limits: {}
 # 请求提交传输阶段的等待上限，单位秒，0.1..300；与 gateway_request_timeout 取较小值，不是结果等待超时，重启加载。
 gateway_submission_timeout_cap_seconds: 30.0
 # /status 查询等待会话状态快照的最长时间（秒），适用于冷启动首次查询和写入后查询，保存后热更新。
-# 可设 0.1 至 25.0 秒，低于飞书、TUI 和 CLI 的 30 秒客户端超时。
-gateway_conversation_status_wait_seconds: 10.0
+# 兼容 0.1 至 25.0 秒的既有配置，实际快照等待最多 2.5 秒。
+gateway_conversation_status_wait_seconds: 2.0
 # 单飞定时任务逾期方式，backlog 沿用既有积压行为，skip 跳过重叠实例，coalesce 合并逾期实例。
 # 按部署配置启用，启动时加载。
 scheduler_interval_overlap_policy: backlog
@@ -1464,6 +1464,9 @@ retention_scan_slice_ms: 75
 cold_segment_period: day
 # 冷段大小上限（字节），默认 50 MiB，0 沿用各存储原有上限；单条不可拆记录按各存储合同处理。
 cold_segment_max_bytes: 52428800
+# 老散文件合包、校验并发表索引后保留原件的冷静期，单位天，部署配置保存后热更新。
+# 0 允许在验证并发、原件身份和段内摘要后立即清理。
+legacy_segment_unlink_grace_days: 7
 # READY 后空闲时自动为现有 runtime.db 建立工具操作时间索引。前台进入或达到单次预算（毫秒）时回滚并择机重试。
 # 0 关闭，最大 300000 毫秒；SQLite 的单次系统读写或提交可能越过截止点。重启加载。
 runtime_db_operation_index_budget_ms: 30000

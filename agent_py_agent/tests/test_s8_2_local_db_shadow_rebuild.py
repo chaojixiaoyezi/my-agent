@@ -17,12 +17,15 @@ from agent_py_agent.agent.local_storage import shadow_rebuild as rebuild
 from agent_py_agent.agent.local_storage.schema import (
     FTS_ROWID_ALIGNED_KEY,
     LOCAL_DB_EPOCH_KEY,
+    _local_schema_fingerprint,
 )
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_recovery_pending,
 )
+from agent_py_agent.agent.user_space.directory_paging import directory_page
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 
 
 # 函数用途: 提供足够的预检空间，真实文件仍写入测试隔离目录。
@@ -525,7 +528,10 @@ def test_automatic_shadow_preflight_keeps_source_untouched(legacy_store, monkeyp
     assert _automatic_call(store, files_dir=parent_alias, owner_root=tmp_path)["reason"] == "shadow_background_path_unavailable"
     assert _automatic_call(store, min_free_page_ratio=1)["reason"] == "shadow_background_below_free_page_ratio"
     disk = _automatic_call(store, disk_free_fn=lambda _: 0)
-    assert (disk["reason"], disk["required_bytes"]) == ("insufficient_disk", (store.db_path.stat().st_size * 5 + 1) // 2)
+    charged = max(store.db_path.stat().st_size, disk["snapshot_live_bytes"]) + disk["wal_bytes"]
+    assert (disk["reason"], disk["required_bytes"]) == (
+        "insufficient_disk", (charged * 5 + 1) // 2 + rebuild.SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES,
+    )
     assert store.db_path.stat().st_ino == old_inode
     _assert_clean(store)
 
@@ -579,9 +585,17 @@ def test_automatic_vacuum_keeps_wal_readable_and_rechecks_idle(legacy_store, mon
     assert not reader.is_alive()
     assert read_facts == ["last"]
     if foreground_returns:
-        assert result["reason"] == "shadow_foreground_active", result
+        assert result["reason"] == "shadow_verified_candidate_deferred", result
+        assert result["deferred_reason"] == "shadow_foreground_active" and result["candidate_retained"]
         assert db.stat().st_ino == old_inode
         assert not list(db.parent.glob(db.name + ".bak-*"))
+        candidate, _ = rebuild._artifacts(db, rebuild._load(db))
+        assert candidate.is_file()
+        assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "verified_candidate_pending"
+        with monkeypatch.context() as context:
+            context.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("verified snapshot was rebuilt"))
+            resumed = _automatic_call(store)
+        assert resumed["status"] == "switched", resumed
     else:
         assert result["status"] == "switched", result
         assert db.stat().st_ino != old_inode
@@ -613,7 +627,7 @@ def test_automatic_shadow_interrupts_sql_build_when_foreground_resumes(legacy_st
         return conn
 
     monkeypatch.setattr(rebuild, "_open", open_with_vacuum_observation)
-    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_SQL_PROGRESS_OPS", 1)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT", 1)
     result = _automatic_call(store, is_idle=lambda: not foreground.is_set())
     assert foreground.is_set()
     assert (result["reason"], result["phase"], result["performed"]) == ("shadow_foreground_active", "vacuum_into", False)
@@ -648,8 +662,9 @@ def test_switch_only_recovery_preserves_unpublished_build(legacy_store):
 
 
 
-@pytest.mark.parametrize("missing_scope", [False, True])
-def test_automatic_refuses_missing_body_and_preserves_exact_active_fts(legacy_store, monkeypatch, missing_scope):
+@pytest.mark.parametrize("shape", ["aligned", "old_rowid", "missing_tree", "file_written_before_sql"])
+@pytest.mark.parametrize("entry", ["automatic", "explicit"])
+def test_shadow_preserves_exact_indexed_text_when_original_body_is_missing(legacy_store, monkeypatch, shape, entry):
     store = legacy_store
     db = store.db_path
     _add_free_pages(store)
@@ -657,25 +672,202 @@ def test_automatic_refuses_missing_body_and_preserves_exact_active_fts(legacy_st
     full_text = ("visible text " * 1500) + hidden_term
     store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
                         title="preview", content=full_text)
-    if missing_scope:
+    if shape == "old_rowid":
+        with closing(sqlite3.connect(db)) as conn, conn:
+            old = conn.execute("SELECT id,title,content FROM records_fts WHERE id='preview'").fetchone()
+            conn.execute("DELETE FROM records_fts WHERE id='preview'")
+            conn.execute("INSERT INTO records_fts(rowid,id,title,content) VALUES(12345,?,?,?)", old)
+            conn.execute("UPDATE metadata SET value='false' WHERE key=?", (FTS_ROWID_ALIGNED_KEY,))
+        job = store.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
+        downgrade = store.prepare_fts_downgrade_step(
+            target="1203", target_schema_fingerprint=_local_schema_fingerprint(True),
+            expected_job_id=job["job_id"], max_rows=32,
+        )
+        assert downgrade["ready"], downgrade
+    if shape == "missing_tree":
         store.files_dir.rename(store.files_dir.with_name("inaccessible-files"))
+    elif shape == "file_written_before_sql":
+        store._content_file("preview").write_text("speculativebodynevercommitted", encoding="utf-8")
     else:
         store._content_file("preview").unlink()
 
-    def fts_facts():
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+    def raw(path):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             assert hidden_term not in conn.execute("SELECT content_preview FROM records WHERE id='preview'").fetchone()[0]
-            indexed = conn.execute("SELECT rowid,id,title,CAST(content AS BLOB) FROM records_fts ORDER BY rowid").fetchall()
+            indexed = conn.execute("SELECT id,title,CAST(content AS BLOB) FROM records_fts ORDER BY id").fetchall()
             hits = conn.execute("SELECT id FROM records_fts WHERE records_fts MATCH ?", (hidden_term,)).fetchall()
+            assert not conn.execute(
+                "SELECT id FROM records_fts WHERE records_fts MATCH 'speculativebodynevercommitted'"
+            ).fetchall()
             return indexed, hits
 
-    original, before = db.stat().st_ino, fts_facts()
+    before = raw(db)
     assert before[1] == [("preview",)]
+    old_inode = db.stat().st_ino
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    switched = _automatic_call(store) if entry == "automatic" else _run(store)
+    assert switched["status"] == "switched", switched
+    backup = Path(switched["backup_path"])
+    assert backup.stat().st_ino == old_inode and raw(backup) == raw(db) == before
+    if shape == "old_rowid":
+        with closing(sqlite3.connect(backup)) as old:
+            assert old.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'maintenance_fts_*'"
+            ).fetchone() == (5,)
+    with closing(sqlite3.connect(db)) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name GLOB 'shadow_source_*'").fetchone()
+    _assert_clean(store)
+
+
+@pytest.mark.parametrize("lost_index", ["missing", "contentless", "stale_body"])
+def test_automatic_defers_only_when_no_original_text_or_hash_verified_preview(legacy_store, monkeypatch, lost_index):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    full_text = ("visible text " * 1500) + "onlyavailableinthefullbody"
+    store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
+                        title="preview", content=full_text)
+    if lost_index == "stale_body":
+        store._content_file("preview").write_text("uncommitted conflicting body", encoding="utf-8")
+    else:
+        store._content_file("preview").unlink()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        if lost_index in {"missing", "stale_body"}:
+            conn.execute("DELETE FROM records_fts WHERE id='preview'")
+        else:
+            conn.execute("UPDATE records_fts SET content=NULL WHERE id='preview'")
+    original = db.stat().st_ino
     monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
     result = _automatic_call(store)
     assert (result["reason"], result["performed"], result.get("phase")) == (
-        "shadow_background_fts_body_missing", False, None if missing_scope else "converting",
+        "shadow_background_fts_body_missing", False, "converting",
     ), result
-    assert db.stat().st_ino == original and fts_facts() == before
+    assert db.stat().st_ino == original
     assert not list(db.parent.glob(db.name + ".bak-*"))
+    assert rebuild._body_block_stamp(db).is_file()
+    _assert_clean(store)
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("stable missing body restarted VACUUM"))
+        assert _automatic_call(store)["body_block_reused"]
+    store._content_file("preview").write_text(full_text, encoding="utf-8")
+    resumed = _automatic_call(store)
+    assert resumed["status"] == "switched", resumed
+    assert not rebuild._body_block_stamp(db).exists()
+
+
+def test_contentless_old_fts_can_recover_exact_preview_when_source_hash_matches(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE records_fts SET content=NULL WHERE id='preview'")
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    result = _automatic_call(store)
+    assert result["status"] == "switched", result
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT content FROM records_fts WHERE id='preview'").fetchone() == (
+            "preview retained when the body is absent",
+        )
+
+
+def test_automatic_space_reserves_uncheckpointed_live_wal_pages(legacy_store, monkeypatch):
+    db = legacy_store.db_path
+    _add_free_pages(legacy_store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    previous_size = db.stat().st_size
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("CREATE TABLE live_wal_pages (body BLOB)")
+            writer.execute("INSERT INTO live_wal_pages VALUES (zeroblob(524288))")
+            writer.execute("CREATE TABLE free_wal_pages (body BLOB)")
+            writer.execute("INSERT INTO free_wal_pages VALUES (zeroblob(524288))")
+            writer.execute("DROP TABLE free_wal_pages")
+        legacy_reserve = (previous_size * 5 + 1) // 2 + rebuild.SHADOW_REBUILD_MIN_FREE_RESERVE_BYTES
+        result = _automatic_call(legacy_store, disk_free_fn=lambda _: legacy_reserve)
+        assert result["reason"] == "insufficient_disk"
+        assert db.stat().st_size == previous_size
+        assert result["snapshot_live_bytes"] > previous_size
+        assert result["wal_bytes"] > 0
+        assert result["required_bytes"] > legacy_reserve
+
+
+def test_bounded_shadow_backup_prune_resumes_and_respects_idle_fence(legacy_store):
+    store = legacy_store
+    db = store.db_path
+    switched = _run(store, backup_retention_days=0, now=1000)
+    backup = Path(switched["backup_path"])
+    budget = StorageLaneBudget(max_items=1, max_bytes=None, deadline=rebuild.time.monotonic()+30)
+    cursor = {}
+    with closing(sqlite3.connect(backup)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT id FROM records LIMIT 1").fetchone()
+        blocked, deferred = 0, 0
+        for _ in range(60):
+            page = rebuild.prune_expired_shadow_backups(db, now=2000, retention_days=0, budget=budget, cursor=cursor, directory_page=directory_page)
+            assert page["items"] <= 1
+            deferred += page["deferred"]
+            blocked += page["removed"]
+            cursor = page["cursor"]
+            if page["complete"]:
+                break
+        assert deferred == 1 and not blocked
+        assert backup.exists()
+    refused = rebuild.prune_expired_shadow_backups(
+        db, now=2000, retention_days=0, budget=budget, cursor={}, is_idle=lambda: False,
+        directory_page=directory_page,
+    )
+    assert refused["removed"] == 0 and backup.exists()
+    cursor = {}
+    for _ in range(60):
+        page = rebuild.prune_expired_shadow_backups(db, now=2000, retention_days=0, budget=budget, cursor=cursor, directory_page=directory_page)
+        assert page["items"] <= 1
+        if page["removed"]:
+            break
+        cursor = page["cursor"]
+    else:
+        pytest.fail("bounded traversal did not reach expired backup")
+    assert not backup.exists()
+
+
+
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_verified_shadow_fence_timeout_resumes_only_exact_source_generation(legacy_store, monkeypatch, source_changed):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    store._content_file("preview").write_text("preview retained when the body is absent", encoding="utf-8")
+    old_inode = db.stat().st_ino
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    original = rebuild.sqlite_connections_locked_out
+
+    def timeout_before_rename(path):
+        if path == db:
+            raise BlockingIOError("deterministic native reader during switch")
+        return original(path)
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "sqlite_connections_locked_out", timeout_before_rename)
+        pending = _automatic_call(store, fence_window_seconds=0.05)
+    assert pending["reason"] == "shadow_verified_candidate_deferred", pending
+    assert pending["phase"] == "fenced_sync" and pending["candidate_retained"]
+    state = rebuild._load(db)
+    assert state["phase"] == "verified_ready"
+    candidate, _ = rebuild._artifacts(db, state)
+    verified_inode = candidate.stat().st_ino
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "verified_candidate_pending"
+    if source_changed:
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("UPDATE records SET title='new authority' WHERE id='last'")
+    monkeypatch.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("resume rebuilt an already verified candidate"))
+    resumed = _automatic_call(store)
+    if source_changed:
+        assert resumed["reason"] == "source_changed", resumed
+        assert db.stat().st_ino == old_inode and not candidate.exists()
+        with closing(sqlite3.connect(db)) as observer:
+            assert observer.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("new authority",)
+    else:
+        assert resumed["status"] == "switched", resumed
+        assert db.stat().st_ino == verified_inode
+        assert Path(resumed["backup_path"]).stat().st_ino == old_inode
     _assert_clean(store)

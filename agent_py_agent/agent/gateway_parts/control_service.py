@@ -4878,11 +4878,15 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
         store_complete = False
         _note_status_gap("STATUS_STORE_UNAVAILABLE")
 
-    thread_id = thread.thread_id if thread is not None else ""
-    indexed_active, active_count, active_complete, queued, queued_count, queued_complete = _snapshot_status_index(
-        paths, scoped, thread_id=thread_id,
-    )
-    active = active or indexed_active
+    if active is None:
+        thread_id = thread.thread_id if thread is not None else ""
+        active, active_count, active_complete, queued, queued_count, queued_complete = _snapshot_status_index(
+            paths, scoped, thread_id=thread_id,
+        )
+    else:
+        # 原请求与租约已经证明正在执行，不依赖队列重建，也不推断其它排队请求的数量。
+        active_count, active_complete = 1, False
+        queued, queued_count, queued_complete = None, 0, False
 
     if thread is not None and store_complete and active is None:
         try:

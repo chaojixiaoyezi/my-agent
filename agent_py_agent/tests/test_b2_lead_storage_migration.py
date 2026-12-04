@@ -503,6 +503,133 @@ def test_gateway_ready_idle_installs_legacy_indexes_on_both_owner_paths(tmp_path
     assert not thread.is_alive()
 
 
+def test_automatic_upgrade_discovers_every_owner_and_store_beyond_old_cursor_limit(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.local_storage import shadow_rebuild
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+    owners = tmp_path / "owners"
+    expected = set()
+    for number in range(129):
+        owner = owners / f"providers/feishu/users/ou_upgrade_{number:03}"
+        for period in ("data/local_store", "workspace/runtime/workspaces/current/local_store"):
+            db = owner / period / "local.db"
+            db.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE events(event_id TEXT)")
+            expected.add(db)
+
+    stop = Event()
+    seen = []
+
+    def observe_store(db, *, cursor, budget, is_idle, directory_page):
+        assert not cursor and budget.max_items > 0 and is_idle()
+        seen.append(db)
+        if set(seen) == expected:
+            stop.set()
+        if len(seen) > len(expected) * 2:
+            stop.set()
+        return {"removed": 0, "complete": True, "cursor": {}}
+
+    monkeypatch.setattr(shadow_rebuild, "prune_expired_shadow_backups", observe_store)
+    agent = SimpleNamespace(config=SimpleNamespace())
+    worker = AutomaticStorageUpgrade(agent, owners, None, 0.001)
+    thread = Thread(target=worker.run, args=(stop,))
+    thread.start()
+    try:
+        assert stop.wait(30), (len(set(seen)), len(expected))
+    finally:
+        stop.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert len(seen) == len(expected) and set(seen) == expected
+
+
+def test_automatic_upgrade_reclaims_expired_backup_in_the_same_store(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.local_storage.shadow_rebuild import (
+        SHADOW_REBUILD_BACKUP_RETENTION_DAYS,
+    )
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+    owner = tmp_path / "owner"
+    db = owner / "data/local_store/local.db"
+    db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE retained(value TEXT)")
+    expired = db.with_name(db.name + ".bak-1-" + "a" * 32)
+    young = db.with_name(db.name + ".bak-2-" + "b" * 32)
+    for backup in (expired, young):
+        backup.write_bytes(db.read_bytes())
+        backup.chmod(0o600)
+    age = time.time() - (SHADOW_REBUILD_BACKUP_RETENTION_DAYS + 1) * 86400
+    os.utime(expired, (age, age))
+    worker = AutomaticStorageUpgrade(SimpleNamespace(config=SimpleNamespace()), tmp_path / "owners", None, 0.01)
+    for _ in range(12):
+        if worker._advance_owner(owner, lambda: True):
+            break
+
+    assert not expired.exists()
+    assert young.read_bytes() == db.read_bytes()
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT SQL FROM sqlite_master WHERE name='retained'").fetchone()
+
+
+def test_missing_database_frontend_bounds_recovery_and_keeps_background_cutover_window(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.local_storage import schema, shadow_rebuild
+    from agent_py_agent.agent.settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+
+    owner = tmp_path / "owner"
+    db = owner / "data/local_store/local.db"
+    db.parent.mkdir(parents=True)
+    journal = shadow_rebuild._journal(db)
+    journal.write_bytes(b"pending recovery")
+    configured_scan_ms = 75
+    config = SimpleNamespace(retention_scan_slice_ms=configured_scan_ms, local_store_shadow_rebuild_budget_seconds=60)
+    worker = AutomaticStorageUpgrade(SimpleNamespace(config=config), tmp_path / "owners", None, 0.01)
+    measured = []
+
+    def recover(path, *, deadline, switch_only=False):
+        assert path == db
+        measured.append(("recover", switch_only, deadline - time.monotonic()))
+        outcome = "recovery_pending" if switch_only else "verified_candidate_pending"
+        return {"outcome": outcome, "recovered": False}
+
+    def rebuild(path, *, fence_window_seconds, **options):
+        assert path == db and options["is_idle"]()
+        measured.append(("rebuild", False, fence_window_seconds))
+        return {"status": "deferred"}
+
+    monkeypatch.setattr(shadow_rebuild, "recover_interrupted_shadow_rebuild", recover)
+    monkeypatch.setattr(shadow_rebuild, "automatic_shadow_rebuild_step", rebuild)
+    monkeypatch.setattr(worker, "_advance_backup_expiration", lambda *_: None)
+    assert not schema._recover_missing_shadow_source(db)
+    assert journal.read_bytes() == b"pending recovery" and not db.exists()
+    for _ in range(12):
+        if worker._advance_owner(owner, lambda: True):
+            break
+
+    assert [(phase, switch_only) for phase, switch_only, _ in measured] == [
+        ("recover", True), ("recover", False), ("rebuild", False),
+    ]
+    foreground = MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
+    background = shadow_rebuild.SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS
+    assert foreground < 3 < background
+    assert foreground - 0.5 < measured[0][2] <= foreground
+    assert background - 0.5 < measured[1][2] <= background
+    assert measured[2][2] == background
+
+
 def test_gateway_controller_counts_only_sealed_progress_and_survives_slice_failures(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -134,6 +134,30 @@ def test_status_and_notices_read_published_files_during_writer_gates(gateway, mo
         assert index.page("receipt")[0][0] == "held"
 
 
+def test_notices_keep_the_idle_upgrade_generation_while_mutating_control_revokes_it(gateway):
+    from agent_py_agent.agent.user_space.storage_migration import idle_foreground_window
+
+    server, agent, _client = gateway
+    thread = bind(agent, "idle-upgrade-wire")
+    row = append(agent, thread, "只读轮询")
+    window = idle_foreground_window()
+    assert window is not None and window()
+    for _ in range(3):
+        status, payload = _http(server, "POST", "/client/notices", {
+            "conversation_id": "idle-upgrade-wire", "cursor_thread_id": thread, "after": 0,
+        })
+        assert status == 200 and payload["snapshot_ok"]
+        assert [item["message_id"] for item in payload["notices"]] == [row.message_id]
+        assert window()
+
+    status, _ = _http(server, "POST", "/control", {
+        "command": "/verbose on", "conversation_id": "idle-upgrade-wire",
+        "metadata": {"message_id": "mutating-control-during-upgrade"},
+    })
+    assert status in (200, 202)
+    assert not window()
+
+
 def test_input_status_keeps_read_and_write_gates_separate(gateway, monkeypatch):
     from test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
 

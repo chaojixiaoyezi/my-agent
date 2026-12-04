@@ -6,18 +6,14 @@ import hashlib
 import logging
 import os
 import time
-from collections import OrderedDict
 from pathlib import Path
 
 from ..common.host_path_safety import is_real_directory_within
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from .directory_paging import directory_page
+from .storage_lanes import StorageLaneBudget
 
 _LOGGER = logging.getLogger(__name__)
-
-# 游标被逐出会重发现。已安装索引或已换代的库依然由原库识别。
-_STORAGE_UPGRADE_CURSOR_COUNT = 128
-
 
 def _local_upgrade_candidate(owner, db):
     from ..local_storage.candidate_paths import local_store_database_candidate_exists
@@ -36,7 +32,9 @@ class AutomaticStorageUpgrade:
         self.idle_seconds = idle_seconds
         self._base_pending = base_home is not None
         self._owner_cursor = None
-        self._local_cursors = OrderedDict()
+        self._current_owner = None
+        # 只保留当前 owner、库和备份页，走到本 owner 的最后一个候选才交给下一 owner。
+        self._store_progress = {}
         self._pass_finished = False
 
     def _next_owner(self):
@@ -60,7 +58,7 @@ class AutomaticStorageUpgrade:
         from .storage_migration import idle_foreground_window
 
         while not stop_event.is_set():
-            if self._pass_finished:
+            if self._pass_finished and self._current_owner is None:
                 self._pass_finished = False
                 if stop_event.wait(self.idle_seconds):
                     return
@@ -73,22 +71,31 @@ class AutomaticStorageUpgrade:
                 return not stop_event.is_set() and foreground_window()
 
             try:
-                if self._owner_cursor is False:
-                    self._owner_cursor = None
-                    stop_event.wait(self.idle_seconds)
-                    continue
-                owner = self._next_owner()
-                if owner is None:
-                    stop_event.wait(self.idle_seconds)
-                    continue
-                self._advance_owner(owner, is_idle)
+                if self._current_owner is None:
+                    if self._owner_cursor is False:
+                        self._owner_cursor = None
+                        stop_event.wait(self.idle_seconds)
+                        continue
+                    self._current_owner = self._next_owner()
+                    if self._current_owner is None:
+                        stop_event.wait(self.idle_seconds)
+                        continue
+                if self._advance_owner(self._current_owner, is_idle):
+                    self._current_owner = None
+                    self._store_progress.clear()
             except Exception as error:
                 _LOGGER.warning("STORAGE_AUTO_UPGRADE_DEFERRED error_type=%s", type(error).__name__)
+                if self._store_progress.pop("selected", None) is not None:
+                    self._store_progress.pop("backup_cursor", None)
+                else:
+                    self._current_owner = None
+                    self._store_progress.clear()
                 stop_event.wait(self.idle_seconds)
 
-    def _advance_owner(self, owner, is_idle):
+    def _advance_owner(self, owner, is_idle) -> bool:
         from ..local_storage.maintenance import LOCAL_STORE_VACUUM_FREE_PERCENT
         from ..local_storage.shadow_rebuild import (
+            SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS,
             _journal,
             automatic_shadow_rebuild_step,
             recover_interrupted_shadow_rebuild,
@@ -96,42 +103,91 @@ class AutomaticStorageUpgrade:
         from ..runtime_db.operation_index_maintenance import advance_owner_operation_created_index
 
         config = self.agent.config
-        if getattr(config, "runtime_db_operation_index_budget_ms", 0) > 0 and is_idle():
-            result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
-            self._report(owner, "runtime_index", result)
-        budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
+        progress = self._store_progress
         if not is_idle():
-            return
-        selected = self._next_store(owner, is_idle)
-        if selected is None or not is_idle():
-            return
-        db, files = selected
+            return False
+        if not progress.get("runtime_index_checked"):
+            if getattr(config, "runtime_db_operation_index_budget_ms", 0) > 0:
+                result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
+                self._report(owner, "runtime_index", result)
+            progress["runtime_index_checked"] = True
+        if not is_idle():
+            return False
+        if "selected" not in progress:
+            selected = self._next_store(owner, is_idle)
+            if selected is None:
+                return bool(progress.get("store_scan_finished"))
+            progress["selected"] = selected
+        if not is_idle():
+            return False
+        db, files = progress["selected"]
         if not is_real_directory_within(owner, db.parent):
             self._report(owner, "local_shadow", {"status": "deferred", "reason": "local_store_path_unverified"})
-            return
-        fence = config.retention_scan_slice_ms / 1000 if hasattr(config, "retention_scan_slice_ms") else (
-            STORAGE_LANE_SLICE_MS / 1000
-        )
-        if os.path.lexists(_journal(db)):
-            recovery = recover_interrupted_shadow_rebuild(db, deadline=time.monotonic() + fence)
-            self._report(owner, "local_recovery", recovery)
-            if recovery.get("outcome") == "recovery_pending":
-                return
-        if budget <= 0 or not is_idle():
-            return
-        result = automatic_shadow_rebuild_step(
-            db, files_dir=files, owner_root=owner, min_free_page_ratio=LOCAL_STORE_VACUUM_FREE_PERCENT / 100,
-            deadline=time.monotonic() + budget, fence_window_seconds=fence, is_idle=is_idle,
-        )
-        self._report(owner, "local_shadow", result)
+            progress.pop("selected")
+            progress.pop("backup_cursor", None)
+            return bool(progress.get("store_scan_finished"))
+
+        if "backup_cursor" not in progress:
+            fence = SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS
+            if os.path.lexists(_journal(db)):
+                recovery = recover_interrupted_shadow_rebuild(db, deadline=time.monotonic() + fence)
+                self._report(owner, "local_recovery", recovery)
+                if recovery.get("outcome") == "recovery_pending":
+                    progress.pop("selected")
+                    return bool(progress.get("store_scan_finished"))
+            budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
+            if budget > 0:
+                if not is_idle():
+                    return False
+                result = automatic_shadow_rebuild_step(
+                    db, files_dir=files, owner_root=owner, min_free_page_ratio=LOCAL_STORE_VACUUM_FREE_PERCENT / 100,
+                    deadline=time.monotonic() + budget, fence_window_seconds=fence, is_idle=is_idle,
+                )
+                self._report(owner, "local_shadow", result)
+            progress["backup_cursor"] = {}
+
+        if not is_idle():
+            return False
+        cursor = self._advance_backup_expiration(owner, db, progress["backup_cursor"], is_idle)
+        if cursor is not None:
+            progress["backup_cursor"] = cursor
+            return False
+        progress.pop("selected")
+        progress.pop("backup_cursor")
+        return bool(progress.get("store_scan_finished"))
+
+    def _advance_backup_expiration(self, owner, db, cursor, is_idle):
+        from ..local_storage.maintenance import local_events_deletion_veto
+        from ..local_storage.shadow_rebuild import prune_expired_shadow_backups
+        from ..memory_store.retention_scan import _load_policy
+        from .storage_migration import RETENTION_POLICY_PARTS
+
+        policy_path = owner.joinpath(*RETENTION_POLICY_PARTS)
+
+        def may_delete():
+            return is_idle() and local_events_deletion_veto(*_load_policy(policy_path)) is None
+
+        if not may_delete():
+            return None
+        try:
+            result = prune_expired_shadow_backups(
+                db, cursor=cursor, is_idle=may_delete, directory_page=directory_page,
+                budget=StorageLaneBudget(
+                    STORAGE_LANE_SLICE_ENTRIES, None, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000,
+                ),
+            )
+        except BlockingIOError:
+            return None
+        if result["removed"]:
+            self._report(owner, "local_backup_expiration", {"status": "removed", **result})
+        return result["cursor"] if not result["complete"] else None
 
     def _next_store(self, owner, is_idle):
         from ..local_storage.fts_upgrade import next_owner_local_store_database
 
-        progress = self._local_cursors.setdefault(owner, {})
-        self._local_cursors.move_to_end(owner)
-        if len(self._local_cursors) > _STORAGE_UPGRADE_CURSOR_COUNT:
-            self._local_cursors.popitem(last=False)
+        progress = self._store_progress
+        if progress.get("store_scan_finished"):
+            return None
         if not progress.get("base_store_checked"):
             progress["base_store_checked"] = True
             store = getattr(self.agent, "local_store", None) if owner == self.base_home else None
@@ -144,18 +200,18 @@ class AutomaticStorageUpgrade:
         discovered = progress.setdefault("discovery", {})
         for _ in range(STORAGE_LANE_SLICE_ENTRIES):
             if not is_idle() or time.monotonic() >= deadline:
-                break
+                return None
             db, complete = next_owner_local_store_database(
                 owner, discovered, directory_page=directory_page, inspect_candidate=_local_upgrade_candidate,
             )
             if complete:
-                progress.pop("base_store_checked", None)
+                progress["store_scan_finished"] = True
             if db is not None:
                 base_store = getattr(self.agent, "local_store", None) if owner == self.base_home else None
                 if base_store is None or db != Path(base_store.db_path):
                     return db, db.parent / "files"
             if complete:
-                break
+                return None
         return None
 
     @staticmethod

@@ -62,6 +62,7 @@ from .config_sources import (
 from .defaults import (
     DEFAULT_COMMAND_ACCESS_MODE,
     DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS,
+    DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS,
     DEFAULT_MODEL_MAX_TOKENS,
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
     DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
@@ -927,6 +928,12 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         default=50 * 1024 * 1024,
         kw_only=True,
         metadata={"bounds": (0, None), "unit": "字节", "deployment": True, "model_read_only": True},
+    )
+    legacy_segment_unlink_grace_days: int = field(
+        default=DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS,
+        kw_only=True,
+        metadata={"bounds": (0, None), "unit": "天", "deployment": True, "model_read_only": True,
+                  "effect": "immediate", "live_policy": "runtime", "catalog_range": True},
     )
     runtime_db_operation_index_budget_ms: int = field(
         default=30000,

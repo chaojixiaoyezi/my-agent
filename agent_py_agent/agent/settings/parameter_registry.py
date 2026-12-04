@@ -32,7 +32,11 @@ from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_field_metadata import metadata_keys
 from .config_io import yaml_trailing_comment
-from .defaults import config_value_or_default, effective_max_output_tokens
+from .defaults import (
+    config_value_or_default,
+    conversation_status_snapshot_wait_seconds,
+    effective_max_output_tokens,
+)
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
 from .new_owner_network_defaults import template_config_value
 from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
@@ -89,7 +93,8 @@ _CATEGORIES = (
     (("business_",), "业务空间"),
     (("prompt_runtime_",), "运行时快照"),
     (("assistant_",), "沟通与展示"),
-    (("cold_segment_", "runtime_db_operation_index_", "local_store_shadow_rebuild_", "owner_maintenance_pin_"), "存储维护"),
+    (("cold_segment_", "legacy_segment_", "runtime_db_operation_index_", "local_store_shadow_rebuild_",
+      "owner_maintenance_pin_"), "存储维护"),
     (("max_tokens", "model_", "temperature", "top_p", "request_timeout", "stream_", "reasoning_", "anthropic_", "embedding_"),
      "模型请求"),
     (("memory_", "compact_", "user_profile_dream_"), "记忆与压缩"),
@@ -458,6 +463,10 @@ def _effective_self_learning_mode(config: object) -> str:
 
 # 运行时按规则派生的参数：登记“由配置算出实际使用值”的唯一函数与一句中文规则；公式不在这里另写。
 _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
+    "gateway_conversation_status_wait_seconds": (
+        conversation_status_snapshot_wait_seconds,
+        "旧配置保持可读，实际 /status 快照等待不超过发布上限。",
+    ),
     "enable_self_learning": (
         lambda config: bool(getattr(config, "enable_self_learning", True)),
         "配置热刷新立即生效：关闭时暂停后台自学习与自动维护；人工显式确认、删除和恢复始终可用",

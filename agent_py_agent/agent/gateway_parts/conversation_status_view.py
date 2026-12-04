@@ -17,7 +17,7 @@ from ..common.capacity_profile import (
 from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
-from ..settings.defaults import DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
+from ..settings.defaults import conversation_status_snapshot_wait_seconds
 from ..settings.model_scope import active_thread_model_name
 from ..user_space.owner_resolver import OwnerIdentity
 from . import bounded_http_server, request_worker
@@ -38,7 +38,6 @@ from .request_worker import _admin_channel_identity_enabled_for_config, private_
 _VIEW_INIT_LOCK = threading.Lock()
 # 会话状态、通知与绑定读取视图的刷新间隔。
 _VIEW_INTERVAL_SECONDS = 2.0
-_FIRST_STATUS_WAIT_SECONDS = DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 _ACCEPTED_INPUT_REFERENCE_PREFIX = "input:"
 _STATUS_INPUT_POINT_READ_MAX_ENTRIES = 8
 
@@ -51,7 +50,7 @@ def _status_wait_seconds(config: object) -> float:
     except (OSError, ValueError):
         # 文件代次暂时无法采用时，继续使用已加载的等待预算。
         pass
-    return getattr(config, "gateway_conversation_status_wait_seconds", _FIRST_STATUS_WAIT_SECONDS)
+    return conversation_status_snapshot_wait_seconds(config)
 
 
 def is_snapshot_conversation_control(command) -> bool:

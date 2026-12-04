@@ -8,7 +8,11 @@ from typing import Any
 
 DEFAULT_COMMAND_ACCESS_MODE = "workspace-write"
 # 会话状态等待快照覆盖本次查询所需写入代次的默认秒数。
-DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS = 10.0
+DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS = 2.0
+# 快照等待上限，给请求收发留出三秒内的剩余时间。
+MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS = 2.5
+# 老散文件合包校验后保留原件的回滚冷静期。
+DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS = 7
 # 后台维护和留存通道单片可检查的默认条数。
 DEFAULT_RETENTION_SCAN_SLICE_ENTRIES = 128
 # 后台维护和留存通道单片可读的默认字节数。
@@ -24,6 +28,12 @@ DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS = 128_000
 # 规划/交付质量/动作候选三个决策点位发给决策模型的当前请求字数预算默认值：更长时自动取首尾节选并标注，不整点跳过。
 # 用户一般不用改（2026-09-27 用户：参数要默认就合理，99% 的人不会手动调）。
 DEFAULT_DECISION_REQUEST_MAX_CHARS = 2_000
+
+
+def conversation_status_snapshot_wait_seconds(config: Any) -> float:
+    configured = getattr(config, "gateway_conversation_status_wait_seconds",
+                         DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS)
+    return min(configured, MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS)
 
 
 # LLM: 三个决策点位的统一读取入口，非整数/负数/字段缺失一律回落默认值；0 表示不截取（仍受决策协议 256 KB 输入上限约束）。
@@ -160,6 +170,8 @@ def owner_agent_slot_count(config: Any) -> int:
 __all__ = [
     "DEFAULT_COMMAND_ACCESS_MODE",
     "DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS",
+    "DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS",
+    "MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS",
     "DEFAULT_RETENTION_SCAN_SLICE_ENTRIES",
     "DEFAULT_RETENTION_SCAN_SLICE_BYTES",
     "DEFAULT_RETENTION_SCAN_SLICE_MS",
@@ -167,6 +179,7 @@ __all__ = [
     "MODEL_OUTPUT_WINDOW_DIVISOR",
     "effective_max_output_tokens",
     "configured_max_output_tokens",
+    "conversation_status_snapshot_wait_seconds",
     "output_cap_for_window",
     "default_agent_config",
     "default_config_bool",

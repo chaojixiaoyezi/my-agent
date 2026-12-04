@@ -1,6 +1,7 @@
 """S-SHADOW（Q-14 逐备份截止时间、Q-21 FTS 安全样本选择及 Q-13 离线前提说明）确定性回归测试。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -350,7 +351,8 @@ def test_q21_verify_fts_trigram_samples_and_negative_oracle(tmp_path):
         conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute(
             "CREATE TABLE records ("
-            "id TEXT PRIMARY KEY, title TEXT NOT NULL, content_path TEXT NOT NULL, content_preview TEXT NOT NULL)"
+            "id TEXT PRIMARY KEY, title TEXT NOT NULL, content_path TEXT NOT NULL, "
+            "content_preview TEXT NOT NULL, content_hash TEXT NOT NULL)"
         )
         conn.execute(schema._FTS_TABLE_SQL.format(tokenizer=schema._FTS_TOKENIZE))
         schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "true")
@@ -359,8 +361,8 @@ def test_q21_verify_fts_trigram_samples_and_negative_oracle(tmp_path):
             rel_path = f"files/{rid}.txt"
             (files / f"{rid}.txt").write_text(content, encoding="utf-8")
             conn.execute(
-                "INSERT INTO records(rowid, id, title, content_path, content_preview) VALUES (?, ?, ?, ?, ?)",
-                (rowid, rid, title, rel_path, content),
+                "INSERT INTO records(rowid,id,title,content_path,content_preview,content_hash) VALUES (?,?,?,?,?,?)",
+                (rowid, rid, title, rel_path, content, hashlib.sha256(content.encode("utf-8")).hexdigest()),
             )
             records_helper._replace_fts_row_at(conn, rowid, rid, title, content)
         conn.commit()

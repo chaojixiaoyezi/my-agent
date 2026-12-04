@@ -337,8 +337,11 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                 if rejected:
                     return
         foreground = nullcontext()
-        if middleware is not None and route.access_tier in {"credential", "admin"}:
-            # 只有实际通过宿主来源门的业务路由才占前台。公开探活和指标保留原读取路径。
+        passive_notices = (method, route.template, route.handler_name) == (
+            "POST", "/client/notices", "_handle_client_notices",
+        )
+        if middleware is not None and route.access_tier in {"credential", "admin"} and not passive_notices:
+            # 通知轮询仅观察已发布投影；其他已认证业务请求仍使升级片让步。
             from ..user_space.storage_migration import foreground_activity
 
             foreground = foreground_activity()

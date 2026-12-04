@@ -76,8 +76,8 @@ def test_packaged_yaml_defaults_match_agent_config_dataclass(monkeypatch):
 def test_conversation_status_wait_has_one_public_default_and_live_effect():
     key = "gateway_conversation_status_wait_seconds"
     spec = parameter_registry()[key]
-    assert load_simple_yaml(_PACKAGED)[key] == "10.0"
-    assert AgentConfig().gateway_conversation_status_wait_seconds == spec.default == 10.0
+    assert load_simple_yaml(_PACKAGED)[key] == "2.0"
+    assert AgentConfig().gateway_conversation_status_wait_seconds == spec.default == 2.0
     assert spec.value_type == "float"
     assert spec.range == "0.1-25"
     assert spec.effect == EFFECT_IMMEDIATE and spec.writable
@@ -89,7 +89,7 @@ def test_conversation_status_wait_invalid_yaml_falls_back_with_a_warning(tmp_pat
     path = tmp_path / "agent_config.yaml"
     path.write_text(f"{key}: {value}\n", encoding="utf-8")
     config = load_config(path)
-    assert config.gateway_conversation_status_wait_seconds == 10.0
+    assert config.gateway_conversation_status_wait_seconds == 2.0
     assert any(key in warning for warning in config.config_warnings)
 
 

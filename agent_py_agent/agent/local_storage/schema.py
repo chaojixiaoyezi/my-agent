@@ -30,7 +30,7 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
-from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
+from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     _LOCAL_CONNECTION_TIMEOUT,
@@ -291,7 +291,8 @@ def _recover_missing_shadow_source(path):
 
     if not os.path.lexists(_journal(path)):
         return False
-    deadline = time.monotonic() + DEFAULT_RETENTION_SCAN_SLICE_MS / 1000
+    # 前台只尝试续切；余下的恢复仍由后台在独立的切换窗口完成。
+    deadline = time.monotonic() + MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
     result = recover_interrupted_shadow_rebuild(path, deadline=deadline, switch_only=True)
     return result.get("recovered") is True and os.path.lexists(path)
 

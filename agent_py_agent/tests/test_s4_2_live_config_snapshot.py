@@ -228,7 +228,7 @@ def test_conversation_status_wait_hot_applies_from_both_write_paths(tmp_path, cl
     paths = changes.WritePaths(path)
     origin = changes.ChangeOrigin("model")
 
-    assert config.gateway_conversation_status_wait_seconds == 10.0
+    assert config.gateway_conversation_status_wait_seconds == 2.0
     report = changes.set_parameter(key, 6.5, paths=paths, origin=origin)
     assert report["ok"] and report["effect_when"] == EFFECT_IMMEDIATE, report
     assert config.gateway_conversation_status_wait_seconds == 6.5
@@ -246,7 +246,20 @@ def test_conversation_status_wait_hot_applies_from_both_write_paths(tmp_path, cl
 
     report = changes.reset_parameter(key, paths=paths, origin=origin)
     assert report["ok"], report
-    assert config.gateway_conversation_status_wait_seconds == 10.0
+    assert config.gateway_conversation_status_wait_seconds == 2.0
+
+
+def test_deployment_legacy_segment_grace_can_hot_reload_to_zero(tmp_path, clock):
+    key = "legacy_segment_unlink_grace_days"
+    path, config = _config(tmp_path)
+    live.register_live_config(config)
+    assert key in live.LIVE_CONFIG_KEYS
+    assert config.legacy_segment_unlink_grace_days == 7
+
+    _write(path, f"{key}: 0\n")
+    clock.now += _BOUND_SECONDS
+    assert live.refresh_live_switches(config) == frozenset({key})
+    assert config.legacy_segment_unlink_grace_days == 0
 
 
 # LLM: 工作进程池按 create_worker_pool 深拷贝已登记的配置；拷贝不能因来源里的刷新锁、只读快照而失败，来源对象共享不复制，

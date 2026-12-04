@@ -127,7 +127,7 @@ def test_accepted_input_publishes_original_scope_and_cold_build_can_finish(tmp_p
         releaser.join(6)
         assert cold_entered.is_set()
         assert code == 200 and fresh.get("ok") is True and fresh["task_status"]["state"] == "idle", fresh
-        assert 0.075 <= elapsed < conversation_status_view._FIRST_STATUS_WAIT_SECONDS + 1.0
+        assert 0.075 <= elapsed < conversation_status_view.conversation_status_snapshot_wait_seconds(None) + 1.0
         record_property("cold_status_latency_ms", elapsed * 1000)
         assert persisted() == before
         assert locks == []

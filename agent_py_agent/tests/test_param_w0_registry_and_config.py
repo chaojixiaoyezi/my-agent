@@ -322,6 +322,7 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
         "gateway_exec_stall_cpu_cores",
         "cold_segment_period",
         "cold_segment_max_bytes",
+        "legacy_segment_unlink_grace_days",
         "scheduler_interval_overlap_policy",
         "owner_maintenance_pin_stall_retry_count",
     }

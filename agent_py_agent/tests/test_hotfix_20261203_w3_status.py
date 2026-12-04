@@ -107,7 +107,7 @@ def test_feishu_private_status_defers_with_the_live_wait_budget(gateway, tmp_pat
     build_snapshot = conversation_status_view.build_gateway_status_snapshot
     defer_http_response = server.server.defer_http_response
 
-    def check_wait_budget(conversation_id, expected_seconds, *, edit_config=False):
+    def check_wait_budget(conversation_id, expected_seconds, *, configured_seconds=None):
         nonlocal config_clock
         body = {"conversation_id": conversation_id, "metadata": {"channel_chat_type": "p2p"}}
         if after_write:
@@ -116,9 +116,9 @@ def test_feishu_private_status_defers_with_the_live_wait_budget(gateway, tmp_pat
             })
             assert code == 202 and accepted["request_id"], accepted
 
-        if edit_config:
+        if configured_seconds is not None:
             config_path.write_text(
-                f"model_backend: echo\ngateway_conversation_status_wait_seconds: {expected_seconds}\n",
+                f"model_backend: echo\ngateway_conversation_status_wait_seconds: {configured_seconds}\n",
                 encoding="utf-8",
             )
             config_clock += live_switches.LIVE_CONFIG_MAX_STALENESS_SECONDS
@@ -153,5 +153,6 @@ def test_feishu_private_status_defers_with_the_live_wait_budget(gateway, tmp_pat
         assert status["read_view"]["applied_seq"] >= required
         assert seconds == expected_seconds
 
-    check_wait_budget("default-status-wait", 10.0)
-    check_wait_budget("updated-status-wait", 6.5, edit_config=True)
+    check_wait_budget("default-status-wait", 2.0)
+    check_wait_budget("updated-status-wait", 1.25, configured_seconds=1.25)
+    check_wait_budget("legacy-status-wait", 2.5, configured_seconds=10.0)
