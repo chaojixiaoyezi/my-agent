@@ -247,7 +247,8 @@ class LocalStoreMaintenanceMixin:
             with locked_json_path(self.events_path.with_name(self.events_path.name + ".prune"),
                                   blocking=deadline is None):
                 selected, deleted, targets = _event_step_transaction(
-                    self, lambda conn: _event_step_prepare(conn, options), commit_gate=commit_gate, bounded=True,
+                    self, lambda conn: _event_step_prepare(conn, options),
+                    commit_gate=commit_gate, deadline=deadline,
                 )
                 if not event_maintenance_expired():
                     progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3],
@@ -1043,19 +1044,22 @@ class _EventStepBudgetExhausted(Exception):
     """本拍已到期，已提交的前缀由 SQLite 保留。"""
 
 
-def _event_step_transaction(store, operation, *, commit_gate=None, bounded=False):
-    deadline = event_maintenance_deadline() if bounded else None
-    if deadline is not None and event_maintenance_expired():
+def _event_step_transaction(store, operation, *, commit_gate=None, deadline: float | None = None):
+    # 删除批次共享后台期限。批次提交后的续点落盘仍可在本次预算用完时完成。
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    if expired():
         raise _EventStepBudgetExhausted
     with store._connection() as conn:
         if deadline is not None:
-            conn.set_progress_handler(event_maintenance_expired, 1000)
+            conn.set_progress_handler(expired, 1000)
         try:
             conn.execute("BEGIN IMMEDIATE")
 
             def apply():
                 result = operation(conn)
-                if deadline is not None and event_maintenance_expired():
+                if expired():
                     raise _EventStepBudgetExhausted
                 conn.commit()
                 return result
