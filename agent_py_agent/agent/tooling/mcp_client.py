@@ -50,6 +50,7 @@ from .mcp_protocol import MCPError, bounded_mcp_lock
 from .mcp_transport import (
     MCPCleanupReceipt,
     MCPTransport,
+    is_temporary_managed_cleanup_error,
     native_mcp_cleanup_has_retry_target,
     terminate_native_mcp_process,
 )
@@ -506,9 +507,10 @@ def stop_owned_mcp_client(client: MCPStdioClient) -> None:
         reason = ("authority_missing" if isinstance(receipt, ProcessSessionCleanup) and receipt.authority_missing
                   else getattr(receipt, "method", type(receipt).__name__))
     except Exception as exc:
-        # 托管启动/清理异常由原资源记录保留；该客户端会原样重抛，后台重复调用不能推进清理。
-        logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", type(exc).__name__)
-        return
+        if not is_temporary_managed_cleanup_error(exc):
+            logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", type(exc).__name__)
+            return
+        reason = type(exc).__name__
     logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", reason)
     if not isinstance(client, MCPStdioClient) or not client.cleanup_has_retry_target():
         return
@@ -540,6 +542,8 @@ def _reap_pending_mcp_clients() -> None:
                     continue
             except Exception as exc:
                 logging.getLogger(__name__).warning("MCP_CLEANUP_UNCONFIRMED: %s", type(exc).__name__)
+                if is_temporary_managed_cleanup_error(exc) and client.cleanup_has_retry_target():
+                    continue
             with _EXIT_HOOK_LOCK:
                 _PENDING_MCP_CLEANUP.discard(client)
         time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS * random.uniform(0.5, 1.5))
@@ -855,10 +859,10 @@ class MCPStdioClient:
     def reconnect(self) -> MCPTransport:
         deadline = time.monotonic() + self.config.connect_timeout
         with bounded_mcp_lock(self._connect_lock, deadline, closed=self._closed):
-            if self.is_running():
-                return self.connection()
             with self._state_lock:
                 previous = self._transport
+                if previous is not None and self.is_running() and not previous.native_root_has_exited():
+                    return self.connection()
                 unclaimed = self._unclaimed_process
             if previous is not None:
                 receipt = self.disconnect(transport=previous)
@@ -930,10 +934,7 @@ class MCPStdioClient:
                         current_transport is not None
                         and (
                             not current_transport.is_running()
-                            or (
-                                getattr(getattr(current_transport, "binding", None), "process", None) is not None
-                                and current_transport.binding.process.poll() is not None
-                            )
+                            or current_transport.native_root_has_exited()
                         )
                     )
                 if needs_reconnect:

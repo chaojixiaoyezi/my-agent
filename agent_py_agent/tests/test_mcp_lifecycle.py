@@ -204,15 +204,15 @@ def test_discovery_cleanup_failure_does_not_break_other_servers(monkeypatch, ini
 @contextmanager
 def _pause_reader_cleanup(monkeypatch, transport):
     entered, resume = threading.Event(), threading.Event()
-    terminate = mcp_transport.terminate_process_tree
+    terminate = mcp_transport.terminate_native_mcp_process
 
-    def pause(pid, proc, **kwargs):
-        if proc is transport.binding.process and threading.current_thread() is transport.reader:
+    def pause(process, *args, **kwargs):
+        if process is transport.binding.process and threading.current_thread() is transport.reader:
             entered.set()
             assert resume.wait(7)
-        return terminate(pid, proc, **kwargs)
+        return terminate(process, *args, **kwargs)
 
-    monkeypatch.setattr(mcp_transport, "terminate_process_tree", pause)
+    monkeypatch.setattr(mcp_transport, "terminate_native_mcp_process", pause)
     try:
         yield entered
     finally:
@@ -252,10 +252,15 @@ def test_exited_group_leader_keeps_owned_child_cleanup_identity(monkeypatch):
             child_pid = int(client.call_tool("echo", {})["content"])
             birth = capture_process_birth_token(child_pid)
             assert birth and cleaning.wait(3) and transport.inbox.closed.is_set()
+            assert os.getpgid(child_pid) == transport.binding.process.pid
             assert transport.binding.process.returncode is None
         receipt = client.stop()
-        assert receipt.confirmed and receipt.observed_processes >= 2
-        assert _process_instance_terminated(child_pid, birth)
+        assert receipt.confirmed and receipt.tree_observation_complete
+        # Darwin 的 libproc 可能先失去正常进程视图，随后才能核验僵尸状态或 PID 消失。
+        deadline = time.monotonic() + 2
+        while not _process_instance_terminated(child_pid, birth) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _process_instance_terminated(child_pid, birth), receipt
     finally:
         client.stop()
         if birth and not _process_instance_terminated(child_pid, birth):
@@ -955,3 +960,74 @@ sys.stdin.read()
         for pid, token in child_id:
             if not _process_instance_terminated(pid, token):
                 terminate_tree(pid, None, expected_birth_token=token, grace_seconds=0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="需要 POSIX 受控进程组")
+@pytest.mark.parametrize("own_session", [False, True], ids=["original-group", "recorded-descendant"])
+def test_standalone_reconnect_reaps_original_group_before_replacing_transport(tmp_path, own_session, monkeypatch):
+    from agent_py_agent.agent.tooling.process_registry import observe_owned_posix_root
+
+    child_file = tmp_path / "child"
+    release = tmp_path / "release"
+    script = _ECHO_SERVER.replace(
+        '            pass  # notification, no response',
+        f"""
+            import os, pathlib, subprocess, time
+            child_file = pathlib.Path({str(child_file)!r})
+            if not child_file.exists():
+                child = subprocess.Popen([
+                    sys.executable, "-c", "import threading; threading.Event().wait()",
+                ], start_new_session={own_session!r})
+                child_file.write_text(str(child.pid))
+                while not pathlib.Path({str(release)!r}).exists():
+                    time.sleep(0.01)
+                os._exit(0)
+""",
+    )
+    assert script != _ECHO_SERVER
+    client = MCPStdioClient(_config(script))
+    original = client.start()
+    process = original.binding.process
+    child_pid, child_birth = None, ""
+    try:
+        deadline = time.monotonic() + 5
+        while (not child_file.exists() or not child_file.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        child_pid = int(child_file.read_text())
+        child_birth = capture_process_birth_token(child_pid)
+        assert child_birth and os.getpgid(child_pid) == (child_pid if own_session else process.pid)
+        if own_session:
+            original._receipt = ProcessTerminationReceipt(
+                "SIGTERM", False, None, 2, (process.pid, child_pid), tree_observation_complete=True,
+                unresolved_instances=({"pid": child_pid, "birth_token": child_birth},),
+            )
+
+        release.touch()
+        deadline = time.monotonic() + 5
+        while observe_owned_posix_root(process) is not True and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert observe_owned_posix_root(process) is True
+        assert not original.inbox.closed.is_set()
+
+        if not own_session:
+            with monkeypatch.context() as patch:
+                patch.setattr(mcp_transport, "settle_owned_posix_orphan_group", lambda *_: (False, True))
+                with pytest.raises(MCPError) as held:
+                    client.call_tool("echo", {"text": "unconfirmed"})
+            assert held.value.code == "MCP_CLEANUP_UNKNOWN"
+            assert client._transport is original and process.returncode is None
+            assert client.cleanup_has_retry_target()
+
+        outcome = client.call_tool("echo", {"text": "new"})
+        assert outcome["content"].splitlines()[0] == "new"
+        assert outcome["reconnected"] is True and outcome["reconnect_warning"]
+        assert client.connection() is not original and process.returncode == 0
+        assert _process_instance_terminated(child_pid, child_birth)
+        for reader in (original.reader, original.stderr_reader):
+            reader.join(2)
+            assert not reader.is_alive()
+        assert all(stream.closed for stream in (process.stdin, process.stdout, process.stderr))
+    finally:
+        if child_pid is not None and child_birth and not _process_instance_terminated(child_pid, child_birth):
+            terminate_process_tree(child_pid, None, expected_birth_token=child_birth, grace_seconds=0)
+        client.stop()
