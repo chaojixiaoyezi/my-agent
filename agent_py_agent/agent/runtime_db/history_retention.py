@@ -836,14 +836,41 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         raise
 
 
+def _read_blob_unlink_grace_seconds(config) -> float:
+    from ..settings.defaults import DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS
+    from ..settings.live_switches import (
+        read_refreshed_live_config,
+        refresh_live_switches,
+        register_live_config,
+    )
+
+    key = "legacy_segment_unlink_grace_days"
+    if getattr(config, "config_path", None):
+        register_live_config(config)
+        snapshot = read_refreshed_live_config(config, key)
+        if snapshot is None:
+            # 已发布的文件读取失败沿原入口抛出，保留真实异常类型。
+            refresh_live_switches(config)
+            raise ValueError("无法验证已绑定部署配置")
+        days = snapshot.values[key]
+    else:
+        days = getattr(config, key, DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS)
+    if type(days) is not int or days < 0:
+        raise ValueError("legacy_segment_unlink_grace_days 须为非负整数")
+    return float(days * 86400)
+
+
 # LLM: S2-5：候选扫描与文件删除放在 BEGIN IMMEDIATE 写锁外执行，由 tool_result_blobs 的分片跨进程锁与复用路径互斥；
-#   仅在游标推进时开短写事务保存游标；cutoff 不用，宽限期由 tool_result_blobs 定。
+#   仅在游标推进时开短写事务保存游标。独立调用沿用 blob 层原有宽限期。
 # 函数用途: 在写锁外完成目录扫描与过期 blob 删除，仅用短写事务持久化游标与孤儿队列变更。
-def sweep_tool_result_blobs_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None) -> dict:
+def sweep_tool_result_blobs_step(
+    conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None, unlink_grace_seconds=None,
+) -> dict:
     initial_cursor = _history_cursor(conn, "tool_result_blobs")
+    grace = {} if unlink_grace_seconds is None else {"unlink_grace_seconds": unlink_grace_seconds}
     cursor, complete, items, deleted, released = sweep_tool_result_blobs(
         conn, owner_home, cursor=initial_cursor, max_files=max_rows,
-        now=time.time() if now is None else float(now))
+        now=time.time() if now is None else float(now), **grace)
     if cursor != initial_cursor:
         with _history_transaction(conn):
             _save_history_cursor(conn, "tool_result_blobs", cursor)
@@ -962,10 +989,27 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
              ("tool_operation_tombstones", tree_days, expire_tool_operation_tombstones_step)]
     # S2-5：外置过结果的 owner 才有 blob 目录；清扫排在最后，跟随结果瘦身或删除的窗口启用。
     sweeping = tool_result_blob_root(request.home.owner_home_dir).is_dir()
+    blob_unlink_grace_seconds = None
+    blob_grace_error = None
+    sweep_days = max(policy.tool_output_days_after_terminal, policy.audit_days)
     if sweeping:
         receipt["deleted_result_blobs"] = 0
-        steps.append(("tool_result_blobs", max(policy.tool_output_days_after_terminal, policy.audit_days),
-                      sweep_tool_result_blobs_step))
+        if sweep_days > 0 and request.config is not None:
+            # 首批与追赶共用本拍部署快照。先读配置，避免配置 IO 占用数据库连接或写门。
+            try:
+                blob_unlink_grace_seconds = _read_blob_unlink_grace_seconds(request.config)
+            except (OSError, TypeError, ValueError, OverflowError) as exc:
+                blob_grace_error = {
+                    "code": "LEGACY_BLOB_UNLINK_GRACE_UNAVAILABLE",
+                    "error_type": type(exc).__name__,
+                    "reason": "无法核实部署配置的旧工具结果删除宽限期",
+                    "effect_outcome": "not_started",
+                    "next_action": "核对部署配置可读且 legacy_segment_unlink_grace_days 为非负整数后等待下次维护",
+                }
+                receipt.update(complete=False, deferred_reason="blob_unlink_grace_unavailable",
+                               errors=[blob_grace_error])
+        if blob_grace_error is None:
+            steps.append(("tool_result_blobs", sweep_days, sweep_tool_result_blobs_step))
     steps = [(table, days, step) for table, days, step in steps if days > 0]
     if not steps:
         return receipt
@@ -1118,6 +1162,8 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                                           step_diagnostics=current_step_diagnostics)
                 elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=owner_root)
+                    if table == "tool_result_blobs" and blob_unlink_grace_seconds is not None:
+                        kwargs["unlink_grace_seconds"] = blob_unlink_grace_seconds
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
             result = _run_write_within_budget(request, request.budget, execute_step)
@@ -1184,11 +1230,13 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     next_pending.extend(pending[index + 1:])
                     break
             pending = next_pending
-        receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
+        receipt["complete"] = (not pending and blob_grace_error is None
+                               and receipt.get("deferred_reason") not in stop_reasons)
         if all_protected_ids:
             receipt["protected"] = {"archive_unverified": len(all_protected_ids)}
         if archive_errors_by_key:
-            receipt["errors"] = list(archive_errors_by_key.values())[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
+            receipt["errors"] = [*receipt.get("errors", ()), *archive_errors_by_key.values()][
+                :STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
             receipt["complete"] = False
             receipt.setdefault("deferred_reason", "archive_coverage_unavailable")
         # B2 wave 2（F3）：有待办（含时间片用尽）的一拍不进页回收片；旧 NONE 大库在这里就留下 lane_pending 事实。

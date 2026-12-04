@@ -2845,6 +2845,16 @@ def load_config(config_path: str | Path) -> AgentConfig:
         if not valid:
             raise ValueError("model_retry_backoff_seconds: " + error)
         raw["model_retry_backoff_seconds"] = delays
+    grace_key = "legacy_segment_unlink_grace_days"
+    if grace_key in raw:
+        # 此值控制旧副本删除。显式配置无效时不能改用可能更短的默认宽限期。
+        grace = raw[grace_key]
+        minimum, maximum = AgentConfig.__dataclass_fields__[grace_key].metadata["bounds"]
+        _, warning = _coerce_int_config(
+            grace_key, grace, DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS, min_val=minimum, max_val=maximum,
+        )
+        if warning is not None or grace is None or grace == [] or (isinstance(grace, str) and not grace.strip()):
+            raise ValueError(f"{grace_key} 须为非负整数，收到 {type(grace).__name__} 类型的无效值")
     if {"admin_force_compact_trigger_percent", "memory_compact_admin_forced"} & raw.keys():
         from .memory import normalize_memory_settings
 

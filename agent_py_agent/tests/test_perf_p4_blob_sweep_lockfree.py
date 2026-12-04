@@ -7,7 +7,11 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from agent_py_agent.agent.local_storage.tool_operations import (
     ToolOperationClaimRequest,
@@ -184,6 +188,81 @@ def test_maintain_runtime_history_lane_blob_sweep_is_nonblocking_for_writers(tmp
     assert observed == {"listdir": "admitted", "unlink": "admitted"}
     assert receipt["deleted_result_blobs"] == 1
     assert not target.exists()
+
+
+@pytest.mark.parametrize("owner_parts", [("local", "main"), ("feishu", "ou_retention")])
+def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_path, monkeypatch, owner_parts):
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.defaults import DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS
+    from agent_py_agent.agent.settings.live_switches import live_config_write_scope
+
+    home = home_paths(tmp_path.joinpath("owners", *owner_parts))
+    home.owner_home_dir.mkdir(parents=True)
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()), encoding="utf-8")
+    repo = RuntimeRepository(home.owner_home_dir / "runtime.db")
+    with repo.transaction():
+        pass
+    blobs.tool_result_blob_root(home.owner_home_dir).mkdir(parents=True)
+
+    config_path = tmp_path / "agent.yaml"
+    config_key = "legacy_segment_unlink_grace_days"
+    config_path.write_text(f"{config_key}: '14'\n", encoding="utf-8")
+    config = load_config(config_path)
+    observed = []
+
+    def sweep(conn, owner_home, *, cursor, max_files, now, **options):
+        assert not conn.in_transaction
+        assert owner_home == home.owner_home_dir
+        observed.append((cursor, options))
+        return cursor + 1, cursor % 2 == 1, 1, 0, 0
+
+    monkeypatch.setattr(hr, "sweep_tool_result_blobs", sweep)
+    request = StorageLaneRequest(
+        "runtime_history", home, time.time(), {}, StorageLaneBudget(None, None, None),
+        False, False, None, None, config=config,
+    )
+    initial = hr.maintain_runtime_history_lane(request, report_pacing=True)
+    assert initial["catchup_rounds"] >= 1
+    assert observed == [(0, {"unlink_grace_seconds": 14 * 86400}), (1, {"unlink_grace_seconds": 14 * 86400})]
+    assert initial["cursor"]["tool_result_blobs"] == 2
+
+    with live_config_write_scope([config_path]):
+        config_path.write_text(f"{config_key}: 0\n", encoding="utf-8")
+    zero = hr.maintain_runtime_history_lane(replace(request, cursor=initial["cursor"]))
+    assert zero["cursor"]["tool_result_blobs"] == 4
+    assert observed[2:] == [(2, {"unlink_grace_seconds": 0}), (3, {"unlink_grace_seconds": 0})]
+
+    for content, error_type in (("invalid", "ValueError"), (None, "FileNotFoundError")):
+        with live_config_write_scope([config_path]):
+            if content is None:
+                config_path.unlink()
+            else:
+                config_path.write_text(f"{config_key}: {content}\n", encoding="utf-8")
+        blocked = hr.maintain_runtime_history_lane(replace(request, cursor=zero["cursor"]))
+        assert not blocked["complete"]
+        assert blocked["deferred_reason"] == "blob_unlink_grace_unavailable"
+        assert blocked["cursor"]["tool_result_blobs"] == 4
+        assert blocked["deleted_result_blobs"] == 0
+        assert blocked["errors"][0]["code"] == "LEGACY_BLOB_UNLINK_GRACE_UNAVAILABLE"
+        assert blocked["errors"][0]["error_type"] == error_type
+        assert blocked["errors"][0]["effect_outcome"] == "not_started"
+    assert len(observed) == 4
+
+    hr.maintain_runtime_history_lane(replace(request, config=SimpleNamespace()))
+    default = {"unlink_grace_seconds": DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS * 86400}
+    assert observed[4:] == [(4, default), (5, default)]
+    hr.maintain_runtime_history_lane(replace(request, config=None))
+    assert observed[6:] == [(6, {}), (7, {})]
+
+
+@pytest.mark.parametrize("invalid", ["-1", "false", "invalid", "[]", '""', "1.5"])
+def test_explicit_invalid_legacy_grace_is_not_normalized_to_default(tmp_path, invalid):
+    from agent_py_agent.agent.settings.config import load_config
+
+    path = tmp_path / "agent.yaml"
+    path.write_text(f"legacy_segment_unlink_grace_days: {invalid}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="legacy_segment_unlink_grace_days"):
+        load_config(path)
 
 
 def _claim_and_settle_same_payload(
