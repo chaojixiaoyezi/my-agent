@@ -11,6 +11,7 @@ import stat
 import time
 from contextlib import closing
 from pathlib import Path
+from types import EllipsisType
 
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -43,10 +44,18 @@ _RESERVATIONS = ("files", ".fts-1117-name-claims")
 
 
 class _FlatPreparationBlocked(ValueError):
-    def __init__(self, code, next_action, **facts):
+    def __init__(
+        self,
+        code: str,
+        next_action: str,
+        *,
+        required_bytes: int | EllipsisType = ...,
+        limit_bytes: int | EllipsisType = ...,
+    ) -> None:
         self.code = code
         self.next_action = next_action
-        self.facts = facts
+        self.required_bytes = required_bytes
+        self.limit_bytes = limit_bytes
         super().__init__(code)
 
 
@@ -443,8 +452,10 @@ def prepare_fts_1117_flat_step(store, source_db, fingerprint, *, expected_job_id
             "保持两个库离线，使用同一来源和 job_id 继续。", changed=changed,
             job_id=state["job_id"], cursor=state["cursor"], processed=processed)
     except _FlatPreparationBlocked as exc:
-        return _fts_downgrade_receipt("blocked", exc.code, exc.next_action, changed=changed,
-                                      processed=processed, **exc.facts)
+        return _fts_downgrade_receipt(
+            "blocked", exc.code, exc.next_action, changed=changed, processed=processed,
+            required_bytes=exc.required_bytes, limit_bytes=exc.limit_bytes,
+        )
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
         return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_1117_PROOF_FAILED",
             "保留来源与目标副本，核对错误和最后回执。修复证据前勿启动旧版或原样重试。",

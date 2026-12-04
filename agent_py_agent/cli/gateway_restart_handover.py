@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -241,9 +242,18 @@ class _StateNotOwned(Exception):
 
 # LLM: updater 抛出的非本代/超预算拒写只表示本次不落盘（原文件逐字节保留、缺失时不新建）；其它异常照常上抛。
 # 函数用途: 执行一次可被拒绝的 state 原子更新。
-def _update_owned_state(path, updater, **options) -> None:
+def _update_owned_state(
+    path: Path,
+    updater: Callable[[dict], dict],
+    *,
+    blocking: bool = True,
+    require_existing: bool = False,
+    deadline: float | None = None,
+) -> None:
     try:
-        update_json_file_atomic(path, updater, **options)
+        update_json_file_atomic(
+            path, updater, blocking=blocking, require_existing=require_existing, deadline=deadline,
+        )
     except (_StateNotOwned, GatewayStateOversized):
         pass
 

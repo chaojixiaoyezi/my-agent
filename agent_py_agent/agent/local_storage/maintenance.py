@@ -1991,10 +1991,46 @@ def _fts_metadata_fingerprint(state, replacement):
     return tuple((row[0], replacement) if row == match[0] else row for row in state)
 
 
-def _fts_downgrade_receipt(status, code, next_action, *, changed=False, **facts):
-    return {"status": status, "ready": status == "ready", "code": code,
-            "effect_outcome": "committed" if changed else "not_started",
-            "next_action": next_action, **facts}
+def _fts_downgrade_receipt(
+    status: str,
+    code: str,
+    next_action: str,
+    *,
+    changed: bool = False,
+    job_id: str | None | EllipsisType = ...,
+    retired_markers: int | EllipsisType = ...,
+    generation: int | EllipsisType = ...,
+    phase: str | EllipsisType = ...,
+    cursor: int | None | EllipsisType = ...,
+    processed: int | EllipsisType = ...,
+    required_bytes: int | EllipsisType = ...,
+    limit_bytes: int | EllipsisType = ...,
+    error_type: str | EllipsisType = ...,
+    detail: str | EllipsisType = ...,
+    sqlite_category: str | None | EllipsisType = ...,
+) -> dict:
+    # 空值可以是已核实的结果，只有未提供的字段才从回执中省略。
+    facts = {
+        "job_id": job_id,
+        "retired_markers": retired_markers,
+        "generation": generation,
+        "phase": phase,
+        "cursor": cursor,
+        "processed": processed,
+        "required_bytes": required_bytes,
+        "limit_bytes": limit_bytes,
+        "error_type": error_type,
+        "detail": detail,
+        "sqlite_category": sqlite_category,
+    }
+    return {
+        "status": status,
+        "ready": status == "ready",
+        "code": code,
+        "effect_outcome": "committed" if changed else "not_started",
+        "next_action": next_action,
+        **{key: value for key, value in facts.items() if value is not ...},
+    }
 
 
 def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_rows, *, target="1203"):
