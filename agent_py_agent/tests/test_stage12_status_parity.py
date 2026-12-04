@@ -90,8 +90,10 @@ def _verify_gateway_endpoint(case, root, config, gateway_root):
     assert config.gateway_port == port and config.gateway_bind_host == "127.0.0.1", "连接须使用独立回环端口"
     assert not getproxies().get("http") or proxy_bypass("127.0.0.1"), "回环连接不得通过 HTTP 代理"
     token = config.gateway_auth_token
-    assert not config.gateway_edge_identity_required and re.fullmatch(r"[0-9a-f]{64}", token), "须使用实验专用部署凭据"
-    assert compare_digest(sha256(token.encode()).hexdigest(), launch["token_sha256"]), "实验凭据与启动记录不符"
+    valid_token = not config.gateway_edge_identity_required and re.fullmatch(r"[0-9a-f]{64}", token) is not None
+    assert valid_token, "须使用实验专用部署凭据"
+    matching_token = compare_digest(sha256(token.encode()).hexdigest(), launch["token_sha256"])
+    assert matching_token, "实验凭据与启动记录不符"
 
     marker = (gateway_root / "gateway_state.json").resolve(strict=True)
     assert marker.is_relative_to(root), "Gateway 状态文件须位于实验克隆"
