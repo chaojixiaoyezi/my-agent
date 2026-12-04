@@ -138,7 +138,8 @@ def test_links_and_unreadable_sources_keep_protection(tmp_path, monkeypatch, kin
 
         monkeypatch.setattr(scan, "_fingerprint_source", unreadable)
         errors = []
-        pins, complete = scan.current_retention_pins(home, (), errors, now=NOW)
+        budget = RetentionScanBudget(1024, 65536, float("inf"))
+        pins, complete = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budget)
         assert not complete and not pins.complete and errors
 
 
@@ -558,10 +559,12 @@ def _pending_owner(path):
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
-def test_capacity_plus_one_rotation_preserves_every_admitted_cursor(tmp_path, monkeypatch, capacity):
+def test_capacity_plus_one_rotation_preserves_every_admitted_cursor(tmp_path, monkeypatch, cold_clock, capacity):
     from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
 
     config = _capacity(monkeypatch, capacity)
+    # 保留条目与字节预算，用固定时钟排除墙钟耗时对缓存容量验证的干扰。
+    monkeypatch.setattr(scan.retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
     owners = []
     for index in range(capacity + 1):
         home, candidates, service = runtime(tmp_path / str(index))
