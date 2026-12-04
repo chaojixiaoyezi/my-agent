@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,14 @@ class ArtifactFinding:
             "location": self.location,
             "value": self.value,
         }
+
+
+def hard_artifact_finding(code: str, message: str, location: str = "", value: str = "") -> ArtifactFinding:
+    return ArtifactFinding(code=code, severity="hard", message=message, location=location, value=value)
+
+
+def artifact_evidence_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def advisory_artifact_finding(finding: ArtifactFinding) -> ArtifactFinding:

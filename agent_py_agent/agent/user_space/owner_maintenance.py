@@ -2066,6 +2066,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     original = previous.get('storage_maintenance', {})
     require_schema_generation(original)
     retention_safe = _retention_deletion_safe(retention)
+    if retention_safe:
+        # 正常保留轮由原进程会话通道续扫，保全投影不加入该轮的跨拍探测。
+        projection_kinds.discard('process_sessions')
     # S2-2：全局闸门不放行时，"本库自证"通道按自己声明的依赖放行；legal hold 两边都拦。
     own_store_safe = not retention_safe and _own_store_deletion_safe(retention, home)
 
@@ -2094,7 +2097,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             #   本轮到最长时长时改开新一轮（见 _storage_lane_pass_anchor）。
             expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
             previous_lanes = original.get('preservation_lanes', original.get('coordinator_lanes'))
-            if original.get('continuation_pending') and isinstance(previous_lanes, dict) and not expired:
+            if (original.get('continuation_pending') and original.get('retention_deletion_safe') is not True
+                    and isinstance(previous_lanes, dict) and not expired):
                 pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
                 candidates = projection_check_candidates() & lane_adapters.keys()
                 projection_check_only.update((candidates - pending) | (set(carried_checks) & pending))

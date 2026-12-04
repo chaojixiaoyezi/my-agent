@@ -53,7 +53,7 @@ from .orchestration.lifecycle import (
     publish_created_subagents,
 )
 from .orchestration.write_guard import ExternalWriteTargetRequest, external_write_target_error
-from .parameters import _bool_param, _non_negative_int
+from .parameters import _bool_param, _json_items_param, _non_negative_int
 
 
 @dataclass(frozen=True)
@@ -278,7 +278,7 @@ def _child_input_read_scope_error(
     child_specs: list[HierarchyChildSpec],
     tool_name: str,
 ) -> ToolHandlerOutcome | None:
-    raw = _json_list_param(raw_params.get("children"))
+    raw = _json_items_param(raw_params.get("children"))
     try:
         parent = agent.subagents.load(current_subagent_run_id(agent))
         task_params = [
@@ -304,7 +304,7 @@ def _child_input_read_scope_error(
 # LLM: 复用原 scheduler 参数和持久查重；仅新项取得真实准备身份，网络后同对象重冻当前父权限，不能按目标文本猜身份或物化。
 # 函数用途: 将递归建议绑定到原待提交孩子，复用项不新增身份或重选模型。
 def _decision_children(agent: object, params: dict, prepared: HierarchyScheduleRequest) -> list[SubagentModelInput]:
-    raw = _json_list_param(params.get("children"))
+    raw = _json_items_param(params.get("children"))
     parent = agent.subagents.load(prepared.parent_run_id)
     while len(prepared.prepared_runs) < len(prepared.child_specs):
         prepared.prepared_runs.append(None)
@@ -617,7 +617,7 @@ def _hierarchy_child_specs(
     raw_children = params.get("children")
     if raw_children is None:
         return []
-    children = _json_list_param(raw_children)
+    children = _json_items_param(raw_children)
     if not children:
         return []
     specs: list[HierarchyChildSpec] = []
@@ -695,25 +695,6 @@ def _hierarchy_child_spec(
         context_packs=create_context_packs(raw),
         attributes=attrs,
     )
-
-
-def _json_list_param(value: object) -> list[object]:
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    text = str(value or "").strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(parsed, list):
-        return parsed
-    if isinstance(parsed, dict):
-        return [parsed]
-    return []
 
 
 def _hierarchy_target_error(agent, specs: list[HierarchyChildSpec]) -> str:

@@ -67,20 +67,13 @@ class ToolRuntimeSnapshot:
             raise ValueError("tool runtime snapshot contains duplicate unavailable names")
         if expected_available.intersection(unavailable_names):
             raise ValueError("tool runtime cannot be both available and unavailable")
-        for ordered in (self.loaded_tool_names, self.preloaded_tool_names):
-            if (type(ordered) is not tuple or any(type(name) is not str or not name.strip() for name in ordered)
-                    or len(ordered) != len(set(ordered))):
-                raise ValueError("tool discovery names must be an ordered immutable unique tuple")
-        for selection in (self.presentation_deferred_names, self.presentation_shortlist_names):
-            if selection is not None and (type(selection) is not frozenset or any(type(name) is not str for name in selection)
-                                          or not selection.issubset(expected_available)):
-                raise ValueError("tool presentation names must be an immutable subset of the runtime snapshot")
-        if self.presentation_deferred_names:
-            if self.presentation_deferred_names.intersection(TOOL_DISCOVERY_ENTRY_NAMES):
-                raise ValueError("tool discovery entries cannot be deferred by presentation")
-            search = index.get("tool_search")
-            if search is None or not search.availability.available or not search.exposure.model_visible:
-                raise ValueError("deferred tool presentation requires the original available tool_search")
+        _validate_presentation(
+            (self.loaded_tool_names, self.preloaded_tool_names),
+            self.presentation_deferred_names,
+            self.presentation_shortlist_names,
+            expected_available,
+            index,
+        )
         for runtime in self.runtimes:
             runtime.model_spec.assert_schema_hash()
         if (type(self.surface) is not str or type(self.surface_eager_names) is not frozenset
@@ -125,27 +118,13 @@ class ToolRuntimeSnapshot:
             if presentation_shortlist_names is ...
             else presentation_shortlist_names
         )
-        expected_available = self.available_tool_names
-        for ordered in (next_loaded, next_preloaded):
-            if (
-                type(ordered) is not tuple
-                or any(type(name) is not str or not name.strip() for name in ordered)
-                or len(ordered) != len(set(ordered))
-            ):
-                raise ValueError("tool discovery names must be an ordered immutable unique tuple")
-        for selection in (next_deferred, next_shortlist):
-            if selection is not None and (
-                type(selection) is not frozenset
-                or any(type(name) is not str for name in selection)
-                or not selection.issubset(expected_available)
-            ):
-                raise ValueError("tool presentation names must be an immutable subset of the runtime snapshot")
-        if next_deferred:
-            if next_deferred.intersection(TOOL_DISCOVERY_ENTRY_NAMES):
-                raise ValueError("tool discovery entries cannot be deferred by presentation")
-            search = self._runtime_by_name.get("tool_search")
-            if search is None or not search.availability.available or not search.exposure.model_visible:
-                raise ValueError("deferred tool presentation requires the original available tool_search")
+        _validate_presentation(
+            (next_loaded, next_preloaded),
+            next_deferred,
+            next_shortlist,
+            self.available_tool_names,
+            self._runtime_by_name,
+        )
         cloned = object.__new__(ToolRuntimeSnapshot)
         _set_snapshot_run_id(cloned, self.run_id)
         _set_snapshot_runtimes(cloned, self.runtimes)
@@ -210,6 +189,36 @@ _set_snapshot_deferred_categories = slot_setter(ToolRuntimeSnapshot, "deferred_c
 _set_snapshot_default_deferral_enabled = slot_setter(ToolRuntimeSnapshot, "default_deferral_enabled")
 _set_snapshot_surface = slot_setter(ToolRuntimeSnapshot, "surface")
 _set_snapshot_surface_eager_names = slot_setter(ToolRuntimeSnapshot, "surface_eager_names")
+
+
+def _validate_presentation(
+    ordered_names: tuple[tuple[str, ...], tuple[str, ...]],
+    deferred: frozenset[str] | None | object,
+    shortlist: frozenset[str] | None | object,
+    expected_available: frozenset[str],
+    index: Mapping[str, ToolRuntime],
+) -> None:
+    """构造和派生展示投影使用相同校验，原运行快照仍提供查找范围。"""
+    for ordered in ordered_names:
+        if (
+            type(ordered) is not tuple
+            or any(type(name) is not str or not name.strip() for name in ordered)
+            or len(ordered) != len(set(ordered))
+        ):
+            raise ValueError("tool discovery names must be an ordered immutable unique tuple")
+    for selection in (deferred, shortlist):
+        if selection is not None and (
+            type(selection) is not frozenset
+            or any(type(name) is not str for name in selection)
+            or not selection.issubset(expected_available)
+        ):
+            raise ValueError("tool presentation names must be an immutable subset of the runtime snapshot")
+    if deferred:
+        if deferred.intersection(TOOL_DISCOVERY_ENTRY_NAMES):
+            raise ValueError("tool discovery entries cannot be deferred by presentation")
+        search = index.get("tool_search")
+        if search is None or not search.availability.available or not search.exposure.model_visible:
+            raise ValueError("deferred tool presentation requires the original available tool_search")
 
 
 def _tool_runtime_snapshot_hash(

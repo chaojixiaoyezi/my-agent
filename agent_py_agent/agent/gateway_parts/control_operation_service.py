@@ -701,25 +701,10 @@ def _execute_gateway_control_operation_locked(
         return _execute_first_stop_locked(agent, paths, receipt, command, scope)
     receipt = _with_control_conversation_thread(agent, receipt, scope)
     if receipt.state == "executing":
-        uncertain = replace(
-            receipt,
-            state="terminal_unknown",
-            error={
-                "error_code": "CONTROL_OPERATION_INTERRUPTED",
-                "message": "the prior control attempt crossed an unknown side-effect boundary",
-            },
-            updated_at=time.time(),
-        )
-        _write_control_operation_json(
-            gateway_control_operation_path(paths, operation_id),
-            uncertain.to_dict(),
-        )
+        uncertain = _write_interrupted_control_receipt(paths, operation_id, receipt)
         return _reconcile_control_operation_locked(agent, paths, uncertain)
     executing = replace(receipt, state="executing", updated_at=time.time())
-    _write_control_operation_json(
-        gateway_control_operation_path(paths, operation_id),
-        executing.to_dict(),
-    )
+    _write_control_receipt(paths, operation_id, executing)
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     if command.kind == "agents":
         from .agents_control_service import bind_agents_effect_scope
@@ -737,24 +722,40 @@ def _execute_gateway_control_operation_locked(
         if isinstance(exc, QueuedStopCleanupPending):
             error.update(error_code=exc.error_code, effect_outcome="committed")
         uncertain = replace(executing, state="terminal_unknown", error=error, updated_at=time.time())
-        _write_control_operation_json(
-            gateway_control_operation_path(paths, operation_id),
-            uncertain.to_dict(),
-        )
+        _write_control_receipt(paths, operation_id, uncertain)
         return _reconcile_control_operation_locked(agent, paths, uncertain)
-    completed = replace(
-        executing,
+    completed = _write_completed_control_receipt(paths, operation_id, executing, result)
+    command_completed(agent, completed)
+    return completed
+
+
+def _write_control_receipt(
+    paths: GatewayPaths, operation_id: str, receipt: GatewayControlOperationReceipt,
+) -> GatewayControlOperationReceipt:
+    _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
+    return receipt
+
+
+def _write_interrupted_control_receipt(paths, operation_id, receipt):
+    return _write_control_receipt(paths, operation_id, replace(
+        receipt,
+        state="terminal_unknown",
+        error={
+            "error_code": "CONTROL_OPERATION_INTERRUPTED",
+            "message": "the prior control attempt crossed an unknown side-effect boundary",
+        },
+        updated_at=time.time(),
+    ))
+
+
+def _write_completed_control_receipt(paths, operation_id, receipt, result):
+    return _write_control_receipt(paths, operation_id, replace(
+        receipt,
         state="completed",
         result=result.to_dict(),
         error={},
         updated_at=time.time(),
-    )
-    _write_control_operation_json(
-        gateway_control_operation_path(paths, operation_id),
-        completed.to_dict(),
-    )
-    command_completed(agent, completed)
-    return completed
+    ))
 
 
 def _write_control_operation_json(path, payload):
@@ -777,7 +778,7 @@ _STOP_LANE_STEP_SECONDS = 10.0
 def _stop_receipt_write(paths, receipt):
     from .stop_convergence import acknowledge_stop_pty_proofs
 
-    _write_control_operation_json(gateway_control_operation_path(paths, receipt.operation_id), receipt.to_dict())
+    _write_control_receipt(paths, receipt.operation_id, receipt)
     acknowledge_stop_pty_proofs(receipt)
 
 
@@ -1697,7 +1698,7 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
         from .private_approval_control import reconcile_private_approval_locked
         updated = reconcile_private_approval_locked(paths, receipt, agent=agent)
         if updated != receipt:
-            _write_control_operation_json(gateway_control_operation_path(paths, operation_id), updated.to_dict())
+            _write_control_receipt(paths, operation_id, updated)
         return updated
     if receipt.command_kind == "stop":
         # S1-4：stop 的 GET 只读。没有冻结清单的旧 executing 回执只投影为 physical_exit_unconfirmed，不写回；
@@ -1717,16 +1718,7 @@ def _reconcile_local_control_operation_locked(agent, paths, operation_id):
                 return _past_deadline_stop_projection(agent, paths, receipt)
         return receipt
     if receipt.state == "executing":
-        receipt = replace(
-            receipt,
-            state="terminal_unknown",
-            error={
-                "error_code": "CONTROL_OPERATION_INTERRUPTED",
-                "message": "the prior control attempt crossed an unknown side-effect boundary",
-            },
-            updated_at=time.time(),
-        )
-        _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
+        receipt = _write_interrupted_control_receipt(paths, operation_id, receipt)
     return _reconcile_control_operation_locked(agent, paths, receipt)
 
 
@@ -1851,15 +1843,7 @@ def _reconcile_control_operation_locked(
     )
     if result is None:
         return receipt
-    updated = replace(
-        receipt,
-        state="completed",
-        result=result.to_dict(),
-        error={},
-        updated_at=time.time(),
-    )
-    _write_control_operation_json(gateway_control_operation_path(paths, receipt.operation_id), updated.to_dict())
-    return updated
+    return _write_completed_control_receipt(paths, receipt.operation_id, receipt, result)
 
 
 def control_input_matches_receipt(receipt, scope, command_text, input_digest):
@@ -1919,8 +1903,7 @@ def _load_or_prepare_control_operation_locked(
     receipt = _new_control_operation_receipt(scope, command.kind, operation_input.command_text,
         operation_id, digest, secret_command_sha256=operation_input.secret_command_sha256)
     _validate_control_operation_receipt(receipt)
-    _write_control_operation_json(gateway_control_operation_path(paths, operation_id), receipt.to_dict())
-    return receipt
+    return _write_control_receipt(paths, operation_id, receipt)
 
 
 # LLM: 普通命令/私卡仍用原版本，密码命令只加原文哈希以重算输入；任何字段都不能从JSON恢复执行源。

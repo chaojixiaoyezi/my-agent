@@ -425,11 +425,11 @@ def _error_outcome(
     *,
     action: str,
     error_code: str,
-    response_code: str,
     reason: str,
-    effect_outcome: str,
-    side_effect_status: str,
     next_action: str,
+    response_code: str | None = None,
+    effect_outcome: str = "not_started",
+    side_effect_status: str = "not_started",
     skill_id: str | None = None,
     manual_path: str | None = None,
     lifecycle: dict[str, Any] | None = None,
@@ -438,7 +438,7 @@ def _error_outcome(
     envelope = _feedback_response(
         ok=False,
         action=action,
-        code=response_code,
+        code=error_code if response_code is None else response_code,
         reason=reason,
         side_effect_status=side_effect_status,
         next_action=next_action,
@@ -446,11 +446,22 @@ def _error_outcome(
         lifecycle=lifecycle,
         manual_path=manual_path,
     )
-    rendered = output_text if output_text is not None else json.dumps(envelope, ensure_ascii=False)
+    return _feedback_outcome(envelope, output_text, error_code=error_code, effect_outcome=effect_outcome)
+
+
+def _feedback_outcome(
+    envelope: dict[str, Any],
+    output_text: str | None = None,
+    *,
+    error_code: str = "",
+    effect_outcome: str = "",
+) -> ToolHandlerOutcome:
+    if output_text is None:
+        output_text = json.dumps(envelope.get("legacy_status", envelope), ensure_ascii=False)
     return ToolHandlerOutcome(
         "skill_feedback",
-        False,
-        rendered,
+        envelope["ok"],
+        output_text,
         error_code=error_code,
         effect_outcome=effect_outcome,
         result_envelope={"skill_feedback": envelope},
@@ -563,13 +574,7 @@ def _feedback_overview(agent: object, store: SkillLearningStore, registry: Any) 
         archived_skills=archived_skills,
         legacy_status=legacy,
     )
-    return ToolHandlerOutcome(
-        "skill_feedback",
-        True,
-        json.dumps(legacy, ensure_ascii=False),
-        effect_outcome="",
-        result_envelope={"skill_feedback": envelope},
-    )
+    return _feedback_outcome(envelope)
 
 
 def _feedback_status(agent: object, store: SkillLearningStore, reference: str) -> ToolHandlerOutcome:
@@ -597,13 +602,7 @@ def _feedback_status(agent: object, store: SkillLearningStore, reference: str) -
             manual_path=None,
             legacy_status=legacy,
         )
-        return ToolHandlerOutcome(
-            "skill_feedback",
-            True,
-            json.dumps(legacy, ensure_ascii=False),
-            effect_outcome="",
-            result_envelope={"skill_feedback": envelope},
-        )
+        return _feedback_outcome(envelope)
 
     snapshot = _snapshot_for(agent)
     entry = snapshot.resolve(cleaned) if snapshot is not None else None
@@ -628,21 +627,12 @@ def _feedback_status(agent: object, store: SkillLearningStore, reference: str) -
             manual_path=None,
             legacy_status=legacy_non_learned,
         )
-        return ToolHandlerOutcome(
-            "skill_feedback",
-            True,
-            json.dumps(legacy_non_learned, ensure_ascii=False),
-            effect_outcome="",
-            result_envelope={"skill_feedback": envelope},
-        )
+        return _feedback_outcome(envelope)
 
     return _error_outcome(
         action="status",
         error_code="SKILL_LEARNING_NOT_LEARNED",
-        response_code="SKILL_LEARNING_NOT_LEARNED",
         reason=f"未在本身份登记表或当前可用方法快照中找到技能 {cleaned}。",
-        effect_outcome="not_started",
-        side_effect_status="not_started",
         next_action="调用 skill_feedback(action='status') 查看当前全部已登记的自学技能列表。",
         skill_id=cleaned,
     )
@@ -682,10 +672,7 @@ def _resolve_verified_usage_binding(
             return {}, _error_outcome(
                 action=action,
                 error_code="SKILL_LEARNING_REVISION_CONFLICT",
-                response_code="SKILL_LEARNING_REVISION_CONFLICT",
                 reason=f"技能 owner:{record.name} 当前快照的激活绑定已过期或来自历史快照，未将反馈归因到当前版本。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="请调用 skill_search 重新加载当前版本正文后再试。",
                 skill_id=f"owner:{record.name}",
             )
@@ -792,8 +779,6 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
             error_code="SKILL_FEEDBACK_UNAVAILABLE",
             response_code="SELF_LEARNING_DISABLED",
             reason="当前身份未开启自主学习（enable_self_learning=False），已拒绝登记模型采用声明。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="如需启用自主学习请通过 user_config 开启 enable_self_learning，或直接按当前技能正文继续执行。",
             skill_id=reference,
         )
@@ -805,8 +790,6 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
             error_code="SKILL_FEEDBACK_UNAVAILABLE",
             response_code="SKILL_NOT_AUTHORIZED_IN_SNAPSHOT",
             reason=f"技能 {reference} 不在当前主会话已授权的本身份可用快照中，未写入采用记录。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="先调用 skill_search 检索并加载本身份可用技能，再传入准确的 skill_id。",
             skill_id=reference,
         )
@@ -818,8 +801,6 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
             error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
             response_code="NOT_A_LEARNED_SKILL",
             reason=f"技能 {entry.stable_id} 不是自主学习发布的托管技能，无需登记 adopted。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="只有本身份自学习发布的 Skill（owner:<name>）需要登记采用。",
             skill_id=entry.stable_id,
         )
@@ -827,10 +808,7 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
         return _error_outcome(
             action="adopted",
             error_code="SKILL_LEARNING_REVISION_CONFLICT",
-            response_code="SKILL_LEARNING_REVISION_CONFLICT",
             reason=f"技能 {entry.stable_id} 磁盘版本哈希已变化，当前快照与最新登记版本不一致，未登记 adopted。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="请调用 skill_search 重新加载当前版本正文后再试。",
             skill_id=entry.stable_id,
         )
@@ -872,13 +850,7 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
         skill_id=entry.stable_id,
         lifecycle=lifecycle,
     )
-    return ToolHandlerOutcome(
-        "skill_feedback",
-        True,
-        json.dumps(envelope, ensure_ascii=False),
-        effect_outcome="",
-        result_envelope={"skill_feedback": envelope},
-    )
+    return _feedback_outcome(envelope)
 
 
 def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -> ToolHandlerOutcome:
@@ -893,10 +865,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
         return _error_outcome(
             action="remove",
             error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
-            response_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
             reason=f"技能 {cleaned} 属于 {prefix} 非自学习来源，工具不能移除。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action=(
                 f"如确需删除本用户本地文件，请由用户手动查看处理：{manual}"
                 if manual
@@ -915,10 +884,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
             return _error_outcome(
                 action="remove",
                 error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
-                response_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
                 reason=f"技能 {cleaned} 为非自学习来源（{entry.source}），不能通过 skill_feedback 移除。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action=(
                     f"如确需删除本地个人/工作区技能文件，请由用户按路径手动处理：{manual}"
                     if manual
@@ -933,10 +899,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
             return _error_outcome(
                 action="remove",
                 error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
-                response_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
                 reason=f"技能 {cleaned} 为用户自建本地技能，不属于自主学习托管资产，工具拒绝删除。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action=(
                     f"若确认要删除，请由用户按路径手动处理：{manual}"
                     if manual
@@ -948,10 +911,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
         return _error_outcome(
             action="remove",
             error_code="SKILL_LEARNING_NOT_LEARNED",
-            response_code="SKILL_LEARNING_NOT_LEARNED",
             reason=f"未在本身份自学习登记表中找到 {cleaned}，未执行任何移除操作。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="先调用 skill_feedback(action='status') 确认准确的技能 ID 与状态。",
             skill_id=cleaned,
         )
@@ -962,10 +922,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
         return _error_outcome(
             action="remove",
             error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
-            response_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
             reason=f"技能 owner:{name} 为用户所有或已被用户手动修改，所有权属于用户本人，工具不能代删。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action=(
                 f"如确需移除，请提示用户按该文件路径手动删除或改名：{manual}"
                 if manual
@@ -1004,13 +961,7 @@ def _remove_feedback(agent: object, store: SkillLearningStore, reference: str) -
         skill_id=f"owner:{name}",
         lifecycle=lifecycle,
     )
-    return ToolHandlerOutcome(
-        "skill_feedback",
-        True,
-        json.dumps(envelope, ensure_ascii=False),
-        effect_outcome="",
-        result_envelope={"skill_feedback": envelope},
-    )
+    return _feedback_outcome(envelope)
 
 
 def _restore_feedback(agent: object, store: SkillLearningStore, reference: str) -> ToolHandlerOutcome:
@@ -1021,10 +972,7 @@ def _restore_feedback(agent: object, store: SkillLearningStore, reference: str) 
         return _error_outcome(
             action="restore",
             error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
-            response_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
             reason=f"技能 {cleaned} 为非自学习来源，不支持 restore。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="仅已归档的自学 Skill（owner:<name>）可执行 restore。",
             skill_id=cleaned,
         )
@@ -1051,13 +999,7 @@ def _restore_feedback(agent: object, store: SkillLearningStore, reference: str) 
         skill_id=f"owner:{name}",
         lifecycle=lifecycle,
     )
-    return ToolHandlerOutcome(
-        "skill_feedback",
-        True,
-        json.dumps(envelope, ensure_ascii=False),
-        effect_outcome="",
-        result_envelope={"skill_feedback": envelope},
-    )
+    return _feedback_outcome(envelope)
 
 
 def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: str) -> ToolHandlerOutcome:
@@ -1071,8 +1013,6 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
             error_code="SKILL_FEEDBACK_UNAVAILABLE",
             response_code="NON_LEARNED_SKILL",
             reason=f"技能 {cleaned} 为 {prefix} 静态来源，不记入自学习负向淘汰计数。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="仅对当前任务实际加载过的本身份自学 Skill（owner:<name>）调用 ineffective。",
             skill_id=cleaned,
         )
@@ -1084,10 +1024,7 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
         return _error_outcome(
             action="ineffective",
             error_code="SKILL_LEARNING_NOT_LEARNED",
-            response_code="SKILL_LEARNING_NOT_LEARNED",
             reason=f"技能 {cleaned} 不在本身份已登记的自学记录中，未记录负向打击。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="调用 skill_feedback(action='status') 查看已登记的自学技能列表。",
             skill_id=cleaned,
         )
@@ -1097,8 +1034,6 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
             error_code="CANNOT_REMOVE_NON_LEARNED_SKILL",
             response_code="USER_OWNED_SKILL_EXEMPT",
             reason=f"技能 owner:{name} 为用户自建或用户已修改技能，不参与自主淘汰记分。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="无需对用户自有技能执行 ineffective。",
             skill_id=f"owner:{name}",
         )
@@ -1112,8 +1047,6 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
                 response_code="NON_LEARNED_SKILL",
                 reason=f"当前快照中 {cleaned} 指向 {entry.source} 来源，未记录自学负反馈。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="仅针对 owner:<name> 自学 Skill 提交 ineffective。",
                 skill_id=cleaned,
             )
@@ -1121,10 +1054,7 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
             return _error_outcome(
                 action="ineffective",
                 error_code="SKILL_LEARNING_REVISION_CONFLICT",
-                response_code="SKILL_LEARNING_REVISION_CONFLICT",
                 reason=f"技能 owner:{name} 当前运行快照内容哈希与已登记版本不一致，拒绝将旧版本负反馈归因到新版本。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="调用 skill_feedback(action='status', skill_id=...) 查看最新已登记版本。",
                 skill_id=f"owner:{name}",
             )
@@ -1211,8 +1141,6 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
                 f"当前主会话未检测到技能 owner:{record.name} 本版本的结构化正文送达回执"
                 "（skill_search get 或宿主注入），未记录负向打击。"
             ),
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="仅对本会话已加载过正文的当前版本自学技能调用 ineffective；仅声明 adopted 但未读取正文不可计入负反馈。",
             skill_id=f"owner:{record.name}",
         )
@@ -1301,13 +1229,7 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
         skill_id=f"owner:{name}",
         lifecycle=lifecycle,
     )
-    return ToolHandlerOutcome(
-        "skill_feedback",
-        True,
-        json.dumps(envelope, ensure_ascii=False),
-        effect_outcome="",
-        result_envelope={"skill_feedback": envelope},
-    )
+    return _feedback_outcome(envelope)
 
 
 def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> ToolHandlerOutcome:
@@ -1317,10 +1239,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_ARCHIVE_EXPIRED",
-            response_code="SKILL_LEARNING_ARCHIVE_EXPIRED",
             reason=f"已归档技能 {skill_id} 已超出保留宽限期（self_learning_evict_seconds），不可恢复。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="向用户说明该归档已过期，不再重复调用 restore。",
             skill_id=skill_id,
         )
@@ -1328,10 +1247,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_LIMIT_REACHED",
-            response_code="SKILL_LEARNING_LIMIT_REACHED",
             reason=f"恢复 {skill_id} 将超出在役自学技能容量上限且其余技能均受保护，未执行恢复。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="提示用户先移除或取消置顶其他自学技能，或提高 self_learning_max_skills 后再试。",
             skill_id=skill_id,
         )
@@ -1339,10 +1255,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_USER_MODIFIED",
-            response_code="SKILL_LEARNING_USER_MODIFIED",
             reason=f"技能 {skill_id} 已被用户手动修改或含额外文件，工具不再覆盖或恢复。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="请提示用户直接在对应技能目录查看和手工处理。",
             skill_id=skill_id,
         )
@@ -1350,10 +1263,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_NOT_LEARNED",
-            response_code="SKILL_LEARNING_NOT_LEARNED",
             reason=f"技能 {skill_id} 不在当前自学习有效托管记录中，未变更任何状态。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="调用 skill_feedback(action='status') 查看当前已登记的自学技能列表。",
             skill_id=skill_id,
         )
@@ -1364,10 +1274,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_EVIDENCE_INCOMPLETE",
-            response_code="SKILL_LEARNING_EVIDENCE_INCOMPLETE",
             reason=reason,
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="检查存储目录与运行库状态后重试，不按不完整证据强制执行。",
             skill_id=skill_id,
         )
@@ -1375,10 +1282,7 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         return _error_outcome(
             action=action,
             error_code="SKILL_LEARNING_REVISION_CONFLICT",
-            response_code="SKILL_LEARNING_REVISION_CONFLICT",
             reason=f"技能 {skill_id} 版本哈希或绑定代次已变更，未执行状态更新。",
-            effect_outcome="not_started",
-            side_effect_status="not_started",
             next_action="调用 skill_feedback(action='status') 确认最新版本号。",
             skill_id=skill_id,
         )
@@ -1387,8 +1291,6 @@ def _map_store_or_gate_error(action: str, skill_id: str, exc: Exception) -> Tool
         error_code="SKILL_FEEDBACK_UNAVAILABLE",
         response_code=raw_code or "SKILL_FEEDBACK_UNAVAILABLE",
         reason="无法核验学习技能存储或约束条件，未执行变更。",
-        effect_outcome="not_started",
-        side_effect_status="not_started",
         next_action="调用 skill_feedback(action='status') 确认当前存储与状态后重试。",
         skill_id=skill_id,
     )
@@ -1490,8 +1392,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
                 response_code="INVALID_ARGUMENTS",
                 reason=str(exc),
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="传入合法 JSON 对象，仅允许 action（status/adopted/remove/restore/ineffective）与 skill_id。",
                 skill_id=skill_id,
                 output_text=str(exc),
@@ -1502,8 +1402,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="TOOL_PERMISSION_DENIED",
                 response_code="CHILD_CONTEXT_FORBIDDEN",
                 reason="仅主会话允许调用 skill_feedback，子代理或隔离运行上下文禁止查看或修改学习反馈。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="如对方法有效性有疑问，请在结果中向父代理或主会话汇报，勿在子任务直接调用 skill_feedback。",
                 skill_id=skill_id,
             )
@@ -1526,8 +1424,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
                 response_code="INVALID_ARGUMENTS",
                 reason=str(exc),
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="传入合法 JSON 对象，仅允许 action 与 skill_id。",
                 skill_id=raw_skill_id,
                 output_text=str(exc),
@@ -1539,8 +1435,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="TOOL_PERMISSION_DENIED",
                 response_code="CHILD_CONTEXT_FORBIDDEN",
                 reason="仅主会话允许调用 skill_feedback，子代理或隔离运行上下文禁止调用。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="在主会话中执行 skill_feedback。",
                 skill_id=raw_skill_id,
             )
@@ -1564,8 +1458,6 @@ class SkillFeedbackTool(BaseTool):
                     error_code="SKILL_FEEDBACK_UNAVAILABLE",
                     response_code="CLAIM_UNAVAILABLE",
                     reason=str(exc),
-                    effect_outcome="not_started",
-                    side_effect_status="not_started",
                     next_action="仅在当前活跃主会话任务中执行写操作；若任务已结束请勿重试。",
                     skill_id=reference or None,
                 )
@@ -1574,8 +1466,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="TOOL_PERMISSION_DENIED",
                 response_code="CHILD_CONTEXT_FORBIDDEN",
                 reason=str(exc),
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="仅主会话可调用 skill_feedback。",
                 skill_id=reference or None,
             )
@@ -1587,8 +1477,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
                 response_code="OWNER_QUOTA_UNAVAILABLE",
                 reason="当前身份配额已满或不可用，未执行学习状态变更。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="清理磁盘空间或检查配额后重试。",
                 skill_id=reference or None,
             )
@@ -1608,8 +1496,6 @@ class SkillFeedbackTool(BaseTool):
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
                 response_code="PRECONDITION_NOT_MET",
                 reason=reason,
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action=next_act,
                 skill_id=reference or None,
             )
@@ -1618,10 +1504,7 @@ class SkillFeedbackTool(BaseTool):
             return _error_outcome(
                 action=operation,
                 error_code="SKILL_FEEDBACK_UNAVAILABLE",
-                response_code="SKILL_FEEDBACK_UNAVAILABLE",
                 reason="学习存储当前不可读或写入异常，已停止本次操作。",
-                effect_outcome="not_started",
-                side_effect_status="not_started",
                 next_action="先调用 skill_feedback(action='status') 核对状态。",
                 skill_id=reference or None,
             )

@@ -283,6 +283,13 @@ class SupervisorPayloadReport:
     load_error: dict | None = None
 
 
+def _read_supervisor_payload_report(path: Path, *, context: str) -> SupervisorPayloadReport:
+    if not path.exists():
+        return SupervisorPayloadReport(None)
+    report = read_json_file_report(path, context=context)
+    return SupervisorPayloadReport(report.payload if report.payload else None, report.load_error)
+
+
 # LLM: 兼容字典投影；需要区分损坏的调用方应读report接口。
 # 函数用途: 读取适配器状态，不存在或失败返回空字典。
 def read_adapter_state(state_path: Path) -> dict:
@@ -292,19 +299,13 @@ def read_adapter_state(state_path: Path) -> dict:
 # LLM: 复用原JSON读口及错误报告，不将坏记录标作running。
 # 函数用途: 获取适配器状态和读取失败信息。
 def read_adapter_state_report(state_path: Path) -> SupervisorPayloadReport:
-    if not state_path.exists():
-        return SupervisorPayloadReport(None)
-    report = read_json_file_report(state_path, context="gateway.supervisor.adapter_state.read")
-    return SupervisorPayloadReport(report.payload if report.payload else None, report.load_error)
+    return _read_supervisor_payload_report(state_path, context="gateway.supervisor.adapter_state.read")
 
 
 # LLM: 只投影原心跳文件，存在性不代表角色健康。
 # 函数用途: 读取Gateway心跳并保留解析错误。
 def read_gateway_heartbeat_report(heartbeat_path: Path) -> SupervisorPayloadReport:
-    if not heartbeat_path.exists():
-        return SupervisorPayloadReport(None)
-    report = read_json_file_report(heartbeat_path, context="gateway.supervisor.heartbeat.read")
-    return SupervisorPayloadReport(report.payload if report.payload else None, report.load_error)
+    return _read_supervisor_payload_report(heartbeat_path, context="gateway.supervisor.heartbeat.read")
 
 
 # LLM: 仅追加本轮诊断并记录日志，不据错误修补身份或清PID。

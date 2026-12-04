@@ -980,12 +980,7 @@ def _select_compact_partition(request, partitions, protected_suffix):
         raise_if_compact_interrupted(request.interrupt_check)
         tail = concatenate_message_rows((ordinary_tail, protected_suffix))
         tail = _fold_compact_tail(tail, _compact_tail_fold_ids(tail))
-        projection = project_compact_request(request.request_projector, ConversationCompactView(
-            request.thread.thread_id, request.thread.compact_generation + 1, '', tail, {}, {},
-            request.policy.trigger_tokens, True, measure_only=True,
-            retained_tool_records=request.tool_source.retained_records if request.tool_source is not None else None,
-            retained_ir_history=request.tool_source.retained_ir_history if request.tool_source is not None else None,
-        ))
+        projection = _project_candidate_request(request, "", tail, {}, measure_only=True)
         tokens = (calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
                   if projection is not None else _projected_context_tokens(request.agent, '', tail, request.current_prompt))
         if tokens + reserve <= request.policy.recovery_target_tokens:
@@ -1700,42 +1695,25 @@ def _build_compact_candidate_steps(
 ):
     from .auxiliary_model_call import auxiliary_outer_wall_limits, park_auxiliary_call_steps
 
+    args = (request, compact_rows, retained_tail)
+    kwargs = {
+        "provider_surface": provider_surface,
+        "progress_range": progress_range,
+        "media_decision": media_decision,
+        "summarizer": summarizer,
+    }
     if not park:
-        return _build_compact_candidate(
-            request,
-            compact_rows,
-            retained_tail,
-            provider_surface=provider_surface,
-            progress_range=progress_range,
-            media_decision=media_decision,
-            summarizer=summarizer,
-        )
+        return _build_compact_candidate(*args, **kwargs)
     timeout, has_deadline = auxiliary_outer_wall_limits(request.agent)
     if _build_compact_candidate is not _ORIGINAL_BUILD_COMPACT_CANDIDATE:
         return (yield from park_auxiliary_call_steps(
             f"compact:{request.operation_id}",
-            lambda: _build_compact_candidate(
-                request,
-                compact_rows,
-                retained_tail,
-                provider_surface=provider_surface,
-                progress_range=progress_range,
-                media_decision=media_decision,
-                summarizer=summarizer,
-            ),
+            lambda: _build_compact_candidate(*args, **kwargs),
             agent=request.agent,
             timeout=timeout,
             has_deadline=has_deadline,
         ))
-    prepared = _prepare_compact_candidate_summary(
-        request,
-        compact_rows,
-        retained_tail,
-        provider_surface=provider_surface,
-        progress_range=progress_range,
-        media_decision=media_decision,
-        summarizer=summarizer,
-    )
+    prepared = _prepare_compact_candidate_summary(*args, **kwargs)
     summary = yield from park_auxiliary_call_steps(
         f"compact:{request.operation_id}",
         prepared.run_summary,
@@ -1814,6 +1792,29 @@ def _candidate_limits(request: _CompactRunRequest) -> _CandidateLimits:
 #   计量开始前切换私有时钟，公开阶段事件仍按原顺序、原数字发送。
 #   计量、投影与提交的摘要必须和 _checkpoint_payload 规范形式逐字节一致。
 # 函数用途: 计量“某个摘要文本 + 保留尾部”组成的下一请求有多大。
+def _project_candidate_request(
+    request: _CompactRunRequest,
+    summary: str,
+    retained_tail: Sequence[MessageLogEntry],
+    evidence: dict[str, object],
+    *,
+    measure_only: bool = False,
+    provider_compaction: dict[str, object] | None = None,
+    active_loaded_tool_names: tuple[str, ...] | None = None,
+) -> ConversationCompactProjection | None:
+    source = request.tool_source
+    return project_compact_request(request.request_projector, ConversationCompactView(
+        request.thread.thread_id, request.thread.compact_generation + 1, summary, retained_tail,
+        evidence, {} if measure_only else dict(_recent_operation_evidence(retained_tail) or {}),
+        request.policy.trigger_tokens, True,
+        retained_tool_records=source.retained_records if source is not None else None,
+        retained_ir_history=source.retained_ir_history if source is not None else None,
+        measure_only=measure_only,
+        provider_compaction=dict(provider_compaction or {}),
+        active_loaded_tool_names=active_loaded_tool_names,
+    ))
+
+
 def _measure_candidate(request: _CompactRunRequest, tail: _CandidateTail, summary: str) -> _MeasuredSummary:
     summary = str(summary or "").strip()
     raise_if_compact_interrupted(request.interrupt_check)
@@ -1821,13 +1822,9 @@ def _measure_candidate(request: _CompactRunRequest, tail: _CandidateTail, summar
     if timing is not None:
         timing.enter_stage("measuring")
     retained_tail, evidence = tail.retained_tail, tail.evidence
-    projection = project_compact_request(request.request_projector, ConversationCompactView(
-        request.thread.thread_id, request.thread.compact_generation + 1, summary, retained_tail,
-        evidence, dict(_recent_operation_evidence(retained_tail) or {}), request.policy.trigger_tokens, True,
-        retained_tool_records=request.tool_source.retained_records if request.tool_source is not None else None,
-        retained_ir_history=request.tool_source.retained_ir_history if request.tool_source is not None else None,
-        provider_compaction=dict(tail.provider_compaction),
-    ))
+    projection = _project_candidate_request(
+        request, summary, retained_tail, evidence, provider_compaction=tail.provider_compaction,
+    )
     tokens = (
         calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
         if projection is not None
@@ -2035,16 +2032,11 @@ def _with_admitted_tool_table(
     def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
         if request.request_projector is None:
             return candidate.projected_tokens_after, None
-        projection = project_compact_request(request.request_projector, ConversationCompactView(
-            request.thread.thread_id, request.thread.compact_generation + 1, candidate.summary,
-            candidate.retained_tail, candidate.operation_evidence,
-            dict(_recent_operation_evidence(candidate.retained_tail) or {}),
-            request.policy.trigger_tokens, True,
-            retained_tool_records=request.tool_source.retained_records if request.tool_source is not None else None,
-            retained_ir_history=request.tool_source.retained_ir_history if request.tool_source is not None else None,
-            provider_compaction=dict(candidate.provider_compaction or {}),
+        projection = _project_candidate_request(
+            request, candidate.summary, candidate.retained_tail, candidate.operation_evidence,
+            provider_compaction=candidate.provider_compaction,
             active_loaded_tool_names=names,
-        ))
+        )
         raise_if_compact_interrupted(request.interrupt_check)
         if projection is None or not projection.effective_loaded_tool_names_applied:
             return None

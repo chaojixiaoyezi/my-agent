@@ -745,7 +745,6 @@ def test_opt7_history_readers_share_cache_without_exposing_rows(tmp_path, monkey
     store["jobs"][terminal["job_id"]]["cancel_pending_run_ids"] = [terminal["run_id"]]
     repository.store_path.write_text(json.dumps(store))
     effect_reads = _jsonl_read_spy(monkeypatch, effects_module)
-    repo_reads = _jsonl_read_spy(monkeypatch, repository_module)
     indexed = _history_index_read_spy(monkeypatch, repository)
     assert repository.effect_run(terminal["run_id"]) == terminal
     rows, errors = repository.history()
@@ -755,7 +754,7 @@ def test_opt7_history_readers_share_cache_without_exposing_rows(tmp_path, monkey
     assert pending == [terminal]
     pending[0]["owner"]["id"] = "caller"
     assert repository.effect_run(terminal["run_id"]) == terminal
-    assert effect_reads == repo_reads == []
+    assert effect_reads == []
     assert indexed == [
         ({'run_id': terminal['run_id']}, 1), ({'job_id': '', 'limit': 50}, 1),
         ({'run_id': terminal['run_id']}, 1), ({'run_id': terminal['run_id']}, 1),

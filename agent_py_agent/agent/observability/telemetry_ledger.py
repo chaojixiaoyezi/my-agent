@@ -39,6 +39,7 @@ from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_PAGE_ROWS,
     _OWNER_INDEX_MAX_ROW_BYTES,
     OwnerReadIndex,
+    _stamp,
     note_owner_append,
     require_complete,
 )
@@ -105,7 +106,7 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
         return
     try:
         info = os.fstat(descriptor)
-        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        stamp = _stamp(info)
         if not info.st_size or stamp == known_stamp:
             return
         last = os.pread(descriptor, 1, info.st_size - 1)
@@ -135,8 +136,7 @@ def _seal_tool_jsonl_tail_unlocked(home, known_stamp=None):
         writer = open_private_lock_beneath(home, parts)
         try:
             current = os.fstat(writer)
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (
-                    info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+            if _stamp(current) != stamp:
                 raise OSError('tool telemetry source changed during tail sealing; no truncation performed')
             if completed:
                 os.lseek(writer, 0, os.SEEK_END)
@@ -286,7 +286,7 @@ def _append_stamp(home, *, include_bytes=False, before_size=0):
         info = os.fstat(descriptor)
         if info.st_nlink != 1:
             return (None, None) if include_bytes else None
-        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        stamp = _stamp(info)
         if not include_bytes:
             return stamp
         if not 0 <= before_size <= info.st_size:
@@ -325,7 +325,7 @@ def _append_stamp(home, *, include_bytes=False, before_size=0):
                 return stamp, None
             raw = (head, mid_start, mid, tail_start, tail)
         verify = os.fstat(descriptor)
-        verify_stamp = (verify.st_dev, verify.st_ino, verify.st_size, verify.st_mtime_ns, verify.st_ctime_ns)
+        verify_stamp = _stamp(verify)
         if verify_stamp != stamp or verify.st_nlink != 1:
             return stamp, None
         return stamp, raw
@@ -551,11 +551,15 @@ def _matches(row, filters):
     return True
 
 
+def _validate_offset_page(limit, cursor):
+    if type(limit) is not int or type(cursor) is not int or min(limit, cursor) < 0:
+        raise ValueError("invalid pagination")
+
+
 # LLM: cursor 是过滤后的零基偏移，查询保持追加顺序；非法分页值显式拒绝。
 # 函数用途: 从迭代器读取一个有界结果页。
 def _page(rows, limit, cursor):
-    if type(limit) is not int or type(cursor) is not int or min(limit, cursor) < 0:
-        raise ValueError("invalid pagination")
+    _validate_offset_page(limit, cursor)
     return list(islice(rows, cursor, cursor + limit))
 
 
@@ -766,8 +770,7 @@ class ToolTelemetryLedger:
     # LLM: 原cursor为过滤后偏移，大页拆成同一固定view的SQL页，未知不转成成功空值。
     # 函数用途: 保持旧list返回合同及明确分页校验。
     def query_tool_calls(self, *, limit=100, cursor=0, **filters):
-        if type(limit) is not int or type(cursor) is not int or min(limit, cursor) < 0:
-            raise ValueError('invalid pagination')
+        _validate_offset_page(limit, cursor)
         rows, view, remaining, after = [], None, limit, None
         while True:
             page = require_complete(self.query_tool_calls_page(

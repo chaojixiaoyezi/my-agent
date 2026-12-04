@@ -645,6 +645,11 @@ def load_runtime_archive_view(owner_root: Path) -> RuntimeArchivePolicyView | No
     owner_root = Path(owner_root)
     manifest_rel = "/".join(_MANIFEST_PARTS)
     generation = runtime_archive_generation(owner_root)
+    manifest_identity = None
+
+    def empty_view(err: dict | None = None) -> RuntimeArchivePolicyView:
+        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, err)
+
     try:
         descriptor = open_readonly_file_beneath(owner_root, _MANIFEST_PARTS)
     except FileNotFoundError:
@@ -652,34 +657,35 @@ def load_runtime_archive_view(owner_root: Path) -> RuntimeArchivePolicyView | No
     except (NoFollowPathError, OSError) as exc:
         err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_unreadable",
                              f"{type(exc).__name__}: {exc}")
-        return RuntimeArchivePolicyView(owner_root, generation, None, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     try:
         with os.fdopen(descriptor, "rb") as handle:
             info = os.fstat(handle.fileno())
             manifest_identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
             raw = handle.read()
     except OSError as exc:
+        manifest_identity = None
         err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_unreadable",
                              f"{type(exc).__name__}: {exc}")
-        return RuntimeArchivePolicyView(owner_root, generation, None, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     try:
         manifest = json.loads(raw)
     except ValueError as exc:
         err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_malformed",
                              f"manifest JSON invalid: {exc}")
-        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     if (not isinstance(manifest, dict) or manifest.get("schema") != _MANIFEST_SCHEMA
             or not isinstance(manifest.get("domains"), dict)):
         err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_schema_invalid",
                              "manifest schema or domains object is invalid")
-        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     domain = manifest["domains"].get("runtime")
     if domain is None:
-        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, None)
+        return empty_view()
     if not isinstance(domain, dict):
         err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_domain_invalid",
                              "domains.runtime is not a JSON object")
-        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     highwater = domain.get("source_highwater")
     unsealed = [] if domain.get("domain_state") is None else _pending_rowids(domain["domain_state"])
     domain_gen = domain.get("source_generation")
@@ -692,7 +698,7 @@ def load_runtime_archive_view(owner_root: Path) -> RuntimeArchivePolicyView | No
         elif domain.get("domain_state") is not None and unsealed is None:
             err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "domain_state_invalid",
                                  "domains.runtime.domain_state is invalid")
-        return RuntimeArchivePolicyView(owner_root, generation, manifest_identity, 0, frozenset(), (), (), 0, err)
+        return empty_view(err)
     raw_segments = domain.get("sealed_segments")
     segments: list[dict] = []
     if isinstance(raw_segments, list):
@@ -1220,21 +1226,15 @@ def _confirm_manifest_and_generation(owner_root: Path, view: RuntimeArchivePolic
         err = _archive_error("STORAGE_MIGRATION_SEGMENT_INVALID", manifest_rel, "generation_changed",
                              "runtime.db generation changed before commit")
         result = (False, err)
-        precommit_state["manifest"] = result
-        return result
-    try:
-        current_id = _manifest_lstat(owner_root)
-    except OSError as exc:
-        err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_unreadable",
-                             f"manifest changed or unreadable before commit: {exc}")
-        result = (False, err)
-        precommit_state["manifest"] = result
-        return result
-    if current_id != view.manifest_identity:
-        result = (False, None)
-        precommit_state["manifest"] = result
-        return result
-    result = (True, None)
+    else:
+        try:
+            current_id = _manifest_lstat(owner_root)
+        except OSError as exc:
+            err = _archive_error("STORAGE_MIGRATION_MANIFEST_UNREADABLE", manifest_rel, "manifest_unreadable",
+                                 f"manifest changed or unreadable before commit: {exc}")
+            result = (False, err)
+        else:
+            result = (current_id == view.manifest_identity, None)
     precommit_state["manifest"] = result
     return result
 
@@ -1246,30 +1246,23 @@ def _confirm_segment_identity(owner_root: Path, relative_path: str, expected_ide
     if relative_path in checked:
         return checked[relative_path]
     target = Path(owner_root).resolve() / relative_path
+    err = None
     try:
         info = os.lstat(target)
     except FileNotFoundError as exc:
         err = _archive_error("STORAGE_MIGRATION_SEGMENT_MISSING", relative_path, "segment_missing_before_commit",
                              f"archive segment {relative_path} disappeared before commit: {exc}",
                              first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,))
-        res = (False, err)
-        checked[relative_path] = res
-        return res
     except OSError as exc:
         err = _archive_error("STORAGE_MIGRATION_SEGMENT_INVALID", relative_path, "segment_unreadable_before_commit",
                              f"archive segment {relative_path} unreadable before commit: {exc}",
                              first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,))
-        res = (False, err)
-        checked[relative_path] = res
-        return res
-    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != expected_identity:
-        err = _archive_error("STORAGE_MIGRATION_SEGMENT_MISMATCH", relative_path, "segment_changed_before_commit",
-                             f"archive segment {relative_path} changed or truncated before commit",
-                             first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,))
-        res = (False, err)
-        checked[relative_path] = res
-        return res
-    res = (True, None)
+    else:
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != expected_identity:
+            err = _archive_error("STORAGE_MIGRATION_SEGMENT_MISMATCH", relative_path, "segment_changed_before_commit",
+                                 f"archive segment {relative_path} changed or truncated before commit",
+                                 first_offset=rowid, end_offset=rowid, operation_ids=(operation_id,))
+    res = (err is None, err)
     checked[relative_path] = res
     return res
 

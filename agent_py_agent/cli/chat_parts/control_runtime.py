@@ -899,12 +899,6 @@ def _recover_command_text(command: ConversationControlCommand) -> str:
 #   /dir 目录、/fork 截止消息与标题、/restart 原因同样要带上，否则 Gateway 只收到裸命令。
 # 函数用途: 还原服务端控制协议，保留/new标题、/compact status与threshold前缀、用户管理和候选原参数，仅用于活请求运输。
 def _command_text(command: ConversationControlCommand) -> str:
-    if command.kind == 'route':
-        return f'/route {command.value}'.rstrip()
-    if command.kind == "new":
-        return f"/new {command.value}".rstrip()
-    if command.kind == "users":
-        return f"/users {command.value}".rstrip()
     if command.kind == "plugins":
         return command.value
     if command.kind == "stop" and command.operation == "interrupt":
@@ -938,8 +932,6 @@ def _command_text(command: ConversationControlCommand) -> str:
         if command.name:
             return f"/goal {command.name} {operation}"
         return f"/goal {operation}"
-    if command.kind == "verbose":
-        return f"/verbose {command.value}".rstrip()
     if command.kind == "recover":
         return _recover_command_text(command)
     if command.kind == "endtask":
@@ -954,15 +946,13 @@ def _command_text(command: ConversationControlCommand) -> str:
         # vector 必须原样带上子命令，否则 Gateway 会把 /model <编号> 当成选对话模型。
         prefix = {"set_default": "/model default", "vector": "/model vector"}.get(command.operation, "/model")
         return f"{prefix} {command.value}".rstrip()
-    if command.kind == "skills":
-        # value 是解析器规范化后的完整参数，Gateway 端按同一解析器重新解析。
-        return f"/skills {command.value}".rstrip()
-    if command.kind in {"agents", "memory", "schedule", "group", "sessions", "help", "delegate"}:
-        # /delegate 已退役、本地即给迁移提示，仍原样带回参数，保证解析→传输文本→解析往返一致。
+    # 这些命令的 value 已由解析器规范化，包含完整参数（包括设置值内的空格）；
+    # 已退役的 /delegate 也原样保留参数，便于原解析器往返识别并给出迁移提示。
+    if command.kind in {
+        "route", "new", "users", "verbose", "skills", "settings", "restart",
+        "agents", "memory", "schedule", "group", "sessions", "help", "delegate",
+    }:
         return f"/{command.kind} {command.value}".rstrip()
-    if command.kind == "settings":
-        # set 的值保留原样（可含空格与中文），Gateway 端按同一解析器重新解析。
-        return f"/settings {command.value}".rstrip()
     if command.kind == "dir":
         # 目录与分叉截止点、标题都按 shlex 引用还原，Gateway 端同一解析器按 shlex 重新切分。
         return f"/dir {shlex.quote(command.value)}" if command.value else "/dir"
@@ -972,8 +962,6 @@ def _command_text(command: ConversationControlCommand) -> str:
             cutoff = f" --at {command.fork_at}"
         title = f" --title {shlex.quote(command.name)}" if command.name else ""
         return f"/fork{cutoff}{title}"
-    if command.kind == "restart":
-        return f"/restart {command.value}".rstrip()
     if command.kind == "unsupported":
         return f"/{command.operation or 'unsupported'}"
     return f"/{command.kind}"

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
@@ -238,67 +239,46 @@ def _run_acquired_claim(
     claim_scope_id: str,
     eligibility: object,
 ) -> BackgroundMainAgentReport | None:
-        if not _attempt_started(dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=str(claim.get("claim_id") or "")):
+    if not _attempt_started(dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=str(claim.get("claim_id") or "")):
+        return None
+    finish_nonexecuted = partial(_finish_nonexecuted_claim, dependencies, kwargs, claim_scope_id=claim_scope_id)
+    if is_interrupted():
+        finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="turn_interrupted")
+        return None
+    if dependencies.terminal_task(kwargs):
+        finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="terminal_task_link")
+        dependencies.retire_source(kwargs)
+        return None
+    recovery_block = dependencies.recovery_block(str(kwargs.get("task_id") or "").strip())
+    if recovery_block is not None:
+        finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="authority_recovery_required",
+                           recovery_block=recovery_block)
+        return None
+    source_admission = dependencies.source_admission(kwargs.get("wake_signal"))
+    if source_admission:
+        finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission=source_admission)
+        _retire_finished_source(dependencies, kwargs, source_admission)
+        return None
+    if (eligibility and eligibility.get("run_status") == "failed"
+            and dependencies.failed_root_admission is not None):
+        try:
+            allowed = dependencies.failed_root_admission(kwargs, eligibility)
+        except Exception as exc:
+            finish_nonexecuted(claim_id=claim["claim_id"], admission="authority_state_unreadable",
+                               recovery_block={"error_type": type(exc).__name__})
             return None
-        if is_interrupted():
-            _finish_nonexecuted_claim(
-                dependencies, kwargs, claim_scope_id=claim_scope_id,
-                claim_id=str(claim.get("claim_id") or ""), admission="turn_interrupted",
-            )
+        if allowed is not True:
+            finish_nonexecuted(claim_id=claim["claim_id"],
+                               admission="terminal_foreground_request" if allowed is False else "authority_state_unconfirmed")
+            if allowed is False:
+                dependencies.retire_source(kwargs)
             return None
-        if dependencies.terminal_task(kwargs):
-            _finish_nonexecuted_claim(
-                dependencies,
-                kwargs,
-                claim_scope_id=claim_scope_id,
-                claim_id=str(claim.get("claim_id") or ""),
-                admission="terminal_task_link",
-            )
-            dependencies.retire_source(kwargs)
-            return None
-        recovery_block = dependencies.recovery_block(str(kwargs.get("task_id") or "").strip())
-        if recovery_block is not None:
-            _finish_nonexecuted_claim(
-                dependencies,
-                kwargs,
-                claim_scope_id=claim_scope_id,
-                claim_id=str(claim.get("claim_id") or ""),
-                admission="authority_recovery_required",
-                recovery_block=recovery_block,
-            )
-            return None
-        source_admission = dependencies.source_admission(kwargs.get("wake_signal"))
-        if source_admission:
-            _finish_nonexecuted_claim(
-                dependencies, kwargs, claim_scope_id=claim_scope_id,
-                claim_id=str(claim.get("claim_id") or ""), admission=source_admission,
-            )
-            _retire_finished_source(dependencies, kwargs, source_admission)
-            return None
-        if (eligibility and eligibility.get("run_status") == "failed"
-                and dependencies.failed_root_admission is not None):
-            try:
-                allowed = dependencies.failed_root_admission(kwargs, eligibility)
-            except Exception as exc:
-                _finish_nonexecuted_claim(
-                    dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=claim["claim_id"],
-                    admission="authority_state_unreadable", recovery_block={"error_type": type(exc).__name__},
-                )
-                return None
-            if allowed is not True:
-                _finish_nonexecuted_claim(
-                    dependencies, kwargs, claim_scope_id=claim_scope_id, claim_id=claim["claim_id"],
-                    admission="terminal_foreground_request" if allowed is False else "authority_state_unconfirmed",
-                )
-                if allowed is False:
-                    dependencies.retire_source(kwargs)
-                return None
-        return run_with_heartbeat(
-            dependencies,
-            str(claim.get("claim_id") or ""),
-            kwargs,
-            claim_scope_id=claim_scope_id,
-        )
+    return run_with_heartbeat(
+        dependencies,
+        str(claim.get("claim_id") or ""),
+        kwargs,
+        claim_scope_id=claim_scope_id,
+    )
 
 
 def _clock_from_scheduler_tick(tick: float) -> Callable[[], float]:

@@ -2234,102 +2234,58 @@ def _fts_start(store, expected):
     store._fts_needs_rebuild = True
 
 
-# LLM: 只查询本批rowid集合；完整列、值和SQLite类型均参与CAS。
-# 函数用途: 读取一批原记录或manifest的原始快照。
-def _fts_rows_for_ids(conn, identifiers, *, manifest=False):
-    select = 'SELECT * FROM maintenance_fts_docs' if manifest else 'SELECT rowid AS __fts_rowid__,* FROM records'
-    key = 'rid' if manifest else 'rowid'
-    if identifiers:
-        cursor = conn.execute(select + f' WHERE {key} IN (' + ','.join('?' for _ in identifiers)
-                              + f') ORDER BY {key}', tuple(identifiers))
-    else:
-        cursor = conn.execute(select + ' WHERE 0')
-    columns = tuple(column[0] for column in cursor.description)
-    return columns, tuple(tuple(row) for row in cursor)
+# 完整列、值和 SQLite 类型均参与 CAS，空批也需要返回列名。
+def _fts_rows(conn, select, parameters=()):
+    cursor = conn.execute(select, parameters)
+    return tuple(column[0] for column in cursor.description), tuple(tuple(row) for row in cursor)
 
 
-# LLM: 初始cursor使用NULL，负rowid及0均合法；不从头OFFSET扫描。
-# 函数用途: 取得固定上界内的一个基线窗口和末尾事实。
-def _fts_copy_window(conn, job, limit):
-    if job['upper'] is None:
-        columns, rows = _fts_rows_for_ids(conn, ())
-        return columns, rows, True
-    where, parameters = 'rowid<=?', [job['upper']]
-    if job['cursor'] is not None:
-        where += ' AND rowid>?'
-        parameters.append(job['cursor'])
-    cursor = conn.execute('SELECT rowid AS __fts_rowid__,* FROM records WHERE ' + where
-                          + ' ORDER BY rowid LIMIT ?', (*parameters, limit))
-    columns = tuple(column[0] for column in cursor.description)
-    rows = tuple(tuple(row) for row in cursor)
-    if not rows:
-        return columns, rows, True
-    more = conn.execute('SELECT 1 FROM records WHERE rowid>? AND rowid<=? LIMIT 1',
-                        (rows[-1][0], job['upper'])).fetchone()
-    return columns, rows, more is None
+def _fts_rows_for_ids(conn, select, key, identifiers):
+    if not identifiers:
+        return _fts_rows(conn, select + ' WHERE 0')
+    placeholders = ','.join('?' for _ in identifiers)
+    return _fts_rows(conn, f'{select} WHERE {key} IN ({placeholders}) ORDER BY {key}', tuple(identifiers))
 
 
-# LLM: manifest同样按rid递增分批，不把全表放到Root或内存。
-# 函数用途: 取得待复核正文代次的有界窗口。
-def _fts_manifest_window(conn, job, limit, *, upper=...):
-    clauses, parameters = [], []
-    if job['verify_cursor'] is not None:
-        clauses.append('rid>?')
-        parameters.append(job['verify_cursor'])
+# 初始 cursor 使用 NULL，负 rowid 和 0 均合法。省略上界与记录到 NULL 上界有不同的窗口语义。
+def _fts_window(conn, select, probe, key, after, upper, limit):
+    bounds, parameters = [], []
+    if after is not None:
+        bounds.append(f'{key}>?')
+        parameters.append(after)
     if upper is not ...:
-        clauses.append('rid<=?')
+        bounds.append(f'{key}<=?')
         parameters.append(upper)
-    where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
-    cursor = conn.execute('SELECT * FROM maintenance_fts_docs' + where
-                          + ' ORDER BY rid LIMIT ?', (*parameters, limit))
-    columns = tuple(column[0] for column in cursor.description)
-    rows = tuple(tuple(row) for row in cursor)
+    where = ' WHERE ' + ' AND '.join(bounds) if bounds else ''
+    columns, rows = _fts_rows(conn, f'{select}{where} ORDER BY {key} LIMIT ?', (*parameters, limit))
     if not rows:
         return columns, rows, True
-    tail, bounds = ' WHERE rid>?', (rows[-1][0],)
+    tail, parameters = f' WHERE {key}>?', (rows[-1][0],)
     if upper is not ...:
-        tail += ' AND rid<=?'
-        bounds += (upper,)
-    more = conn.execute('SELECT 1 FROM maintenance_fts_docs' + tail + ' LIMIT 1', bounds).fetchone()
+        tail += f' AND {key}<=?'
+        parameters += (upper,)
+    more = conn.execute(probe + tail + ' LIMIT 1', parameters).fetchone()
     return columns, rows, more is None
 
 
-# LLM: 映射取真实旧active rowid，不将新manifest rid误作旧FTS身份；只读本批有限行。
-# 函数用途: 读取映射构建、回收或事务内精确CAS的窗口。
+_FTS_RECORD_ROWS = 'SELECT rowid AS __fts_rowid__,* FROM records'
+_FTS_MANIFEST_ROWS = 'SELECT * FROM maintenance_fts_docs'
+
+
+def _fts_document_rows(conn, identifiers, *, manifest=False):
+    select, key = (_FTS_MANIFEST_ROWS, 'rid') if manifest else (_FTS_RECORD_ROWS, 'rowid')
+    return _fts_rows_for_ids(conn, select, key, identifiers)
+
+
+# 映射使用真实旧 active rowid，回收表与文档 manifest 采用各自独立的键。
 def _fts_map_rows(conn, *, identifiers=None, after=None, limit=None, cleanup=False, upper=...):
     if cleanup:
         select, key = 'SELECT * FROM maintenance_fts_retired_map', 'fts_rid'
     else:
         select, key = 'SELECT rowid AS fts_rid,id AS record_id FROM records_fts', 'rowid'
-    parameters = []
     if identifiers is not None:
-        where = f' WHERE {key} IN (' + ','.join('?' for _ in identifiers) + ')' if identifiers else ' WHERE 0'
-        parameters.extend(identifiers)
-    elif after is not None:
-        where = f' WHERE {key}>?'
-        parameters.append(after)
-    else:
-        where = ''
-    if upper is not ...:
-        where += (' AND' if where else ' WHERE') + f' {key}<=?'
-        parameters.append(upper)
-    sql = select + where + f' ORDER BY {key}'
-    if limit is not None:
-        sql += ' LIMIT ?'
-        parameters.append(limit)
-    cursor = conn.execute(sql, tuple(parameters))
-    columns, rows = tuple(column[0] for column in cursor.description), tuple(tuple(row) for row in cursor)
-    if identifiers is not None:
-        return columns, rows
-    if not rows:
-        return columns, rows, True
-    tail = select + f' WHERE {key}>?'
-    bounds = (rows[-1][0],)
-    if upper is not ...:
-        tail += f' AND {key}<=?'
-        bounds += (upper,)
-    more = conn.execute(tail + ' LIMIT 1', bounds).fetchone()
-    return columns, rows, more is None
+        return _fts_rows_for_ids(conn, select, key, identifiers)
+    return _fts_window(conn, select, select, key, after, upper, limit)
 
 
 def _fts_witness_upper(conn, name):
@@ -2379,7 +2335,9 @@ def _fts_prepare(store):
         if mode == 'copy':
             bounds = job if job is not None else {'cursor': None,
                 'upper': conn.execute('SELECT MAX(rowid) FROM records').fetchone()[0]}
-            columns, candidates, finished = _fts_copy_window(conn, bounds, max_rows)
+            columns, candidates, finished = _fts_window(
+                conn, _FTS_RECORD_ROWS, 'SELECT 1 FROM records', 'rowid',
+                bounds['cursor'], bounds['upper'], max_rows)
         elif mode != 'delta':
             unchanged = (job['verified_epoch'] == job['epoch']
                          and tuple(json.loads(job['directory'])) == directory)
@@ -2394,8 +2352,9 @@ def _fts_prepare(store):
                         limit=max_rows, cleanup=mode == 'map_gc',
                         upper=_fts_witness_upper(conn, _FTS_WITNESS_MAP_UPPER) if mode == 'map' else ...)
                 else:
-                    columns, candidates, finished = _fts_manifest_window(
-                        conn, job, max_rows, upper=_fts_witness_upper(conn, _FTS_WITNESS_VERIFY_UPPER))
+                    columns, candidates, finished = _fts_window(
+                        conn, _FTS_MANIFEST_ROWS, 'SELECT 1 FROM maintenance_fts_docs', 'rid',
+                        job['verify_cursor'], _fts_witness_upper(conn, _FTS_WITNESS_VERIFY_UPPER), max_rows)
                 # 代次只随已提交维护片前进；交替核验/映射和增量，发表前优先消尽尾部。
                 if tracked and (job['generation'] % 2 == 0 or mode == 'map' and finished):
                     tokens = _fts_delta_window(conn, job, max_rows)
@@ -2409,7 +2368,7 @@ def _fts_prepare(store):
         if mode in {'delta', 'delta_live'}:
             if mode == 'delta':
                 tokens = _fts_delta_window(conn, job, max_rows)
-            columns, candidates = _fts_rows_for_ids(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
+            columns, candidates = _fts_document_rows(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
             finished = not tokens
     if _rebuild_db_identity(store.db_path) != identity:
         raise BlockingIOError('local_store_rebuild_database_changed')
@@ -2553,7 +2512,7 @@ def _fts_validate(store, conn, snapshot):
         if snapshot.mode in {'map_gc', 'map'}:
             columns, rows = _fts_map_rows(conn, identifiers=snapshot.selected, cleanup=snapshot.mode == 'map_gc')
         else:
-            columns, rows = _fts_rows_for_ids(conn, snapshot.selected, manifest=snapshot.mode == 'verify')
+            columns, rows = _fts_document_rows(conn, snapshot.selected, manifest=snapshot.mode == 'verify')
         if columns != snapshot.columns or not _typed_rebuild_rows_equal(rows, snapshot.rows):
             raise BlockingIOError('local_store_rebuild_snapshot_changed')
     if snapshot.mode in {'delta', 'delta_live'}:

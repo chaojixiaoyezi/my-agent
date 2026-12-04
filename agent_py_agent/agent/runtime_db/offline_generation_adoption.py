@@ -13,8 +13,8 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -685,6 +685,15 @@ def _owner_record(
     }
 
 
+@contextmanager
+def _offline_target_guard(db_path: Path) -> Iterator[None]:
+    with runtime_db_generation_guard(db_path, exclusive=True, create_intent=False):
+        with sqlite_probe.sqlite_connections_locked_out(db_path):
+            pass
+        _probe_wal_shm_unlocked(db_path)
+        yield
+
+
 def _inspect_target(target: RuntimeDbAdoptionTarget) -> tuple[dict[str, Any], bool]:
     """只读预检单个目标，不修改任何数据库内容；返回 (owner_record, needs_adoption)。"""
     try:
@@ -700,12 +709,7 @@ def _inspect_target(target: RuntimeDbAdoptionTarget) -> tuple[dict[str, Any], bo
                 False,
             )
         db_path = target.db_path
-        with ExitStack() as stack:
-            stack.enter_context(runtime_db_generation_guard(db_path, exclusive=True, create_intent=False))
-            with sqlite_probe.sqlite_connections_locked_out(db_path):
-                pass
-            _probe_wal_shm_unlocked(db_path)
-
+        with _offline_target_guard(db_path):
             wal_without_shm = (
                 _lstat_optional(f"{db_path}-wal") is not None
                 and _lstat_optional(f"{db_path}-shm") is None
@@ -835,12 +839,7 @@ def _adopt_target(target: RuntimeDbAdoptionTarget) -> dict[str, Any]:
             effect_outcome="not_started",
         )
     db_path = target.db_path
-    with ExitStack() as stack:
-        stack.enter_context(runtime_db_generation_guard(db_path, exclusive=True, create_intent=False))
-        with sqlite_probe.sqlite_connections_locked_out(db_path):
-            pass
-        _probe_wal_shm_unlocked(db_path)
-
+    with _offline_target_guard(db_path):
         with closing(
             open_budgeted_sqlite(
                 db_path,
@@ -1435,6 +1434,46 @@ def adopt_offline_runtime_db_generations(
     )
     installer_managed = candidate_release is not None or current_link_path is not None
 
+    def build_receipt(
+        *,
+        phase: str,
+        state: str,
+        effect_outcome: str,
+        error_code: str,
+        next_action: str,
+        owners: list[dict[str, Any]],
+        data_adoption_state: str,
+        activation: Mapping[str, Any],
+        completed_at: float | None = None,
+    ) -> dict[str, Any]:
+        return _build_receipt(
+            phase=phase,
+            state=state,
+            release_version=release_version,
+            home_root=primary_root,
+            effect_outcome=effect_outcome,
+            error_code=error_code,
+            next_action=next_action,
+            owners=owners,
+            started_at=started_at,
+            completed_at=completed_at,
+            previous_release=effective_previous,
+            candidate_release=effective_candidate,
+            compatible_releases=compatible_releases,
+            data_adoption_state=data_adoption_state,
+            activation=activation,
+        )
+
+    def prewrite_failure_state() -> tuple[bool, str, str]:
+        half_adopted = prior_partial or prior_activation_pending
+        if prior_partial:
+            return half_adopted, "partial", "partial"
+        if prior_activation_pending or prior_committed:
+            if prior_committed:
+                return half_adopted, "committed", "completed"
+            return half_adopted, "partial", "partial"
+        return half_adopted, "not_started", "refused"
+
     # 阶段 0：完整枚举全部基础与各类 owner 运行库。
     try:
         targets = _discover_targets_for_roots(roots, primary_identity=primary_identity)
@@ -1444,16 +1483,7 @@ def adopt_offline_runtime_db_generations(
             f"owner 枚举失败（{type(exc).__name__}），已阻止升级。",
             reason="enumeration_error",
         )
-        half_adopted = prior_partial or prior_activation_pending
-        if prior_partial:
-            effect = "partial"
-            data_state = "partial"
-        elif prior_activation_pending or prior_committed:
-            effect = "committed" if prior_committed else "partial"
-            data_state = "completed" if prior_committed and not prior_partial else "partial"
-        else:
-            effect = "not_started"
-            data_state = "refused"
+        half_adopted, effect, data_state = prewrite_failure_state()
         activation = _build_activation_payload(
             state="pending" if half_adopted else "not_required",
             required=half_adopted,
@@ -1463,19 +1493,13 @@ def adopt_offline_runtime_db_generations(
             recovery_action="retry_install_after_fixing_discovery_or_run_offline_rollback" if half_adopted else "",
             last_error=f"{failure.error_code}: {failure.next_action}",
         )
-        receipt = _build_receipt(
+        receipt = build_receipt(
             phase="partial" if half_adopted else "refused",
             state="partial" if half_adopted else "refused",
-            release_version=release_version,
-            home_root=primary_root,
             effect_outcome=effect,
             error_code=failure.error_code,
             next_action=failure.next_action,
             owners=[],
-            started_at=started_at,
-            previous_release=effective_previous,
-            candidate_release=effective_candidate,
-            compatible_releases=compatible_releases,
             data_adoption_state=data_state,
             activation=activation,
         )
@@ -1496,16 +1520,7 @@ def adopt_offline_runtime_db_generations(
     refused_rows = [row for row in records if row.get("status") == "refused"]
     if refused_rows:
         first = refused_rows[0]
-        half_adopted = prior_partial or prior_activation_pending
-        if prior_partial:
-            effect = "partial"
-            data_state = "partial"
-        elif prior_activation_pending or prior_committed:
-            effect = "committed" if prior_committed else "partial"
-            data_state = "completed" if prior_committed and not prior_partial else "partial"
-        else:
-            effect = "not_started"
-            data_state = "refused"
+        half_adopted, effect, data_state = prewrite_failure_state()
         activation = _build_activation_payload(
             state="pending" if half_adopted else "not_required",
             required=half_adopted,
@@ -1515,19 +1530,13 @@ def adopt_offline_runtime_db_generations(
             recovery_action="retry_install_or_run_offline_rollback" if half_adopted else "",
             last_error=f"{first.get('error_code')}: {first.get('next_action')}",
         )
-        receipt = _build_receipt(
+        receipt = build_receipt(
             phase="partial" if half_adopted else "refused",
             state="partial" if half_adopted else "refused",
-            release_version=release_version,
-            home_root=primary_root,
             effect_outcome=effect,
             error_code=str(first.get("error_code") or "STORE_UNAVAILABLE"),
             next_action=str(first.get("next_action") or ""),
             owners=records,
-            started_at=started_at,
-            previous_release=effective_previous,
-            candidate_release=effective_candidate,
-            compatible_releases=compatible_releases,
             data_adoption_state=data_state,
             activation=activation,
         )
@@ -1553,38 +1562,26 @@ def adopt_offline_runtime_db_generations(
                     candidate_release=effective_candidate,
                     recovery_action="publish_compatible_current_or_run_offline_rollback",
                 )
-                receipt = _build_receipt(
+                receipt = build_receipt(
                     phase="awaiting_activation",
                     state="awaiting_activation",
-                    release_version=release_version,
-                    home_root=primary_root,
                     effect_outcome=effect,
                     error_code="",
                     next_action="运行库代际接管已提交，等待发布并验证兼容新版本后激活。",
                     owners=records,
-                    started_at=started_at,
-                    previous_release=effective_previous,
-                    candidate_release=effective_candidate,
-                    compatible_releases=compatible_releases,
                     data_adoption_state="completed",
                     activation=activation,
                 )
                 _persist_receipt(state_path, receipt)
                 return receipt
-            receipt = _build_receipt(
+            receipt = build_receipt(
                 phase="completed",
                 state="completed",
-                release_version=release_version,
-                home_root=primary_root,
                 effect_outcome=effect,
                 error_code="",
                 next_action="",
                 owners=records,
-                started_at=started_at,
                 completed_at=time.time(),
-                previous_release=effective_previous,
-                candidate_release=effective_candidate,
-                compatible_releases=compatible_releases,
                 data_adoption_state="completed",
                 activation=_build_activation_payload(
                     state="completed",
@@ -1601,20 +1598,14 @@ def adopt_offline_runtime_db_generations(
         if ctx["reconciled_current"] is not None:
             compatible_releases = _merge_compatible_releases(compatible_releases, ctx["reconciled_current"])
         prev_compatible = _is_release_compatible(effective_previous, compatible_releases)
-        receipt = _build_receipt(
+        receipt = build_receipt(
             phase="completed",
             state="completed",
-            release_version=release_version,
-            home_root=primary_root,
             effect_outcome="not_started",
             error_code="",
             next_action="",
             owners=records,
-            started_at=started_at,
             completed_at=time.time(),
-            previous_release=effective_previous,
-            candidate_release=effective_candidate,
-            compatible_releases=compatible_releases,
             data_adoption_state="completed",
             activation=_build_activation_payload(
                 state="not_required",
@@ -1640,23 +1631,21 @@ def adopt_offline_runtime_db_generations(
         candidate_release=effective_candidate,
         recovery_action="complete_adoption_and_publish_compatible_current",
     )
-    in_progress_receipt = _build_receipt(
-        phase="in_progress",
-        state="partial",
-        release_version=release_version,
-        home_root=primary_root,
-        effect_outcome="partial" if (prior_partial or prior_committed or prior_activation_pending) else "not_started",
-        error_code="",
-        next_action="正在逐 owner 执行 runtime.db 代际接管。",
-        owners=records,
-        started_at=started_at,
-        previous_release=effective_previous,
-        candidate_release=effective_candidate,
-        compatible_releases=compatible_releases,
-        data_adoption_state="in_progress",
-        activation=pre_mutation_activation,
-    )
-    _persist_receipt(state_path, in_progress_receipt)
+
+    def persist_progress(has_committed_data: bool) -> None:
+        progress = build_receipt(
+            phase="in_progress",
+            state="partial",
+            effect_outcome="partial" if has_committed_data else "not_started",
+            error_code="",
+            next_action="正在逐 owner 执行 runtime.db 代际接管。",
+            owners=records,
+            data_adoption_state="in_progress",
+            activation=pre_mutation_activation,
+        )
+        _persist_receipt(state_path, progress)
+
+    persist_progress(prior_partial or prior_committed or prior_activation_pending)
 
     for idx in pending_indices:
         target = targets[idx]
@@ -1668,23 +1657,7 @@ def adopt_offline_runtime_db_generations(
             if updated.get("status") == "adopted":
                 adopted_this_run = True
             has_committed_data = adopted_this_run or prior_partial or prior_committed or prior_activation_pending
-            progress = _build_receipt(
-                phase="in_progress",
-                state="partial",
-                release_version=release_version,
-                home_root=primary_root,
-                effect_outcome="partial" if has_committed_data else "not_started",
-                error_code="",
-                next_action="正在逐 owner 执行 runtime.db 代际接管。",
-                owners=records,
-                started_at=started_at,
-                previous_release=effective_previous,
-                candidate_release=effective_candidate,
-                compatible_releases=compatible_releases,
-                data_adoption_state="in_progress",
-                activation=pre_mutation_activation,
-            )
-            _persist_receipt(state_path, progress)
+            persist_progress(has_committed_data)
         except BaseException as exc:
             is_normal_exc = isinstance(exc, Exception)
             failure = _map_sqlite_or_os_error(exc, target) if is_normal_exc else _AdoptionFailure(
@@ -1713,19 +1686,13 @@ def adopt_offline_runtime_db_generations(
                 recovery_action="retry_install_or_run_offline_rollback" if half_adopted else "",
                 last_error=f"{failure.error_code}: {failure.next_action}",
             )
-            failed_receipt = _build_receipt(
+            failed_receipt = build_receipt(
                 phase="partial" if half_adopted else "refused",
                 state="partial" if half_adopted else "refused",
-                release_version=release_version,
-                home_root=primary_root,
                 effect_outcome="partial" if half_adopted else "not_started",
                 error_code=failure.error_code,
                 next_action=failure.next_action,
                 owners=records,
-                started_at=started_at,
-                previous_release=effective_previous,
-                candidate_release=effective_candidate,
-                compatible_releases=compatible_releases,
                 data_adoption_state="partial" if half_adopted else "refused",
                 activation=failed_activation,
             )
@@ -1751,19 +1718,13 @@ def adopt_offline_runtime_db_generations(
             candidate_release=effective_candidate,
             recovery_action="publish_compatible_current_or_run_offline_rollback",
         )
-        awaiting_receipt = _build_receipt(
+        awaiting_receipt = build_receipt(
             phase="awaiting_activation",
             state="awaiting_activation",
-            release_version=release_version,
-            home_root=primary_root,
             effect_outcome=final_effect,
             error_code="",
             next_action="运行库代际接管已提交，等待原子切换并验证 current 指向兼容新版本后激活。",
             owners=records,
-            started_at=started_at,
-            previous_release=effective_previous,
-            candidate_release=effective_candidate,
-            compatible_releases=compatible_releases,
             data_adoption_state="completed",
             activation=pending_activation,
         )
@@ -1779,20 +1740,14 @@ def adopt_offline_runtime_db_generations(
         recovery_action="",
         settled_at=time.time(),
     )
-    completed_receipt = _build_receipt(
+    completed_receipt = build_receipt(
         phase="completed",
         state="completed",
-        release_version=release_version,
-        home_root=primary_root,
         effect_outcome=final_effect,
         error_code="",
         next_action="",
         owners=records,
-        started_at=started_at,
         completed_at=time.time(),
-        previous_release=effective_previous,
-        candidate_release=effective_candidate,
-        compatible_releases=compatible_releases,
         data_adoption_state="completed",
         activation=settled_activation,
     )

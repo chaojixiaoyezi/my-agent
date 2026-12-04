@@ -45,6 +45,18 @@ OBSERVATION_ACTIONS = frozenset({
     'permissions.get', 'usage.get', 'events.list', 'operations.get',
 })
 
+# 各观察入口共用 attempt 投影，事件仍额外要求父运行属于同一 task run。
+_ATTEMPT_OBSERVATION_COLUMNS = (
+    'ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
+    't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,'
+    'aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
+)
+_ATTEMPT_OBSERVATION_JOINS = (
+    'FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
+    'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
+    'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id'
+)
+
 _observation_request_data = ContextVar('business_observation_request_data', default=None)
 
 # 状态页只核验既有引用；单个登记簿最多读取 256 KiB，超限保留引用并报告部分覆盖。
@@ -184,6 +196,22 @@ def _public_history_text(value, *, label):
     return head + suffix
 
 
+def _public_display_checkpoint(row):
+    from .background_transcript import public_workflow_step_display
+    from .display_checkpoint import display_checkpoint_event
+
+    event = display_checkpoint_event(row)
+    if not event or event['phase'] != 'completed':
+        return None, None
+    if event['kind'] == 'assistant_completed':
+        return event, None
+    if event['kind'] == 'system_message':
+        step = public_workflow_step_display(event['payload'].get('workflow_step'))
+        if step:
+            return event, step
+    return None, None
+
+
 def _message_execution_links(service, messages, thread, actor):
     """本页显式ID按原索引定位；关联是执行上下文，不推断单个工具的语义归属。"""
     from ..common.nofollow_fs import read_bytes_beneath
@@ -259,11 +287,8 @@ def _message_execution_links(service, messages, thread, actor):
         with runtime._runtime_connection() as conn:
             raw = conn.execute('SELECT NOT EXISTS (SELECT 1 FROM agent_attempts other '
                 'WHERE other.agent_run_id=ar.agent_run_id AND other.attempt_id!=aa.attempt_id) AS _single_attempt,'
-                'ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
-                't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,aa.attempt_id,aa.status,aa.started_at,aa.ended_at,'
-                'aa.metadata_json AS attempt_metadata FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
-                'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
-                'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id WHERE t.owner_id=? AND t.thread_id=? AND ('
+                + _ATTEMPT_OBSERVATION_COLUMNS + _ATTEMPT_OBSERVATION_JOINS
+                + ' WHERE t.owner_id=? AND t.thread_id=? AND ('
                 + ' OR '.join(clauses) + ') ORDER BY aa.rowid LIMIT 101', [service.owner_id, thread.thread_id, *values]).fetchall()
     except (OSError, sqlite3.Error, RuntimeDatabaseDeferred) as error:
         for link in output.values():
@@ -999,13 +1024,8 @@ class BusinessObservationService:
                 return True
             if params.get('include_display') is not True:
                 return False
-            from .background_transcript import public_workflow_step_display
-            from .display_checkpoint import display_checkpoint_event
-
-            event = display_checkpoint_event(row)
-            return bool(event and event['phase'] == 'completed' and (
-                event['kind'] == 'assistant_completed' or event['kind'] == 'system_message'
-                and public_workflow_step_display(event['payload'].get('workflow_step'))))
+            event, _ = _public_display_checkpoint(row)
+            return event is not None
 
         start, selected = end, []
         while start > 0 and len(selected) < params.get('limit', 50):
@@ -1021,12 +1041,6 @@ class BusinessObservationService:
             if child and row.metadata.get('agent_run_id') != child.run_id:
                 filtered = True
                 continue
-            if child and row.role not in {'user', 'assistant', 'host', 'display'}:
-                continue
-            if row.role not in {'user', 'assistant', 'tool', 'host', 'display'}:
-                continue
-            if row.role == 'display' and params.get('include_display') is not True:
-                continue
             task_id, context = row.metadata.get('task_id'), None
             task = _observation_task(self.store, task_id) if task_id else None
             if task and task.metadata.get('business_context'):
@@ -1038,24 +1052,18 @@ class BusinessObservationService:
             if not self._visible(message_facts, 'messages.list', params, actor):
                 continue
             if row.role == 'display':
-                if params.get('include_display') is True:
-                    from .background_transcript import public_workflow_step_display
-                    from .display_checkpoint import display_checkpoint_event
-
-                    event = display_checkpoint_event(row)
-                    step_display = (public_workflow_step_display(event['payload'].get('workflow_step'))
-                        if event and event['kind'] == 'system_message' and event['phase'] == 'completed' else None)
-                    if event and event['phase'] == 'completed' and (event['kind'] == 'assistant_completed' or step_display):
-                        payload = event['payload']
-                        text = _public_history_text(step_display['text'] if step_display else payload.get('text'),
-                                                    label='公开过程块')
-                        public = {**step_display, 'text': text} if step_display else {'text': text}
-                        canonical = payload.get('canonical_message_id')
-                        if not step_display and isinstance(canonical, str) and 0 < len(canonical.encode('utf-8')) <= 128:
-                            public['canonical_message_id'] = canonical
-                        display_events.append({key: event[key] for key in ('schema', 'kind', 'phase', 'request_id', 'block_id')}
-                            | {'payload': public, 'source_message_id': row.message_id, 'occurred_at': _timestamp(row.created_at)}
-                            | ({'thread_id': event['thread_id'], 'task_id': event['task_id'] or None} if step_display else {}))
+                event, step_display = _public_display_checkpoint(row)
+                if event:
+                    payload = event['payload']
+                    text = _public_history_text(step_display['text'] if step_display else payload.get('text'),
+                                                label='公开过程块')
+                    public = {**step_display, 'text': text} if step_display else {'text': text}
+                    canonical = payload.get('canonical_message_id')
+                    if not step_display and isinstance(canonical, str) and 0 < len(canonical.encode('utf-8')) <= 128:
+                        public['canonical_message_id'] = canonical
+                    display_events.append({key: event[key] for key in ('schema', 'kind', 'phase', 'request_id', 'block_id')}
+                        | {'payload': public, 'source_message_id': row.message_id, 'occurred_at': _timestamp(row.created_at)}
+                        | ({'thread_id': event['thread_id'], 'task_id': event['task_id'] or None} if step_display else {}))
                 continue
             text = _public_history_text(row.content, label='单条历史消息')
             items.append({'message_id': row.message_id, 'thread_id': thread.thread_id,
@@ -1199,9 +1207,7 @@ class BusinessObservationService:
         with self.runtime._runtime_connection() as conn:
             if params.get('parent_run_id'):
                 # 父执行是原run_id，不是后台线程ID；从该父的子索引翻页，不消耗陌生任务的首页。
-                raw = conn.execute('SELECT ar.rowid AS _rowid,ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,'
-                    'pa.run_id AS parent_run_id,t.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,'
-                    'aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
+                raw = conn.execute('SELECT ar.rowid AS _rowid,' + _ATTEMPT_OBSERVATION_COLUMNS +
                     'FROM agent_runs pa JOIN task_runs ptr ON ptr.task_run_id=pa.task_run_id '
                     'JOIN tasks pt ON pt.task_id=ptr.task_id JOIN agent_runs ar ON ar.parent_agent_run_id=pa.agent_run_id '
                     'JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id AND aa.agent_run_id=ar.agent_run_id '
@@ -1222,11 +1228,8 @@ class BusinessObservationService:
                     values.append(selected_attempt)
                 else:
                     where += ' AND aa.attempt_id=ar.current_attempt_id'
-                raw = conn.execute('SELECT ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
-                    't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
-                    'FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
-                    'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
-                    'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id WHERE ' + where +
+                raw = conn.execute('SELECT ' + _ATTEMPT_OBSERVATION_COLUMNS + _ATTEMPT_OBSERVATION_JOINS
+                    + ' WHERE ' + where +
                     ' ORDER BY aa.rowid LIMIT 2', values).fetchall()
                 if runtime_source_revision(self.runtime.db_path) != revision:
                     raise BusinessError('CURSOR_EXPIRED')
@@ -1243,11 +1246,8 @@ class BusinessObservationService:
                     return ObservationPage(coverage='complete', revision=revision, source_paged=True)
                 where = 'aa.rowid IN (' + ','.join('?' for _ in positions) + ') AND t.owner_id=?'
                 values = [row[0] for row in positions] + [self.owner_id]
-                raw = conn.execute('SELECT ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
-                    't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
-                    'FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
-                    'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
-                    'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id WHERE ' + where +
+                raw = conn.execute('SELECT ' + _ATTEMPT_OBSERVATION_COLUMNS + _ATTEMPT_OBSERVATION_JOINS
+                    + ' WHERE ' + where +
                     ' ORDER BY aa.rowid LIMIT ?', [*values, limit]).fetchall()
                 if runtime_source_revision(self.runtime.db_path) != revision:
                     raise BusinessError('CURSOR_EXPIRED')
@@ -1277,11 +1277,8 @@ class BusinessObservationService:
                 current_after = last_scanned_rowid
                 where = 'aa.rowid IN (' + ','.join('?' for _ in positions) + ') AND t.owner_id=?'
                 values = [row[0] for row in positions] + [self.owner_id]
-                raw = conn.execute('SELECT aa.rowid AS _rowid, ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
-                    't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
-                    'FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
-                    'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
-                    'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id WHERE ' + where +
+                raw = conn.execute('SELECT aa.rowid AS _rowid, ' + _ATTEMPT_OBSERVATION_COLUMNS
+                    + _ATTEMPT_OBSERVATION_JOINS + ' WHERE ' + where +
                     ' ORDER BY aa.rowid LIMIT ?', [*values, batch_size]).fetchall()
                 batch_page = self._execution_page(raw)
                 source_incomplete = source_incomplete or batch_page.coverage != 'complete'
@@ -1319,11 +1316,8 @@ class BusinessObservationService:
         if not identifiers:
             return ObservationPage()
         marks = ','.join('?' for _ in identifiers)
-        raw = conn.execute('SELECT ar.run_id,ar.current_attempt_id,ar.parent_agent_run_id,pa.run_id AS parent_run_id,'
-            't.thread_id,t.task_id AS runtime_task_id,tr.metadata_json,aa.attempt_id,aa.status,aa.started_at,aa.ended_at,aa.metadata_json AS attempt_metadata '
-            'FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id '
-            'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id '
-            'LEFT JOIN agent_runs pa ON pa.agent_run_id=ar.parent_agent_run_id AND pa.task_run_id=ar.task_run_id '
+        raw = conn.execute('SELECT ' + _ATTEMPT_OBSERVATION_COLUMNS + _ATTEMPT_OBSERVATION_JOINS
+            + ' AND pa.task_run_id=ar.task_run_id '
             'WHERE aa.attempt_id IN (' + marks + ') AND t.owner_id=? ORDER BY aa.rowid',
             [*identifiers, self.owner_id]).fetchall()
         return self._execution_page(raw)

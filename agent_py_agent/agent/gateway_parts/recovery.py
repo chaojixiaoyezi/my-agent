@@ -2381,11 +2381,7 @@ def _provider_transient_requeue_locked(
     if deadline_at and requeued["not_before_at"] >= deadline_at:
         return False
     _release_dead_attempt_guidance(resume.conversation_store, request_id, dead_attempt_id=dead_attempt_id)
-    from .request_worker import mark_pending_retry_wait
-
-    mark_pending_retry_wait(requeued, processing_path)
-    write_json_file_atomic(processing_path, requeued)
-    move_pending_request(processing_path, target, requeued, coalesce=True, inbox_paths=paths)
+    _publish_pending_retry(paths, processing_path, target, requeued)
     backoff_key = str(requeued.get("active_turn_recovery", {}).get("provider_backoff_key") or "")
     if backoff_key or request_id:
         from ..backends.provider_backoff import (
@@ -2484,6 +2480,21 @@ def _valid_provider_retry_time(value) -> float:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
 
+def _clear_processing_lease(payload: dict) -> None:
+    # 保留 lease_epoch，下一次领取继续递增代次。
+    for key in ("execution_attempt_id", "lease_owner", "lease_started_at",
+                "lease_heartbeat_at", "lease_process_identity", "lease_process"):
+        payload.pop(key, None)
+
+
+def _publish_pending_retry(paths: GatewayPaths, processing_path: Path, target: Path, payload: dict) -> None:
+    from .request_worker import mark_pending_retry_wait
+
+    mark_pending_retry_wait(payload, processing_path)
+    write_json_file_atomic(processing_path, payload)
+    move_pending_request(processing_path, target, payload, coalesce=True, inbox_paths=paths)
+
+
 # 重排时一次更新状态、优先级、退避和恢复标记，再清除原租约字段。
 #   不读文件、不写盘，便于单测与审阅。
 # 函数用途: 生成重排后要写回 inbox 的请求 payload。
@@ -2579,30 +2590,14 @@ def _provider_transient_requeued_payload(
         resolved_backoff_key = cached_key
         resolved_backoff_gen = cached_gen
     if not resolved_backoff_key:
-        prior_marker = fresh.get("active_turn_recovery")
-        if (isinstance(prior_marker, dict)
-                and prior_marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA
-                and prior_marker.get("request_id") == request_id):
-            prior_key = prior_marker.get("provider_backoff_key")
-            prior_gen = prior_marker.get("provider_backoff_generation")
-            if isinstance(prior_key, str) and prior_key:
-                resolved_backoff_key = prior_key
-                resolved_backoff_gen = prior_gen if type(prior_gen) is int and prior_gen > 0 else 0
+        resolved_backoff_key, resolved_backoff_gen, _ = _prior_provider_backoff(fresh, request_id)
     if resolved_backoff_key:
         requeued["active_turn_recovery"]["provider_backoff_key"] = resolved_backoff_key
         if resolved_backoff_gen > 0:
             requeued["active_turn_recovery"]["provider_backoff_generation"] = resolved_backoff_gen
         if resume.admission_deferred:
             requeued["active_turn_recovery"]["provider_admission_deferred"] = True
-    for key in (
-        "execution_attempt_id",
-        "lease_owner",
-        "lease_started_at",
-        "lease_heartbeat_at",
-        "lease_process_identity",
-        "lease_process",
-    ):
-        requeued.pop(key, None)
+    _clear_processing_lease(requeued)
     return requeued
 
 
@@ -2688,19 +2683,26 @@ def _active_turn_recovery_marker(
                       provider_episode_generation=episode["episode_generation"])
     if pin_identity := _provider_recovery_pin_execution(fresh):
         marker["provider_pin_execution"] = pin_identity
-    prior_marker = fresh.get("active_turn_recovery")
-    if (isinstance(prior_marker, dict)
-            and prior_marker.get("schema_version") == _ACTIVE_TURN_RECOVERY_SCHEMA
-            and prior_marker.get("request_id") == request_id):
-        prior_key = prior_marker.get("provider_backoff_key")
-        if isinstance(prior_key, str) and prior_key:
-            marker["provider_backoff_key"] = prior_key
-            prior_gen = prior_marker.get("provider_backoff_generation")
-            if type(prior_gen) is int and prior_gen > 0:
-                marker["provider_backoff_generation"] = prior_gen
-            if prior_marker.get("provider_admission_deferred") is True:
-                marker["provider_admission_deferred"] = True
+    prior_key, prior_gen, admission_deferred = _prior_provider_backoff(fresh, request_id)
+    if prior_key:
+        marker["provider_backoff_key"] = prior_key
+        if prior_gen:
+            marker["provider_backoff_generation"] = prior_gen
+        if admission_deferred:
+            marker["provider_admission_deferred"] = True
     return marker
+
+
+def _prior_provider_backoff(payload: dict, request_id: str) -> tuple[str, int, bool]:
+    marker = payload.get("active_turn_recovery")
+    if (not isinstance(marker, dict) or marker.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or marker.get("request_id") != request_id):
+        return "", 0, False
+    key = marker.get("provider_backoff_key")
+    if not isinstance(key, str) or not key:
+        return "", 0, False
+    generation = marker.get("provider_backoff_generation")
+    return key, generation if type(generation) is int and generation > 0 else 0, marker.get("provider_admission_deferred") is True
 
 
 def _recovery_first_eligible_at(payload: dict, next_eligible_at: float) -> float:
@@ -4201,9 +4203,8 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
         }
     else:
         requeued.pop("pending_admission_attempt", None)
-    for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at",
-                "lease_process_identity", "lease_process", "turn_phase"):
-        requeued.pop(key, None)
+    _clear_processing_lease(requeued)
+    requeued.pop("turn_phase", None)
     if not retain_recovery_authority:
         requeued.pop("runtime_authority", None)
         binding = fresh.get("conversation_claim")
@@ -4214,11 +4215,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             "thread_id": observed_thread,
         }:
             requeued.pop("conversation_claim", None)
-    from .request_worker import mark_pending_retry_wait
-
-    mark_pending_retry_wait(requeued, claim.path)
-    write_json_file_atomic(claim.path, requeued)
-    move_pending_request(claim.path, target, requeued, coalesce=True, inbox_paths=paths)
+    _publish_pending_retry(paths, claim.path, target, requeued)
     from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
 
     # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
@@ -4268,20 +4265,8 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
             ),
         }
     )
-    for key in (
-        "execution_attempt_id",
-        "lease_owner",
-        "lease_started_at",
-        "lease_heartbeat_at",
-        "lease_process_identity",
-        "lease_process",
-    ):
-        requeued.pop(key, None)
-    from .request_worker import mark_pending_retry_wait
-
-    mark_pending_retry_wait(requeued, request_path)
-    write_json_file_atomic(request_path, requeued)
-    move_pending_request(request_path, paths.inbox / request_path.name, requeued, coalesce=True, inbox_paths=paths)
+    _clear_processing_lease(requeued)
+    _publish_pending_retry(paths, request_path, paths.inbox / request_path.name, requeued)
     return "requeued"
 
 

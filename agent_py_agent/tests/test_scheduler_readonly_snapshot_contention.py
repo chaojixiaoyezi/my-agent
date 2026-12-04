@@ -165,6 +165,7 @@ def test_asset_read_gate_busy_is_recoverable_and_reports_no_side_effect(warm_sto
     error = caught.value
     assert error.error_code == "SCHEDULER_STORE_BUSY"
     assert error.details == {
+        "lock_kind": "asset_batch_read_gate",
         "error_type": "AssetLockBusy",
         "effect_outcome": "not_started",
         "next_action": "等待当前资产写入结束后重试读取",

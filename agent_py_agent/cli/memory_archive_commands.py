@@ -83,6 +83,24 @@ def cmd_memory_archive_search(args) -> int:
 
     agent = make_agent(args)
     _apply_archive_default_limit(args)
+    filters, roots, matches = _find_archive_matches(agent, args)
+    payload = {
+        "ok": True,
+        "workspace_root": str(agent.root),
+        "archive_roots": [str(path) for path in roots],
+        "query": args.query or "",
+        "filters": filters,
+        "date": args.date or "",
+        "since": args.since or "",
+        "until": args.until or "",
+        "limit": args.limit,
+        "matches": matches,
+    }
+    print_archive_search(payload, json_output=args.json)
+    return 0
+
+
+def _find_archive_matches(agent, args):
     roots = archive_roots(agent)
     records = collect_agent_archive_records(
         agent,
@@ -102,38 +120,11 @@ def cmd_memory_archive_search(args) -> int:
         until=args.until,
         level=getattr(args, "level", None),
     )[: args.limit]
-    payload = {
-        "ok": True,
-        "workspace_root": str(agent.root),
-        "archive_roots": [str(path) for path in roots],
-        "query": args.query or "",
-        "filters": filters,
-        "date": args.date or "",
-        "since": args.since or "",
-        "until": args.until or "",
-        "limit": args.limit,
-        "matches": matches,
-    }
-    print_archive_search(payload, json_output=args.json)
-    return 0
+    return filters, roots, matches
 
 
 def _collect_resume_data(agent, args):
-    roots = archive_roots(agent)
-    archive_records = collect_agent_archive_records(
-        agent,
-        ArchiveCollectRequest(
-            layer=args.layer,
-            date_key=args.date,
-            limit=0,
-            file_limit=ARCHIVE_SEARCH_FILE_COUNT,
-        ),
-    )
-    filters = archive_filters_from_args(args)
-    archive_matches = filter_archive_records(
-        archive_records, query=args.query or "", filters=filters,
-        since=args.since, until=args.until, level=getattr(args, "level", None),
-    )[:args.limit]
+    filters, roots, archive_matches = _find_archive_matches(agent, args)
     local_query = resume_local_query(args, archive_matches)
     local_hits = (
         agent.local_store.search(local_query, limit=args.limit)

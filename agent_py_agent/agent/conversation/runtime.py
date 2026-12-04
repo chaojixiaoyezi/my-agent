@@ -3493,34 +3493,10 @@ def _select_successful_completion_batch(
     primary: WakeSignal,
     signals: list[WakeSignal],
 ) -> tuple[WakeSignal, ...]:
-    if cached_owner_delivery(primary) is not None:
-        return (primary,)
-    config = getattr(getattr(scheduler.runtime, "agent", None), "config", None)
-    item_limit = BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT
-    context_tokens = _agent_config_int(config, "background_context_max_total_tokens") or 8000
-    batch_token_budget = max(1536, (context_tokens * 3) // 4)
-    from ..memory_archive.tokens import estimate_tokens
-
-    selected: list[WakeSignal] = [primary]
-    projected: list[dict[str, Any]] = [primary.to_dict()]
-    primary_seen = False
-    for candidate in signals:
-        if len(selected) >= max(1, item_limit):
-            break
-        if candidate.wake_signal_id == primary.wake_signal_id:
-            primary_seen = True
-            continue
-        if not primary_seen or not _same_successful_completion_batch(primary, candidate):
-            continue
-        if cached_owner_delivery(candidate) is not None:
-            continue
-        candidate_payload = candidate.to_dict()
-        next_projected = [*projected, candidate_payload]
-        if estimate_tokens(next_projected) > batch_token_budget:
-            break
-        selected.append(candidate)
-        projected = next_projected
-    return tuple(selected)
+    return _select_bounded_wake_batch(
+        scheduler, primary, signals, _same_successful_completion_batch,
+        token_budget=lambda context_tokens: max(1536, (context_tokens * 3) // 4),
+    )
 
 
 # LLM: 只读同任务的结构化事件类型；SessionTask必须共享非空准确任务号，空root不代表同一完成责任。
@@ -3567,12 +3543,26 @@ def _select_same_reason_wake_batch(
     committed.  Unrelated same-thread events are never swept up implicitly.
     """
 
+    return _select_bounded_wake_batch(
+        scheduler, primary, signals, _same_reason_wake_batch,
+        token_budget=lambda context_tokens: max(1024, context_tokens // 2),
+    )
+
+
+def _select_bounded_wake_batch(
+    scheduler: BackgroundMainAgentScheduler,
+    primary: WakeSignal,
+    signals: list[WakeSignal],
+    matches: Callable[[WakeSignal, WakeSignal], bool],
+    *,
+    token_budget: Callable[[int], int],
+) -> tuple[WakeSignal, ...]:
     if cached_owner_delivery(primary) is not None:
         return (primary,)
     config = getattr(getattr(scheduler.runtime, "agent", None), "config", None)
     item_limit = BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT
     context_tokens = _agent_config_int(config, "background_context_max_total_tokens") or 8000
-    batch_token_budget = max(1024, context_tokens // 2)
+    batch_token_budget = token_budget(context_tokens)
     from ..memory_archive.tokens import estimate_tokens
 
     selected: list[WakeSignal] = [primary]
@@ -3584,7 +3574,7 @@ def _select_same_reason_wake_batch(
         if candidate.wake_signal_id == primary.wake_signal_id:
             primary_seen = True
             continue
-        if not primary_seen or not _same_reason_wake_batch(primary, candidate):
+        if not primary_seen or not matches(primary, candidate):
             continue
         if cached_owner_delivery(candidate) is not None:
             continue
@@ -5037,6 +5027,23 @@ def _claim_scheduler_wake(
     return _WakeClaimState(claim=result.claim, heartbeat=heartbeat)
 
 
+def _refresh_wake_before_execution(
+    scheduler: BackgroundMainAgentScheduler,
+    signal: WakeSignal,
+    claim: object | None,
+    now: float,
+) -> tuple[WakeSignal, _WakeExecution | None]:
+    refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
+    if refreshed is None:
+        if claim is not None:
+            scheduler.scheduler_service.release(claim, now=now)
+        return signal, _WakeExecution(terminal=True)
+    if _is_legacy_audit_wake(refreshed):
+        scheduler.store.wakes.mark_handled(refreshed.wake_signal_id, now=now)
+        return refreshed, _WakeExecution(terminal=True)
+    return refreshed, _redeliver_frozen_wake(scheduler, refreshed, now=now)
+
+
 # LLM: 优先恢复冻结交付；预检与模型共用后台领取及中断范围，预扫前后回读和领取后复核仍保持。
 # 函数用途: 为原 pending 信封重投或执行工作片；预检结束也沿原来源收口，重投不调用工具或模型。
 def _execute_wake_signal(
@@ -5048,18 +5055,9 @@ def _execute_wake_signal(
     claim: object | None,
     now: float,
 ) -> _WakeExecution:
-    refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
-    if refreshed is None:
-        if claim is not None:
-            scheduler.scheduler_service.release(claim, now=now)
-        return _WakeExecution(terminal=True)
-    signal = refreshed
-    if _is_legacy_audit_wake(signal):
-        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        return _WakeExecution(terminal=True)
-    redelivery = _redeliver_frozen_wake(scheduler, signal, now=now)
-    if redelivery is not None:
-        return redelivery
+    signal, settled = _refresh_wake_before_execution(scheduler, signal, claim, now)
+    if settled is not None:
+        return settled
     try:
         recovered = _accounted_goal_wake_report(scheduler, signal, lifecycle_reason, reason, now)
     except (OSError, DataCorruptionError) as exc:
@@ -5094,18 +5092,9 @@ def _execute_wake_signal(
         )
         return _WakeExecution(report, path=WAKE_ATTEMPT_PATH_QUOTA_FALLBACK)
     scheduler._pre_wake_capability_sweep(lifecycle_reason, signal)
-    refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
-    if refreshed is None:
-        if claim is not None:
-            scheduler.scheduler_service.release(claim, now=now)
-        return _WakeExecution(terminal=True)
-    signal = refreshed
-    if _is_legacy_audit_wake(signal):
-        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        return _WakeExecution(terminal=True)
-    redelivery = _redeliver_frozen_wake(scheduler, signal, now=now)
-    if redelivery is not None:
-        return redelivery
+    signal, settled = _refresh_wake_before_execution(scheduler, signal, claim, now)
+    if settled is not None:
+        return settled
     if _retire_cancelled_task_wake(scheduler, signal, claim, now):
         return _WakeExecution(terminal=True)
     channel, target = resolve_background_route(

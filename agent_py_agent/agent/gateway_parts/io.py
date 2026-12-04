@@ -1237,27 +1237,29 @@ def _terminal_replay_transition(path: Path, request_id: str, *, blocking: bool):
             _TERMINAL_REPLAY_HELD.stack = held
 
 
+def _enter_gateway_turn_authority(stack: ExitStack, paths: GatewayPaths, request_id: str) -> Path:
+    transition = _turn_transition_path(paths, request_id)
+    if gateway_lock_writers_drained(paths):
+        token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
+        # 后入栈的锁先释放；释放中的 sidecar 退役仍需当前回合的权威信息。
+        stack.callback(_TURN_LOCK.reset, token)
+    return transition
+
+
 @contextmanager
 def gateway_turn_transition(paths: GatewayPaths, request_id: str, *, blocking: bool = True):
     from ..concurrency.lock_order import LockLevel
 
-    transition = _turn_transition_path(paths, request_id)
-    token = None
-    if gateway_lock_writers_drained(paths):
-        token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
-    try:
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(locked_file_transition(transition, blocking=blocking, category=LockLevel.T))
-            except _RetiredTurnSidecar:
-                acquired = stack.enter_context(_terminal_replay_transition(
-                    _retired_replay_transition_path(transition), str(request_id).strip(), blocking=blocking))
-                if not acquired:
-                    raise BlockingIOError("gateway_terminal_replay_busy") from None
-            yield
-    finally:
-        if token is not None:
-            _TURN_LOCK.reset(token)
+    with ExitStack() as stack:
+        transition = _enter_gateway_turn_authority(stack, paths, request_id)
+        try:
+            stack.enter_context(locked_file_transition(transition, blocking=blocking, category=LockLevel.T))
+        except _RetiredTurnSidecar:
+            acquired = stack.enter_context(_terminal_replay_transition(
+                _retired_replay_transition_path(transition), str(request_id).strip(), blocking=blocking))
+            if not acquired:
+                raise BlockingIOError("gateway_terminal_replay_busy") from None
+        yield
 
 
 @contextmanager
@@ -1265,21 +1267,14 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
     """续租和维护可只借现存 inode，由调用方复核原租约世代。"""
     from ..concurrency.lock_order import LockLevel
 
-    transition = _turn_transition_path(paths, request_id)
-    token = None
-    if gateway_lock_writers_drained(paths):
-        token = _TURN_LOCK.set(_TurnLockScope(paths, str(request_id).strip(), transition, threading.get_ident()))
-    try:
-        with ExitStack() as stack:
-            try:
-                acquired = stack.enter_context(try_locked_file_transition(transition, category=LockLevel.T, create=create))
-            except _RetiredTurnSidecar:
-                acquired = stack.enter_context(_terminal_replay_transition(
-                    _retired_replay_transition_path(transition), str(request_id).strip(), blocking=False)) if create else False
-            yield acquired
-    finally:
-        if token is not None:
-            _TURN_LOCK.reset(token)
+    with ExitStack() as stack:
+        transition = _enter_gateway_turn_authority(stack, paths, request_id)
+        try:
+            acquired = stack.enter_context(try_locked_file_transition(transition, category=LockLevel.T, create=create))
+        except _RetiredTurnSidecar:
+            acquired = stack.enter_context(_terminal_replay_transition(
+                _retired_replay_transition_path(transition), str(request_id).strip(), blocking=False)) if create else False
+        yield acquired
 
 
 # 网关文件锁的身份在取得锁期间变化时允许的重新确认次数。

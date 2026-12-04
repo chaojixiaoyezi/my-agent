@@ -3,7 +3,6 @@
 # 模块用途: 按glob查找文件并支持绑定来源的冻结分页，保留取消、覆盖披露与资源回收。
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import logging
 import os
@@ -36,6 +35,7 @@ from ._filesystem_helpers import (
     _discovery_process_budget,
     _DiscoveryCursor,
     _encode_discovery_cursor,
+    _finish_discovery_read,
     _int_param,
     _iter_discovery_files,
     _optional_path,
@@ -43,6 +43,7 @@ from ._filesystem_helpers import (
     _safe_discovery_path,
     _scan_budget_details,
     _scan_budget_expired,
+    _stop_discovery_process,
     _text_param,
     path_resolution_error_outcome,
 )
@@ -851,12 +852,7 @@ def _read_rg_find_process(
         _LOGGER.debug("rg file discovery failed while reading; using Python fallback", exc_info=True)
         return None
     finally:
-        try:
-            _stop_find_process(process)
-        finally:
-            if process.stdout is not None:
-                with contextlib.suppress(OSError):
-                    process.stdout.close()
+        _finish_discovery_read(process, _stop_find_process)
     if not stopped_early and return_code not in {0, 1} and not (scan_state and scan_state.budget_exhausted):
         return None
     return _FindMatchBatch(
@@ -873,24 +869,7 @@ def _read_rg_find_process(
 # LLM: TERM/KILL后wait均有界；kill后再次wait回收僵尸，不关闭主读线程正在迭代的stdout。
 # 函数用途: 结束当前文件查找子进程并回收，普通完成时仅poll，不让取消回调争抢读管道。
 def _stop_find_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        process.terminate()
-    except OSError:
-        return
-    try:
-        process.wait(timeout=1)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        if hasattr(signal, "SIGKILL"):
-            process.kill()
-    except OSError:
-        return
-    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-        process.wait(timeout=1)
+    _stop_discovery_process(process, signal)
 
 
 # LLM: 只渲染真实分页与覆盖，不生成自动扩大忽略范围的旧提示。

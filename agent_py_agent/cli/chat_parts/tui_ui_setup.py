@@ -650,6 +650,9 @@ def _make_normal_tui_body(parts: _TuiAppParts) -> Any:
     permission_active = parts.permission_active
     input_row = VSplit([_make_input_prompt_window(), input_area])
     panels = parts.plugin_panels
+    input_visible = ~permission_active
+    history_search_active = parts.history_search_active
+    footer_visible = input_visible & ~has_completions & ~history_search_active
     return HSplit(
         [
             transcript_view.window,
@@ -661,31 +664,18 @@ def _make_normal_tui_body(parts: _TuiAppParts) -> Any:
             # 插件面板只在有面板打开且没有审批时显示，高度有上限，不挤占输入区
             ConditionalContainer(
                 content=make_plugin_panel_window(panels) if panels is not None else Window(height=0),
-                filter=Condition(lambda: panels is not None and panels.has_visible()) & ~permission_active,
+                filter=Condition(lambda: panels is not None and panels.has_visible()) & input_visible,
             ),
-            ConditionalContainer(
-                content=_make_input_status_window(transcript_view),
-                filter=~permission_active,
-            ),
-            ConditionalContainer(
-                content=_make_todo_window(transcript_view),
-                filter=~permission_active,
-            ),
-            ConditionalContainer(
-                content=_make_input_spacer(),
-                filter=~permission_active,
-            ),
-            ConditionalContainer(
-                content=_make_input_rule_window(),
-                filter=~permission_active,
-            ),
-            ConditionalContainer(
-                content=input_row,
-                filter=~permission_active,
-            ),
-            ConditionalContainer(
-                content=_make_input_rule_window(),
-                filter=~permission_active,
+            *(
+                ConditionalContainer(control, filter=input_visible)
+                for control in (
+                    _make_input_status_window(transcript_view),
+                    _make_todo_window(transcript_view),
+                    _make_input_spacer(),
+                    _make_input_rule_window(),
+                    input_row,
+                    _make_input_rule_window(),
+                )
             ),
             ConditionalContainer(
                 content=Window(
@@ -693,31 +683,19 @@ def _make_normal_tui_body(parts: _TuiAppParts) -> Any:
                     height=Dimension(min=1, max=6),
                     dont_extend_height=True,
                 ),
-                filter=(
-                    has_completions
-                    & ~parts.history_search_active
-                    & ~permission_active
-                ),
+                filter=has_completions & ~history_search_active & input_visible,
             ),
             ConditionalContainer(
                 content=parts.history_search_area,
-                filter=parts.history_search_active & ~permission_active,
+                filter=history_search_active & input_visible,
             ),
             ConditionalContainer(
                 content=_make_footer_window(transcript_view),
-                filter=(
-                    ~permission_active
-                    & ~has_completions
-                    & ~parts.history_search_active
-                ),
+                filter=footer_visible,
             ),
             ConditionalContainer(
                 content=_make_agent_window(transcript_view),
-                filter=(
-                    ~permission_active
-                    & ~has_completions
-                    & ~parts.history_search_active
-                ),
+                filter=footer_visible,
             ),
         ]
     )

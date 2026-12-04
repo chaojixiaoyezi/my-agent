@@ -589,9 +589,9 @@ def test_refreeze_preserves_task_identity_and_never_changes_published_task(tmp_p
 @pytest.mark.parametrize("has_fchmod", [True, False])
 @pytest.mark.parametrize("simulate_windows", [False, True], ids=["native", "windows"])
 def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind, has_fchmod, simulate_windows):
-    """验证无目录 FD 时的权限、真实 SQLite 事务及种子 FD 生命周期。"""
+    """验证无目录 FD 时的权限、真实 SQLite 事务及种子 FD 在发表前关闭。"""
+    import errno
     import os
-    import sqlite3
     import stat
     import tempfile
     from types import SimpleNamespace
@@ -600,7 +600,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
     from agent_py_agent.agent.collaboration import history_index
     from agent_py_agent.agent.collaboration.store import CollaborationStore
     from agent_py_agent.agent.common import nofollow_fs
-    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.io import sqlite_scope
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.agent.subagents.services.persistence import run_index
 
@@ -612,7 +612,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         platform_os.name = "nt"
         platform_os.chmod = Mock()
         if has_fchmod:
-            # 新版Windows虽有fchmod，但调用它也不会清除POSIX组/其他用户权限位。
+            # 新版 Windows 即使提供 fchmod，权限位也不能按 POSIX 语义收紧。
             platform_os.fchmod = Mock()
     monkeypatch.setattr(module, "os", platform_os)
 
@@ -629,6 +629,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
             return windows_mode(info) if ".sqlite3" in path.name else info
 
         monkeypatch.setattr(Path, "lstat", database_lstat)
+
     if kind == "collaboration" and simulate_windows:
         def database_stat(path, *args, **kwargs):
             info = os.stat(path, *args, **kwargs)
@@ -637,46 +638,36 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         monkeypatch.setattr(platform_os, "stat", database_stat)
 
     original_mkstemp = tempfile.mkstemp
-    database_name = run_index.SubagentRunIndex.filename if kind == "runs" else ".history-index.sqlite3"
-    seed_descriptors = {}
-    checked_births = 0
+    birth_descriptors = {}
+    published = []
 
     def track_birth(*args, **kwargs):
         descriptor, path = original_mkstemp(*args, **kwargs)
-        if Path(path).name.startswith(f".{database_name}.birth-"):
-            seed_descriptors[descriptor] = os.fstat(descriptor)
+        if kwargs.get("prefix", "").endswith(".sqlite3.birth-"):
+            birth_descriptors[path] = (descriptor, os.fstat(descriptor))
         return descriptor, path
 
-    def assert_birth_descriptors_closed():
-        nonlocal checked_births
-        for descriptor, seed_info in seed_descriptors.items():
-            try:
-                current = os.fstat(descriptor)
-            except OSError:
-                continue
-            # FD 号码可能已重用，核对是否仍持有原种子文件。
+    def publish_birth(source, target, **kwargs):
+        descriptor, seed_info = birth_descriptors.pop(source)
+        try:
+            current = os.fstat(descriptor)
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+        else:
+            # FD 号码可能已被重用，核对它是否仍指向种子文件。
             assert not os.path.samestat(seed_info, current)
-        checked_births += len(seed_descriptors)
-        seed_descriptors.clear()
+        result = os.link(source, target, **kwargs)
+        published.append(Path(target))
+        return result
 
     monkeypatch.setattr(tempfile, "mkstemp", track_birth)
+    birth_os = SimpleNamespace(**vars(os))
+    monkeypatch.setattr(birth_os, "link", publish_birth)
+    monkeypatch.setattr(sqlite_scope, "os", birth_os)
     if kind == "runs":
-        def connect(*args, **kwargs):
-            assert_birth_descriptors_closed()
-            return sqlite3.connect(*args, **kwargs)
-
-        monkeypatch.setattr(run_index, "sqlite3", SimpleNamespace(**(vars(sqlite3) | {"connect": connect})))
         manager = SubAgentManager(tmp_path)
         index = manager.persistence.run_index
     else:
-        original_budgeted = sqlite_pool.open_budgeted_sqlite
-
-        def budgeted_connect(path, *args, **kwargs):
-            if Path(path).name == database_name:
-                assert_birth_descriptors_closed()
-            return original_budgeted(path, *args, **kwargs)
-
-        monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", budgeted_connect)
         store = CollaborationStore(tmp_path)
         index = store.history_index
     with index.connect() as db:
@@ -690,8 +681,8 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         assert db.execute("SELECT value FROM portable_probe").fetchall() == [("committed",)]
         if kind == "collaboration":
             assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
-    assert checked_births == 1
-    assert not seed_descriptors
+    assert published == [index.path]
+    assert not birth_descriptors
     if simulate_windows:
         platform_os.chmod.assert_not_called()
         if has_fchmod:

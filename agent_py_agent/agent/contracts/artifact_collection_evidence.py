@@ -1,11 +1,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 
 from ..common.value_parsing import sequence_strings
 from .artifact_acceptance_models import ArtifactFinding
+from .artifact_acceptance_models import artifact_evidence_json as _compact_json
+from .artifact_acceptance_models import hard_artifact_finding as _finding
 from .artifact_collection_source_refs import source_ref_is_audited, source_refs_by_id
 
 
@@ -139,8 +140,7 @@ def _group_item_contexts(group: object, group_index: int, contract: dict[str, ob
 
 def _flat_item_contexts(value: object, contract: dict[str, object]) -> list[dict[str, object]]:
     items_path = str(contract.get("items_path") or "rows")
-    items = _lookup_path(value, items_path)
-    item_list = list(items) if isinstance(items, list) else list(value) if isinstance(value, list) else []
+    item_list = _items_at_path(value, items_path)
     return [
         {"group_index": -1, "group_name": "", "item": item, "item_index": index, "item_path": f"{items_path}[{index}]"}
         for index, item in enumerate(item_list)
@@ -159,10 +159,14 @@ def _groups(value: object, contract: dict[str, object]) -> list[object]:
 
 def _items_from_group(group: object, contract: dict[str, object]) -> list[object]:
     items_path = str(contract.get("items_path") or "rows")
-    items = _lookup_path(group, items_path)
+    return _items_at_path(group, items_path)
+
+
+def _items_at_path(value: object, items_path: str) -> list[object]:
+    items = _lookup_path(value, items_path)
     if isinstance(items, list):
         return list(items)
-    return list(group) if isinstance(group, list) else []
+    return list(value) if isinstance(value, list) else []
 
 
 def _items_path_is_missing(value: object, contract: dict[str, object]) -> bool:
@@ -303,13 +307,5 @@ def _group_name(group: object) -> str:
 
 def _item_location(source_ref: str, context: dict[str, object], field: str) -> str:
     return f"{source_ref}:{context.get('item_path')}:{field}"
-
-
-def _finding(code: str, message: str, location: str = "", value: str = "") -> ArtifactFinding:
-    return ArtifactFinding(code=code, severity="hard", message=message, location=location, value=value)
-
-
-def _compact_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 __all__ = ["item_evidence_findings"]

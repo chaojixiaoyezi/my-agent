@@ -19,6 +19,7 @@ from agent_py_agent.agent.runtime_db.run_cancellation import (
     cancel_runtime_run,
 )
 from agent_py_agent.agent.subagents.cancellation import CancelSubagentTaskRequest, _close_authority
+from agent_py_agent.agent.subagents.model_task import SubAgentTask
 
 
 @pytest.fixture
@@ -153,7 +154,7 @@ def test_pending_replacement_is_checked_at_database_commit(tmp_path, monkeypatch
     )
     context = SimpleNamespace(attempt_id="old-projection", now=None, reason="stop", source="test")
     agent = SimpleNamespace(subagents=SimpleNamespace(runtime_db=repo))
-    task = SimpleNamespace(id="child", runner_active_attempt_id="old-projection")
+    task = SubAgentTask(id="child", goal="", thought="", plan=[], runner_active_attempt_id="old-projection")
     if activate_before_commit:
         original = repo.settle_agent_run
 

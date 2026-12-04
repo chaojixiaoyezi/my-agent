@@ -1,7 +1,7 @@
 
-from __future__ import annotations
-
 """failure analysis service — all _analyze_* methods extracted here."""
+
+from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
@@ -145,60 +145,33 @@ class FailureAnalysisService:
         )
 
     def analyze_parse_error(self, task: SubAgentTask, runner_result: SubAgentRunnerResult) -> FailureAnalysis:
-        if task.runner_attempts < self.max_retry_attempts:
-            return FailureAnalysis(
-                failure_type=FailureType.STRUCTURED_OUTPUT_PARSE_ERROR.value,
-                root_cause="parse_error",
-                suggested_action="retry_with_same_timeout",
-                details={"parse_error": runner_result.structured_parse_error, "attempts": task.runner_attempts},
-                should_retry=True, should_split=False, should_adjust_timeout=False,
-                split_suggestions=[], relevant_memories=[],
-            )
-        return FailureAnalysis(
+        return self._analyze_retryable_failure(
+            task,
+            should_retry=task.runner_attempts < self.max_retry_attempts,
             failure_type=FailureType.STRUCTURED_OUTPUT_PARSE_ERROR.value,
-            root_cause="persistent_parse_error",
-            suggested_action="manual_review",
-            details={"parse_error": runner_result.structured_parse_error, "attempts": task.runner_attempts},
-            should_retry=False, should_split=False, should_adjust_timeout=False,
-            split_suggestions=[], relevant_memories=[],
+            transient_cause="parse_error",
+            persistent_cause="persistent_parse_error",
+            error_details={"parse_error": runner_result.structured_parse_error},
         )
 
     def analyze_tool_failure(self, task: SubAgentTask, runner_result: SubAgentRunnerResult) -> FailureAnalysis:
-        if task.runner_attempts < self.max_retry_attempts:
-            return FailureAnalysis(
-                failure_type=task.failure_type or FailureType.TOOL_FAILURE.value,
-                root_cause="tool_transient_error",
-                suggested_action="retry_with_same_timeout",
-                details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-                should_retry=True, should_split=False, should_adjust_timeout=False,
-                split_suggestions=[], relevant_memories=[],
-            )
-        return FailureAnalysis(
+        return self._analyze_retryable_failure(
+            task,
+            should_retry=task.runner_attempts < self.max_retry_attempts,
             failure_type=task.failure_type or FailureType.TOOL_FAILURE.value,
-            root_cause="persistent_tool_error",
-            suggested_action="manual_review",
-            details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-            should_retry=False, should_split=False, should_adjust_timeout=False,
-            split_suggestions=[], relevant_memories=[],
+            transient_cause="tool_transient_error",
+            persistent_cause="persistent_tool_error",
+            error_details={"runner_last_error": task.runner_last_error},
         )
 
     def analyze_model_error(self, task: SubAgentTask, runner_result: SubAgentRunnerResult) -> FailureAnalysis:
-        if task.runner_attempts < self.max_retry_attempts:
-            return FailureAnalysis(
-                failure_type=task.failure_type or FailureType.MODEL_ERROR.value,
-                root_cause="model_transient_error",
-                suggested_action="retry_with_same_timeout",
-                details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-                should_retry=True, should_split=False, should_adjust_timeout=False,
-                split_suggestions=[], relevant_memories=[],
-            )
-        return FailureAnalysis(
+        return self._analyze_retryable_failure(
+            task,
+            should_retry=task.runner_attempts < self.max_retry_attempts,
             failure_type=task.failure_type or FailureType.MODEL_ERROR.value,
-            root_cause="persistent_model_error",
-            suggested_action="manual_review",
-            details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-            should_retry=False, should_split=False, should_adjust_timeout=False,
-            split_suggestions=[], relevant_memories=[],
+            transient_cause="model_transient_error",
+            persistent_cause="persistent_model_error",
+            error_details={"runner_last_error": task.runner_last_error},
         )
 
     def analyze_channel_broken(self, task: SubAgentTask, runner_result: SubAgentRunnerResult) -> FailureAnalysis:
@@ -222,22 +195,35 @@ class FailureAnalysisService:
         )
 
     def analyze_generic_failure(self, task: SubAgentTask, runner_result: SubAgentRunnerResult) -> FailureAnalysis:
-        if task.runner_attempts < self.max_retry_attempts:
-            return FailureAnalysis(
-                failure_type=task.failure_type or "unknown",
-                root_cause="generic_failure",
-                suggested_action="retry_with_same_timeout",
-                details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-                should_retry=True, should_split=False, should_adjust_timeout=False,
-                split_suggestions=[], relevant_memories=[],
-            )
-        return FailureAnalysis(
+        return self._analyze_retryable_failure(
+            task,
+            should_retry=task.runner_attempts < self.max_retry_attempts,
             failure_type=task.failure_type or "unknown",
-            root_cause="persistent_failure",
-            suggested_action="manual_review",
-            details={"runner_last_error": task.runner_last_error, "attempts": task.runner_attempts},
-            should_retry=False, should_split=False, should_adjust_timeout=False,
-            split_suggestions=[], relevant_memories=[],
+            transient_cause="generic_failure",
+            persistent_cause="persistent_failure",
+            error_details={"runner_last_error": task.runner_last_error},
+        )
+
+    def _analyze_retryable_failure(
+        self,
+        task: SubAgentTask,
+        *,
+        should_retry: bool,
+        failure_type: str,
+        transient_cause: str,
+        persistent_cause: str,
+        error_details: dict[str, object],
+    ) -> FailureAnalysis:
+        return FailureAnalysis(
+            failure_type=failure_type,
+            root_cause=transient_cause if should_retry else persistent_cause,
+            suggested_action="retry_with_same_timeout" if should_retry else "manual_review",
+            details={**error_details, "attempts": task.runner_attempts},
+            should_retry=should_retry,
+            should_split=False,
+            should_adjust_timeout=False,
+            split_suggestions=[],
+            relevant_memories=[],
         )
 
 

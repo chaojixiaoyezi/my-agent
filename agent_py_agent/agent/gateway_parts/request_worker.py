@@ -2120,6 +2120,19 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
     request_agent, processing_path = context.agent, context.processing_path
     request_payload, request_id = context.request_payload, context.request_id
     expected_attempt_id, expected_lease_epoch = expected
+
+    def finish(response: dict) -> None:
+        _finish_claimed_gateway_request(
+            paths,
+            processing_path,
+            request_id,
+            response,
+            conversation_store=request_agent.conversation_store,
+            execution_agent=request_agent,
+            expected_execution_attempt_id=expected_attempt_id,
+            expected_lease_epoch=expected_lease_epoch,
+        )
+
     timing.update(record_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
@@ -2176,30 +2189,12 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
             if retirement_observation.pending_error is not None:
                 raise retirement_observation.pending_error
         except ApprovalRetirementUnconfirmedError:
-            _finish_claimed_gateway_request(
-                paths,
-                processing_path,
-                request_id,
-                response,
-                conversation_store=request_agent.conversation_store,
-                execution_agent=request_agent,
-                expected_execution_attempt_id=expected_attempt_id,
-                expected_lease_epoch=expected_lease_epoch,
-            )
+            finish(response)
             agent_tool_approval.accept_approval_retirement_terminal(retirement_observation, response, request_agent.conversation_store)
             # finish与严格读回全部成功才可核收；新的outer仍携原native，交同一Future，不重放旧业务。
             raise
         else:
-            _finish_claimed_gateway_request(
-                paths,
-                processing_path,
-                request_id,
-                response,
-                conversation_store=request_agent.conversation_store,
-                execution_agent=request_agent,
-                expected_execution_attempt_id=expected_attempt_id,
-                expected_lease_epoch=expected_lease_epoch,
-            )
+            finish(response)
     return True
 
 

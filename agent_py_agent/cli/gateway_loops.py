@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from operator import attrgetter
 from pathlib import Path
 from time import thread_time as _thread_time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from ..agent.attempt.netns_egress import (
     NetnsEgressConfig,
@@ -424,6 +424,9 @@ def _note_loop_tick_error(site: _LoopSite, exc: BaseException, backoff: LoopErro
         _print_gateway_loop_error(site.context, site.worker_id, exc)
 
 
+_SegmentResult = TypeVar("_SegmentResult")
+
+
 # 派发维护段的落点：计数都在 loop "dispatcher" 下，打印各以自己的 worker_id 出现。
 _DISPATCH_SEGMENT_SITE = _LoopSite("dispatcher", "gateway_request_dispatch.iteration", "dispatcher")
 _RECOVERY_SITE = _LoopSite("dispatcher", "gateway_request_recovery.iteration", "recovery")
@@ -478,16 +481,35 @@ def _run_loop_with_backoff(
     stop_event: threading.Event, tick: Callable[[], object], site: _LoopSite, *,
     success_wait: Callable[[], float] | None = None,
 ) -> None:
+    def delay(_result: object) -> float:
+        return site.interval if success_wait is None else success_wait()
+
+    _run_periodic_ticks(stop_event, tick, site, delay)
+
+
+def _run_periodic_ticks(
+    stop_event: threading.Event, tick: Callable[[], object], site: _LoopSite,
+    success_wait: Callable[[object], float], *,
+    error_wait: Callable[[LoopErrorBackoff], float] | None = None,
+    skip_zero_success_wait: bool = False,
+) -> None:
+    """常驻循环共用错误记账；各车道保留成功节拍和失败等待策略。"""
     backoff = LoopErrorBackoff()
     while not stop_event.is_set():
         try:
-            tick()
+            result = tick()
         except Exception as exc:
             _note_loop_tick_error(site, exc, backoff)
-            stop_event.wait(_wait_after_loop_error(backoff, site.interval))
-            continue
-        backoff.record_success()
-        stop_event.wait(site.interval if success_wait is None else success_wait())
+            delay = (
+                _wait_after_loop_error(backoff, site.interval)
+                if error_wait is None else error_wait(backoff)
+            )
+        else:
+            backoff.record_success()
+            delay = success_wait(result)
+            if skip_zero_success_wait and not delay:
+                continue
+        stop_event.wait(delay)
 
 
 # LLM: 非正常退出记入 loop_health（/status 与心跳可见）和容错诊断输出；正常停止只更新健康账本。
@@ -1587,13 +1609,9 @@ class _RequestDispatcher:
     # 函数用途: closing 催收车道的一步，按派发轮询节奏推进，整轮无在途请求时进入空载退避。
     def _closing_lane_step(self) -> float:
         closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
-        observed: list[object] = [None]
-
-        def evaluate() -> None:
-            observed[0] = self._closing_deadline_once()
-
-        delay = self._run_segment(_CLOSING_SITE, closing_backoff, evaluate, lane=True)
-        summary = observed[0]
+        delay, summary = self._run_lane_segment_result(
+            _CLOSING_SITE, closing_backoff, lambda: self._closing_deadline_once(),
+        )
         if delay or not isinstance(summary, dict):
             self._closing_pass_seen = 0
             return delay
@@ -1613,13 +1631,9 @@ class _RequestDispatcher:
     # 函数用途: 控制回执退役车道的一步；上一片没退完时下一步按轮询节奏沿原游标续扫，扫完无事可做时进入空载退避。
     def _retention_lane_step(self) -> float:
         retention_backoff = self.__dict__.setdefault("_control_retention_backoff", LoopErrorBackoff())
-        observed: list[object] = [None]
-
-        def retain() -> None:
-            observed[0] = self._retain_control_operations_once()
-
-        delay = self._run_segment(_CONTROL_RETENTION_SITE, retention_backoff, retain, lane=True)
-        result = observed[0]
+        delay, result = self._run_lane_segment_result(
+            _CONTROL_RETENTION_SITE, retention_backoff, lambda: self._retain_control_operations_once(),
+        )
         if delay or not isinstance(result, dict):
             return delay
         if result.get("budget_exhausted") is True:
@@ -1720,13 +1734,9 @@ class _RequestDispatcher:
     #   拿不到摘要或证明读取失败时按有活处理，回到 0.75 秒节奏。
     # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完，回执域追平时进入空载退避。
     def _reconcile_lane_step(self) -> float:
-        observed: list[object] = [None]
-
-        def reconcile() -> None:
-            observed[0] = self._reconcile_inputs_once(yield_to_dispatch=False)
-
-        delay = self._run_segment(_RECONCILE_SITE, self._reconcile_backoff, reconcile, lane=True)
-        summary = observed[0]
+        delay, summary = self._run_lane_segment_result(
+            _RECONCILE_SITE, self._reconcile_backoff, lambda: self._reconcile_inputs_once(yield_to_dispatch=False),
+        )
         if (not delay and isinstance(summary, dict) and not summary.get("yielded")
                 and not any(summary.get(key) for key in ("checked", "errors", "terminal_unknown_errors",
                                                          "deferred_busy"))
@@ -1865,6 +1875,19 @@ class _RequestDispatcher:
         if loop_health.note_dispatch_tick_progress():
             _dispatch_stall_watchdog(DISPATCHER_STALL_TIMEOUT_SECONDS)
 
+
+    def _run_lane_segment_result(
+        self, site: _LoopSite, backoff: LoopErrorBackoff, operation: Callable[[], _SegmentResult],
+    ) -> tuple[float, _SegmentResult | None]:
+        """在原车道提交门内捕获动作结果，沿原守卫返回退避等待。"""
+        result: _SegmentResult | None = None
+
+        def capture() -> None:
+            nonlocal result
+            result = operation()
+
+        delay = self._run_segment(site, backoff, capture, lane=True)
+        return delay, result
 
     # LLM: 后台修复段的统一跑法：成功清零该段退避并返回 0；失败记账（loop "dispatcher"）、按该段自己的退避限流打印，
     #   返回该段应额外推迟的秒数——只推迟这一段的下次到期，不碰派发轮询，也不置 tick_failed。
@@ -2943,18 +2966,14 @@ class _GatewayStorageMigrationController:
                 upgrader.join(timeout=2)
 
     def _run_cold_slices(self, stop_event: threading.Event) -> None:
-        backoff = LoopErrorBackoff()
-        while not stop_event.is_set():
-            try:
-                progressed = self.tick()
-            except Exception as exc:
-                _note_loop_tick_error(_STORAGE_MIGRATION_SITE, exc, backoff)
-                stop_event.wait(_wait_after_loop_error(backoff, self._idle_seconds))
-                continue
-            backoff.record_success()
-            delay = self._pack_pause if progressed else max(self._pack_pause, self._idle_seconds)
-            if delay:
-                stop_event.wait(delay)
+        def delay(progressed: object) -> float:
+            return self._pack_pause if progressed else max(self._pack_pause, self._idle_seconds)
+
+        _run_periodic_ticks(
+            stop_event, lambda: self.tick(), _STORAGE_MIGRATION_SITE, delay,
+            error_wait=lambda backoff: _wait_after_loop_error(backoff, self._idle_seconds),
+            skip_zero_success_wait=True,
+        )
 
     def tick(self) -> bool:
         from ..agent.user_space.storage_migration import (
@@ -3248,60 +3267,38 @@ def _agent_memory_enabled(agent: object) -> bool:
     return bool(getattr(policy, "memory_enabled", True))
 
 
-# LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
-# 函数用途: 读取后台owner工作线程配置，沿原有效范围和默认值。
-def _background_owner_workers(agent: object) -> int:
-    value = getattr(getattr(agent, "config", None), "background_owner_workers", _BACKGROUND_OWNER_WORKER_COUNT)
+def _configured_worker_count(agent: object, key: str, default: int) -> int:
+    """后台车道只使用正整数工位配置，其余沿本车道的默认。"""
+    value = getattr(getattr(agent, "config", None), key, default)
     try:
         parsed = int(value)
     except (TypeError, ValueError):
-        return _BACKGROUND_OWNER_WORKER_COUNT
-    return parsed if parsed > 0 else _BACKGROUND_OWNER_WORKER_COUNT
+        return default
+    return parsed if parsed > 0 else default
+
+
+# LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
+# 函数用途: 读取后台owner工作线程配置，沿原有效范围和默认值。
+def _background_owner_workers(agent: object) -> int:
+    return _configured_worker_count(agent, "background_owner_workers", _BACKGROUND_OWNER_WORKER_COUNT)
 
 
 # LLM: 此配置上限限制同一身份下不同持久会话线程同时运行的模型回合；零或非法值使用安全默认值。
 # 函数用途: 读取单个用户后台会话的最大并发数。
 def _background_threads_per_owner(agent: object) -> int:
-    value = getattr(
-        getattr(agent, "config", None),
-        "background_threads_per_owner",
-        _BACKGROUND_PER_OWNER_THREAD_COUNT,
-    )
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return _BACKGROUND_PER_OWNER_THREAD_COUNT
-    return parsed if parsed > 0 else _BACKGROUND_PER_OWNER_THREAD_COUNT
+    return _configured_worker_count(agent, "background_threads_per_owner", _BACKGROUND_PER_OWNER_THREAD_COUNT)
 
 
 # LLM: 管理员与普通owner使用独立配置；零、负数和不可解析值回落AgentConfig默认，不改变全局并发预算。
 # 函数用途: 读取管理员local/main后台会话的最大并发数，不产生IO或启动工作。
 def _background_admin_threads_per_owner(agent: object) -> int:
-    value = getattr(
-        getattr(agent, "config", None),
-        "background_admin_threads_per_owner",
-        _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT,
-    )
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT
-    return parsed if parsed > 0 else _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT
+    return _configured_worker_count(agent, "background_admin_threads_per_owner", _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT)
 
 
 # LLM: 记忆提取使用独立有界车道，防止低优先级所有者积压占满会话唤醒执行器；非法值保留安全默认值。
 # 函数用途: 读取单 Gateway 同时运行的记忆策展数量，超出的 owner 留待下一轮。
 def _memory_curator_workers(agent: object) -> int:
-    value = getattr(
-        getattr(agent, "config", None),
-        "memory_curator_workers",
-        _MEMORY_CURATOR_WORKER_COUNT,
-    )
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return _MEMORY_CURATOR_WORKER_COUNT
-    return parsed if parsed > 0 else _MEMORY_CURATOR_WORKER_COUNT
+    return _configured_worker_count(agent, "memory_curator_workers", _MEMORY_CURATOR_WORKER_COUNT)
 
 
 # LLM: 此混入类只拥有进程内规划及执行槽位；持久会话来源和运行认领仍属于BackgroundMainAgentScheduler及存储层。
@@ -4156,37 +4153,31 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         submit_started = None
         self._thread_submit_counts = (0, 0)
         reports: list[object] = []
+        def mark_phase(name: str) -> None:
+            nonlocal cursor
+            now = time.monotonic()
+            phases[name] = round(max(0.0, (now - cursor) * 1000))
+            cursor = now
+
         try:
             if not draining:
                 self._commit_tick_step(self._maybe_seed_wake_pending_owners, watermark="wake_discovery")
-            now = time.monotonic()
-            phases["seed"] = round(max(0.0, (now - cursor) * 1000))
-            cursor = now
+            mark_phase("seed")
             reports = self._collect_finished_ticks()
-            now = time.monotonic()
-            phases["collect"] = round(max(0.0, (now - cursor) * 1000))
-            cursor = now
+            mark_phase("collect")
             if not draining:
                 self._commit_tick_step(
                     lambda: tick_owner_retirement(self, slow_seconds=_DISPATCH_SEGMENT_SLOW_LOG_SECONDS),
                     watermark="owner_retire",
                 )
-                now = time.monotonic()
-                phases["retire"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
+                mark_phase("retire")
                 self._sync_owner_schedulers()
-                now = time.monotonic()
-                phases["sync"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
+                mark_phase("sync")
                 self._run_due_curators()
-                now = time.monotonic()
-                phases["curators"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
+                mark_phase("curators")
                 submit_started = cursor
                 self._submit_ready_thread_ticks()
-                now = time.monotonic()
-                phases["submit"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
+                mark_phase("submit")
             completed = True
         except BackgroundCommitRefused:
             if not reports:
@@ -6045,6 +6036,13 @@ class _GatewayOwnerMaintenanceController:
             )
 
     def _advance_scoped_scheduler_history(self, identity, key) -> None:
+        from ..agent.scheduler.history_archive import _SOURCE_PARTS
+
+        location = resolve_owner_home_location(self._base_home.root, identity)
+        # 无历史源的 owner 只需轻定位；有源时仍经原完整路径与提交门推进。
+        if not location.owner_home_dir.joinpath(*_SOURCE_PARTS).is_file():
+            self._scheduler_history_scoped.pop(key, None)
+            return
         owner = resolve_owner_home(self._base_home.root, identity)
         if not owner.scheduler_history_jsonl.is_file():
             self._scheduler_history_scoped.pop(key, None)
@@ -6699,18 +6697,16 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
     paths = context.paths
     agent = getattr(context, "agent", None)
 
-    backoff = LoopErrorBackoff()
+    def tick() -> None:
+        _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid(), context=context)
+
+    def cadence(_unused: object) -> float:
+        return max(1, GATEWAY_HEARTBEAT_INTERVAL_SECONDS)
+
+    # 心跳写失败(磁盘满/瞬时 IO 错)不能杀心跳线程:线程一死,外部把"心跳停更"当网关死。
+    # 心跳不退避：它的节奏本身就是限流（5 秒一次），退避只会把"磁盘腾出后重新被看见"推迟到 30 秒；打印照常限流、计数照常记。
     site = _LoopSite("heartbeat", "gateway_heartbeat.write", "heartbeat")
-    while not stop_event.is_set():
-        # 心跳写失败(磁盘满/瞬时 IO 错)不能杀心跳线程:线程一死,外部把"心跳停更"当网关死。
-        # 心跳不退避：它的节奏本身就是限流（5 秒一次），退避只会把"磁盘腾出后重新被看见"推迟到 30 秒；打印照常限流、计数照常记。
-        try:
-            _write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid(), context=context)
-        except Exception as exc:
-            _note_loop_tick_error(site, exc, backoff)
-        else:
-            backoff.record_success()
-        stop_event.wait(max(1, GATEWAY_HEARTBEAT_INTERVAL_SECONDS))
+    _run_periodic_ticks(stop_event, tick, site, cadence, error_wait=cadence)
 
 
 # 心跳优先运输本次运行上下文的出生身份和启动锚点。兼容调用只能继承同出生身份的已发布锚点。

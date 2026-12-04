@@ -26,6 +26,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -329,11 +330,7 @@ def _active_turn_steer_receipt(
         return None
     owner_agent = _request_agent_for_scope(base_agent, scope)
     store = owner_agent.conversation_store
-    thread = store.threads.resolve(
-        channel=scope.channel,
-        channel_conversation_id=scope.conversation_id,
-        channel_user_id=scope.user_id,
-    )
+    thread = store.threads.resolve(**_control_channel_binding(scope))
     if thread is None:
         return None
     key = active_turn_guidance_dedupe_key(scope)
@@ -509,6 +506,23 @@ def _control_reply_keeps_host_paths(agent: object, scope: GatewayControlScope) -
                                     getattr(getattr(agent, "home_paths", None), "root", None), payload)
 
 
+# model_profile_service、skill_control_service、settings_control_service 在导入期依赖本模块的 owner 解析。
+# 领域处理器在命令鉴权完成后按需导入，避免循环引用与无关模块初始化。
+_GATEWAY_PATH_CONTROL_HANDLERS = {
+    "users": (".users_control_service", "execute_users_control"),
+    "sessions": (".session_control", "execute_session_control"),
+    "memory": (".memory_candidate_control", "execute_memory_candidate_control"),
+}
+_GATEWAY_SCOPE_CONTROL_HANDLERS = {
+    "schedule": (".schedule_control", "execute_schedule_control"),
+    "delegate": (".delegation_control", "execute_delegation_control"),
+    "model": (".model_profile_service", "execute_model_text_control"),
+    "skills": (".skill_control_service", "execute_skill_control"),
+    "agents": (".agents_control_service", "execute_agents_control"),
+    "settings": (".settings_control_service", "execute_settings_control"),
+}
+
+
 # LLM: preserve_host_paths 只由上面的入口或 /sessions control 按本次查看者传入，只影响状态正文里的宿主路径展示。
 # 函数用途: 分派一条已鉴权的会话控制命令，返回未带 S12 展示标记的原结果。
 def _dispatch_gateway_conversation_control(
@@ -545,9 +559,12 @@ def _dispatch_gateway_conversation_control(
         return ConversationControlResult(command.kind, False, "当前身份或入口不能使用此命令。输入 /help 查看可用命令。", error_code=error)
     if command.kind == "help":
         return ConversationControlResult("help", True, render_command_help(access, command.value))
-    if command.kind == "users":
-        from .users_control_service import execute_users_control
-        return execute_users_control(agent, paths, command, scope)
+    if route := _GATEWAY_PATH_CONTROL_HANDLERS.get(command.kind):
+        module, handler = route
+        return getattr(import_module(module, __package__), handler)(agent, paths, command, scope)
+    if route := _GATEWAY_SCOPE_CONTROL_HANDLERS.get(command.kind):
+        module, handler = route
+        return getattr(import_module(module, __package__), handler)(agent, command, scope)
     if command.kind == "delivery":
         return _execute_gateway_delivery_control(agent, command, scope)
     if command.kind == "group":
@@ -555,16 +572,6 @@ def _dispatch_gateway_conversation_control(
             return ConversationControlResult('group', False, '请在群里单独 @ 助手后使用 /group。', error_code='GROUP_AUTHORIZATION_INVALID')
         from .group_authorization_control import execute_group_authorization_control
         return execute_group_authorization_control(agent, command, scope)
-    if command.kind == "schedule":
-        from .schedule_control import execute_schedule_control
-        return execute_schedule_control(agent, command, scope)
-    if command.kind == "sessions":
-        from .session_control import execute_session_control
-        return execute_session_control(agent,paths,command,scope)
-    if command.kind == "delegate":
-        from .delegation_control import execute_delegation_control
-
-        return execute_delegation_control(agent, command, scope)
     if command.kind == "route":
         from ..conversation.route_mode import execute_route_control
 
@@ -589,27 +596,6 @@ def _dispatch_gateway_conversation_control(
         return _execute_end_task_control(agent, command, scope)
     if command.kind == "wakes":
         return _execute_wake_ops_control(agent, command, scope)
-    if command.kind == "model":
-        # model_profile_service 在导入期依赖本模块的 owner 解析，这里延迟导入以免循环引用。
-        from .model_profile_service import execute_model_text_control
-
-        return execute_model_text_control(agent, command, scope)
-    if command.kind == "skills":
-        # skill_control_service 在导入期依赖本模块的 owner 解析，这里延迟导入以免循环引用。
-        from .skill_control_service import execute_skill_control
-
-        return execute_skill_control(agent, command, scope)
-    if command.kind == "memory":
-        from .memory_candidate_control import execute_memory_candidate_control
-        return execute_memory_candidate_control(agent, paths, command, scope)
-    if command.kind == "agents":
-        from .agents_control_service import execute_agents_control
-        return execute_agents_control(agent, command, scope)
-    if command.kind == "settings":
-        # settings_control_service 同样在导入期依赖本模块的 owner 解析，延迟导入以免循环引用。
-        from .settings_control_service import execute_settings_control
-
-        return execute_settings_control(agent, command, scope)
     if command.kind == "plugins":
         from .plugin_command_service import execute_plugin_control
 
@@ -678,11 +664,7 @@ def _dispatch_gateway_conversation_control(
                 store = getattr(owner_agent, "conversation_store", None)
                 if store is None:
                     raise HostAPIError("HOST_NOT_READY", 503)
-                binding = {
-                    "channel": scope.channel,
-                    "channel_conversation_id": scope.conversation_id,
-                    "channel_user_id": scope.user_id,
-                }
+                binding = _control_channel_binding(scope)
                 source, load_error = store.threads.resolve_report(**binding)
                 if load_error:
                     raise HostAPIError("HOST_NOT_READY", 503)
@@ -744,9 +726,7 @@ def _dispatch_gateway_conversation_control(
                     if not services.ready("sessions.space.set"):
                         raise HostAPIError("HOST_NOT_READY", 503)
                     binding = {
-                        "channel": scope.channel,
-                        "channel_conversation_id": scope.conversation_id,
-                        "channel_user_id": scope.user_id,
+                        **_control_channel_binding(scope),
                         "canonical_user_id": scope.user_id,
                         "owner_id": owner_id,
                         "owner_home": owner_home,
@@ -1025,9 +1005,7 @@ def _session_stop_threads(store, scope):
     """只沿原线程继任事务确认的通道链回读，拒绝跨 owner 或中断的链。"""
     from ..conversation.store_threads import thread_publication_matches
 
-    current, error = store.threads.resolve_report(
-        channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
-    )
+    current, error = store.threads.resolve_report(**_control_channel_binding(scope))
     if error:
         raise TurnStopTargetUnavailable("会话绑定不可读。")
     if current is None:
@@ -1398,8 +1376,7 @@ def _execute_gateway_new_session(base_agent, paths, command, scope):
     agent = _request_agent_for_scope(base_agent, scope)
     home = getattr(agent, "home_paths", None)
     store = agent.conversation_store
-    current, error = store.threads.resolve_report(channel=scope.channel,
-        channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
+    current, error = store.threads.resolve_report(**_control_channel_binding(scope))
     if error:
         return ConversationControlResult("new", False, "会话绑定不可读，未切换。", error_code="THREAD_BINDING_UNAVAILABLE")
     if current is None:
@@ -1438,8 +1415,7 @@ def _confirm_new_session_binding(store, scope, current, result):
         return result
     details = dict(result.details or {})
     successor = str(details.get("thread_id") or "")
-    resolved, error = store.threads.resolve_report(channel=scope.channel,
-        channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
+    resolved, error = store.threads.resolve_report(**_control_channel_binding(scope))
     binding_scope = [scope.channel, scope.user_id, scope.conversation_id]
     if (
         error is None and resolved is not None and successor == resolved.thread_id
@@ -1466,8 +1442,7 @@ def _execute_gateway_workspace_control(base_agent, command, scope, *, is_admin: 
     store = owner_agent.conversation_store
     home = getattr(owner_agent, "home_paths", None)
     owner_home = Path(getattr(home, "owner_home_dir", "") or store.storage.root.parent)
-    thread = store.threads.resolve(channel=scope.channel, channel_conversation_id=scope.conversation_id,
-                                   channel_user_id=scope.user_id)
+    thread = store.threads.resolve(**_control_channel_binding(scope))
     if thread is None:
         if command.kind == "fork":
             return ConversationControlResult("fork", False, "当前还没有可分叉的会话。", error_code="WORKSPACE_CONTROL_INVALID")
@@ -1759,9 +1734,7 @@ def _execute_goal_control(
                 "owner_home": str(
                     getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", "") or ""
                 ),
-                "channel": scope.channel,
-                "channel_conversation_id": scope.conversation_id,
-                "channel_user_id": scope.user_id,
+                **_control_channel_binding(scope),
                 "title": command.value[:80] or "持续目标",
             }
         )
@@ -1795,9 +1768,7 @@ def _settings_thread(owner_agent: object, scope: GatewayControlScope) -> object:
             "canonical_user_id": scope.user_id,
             "owner_id": str(getattr(home_paths, "owner_id", "") or ""),
             "owner_home": str(getattr(home_paths, "owner_home_dir", "") or ""),
-            "channel": scope.channel,
-            "channel_conversation_id": scope.conversation_id,
-            "channel_user_id": scope.user_id,
+            **_control_channel_binding(scope),
             **initial_verbose_settings(getattr(owner_agent, "config", None), scope.metadata, channel=scope.channel),
             "title": "会话设置",
         }
@@ -2287,14 +2258,18 @@ def _render_effort(owner_agent: object, thread: object | None, command: Conversa
     return "\n".join(lines)
 
 
+def _control_channel_binding(scope: GatewayControlScope) -> dict[str, str]:
+    return {
+        "channel": scope.channel,
+        "channel_conversation_id": scope.conversation_id,
+        "channel_user_id": scope.user_id,
+    }
+
+
 # LLM: 上下文控制只解析准确认证通道绑定；查询或手动压缩不得顺带创建线程，也不能回落到其他会话。
 # 函数用途: 按用户、通道和会话 id 读取当前唯一 thread，找不到就返回空。
 def _conversation_thread_for_scope(store: object, scope: GatewayControlScope):
-    return store.threads.resolve(
-        channel=scope.channel,
-        channel_conversation_id=scope.conversation_id,
-        channel_user_id=scope.user_id,
-    )
+    return store.threads.resolve(**_control_channel_binding(scope))
 
 
 # LLM: 恢复只更新已有任务投影，绝不登记第二个任务身份。
@@ -3497,18 +3472,12 @@ def _control_thread_id(
         direct = str(runtime.get("thread_id") or "").strip()
         if direct:
             return direct
-    thread = store.threads.resolve(
-        channel=scope.channel,
-        channel_conversation_id=scope.conversation_id,
-        channel_user_id=scope.user_id,
-    )
+    thread = store.threads.resolve(**_control_channel_binding(scope))
     if thread is None:
         thread = store.threads.get_or_create(
             {
                 "canonical_user_id": scope.user_id,
-                "channel": scope.channel,
-                "channel_conversation_id": scope.conversation_id,
-                "channel_user_id": scope.user_id,
+                **_control_channel_binding(scope),
                 "title": "当前会话",
             }
         )
@@ -3763,9 +3732,7 @@ def _stop_unpromoted_main(
                 freeze_task_resources,
             )
 
-            thread = store.threads.resolve(
-                channel=scope.channel, channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id,
-            )
+            thread = store.threads.resolve(**_control_channel_binding(scope))
             if thread is None:
                 raise ValueError("停止请求的会话身份无法确认")
             if store.tasks.load(binding["task_id"]) is not None:
@@ -5550,9 +5517,7 @@ def _scope_request_payload(scope: GatewayControlScope) -> dict[str, object]:
         "user_id": scope.user_id,
         "metadata": metadata,
         "conversation": {
-            "channel": scope.channel,
-            "channel_conversation_id": scope.conversation_id,
-            "channel_user_id": scope.user_id,
+            **_control_channel_binding(scope),
             "canonical_user_id": scope.user_id,
         },
     }

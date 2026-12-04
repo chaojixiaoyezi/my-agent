@@ -168,20 +168,11 @@ def update_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
     return current
 
 
-# 函数用途: 取清单文件身份（设备、inode、大小、修改时间）；不存在时为 None。
-def _manifest_identity(owner_root: Path) -> tuple | None:
-    try:
-        info = os.stat(manifest_path(owner_root), follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-
-
 # LLM: 编排器是清单唯一写者；文件身份与本进程最近读写时一致即复用缓存（只读使用），否则重读。
 # 函数用途: 读取迁移清单，安静片命中缓存时不重新解析。
 def _load_manifest(owner_root: Path) -> dict:
     key = str(owner_root)
-    identity = _manifest_identity(owner_root)
+    identity = _file_identity(manifest_path(owner_root))
     with _STATE_LOCK:
         cached = _MANIFEST_CACHE.get("entry")
     if identity is not None and cached is not None and cached[:2] == (key, identity):
@@ -194,13 +185,14 @@ def _load_manifest(owner_root: Path) -> dict:
 
 
 # 函数用途: 写入清单并把写入内容与其小事实记入缓存。
-def _publish_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
+def _publish_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> tuple[dict, dict]:
     written = update_manifest(owner_root, mutate)
-    identity = _manifest_identity(owner_root)
+    identity = _file_identity(manifest_path(owner_root))
+    facts = _facts_of(written, identity)
     with _STATE_LOCK:
         _MANIFEST_CACHE["entry"] = (str(owner_root), identity, written)
-    _remember_facts(str(owner_root), identity, _facts_of(written, identity))
-    return written
+    _remember_facts(str(owner_root), identity, facts)
+    return written, facts
 
 
 # 函数用途: 记下一片未发布清单的片的轮转游标（连同其依据：清单修订号与检查点身份）与观测增量，留待下一次清单发布时落盘。
@@ -767,8 +759,9 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                 _fold_quiet(data, key, {}, cpu_budget)
                 data["cursor"] = {"next_domain": _after(domain)}
 
-            written = _publish_manifest(owner_root, unavailable)
-            _checkpoint_after_publish(owner_root, key, checkpoint, written, domain, {}, list(checkpoint.get("unlink") or []))
+            _, published_facts = _publish_manifest(owner_root, unavailable)
+            _checkpoint_after_publish(owner_root, key, checkpoint, published_facts, domain, {},
+                                      list(checkpoint.get("unlink") or []))
         return {"domain": domain, "yielded": False, "error": "STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "segments": 0,
                 "rows": 0, "complete": False}
     checks = {"count": 0, "value": False}
@@ -962,8 +955,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
         data["cursor"] = {"next_domain": _after(domain)}
 
-    written = _publish_manifest(owner_root, commit)
-    _checkpoint_after_publish(owner_root, key, checkpoint, written, domain, checkpoint_updates, unlink)
+    written, published_facts = _publish_manifest(owner_root, commit)
+    _checkpoint_after_publish(owner_root, key, checkpoint, published_facts, domain, checkpoint_updates, unlink)
     if records:
         _drop_stale_parts(owner_root, records, written["domains"][domain].get("sealed_segments", []))
     return receipt
@@ -1207,13 +1200,13 @@ def _check_runtime_backfill_due(owner_root: Path, checkpoint: dict, checkpoint_i
 
 
 # 函数用途: 清单发布之后同步检查点：本域条目更新、待删意图、轮转游标与新清单的小事实，并把游标记进进程内检查点。
-def _checkpoint_after_publish(owner_root: Path, key: str, checkpoint: dict, written: dict, domain: str,
+def _checkpoint_after_publish(owner_root: Path, key: str, checkpoint: dict, facts: dict, domain: str,
                               updates: dict, unlink: list) -> None:
+    revision = facts.get("revision")
     post = _with_domain(checkpoint, domain, updates)
-    post.update(unlink=unlink, cursor=_after(domain), revision=written.get("revision"),
-                facts=_facts_of(written, _manifest_identity(owner_root)))
+    post.update(unlink=unlink, cursor=_after(domain), revision=revision, facts=facts)
     identity = _write_checkpoint(owner_root, post)
-    _note_quiet(key, (written.get("revision"), identity), _after(domain), {})
+    _note_quiet(key, (revision, identity), _after(domain), {})
 
 
 # 函数用途: 从一份清单提取空闲片需要的小事实（不含段目录）。
@@ -1251,7 +1244,7 @@ def _remember_facts(key: str, identity: tuple | None, facts: dict) -> None:
 # 函数用途: 返回某 owner 空闲片判断所需的小事实。
 def _owner_facts(owner_root: Path, checkpoint: dict) -> dict:
     key = str(owner_root)
-    identity = _manifest_identity(owner_root)
+    identity = _file_identity(manifest_path(owner_root))
     with _STATE_LOCK:
         entry = _OWNER_FACTS.get(key)
         cached = entry.get("facts") if entry is not None and entry.get("manifest") == identity else None
@@ -1755,9 +1748,9 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
                                       if item.get("relative_path") not in gone], retired=summary)
         data["domains"]["runtime"] = entry
 
-    written = _publish_manifest(owner_root, retire)
+    _, published_facts = _publish_manifest(owner_root, retire)
     failed = _unlink_paths(owner_root, paths)
-    _checkpoint_after_publish(owner_root, key, checkpoint, written, "runtime", {},
+    _checkpoint_after_publish(owner_root, key, checkpoint, published_facts, "runtime", {},
                               list(checkpoint.get("unlink") or []) + [intent for intent in intents if intent["path"] in failed])
     return len(chosen), None, False, failure
 

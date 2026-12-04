@@ -103,11 +103,7 @@ class TuiTranscriptModeState:
                 return False
             self._active = True
             self._show_all = False
-            self._frozen_snapshot = snapshot
-            self._complete_pages = ()
-            self._complete_page = 0
-            self._complete_cache.clear()
-            self._reset_search_locked()
+            self._replace_frozen_snapshot_locked(snapshot)
         self._notify()
         return True
 
@@ -119,11 +115,7 @@ class TuiTranscriptModeState:
                 return False
             self._active = False
             self._show_all = False
-            self._frozen_snapshot = None
-            self._complete_pages = ()
-            self._complete_page = 0
-            self._complete_cache.clear()
-            self._reset_search_locked()
+            self._replace_frozen_snapshot_locked(None)
         self._notify()
         return True
 
@@ -153,11 +145,7 @@ class TuiTranscriptModeState:
         with self._lock:
             if not self._active:
                 return
-            self._frozen_snapshot = snapshot
-            self._complete_pages = ()
-            self._complete_page = 0
-            self._complete_cache.clear()
-            self._reset_search_locked()
+            self._replace_frozen_snapshot_locked(snapshot)
         self._notify()
 
     # LLM: 旧页加入只改冻结投影，必须同时丢搜索行身份，不能复用旧窗口坐标或混入新回复。
@@ -305,10 +293,7 @@ class TuiTranscriptModeState:
             self._query_before_search = self._committed_query
             self._editing_query = ""
             self._anchor_line = max(0, int(anchor_line or 0))
-            self._matches = ()
-            self._matches_query = ""
-            self._matches_lines = None
-            self._current_match_index = -1
+            self._clear_search_matches_locked()
         self._notify()
 
     # LLM: query只过滤可见正文；编辑时丢弃原行身份memo，下次装饰重新计算，不触发业务搜索。
@@ -332,10 +317,7 @@ class TuiTranscriptModeState:
             self._search_open = False
             self._editing_query = ""
             if not self._committed_query:
-                self._matches = ()
-                self._matches_query = ""
-                self._matches_lines = None
-                self._current_match_index = -1
+                self._clear_search_matches_locked()
             line = self._current_line_locked()
         self._notify()
         return line
@@ -347,10 +329,7 @@ class TuiTranscriptModeState:
             self._search_open = False
             self._committed_query = self._query_before_search
             self._editing_query = ""
-            self._matches = ()
-            self._matches_query = ""
-            self._matches_lines = None
-            self._current_match_index = -1
+            self._clear_search_matches_locked()
             anchor = self._anchor_line
         self._notify()
         return anchor
@@ -382,10 +361,7 @@ class TuiTranscriptModeState:
                 self._committed_query = ""
                 self._editing_query = ""
                 self._search_open = False
-                self._matches = ()
-                self._matches_query = ""
-                self._matches_lines = None
-                self._current_match_index = -1
+                self._clear_search_matches_locked()
             self._render_width = normalized_width
             query = self._editing_query if self._search_open else self._committed_query
             matches = _transcript_matches_locked(self, frame.transcript_lines, query)
@@ -418,6 +394,19 @@ class TuiTranscriptModeState:
         with self._lock:
             return self._current_line_locked()
 
+    def _replace_frozen_snapshot_locked(self, snapshot: TuiViewSnapshot | None) -> None:
+        self._frozen_snapshot = snapshot
+        self._complete_pages = ()
+        self._complete_page = 0
+        self._complete_cache.clear()
+        self._reset_search_locked()
+
+    def _clear_search_matches_locked(self) -> None:
+        self._matches = ()
+        self._matches_query = ""
+        self._matches_lines = None
+        self._current_match_index = -1
+
     # LLM: 调用方已持锁；退出、重绑来源与翻页须清除全部query/行身份/坐标，不能跨视图复用匹配。
     # 函数用途: 完整复位一次less搜索会话及其memo。
     def _reset_search_locked(self) -> None:
@@ -426,10 +415,7 @@ class TuiTranscriptModeState:
         self._editing_query = ""
         self._query_before_search = ""
         self._anchor_line = 0
-        self._matches = ()
-        self._matches_query = ""
-        self._matches_lines = None
-        self._current_match_index = -1
+        self._clear_search_matches_locked()
         self._render_width = 0
 
     # LLM: line 查询只看结构化 match 索引，越界时不得猜首尾行。

@@ -1980,17 +1980,26 @@ def _business_read_scope(handler, action):
     return nullcontext()
 
 
+def _native_business_request_context(handler, server):
+    if not _native_source(handler):
+        return None
+    context, services = native_business_context(handler, server)
+    from .business_ui_http import enforce_browser_request_token
+
+    enforce_browser_request_token(handler, server, context, services)
+    return context, services
+
+
 def handle_client_business(handler, server):
     from .http_service import HTTPReadDeadlineExpired
 
     seat = None
     request_id = 'invalid-request'
     try:
-        if not _native_source(handler):
+        binding = _native_business_request_context(handler, server)
+        if binding is None:
             return
-        context, services = native_business_context(handler, server)
-        from .business_ui_http import enforce_browser_request_token
-        enforce_browser_request_token(handler, server, context, services)
+        context, services = binding
         request = _native_json(handler)
         action = request.get('action') if type(request) is dict else None
         if type(action) is str and action in _LIST_METHODS:
@@ -2048,11 +2057,10 @@ def handle_client_business_stream(handler, server):
     detached_fd = None
     handed_off = False
     try:
-        if not _native_source(handler):
+        binding = _native_business_request_context(handler, server)
+        if binding is None:
             return
-        context, services = native_business_context(handler, server)
-        from .business_ui_http import enforce_browser_request_token
-        enforce_browser_request_token(handler, server, context, services)
+        context, services = binding
         request = validate_object(_native_json(handler), standalone_schema(business_schema_bundle()['stream_request_schema']))
         context.check('events.list', request)
         services._refresh_native_observation_if_needed()
@@ -2090,19 +2098,19 @@ def handle_client_business_stream(handler, server):
         handler.send_header('Connection', 'close')
         handler.end_headers()
         headers_sent = True
+        # 校验与编码闭包由原适配器持有，流池不认识业务schema。
+        # LLM: 每个后续事件仍重新检查本次请求权限，不能缓存首帧授权结果。
+        # 函数用途: 在writer写出前复核原业务授权。
+        def check(event):
+            context.check('events.list', request)
+
+        # LLM: 沿用原事件schema及NDJSON编码，禁止流池另造帧格式。
+        # 函数用途: 校验并编码一个原生业务事件。
+        def encode(event):
+            event = validate_object(event, event_schema)
+            return (json.dumps(event, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
         if ticket is not None:
-            # 校验与编码闭包由原适配器持有，流池不认识业务schema。
-            # LLM: 每个后续事件仍重新检查本次请求权限，不能缓存首帧授权结果。
-            # 函数用途: 在writer写出前复核原业务授权。
-            def check(event):
-                context.check('events.list', request)
-
-            # LLM: 沿用原事件schema及NDJSON编码，禁止流池另造帧格式。
-            # 函数用途: 校验并编码一个原生业务事件。
-            def encode(event):
-                event = validate_object(event, event_schema)
-                return (json.dumps(event, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
-
             check(first)
             handler.wfile.write(encode(first))
             handler.wfile.flush()
@@ -2116,9 +2124,8 @@ def handle_client_business_stream(handler, server):
             handed_off = True
         else:
             for event in chain((first,), iterator):
-                context.check('events.list', request)
-                event = validate_object(event, event_schema)
-                handler.wfile.write((json.dumps(event, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+                check(event)
+                handler.wfile.write(encode(event))
                 handler.wfile.flush()
     except (HostAPIError, BusinessError) as error:
         if not headers_sent:
@@ -3406,9 +3413,44 @@ def _business_tool_unchanged(agent, name: str, ready_action_names: tuple) -> boo
     return hasattr(type(tools_obj), '__contains__') and name in tools_obj
 
 
-class _RegisterBusinessToolsBusinessDomainTool(BaseTool):
+def _business_tool_runtime_policy(effect_resolver, approval_policy):
+    return ToolRuntimePolicy(
+        effect_resolver=effect_resolver,
+        approval_policy=approval_policy,
+        sandbox_policy=SandboxPolicy('none'),
+        concurrency_policy=ConcurrencyPolicy('serial'),
+        idempotency_policy=IdempotencyPolicy('operation'),
+        output_policy=OutputPolicy(trust='runtime'),
+        resource_scopes=ResourceScopePolicy(mode='declared', static_scopes=('business:current_owner',)),
+    )
+
+
+class _BusinessModelTool(BaseTool):
     inspect_operation_receipt = _inspect_business_tool_receipt
 
+    @staticmethod
+    def _native_request(params):
+        return params
+
+    def validate_invocation(self, params, context):
+        return self._validate_native_request(self._native_request(params))
+
+    def _validate_native_request(self, params):
+        return _validate_business_invocation_request(
+            self.model_spec.name,
+            self._specs_by_action,
+            self._ready_specs,
+            params,
+        )
+
+    def execute(self, params):
+        return self._execute(params)
+
+    def execute_scoped(self, params, invocation):
+        return self._execute(params, invocation)
+
+
+class _RegisterBusinessToolsBusinessDomainTool(_BusinessModelTool):
     def __init__(self, agent, domain_name: str, ready_specs: tuple):
         if any(
             s.action == 'assets.versions.accept' or s.metadata.get('content_authorization_required') is True
@@ -3422,17 +3464,9 @@ class _RegisterBusinessToolsBusinessDomainTool(BaseTool):
         self._specs_by_action = {s.action: s for s in self._ready_specs}
         self.model_spec = _business_domain_model_spec(domain_name, self._ready_specs)
         by_action = tuple((s.action, _business_action_effect(s)) for s in self._ready_specs)
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy(
-                default_effect='mutating',
-                by_parameter=(('action', by_action),),
-            ),
-            approval_policy=ApprovalPolicy(),
-            sandbox_policy=SandboxPolicy('none'),
-            concurrency_policy=ConcurrencyPolicy('serial'),
-            idempotency_policy=IdempotencyPolicy('operation'),
-            output_policy=OutputPolicy(trust='runtime'),
-            resource_scopes=ResourceScopePolicy(mode='declared', static_scopes=('business:current_owner',)),
+        self.runtime_policy = _business_tool_runtime_policy(
+            EffectResolverPolicy(default_effect='mutating', by_parameter=(('action', by_action),)),
+            ApprovalPolicy(),
         )
 
     def operation_identity_for(self, arguments):
@@ -3448,27 +3482,8 @@ class _RegisterBusinessToolsBusinessDomainTool(BaseTool):
             return self.model_spec
         return _business_domain_model_spec(self._domain_name, selected)
 
-    def validate_invocation(self, params, context):
-        return _validate_business_invocation_request(
-            self.model_spec.name,
-            self._specs_by_action,
-            self._ready_specs,
-            params,
-        )
-
-    def execute(self, params):
-        return self._execute(params)
-
-    def execute_scoped(self, params, invocation):
-        return self._execute(params, invocation)
-
     def _execute(self, params, invocation=None):
-        rejected = _validate_business_invocation_request(
-            self.model_spec.name,
-            self._specs_by_action,
-            self._ready_specs,
-            params,
-        )
+        rejected = self._validate_native_request(params)
         if rejected is not None:
             return rejected
         spec = self._specs_by_action[params['action']]
@@ -3480,8 +3495,7 @@ class _RegisterBusinessToolsBusinessDomainTool(BaseTool):
             invocation,
         )
 
-class _RegisterBusinessToolsBusinessAcceptTool(BaseTool):
-    inspect_operation_receipt = _inspect_business_tool_receipt
+class _RegisterBusinessToolsBusinessAcceptTool(_BusinessModelTool):
 
     def __init__(self, agent, spec):
         if spec.action != 'assets.versions.accept' or spec.metadata.get('content_authorization_required') is not True:
@@ -3492,14 +3506,9 @@ class _RegisterBusinessToolsBusinessAcceptTool(BaseTool):
         self._ready_action_names = (spec.action,)
         self._specs_by_action = {spec.action: spec}
         self.model_spec = _build_business_accept_model_spec(spec)
-        self.runtime_policy = ToolRuntimePolicy(
-            effect_resolver=EffectResolverPolicy(default_effect='dangerous'),
-            approval_policy=ApprovalPolicy('always', require_human=True),
-            sandbox_policy=SandboxPolicy('none'),
-            concurrency_policy=ConcurrencyPolicy('serial'),
-            idempotency_policy=IdempotencyPolicy('operation'),
-            output_policy=OutputPolicy(trust='runtime'),
-            resource_scopes=ResourceScopePolicy(mode='declared', static_scopes=('business:current_owner',)),
+        self.runtime_policy = _business_tool_runtime_policy(
+            EffectResolverPolicy(default_effect='dangerous'),
+            ApprovalPolicy('always', require_human=True),
         )
 
     def operation_identity_for(self, arguments):
@@ -3584,31 +3593,12 @@ class _RegisterBusinessToolsBusinessAcceptTool(BaseTool):
             raise PermissionError(error.code) from error
         return None
 
-    def validate_invocation(self, params, context):
-        return _validate_business_invocation_request(
-            self.model_spec.name,
-            self._specs_by_action,
-            self._ready_specs,
-            self._native_request(params),
-        )
-
-    def execute(self, params):
-        return self._execute(params)
-
-    def execute_scoped(self, params, invocation):
-        return self._execute(params, invocation)
-
     def _execute(self, params, invocation=None):
         from ..tooling.models import ToolHandlerOutcome
         from .request_errors import ConversationPersistenceError
 
         native_request = self._native_request(params)
-        rejected = _validate_business_invocation_request(
-            self.model_spec.name,
-            self._specs_by_action,
-            self._ready_specs,
-            native_request,
-        )
+        rejected = self._validate_native_request(native_request)
         if rejected is not None:
             return rejected
         intent = None

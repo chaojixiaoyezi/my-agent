@@ -274,6 +274,19 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
             access = _StreamAccess(handler, server, request_id, recheck_seconds=heartbeat)
         reader = RequestReplayReader(server.paths, request_id, cursor)
         recheck_attempt = False
+
+        def project_rows(rows):
+            nonlocal shown, preserve
+            # B5A：路径可见性按每行投影前的权限重算（页内复核可能已降权），不沿用页首的判定。
+            for text, row_cursor in rows:
+                permission = access.check()
+                if permission is not shown:
+                    shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
+                events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
+                for event in events:
+                    access.check()
+                    yield "progress", {"request_id": request_id, "event": event}, row_cursor
+
         yield "heartbeat", {"request_id": request_id}, ""
         while True:
             if ticket is not None:
@@ -286,16 +299,8 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                     yield "reset", {"request_id": request_id, "reset_required": True}, ""
                     reader.reset_required = False
                 channel = _request_channel(handler)[1]
-                # B5A：路径可见性按每行投影前的权限重算（页内复核可能已降权），不沿用页首的判定。
                 shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
-                for text, row_cursor in rows:
-                    permission = access.check()
-                    if permission is not shown:
-                        shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
-                    events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
-                    for event in events:
-                        access.check()
-                        yield "progress", {"request_id": request_id, "event": event}, row_cursor
+                yield from project_rows(rows)
                 if more:
                     continue
                 view = _ResultView(handler, request_id)
@@ -312,17 +317,9 @@ def request_event_frames(handler, server, request_id, *, cursor="", include=froz
                         # B5A：尾读复核尝试号发现换了尝试（或文件被截短）时，先发 reset 再发新尝试的行与终态。
                         yield "reset", {"request_id": request_id, "reset_required": True}, ""
                         reader.reset_required = False
-                    if tail or more_tail:
-                        for text, row_cursor in tail:
-                            permission = access.check()
-                            if permission is not shown:
-                                shown, preserve = permission, _preserve_host_paths(handler, channel, permission)
-                            events, _ = _project_public_progress_rows((text,), channel=channel, include=include, preserve_host_paths=preserve)
-                            for event in events:
-                                access.check()
-                                yield "progress", {"request_id": request_id, "event": event}, row_cursor
-                        if more_tail:
-                            continue
+                    yield from project_rows(tail)
+                    if more_tail:
+                        continue
                     if access.check() != projected:
                         continue
                     yield "terminal", {"request_id": request_id, "result": view.result}, reader.cursor()

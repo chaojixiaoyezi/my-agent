@@ -1140,22 +1140,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
             if current_step_diagnostics.get("manifest_changed"):
                 manifest_reload_needed = True
 
-        for index, (table, days, step) in enumerate(steps):
-            if batch <= 0 or request.budget.remaining_ms() <= 0:
-                receipt.update(complete=False, deferred_reason="budget_exhausted")
-                break
-            if remaining <= 0:
-                # 首轮均分的一批已用完：其余类别排进下一轮，各自拿整批额度，不因此结束本次调用。
-                pending.extend(steps[index:])
-                break
-            # 首轮为后续类别预留条数：一批额度按剩余类别均分。
-            limit = max(1, remaining // (len(steps) - index))
-            limit, skip_for_budget = prepare_step(table, days, limit, request.budget)
-            if skip_for_budget:
-                receipt.update(complete=False, deferred_reason="budget_exhausted")
-                pending.extend(steps[index:])
-                break
-
+        def run_step(table, days, step, limit, step_budget, next_pending) -> dict | None:
             def execute_step():
                 """在现有通道写门中借短事务，仅处理当前类别的终态行。"""
                 # B2 wave 2：一次调用的各批共用本次借出的连接；每批仍由步骤自己开 BEGIN IMMEDIATE 短事务并提交，
@@ -1176,25 +1161,46 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                         kwargs.update(blob_unlink_options)
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
-            result = _run_write_within_budget(request, request.budget, execute_step)
+            result = _run_write_within_budget(request, step_budget, execute_step)
             if result is None:
                 receipt.update(complete=False)
                 receipt.setdefault("deferred_reason", "busy")
-                pending.append((table, days, step))
-                break
+                return None
             record_step_diagnostics(table)
             receipt["cursor"][table] = result.get("cursor", "")
-            if not result.get("complete", True) or (table == "tool_operations_retire" and archive_budget_deferred):
-                pending.append((table, days, step))
-            if table == "tool_operations_retire" and archive_budget_deferred:
+            deferred_retire = table == "tool_operations_retire" and archive_budget_deferred
+            if deferred_retire or not result.get("complete", True):
+                next_pending.append((table, days, step))
+            if deferred_retire:
                 receipt.update(complete=False)
                 receipt.setdefault("deferred_reason", "budget_exhausted")
-            remaining -= result.get("items", 0)
             for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
                         "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
                         "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
                 if key in receipt:
                     receipt[key] += result.get(key, 0)
+            return result
+
+        for index, (table, days, step) in enumerate(steps):
+            if batch <= 0 or request.budget.remaining_ms() <= 0:
+                receipt.update(complete=False, deferred_reason="budget_exhausted")
+                break
+            if remaining <= 0:
+                # 首轮均分的一批已用完：其余类别排进下一轮，各自拿整批额度，不因此结束本次调用。
+                pending.extend(steps[index:])
+                break
+            # 首轮为后续类别预留条数：一批额度按剩余类别均分。
+            limit = max(1, remaining // (len(steps) - index))
+            limit, skip_for_budget = prepare_step(table, days, limit, request.budget)
+            if skip_for_budget:
+                receipt.update(complete=False, deferred_reason="budget_exhausted")
+                pending.extend(steps[index:])
+                break
+            result = run_step(table, days, step, limit, request.budget, pending)
+            if result is None:
+                pending.append((table, days, step))
+                break
+            remaining -= result.get("items", 0)
         stop_reasons = {"budget_exhausted", "busy", "foreground_headroom_low"}
         for _round_index in range(1, LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
             if not pending or receipt.get("deferred_reason") in stop_reasons:
@@ -1218,24 +1224,9 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     break
                 if index == 0 and report_pacing:
                     receipt["catchup_rounds"] += 1
-                result = _run_write_within_budget(request, lane, execute_step)
-                if result is None:
-                    receipt.update(complete=False)
-                    receipt.setdefault("deferred_reason", "busy")
+                if run_step(table, days, step, limit, lane, next_pending) is None:
                     next_pending.extend(pending[index:])
                     break
-                record_step_diagnostics(table)
-                receipt["cursor"][table] = result.get("cursor", "")
-                if not result.get("complete", True) or (table == "tool_operations_retire" and archive_budget_deferred):
-                    next_pending.append((table, days, step))
-                if table == "tool_operations_retire" and archive_budget_deferred:
-                    receipt.update(complete=False)
-                    receipt.setdefault("deferred_reason", "budget_exhausted")
-                for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
-                        "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
-                        "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
-                    if key in receipt:
-                        receipt[key] += result.get(key, 0)
                 if archive_budget_deferred:
                     next_pending.extend(pending[index + 1:])
                     break

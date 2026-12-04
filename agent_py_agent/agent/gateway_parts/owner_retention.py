@@ -1117,10 +1117,11 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadl
     check_io_deadline(deadline)
     try:
         packed = _packed_terminal_bytes(paths, relative, deadline)
-    except (DataCorruptionError, FileNotFoundError) as error:
+    except (DataCorruptionError, FileNotFoundError):
         row = _sealed_receipt_row(paths, relative, deadline=deadline)
         if row is None:
-            raise error
+            raise
+        # 旧段读取失败时保留触发回退的新段异常上下文。
         return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
     if packed is not None:
         return packed

@@ -108,12 +108,6 @@ def note_runtime_db_corruption(db_path: Path, error: BaseException, *, expected_
         error.sqlite_recovery_error = failure
 
 
-class _RuntimeReadError(Exception):
-    """只在借用内部运输原异常，防通用 scope 把只读探针升级为恢复写者。"""
-    def __init__(self, error):
-        self.error = error
-
-
 class _RuntimeReadConnection(TrackedSQLiteConnection):
     def record_lease_error(self, error):
         self._ensure_cursor_tracking()
@@ -1124,8 +1118,8 @@ class RuntimeSchemaMixin:
             self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else None,
         )
         conn.row_factory = sqlite3.Row
-        if not read_only:
-            try:
+        try:
+            if not read_only:
                 if existing_only:
                     require_runtime_schema_generation(conn)
                 else:
@@ -1133,10 +1127,6 @@ class RuntimeSchemaMixin:
                     if not present and self._install_runtime_schema(conn):
                         logger.warning("SQLITE_SCHEMA_REINSTALLED store=runtime_db path=%s", self.db_path)
                     require_runtime_schema_generation(conn, metadata_present=True)
-            except BaseException as error:
-                _close_runtime_after_error(conn, error)
-                raise
-        try:
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             if not read_only and not existing_only:
                 try:
@@ -1188,11 +1178,12 @@ class RuntimeSchemaMixin:
 
     @contextmanager
     def _runtime_connection_scope(self) -> Iterator[sqlite3.Connection]:
+        # 只读借用由 _runtime_connection 直接打开，不经过可触发恢复写入的通用作用域。
         if getattr(self, "existing_only", False):
             conn = self._runtime_connect()
             original = None
             try:
-                yield conn if getattr(self, 'read_only', False) else RuntimeWriteFence(conn, self.db_path)
+                yield RuntimeWriteFence(conn, self.db_path)
             except BaseException as error:
                 original = error
                 raise
@@ -1203,26 +1194,12 @@ class RuntimeSchemaMixin:
         fresh = []
 
         def connect():
-            try:
-                conn = self._runtime_connect()
-            except sqlite3.Error as error:
-                if self.read_only:
-                    raise _RuntimeReadError(error) from None
-                raise
+            conn = self._runtime_connect()
             fresh.append(conn)
             return conn
 
-        try:
-            # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
-            shared = None if self.read_only else _RUNTIME_PARKING_OPENER.get()
-            with scoped_guarded_connection(self.db_path, self.read_only, connect, shared=shared) as conn:
-                try:
-                    if not self.read_only and not fresh:
-                        require_runtime_schema_generation(conn)
-                    yield conn if self.read_only else RuntimeWriteFence(conn, self.db_path)
-                except sqlite3.Error as error:
-                    if self.read_only:
-                        raise _RuntimeReadError(error) from None
-                    raise
-        except _RuntimeReadError as carrier:
-            raise carrier.error from None
+        # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
+        with scoped_guarded_connection(self.db_path, False, connect, shared=_RUNTIME_PARKING_OPENER.get()) as conn:
+            if not fresh:
+                require_runtime_schema_generation(conn)
+            yield RuntimeWriteFence(conn, self.db_path)

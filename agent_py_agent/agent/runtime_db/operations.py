@@ -116,6 +116,18 @@ def tool_operation_request_fingerprint(tool: str, args_hash: str, idempotency_sc
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _unknown_operation_outcome(outcome_json: str | bytes | None, reason: str) -> str:
+    # 保留原 holder/lease/resource_scopes，只追加结构化原因，避免丢掉副作用追踪锚点。
+    try:
+        loaded = json.loads(outcome_json)
+    except (TypeError, json.JSONDecodeError):
+        loaded = {}
+    payload = dict(loaded) if isinstance(loaded, dict) else {}
+    payload["reason"] = reason
+    payload["unknown_reason"] = reason
+    return json.dumps(payload, ensure_ascii=False)
+
+
 # LLM: attempt 终态判定的唯一对外出口，集合仍只在 _ATTEMPT_TERMINAL_STATUSES；unknown/recovered 也算终态（不会再有执行者推进）。
 #   调用方不得自己列举 attempt 状态；新增状态只改集合，未登记的状态按“未结束”处理（宁可拒绝也不误判空闲）。
 # 函数用途: 判断一个 attempt 是否已经结束，供 /endtask 这类控制命令确认执行树里没有还在跑的执行。
@@ -874,23 +886,14 @@ class RuntimeOperationsMixin:
                 "SELECT outcome_json FROM tool_operations WHERE operation_id = ?",
                 (operation_id,),
             ).fetchone()
-            payload = {}
-            if row is not None:
-                try:
-                    loaded = json.loads(row["outcome_json"])
-                except (TypeError, json.JSONDecodeError):
-                    loaded = {}
-                if isinstance(loaded, dict):
-                    payload = dict(loaded)
-            payload["reason"] = reason
-            payload["unknown_reason"] = reason
+            outcome_json = row["outcome_json"] if row is not None else None
             updated = conn.execute(
                 """
                 UPDATE tool_operations
                 SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
                 WHERE operation_id = ? AND settled_at = 0
                 """,
-                (json.dumps(payload, ensure_ascii=False), now, operation_id),
+                (_unknown_operation_outcome(outcome_json, reason), now, operation_id),
             ).rowcount
             if updated != 1:
                 raise RuntimeConflictError(

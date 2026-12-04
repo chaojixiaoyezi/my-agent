@@ -11,7 +11,7 @@ import hashlib
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -307,18 +307,7 @@ class _TuiPermissionController:
         with self._owner._lock:
             if self._pending is not pending:
                 return False
-            pending.decision = decision
-            pending.ready.set()
-            self._pending = None
-            self._resolved_ids.add(normalized_id)
-            active = self._owner.runtime._permission_coordinator.is_active(self)
-            if active:
-                self._publish(
-                    "permission_resolved",
-                    decision.to_dict(),
-                    phase="completed",
-                    request=pending.request,
-                )
+            self._settle_pending_locked(pending, decision)
         self._release()
         return True
 
@@ -365,18 +354,7 @@ class _TuiPermissionController:
             pending = self._pending
             if pending is None or pending.request.permission_id != decision.permission_id:
                 return False
-            pending.decision = decision
-            pending.ready.set()
-            self._pending = None
-            self._resolved_ids.add(decision.permission_id)
-            active = self._owner.runtime._permission_coordinator.is_active(self)
-            if active:
-                self._publish(
-                    "permission_resolved",
-                    decision.to_dict(),
-                    phase="completed",
-                    request=pending.request,
-                )
+            self._settle_pending_locked(pending, decision)
         self._release()
         return True
 
@@ -391,19 +369,23 @@ class _TuiPermissionController:
                 pending.request.permission_id,
                 str(decision_value or "cancelled"),
             )
-            pending.decision = decision
-            pending.ready.set()
-            self._pending = None
-            self._resolved_ids.add(decision.permission_id)
-            active = self._owner.runtime._permission_coordinator.is_active(self)
-            if active:
-                self._publish(
-                    "permission_resolved",
-                    decision.to_dict(),
-                    phase="completed",
-                    request=pending.request,
-                )
+            self._settle_pending_locked(pending, decision)
         self._release()
+
+    def _settle_pending_locked(
+        self, pending: _PendingTuiPermission, decision: ToolApprovalDecision,
+    ) -> None:
+        pending.decision = decision
+        pending.ready.set()
+        self._pending = None
+        self._resolved_ids.add(decision.permission_id)
+        if self._owner.runtime._permission_coordinator.is_active(self):
+            self._publish(
+                "permission_resolved",
+                decision.to_dict(),
+                phase="completed",
+                request=pending.request,
+            )
 
     # LLM: 正文仍受adapter代次围栏；reset审批须精确permission+block，未显示就失效的pending不发孤立关闭事件。
     # 函数用途: 按真实面板发布审批事件，避免迟到重开和未打开先关闭。
@@ -3281,6 +3263,36 @@ def _required_message_id(value: str) -> str:
     return normalized
 
 
+def _normalize_active_input_ids(message_ids: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            _required_message_id(message_id)
+            for message_id in tuple(message_ids or ())
+            if str(message_id or "").strip()
+        )
+    )
+
+
+def _publish_submitted_active_turn_input(
+    runtime: TuiRuntime,
+    message_id: str,
+    text: str,
+    request_id: str,
+    provider_call_id: str,
+) -> None:
+    runtime._publish(
+        "steer_submitted",
+        "started",
+        f"steer:{message_id}",
+        {
+            "message_id": message_id,
+            "text": text,
+            "provider_call_id": str(provider_call_id or "").strip(),
+        },
+        request_id=request_id,
+    )
+
+
 # LLM: 已提交不等于已消费:运行时确认"这批补充输入已进入这一次提供方调用的 prompt"之后,客户端必须
 # 立刻按原提交位置把它显示出来(慢流/失败时也不能让用户以为没送进去),同时保留"尚未获模型确认"的事实。
 # 这里只搬动本地等待项的状态并发展示事件,不写任何账本、不清回复欠账、不触发重发。
@@ -3293,30 +3305,14 @@ def _submit_active_turn_input_ids(
     provider_call_id: str = "",
 ) -> tuple[str, ...]:
     normalized_request_id = _required_request_id(request_id)
-    normalized_ids = tuple(
-        dict.fromkeys(
-            _required_message_id(message_id)
-            for message_id in tuple(message_ids or ())
-            if str(message_id or "").strip()
-        )
-    )
+    normalized_ids = _normalize_active_input_ids(message_ids)
     submitted_ids: list[str] = []
     with runtime._lock:
         for message_id in normalized_ids:
             text = runtime._pending_steers.get(message_id)
             if text is None:
                 continue
-            runtime._publish(
-                "steer_submitted",
-                "started",
-                f"steer:{message_id}",
-                {
-                    "message_id": message_id,
-                    "text": text,
-                    "provider_call_id": str(provider_call_id or "").strip(),
-                },
-                request_id=normalized_request_id,
-            )
+            _publish_submitted_active_turn_input(runtime, message_id, text, normalized_request_id, provider_call_id)
             submitted_ids.append(message_id)
     return tuple(submitted_ids)
 
@@ -3332,13 +3328,7 @@ def _promote_active_turn_input_ids(
     request_id: str,
 ) -> tuple[str, ...]:
     normalized_request_id = _required_request_id(request_id)
-    normalized_ids = tuple(
-        dict.fromkeys(
-            _required_message_id(message_id)
-            for message_id in tuple(message_ids or ())
-            if str(message_id or "").strip()
-        )
-    )
+    normalized_ids = _normalize_active_input_ids(message_ids)
     promoted_ids: list[str] = []
     with runtime._lock:
         for message_id in normalized_ids:
@@ -3356,17 +3346,9 @@ def _promote_active_turn_input_ids(
     return tuple(promoted_ids)
 
 
-# LLM: A reattached client has no session-local pending text, so the durable consumed event
-# supplies a bounded public copy. Message ids, not text, dedupe rows within the event batch; this
-# helper creates display blocks only and never writes guidance or child state.
-# 函数用途: 重连或重新进入子代理时，补回已经提交给模型的用户消息历史。
-def _replay_consumed_active_turn_inputs(
-    runtime: TuiRuntime,
-    value: object,
-    *,
-    request_id: str,
-    skip_message_ids: set[str],
-) -> None:
+def _iter_replayed_active_turn_inputs(
+    value: object, skip_message_ids: set[str],
+) -> Iterator[tuple[str, str]]:
     if not isinstance(value, list | tuple):
         return
     seen: set[str] = set(skip_message_ids)
@@ -3378,6 +3360,21 @@ def _replay_consumed_active_turn_inputs(
         if not message_id or not text or message_id in seen:
             continue
         seen.add(message_id)
+        yield message_id, text
+
+
+# LLM: A reattached client has no session-local pending text, so the durable consumed event
+# supplies a bounded public copy. Message ids, not text, dedupe rows within the event batch; this
+# helper creates display blocks only and never writes guidance or child state.
+# 函数用途: 重连或重新进入子代理时，补回已经提交给模型的用户消息历史。
+def _replay_consumed_active_turn_inputs(
+    runtime: TuiRuntime,
+    value: object,
+    *,
+    request_id: str,
+    skip_message_ids: set[str],
+) -> None:
+    for message_id, text in _iter_replayed_active_turn_inputs(value, skip_message_ids):
         runtime._publish(
             "user_message",
             "completed",
@@ -3397,13 +3394,7 @@ def _confirm_active_turn_input_ids(
     request_id: str,
 ) -> tuple[str, ...]:
     normalized_request_id = _required_request_id(request_id)
-    normalized_ids = tuple(
-        dict.fromkeys(
-            _required_message_id(message_id)
-            for message_id in tuple(message_ids or ())
-            if str(message_id or "").strip()
-        )
-    )
+    normalized_ids = _normalize_active_input_ids(message_ids)
     confirmed: list[str] = []
     with runtime._lock:
         for message_id in normalized_ids:
@@ -3429,28 +3420,8 @@ def _replay_submitted_active_turn_inputs(
     provider_call_id: str = "",
     skip_message_ids: set[str],
 ) -> None:
-    if not isinstance(value, list | tuple):
-        return
-    seen: set[str] = set(skip_message_ids)
-    for item in value:
-        if not isinstance(item, Mapping):
-            continue
-        message_id = str(item.get("message_id") or "").strip()
-        text = str(item.get("text") or "")
-        if not message_id or not text or message_id in seen:
-            continue
-        seen.add(message_id)
-        runtime._publish(
-            "steer_submitted",
-            "started",
-            f"steer:{message_id}",
-            {
-                "message_id": message_id,
-                "text": text,
-                "provider_call_id": str(provider_call_id or "").strip(),
-            },
-            request_id=request_id,
-        )
+    for message_id, text in _iter_replayed_active_turn_inputs(value, skip_message_ids):
+        _publish_submitted_active_turn_input(runtime, message_id, text, request_id, provider_call_id)
 
 
 # LLM: 插话事件的 client message id 是唯一身份来源;这里只做去空与去重,不做任何正文匹配。

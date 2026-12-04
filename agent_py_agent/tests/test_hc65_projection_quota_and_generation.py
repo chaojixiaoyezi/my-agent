@@ -378,9 +378,13 @@ def test_tool_promotion_propagates_typed_read_refusal(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.agent_core.tool_call_runtime import (
+        ToolCallRuntimeRequest,
         _promote_conversation_task_for_work_tool,
     )
+    from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallExecuteParams
     from agent_py_agent.agent.conversation import task_promotion
+    from agent_py_agent.agent.tooling.models import EffectResolverPolicy, ToolRuntimePolicy
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
 
     path = tmp_path / "projection.db"
     _prepare(path)
@@ -392,17 +396,28 @@ def test_tool_promotion_propagates_typed_read_refusal(tmp_path, monkeypatch):
             pytest.fail("promotion entered a capacity-blocked projection")
 
     monkeypatch.setattr(task_promotion, "promote_conversation_task_for_run", promote)
-    runtime = SimpleNamespace(handler=object(), runtime_policy=SimpleNamespace(promotes_task=True))
+    runtime = SimpleNamespace(
+        handler=object(),
+        runtime_policy=ToolRuntimePolicy(EffectResolverPolicy(default_effect="mutating"), promotes_task=True),
+    )
     params = SimpleNamespace(
         task_attributes={"conversation_thread_id": "thread-1"},
-        tool_runtime_snapshot=SimpleNamespace(runtime=lambda _name: runtime),
+        tool_runtime_snapshot=SimpleNamespace(runtime={"workflow": runtime}.get),
     )
-    call = SimpleNamespace(arguments={})
-    request = SimpleNamespace(
+    call = ToolCall(
+        call_id="call-1",
+        tool_name="workflow",
+        arguments={},
+        source_protocol="native",
+        schema_hash="sha256:workflow",
+        run_id="run-1",
+        turn_id="turn-1",
+        attempt_id="attempt-1",
+    )
+    request = ToolCallRuntimeRequest(
         agent=SimpleNamespace(_current_run_params=params),
         call=call,
-        payload={"tool": "workflow"},
-        request=SimpleNamespace(params=params),
+        request=ToolCallExecuteParams(params=params, tool_rounds=1, idx=0, call=call),
     )
     try:
         with pytest.raises(ProjectionReadUnavailableError) as rejected:

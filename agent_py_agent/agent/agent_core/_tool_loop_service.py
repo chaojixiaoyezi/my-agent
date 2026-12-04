@@ -1102,25 +1102,13 @@ def _summarize_live_compact(
         raise_if_compact_interrupted(interrupt_check)
         return _carry_native_live_landmarks(agent, params, binding, summary, previous_summary)
     except InterruptedError:
-        _emit_native_compact_progress(
-            params,
-            phase="superseded",
-            stage="candidate_discarded",
-            percent=0,
-            **progress,
-        )
+        _emit_native_compact_candidate_discarded(params, progress)
         raise
     except Exception as exc:
         try:
             raise_if_compact_interrupted(interrupt_check)
         except InterruptedError:
-            _emit_native_compact_progress(
-                params,
-                phase="superseded",
-                stage="candidate_discarded",
-                percent=0,
-                **progress,
-            )
+            _emit_native_compact_candidate_discarded(params, progress)
             raise
         record_live_tool_compact_failure(binding, exc)
         _emit_native_compact_progress(
@@ -1741,12 +1729,20 @@ def _emit_native_compact_superseded(
     *,
     after_tokens: int = 0,
 ) -> bool:
+    return _emit_native_compact_candidate_discarded(
+        params, _native_compact_progress_values(plan, after_tokens=after_tokens),
+    )
+
+
+def _emit_native_compact_candidate_discarded(
+    params: ToolLoopExecuteParams, progress: Mapping[str, object],
+) -> bool:
     return _emit_native_compact_progress(
         params,
         phase="superseded",
         stage="candidate_discarded",
         percent=0,
-        **_native_compact_progress_values(plan, after_tokens=after_tokens),
+        **progress,
     )
 
 
@@ -2628,6 +2624,9 @@ def _prepare_and_send_tool_loop_request_steps(
         if tool_rounds == 0:
             im_delegation.prepare_dispatch_ack(params)
         model_params = natural_user_reply_model_params(params)
+        if tool_rounds == 0 and model_params is params:
+            params = im_delegation.prepare_delegated_execution(agent, params) or params
+            model_params = natural_user_reply_model_params(params)
         if model_params is not params:
             prompt, response = yield from request_steps(
                 agent, model_params, tool_rounds,
@@ -2635,15 +2634,6 @@ def _prepare_and_send_tool_loop_request_steps(
             )
             return ModelTurnRequest(prompt, response, params)
         if tool_rounds == 0:
-
-            params = im_delegation.prepare_delegated_execution(agent, params) or params
-            model_params = natural_user_reply_model_params(params)
-            if model_params is not params:
-                prompt, response = yield from request_steps(
-                    agent, model_params, tool_rounds,
-                    timings=supported_request_timings(_request_tool_loop_model_response, assembly_started_at=assembly_started_at),
-                )
-                return ModelTurnRequest(prompt, response, params)
             package_selection_runtime.prepare_capability_package_selection(agent, params)
             method_carry.prepare_conversation_method_carry(agent, params)
             subagent_package_entries.prepare_subagent_package_entries(agent, params)
@@ -3505,22 +3495,17 @@ def _final_response_after_tool_limit(agent, params: ToolLoopExecuteParams, tool_
             "然后结束本回合等待子代理生命周期事件。不要用 shell sleep 或查询工具轮询；"
             "子代理终态会精确唤醒同一任务，系统不替主代理生成最终结论。"
         )
-    elif _active_goal_continuation_available(agent, params):
-        params.tool_context.append(
-            "[tool-system]\n"
-            "本轮已达到最大工具轮数限制，停止继续调用工具。这是一次未完成的阶段交接，不是任务完成。"
-            "请只根据真实工具记录说明已经完成的工作、仍未完成的工作和当前限制；"
-            "不要把尚未执行的动作写成正在执行或已经完成。"
-            "当前显式 Goal 会保留同一任务并按其持久预算继续。"
-        )
     else:
+        if _active_goal_continuation_available(agent, params):
+            continuation = "当前显式 Goal 会保留同一任务并按其持久预算继续。"
+        else:
+            continuation = "本次交接后暂停自动推进；请如实告诉用户：回复『继续』可让我接着做。"
         params.tool_context.append(
             "[tool-system]\n"
             "本轮已达到最大工具轮数限制，停止继续调用工具。这是一次未完成的阶段交接，不是任务完成。"
             "请只根据真实工具记录说明已经完成的工作、仍未完成的工作和当前限制；"
             "不要把尚未执行的动作写成正在执行或已经完成。"
-            "本次交接后暂停自动推进；"
-            "请如实告诉用户：回复『继续』可让我接着做。"
+            + continuation
         )
     return _final_response_after_halt(agent, params, tool_rounds)
 

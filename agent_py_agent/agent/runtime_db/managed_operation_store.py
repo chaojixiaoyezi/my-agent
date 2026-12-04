@@ -53,7 +53,6 @@ from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..local_storage.tool_operations import (
     TOOL_OPERATION_CANCELLED,
     TOOL_OPERATION_FAILED,
-    TOOL_OPERATION_IDEMPOTENCY_SCOPES,
     TOOL_OPERATION_RUNNING,
     TOOL_OPERATION_SUCCEEDED,
     TOOL_OPERATION_TERMINAL_STATUSES,
@@ -66,11 +65,17 @@ from ..local_storage.tool_operations import (
     ToolOperationRecord,
     ToolOperationReopenRequest,
     ToolOperationStateError,
+    _json_loads,
+    _pid_exists,
+    _validate_claim_request,
     checked_component_receipts,
     checked_first_dispatch_at,
     has_complete_terminal_tool_result,
     merge_tool_operation_dispatch,
     tool_operation_host_id,
+)
+from ..local_storage.tool_operations import (
+    TOOL_OPERATION_IDEMPOTENCY_SCOPES as TOOL_OPERATION_IDEMPOTENCY_SCOPES,
 )
 from .operation_reconciliation_authority import (
     _ISOLATED_TASK_SQL,
@@ -533,15 +538,10 @@ class ManagedOperationStore:
                     int(request.expected_generation),
                 ),
             )
-            _delete_locks_in_tx(conn, scopes, holder_id=request.holder.holder_id)
-            for scope in scopes:
-                _mark_mutation_dirty_in_tx(
-                    conn,
-                    scope,
-                    reason="reconciliation_incomplete",
-                    attempt_id=str(row["attempt_id"] or ""),
-                    now=current,
-                )
+            _release_dirty_scopes_in_tx(
+                conn, row, scopes, holder_id=request.holder.holder_id,
+                reason="reconciliation_incomplete", now=current,
+            )
             conn.commit()
         return _operation_record(
             self._repo,
@@ -1131,32 +1131,6 @@ def _require_running_authority(row: sqlite3.Row, run_id: str, attempt_id: str) -
         )
 
 
-def _validate_claim_request(request: ToolOperationClaimRequest) -> None:
-    required = {
-        "owner_id": request.owner_id,
-        "run_id": request.run_id,
-        "operation_id": request.operation_id,
-        "tool": request.tool,
-        "args_hash": request.args_hash,
-        "idempotency_key": request.idempotency_key,
-        "idempotency_namespace": request.idempotency_namespace,
-        "holder_id": request.holder.holder_id,
-    }
-    missing = sorted(
-        name for name, value in required.items() if not str(value or "").strip()
-    )
-    if missing:
-        raise ValueError(
-            f"tool operation claim missing fields: {','.join(missing)}"
-        )
-    if request.idempotency_scope not in TOOL_OPERATION_IDEMPOTENCY_SCOPES:
-        raise ValueError(
-            f"invalid tool operation idempotency scope: {request.idempotency_scope}"
-        )
-    if float(request.lease_expires_at or 0) <= float(request.now or time.time()):
-        raise ValueError("tool operation lease must expire in the future")
-
-
 def _insert_executing_operation(
     conn: Any,
     run: sqlite3.Row,
@@ -1484,6 +1458,17 @@ def _mark_mutation_stable_in_tx(
         )
 
 
+def _release_dirty_scopes_in_tx(
+    conn: Any, row: sqlite3.Row, scopes: list[str], *,
+    reason: str, now: float, holder_id: str = "",
+) -> None:
+    _delete_locks_in_tx(conn, scopes, holder_id=holder_id)
+    for scope in scopes:
+        _mark_mutation_dirty_in_tx(
+            conn, scope, reason=reason, attempt_id=str(row["attempt_id"] or ""), now=now,
+        )
+
+
 # LLM: 所有已有操作先核验真实owner/root及调用attempt所属执行链；UNKNOWN可接受新调用键但仍只核对，不迁移执行权。
 # 函数用途: 判定已有操作是可重放、需要核对还是占用中，不新增副作用。
 def _existing_operation_decision(
@@ -1606,29 +1591,15 @@ def _mark_managed_unknown(
     payload = _outcome_payload(row)
     payload["reason"] = reason
     payload["unknown_reason"] = reason
-    updated = conn.execute(
-        """
-        UPDATE tool_operations
-        SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
-        WHERE operation_id = ? AND settled_at = 0
-        """,
-        (json.dumps(payload, ensure_ascii=False), now, str(row["operation_id"])),
-    ).rowcount
-    if updated != 1:
+    operation_id = str(row["operation_id"])
+    if not _update_unknown_in_tx(conn, operation_id, payload, now):
         return None
-    scopes = _scopes_from_payload(payload)
-    _delete_locks_in_tx(conn, scopes)
-    for scope in scopes:
-        _mark_mutation_dirty_in_tx(
-            conn,
-            scope,
-            reason=f"lease_expired:{reason[:200]}",
-            attempt_id=str(row["attempt_id"] or ""),
-            now=now,
-        )
+    _release_dirty_scopes_in_tx(
+        conn, row, _scopes_from_payload(payload), reason=f"lease_expired:{reason[:200]}", now=now,
+    )
     fresh = conn.execute(
         "SELECT * FROM tool_operations WHERE operation_id = ?",
-        (str(row["operation_id"]),),
+        (operation_id,),
     ).fetchone()
     if fresh is None:
         return None
@@ -1665,22 +1636,7 @@ def _claim_mismatch_reason(
 
 def _holder_pid_alive(holder: dict[str, Any]) -> bool:
     pid = int(holder.get("pid") or 0)
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        from ..common.heartbeat import windows_process_alive
-
-        return windows_process_alive(pid) is not False
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+    return pid > 0 and _pid_exists(pid)
 
 
 # LLM: Reconciliation claims use the same host process evidence and a hard lease. A dead local
@@ -1755,17 +1711,7 @@ def _settle_operation_via_repo(
         stack.enter_context(sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS))
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT op.*, ar.workspace_epoch AS _current_epoch
-                FROM tool_operations op
-                JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
-                WHERE op.operation_id = ?
-                """,
-                (operation_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"operation 不存在: {operation_id}")
+            row = _operation_with_current_epoch_in_tx(conn, operation_id)
             payload = _outcome_payload(row)
             holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
             # seq 253 #1：holder 必须无条件非空且恒等比较——空值不能当「跳过校验」。
@@ -1890,6 +1836,21 @@ def _settle_operation_via_repo(
     return settled
 
 
+def _operation_with_current_epoch_in_tx(conn: sqlite3.Connection, operation_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        """
+        SELECT op.*, ar.workspace_epoch AS _current_epoch
+        FROM tool_operations op
+        JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
+        WHERE op.operation_id = ?
+        """,
+        (operation_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"operation 不存在: {operation_id}")
+    return row
+
+
 # LLM: 结算返回值取自提交前同一连接、同一写事务内的权威行；提交成功后才交出，调用方不必再开连接回读。
 # 函数用途: 在结算事务内读出刚写入的操作行（含所属 run_id）。
 def _settled_row_in_tx(conn: sqlite3.Connection, operation_id: str) -> sqlite3.Row:
@@ -1914,6 +1875,18 @@ class _UnknownMark:
     reason: str
     result: dict[str, Any] | None = None
     error_code: str = ""
+
+
+def _update_unknown_in_tx(conn: Any, operation_id: str, payload: dict[str, Any], now: float) -> bool:
+    updated = conn.execute(
+        """
+        UPDATE tool_operations
+        SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
+        WHERE operation_id = ? AND settled_at = 0
+        """,
+        (json.dumps(payload, ensure_ascii=False), now, operation_id),
+    ).rowcount
+    return updated == 1
 
 
 def _mark_unknown_single_transaction(
@@ -1947,17 +1920,7 @@ def _mark_unknown_single_transaction(
           sqlite_attempt_busy_timeout(conn, busy_timeout_ms)):
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT op.*, ar.workspace_epoch AS _current_epoch
-                FROM tool_operations op
-                JOIN agent_runs ar ON ar.agent_run_id = op.agent_run_id
-                WHERE op.operation_id = ?
-                """,
-                (operation_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"operation 不存在: {operation_id}")
+            row = _operation_with_current_epoch_in_tx(conn, operation_id)
             payload = _outcome_payload(row)
             holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}
             if str(holder.get("holder_id") or "") != str(holder_id or ""):
@@ -1986,28 +1949,14 @@ def _mark_unknown_single_transaction(
                 payload["result"] = mark.result
             if mark.error_code:
                 payload["error_code"] = mark.error_code
-            updated = conn.execute(
-                """
-                UPDATE tool_operations
-                SET status = 'UNKNOWN', outcome_json = ?, updated_at = ?
-                WHERE operation_id = ? AND settled_at = 0
-                """,
-                (json.dumps(payload, ensure_ascii=False), now, operation_id),
-            ).rowcount
-            if updated != 1:
+            if not _update_unknown_in_tx(conn, operation_id, payload, now):
                 raise RuntimeConflictError(
                     f"operation 已 settled,禁止标记 UNKNOWN: {operation_id}"
                 )
-            scopes = _scopes_from_payload(payload)
-            _delete_locks_in_tx(conn, scopes, holder_id=holder_id)
-            for scope in scopes:
-                _mark_mutation_dirty_in_tx(
-                    conn,
-                    scope,
-                    reason=f"settle_failed:{mark.reason[:200]}",
-                    attempt_id=str(row["attempt_id"] or ""),
-                    now=now,
-                )
+            _release_dirty_scopes_in_tx(
+                conn, row, _scopes_from_payload(payload), holder_id=holder_id,
+                reason=f"settle_failed:{mark.reason[:200]}", now=now,
+            )
             settled = _settled_row_in_tx(conn, operation_id)
             conn.commit()
             committed = True
@@ -2148,16 +2097,6 @@ def _holder_dict(holder: object) -> dict[str, Any]:
 def _json_payload(value: object) -> dict[str, Any]:
     payload = value if isinstance(value, dict) else {}
     return json.loads(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str))
-
-
-def _json_loads(value: object) -> dict[str, Any]:
-    if not isinstance(value, str) or not value:
-        return {}
-    try:
-        payload = json.loads(value)
-    except json.JSONDecodeError:
-        return {}
-    return dict(payload) if isinstance(payload, dict) else {}
 
 
 def _outcome_payload(row: sqlite3.Row) -> dict[str, Any]:

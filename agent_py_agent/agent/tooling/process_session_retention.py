@@ -23,7 +23,6 @@ from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
     STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
-    StorageLaneBudget,
     StorageLaneRequest,
     lane_cycle_generation,
     lane_directory_entry,
@@ -43,6 +42,7 @@ from .process_session_store import (
     ProcessSessionStore,
     _activation_exit_confirmed,
     _completion_obligation_finished,
+    _process_list_stamp,
     _record_ttl_expired,
     _unlink_session_if_unchanged,
     process_session_store_root,
@@ -151,10 +151,8 @@ class _Pass:
     def __init__(self, request, root):
         self.request, self.root = request, root
         source = request.budget
-        self.budget = StorageLaneBudget(
-            min(STORAGE_LANE_SLICE_ENTRIES, source.max_items) if source.max_items is not None else STORAGE_LANE_SLICE_ENTRIES,
-            min(STORAGE_LANE_SLICE_BYTES, source.max_bytes) if source.max_bytes is not None else STORAGE_LANE_SLICE_BYTES,
-            min(source.deadline if source.deadline is not None else math.inf, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000),
+        self.budget = source.capped(
+            items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS,
         )
         self.result = {"cursor": {"next_prune_at": request.cursor.get("next_prune_at", 0.0),
                                   "log_offset": request.cursor.get("log_offset", 0),
@@ -190,6 +188,8 @@ class _Pass:
                     cursor[key] = request.cursor[key]
             if request.cursor.get("archive_reap_completed") is True:
                 cursor["archive_reap_completed"] = True
+            if request.cursor.get("list_projection_pending") is True:
+                cursor["list_projection_pending"] = True
         if not self.invalid_cursor and phase != "reap_hosts" and self.ledger_generation is None and offset:
             # 无代际的旧续点只能重放，不能把当前台账前缀直接认作已消费。
             self.result["cursor"].update(log_offset=0, phase="logs")
@@ -442,30 +442,43 @@ def _orphan_candidates(directory, now):
 # LLM: 旧积压使用原试锁/身份协议的一次批次；有 dir_fd 才固定完整父链，portable 仍走原跨平台清扫器。
 # 函数用途: 有真实候选时经协调写门清扫一个目录的孤儿锁。
 def _locks(p, directory):
+    if directory == p.root:
+        cursor = p.result["cursor"]
+        cursor.pop("list_projection_pending", None)
+        state = _advance_list_projection(p.request, p.root, p.budget, p.result)
+        if state == "blocked":
+            p.skip("list_projection_record_unavailable")
+        elif state == "deferred":
+            p.skip("list_projection_deferred")
+        if state in {"pending", "deferred"}:
+            cursor["list_projection_pending"] = True
+        if state == "pending":
+            return True
+        if not p.available():
+            return state in {"blocked", "deferred"}
     try:
         count = _orphan_candidates(directory, p.request.now)
     except FileNotFoundError:
         return True
-    needs_list_publication = directory == p.root and not ProcessSessionStore(p.root).list_projection_current()
-    if not count and not needs_list_publication:
+    if not count:
         return True
     p.result["backlog"] += count  # 首轮遗留积压在清扫前计量，不把它误报为稳态单条工作。
     # 与 prune 一样只在阶段入口检查预算，首轮旧积压按规格作为一个原子维护批次。
     def operation():
         with p.transaction() as transaction:
-            transaction.list_maintenance = directory == p.root
-            if not count:
-                return 0
             if not _real_directories(directory):
                 raise OSError("process_session_lock_directory_unsafe")
             if _OPEN_STAT_BY_DIR_FD:
                 descriptor = open_directory_beneath(directory.anchor, directory.parts[1:])
                 try:
-                    return cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True,
-                                                     directory_fd=descriptor)
+                    removed = cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True,
+                                                        directory_fd=descriptor)
                 finally:
                     os.close(descriptor)
-            return cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True)
+            else:
+                removed = cleanup_orphan_lock_files(directory, now=p.request.now, data_sidecars_only=True)
+            transaction.list_directory_known = directory == p.root
+            return removed
 
     p.result["deleted_items"] += p.request.run_write(operation)
     p.result["items"] += 1
@@ -700,6 +713,56 @@ def _compact(p):
     return True
 
 
+def _advance_list_projection(request, root, budget, receipt, *, projection_only=False):
+    store = ProcessSessionStore(root)
+    if store.list_projection_current():
+        return "complete"
+    state, visited, read_bytes = store.maintain_list_projection(
+        max_entries=budget.max_items - receipt["items"], deadline=budget.deadline,
+        run_write=request.run_write, max_bytes=budget.max_bytes,
+        consumed_bytes=receipt["bytes"], projection_only=projection_only,
+    )
+    receipt["items"] += visited
+    receipt["bytes"] += read_bytes
+    return state
+
+
+def _process_projection_source_revision(home):
+    owner = home.owner_home_dir
+    root = process_session_store_root(owner, owner)
+    try:
+        if _real_directories(owner) and _real_directories(root):
+            return _process_list_stamp(root)
+    except FileNotFoundError:
+        return None
+    return None
+
+
+def maintain_process_session_projection_lane(request: StorageLaneRequest) -> dict:
+    """沿原构建游标续建分页投影，规范记录与退役游标保持原样。"""
+    owner = request.home.owner_home_dir
+    root = process_session_store_root(owner, owner)
+    receipt = {"cursor": dict(request.cursor), "complete": True, "items": 0, "bytes": 0}
+    try:
+        if not (_real_directories(owner) and _real_directories(root)):
+            return {**receipt, "deferred_reason": "process_session_root_unsafe"}
+    except FileNotFoundError:
+        return receipt
+    budget = request.budget.capped(
+        items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS,
+    )
+    state = _advance_list_projection(request, root, budget, receipt, projection_only=True)
+    receipt["complete"] = state in {"complete", "blocked"}
+    if state == "blocked":
+        receipt["deferred_reason"] = "list_projection_record_unavailable"
+    elif state == "deferred":
+        receipt["deferred_reason"] = "list_projection_deferred"
+    return receipt
+
+
+maintain_process_session_projection_lane.maintenance_source_revision = _process_projection_source_revision
+
+
 def _maintain_list_projection(p):
     if not p.available():
         p.skip("list_projection_deadline")
@@ -796,7 +859,8 @@ def maintain_process_sessions_lane(request: StorageLaneRequest) -> dict:
             if not _compact(p):
                 return p.result
             p.set_phase("prune")
-            if "prune_directory" in p.result["cursor"]:
+            if ("prune_directory" in p.result["cursor"]
+                    or p.result["cursor"].get("list_projection_pending")):
                 return p.result
             p.result["complete"] = True
             generation = lane_cycle_generation(p.result["cursor"], wrapped=True)

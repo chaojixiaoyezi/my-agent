@@ -500,9 +500,9 @@ def test_cpu6_origin_migration_still_uses_original_transaction(tmp_path, monkeyp
 
     # LLM: 不替换原锁或原事务结果，只记录是否进入写方验证。
     # 函数用途: 统计真实变更事务调用次数。
-    def scope():
+    def scope(**kwargs):
         calls.append(1)
-        return original()
+        return original(**kwargs)
 
     monkeypatch.setattr(repo, "_mutation_scope", scope)
     with pytest.raises(SchedulerConflictError, match="不能替换"):
@@ -518,9 +518,9 @@ def test_cpu6_changed_context_and_wake_still_use_original_transactions(tmp_path,
 
     # LLM: 只计数，原锁顺序、配额及账本写入不做替换。
     # 函数用途: 观察实质变更是否进入原事务。
-    def scope():
+    def scope(**kwargs):
         calls.append(1)
-        return original()
+        return original(**kwargs)
 
     monkeypatch.setattr(repo, "_mutation_scope", scope)
     assert repo.prepare_run_context(run["run_id"], {"first": True})["execution_context"] == {"first": True}

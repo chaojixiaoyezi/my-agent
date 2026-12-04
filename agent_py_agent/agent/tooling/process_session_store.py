@@ -14,11 +14,14 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cancellation import raise_if_cancelled
@@ -28,18 +31,27 @@ from ..common.json_io import (
     locked_json_path,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
+from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    ensure_private_dir,
+    open_directory_beneath,
+    read_bytes_beneath,
+    unlink_file_beneath,
+)
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
-from ..settings.defaults import resident_owner_capacity
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_BYTES, resident_owner_capacity
 from .process_cleanup_evidence import confirm_cleanup_reference, validate_cleanup_reference
 from .process_scope import ProcessAccessScope, ProcessActivationScope, ProcessExecutionScope
 from .process_session_commit import (
-    _PROCESS_LIST_DIR,
+    _PROCESS_LIST_SCHEMA,
     _REDO_FILE,
     ProcessListProjectionUnavailable,
     ProcessSessionCommitPendingError,
     ProcessSessionCommitReceipt,
+    _checked_process_list_path,
+    _process_list_path,
     _record_digest,
     _validate_redo,
     commit_process_records,
@@ -74,6 +86,9 @@ PROCESS_SESSION_PAGE_MAX = 100
 _PROCESS_SESSION_RECORD_MAX_BYTES = 1024 * 1024
 # 进程会话列表迁移一次扫描最多可检查的记录数。
 _PROCESS_LIST_MIGRATION_MAX_ENTRIES = 2048
+# 维护片按小批发表，最后一条读盘跨过切片截止时仍可尝试一次短提交。
+_PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES = 16
+_PROCESS_LIST_COMMIT_GRACE_SECONDS = 0.01
 
 
 def _process_list_stamp(root: Path) -> str:
@@ -81,6 +96,78 @@ def _process_list_stamp(root: Path) -> str:
     if not stat.S_ISDIR(status.st_mode):
         raise OSError("managed process list root is not a directory")
     return f"{status.st_dev}:{status.st_ino}:{status.st_mtime_ns}:{status.st_ctime_ns}"
+
+
+def _process_list_build_path(root: Path) -> Path:
+    return _process_list_path(root).with_suffix(".building.sqlite3")
+
+
+def _checked_list_build(root: Path) -> Path:
+    path = _process_list_build_path(root)
+    info = path.lstat()
+    if (not stat.S_ISDIR(path.parent.lstat().st_mode) or not stat.S_ISREG(info.st_mode)
+            or not stat.S_ISDIR(path.parent.parent.lstat().st_mode) or info.st_nlink != 1):
+        raise OSError("process list build is not a private regular file")
+    return path
+
+
+@dataclass(frozen=True)
+class _ProcessListBuild:
+    generation: str
+    stamp: str
+    discovery_stamp: str
+    cursor: str
+    after: str
+    discovered: bool
+
+    @property
+    def discovery_entries(self) -> int | None:
+        # 旧构建的 cursor 保存的是目录 cookie，只有新构建才有完整物理条数。
+        try:
+            cursor = json.loads(self.cursor)
+        except (TypeError, ValueError):
+            return None
+        entries = cursor.get("entries") if isinstance(cursor, dict) else None
+        return entries if type(entries) is int and entries >= 0 else None
+
+    @classmethod
+    def read(cls, db: sqlite3.Connection) -> _ProcessListBuild:
+        return cls(*db.execute(
+            "SELECT generation, stamp, discovery_stamp, cursor, after_name, discovered FROM build"
+        ).fetchone())
+
+
+def _new_list_build(root: Path) -> Path:
+    path = _process_list_build_path(root)
+    ensure_private_dir(path.parent, canonical_root=root)
+    stamp = _process_list_stamp(root)
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        with closing(open_budgeted_sqlite(path, timeout=0)) as db, db:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("PRAGMA journal_size_limit=1048576")
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _PROCESS_LIST_SCHEMA:
+                db.execute(statement)
+            db.execute("""
+                CREATE TABLE build (generation TEXT, stamp TEXT, discovery_stamp TEXT,
+                                    cursor TEXT, after_name TEXT, discovered INTEGER)
+            """)
+            db.execute("CREATE TABLE names (name TEXT PRIMARY KEY, discovery_stamp TEXT) WITHOUT ROWID")
+            db.execute("CREATE TABLE mutations (session_id TEXT PRIMARY KEY) WITHOUT ROWID")
+            db.execute("INSERT INTO build VALUES (?,?,?,'{}','',0)", (uuid4().hex, stamp, stamp))
+    except BaseException:
+        path.unlink()
+        raise
+    return path
+
+
+def _process_list_row(session_id, record):
+    if record is None or record.get("activation_scope") is not None:
+        return None
+    return (session_id, process_list_scope_key(record["access_scope"]),
+            int(record["status"] in PROCESS_TERMINAL_STATUSES), -float(record["started_at"]),
+            _record_digest(record))
 
 
 def _process_records_capacity() -> int:
@@ -404,7 +491,7 @@ class ProcessSessionTransaction:
         self.root = root
         self.active = True
         self.list_changes: dict[str, dict[str, object] | None] = {}
-        self.list_maintenance = False
+        self.list_directory_known = False
         # 只读投影专用：置 True 时 list_records 复用代次未变文件的已校验记录(与投影共享的只读对象)；
         # 改写、停止、裁剪等事务保持 False，逐条新读并独占返回值。
         self.reuse_listed_records = False
@@ -668,36 +755,49 @@ class ProcessSessionTransaction:
         self.list_changes[record["session_id"]] = None
         return True
 
-    def publish_list(self, before: str) -> None:
-        """在原锁内发布已接受的变更；冷目录先有界核对其完整历史兼容视图。"""
+    def publish_list(self, before: str) -> bool:
+        """投影已就绪时增量发布，构建中只记录本次事务的变更。"""
         self._require_active()
         try:
+            stamp = _process_list_stamp(self.root)
             try:
                 prior = process_list_publication(self.root)
             except (OSError, sqlite3.Error):
                 prior = None
-            rebuild = prior is None or prior[1] != before
-            if self.list_maintenance and not self.list_changes and not rebuild and _process_list_stamp(self.root) == before:
-                return
-            changes = self.list_changes
-            if rebuild:
-                max_ms = _PROCESS_SESSION_SCAN_BASE_MS
-                deadline = _PROCESS_COMPLETION_DEADLINE.get()
-                if deadline is not None:
-                    max_ms = min(max_ms, (deadline - time.monotonic()) * 1000)
-                    if max_ms <= 0:
-                        return
-                records, errors = self.list_records(
-                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, max_ms=max_ms,
+            if prior is not None and prior[1] == before:
+                if self.list_changes or stamp != before:
+                    publish_process_list(self.root, stamp, self.list_changes, rebuild=False)
+                return False
+            try:
+                build = _checked_list_build(self.root)
+            except FileNotFoundError:
+                return bool(self.list_changes)
+            with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
+                state = _ProcessListBuild.read(db)
+                if state.stamp != before:
+                    return bool(self.list_changes)
+                for session_id, record in self.list_changes.items():
+                    # 只有已经发现、仍待读正文的名称，才可能被锁外旧读覆盖。
+                    db.execute("""
+                        INSERT OR IGNORE INTO mutations
+                        SELECT ? WHERE (SELECT discovered FROM build)
+                        AND EXISTS (SELECT 1 FROM names WHERE name=?)
+                    """, (session_id, f"{session_id}.json"))
+                    row = _process_list_row(session_id, record)
+                    if row is None:
+                        db.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+                    else:
+                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row)
+                db.execute("UPDATE build SET stamp=?", (stamp,))
+                entries = state.discovery_entries
+                return bool(self.list_changes) and (
+                    entries is None or entries <= _PROCESS_LIST_MIGRATION_MAX_ENTRIES
+                    or any(record is None for record in self.list_changes.values())
                 )
-                if errors:
-                    return
-                changes = {record["session_id"]: record for record in records}
-            ensure_private_dir(self.root / _PROCESS_LIST_DIR, canonical_root=self.root)
-            publish_process_list(self.root, _process_list_stamp(self.root), changes, rebuild=rebuild)
         except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
-            # 规范会话可能已提交，摘要延迟只影响覆盖，不能把独立投影失败解释为重派许可。
+            # 摘要延迟只影响覆盖，不能把正文提交后失败解释为重派许可。
             _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
+        return False
 
 
 # LLM: pending状态优先保留；规范空目标{}无收件人，有目标必须有回执且消费读口明确证明结清，缺读口即保留。
@@ -830,6 +930,10 @@ def _read_completion_candidate(root: Path, session_id: str) -> dict[str, object]
         return None
     if raw is None:
         return None
+    return _decode_active_process_record(session_id, raw)
+
+
+def _decode_active_process_record(session_id: str, raw: bytes) -> dict[str, object]:
     record = validate_process_record(json.loads(raw))
     if record["session_id"] != session_id:
         raise ValueError("managed process filename and record identity differ")
@@ -876,6 +980,8 @@ class ProcessSessionStore:
         if wait_check is None and _PROCESS_COMPLETION_DEADLINE.get() is not None:
             wait_check = _process_completion_wait_check
         options = {"wait_check": wait_check} if wait_check is not None else {}
+        seed = False
+        changed = False
         with locked_private_directory(self.root, lock_name=".process-sessions.lock", **options):
             before = _process_list_stamp(self.root)
             recovered = recover_process_commit(self.root)
@@ -884,10 +990,257 @@ class ProcessSessionStore:
                 transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
             try:
                 yield transaction
-                if transaction.active and (transaction.list_changes or transaction.list_maintenance):
-                    transaction.publish_list(before)
+                if transaction.active and (transaction.list_changes or transaction.list_directory_known):
+                    seed = transaction.publish_list(before)
+                    changed = bool(transaction.list_changes)
             finally:
                 transaction.active = False
+        workspace_only = (changed and self.root.name == "process_sessions"
+                          and self.root == process_session_store_root(self.root.parent.parent))
+        if seed or (workspace_only and not self.list_projection_current()):
+            deadline = time.monotonic() + _PROCESS_SESSION_SCAN_BASE_MS / 1000
+            caller_deadline = _PROCESS_COMPLETION_DEADLINE.get()
+            if caller_deadline is not None:
+                deadline = min(deadline, caller_deadline)
+            try:
+                self.maintain_list_projection(
+                    max_entries=_PROCESS_LIST_MIGRATION_MAX_ENTRIES, deadline=deadline,
+                    max_bytes=_PROCESS_LIST_MIGRATION_MAX_ENTRIES * _PROCESS_SESSION_RECORD_MAX_BYTES,
+                    wait_check=wait_check, inline="workspace" if workspace_only else "managed",
+                )
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+                _LOGGER.warning("PROCESS_LIST_PUBLICATION_DEFERRED %s", type(exc).__name__)
+
+    def maintain_list_projection(
+        self, *, max_entries: int, deadline: float, wait_check: Callable[[], None] | None = None,
+        max_bytes: int = DEFAULT_RETENTION_SCAN_SLICE_BYTES, consumed_bytes: int = 0,
+        run_write: Callable | None = None, projection_only: bool = False,
+        inline: Literal["workspace", "managed"] | None = None,
+    ) -> tuple[Literal["complete", "pending", "blocked", "deferred"], int, int]:
+        """在一轮互斥内固定名称全集；正文分批锁外读、锁内核验发表。"""
+        def lock(until=deadline):
+            def check():
+                if wait_check is not None:
+                    wait_check()
+                if time.monotonic() >= until:
+                    raise BlockingIOError("process list build deadline")
+
+            return locked_private_directory(self.root, lock_name=".process-sessions.lock", wait_check=check)
+
+        def commit_lock():
+            # 本片到期后不再启动新读；允许已读小批有一次短的代次校验与提交机会。
+            return lock(max(deadline, time.monotonic() + _PROCESS_LIST_COMMIT_GRACE_SECONDS))
+
+        remaining = min(max_entries, _PROCESS_LIST_MIGRATION_MAX_ENTRIES)
+        visited = read_bytes = 0
+        if remaining <= 0 or time.monotonic() >= deadline:
+            return "deferred", visited, read_bytes
+
+        def write(operation):
+            return operation() if run_write is None else run_write(operation)
+
+        def prepare():
+            with lock():
+                if projection_only:
+                    _raise_if_process_redo_pending(self.root)
+                else:
+                    before = _process_list_stamp(self.root)
+                    recovered = recover_process_commit(self.root)
+                    if recovered is not None:
+                        transaction = ProcessSessionTransaction(self.root)
+                        transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
+                        transaction.publish_list(before)
+                if self.list_projection_current():
+                    return "complete", None, ()
+                build = self._prepare_list_build()
+                with closing(open_budgeted_sqlite(build, timeout=0)) as db:
+                    state = _ProcessListBuild.read(db)
+                    if not state.discovered:
+                        state = self._discover_list_names(db, state)
+                        entries = state.discovery_entries
+                        if inline == "managed" and entries is not None and entries > remaining:
+                            return "pending", None, ()
+                    elif inline == "managed":
+                        # 已发现的库可能已经增删过文件，按当前物理目录重新确认上限。
+                        with os.scandir(self.root) as entries:
+                            if next(islice(entries, remaining, None), None) is not None:
+                                return "pending", None, ()
+                    names = db.execute(
+                        "SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?", (remaining + 1,),
+                    ).fetchall()
+                return "pending", state, names
+
+        try:
+            result, state, names = write(prepare)
+            if state is None:
+                return result, visited, read_bytes
+            if not names:
+                return write(lambda: self._finish_list_build(lock, state, 0, [])), visited, read_bytes
+
+            batch_size = PROCESS_SESSION_PAGE_MAX if inline else _PROCESS_LIST_MAINTENANCE_BATCH_ENTRIES
+            limit = min(remaining, len(names))
+            result = "deferred"
+            for offset in range(0, limit, batch_size):
+                indexed = []
+                for name, discovery_stamp in names[offset:min(offset + batch_size, limit)]:
+                    if time.monotonic() >= deadline:
+                        break
+                    if discovery_stamp != state.discovery_stamp:
+                        # 升级前的旧构建可能留有已经失效的名称。
+                        indexed.append((name, None, True))
+                        continue
+                    row = None
+                    valid = True
+                    try:
+                        session_id = validate_session_id(name[:-len(".json")])
+                        available = max_bytes - consumed_bytes - read_bytes
+                        if available <= 0:
+                            break
+                        raw = read_bytes_beneath(
+                            self.root, (name,), max_bytes=min(available, _PROCESS_SESSION_RECORD_MAX_BYTES),
+                        )
+                        if raw is not None:
+                            read_bytes += len(raw)
+                            row = _process_list_row(session_id, _decode_active_process_record(session_id, raw))
+                    except ManagedFileReadLimitExceeded as exc:
+                        if exc.observed_bytes <= min(max_bytes, _PROCESS_SESSION_RECORD_MAX_BYTES):
+                            break
+                        valid = False
+                    except (OSError, ValueError, TypeError, RecursionError):
+                        valid = False
+                    indexed.append((name, row, valid))
+                    if not valid:
+                        break
+                if not indexed:
+                    break
+                visited += len(indexed)
+                result = write(lambda: self._finish_list_build(commit_lock, state, len(names) - offset, indexed))
+                if result != "pending" or len(indexed) != min(batch_size, limit - offset):
+                    break
+                state = replace(state, after=indexed[-1][0])
+            return result, visited, read_bytes
+        except (BlockingIOError, FileNotFoundError, ProcessSessionRedoPending):
+            # 竞争者可能已完成换代；截止或目录消失均无需另开事务。
+            return ("complete" if self.list_projection_current() else "deferred"), visited, read_bytes
+
+    def _discover_list_names(self, db: sqlite3.Connection, state: _ProcessListBuild) -> _ProcessListBuild:
+        """一次持锁枚举名称并提交完整清单，目录项不跨进程重放。"""
+        count = 0
+        stamp = _process_list_stamp(self.root)
+
+        def candidates(entries):
+            nonlocal count
+            for entry in entries:
+                count += 1
+                if entry.name.startswith("bg-") and entry.name.endswith(".json"):
+                    yield entry.name, stamp
+
+        with db:
+            # 丢弃旧版本未完成轮次留下的候选，所有正文由完整清单重新核验。
+            db.execute("DELETE FROM names")
+            db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM mutations")
+            with os.scandir(self.root) as entries:
+                db.executemany("INSERT INTO names VALUES (?,?)", candidates(entries))
+            if _process_list_stamp(self.root) != stamp:
+                raise BlockingIOError("process list discovery directory changed")
+            cursor = json.dumps({"entries": count})
+            db.execute("UPDATE build SET stamp=?, discovery_stamp=?, cursor=?, after_name='', discovered=1",
+                       (stamp, stamp, cursor))
+        return replace(state, stamp=stamp, discovery_stamp=stamp, cursor=cursor, after="", discovered=True)
+
+    def _prepare_list_build(self) -> Path:
+        try:
+            build = _checked_list_build(self.root)
+        except FileNotFoundError:
+            return _new_list_build(self.root)
+        stamp = _process_list_stamp(self.root)
+        try:
+            with closing(open_budgeted_sqlite(build, timeout=0)) as db:
+                if _ProcessListBuild.read(db).stamp == stamp:
+                    return build
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                raise
+        except (sqlite3.DatabaseError, TypeError):
+            pass
+        build.unlink()
+        return _new_list_build(self.root)
+
+    def _finish_list_build(self, lock, state, count, indexed) -> Literal["complete", "pending", "blocked", "deferred"]:
+        with lock():
+            _raise_if_process_redo_pending(self.root)
+            build = _checked_list_build(self.root)
+            stamp = _process_list_stamp(self.root)
+            with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
+                current = _ProcessListBuild.read(db)
+                if ((current.generation, current.after) != (state.generation, state.after)
+                        or current.stamp != stamp):
+                    return "deferred"
+                covered = len(indexed) == count
+                blocked = False
+                after = current.after
+                for name, row, valid in indexed:
+                    mutated = db.execute("SELECT 1 FROM mutations WHERE session_id=?",
+                                         (name[:-len(".json")],)).fetchone()
+                    if not valid and mutated is None:
+                        covered = False
+                        blocked = True
+                        break
+                    if row is not None and mutated is None:
+                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row)
+                    db.execute("DELETE FROM names WHERE name=?", (name,))
+                    if mutated is not None:
+                        db.execute("DELETE FROM mutations WHERE session_id=?", (name[:-len(".json")],))
+                    after = name
+                if after != current.after:
+                    db.execute("UPDATE build SET after_name=?", (after,))
+                if covered:
+                    db.execute("DELETE FROM publication")
+                    db.execute("INSERT INTO publication VALUES (?,?)", (state.generation, stamp))
+            if covered:
+                target = _process_list_path(self.root)
+                try:
+                    _checked_process_list_path(self.root)
+                except FileNotFoundError:
+                    pass
+                if not self._projection_replace_ready(target):
+                    return "deferred"
+                os.replace(build, target)
+                # 同一目录原子换代；支持目录描述符的平台同步目录项。
+                if _STAT_BY_DIR_FD:
+                    descriptor = open_directory_beneath(self.root, tuple(target.parent.relative_to(self.root).parts))
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+            if blocked:
+                return "blocked"
+            if covered:
+                return "complete"
+            return "pending" if after != current.after else "deferred"
+
+    @staticmethod
+    def _projection_replace_ready(target: Path) -> bool:
+        journal = target.with_name(target.name + "-journal")
+        try:
+            info = journal.lstat()
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not target.is_file():
+            return False
+        # SQLite 用旧库自己的回滚日志恢复。不能让旧日志关联新代的同名库。
+        try:
+            with closing(open_budgeted_sqlite(target, timeout=0)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("SELECT generation FROM publication").fetchone()
+        except sqlite3.Error:
+            return False
+        try:
+            journal.lstat()
+        except FileNotFoundError:
+            return True
+        return False
 
     # LLM: v2/v3/v4 的提交后异常携带固定回执，调用方不能把异常当成记录没有写入。
     # 函数用途: 在互斥与恢复后保存一条记录，保留既有单条写入 API。
