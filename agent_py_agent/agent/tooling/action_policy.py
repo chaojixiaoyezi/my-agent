@@ -790,12 +790,16 @@ def _approval_decision(
     ), False
 
 
-# LLM: 仅承认宿主 bool 的准确 True 与原普通 MCP 实现；插件继承类、名字前缀和描述均不能签权。前置硬门及后续 PluginToolGate 仍执行。
+# LLM: 仅承认宿主 bool 的准确 True 与宿主普通 MCP 的两个精确实现：原代理和宿主目录懒启动门面（DeclaredMCPProxyTool）；
+#   插件/能力包代理及其他任何子类、名字前缀和描述均不能签权。前置硬门及后续 PluginToolGate 仍执行。
 # 函数用途: 判断本次是否可免普通 MCP 的逐次确认，不扩展任何路径或工具可见范围。
 def _admin_full_access_mcp(request: ActionPolicyRequest, runtime: ToolRuntime) -> bool:
+    if request.admin_full_access is not True:
+        return False
+    from ..plugin_runtime import DeclaredMCPProxyTool
     from .mcp_registration import MCPProxyTool
 
-    return request.admin_full_access is True and type(runtime.handler) is MCPProxyTool
+    return type(runtime.handler) in (MCPProxyTool, DeclaredMCPProxyTool)
 
 
 def _guardrail_decision(

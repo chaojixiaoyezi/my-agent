@@ -158,13 +158,27 @@ def _uncertain_operation_count(verification: Mapping[str, object]) -> int:
     return op_count if type(op_count) is int and op_count > 0 else 0
 
 
-# LLM: 仅在 ok=True 的终态附带非致命提示；正文已含明确确认说明时去重不重复追加。
+# LLM: 干净完成只认宿主结构化事实：ok 为准确 True（无 ok 字段的本地结果对象以 turn_end_reason 为准），且显式
+#   turn_end_reason 归一后为 completed。不按 runtime 字段推断：公开投影会裁掉 runtime_status，缺字段不能被推成完成。
+# 函数用途: 判断本轮是否由模型正常收尾，供操作核验提示区分模型已看到的中途确定失败与真正未完成的轮次。
+def _turn_completed_cleanly(value: object) -> bool:
+    if isinstance(value, Mapping):
+        ok, reason = value.get("ok"), value.get("turn_end_reason")
+    else:
+        ok, reason = getattr(value, "ok", True), getattr(value, "turn_end_reason", "")
+    return ok is True and normalize_turn_end_reason(reason) == TurnEndReason.COMPLETED.value
+
+
+# LLM: 仅在 ok=True 的终态附带非致命提示；正文已含明确确认说明时去重不重复追加。干净完成的轮次里 partial/not_started
+#   只含确定终态，模型收尾前已看到并处理，不再追加整轮未完成提示；uncertain 仍须本人核对，任何结束原因都照常提示。
 # 函数用途: 统一 Feishu/TUI/Plain 三端共享的未完全确认及受控核验温和提示。
 def operation_verification_calm_notice(value: object) -> str:
     verification = _verification_from_outcome(value)
     if not isinstance(verification, Mapping):
         return ""
     v_status = str(verification.get("status") or "").strip().lower()
+    if v_status in {"not_started", "partial"} and _turn_completed_cleanly(value):
+        return ""
     op_count = verification.get("operation_count")
     uncertain_count = _uncertain_operation_count(verification) if v_status == "uncertain" else 0
     has_ops = (

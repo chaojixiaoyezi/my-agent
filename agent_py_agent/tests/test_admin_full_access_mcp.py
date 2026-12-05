@@ -1,12 +1,25 @@
 """管理员当前全盘模式仅免普通 MCP 确认；使用真实注册表和代理，供应商完全离线。"""
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.plugin_runtime import PluginProxyTool
+from agent_py_agent.agent.plugin_runtime import (
+    DeclaredMCPClient,
+    DeclaredMCPProxyTool,
+    PackMCPProxyTool,
+    PluginProxyTool,
+)
+from agent_py_agent.agent.tooling import mcp_client
+from agent_py_agent.agent.tooling import registry as registry_module
+from agent_py_agent.agent.tooling.computer_use_profile import (
+    COMPUTER_USE_MCP_SERVER_NAME,
+    ComputerUseTier,
+    computer_use_mcp_servers,
+)
 from agent_py_agent.agent.tooling.mcp_client import MCPToolInfo
-from agent_py_agent.agent.tooling.mcp_registration import build_proxy_tool
+from agent_py_agent.agent.tooling.mcp_registration import MCPProxyTool, build_proxy_tool
 from agent_py_agent.agent.tooling.models import ApprovalPolicy
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
 from agent_py_agent.agent.user_space.approval_mode import (
@@ -42,9 +55,35 @@ class FakeMCPClient:
         return {"content": "offline provider executed", "isError": False}
 
 
+# LLM: 只补懒启动门面可用性所读的连接与激活事实；不启动服务、不签发任何权限。
+# 类用途: 离线承载能力包门面及任意懒启动子类，验证它们在管理员全盘模式下仍要本人确认。
+class FakeLazyMCPClient(FakeMCPClient):
+    # 函数用途: 初始化未关闭、激活可用且目录未漂移的假连接。
+    def __init__(self):
+        super().__init__()
+        self.drift = False
+        self.retry_at = 0.0
+        self.activation_ref = SimpleNamespace(available=lambda: True, require=lambda: None)
+
+    # 函数用途: 报告门面连接未关闭。
+    def is_closed(self):
+        return False
+
+
+# LLM: 任意第三方子类即使继承普通或宿主懒启动实现，也不能借管理员全盘免确认。
+# 类用途: 代表未知的普通 MCP 代理子类。
+class ThirdPartyMCPProxyTool(MCPProxyTool):
+    pass
+
+
+# 类用途: 代表未知的宿主懒启动门面子类。
+class ThirdPartyDeclaredMCPProxyTool(DeclaredMCPProxyTool):
+    pass
+
+
 # LLM: 用真实 owner 策略与 registry 装配生产 reader；权限模式只沿正式写入口保存到测试 home。
 # 函数用途: 创建离线工具调用场景，可逐项改变有效墙、身份或插件实现来验证权限边界。
-def mcp_case(tmp_path, *, identity=None, mode="full-access", scope="", access="full-access", path="full", actor="main_agent", plugin=False, reader=None):
+def mcp_case(tmp_path, *, identity=None, mode="full-access", scope="", access="full-access", path="full", actor="main_agent", plugin=False, reader=None, proxy=None, servers=None):
     identity = identity or OwnerIdentity.local_main()
     home = home_paths_with_owner(home_paths(tmp_path / "home"), resolve_owner_home(tmp_path / "home", identity))
     if identity.owner_kind != "group":
@@ -55,22 +94,24 @@ def mcp_case(tmp_path, *, identity=None, mode="full-access", scope="", access="f
         max_matches=30, web_max_chars=12000, http_timeout=30, catalog_limit=20, retrieval_limit=3,
         vector_search_enabled=False, owner_scope_root=scope, access_mode=access, path_access_mode=path,
         owner_type=actor, operation_store_required=False,
-        approval_mode_reader=reader,
+        approval_mode_reader=reader, mcp_servers=servers,
         permission_state_reader=None if reader else partial(read_permission_state, home)))
-    client = FakeMCPClient()
+    client = FakeLazyMCPClient() if proxy else FakeMCPClient()
     tool = build_proxy_tool(client, "offline", MCPToolInfo("act", "offline action", {"type": "object", "properties": {}, "additionalProperties": False}))
     tool.runtime_policy = replace(tool.runtime_policy, approval_policy=ApprovalPolicy("always"))
     if plugin:
         tool = PluginProxyTool(client, tool.remote_tool, tool.model_spec, tool.runtime_policy)
+    if proxy:
+        tool = proxy(client, tool.remote_tool, tool.model_spec, tool.runtime_policy)
     registry.register(tool)
     return home, registry, client, tool
 
 
 # LLM: 每次从真实注册表生成同一政策快照，调用原 execute_tool；不手工构造 admin bool。
 # 函数用途: 发出一次独立操作，验证实际 handler 是否到达供应商。
-def invoke(registry, tool, *, boundary=None, context=None):
+def invoke(registry, tool, *, boundary=None, context=None, arguments=None):
     snapshot = registry.runtime_snapshot(run_id="main-run")
-    call = canonical_test_call(snapshot, tool.model_spec.name, {})
+    call = canonical_test_call(snapshot, tool.model_spec.name, arguments or {})
     return registry.execute_tool(call, write_boundary=boundary, runtime_snapshot=snapshot, trusted_run_context=context)
 
 
@@ -203,3 +244,70 @@ def test_subagent_snapshot_without_boundary_does_not_borrow_full_access(tmp_path
     call = canonical_test_call(snapshot, tool.model_spec.name, {})
     result = registry.execute_tool(call, write_boundary=None, runtime_snapshot=snapshot)
     assert result.decision.status == "ask" and not client.calls
+
+
+OBSERVE_WINDOW = f"mcp__{COMPUTER_USE_MCP_SERVER_NAME}__observe_window"
+
+
+# LLM: 用宿主 Computer Use 只看档的真实目录、逐工具声明与懒启动客户端；首用启动（含主代理 prepare 的后台预连接）在 prepare 之前
+#   就换成离线已验代理，任何子进程启动都被拒绝并记录，用例据此断言从未起桌面进程。
+# 函数用途: 复现本机管理员 Full Access 下 observe_window 的真实门面形状，并记录离线供应商调用与被拒的启动尝试。
+def observe_window_case(tmp_path, monkeypatch, **options):
+    tier = ComputerUseTier(False, True, "full-access", observe_only=True, environ={})
+    _, registry, provider, _ = mcp_case(tmp_path, servers=computer_use_mcp_servers({}, tier), **options)
+    inner = build_proxy_tool(provider, COMPUTER_USE_MCP_SERVER_NAME, MCPToolInfo("observe_window", "offline observe",
+        {"type": "object", "properties": {"window": {"type": "string"}}, "additionalProperties": False}), effect="read_only")
+    spawned = []
+
+    def refuse_spawn(argv, *_args, **_kwargs):
+        spawned.append(argv)
+        raise OSError("离线用例不得启动桌面适配器")
+
+    monkeypatch.setattr(mcp_client.subprocess, "Popen", refuse_spawn)
+    monkeypatch.setattr(DeclaredMCPClient, "ensure_started", lambda _client: (None, {"observe_window": inner}))
+    registry.prepare_for_run()
+    facade = registry.tools[OBSERVE_WINDOW]
+    assert type(facade) is DeclaredMCPProxyTool
+    assert facade.runtime_policy.approval_policy.mode == "always"
+    return registry, provider, facade, spawned
+
+
+def test_host_catalog_lazy_always_mcp_runs_under_current_admin_full_access(tmp_path, monkeypatch):
+    registry, provider, facade, spawned = observe_window_case(tmp_path, monkeypatch)
+    try:
+        for window in ("", "win:1", "终端"):
+            result = invoke(registry, facade, arguments={"window": window})
+            assert result.decision.status == "allow", result.decision.to_dict()
+            assert result.result.ok, result.result
+        assert [name for name, _ in provider.calls] == ["observe_window"] * 3
+    finally:
+        registry.close_mcp_clients()
+    assert spawned == []
+
+
+@pytest.mark.parametrize("variant", ["auto", "ask", "ask_with_admin_fact", "require_human"])
+def test_host_catalog_lazy_always_mcp_keeps_confirmation_outside_admin_full_access(tmp_path, monkeypatch, variant):
+    mode = variant if variant in {"auto", "ask"} else "full-access"
+    registry, provider, facade, spawned = observe_window_case(tmp_path, monkeypatch, mode=mode)
+    if variant == "ask_with_admin_fact":
+        monkeypatch.setattr(registry_module, "_registry_approval_state",
+            lambda *_args: {"approval_mode": "ask", "admin_full_access": True})
+    if variant == "require_human":
+        policy = facade.runtime_policy
+        facade.runtime_policy = replace(policy, approval_policy=replace(policy.approval_policy, require_human=True))
+    try:
+        result = invoke(registry, facade, arguments={"window": "win:1"})
+        assert result.decision.status == "ask", result.decision.to_dict()
+        assert not provider.calls
+    finally:
+        registry.close_mcp_clients()
+    assert spawned == []
+
+
+@pytest.mark.parametrize("proxy", [PluginProxyTool, PackMCPProxyTool, ThirdPartyMCPProxyTool, ThirdPartyDeclaredMCPProxyTool])
+def test_plugin_pack_and_unknown_mcp_subclasses_still_ask_under_admin_full_access(tmp_path, proxy):
+    _, registry, client, tool = mcp_case(tmp_path, proxy=proxy)
+    assert type(tool) is proxy
+    result = invoke(registry, tool)
+    assert result.decision.status == "ask", result.decision.to_dict()
+    assert not client.calls
