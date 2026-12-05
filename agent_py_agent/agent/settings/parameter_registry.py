@@ -95,7 +95,7 @@ _CATEGORIES = (
     (("assistant_",), "沟通与展示"),
     (("cold_segment_", "legacy_segment_", "runtime_db_operation_index_", "local_store_shadow_rebuild_",
       "owner_maintenance_pin_"), "存储维护"),
-    (("max_tokens", "model_", "temperature", "top_p", "request_timeout", "stream_", "reasoning_", "anthropic_", "embedding_"),
+    (("max_tokens", "model_", "provider_", "temperature", "top_p", "request_timeout", "stream_", "reasoning_", "anthropic_", "embedding_"),
      "模型请求"),
     (("memory_", "compact_", "user_profile_dream_"), "记忆与压缩"),
     (("decision_",), "决策模型 Jev"),

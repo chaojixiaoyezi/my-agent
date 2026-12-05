@@ -20,10 +20,6 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
-from ..backends.provider_backoff import (
-    PROVIDER_HALF_OPEN_POLL_SECONDS,
-    provider_backoff_active_routes,
-)
 from ..io.sqlite_connection import sqlite_error_details
 from .loop_health import segment_stage
 from .paths import GatewayPaths, gateway_paths_from_root
@@ -1372,7 +1368,6 @@ class PendingReadyRecheck:
                 # 库缺失或写锁占用时仍核实原件；会话钉住另外读取，读不到时保留候选待重查。
                 pass
 
-        active_routes = provider_backoff_active_routes(wall_now=now)
         candidates = []
         visited = set()
         retry = set()
@@ -1420,12 +1415,10 @@ class PendingReadyRecheck:
             if not terminal and payload.get("cancel_requested") is not True:
                 if _history_dependency_waiting(payload):
                     continue
-                key, _gen, _deferred, retry_deadline = payload_provider_backoff_fields(payload)
+                _key, _gen, _deferred, retry_deadline = payload_provider_backoff_fields(payload)
                 due = _number(payload.get("not_before_at"))
                 if retry_deadline > 0:
                     due = min(due, retry_deadline)
-                route_due = _provider_backoff_row_deferred(key, retry_deadline, now, active_routes)
-                due = max(due, route_due or 0.0)
                 if due > now:
                     next_due = min(next_due, due)
                     continue
@@ -1517,257 +1510,19 @@ def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline:
     ) for name, stamp, rank, queued, conversation, thread, attempt, epoch in rows)
 
 
-def _provider_backoff_row_deferred(
-    backoff_key: str,
-    retry_deadline: float,
-    current: float,
-    active_routes: dict[str, tuple[float, bool, bool, int, bool]],
-) -> float | None:
-    """判断一行是否应由实时供应商共享退避推迟；不推迟返回 None，推迟返回其唤醒时刻。
-
-    只读就绪枚举不预留半开探针席位：当线路半开且尚无已认领探针时，所有成熟候选均可参与
-    Gateway 每 owner 准入筛选；真正唯一探针互斥由 claim_request -> try_claim_dispatch_probe 原子持有。
-    """
-    if not backoff_key or backoff_key not in active_routes:
-        return None
-    if retry_deadline > 0 and current >= retry_deadline:
-        return None
-    open_until_wall, probing_or_claimed, _has_failures, _gen, _recovered = active_routes[backoff_key]
-    if open_until_wall > current:
-        return min(open_until_wall, retry_deadline) if retry_deadline > 0 else open_until_wall
-    if probing_or_claimed:
-        probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-        return min(probing_wake, retry_deadline) if retry_deadline > 0 else probing_wake
-    return None
-
-
-def _select_gated_deadline_rows(
-    db: sqlite3.Connection,
-    *,
-    source: ReadyBackoffSource,
-    current: float,
-    deadline_bound: tuple[float, float, int, float, str],
-    selected_by_name: dict[str, tuple],
-    capacity: int,
-) -> tuple[float, float, int, float, str] | None:
-    """按退避期限索引键集分页，拉取已到硬截止期的退避请求。"""
-    if len(selected_by_name) >= capacity:
-        exists = db.execute(
-            f"""SELECT 1 FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND retry_deadline>0 AND retry_deadline<=?
-                 AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
-               ORDER BY retry_deadline, due, rank, queued, name LIMIT 1""",
-            (current, *deadline_bound),
-        ).fetchone()
-        return deadline_bound if exists is not None else None
-    fetched = db.execute(
-        f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-           FROM {source}
-           WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-             AND retry_deadline>0 AND retry_deadline<=?
-             AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
-           ORDER BY retry_deadline, due, rank, queued, name LIMIT ?""",
-        (current, *deadline_bound, _PAGE + 1),
-    ).fetchall()
-    previous = deadline_bound
-    for row in fetched:
-        if row[0] not in selected_by_name:
-            if len(selected_by_name) >= capacity:
-                return previous
-            selected_by_name[row[0]] = row
-        previous = (float(row[6]), row[2], row[3], row[4], row[0])
-    if len(fetched) > _PAGE:
-        return previous
-    return None
-
-
-def _select_gated_route_rows(
-    db: sqlite3.Connection,
-    *,
-    source: ReadyBackoffSource,
-    current: float,
-    route_bound: tuple[str, float, int, float, str],
-    blocked_keys: set[str],
-    half_open_keys: set[str],
-    selected_by_name: dict[str, tuple],
-    capacity: int,
-    accept_row: Callable[[tuple], bool],
-) -> tuple[tuple[str, float, int, float, str] | None, float | None]:
-    """按线路索引有界跳扫，使用独立游标继续枚举后续健康线路。"""
-    cur_key, cur_due, cur_rank, cur_queued, cur_name = route_bound
-    wake_hint: float | None = None
-
-    if len(selected_by_name) >= capacity:
-        if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
-            more_in_route = db.execute(
-                f"""SELECT 1 FROM {source}
-                   WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                     AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-                   ORDER BY due, rank, queued, name LIMIT 1""",
-                (cur_key, current, cur_due, cur_rank, cur_queued, cur_name),
-            ).fetchone()
-            if more_in_route is not None:
-                if cur_key in half_open_keys:
-                    wake_hint = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-                return route_bound, wake_hint
-        more_routes = db.execute(
-            f"""SELECT 1 FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
-               ORDER BY backoff_key LIMIT 1""",
-            (cur_key,),
-        ).fetchone()
-        return ((cur_key, math.inf, 0, math.inf, "") if more_routes is not None else None), None
-
-    # A) 若上一页停在某条可用线路（健康或半开待枚举）内部，先续完该线路剩余成熟行。
-    if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
-        fetched = db.execute(
-            f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-               FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-               ORDER BY due, rank, queued, name LIMIT ?""",
-            (cur_key, current, cur_due, cur_rank, cur_queued, cur_name, _PAGE + 1),
-        ).fetchall()
-        if cur_key in half_open_keys and fetched:
-            probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-            wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
-        previous = (cur_due, cur_rank, cur_queued, cur_name)
-        for row in fetched:
-            if row[0] not in selected_by_name:
-                if len(selected_by_name) >= capacity:
-                    return (cur_key, *previous), wake_hint
-                if accept_row(row):
-                    selected_by_name[row[0]] = row
-            previous = (row[2], row[3], row[4], row[0])
-        if len(fetched) > _PAGE:
-            return (cur_key, *previous), wake_hint
-
-    # B) 从 cur_key 之后继续按不同 backoff_key 做有界松散跳扫，每步 B-tree seek 跨过整条被阻断线路；
-    #    半开且无已认领探针的线路同样按有界页枚举候选，使头部被每 owner 准入拦住时能继续推进到后续 owner。
-    route_cursor = cur_key
-    routes_seen = 0
-    while routes_seen < _PAGE:
-        next_key_row = db.execute(
-            f"""SELECT backoff_key FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
-               ORDER BY backoff_key LIMIT 1""",
-            (route_cursor,),
-        ).fetchone()
-        if next_key_row is None:
-            return None, wake_hint
-        route_key = str(next_key_row[0])
-        if route_key in blocked_keys:
-            route_cursor = route_key
-            routes_seen += 1
-            continue
-        if len(selected_by_name) >= capacity:
-            return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
-        fetched = db.execute(
-            f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-               FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND backoff_key=? AND due<=?
-               ORDER BY due, rank, queued, name LIMIT ?""",
-            (route_key, current, _PAGE + 1),
-        ).fetchall()
-        if route_key in half_open_keys and len(fetched) > 1:
-            probing_wake = current + PROVIDER_HALF_OPEN_POLL_SECONDS
-            wake_hint = probing_wake if wake_hint is None else min(wake_hint, probing_wake)
-        previous = (-math.inf, -1, -math.inf, "")
-        for row in fetched:
-            if row[0] not in selected_by_name:
-                if len(selected_by_name) >= capacity:
-                    return (route_key, *previous), wake_hint
-                if accept_row(row):
-                    selected_by_name[row[0]] = row
-            previous = (row[2], row[3], row[4], row[0])
-        if len(fetched) > _PAGE:
-            return (route_key, *previous), wake_hint
-        route_cursor = route_key
-        routes_seen += 1
-
-    more_routes = db.execute(
-        f"""SELECT 1 FROM {source}
-           WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
-           ORDER BY backoff_key LIMIT 1""",
-        (route_cursor,),
-    ).fetchone()
-    return ((route_cursor, math.inf, 0, math.inf, "") if more_routes is not None else None), wake_hint
-
-
-def _probe_blocked_routes_wake(
-    db: sqlite3.Connection,
-    *,
-    source: ReadyBackoffSource,
-    current: float,
-    blocked_open: dict[str, float],
-    blocked_keys: tuple[str, ...],
-) -> float | None:
-    """按最早到期顺序 O(log N) 探测被阻断线路的存在性与全局最早硬截止，避免 256 条线路下重复扫描。"""
-    def _base_wake(key: str) -> float:
-        return blocked_open[key] if key in blocked_open else current + PROVIDER_HALF_OPEN_POLL_SECONDS
-
-    earliest: float | None = None
-    for key in sorted(blocked_keys, key=_base_wake):
-        if db.execute(
-            f"""SELECT 1 FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND backoff_key=? AND due<=?
-               ORDER BY due, rank, queued, name LIMIT 1""",
-            (key, current),
-        ).fetchone() is not None:
-            earliest = _base_wake(key)
-            break
-
-    if earliest is not None:
-        deadline_row = db.execute(
-            f"""SELECT retry_deadline FROM {source}
-               WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
-                 AND retry_deadline>0 AND retry_deadline>?
-               ORDER BY retry_deadline LIMIT 1""",
-            (current,),
-        ).fetchone()
-        if deadline_row is not None:
-            dl = float(deadline_row[0])
-            if 0.0 < dl < earliest:
-                earliest = dl
-    return earliest
-
-
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: ReadyCursor | None = None,
                           include_pins: bool = False, include_dirty: bool = False) -> ReadySelection:
-    """只读就绪页。发送给领取者的正文必须仍与自己的索引代次一致。"""
+    """只读就绪页。不再跨会话共享供应商退避延迟，仅依据各自请求的到期时间放行。"""
     current = time.time() if now is None else now
     initial = (-math.inf, -1, -math.inf, "")
-    initial_route = ("", -math.inf, -1, -math.inf, "")
-    initial_deadline = (-math.inf, -math.inf, -1, -math.inf, "")
-    # 某一路游标为 None 表示已读完本轮，等其余路径追齐后才重新从头观察。
     bound = after.queue if after is not None else initial
     owner_bound = after.owners if after is not None else initial
-    route_bound = after.route_after if after is not None else initial_route
-    deadline_bound = after.deadline_after if after is not None else initial_deadline
-    active_routes = provider_backoff_active_routes(wall_now=current)
-    blocked_open = {
-        key: state[0] for key, state in active_routes.items() if state[0] > current
-    }
-    blocked_probing = {
-        key for key, state in active_routes.items() if state[0] <= current and state[1]
-    }
-    half_open_keys = {
-        key for key, state in active_routes.items() if state[0] <= current and not state[1] and state[2]
-    }
-    blocked_keys = tuple(dict.fromkeys((*blocked_open, *blocked_probing)))
-    blocked_key_set = set(blocked_keys)
-    gated_mode = bool(blocked_key_set or half_open_keys)
     rows = []
     heads = []
     priority = []
     blocked = set()
     pins = {}
-    route_next: tuple[str, float, int, float, str] | None = None
-    deadline_next: tuple[float, float, int, float, str] | None = None
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if db.execute("PRAGMA user_version").fetchone() == (0,):
             # 主文件可先出生；没有已提交 schema 时保留待对账状态。
@@ -1786,104 +1541,25 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        if backoff_source is not None and gated_mode:
-            if bound is not None:
-                # 普通请求、已取消、已终态或旧版 v3 写入走普通到期项的局部索引。
-                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM {backoff_source}
-                    WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)
-                      AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-                    ORDER BY due, rank, queued, name LIMIT ?""",
-                    (current, *bound, _PAGE + 1)).fetchall()
-            if owner_bound is not None:
-                # 仅在 owner_heads 上读有界前缀，避免受阻 owner 积压把单次选页拖成全表扫描。
-                heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
-                    FROM (SELECT name, due, rank, queued FROM owner_heads
-                          WHERE due<=? AND (due, rank, queued, name)>(?,?,?,?)
-                          ORDER BY due, rank, queued, name LIMIT ?) AS head
-                    JOIN requests AS request ON request.name=head.name""",
-                    (current, *owner_bound, _PAGE + 1)).fetchall()
-            for rank in (0, 2):
-                priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
-                    FROM (SELECT name, due, rank, queued FROM owner_heads
-                          WHERE rank=? AND due<=? ORDER BY due, queued, name LIMIT ?) AS head
-                    JOIN requests AS request ON request.name=head.name""",
-                    (rank, current, _PAGE)))
-            if blocked_keys:
-                blocked_wake = _probe_blocked_routes_wake(
-                    db, source=backoff_source, current=current, blocked_open=blocked_open, blocked_keys=blocked_keys,
-                )
-                if blocked_wake is not None:
-                    wake_at = min(wake_at, blocked_wake)
-        else:
-            if bound is not None:
-                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
-                  WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
-                  ORDER BY due, rank, queued, name LIMIT ?""",
-                  (current, *bound, _PAGE + 1)).fetchall()
-            if owner_bound is not None:
-                heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+        if bound is not None:
+            rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
+              WHERE dirty=0 AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
+              ORDER BY due, rank, queued, name LIMIT ?""",
+              (current, *bound, _PAGE + 1)).fetchall()
+        if owner_bound is not None:
+            heads = db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
+            FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
+            WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
+            ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
+            (current, *owner_bound, _PAGE + 1)).fetchall()
+        for rank in (0, 2):
+            priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
                 FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-                WHERE head.due<=? AND (head.due, head.rank, head.queued, head.name)>(?,?,?,?)
-                ORDER BY head.due, head.rank, head.queued, head.name LIMIT ?""",
-                (current, *owner_bound, _PAGE + 1)).fetchall()
-            for rank in (0, 2):
-                priority.extend(db.execute(f"""SELECT head.name, request.stamp, head.due, head.rank, head.queued{join_extra_cols}
-                    FROM owner_heads AS head JOIN requests AS request ON request.name=head.name
-                    WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
-                    (rank, current)))
-        selected_by_name: dict[str, tuple] = {}
-        if has_backoff_cols and active_routes:
-            def _accept_row(row: tuple) -> bool:
-                nonlocal wake_at
-                # 仅当退避投影与当前 revision 一致时才信任（回滚到旧版 v3 改写后的行交由读后正文核验）。
-                projected_key = str(row[5] or "") if row[7] == row[8] else ""
-                projected_deadline = float(row[6] or 0.0) if row[7] == row[8] else 0.0
-                deferred_wake = _provider_backoff_row_deferred(
-                    projected_key, projected_deadline, current, active_routes,
-                )
-                if deferred_wake is None:
-                    return True
-                wake_at = min(wake_at, deferred_wake)
-                return False
-
-            accepted_priority_ranks: set[int] = set()
-            for row in priority:
-                rank = row[3]
-                if rank in accepted_priority_ranks:
-                    continue
-                if _accept_row(row):
-                    selected_by_name[row[0]] = row
-                    accepted_priority_ranks.add(rank)
-            owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2, predicate=_accept_row)
-            queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE, predicate=_accept_row)
-            if backoff_source is not None and gated_mode:
-                if deadline_bound is not None:
-                    deadline_next = _select_gated_deadline_rows(
-                        db,
-                        source=backoff_source,
-                        current=current,
-                        deadline_bound=deadline_bound,
-                        selected_by_name=selected_by_name,
-                        capacity=_PAGE,
-                    )
-                if route_bound is not None:
-                    route_next, half_open_wake = _select_gated_route_rows(
-                        db,
-                        source=backoff_source,
-                        current=current,
-                        route_bound=route_bound,
-                        blocked_keys=blocked_key_set,
-                        half_open_keys=half_open_keys,
-                        selected_by_name=selected_by_name,
-                        capacity=_PAGE,
-                        accept_row=_accept_row,
-                    )
-                    if half_open_wake is not None:
-                        wake_at = min(wake_at, half_open_wake)
-        else:
-            selected_by_name = {row[0]: row for row in priority}
-            owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2)
-            queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE)
+                WHERE head.rank=? AND head.due<=? ORDER BY head.due, head.queued, head.name LIMIT 1""",
+                (rank, current)))
+        selected_by_name = {row[0]: row for row in priority}
+        owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2)
+        queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE)
         selected = selected_by_name.values()
         if include_pins and selected:
             names = tuple(row[0] for row in selected)
@@ -1900,7 +1576,6 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     pins[conversation] = ReadyConversationPin(conversation, path.stem, thread, attempt, int(epoch))
     candidates = []
     stale = []
-    seen_half_open_routes: set[str] = set()
     for row in sorted(selected, key=lambda item: (item[3], item[4], item[0])):
         name, stamp = row[0], row[1]
         path = inbox / projection_key(name)
@@ -1917,27 +1592,9 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         # 兼容尚在审计迁移的旧投影回执，仅 canonical 同代请求决定是否仍在等待。
         if _history_dependency_waiting(payload) and terminal_missing:
             continue
-        if active_routes and terminal_missing and payload.get("cancel_requested") is not True:
-            p_key, _p_gen, _p_def, p_deadline = payload_provider_backoff_fields(payload)
-            deferred_wake = _provider_backoff_row_deferred(
-                p_key, p_deadline, current, active_routes,
-            )
-            if deferred_wake is not None:
-                wake_at = min(wake_at, deferred_wake)
-                continue
-            if p_key in half_open_keys:
-                if p_key in seen_half_open_routes:
-                    wake_at = min(wake_at, current + PROVIDER_HALF_OPEN_POLL_SECONDS)
-                else:
-                    seen_half_open_routes.add(p_key)
         candidates.append((path, payload))
-    has_cursor = (
-        queue_next is not None
-        or owners_next is not None
-        or route_next is not None
-        or deadline_next is not None
-    )
-    cursor = ReadyCursor(queue_next, owners_next, route_next, deadline_next) if has_cursor else None
+    has_cursor = queue_next is not None or owners_next is not None
+    cursor = ReadyCursor(queue_next, owners_next) if has_cursor else None
     return ReadySelection(
         tuple(candidates),
         cursor is not None or bool(stale),

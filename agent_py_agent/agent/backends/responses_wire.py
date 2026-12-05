@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from ..common import hot_json
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from .assistant_messages import KNOWN_PHASES, message_metadata, response_text_block
 from .errors import ProviderResponseError
@@ -192,7 +193,11 @@ def collect_response(lines, on_chunk, on_thinking) -> dict:
         try:
             event = json.loads(line)
         except (TypeError, ValueError) as exc:
-            raise ProviderResponseError("Responses 流包含无效 JSON。") from exc
+            raise ProviderResponseError(
+                "Responses 流包含无效 JSON。",
+                error_code="MODEL_RESPONSE_NOT_DECODABLE",
+                details={"stage": "responses_wire_json", "reason": redact_diagnostic_text(str(exc))[:240]},
+            ) from exc
         kind = event.get("type")
         if kind in {"error", "response.failed"}:
             raise failed_event_error(event)
@@ -230,7 +235,11 @@ def collect_response(lines, on_chunk, on_thinking) -> dict:
 def response_fields(obj: dict, model: str) -> dict:
     status = obj.get("status")
     if status not in {"completed", "incomplete"}:
-        raise ProviderResponseError("Responses 未返回有效完成状态。")
+        raise ProviderResponseError(
+            "Responses 未返回有效完成状态。",
+            error_code="MODEL_RESPONSE_FAILED",
+            details={"stage": "responses_terminal_status", "status": redact_diagnostic_text(str(status or ""))[:64]},
+        )
     text, blocks, calls = [], [], []
     malformed = isinstance(obj, _CollectedResponse) and obj.output_identity_conflict
     indices = obj.output_indices if isinstance(obj, _CollectedResponse) else None

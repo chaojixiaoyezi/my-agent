@@ -1,10 +1,10 @@
 """供应商临时故障的回合级自动续跑（tresume）：失败不写终态，请求重排回队列，下一轮从已落盘历史继续。
 
-规则：失败错误码属于白名单（MODEL_STREAM_INCOMPLETE 需本回合已有完成工具往返；
-PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED 无条件）+ 配置开关开启 + 未达续跑上限
+规则：失败错误码属于白名单（MODEL_STREAM_INCOMPLETE / MODEL_EMPTY_RESPONSE / MODEL_RESPONSE_NOT_DECODABLE
+及 PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED 等）+ 配置开关开启 + 未达续跑上限
 （provider_resume_count 跨 Gateway 重启累计）时，回合不写失败终态；worker 收尾把请求重排回
 inbox（status=pending、not_before_at 退避、active_turn_recovery 标记），下一轮从会话历史继续、
-不重放工具。请求拒绝类、零产出流中断、用户已停止、用满上限都照常失败收口。
+不重放工具。请求拒绝类、用户已停止、用满上限都照常失败收口。
 """
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def test_request_rejected_does_not_requeue(tmp_path, monkeypatch):
     _assert_failed_closeout(paths, "gwreq-403")
 
 
-def test_zero_output_stream_incomplete_does_not_requeue(tmp_path, monkeypatch):
+def test_zero_output_stream_incomplete_requeues_for_resume(tmp_path, monkeypatch):
     agent = _echo_agent(tmp_path, provider_transient_turn_resume_max_count=2)
     paths = _gateway(agent)
     _processing(paths, "gwreq-empty")
@@ -145,9 +145,11 @@ def test_zero_output_stream_incomplete_does_not_requeue(tmp_path, monkeypatch):
 
     response = _run_turn(agent, paths, "gwreq-empty")
 
-    assert "provider_transient_resume" not in response
-    assert response["status"] == "failed"
-    _assert_failed_closeout(paths, "gwreq-empty")
+    marker = response["provider_transient_resume"]
+    assert marker["error_code"] == "MODEL_STREAM_INCOMPLETE"
+    assert marker["resume_count"] == 1 and marker["tool_rounds"] == 0
+    payload = _inbox_payload(paths, "gwreq-empty")
+    assert payload["status"] == "pending" and payload["priority"] == "recovery"
 
 
 def test_resume_limit_exhausted_fails_normally(tmp_path, monkeypatch):

@@ -238,8 +238,8 @@ def wire(tmp_path, monkeypatch, request):
     clock = _Clock()
     for module in (rw, recovery, retry, request_execution, pb):
         monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(pb, "PROVIDER_SHARED_BACKOFF_BASE_SECONDS", 45.0)
-    monkeypatch.setattr(pb, "PROVIDER_SHARED_BACKOFF_MAX_SECONDS", 45.0)
+    monkeypatch.setattr(retry, "apply_retry_jitter", lambda seconds: seconds)
+    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _policy=None: (45.0,))
     _reset_runtime(monkeypatch, clock)
     # 仍走真实 HTTP，仅去掉传输自带多枪阶梯，隔离要验证的回合让槽周期。
     monkeypatch.setattr(gateway_helpers, "_RETRYABLE_HTTP_DELAYS_SECONDS", ())
@@ -263,6 +263,7 @@ def wire(tmp_path, monkeypatch, request):
         model_backend="openai_compatible", model_name="wire-model", api_key="test-only",
         api_base=f"http://127.0.0.1:{endpoint.server_port}/v1",
         stream_enabled=False, enable_tools=False, enable_self_learning=False, model_retry_backoff_seconds=[],
+        provider_in_slot_backoff_max_seconds=30.0,
         gateway_global_inflight_limit=getattr(request, "param", 1),
         gateway_user_inflight_limit=getattr(request, "param", 1),
         gateway_per_user_owner_scoping=True, provider_transient_turn_resume_max_count=3,
@@ -322,15 +323,11 @@ def test_real_worker_requeues_on_provider_backoff_and_releases_physical_slot(wir
     assert wire.endpoint.models["independent-wire"] == "wire-independent"
     assert wire.clock.now < requeued["not_before_at"]
 
+    # 独立退避下：即使其他会话在同档案不同会话上先失败退避，当前 peer 会话也不受跨会话阻断，直接发出并完成。
     for marker, owner in (("peer-wire", "owner-a"), ("other-wire", "owner-b")):
         peer = wire.ask(marker, user=owner, conversation="peer-chat")
         assert wire.dispatch() == 1
-        retained = wire.pending(peer)
-        assert retained and wire.endpoint.attempts == ["alpha-wire", "independent-wire"], (
-            "实际共享档案的首发必须等待共享重开", wire.endpoint.attempts, wire.terminal(peer).get("terminal_response")
-        )
-        wire.stop(peer, retained, user=owner, conversation="peer-chat")
-        assert wire.terminal(peer)["terminal_response"]["status"] == "cancelled"
+        assert wire.terminal(peer)["terminal_response"]["ok"] is True
     with wire.endpoint.guard:
         wire.endpoint.fail_alpha = False
     wire.clock.advance_to(float(requeued["not_before_at"]) + 0.1)
@@ -338,7 +335,7 @@ def test_real_worker_requeues_on_provider_backoff_and_releases_physical_slot(wir
     assert wire.terminal(a)["terminal_response"]["ok"] is True
     assert wire.dispatch() == 1
     assert wire.terminal(b)["terminal_response"]["ok"] is True
-    assert wire.endpoint.effects == {"alpha-wire": 1, "beta-wire": 1, "independent-wire": 1}
+    assert wire.endpoint.effects == {"alpha-wire": 1, "beta-wire": 1, "independent-wire": 1, "peer-wire": 1, "other-wire": 1}
     assert not rw.admission.conversation_pins()
 
 
@@ -433,19 +430,16 @@ def test_late_stop_fences_requeued_a_and_hands_conversation_to_b(wire):
     ids=["same-owner", "shared-profile-across-owners", "reopened-shared-profile"],
 )
 def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, request, peer_user, reopened):
-    # 冷 owner 准备单独完成，运输占位计时仍包含真实 dispatch、退避与物理请求。
+    # 独立退避下：即使 alpha-wire 在途挂起探测，同档案不同会话的 peer 请求也绝不被跨会话阻断，直接并发完成。
     a, requeued = _requeue_alpha(wire, prepare_owner=True)
     if reopened:
         wire.restart(monkeypatch)
-    # 先按两个真实入队请求的认证归属初始化 owner，再进入半开的受控并发区间。
     c = wire.ask("other-wire", user=peer_user, conversation="unrelated-chat")
     a_ready_started = time.monotonic()
     rw._resolve_request_agent(wire.agent, wire.pending(a))
     peer_ready_started = time.monotonic()
     rw._resolve_request_agent(wire.agent, wire.pending(c))
     ready_at = time.monotonic()
-    table = pb.SHARED_PROVIDER_BACKOFF
-    competing_waits = []
     observation = {
         "a_owner_ready_seconds": peer_ready_started - a_ready_started,
         "peer_owner_ready_seconds": ready_at - peer_ready_started,
@@ -453,16 +447,6 @@ def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, 
         "durable_retry_deadline": requeued["active_turn_recovery"].get("provider_retry_deadline_at"),
         "predecessor_epoch": requeued["lease_epoch"],
     }
-    original = table.reserve
-
-    def observe(*args, **kwargs):
-        permit, wait, changed = original(*args, **kwargs)
-        if wire.endpoint.probe_entered.is_set() and permit is None and (wait > 0 or changed is not None):
-            competing_waits.append({"seen_at": time.monotonic(), "wait_seconds": wait})
-            wire.endpoint.peer_observed.set()
-        return permit, wait, changed
-
-    monkeypatch.setattr(table, "reserve", observe)
     with wire.endpoint.guard:
         wire.endpoint.fail_alpha = False
         wire.endpoint.pause_probe = True
@@ -473,10 +457,7 @@ def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, 
         assert not (wire.paths.processing / f"{c}.json").exists()
         observation["peer_submitted_at"] = time.monotonic()
         assert wire.submit() == 1
-        assert wire.endpoint.peer_observed.wait(20), "已初始化的第二个 worker 未触及供应商门或物理端点"
-        with wire.endpoint.guard:
-            assert wire.endpoint.attempts == ["alpha-wire", "alpha-wire"]
-        assert competing_waits
+        assert wire.endpoint.peer_observed.wait(20), "独立会话的并发请求未在 alpha 在途期间直接触达物理端点"
     finally:
         observation["probe_release_at"] = time.monotonic()
         wire.endpoint.probe_release.set()
@@ -486,12 +467,8 @@ def test_half_open_provider_reserves_only_one_physical_probe(wire, monkeypatch, 
             with wire.endpoint.guard:
                 observation["physical_requests"] = list(wire.endpoint.request_events)
                 observation["physical_responses"] = list(wire.endpoint.response_events)
-            observation["gate_waits"] = list(competing_waits)
             observation["final_epochs"] = [wire.terminal(item).get("lease_epoch") for item in (a, c)]
             request.node.user_properties.append(("provider_wire_observation", json.dumps(observation, sort_keys=True)))
     assert wire.terminal(a)["terminal_response"]["ok"] is True
-    if wire.pending(c):
-        wire.clock.advance_to(float(wire.pending(c)["not_before_at"]) + 0.1)
-        assert wire.dispatch() == 1
     assert wire.terminal(c)["terminal_response"]["ok"] is True
     assert wire.endpoint.effects == {"alpha-wire": 1, "other-wire": 1}

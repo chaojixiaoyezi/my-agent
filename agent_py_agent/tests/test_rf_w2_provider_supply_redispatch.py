@@ -149,13 +149,9 @@ def test_t2_2_supervisor_waits_for_provider_window_and_ledger_then_stops_at_budg
     permit, _wait, _change = backoff.reserve("https://provider.example")
     backoff.finish(permit, outcome="failed")
 
-    deferred = capability_auto_sweep.redispatch_provider_supply_failures(agent)
-    assert deferred["provider_supply_window_deferred"] == 1 and calls == []
-    assert deferred["provider_open_routes"] == 1
-
-    clock[0] += 3.0
-    first = capability_auto_sweep.redispatch_provider_supply_failures(agent)
-    assert first["provider_supply_redispatched"] == 1 and calls == [[task.id]]
+    deferred_after = capability_auto_sweep.redispatch_provider_supply_failures(agent)
+    assert deferred_after["provider_supply_redispatched"] == 1 and calls == [[task.id]]
+    assert "provider_supply_window_deferred" not in deferred_after
     assert manager.load(task.id)._extra_fields["provider_retry_count"] == 1
     ledger = orphan_revive_ledger._load(orphan_revive_ledger.revive_ledger_path(manager.workspace))
     assert ledger[task.id]["attempts"] == 1 and ledger[task.id]["last_reason"] == "provider_supply_failure"
@@ -268,15 +264,11 @@ def test_provider_backoff_peek_is_read_only(opened):
     if opened:
         permit, _wait, _change = backoff.reserve("https://provider.example")
         backoff.finish(permit, outcome="failed")
-    before = backoff.open_seconds()
-    assert backoff.open_seconds("https://provider.example") == before
-    assert (before > 0) is opened
-    # S1-6（V2-W8）：只数仍在窗口内的线路；健康线路不计入，计数本身也不占许可。
+    assert backoff.open_seconds() == 0.0
+    assert backoff.open_seconds("https://provider.example") == 0.0
+    assert backoff.open_route_count() == 0
     healthy, _wait, _change = backoff.reserve("https://other.example")
     backoff.finish(healthy, outcome="success")
-    assert backoff.open_route_count() == (1 if opened else 0)
-    # 窥视不能占用许可或推进探针：真实 reserve 的结果与窥视前一致。
-    clock[0] += 10.0
-    assert backoff.open_seconds() == 0.0
+    assert backoff.open_route_count() == 0
     permit, wait, _change = backoff.reserve("https://provider.example")
     assert permit is not None and wait == 0.0

@@ -28,6 +28,7 @@ from threading import Lock
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
 from ..concurrency.daemon_executor import DeferredCall
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..llm_scale.admission import admit_execution_provider, require_execution_authority
 from .errors import ProviderResponseError, ProviderTimeoutError, ProviderTransientError
 from .gateway_helpers import (
@@ -43,12 +44,14 @@ from .gateway_helpers import (
     _emit_provider_queue,
     _is_timeout_exception,
     _network_retry_delay_seconds,
+    _provider_error_indicates_quota_exhausted,
     _provider_interrupt_callback,
     _provider_is_interrupted,
     _request_retry_limit,
     _request_retry_wait,
     _runtime_http_error,
     _runtime_network_error,
+    _sanitized_host,
     _should_retry_network_error,
     _stream_effective_deadline_phase,
     _stream_first_event_timeout,
@@ -57,6 +60,7 @@ from .gateway_helpers import (
     current_observer_previous_message_count,
     current_observer_system_components,
     gateway_request_body,
+    retry_after_seconds_from_headers,
 )
 from .gateway_request_limits import remaining_deadline_seconds, stream_deadline_phase
 from .provider_backoff import (
@@ -64,6 +68,7 @@ from .provider_backoff import (
     finish_provider_transport_failure,
     mark_provider_transport_started,
     note_provider_endpoint,
+    note_provider_transport_failure_time,
     provider_attempt_controls_transport_retries,
     provider_gateway_retry_active,
     provider_transport_scope,
@@ -167,7 +172,11 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
                     yield text
             response = (terminal or {}).get("response", {})
             if not isinstance(response, dict):
-                raise ProviderResponseError("Responses 流终态格式无效。")
+                raise ProviderResponseError(
+                    "Responses 流终态格式无效。",
+                    error_code="MODEL_RESPONSE_FAILED",
+                    details={"stage": "terminal_frame", "reason": type(response).__name__},
+                )
             if terminal is not None and "response" in terminal and terminal.get("type") in {"response.completed", "response.incomplete"}:
                 response["usage"] = cache_usage(response.get("usage"), reused=reused, incremental="previous_response_id" in payload)
                 terminal_text = hot_json.dumps(terminal, ensure_ascii=False)
@@ -219,9 +228,17 @@ def _protocol_event(text: str) -> dict:
     try:
         event = json.loads(text)
     except ValueError as exc:
-        raise ProviderResponseError("Responses 流包含无效 JSON。") from exc
+        raise ProviderResponseError(
+            "Responses 流包含无效 JSON。",
+            error_code="MODEL_RESPONSE_NOT_DECODABLE",
+            details={"stage": "websocket_event_decode", "reason": redact_diagnostic_text(str(exc))[:240]},
+        ) from exc
     if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-        raise ProviderResponseError("Responses 流事件格式无效。")
+        raise ProviderResponseError(
+            "Responses 流事件格式无效。",
+            error_code="MODEL_RESPONSE_FAILED",
+            details={"stage": "websocket_event_shape", "reason": type(event).__name__},
+        )
     return event
 
 
@@ -342,14 +359,46 @@ def _open_connection(request: GatewayRequest):
                 connection = _connect_admitted(request, lease)
             except Exception as exc:  # noqa: BLE001 仅握手/网络异常进入既有分类与退避
                 retry = _handshake_retry(exc, request, attempt, last_attempt)
+                status = _status_code(exc)
+                after = retry_after_seconds_from_headers(getattr(getattr(exc, "response", None), "headers", None))
+                bounded_after = (
+                    min(after, max(0.0, float(request.retry_after_max_seconds)))
+                    if after is not None
+                    else 0.0
+                )
                 if retry and provider_attempt_controls_transport_retries():
                     retry = False
-                    finish_provider_transport_failure()
-                _emit_provider_attempt({**event, "status": "failed", "error_type": type(exc).__name__,
-                                        "http_status": _status_code(exc), "retry_scheduled": retry})
+                    if status:
+                        note_provider_transport_failure_time(error=exc, http_status=status)
+                    finish_provider_transport_failure(
+                        minimum_delay=bounded_after,
+                        error=exc,
+                        http_status=status or None,
+                    )
+                delay_seconds = 0.0
+                if retry:
+                    local_delay = _network_retry_delay_seconds(attempt, request=request)
+                    if after is not None:
+                        delay_seconds = (
+                            max(local_delay, bounded_after)
+                            if float(request.retry_jitter_ratio) > 0.0 and local_delay > 0.0
+                            else bounded_after
+                        )
+                    else:
+                        delay_seconds = local_delay
+                _emit_provider_attempt({
+                    **event,
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "http_status": status,
+                    "retry_scheduled": retry,
+                    "retry_attempt": attempt + 1 if retry else 0,
+                    "retry_total": last_attempt,
+                    "retry_wait_seconds": delay_seconds,
+                })
                 if not retry:
                     raise _handshake_error(exc, request) from exc
-                _request_retry_wait(request, _network_retry_delay_seconds(attempt, request=request))
+                _request_retry_wait(request, delay_seconds)
                 continue
             _emit_provider_attempt({**event, "status": "response_opened", "http_status": 101})
             return connection
@@ -364,7 +413,10 @@ def _open_connection(request: GatewayRequest):
                     # 清理失败不能遮住原始诊断异常或用户中断；租约已经显式归还。
                     pass
             raise
-    raise RuntimeError("unreachable websocket retry state")
+    raise ProviderTransientError(
+        f"模型接口 WebSocket 握手在重试循环结束后仍未建立连接（host={_sanitized_host(request.url)}）",
+        details={"stage": "websocket_retry_exhausted", "host": _sanitized_host(request.url)},
+    )
 
 
 # LLM: 每次握手在started前取得本请求名额；失败释放再退避，成功由响应终态归还，空闲连接不保留lease。
@@ -433,10 +485,19 @@ def _send_create_message(connection, request: GatewayRequest) -> float:
         _raise_if_stopped(exc)
         if time.monotonic() >= deadline:
             raise _stream_timeout_error(request, timeout_stage) from exc
+        elapsed = max(0.0, time.monotonic() - started)
         raise ProviderTransientError(
             f"网络请求失败: 模型接口 WebSocket 在发送请求时断开（{request.url}；阶段 send_request，开始发送后 "
-            f"{time.monotonic() - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
-            f"底层错误: {type(exc).__name__}") from exc
+            f"{elapsed:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
+            f"底层错误: {type(exc).__name__}",
+            details={
+                "stage": "send_request",
+                "elapsed_seconds": round(elapsed, 3),
+                "host": _sanitized_host(request.url),
+                "close_detail": _close_detail(exc),
+                "exception_type": type(exc).__name__,
+            },
+        ) from exc
     except Exception as exc:
         _raise_if_stopped(exc)
         if time.monotonic() >= deadline:
@@ -550,10 +611,19 @@ def _events(connection, request: GatewayRequest, *, first_event_deadline: float 
                     now=now,
                     post_ttft_started_at=post_ttft_started_at,
                 ) from exc
+            elapsed = max(0.0, now - started)
             raise ProviderTransientError(
                 f"网络请求失败: 模型接口 WebSocket 在回复完成前断开（{request.url}；阶段 {stage}，连接后 "
-                f"{now - started:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
-                f"底层错误: {type(exc).__name__}") from exc
+                f"{elapsed:.1f} 秒，{_close_detail(exc)}）。本次请求可由重试/恢复/接管继续处理；"
+                f"底层错误: {type(exc).__name__}",
+                details={
+                    "stage": stage,
+                    "elapsed_seconds": round(elapsed, 3),
+                    "host": _sanitized_host(request.url),
+                    "close_detail": _close_detail(exc),
+                    "exception_type": type(exc).__name__,
+                },
+            ) from exc
         _raise_if_stopped()
         now = time.monotonic()
         # 即使服务端持续发送数据，也必须在每条事件后复核原截止（含首包后固定墙钟，阻止迟到终态帧越限通过）。
@@ -611,6 +681,12 @@ def _handshake_retry(exc: BaseException, request: GatewayRequest, attempt: int, 
     if _provider_is_interrupted() or attempt >= last_attempt or request.max_retries == 0:
         return False
     status = _status_code(exc)
+    if status == 429:
+        body = getattr(getattr(exc, "response", None), "body", b"")
+        text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+        if _provider_error_indicates_quota_exhausted(text):
+            return False
+        return True
     if status:
         return status in _RETRYABLE_HTTP_STATUS_CODES or status >= 500
     return _should_retry_network_error(exc, attempt, last_attempt)
@@ -632,9 +708,13 @@ def _handshake_error(exc: BaseException, request: GatewayRequest) -> BaseExcepti
             return _stream_timeout_error(request, "first_event", wait_phase="handshake")
         return _runtime_network_error(exc, request)
     headers = email.message.Message()
-    for name, value in response.headers.raw_items():
-        headers[name] = value
-    error = urllib.error.HTTPError(request.url, int(response.status_code), str(response.reason_phrase or ""), headers,
+    raw_headers = getattr(response, "headers", None)
+    items_fn = getattr(raw_headers, "raw_items", None) or getattr(raw_headers, "items", None)
+    if callable(items_fn):
+        for name, value in items_fn():
+            headers[str(name)] = str(value)
+    reason_phrase = str(getattr(response, "reason_phrase", "") or "")
+    error = urllib.error.HTTPError(request.url, int(response.status_code), reason_phrase, headers,
                                    io.BytesIO(bytes(response.body or b"")))
     _dump_provider_rejection(error)
     return _runtime_http_error(error)

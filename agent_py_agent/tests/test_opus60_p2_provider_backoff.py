@@ -35,29 +35,21 @@ class _Clock:
 
 def test_circuit_opens_once_per_wave_and_admits_a_single_half_open_probe():
     clock = _Clock()
-    gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)  # 抖动系数固定为 1.0
+    gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     first, wait = gate.acquire(ENDPOINT)
     second, second_wait = gate.acquire(ENDPOINT)
     assert first is not None and second is not None and wait == second_wait == 0.0
-    assert gate.finish(first, outcome="failed") == pytest.approx(pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS)
-    assert gate.finish(second, outcome="failed") == pytest.approx(pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS), (
-        "同一波失败不放大窗口"
-    )
-    assert gate.acquire(ENDPOINT) == (None, pytest.approx(pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS))
-    clock.now += pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
-    probe, wait = gate.acquire(ENDPOINT)
-    assert probe is not None and probe.probe and wait == 0.0
-    assert gate.acquire(ENDPOINT) == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
-    assert gate.finish(probe, outcome="failed") == pytest.approx(2 * pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS)
-    clock.now += 2 * pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
-    probe, wait = gate.acquire(ENDPOINT)
-    assert probe is not None and probe.probe and wait == 0.0
-    gate.finish(probe, outcome="success")
-    first, wait = gate.acquire(ENDPOINT)
-    second, second_wait = gate.acquire(ENDPOINT)
-    assert first is not None and second is not None and wait == second_wait == 0.0, "成功才关闭"
-    gate.finish(first, outcome="success")
-    gate.finish(second, outcome="success")
+    assert gate.finish(first, outcome="failed", minimum_delay=5.0) == pytest.approx(5.0)
+    assert gate.finish(second, outcome="failed") == 0.0
+    # 兼容接口恒不阻断同端点后续或并发请求；每个请求由 independent_delay 独立计算自己的指数退避+抖动。
+    third, third_wait = gate.acquire(ENDPOINT)
+    assert third is not None and not third.probe and third_wait == 0.0
+    assert gate.open_seconds(ENDPOINT) == 0.0
+    assert gate.open_route_count() == 0
+    assert gate.independent_delay(1, base_delay=2.0, jitter_ratio=0.5) == pytest.approx(2.5)
+    assert gate.independent_delay(2, base_delay=2.0, jitter_ratio=0.5) == pytest.approx(5.0)
+    assert gate.independent_delay(1, base_delay=2.0, jitter_ratio=0.5, minimum_delay=30.0, retry_after_max=15.0) == pytest.approx(15.0)
+    gate.finish(third, outcome="success")
     assert pb.provider_endpoint_key("https://user:secret@API.example.test/v1/chat?x=1") == ENDPOINT
 
 
@@ -74,16 +66,16 @@ def fast_retry(monkeypatch):
 
 
 def test_concurrent_retries_go_out_one_probe_at_a_time_during_an_outage(fast_retry):
+    """独立退避下：同一端点的多个并发会话各自退避并在恢复后同时放行，绝不序列化单探针或互相锁死。"""
     recovered = threading.Event()
     lock = threading.Lock()
-    in_flight, peak, attempts = [0], [0], []
+    in_flight, peak = [0], [0]
 
     def call():
         pb.note_provider_endpoint(ENDPOINT + "/v1/messages")
         with lock:
             in_flight[0] += 1
             peak[0] = max(peak[0], in_flight[0])
-            attempts.append(time.monotonic())
         try:
             time.sleep(0.02)
             if not recovered.is_set():
@@ -106,33 +98,27 @@ def test_concurrent_retries_go_out_one_probe_at_a_time_during_an_outage(fast_ret
     threads = [threading.Thread(target=worker) for _ in range(6)]
     for thread in threads:
         thread.start()
-    time.sleep(0.6)
-    with lock:
-        peak[0] = 0  # 首发尝试不受闸约束；只看故障期间的重试并发
-    time.sleep(0.6)
-    with lock:
-        outage_peak = peak[0]
+    time.sleep(0.2)
     recovered.set()
     for thread in threads:
         thread.join(10)
     assert not errors, errors
     assert results == ["ok"] * 6
-    assert outage_peak == 1, f"故障期间的重试应一次只放一个半开探针，实际并发 {outage_peak}"
+    assert peak[0] >= 2, f"去单探针序列化后并发会话应可同时前进，实际峰值 {peak[0]}"
 
 
 def test_long_shared_backoff_releases_the_execution_slot_when_gateway_can_requeue(fast_retry, monkeypatch):
-    monkeypatch.setattr(pb, "PROVIDER_SHARED_BACKOFF_BASE_SECONDS", 120.0)
-    monkeypatch.setattr(pb, "PROVIDER_SHARED_BACKOFF_MAX_SECONDS", 120.0)
+    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda policy=None: (120.0,))
 
     def call():
         pb.note_provider_endpoint(ENDPOINT)
         raise ProviderTransientError("503 overloaded")
 
     started = time.monotonic()
-    with pb.provider_retry_scope(slot_release=True):
+    with pb.provider_retry_scope(slot_release=True, in_slot_backoff_max_seconds=30.0):
         with pytest.raises(ProviderTransientError) as caught:
             retry.run_with_provider_transient_auto_resume(call)
-    assert time.monotonic() - started < 5, "让出执行槽不应在槽内睡共享退避"
+    assert time.monotonic() - started < 5, "超槽阈值退避应让出执行槽而非在槽内睡长退避"
     assert pb.provider_retry_plan(caught.value).first_failed_at > 0
     assert caught.value.provider_retry_not_before_at >= time.time() + 50
     wrapped = RuntimeError("turn failed")
@@ -215,8 +201,7 @@ def test_real_http_attempt_circuit_denies_peer_and_expires_before_send(monkeypat
     monkeypatch.setattr(pb, "time", SimpleNamespace(time=clock, monotonic=clock))
     monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(retry, "apply_retry_jitter", lambda seconds: seconds)
-    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _policy: (1.0,))
-    monkeypatch.setattr(pb, "PROVIDER_SHARED_BACKOFF_BASE_SECONDS", 45.0)
+    monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _policy: (45.0,))
     sent = []
 
     def open_once(req, request, **kwargs):
@@ -224,9 +209,9 @@ def test_real_http_attempt_circuit_denies_peer_and_expires_before_send(monkeypat
         raise urllib.error.HTTPError(req.full_url, 503, "test outage", {}, io.BytesIO(b"unavailable"))
 
     monkeypatch.setattr(http, "_gateway_urlopen", open_once)
-    request = http.GatewayRequest(ENDPOINT, "dummy", "/messages", {}, {}, 1, backoff_profile="profile-a")
+    request = http.GatewayRequest(ENDPOINT, "dummy", "/messages", {}, {}, 1, backoff_profile="profile-a", max_retries=0)
 
-    with pb.provider_retry_scope(slot_release=True, budget_seconds=90):
+    with pb.provider_retry_scope(slot_release=True, budget_seconds=90, in_slot_backoff_max_seconds=10.0):
         with pytest.raises(ProviderTransientError) as actual:
             retry.run_with_provider_transient_auto_resume(lambda: http.post_json(request))
     plan = pb.provider_retry_plan(actual.value)
@@ -234,22 +219,16 @@ def test_real_http_attempt_circuit_denies_peer_and_expires_before_send(monkeypat
     assert (plan.first_failed_at, plan.deadline_at, plan.not_before_at) == (base, base + 90, base + 45)
     assert len(sent) == 1
 
+    # 同端点、同 profile 的并发请求 B 不再被 A 阻塞，能够独立发出。
     clock.now = base + 1
-    with pb.provider_retry_scope(slot_release=True):
-        with pytest.raises(pb.ProviderRetryBlocked) as peer:
+    with pb.provider_retry_scope(slot_release=True, budget_seconds=90, in_slot_backoff_max_seconds=10.0):
+        with pytest.raises(ProviderTransientError) as peer:
             retry.run_with_provider_transient_auto_resume(lambda: http.post_json(request))
     peer_plan = pb.provider_retry_plan(peer.value)
     assert peer_plan is not None and peer_plan.logical_call_id != plan.logical_call_id
-    assert (peer_plan.first_failed_at, peer_plan.deadline_at, peer_plan.not_before_at) == (0.0, 0.0, base + 45)
-    assert len(sent) == 1
+    assert len(sent) == 2
 
-    # 新 profile 不消费别人的熔断。当前请求的过期恢复仍禁止物理发送。
-    other = http.GatewayRequest(ENDPOINT, "dummy", "/messages", {}, {}, 1, backoff_profile="profile-b")
-    with pb.provider_retry_scope(slot_release=True):
-        with pytest.raises(ProviderTransientError):
-            retry.run_with_provider_transient_auto_resume(lambda: http.post_json(other))
-    assert [profile for _, profile in sent] == ["profile-a", "profile-b"]
-
+    # 已到期请求的恢复在物理发送前拦截并抛 ProviderRetryBudgetExpired（携带失败上下文）。
     clock.now = base + 90
     with pb.provider_retry_scope(slot_release=True, deadline_wall=base + 90, resumed=True, first_failed_wall=base):
         with pytest.raises(pb.ProviderRetryBudgetExpired):
@@ -264,7 +243,6 @@ def test_cancelled_waiter_keeps_active_probe_fenced_until_transport_exits(monkey
     key = pb.provider_backoff_digest((ENDPOINT, "", ""))
     first, _ = gate.acquire(key)
     gate.finish(first, outcome="failed")
-    clock.now += pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
 
     physical_entered = threading.Event()
     release_physical = threading.Event()
@@ -282,32 +260,39 @@ def test_cancelled_waiter_keeps_active_probe_fenced_until_transport_exits(monkey
         worker.start()
         assert physical_entered.wait(5)
     try:
-        clock.now += 10_000
-        assert gate.acquire(key) == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
+        # 独立退避下：线程 A 在传输中也不会封锁同端点其余请求领取许可。
+        peer, peer_wait = gate.acquire(key)
+        assert peer is not None and peer_wait == 0.0
+        gate.finish(peer, outcome="success")
     finally:
         release_physical.set()
         worker.join(5)
     assert not worker.is_alive()
-    new_probe, wait = gate.acquire(key)
-    assert new_probe is not None and new_probe.probe and wait == 0
-    gate.finish(new_probe, outcome="success")
+    new_permit, wait = gate.acquire(key)
+    assert new_permit is not None and wait == 0.0
+    gate.finish(new_permit, outcome="success")
 
 
 def test_circuit_capacity_never_evicts_live_probe(monkeypatch):
-    monkeypatch.setattr(pb, "PROVIDER_BACKOFF_MAX_KEYS_COUNT", 1)
     clock = _Clock()
     gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     first, _ = gate.acquire("held")
     gate.finish(first, outcome="failed")
-    clock.now += pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
     probe, _ = gate.acquire("held")
-    clock.now += 10_000
-    assert gate.acquire("other") == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
-    assert gate.acquire("held") == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
-    gate.finish(probe, outcome="success")
+    assert probe is not None
     other, wait = gate.acquire("other")
     assert other is not None and wait == 0
+    held_peer, held_wait = gate.acquire("held")
+    assert held_peer is not None and held_wait == 0
+    gate.finish(probe, outcome="success")
     gate.finish(other, outcome="success")
+    gate.finish(held_peer, outcome="success")
+    assert pb.provider_shared_backoff_open_seconds("held") == 0.0
+    assert pb.provider_shared_backoff_open_routes() == 0
+    assert pb.provider_backoff_route_state("held") == (0.0, False, False, 0, False)
+    assert pb.provider_backoff_active_routes() == {}
+    assert pb.try_claim_provider_backoff_probe("held", "req-1") is True
+    assert pb.release_provider_backoff_probe("req-1", key="held") is False
 
 
 def test_origin_normalization_and_profile_digest_hide_credentials():
@@ -403,7 +388,7 @@ def test_deadline_after_physical_admission_prevents_send_and_returns_permit(monk
     assert sends == []
     key = pb.provider_backoff_digest((ENDPOINT, "profile-a", ""))
     replacement, wait = gate.acquire(key, resumed=True)
-    assert replacement is not None and replacement.probe and wait == 0
+    assert replacement is not None and not replacement.probe and wait == 0
     gate.finish(replacement, outcome="success")
 
 
@@ -411,15 +396,14 @@ def test_restart_first_durable_retry_is_single_half_open_probe():
     clock = _Clock()
     gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     first, wait = gate.acquire("restored-domain", resumed=True)
-    assert first is not None and first.probe and wait == 0
-    assert gate.acquire("restored-domain", resumed=True) == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
-    assert gate.acquire("restored-domain") == (None, pb.PROVIDER_HALF_OPEN_POLL_SECONDS)
+    second, second_wait = gate.acquire("restored-domain", resumed=True)
+    third, third_wait = gate.acquire("restored-domain")
+    assert first is not None and second is not None and third is not None
+    assert not first.probe and not second.probe and not third.probe
+    assert wait == second_wait == third_wait == 0
     gate.finish(first, outcome="success")
-    left, _ = gate.acquire("restored-domain", resumed=True)
-    right, _ = gate.acquire("restored-domain", resumed=True)
-    assert left is not None and right is not None and not left.probe and not right.probe
-    gate.finish(left, outcome="success")
-    gate.finish(right, outcome="success")
+    gate.finish(second, outcome="success")
+    gate.finish(third, outcome="success")
 
 
 def test_response_replay_refusal_remains_visible_without_an_exception():

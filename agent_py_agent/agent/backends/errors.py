@@ -56,6 +56,10 @@ class ProviderConnectionError(ProviderConfigurationError):
 
     error_code = "PROVIDER_CONNECTION_FAILED"
 
+    def __init__(self, message: str, *, details: object | None = None) -> None:
+        ProviderConfigurationError.__init__(self, message)
+        self.details = details
+
 
 # LLM: 4xx 请求拒绝绕过能力 fallback 和原请求盲重试，但不证明密钥错误；保留 status/details 供诊断。
 # 类用途: 表示服务拒绝了这次请求，可能是消息协议或参数问题，不把先前已成功执行的工作算成未执行。
@@ -141,7 +145,7 @@ class ProviderTimeoutError(ProviderRecoverableError):
     # handshake=握手未完成；未知值构造即抛 ValueError，防止新路径把没登记的位置写进账本。
     _KNOWN_WAIT_PHASES = TIMEOUT_WAIT_PHASES
 
-    def __init__(self, message: str, *, stage: str = "provider_wall", wait_phase: str = ""):
+    def __init__(self, message: str, *, stage: str = "provider_wall", wait_phase: str = "", details: object | None = None):
         if stage not in self._KNOWN_STAGES:
             raise ValueError(
                 f"未知 ProviderTimeoutError stage: {stage!r} "
@@ -157,15 +161,18 @@ class ProviderTimeoutError(ProviderRecoverableError):
         # 只读诊断字段：默认空串表示“这次超时没有更细的连接位置可标注”，
         # 与“确实是已连接后等待”区分开，读取端不要用空串回推。
         self.wait_phase = wait_phase
+        self.details = details
 
 
 class ProviderTransientError(ProviderRecoverableError):
     """The provider returned a temporary overload/rate-limit/disconnect error."""
 
     # LLM: details 只承载结构化诊断（如 rejection_diagnostic）；不参与分类与恢复判定，分类只看异常类型与状态码。
-    # 函数用途: 让瞬时族（含限流子类）能携带拒绝诊断，供回执投影展示。
-    def __init__(self, message: str, *, details: object | None = None) -> None:
+    # 函数用途: 让瞬时族（含限流子类）能携带拒绝诊断与状态码，供回执投影展示。
+    def __init__(self, message: str, *, status_code: int = 0, details: object | None = None) -> None:
         ProviderRecoverableError.__init__(self, message)
+        if type(status_code) is int and 100 <= status_code <= 599:
+            self.status_code = status_code
         self.details = details
 
 

@@ -1,13 +1,9 @@
-"""LLM: 半开探针在首个有效流事件即放行（2026-11-27 60 路压测 P1-7 / R8）。
-
-现场形态：max_tokens 50k、单次生成最长 32 分钟；一次瞬态失败后，探针要等整条生成结束才清 probing，
-同端点其它新调用一直拿 ProviderRetryBlocked(wait=0)。
+"""LLM: 去掉跨会话共享半开单探针阻塞后的行为验证：
 
 规则：
-- 探针收到首个有效事件即关闭熔断并唤醒排队者，探针余下的生成按普通票据继续，真失败照常计入熔断，
-  且从放行前的失败连击数继续加倍（只发一段就断流的线路不会被打回首级窗口），整条成功才清零；
-- 非探针或代次已过期的票据不改状态；
-- 流读取只在首个 data 上调用一次放行回调。
+- 任意调用收到首个流事件或失败后，都不会阻塞同端点其余并发会话；
+- `confirm_probe` 与 `provider_first_event_callback` 保持幂等安全兼容接口；
+- 单请求独立退避（`independent_delay`）按该请求自身失败连击递增，不受其它会话成功/失败干扰。
 """
 
 from __future__ import annotations
@@ -40,41 +36,35 @@ def _opened_then_expired(key):
 
 def test_confirmed_probe_releases_peers_and_still_counts_a_later_failure():
     gate, _ = _opened_then_expired("route")
-    probe, wait, _ = gate.reserve("route")
-    assert probe is not None and probe.probe and wait == 0
-    blocked, wait, change = gate.reserve("route")
-    assert blocked is None and wait == 0 and change is not None
-    with change.subscribe() as waiter:
-        confirmed = gate.confirm_probe(probe)
-        assert waiter.done()
-    assert confirmed is not None and not confirmed.probe
-    peer, wait, change = gate.reserve("route")
-    assert peer is not None and not peer.probe and wait == 0 and change is None
+    first, wait, change = gate.reserve("route")
+    assert first is not None and not first.probe and wait == 0 and change is None
+    peer, peer_wait, peer_change = gate.reserve("route")
+    assert peer is not None and not peer.probe and peer_wait == 0 and peer_change is None
+    confirmed = gate.confirm_probe(first)
+    assert confirmed is first
     gate.finish(peer, outcome="success")
-    # 探针余下的生成真失败：仍按普通失败打开熔断。
-    assert gate.finish(confirmed, outcome="failed") > 0
-    assert gate.reserve("route")[0] is None
+    assert gate.finish(confirmed, outcome="failed") == 0.0
+    assert gate.finish(confirmed, outcome="failed", minimum_delay=7.0) == 7.0
+    after, after_wait, _ = gate.reserve("route")
+    assert after is not None and after_wait == 0
 
 
-# LLM: 提前放行不能把“只发一段就断流”的线路的退避打回首级：探针放行后仍失败时从原连击数继续加倍；
-#   放行后整条成功才清零，之后的新失败从首级开始。
-# 函数用途: 验证首个事件放行后的失败沿用原退避级别、整条成功清掉暂存连击数。
 def test_confirmed_probe_failure_keeps_escalating_and_full_success_clears_the_streak():
-    gate, clock = _opened_then_expired("route")
+    gate, _ = _opened_then_expired("route")
     base = pb.PROVIDER_SHARED_BACKOFF_BASE_SECONDS
-    probe, _, _ = gate.reserve("route")
-    confirmed = gate.confirm_probe(probe)
-    assert confirmed.confirmed
-    # 第 2 次失败：窗口 = 基数 × 2（抖动系数固定为 1.0）。
-    assert gate.finish(confirmed, outcome="failed") == base * 2
-    clock.now += 10 * base * 2
-    probe, _, _ = gate.reserve("route")
-    confirmed = gate.confirm_probe(probe)
-    gate.finish(confirmed, outcome="success")
-    normal, _, _ = gate.reserve("route")
-    assert normal is not None and not normal.probe
-    # 整条成功后连击清零：新失败从首级窗口开始。
-    assert gate.finish(normal, outcome="failed") == base
+    # 单请求自己的失败计数独立指数退避，成功回调后重置自身计数，不干扰同端点其他请求。
+    assert gate.independent_delay(1, base_delay=base, jitter_ratio=0.0) == base
+    assert gate.independent_delay(2, base_delay=base, jitter_ratio=0.0) == base * 2
+    assert gate.independent_delay(3, base_delay=base, jitter_ratio=0.0) == base * 4
+    with pb.provider_retry_scope(slot_release=False) as scope:
+        identity = scope.begin_call()
+        scope.note_failure()
+        scope.note_failure()
+        assert scope.failure_count == 2
+        scope.note_success(*identity)
+        assert scope.failure_count == 0
+        scope.note_failure()
+        assert scope.failure_count == 1
 
 
 def test_non_probe_and_settled_probe_are_left_unchanged():

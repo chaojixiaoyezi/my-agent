@@ -153,7 +153,7 @@ def test_rejected_result_cannot_acknowledge_recovered_episode(rejection):
         assert scope.logical_call_id == "original" and scope.remaining() > 0
 
 
-def test_half_open_waiter_parks_without_repreparing_and_reenters_after_notification(monkeypatch):
+def test_independent_request_does_not_park_behind_peer_probe(monkeypatch):
     gate = backoff.ProviderBackoff()
     monkeypatch.setattr(backoff, "SHARED_PROVIDER_BACKOFF", gate)
     endpoint = "http://127.0.0.1:65534"
@@ -170,18 +170,12 @@ def test_half_open_waiter_parks_without_repreparing_and_reenters_after_notificat
     with backoff.provider_retry_scope(slot_release=True) as scope:
         work = retry.run_with_provider_transient_auto_resume_steps(operation)
         try:
-            parked = next(work)
-            assert len(prepared) == 1 and not parked.ready()
-            assert scope.first_failed_wall == 0
-            signalled = Event()
-            parked.notify_when_ready(signalled.set)
-            gate.finish(probe, outcome="success")
-            assert signalled.wait(1) and parked.ready()
             with pytest.raises(StopIteration) as done:
                 next(work)
-            assert done.value.value == "accepted" and len(prepared) == 2
+            assert done.value.value == "accepted" and len(prepared) == 1
             assert scope.first_failed_wall == 0
         finally:
+            gate.finish(probe, outcome="success")
             work.close()
 
 
@@ -231,7 +225,7 @@ def test_http_idle_is_distinct_after_first_event():
         assert expired.value.stage == "stream_idle"
 
 
-def test_paused_waiter_cancellation_does_not_release_the_current_probe(monkeypatch):
+def test_cancelled_session_stops_own_retry_without_blocking_peer(monkeypatch):
     gate = backoff.ProviderBackoff()
     monkeypatch.setattr(backoff, "SHARED_PROVIDER_BACKOFF", gate)
     endpoint = "http://127.0.0.1:65534"
@@ -243,23 +237,23 @@ def test_paused_waiter_cancellation_does_not_release_the_current_probe(monkeypat
         yield from ()
         prepared.append(True)
         backoff.note_provider_endpoint(endpoint)
+        return "accepted"
 
     interrupt = InterruptHandle()
     try:
         with continuation_interrupt_scope(interrupt), backoff.provider_retry_scope(slot_release=True) as scope:
+            interrupt.cancel()
             work = retry.run_with_provider_transient_auto_resume_steps(operation)
             try:
-                parked = next(work)
-                signalled = Event()
-                parked.notify_when_ready(signalled.set)
-                interrupt.cancel()
-                assert signalled.wait(1) and parked.ready()
                 with pytest.raises(InterruptedError):
                     next(work)
-                assert gate.reserve(key)[0] is None
-                assert scope.first_failed_wall == 0 and len(prepared) == 1
+                assert scope.first_failed_wall == 0 and len(prepared) == 0
             finally:
                 work.close()
+        # 同端点另一个未取消的独立会话不受影响，直接正常发出并完成。
+        with backoff.provider_retry_scope(slot_release=True):
+            assert retry.run_with_provider_transient_auto_resume(lambda: "accepted") == "accepted"
+        assert len(prepared) == 0
     finally:
         gate.finish(probe, outcome="abandoned")
         close_continuation_interrupt(interrupt)

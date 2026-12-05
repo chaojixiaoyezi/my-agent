@@ -2142,14 +2142,31 @@ def _publish_transport_retry(sink_owner: object, event: dict[str, object]) -> No
     sink = getattr(sink_owner, "write_provider_retry", None)
     if not callable(sink):
         return
+    base_kwargs = {
+        "scope": "transport",
+        "attempt": int(event.get("retry_attempt") or 1),
+        "total": int(event.get("retry_total") or 1),
+        "delay_seconds": float(event.get("retry_wait_seconds") or 0.0),
+        "error_type": str(event.get("error_type") or ""),
+    }
+    cause_params: dict[str, object] = {}
+    http_status = event.get("http_status")
+    if type(http_status) is int and 100 <= http_status <= 599:
+        cause_params["http_status"] = http_status
+    errno_name = event.get("socket_errno_name")
+    if isinstance(errno_name, str) and errno_name.strip():
+        cause_params["errno_name"] = errno_name.strip()[:40]
     try:
-        sink(
-            scope="transport",
-            attempt=int(event.get("retry_attempt") or 1),
-            total=int(event.get("retry_total") or 1),
-            delay_seconds=float(event.get("retry_wait_seconds") or 0.0),
-            error_type=str(event.get("error_type") or ""),
-        )
+        if cause_params:
+            sink(**base_kwargs, params=cause_params)
+        else:
+            sink(**base_kwargs)
+    except TypeError:
+        if cause_params:
+            try:
+                sink(**base_kwargs)
+            except Exception:
+                return
     except Exception:
         return
 

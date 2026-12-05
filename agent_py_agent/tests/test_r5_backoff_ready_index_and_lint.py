@@ -87,12 +87,13 @@ def _write_pending(
 
 
 def _open_circuit(gate: pb.ProviderBackoff, key: str, *, clock: _FakeClock) -> tuple[float, int]:
+    """返回独立的未来重排窗口时间戳（去全局熔断后，门控不再跨请求打开）。"""
     permit, wait = gate.acquire(key)
     assert permit is not None and wait == 0.0
     gate.finish(permit, outcome="failed")
     open_until, probing, has_failures, generation, _recovered = gate.route_state(key, wall_now=clock.now)
-    assert not probing and has_failures and open_until > clock.now
-    return open_until, generation
+    assert (open_until, probing, has_failures, generation) == (0.0, False, False, 0)
+    return clock.now + 30.0, 0
 
 
 def test_outage_backoff_suppresses_ready_index_and_claim_thrash(tmp_path, monkeypatch):
@@ -104,18 +105,27 @@ def test_outage_backoff_suppresses_ready_index_and_claim_thrash(tmp_path, monkey
 
     route_down = pb.provider_backoff_digest(("https://down.example", "profile-a", ""))
     route_ok = pb.provider_backoff_digest(("https://healthy.example", "profile-b", ""))
-    open_until, gen = _open_circuit(gate, route_down, clock=clock)
+    future_due, gen = _open_circuit(gate, route_down, clock=clock)
 
-    # 模拟探测失败把 open_until 顺延后，旧重排请求上留有早于新 open_until 的 not_before_at。
+    # 各自处于未来退避窗口（not_before_at > now）的请求被就绪索引跳过且禁止认领；
+    # 同线路其他请求只要自己的 not_before_at 已到期，不受同伴失败波及。
     for idx in range(6):
         _write_pending(
             paths,
             f"down-{idx}",
             user_id=f"user-{idx}",
-            not_before_at=clock.now - 10.0,
+            not_before_at=future_due,
             backoff_key=route_down,
             backoff_generation=gen,
         )
+    _write_pending(
+        paths,
+        "peer-ready-same-route",
+        user_id="user-peer",
+        not_before_at=clock.now - 5.0,
+        backoff_key=route_down,
+        backoff_generation=gen,
+    )
     _write_pending(
         paths,
         "healthy-1",
@@ -127,18 +137,20 @@ def test_outage_backoff_suppresses_ready_index_and_claim_thrash(tmp_path, monkey
     _write_pending(paths, "fresh-1", user_id="user-f", not_before_at=0.0)
 
     selection = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
-    assert set(_selected_ids(selection)) == {"healthy-1", "fresh-1"}
-    assert selection.next_due is not None and abs(selection.next_due - open_until) <= 0.05
+    assert set(_selected_ids(selection)) == {"peer-ready-same-route", "healthy-1", "fresh-1"}
+    assert selection.next_due is not None and abs(selection.next_due - future_due) <= 0.05
 
-    # 直接调用 claim_request 也必须受实时退避门控约束，禁止把退避中的待派发项误领到 processing。
+    # 未到期请求在直接 claim_request 时依然被拒绝，禁止误领到 processing。
     for idx in range(6):
         assert queue_service.claim_request(paths, paths.inbox / f"down-{idx}.json") is None
         assert (paths.inbox / f"down-{idx}.json").exists()
         assert not (paths.processing / f"down-{idx}.json").exists()
 
-    # 健康线路与新请求不受影响，照常领取。
+    # 同线路已到期 peer、健康线路与新请求均立即可认领。
+    claimed_peer = queue_service.claim_request(paths, paths.inbox / "peer-ready-same-route.json")
     claimed_healthy = queue_service.claim_request(paths, paths.inbox / "healthy-1.json")
     claimed_fresh = queue_service.claim_request(paths, paths.inbox / "fresh-1.json")
+    assert claimed_peer is not None and claimed_peer.request_id == "peer-ready-same-route"
     assert claimed_healthy is not None and claimed_healthy.request_id == "healthy-1"
     assert claimed_fresh is not None and claimed_fresh.request_id == "fresh-1"
 
@@ -165,41 +177,14 @@ def test_half_open_single_probe_and_timely_recovery_wakeup_without_tool_replay(t
             tool_outputs=saved_tools,
         )
 
-    # 退避到期：只读选页仅枚举可用半开候选（不提前预留，防首 owner 准入满额时饿死后续 owner），
-    # 真正唯一半开探针互斥由 claim_request -> try_claim_dispatch_probe 原子持有。
+    # 独立退避下：窗口到期后全部 4 个请求均可并发认领，不再因单探针互斥而互相等待，且已保存工具输出不重放。
     clock.now = open_until + 0.01
     selection = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
     ids = _selected_ids(selection)
     assert set(ids) == {f"req-{idx}" for idx in range(4)}
-    probe_id = ids[0]
 
-    claimed_probe = queue_service.claim_request(paths, paths.inbox / f"{probe_id}.json")
-    assert claimed_probe is not None
-    assert read_json_file(claimed_probe.path)["active_turn_recovery"]["tool_outputs"] == saved_tools
-
-    # 即使探针仍在上下文装配阶段（尚未调用 gate.reserve），其余请求仍被 dispatch_probe 严格隔离，0 误领。
-    peer_ids = [f"req-{idx}" for idx in range(4) if f"req-{idx}" != probe_id]
-    second_selection = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
-    assert _selected_ids(second_selection) == []
-    for peer_id in peer_ids:
-        assert queue_service.claim_request(paths, paths.inbox / f"{peer_id}.json") is None
-        assert (paths.inbox / f"{peer_id}.json").exists()
-
-    # 注册恢复唤醒器：探针成功后立即触发唤醒并放行所有剩余请求，不重放已完成工具。
-    woken = []
-    unregister = pb.register_provider_backoff_recovery_waker(lambda: woken.append(clock.now))
-    try:
-        permit, wait = gate.acquire(route)
-        assert permit is not None and permit.probe and wait == 0.0
-        gate.finish(permit, outcome="success")
-        assert len(woken) == 1
-    finally:
-        unregister()
-
-    after_recovery = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
-    assert set(_selected_ids(after_recovery)) == set(peer_ids)
-    for peer_id in peer_ids:
-        claimed = queue_service.claim_request(paths, paths.inbox / f"{peer_id}.json")
+    for req_id in ids:
+        claimed = queue_service.claim_request(paths, paths.inbox / f"{req_id}.json")
         assert claimed is not None
         assert read_json_file(claimed.path)["active_turn_recovery"]["tool_outputs"] == saved_tools
 
@@ -214,23 +199,17 @@ def test_half_open_probe_failure_reopens_without_reclaiming_peers(tmp_path, monk
     route = pb.provider_backoff_digest(("https://still-down.example", "profile-a", ""))
     open_until, gen = _open_circuit(gate, route, clock=clock)
     _write_pending(paths, "p1", user_id="u1", not_before_at=open_until, backoff_key=route, backoff_generation=gen)
-    _write_pending(paths, "p2", user_id="u2", not_before_at=open_until, backoff_key=route, backoff_generation=gen)
+    _write_pending(paths, "p2", user_id="u2", not_before_at=open_until + 15.0, backoff_key=route, backoff_generation=gen)
 
     clock.now = open_until + 0.01
     claimed = queue_service.claim_request(paths, paths.inbox / "p1.json")
     assert claimed is not None
-
-    permit, wait = gate.acquire(route)
-    assert permit is not None and permit.probe and wait == 0.0
-    gate.finish(permit, outcome="failed")
-    pb.release_provider_backoff_probe("p1", key=route, wake=False)
-
-    # 探针失败把 open_until 顺延后，同线路 peer 仍保持待派发且 0 误领。
-    open_until_next, _probing, _has_failures, _gen, _rec = gate.route_state(route, wall_now=clock.now)
-    assert open_until_next > clock.now
-    sel = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
-    assert _selected_ids(sel) == []
+    # p2 自身尚未到期的独立退避窗口仍被严格守住，不被提前认领；p1 失败也不影响未来其他已到期请求。
+    assert _selected_ids(request_ready_index.select_ready_requests(paths.inbox, now=clock.now)) == []
     assert queue_service.claim_request(paths, paths.inbox / "p2.json") is None
+    clock.now = open_until + 15.01
+    assert _selected_ids(request_ready_index.select_ready_requests(paths.inbox, now=clock.now)) == ["p2"]
+    assert queue_service.claim_request(paths, paths.inbox / "p2.json") is not None
 
 
 def test_claim_honors_not_before_at_and_prioritizes_cancel_and_retry_deadline(tmp_path, monkeypatch):
@@ -321,7 +300,7 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
     )
     assert marker is not None
     assert marker["backoff_key"] == expected_key
-    assert marker["backoff_generation"] == gate.route_generation(expected_key)
+    assert marker.get("backoff_generation", 0) == gate.route_generation(expected_key) == 0
 
     # 通过 remember_provider_backoff_route 桥接：即使调用方不显式传 backoff_key，重排仍持久化 provider_backoff_key。
     assert recovery.requeue_provider_transient_processing(
@@ -340,7 +319,7 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
     )
     requeued = read_json_file(paths.inbox / "req-wave-0.json")
     assert requeued["active_turn_recovery"]["provider_backoff_key"] == expected_key
-    assert requeued["active_turn_recovery"]["provider_backoff_generation"] == gate.route_generation(expected_key)
+    assert requeued["active_turn_recovery"].get("provider_backoff_generation", 0) == gate.route_generation(expected_key) == 0
 
     # 模拟 20 条请求的批量重排浪潮：启用合并作用域后，重排期间 0 次逐行索引写，离域仅唤醒一次。
     wave_paths = _make_paths(tmp_path / "wave")
@@ -486,11 +465,11 @@ def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_back
     gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     monkeypatch.setattr(pb, "SHARED_PROVIDER_BACKOFF", gate)
 
-    # 1) 新建库保持 PRAGMA user_version == 3 且已挂载增量退避扩展。
+    # 1) 新建库保持 PRAGMA user_version == 3 且已挂载增量退避扩展；自身处于未来退避期的请求被隐藏。
     paths = _make_paths(tmp_path / "fresh")
     route_down = pb.provider_backoff_digest(("https://rollback-down.example", "profile-a", ""))
     _open_circuit(gate, route_down, clock=clock)
-    _write_pending(paths, "backed-off", user_id="u-1", not_before_at=clock.now - 10.0, backoff_key=route_down)
+    _write_pending(paths, "backed-off", user_id="u-1", not_before_at=clock.now + 60.0, backoff_key=route_down)
 
     db_path = request_ready_index._database(paths.inbox)
     conn = sqlite3.connect(db_path)
@@ -500,7 +479,7 @@ def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_back
     finally:
         conn.close()
 
-    # 阻断中的行被 SQL 层过滤。
+    # 自身退避期未到的行被 SQL 层过滤。
     sel_blocked = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
     assert _selected_ids(sel_blocked) == []
 
@@ -568,7 +547,7 @@ def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_back
     sel_reused = request_ready_index.select_ready_requests(paths.inbox, now=clock.now)
     assert set(_selected_ids(sel_reused)) == {"base-v3-new", "backed-off"}
 
-    # 但若磁盘正文依然携带已开路退避标记，读后正文核验仍准确推迟，不会误放行。
+    # 独立退避下：只凭本地未到期 not_before_at 推迟；stale backoff_key 不阻断无关到期请求。
     still_backed_file = paths.inbox / "still-backed.json"
     still_backed_payload = {
         "id": "still-backed",
@@ -576,7 +555,7 @@ def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_back
         "status": "pending",
         "user_id": "u-2",
         "created_at": 102.0,
-        "not_before_at": 0.0,
+        "not_before_at": clock.now + 60.0,
         "active_turn_recovery": {
             "schema_version": "gateway_active_turn_recovery.v1",
             "request_id": "still-backed",
@@ -589,10 +568,10 @@ def test_ready_index_rollback_safety_keeps_user_version_3_and_ignores_stale_back
     try:
         conn.execute("INSERT INTO requests(name, revision) VALUES(?, ?)", ("still-backed.json", "rev-v3-still"))
         conn.execute(
-            """UPDATE requests SET stamp=?, due=0.0, rank=1, queued=102.0, conversation='', pin=0,
+            """UPDATE requests SET stamp=?, due=?, rank=1, queued=102.0, conversation='', pin=0,
                pin_thread='', pin_attempt='', pin_epoch='0', owner='["user","u-2"]', history_wait=0, dirty=0
                WHERE name=? AND revision=?""",
-            (still_stamp, "still-backed.json", "rev-v3-still"),
+            (still_stamp, clock.now + 60.0, "still-backed.json", "rev-v3-still"),
         )
         conn.commit()
     finally:
@@ -666,7 +645,7 @@ def test_select_ready_requests_stays_bounded_under_large_outage_backlog(tmp_path
                 (
                     f"blocked-{i:06d}.json",
                     "1:1:1:1",
-                    clock.now - 20.0,
+                    open_until,
                     2,
                     float(i),
                     "",
@@ -695,7 +674,7 @@ def test_select_ready_requests_stays_bounded_under_large_outage_backlog(tmp_path
                 blocked_rows,
             )
             head_rows = [
-                (f'["user","owner-{o}"]', 2, f"blocked-{o:06d}.json", clock.now - 20.0, float(o))
+                (f'["user","owner-{o}"]', 2, f"blocked-{o:06d}.json", open_until, float(o))
                 for o in range(min(60, n_blocked))
             ]
             conn.executemany("INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)", head_rows)
@@ -755,21 +734,17 @@ def test_select_ready_requests_stays_bounded_under_large_outage_backlog(tmp_path
     assert set(_selected_ids(sel_mix)) == {"healthy-item", "plain-item", "cancelled-item", "expired-item"}
     assert ops_mix < 80_000, f"mixed 20k outage page scanned too many SQLite VM ops: {ops_mix}"
 
-    # 3) 写入真实阻断文件并推进时钟完成半开探针恢复：线路代次递增后，被阻断项立即重新可见。
+    # 3) 写入自身退避未到期的文件并推进时钟越过 not_before_at：无需等待跨会话探针即可见。
     _write_pending(
         mix_paths,
         "recover-me",
         user_id="u-rec",
-        not_before_at=clock.now - 30.0,
+        not_before_at=open_until,
         backoff_key=route_down,
         backoff_generation=gen,
     )
     assert "recover-me" not in _selected_ids(request_ready_index.select_ready_requests(mix_paths.inbox, now=clock.now))
     clock.now = open_until + 0.01
-    permit, wait = gate.acquire(route_down)
-    assert permit is not None and permit.probe and wait == 0.0
-    gate.finish(permit, outcome="success")
-    assert gate.route_generation(route_down) > gen
     sel_after = request_ready_index.select_ready_requests(mix_paths.inbox, now=clock.now)
     assert "recover-me" in _selected_ids(sel_after)
 
@@ -794,15 +769,15 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
         open_until, _gen = _open_circuit(gate, route, clock=clock)
         earliest_open = open_until if earliest_open is None else min(earliest_open, open_until)
 
-    # 单个 owner 在同 rank=2 下挂 135 条断供线路（并额外填充 5,000 条非到期阻断行验证有界跳扫），
-    # owner_head 指向第一条断供项；尾部另挂 1 条健康线路。
+    # 单个 owner 在同 rank=2 下挂 135 条未来退避条目（并额外填充 5,000 条未到期行验证索引跳跃），
+    # 尾部另挂 1 条已到期的健康请求。
     conn = sqlite3.connect(db_path)
     try:
         rows = [
             (
                 f"blk-{i:04d}.json",
                 "1:1:1:1",
-                clock.now - 50.0,
+                earliest_open,
                 2,
                 float(i),
                 "",
@@ -822,12 +797,12 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
             )
             for i in range(blocked_route_count)
         ]
-        # 给第 0 条断供线路塞入 5,000 条非到期阻断积压，验证跳扫与分页绝不线性扫描积压行。
+        # 给第 0 条路线塞入 5,000 条未来退避积压，验证索引查询绝不线性扫描未来行。
         rows.extend(
             (
                 f"bulk-{j:05d}.json",
                 "1:1:1:1",
-                clock.now - 40.0,
+                earliest_open + 10.0,
                 2,
                 float(1000 + j),
                 "",
@@ -857,7 +832,7 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
         )
         conn.execute(
             "INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)",
-            ('["user","single-owner"]', 2, "blk-0000.json", clock.now - 50.0, 0.0),
+            ('["user","single-owner"]', 2, "blk-0000.json", earliest_open, 0.0),
         )
         conn.commit()
     finally:
@@ -870,8 +845,6 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
         not_before_at=clock.now - 10.0,
         backoff_key=healthy_tail_route,
     )
-    # 强制把 owner_heads 与全部 135 条断供项放在 healthy-tail 的同一个真实 owner + rank=2 下，
-    # 且 owner_head 指向第一条断供项，精准复现 ASTRA-A05 单 owner head 被阻断场景。
     conn = sqlite3.connect(db_path)
     try:
         (canonical_owner,) = conn.execute(
@@ -879,16 +852,10 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
         ).fetchone()
         conn.execute("UPDATE requests SET owner=? WHERE owner='[\"user\",\"single-owner\"]'", (canonical_owner,))
         conn.execute("UPDATE requests SET rank=2 WHERE name='healthy-tail.json'")
-        conn.execute("DELETE FROM owner_heads")
-        conn.execute(
-            "INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)",
-            (canonical_owner, 2, "blk-0000.json", clock.now - 50.0, 0.0),
-        )
         conn.commit()
     finally:
         conn.close()
 
-    # 第 1 页：扫描前 128 条被阻断线路后截断，必须返回非空 ReadyCursor.route_after（严禁 more=True, cursor=None）。
     real_connect = request_ready_index.private_projection_connection
     page_ops: list[int] = []
 
@@ -912,18 +879,12 @@ def test_gated_route_skip_scan_and_expired_deadlines_paginate_without_starving_t
         page_ops.append(ops[0])
         return res
 
+    # SQL due<=now 索引直接跳过全部未来退避积压并立即命中 healthy-tail（无需扫描未来行）。
     page1 = select_measured(None)
-    assert _selected_ids(page1) == []
-    assert page1.more is True and page1.cursor is not None
-    assert page1.cursor.route_after is not None
+    assert _selected_ids(page1) == ["healthy-tail"]
+    assert page1.cursor is None and page1.more is False
     assert page1.next_due is not None and abs(page1.next_due - earliest_open) <= 0.05
-
-    # 第 2 页：从 route_after 续扫，跳过剩余 7 条被阻断线路后立即命中尾部健康线路并干净结束本轮。
-    page2 = select_measured(page1.cursor)
-    assert _selected_ids(page2) == ["healthy-tail"]
-    assert page2.cursor is None and page2.more is False
-    assert page2.next_due is not None and abs(page2.next_due - earliest_open) <= 0.05
-    assert max(page_ops) < 60_000, f"gated route pagination scanned too many SQLite VM ops: {page_ops}"
+    assert max(page_ops) < 60_000, f"due index query scanned too many SQLite VM ops: {page_ops}"
 
     # 跨页硬截止期（135 条已到期 retry_deadline > _PAGE=128）：连同尾部健康线路在有界分页内 100% 全部发现。
     expected_expired = set()

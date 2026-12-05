@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2014,
+  "count": 2015,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -866,6 +866,14 @@
       "unit": "层",
       "category": "其它",
       "description": "派生代理名里的默认层级深度，用于生成可读的系统血缘名字。"
+    },
+    {
+      "name": "_BOUNDED_EXTRA_RETRY_COUNT",
+      "file": "agent_py_agent/agent/agent_core/provider_transient_auto_resume.py",
+      "value": 2,
+      "unit": "个",
+      "category": "重试",
+      "description": "响应不可解码或服务端声明超时的单轮有界补充重试次数上限（受阶梯与总预算双重封顶）。"
     },
     {
       "name": "_PUBLISH_CHUNK_BYTES",
@@ -1902,10 +1910,10 @@
     {
       "name": "_MAX_RETRY_AFTER_SECONDS",
       "file": "agent_py_agent/agent/backends/gateway_helpers.py",
-      "value": 30.0,
+      "value": 120.0,
       "unit": "秒",
       "category": "重试",
-      "description": "重试等待上限 30 秒：服务商 Retry-After 超此值按 30 秒封顶，防无限等待。"
+      "description": "默认 Retry-After 等待上限 120 秒：未传请求级配置时按此值封顶。"
     },
     {
       "name": "_SSE_READ_BLOCK_BYTES",
@@ -1985,7 +1993,7 @@
       "value": 256,
       "unit": "个",
       "category": "上限预算",
-      "description": "一个进程可同时跟踪的供应商档案数；已占用的探针不会为新档案让位。"
+      "description": "有界线路提示缓存容量（供恢复交接与兼容调用）。"
     },
     {
       "name": "PROVIDER_HALF_OPEN_POLL_SECONDS",
@@ -1993,15 +2001,15 @@
       "value": 0.5,
       "unit": "秒",
       "category": "其它",
-      "description": "已有半开探针时，其他请求最早在此秒数后复查许可。"
+      "description": "兼容保留常量（旧半开轮询间隔）；去跨会话序列化后仅作兼容导出。"
     },
     {
       "name": "PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS",
       "file": "agent_py_agent/agent/backends/provider_backoff.py",
-      "value": 30.0,
+      "value": 180.0,
       "unit": "秒",
       "category": "上限预算",
-      "description": "支持持久重排的请求在执行槽内等待退避的秒数上限。"
+      "description": "支持持久重排的请求在单次执行槽内等待退避的默认秒数上限（可经 AgentConfig 配置覆盖）。"
     },
     {
       "name": "PROVIDER_SHARED_BACKOFF_BASE_SECONDS",
@@ -2009,7 +2017,7 @@
       "value": 2.0,
       "unit": "秒",
       "category": "其它",
-      "description": "同一供应商档案首次瞬态失败后，以此秒数为指数退避的起点并加入抖动。"
+      "description": "单次请求独立指数退避的默认起点秒数。"
     },
     {
       "name": "PROVIDER_SHARED_BACKOFF_MAX_SECONDS",
@@ -2017,7 +2025,7 @@
       "value": 120.0,
       "unit": "秒",
       "category": "上限预算",
-      "description": "本地计算的退避窗口上限（秒）；服务端给出的更长重试间隔仍优先。"
+      "description": "单次请求独立退避与默认 Retry-After 封顶基准秒数。"
     },
     {
       "name": "_BACKOFF_EXPONENT_MAX_COUNT",
@@ -2025,7 +2033,7 @@
       "value": 16,
       "unit": "个",
       "category": "上限预算",
-      "description": "限制连续探测失败时退避计算使用的指数，避免持续故障生成无界大整数。"
+      "description": "限制连续失败计算指数时的最大幂次，避免生成过大整数。"
     },
     {
       "name": "_MIN_BUDGET_TOKENS",

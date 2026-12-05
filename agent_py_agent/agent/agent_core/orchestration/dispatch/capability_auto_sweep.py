@@ -488,10 +488,6 @@ def _record_orphan_revivals(manager: Any, run_ids: list[str], generation: str,
 #   retry_budget_exhausted 回执并保持原终态。非供应类失败不进入本步。
 # 函数用途: 周期监督里把供应恢复后的供应类失败 run 重新派出去，返回动作摘要。
 def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
-    from ....backends.provider_backoff import (
-        provider_shared_backoff_open_routes,
-        provider_shared_backoff_open_seconds,
-    )
     from ....subagents.models import (
         PROVIDER_SUPPLY_FAILURE_TYPES,
         SUBAGENT_RETRYABLE_FAILURE_STATUSES,
@@ -541,12 +537,6 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     if exhausted:
         summary["provider_supply_budget_exhausted"] = _record_provider_budget_exhausted(manager, exhausted, policy)
     if not eligible:
-        return summary
-    wait = provider_shared_backoff_open_seconds()
-    if wait > 0:
-        # S1-6（V2-W8）：延后仍按全部线路的最长窗口；同时记下处于退避的线路数，日志不把单一账户退避当整机过载。
-        summary.update(provider_supply_window_deferred=len(eligible), provider_window_wait_seconds=round(wait, 3),
-                       provider_open_routes=provider_shared_backoff_open_routes())
         return summary
     eligible, skipped, generation, bindings = _gate_orphan_revivals(agent, manager, eligible)
     if skipped:

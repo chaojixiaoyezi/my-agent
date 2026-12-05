@@ -126,13 +126,9 @@ def test_truncated_http_response_normalized_at_every_transport_entry(monkeypatch
     assert response.closed
 
 
-@pytest.fixture(params=[
-    pytest.param((0.025, [0.1, 0.2]), id="model-delay"),
-    pytest.param((2.0, [2.0, 4.0]), id="shared-breaker-delay"),
-])
-def streaming_retry_clock(monkeypatch, request):
-    """推进每次等待的同一个时钟，实际熔断状态机仍决定是否放行。"""
-    shared_floor, expected_waits = request.param
+@pytest.fixture
+def streaming_retry_clock(monkeypatch):
+    """推进每次等待的同一个时钟，验证每请求独立退避不叠加额外跨会话共享等待。"""
     now = 0.0
     waits = []
 
@@ -144,13 +140,10 @@ def streaming_retry_clock(monkeypatch, request):
         waits.append(seconds)
         now += seconds
 
-    breaker = provider_backoff.ProviderBackoff(clock=monotonic, jitter=lambda: 0.5)
-    monkeypatch.setattr(provider_backoff, "SHARED_PROVIDER_BACKOFF", breaker)
-    monkeypatch.setattr(provider_backoff, "PROVIDER_SHARED_BACKOFF_BASE_SECONDS", shared_floor)
     monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=monotonic))
     monkeypatch.setattr(retry, "apply_retry_jitter", lambda value: value)
     monkeypatch.setattr(retry, "wait_interruptibly", wait)
-    return waits, expected_waits
+    return waits, [0.1, 0.2]
 
 
 def test_truncated_body_uses_existing_model_retry_not_a_second_body_retry(monkeypatch, streaming_retry_clock):
@@ -298,7 +291,12 @@ def test_transient_socket_errno_is_provider_transient(code):
     exc = urllib.error.URLError(OSError(code, os.strerror(code)))
     err = _runtime_network_error(exc, _request())
     assert isinstance(err, ProviderTransientError)
-    assert err.details == {"socket_errno": code, "socket_errno_name": errno.errorcode[code]}
+    assert err.details == {
+        "socket_errno": code,
+        "socket_errno_name": errno.errorcode[code],
+        "host": "127.0.0.1:9",
+        "exception_type": "URLError",
+    }
     assert gateway_helpers._should_retry_network_error(exc, 0, 2) is True
     assert gateway_helpers._should_retry_network_error(exc, 2, 2) is False
 
