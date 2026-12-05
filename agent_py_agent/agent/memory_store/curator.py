@@ -1858,6 +1858,7 @@ class _CuratorPromotionMixin:
         cursor_out: dict | None = None,
         warnings_out: list[str] | None = None,
         effective_config: MemoryCuratorConfig | None = None,
+        binding_out: list[str] | None = None,
     ) -> list[str]:
         """已落库、待自主晋升或待门槛重试的候选 ID；坏项披露partial，整源失败显式报错。
 
@@ -1866,6 +1867,8 @@ class _CuratorPromotionMixin:
         live_cfg = effective_config or self._effective_config()
         try:
             scan = self.state_store.load().candidate_scan_cursor if lease_id else getattr(self, "_candidate_scan_cursor", {})
+            if binding_out is not None and "retry" not in scan:
+                scan = {}
             pending = scan.get("pending", [])
             source_cursor = scan.get("scan") or {}
             # 同一轮的未覆盖事实跨pending/后续页保留；回到规范起点后重新核整轮，不永久屏蔽。
@@ -1873,7 +1876,12 @@ class _CuratorPromotionMixin:
                                  source_cursor.get("position", source_cursor.get("offset", 0))))
             read_partial = False
             if limit > 0:
-                window = self.candidate_service.readonly_window(scan.get("scan"), references=pending[:128])
+                if binding_out is None:
+                    window = self.candidate_service.readonly_window(scan.get("scan"), references=pending[:128])
+                else:
+                    window = self.candidate_service.readonly_window(
+                        scan.get("scan"), max_records=limit,
+                    )
                 rows, refs, next_scan, wrapped = window
                 read_partial = bool(getattr(window, "partial", False))
                 if warnings_out is not None:
@@ -1908,6 +1916,21 @@ class _CuratorPromotionMixin:
                     row, lesson_min_occurrences=lesson_min, hot_min_occurrences=hot_min) else 1
 
             eligible.sort(key=lambda row: (_queue_priority_tier(row), row.created_at, row.candidate_id))
+            if binding_out is not None:
+                from .candidate_models import MemoryScope
+                from .promotion import _LONG_TERM_REF_PREFIX, _has_promoted_project_binding
+
+                # pending 是晋升回执状态。旧写者丢账后由正式来源及绑定 CAS 重新确认。
+                for row in rows:
+                    if row.candidate_id in scan.get("retry", {}):
+                        continue
+                    # 冷归档仅保留定位字段，重试入口会按 ID 恢复证据并复核资格。
+                    if _has_promoted_project_binding(row) or (
+                        row.cold_detail_ref and row.status == "promoted" and row.proposed_action != "remove"
+                        and row.promotion_ref.startswith(_LONG_TERM_REF_PREFIX)
+                        and MemoryScope.from_value(row.scope).scope_type == "project"
+                    ):
+                        binding_out.append(row.candidate_id)
             if limit > 0:
                 remaining = [references[row.candidate_id] for row in eligible[limit:]]
                 partial = carry_partial or read_partial or bool(unknown_sources)
@@ -1935,12 +1958,27 @@ class _CuratorPromotionMixin:
         return live_cfg.auto_promotion_policy != "manual_only" and (
             self.promotion_callback is not None or self._promotion_batch_callback is not None)
 
+    @staticmethod
+    def _reseed_reservation_fits(current, next_cursor, retry, identifiers, retry_at):
+        # false 的 JSON 表示最长，覆盖提交后可能留下的任一类义务。
+        reserved = {**retry, **{cid: {"retry_at": retry_at, "binding_only": False} for cid in identifiers}}
+        return all(len(json.dumps({**cursor, "active": True, "scan_active": False, "retry": reserved})) <= 32768
+                   for cursor in (current, next_cursor))
+
     def _run_promotion_page(self, context, config, *, read_warnings, new_ids=None):
         if not self._promotion_backlog_enabled(effective_config=config):
             return 0, (), ()
         current = self.state_store.assert_lease(context.lease_id).candidate_scan_cursor
+        params = inspect.signature(self._promote_eligible).parameters
+        # 旧写者整体替换非空游标；空游标是初次运行，仍走原窗口。
+        reseeding = "retry_out" in params and bool(current) and ("retry" not in current or "scan_active" not in current)
+        if reseeding and "retry" not in current:
+            current = {}
         retry = dict(current.get("retry", {}))
         started = _parse_time(context.started_at)
+        retry_at = (started + timedelta(seconds=candidate_scan_cadence(config.interval_seconds))).isoformat(
+            timespec="microseconds" if reseeding else "auto",
+        )
         due = sorted(
             (cid for cid, item in retry.items() if _parse_time(item["retry_at"]) <= started),
             key=lambda cid: (retry[cid]["retry_at"], cid),
@@ -1951,45 +1989,72 @@ class _CuratorPromotionMixin:
         identifiers = fresh[:free]
         scan_active = current.get("scan_active", current.get("active"))
         next_cursor = {}
+        recovered_bindings = []
         scan_limit = min(PROMOTION_BATCH_MAX_COUNT, free - len(identifiers))
-        if scan_limit and (not current or scan_active or new_ids is not None):
+        if scan_limit and (not current or reseeding or scan_active or new_ids is not None):
             backlog = self._pending_promotable_candidate_ids(
                 limit=scan_limit, lease_id=context.lease_id, scanned_at=context.started_at,
                 cursor_out=next_cursor, warnings_out=read_warnings, effective_config=config,
+                binding_out=recovered_bindings if reseeding else None,
             )
             identifiers.extend(backlog)
+        if reseeding and not self._reseed_reservation_fits(
+            current, next_cursor, retry, (*identifiers, *due, *recovered_bindings), retry_at,
+        ):
+            # 完整候选已落库，缩小本页，在原位留下未登记的其余候选以便续扫。
+            identifiers = []
+            recovered_bindings.clear()
+            next_cursor.clear()
+            if free:
+                identifiers = self._pending_promotable_candidate_ids(
+                    limit=1, lease_id=context.lease_id, scanned_at=context.started_at,
+                    cursor_out=next_cursor, warnings_out=read_warnings, effective_config=config,
+                    binding_out=recovered_bindings,
+                )
+                if not self._reseed_reservation_fits(
+                    current, next_cursor, retry, (*identifiers, *due, *recovered_bindings), retry_at,
+                ):
+                    identifiers = []
+                    recovered_bindings.clear()
+                    if retry:
+                        next_cursor.clear()
+                    else:
+                        # 单条也无法写入账本，保留原候选并继续扫后面的义务。
+                        read_warnings.append("CURATOR_CANDIDATE_RESEED_CURSOR_TOO_LARGE")
         cursor = next_cursor or {key: value for key, value in current.items() if key not in {"retry", "scan_active"}}
         if not next_cursor and cursor:
             cursor["active"] = bool(scan_active)
         if len(fresh) > free:
             cursor["active"] = True
-        params = inspect.signature(self._promote_eligible).parameters
         if "retry_out" not in params:
             result = self._promote_eligible(list(dict.fromkeys((*identifiers, *due))))
             if cursor:
                 self.state_store.advance_candidate_scan(context.lease_id, cursor)
             return result
 
-        ids = list(dict.fromkeys((*identifiers, *due)))
-        retry_at = (started + timedelta(seconds=candidate_scan_cadence(config.interval_seconds))).isoformat()
+        ids = list(dict.fromkeys((*identifiers, *due, *recovered_bindings)))
         binding_ids = {cid for cid in due if retry[cid]["binding_only"]}
+        binding_ids.update(recovered_bindings)
         retry_out = {}
         if ids:
             # 在正式提交前登记精确 ID，进程中断后可重读终态并只补写尚欠的绑定。
             reserved = {**retry, **{cid: {"retry_at": retry_at, "binding_only": cid in binding_ids} for cid in ids}}
-            previous = {**current, "active": bool(scan_active or reserved),
-                        "scan_active": bool(not current or scan_active), "retry": reserved}
+            previous = {**current, "active": bool(scan_active or reserved), "retry": reserved}
+            if not reseeding:
+                previous["scan_active"] = bool(not current or scan_active)
             self.state_store.advance_candidate_scan(context.lease_id, previous)
         result = self._promote_eligible(
-            ids, effective_config=config, retry_out=retry_out, due_ids=due, binding_ids=binding_ids,
+            ids, effective_config=config, retry_out=retry_out, due_ids=[*due, *recovered_bindings], binding_ids=binding_ids,
         )
         for cid in ids:
             retry.pop(cid, None)
         retry.update({cid: {"retry_at": retry_at, "binding_only": binding_only}
                       for cid, binding_only in retry_out.items()})
-        if retry:
-            cursor.update(scan_active=bool(cursor.get("active")), active=True, retry=retry)
-        if cursor or current:
+        if cursor or current or reseeding:
+            scan_active = bool(cursor.get("active"))
+            cursor.update(active=bool(retry or scan_active or (reseeding and not next_cursor)), retry=retry)
+            if not reseeding or (next_cursor and not scan_active):
+                cursor["scan_active"] = scan_active
             self.state_store.advance_candidate_scan(context.lease_id, cursor)
         return result
 
