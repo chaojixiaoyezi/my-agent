@@ -10,7 +10,6 @@ import heapq
 import json
 import logging
 import os
-import socket
 import sqlite3
 import stat
 import sys
@@ -29,6 +28,7 @@ from types import SimpleNamespace
 from typing import TypeVar
 from weakref import WeakValueDictionary
 
+from ....common import host_identity
 from ....common.heartbeat import process_start_time, start_time_relation, windows_process_alive
 from ....common.json_io import (
     locked_json_path,
@@ -2045,6 +2045,47 @@ def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LO
     return True
 
 
+class _ReservationHostDomain:
+    def __init__(self, startup_hostname: str) -> None:
+        try:
+            self._namespace = (os.readlink("/proc/self/ns/pid") or None) if sys.platform == "linux" else ""
+        except OSError:
+            self._namespace = None
+        self.startup_domain = self.digest(startup_hostname)
+        self._stable: str | None = None
+        self._lock = threading.Lock()
+
+    def digest(self, source: str) -> str:
+        if not source or self._namespace is None:
+            return ""
+        return hashlib.sha256(os.fsencode(f"{source}\0{self._namespace}")).hexdigest()
+
+    def primary(self) -> str:
+        # 首次观察只取一次，避免自由线程并发起步时各自选中不同来源。
+        with self._lock:
+            if self._stable is None:
+                try:
+                    source = host_identity.stable_host_source(
+                        read_macos_uuid=partial(host_identity.macos_platform_uuid, _OWNER_CAPACITY_LOCK_WAIT_SECONDS),
+                    )
+                except UnicodeError:
+                    source = ""
+                self._stable = self.digest(source) or self.startup_domain or self.digest(host_identity.current_hostname())
+            return self._stable
+
+
+_reservation_host = _ReservationHostDomain(host_identity.process_start_hostname)
+
+
+def _reservation_creator_domain() -> str:
+    return _reservation_host.primary()
+
+
+@lru_cache(maxsize=1)
+def _reservation_creator_identity(pid):
+    return _reservation_creator_domain(), process_start_time(pid)
+
+
 def _reset_capacity_after_fork():
     global _CAPACITY_INDEX_LOCK, _CAPACITY_INDEXES
     global _MIGRATION_LOCK, _MIGRATION_PENDING, _MIGRATION_ACTIVE, _MIGRATION_FOLLOWUP, _MIGRATION_THREAD
@@ -2052,6 +2093,10 @@ def _reset_capacity_after_fork():
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
     global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS, _INTENT_PRUNE_EPOCHS
     global _ACTIVE_SNAPSHOTS_LOCK, _ACTIVE_CAPACITY_SNAPSHOTS
+    global _reservation_host
+    # 子进程可能进入新的 PID namespace，也不能继承父线程正在初始化的锁。
+    _reservation_host = _ReservationHostDomain(host_identity.process_start_hostname)
+    _reservation_creator_identity.cache_clear()
     _CAPACITY_INDEX_LOCK = threading.Lock()
     _CAPACITY_INDEXES = OrderedDict()
     _MIGRATION_LOCK = threading.Condition()
@@ -2193,24 +2238,13 @@ def _claim_expired_reservation_page(directory, ledger, now):
     return page
 
 
-def _reservation_creator_domain():
-    try:
-        hostname = socket.gethostname()
-        namespace = os.readlink("/proc/self/ns/pid") if sys.platform == "linux" else ""
-    except OSError:
-        return ""
-    return hashlib.sha256(os.fsencode(f"{hostname}\0{namespace}")).hexdigest() if hostname else ""
-
-
-@lru_cache(maxsize=1)
-def _reservation_creator_identity(pid):
-    return _reservation_creator_domain(), process_start_time(pid)
-
-
 def _reservation_creator_gone(row):
     pid = row.get("pid")
     domain = row.get("creator_domain")
-    if type(pid) is not int or pid <= 0 or not domain or domain != _reservation_creator_domain():
+    if type(pid) is not int or pid <= 0 or not isinstance(domain, str) or not domain:
+        return False
+    if (domain != _reservation_creator_domain() and domain != _reservation_host.startup_domain
+            and domain != _reservation_host.digest(host_identity.current_hostname())):
         return False
     if os.name == "nt":
         return windows_process_alive(pid) is False
