@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
 from typing import TYPE_CHECKING
+from urllib.error import HTTPError
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
@@ -54,6 +55,12 @@ _INGRESS_STATES = frozenset(
     {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"}
 )
 _NON_DISPATCHABLE_STATES = frozenset({INGRESS_PENDING_AUTH, "completed"})
+
+
+def _structured_error_code(value: object) -> str:
+    """只接受可放入回执和单行日志的机器码。"""
+    code = value.strip() if isinstance(value, str) else ""
+    return code if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", code) else ""
 
 
 # LLM: The digest covers the authenticated route and original provider body before media creates
@@ -1143,11 +1150,15 @@ class GatewayAdapterDeliveryWorker:
             try:
                 replacement = self._next_record(claimed)
             except Exception as exc:
+                status = exc.code if isinstance(exc, HTTPError) else getattr(exc, "http_status", None)
+                code = _structured_error_code(getattr(exc, "error_code", None))
                 _LOGGER.warning(
-                    "gateway ingress stage failed ingress_id=%s state=%s error_type=%s",
+                    "gateway ingress stage failed ingress_id=%s state=%s error_type=%s http_status=%s error_code=%s",
                     claimed.ingress_id,
                     claimed.state,
                     type(exc).__name__,
+                    status if isinstance(status, int) else "-",
+                    code or "-",
                 )
                 self.store.defer_claimed(
                     claimed,
