@@ -20,7 +20,7 @@ from ..concurrency.interrupt import (
     close_continuation_interrupt,
     continuation_interrupt_scope,
 )
-from ..concurrency.work_item_pool import ParkedFutureGroup
+from ..concurrency.work_item_pool import ParkedFutureGroup, WorkItemHandle
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import gateway_worker_busy
 from .io import (
@@ -215,6 +215,7 @@ class _RequestContinuation:
     enqueued: str = ""
     signalled: bool = False
     submit_failures: int = 0
+    submit_error: BaseException | None = None
     submit_retry_at: float = 0.0
     create_steps: object = None
     park_generation: int = 0
@@ -448,29 +449,37 @@ class GatewayRequestContinuations:
         self._drained: Future = Future()
         self._draining = False
 
-    def submit(self, claim: GatewayClaim, create_steps, *, owner_key="") -> Future:
+    def submit(self, claim: GatewayClaim, create_steps, *, owner_key="", on_done=None) -> Future:
         continuation = _RequestContinuation(claim, None, owner_key, create_steps=create_steps)
         with self._gate:
             original = self._active.get(continuation.key)
-            if original is not None:
-                return original.result
-            if self._draining:
-                raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
-            continuation.result.set_running_or_notify_cancel()
-            self._active[continuation.key] = continuation
-            if self._eligible or not self._has_body_slot() or not self._owner_eligible(owner_key):
-                self._enqueue(continuation, "body")
+            if original is None:
+                if self._draining:
+                    raise RuntimeError("Gateway 关闭中，未提交新的请求执行片")
                 self._schedule_observer()
-                return continuation.result
-            self._reserve(continuation, "body")
+                continuation.result.set_running_or_notify_cancel()
+                if self._eligible or not self._has_body_slot() or not self._owner_eligible(owner_key):
+                    if on_done is not None:
+                        continuation.result.add_done_callback(on_done)
+                    self._active[continuation.key] = continuation
+                    self._enqueue(continuation, "body")
+                    self._gate.notify()
+                    return continuation.result
+                self._active[continuation.key] = continuation
+                self._reserve(continuation, "body")
+        if original is not None:
+            # 已完成的 Future 会在当前线程立即运行回调，必须先退出调度锁。
+            if on_done is not None:
+                original.result.add_done_callback(on_done)
+            return original.result
         try:
-            self._launch(continuation, "body")
+            self._launch(continuation, "body", on_done=on_done)
         except BaseException as error:
             self._finish(continuation, error=error)
             raise
         return continuation.result
 
-    def _launch(self, continuation, lane) -> None:
+    def _launch(self, continuation, lane, *, on_done=None) -> None:
         dispatch_decided = Event()
         accepted = False
 
@@ -483,9 +492,11 @@ class GatewayRequestContinuations:
             self._ready_executor if lane == "probe" else self._executor)
         try:
             executor.submit(start_if_accepted)
+            if on_done is not None:
+                continuation.result.add_done_callback(on_done)
             accepted = True
         finally:
-            # 扩容可能在排队后报错。没有成功提交回执就不进入业务片。
+            # 取得成功回执并绑定收尾后，才允许工位进入业务片。
             dispatch_decided.set()
 
     def drain(self, *, cancel_active: bool = True) -> Future:
@@ -496,7 +507,7 @@ class GatewayRequestContinuations:
             continuations = tuple(self._active.values()) if cancel_active else ()
             for continuation in continuations:
                 continuation.shutdown_requested = True
-            self._schedule_observer()
+            self._gate.notify()
         for continuation in continuations:
             continuation.interrupt.cancel()
             self._signal(continuation, continuation.notified_generation)
@@ -521,44 +532,67 @@ class GatewayRequestContinuations:
         except BaseException as close_error:
             if error is None:
                 error = close_error
-        with self._gate:
-            del self._active[continuation.key]
-            self._release(continuation)
-            self._release_publication(continuation)
-            self._clear_timer(continuation)
-            drained = self._draining and not self._active
-            self._schedule_observer()
-        if error is None:
-            continuation.result.set_result(value)
-        else:
-            continuation.result.set_exception(error)
-        if drained:
-            self._finish_drain()
+        continuation.submit_error = None
+        try:
+            # 停机需等 Future 的准入归还回调完成。回调和生成器关闭均不持调度锁。
+            if error is None:
+                continuation.result.set_result(value)
+            else:
+                continuation.result.set_exception(error)
+        finally:
+            with self._gate:
+                del self._active[continuation.key]
+                self._release(continuation)
+                self._release_publication(continuation)
+                self._clear_timer(continuation)
+                drained = self._draining and not self._active
+                self._gate.notify()
+            if drained:
+                self._finish_drain()
 
     def _submit(self, continuation, lane) -> None:
+        with self._gate:
+            drain_error = continuation.submit_error if self._draining else None
+        if drain_error is not None and self._physical_work_exited(continuation):
+            self._finish(continuation, error=drain_error)
+            return
         try:
             self._launch(continuation, lane)
         except BaseException as error:
             self._defer_failed_slice(continuation, error)
 
+    @staticmethod
+    def _physical_work_exited(continuation) -> bool:
+        parked = continuation.parked
+        if parked is None:
+            return True
+        if not isinstance(parked, ParkedFutureGroup) and not parked.started:
+            worker = parked.worker
+            if isinstance(worker, WorkItemHandle):
+                # 结算会触发唤醒回调。调用方持有运行车道，且已退出调度锁。
+                worker.cancel_if_not_started()
+        return parked.exited()
+
     def _defer_failed_slice(self, continuation, error) -> None:
         with self._gate:
-            self._release(continuation)
             continuation.submit_failures += 1
-            self._clear_timer(continuation)
-            exhausted = continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
-            if exhausted:
-                self._release_publication(continuation)
-            else:
-                deadline = time.monotonic() + _READ_RETRY_SECONDS * continuation.submit_failures
-                continuation.submit_retry_at = deadline
-                self._arm_timer(continuation, deadline)
-            self._schedule_observer()
-        if exhausted:
-            # 保留可能仍持有物理调用的生成器，由原停机与进程退出证据接管。
-            continuation.interrupt.cancel()
-            _logger.error("gateway model continuation could not advance: request=%s error=%s",
+            continuation.submit_error = error
+            failures = continuation.submit_failures
+            may_finish = self._draining or failures >= _RESUME_SUBMIT_RETRY_COUNT
+        if failures == _RESUME_SUBMIT_RETRY_COUNT:
+            _logger.error("gateway continuation submission repeatedly failed: request=%s error=%s",
                           continuation.claim.request_id, type(error).__name__)
+        if may_finish and self._physical_work_exited(continuation):
+            # 收口期间继续持有运行车道，避免唤醒与计时器重复领取原生成器。
+            self._finish(continuation, error=error)
+            return
+        with self._gate:
+            self._release(continuation)
+            self._clear_timer(continuation)
+            deadline = time.monotonic() + _READ_RETRY_SECONDS * min(failures, _RESUME_SUBMIT_RETRY_COUNT)
+            continuation.submit_retry_at = deadline
+            self._arm_timer(continuation, deadline)
+            self._gate.notify()
 
     def _advance(self, continuation, lane) -> None:
         generation = continuation.park_generation
@@ -596,6 +630,7 @@ class GatewayRequestContinuations:
         with self._gate:
             self._release(continuation, hold_publication=published and not continuation.interrupt.cancelled)
             continuation.submit_failures = 0
+            continuation.submit_error = None
             continuation.submit_retry_at = 0.0
             self._clear_timer(continuation)
             deadline = continuation.retry_at or (parked.deadline if continuation.outcome is None else None)
@@ -610,7 +645,7 @@ class GatewayRequestContinuations:
                 handoff = self._ready.take()
                 if handoff is not None:
                     self._reserve(handoff, "probe")
-            self._schedule_observer()
+            self._gate.notify()
         if handoff is not None:
             self._submit(handoff, "probe")
 
@@ -656,12 +691,11 @@ class GatewayRequestContinuations:
 
     def _schedule_observer(self) -> None:
         if self._observer is None:
-            if not self._ready and not self._publication and not self._eligible and not self._deadlines:
-                return
-            self._observer = Thread(target=contextvars.Context().run, args=(self._observe,),
-                                    name="gw-ready-consumer", daemon=True)
-            self._observer.start()
-        self._gate.notify()
+            observer = Thread(target=contextvars.Context().run, args=(self._observe,),
+                              name="gw-ready-consumer", daemon=True)
+            # 启动失败由提交方收口。成功启动后，观察者才接管后续重试。
+            observer.start()
+            self._observer = observer
 
     def _has_body_slot(self) -> bool:
         return self._max_running is None or self._body_running < self._max_running
@@ -713,7 +747,6 @@ class GatewayRequestContinuations:
                 and not continuation.prepared and not continuation.interrupt.cancelled):
             lane = "publish"
         if (continuation.running or continuation.enqueued == lane
-                or continuation.submit_failures >= _RESUME_SUBMIT_RETRY_COUNT
                 or time.monotonic() < continuation.submit_retry_at):
             return
         owner = continuation.owner_key
@@ -792,7 +825,7 @@ class GatewayRequestContinuations:
     def _observe(self) -> None:
         while True:
             with self._gate:
-                if not self._active:
+                if self._draining and not self._active:
                     self._observer = None
                     return
                 delay = self._timer_delay()
