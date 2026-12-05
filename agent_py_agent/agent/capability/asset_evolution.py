@@ -114,7 +114,7 @@ def route_evolution_lesson(home, request, target, *, asset_id=None, lesson_sink=
         refs.extend('data_source:' + item['system'] for item in record.get('data_sources', []) if item.get('system'))
     failed = next(row for row in reversed(target['facts']) if row.get('schema_version') == 'asset_execution.v1' and row.get('ok') is False)
     success = target['execution']
-    text = f"脚本 {identifier} 的 {failed.get('error_code') or 'EXECUTION_FAILED'} 已经变更后同字节执行核对；重用前复核输入合同与依赖回放。"
+    text = f"脚本 {identifier} 的 {failed.get('error_code') or 'WORKFLOW_FAILED（缺失错误码）'} 已经变更后同字节执行核对；重用前复核输入合同与依赖回放。"
     evidence = {'call_id': success['call_id'], 'asset_refs': refs[:8], 'evolution_sequence': 'fail_fix_success',
                 'failure_sha256': failed['sha256'], 'success_sha256': target['final_sha256'],
                 'source_ref': 'data/asset_evolution/requests/' + request['run_id'] + '.json'}

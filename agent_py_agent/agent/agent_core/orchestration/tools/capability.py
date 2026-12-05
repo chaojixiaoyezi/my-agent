@@ -277,7 +277,7 @@ class ResolveCapabilityRequestsTool(BaseTool):
             committed.append({**record, "status": "CLOSED", "resolution_kind": "staging_redirect"})
         return committed
 
-    # 函数用途: 裁决一条请求；异常转结构化 error（带 TOOL_ERROR 码）记入 errors 并返回 None。
+    # 函数用途: 裁决一条请求；异常转结构化 error（保留 runtime_error_report 错误码或 TOOL_RUNTIME_ERROR）记入 errors 并返回 None。
     def _judge_one(self, ctx: _ResolveContext, request: Any, errors: list[dict[str, object]]) -> dict[str, object] | None:
         try:
             if ctx.decision == "grant":
@@ -285,7 +285,8 @@ class ResolveCapabilityRequestsTool(BaseTool):
             return _deny_one(request, ctx.reason)
         except Exception as exc:
             report = runtime_error_report(exc, context="resolve_capability_requests")
-            errors.append({"request_id": getattr(request, "id", ""), "error_code": "TOOL_ERROR", **report})
+            code = str(report.get("error_code") or "").strip() or "TOOL_RUNTIME_ERROR"
+            errors.append({"request_id": getattr(request, "id", ""), "error_code": code, **report})
             return None
 
     # LLM: 只运输原scoped_grant_params的命令/网络/预算/约束与申请快照；已核工具/目录和父权限来源覆盖在同一原grant，不新建账本。
@@ -848,7 +849,7 @@ def _resolution_outcome(payload: dict[str, object]) -> ToolHandlerOutcome:
         return ToolHandlerOutcome("resolve_capability_requests", True, output)
     # 真实错误优先；只有结构性重定向时取第一条重定向的登记拒绝码（申请已结清，但本次未授权）。
     failures = payload.get("errors") or payload.get("redirected") or []
-    error_code = str((failures[0] if failures else {}).get("error_code") or "TOOL_ERROR")
+    error_code = str((failures[0] if failures else {}).get("error_code") or "TOOL_RUNTIME_ERROR")
     return ToolHandlerOutcome(
         "resolve_capability_requests",
         False,

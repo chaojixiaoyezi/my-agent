@@ -62,6 +62,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 
 try:
@@ -356,10 +357,13 @@ class FindFilesTool(FileSystemTool):
         except ValueError as exc:
             return path_resolution_error_outcome("find_files", exc)
         except OSError as exc:
-            return ToolHandlerOutcome(
-                "find_files", False,
-                f"目录扫描未完成（{type(exc).__name__}）。未写入文件，请核对路径或缩小目录后重新查找。",
-                error_code="TOOL_EXECUTION_FAILED",
+            return os_error_outcome(
+                "find_files",
+                exc,
+                action_label="目录扫描",
+                effect_outcome="not_started",
+                stage="scan",
+                is_mutating=False,
             )
 
     def _find_ordered_directory(

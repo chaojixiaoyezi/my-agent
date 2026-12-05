@@ -38,6 +38,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 from .write_boundary import BUILTIN_FILE_WRITE_POLICIES, EDIT_FILE_NAME
 
@@ -183,12 +184,13 @@ class EditFileTool(FileSystemTool):
                 effect_outcome="not_started",
             )
         except OSError as exc:
-            return ToolHandlerOutcome(
+            return os_error_outcome(
                 "edit_file",
-                False,
-                f"读取失败: {exc}",
-                error_code="TOOL_EXECUTION_FAILED",
+                exc,
+                action_label="读取原文件",
                 effect_outcome="not_started",
+                stage="pre_read",
+                is_mutating=False,
             )
         approval_error = _persona_approval_write_error(target, self.protected_persona_root)
         if approval_error:
@@ -212,12 +214,13 @@ class EditFileTool(FileSystemTool):
         try:
             updated_bytes = encode_like_original(updated, original)
         except UnicodeError as exc:
-            return ToolHandlerOutcome(
+            return os_error_outcome(
                 "edit_file",
-                False,
-                f"写入失败: {exc}",
-                error_code="TOOL_EXECUTION_FAILED",
+                exc,
+                action_label="编码转换",
                 effect_outcome="not_started",
+                stage="encode",
+                is_mutating=False,
             )
         write_started = False
         try:
@@ -233,8 +236,15 @@ class EditFileTool(FileSystemTool):
             return outcome
         except OSError as exc:
             # 与 write_file 同口径：只有原子写在写出任何字节前失败（带未开始标记）才按未开始结算；否则保持原未知结局。
-            return ToolHandlerOutcome("edit_file", False, f"写入失败: {exc}", error_code="TOOL_EXECUTION_FAILED",
-                                      effect_outcome="not_started" if write_not_started(exc) else "")
+            not_started = write_not_started(exc)
+            return os_error_outcome(
+                "edit_file",
+                exc,
+                action_label="写入文件",
+                effect_outcome="not_started" if not_started else "",
+                stage="write",
+                is_mutating=not not_started,
+            )
         note = "" if strategy == "exact" else f"（{strategy} 容错匹配）"
         # EXEC-31: 编辑成功只回显"替换 N 处"，
         # 模型手里文件状态越改越旧 → 每次 edit 前 read_file 读回最新状态

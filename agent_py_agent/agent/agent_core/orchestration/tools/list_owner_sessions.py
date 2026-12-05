@@ -21,7 +21,7 @@ from ....conversation.session_messaging import (
     SessionMessagingRequest,
     decide_session_messaging,
 )
-from ....runtime_errors import runtime_error_report
+from ....runtime_errors import compact_error_message, runtime_error_report
 from ....tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -83,12 +83,22 @@ class ListOwnerSessionsTool(BaseTool):
             return _failure("无法确定当前会话的 owner 身份；没有列出任何会话。", SESSION_IDENTITY_UNAVAILABLE)
         threads = getattr(getattr(self.agent, "conversation_store", None), "threads", None)
         if threads is None:
-            return _failure("当前运行环境没有会话存储，不能列出会话。", "TOOL_EXECUTION_FAILED")
+            return _failure(
+                "当前运行环境没有会话存储，不能列出会话。",
+                "TOOL_UNAVAILABLE",
+                next_action="请确认会话运行时与 conversation_store 已就绪后再查。",
+            )
         try:
             items, load_errors = threads.list_report(limit=0)
         except Exception as exc:  # noqa: BLE001 - 统一转成结构化失败
-            return _failure("读取会话清单失败。", "TOOL_EXECUTION_FAILED",
-                            runtime_error_report(exc, context="list_owner_sessions"))
+            detail = compact_error_message(exc)
+            report = runtime_error_report(exc, context="list_owner_sessions")
+            return _failure(
+                f"读取会话清单失败（{type(exc).__name__}{f': {detail}' if detail else ''}）。",
+                "TOOL_RUNTIME_ERROR",
+                report,
+                next_action="请检查会话存储读取状态后重新查询。",
+            )
         from ....capability.runtime_config_reload import capability_config_for_agent
 
         config = capability_config_for_agent(self.agent) or CapabilityConfig()
@@ -179,12 +189,33 @@ def _thread_channel(thread: object) -> str:
 
 # LLM: 所有失败带稳定 error_code，effect_outcome=not_started（只读工具没有副作用）。
 # 函数用途: 统一生成机器可读失败结果。
-def _failure(message: str, error_code: str, details: dict | None = None) -> ToolHandlerOutcome:
+def _failure(
+    message: str,
+    error_code: str,
+    details: dict | None = None,
+    *,
+    next_action: str = "",
+) -> ToolHandlerOutcome:
     payload: dict[str, object] = {"error": message, "error_code": error_code}
+    envelope: dict[str, object] = {}
     if details:
         payload["details"] = details
-    return ToolHandlerOutcome(LIST_OWNER_SESSIONS_TOOL, False, json.dumps(payload, ensure_ascii=False),
-                              error_code=error_code, effect_outcome="not_started")
+        err_details = {
+            k: details[k]
+            for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+            if k in details
+        }
+        if err_details:
+            envelope["error_details"] = err_details
+    return ToolHandlerOutcome(
+        LIST_OWNER_SESSIONS_TOOL,
+        False,
+        json.dumps(payload, ensure_ascii=False),
+        error_code=error_code,
+        effect_outcome="not_started",
+        next_action=next_action,
+        result_envelope=envelope,
+    )
 
 
 # LLM: 参数只有可选 limit；描述里写清“不含正文、自己的会话不是目标”，避免模型误发。

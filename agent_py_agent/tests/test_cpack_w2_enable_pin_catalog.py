@@ -169,7 +169,7 @@ def test_component_catalog_error_after_stop_and_unconfirmed_stop_stays_unknown(t
         assert result["error_code"] == code and result["details"]["reason"] == "pack_catalog_invalid"
     else:
         # 管理请求的 UNKNOWN 投影不导出错误细节；在实际 handler 观察，不能编造外层字段。
-        assert outcomes[-1].error_code == "TOOL_EXECUTION_FAILED"
+        assert outcomes[-1].error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
         assert outcomes[-1].effect_outcome == "unknown"
         assert outcomes[-1].result_envelope["plugin_enable"]["reason"] == "candidate_cleanup_unconfirmed"
     assert _roundtrip(service.installations)[0].activation.phase == "preparing"
@@ -191,7 +191,7 @@ def test_component_non_catalog_protocol_and_timeout_errors_preserve_endpoint_fai
     service, _ = _service(tmp_path)
     result, _, _ = _confirmed(service)
     assert result["state"] == "failed", result
-    assert result["error_code"] == "TOOL_EXECUTION_FAILED"
+    assert result["error_code"] == "TOOL_RUNTIME_ERROR"
     assert result["details"]["reason"] == "plugin_endpoint_failed"
     assert _roundtrip(service.installations)[0].activation.phase == "preparing"
     assert observed == {"starts": 1, "lists": int(phase == "list_tools"), "stops": 1}

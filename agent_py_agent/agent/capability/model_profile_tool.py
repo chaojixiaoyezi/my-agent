@@ -376,7 +376,23 @@ class ManageModelsTool(BaseTool):
             return _err(str(exc), "MODEL_PROFILE_INVALID", effect_outcome="not_started")
         except (OSError, ValueError) as exc:
             # 不回显异常正文：底层错误可能带上请求地址或配置片段。
-            return _err(f"模型配置读写失败: {type(exc).__name__}", "TOOL_EXECUTION_FAILED")
+            is_read = request.action == "list"
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "execution"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            code = "TOOL_PERSISTENCE_FAILED" if (isinstance(exc, OSError) and not is_read) else "TOOL_RUNTIME_ERROR"
+            next_action = (
+                "请先检查模型配置存储权限后重新查询 list。"
+                if is_read
+                else "请先调用 action=list 核对模型目录当前状态，再决定是否重新提交（勿盲目重复写操作）。"
+            )
+            return _err(
+                f"模型配置读写失败: {type(exc).__name__}",
+                code,
+                effect_outcome="not_started" if is_read else "",
+                error_details=details,
+                next_action=next_action,
+            )
         if request.action == "list":
             result = {**result, **_semantic_memory_block(self.agent)}
         return _outcome(request, result)
@@ -530,7 +546,14 @@ def _outcome(request: _ModelToolRequest, result: dict) -> ToolHandlerOutcome:
 
 # LLM: 只有调用方证明未落盘时才标 not_started；其余失败保留未知副作用，交给 ToolOperationCoordinator 对账。
 # 函数用途: 返回统一格式的工具错误，文案不带参数值。
-def _err(msg: str, code: str, *, effect_outcome: str = "") -> ToolHandlerOutcome:
+def _err(
+    msg: str,
+    code: str,
+    *,
+    effect_outcome: str = "",
+    error_details: dict[str, object] | None = None,
+    next_action: str = "",
+) -> ToolHandlerOutcome:
     return ToolHandlerOutcome(
         TOOL_NAME,
         False,
@@ -538,6 +561,8 @@ def _err(msg: str, code: str, *, effect_outcome: str = "") -> ToolHandlerOutcome
         error_code=code,
         effect_outcome=effect_outcome,
         failure_stage="validation" if effect_outcome == "not_started" else "",
+        next_action=next_action,
+        result_envelope={"error_details": dict(error_details)} if error_details else {},
     )
 
 

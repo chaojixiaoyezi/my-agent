@@ -47,10 +47,17 @@ class PluginDisableTool(BaseTool):
         try:
             result = deactivate_plugin(self.owner, self.repository, entry, self.operation_id).report
         except PluginInstallationError as exc:
-            return self._failure(exc.reason, "TOOL_EXECUTION_FAILED",
-                                 "unknown" if exc.commit_state == "unknown" else "failed", exc.commit_state)
-        except Exception:  # noqa: BLE001 写入后意外异常不能猜未撤销或重放
-            return self._failure("deactivation_unconfirmed", "TOOL_EXECUTION_FAILED", "unknown", "unknown")
+            effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+            code = "TOOL_OPERATION_OUTCOME_UNKNOWN" if effect == "unknown" else "TOOL_RUNTIME_ERROR"
+            return self._failure(
+                exc.reason, code, effect, exc.commit_state,
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "disable"},
+            )
+        except Exception as exc:  # noqa: BLE001 写入后意外异常不能猜未撤销或重放
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "reported_cause": "deactivation_unconfirmed", "stage": "disable"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure("deactivation_unconfirmed", "TOOL_OPERATION_OUTCOME_UNKNOWN", "unknown", "unknown", error_details=details)
         confirmed = result["cleanup_confirmed"]
         message = ("插件已停用并释放，可以再次启用。" if result["released"]
                    else "插件已停用，原准备执行器退出尚未确认；请稍后再次停用以完成释放。")
@@ -63,8 +70,33 @@ class PluginDisableTool(BaseTool):
 
     # LLM: 不回显目录、配置或底层异常正文；确定提交、未提交与未知各自保持，不从文案反推状态。
     # 函数用途: 为原请求查询生成不泄露私有内容的失败回执。
-    def _failure(self, reason: str, error_code: str, effect: str,
-                 commit_state: str = "not_committed") -> ToolHandlerOutcome:
-        return ToolHandlerOutcome(PLUGIN_DISABLE_TOOL, False, "插件停用尚未得到完整确认，请查询原请求。",
-                                  error_code=error_code, effect_outcome=effect,
-                                  result_envelope={"plugin_disable": {"reason": reason, "commit_state": commit_state}})
+    def _failure(
+        self,
+        reason: str,
+        error_code: str,
+        effect: str,
+        commit_state: str = "not_committed",
+        *,
+        error_details: dict[str, object] | None = None,
+    ) -> ToolHandlerOutcome:
+        if effect == "not_started":
+            message = f"插件停用前置校验未通过（{reason}），未更改当前启用状态。"
+            next_action = "请刷新目录并核对插件标识与修订版本后重新停用。"
+        elif effect == "unknown":
+            message = f"插件停用尚未得到完整确认（{reason}），请先查询原请求状态。"
+            next_action = "请先查看原停用请求与运行时释放状态，再决定后续操作。"
+        else:
+            message = f"插件停用失败（{reason}），请查询原请求。"
+            next_action = "请检查失败阶段后重新触发停用或排查插件资源清理。"
+        envelope: dict[str, object] = {"plugin_disable": {"reason": reason, "commit_state": commit_state}}
+        if error_details:
+            envelope["error_details"] = dict(error_details)
+        return ToolHandlerOutcome(
+            PLUGIN_DISABLE_TOOL,
+            False,
+            message,
+            error_code=error_code,
+            effect_outcome=effect,
+            next_action=next_action,
+            result_envelope=envelope,
+        )

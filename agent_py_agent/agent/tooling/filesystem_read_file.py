@@ -38,7 +38,7 @@ from .host_output_redaction import (
     redact_host_tool_outcome,
     redact_source_window,
 )
-from .models import ToolHandlerOutcome, output_policy_for_outcome
+from .models import ToolHandlerOutcome, os_error_outcome, output_policy_for_outcome
 
 
 class TextReadSnapshot(Protocol):
@@ -219,7 +219,14 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
             return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", str(checkpoint["line"] - 1)))
         return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", retryable=True)
     except OSError as exc:
-        return ToolHandlerOutcome("read_file", False, f"读取文件失败: {exc}", error_code="TOOL_EXECUTION_FAILED")
+        return os_error_outcome(
+            "read_file",
+            exc,
+            action_label="读取文件",
+            effect_outcome="not_started",
+            stage="read",
+            is_mutating=False,
+        )
     if redirected_from:
         outcome.result_envelope["path_resolution"] = {
             "authority": "owner_agent_projection",
@@ -263,7 +270,14 @@ def _ordinary_file_result(request: ReadFileRequest) -> ToolHandlerOutcome:
                 return _cursor_source_changed(
                     "read_file", _CursorSourceChanged("source_unavailable", _checkpoint_last_line(checkpoint)),
                 )
-        return ToolHandlerOutcome("read_file", False, f"读取文件失败: {exc}", error_code="TOOL_EXECUTION_FAILED")
+        return os_error_outcome(
+            "read_file",
+            exc,
+            action_label="读取文件",
+            effect_outcome="not_started",
+            stage="read_stream",
+            is_mutating=False,
+        )
 
 
 def _checkpoint_last_line(checkpoint: dict[str, Any]) -> str:
@@ -435,7 +449,14 @@ def _char_window_file_result(request: CharWindowFileRequest) -> ToolHandlerOutco
     except ValueError as exc:
         return ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS")
     except OSError as exc:
-        return ToolHandlerOutcome("read_file", False, f"读取文件失败: {exc}", error_code="TOOL_EXECUTION_FAILED")
+        return os_error_outcome(
+            "read_file",
+            exc,
+            action_label="读取文件",
+            effect_outcome="not_started",
+            stage="read_window",
+            is_mutating=False,
+        )
     return _char_window_view_result(CharWindowView(
         offset=offset,
         window=window,
@@ -454,7 +475,9 @@ def _non_text_file_result() -> ToolHandlerOutcome:
         "请按真实格式选择读取能力；如果是图片，可通过 tool_search 查找当前实际可用的图片或视觉工具，不能假定已配置。"
         "转换成另一种图片格式不会让它变成文本。若视觉能力不可用，请如实说明未做目视核验，"
         "使用已有文件或结构检查结果继续，不要反复确认同一文件是否存在。",
-        error_code="TOOL_EXECUTION_FAILED",
+        error_code="BINARY_CONTENT",
+        effect_outcome="not_started",
+        next_action="该文件不是有效文本，read_file 无法解码；请改用 tool_search 查找适合该文件格式的专用读取或视觉工具。",
     )
 
 

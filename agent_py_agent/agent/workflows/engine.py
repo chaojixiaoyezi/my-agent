@@ -1467,8 +1467,10 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             self._perform(record, spec, outputs, definition, run, record_summary=False,
                           allow_side_effects=allow_side_effects)
         except Exception as exc:
+            from ..runtime_errors import compact_error_message
+
             record.status, record.error_code = 'failed', getattr(exc, 'error_code', 'STEP_EXECUTION_ERROR')
-            record.error_message = '调试步骤执行失败'
+            record.error_message = f'调试步骤执行失败（{type(exc).__name__}）: {compact_error_message(exc)}'
         status = ('skipped' if record.status == 'skipped' else 'succeeded'
                   if record.status in ('succeeded', 'escalated_recovered', 'paused_for_resume') else 'failed')
         error_detail = None
@@ -1608,12 +1610,18 @@ class WorkflowEngine(_WorkflowRunLifecycle):
     # LLM: 只修复原run发表；终态/CAS拒绝时回读一次，已终结则不发布未保存暂停的通知和摘要。
     # 函数用途: 统一收口执行异常和取消，保留成功前缀并尽力保存可恢复暂停。
     def _pause_failed_run(self, state, definition, error, *, interrupted=False):
+        from ..runtime_errors import compact_error_message
+
         current = state['record']
         steps = tuple(replace(step, status='paused_for_resume', needs_repair=True, ended_at=time.time())
                       if step.status == 'running' else step for step in current.steps)
+        cause_code = str(getattr(error, 'error_code', '') or '').strip()
         breakpoint = {'error_code': 'WORKFLOW_PAUSED' if interrupted else 'WORKFLOW_EXECUTION_FAILED',
-                      'error_message': str(error), 'phase': state['phase'],
+                      'error_message': compact_error_message(error), 'error_type': type(error).__name__,
+                      'phase': state['phase'],
                       'can_resume': not any(step.escalation_result.get('cleanup_pending') for step in steps)}
+        if cause_code and cause_code != breakpoint['error_code']:
+            breakpoint['reported_error_code'] = cause_code
         current = replace_run_record(current, dict(steps=steps, status='paused_for_resume', needs_repair=True,
             ended_at=time.time(), completed_steps=sum(step.status in SUCCESS for step in steps), breakpoint=breakpoint))
         execution_receipt(current, phase=state['phase'],

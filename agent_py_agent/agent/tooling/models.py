@@ -4,6 +4,7 @@ from __future__ import annotations
 
 """Defines stable tool metadata, retrieval hits, and base execution contracts."""
 
+import errno
 import hashlib
 import re
 from collections.abc import Callable, Mapping
@@ -1755,3 +1756,145 @@ def _chinese_subtokens(token: str) -> list[str]:
         for size in range(2, min(4, len(token)) + 1)
         for idx in range(0, len(token) - size + 1)
     ]
+
+
+def _bounded_redacted_exc_summary(exc: BaseException, *, limit: int = 400) -> str:
+    raw = str(exc or "").strip()
+    exc_name = exc.__class__.__name__
+    if not raw:
+        text = exc_name
+    elif exc_name not in raw and isinstance(exc, OSError):
+        text = f"{exc_name}: {raw}"
+    else:
+        text = raw
+    if isinstance(exc, OSError) and exc.errno is not None and f"errno={exc.errno}" not in text and f"[Errno {exc.errno}]" not in text:
+        text = f"{text} (errno={exc.errno})"
+    safe = redact_sensitive_text(text)
+    if len(safe) <= limit:
+        return safe
+    return safe[:limit] + "\n... 已截断"
+
+
+def classify_tool_os_error(
+    exc: BaseException,
+    *,
+    is_mutating: bool = False,
+    effect_outcome: str = "",
+) -> tuple[str, str, str, str]:
+    """统一分类工具 OSError/TimeoutError/UnicodeError，返回 (error_code, reported_cause, category_label, default_next_action)。"""
+    if isinstance(exc, TimeoutError):
+        if is_mutating and effect_outcome != "not_started":
+            return (
+                "TOOL_RUNTIME_ERROR",
+                "TOOL_TIMEOUT",
+                "变更阶段超时",
+                "变更阶段发生超时，副作用尚未确认；请先只读核实目标状态后再决定后续步骤，切勿原样重发。",
+            )
+        return (
+            "TOOL_TIMEOUT",
+            "TOOL_TIMEOUT",
+            "操作超时",
+            "请缩小读取或处理范围，或调整超时配置后再重新发起。",
+        )
+    if isinstance(exc, PermissionError) or (isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)):
+        return (
+            "TOOL_PERMISSION_DENIED",
+            "TOOL_PERMISSION_DENIED",
+            "权限不足",
+            "请核对目标路径、文件权限与当前宿主授权范围，不要原样重复同一请求。",
+        )
+    if isinstance(exc, FileNotFoundError) or (isinstance(exc, OSError) and exc.errno == errno.ENOENT):
+        return (
+            "RESOURCE_NOT_FOUND",
+            "RESOURCE_NOT_FOUND",
+            "目标路径或文件不存在",
+            "请核对目标路径拼写，或先用列举/搜索工具确认文件与目录是否存在。",
+        )
+    if isinstance(exc, IsADirectoryError) or (isinstance(exc, OSError) and exc.errno == errno.EISDIR):
+        return (
+            "TOOL_INVALID_ARGUMENTS",
+            "PATH_IS_DIRECTORY",
+            "目标是目录而非文件",
+            "目标路径是目录而非文件；请先用列举工具查看目录内容，再传入具体文件路径。",
+        )
+    if isinstance(exc, NotADirectoryError) or (isinstance(exc, OSError) and exc.errno == errno.ENOTDIR):
+        return (
+            "TOOL_INVALID_ARGUMENTS",
+            "PATH_INVALID",
+            "路径前缀不是目录",
+            "路径中的某段父级并非目录；请检查并修正目标路径后再操作。",
+        )
+    if isinstance(exc, UnicodeError):
+        code = "TOOL_INVALID_ARGUMENTS" if effect_outcome == "not_started" else "TOOL_RUNTIME_ERROR"
+        return (
+            code,
+            "UNICODE_ERROR",
+            "文本编码解析失败",
+            "目标内容编码不符合当前预期；请检查文件编码或改用适合当前格式的读取方式。",
+        )
+    if isinstance(exc, OSError):
+        if is_mutating and effect_outcome != "not_started":
+            return (
+                "TOOL_PERSISTENCE_FAILED",
+                "OS_IO_ERROR",
+                "系统持久化 I/O 失败",
+                "写入阶段发生系统 I/O 异常，副作用尚未确认；请先读取目标对象或操作回执核实实际状态，切勿盲目重放。",
+            )
+        return (
+            "TOOL_RUNTIME_ERROR",
+            "OS_IO_ERROR",
+            "系统 I/O 失败",
+            "请检查目标路径、磁盘空间、句柄状态或系统权限后再继续。",
+        )
+    return (
+        "TOOL_RUNTIME_ERROR",
+        type(exc).__name__,
+        "运行时异常",
+        "请核对具体异常类型与执行阶段后再调整参数或方案。",
+    )
+
+
+def os_error_outcome(
+    tool_name: str,
+    exc: BaseException,
+    *,
+    action_label: str = "操作",
+    effect_outcome: str = "not_started",
+    stage: str = "execution",
+    next_action: str = "",
+    is_mutating: bool = False,
+    extra_envelope: dict[str, Any] | None = None,
+    output_text: str = "",
+    error_code_override: str = "",
+) -> ToolHandlerOutcome:
+    """将工具层 OSError/TimeoutError/UnicodeError 统一转为非盲目重试的结构化失败回执。"""
+    error_code, reported_cause, category_label, default_next = classify_tool_os_error(
+        exc,
+        is_mutating=is_mutating,
+        effect_outcome=effect_outcome,
+    )
+    if error_code_override:
+        error_code = error_code_override
+    summary = _bounded_redacted_exc_summary(exc)
+    error_details: dict[str, Any] = {
+        "exception_type": exc.__class__.__name__,
+        "summary": summary,
+        "stage": str(stage or "execution").strip() or "execution",
+        "reported_cause": reported_cause,
+    }
+    if isinstance(exc, OSError) and exc.errno is not None:
+        error_details["errno"] = exc.errno
+    envelope = dict(extra_envelope or {})
+    envelope["error_details"] = error_details
+    resolved_next = next_action or default_next
+    body = output_text or f"{action_label}失败（{category_label}）：{summary}"
+    return ToolHandlerOutcome(
+        tool_name,
+        False,
+        body,
+        error_code=error_code,
+        reported_error_code=reported_cause if reported_cause != error_code else "",
+        effect_outcome=effect_outcome,
+        result_envelope=envelope,
+        next_action=resolved_next,
+    )

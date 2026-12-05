@@ -194,7 +194,7 @@ def test_metadata_status_redacts_exception(tmp_path, monkeypatch):
         raise RuntimeError("PRIVATE_CONTENT")
     monkeypatch.setattr(gateway_status, "gateway_runtime_snapshot", fail)
     result = GatewayStatusTool(agent).execute({"metadata_only": True})
-    assert not result.ok and result.error_code == "TOOL_EXECUTION_FAILED"
+    assert not result.ok and result.error_code == "TOOL_RUNTIME_ERROR"
     assert "PRIVATE_CONTENT" not in result.output
 
 

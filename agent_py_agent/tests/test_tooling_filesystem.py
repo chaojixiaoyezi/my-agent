@@ -22,7 +22,7 @@ def test_non_text_read_explains_capability_without_converting_file(tmp_path, win
     target.write_bytes(image_bytes)
     result = ReadFileTool(tmp_path, max_chars=2000).execute({"path": "binary.asset", **window})
     assert not result.ok
-    assert result.error_code == "TOOL_EXECUTION_FAILED"
+    assert result.error_code == "BINARY_CONTENT"
     assert "read_file 只能读取文本" in result.output
     assert "tool_search" in result.output
     assert "若视觉能力不可用" in result.output

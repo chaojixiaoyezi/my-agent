@@ -67,7 +67,7 @@ def run_emfile_fail_closed_test() -> dict:
         try:
             r_res = read_tool.execute({"path": "valid.txt"})
             assert r_res.ok is False, "ReadFileTool 在 EMFILE 时必须拒绝"
-            assert r_res.error_code == "TOOL_EXECUTION_FAILED"
+            assert r_res.error_code == "TOOL_RUNTIME_ERROR"
         finally:
             Path.open = real_path_open
 
@@ -80,7 +80,7 @@ def run_emfile_fail_closed_test() -> dict:
         try:
             w_res = write_tool.execute({"path": "new_target.txt", "content": "data"})
             assert w_res.ok is False, "WriteFileTool 在 EMFILE 时必须安全拒绝"
-            assert w_res.error_code == "TOOL_EXECUTION_FAILED"
+            assert w_res.error_code == "TOOL_RUNTIME_ERROR"
         finally:
             os.open = real_os_open
 

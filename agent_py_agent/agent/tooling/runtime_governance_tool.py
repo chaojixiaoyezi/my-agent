@@ -534,8 +534,28 @@ class RuntimeGovernanceTool(BaseTool):
         except ValueError as exc:
             return _reply({'error': str(exc)}, 'TOOL_INVALID_ARGUMENTS')
         except (OSError, RuntimeError) as exc:
-            return _reply({'error': '治理动作未完成', 'error_type': type(exc).__name__}, 'TOOL_EXECUTION_FAILED',
-                          effect='not_started' if action == 'status' else 'unknown')
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            is_read = action == 'status'
+            effect = 'not_started' if is_read else 'unknown'
+            err_code = 'TOOL_PERSISTENCE_FAILED' if (not is_read and isinstance(exc, OSError)) else 'TOOL_RUNTIME_ERROR'
+            advice = (
+                '请先用 runtime_governance(action="status") 核对当前服务与锁状态，再决定下一步治理动作。'
+                if effect == 'unknown'
+                else '请核对宿主工作区目录及权限状态后再查询。'
+            )
+            details = structured_exception_summary(exc, stage='execute')
+            return _reply(
+                {
+                    'error': f'治理动作未完成（{type(exc).__name__}）: {compact_error_message(exc)}',
+                    'error_type': type(exc).__name__,
+                    **({'errno': exc.errno} if isinstance(exc, OSError) and exc.errno is not None else {}),
+                    'next_action': advice,
+                    'error_details': details,
+                },
+                err_code,
+                effect=effect,
+            )
 
     # LLM: PID/state/heartbeat任何记录中的角色PID都排除；控制时损坏记录拒绝，不把未读到角色当作孤儿。
     # 函数用途: 构造当前受保护的进程编号集合。

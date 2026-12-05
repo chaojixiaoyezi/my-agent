@@ -458,9 +458,14 @@ class ToolResult:
         retryable = bool(self.retryable)
         recommended = str(self.recommended_action or "").strip()
         recovery = str(self.recovery_hint or "").strip()
+        metadata = clone_json_value(self.metadata) if isinstance(self.metadata, dict) else {}
         if status != "succeeded":
+            original_code = code
             contract = error_contract(code or "UNKNOWN_ERROR")
             code = contract.code
+            if original_code and original_code != "UNKNOWN_ERROR" and code == "UNKNOWN_ERROR":
+                if not str(metadata.get("reported_error_code") or "").strip():
+                    metadata["reported_error_code"] = original_code
             category = contract.category
             retryable = (
                 False
@@ -506,7 +511,7 @@ class ToolResult:
         _set_result_refs(self, tuple(self.refs))
         _set_result_output_trust(self, trust)
         _set_result_output_redaction(self, redaction)
-        _set_result_metadata(self, clone_json_value(self.metadata))
+        _set_result_metadata(self, metadata)
 
     @property
     def ok(self) -> bool:
@@ -707,6 +712,12 @@ class ToolResult:
                 f"retryable={'true' if self.retryable else 'false'}; "
                 f"hint={project(self.recovery_hint)}]"
             )
+        error_details_line = format_tool_error_details_line(
+            self.metadata.get("error_details") if isinstance(self.metadata, dict) else None,
+            project_text=project,
+        )
+        if self.status != "succeeded" and error_details_line:
+            parts.append(error_details_line)
         if self.refs:
             parts.append(
                 "[tool-result-refs] "
@@ -778,6 +789,38 @@ _set_result_refs = slot_setter(ToolResult, "refs")
 _set_result_output_trust = slot_setter(ToolResult, "output_trust")
 _set_result_output_redaction = slot_setter(ToolResult, "output_redaction")
 _set_result_metadata = slot_setter(ToolResult, "metadata")
+
+
+def format_tool_error_details_line(
+    raw_details: object,
+    *,
+    project_text: Callable[[str], str] | None = None,
+) -> str:
+    """将 error_details 中的有界脱敏诊断字段渲染为单行 [tool-error-details]。"""
+    if not isinstance(raw_details, dict) or not raw_details:
+        return ""
+    from ..common.log_redaction import redact_sensitive_text
+
+    projected: dict[str, Any] = {}
+    for key in ("exception_type", "errno", "stage", "summary", "reported_cause"):
+        if key not in raw_details:
+            continue
+        value = raw_details.get(key)
+        if key == "errno":
+            if type(value) is int:
+                projected[key] = value
+            continue
+        if isinstance(value, str):
+            text = redact_sensitive_text(value.strip())
+            if text:
+                limit = 500 if key == "summary" else 240
+                projected[key] = text[:limit]
+    if not projected:
+        return ""
+    encoded = hot_json.dumps(projected, ensure_ascii=False)
+    if project_text is not None:
+        encoded = project_text(encoded)
+    return f"[tool-error-details] {encoded}"
 
 
 def canonical_tool_call_from_persisted_payload(

@@ -16,7 +16,11 @@ from ...tooling.output_projection import (
     project_tool_output_body,
     redact_tool_output_text,
 )
-from ...tooling.runtime_contracts import ToolContentBlock, ToolResult
+from ...tooling.runtime_contracts import (
+    ToolContentBlock,
+    ToolResult,
+    format_tool_error_details_line,
+)
 from ...tooling.runtime_facts import render_tool_runtime_facts
 from .action_summary import actionable_tool_result_summary
 from .live_summary import (
@@ -101,19 +105,25 @@ def _externalized_result_summary(
 ) -> str:
     stored_summary = str(archive_record.get("model_summary") or "").strip()
     if stored_summary:
-        return stored_summary
+        return _compose_externalized_summary(result, stored_summary)
     if result.tool_name in DOMAIN_TOOLS:
         domain_summary = orchestration_live_summary(result, archive_record)
         if domain_summary:
-            return "\n".join((result.render_status_header(), _project_output_body(result, domain_summary),
-                              compact_archive_pointer(archive_record), result.render_execution_facts()))
+            parts = [
+                result.render_status_header(),
+                _project_output_body(result, domain_summary),
+                *_externalized_error_trailers(result),
+                compact_archive_pointer(archive_record),
+                result.render_execution_facts(),
+            ]
+            return "\n".join(part for part in parts if part)
     if _output_trust(result) != "external_data":
         orchestration_summary = orchestration_live_summary(result, archive_record)
         if orchestration_summary:
-            return orchestration_summary
+            return _compose_externalized_summary(result, orchestration_summary, include_header=False)
         action_summary = actionable_tool_result_summary(result, archive_record)
         if action_summary:
-            return action_summary
+            return _compose_externalized_summary(result, action_summary, include_header=False)
     artifact_ref = str(archive_record.get("artifact_ref") or archive_record.get("output_path") or "")
     call_id = str(archive_record.get("id") or "")
     scoped_call_id = str(archive_record.get("scoped_call_id") or "")
@@ -135,9 +145,55 @@ def _externalized_result_summary(
     checkpoint = str(archive_record.get("fail_safe_checkpoint_path") or "")
     if checkpoint:
         lines.append(f"- fail_safe_checkpoint: {checkpoint}")
+    lines.extend(_externalized_error_trailers(result))
     # Execution facts are host-owned metadata; never merge them into the projected tool output body.
     lines.append(result.render_execution_facts())
-    return "\n".join(lines)
+    return "\n".join(line for line in lines if line)
+
+
+def _externalized_error_trailers(result: ToolResult, *, existing: str = "") -> list[str]:
+    if result.status == "succeeded" and result.ok:
+        return []
+    trailers: list[str] = []
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    raw_next = meta.get("next_action")
+    if isinstance(raw_next, str) and raw_next.strip() and "[tool-next-action]" not in existing:
+        from ...common.log_redaction import redact_sensitive_text
+
+        bounded_next = redact_sensitive_text(raw_next.strip()[:2048])
+        if bounded_next:
+            trailers.append(
+                "[tool-next-action] "
+                + hot_json.dumps({"next_action": bounded_next}, ensure_ascii=False)
+            )
+    if result.recovery_hint and "[tool-recovery;" not in existing:
+        trailers.append(
+            "[tool-recovery; "
+            f"retryable={'true' if result.retryable else 'false'}; "
+            f"hint={result.recovery_hint}]"
+        )
+    if "[tool-error-details]" not in existing:
+        details_line = format_tool_error_details_line(meta.get("error_details"))
+        if details_line:
+            trailers.append(details_line)
+    return trailers
+
+
+def _compose_externalized_summary(
+    result: ToolResult,
+    summary_body: str,
+    *,
+    include_header: bool = True,
+) -> str:
+    parts: list[str] = []
+    header = result.render_status_header()
+    if include_header and not summary_body.startswith(header):
+        parts.append(header)
+    parts.append(summary_body)
+    parts.extend(_externalized_error_trailers(result, existing=summary_body))
+    if "[tool-execution;" not in summary_body:
+        parts.append(result.render_execution_facts())
+    return "\n".join(part for part in parts if part)
 
 
 def _live_prompt_output(result: ToolResult) -> str | None:

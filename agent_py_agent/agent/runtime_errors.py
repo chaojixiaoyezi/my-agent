@@ -490,10 +490,42 @@ def environment_cause_fields(exc: BaseException) -> dict[str, str | int]:
 
 
 def compact_error_message(exc: BaseException, *, max_chars: int = _MAX_ERROR_TEXT_CHARS) -> str:
-    text = str(exc or "").strip() or exc.__class__.__name__
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars] + "\n... 已截断"
+    """将异常浓缩为有界、脱敏的可读摘要，保留类型与 errno（若有）。"""
+    raw = str(exc or "").strip()
+    exc_name = exc.__class__.__name__
+    if not raw:
+        text = exc_name
+    elif exc_name not in raw and (isinstance(exc, OSError) or not isinstance(exc, (ValueError, RuntimeError))):
+        text = f"{exc_name}: {raw}"
+    else:
+        text = raw
+    if isinstance(exc, OSError) and exc.errno is not None and f"errno={exc.errno}" not in text and f"[Errno {exc.errno}]" not in text:
+        text = f"{text} (errno={exc.errno})"
+    redacted = redact_diagnostic_text(text)
+    if len(redacted) <= max_chars:
+        return redacted
+    return redacted[:max_chars] + "\n... 已截断"
+
+
+def structured_exception_summary(
+    exc: BaseException,
+    *,
+    stage: str = "",
+    max_chars: int = _MAX_ERROR_TEXT_CHARS,
+) -> dict[str, Any]:
+    """抽取有界、脱敏的结构化异常摘要字典，供错误信封与日志统一复用。"""
+    details: dict[str, Any] = {
+        "exception_type": exc.__class__.__name__,
+        "summary": compact_error_message(exc, max_chars=max_chars),
+    }
+    if stage:
+        details["stage"] = str(stage).strip()
+    if isinstance(exc, OSError) and exc.errno is not None:
+        details["errno"] = exc.errno
+    cause = str(getattr(exc, "error_code", "") or getattr(exc, "code", "") or "").strip()
+    if cause and is_structured_error_code(cause):
+        details["reported_cause"] = cause
+    return details
 
 
 def _report(

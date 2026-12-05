@@ -17,6 +17,7 @@ from ..memory_store.recall import (
     runtime_recall_predicate,
 )
 from ..memory_store.scope_contract import canonical_scope_key, scope_key_aliases
+from ..runtime_errors import compact_error_message
 from ..tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -26,6 +27,7 @@ from ..tooling.models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 
 if TYPE_CHECKING:
@@ -135,8 +137,31 @@ class MemorySearchTool(BaseTool):
             return _error(f"{exc} 本次未读取记忆。请在原聊天核对绑定后重新发起检索。", exc.error_code)
         try:
             records, retrieval = search(query, _bounded_limit(params.get("limit")), predicate)
-        except (OSError, ValueError, RuntimeError) as exc:
-            return _error(f"记忆检索失败: {type(exc).__name__}", "TOOL_EXECUTION_FAILED")
+        except OSError as exc:
+            return os_error_outcome(
+                "memory_search",
+                exc,
+                action_label="检索长期记忆",
+                effect_outcome="not_started",
+                is_mutating=False,
+                stage="execution",
+            )
+        except (ValueError, RuntimeError) as exc:
+            detail = compact_error_message(exc)
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "execution"}
+            if detail:
+                details["summary"] = detail
+            msg = (
+                f"记忆检索失败（{type(exc).__name__}）: {detail}"
+                if detail
+                else f"记忆检索失败: {type(exc).__name__}"
+            )
+            return _error(
+                msg,
+                "TOOL_RUNTIME_ERROR",
+                error_details=details,
+                next_action="请核对检索条件与记忆库状态后重新查询，勿原样重复失败调用。",
+            )
         entries = [_entry_payload(record) for record in records]
         payload = {
             "ok": True,
@@ -197,13 +222,21 @@ def _entry_payload(record: object) -> dict[str, object]:
 
 # LLM: 失败都发生在检索前或检索本身（只读），因此标 not_started，让模型可修正后重试。
 # 函数用途: 统一构造 memory_search 的失败返回（带明确 error_code，未产生副作用）。
-def _error(message: str, code: str) -> ToolHandlerOutcome:
+def _error(
+    message: str,
+    code: str,
+    *,
+    error_details: dict[str, object] | None = None,
+    next_action: str = "",
+) -> ToolHandlerOutcome:
     return ToolHandlerOutcome(
         "memory_search",
         False,
         json.dumps({"error": message}, ensure_ascii=False),
         error_code=code,
         effect_outcome="not_started",
+        next_action=next_action,
+        result_envelope={"error_details": dict(error_details)} if error_details else {},
     )
 
 

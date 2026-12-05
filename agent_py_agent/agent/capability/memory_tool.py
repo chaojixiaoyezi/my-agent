@@ -32,6 +32,7 @@ from ..memory_store.promotion import (
 from ..memory_store.promotion_remove_recovery import CommittedRemoval
 from ..memory_store.security import redact_memory_quote, scan_memory_content
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from ..runtime_errors import compact_error_message
 from ..tooling.models import (
     BaseTool,
     EffectResolverPolicy,
@@ -461,8 +462,27 @@ def _remember_correction(agent, memory, params, scope) -> ToolHandlerOutcome:
         return _memory_error("owner 运行库正在恢复，尚未提交纠正回执。", "RUNTIME_DB_RECOVERY_DEFERRED",
                              hint="恢复后可使用原参数重试。", not_started=True)
     except (sqlite3.Error, OSError) as exc:
-        return _memory_error(f"无法确认纠正回执的提交结果（{type(exc).__name__}）。", "TOOL_EXECUTION_FAILED",
-                             hint="检查 owner 运行库后按原参数重试，宿主会按原记录去重。")
+        detail = compact_error_message(exc)
+        details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "persistence"}
+        if isinstance(exc, OSError) and exc.errno is not None:
+            details["errno"] = exc.errno
+        sqlite_code = getattr(exc, "sqlite_errorcode", None)
+        if isinstance(sqlite_code, int):
+            details["sqlite_errorcode"] = sqlite_code
+        if detail:
+            details["summary"] = detail
+        msg = (
+            f"无法确认纠正回执的提交结果（{type(exc).__name__}: {detail}）。"
+            if detail
+            else f"无法确认纠正回执的提交结果（{type(exc).__name__}）。"
+        )
+        return _memory_error(
+            msg,
+            "TOOL_PERSISTENCE_FAILED",
+            hint="请先检查 owner 运行库并核对回执状态，再按原参数提交，宿主会按原记录去重。",
+            error_details=details,
+            next_action="先核对 owner 运行库中的现有回执，再按原参数提交，勿更改参数重复提交。",
+        )
 
     if registration is None:
         return _memory_error(f"展示版本 {version} 已过时，条目当前版本为 {record.version}。",
@@ -1225,7 +1245,13 @@ def _memory_record_payload(record: object) -> dict[str, object]:
 # LLM: Tool errors carry stable codes; no caller should parse the Chinese message for control flow.
 # 函数用途: 构造 remember 的统一结构化失败结果。
 def _memory_error(
-    message: str, code: str, *, hint: str = "", not_started: bool = False
+    message: str,
+    code: str,
+    *,
+    hint: str = "",
+    not_started: bool = False,
+    error_details: dict[str, object] | None = None,
+    next_action: str = "",
 ) -> ToolHandlerOutcome:
     payload = {"error": message}
     if hint:
@@ -1238,6 +1264,8 @@ def _memory_error(
         # not_started=已证明未触发副作用：coordinator 据此归 FAILED 而非 UNKNOWN，
         # 让模型对确定性失败可以修正重试；只有候选写入失败（可能部分写入）不标。
         effect_outcome="not_started" if not_started else "",
+        next_action=next_action or hint,
+        result_envelope={"error_details": dict(error_details)} if error_details else {},
     )
 
 

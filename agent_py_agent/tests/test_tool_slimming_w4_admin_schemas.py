@@ -220,7 +220,7 @@ def test_pre_effect_config_rejection_has_proof(tmp_path: Path, monkeypatch: pyte
     )
     direct = ControlledExecTool().execute({"command": "pwd", "apply": True})
     assert direct.ok is False
-    assert direct.error_code == "TOOL_EXECUTION_FAILED"
+    assert direct.error_code == "TOOL_UNAVAILABLE"
     assert direct.effect_outcome == "not_started"
     assert direct.failure_stage == "runtime_gate"
     assert "write_boundary" in direct.output

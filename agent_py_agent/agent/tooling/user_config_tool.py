@@ -514,8 +514,16 @@ def _decision_model_operation(agent: object | None, operation: str, params: dict
     report = {**report, "scope_resolution": {"source": source, "effective": {"thread_id": thread_id, "scope": scope}}}
     output = json.dumps(report, ensure_ascii=False, sort_keys=True)
     if report.get("ok") is not True:
-        return ToolHandlerOutcome("user_config", False, output, result_envelope={"decision_report": report},
-            error_code="TOOL_EXECUTION_FAILED", reported_error_code="DECISION_PROBE_FAILED", effect_outcome="unknown")
+        advice = "请使用 user_config(action='decision_catalog') 核对决策模型档案配置与服务可用性后重新测试。"
+        return ToolHandlerOutcome(
+            "user_config",
+            False,
+            output,
+            result_envelope={"decision_report": report},
+            error_code="DECISION_PROBE_FAILED",
+            effect_outcome="unknown",
+            next_action=advice,
+        )
     return ToolHandlerOutcome("user_config", True, output, result_envelope={"decision_report": report})
 
 

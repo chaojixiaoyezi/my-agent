@@ -153,7 +153,7 @@ def test_cancel_error_code_maps_scope_denial_to_invalid_arguments():
     """裁决码要有准确分类码，不能兜底成 UNKNOWN_ERROR 让模型以为放弃就行。"""
     assert cancel_tool._cancel_error_code({"reason": UNMATCHED_RUN_SCOPE_CODE}) == "TOOL_INVALID_ARGUMENTS"
     assert cancel_tool._cancel_error_code({"error": "invalid_status_filter"}) == "TOOL_INVALID_ARGUMENTS"
-    assert cancel_tool._cancel_error_code({"error": {"category": "runtime"}}) == "TOOL_EXECUTION_FAILED"
+    assert cancel_tool._cancel_error_code({"error": {"category": "runtime"}}) == "TOOL_RUNTIME_ERROR"
 
 
 def test_tool_progress_entry_point_returns_the_denial_not_a_silent_write(tmp_path):

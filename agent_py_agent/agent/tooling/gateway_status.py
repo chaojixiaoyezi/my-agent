@@ -138,10 +138,34 @@ class GatewayStatusTool(BaseTool):
             return ToolHandlerOutcome("gateway_status", False, json.dumps(details, ensure_ascii=False), error_code="TOOL_INVALID_ARGUMENTS")
         try:
             snapshot = self._snapshot(params, metadata_only=metadata_only)
-        except Exception:  # noqa: BLE001 - 元数据诊断不能从错误出口回显私有路径
+        except Exception as exc:  # noqa: BLE001 - 元数据诊断不能从错误出口回显私有路径
             if not metadata_only:
                 raise
-            return ToolHandlerOutcome("gateway_status", False, '{"error_code":"TOOL_EXECUTION_FAILED"}', error_code="TOOL_EXECUTION_FAILED")
+            next_action = "请稍后重试 gateway_status；若持续失败，请检查 Gateway 运行状态与本地日志权限。"
+            err_details: dict[str, Any] = {
+                "exception_type": type(exc).__name__,
+                "stage": "read_status",
+                "reported_cause": "GATEWAY_STATUS_READ_FAILED",
+            }
+            if isinstance(exc, OSError) and exc.errno is not None:
+                err_details["errno"] = exc.errno
+            payload = {
+                "ok": False,
+                "error": f"只读状态读取异常（{type(exc).__name__}）",
+                "error_code": "TOOL_RUNTIME_ERROR",
+                "effect_outcome": "not_started",
+                "metadata_only": True,
+                "next_action": next_action,
+            }
+            return ToolHandlerOutcome(
+                "gateway_status",
+                False,
+                json.dumps(payload, ensure_ascii=False),
+                error_code="TOOL_RUNTIME_ERROR",
+                effect_outcome="not_started",
+                result_envelope={"error_details": err_details},
+                next_action=next_action,
+            )
         return ToolHandlerOutcome(self.model_spec.name, True, json.dumps(snapshot, ensure_ascii=False))
 
     # LLM: 只读规范Gateway及当前thread；仅显式且非metadata请求透传tail选项，旧默认kwargs与模型选择保持。

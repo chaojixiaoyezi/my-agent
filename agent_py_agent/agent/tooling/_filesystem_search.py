@@ -80,6 +80,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 
 _SEARCH_TEXT_USE_CASES = [
@@ -408,9 +409,9 @@ class SearchTextTool(FileSystemTool):
                 retry_tool="search_text",
             decide_access=self.check_path_access,
             ))
-        if not resume:
-            return self._search_target(target, request)
         try:
+            if not resume:
+                return self._search_target(target, request)
             cursor = _bind_discovery_cursor(
                 self, target, cursor, kind="search", offset=request.offset,
                 query=(request.query, request.literal, request.ignore_case, request.file_glob,
@@ -421,10 +422,13 @@ class SearchTextTool(FileSystemTool):
         except _CursorSourceChanged as exc:
             return _cursor_source_changed("search_text", exc)
         except OSError as exc:
-            return ToolHandlerOutcome(
-                "search_text", False,
-                f"搜索未完成（{type(exc).__name__}）。未写入文件，请核对路径或缩小范围后重试。",
-                error_code="TOOL_EXECUTION_FAILED",
+            return os_error_outcome(
+                "search_text",
+                exc,
+                action_label="文本搜索",
+                effect_outcome="not_started",
+                stage="scan",
+                is_mutating=False,
             )
 
     # LLM: ContextVar在finally恢复，不能让并行调用共享预算或来源状态。
@@ -526,11 +530,23 @@ class SearchTextTool(FileSystemTool):
             cursor.scan_after = walk.processed_entry() or cursor.scan_after
         if state.limited or has_more:
             if cursor == initial:
+                next_action = "搜索未取得可前进结果，请缩小搜索目录、补充 file_glob 过滤，或改用更具体的关键词后再检索。"
                 return ToolHandlerOutcome(
                     "search_text", False,
                     f"搜索在记录下一位置前停止（{state.limit_reason}）。未写入文件，请缩小范围或核对源文件。",
-                    error_code="TOOL_EXECUTION_FAILED",
-                    result_envelope={"after_entry": initial.after_entry, "reason": state.limit_reason},
+                    error_code="TOOL_RUNTIME_ERROR",
+                    reported_error_code="SEARCH_SCAN_LIMIT",
+                    effect_outcome="not_started",
+                    result_envelope={
+                        "after_entry": initial.after_entry,
+                        "reason": state.limit_reason,
+                        "error_details": {
+                            "stage": "scan_limit",
+                            "reported_cause": "SEARCH_SCAN_LIMIT",
+                            "summary": str(state.limit_reason or "scan_limit"),
+                        },
+                    },
+                    next_action=next_action,
                 )
             cursor.phase = "known_matches" if known_match else "discovery"
             next_cursor = _encode_discovery_cursor(cursor)

@@ -166,7 +166,7 @@ def test_real_probe_failure_keeps_false_tool_status_and_original_safe_report(tmp
         outcome = UserConfigTool(host).execute({"action": "decision_probe", "profile_id": key, "timeout_seconds": 5})
     finally:
         restore_current_subagent_context(host, previous)
-    assert not outcome.ok and outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert not outcome.ok and outcome.error_code == "DECISION_PROBE_FAILED"
     assert outcome.reported_error_code == "DECISION_PROBE_FAILED"
     report = json.loads(outcome.output)
     assert report["ok"] is False and report["error_type"] == "DecisionProbeAnswerInvalid", report

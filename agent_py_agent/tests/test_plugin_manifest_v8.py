@@ -402,7 +402,7 @@ def test_v8_disabled_rejects_code_from_previous_subscriptions(monkeypatch):
     outcome = tool.execute({"plugin": "sample-any", "catalog_revision": "fixed-revision",
                             "confirm": confirmation_code(old_details)})
     assert outcome.ok is False
-    assert outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert outcome.error_code == "PLUGIN_DISABLED"
     assert outcome.effect_outcome == "not_started"
     details = outcome.result_envelope[enable.PLUGIN_ENABLE_TOOL]
     assert details == {"reason": "plugin_events_disabled", "commit_state": "not_committed"}
@@ -436,7 +436,7 @@ def test_v8_disabled_before_confirmation_keeps_real_installation_unchanged(tmp_p
     # events_enabled 默认 False（总开关关）→ v8 启用在索取确认码之前就被拒，真实安装一字节不动。
     tool = enable.PluginEnableTool(owner, object(), binding, entry, "fixed", policy=enable.PluginEnablePolicy(process_sandbox=sandbox))
     outcome = tool.execute({"plugin": entry.manifest.plugin_id, "catalog_revision": "fixed", "confirm": code})
-    assert outcome.ok is False and outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert outcome.ok is False and outcome.error_code == "PLUGIN_DISABLED"
     assert outcome.effect_outcome == "not_started"
     assert outcome.result_envelope[enable.PLUGIN_ENABLE_TOOL] == {
         "reason": "plugin_events_disabled", "commit_state": "not_committed",
@@ -464,7 +464,7 @@ def test_v8_enable_requires_local_main_owner(tmp_path, monkeypatch):
     tool = enable.PluginEnableTool(owner, object(), binding, entry, "fixed",
                                    policy=enable.PluginEnablePolicy(events_enabled=True, events_owner_allowed=False))
     outcome = tool.execute({"plugin": entry.manifest.plugin_id, "catalog_revision": "fixed", "confirm": ""})
-    assert outcome.ok is False and outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert outcome.ok is False and outcome.error_code == "PLUGIN_PERMISSION_DENIED"
     assert outcome.result_envelope[enable.PLUGIN_ENABLE_TOOL]["reason"] == "plugin_events_owner_not_allowed"
 
 
@@ -507,7 +507,7 @@ def test_v8_enable_fails_closed_when_hidden_root_cannot_be_derived(tmp_path, mon
 
     outcome = tool.execute({"plugin": entry.manifest.plugin_id, "catalog_revision": "fixed", "confirm": ""})
 
-    assert outcome.ok is False and outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert outcome.ok is False and outcome.error_code == "TOOL_RUNTIME_ERROR"
     assert outcome.effect_outcome == "not_started"
     assert outcome.result_envelope[enable.PLUGIN_ENABLE_TOOL] == {
         "reason": "sandbox_unavailable", "commit_state": "not_committed",

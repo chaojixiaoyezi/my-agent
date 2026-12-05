@@ -55,7 +55,7 @@ def test_proxy_projects_safe_rpc_diagnostic_without_changing_transport_effect(ef
     proxy = build_proxy_tool(client, "fixture", MCPToolInfo("inspect", "fixture", {}))
     outcome = proxy.execute({})
     body = json.loads(outcome.output)
-    assert outcome.error_code == "TOOL_EXECUTION_FAILED"
+    assert outcome.error_code == "TOOL_RUNTIME_ERROR"
     assert outcome.effect_outcome == effect
     assert client.calls == 1
     assert body.get("mcp_error", {}).get("data", {}).get("reason") == "missing"

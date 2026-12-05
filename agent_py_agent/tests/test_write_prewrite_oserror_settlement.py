@@ -66,7 +66,7 @@ def test_parent_mkdir_denied_without_residue_settles_not_started(tmp_path, monke
     result, statuses = _invoke(tmp_path, "write_file", WriteFileTool(tmp_path),
                                {"path": "typo-home/project/notes.md", "content": "hello"})
     assert not result.ok
-    assert result.error_code == "TOOL_EXECUTION_FAILED"
+    assert result.error_code == "TOOL_PERMISSION_DENIED"
     assert result.effect_outcome == "not_started"
     assert "Permission denied" in repr(result.content_blocks)
     assert not (tmp_path / "typo-home").exists()
@@ -90,7 +90,7 @@ def test_temp_open_denied_settles_not_started(tmp_path, monkeypatch):
     target.write_text("old", encoding="utf-8")
     _deny_temp_open(monkeypatch)
     result, statuses = _invoke(tmp_path, "write_file", WriteFileTool(tmp_path), {"path": "notes.md", "content": "new"})
-    assert not result.ok and result.error_code == "TOOL_EXECUTION_FAILED"
+    assert not result.ok and result.error_code == "TOOL_PERMISSION_DENIED"
     assert result.effect_outcome == "not_started"
     assert target.read_text(encoding="utf-8") == "old"
     assert statuses == ["failed"]

@@ -509,7 +509,8 @@ class PluginProxyTool(MCPProxyTool):
                 self.model_spec.name,
                 False,
                 '{"error": "浏览器文档检查未返回完整的 origin/target_id/document_id/generation，未读取凭据。"}',
-                error_code="TOOL_EXECUTION_FAILED",
+                error_code="TOOL_RUNTIME_ERROR",
+                reported_error_code="DOCUMENT_UNVERIFIED",
                 effect_outcome="not_started",
                 next_action="请先用 open 打开目标 http(s) 登录页并确认加载完成后再执行 fill。",
             )
@@ -2090,7 +2091,7 @@ def _normalize_credential_fill_remote_error(outcome: ToolHandlerOutcome, *, phas
     elif remote_code in {"URL_NOT_ALLOWED", "ORIGIN_MISMATCH", "CROSS_ORIGIN_FORM_ACTION"}:
         error_code = "TOOL_PERMISSION_DENIED"
     elif remote_code in {"NO_PAGE", "DOCUMENT_UNVERIFIED", "DOCUMENT_CHANGED"}:
-        error_code = "TOOL_EXECUTION_FAILED"
+        error_code = "TOOL_RUNTIME_ERROR"
     envelope = dict(outcome.result_envelope)
     envelope["error_details"] = {
         "stage": f"credential_fill_{phase}",

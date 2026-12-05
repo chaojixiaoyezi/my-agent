@@ -577,8 +577,18 @@ class ScriptsTool(BaseTool):
             data = _with_launch_id(params, _dispatch(self, params, context=context))
             ok = params['action'] != 'run' or data.get('ok') is True
             next_act = ''
-            err_code = 'TOOL_EXECUTION_FAILED' if not ok else ''
+            err_code = ''
             rep_code = ''
+            if not ok:
+                raw_data_code = str(data.get('error_code') or '').strip()
+                from ..contracts.error_taxonomy import error_contract
+
+                if raw_data_code and error_contract(raw_data_code).code == raw_data_code:
+                    err_code = raw_data_code
+                else:
+                    err_code = 'COMMAND_FAILED' if data.get('exit_code') not in (None, 0) else 'TOOL_RUNTIME_ERROR'
+                    if raw_data_code:
+                        rep_code = raw_data_code
             if not ok and params.get('credential_ref'):
                 eff = str(data.get('effect_outcome') or '')
                 if data.get('error_code') == 'SCRIPT_CREDENTIAL_ARTIFACT_BLOCKED':
@@ -657,7 +667,19 @@ class ScriptsTool(BaseTool):
         except (OSError, RuntimeError, ImportError) as exc:
             if isinstance(exc, ToolCancelled) and params.get('action') == 'run':
                 return _cancelled_run_outcome(params, exc)
-            return _outcome('scripts', _with_launch_id(params, {'error': str(exc)}, exc), False, 'TOOL_EXECUTION_FAILED')
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            err_code = 'TOOL_UNAVAILABLE' if isinstance(exc, ImportError) else 'TOOL_RUNTIME_ERROR'
+            body = _with_launch_id(
+                params,
+                {
+                    'error': compact_error_message(exc),
+                    'error_details': structured_exception_summary(exc, stage='execute'),
+                },
+                exc,
+            )
+            return _outcome('scripts', body, False, err_code,
+                            effect_outcome='not_started' if params.get('action') in {'list', 'get', 'versions', 'diff', 'check_sources'} else '')
 
     # LLM: action精确枚举；check_sources刷新而get稳定，运行仍经源硬门；workspace/runner仅取原宿主绑定。
     # 函数用途: 将公开动作交给原领域存储、实时检查或执行器。
