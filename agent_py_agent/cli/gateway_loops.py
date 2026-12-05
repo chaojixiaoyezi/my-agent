@@ -2161,14 +2161,49 @@ class _RequestDispatcher:
         else:
             collect()
 
-    # LLM: 保存真实submit返回的原Future与原claim；不重新提交错误或复制执行source。
-    # 函数用途: 提交原请求并保留准确完成对象，提交失败仍沿原资源责任。
+    from contextvars import ContextVar as _ContextVar
+
+    _request_release = _ContextVar[tuple[GatewayClaim, Callable[[], None]] | None](
+        "gateway_request_admission_release", default=None,
+    )
+
+    @staticmethod
+    def _request_admission_release_once(user_key: str, conversation_key: str) -> Callable[[], None]:
+        lock = threading.Lock()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            with lock:
+                if not released:
+                    released = True
+                    admission.release(user_key, conversation_key=conversation_key)
+
+        return release_once
+
     def _submit(self, claim: GatewayClaim, user_key: str, conversation_key: str) -> None:
-        future = self._continuations.submit(
-            claim, lambda: self._execute_steps(claim, user_key, conversation_key), owner_key=user_key,
-        )
+        release_once = self._request_admission_release_once(user_key, conversation_key)
+
+        def complete(future) -> None:
+            try:
+                error = None if future.cancelled() else future.exception()
+                if error is not None:
+                    self._terminalize_request_error(claim, error)
+            finally:
+                release_once()
+
+        # 调度器复制此 Context 给执行片；未进入生成器的失败走原 Future 的完成回调。
+        token = self._request_release.set((claim, release_once))
+        try:
+            future = self._continuations.submit(
+                claim, lambda: self._execute_steps(claim, user_key, conversation_key),
+                owner_key=user_key, on_done=complete,
+            )
+        finally:
+            self._request_release.reset(token)
         with self._future_gate:
             self._request_futures[future] = (claim, user_key, conversation_key)
+
     def _execute_steps(self, claim: GatewayClaim, user_key: str, conversation_key: str):
         from ..agent.gateway_parts.request_worker import _process_claimed_gateway_request_path_steps
 
@@ -2182,7 +2217,9 @@ class _RequestDispatcher:
     def _request_execution_scope(self, claim: GatewayClaim, user_key: str, conversation_key: str):
         """复用同一原请求的 owner、终结栅栏与逻辑准入释放。"""
         agent = None
-        processing_path = claim.path
+        bound = self._request_release.get()
+        release_once = (bound[1] if bound is not None and bound[0] is claim
+                        else self._request_admission_release_once(user_key, conversation_key))
 
         def resolve_agent():
             nonlocal agent
@@ -2198,25 +2235,23 @@ class _RequestDispatcher:
 
             if find_approval_retirement_error(exc) is not None:
                 raise
-            _print_gateway_loop_error("gateway_request_execute", processing_path.stem, exc)
-            try:
-                terminalize_unhandled_claimed_gateway_request(
-                    self.paths,
-                    processing_path,
-                    exc,
-                    agent=agent,
-                    expected_execution_attempt_id=claim.execution_attempt_id,
-                    expected_lease_epoch=claim.lease_epoch,
-                )
-            except Exception as terminalize_exc:
-                _print_gateway_loop_error(
-                    "gateway_request_terminalize",
-                    processing_path.stem,
-                    terminalize_exc,
-                )
+            self._terminalize_request_error(claim, exc, agent=agent)
         finally:
-            admission.release(user_key, conversation_key=conversation_key)
+            release_once()
 
+    def _terminalize_request_error(self, claim: GatewayClaim, error: BaseException, *, agent=None) -> None:
+        _print_gateway_loop_error("gateway_request_execute", claim.path.stem, error)
+        try:
+            terminalize_unhandled_claimed_gateway_request(
+                self.paths,
+                claim.path,
+                error,
+                agent=agent,
+                expected_execution_attempt_id=claim.execution_attempt_id,
+                expected_lease_epoch=claim.lease_epoch,
+            )
+        except Exception as terminalize_exc:
+            _print_gateway_loop_error("gateway_request_terminalize", claim.path.stem, terminalize_exc)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 取得当前维护线程绑定的Agent，保留owner隔离实例。
