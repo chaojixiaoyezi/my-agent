@@ -43,6 +43,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "请求的冻结 owner、分区、代次或 binding 不匹配，模型和工具未执行；核对原请求与 C 盖章，不回退 main 或按新配置重路由。",
     ),
     error_entry(
+        "GATEWAY_REQUEST_OWNER_CHANGED", "state",
+        RecoveryAction.REQUEST_USER_INPUT,
+        "消息登记时冻结的 owner 断言与本次认证解析的 owner 不同（例如管理员绑定或隔离设置已调整），宿主以 409 确定拒绝，本条没有执行；"
+        "请用户在当前账号下重新发送。不得原样重放旧请求，断言只作冲突核对，不授 owner 权限或改路由。",
+    ),
+    error_entry(
         "OWNER_PARTITION_QUARANTINED", "state",
         RecoveryAction.REPORT_BLOCKER,
         "旧执行树仍活或无法证明停止，该 owner 分区保持隔离和原准入占用；核对真实整树证明，不凭心跳、PID 或线程返回接手。",

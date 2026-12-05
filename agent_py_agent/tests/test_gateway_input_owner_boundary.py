@@ -44,8 +44,10 @@ def test_http_discards_client_top_level_host_owner_and_other_route_identity(serv
 def test_http_metadata_host_owner_claim_is_only_a_conflict_assertion_not_authority(server):
     body = _body()
     body["metadata"][REQUEST_OWNER_KEY] = asdict(OwnerIdentity.local_main())
-    (status, _), request_id = _submit(server, body, user_id="fixture-user", channel="feishu")
-    assert status == 503
+    (status, payload), request_id = _submit(server, body, user_id="fixture-user", channel="feishu")
+    # H17C-02：断言与认证解析不一致是确定的输入拒绝（409），不是会让渠道无限重试、堵住会话队头的 503。
+    assert status == 409 and payload["error_code"] == "GATEWAY_REQUEST_OWNER_CHANGED"
+    assert payload["effect_outcome"] == "not_started" and payload["error"]["retryable"] is False
     assert read_gateway_input_receipt(server.paths, request_id) is None
     assert not list(server.paths.inbox.glob("*.json"))
 

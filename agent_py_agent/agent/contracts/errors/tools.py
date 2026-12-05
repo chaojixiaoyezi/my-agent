@@ -671,4 +671,15 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.CHANGE_STRATEGY,
         "轮次等待输入探测失败；请核对当前线程状态、未消费队列与原请求上下文，不要将其误判为工具参数错误。",
     ),
+    error_entry(
+        "DOCUMENT_UNVERIFIED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "浏览器未能核验目标登录页的文档身份（origin/target_id/document_id/generation 不完整或未确认），凭据未读取、表单未写入；"
+        "先用 open 打开并确认目标 http(s) 登录页加载完成再 fill，不要盲目重试或改填其它页面。",
+    ),
+    error_entry(
+        "SEARCH_SCAN_LIMIT", "resource",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "搜索在记录下一可续位置前触及扫描上限，未取得可前进结果，也未写入文件；缩小搜索目录、补充 file_glob 过滤或改用更具体的关键词后再检索，原参数重试会再次停在同处。",
+    ),
 )

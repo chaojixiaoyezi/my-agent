@@ -95,6 +95,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     _error_entry(
+        code="RUNTIME_DATABASE_BUSY",
+        category="resource",
+        action=RecoveryAction.RETRY,
+        hint="运行时数据库遇到 SQLite BUSY/LOCKED，被拒的操作未取得事务；保留同一执行身份按宿主原短暂退避重试，不换工具绕过权威门，也不把忙锁当作失败结论。",
+        retryable=True,
+    ),
+    _error_entry(
         code="RUNTIME_DB_RECOVERY_REQUIRED",
         category="storage",
         action=RecoveryAction.MANUAL_REVIEW,

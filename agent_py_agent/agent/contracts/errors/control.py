@@ -512,6 +512,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
+        "OWNER_CAPACITY_UNAVAILABLE", "orchestration",
+        RecoveryAction.RETRY,
+        "owner 级子代理容量账本暂时不可读、owner 锁忙或库存尚未就绪，占用结论未知；稍后重试，不得按 0 占用继续创建或换 owner 绕过额度。",
+        retryable=True,
+    ),
+    error_entry(
         "SUBAGENT_RUN_INDEX_UNAVAILABLE", "orchestration",
         RecoveryAction.RETRY,
         "子代理运行索引或候选权威记录暂时不可读；稍后重试或等待索引重建，不得把结果当作空集合或 0 占用继续。",
