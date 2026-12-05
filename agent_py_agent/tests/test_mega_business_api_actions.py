@@ -1,4 +1,5 @@
 """统一入口实际调用原W1存储；跨波缺失服务不视为集成完成。"""
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -321,6 +322,21 @@ def background_call(server, action, params=None, *, user='business-alice', **ext
     return status, json.loads(raw)
 
 
+# 冷 scope 的 background_agents.get 只等首个视图发布 READ_VIEW_FIRST_WAIT_SECONDS（每次重读服务端都再等一轮），
+# 未发布时回可重试、未执行的 503 READ_VIEW_INITIALIZING；负载高的 CI 上首个构建常超过这一窗口。
+# 按该协议重读，直到返回其它结果或超过此上限，最终结果仍由调用方照常断言。
+_FIRST_PUBLISH_DEADLINE_SECONDS = 10.0
+
+
+def published_background_get(server, agent_id, *, user='business-alice'):
+    deadline = time.monotonic() + _FIRST_PUBLISH_DEADLINE_SECONDS
+    while True:
+        status, response = background_call(server, 'background_agents.get', {'agent_id': agent_id}, user=user)
+        initializing = status == 503 and response['error']['code'] == 'READ_VIEW_INITIALIZING'
+        if not initializing or time.monotonic() >= deadline:
+            return status, response
+
+
 def create_background(server, *, user='business-alice'):
     status, space = background_call(server, 'spaces.create', {'name': '后台空间'},
         user=user, idempotency_key='wire-space')
@@ -339,7 +355,7 @@ def test_native_background_real_service_replay_and_owner_store(background_http):
     replay = background_call(background_http, 'background_agents.create', params,
         idempotency_key='wire-background')
     assert replay[0] == 200 and replay[1]['data']['agent'] == agent
-    status, fetched = background_call(background_http, 'background_agents.get', {'agent_id': agent['agent_id']})
+    status, fetched = published_background_get(background_http, agent['agent_id'])
     assert status == 200, fetched
     assert agent['agent_id'] == agent['thread_id'] == fetched['data']['agent']['thread_id']
     assert fetched['data']['current_execution'] is None
@@ -362,9 +378,8 @@ def test_native_background_owner_a_b_and_cached_actor_are_not_shared(background_
         {'agent_id': alice['agent_id']}, user='business-bob')
     assert status == 404, response
     assert '原后台身份' not in str(response)
-    assert background_call(background_http, 'background_agents.get', {'agent_id': alice['agent_id']})[0] == 200
-    assert background_call(background_http, 'background_agents.get', {'agent_id': bob['agent_id']},
-        user='business-bob')[0] == 200
+    assert published_background_get(background_http, alice['agent_id'])[0] == 200
+    assert published_background_get(background_http, bob['agent_id'], user='business-bob')[0] == 200
 
 
 def test_native_background_update_lifecycle_and_controller_use_original_methods(background_http):
