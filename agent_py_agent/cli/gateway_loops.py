@@ -2623,19 +2623,17 @@ class _OwnerWakeHints:
 
         path, revision = notice.path, notice.revision
         version = self._runtime_source_version(path)
-        row, due = None, None
-        if version[0] is not None:
-            cursor = notice.cursor if version == notice.source_version else None
-            changed_between_pages = notice.cursor is not None and cursor is None
-            if changed_between_pages and notice.restarted:
-                return  # 高频非 wake 写入也会改变 WAL，交原扫描间隔重新核账。
+        source_version = notice.source_version or version
+        source_identity = source_version[0][:2] if source_version[0] is not None else None
+        current_identity = version[0][:2] if version[0] is not None else None
+        row, next_cursor = None, None
+        if current_identity is not None and source_identity == current_identity:
             repo = RuntimeRepository(path, read_only=True, existing_only=True)
-            row, next_cursor = repo.runtime_wake_page(cursor=cursor, deadline=time.monotonic() + budget)
-            if cursor is not None and version != self._runtime_source_version(path):
-                return None if notice.restarted else _RuntimeWakeNotice(path, revision, restarted=True)
-            if next_cursor is not None:
-                return _RuntimeWakeNotice(path, revision, next_cursor, version, notice.restarted or changed_between_pages)
-            due = runtime_wake_ready_at(row)
+            row, next_cursor = repo.runtime_wake_page(cursor=notice.cursor, deadline=time.monotonic() + budget)
+            if notice.cursor is not None or next_cursor is not None:
+                # 单页已经在同一只读快照定标；只有跨页才需复核源代次。
+                version = self._runtime_source_version(path)
+                current_identity = version[0][:2] if version[0] is not None else None
 
         def is_current():
             with self._due_work_lock:
@@ -2644,6 +2642,18 @@ class _OwnerWakeHints:
         with self._due_work_lock:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
                 return
+            if version != source_version:
+                if changed and (not notice.restarted or next_cursor is None or source_identity != current_identity):
+                    # 首次重扫和有疑问的终态都让原发现复核前缀；发现工作本身不再自激。
+                    self.events["runtime_wake"].set()
+                if not notice.restarted:
+                    return _RuntimeWakeNotice(path, revision, restarted=True)
+                if source_identity != current_identity or row is None:
+                    return  # 跨库游标、跨快照的空结果都不能覆盖原有提示。
+            if next_cursor is not None:
+                # 同一数据库持续写入时保留已有最早候选，游标仍按原顺序让出工位。
+                return _RuntimeWakeNotice(path, revision, next_cursor, source_version, notice.restarted)
+            due = runtime_wake_ready_at(row)
             remember_runtime_wake_candidate(path, row["wake_id"] if row is not None else None)
             previous = self._runtime_armed.get(owner)
             if not changed and previous is not None and due is not None and (
