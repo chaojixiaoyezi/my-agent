@@ -420,3 +420,68 @@ def test_warm_segment_requires_a_model_call_in_the_current_compact_generation(tm
     assert not _warm_provider_segment(chain.agent, unseeded), "没有会话历史种子：冷段"
     store.threads.update_atomic(thread_id, lambda row: replace(row, compact_generation=row.compact_generation + 1))
     assert not _warm_provider_segment(chain.agent, seeded), "Compact 代推进后首个 run：冷段"
+
+
+# ---- 6. Skill/方法索引渲染方式改变不是库存漂移 ---------------------------------------------------------------
+
+
+# LLM: 选择模式发现说明、故障降级说明与正常索引之间切换必须整体采用本次新段（不沿用冻结字节、不出变化说明）；
+#   同为正常索引时行级差异仍按漂移沿用冻结字节。
+# 函数用途: 钉住冻结段只把同一渲染方式下的索引差异当库存漂移。
+def test_segment_freeze_adopts_skill_index_rendering_mode_changes():
+    key = ("owner", "thread-mode", 0, "profile", ("openai_compatible", "native"), "default", None)
+    selection = _sections(skill_index=prompt_builder._SKILL_DISCOVERY_NOTE)
+    index = _sections(skill_index="- method-001\n- method-059")
+    degraded = _sections(skill_index=prompt_builder._SKILL_CATALOG_DEGRADED)
+    assert freeze_segment_stable_sections(key, selection) is selection
+    assert freeze_segment_stable_sections(key, index) is index, "选择模式 → 正常索引：整体采用完整索引"
+    drifted = _sections(skill_index="- method-001\n- method-059\n- method-060")
+    kept = freeze_segment_stable_sections(key, drifted)
+    assert kept.dynamic == index.dynamic and "+ - method-060" in kept.catalog_updates, "同为正常索引仍按漂移冻结"
+    assert freeze_segment_stable_sections(key, selection) is selection, "正常索引 → 选择模式：整体采用发现说明"
+    assert freeze_segment_stable_sections(key, degraded) is degraded
+    assert freeze_segment_stable_sections(key, drifted) is drifted, "故障降级 → 恢复：整体采用完整索引"
+
+
+# LLM: 真实 PromptBuilder + 真实方法目录：同一缓存段首个 run 是选择模式（Gateway 决策选中名卡），之后 Compact 拒绝选择的
+#   重试 run 必须看到完整索引（线上 CI shard 3 的 test_compact_rejects_then_never_revives_display… 即此形态）；
+#   之后同为完整索引的库存变化继续冻结字节、只进动态尾巴。
+# 函数用途: 端到端钉住选择模式与完整索引的切换不会把完整索引挤进超预算变化说明。
+def test_real_builder_selection_then_full_index_in_one_segment(tmp_path):
+    from agent_py_agent.agent.assets import workspace_assets as wa
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.prompting_parts.builder import (
+        PromptBuilder,
+        PromptBuildRequest,
+        ToolSections,
+    )
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests.test_rf_w5_stable_prompt_prefix import _await_refresh_idle
+
+    home = (tmp_path / "owner").absolute()
+    (home / "data" / "monitors").mkdir(parents=True)
+    ScriptStore(home).save_script(AssetDescriptor("collect", "script", "collect"), "print('x')\n")
+    _await_refresh_idle()
+    wa._remember_catalog(home, "monitor", wa._monitor_catalog_stamp(home), ())  # 已提交的空监控目录（非冷态）
+    builder = PromptBuilder(AgentConfig(prompt_files=[]), tmp_path)
+    builder.capability_router = _MethodCatalogRouter(home)
+    key = (str(home), "thread-mode", 0, "profile", ("openai_compatible", "native"), "default", None)
+
+    def turn(selected):
+        request = PromptBuildRequest(user_prompt="核对来源", memories=[], workspace_context_override="cwd: /work",
+                                     tools=ToolSections(native_tool_use=True, tool_catalog_section="# Tools\n- scripts",
+                                                        selected_skill_ids=selected))
+        sections = freeze_segment_stable_sections(key, builder.prepare_stable_sections(request))
+        return sections, prompt_cache_layout(builder.build(request=replace(request, stable_sections=sections)))
+
+    _selected, layout1 = turn(("owner:collect",))
+    assert "# Skill Discovery" in layout1.stable_prefix and "collect" not in layout1.stable_prefix
+    sections2, layout2 = turn(None)
+    assert "collect" in layout2.stable_prefix and "# Skill Discovery" not in layout2.stable_prefix
+    assert sections2.catalog_updates == "" and "prompt.catalog_updates" not in dict(layout2.volatile_sections)
+    ScriptStore(home).save_script(AssetDescriptor("report", "script", "report"), "print('y')\n")
+    _await_refresh_idle()
+    sections3, layout3 = turn(None)
+    assert layout3.stable_prefix == layout2.stable_prefix, "同为完整索引的库存变化仍冻结固定前缀"
+    assert "report" in sections3.catalog_updates

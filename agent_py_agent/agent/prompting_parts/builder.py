@@ -59,6 +59,9 @@ _BUILTIN_PROMPT_CACHE_MAX_ENTRIES = 64
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _SKILL_CATALOG_DEGRADED = "# Available Skills\n- catalog_state: degraded (skill_search 仍可按需检索与读取)"
+# 选择模式下 Skill 索引位置的固定发现说明；选中名卡另进动态推荐段。
+_SKILL_DISCOVERY_NOTE = ("# Skill Discovery\n当前授权 Skill 可用 skill_search(action=search) 按需求检索；"
+                         "使用前用 action=get 和返回的稳定 skill_id 读取正文。")
 # 沟通节奏只交给主模型判断；不创建计时器、额外采样或机器完成门，也不要求逐工具重复说明。
 _ASSISTANT_PROGRESS_GUIDANCE = (
     "执行中沟通：复杂执行任务开始时，用一两句说明第一步；有新发现、调整方向或重要编辑、验证前，"
@@ -841,6 +844,8 @@ _SEGMENT_FREEZE_LOCK = threading.Lock()
 # LLM: segment_key 由宿主从已提交线程事实（owner、线程、Compact 代次、模型档案、协议、范围、显式工具目录）组成；
 #   None（无线程/非原生）保持逐 run 冻结旧语义。同段内系统指令/owner/提示文件/人格任一变化即整体采用新段并重新冻结；
 #   只有 Skill/方法索引与工具目录漂移时沿用冻结段字节，把行级增删放进动态尾巴，固定前缀在 Compact 或换模型后才刷新。
+#   Skill/方法索引的渲染方式（选择模式发现说明、故障降级说明、正常索引）改变不是库存漂移，同样立即整体采用：
+#   否则同一回合 Compact 拒绝选择后的重试 run 会沿用冻结的选择模式说明，完整索引被挤成超预算计数。
 #   部署事实本就只进动态尾巴，始终取本次值。不读盘、不解析正文语义，只做行集合比较。
 # 函数用途: 让同一线程缓存段内跨回合的 system 固定前缀逐字节不变，避免库存变化打断供应商前缀缓存。
 def freeze_segment_stable_sections(segment_key: tuple | None, fresh: StablePromptSections) -> StablePromptSections:
@@ -872,13 +877,24 @@ def reset_segment_stable_sections() -> None:
         _SEGMENT_FREEZE.clear()
 
 
-# 函数用途: 判断两份稳定段除漂移组件外是否逐字节相同（系统指令、owner 规则、提示文件、人格及组件名单）。
+# 函数用途: 判断两份稳定段除漂移组件外是否逐字节相同（系统指令、owner 规则、提示文件、人格及组件名单），
+#   且 Skill/方法索引渲染方式相同。
 def _same_intentional_components(frozen: StablePromptSections, fresh: StablePromptSections) -> bool:
     def intentional(sections: StablePromptSections) -> tuple:
-        return (sections.system_prompt, sections.owner_scope,
+        return (sections.system_prompt, sections.owner_scope, _skill_index_mode(sections),
                 tuple((name, "" if name in _SEGMENT_DRIFTING_COMPONENTS else text)
                       for name, text in sections.dynamic_parts))
     return intentional(frozen) == intentional(fresh)
+
+
+# LLM: 只按本模块自己渲染的两段固定说明区分：选择模式发现说明、索引故障降级说明，其余（含空索引）都是正常索引；
+#   只有同为正常索引时行级差异才算库存漂移。
+# 函数用途: 取 Skill/方法索引组件的渲染方式。
+def _skill_index_mode(sections: StablePromptSections) -> str:
+    text = next((text for name, text in sections.dynamic_parts if name == "dynamic.skill_index"), "")
+    if text == _SKILL_DISCOVERY_NOTE:
+        return "selection"
+    return "degraded" if text == _SKILL_CATALOG_DEGRADED else "index"
 
 
 # LLM: 多数线程在同一库存版本冻结，正文相同；与最近一次冻结的同名字段逐字比较后复用同一字符串对象，只省内存不改字节。
@@ -952,7 +968,7 @@ def _skill_context_chunks(
     if router is None:
         return []
     if selected_skill_ids is not None:
-        return ["# Skill Discovery\n当前授权 Skill 可用 skill_search(action=search) 按需求检索；使用前用 action=get 和返回的稳定 skill_id 读取正文。"]
+        return [_SKILL_DISCOVERY_NOTE]
     try:
         config = getattr(builder, "config", None)
         index = router.render_skill_metadata_index(
