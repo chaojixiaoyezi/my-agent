@@ -19,6 +19,8 @@ from ..concurrency.retry import jittered_backoff
 from ..conversation.message_scan import (
     TRANSCRIPT_MAX_SEGMENT_BYTES,
     TranscriptReader,
+    is_verified_transcript_rotation_predecessor,
+    transcript_coverage_generation,
     transcript_manifest,
 )
 from ..conversation.models import MessageLogEntry
@@ -444,14 +446,19 @@ class GatewayHistoryLedger:
             return identity, reader.end, json.dumps([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
 
     @staticmethod
-    def covered_revision(conn, thread, coverage):
+    def _coverage_proof(conn, thread, coverage):
         row = conn.execute('SELECT revision FROM coverage_revision WHERE thread=?', (thread,)).fetchone()
         if row is None or coverage is None:
             return None
         proof = json.loads(row[0])
         if not isinstance(proof, dict) or proof.get("coverage") != list(coverage):
             return None
-        return json.dumps(proof.get("revision"))
+        return proof
+
+    @staticmethod
+    def covered_revision(conn, thread, coverage):
+        proof = GatewayHistoryLedger._coverage_proof(conn, thread, coverage)
+        return json.dumps(proof.get("revision")) if proof is not None else None
 
     def append_index_ready(self, conn, thread, *, progress=None, read_only: bool = False):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
@@ -472,21 +479,42 @@ class GatewayHistoryLedger:
             return False
         if end == 0:
             return self.catch_up(conn, thread, progress=progress)
-        if row is not None and type(row[1]) is int and 0 <= row[1] < end and end - row[1] <= 256 * 1024:
+        if row is not None and type(row[1]) is int and 0 <= row[1] <= end and end - row[1] <= 256 * 1024:
             # 空账本的首条原文才有 inode；用原空修订证明区分首次创建和既有原文被替换。
-            if row[0] == identity or (tuple(row) == ('missing', 0, 'missing')
-                                      and self.covered_revision(conn, thread, row) == json.dumps((None, None))):
+            if row[1] < end and (
+                row[0] == identity or (tuple(row) == ('missing', 0, 'missing')
+                                       and self.covered_revision(conn, thread, row) == json.dumps((None, None)))
+            ):
                 return self.catch_up(conn, thread, progress=progress)
+            if row[0] != identity:
+                return self.catch_up(conn, thread, progress=progress, rotation_rebind_only=True)
         return False
 
-    def catch_up(self, conn, thread, *, progress=None):
+    def catch_up(self, conn, thread, *, progress=None, rotation_rebind_only: bool = False):
         revision = self.store.messages.history_revision(thread)
         identity, end, stamp = self._snapshot(thread)
         removed = 0
         previous = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
-        valid = bool(previous and previous[0] == identity and previous[1] <= end
-                     and (previous[1] != end or previous[2] == stamp))
+        source_path = self.store.storage.message_path(thread)
+        try:
+            previous_proof = self._coverage_proof(conn, thread, previous) if previous is not None else None
+        except (TypeError, ValueError, RecursionError):
+            previous_proof = None
+        previous_generation = previous_proof.get('rotation_generation') if previous_proof is not None else None
+        valid = False
+        rebound = False
+        if previous is not None and type(previous[1]) is int and 0 <= previous[1] <= end:
+            if previous[0] == identity:
+                valid = previous[1] != end or previous[2] == stamp
+            else:
+                rebound = is_verified_transcript_rotation_predecessor(
+                    source_path, previous[0], identity, old_stamp=previous[2], old_generation=previous_generation
+                )
+                valid = rebound
         cursor = previous[1] if valid else 0
+        if rotation_rebind_only and (not valid or end - cursor > 256 * 1024):
+            # 在线提交只消费已验证的轮转和有界尾部，重置仍由后台逐片推进。
+            return False
         reset_batch = ('DELETE FROM facts WHERE rowid IN '
                        '(SELECT rowid FROM facts WHERE thread=? LIMIT 500)')
         if not valid and conn.execute(
@@ -503,7 +531,7 @@ class GatewayHistoryLedger:
         rows = []
         if cursor < end:
             start = cursor
-            with TranscriptReader(self.store.storage.message_path(thread)) as reader:
+            with TranscriptReader(source_path) as reader:
                 reader.seek(cursor)
                 for _ in range(500):
                     remaining = min(end - cursor, 1024 * 1024 - (cursor - start))
@@ -560,6 +588,13 @@ class GatewayHistoryLedger:
         conn.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)', (thread, identity, cursor, current_stamp))
         if covered:
             proof = {"revision": revision, "coverage": (identity, cursor, current_stamp)}
+            generation = transcript_coverage_generation(source_path, identity, current_stamp)
+            if generation is not None:
+                token, origin_stamp = generation
+                if (not cursor_before or rebound or previous_generation == token
+                        or (previous[0] == identity and previous[2] in {origin_stamp, current_stamp})):
+                    # 记录本次完整覆盖观察到的追加代次，后续合法追加保持该代次。
+                    proof['rotation_generation'] = token
             conn.execute('INSERT OR REPLACE INTO coverage_revision VALUES(?,?)', (thread, json.dumps(proof)))
         else:
             conn.execute('DELETE FROM coverage_revision WHERE thread=?', (thread,))
