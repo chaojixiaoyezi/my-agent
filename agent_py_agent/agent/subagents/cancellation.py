@@ -758,7 +758,8 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         current.runner_active_attempt_id = ""
 
     if authority_absent or not preserved or agent.subagents.runtime_db is None:
-        task = agent.subagents.mutate(task.id, close, defer_projection=True)
+        # 显式暂停和放弃返回前发表派生状态，发表由原持久化入口排到创建锁释放后。
+        task = agent.subagents.mutate(task.id, close, defer_projection=projection == TaskStatus.CANCELLED.value)
     if not preserved and applied[0]:
         label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"
         agent.subagents.actions._append_task_work_log(task, f"{label}: status={projection} reason={request.reason}")

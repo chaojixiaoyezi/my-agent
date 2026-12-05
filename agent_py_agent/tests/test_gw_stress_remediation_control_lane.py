@@ -215,7 +215,7 @@ def test_manual_compact_occupies_at_most_half_the_control_lane(monkeypatch):
     entered = []
     entered_lock = threading.Lock()
 
-    def slow_summary(_agent, _paths, _command, _scope):
+    def slow_summary(_agent, _paths, _command, _scope, *, control_activity=None):
         # 真实同步摘要：完成前不返回任何回执，回执只能是完成后的真实结果。
         with entered_lock:
             entered.append(threading.current_thread().name)

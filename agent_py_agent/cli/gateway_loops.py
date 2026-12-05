@@ -3466,7 +3466,7 @@ _BACKGROUND_PER_OWNER_THREAD_COUNT = AgentConfig.background_threads_per_owner
 # 管理员local/main有独立上限，仍与普通owner共用全局线程池。
 _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT = AgentConfig.background_admin_threads_per_owner
 # 记忆策展并发 worker 数 2
-_MEMORY_CURATOR_WORKER_COUNT = 2
+_MEMORY_CURATOR_WORKER_COUNT = AgentConfig.memory_curator_workers
 _BASE_SCHEDULER_KEY = "base"
 # 调度器存活心跳节流(秒):>5 分钟没更新即疑死,配合 systemd 快速定位。
 _HEARTBEAT_INTERVAL_SECONDS = 60
@@ -3488,9 +3488,8 @@ def _agent_memory_enabled(agent: object) -> bool:
     return bool(getattr(policy, "memory_enabled", True))
 
 
-def _configured_worker_count(agent: object, key: str, default: int) -> int:
+def _positive_worker_count(value: object, default: int) -> int:
     """后台车道只使用正整数工位配置，其余沿本车道的默认。"""
-    value = getattr(getattr(agent, "config", None), key, default)
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -3501,25 +3500,33 @@ def _configured_worker_count(agent: object, key: str, default: int) -> int:
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
 # 函数用途: 读取后台owner工作线程配置，沿原有效范围和默认值。
 def _background_owner_workers(agent: object) -> int:
-    return _configured_worker_count(agent, "background_owner_workers", _BACKGROUND_OWNER_WORKER_COUNT)
+    config = getattr(agent, "config", None)
+    value = getattr(config, "background_owner_workers", None)
+    return _positive_worker_count(value, _BACKGROUND_OWNER_WORKER_COUNT)
 
 
 # LLM: 此配置上限限制同一身份下不同持久会话线程同时运行的模型回合；零或非法值使用安全默认值。
 # 函数用途: 读取单个用户后台会话的最大并发数。
 def _background_threads_per_owner(agent: object) -> int:
-    return _configured_worker_count(agent, "background_threads_per_owner", _BACKGROUND_PER_OWNER_THREAD_COUNT)
+    config = getattr(agent, "config", None)
+    value = getattr(config, "background_threads_per_owner", None)
+    return _positive_worker_count(value, _BACKGROUND_PER_OWNER_THREAD_COUNT)
 
 
 # LLM: 管理员与普通owner使用独立配置；零、负数和不可解析值回落AgentConfig默认，不改变全局并发预算。
 # 函数用途: 读取管理员local/main后台会话的最大并发数，不产生IO或启动工作。
 def _background_admin_threads_per_owner(agent: object) -> int:
-    return _configured_worker_count(agent, "background_admin_threads_per_owner", _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT)
+    config = getattr(agent, "config", None)
+    value = getattr(config, "background_admin_threads_per_owner", None)
+    return _positive_worker_count(value, _BACKGROUND_ADMIN_PER_OWNER_THREAD_COUNT)
 
 
 # LLM: 记忆提取使用独立有界车道，防止低优先级所有者积压占满会话唤醒执行器；非法值保留安全默认值。
 # 函数用途: 读取单 Gateway 同时运行的记忆策展数量，超出的 owner 留待下一轮。
 def _memory_curator_workers(agent: object) -> int:
-    return _configured_worker_count(agent, "memory_curator_workers", _MEMORY_CURATOR_WORKER_COUNT)
+    config = getattr(agent, "config", None)
+    value = getattr(config, "memory_curator_workers", None)
+    return _positive_worker_count(value, _MEMORY_CURATOR_WORKER_COUNT)
 
 
 # LLM: 此混入类只拥有进程内规划及执行槽位；持久会话来源和运行认领仍属于BackgroundMainAgentScheduler及存储层。

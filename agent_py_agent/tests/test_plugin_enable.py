@@ -68,13 +68,14 @@ def test_actual_enable_and_registry_view_call_then_disable(tmp_path):
     assert all(row["retain_until_consumed"] for row in records if row["activation_scope"] is None)
     name = plugin_tool_name("sample-peek", "read")
     try:
-        view.prepare_for_run()
-        assert name in view.tools and name not in registry.tools
+        assert name not in view.tools and name not in registry.tools
+        view.prepare_for_run_and_wait()
+        assert name in view.tools
         client = next(item for item in registry._mcp_clients if isinstance(item, PluginMCPClient))
         assert client.validated_tools[0].runtime_policy.effect_resolver.default_effect == "dangerous"
         data_dir = owner.plugins_dir / "data" / "sample-peek"
         assert client.config.env["MY_AGENT_PLUGIN_DATA_DIR"] == str(data_dir) and data_dir.is_dir()
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert registry.tools[name] is view.tools[name]
         assert len([item for item in registry._mcp_clients if isinstance(item, PluginMCPClient)]) == 1
         source = tmp_path / "input.txt"
@@ -104,7 +105,7 @@ def test_actual_enable_and_registry_view_call_then_disable(tmp_path):
         replay = service.command("/plugins disable sample-peek", revision=disable_revision, request_id="disable")
         assert replay["details"] == disabled["details"]
         assert service.installations.snapshot()[0].enabled
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert name in registry.tools and "read_file" in registry.tools
         current_call = invoke_registered_tool(service, registry, name, {"path": str(source)}, request_id="new-call")
         assert current_call["state"] == "succeeded", current_call

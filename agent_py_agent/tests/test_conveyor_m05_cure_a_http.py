@@ -74,7 +74,7 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
         "im_task_status": {"pending": 1}, "compact_generation": 4, "verbose_level": "on",
         "durable_work": (_WORK,), "quarantined_wakes": 1, "monitors": {"m": 1},
         "model_timing": {"model_latency_ms": 5}, "model_usage": {"input_tokens": 3},
-        "background_roots": [{"task_id": "background-task"}]}),
+        "background_roots": [{"task_id": "background-task"}], "active_mcp_subprocess_count": 2}),
     (NamedConversationWorkStatus, False, {"kind": "audit", "name": "a", "status": "running"}, {
         "kind": "goal", "name": "g", "status": "paused", "elapsed_seconds": 9.5}),
     (ConversationControlResult, False, {"kind": "status", "ok": True, "message": "ok"}, {

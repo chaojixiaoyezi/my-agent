@@ -2096,8 +2096,7 @@ def test_b1r2_directory_generations_replace_one_canonical_slot(tmp_path, monkeyp
     assert list(bg._DIRECTORY_CACHE) == [(str(home.resolve()), str(root.resolve()))]
 
 
-# LLM: 同时保留4096正例和4097超限反例，只跟随常量单位命名更新，不改变目录上限或断言。
-# 函数用途: 核对目录超限必须明确报错，不能静默截断成完整列表。
+# 目录记录上限独立于有界文件缓存，上限内必须返回完整列表，超限必须明确报错。
 @pytest.mark.parametrize("count", [4096, 4097])
 def test_b1r2_directory_record_limit_is_explicit_not_truncation(tmp_path, monkeypatch, count):
     home = tmp_path / "owner"
@@ -2109,8 +2108,11 @@ def test_b1r2_directory_record_limit_is_explicit_not_truncation(tmp_path, monkey
         assert result["projection_ok"] is True and result["total"] == 4096
         assert not result["errors"] and len(reads) == 4096
         assert len(bg._DIRECTORY_CACHE) == 1
-        assert bg.list_background_processes(home, thread_id="thread-one")["total"] == 4096
-        assert len(reads) == 4096
+        cached_count = len(bg._FILE_CACHE)
+        assert 0 < cached_count <= 2048
+        warm = bg.list_background_processes(home, thread_id="thread-one")
+        assert warm == result
+        assert len(reads) == 4096 + (4096 - cached_count)
     else:
         assert result["projection_ok"] is False
         assert any(error.get("error_code") == "DIRECTORY_RECORD_LIMIT_EXCEEDED" for error in result["errors"])

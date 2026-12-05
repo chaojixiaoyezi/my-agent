@@ -919,6 +919,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
+        "FEISHU_MEDIA_DOWNLOAD_DEADLINE_EXCEEDED", "network",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "附件下载超过时限，原消息未提交。等待入站处理器退避重试。若持续失败，请检查飞书网络连接或重新发送较小的附件。",
+        retryable=True,
+    ),
+    error_entry(
         "FEISHU_PROVIDER_HTTP_REJECTED", "network",
         RecoveryAction.REPORT_BLOCKER,
         "飞书平台拒绝当前查询；核对原 HTTP 诊断、应用配置和调用范围。",

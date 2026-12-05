@@ -841,12 +841,13 @@ def test_metadata_failure_is_partial_and_replay_is_exact(task, monkeypatch):
     prefix = path.read_bytes()
     assert len(prefix) == size
     with monkeypatch.context() as patch:
-        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        patch.setattr(retention, "_index_append_head", _fail_metadata_commit)
         with pytest.raises(OSError, match="injected task metadata interruption"):
             task.append_round("t", _row("pending"), include_rounds=False)
     staged = path.read_bytes()
     assert staged.startswith(prefix)
-    _, raw = retention._decode_frame(staged[size:])
+    envelope, raw = retention._decode_frame(staged[size:])
+    assert envelope["published"] == 0
     assert json.loads(raw)["row"] == _row("pending")
     # 封包事务的读水位仍指向已提交前缀，物理尾帧不计入详情和用量。
     detail = task.get_task_call_detail("t")
@@ -857,7 +858,11 @@ def test_metadata_failure_is_partial_and_replay_is_exact(task, monkeypatch):
     assert detail["rounds"] == [_row("seed"), _row("pending")] and detail["rounds_coverage"]["status"] == "complete"
     assert detail["token_usage"]["total_tokens"] == 6
     _, committed_size, _ = _active_pack_segment(task, "t")
-    assert path.read_bytes()[:size] == prefix and path.stat().st_size == committed_size
+    committed = path.read_bytes()
+    assert committed[:size] == prefix and len(committed) == committed_size
+    envelope, raw = retention._decode_frame(committed[size:])
+    assert envelope["published"] == 1
+    assert json.loads(raw)["row"] == _row("pending")
 
 
 def test_first_metadata_commit_failure_is_visible_and_retryable(tmp_path, monkeypatch):
@@ -1028,7 +1033,7 @@ def test_short_recovery_read_never_truncates_committed_round(task, monkeypatch):
     task.upsert_task_call(dict(task_id="next"))
     path, size, offset = _active_pack_segment(task, "next")
     with monkeypatch.context() as patch:
-        patch.setattr(retention, "_store_metadata", _fail_metadata_commit)
+        patch.setattr(retention, "_index_append_head", _fail_metadata_commit)
         with pytest.raises(OSError, match="injected task metadata interruption"):
             task.append_round("t", _row("pending"), include_rounds=False)
     before, stamp, pread = path.read_bytes(), path.stat(), os.pread

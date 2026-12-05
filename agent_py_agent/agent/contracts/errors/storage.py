@@ -956,6 +956,17 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
+        "WORKSPACE_GIT_METADATA_CHANGED", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "Git 元数据在核验期间发生变化。请等待读取目标稳定后重新查询。",
+        retryable=True,
+    ),
+    error_entry(
+        "WORKSPACE_GIT_METADATA_LIMIT", "resource",
+        RecoveryAction.REPORT_BLOCKER,
+        "Git 元数据超过核验项数或深度限制。请维护仓库后重新查询。",
+    ),
+    error_entry(
         'WORKSPACE_GIT_EXTERNAL_METADATA_DENIED', 'permission',
         RecoveryAction.REQUEST_PERMISSION,
         '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',

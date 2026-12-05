@@ -25,6 +25,10 @@ except ImportError:
     msvcrt = None
 
 
+# 文件系统锁竞争期间重新核验身份和取消的间隔（秒）。
+FILE_LOCK_RETRY_INTERVAL_SECONDS = 0.02
+
+
 # LLM: 只保存锁，不缓存记录或取消状态；等待者的强引用保证弱表中的锁不会被提前回收。
 # 类用途: 为同一目录和锁名提供可弱引用的线程锁容器。
 @dataclass
@@ -126,7 +130,7 @@ def _acquire_file_lock(descriptor: int, wait_check: Callable[[], None] | None = 
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                 raise
-            time.sleep(0.02)
+            time.sleep(FILE_LOCK_RETRY_INTERVAL_SECONDS)
 
 
 # LLM: 解锁使用取得锁时的同一描述符和字节区间；文件本身一直保留，不产生两把同名锁。

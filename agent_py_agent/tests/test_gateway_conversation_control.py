@@ -2905,6 +2905,8 @@ def test_status_and_stop_follow_typed_request_lineage_to_subagents(tmp_path) -> 
 def test_stop_waits_for_inflight_creation_before_freezing_children(tmp_path, monkeypatch) -> None:
     from contextlib import contextmanager
 
+    from agent_py_agent.agent.gateway_parts.stop_convergence import cleanup_confirmed
+
     agent = SimpleAgent(
         AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False),
         tmp_path,
@@ -2945,7 +2947,20 @@ def test_stop_waits_for_inflight_creation_before_freezing_children(tmp_path, mon
 
     stopper.join(3)
     assert not stopper.is_alive() and not errors
-    assert results[0].ok is True
+    result, = results
+    assert result.request_id == "req-late-child"
+    if result.ok:
+        assert result.delivery_status == "accepted"
+    else:
+        assert result.delivery_status == "unknown"
+        assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
+        assert result.details == {"children_redo_pending": result.request_id}
+
+    # 首次发出的停止可能把可重试准入拒绝交给锁外清理，最终必须实际取消迟到的孩子。
+    deadline = time.monotonic() + 10
+    while not cleanup_confirmed(result.request_id) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert cleanup_confirmed(result.request_id)
     assert agent.subagents.load(child.id).status == "CANCELLED"
 
 

@@ -28,7 +28,7 @@ from agent_py_agent.agent.adapter.feishu_quoted_media import (
 from agent_py_agent.agent.adapter.inbound_images import InboundMediaInputError
 from agent_py_agent.agent.adapter.ingress import build_gateway_ingress_record
 from agent_py_agent.agent.adapter.manager import ChannelManager, _download_complete_inbound_media
-from agent_py_agent.agent.adapter.protocol import feishu_to_incoming
+from agent_py_agent.agent.adapter.protocol import FeishuEventDisposition, feishu_to_incoming
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.normalize import normalize_agent_config
@@ -293,7 +293,7 @@ def test_webhook_concurrency_cap_returns_bounded_503_when_saturated(monkeypatch)
     def _slow_event(_event):
         entered.set()
         release.wait(5.0)
-        return SimpleNamespace(status="accepted", reason_code="OK")
+        return FeishuEventDisposition("accepted")
 
     monkeypatch.setattr(adapter, "_handle_feishu_event", _slow_event)
     baseline = fd_baseline()

@@ -17,6 +17,7 @@ import time
 
 from agent_py_agent.agent.gateway_parts import request_active_index
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.tests.test_s5_1_status_active_index import (
     _drain,
     _record,
@@ -40,6 +41,8 @@ _BOUNDED_RETURN_SECONDS = 2.0
 class _ExclusiveHold:
     # 函数用途: 取得独占锁并保持。
     def __init__(self, database):
+        # 回收夹具留下的空闲连接，确保独占窗口从本测试取得锁时开始。
+        sqlite_pool.invalidate(database)
         self._db = sqlite3.connect(database, timeout=5, check_same_thread=False)
         self._db.execute("PRAGMA locking_mode=EXCLUSIVE")
         self._db.execute("BEGIN EXCLUSIVE")

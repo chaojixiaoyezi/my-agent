@@ -723,13 +723,17 @@ def test_process_gateway_requests_preserves_bad_request_diagnostic(tmp_path: Pat
     request_path = paths.inbox / "gw-bad-inbox.json"
     request_path.write_text("{bad json", encoding="utf-8")
 
-    assert _process_gateway_requests(agent, paths) == 1
+    # 坏件由队列直接封存，未产生计入 worker 的领取。
+    assert _process_gateway_requests(agent, paths) == 0
 
     response = read_json_file(gateway_response_path(paths, "gw-bad-inbox"))
     assert response["error_code"] == "GATEWAY_REQUEST_LOAD_ERROR"
-    assert response["request_load_error"]["context"] == "gateway.worker.request.read"
+    assert response["request_load_error"]["context"] == "gateway.claim.request.recheck"
+    terminal = read_json_file(paths.terminal / request_path.name)
+    assert terminal["terminal_response"] == response
     assert (paths.failed / "gw-bad-inbox.json").exists()
     assert not request_path.exists()
+    assert not (paths.processing / request_path.name).exists()
 
 
 def test_standalone_response_never_overrides_unreadable_processing(
@@ -751,13 +755,18 @@ def test_standalone_response_never_overrides_unreadable_processing(
         encoding="utf-8",
     )
 
-    assert _process_gateway_requests(agent, paths) == 1
+    # 坏件由队列直接封存，未产生计入 worker 的领取。
+    assert _process_gateway_requests(agent, paths) == 0
 
     response = read_json_file(gateway_response_path(paths, request_id))
     canonical = read_json_file(paths.terminal / f"{request_id}.json")
     assert response["ok"] is False
     assert response["error_code"] == "GATEWAY_REQUEST_LOAD_ERROR"
+    assert response["request_load_error"]["context"] == "gateway.claim.request.recheck"
     assert canonical["terminal_response"] == response
+    assert (paths.failed / request_path.name).exists()
+    assert not request_path.exists()
+    assert not (paths.processing / request_path.name).exists()
 
 
 def test_claimed_request_identity_conflict_fails_without_provider(

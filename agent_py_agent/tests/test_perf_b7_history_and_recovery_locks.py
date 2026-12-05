@@ -29,6 +29,7 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
 )
+from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.agent.runtime_db import recovery_guard
 
 
@@ -235,6 +236,11 @@ def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_
     marker.unlink()
     assert not index.settled("receipt", directory)
 
+    # 退役写连接让重扫从冷 WAL 开始，直接覆盖 immutable 只读准入。
+    discard_budgeted_writer(index.path)
+    assert not index.path.with_name(f"{index.path.name}-wal").exists()
+    assert not index.path.with_name(f"{index.path.name}-shm").exists()
+
     write_calls: list[bool] = []
     original_connect = pending_module.private_projection_connection
 
@@ -249,7 +255,7 @@ def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_
 
     monkeypatch.setattr(pending_module, "private_projection_connection", spy_connect)
 
-    # 600 条 / 128 页 = 5 个切片；中间切片 0 次写事务，仅在 complete=True 最后一拍写 1 次。
+    # 中间切片 0 次写事务，仅在收到目录 EOF 时写 1 次。
     for step in range(20):
         index.refresh("receipt", directory)
         if index.settled("receipt", directory):

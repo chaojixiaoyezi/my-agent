@@ -106,6 +106,10 @@ def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind
     if kind == "update":
         publish_learned_skill(store, _publication(store, "create"))
     source = _publication(store, kind)
+    editor_file = tmp_path / "editor-temp"
+    if kind == "update" and interruption == "replaced_old_inode":
+        # 旧正文仍在位时分配替换文件，避免更新后复用旧 inode。
+        editor_file.touch()
     result = subprocess.run(
         [sys.executable, "-c", _CRASH_PUBLISH, str(store.directory), str(store.skills_root), kind, interruption],
         capture_output=True, text=True, check=False, timeout=30,
@@ -154,10 +158,12 @@ def test_skill_publication_recovers_only_its_prepared_body(tmp_path, owner, kind
             user_text = wanted
         else:
             user_text = wanted + "\n用户自己补记。"
-        editor_file = installed.with_name("editor-temp")
         editor_file.write_text(user_text)
         editor_file.replace(installed)
         if interruption == "replaced_old_inode":
+            if kind == "update":
+                edited_file = installed.stat()
+                assert [edited_file.st_dev, edited_file.st_ino] != pending["publish_old_binding"][1]
             recovered = reopened.recover_lifecycle()
             assert recovered["handoff"] == "user_modified"
             if kind == "update":

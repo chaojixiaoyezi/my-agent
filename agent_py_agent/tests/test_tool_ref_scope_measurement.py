@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import os
 import time
 import tracemalloc
 from pathlib import Path
@@ -65,9 +66,9 @@ def _corpus(root: Path) -> tuple[int, str]:
     return total, digest.hexdigest()
 
 
-def _install_meter(monkeypatch, stats: dict) -> None:
+def _install_meter(monkeypatch, stats: dict, opened_indexes: list[str] | None = None) -> None:
     real_loads, real_open = json.loads, Path.open
-    real_roots = tool_output_paths.tool_output_roots_for_lookup
+    real_history = tool_output_paths.historical_tool_output_index_paths
 
     def loads(text, *args, **kwargs):
         stats["json_loads"] += 1
@@ -75,18 +76,28 @@ def _install_meter(monkeypatch, stats: dict) -> None:
 
     def open_path(path, *args, **kwargs):
         handle = real_open(path, *args, **kwargs)
-        if path.name == "index.jsonl" and path.parent.name == "tool_outputs":
+        index = getattr(path, "path", path)
+        name = os.fspath(index) if isinstance(index, Path) else ""
+        if name.endswith(os.path.join("tool_outputs", "index.jsonl")):
             stats["index_opens"] += 1
+            if opened_indexes is not None:
+                opened_indexes.append(name)
             return _MeteredFile(handle, stats)
         return handle
 
-    def roots(root):
+    def discover_history(root):
         stats["lookups"] += 1
-        return real_roots(root)
+        return real_history(root)
 
     monkeypatch.setattr(json, "loads", loads)
     monkeypatch.setattr(Path, "open", open_path)
-    monkeypatch.setattr(tool_output_paths, "tool_output_roots_for_lookup", roots)
+    monkeypatch.setattr(tool_output_paths, "historical_tool_output_index_paths", discover_history)
+
+
+def expected_index_paths(root: Path) -> list[str]:
+    root = root.resolve()
+    directories = [root, *(root / f"runs/2026-10-08/root{number:04d}/work" for number in range(1, 1000))]
+    return [str(path / "blobs/tool_outputs/index.jsonl") for path in directories]
 
 
 @pytest.mark.parametrize("mode", ["compact", "finalization"])
@@ -98,8 +109,9 @@ def test_large_scope_read_work(monkeypatch, mode: str, request) -> None:
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text('{"artifact_refs":{"items":[]}}', encoding="utf-8")
     stats = {"json_loads": 0, "lookups": 0, "index_opens": 0, "read_bytes": 0}
+    opened_indexes = []
     with monkeypatch.context() as context:
-        _install_meter(context, stats)
+        _install_meter(context, stats, opened_indexes)
         gc.collect()
         tracemalloc.start()
         start = time.perf_counter()
@@ -122,6 +134,7 @@ def test_large_scope_read_work(monkeypatch, mode: str, request) -> None:
             "hit-0-tool_output", "hit-12-tool_output", "hit-998-tool_output"]
     assert stats["lookups"] == 1
     assert stats["index_opens"] == 1000
+    assert opened_indexes == expected_index_paths(tmp_path)
     assert stats["read_bytes"] == index_bytes
     assert stats["json_loads"] == (16012 if mode == "compact" else 16013)  # 全行资源合同，收尾另读bundle。
     assert stats["peak_bytes"] < 3 * 1024 * 1024

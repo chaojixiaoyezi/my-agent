@@ -249,7 +249,7 @@ def test_real_plugin_projection_keeps_fixed_proxy_and_rejects_revoked_activation
     enable_with_confirmation(service, "sample-peek")
     registry = plugin_registry(service, catalog_deferred_categories=[])
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         name = plugin_tool_name("sample-peek", "read")
         original = registry.runtime_snapshot()
         projected = replace(original, presentation_deferred_names=frozenset({name}))

@@ -89,17 +89,26 @@ def _round(index, **extra):
                 cached_tokens=1, duration_ms=5.0, **extra)
 
 
-# 内容每轮刷盘一次；首轮还必须刷盘两级目录以耐久发布新封段。
+# 首轮刷盘正文和两级目录，后续轮次在同一段分别刷盘正文和离线回滚发表位。
 @_POSIX_ONLY
-def test_task_round_append_costs_at_most_one_fsync_per_round(tmp_path, fsyncs):
+def test_task_round_append_syncs_only_segment_and_publication(tmp_path, fsyncs, monkeypatch):
     inspector = TaskCallInspector(tmp_path, owner_id="local/main")
+    now = retention.time.time()
+    bucket = retention.cold_segment_bucket
+    monkeypatch.setattr(retention, "cold_segment_bucket", lambda period, _: bucket(period, now))
     for index in range(4):
         fsyncs["targets"].clear()
         inspector.append_round("task-s2", _round(index), create_if_missing=True, include_rounds=False)
         targets = fsyncs["targets"]
         assert stat.S_ISREG(targets[0].st_mode)
-        parents = [tmp_path.joinpath(*parts).stat() for parts in (retention._SEGMENTS, retention.PARTS)] if index == 0 else []
-        assert [(s.st_dev, s.st_ino) for s in targets[1:]] == [(s.st_dev, s.st_ino) for s in parents]
+        if index == 0:
+            segment, = tmp_path.joinpath(*retention._SEGMENTS).glob("*.jsonl")
+            segment_stat = segment.stat()
+            parents = [tmp_path.joinpath(*parts).stat() for parts in (retention._SEGMENTS, retention.PARTS)]
+            expected = [segment_stat, *parents]
+        else:
+            expected = [segment_stat, segment_stat]
+        assert [(s.st_dev, s.st_ino) for s in targets] == [(s.st_dev, s.st_ino) for s in expected]
     detail = inspector.get_task_call_detail("task-s2")
     assert [row["round_id"] for row in detail["rounds"]] == ["r0", "r1", "r2", "r3"]
     assert detail["rounds_coverage"]["status"] == "complete"

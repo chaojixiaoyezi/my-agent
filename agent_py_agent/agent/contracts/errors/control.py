@@ -250,6 +250,31 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前通道会话绑定不可用或无法核验，未自动改绑其它线程；核对会话存储与通道绑定记录后再操作。",
     ),
     error_entry(
+        "THREAD_DELETE_LAYOUT_UNSAFE", "storage",
+        RecoveryAction.REPAIR,
+        "删除尚未开始，线程冷热文件的归属无法核验。请修复清单或文件链接后重试。",
+    ),
+    error_entry(
+        "THREAD_DELETE_PENDING", "state",
+        RecoveryAction.RESUME_CASE,
+        "线程已有待完成的删除操作。请核对原删除记录并使用原幂等键续做。",
+    ),
+    error_entry(
+        "THREAD_DELETE_SOURCE_CHANGED", "state",
+        RecoveryAction.MANUAL_REVIEW,
+        "线程元数据与原删除记录不一致，原操作结果待核验。请核对本地存储和原删除记录。",
+    ),
+    error_entry(
+        "THREAD_DELETE_STATE_UNREADABLE", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "线程删除状态无法确认。请修复存储后使用原请求及幂等键恢复。",
+    ),
+    error_entry(
+        "THREAD_PREDECESSOR_IDENTITY_MISMATCH", "state",
+        RecoveryAction.MANUAL_REVIEW,
+        "线程前后继身份无法核验。请核对原线程和继任线程的持久绑定，确认前暂停续接。",
+    ),
+    error_entry(
         "THREAD_SUCCESSOR_BINDING_UNCONFIRMED", "state",
         RecoveryAction.MANUAL_REVIEW,
         "新会话已创建，但当前通道绑定未确认指向该继任线程，客户端未切换视图；先用 /status 只读核对当前会话再继续，不要原样重复 /new。",
@@ -345,6 +370,22 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             "任务资源停止尚未确认；核对原 task/run 的冻结清单、清理回执与实际状态。"
             "中断或受理不代表资源已退出；不要重放任务、扩大停止范围或假称已停止。"
         ),
+    ),
+    error_entry(
+        "INPUT_QUEUE_RECEIPT_FINALIZATION_FAILED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "原请求已入队，输入回执未完成。请通过原请求 ID 查询输入状态，避免重复提交。",
+    ),
+    error_entry(
+        "INPUT_SUBMISSION_NOT_STARTED", "storage",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "存储错误导致请求未受理。请在存储恢复后保留原请求 ID 和原消息重新提交。",
+        retryable=True,
+    ),
+    error_entry(
+        "INPUT_SUBMISSION_UNCONFIRMED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "原请求受理状态待确认。请通过原请求 ID 查询输入状态，确认前避免重复提交。",
     ),
     error_entry(
         "INPUT_IDENTITY_CONFLICT", "state",
@@ -723,6 +764,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
+        "RUNNER_TIMEOUT_PERSISTENCE_FAILED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "子代理超时记录写入失败，原执行是否退出尚未确认。请按 attempt_id 核对持久状态与执行者退出证据，确认前不要重放。",
+    ),
+    error_entry(
         "RUNNER_ATTEMPT_STALE", "orchestration",
         RecoveryAction.STOP,
         "当前 runner attempt 已被监督器废弃或被新 attempt 接替；旧 attempt 必须停止，等待同一逻辑任务的新 attempt 继续。",
@@ -1025,6 +1071,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'BACKGROUND_APPROVAL_PRIVATE_TUI_REQUIRED', 'permission',
         RecoveryAction.REQUEST_APPROVAL,
         '需要有效的宿主审批或预览确认；请先刷新预览/审批确认后再继续，禁止跳过确认流程。',
+    ),
+    error_entry(
+        "BACKGROUND_APPROVAL_ROOT_UNAVAILABLE", "state",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "审批决定未写入。请等候原后台会话重新读取并核验根任务。",
+    ),
+    error_entry(
+        "BACKGROUND_APPROVAL_TARGET_OWNER_CHANGED", "permission",
+        RecoveryAction.STOP,
+        "目标线程的 owner 已变化。请从当前身份有权访问的原后台会话重新核对目标。",
     ),
     error_entry(
         'BACKGROUND_APPROVAL_ROOT_STALE', 'state',
@@ -1915,6 +1971,33 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "GATEWAY_HISTORY_WAIT_THREAD_INVALID", "validation",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "历史等待记录缺少有效线程标识。核实原请求的规范线程绑定后重新查询等待状态。",
+    ),
+    error_entry(
+        "GATEWAY_CONTROL_ACTIVITY_UNAVAILABLE", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "无法核验原会话的活动请求，控制命令尚未执行。请稍后按原会话与操作重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "GATEWAY_HTTP_ROUTE_FAILED", "runtime",
+        RecoveryAction.MANUAL_REVIEW,
+        "请按 effect_outcome 确认原操作状态，有 status_path 时先查询。确认未执行后，检查 Gateway 日志并修复再重试。",
+    ),
+    error_entry(
+        "GATEWAY_REQUEST_BODY_TOO_LARGE", "resource",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "请求体超过 Gateway 字节上限。请缩减请求体，或改用附件或产物传递大内容。",
+    ),
+    error_entry(
+        "INVALID_CONTENT_LENGTH", "protocol",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "请只发送一个 Content-Length，使用 ASCII 非负十进制整数填写请求体的准确字节数。",
+    ),
+    error_entry(
+        "OWNER_POOL_CAPACITY_EXCEEDED", "resource",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "Gateway 用户执行池已满，当前会话尚未切换。请等待容量释放后重试。",
+        retryable=True,
     ),
     error_entry(
         "GATEWAY_HTTP_PARK_LIMIT", "resource",

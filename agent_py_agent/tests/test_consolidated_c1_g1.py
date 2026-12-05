@@ -734,7 +734,8 @@ def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, 
     if change == "same_observed_stamp":
         signature = reader._blob_stat_signature
         monkeypatch.setattr(reader, "_blob_stat_signature", lambda info: (*signature(info)[:3], 0, 0))
-    discover = reader.tool_output_index_paths_for_lookup
+    scan_sources = reader._scan_exact_artifact_sources
+    record = {"scoped_call_id": "wanted:call", "run_id": "wanted", "path": ""}
     seen = []
     original = reader.iter_decoded_tool_index_objects
 
@@ -742,8 +743,10 @@ def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, 
         seen.append(1)
         yield from original(*args, **kwargs)
 
-    def changed(root):
-        data = json.dumps({"scoped_call_id": "wanted:call", "run_id": "wanted", "path": ""}) + "\n"
+    def changed(*args, **kwargs):
+        # 在主索引首次未命中后、精确来源扫描记录代次前写入。
+        assert len(seen) == 1
+        data = json.dumps(record) + "\n"
         if change == "append":
             with index.open("a") as handle:
                 handle.write(data)
@@ -760,16 +763,16 @@ def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, 
             assert index.stat().st_size == before.st_size
         else:
             index.write_text('{"bad":' + "1" * 5000 + '}\n')
-        return discover(root)
+        return scan_sources(*args, **kwargs)
 
     monkeypatch.setattr(reader, "iter_decoded_tool_index_objects", counted)
-    monkeypatch.setattr(reader, "tool_output_index_paths_for_lookup", changed)
+    monkeypatch.setattr(reader, "_scan_exact_artifact_sources", changed)
     request = reader.ReadToolOutputArtifactRequest(tmp_path, "wanted:call")
     if change == "corrupt":
         with pytest.raises(ValueError):
             reader.prepare_tool_output_artifact_read(request)
     else:
-        assert reader.prepare_tool_output_artifact_read(request).record is not None
+        assert reader.prepare_tool_output_artifact_read(request).record == record
     assert len(seen) == 2
     assert reader._PREPARE_INDEX_READ.get() is None
 

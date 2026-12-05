@@ -173,12 +173,16 @@ def test_lost_index_reports_unknown_then_rebuilds(spool, damage):
 
 
 def test_garbage_index_reports_unknown_never_idle(spool):
-    paths, _wakes, root = spool
-    _drain(paths)
+    paths, wakes, root = spool
+    # 模拟启动时已损坏的主库，避免活连接的 WAL 或页缓存提供旧的有效快照。
     database = paths.root / "request-ready.sqlite3"
+    database.parent.chmod(0o700)
+    database.touch(mode=0o600)
     database.write_bytes(b"not a sqlite database" * 64)
     result, coverage = _snapshot(paths, root)
     assert coverage == "unknown" and result["coverage_gaps"] == ["STATUS_ACTIVE_INDEX_UNREADABLE"], result
+    assert result["ok"] is False and result["error_code"] == "CONVERSATION_STATUS_COVERAGE_UNKNOWN"
+    assert wakes
 
 
 def _settle_ready_index(paths):

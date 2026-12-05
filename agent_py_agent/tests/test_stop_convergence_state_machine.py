@@ -315,13 +315,20 @@ def _reconciler(tmp_path, *, submit, status, events):
     )
 
 
-def test_tui_keeps_a_pending_stop_row_and_finishes_unconfirmed_once(tmp_path):
+@pytest.mark.parametrize(("delivery_status", "expected_warnings"), [
+    ("accepted", []),
+    ("unknown", [("error", "RuntimeError")]),
+])
+def test_tui_keeps_a_pending_stop_row_and_finishes_unconfirmed_once(tmp_path, delivery_status, expected_warnings):
     events: list[tuple[str, ...]] = []
     polled: list[str] = []
 
     def submit(_entry):
-        return ConversationControlResult("stop", True, "停止已送达，正在确认目标全部退出。",
-                                         operation_id="gwctl-stop", control_state="stop_convergence_pending")
+        return ConversationControlResult(
+            "stop", delivery_status == "accepted", "正在核实停止进度。",
+            operation_id="gwctl-stop", control_state="stop_convergence_pending",
+            delivery_status=delivery_status,
+        )
 
     def status(operation_id):
         polled.append(operation_id)
@@ -333,10 +340,11 @@ def test_tui_keeps_a_pending_stop_row_and_finishes_unconfirmed_once(tmp_path):
     reconciler.enqueue(entry)
     reconciler._reconcile_one(entry)
     rows = reconciler._read_entries()
-    assert list(rows) == ["control-stop"] and rows["control-stop"].operation_id == "gwctl-stop" and events == []
+    assert list(rows) == ["control-stop"] and rows["control-stop"].operation_id == "gwctl-stop"
+    assert events == expected_warnings
     reconciler._reconcile_one(rows["control-stop"])
     assert polled == ["gwctl-stop"] and reconciler._read_entries() == {}
-    assert events == [("complete", "control-stop", "physical_exit_unconfirmed")]
+    assert events == [*expected_warnings, ("complete", "control-stop", "physical_exit_unconfirmed")]
 
 
 @pytest.mark.parametrize(("state", "watched"), [("stop_convergence_pending", True),

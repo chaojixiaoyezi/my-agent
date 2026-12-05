@@ -1215,9 +1215,11 @@ COMPLETIONS = {"foreground": _complete_foreground, "host-command": _complete_hos
 
 def _settled_lock(decision):
     lock = decision.with_name(decision.name + ".lock")
-    # 原桥消费后只删除决定本身；锁仍在，故两层哈希目录不能被 rmdir。
-    assert not decision.exists() and lock.is_file() and lock.read_bytes() == b""
-    assert sorted(p.name for p in decision.parent.iterdir()) == [lock.name]
+    # 原桥保留已消费回执用于重放，并保留原空锁。
+    receipt = json.loads(decision.read_bytes())
+    assert receipt["state"] == "consumed" and receipt["decision"] == "approved"
+    assert lock.is_file() and lock.read_bytes() == b""
+    assert sorted(p.name for p in decision.parent.iterdir()) == [decision.name, lock.name]
     return lock
 
 
@@ -1269,9 +1271,11 @@ def test_normal_stop_after_completed_approval_records_stable_settled_lock(tmp_pa
     stop = case.fact["standalone_stop"]
     assert stop["blockers"] == [] and stop["sources"] is not None
     ref = "gateway/" + "/".join(lock.relative_to(case.paths.root).parts)
+    decision_ref = case.decision.relative_to(case.paths.root).as_posix()
     current = inventory.standalone_inventory(case.home, case.config, case.paths)
     # 已结空锁带原身份目录链进入摘要；后继迁移重算与停止事实一致，锁本身不被删除或改写。
     assert current["files"][ref] == EMPTY_DIGEST
+    assert current["files"][decision_ref] == hashlib.sha256(case.decision.read_bytes()).hexdigest()
     assert all("gateway/" + "/".join(parent.relative_to(case.paths.root).parts) in current["namespaces"]
                for parent in (lock.parent, lock.parent.parent))
     assert inventory.standalone_inventory(case.home, case.config, case.paths) == current

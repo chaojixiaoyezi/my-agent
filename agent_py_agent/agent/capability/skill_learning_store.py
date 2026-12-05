@@ -3211,11 +3211,26 @@ def _prepared_lifecycle_operation(
     *,
     source_rel: str,
     target_rel: str,
+    versions_rel: str,
     created_at: float,
     reason_code: str,
-    **operation_details: object,
+    tombstone_rel: str | None = None,
+    candidate_rel: str | None = None,
+    candidate_name: str | None = None,
+    candidate_sha256: str | None = None,
+    candidate_revision: int | None = None,
+    publish_record: dict[str, object] | None = None,
+    publish_assets: dict[str, dict[str, object]] | None = None,
+    publish_old_binding: list[list[int]] | None = None,
+    publish_new_binding: list[list[int]] | None = None,
 ) -> dict[str, object]:
-    return {
+    candidate_fields = {
+        "candidate_rel": candidate_rel,
+        "candidate_name": candidate_name,
+        "candidate_sha256": candidate_sha256,
+        "candidate_revision": candidate_revision,
+    }
+    operation: dict[str, object] = {
         "operation_id": operation_id,
         "kind": kind,
         "phase": "prepared",
@@ -3224,10 +3239,21 @@ def _prepared_lifecycle_operation(
         "expected_sha256": current.sha256,
         "source_rel": source_rel,
         "target_rel": target_rel,
-        **operation_details,
+        "versions_rel": versions_rel,
         "created_at": created_at,
         "reason_code": reason_code,
     }
+    operation.update({key: value for key, value in candidate_fields.items() if value is not None})
+    if tombstone_rel is not None or kind == "remove":
+        operation["tombstone_rel"] = tombstone_rel
+    if kind == "publish":
+        operation.update({
+            "publish_record": publish_record,
+            "publish_assets": publish_assets,
+            "publish_old_binding": publish_old_binding,
+            "publish_new_binding": publish_new_binding,
+        })
+    return operation
 
 
 def publication_record_digest(record: LearnedSkill) -> str:

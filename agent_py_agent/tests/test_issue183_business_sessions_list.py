@@ -156,16 +156,18 @@ def test_sessions_list_keeps_request_viewer_during_interleaving(background_http,
         first = pool.submit(background_call, background_http, 'sessions.list', user=first_user)
         try:
             assert entered.wait(timeout=5), 'first request did not construct its context'
+            first_context, first_services = contexts[first_user]
+            shared_host = first_services.host
             second_status, second_result = background_call(background_http, 'sessions.list', user=second_user)
             assert second_status == 200 and second_result['error'] is None, second_result
             assert second_result['data']['owner_id'] == base.home_paths.owner_id
             assert [(item['thread_id'], item['channel_user_id'], item['conversation_id'], item['preview'])
                 for item in second_result['data']['items']] == [expected[second_user]]
-            first_context, first_services = contexts[first_user]
             second_context, second_services = contexts[second_user]
-            assert first_services is second_services
+            assert first_services is second_services and second_services.host is shared_host
             assert first_context.host is not second_context.host
-            assert first_services.host is second_context.host
+            assert shared_host.business_session_list is api._native_request_port_unavailable
+            assert first_context.host.business_session_list is not second_context.host.business_session_list
         finally:
             release.set()
         first_status, first_result = first.result(timeout=10)

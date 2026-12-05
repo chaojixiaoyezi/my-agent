@@ -1095,7 +1095,10 @@ def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path,
     from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
     from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
-    from agent_py_agent.agent.scheduler.repository import scheduler_tick_deadline
+    from agent_py_agent.agent.scheduler.repository import (
+        _CLAIM_CLOCK_PROJECTION_PREFIX,
+        scheduler_tick_deadline,
+    )
 
     _, thread, repository = _setup(tmp_path)
     repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
@@ -1132,7 +1135,7 @@ def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path,
     assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1095
     clock = repository._claim_clock
     with closing(clock.connect()) as conn:
-        assert clock.current_source(conn) == repository._claim_store_generation()
+        assert clock.current_source(conn) == f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{repository._claim_store_generation()}"
 
 
 def test_auxiliary_clock_logged_by_lock_errno_or_io_failure(tmp_path, monkeypatch, caplog):

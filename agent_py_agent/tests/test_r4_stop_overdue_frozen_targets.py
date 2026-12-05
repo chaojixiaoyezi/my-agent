@@ -207,14 +207,14 @@ def test_overdue_stop_reclaims_only_original_managed_process(gateway, monkeypatc
         assert manifest and manifest["candidates"]["processes"] == [original]
         assert store.load(original).record["stop_requested"] is after_delivery
         deliveries = []
-        request_stop = ProcessSessionTransaction.request_stop
+        request_stop = ProcessSessionTransaction.request_stop_with_coverage
 
         def observe_delivery(transaction, *args, **kwargs):
-            receipt = request_stop(transaction, *args, **kwargs)
-            deliveries.append([record["session_id"] for record in receipt.records])
-            return receipt
+            selection = request_stop(transaction, *args, **kwargs)
+            deliveries.append([record["session_id"] for record in selection.receipt.records])
+            return selection
 
-        monkeypatch.setattr(ProcessSessionTransaction, "request_stop", observe_delivery)
+        monkeypatch.setattr(ProcessSessionTransaction, "request_stop_with_coverage", observe_delivery)
         with _live_process(agent, thread.thread_id, tmp_path / "second") as (successor, new, _):
             operations.drain_stop_obligations(agent, paths)
             assert store.load(original).record["stop_requested"]

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ...common.value_parsing import dedupe_strings
+from ...runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from ...runtime_errors import runtime_error_report
 from ..compact_action_guard import (
     CompactActionGuardOptions,
     CompactActionGuardRequest,
@@ -93,7 +95,22 @@ class _CompactResumePayloadParts:
 
 def build_memory_compact_resume(root: str | Path, options: MemoryCompactResumeOptions) -> dict[str, Any]:
     workspace = Path(root)
-    metadata_path = resolve_compact_metadata_path(workspace, options.apply_ref)
+    try:
+        metadata_path = resolve_compact_metadata_path(workspace, options.apply_ref)
+    except RuntimeDatabaseDeferred as exc:
+        error = runtime_error_report(exc, context="compact_resume.metadata")
+        blocked = build_blocked_compact_resume(BlockedCompactResumeRequest(
+            workspace=workspace,
+            apply_ref=options.apply_ref,
+            owner_type=options.owner_type,
+            owner_id=options.owner_id,
+            resume_mode=options.resume_mode,
+            metadata_path=workspace / options.apply_ref,
+            status="blocked_compact_metadata_load_error",
+            metadata_load_error=error,
+        ))
+        blocked["next_actions"] = [error["next_action"]]
+        return blocked
     metadata_report = read_json_object_report(metadata_path, context="compact_resume.metadata")
     metadata = metadata_report.payload
     if not metadata:

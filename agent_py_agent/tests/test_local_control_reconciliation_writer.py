@@ -19,7 +19,7 @@ def test_actual_local_reconcile_only_consumes_original_result(delivery, tmp_path
     text = '/btw 继续检查'
     calls = []
 
-    def failed_effect(*_args):
+    def failed_effect(*_args, control_activity):
         calls.append('effect')
         raise OSError('受控投递错误')
 

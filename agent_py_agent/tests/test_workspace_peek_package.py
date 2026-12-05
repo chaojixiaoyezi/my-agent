@@ -300,7 +300,7 @@ def test_actual_package_original_install_call_disable_reenable_remove(installed_
     registry = plugin_registry(service)
     name = plugin_tool_name("workspace-peek", "show")
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         call = invoke_registered_tool(service, registry, name, {"path": "input.txt", "bytes": 16})
         assert call["state"] == "succeeded", call
         assert json.loads(json.loads(call["stored_output"])["result"])["text"] == text
@@ -310,7 +310,7 @@ def test_actual_package_original_install_call_disable_reenable_remove(installed_
         assert disabled["details"]["released"]
         rejected = invoke_registered_tool(service, registry, name, {"path": "input.txt"}, request_id="old", snapshot=old)
         assert rejected["state"] == "failed", rejected
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert name not in registry.tools and "read_file" in registry.tools
         _, reenabled = enable_with_confirmation(service, "workspace-peek", request_id="reenable", request_permission=_approve)
         assert "普通中文示例：" in reenabled["message"]
@@ -321,7 +321,7 @@ def test_actual_package_original_install_call_disable_reenable_remove(installed_
         assert json.loads(json.loads(again["output"])["result"])["text"] == text
         removed = manage(service, "/plugins remove workspace-peek", "remove")
         assert removed["details"]["removed"] and not service.installations.snapshot()
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert name not in registry.tools and "read_file" in registry.tools
         assert (tmp_path / "input.txt").read_text() == text
         core = execute_registry_test_call(registry, "read_file", {"path": "input.txt"}, call_id="core-after-remove")

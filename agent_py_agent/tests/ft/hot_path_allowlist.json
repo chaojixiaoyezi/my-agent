@@ -256,9 +256,17 @@
       "count": 1,
       "reason": "cold-path: one process-wide borrowed lease release worker"
     },
+    "agent/tooling/registry.py::_run_registry_connections::thread_ctor": {
+      "count": 1,
+      "reason": "cold-path: one daemon handshake for each claimed MCP client launch or due reconnect, outside catalog locks; healthy unchanged clients never launch it"
+    },
     "agent/tooling/tool_operation_coordinator.py::_reconcile_unknown_operation::replace_on_fast_frozen": {
       "count": 1,
       "reason": "cold-path: the unknown-outcome reconciliation branch replaces a storage-layer claim"
+    },
+    "cli/gateway_loops.py::_gateway_heartbeat_loop::thread_ctor": {
+      "count": 1,
+      "reason": "cold-path: one daemon queue sampler at heartbeat startup per Gateway generation, outside periodic ticks; signaled to stop when the heartbeat exits"
     }
   },
   "version": 1

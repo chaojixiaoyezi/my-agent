@@ -315,19 +315,23 @@ def test_curator_postcommit_promotion_must_not_overlap_migration(tmp_path, monke
 def test_backlog_promotion_also_holds_curator_lease(tmp_path, monkeypatch):
     service, conversations, _, _ = _setup(tmp_path)
     curator = _curator(tmp_path, conversations, service.candidates)
-    # 只隔离积压候选选择；候选only不再触发工作，先由原显式pending入口启动合法批次，再核真实租约和提交链。
+    # 用显式待办启动批次，并给夹具配置收到积压候选时所需的晋升能力。
+    monkeypatch.setattr(curator, "promotion_callback", service.promote)
     monkeypatch.setattr(curator, "_pending_promotable_candidate_ids", lambda **kwargs: ["backlog"])
     seen = []
 
-    def promote(ids):
-        seen.append(curator.state_store.load().active_lease)
+    def promote(ids, *, retry_out, **kwargs):
+        state = curator.state_store.load()
+        seen.append((ids, state.active_lease.get("run_id")))
+        assert "backlog" in state.candidate_scan_cursor["retry"]
         return 1, (), ()
 
     monkeypatch.setattr(curator, "_promote_eligible", promote)
     curator.request("task_complete")
     result = curator.run_if_due(now=datetime(2026, 10, 9, 12, tzinfo=timezone.utc))
     assert result.status == "succeeded"
-    assert seen and all(seen), seen
+    assert result.run_id
+    assert seen == [(["backlog"], result.run_id)]
     assert curator.state_store.load().active_lease == {}
     assert result.reason == "task_complete"
     assert curator.state_store.load().pending_reasons == []

@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -298,11 +299,11 @@ def test_retention_lane_caps_its_idle_wait_only_while_connections_are_parked(tmp
 
 # T4-08：5,000 个 owner 轮转两整轮：第二轮每个 owner 都与上次标记相同，全部证明无事（上限 4,096 时每轮中途整表清空，
 #   一部分 owner 永远是首访）。
-def test_view_marks_hold_a_full_rotation_of_the_owner_target(monkeypatch):
+def test_view_marks_hold_a_full_rotation_of_the_owner_target(tmp_path, monkeypatch):
     views = object.__new__(gateway_loops._GatewayViewMaintenance)
     views.config = None
     views.control = None
-    views._view_marks = {}
+    views._view_marks = OrderedDict()
     monkeypatch.setattr(gateway_loops, "_commit_gateway_background", lambda _control, operation, **_k: operation())
 
     def refresh(_store, *, config, run_slice, stop_requested):
@@ -311,5 +312,6 @@ def test_view_marks_hold_a_full_rotation_of_the_owner_target(monkeypatch):
     monkeypatch.setattr(owner_conversation_store, "refresh_owner_conversation_views", refresh)
     stop = threading.Event()
     owners = [f"owner-{index}" for index in range(5000)]
-    assert not any(views._refresh_store(None, owner, stop) for owner in owners), "首轮都是首访"
-    assert all(views._refresh_store(None, owner, stop) for owner in owners), "第二轮整轮证明无事"
+    stores = {owner: SimpleNamespace(storage=SimpleNamespace(root=tmp_path / owner)) for owner in owners}
+    assert not any(views._refresh_store(stores[owner], owner, stop) for owner in owners), "首轮都是首访"
+    assert all(views._refresh_store(stores[owner], owner, stop) for owner in owners), "第二轮整轮证明无事"

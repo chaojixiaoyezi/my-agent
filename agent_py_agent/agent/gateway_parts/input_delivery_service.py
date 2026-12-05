@@ -55,6 +55,7 @@ from .io import (
     gateway_cleanup_deadline,
     gateway_post_action_commit_scope,
     gateway_request_deadline_scope,
+    gateway_request_remaining_seconds,
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
@@ -260,7 +261,8 @@ def _raise_for_input_read_report(report, corruption_message: str) -> None:
 # 已归档consumed回执仍是同id重试的权威；只在热文件明确缺失且无读错误时按索引回落。
 # LLM: 只在热文件明确缺失且无错误时按归档索引回落；显式blocking保持原读口默认及非阻塞形态。
 # 函数用途: 读取输入回执的热文件或已提交的冷归档原件。
-def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_only: bool = False, deadline=None):
+def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_only: bool = False, deadline=None,
+                               archive_wait_deadline: float | None = None):
     reader = read_json_snapshot if snapshot_only else read_json_file_report
     cleanup_deadline = gateway_cleanup_deadline()
     if cleanup_deadline is not None:
@@ -273,7 +275,10 @@ def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_o
     if ((report.load_error is None or isinstance(report.source_error, FileNotFoundError))
             and not report.lock_busy and not report.payload and not path.exists()):
         from .runtime_file_retention import lookup_runtime_file
-        archived = lookup_runtime_file(paths, "input_receipts", path.name, deadline=deadline)
+        archive_deadline = deadline if archive_wait_deadline is None else (
+            archive_wait_deadline if deadline is None else min(deadline, archive_wait_deadline))
+        archived = lookup_runtime_file(paths, "input_receipts", path.name, deadline=archive_deadline,
+                                       wait_for_segment_index=archive_wait_deadline is not None)
         if archived is not None:
             if isinstance(archived, bytes):
                 payload = json.loads(archived)
@@ -322,7 +327,8 @@ def load_or_prepare_gateway_input_request_locked(
     client_message_id, guidance_dedupe_key = request.client_message_id, request.guidance_dedupe_key
     prepared_request, prepare_request = request.prepared_request, request.prepare_request
     path = gateway_input_receipt_path(paths, request_id)
-    report = _read_input_receipt_report(paths, path)
+    # 首次受理须先确认同 ID 的封存回执。沿原请求预算等待 SQLite 的短暂写竞争。
+    report = _read_input_receipt_report(paths, path, archive_wait_deadline=_admission_archive_wait_deadline())
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
         if path.exists():
@@ -361,6 +367,13 @@ def load_or_prepare_gateway_input_request_locked(
         receipt = _commit_fresh_gateway_input(paths, receipt, prepared_request, prepare_request)
     _validate_prepared_request(receipt)
     return receipt, False
+
+
+def _admission_archive_wait_deadline() -> float | None:
+    if gateway_cleanup_deadline() is not None:
+        return None
+    remaining = gateway_request_remaining_seconds()
+    return None if remaining is None else time.monotonic() + remaining
 
 
 _InputSubmissionOutcome = Literal["unknown", "not_started", "action_committed"]
@@ -1951,10 +1964,12 @@ def _materialize_prepared_request_locked(
     receipt: GatewayInputReceipt,
 ) -> bool:
     _validate_prepared_request(receipt)
+    archive_deadline = _admission_archive_wait_deadline()
+    archive_options = {} if archive_deadline is None else {"archive_wait_deadline": archive_deadline}
     for folder in (paths.inbox, paths.processing, paths.terminal):
         candidate = folder / f"{receipt.request_id}.json"
         # 终态未知上报原物化失败，不能越过封存终态重新创建 inbox。
-        exists = (gateway_terminal_exists(paths, candidate.name)
+        exists = (gateway_terminal_exists(paths, candidate.name, **archive_options)
                   if folder == paths.terminal else candidate.is_file())
         if not exists:
             continue

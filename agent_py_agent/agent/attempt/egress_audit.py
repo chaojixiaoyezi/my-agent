@@ -114,10 +114,13 @@ def _writer(path: Path):
                 raise OSError("egress audit database identity changed")
 
         sidecars = _projection_sidecar_identities(path)
+
         def open_connection():
             timeout = max(0.0, deadline - time.monotonic())
-            db = _open_projection_writer(path, identity, verify, info.st_size, timeout,
-                                         active_wal=_has_projection_wal(sidecars))
+            db = _open_projection_writer(
+                path, identity, verify, info.st_size, timeout,
+                active_wal=_has_projection_wal(sidecars), is_wal_projection=False,
+            )
             try:
                 db.execute("PRAGMA journal_mode=WAL").close()
                 db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}").close()

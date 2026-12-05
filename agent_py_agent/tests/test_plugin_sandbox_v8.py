@@ -368,7 +368,7 @@ def _fake_v8_client_case(tmp_path):
     manifest = SimpleNamespace(plugin_id="sample", permissions=object(), settings_schema={},
                                host_api=(), host_api_v9=False)
     installation = SimpleNamespace(activation=activation, manifest=manifest, settings_json="{}")
-    owner = SimpleNamespace(root=root, plugins_dir=plugins, home_dir=root)
+    owner = SimpleNamespace(root=root, plugins_dir=plugins, home_dir=root, owner_id="local/main")
     return owner, installation, cwd, data_dir, hidden
 
 

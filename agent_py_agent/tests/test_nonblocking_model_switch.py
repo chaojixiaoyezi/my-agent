@@ -53,14 +53,30 @@ def test_m1_text_model_save_does_not_wait_for_execution_snapshot(monkeypatch):
     from agent_py_agent.agent.gateway_parts import model_profile_service as service
 
     calls = []
-    listing = {"ok": True, "selected": "A", "profiles": [{"id": "B", "model_name": "B"}]}
-    monkeypatch.setattr(service, "_scoped_model_host", lambda *args, **opts: (object(), SimpleNamespace(thread_id="thread")))
-    monkeypatch.setattr(service, "scoped_model_operation", lambda host, operation, payload, thread, scope, *, blocking: (calls.append(operation), listing)[1])
-    monkeypatch.setattr(service, "_model_execution_snapshot", lambda *args: (_ for _ in ()).throw(RuntimeError("slow snapshot")))
-    result = service.execute_model_text_control(object(), ConversationControlCommand("model", operation="select", value="B"),
-        SimpleNamespace(channel="chat", metadata={}))
+    profiles = [{"id": "B", "model_name": "B"}]
+    listing = {"ok": True, "selected": "A", "profiles": profiles}
+    receipt = {"thread_id": "thread", "selected": "B", "selection_revision": 2,
+               "saved_at": 123, "adoption_status": "pending"}
+    host = object()
+    scope = SimpleNamespace(channel="chat", metadata={})
+
+    def operation(config_host, name, payload, thread_id, resolved_scope, *, blocking, list_snapshot=False):
+        assert config_host is host and resolved_scope is scope
+        calls.append((name, payload, thread_id, blocking, list_snapshot))
+        return listing if name == "list" else {"ok": True, **receipt}
+
+    monkeypatch.setattr(service, "_scoped_model_host", lambda *_args: (host, SimpleNamespace(thread_id="thread")))
+    monkeypatch.setattr(service, "scoped_model_operation", operation)
+    monkeypatch.setattr(service, "_model_execution_snapshot", lambda *_args: pytest.fail("保存不得读取执行快照"))
+    result = service.execute_model_text_control(
+        object(), ConversationControlCommand("model", operation="select", value="B"), scope,
+    )
     assert result.ok, result.message
-    assert calls == ["list", "select"]
+    assert calls == [
+        ("list", {}, "thread", False, True),
+        ("select", {"profile_id": "B"}, "thread", False, False),
+    ]
+    assert result.details == {"profiles": profiles, **receipt}
 
 
 # LLM: 占住真实 outbox 进程锁，调用真实按键控制分派；用单调时钟断言回调不等锁释放，不把开始线程当持久成功。

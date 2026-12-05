@@ -45,7 +45,7 @@ def test_retention_keeps_the_conversation_when_the_sidecar_is_a_link(tmp_path):
     assert outside.read_bytes() == b"not owned\n"
 
 
-# 函数用途: 验证删除线程同时删掉它的位置索引点文件，其他线程的点文件不动；点文件是链接时不跟随、删除仍成功。
+# 函数用途: 验证按线程清理位置索引，遇到链接时保留源文件，移除链接后可续跑。
 def test_delete_thread_removes_its_position_sidecar_only(case):  # noqa: F811
     storage = case.store.storage
     other = case.store.threads.create(owner_id=case.home.owner_id, owner_home=str(case.home.home_dir))
@@ -64,9 +64,19 @@ def test_delete_thread_removes_its_position_sidecar_only(case):  # noqa: F811
     outside.write_bytes(b"not owned\n")
     sidecars[other.thread_id].unlink()
     os.symlink(outside, sidecars[other.thread_id])
-    assert case.service.delete_thread({"thread_id": other.thread_id})["deleted"] is True
+    params = {"thread_id": other.thread_id}
+    hot = storage.message_path(other.thread_id)
+    before = hot.read_bytes()
+    pending = case.service.delete_thread(params)
+    assert pending["deleted"] is False and pending["cleanup_pending"] is True
+    assert pending["cleanup_code"] == "THREAD_DELETE_STORAGE_BLOCKED"
+    assert hot.read_bytes() == before
+    assert sidecars[other.thread_id].is_symlink() and outside.read_bytes() == b"not owned\n"
+
+    sidecars[other.thread_id].unlink()
+    assert case.service.delete_thread(params)["deleted"] is True
     assert not storage.message_path(other.thread_id).exists()
-    assert os.path.islink(sidecars[other.thread_id]) and outside.read_bytes() == b"not owned\n"
+    assert outside.read_bytes() == b"not owned\n"
 
 
 def test_delete_thread_wins_against_a_late_display_checkpoint(case, monkeypatch):  # noqa: F811

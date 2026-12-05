@@ -250,7 +250,10 @@ def test_unfrozen_or_corrupt_prepared_stop_cannot_authorize_recovery(gateway, mo
 
     code, projected = _request(gateway, "GET", f"/control-status/{operation_id}")
     if manifest is None:
-        assert code == 200 and projected["control_state"] == "prepared"
+        assert code == 200 and projected["control_state"] == "physical_exit_unconfirmed"
+        assert projected["ok"] is False and projected["delivery_status"] == "unknown"
+        assert projected["error_code"] == "STOP_PHYSICAL_EXIT_UNCONFIRMED"
+        assert projected["details"]["convergence"]["manifest_complete"] is False
     else:
         assert code == 503 and projected["error_code"] == "CONTROL_OPERATION_RECEIPT_CORRUPT"
     operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=1, max_ms=1000)

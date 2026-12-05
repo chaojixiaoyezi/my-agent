@@ -321,6 +321,8 @@ def test_subscription_sharing_rejection_triggers_single_clean_retry_and_latches(
 
 def test_manual_compact_binds_provider_runtime_scope_matching_auto_compact(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation import compact_request_budget
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 
     monkeypatch.setattr(compact_request_budget, "resolve_model_context_window_tokens", lambda _agent: 1_000_000)
     config = AgentConfig(
@@ -386,16 +388,10 @@ def test_manual_compact_binds_provider_runtime_scope_matching_auto_compact(tmp_p
         )
     thread = agent.conversation_store.threads.require(ctx.thread_id)
 
-    monkeypatch.setattr(control_service, "_live_window_request", lambda *_a: None)
     monkeypatch.setattr(control_service, "_request_agent_for_scope", lambda *_a: agent)
-    monkeypatch.setattr(control_service, "_conversation_thread_for_scope", lambda *_a: thread)
-
-    result = control_service._execute_registered_compact_control(
-        agent,
-        None,
-        SimpleNamespace(value=""),
-        SimpleNamespace(),
-    )
+    scope = control_service.GatewayControlScope("ou_manual_scope", "feishu", "oc_manual_scope")
+    command = parse_conversation_control("/compact")
+    result = control_service._execute_compact_control(agent, gateway_paths(agent), command, scope)
     assert result.ok, (result.error_code, result)
 
     with provider_runtime_scope(agent, SimpleNamespace(thread_id=thread.thread_id)):

@@ -573,9 +573,9 @@ def test_not_due_owner_avoids_full_path_assembly_but_refreshes_hint(tmp_path, mo
     controller, home, owners, calls = _controller(tmp_path, monkeypatch, maintenance_clock, 1)
     controller.tick(now=200_000)
     observed, assembled, notices = [], [], []
-    original = gateway_loops.resolve_owner_home
+    original = gateway_loops.resolve_owner_home_location
 
-    def resolve(root, identity):
+    def locate(root, identity):
         observed.append((root, identity))
         return original(root, identity)
 
@@ -583,15 +583,17 @@ def test_not_due_owner_avoids_full_path_assembly_but_refreshes_hint(tmp_path, mo
         assembled.append(1)
         raise AssertionError('not_due must not assemble business paths')
 
-    monkeypatch.setattr(gateway_loops, 'resolve_owner_home', resolve)
+    monkeypatch.setattr(gateway_loops, 'resolve_owner_home_location', locate)
+    monkeypatch.setattr(gateway_loops, 'resolve_owner_home', forbidden)
     monkeypatch.setattr(gateway_loops, 'home_paths_with_owner', forbidden)
     controller._wake_hints = SimpleNamespace(note_maintenance=lambda owner, path, **kwargs: notices.append((owner, path)))
     calls.clear()
     reports = []
     controller._run_scoped_owner(owners[0].identity, 200_000, reports)
     assert not assembled and not calls
-    # 独立的定时历史维护仍检查原始文件是否存在；留存入口未展开业务路径。
-    assert observed == [(home.root, owners[0].identity)]
+    # 留存到期探测和定时历史源检查各做一次轻量定位。
+    target = (home.root, owners[0].identity)
+    assert observed == [target, target]
     assert len(reports) == 1 and not reports[0].ran and reports[0].status == 'not_due'
     assert notices == [(('feishu', 'user', 'owner-000'), owners[0].home_dir)]
 

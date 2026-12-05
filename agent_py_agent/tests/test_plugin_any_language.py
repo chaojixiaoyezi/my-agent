@@ -289,7 +289,7 @@ def test_executable_plugin_needs_user_confirmation_then_runs_and_releases(tmp_pa
     assert not (environment / RUNTIME_PIN_FILE).exists()
     registry = plugin_registry(service)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         name = plugin_tool_name(PLUGIN_ID, "read")
         source = tmp_path / "input.txt"
         source.write_text("任意语言插件读取")
@@ -330,7 +330,7 @@ def test_interpreter_plugin_pins_interpreter_and_runs_script(tmp_path, monkeypat
     assert stat.S_IMODE((environment / RUNTIME_PIN_FILE).stat().st_mode) == 0o600
     registry = plugin_registry(service)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         source = tmp_path / "input.txt"
         source.write_text("解释器插件读取")
         result = invoke_registered_tool(service, registry, plugin_tool_name(PLUGIN_ID, "read"), {"path": str(source)})

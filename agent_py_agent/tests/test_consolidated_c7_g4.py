@@ -1591,19 +1591,30 @@ def test_new_candidate_not_visible_before_publication(conversations, monkeypatch
 # LLM: 只替换前台窗口查询，线程及新会话控制仍运行原实现。
 # 函数用途: 验证Gateway拒绝前台忙碌而不回收后台。
 def test_new_gateway_entry_rejects_foreground_only(conversations, monkeypatch):
+    from contextlib import ExitStack
+
     from agent_py_agent.agent.conversation.control_commands import ConversationControlCommand
-    from agent_py_agent.agent.gateway_parts import control_service
+    from agent_py_agent.agent.gateway_parts import control_service, request_worker
     original = thread(conversations)
     agent = SimpleNamespace(conversation_store=conversations)
-    monkeypatch.setattr(control_service, "_request_agent_for_scope", lambda *_: agent)
-    monkeypatch.setattr(control_service, "_live_window_requests", lambda *_: [])
-    entry = getattr(control_service, "_execute_gateway_new_session", None)
-    assert callable(entry), "Gateway必须在停止或模型分支之前分派/new"
-    scope = SimpleNamespace(channel="feishu", user_id="ou_owner", conversation_id="oc_private")
-    result = entry(agent, None, ConversationControlCommand("new"), scope)
+    monkeypatch.setattr(control_service, "bind_gateway_control_scope_owner", lambda _, scope: scope)
+    monkeypatch.setattr(request_worker, "_resolve_request_agent_for_owner", lambda *_: agent)
+    scope = control_service.GatewayControlScope(channel="feishu", user_id="ou_owner", conversation_id="oc_private")
+    command = ConversationControlCommand("new")
+    processing = [control_service._GatewayRequestRecord(None, {"status": "processing", "turn_phase": "closed"})]
+    monkeypatch.setattr(control_service, "_indexed_control_processing", lambda *_: (processing, None))
+
+    with ExitStack() as leases:
+        prepared, rejected = control_service.prepare_gateway_new_session(agent, None, scope, leases)
+        assert rejected is None
+        result = control_service._execute_gateway_new_session(prepared, command, scope)
     assert result.ok and result.details["predecessor_thread_id"] == original.thread_id
-    monkeypatch.setattr(control_service, "_live_window_requests", lambda *_: [object()])
-    busy = entry(agent, None, ConversationControlCommand("new"), scope)
+
+    processing.append(control_service._GatewayRequestRecord(None, {"status": "processing", "turn_phase": "open"}))
+    with ExitStack() as leases:
+        prepared, rejected = control_service.prepare_gateway_new_session(agent, None, scope, leases)
+        assert rejected is None
+        busy = control_service._execute_gateway_new_session(prepared, command, scope)
     assert not busy.ok and busy.error_code == "NEW_SESSION_BUSY"
 
 

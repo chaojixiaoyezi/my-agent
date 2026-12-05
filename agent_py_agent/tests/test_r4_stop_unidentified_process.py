@@ -34,14 +34,14 @@ def test_frozen_process_missing_authority_does_not_mask_its_sibling(gateway, mon
         frozen = read_json_file(path)["stop_manifest"]
         assert set(frozen["candidates"]["processes"]) == set(frozen["stop_processes"]) == {suspect, sibling}
         delivered = []
-        request_stop = ProcessSessionTransaction.request_stop
+        request_stop = ProcessSessionTransaction.request_stop_with_coverage
 
         def observe_delivery(transaction, *args, **kwargs):
-            receipt = request_stop(transaction, *args, **kwargs)
-            delivered.extend(record["session_id"] for record in receipt.records)
-            return receipt
+            selection = request_stop(transaction, *args, **kwargs)
+            delivered.extend(record["session_id"] for record in selection.receipt.records)
+            return selection
 
-        monkeypatch.setattr(ProcessSessionTransaction, "request_stop", observe_delivery)
+        monkeypatch.setattr(ProcessSessionTransaction, "request_stop_with_coverage", observe_delivery)
         load = ProcessSessionTransaction.load
 
         def observe_original(transaction, session_id):

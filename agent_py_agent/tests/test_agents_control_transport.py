@@ -54,7 +54,7 @@ def transport(host, source, tmp_path, monkeypatch):  # noqa: F811
 
 # LLM: stopEvent阻止异步runner，只直接调用原_reconcile_one；所有nonce/来源/解析/outbox是真正产品函数。
 # 函数用途: 建立可确定观察一次对账的真实TUI组件，保持原终态门不替换。
-def reconciler(tmp_path, submit, completions):
+def reconciler(tmp_path, submit, completions, *, on_error=None):
     stop = threading.Event()
     stop.set()
     return TuiControlOperationReconciler(
@@ -64,7 +64,7 @@ def reconciler(tmp_path, submit, completions):
         on_complete=lambda entry, result: completions.append(result),
         on_terminal_unknown=lambda entry, result: pytest.fail("已返回业务结果，不是运输未知"),
         on_conflict=lambda entry: pytest.fail("合法新输入不应身份冲突"),
-        on_error=lambda error: pytest.fail(type(error).__name__),
+        on_error=on_error or (lambda error: pytest.fail(type(error).__name__)),
         stop_event=stop, initial_delay=0.05, maximum_delay=0.05,
     )
 
@@ -118,16 +118,22 @@ def test_confirm_response_loss_replays_original_outer_result(transport, source, 
             raise OSError("simulated lost transport reply after original durable effect")
         return result
 
-    r = reconciler(tmp_path, submit, completions)
+    notifications = []
+    r = reconciler(tmp_path, submit, completions, on_error=notifications.append)
     entry = TuiControlOperationEntry("control-confirm", confirm_text, "agents")
     r.enqueue(entry)
     r._reconcile_one(entry)
     assert completions == []
+    notification, = notifications
+    assert isinstance(notification, RuntimeError)
+    assert str(notification) == "控制确认尚未收到，已安排退避重试。"
     assert source.default_path.read_text() == "已由原确认写入"
     assert actual_writes == ["control-confirm"]
     pending = r._read_entries()["control-confirm"]
     assert pending.message_id == entry.message_id and pending.command_text == confirm_text
+    assert pending.attempts == 1 and pending.next_attempt_at > 0
     r._reconcile_one(pending)
+    assert notifications == [notification]
     assert actual_writes == ["control-confirm"]
     assert len(completions) == 1, "运输重试必须读回原成功result，不能只返回nonce重放失败"
     assert completions[0].ok and completions[0].details["state"] == "completed"

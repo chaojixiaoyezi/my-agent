@@ -56,7 +56,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/ask':
             with self.server.test_lock:
                 self.server.started += 1
-            self.server.release.wait(2)
+            # 保持执行槽被占用，直到用例或夹具明确释放。
+            self.server.release.wait()
         self.do_GET()
 
 
@@ -194,8 +195,12 @@ def test_queued_request_expires_while_workers_remain_blocked(server):
         with pytest.raises(urllib.error.HTTPError) as rejected:
             urllib.request.urlopen(queued, timeout=2)
         with rejected.value as response:
-            assert response.getheader("Retry-After") == "1"
-            assert json.load(response) == payload
+            assert response.code == 503
+            retry_after = response.getheader("Retry-After")
+            assert retry_after == "1"
+            raw_payload = json.load(response)
+        assert "retry_after" not in raw_payload
+        assert payload == {**raw_payload, "retry_after": retry_after}
         assert not server.release.is_set()
         assert server.started == server.max_request_workers
     finally:

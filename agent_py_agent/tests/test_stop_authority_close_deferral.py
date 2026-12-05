@@ -39,6 +39,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import process_resource_stop
 from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
 from agent_py_agent.agent.tooling.pty_sessions import pty_session_registry
+from agent_py_agent.tests.test_gateway_conversation_control import _reconcile_legacy_processing
 from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
@@ -89,6 +90,8 @@ def env(hot, monkeypatch):
     monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
     ensure_gateway_folders(hot.paths)
     assert _publish(hot)
+    # hot 夹具直接落盘旧 processing 原件，先由真实启动核对发布队列覆盖。
+    _reconcile_legacy_processing(hot.paths)
     hot.cleaned = _record_stops(monkeypatch)
     return hot
 
@@ -153,7 +156,7 @@ def test_one_refused_close_is_redone_by_the_stop_lane_and_converges(env, monkeyp
 
     _commit_terminal(hot)
     final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
-    assert final.state == "completed", final.result
+    assert final.state == "completed", (final.stop_manifest, final.result["details"]["convergence"])
     assert len(closes) == 2 and hot.cleaned == ["bg-main"]
     assert _attempt_status(hot) == "cancelled"
     assert "pending_authority_close" not in final.stop_manifest and "acted_partial" not in final.stop_manifest
