@@ -534,9 +534,13 @@ def hot_read_fence(path, handle, layout, *, previous=None):
         return observed
 
 
-def _advance_hot_generation(conn, before, after, layout):
+def _ensure_hot_generation_table(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS hot_generation (id INTEGER PRIMARY KEY CHECK(id=1), "
                  "token TEXT NOT NULL, origin TEXT NOT NULL, source TEXT NOT NULL, layout TEXT NOT NULL)")
+
+
+def _advance_hot_generation(conn, before, after, layout):
+    _ensure_hot_generation_table(conn)
     current = conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
     encoded_layout = dumps(layout)
     # 已登记末态必须完整吻合。粗时钟文件系统不以同一秒的元数据为跨写入证明。
@@ -554,6 +558,176 @@ def _advance_hot_generation(conn, before, after, layout):
     conn.execute("INSERT OR REPLACE INTO hot_generation VALUES (1,?,?,?,?)",
                  (token, origin, dumps(after), encoded_layout))
     return HotReadFence(after, token, tuple(json.loads(origin)))
+
+
+def _rotation_identity(encoded):
+    value = json.loads(encoded)
+    if (type(value) is not list or len(value) != 4
+            or any(type(number) is not int or number < 0 for number in value[:3])
+            or type(value[3]) is not str
+            or (len(value[3]) != 64 or any(ch not in '0123456789abcdef' for ch in value[3]))
+            and (value[2] != 0 or value[3] != '')
+            or dumps(value) != encoded):
+        raise ValueError("invalid transcript rotation identity")
+    return tuple(value)
+
+
+def _rotation_source_matches(source, identity):
+    return (type(source) is list and len(source) == 8
+            and all(type(source[field]) is int for field in range(8))
+            and tuple(source[:2]) == identity[:2]
+            and source[2] >= 0 and _plain_hot_source(source))
+
+
+def _valid_rotation_token(token):
+    return (isinstance(token, str) and len(token) == 32
+            and all(ch in '0123456789abcdef' for ch in token))
+
+
+def _rotation_generation(conn, source, layout):
+    record = conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+    if (record is None or record[2:] != (dumps(source), dumps(layout))
+            or not _valid_rotation_token(record[0])):
+        return None, None
+    return record[:2]
+
+
+def transcript_coverage_generation(path: Path, identity: str, stamp: str) -> tuple[str, str | None] | None:
+    """从同一规范快照取得可随覆盖水位持久化的追加代次。"""
+    try:
+        expected = _rotation_identity(identity)
+        source = _path_generation(path)
+        manifest_stamp = _hot_manifest_stamp(path)
+        manifest = transcript_manifest(path) or {}
+        if (not _rotation_source_matches(list(source), expected) or dumps(source[2:5]) != stamp
+                or (manifest.get('hot_base', 0), manifest.get('chain_sha256', '')) != expected[2:]):
+            return None
+        layout = manifest.get('rotation_id')
+        cached = _HOT_APPEND_GENERATIONS.get((os.path.abspath(path), layout))
+        if cached is not None and cached.source == source:
+            token, origin = cached.lineage, list(cached.origin or ())
+        else:
+            with _hot_dedupe_db(path, read_only=True) as conn:
+                token, raw_origin = _rotation_generation(conn, source, layout)
+            origin = json.loads(raw_origin) if raw_origin is not None else None
+        if (not _valid_rotation_token(token) or _path_generation(path) != source
+                or _hot_manifest_stamp(path) != manifest_stamp):
+            return None
+        origin_stamp = dumps(origin[2:5]) if _rotation_source_matches(origin, expected) else None
+        return token, origin_stamp
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError,
+            DataCorruptionError, MessageReadDeferred):
+        return None
+
+
+def _record_transcript_rotation(conn, old_source, new_source, before, after):
+    old_layout = before.get('rotation_id') if before else None
+    old_base = before['hot_base'] if before else 0
+    old_chain = before['chain_sha256'] if before else ''
+    old_identity = dumps((*old_source[:2], old_base, old_chain))
+    new_identity = dumps((*new_source[:2], after['hot_base'], after['chain_sha256']))
+    # 上一代的追加证明须在登记新热文件前读取。
+    _ensure_hot_generation_table(conn)
+    old_token, old_origin = _rotation_generation(conn, old_source, old_layout)
+    generation = _advance_hot_generation(conn, None, new_source, after['rotation_id'])
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS transcript_rotation_lineage ("
+        "new_identity TEXT PRIMARY KEY, old_identity TEXT NOT NULL, "
+        "old_source TEXT NOT NULL, new_source TEXT NOT NULL, "
+        "old_token TEXT, old_origin TEXT, new_token TEXT NOT NULL, "
+        "old_layout TEXT, new_layout TEXT NOT NULL) WITHOUT ROWID"
+    )
+    conn.execute("INSERT OR IGNORE INTO transcript_rotation_lineage VALUES (?,?,?,?,?,?,?,?,?)",
+                 (new_identity, old_identity, dumps(old_source), dumps(new_source),
+                  old_token, old_origin, generation.lineage, old_layout, after['rotation_id']))
+    return generation
+
+
+def _walk_transcript_rotations(conn, old_identity, new_identity, source, layout, old_stamp, old_generation):
+    next_token, next_origin = _rotation_generation(conn, source, layout)
+    old = _rotation_identity(old_identity)
+    current = new_identity
+    for _ in range(_DEDUPE_PAGE_ROWS):
+        if next_token is None:
+            return False
+        row = conn.execute(
+            "SELECT old_identity,old_source,new_source,old_token,old_origin,new_token,old_layout,new_layout "
+            "FROM transcript_rotation_lineage WHERE new_identity=?", (current,),
+        ).fetchone()
+        if row is None:
+            return False
+        previous, before_raw, after_raw, prior_token, origin_raw, token, prior_layout, recorded_layout = row
+        before, after = json.loads(before_raw), json.loads(after_raw)
+        previous_id, current_id = _rotation_identity(previous), _rotation_identity(current)
+        delta = current_id[2] - previous_id[2]
+        if (recorded_layout != layout or token != next_token or after_raw != next_origin
+                or previous_id[0] != current_id[0] or previous_id[1] == current_id[1]
+                or not _rotation_source_matches(before, previous_id)
+                or not _rotation_source_matches(after, current_id)
+                or not 0 < delta <= before[2] or before[2] - delta != after[2]
+                or not after[2] <= source[2] or previous_id[2] < old[2]):
+            return False
+        # 严格递减的逻辑偏移也排除了环。
+        if previous == old_identity:
+            if old_stamp is None or dumps(before[2:5]) == old_stamp:
+                return True
+            origin = json.loads(origin_raw) if origin_raw is not None else None
+            if not _rotation_source_matches(origin, old):
+                return False
+            if origin[2] <= before[2] and dumps(origin[2:5]) == old_stamp:
+                return True
+            covered = json.loads(old_stamp)
+            return (_valid_rotation_token(old_generation) and old_generation == prior_token
+                    and type(covered) is list and len(covered) == 3
+                    and all(type(value) is int for value in covered)
+                    and origin[2] <= covered[0] <= before[2])
+        current, source, layout = previous, before, prior_layout
+        next_token, next_origin = prior_token, origin_raw
+    return False
+
+
+def _rotation_cold_chain_matches(reader, old, new):
+    # 只复验本次跨过的冷段。旧偏移之前的链摘要来自已覆盖的旧布局。
+    chain = bytes.fromhex(old[3]) if old[3] else hashlib.sha256(b'').digest()
+    offset = old[2]
+    while offset < new[2]:
+        reader.seek(offset)
+        descriptor, raw = reader._segment()
+        if descriptor['start'] != offset or not offset < descriptor['end'] <= new[2]:
+            return False
+        for line in io.BytesIO(raw):
+            chain = hashlib.sha256(chain + line).digest()
+        offset = descriptor['end']
+    return chain.hex() == new[3]
+
+
+def is_verified_transcript_rotation_predecessor(
+    path: Path, old_identity: str, new_identity: str, *, old_stamp: str | None = None,
+    old_generation: str | None = None,
+) -> bool:
+    """只读检查旧覆盖所指的热文件是否经规范轮转搬入当前布局。"""
+    try:
+        old, new = _rotation_identity(old_identity), _rotation_identity(new_identity)
+        if not 0 < new[2] - old[2] <= _HOT_INDEX_MAX_BYTES:
+            return False
+        manifest_stamp = _hot_manifest_stamp(path)
+        with TranscriptReader(path) as reader:
+            manifest = reader.manifest
+            if (manifest is None or reader.opened_source[:2] != new[:2]
+                    or reader.base != new[2] or manifest['chain_sha256'] != new[3]
+                    or manifest.get('hot_identity') != list(new[:2])):
+                return False
+            with _hot_dedupe_db(path, read_only=True) as conn:
+                conn.execute('BEGIN')
+                if not _walk_transcript_rotations(conn, old_identity, new_identity, reader.opened_source,
+                                                  reader.layout_id, old_stamp, old_generation):
+                    return False
+            return (_rotation_cold_chain_matches(reader, old, new)
+                    and manifest_stamp == _hot_manifest_stamp(path)
+                    and reader.opened_source == _path_generation(path) == _descriptor_generation(reader.hot))
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError,
+            DataCorruptionError, MessageReadDeferred):
+        return False
 
 
 def _key_digest(key):
@@ -1758,6 +1932,7 @@ def rotate_committed_transcript(
     }
     index = ImmutableJsonIndex(path.parent, ('archive', thread.thread_id, 'index'))
     with path.open('rb') as handle:
+        old_source = _descriptor_generation(handle)
         old_frontier = _transcript_frontier(handle, through)
         _stage_transcript_segments(
             handle, path, after, index, base, cut, cold_segment_period, segment_bytes,
@@ -1767,6 +1942,9 @@ def rotate_committed_transcript(
     after.update({'hot_base': base + cut, 'checkpoint_id': thread.compact_checkpoint_id,
                   'generation': thread.compact_generation, 'boundary_message_id': thread.compacted_through_message_id,
                   'summary_sha256': row['summary_sha256']})
+    if _path_generation(path) != old_source:
+        raise message_source_changed(path.stem, 'hot transcript changed during rotation staging',
+                                     invariant='stable_rotation_source')
     stage = f'.{path.name}.rotation-{after["segment_count"]}.stage'
     write_bytes_atomic_beneath(path.parent, (stage,), tail)
     old_stat, new_stat = path.stat(), path.with_name(stage).stat()
@@ -1788,9 +1966,12 @@ def rotate_committed_transcript(
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
     try:
         rotated = _path_generation(path)
-        if _plain_hot_source(rotated) and rotated[:2] == (new_stat.st_dev, new_stat.st_ino):
+        if (_plain_hot_source(old_source) and _plain_hot_source(rotated)
+                and old_source[:2] == (old_stat.st_dev, old_stat.st_ino)
+                and rotated[:3] == (new_stat.st_dev, new_stat.st_ino, len(tail))
+                and old_source[2] == cut + len(tail)):
             with _hot_dedupe_db(path, create=True) as conn:
-                generation = _advance_hot_generation(conn, None, rotated, after["rotation_id"])
+                generation = _record_transcript_rotation(conn, old_source, rotated, before, after)
             _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
     except (OSError, sqlite3.Error, ValueError):
         logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)
