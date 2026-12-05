@@ -1651,7 +1651,7 @@ def _validate_native_input_media(agent, params, protocol):
 #   自定义 PromptBuilder 或准备失败时保持 None（逐轮旧路径），只记日志，不阻断 run。
 # 函数用途: 给本 run 参数挂上冻结的稳定提示段。
 def _with_stable_prompt_sections(agent, loop_params: ToolLoopExecuteParams) -> ToolLoopExecuteParams:
-    from ...prompting_parts.builder import PromptBuilder
+    from ...prompting_parts.builder import PromptBuilder, freeze_segment_stable_sections
     from ...prompting_parts.thread_persona import thread_persona_scope
     from ..tool_request_projection import tool_loop_prompt_request
 
@@ -1663,10 +1663,26 @@ def _with_stable_prompt_sections(agent, loop_params: ToolLoopExecuteParams) -> T
                                            execution_facts="")
         request.thread_persona = thread_persona_scope(agent, loop_params)
         sections = builder.prepare_stable_sections(request)
+        sections = freeze_segment_stable_sections(_stable_prefix_segment_key(builder, loop_params, request), sections)
     except Exception:
         logging.getLogger(__name__).warning("PROMPT_STABLE_SECTIONS_UNAVAILABLE fallback=per_round", exc_info=True)
         return loop_params
     return replace(loop_params, stable_prompt_sections=sections)
+
+
+# LLM: 缓存段身份只取已提交线程事实（线程、Compact 代次、模型档案、协议，即人格冻结同一断点）及本 run 的 owner、
+#   范围、显式工具目录；没有线程或非原生协议返回 None，保持逐 run 冻结。后台与前台在同一显式目录下共享一段，
+#   让同一线程的固定前缀跨回合复用；不读取正文、不授权。
+# 函数用途: 生成线程缓存段冻结键，Compact、换模型/协议或工具目录口径变化时自然换段。
+def _stable_prefix_segment_key(builder, loop_params: ToolLoopExecuteParams, request) -> tuple | None:
+    scope = request.thread_persona
+    tools = request.tools
+    if scope is None or tools is None or not tools.native_tool_use:
+        return None
+    owner_home = getattr(getattr(builder, "home_paths", None), "owner_home_dir", None)
+    allowed = loop_params.allowed_tools
+    return (str(owner_home or builder.root), scope.thread_id, scope.compact_generation, scope.model_profile_id,
+            scope.protocol, str(request.context_scope or ""), None if allowed is None else tuple(sorted(allowed)))
 
 
 # LLM: opaque pending source沿同一invocation透传，不授权、不持久化；前台事实/渠道actor只复制宿主原值，不新增授权； Resume reconstruction has two projections: the complete owner archive restores budgets,
@@ -1808,11 +1824,27 @@ def _initial_loop_loaded_tool_names(
     )
 
     if params.source != "background_main_agent" and presented:  # 后台保持精确白名单；前台沿线程保持粘性。
-        # 工具发现缓存钉住时，新预载只记入线程发现史，本缓存段原生工具表不变，Compact 边界再并入。
-        presented -= persist_turn_preloaded_tools(agent, params, presented)
+        # 工具发现缓存钉住、或本 Compact 代已有模型调用（暖段）时，新预载只记入线程发现史，本缓存段原生工具表不变，
+        #   Compact 边界再并入；新线程首轮与 Compact 后首个 run（冷段）照旧直接展示。
+        presented -= persist_turn_preloaded_tools(agent, params, presented,
+                                                  warm_segment=_warm_provider_segment(agent, params))
     loaded.update(presented)
     loaded.update(mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot))
     return loaded
+
+
+# LLM: 只读已提交线程事实：本 run 带会话历史种子，且线程当前 Compact 代已记录过模型调用（model_context_usage 按代围栏，
+#   Compact 提交清空）才算暖段；Compact 后首个 run、无线程或遥测缺失都按冷段，沿用直接展示的旧语义。不物化历史。
+# 函数用途: 判断回合边界软预载是否会打断本缓存段已有的供应商前缀缓存。
+def _warm_provider_segment(agent, params) -> bool:
+    from ...conversation.context_usage import context_usage_from_thread
+    from ...settings.reasoning_effort import run_thread_id
+
+    store = getattr(agent, "conversation_store", None)
+    thread_id = run_thread_id(params)
+    if getattr(params, "conversation_history_seed", None) is None or store is None or not thread_id:
+        return False
+    return bool(context_usage_from_thread(store.threads.load(thread_id)))
 
 
 # LLM: 名称只取本轮快照及allowed交集，来源沿原三类：任务显式名、后台展示策略、创作预载；不写线程、不改执行许可。

@@ -470,10 +470,12 @@ def project_native_prompt_history(
             conversation_runtime_state_section(params) if conversation_state is None else conversation_state,
             source=source, clear_empty=False, previous=latest.get(source)):
         latest[source] = history[-1]
+    # 逐组件摘要随稳定前缀一起带到发送面：丢掉它会让原生轮次的 request_surface 退回 v2（components_not_provided）。
     provider_prompt = CacheStructuredPrompt(
         layout.stable_prefix,
         stable_user_prefix=layout.stable_user_prefix,
         canonical_user_turn=layout.canonical_user_turn,
+        stable_components=layout.stable_components,
     )
     return provider_prompt, history
 

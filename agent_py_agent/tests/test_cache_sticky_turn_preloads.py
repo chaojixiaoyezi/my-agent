@@ -27,7 +27,9 @@ def _params(thread_id, *, scope="default", **attrs):
 
 
 # LLM: 真实 Gateway ask + 缓存模拟器：第二轮提到“脚本”触发创作预载，第三轮普通追问必须沿用同一工具表并命中前缀。
-# 函数用途: 钉住 e8353c857 引入的逐轮预载翻转（修复前第三轮首调命中≈0）。
+#   C4：未钉住时第二轮已有可复用的历史前缀（暖段），预载同样只记入线程发现史、等 Compact 并入，原生工具表三轮首调逐字相同；
+#   第二轮首调也必须命中（修复前回合边界追加三个创作工具，整段历史前缀作废）。
+# 函数用途: 钉住 e8353c857 引入的逐轮预载翻转（修复前第三轮首调命中≈0）及暖段回合边界的工具表断层。
 def test_authoring_preload_stays_on_the_next_turn(tmp_path, monkeypatch):
     chain, simulator, scenario = _environment(tmp_path, monkeypatch)
     chain.agent.config.tool_discovery_cache_pin_enabled = False
@@ -37,13 +39,18 @@ def test_authoring_preload_stays_on_the_next_turn(tmp_path, monkeypatch):
         starts.append(len(simulator.calls))
         chain.ask("SIM", prompt)
     assert len(simulator.calls) == len(scenario.payloads)
+    first_tools = [json.dumps(scenario.payloads[index]["tools"], ensure_ascii=False) for index in starts]
+    assert first_tools[1:] == first_tools[:1] * 2
     third = starts[2]
     assert json.dumps(scenario.payloads[third]["tools"], ensure_ascii=False) == json.dumps(
         scenario.payloads[third - 1]["tools"], ensure_ascii=False)
-    record = simulator.calls[third]
-    assert record.hit_tokens >= CROSS_TURN_HIT_FLOOR * record.prompt_tokens, (record.hit_tokens, record.prompt_tokens)
+    for index in starts[1:]:
+        record = simulator.calls[index]
+        assert record.hit_tokens >= CROSS_TURN_HIT_FLOOR * record.prompt_tokens, (record.hit_tokens, record.prompt_tokens)
     thread = chain.agent.conversation_store.threads.require(chain.threads["SIM"])
-    assert {"scripts", "workflows"} <= set(thread.loaded_tool_names)
+    assert not {"scripts", "workflows"} & set(thread.loaded_tool_names)
+    assert {"scripts", "workflows"} <= set(thread.metadata["discovered_tool_history"])
+    assert {"scripts", "workflows"} <= set(tool_discovery.active_tools_for_compact(thread))
 
 
 # 函数用途: 只写线程里还没有的名字，按名称排序追加；重复回合不再写盘。

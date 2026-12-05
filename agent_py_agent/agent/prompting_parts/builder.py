@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import Counter, OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -135,6 +136,8 @@ class StablePromptSections:
     tool_catalog: str
     deployment_context: str = ""
     dynamic_parts: tuple[tuple[str, str], ...] = ()
+    # 线程缓存段冻结后 Skill/方法索引与工具目录的行变化说明；不属于固定前缀，只进动态尾巴（prompt.catalog_updates）。
+    catalog_updates: str = ""
 
 
 PromptContributor = Callable[[PromptBuildRequest], tuple[InjectionValue, ...]]
@@ -180,6 +183,8 @@ class PromptRenderInput:
     clock_context: str = ""
     # RF-W5：稳定前缀各组件的 (名称, sha256 前 16 位)，只供缓存诊断；不进入任何渲染正文。
     stable_components: tuple[tuple[str, str], ...] = ()
+    # 线程缓存段冻结之后的目录行变化说明；只在原生动态尾巴渲染，空串不产生分段。
+    catalog_updates: str = ""
 
     # LLM: 冻结调用方容器，片段包括空串和内嵌换行；不得按正文去重或猜测历史来源。
     # 函数用途: 避免准备完成后修改原注入列表影响当前请求，只有新候选可以显式替换片段。
@@ -387,6 +392,7 @@ class PromptBuilder:
             prompt_runtime_snapshots_enabled=snapshots_enabled,
             clock_context=clock_context,
             stable_components=_stable_component_digests(stable, owner_scope),
+            catalog_updates=stable.catalog_updates if _tools.native_tool_use else "",
         )
         if contributors:
             request.inject = list(prepared.injection_fragments)
@@ -769,10 +775,11 @@ def _deployment_context() -> str:
 
 
 # LLM: 分段来源由宿主字段明确给出，不解析正文；复用RuntimeFacts尾巴机制，准备和预算不另采集部署位置。
-# 函数用途: 生成非空的人格差异与部署事实动态段，固定系统前缀不携带这些值。
+# 函数用途: 生成非空的人格差异、线程缓存段目录变化与部署事实动态段，固定系统前缀不携带这些值。
 def _volatile_prompt_updates(prepared: PromptRenderInput) -> tuple[tuple[str, str], ...]:
     return tuple((source, text) for source, text in (
-        ("prompt.persona_updates", prepared.persona_updates), ("prompt.deployment", prepared.deployment_context),
+        ("prompt.persona_updates", prepared.persona_updates), ("prompt.catalog_updates", prepared.catalog_updates),
+        ("prompt.deployment", prepared.deployment_context),
     ) if text)
 
 
@@ -808,6 +815,127 @@ def _stable_component_digests(stable: StablePromptSections, owner_scope: str) ->
     parts = (("system_prompt", stable.system_prompt), ("owner_scope", owner_scope), *stable.dynamic_parts,
              ("tool_catalog", stable.tool_catalog))
     return tuple((name, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]) for name, text in parts[:8])
+
+
+# 线程缓存段冻结稳定提示段的进程内最多线程条目数；超出按最久未用淘汰，被淘汰的线程下个回合重新冻结。
+_SEGMENT_FREEZE_MAX_ENTRIES = 512
+# 缓存段冻结之后 Skill/方法索引与工具目录行变化说明在动态尾部的字符预算；超出只给增删数量。
+CATALOG_UPDATES_MAX_CHARS = 4000
+# 只有这两个组件随库存与展示（技能/工作流/脚本/监控增删、在用方法、包排序、折叠与短名单）在回合间漂移；
+#   其余组件（系统指令、owner 规则、提示文件、人格）变化代表配置或人格的有意修改，照旧立即整体采用。
+_SEGMENT_DRIFTING_COMPONENTS = ("dynamic.skill_index", "tool_catalog")
+
+
+# LLM: 只是进程内冻结记录：同一线程缓存段首个 run 的稳定段，以及本段是否已向模型发过变化说明（用于清掉过期说明）。
+# 类用途: 保存线程缓存段的冻结稳定段与说明状态，不持有 Store、凭据或模型输出。
+@dataclass
+class _SegmentFreeze:
+    sections: StablePromptSections
+    noted: bool = False
+
+
+_SEGMENT_FREEZE: OrderedDict[tuple, _SegmentFreeze] = OrderedDict()
+_SEGMENT_FREEZE_LOCK = threading.Lock()
+
+
+# LLM: segment_key 由宿主从已提交线程事实（owner、线程、Compact 代次、模型档案、协议、范围、显式工具目录）组成；
+#   None（无线程/非原生）保持逐 run 冻结旧语义。同段内系统指令/owner/提示文件/人格任一变化即整体采用新段并重新冻结；
+#   只有 Skill/方法索引与工具目录漂移时沿用冻结段字节，把行级增删放进动态尾巴，固定前缀在 Compact 或换模型后才刷新。
+#   部署事实本就只进动态尾巴，始终取本次值。不读盘、不解析正文语义，只做行集合比较。
+# 函数用途: 让同一线程缓存段内跨回合的 system 固定前缀逐字节不变，避免库存变化打断供应商前缀缓存。
+def freeze_segment_stable_sections(segment_key: tuple | None, fresh: StablePromptSections) -> StablePromptSections:
+    if segment_key is None:
+        return fresh
+    with _SEGMENT_FREEZE_LOCK:
+        entry = _SEGMENT_FREEZE.get(segment_key)
+        if entry is not None:
+            _SEGMENT_FREEZE.move_to_end(segment_key)
+        if entry is None or not _same_intentional_components(entry.sections, fresh):
+            _SEGMENT_FREEZE[segment_key] = _SegmentFreeze(_shared_sections(fresh))
+            _SEGMENT_FREEZE.move_to_end(segment_key)
+            while len(_SEGMENT_FREEZE) > _SEGMENT_FREEZE_MAX_ENTRIES:
+                _SEGMENT_FREEZE.popitem(last=False)
+            return fresh
+        frozen = entry.sections
+        updates = _catalog_updates(frozen, fresh)
+        if not updates and entry.noted:
+            updates = _CATALOG_UPDATES_HEADING + "\n当前与冻结段一致，此前列出的变化已不再适用。"
+            entry.noted = False
+        elif updates:
+            entry.noted = True
+    return replace(frozen, deployment_context=fresh.deployment_context, catalog_updates=updates)
+
+
+# 函数用途: 清空进程内线程缓存段冻结记录（测试与受控重置用）。
+def reset_segment_stable_sections() -> None:
+    with _SEGMENT_FREEZE_LOCK:
+        _SEGMENT_FREEZE.clear()
+
+
+# 函数用途: 判断两份稳定段除漂移组件外是否逐字节相同（系统指令、owner 规则、提示文件、人格及组件名单）。
+def _same_intentional_components(frozen: StablePromptSections, fresh: StablePromptSections) -> bool:
+    def intentional(sections: StablePromptSections) -> tuple:
+        return (sections.system_prompt, sections.owner_scope,
+                tuple((name, "" if name in _SEGMENT_DRIFTING_COMPONENTS else text)
+                      for name, text in sections.dynamic_parts))
+    return intentional(frozen) == intentional(fresh)
+
+
+# LLM: 多数线程在同一库存版本冻结，正文相同；与最近一次冻结的同名字段逐字比较后复用同一字符串对象，只省内存不改字节。
+# 函数用途: 降低多线程冻结记录的重复正文占用。
+def _shared_sections(fresh: StablePromptSections) -> StablePromptSections:
+    if not _SEGMENT_FREEZE:
+        return fresh
+    latest = next(reversed(_SEGMENT_FREEZE.values())).sections
+    if latest == fresh:
+        return latest
+    return replace(fresh, **{name: getattr(latest, name) for name in (
+        "system_prompt", "owner_scope", "dynamic", "tool_catalog") if getattr(latest, name) == getattr(fresh, name)})
+
+
+_CATALOG_UPDATES_HEADING = ("# Catalog Updates\n以下为本会话缓存段开头冻结的 Skill/方法索引与工具目录之后的行变化"
+                            "（- 已不再成立，+ 新增）；本轮以这些变化为准，固定段在下次压缩或换模型后刷新。")
+_CATALOG_UPDATE_LABELS = {"dynamic.skill_index": "Skill/方法索引", "tool_catalog": "工具目录"}
+
+
+# LLM: 只做行多重集合差：顺序变化（如包按提问重排）不产生说明；空白行忽略。超预算只报每个组件的增删数量。
+# 函数用途: 生成冻结段与本次新段在漂移组件上的有界变化说明，无变化返回空串。
+def _catalog_updates(frozen: StablePromptSections, fresh: StablePromptSections) -> str:
+    def component(sections: StablePromptSections, name: str) -> str:
+        if name == "tool_catalog":
+            return sections.tool_catalog
+        return next((text for part, text in sections.dynamic_parts if part == name), "")
+
+    changes = []
+    for name in _SEGMENT_DRIFTING_COMPONENTS:
+        old, new = component(frozen, name), component(fresh, name)
+        if old != new and (rows := _line_multiset_changes(old, new)):
+            changes.append((name, rows))
+    if not changes:
+        return ""
+    detail = _CATALOG_UPDATES_HEADING + "".join(
+        f"\n## {_CATALOG_UPDATE_LABELS[name]}\n" + "\n".join(rows) for name, rows in changes)
+    if len(detail) <= CATALOG_UPDATES_MAX_CHARS:
+        return detail
+    counts = [f"- {_CATALOG_UPDATE_LABELS[name]}: 新增 {sum(row.startswith('+ ') for row in rows)} 行，"
+              f"删除 {sum(row.startswith('- ') for row in rows)} 行" for name, rows in changes]
+    return (_CATALOG_UPDATES_HEADING + "\n" + "\n".join(counts)
+            + "\n变化超过尾部预算；需要当前完整清单时用 skill_search 或 tool_search(action=catalog) 查看。")
+
+
+# 函数用途: 按行多重集合比较，返回先删后增、各自保持原出现顺序的变化行。
+def _line_multiset_changes(old: str, new: str) -> list[str]:
+    old_lines = [line for line in old.splitlines() if line.strip()]
+    new_lines = [line for line in new.splitlines() if line.strip()]
+    removed_left = Counter(old_lines) - Counter(new_lines)
+    added_left = Counter(new_lines) - Counter(old_lines)
+    rows: list[str] = []
+    for prefix, lines, left in (("- ", old_lines, removed_left), ("+ ", new_lines, added_left)):
+        for line in lines:
+            if left[line] > 0:
+                left[line] -= 1
+                rows.append(prefix + line)
+    return rows
 
 
 # LLM: 对齐 会话运行时 core-skills：主 run 在 2% context 预算内暴露当前逐轮

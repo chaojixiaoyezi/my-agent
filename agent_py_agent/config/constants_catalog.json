@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2016,
+  "count": 2018,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11372,6 +11372,14 @@
       "description": "单个插件代理实例最多保留的携卡浏览器会话绑定数上限。"
     },
     {
+      "name": "CATALOG_UPDATES_MAX_CHARS",
+      "file": "agent_py_agent/agent/prompting_parts/builder.py",
+      "value": 4000,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "缓存段冻结之后 Skill/方法索引与工具目录行变化说明在动态尾部的字符预算；超出只给增删数量。"
+    },
+    {
       "name": "_BUILTIN_PROMPT_CACHE_MAX_ENTRIES",
       "file": "agent_py_agent/agent/prompting_parts/builder.py",
       "value": 64,
@@ -11386,6 +11394,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "提示词中归属边界与工作区事实共享的字符预算上限。"
+    },
+    {
+      "name": "_SEGMENT_FREEZE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/prompting_parts/builder.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "线程缓存段冻结稳定提示段的进程内最多线程条目数；超出按最久未用淘汰，被淘汰的线程下个回合重新冻结。"
     },
     {
       "name": "_VALIDITY_MAX_CHARS",

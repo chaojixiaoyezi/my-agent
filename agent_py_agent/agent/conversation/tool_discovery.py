@@ -417,8 +417,11 @@ def record_session_discovered_tools(agent: object, tool_names: Iterable[str], *,
 # LLM: 名称已由本轮快照与 allowed 裁决；只追加线程原生表尚未持有的新名以稳定后续工具表，隔离/局部/控制面、子线程与子代理不写。
 #   工具发现缓存钉住时与 tool_search 同一合同：新名只记入发现史与版本，本缓存段原生工具表不变，下次 Compact 由
 #   active_tools_for_compact 按新版本并入；这些名字仍可按名调用，授权不变。
-# 函数用途: 前台回合预载写回线程，并返回钉住时本轮须暂不进原生工具表的名字（未钉住或未写入线程时为空）。
-def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[str]) -> frozenset[str]:
+#   warm_segment=True（本线程本缓存段已有供应商可复用的历史前缀）时，即便未钉住也同样只记待并入：回合边界的软预载
+#   改动原生工具表会让整段历史前缀缓存作废；未钉住时模型需要这些工具仍可经 tool_search 当轮加载，授权不变。
+# 函数用途: 前台回合预载写回线程，并返回本轮须暂不进原生工具表的名字（未钉住且冷段、或未写入线程时为空）。
+def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[str], *,
+                                 warm_segment: bool = False) -> frozenset[str]:
     from ..runtime_context import current_subagent_run_id
 
     attrs = getattr(params, "task_attributes", None) or {}
@@ -428,9 +431,9 @@ def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[
     fresh = set(names) - thread_loaded_tools(agent, params)
     if not fresh:
         return frozenset()
-    pinned = discovery_cache_pinned(agent, params)
-    recorded = record_session_discovered_tools(agent, sorted(fresh), params=params, native=not pinned)
-    return frozenset(fresh) if pinned and recorded else frozenset()
+    hold = warm_segment or discovery_cache_pinned(agent, params)
+    recorded = record_session_discovered_tools(agent, sorted(fresh), params=params, native=not hold)
+    return frozenset(fresh) if hold and recorded else frozenset()
 
 
 # LLM: 仅从正式原生消息抽取assistant/tool_use名；普通正文、用户块与工具结果不成为使用信号，无副作用。
