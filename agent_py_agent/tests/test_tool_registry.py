@@ -2,7 +2,7 @@
 # 模块用途: 锁住紧凑工具回执、批量加载、弱信号与追加顺序。
 import json
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -30,7 +30,10 @@ from agent_py_agent.agent.tooling.registry_invoke import (
     RegistryToolInvokeRequest,
     invoke_registry_tool,
 )
-from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref
+from agent_py_agent.agent.tooling.registry_workspace import (
+    _workspace_path_key,
+    freeze_workspace_ref,
+)
 from agent_py_agent.tests._tool_runtime_harness import (
     canonical_test_call,
     execute_registry_test_call,
@@ -477,10 +480,17 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
     call = canonical_test_call(snapshot, name, {"destination": destination})
     workspace = freeze_workspace_ref(project, roots=(target_root,))
     boundary = {"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(allowed_root)]}
+    original_bytes = b"original workspace fixture\x00"
+    destination_bytes = b"destination fixture\xff"
+    (target_root / target.name).write_bytes(original_bytes)
+    if allowed_root != target_root:
+        target.write_bytes(destination_bytes)
 
     def replace_project(_call=None):
         target_root.rename(original)
         target_root.mkdir()
+        if allowed_root == target_root:
+            target.write_bytes(destination_bytes)
 
     if replace_at == "before_request":
         replace_project()
@@ -506,8 +516,123 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
     assert rejected.result.error_code == "PATH_OUTSIDE_WORKSPACE"
     assert rejected.result.effect_outcome == "not_started"
     assert not rejected.result.handler_executed
-    assert not target.exists()
-    assert not (original / "result.txt").exists()
+    assert target.read_bytes() == destination_bytes
+    assert (original / target.name).read_bytes() == original_bytes
+
+
+def test_frozen_workspace_accepts_revisiting_a_relative_alias(tmp_path: Path) -> None:
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    alias = tmp_path / "alias"
+    intermediate = tmp_path / "intermediate"
+    try:
+        intermediate.symlink_to(Path(secondary.name), target_is_directory=True)
+        alias.symlink_to(Path(intermediate.name), target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"无法创建目录符号链接（{type(exc).__name__}）")
+    workspace = freeze_workspace_ref(tmp_path, roots=(secondary,))
+    assert workspace is not None
+
+    destination = workspace.root / alias.name / ".." / alias.name / "result.txt"
+
+    assert not workspace.includes_replaced_root(destination)
+
+
+def test_frozen_workspace_rejects_cyclic_aliases(tmp_path: Path) -> None:
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    try:
+        first.symlink_to(second, target_is_directory=True)
+        second.symlink_to(first, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"无法创建目录符号链接（{type(exc).__name__}）")
+    workspace = freeze_workspace_ref(tmp_path, roots=(secondary,))
+    assert workspace is not None
+
+    with pytest.raises(ValueError, match="目标路径解析失败"):
+        workspace.includes_replaced_root(workspace.root / first.name / "result.txt")
+
+
+def test_frozen_workspace_checks_identity_of_intermediate_root(tmp_path: Path, monkeypatch) -> None:
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    result = tmp_path / "result.txt"
+    original_bytes = b"identity check fixture"
+    result.write_bytes(original_bytes)
+    try:
+        (tmp_path / "alias").symlink_to(secondary.name, target_is_directory=True)
+        (secondary / "entry").symlink_to(Path("..") / result.name)
+    except OSError as exc:
+        pytest.skip(f"无法创建符号链接（{type(exc).__name__}）")
+    workspace = freeze_workspace_ref(tmp_path, roots=(secondary,))
+    assert workspace is not None
+    device, inode = workspace.root_identities[1]
+    stale = replace(workspace, root_identities=(workspace.root_identity, (device, inode + 1)))
+    destination = workspace.root / "alias" / "entry"
+
+    assert not workspace.includes_replaced_root(destination)
+    assert stale.includes_replaced_root(destination)
+
+    registry = _dry_run_registry(workspace.root)
+    writer = _OptionalFileWriter(workspace.root, approval_mode="always")
+    monkeypatch.setattr(writer, "execute", lambda _: pytest.fail("身份校验失效时不应执行 handler"))
+    registry.register(writer)
+    name = writer.model_spec.name
+    snapshot = registry.runtime_snapshot(run_id="test-run")
+    arguments = {"destination": str(destination.relative_to(workspace.root))}
+    boundary = {"workspace_ref": stale.to_record(), "allowed_write_roots": [str(workspace.root)]}
+    call = canonical_test_call(snapshot, name, arguments)
+
+    pending = registry.execute_tool(call, runtime_snapshot=snapshot, write_boundary=boundary)
+    assert pending.decision.approval_request is None
+    assert "approval_pending" not in pending.states
+    dispatch = invoke_registry_tool(RegistryToolInvokeRequest(
+        tool_name=name, arguments=arguments, tools=registry.tools, workspace_root=workspace.root,
+        workspace_roots=[workspace.root], allowed_tools=[name], write_boundary=boundary,
+        runtime_snapshot=snapshot,
+    ))
+    for denied in (pending.result, dispatch):
+        assert denied.error_code == "PATH_OUTSIDE_WORKSPACE"
+        assert not denied.handler_executed
+    assert pending.result.effect_outcome == "not_started"
+    assert dispatch.result_envelope["side_effect"] == "not_started"
+    assert dispatch.result_envelope["reason"] == "workspace_target_root_changed"
+    assert result.read_bytes() == original_bytes
+
+
+def test_frozen_workspace_limits_acyclic_link_expansion(tmp_path: Path) -> None:
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    destination = secondary
+    try:
+        for step in range(41):
+            alias = tmp_path / f"alias-{step}"
+            alias.symlink_to(destination.name, target_is_directory=True)
+            destination = alias
+    except OSError as exc:
+        pytest.skip(f"无法创建目录符号链接（{type(exc).__name__}）")
+    workspace = freeze_workspace_ref(tmp_path, roots=(secondary,))
+    assert workspace is not None
+
+    with pytest.raises(ValueError, match="目标路径解析失败"):
+        workspace.includes_replaced_root(destination / "result.txt")
+
+
+@pytest.mark.parametrize(
+    ("extended", "canonical"),
+    [
+        (r"\\?\C:\Work\Scope", r"c:\work\scope"),
+        (r"\\?\UNC\Host\Share\Scope", r"\\host\share\scope"),
+    ],
+)
+def test_frozen_workspace_matches_windows_namespace_aliases(extended, canonical) -> None:
+    assert _workspace_path_key(PureWindowsPath(extended)) == PureWindowsPath(canonical)
+
+
+def test_frozen_workspace_matches_native_posix_root_spelling() -> None:
+    assert _workspace_path_key(PurePosixPath("//work/scope")) == PurePosixPath("/work/scope")
 
 
 @pytest.mark.parametrize("target_kind", ["direct", "declared_traversal", "replacement_symlink"])

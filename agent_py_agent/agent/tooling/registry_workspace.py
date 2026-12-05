@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
+from collections.abc import Generator
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -16,6 +18,8 @@ from ..common.nofollow_fs import (
     _validate_relative_parts,
     open_readonly_file_beneath,
 )
+
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +41,7 @@ class WorkspaceRef:
         return self.identity_for(self.root) is not None
 
     def includes_replaced_root(self, path: Path) -> bool:
-        """同时核对声明路径和真实目标所涉及的附加根。"""
+        """核对声明路径和逐跳解析所经过的附加根。"""
         roots = set(self.roots) - {self.root}
         if not roots:
             return False
@@ -47,14 +51,22 @@ class WorkspaceRef:
         declared_roots.update(_exited_workspace_roots(path, roots - declared_roots))
         if any(self.identity_for(root) is None for root in declared_roots):
             return True
+        remaining = {_workspace_path_key(root): root for root in roots - declared_roots}
         try:
-            target = path.resolve(strict=False)
+            for prefix in _workspace_path_steps(path):
+                root = remaining.pop(_workspace_path_key(prefix), None)
+                if root is not None and self.identity_for(root) is None:
+                    return True
+            if remaining:
+                # 保留系统对最终名称的归一，例如 Windows 的短文件名。
+                target = _workspace_path_key(path.resolve(strict=False))
+                return any(
+                    target.is_relative_to(key) and self.identity_for(root) is None
+                    for key, root in remaining.items()
+                )
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError(f"目标路径解析失败（{type(exc).__name__}），请检查路径是否有效。") from exc
-        return target not in (path, normalized) and any(
-            root not in declared_roots and target.is_relative_to(root) and self.identity_for(root) is None
-            for root in roots
-        )
+        return False
 
     def identity_for(self, root: Path) -> tuple[int, int] | None:
         expected = self.root_identity if root == self.root else dict(zip(self.roots, self.root_identities)).get(root)
@@ -65,6 +77,66 @@ class WorkspaceRef:
             return expected if (info.st_dev, info.st_ino) == expected else None
         except (OSError, ValueError):
             return None
+
+
+def _workspace_path_key(path: PurePath) -> PurePath:
+    if path.anchor == "//":
+        return path.with_segments("/", *path.parts[1:])
+    # Windows readlink 可能返回扩展盘符或 UNC 名称。仅比较时统一名称，实际 I/O 保留原路径。
+    drive = path.drive
+    if not drive.startswith("\\\\?\\"):
+        return path
+    drive = drive[4:]
+    if drive[:4].lower() == "unc\\":
+        drive = "\\\\" + drive[4:]
+    elif len(drive) != 2 or drive[1] != ":":
+        return path
+    return path.with_segments(drive + path.root, *path.parts[1:])
+
+
+def _workspace_path_steps(path: Path) -> Generator[Path]:
+    active_links: set[PurePath] = set()
+    max_hops = 40
+    hops = 0
+
+    def walk(parent: Path, parts: tuple[str, ...]) -> Generator[Path, None, Path]:
+        nonlocal hops
+        for part in parts:
+            if part == "..":
+                parent = parent.parent
+                continue
+            node = parent / part
+            yield node
+            try:
+                info = node.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                # 新文件或目录尚未创建时，仍要检查后续 .. 到达的现有根。
+                parent = node
+                continue
+            if not stat.S_ISLNK(info.st_mode) and getattr(info, "st_reparse_tag", 0) != _JUNCTION_REPARSE_TAG:
+                parent = node
+                continue
+            key = _workspace_path_key(node)
+            hops += 1
+            if key in active_links or hops > max_hops:
+                raise OSError(errno.ELOOP, "符号链接循环或跳数超限", node)
+            # 只记录尚在展开的链接，允许原路径在链接解析结束后再次经过同一个别名。
+            active_links.add(key)
+            target = node.readlink()
+            if target.anchor:
+                absolute = (parent / target).absolute()
+                anchor = Path(absolute.anchor)
+                yield anchor
+                parent = yield from walk(anchor, absolute.parts[1:])
+            else:
+                parent = yield from walk(parent, target.parts)
+            active_links.remove(key)
+        return parent
+
+    absolute = path.absolute()
+    anchor = Path(absolute.anchor)
+    yield anchor
+    yield from walk(anchor, absolute.parts[1:])
 
 
 def _exited_workspace_roots(path: Path, roots: set[Path]) -> set[Path]:
