@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -267,8 +268,8 @@ class _RunIndexPool(PooledSqlite):
         if self._check_stop_index:
             return db.execute(
                 "SELECT count(*) FROM meta WHERE key IN "
-                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready')"
-            ).fetchone() == (5,)
+                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready','index_generation_id')"
+            ).fetchone() == (6,)
         return db.execute(
             "SELECT count(*) FROM meta WHERE key IN ('current_membership_revision','skill_reference_revision')"
         ).fetchone() == (2,)
@@ -362,6 +363,7 @@ class SubagentRunIndex:
             _install_capacity_inventory_index(db)
         self._ensure_membership_revision(db)
         self._ensure_skill_reference_projection(db)
+        self._ensure_index_generation_id(db)
         self._ensure_capacity_outbox(db)
         if not _schema_current(db):
             with os.scandir(self.workspace) as entries:
@@ -630,6 +632,38 @@ class SubagentRunIndex:
         return not (had_table and had_seq and had_ready)
 
     @staticmethod
+    def _ensure_index_generation_id(db) -> tuple[bool, str]:
+        row = db.execute("SELECT value FROM meta WHERE key='index_generation_id'").fetchone()
+        if row is not None and isinstance(row[0], str) and row[0].startswith("uuid:") and len(row[0]) > 5:
+            return False, row[0]
+        gen_id = f"uuid:{uuid.uuid4().hex}"
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES ('index_generation_id', ?)",
+            (gen_id,),
+        )
+        return True, gen_id
+
+    def index_generation_id(self) -> str | None:
+        """读取本运行索引的持久化 UUID 身份，供跨重启代次比对；旧库尚未写入时返回 None。"""
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size == 0:
+            return None
+        stamp = (info.st_dev, info.st_ino)
+        cached = getattr(self, "_cached_generation", None)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        with self.committed() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT value FROM meta WHERE key='index_generation_id'").fetchone()
+        gen_id = row[0] if row is not None and isinstance(row[0], str) and row[0].startswith("uuid:") else None
+        if gen_id is not None:
+            self._cached_generation = (stamp, gen_id)
+        return gen_id
+
+    @staticmethod
     def _ensure_membership_revision(db):
         # 首次建立用随机持久代次，缺失不等同旧缓存中的零；不改变原覆盖完成证明。
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('current_membership_revision',?)",
@@ -675,9 +709,10 @@ class SubagentRunIndex:
                 self._ensure_membership_revision(db)
             if "skill_reference_revision" in missing:
                 self._ensure_skill_reference_projection(db)
+            gen_added, _gen_id = self._ensure_index_generation_id(db)
             outbox_upgraded = self._ensure_capacity_outbox(db)
             stop_upgraded = self._ensure_stop_obligation_projection(db)
-            return bool(missing or outbox_upgraded or stop_upgraded)
+            return bool(missing or gen_added or outbox_upgraded or stop_upgraded)
         self._install(db)
         logger.warning("SQLITE_SCHEMA_REINSTALLED store=subagent_run_index path=%s", self.path)
         return True
