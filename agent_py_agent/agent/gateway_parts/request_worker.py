@@ -722,6 +722,30 @@ def request_conversation_parts(payload: dict) -> tuple[str, ...]:
 # 后台照常执行同时留在系统里。
 _ADMISSION_WAIT_REFRESH_SECONDS = 30.0
 _ADMISSION_WAIT_FIELDS = ("admission_wait_at", "admission_wait_reason", "admission_wait_count")
+# 手工构造准入上限时片维护的默认条数与毫秒；进程内首次构造时解析，未解析为 None。
+_admission_pin_entries_default: int | None = None
+_admission_pin_ms_default: int | None = None
+
+
+# LLM: 仍以 default_config_int 为唯一来源，只在进程内首次构造时解析一次后复用；并发首次解析得到同值，重复写入无害。
+#   3.14t 关闭 GIL 时 default_agent_config 的 lru_cache 每次调用都取同一对象锁，128 线程构造吞吐塌到 16 线程的约 0.1。
+# 函数用途: 返回手工构造准入上限时片维护的默认条数。
+def _admission_pin_entries() -> int:
+    global _admission_pin_entries_default
+    value = _admission_pin_entries_default
+    if value is None:
+        value = _admission_pin_entries_default = default_config_int("retention_scan_slice_entries")
+    return value
+
+
+# LLM: 同上，进程内首次构造时解析片维护的默认毫秒，此后构造不再进入共享 lru_cache。
+# 函数用途: 返回手工构造准入上限时片维护的默认毫秒。
+def _admission_pin_ms() -> int:
+    global _admission_pin_ms_default
+    value = _admission_pin_ms_default
+    if value is None:
+        value = _admission_pin_ms_default = default_config_int("retention_scan_slice_ms")
+    return value
 
 
 # 手工构造时的 owner 零值表示不单独限制 owner 数。
@@ -733,8 +757,8 @@ class AdmissionLimits:
     global_inflight: int
     owner_inflight: int = 0
     pool_can_acquire: Callable[[dict], bool] | None = field(default=None, compare=False, repr=False)
-    pin_maintenance_entries: int = field(default_factory=lambda: default_config_int("retention_scan_slice_entries"))
-    pin_maintenance_ms: int = field(default_factory=lambda: default_config_int("retention_scan_slice_ms"))
+    pin_maintenance_entries: int = field(default_factory=_admission_pin_entries)
+    pin_maintenance_ms: int = field(default_factory=_admission_pin_ms)
 
     @classmethod
     def from_config(cls, config: object, *, agent: object | None = None) -> AdmissionLimits:

@@ -161,6 +161,24 @@ def test_fast_frozen_matches_plain_dataclass(cls, args):
         assert ref(dto)() is dto
 
 
+# LLM: 手工构造的片维护默认值仍取 default_config_int 的唯一来源；首次解析后复用，取值不变。
+# 函数用途: 核对 AdmissionLimits 默认片额度与规范默认一致，且再次构造不再进入 default_agent_config 的 lru_cache。
+def test_admission_limits_pin_defaults_resolve_once_from_canonical_defaults(monkeypatch):
+    from agent_py_agent.agent.settings import defaults
+
+    expected = (defaults.default_config_int("retention_scan_slice_entries"),
+                defaults.default_config_int("retention_scan_slice_ms"))
+    first = request_worker.AdmissionLimits(3, 6)
+    assert (first.pin_maintenance_entries, first.pin_maintenance_ms) == expected
+
+    def per_construction_lookup():
+        raise AssertionError("AdmissionLimits 构造不应每次查询共享 lru_cache")
+
+    monkeypatch.setattr(defaults, "default_agent_config", per_construction_lookup)
+    again = request_worker.AdmissionLimits(3, 6)
+    assert (again.pin_maintenance_entries, again.pin_maintenance_ms) == expected
+
+
 def g1_case_inflight_wake_attempt():
     return lambda: InflightWakeAttempt(None, "wake", "claim")
 
