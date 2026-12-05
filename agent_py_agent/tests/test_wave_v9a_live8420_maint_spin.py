@@ -552,3 +552,34 @@ def test_unchanged_process_projection_is_not_requeued_in_partial_pass(home, monk
     (root / "new-directory-member").touch()
     changed = _storage_tick(home, second, retention, at + 12)
     assert "process_sessions" in changed["preservation_lanes"]["ran"]
+
+
+def test_local_events_already_ran_idle_does_not_leave_partial_while_mid_pass_keeps_cursor(home, monkeypatch):
+    def noop_lane(request):
+        return {"cursor": dict(request.cursor), "complete": True, "items": 0, "bytes": 0}
+
+    monkeypatch.setattr(storage_lanes, "resolve_storage_lane", lambda kind, *, projection_only=False: noop_lane)
+    retention = _report(home, partial=False)
+    idle = owner.run_owner_storage_maintenance_slice(
+        home, {}, retention, now=_NOW, quota_max_ms=1000, quota_max_entries=4096,
+        include_global_indexes=False, local_events_already_ran=True,
+    )
+    assert "local_events" not in idle["pending_kinds"]
+    assert idle["continuation_pending"] is False
+
+    previous = {
+        "storage_maintenance": {
+            "continuation_pending": True,
+            "retention_deletion_safe": True,
+            "pass_started_at": _NOW,
+            "pending_kinds": ["local_events"],
+            "cursors": {"local_events": {"cycle_generation": 1, "after": "workspace/a/local.db", "phase": "events"}},
+        }
+    }
+    resumed = owner.run_owner_storage_maintenance_slice(
+        home, previous, retention, now=_NOW + 60, quota_max_ms=1000, quota_max_entries=4096,
+        include_global_indexes=False, local_events_already_ran=True,
+    )
+    assert "local_events" in resumed["pending_kinds"]
+    assert resumed["continuation_pending"] is True
+    assert resumed["cursors"]["local_events"]["after"] == "workspace/a/local.db"

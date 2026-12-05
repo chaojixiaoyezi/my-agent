@@ -436,6 +436,19 @@ def replay_pending_projections(
     return report
 
 
+def try_publish_pending_projection(manager: Any, run_id: str) -> bool:
+    """单条 O(1) 非阻塞发表派生投影：锁空闲时即刻发表并清理该版本登记，锁忙或索引恢复中留给后台重放。"""
+    workspace = getattr(manager, "workspace", None)
+    try:
+        key = validate_opaque_id(run_id, kind="run_id")
+        published, _ = _rebuild_published(manager, key, force=False, blocking=False)
+    except (OpaqueIdError, ProjectionAwaitingIndexRecovery, BlockingIOError):
+        return False
+    if workspace is not None and published is not None:
+        _clear_projection_pending(Path(workspace), f"{key}.{published}")
+    return True
+
+
 # LLM: canonical 已能加载、只是必需投影步骤失败（派生存储写入），或栅栏/加载/索引点查遇到存储 I/O、SQLite 与
 #   run_index 暂不可用，都是依赖恢复后可完成的失败；canonical 无法解析或规范化等其它异常是该记录自身的永久损坏。
 # 函数用途: 判断一次重放失败是否属于可重试的存储/依赖失败（而非永久坏记录）。

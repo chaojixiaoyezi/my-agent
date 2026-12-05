@@ -26,17 +26,19 @@ _READER_SOURCE = "agent_py_agent/agent/io/readonly_sqlite.py"
 _INGRESS = "channel-delivery/ingress/index.sqlite3"
 _PENDING = "channel-delivery/pending.sqlite3"
 _OWNER_PENDING = "data/" + _PENDING
-_PYTHON = [sys.executable, "-I", "-B", "-X", "gil=0"]
+_NO_GIL = getattr(sys, "_is_gil_enabled", lambda: True)() is False
+_PYTHON = [sys.executable, "-I", "-B", *(("-X", "gil=0") if _NO_GIL else ())]
 _OLD_READER = """
 import json
 import sys
 from pathlib import Path
 
-source, path, query = sys.argv[1:]
+source, path, query, expect_no_gil = sys.argv[1:]
 sys.path.insert(0, source)
 from agent_py_agent.agent.io import readonly_sqlite
 
-assert not sys._is_gil_enabled()
+if expect_no_gil == "1":
+    assert not sys._is_gil_enabled()
 assert Path(readonly_sqlite.__file__).resolve().is_relative_to(Path(source).resolve())
 with readonly_sqlite.readonly_sqlite_connection(Path(path)) as db:
     assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
@@ -48,21 +50,23 @@ import subprocess
 import sys
 from pathlib import Path
 
-repo, kind, spool, *cli_args = sys.argv[1:]
+repo, kind, spool, expect_no_gil, *cli_args = sys.argv[1:]
 sys.path.insert(0, repo)
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, GatewayReplyDeliveryWorker
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore
 from agent_py_agent.agent.gateway_parts import recovery_pending_index
 from agent_py_agent.agent.io.sqlite_probe import _require_no_local_database_handles
 
-assert not sys._is_gil_enabled()
+if expect_no_gil == "1":
+    assert not sys._is_gil_enabled()
 receipts = []
 
 def probe():
     code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
             "from agent_py_agent.cli.prepare_runtime_db_rollback import main; sys.exit(main())")
+    gil_flags = ("-X", "gil=0") if expect_no_gil == "1" else ()
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "gil=0", "-c", code, repo, *cli_args],
+        [sys.executable, "-I", "-B", *gil_flags, "-c", code, repo, *cli_args],
         capture_output=True, text=True, timeout=30,
     )
     receipts.append([result.returncode, json.loads(result.stdout)])
@@ -216,7 +220,7 @@ def test_channel_projection_rollback_opens_with_1203(channel_projections, legacy
         assert _identity(path) == identities[path]
         assert _without_journal_sidecars(path)
         result = subprocess.run(
-            [*_PYTHON, "-c", _OLD_READER, str(legacy_source), str(path), query],
+            [*_PYTHON, "-c", _OLD_READER, str(legacy_source), str(path), query, "1" if _NO_GIL else "0"],
             cwd=owner, check=True, capture_output=True, text=True, timeout=30,
         )
         assert json.loads(result.stdout) == [[expected]]
@@ -240,7 +244,7 @@ def test_channel_projection_active_adapter_refuses_before_checkpoint(channel_pro
         db.commit()
     result = subprocess.run(
         [*_PYTHON, "-c", _LOCKED_ADAPTER, str(_REPO), kind, str(scope / "channel-delivery"),
-         *owner_args, "--apply"],
+         "1" if _NO_GIL else "0", *owner_args, "--apply"],
         cwd=owner, check=True, capture_output=True, text=True, timeout=60,
     )
     code, receipt = json.loads(result.stdout)

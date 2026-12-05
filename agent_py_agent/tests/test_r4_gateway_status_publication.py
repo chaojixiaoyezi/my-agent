@@ -236,7 +236,7 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
     from threading import Event, current_thread
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts import http_handlers
+    from agent_py_agent.agent.gateway_parts import http_handlers, read_views
     from agent_py_agent.agent.gateway_parts.io import write_gateway_request
     from agent_py_agent.agent.gateway_parts.read_views import ReadView
     from agent_py_agent.tests.test_gateway_identity_trust import _server
@@ -304,6 +304,13 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
         assert parked.get(timeout=5) == http_handlers._STATUS_COUNTS_REFRESH_SECONDS
 
     releases = []
+    clock_offset = [0.0]
+    real_time = read_views.time
+    monkeypatch.setattr(
+        read_views,
+        "time",
+        SimpleNamespace(monotonic=lambda: real_time.monotonic() + clock_offset[0], time=real_time.time, sleep=real_time.sleep),
+    )
     monkeypatch.setattr(GatewayStatusPublisher, "__init__", observe_publisher)
     monkeypatch.setattr(http_handlers, "gateway_request_counts", controlled_counts)
     monkeypatch.setattr(ReadView, "_build_and_publish", observed_build)
@@ -368,6 +375,7 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
         assert error == "PermissionError"
         assert wakes.empty()
         deny.clear()
+        clock_offset[0] += max(read_views.READ_VIEW_WRITE_WAIT_SECONDS, http_handlers._STATUS_COUNTS_REFRESH_SECONDS) + 0.5
 
         paths.processing.rmdir()
         tick()

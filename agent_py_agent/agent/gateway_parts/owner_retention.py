@@ -1038,7 +1038,7 @@ def _receipt_read_deadline(deadline=None):
     return deadline
 
 
-def _sealed_receipt_row(paths, relative: str, *, deadline=None):
+def _sealed_receipt_row(paths, relative: str, *, deadline=None, wait_for_index: bool = False):
     from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
 
     parts = Path(relative).parts
@@ -1062,7 +1062,9 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
         raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_CORRUPT: unexpected WAL sidecars; '
                                   'effect_outcome=not_started; next_action=inspect archive index in maintenance')
     try:
-        with readonly_sqlite_connection(index, blocking=False, deadline=deadline, require_private_directory=False) as connection:
+        with readonly_sqlite_connection(
+            index, blocking=wait_for_index and deadline is not None, deadline=deadline, require_private_directory=False,
+        ) as connection:
             try:
                 row = connection.execute(_RECEIPT_ROW_SQL, (relative,)).fetchone()
                 if row is not None:
@@ -1112,21 +1114,23 @@ def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 
-def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None) -> bytes | None:
+def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None,
+                          wait_for_index: bool = False) -> bytes | None:
     """从已提交封存段读取原回执，不初始化或修复定位器。"""
     deadline = _receipt_read_deadline(deadline)
     check_io_deadline(deadline)
+    wait_options = {"wait_for_index": True} if wait_for_index else {}
     try:
-        packed = _packed_terminal_bytes(paths, relative, deadline)
+        packed = _packed_terminal_bytes(paths, relative, deadline, **wait_options)
     except (DataCorruptionError, FileNotFoundError):
-        row = _sealed_receipt_row(paths, relative, deadline=deadline)
+        row = _sealed_receipt_row(paths, relative, deadline=deadline, **wait_options)
         if row is None:
             raise
         # 旧段读取失败时保留触发回退的新段异常上下文。
         return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
     if packed is not None:
         return packed
-    row = _sealed_receipt_row(paths, relative, deadline=deadline)
+    row = _sealed_receipt_row(paths, relative, deadline=deadline, **wait_options)
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 

@@ -32,20 +32,23 @@ _NOW = 1_770_000_000
 _GRACE = 7 * 86400
 _LOCAL = OwnerIdentity.local_main()
 _FEISHU = OwnerIdentity.provider_user("feishu", "ou_wave_r")
+_NO_GIL = getattr(sys, "_is_gil_enabled", lambda: True)() is False
 _LEGACY_PROGRAM = """
 import json
 import sys
 from pathlib import Path
 
-source, action, compact, gateway, request_id, serialized = sys.argv[1:]
-assert not sys._is_gil_enabled()
+source, action, compact, gateway, request_id, serialized, expect_no_gil = sys.argv[1:]
+if expect_no_gil == "1":
+    assert not sys._is_gil_enabled()
 sys.path.insert(0, source)
 from agent_py_agent.agent.conversation import compact_checkpoint, store_io
 from agent_py_agent.agent.gateway_parts import paths, response_renderer
 
 for module in (compact_checkpoint, store_io, paths, response_renderer):
     assert Path(module.__file__).resolve().is_relative_to(Path(source).resolve())
-assert not sys._is_gil_enabled()
+if expect_no_gil == "1":
+    assert not sys._is_gil_enabled()
 
 root = Path(compact)
 thread = "wave-r-thread"
@@ -104,8 +107,8 @@ def legacy_source(tmp_path_factory):
 
 def _legacy(source, action, compact, gateway, request_id, refs=None):
     completed = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "gil=0", "-c", _LEGACY_PROGRAM, str(source), action,
-         str(compact), str(gateway), request_id, json.dumps(refs)],
+        [sys.executable, "-I", "-B", *(("-X", "gil=0") if _NO_GIL else ()), "-c", _LEGACY_PROGRAM, str(source), action,
+         str(compact), str(gateway), request_id, json.dumps(refs), "1" if _NO_GIL else "0"],
         cwd=compact.parent, check=True, capture_output=True, text=True, timeout=40,
     )
     return json.loads(completed.stdout)

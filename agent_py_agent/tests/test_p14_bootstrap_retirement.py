@@ -119,3 +119,56 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def test_committed_turn_waits_for_brief_segment_index_writer_and_fails_closed_on_timeout(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from agent_py_agent.agent.gateway_parts import runtime_file_retention
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root(tmp_path / "gw")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    with runtime_file_retention._segment_index(paths, write=True):
+        pass
+
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_write_lock():
+        with runtime_file_retention._segment_index(paths, write=True) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            try:
+                release.wait(5)
+            finally:
+                db.rollback()
+
+    # 短暂写锁：_committed_turn 应有界等待并在锁释放后正常返回 None，不误抛覆盖不可用。
+    holder = threading.Thread(target=hold_write_lock, daemon=True)
+    holder.start()
+    try:
+        assert locked.wait(5)
+        timer = threading.Timer(0.15, release.set)
+        timer.start()
+        try:
+            assert io._committed_turn(paths, "brief-lock-turn") is None
+        finally:
+            timer.cancel()
+    finally:
+        release.set()
+        holder.join(timeout=5)
+
+    # 超出有界等待时仍须 fail-closed 抛出 gateway_turn_terminal_coverage_unavailable。
+    locked.clear()
+    release.clear()
+    holder = threading.Thread(target=hold_write_lock, daemon=True)
+    holder.start()
+    try:
+        assert locked.wait(5)
+        monkeypatch.setattr(io, "_committed_turn_archive_wait_deadline", lambda: time.monotonic() + 0.05)
+        with pytest.raises(BlockingIOError, match="gateway_turn_terminal_coverage_unavailable"):
+            io._committed_turn(paths, "stuck-lock-turn")
+    finally:
+        release.set()
+        holder.join(timeout=5)

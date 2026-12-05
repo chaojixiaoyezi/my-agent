@@ -402,3 +402,17 @@ def test_host_path_long_buffer_budget_is_fail_closed(budget):
     assert buffer.begin("after-long-path") == []
     rows = buffer.append("安全文本\n", model_call_id="after-long-path") + buffer.finish("after-long-path")
     assert "".join(row.get("text", "") for row in rows) == "安全文本\n"
+
+
+def test_linux_empty_birth_processing_dir_creation_does_not_refuse_new(wire, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts import request_active_index
+
+    monkeypatch.setattr(request_active_index, "sys", SimpleNamespace(platform="linux"))
+    first, _, _ = _wire_turn(wire, channel="http", user="viewer-admin", full=True, message_id="linux-first")
+    status, reset = _http(wire, "POST", "/ask", body={"goal": "/new", "conversation_id": "viewer-session",
+        "metadata": {"message_id": "linux-new-control"}})
+    assert status == 200 and reset["ok"], reset
+    second, _, _ = _wire_turn(wire, channel="http", user="viewer-admin", full=True, message_id="linux-second")
+    assert first != second

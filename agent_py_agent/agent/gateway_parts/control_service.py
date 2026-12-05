@@ -2519,8 +2519,18 @@ def _read_processing_activity(paths, scope):
         return (), "STATUS_SPOOL_UNREADABLE"
     # 无法从原件恢复归属的登记项也属于覆盖范围；读失败不能推断当前会话空闲。
     shards = (*shards, "unreadable:", "corrupt:")
+    assisted = False
     for _ in range(2):
         view = active_index.read_active_shards(paths.inbox, shards, limit=_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT)
+        if view.gap in active_index.ACTIVE_INDEX_ASSISTABLE_GAPS and not assisted:
+            assisted = True
+            if view.gap == "STATUS_ACTIVE_INDEX_MISSING" and active_index.active_spool_is_known_empty(paths.inbox):
+                return (), ""
+            try:
+                active_index.reconcile_active_slice(paths.inbox)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                pass
+            view = active_index.read_active_shards(paths.inbox, shards, limit=_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT)
         if view.gap:
             active_index.wake_active_index_after_failure(paths.inbox)
             if view.gap == "STATUS_ACTIVE_INDEX_MISSING" and active_index.active_spool_is_known_empty(paths.inbox):

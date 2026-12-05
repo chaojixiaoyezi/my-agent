@@ -2098,8 +2098,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if kind.kind == 'global_indexes' and not global_allowed:
                 return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
             if kind.kind == 'local_events' and local_events_already_ran:
-                # 旧回执的每日扫描或分页续点已推进；保留带预算通道的续点给下一拍。
-                return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
+                # 本拍已执行旧事件切片；仅在通道游标自身仍有未完续扫状态时保留续点，否则本拍不再重复扫描也不标为未完成。
+                has_lane_continuation = bool(
+                    cursor.get('after') or cursor.get('cycle_pending') or cursor.get('phase')
+                )
+                return {'cursor': cursor, 'complete': not has_lane_continuation, 'items': 0, 'bytes': 0}
             outer = StorageLaneBudget(budget['items'], budget['bytes'], budget['deadline'])
             bounded = outer.capped(items=scan_limits.max_entries, size=scan_limits.max_bytes, ms=lane_ms)
             if bounded.exhausted():

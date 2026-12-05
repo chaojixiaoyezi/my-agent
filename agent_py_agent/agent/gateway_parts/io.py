@@ -352,7 +352,7 @@ def _transient_read_failure(exc: BaseException) -> bool:
 #   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
 # 函数用途: 无副作用地读取一份 Gateway JSON 记录快照。
 def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None,
-                       deadline: float | None = None) -> GatewayJsonReadReport:
+                       deadline: float | None = None, wait_for_archive_index: bool = False) -> GatewayJsonReadReport:
     check_io_deadline(deadline)
     path = Path(os.path.abspath(path))
     root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
@@ -374,6 +374,8 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
     check_io_deadline(deadline)
     if raw is None:
         archive_budget = {} if deadline is None else {"deadline": deadline}
+        if wait_for_archive_index:
+            archive_budget["wait_for_index"] = True
         try:
             raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
         except BlockingIOError as exc:
@@ -408,15 +410,16 @@ def _gateway_receipt_root(path: Path) -> Path | None:
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
 # 函数用途: 对已封存的规范文件路径提供精确字节读口。
 def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True,
-                                 deadline: float | None = None) -> bytes | None:
+                                 deadline: float | None = None, wait_for_index: bool = False) -> bytes | None:
     path = Path(path)
     root = _gateway_receipt_root(path)
     if root is None:
         return None
     from .owner_retention import lookup_sealed_receipt
 
+    options = {"wait_for_index": True} if wait_for_index else {}
     return lookup_sealed_receipt(
-        gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair, deadline=deadline,
+        gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair, deadline=deadline, **options,
     )
 
 
@@ -1120,10 +1123,29 @@ def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
     return True
 
 
+def _committed_turn_archive_wait_deadline() -> float | None:
+    # 停机清理阶段不阻塞；其余路径沿原请求剩余时间或短有界窗口等待后台迁移释放段索引写锁。
+    if gateway_cleanup_deadline() is not None:
+        return None
+    remaining = gateway_request_remaining_seconds()
+    if remaining is not None and remaining <= 0:
+        return None
+    return time.monotonic() + (1.0 if remaining is None else min(remaining, 1.0))
+
+
 def _committed_turn(paths, request_id):
     if Path(request_id).name != request_id or "/" in request_id or "\\" in request_id:
         return None
-    report = read_json_snapshot(paths.terminal / f"{request_id}.json", trusted_root=paths.root)
+    archive_deadline = _committed_turn_archive_wait_deadline()
+    archive_options = (
+        {"deadline": archive_deadline, "wait_for_archive_index": True}
+        if archive_deadline is not None
+        else {}
+    )
+    try:
+        report = read_json_snapshot(paths.terminal / f"{request_id}.json", trusted_root=paths.root, **archive_options)
+    except BlockingIOError as exc:
+        raise BlockingIOError("gateway_turn_terminal_coverage_unavailable") from exc
     if report.load_error:
         raise BlockingIOError("gateway_turn_terminal_coverage_unavailable")
     row = report.payload

@@ -117,6 +117,12 @@ def control_task(host: object, run_id: str, *, action: str) -> dict[str, object]
         return report
     # 原冻结批次只在所有控制锁外清理；本地清理结果不是原执行轮已退出的证明。
     cleanup = cleanup_subagent_tree(batch, report["run_id"])
+    # 清理完成后以 O(1) 非阻塞方式尝试发表当前 run 的派生投影：锁空闲时返回前即可见，锁忙时留给后台重放不阻塞控制返回。
+    try:
+        from .services.persistence.projections import try_publish_pending_projection
+        try_publish_pending_projection(host.subagents, report["run_id"])
+    except Exception:  # noqa: BLE001 - 派生投影失败或锁忙时已保留待重放登记，不得阻断控制回执返回。
+        pass
     latest = _report(host.subagents.load(report["run_id"]), normalized, report["outcome"], ok=report["ok"],
                      failed=report.get("failed", []))
     return {**latest, "local_cleanup": cleanup}

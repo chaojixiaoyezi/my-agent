@@ -50,7 +50,10 @@ def test_allocator_defaults_follow_target_interpreter_and_platform(monkeypatch, 
 def test_spawned_process_sees_gateway_defaults_and_shell_drops_them(tmp_path, monkeypatch, entry):
     for name in (*_MIMALLOC, *_GLIBC, "MIMALLOC_OS_TAG"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("PYTHON_GIL", "0")
+    if runtime_manifest.sysconfig.get_config_var("Py_GIL_DISABLED"):
+        monkeypatch.setenv("PYTHON_GIL", "0")
+    else:
+        monkeypatch.delenv("PYTHON_GIL", raising=False)
     monkeypatch.setenv("MIMALLOC_PURGE_DELAY", "73")
     monkeypatch.setenv("MIMALLOC_VERBOSE", "0")
     paths = SimpleNamespace(root=tmp_path, log=tmp_path / "gateway.log")
