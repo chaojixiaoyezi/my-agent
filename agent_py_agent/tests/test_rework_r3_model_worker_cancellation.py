@@ -485,7 +485,11 @@ def test_rejected_gateway_model_executor_leaves_no_active_continuation(tmp_path)
 
     with pytest.raises(RuntimeError, match="cannot schedule new futures"):
         controller.submit(claim, steps)
+    observer = controller._observer
     assert controller.drain().result(2) is None
+    if observer is not None:
+        observer.join(2)
+        assert not observer.is_alive()
     assert not states and not path.exists() and controller._observer is None
 
 
