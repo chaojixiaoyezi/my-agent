@@ -295,6 +295,12 @@ class _PtyCleanupProof:
     stop_operations: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class _PtyStopCheckpoint:
+    close_requested: bool
+    checkpoint_requested: bool = False
+
+
 # 宿主停止事务在冻结前绑定的清理证明消费者；仅本线程本次request_stop的准确选择可见，不进入模型参数。
 _cleanup_proof_binding = threading.local()
 
@@ -381,6 +387,7 @@ class PtySessionRegistry:
         self._stop_pid = os.getpid()
         self._stop_registry_id = os.urandom(16).hex()
         self._cleanup_proofs: dict[str, _PtyCleanupProof] = {}
+        self._stop_checkpoints: dict[str, _PtyStopCheckpoint] = {}
         # 仅供未指定会话超时的直接调用继承；工具装配不再改它，巡检在正超时会话登记后惰性启动。
         self.idle_timeout_seconds = 0.0
         self._idle_thread: threading.Thread | None = None
@@ -737,7 +744,7 @@ class PtySessionRegistry:
 
     # LLM: 使用process_scope精确选择；父进程退出不免除后代责任，全部未退役原资源均可被停止。
     #   宿主绑定了清理证明消费者时，同一注册表锁内、异步停止前把它与选中时的不可变出生身份绑到准确选择（含预留）。
-    # 函数用途: 冻结任务的终端与启动预留，锁外请求清退，不扫描后来恢复的新资源。
+    # 函数用途: 冻结任务的终端与启动预留，登记异步清退，不扫描后来恢复的新资源。
     def request_stop(self, *, owner_home: object, thread_id: str = "", task_id: str = "",
                      run_id: str = "", attempt_id: str = "") -> tuple[str, ...]:
         if not owner_home or not ((thread_id and task_id) or run_id):
@@ -761,9 +768,13 @@ class PtySessionRegistry:
                 for session in sessions:
                     _bind_cleanup_proof(self, session.session_id, session.execution_scope,
                                         _pty_identity(session), consumer)
-        for session in sessions:
-            threading.Thread(target=_close_and_checkpoint, args=(self, session.session_id),
-                             name=f"stop-{session.session_id}", daemon=True).start()
+            for session in sessions:
+                state = self._stop_checkpoints.get(session.session_id)
+                if state is None:
+                    _start_stop_checkpoint_thread_locked(self, session.session_id, close_session=True)
+                else:
+                    # 上轮关闭还未确认时，原工位负责接住本次重试。
+                    state.close_requested = True
         return tuple(dict.fromkeys([*pending, *(session.session_id for session in sessions)]))
 
     def freeze_stop_refs(self, scopes) -> list[dict]:
@@ -1559,7 +1570,7 @@ def _retire_session_process(process):
     return terminate_process_tree(process.pid, process)
 
 
-# LLM: 只在完整树清退后调用；读取与append共用read_lock，关FD前排尽内核已产生的尾字节。
+# LLM: 只在完整树清退后调用；读取与append共用read_lock，关FD前有界排空内核尾字节。
 # 函数用途: 串行保存退出前最后输出，不能拿之前select超时当作输出已排空。
 def _finish_session_output(session):
     with session.read_lock:
@@ -1567,22 +1578,23 @@ def _finish_session_output(session):
         _close_session_fd(session)
 
 
-# LLM: 调用方持read_lock且完整进程树已退役；逐块读取直到无尾字节，再由调用方关闭FD。
-# 函数用途: 把内核中剩余的终端输出全部保存。
 def _drain_terminal_tail(session):
-    while not session.closed:
-        chunk = _read_terminal_tail(session)
+    # 脱离进程树的进程仍可能写入 slave，尾读最多消耗一份环缓冲的字节预算。
+    remaining = _MAX_BUFFER_BYTES
+    while remaining > 0 and not session.closed:
+        chunk = _read_terminal_tail(session, min(4096, remaining))
         if not chunk:
             break
         session.append(chunk)
+        remaining -= len(chunk)
 
 
 # LLM: 只在read_lock内且进程树已退役后借用master；EAGAIN/EOF维持原尾部结束语义。
 # 函数用途: 读取退出后当前已缓冲的一块尾字节，不等待未来输出。
-def _read_terminal_tail(session):
+def _read_terminal_tail(session, max_bytes):
     try:
         with _borrow_session_fd(session, draining=True):
-            return os.read(session.master_fd, 4096)
+            return os.read(session.master_fd, max_bytes)
     except OSError:
         return b""
 
@@ -1691,18 +1703,57 @@ def _bind_cleanup_proof(registry, session_id, execution_scope, identity, consume
         proof.consumers.append(consumer)
 
 
-# LLM: 停止线程不持任何调用方锁；关闭确认后立即尝试交原证明，未就绪或失败由排空线程/正常取消对账重试。
-# 函数用途: 异步关闭一个被选会话并尝试持久化其清理证明。
-def _close_and_checkpoint(registry, session_id):
-    registry.close(session_id)
-    _checkpoint_cleanup_proofs(registry, (session_id,))
+def _run_stop_checkpoint(registry, session_id):
+    try:
+        while True:
+            with registry._lock:
+                state = registry._stop_checkpoints[session_id]
+                close_requested = state.close_requested
+                state.close_requested = False
+                session = registry._sessions.get(session_id)
+            try:
+                if close_requested and session is not None and not _source_resource_retired(session):
+                    registry.close(session_id)
+                with registry._lock:
+                    state.checkpoint_requested = False
+                _checkpoint_cleanup_proofs(registry, (session_id,))
+            except Exception:
+                # 本轮异常仍须交接已受理的重试，避免再次创建裸线程。
+                logging.getLogger(__name__).exception("PTY_STOP_CHECKPOINT_FAILED")
+            with registry._lock:
+                # 关闭或证明处理中收到的新工作，继续由原工位接手。
+                if not (state.close_requested or state.checkpoint_requested):
+                    del registry._stop_checkpoints[session_id]
+                    return
+    except BaseException:
+        with registry._lock:
+            del registry._stop_checkpoints[session_id]
+        raise
 
 
-# LLM: 只为已有清理证明的选择起短命daemon线程，避免在调用方的来源/工具锁内做存储IO。
-# 函数用途: 在独立线程里尝试持久化一个PTY清理证明。
+def _start_stop_checkpoint_thread_locked(registry, session_id, *, close_session):
+    # 持注册表锁登记线程，关闭和消费者 I/O 都由独立线程执行。
+    prefix = "stop" if close_session else "proof"
+    thread = threading.Thread(target=_run_stop_checkpoint, args=(registry, session_id),
+                              name=f"{prefix}-{session_id}", daemon=True)
+    registry._stop_checkpoints[session_id] = _PtyStopCheckpoint(close_requested=close_session)
+    try:
+        thread.start()
+    except BaseException:
+        del registry._stop_checkpoints[session_id]
+        raise
+
+
 def _start_cleanup_proof_checkpoint(registry, session_id):
-    threading.Thread(target=_checkpoint_cleanup_proofs, args=(registry, (session_id,)),
-                     name=f"proof-{session_id}", daemon=True).start()
+    with registry._lock:
+        state = registry._stop_checkpoints.get(session_id)
+        if state is not None:
+            state.checkpoint_requested = True
+            return
+        # 只有终态证明可单独占用句柄，活跃会话须保留提交停止的能力。
+        proof = registry._cleanup_proofs.get(session_id)
+        if proof is not None and _ready_cleanup_proof(proof, registry._sessions.get(session_id)) is not None:
+            _start_stop_checkpoint_thread_locked(registry, session_id, close_session=False)
 
 
 # LLM: 调用方持registry锁；只有完整树已确认退役（closed+确认+非already_exited）或预留正面未启动才就绪，
@@ -1807,7 +1858,7 @@ def _drain_session_io(registry, session):
 
     def read_ready():
         if not session.read_lock.acquire(blocking=False):
-            return True
+            return not (session.retiring or session.fd_closing)
         try:
             if session.closed:
                 return False

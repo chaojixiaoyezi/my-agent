@@ -1,13 +1,17 @@
 # LLM: 按owner来源依赖协调本进程的提交和PTY准入；配置CAS和资源仍由原仓库及注册表持有。
 # 模块用途: 用结构化来源版本给宿主进程绑定边界并在提交前请求原注册表退役，不检查stdin文本。
+import os
+import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from threading import Condition, get_ident
+from threading import Condition, Lock, get_ident
 from time import monotonic
 from weakref import WeakSet
 
 from ..path_access_policy import (
     PathAccessPolicy,
+    _persona_owner_directories,
     _persona_owner_homes,
     agent_home_root_for_owner,
     owner_home_containing,
@@ -24,6 +28,17 @@ _admission_threads = {}
 _admissions = {}
 _launches = {}
 _registries = WeakSet()
+
+
+@dataclass(frozen=True)
+class _FullAccessSourceMemo:
+    root: Path
+    inputs: tuple[tuple[Path, tuple[int, ...]], ...] = ()
+    configurations: tuple[tuple[str, tuple[object, ...]], ...] = ()
+
+
+_full_access_memo = None
+_full_access_memo_lock = Lock()
 
 
 def register_source_registry(registry):
@@ -149,11 +164,12 @@ def process_source_configurations(owner_home, *, full_access=False):
     # 非规范嵌入式PTY没有owner来源配置；不能根据cwd推断成某个真实owner。
     if root is None:
         return ()
-    homes = _persona_owner_homes(root) if full_access else (home,)
-    return tuple((str(candidate), _current_configuration(candidate, root)) for candidate in homes)
+    if full_access:
+        return _full_access_configurations(root)
+    return ((str(home), _current_configuration(home, root)),)
 
 
-# LLM: 不缓存配置；FullAccess还鲜活比较严格owner集合，不能漏新增owner；结构/权限失败拒绝复用。
+# LLM: FullAccess逐次核验缓存的源文件和枚举范围，结构/权限失败拒绝复用。
 # 函数用途: 比较启动依赖集合和唯一仓库完整CAS，不使用正文或时间戳作版本。
 def process_source_configurations_current(configurations, *, owner_home=None, full_access=False):
     try:
@@ -164,6 +180,88 @@ def process_source_configurations_current(configurations, *, owner_home=None, fu
                         for (_, now), (_, expected) in zip(current, configurations)))
     except (AgentsContractError, OSError, ValueError):
         return False
+
+
+def _full_access_configurations(root):
+    global _full_access_memo
+    with _full_access_memo_lock:
+        previous = _full_access_memo
+    if previous is not None and previous.root == root and _source_inputs_current(previous.inputs):
+        return previous.configurations
+
+    replacement = _FullAccessSourceMemo(root)
+    try:
+        # 枚举前记录目录身份，读取前记录文件身份，发表前逐项复核。
+        directories = _source_enumeration_stamps(root)
+        homes = _persona_owner_homes(root)
+        inputs = _source_configuration_stamps(homes, directories)
+        configurations = tuple((str(home), _current_configuration(home, root)) for home in homes)
+        if _source_inputs_current(inputs):
+            replacement = _FullAccessSourceMemo(root, inputs, configurations)
+        return configurations
+    finally:
+        # 只持一份根快照，磁盘操作不占锁；较早开始的刷新不能覆盖已发表的更新。
+        with _full_access_memo_lock:
+            if _full_access_memo is previous:
+                _full_access_memo = replacement
+
+
+def _source_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _source_inputs_current(inputs):
+    try:
+        return bool(inputs) and all(
+            _source_stamp(os.stat(path, follow_symlinks=False)) == expected for path, expected in inputs
+        )
+    except (OSError, ValueError, NotImplementedError):
+        return False
+
+
+def _record_source_directory(path, stamps):
+    if path in stamps:
+        return
+    if path.parent != path:
+        _record_source_directory(path.parent, stamps)
+    info = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(path)
+    stamps[path] = _source_stamp(info)
+
+
+def _source_enumeration_stamps(root):
+    stamps = {}
+    local = root / "owners/local"
+    providers = root / "owners/providers"
+    try:
+        for path in (local, local / "users", providers):
+            _record_source_directory(path, stamps)
+        for provider in _persona_owner_directories(providers):
+            for scope in ("users", "groups"):
+                _record_source_directory(provider / scope, stamps)
+    except (OSError, ValueError, NotImplementedError):
+        return None
+    return stamps
+
+
+def _source_configuration_stamps(homes, directories):
+    if directories is None:
+        return ()
+    from .agents_source_repository import AgentsSourceRepository
+
+    try:
+        for home in homes:
+            for path in AgentsSourceRepository.configuration_input_paths(home):
+                _record_source_directory(path.parent, directories)
+                info = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return ()
+                directories[path] = _source_stamp(info)
+    except (OSError, ValueError, RuntimeError):
+        return ()
+    # 先重验配置叶，再重验祖先及枚举目录，防止父路径置换把相同叶节点伪装成命中。
+    return tuple(reversed(directories.items()))
 
 
 # LLM: 通知只比较结构化依赖；FullAccess的同一规范root新增owner也命中，不能靠旧数组缺项跳过退役。

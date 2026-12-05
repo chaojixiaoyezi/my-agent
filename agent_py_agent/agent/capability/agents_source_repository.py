@@ -48,7 +48,7 @@ class AgentsSourceRepository:
         root = path_policy.agent_home_root
         if root is not None and self.owner_home != root / "owners" / owner:
             raise AgentsContractError("AGENTS_SOURCE_OWNER_MISMATCH", "owner_home")
-        self.config_path = self.owner_home / "persona/agents_source.json"
+        self.config_path = self.configuration_path(self.owner_home)
         self.last_good_path = self.owner_home / "persona/agents_last_good.json"
         self._enabled = options.enabled
         self._network_enabled = options.network_enabled
@@ -73,6 +73,21 @@ class AgentsSourceRepository:
     # 函数用途: 返回C授权签发/比较使用的完整当前CAS。
     def configuration(self) -> AgentsSourceSnapshot:
         return self._configuration_record()[0]
+
+    @staticmethod
+    def configuration_path(owner_home: Path) -> Path:
+        return owner_home / "persona/agents_source.json"
+
+    @staticmethod
+    def configuration_input_paths(owner_home: Path) -> tuple[Path, ...]:
+        from ..user_space.managed_user_governance import _GovernanceControl
+
+        config = AgentsSourceRepository.configuration_path(owner_home)
+        if owner_home.name == "main" or owner_home.parts[-3:-1] != ("owners", "local"):
+            return (config,)
+        root = owner_home.parents[2]
+        return (config, root / "local_users" / f"{owner_home.name}.json",
+                _GovernanceControl(root, owner_home.name).policy_path)
 
     # LLM: 只返回不可变v1结果；默认原文不改换行/BOM，本地失败不fallback到其它来源。
     # 函数用途: 加载当前已配置的来源并交回正文、摘要或固定失败码。
