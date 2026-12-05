@@ -211,7 +211,7 @@ class SchedulerHistoryIndex:
     # LLM: 只读查询不能建缺库、迁移或修改源；写者由同一history文件锁串行。
     # 函数用途: 打开并由调用者关闭一个原生SQLite连接。
     def _connect(self, *, read_only=False, deadline_s=None):
-        from ..io.sqlite_pool import open_budgeted_sqlite
+        from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         try:
             info = self.path.lstat()
         except FileNotFoundError:
@@ -222,9 +222,10 @@ class SchedulerHistoryIndex:
             info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("invalid history index file")
-        conn = open_budgeted_sqlite(self.path, self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True, timeout=_sqlite_timeout(deadline_s))
-        conn.row_factory = sqlite3.Row
-        return conn
+        uri = self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
+        with close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=_sqlite_timeout(deadline_s))) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn
 
     # LLM: 单行持久进度绑定完整owner，不能把其他owner的索引当本人的结果。
     # 函数用途: 读取投影游标和已覆盖来源版本。

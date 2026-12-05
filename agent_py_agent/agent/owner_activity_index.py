@@ -86,11 +86,11 @@ class OwnerActivityIndex:
             _REVISION = max(_REVISION, int(persisted or 0))
 
     def _connect(self, *, timeout=None):
-        from .io.sqlite_pool import open_budgeted_sqlite
+        from .io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         options = {} if timeout is None else {"timeout": timeout}
-        conn = open_budgeted_sqlite(self.path, **options)
-        conn.row_factory = sqlite3.Row
-        return conn
+        with close_sqlite_on_error(open_budgeted_sqlite(self.path, **options)) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn
 
     def note_deadline(self, owner, kind, due_wall: float | None, *, revision: int,
                       timeout=None, is_current=None, clear_existing=False):

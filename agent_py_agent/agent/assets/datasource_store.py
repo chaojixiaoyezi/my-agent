@@ -17,7 +17,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -495,7 +495,7 @@ def _verify_windows_sqlite_leaf(path, descriptor, expected):
 
 def open_sqlite(spec, *, read_only=False):
     """按只读或读写 URI 打开，复核连接前后的路径身份。"""
-    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     if spec.database_path == ':memory:':
         return sqlite3.connect(':memory:')
     path = Path(spec.database_path)
@@ -508,31 +508,31 @@ def open_sqlite(spec, *, read_only=False):
     else:
         # POSIX 关闭任何指向库 inode 的辅助 FD 都会释放本进程持有的 SQLite 记录锁。
         descriptor = open_directory_beneath(path.anchor, path.parent.parts[1:], require_dir_fd=True)
-    conn = None
-    try:
-        expected = os.fstat(descriptor) if windows else _sqlite_posix_leaf_state(descriptor, path.name)
-        parents = _sqlite_directory_state(path)
-        if not windows:
-            parent = os.fstat(descriptor)
-            if (parent.st_dev, parent.st_ino, parent.st_ctime_ns) != parents[0]:
-                raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
-        conn = open_budgeted_sqlite(path, uri, uri=True, timeout=5)
+    # 校验描述符也可能在关闭时失败，连接的移交必须晚于它。
+    with ExitStack() as handoff:
         try:
-            if _sqlite_directory_state(path) != parents:
-                raise ValueError('ancestor changed during connect')
-            if windows:
-                _verify_windows_sqlite_leaf(path, descriptor, expected)
-            elif _sqlite_posix_leaf_state(descriptor, path.name) != expected:
-                raise ValueError('database changed during connect')
-        except (OSError, ValueError):
-            raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED') from None
-        return conn
-    except BaseException:
-        if conn is not None:
-            conn.close()
-        raise
-    finally:
+            expected = os.fstat(descriptor) if windows else _sqlite_posix_leaf_state(descriptor, path.name)
+            parents = _sqlite_directory_state(path)
+            if not windows:
+                parent = os.fstat(descriptor)
+                if (parent.st_dev, parent.st_ino, parent.st_ctime_ns) != parents[0]:
+                    raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
+            conn = handoff.enter_context(close_sqlite_on_error(open_budgeted_sqlite(path, uri, uri=True, timeout=5)))
+            try:
+                if _sqlite_directory_state(path) != parents:
+                    raise ValueError('ancestor changed during connect')
+                if windows:
+                    _verify_windows_sqlite_leaf(path, descriptor, expected)
+                elif _sqlite_posix_leaf_state(descriptor, path.name) != expected:
+                    raise ValueError('database changed during connect')
+            except (OSError, ValueError):
+                raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED') from None
+        except BaseException:
+            with suppress(BaseException):
+                os.close(descriptor)
+            raise
         os.close(descriptor)
+        return conn
 
 
 # LLM: 标识符仅转义双引号，不拼接未经转义的表名。

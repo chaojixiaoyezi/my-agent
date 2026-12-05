@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,23 +27,28 @@ class StorageTombstoneIndex:
     # LLM: 写者已持formal锁；缺库先原子发表完整schema，只读不创建文件，存量坏权威仍拒绝且不重建覆盖。
     # 函数用途: 打开本次短连接，拒绝链接或异常文件，不留下未初始化的正式库。
     def _connect(self, *, write=False):
-        from ..io.sqlite_pool import open_budgeted_sqlite
+        from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         parent = open_directory_beneath(self.path.parent, (), require_dir_fd=True)
-        try:
+        with ExitStack() as handoff:
             try:
-                metadata = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                if not write:
-                    raise
-                self._initialize_file(parent)
-                metadata = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                raise NoFollowPathError("invalid storage tombstone index")
-            conn = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=0)
-            conn.row_factory = sqlite3.Row
-            return conn
-        finally:
+                try:
+                    metadata = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    if not write:
+                        raise
+                    self._initialize_file(parent)
+                    metadata = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise NoFollowPathError("invalid storage tombstone index")
+                uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
+                conn = handoff.enter_context(close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)))
+                conn.row_factory = sqlite3.Row
+            except BaseException:
+                with suppress(BaseException):
+                    os.close(parent)
+                raise
             os.close(parent)
+            return conn
 
     # LLM: 仅缺库且已持formal锁时调用；完整schema/初始水位同事务，close+fsync后才replace，失败不动旧JSON删除权威。
     # 函数用途: 在同目录0600临时库中完成首次初始化，避免单次IO故障毒化所有后续读写。

@@ -195,7 +195,7 @@ class SessionLockStore:
     # LLM: 只读不创建或探测安装；写连接缺表时在原锁内复查安装，不恢复丢失密码，退出即关闭。
     # 函数用途: 为原状态方法打开对应模式且退出即关闭的SQLite连接。
     def _connect(self) -> sqlite3.Connection:
-        from ..io.sqlite_pool import open_budgeted_sqlite
+        from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         path = Path(self._path)
         fresh = False
         if not (self._read_only or self._existing_only):
@@ -221,8 +221,8 @@ class SessionLockStore:
             before_connect=before_connect,
             factory=_ClosingConnection,
         )
-        conn.row_factory = sqlite3.Row
-        try:
+        with close_sqlite_on_error(conn):
+            conn.row_factory = sqlite3.Row
             if not self._read_only and (fresh or conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_chat_locks'"
             ).fetchone() is None):
@@ -230,10 +230,7 @@ class SessionLockStore:
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_chat_locks'").fetchone() is None:
                         self._install(conn)
                         logger.warning("SQLITE_SCHEMA_REINSTALLED store=session_lock path=%s", self._path)
-        except BaseException:
-            conn.close()
-            raise
-        return conn
+            return conn
 
     # -- 私聊活跃时间 ------------------------------------------------------------
 
