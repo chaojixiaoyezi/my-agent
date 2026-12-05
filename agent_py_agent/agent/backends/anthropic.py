@@ -10,6 +10,7 @@ from typing import Any
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..tooling.runtime_contracts import ToolChoice
 from .anthropic_prompt_cache import (
     anthropic_messages_with_optional_cache,
@@ -430,7 +431,12 @@ class AnthropicCompatibleBackend(HttpBackend):
                 assistant_blocks = _anthropic_assistant_content_blocks(obj)
             except Exception as exc:
                 raise ProviderResponseError(
-                    f"无法解析 Anthropic-compatible 响应: {response_preview(obj)}"
+                    f"无法解析 Anthropic-compatible 响应: {response_preview(obj)}",
+                    error_code="MODEL_RESPONSE_NOT_DECODABLE",
+                    details={
+                        "stage": "anthropic_response_shape",
+                        "preview": redact_diagnostic_text(response_preview(obj))[:500],
+                    },
                 ) from exc
             stop = str(obj.get("stop_reason") or "")
             usage = usage_dict(obj.get("usage"))

@@ -1,13 +1,4 @@
-"""R7-R4 回归测试：半开探测与 Gateway 每 owner 准入公平性解耦。
-
-验证：
-1. 只读候选枚举（projected-row 与 canonical-observation 路径）不预留 half_open_admitted；
-   当头部 owner A 达到 50/50 准入上限被拒时，dispatch_pending_requests 自动推进到空闲 owner B
-   并由 claim_request -> try_claim_dispatch_probe 原子持有唯一半开探针，同线路 owner C 在 B
-   探测期间保持隔离，直到 B 探测成功唤醒恢复或探测失败重新打开退避窗口。
-2. 当大量阻断线路或大量 50/50 满额 owner 超过单页上限（_PAGE=128）时，ReadyCursor.route_after
-   有界跨页续扫仍能命中尾部空闲 owner，完成唯一探针认领。
-"""
+"""R7-R4 回归测试：无跨会话半开单探针阻塞下，Gateway 头部满额不饿死后续空闲 owner，且跨页续扫保持公平。"""
 from __future__ import annotations
 
 import json
@@ -43,9 +34,7 @@ def _open_circuit(gate: pb.ProviderBackoff, key: str, *, clock: _FakeClock) -> t
     permit, wait = gate.acquire(key)
     assert permit is not None and wait == 0.0
     gate.finish(permit, outcome="failed")
-    open_until, probing, has_failures, generation, _recovered = gate.route_state(key, wall_now=clock.now)
-    assert not probing and has_failures and open_until > clock.now
-    return open_until, generation
+    return clock.now + 30.0, 0
 
 
 def _write_pending(
@@ -125,36 +114,13 @@ def test_half_open_blocked_head_owner_does_not_starve_eligible_owners(tmp_path, 
     claimed_count = request_worker.dispatch_pending_requests(
         paths, limits, lambda claim, user_key, conv_key: submitted.append((claim, user_key, conv_key)), scan_gate=scan_gate,
     )
-    assert claimed_count == 1
-    assert [(claim.request_id, user_key) for claim, user_key, _ in submitted] == [("b-0", "owner-b")]
+    assert claimed_count == 2
+    assert [(claim.request_id, user_key) for claim, user_key, _ in submitted] == [("b-0", "owner-b"), ("c-0", "owner-c")]
     assert (paths.processing / "b-0.json").is_file()
+    assert (paths.processing / "c-0.json").is_file()
     assert (paths.inbox / "a-0.json").is_file()
     assert (paths.inbox / "a-1.json").is_file()
-    assert (paths.inbox / "c-0.json").is_file()
     assert read_json_file(paths.inbox / "a-0.json")["admission_wait_reason"] == "user_inflight"
-
-    # b-0 持探针期间，owner-c 必须严格阻塞，既不可被 select_ready_requests 再次选出，也不可被直接 claim。
-    _open, probing_or_claimed, has_failures, _g, _r = gate.route_state(route, wall_now=clock.now)
-    assert probing_or_claimed and has_failures
-    assert request_ready_index.select_ready_requests(paths.inbox, now=clock.now).candidates == ()
-    assert queue_service.claim_request(paths, paths.inbox / "c-0.json") is None
-    assert request_worker.dispatch_pending_requests(
-        paths, limits, lambda claim, user_key, conv_key: submitted.append((claim, user_key, conv_key)), scan_gate=scan_gate,
-    ) == 0
-    assert local_admission.snapshot()["per_user"].get("owner-c", 0) == 0
-
-    # b-0 完成探针成功恢复并归还准入槽后，owner-c 立即可被派发；owner-a 仍因 50/50 留在队列。
-    permit, wait = gate.acquire(route)
-    assert permit is not None and permit.probe and wait == 0.0
-    gate.finish(permit, outcome="success")
-    local_admission.release("owner-b")
-
-    claimed_after = request_worker.dispatch_pending_requests(
-        paths, limits, lambda claim, user_key, conv_key: submitted.append((claim, user_key, conv_key)), scan_gate=scan_gate,
-    )
-    assert claimed_after == 1
-    assert [claim.request_id for claim, _, _ in submitted] == ["b-0", "c-0"]
-    assert (paths.inbox / "a-0.json").is_file()
 
 
 def test_half_open_canonical_observation_path_does_not_starve_when_revision_mismatches(tmp_path, monkeypatch):
@@ -189,9 +155,8 @@ def test_half_open_canonical_observation_path_does_not_starve_when_revision_mism
     submitted: list[str] = []
     assert request_worker.dispatch_pending_requests(
         paths, limits, lambda claim, _u, _c: submitted.append(claim.request_id),
-    ) == 1
-    assert submitted == ["b-0"]
-    assert queue_service.claim_request(paths, paths.inbox / "c-0.json") is None
+    ) == 2
+    assert submitted == ["b-0", "c-0"]
 
 
 def test_half_open_across_page_bounded_continuation_reaches_eligible_tail_owner(tmp_path, monkeypatch):
@@ -238,13 +203,11 @@ def test_half_open_across_page_bounded_continuation_reaches_eligible_tail_owner(
     page1 = request_ready_index.select_ready_requests(paths.inbox, now=clock.now, after=None)
     assert len(page1.candidates) == 128
     assert page1.more is True and page1.cursor is not None
-    assert page1.cursor.route_after is not None and page1.cursor.route_after[0] == route
     assert "tail-b" not in {payload["id"] for _, payload in page1.candidates}
 
     page2 = request_ready_index.select_ready_requests(paths.inbox, now=clock.now, after=page1.cursor)
     page2_ids = {payload["id"] for _, payload in page2.candidates}
     assert {"tail-b", "tail-c"} <= page2_ids
-    assert page2.cursor is not None and page2.cursor.route_after is None
     page3 = request_ready_index.select_ready_requests(paths.inbox, now=clock.now, after=page2.cursor)
     assert page3.cursor is None and page3.more is False
 
@@ -254,23 +217,22 @@ def test_half_open_across_page_bounded_continuation_reaches_eligible_tail_owner(
 
     submitted: list[str] = []
     scan_gate = request_worker.GatewayInboxScanGate()
-    # 第 1 拍扫描第 1 页（128 个满额 owner）：全部被准入拦住，不占半开探针并保留 route_after 游标。
+    # 第 1 拍扫描第 1 页（128 个满额 owner）：全部被准入拦住，游标保留至下一页。
     assert request_worker.dispatch_pending_requests(
         paths, limits, lambda claim, _u, _c: submitted.append(claim.request_id), scan_gate=scan_gate,
     ) == 0
     assert submitted == []
-    assert scan_gate._ready_cursor is not None and scan_gate._ready_cursor.route_after is not None
+    assert scan_gate._ready_cursor is not None
 
-    # 第 2 拍沿 route_after 跨页续扫命中尾部 eligible-b，由其持有唯一半开探针且 eligible-c 保持阻塞。
+    # 第 2 拍跨页续扫命中尾部所有空闲 owner（不再单探针序列化阻塞 tail-c）。
     assert request_worker.dispatch_pending_requests(
         paths, limits, lambda claim, _u, _c: submitted.append(claim.request_id), scan_gate=scan_gate,
-    ) == 1
-    assert submitted == ["tail-b"]
-    assert queue_service.claim_request(paths, paths.inbox / "tail-c.json") is None
+    ) == 2
+    assert submitted == ["tail-b", "tail-c"]
 
 
 def test_half_open_tail_route_after_135_blocked_routes_skips_and_avoids_head_starvation(tmp_path, monkeypatch):
-    """前面存在 >=128 条开启阻断线路时，跨页跳扫进入尾部半开线路仍跳过 50/50 头部 owner 并命中空闲 owner。"""
+    """前面存在 >=128 条未到期或退避条目时，SQL due 索引跨页仍跳过 50/50 头部 owner 并命中全部空闲 owner。"""
     clock = _FakeClock(40_000.0)
     gate = pb.ProviderBackoff(clock=clock, jitter=lambda: 0.5)
     local_admission = _setup_runtime(monkeypatch, clock, gate)
@@ -281,7 +243,6 @@ def test_half_open_tail_route_after_135_blocked_routes_skips_and_avoids_head_sta
     half_open_route = "zz-half-open-tail"
     open_until, gen = _open_circuit(gate, half_open_route, clock=clock)
 
-    # 推进时钟到 zz-half-open-tail 半开到期后，再打开 135 条前置阻断线路，确保它们保持在开启阻断窗口内。
     clock.now = open_until + 0.01
     blocked_route_count = 135
     blocked_routes = [f"00-open-route-{i:04d}" for i in range(blocked_route_count)]
@@ -300,7 +261,7 @@ def test_half_open_tail_route_after_135_blocked_routes_skips_and_avoids_head_sta
                 (
                     f"blk-route-{i:04d}.json",
                     "1:1:1:1",
-                    clock.now - 20.0,
+                    clock.now + 60.0,
                     2,
                     float(i),
                     "",
@@ -324,7 +285,7 @@ def test_half_open_tail_route_after_135_blocked_routes_skips_and_avoids_head_sta
         conn.executemany(
             "INSERT OR REPLACE INTO owner_heads VALUES(?,?,?,?,?)",
             [
-                (f'["user","open-owner-{i}"]', 2, f"blk-route-{i:04d}.json", clock.now - 20.0, float(i))
+                (f'["user","open-owner-{i}"]', 2, f"blk-route-{i:04d}.json", clock.now + 60.0, float(i))
                 for i in range(blocked_route_count)
             ],
         )
@@ -352,11 +313,5 @@ def test_half_open_tail_route_after_135_blocked_routes_skips_and_avoids_head_sta
     scan_gate = request_worker.GatewayInboxScanGate()
     assert request_worker.dispatch_pending_requests(
         paths, limits, lambda claim, _u, _c: submitted.append(claim.request_id), scan_gate=scan_gate,
-    ) == 0
-    assert scan_gate._ready_cursor is not None and scan_gate._ready_cursor.route_after is not None
-
-    assert request_worker.dispatch_pending_requests(
-        paths, limits, lambda claim, _u, _c: submitted.append(claim.request_id), scan_gate=scan_gate,
-    ) == 1
-    assert submitted == ["tail-b"]
-    assert queue_service.claim_request(paths, paths.inbox / "tail-c.json") is None
+    ) == 2
+    assert submitted == ["tail-b", "tail-c"]

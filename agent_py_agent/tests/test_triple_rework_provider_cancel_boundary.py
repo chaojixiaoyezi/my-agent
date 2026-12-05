@@ -211,33 +211,33 @@ def test_stop_during_open_phase_is_a_user_stop_not_a_transport_failure(monkeypat
 
 
 def test_abandoned_confirmed_probe_streak_is_cleared_by_next_success():
+    from agent_py_agent.agent.backends.provider_backoff import (
+        PROVIDER_SHARED_BACKOFF_BASE_SECONDS,
+        ProviderRetryScope,
+    )
+
     now = [1000.0]
     backoff = ProviderBackoff(clock=lambda: now[0], jitter=lambda: 0.5)
     key = "provider-a"
     for _ in range(3):
-        permit, _wait = backoff.acquire(key)
-        assert permit is not None
+        permit, wait = backoff.acquire(key)
+        assert permit is not None and not permit.probe and wait == 0.0
         backoff.finish(permit, outcome="failed")
-        now[0] += 10_000.0
-    probe, _wait = backoff.acquire(key)
-    assert probe is not None and probe.probe
-    confirmed = backoff.confirm_probe(probe)
-    other, _wait = backoff.acquire(key)
-    assert other is not None and not other.probe
-    backoff.finish(confirmed, outcome="abandoned")
+    other, other_wait = backoff.acquire(key)
+    assert other is not None and backoff.confirm_probe(other) is other and other_wait == 0.0
     backoff.finish(other, outcome="success")
-    # 线路仍有活跃请求（不被回收）：再来一次瞬时失败只应回到首级窗口，不能沿用被放弃探针暂存的连击数。
-    holder, _wait = backoff.acquire(key)
-    failing, _wait = backoff.acquire(key)
-    assert holder is not None and failing is not None
-    wait = backoff.finish(failing, outcome="failed")
-    first_tier = _first_tier_window()
-    assert 0 < wait <= first_tier
-    backoff.finish(holder, outcome="success")
-
-
-# 函数用途: 返回首级共享退避窗口在抖动系数 1.0 下的秒数（与 ProviderBackoff.finish 同一公式）。
-def _first_tier_window() -> float:
-    from agent_py_agent.agent.backends.provider_backoff import PROVIDER_SHARED_BACKOFF_BASE_SECONDS
-
-    return PROVIDER_SHARED_BACKOFF_BASE_SECONDS * 1.0
+    # 独立退避下：同一请求成功清零自身失败连击，再次失败从首级延迟重新计算，且不阻塞同路由同伴。
+    scope = ProviderRetryScope()
+    identity = scope.begin_call()
+    scope.note_failure()
+    scope.note_failure()
+    assert scope.failure_count == 2
+    scope.note_success(*identity)
+    assert scope.failure_count == 0
+    scope.note_failure()
+    assert scope.failure_count == 1
+    assert backoff.independent_delay(
+        scope.failure_count,
+        base_delay=PROVIDER_SHARED_BACKOFF_BASE_SECONDS,
+        jitter_ratio=0.0,
+    ) == PROVIDER_SHARED_BACKOFF_BASE_SECONDS

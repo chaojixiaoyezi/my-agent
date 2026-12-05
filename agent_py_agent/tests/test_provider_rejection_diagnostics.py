@@ -120,7 +120,9 @@ def test_transient_projection_appends_only_diagnostic_without_user_error():
     error = _runtime_http_error(_http_error(429, b'{"error": "rate"}', {"retry-after": "30"}))
     assert isinstance(error, ProviderTransientError)
     projection = gateway_provider_error_projection(error)
-    assert set(projection) == {"rejection_diagnostic", "cause_code"}
+    assert {"rejection_diagnostic", "cause_code", "http_status", "provider_error", "diagnostic"} <= set(projection)
+    assert projection["http_status"] == 429
+    assert projection["cause_code"] == "rate_limited"
     assert "user_error" not in projection
     assert is_provider_recoverable_error(error) is True
 
@@ -194,8 +196,10 @@ def test_user_notice_adds_cause_and_request_id_without_credentials():
 def test_user_notice_transient_keeps_projection_keys_and_adds_cause():
     error = _runtime_http_error(_http_error(429, b'{"error": "rate"}', {"retry-after": "30"}))
     projection = gateway_provider_error_projection(error)
-    assert set(projection) == {"rejection_diagnostic", "cause_code"}
+    assert {"rejection_diagnostic", "cause_code", "http_status", "provider_error", "diagnostic"} <= set(projection)
+    assert "user_error" not in projection
     notice = provider_rejection_user_notice("模型服务暂时不可用，请稍后重试。", projection)
+    assert "HTTP 429" in notice
     assert "原因码：rate_limited" in notice
     assert "retry-after=30" in notice
 

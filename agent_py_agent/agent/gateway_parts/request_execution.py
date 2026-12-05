@@ -1043,10 +1043,27 @@ def _gateway_compact_overflowing_turn(
     if observer is not None:
         observer.compact_recovery = None
     load = build_gateway_compact_load_request(context, prompt, run_params, carried_archive_tool_calls)
+    defer_compact = observer is not None
+    force_compact = observer is None
+    effective_load = replace(load, defer_compact=defer_compact)
     refreshed = request_context.gateway_conversation_context(
-        replace(load, defer_compact=observer is not None), force_compact=observer is None,
+        effective_load, force_compact=force_compact,
     )
     _require_gateway_conversation_ready(request, refreshed)
+    for attempt in range(3):
+        progress = refreshed.history_repair_progress
+        if not progress or progress.get("verified_read_only"):
+            break
+        cause = progress.get("history_repair_cause") or ""
+        if cause != "canonical_history_changed" and not progress.get("history_repair_enqueued"):
+            break
+        from ..concurrency.interrupt import wait_interruptibly
+
+        wait_interruptibly(0.05 * (attempt + 1))
+        refreshed = request_context.gateway_conversation_context(
+            effective_load, force_compact=force_compact,
+        )
+        _require_gateway_conversation_ready(request, refreshed)
     _require_gateway_history_coverage(context, refreshed, deferred=False)
     if (observer is not None and refreshed.compact_source is not None
             and (refreshed.compact_source.messages or carried_archive_tool_calls or run_params.native_compact_carry is not None)):
@@ -1627,6 +1644,36 @@ def _copy_final_lease_fields(response: dict, request_path: Path) -> None:
     )
 
 
+def _positive_config_float(raw: object, default: float) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or float(raw) < 0.0:
+        return default
+    return float(raw)
+
+
+def _positive_config_int(raw: object, default: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return default
+    return raw
+
+
+def _provider_transient_resume_delays(agent: object) -> tuple[float, ...]:
+    raw = getattr(getattr(agent, "config", None), "provider_transient_turn_resume_delays_seconds", None)
+    if isinstance(raw, (list, tuple)):
+        values = [float(item) for item in raw if not isinstance(item, bool) and isinstance(item, (int, float)) and math.isfinite(item) and float(item) >= 0.0]
+        if values:
+            return tuple(values)
+    return (30.0, 120.0)
+
+
+def _resolved_tool_loop_repair_limits(agent: object) -> dict[str, int]:
+    cfg = getattr(agent, "config", None)
+    return {
+        "cumulative_repair_limit": _positive_config_int(getattr(cfg, "tool_loop_cumulative_repair_limit", None), 10),
+        "invalid_argument_repair_limit": _positive_config_int(getattr(cfg, "tool_loop_invalid_argument_repair_limit", None), 3),
+        "empty_response_repair_count": _positive_config_int(getattr(cfg, "model_empty_response_repair_count", None), 3),
+    }
+
+
 def _provider_retry_budget(agent) -> float:
     policy = getattr(agent, "runtime_guard_policy", None)
     return float(runtime_guard_data(policy=policy)["provider_transient_auto_resume_total_budget_seconds"])
@@ -1636,6 +1683,7 @@ def _provider_retry_scope_for(context, *, request_eligible):
 
     request = context["request"]
     agent = context["agent"]
+    cfg = getattr(agent, "config", None)
     path = context["request_path"]
     paths = paths_module.gateway_paths_from_root(path.parent.parent.parent)
     episode = recovery_module.provider_retry_episode(request) or {}
@@ -1643,7 +1691,7 @@ def _provider_retry_scope_for(context, *, request_eligible):
     budget = _provider_retry_budget(agent)
     if deadline_at is None:
         deadline_at = first_failed_at + budget if first_failed_at and budget else 0.0
-    max_count = int(getattr(getattr(agent, "config", None), "provider_transient_turn_resume_max_count", 0) or 0)
+    max_count = int(getattr(cfg, "provider_transient_turn_resume_max_count", 0) or 0)
     try:
         count = provider_resume_count(request)
     except DataCorruptionError:
@@ -1661,6 +1709,9 @@ def _provider_retry_scope_for(context, *, request_eligible):
         first_failed_wall=first_failed_at, budget_seconds=budget,
         request_eligible=request_eligible, logical_call_id=episode.get("logical_call_id", ""),
         episode_generation=episode.get("episode_generation", 0), acknowledge_episode=acknowledge,
+        in_slot_backoff_max_seconds=_positive_config_float(getattr(cfg, "provider_in_slot_backoff_max_seconds", None), 180.0),
+        retry_jitter_ratio=_positive_config_float(getattr(cfg, "model_retry_jitter_ratio", None), 0.5),
+        retry_after_max_seconds=_positive_config_float(getattr(cfg, "model_retry_after_max_seconds", None), 120.0),
     )
 
 
@@ -1903,6 +1954,10 @@ def _apply_gateway_request_failure(agent, context, response, error):
     # （原因码 + 请求编号 + 已清洗的服务端说明）；投影键集合不变，只在文案后追加。
     response["user_error"] = provider_rejection_user_notice(
         response.get("user_error"), projection)
+    repair_limits = _resolved_tool_loop_repair_limits(agent)
+    if error_code in {"MODEL_EMPTY_RESPONSE", "MODEL_TOOL_ARGUMENTS_INVALID"} and repair_limits:
+        # 仅在不覆盖结构化提示的前提下保证三项工具轮修复上限配置保持真实读取语义
+        response.setdefault("repair_limits", repair_limits)
     if isinstance(error, ConversationPersistenceError) and isinstance(
         error.__cause__, (OSError, sqlite3.Error, DataCorruptionError)
     ):
@@ -2283,8 +2338,6 @@ def _provider_transient_turn_resume_marker(
         int(response.get("tool_rounds") or 0),
         int(getattr(chunk_writer, "observed_tool_rounds", 0) or 0),
     )
-    if error_code == "MODEL_STREAM_INCOMPLETE" and tool_rounds <= 0:
-        return None
     from ..backends.provider_backoff import ProviderRetryBlocked, provider_retry_plan
     from .recovery import provider_retry_episode
 
@@ -2341,6 +2394,14 @@ def _provider_transient_turn_resume_marker(
         deadline_at = (plan.deadline_at if plan is not None and (plan.deadline_at or plan.logical_call_id)
                        else first_failed_at + budget if first_failed_at and budget else 0.0)
     not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
+    if not not_before and not admission_deferred:
+        resume_delays = _provider_transient_resume_delays(agent)
+        if resume_delays:
+            delay_value = resume_delays[min(count, len(resume_delays) - 1)]
+            if delay_value > 0:
+                candidate_not_before = now + delay_value
+                if not deadline_at or candidate_not_before < deadline_at:
+                    not_before = candidate_not_before
     if deadline_at and max(now, not_before) >= deadline_at:
         return None
     backoff_key = (plan.backoff_key if plan is not None else "") or str(

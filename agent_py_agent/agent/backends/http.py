@@ -776,6 +776,24 @@ def request_retry_backoff_seconds(backend: object) -> tuple[float, ...]:
     return tuple(getattr(config, "model_retry_backoff_seconds", ()) or ())
 
 
+def request_retry_after_max_seconds(backend: object) -> float:
+    """读取配置的 Retry-After 最大遵守秒数，缺省保持默认上限。"""
+    config = getattr(backend, "config", None)
+    raw = getattr(config, "model_retry_after_max_seconds", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or float(raw) < 0.0:
+        return gateway_helpers._MAX_RETRY_AFTER_SECONDS
+    return float(raw)
+
+
+def request_retry_jitter_ratio(backend: object) -> float:
+    """读取配置的独立重试抖动比例，缺省为 0.5。"""
+    config = getattr(backend, "config", None)
+    raw = getattr(config, "model_retry_jitter_ratio", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or float(raw) < 0.0:
+        return 0.5
+    return float(raw)
+
+
 # LLM: 协议识别优先读取后端冻结 name，仅在自定义/匿名后端时按路径兜底；绝不按模型名猜协议。
 # 函数用途: 决定流式首包后墙钟守卫到期时应合成哪一种协议的 length 终态帧。
 def _stream_protocol_for_backend(backend: object, path: str) -> str:
@@ -1634,6 +1652,8 @@ class HttpBackend(BaseBackend):
             connect_timeout=self.connect_timeout,
             first_event_timeout=options.first_event_timeout_seconds,
             retry_backoff_seconds=request_retry_backoff_seconds(self),
+            retry_after_max_seconds=request_retry_after_max_seconds(self),
+            retry_jitter_ratio=request_retry_jitter_ratio(self),
             deadline=deadline,
             connection_pool=pool,
             provider_max_concurrent_requests=getattr(self, "provider_max_concurrent_requests", 0),

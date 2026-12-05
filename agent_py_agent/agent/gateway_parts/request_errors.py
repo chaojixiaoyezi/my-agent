@@ -11,11 +11,13 @@ from pathlib import Path
 
 from ..backends.errors import (
     ProviderRequestRejectedError,
+    ProviderTimeoutError,
     ProviderTransientError,
     provider_error_http_status,
 )
 from ..backends.rejection_diagnostics import public_rejection_diagnostic
 from ..backends.reply_diagnostics import public_user_reply_diagnostic
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..contracts.error_taxonomy import error_contract
 from ..runtime_errors import runtime_error_report
 from ..turn_end import result_turn_end_reason
@@ -225,38 +227,84 @@ def gateway_client_error_message(error_code: object) -> str:
         ),
         "MODEL_RESPONSE_TRUNCATED": (
             "本次模型输出达到上限，尚未形成完整正文；已有工具操作和历史保留。"
+            "可直接发送“继续”接着生成，或使用 /model 切换支持更大输出的模型。"
         ),
         "MODEL_TOOL_ARGUMENTS_INVALID": (
             "模型返回的工具调用参数不完整或格式无效，本次调用未执行，本轮已停止；已有工具操作和历史保留。"
+            "请发送“继续”重试，或使用 /model 切换模型。"
         ),
-        "MODEL_STREAM_INCOMPLETE": "模型响应流未完整结束，本轮已停止；已有工具操作和历史保留。",
+        "MODEL_STREAM_INCOMPLETE": (
+            "模型响应流在完成前意外中断，本轮已停止；已有工具操作和历史保留。"
+            "请发送“继续”从断点接着处理，或使用 /model 切换服务。"
+        ),
+        "MODEL_EMPTY_RESPONSE": (
+            "模型返回了空响应（未产生有效正文或工具调用），未执行新工具副作用；已有工具操作和历史保留。"
+            "请发送“继续”或稍后重试，若持续出现请用 /model 切换模型。"
+        ),
+        "MODEL_RESPONSE_NOT_DECODABLE": (
+            "模型接口返回了无法解码或非 JSON 的响应体（常见为网关或反代临时错误页，本次调用结果无效）；"
+            "已有工具操作和历史保留。请稍后发送“继续”重试，或使用 /model 切换服务。"
+        ),
+        "MODEL_RESPONSE_FAILED": (
+            "模型服务在响应流中明确返回了失败事件（非临时限流），本轮未完成；"
+            "已有工具操作和历史保留。请根据附带原因调整请求，或用 /model 切换模型。"
+        ),
+        "MODEL_RESPONSE_INCOMPLETE": (
+            "模型本轮响应未完整结束，本轮已停止；已有工具操作和历史保留。"
+            "请发送“继续”接着处理，或使用 /model 切换模型。"
+        ),
+        "MODEL_SCHEMA_INVALID": (
+            "模型未能按要求的结构化格式返回唯一有效结果，本次未提交新动作，此前历史保留。"
+            "请发送“继续”重试，或使用 /model 切换模型。"
+        ),
         "MODEL_RESPONSE_CONTENT_FILTERED": "模型服务过滤了本次响应，本轮已停止；已有工具操作和历史保留。",
         "PROVIDER_REQUEST_REJECTED": (
-            "模型服务拒绝了本次请求，本轮已停止。具体原因请查看请求诊断；此前已执行的工作不会因此撤销。"
+            "模型服务拒绝了本次请求，本轮已停止。请核对附带 HTTP 状态码与原因码，此前已执行的工作不会因此撤销。"
         ),
         "PROVIDER_REQUEST_SHAPE_INVALID": (
             "发送前检查发现本次请求的消息结构不合规，请求没有发出，本轮已停止；此前已执行的工作不会因此撤销。"
-            "这是请求组装的问题，请把运行诊断反馈给开发者。"
+            "这是请求组装的问题，请把附带细节反馈给开发者。"
         ),
         "PROVIDER_CONFIGURATION_INVALID": (
-            "模型服务配置不可用。请检查接口地址、模型名称和密钥是否属于同一服务后重试。"
+            "模型服务配置不可用。请检查接口地址、模型名称和密钥是否属于同一服务后重试，或使用 /model 重新配置。"
         ),
         "MODEL_CAPABILITY_MISMATCH": (
             "所选模型不支持本次思考或工具设置，这次模型请求未发送。"
-            "请按诊断调整设置；此前已执行的工作仍保留。"
+            "请按诊断调整设置，或用 /model 切换模型；此前已执行的工作仍保留。"
         ),
-        "PROVIDER_CONNECTION_FAILED": "无法连接模型服务，请检查网络、代理和接口地址后重试。",
+        "PROVIDER_CONNECTION_FAILED": (
+            "无法连接模型服务（已完成的历史工作不受影响）。"
+            "请检查网络/代理、DNS 与接口地址配置，或用 /model 切换可用模型后重试。"
+        ),
         "TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE": (
-            "模型工具能力检查未通过，当前任务尚未开始。请检查模型是否支持原生工具调用。"
+            "模型工具能力检查未通过，当前任务尚未开始。请检查模型是否支持原生工具调用，或用 /model 更换模型。"
         ),
-        "PROVIDER_QUOTA_EXHAUSTED": "模型服务当前没有可用额度，请补充额度或切换可用配置后重试。",
+        "PROVIDER_QUOTA_EXHAUSTED": "模型服务当前没有可用额度（已完成历史工作保留），请补充额度或使用 /model 切换可用配置后重试。",
         "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED": (
-            "模型接口持续不可用，已到本轮自动重试的总时长上限，本轮已停止；"
-            "可以稍后重试，或改用其它模型。"
+            "模型接口持续不可用，已到本轮自动重试的总时长上限，本轮已停止（已完成步骤与历史保留）；"
+            "可以稍后发送“继续”重试，或用 /model 改用其它模型。"
         ),
-        "PROVIDERTRANSIENTERROR": "模型服务暂时不可用，系统已停止本轮请求，请稍后重试。",
-        "PROVIDERTIMEOUTERROR": "模型服务响应超时，系统已停止本轮请求，请稍后重试。",
-        "PROVIDERCONNECTIONERROR": "无法连接模型服务，请检查网络、代理和接口地址后重试。",
+        "PROVIDER_QUEUE_TIMEOUT": (
+            "本地并发队列排队等待超时，本次请求尚未发出（无工具或计费副作用）。"
+            "请稍后发送“继续”重试，或使用 /status 查看当前并发任务。"
+        ),
+        "TRANSIENT_ERROR": (
+            "模型接口遇到临时故障（如限流 HTTP 429、网关过载 5xx 或瞬时断连），自动重试后仍未恢复；"
+            "已完成步骤与会话历史已保留。请稍后发送“继续”接着处理，或使用 /model 切换模型。"
+        ),
+        "PROVIDER_TIMEOUT": (
+            "模型接口请求超时，未能完成本次采样（此前已完成工具与会话历史已保留）。"
+            "请稍后发送“继续”接着处理，或使用 /model 切换更稳定的模型服务。"
+        ),
+        "PROVIDERTRANSIENTERROR": (
+            "模型接口遇到临时故障，自动重试后仍未恢复；已完成步骤与历史保留，请稍后发送“继续”或用 /model 切换模型。"
+        ),
+        "PROVIDERTIMEOUTERROR": (
+            "模型接口请求超时，未能完成本次采样（此前已完成步骤与历史保留）；请稍后发送“继续”或用 /model 切换模型。"
+        ),
+        "PROVIDERCONNECTIONERROR": (
+            "无法连接模型服务（已完成历史保留），请检查网络/代理与接口地址配置，或用 /model 切换模型。"
+        ),
         "GATEWAY_WORKSPACE_INVALID": (
             "当前工作目录不可用，任务没有开始。请确认目录存在且重新从该目录启动客户端。"
         ),
@@ -316,7 +364,7 @@ def gateway_client_error_message(error_code: object) -> str:
     if contract.code == code:
         return contract.recovery_hint
     if code.startswith("MODEL_"):
-        return "模型本轮响应未完成，具体原因请查看请求诊断；已有工具操作和历史保留。"
+        return "模型本轮响应未完成，已有工具操作和历史保留。请发送“继续”重试，或使用 /model 切换模型。"
     return "任务处理失败，请稍后重试；如持续失败，请查看运行诊断。"
 
 
@@ -394,6 +442,8 @@ PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED_STATUS_TEXT = "已到自动重试�
 # 函数用途: 供 Gateway 失败收口判定哪些错误码可以自动重排续跑。
 PROVIDER_TRANSIENT_TURN_RESUME_CODES = frozenset({
     "MODEL_STREAM_INCOMPLETE",
+    "MODEL_EMPTY_RESPONSE",
+    "MODEL_RESPONSE_NOT_DECODABLE",
     "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
     "PROVIDER_RATE_LIMITED",
     "PROVIDER_UNAVAILABLE",
@@ -452,17 +502,83 @@ def _structured_error_projection(source: object) -> dict:
 #   摘要/原因码），不透明透传 details；cause_code 是给用户看的可行动方向，判定不读语言。
 # 函数用途: 原样透传已有错误合同与 SQLite 显式根因，再补 typed provider 白名单诊断，不从 detail 猜类别。
 #   空回复错误额外携带已白名单化的诊断，不更改状态/文案，不把其他异常归成空回复。
+def _valid_http_status(value: object) -> int | None:
+    return value if type(value) is int and 100 <= value <= 599 else None
+
+
+def _extract_provider_failure_fields(exc: BaseException) -> dict[str, object]:
+    details = getattr(exc, "details", None)
+    details_map = details if isinstance(details, dict) else {}
+    extracted: dict[str, object] = {}
+    status = provider_error_http_status(exc)
+    if status is None:
+        for key in ("status_code", "http_status"):
+            status = _valid_http_status(details_map.get(key))
+            if status is not None:
+                break
+    if status is not None:
+        extracted["http_status"] = status
+    last_status = _valid_http_status(getattr(exc, "last_http_status", None))
+    if last_status is None:
+        last_status = _valid_http_status(details_map.get("last_http_status"))
+    if last_status is not None:
+        extracted["last_http_status"] = last_status
+    last_error_type = getattr(exc, "last_error_type", None) or details_map.get("last_error_type")
+    if isinstance(last_error_type, str) and last_error_type.strip():
+        extracted["last_error_type"] = redact_diagnostic_text(last_error_type.strip())[:80]
+    timeout_stage = (
+        getattr(exc, "stage", None)
+        if isinstance(exc, ProviderTimeoutError)
+        else details_map.get("timeout_stage") or details_map.get("stage") or getattr(exc, "last_error_stage", None) or details_map.get("last_error_stage")
+    )
+    if isinstance(timeout_stage, str) and timeout_stage.strip():
+        extracted["timeout_stage"] = redact_diagnostic_text(timeout_stage.strip())[:64]
+    wait_phase = getattr(exc, "wait_phase", None) or details_map.get("wait_phase")
+    if isinstance(wait_phase, str) and wait_phase.strip():
+        extracted["wait_phase"] = redact_diagnostic_text(wait_phase.strip())[:40]
+    timeout_seconds = details_map.get("timeout_seconds")
+    if not isinstance(timeout_seconds, bool) and isinstance(timeout_seconds, (int, float)) and timeout_seconds > 0:
+        extracted["timeout_seconds"] = round(float(timeout_seconds), 1)
+    host = details_map.get("host") or details_map.get("last_host") or getattr(exc, "last_host", None)
+    if isinstance(host, str) and host.strip():
+        extracted["host"] = redact_diagnostic_text(host.strip())[:120]
+    errno_name = (
+        details_map.get("socket_errno_name")
+        or details_map.get("errno_name")
+        or details_map.get("last_errno_name")
+        or getattr(exc, "last_errno_name", None)
+    )
+    if isinstance(errno_name, str) and errno_name.strip():
+        extracted["errno_name"] = redact_diagnostic_text(errno_name.strip())[:40]
+    close_detail = details_map.get("close_detail")
+    if isinstance(close_detail, str) and close_detail.strip():
+        extracted["close_detail"] = redact_diagnostic_text(close_detail.strip())[:160]
+    attempts = getattr(exc, "attempts", None)
+    if attempts in (None, 0):
+        attempts = details_map.get("attempts")
+    if type(attempts) is int and attempts > 0:
+        extracted["attempts"] = attempts
+    elapsed = getattr(exc, "elapsed_seconds", None)
+    if elapsed in (None, 0, 0.0):
+        elapsed = details_map.get("elapsed_seconds")
+    if not isinstance(elapsed, bool) and isinstance(elapsed, (int, float)) and elapsed > 0:
+        extracted["elapsed_seconds"] = round(float(elapsed), 1)
+    return extracted
+
+
 def gateway_provider_error_projection(exc: BaseException) -> dict:
     fields = _structured_error_projection(exc)
     report = runtime_error_report(exc)
     fields.update({key: report[key] for key in ('provider_error', 'diagnostic', 'details_truncated') if key in report})
     if isinstance(exc, UserReplyUnavailableError):
         return {**fields, "user_reply_diagnostic": public_user_reply_diagnostic(exc.user_reply_diagnostic)}
+    failure_fields = _extract_provider_failure_fields(exc)
+    fields.update(failure_fields)
     details = getattr(exc, "details", None)
     diagnostic = public_rejection_diagnostic(
         details.get("rejection_diagnostic") if isinstance(details, dict) else None)
     if isinstance(exc, ProviderTransientError) and diagnostic:
-        # rejectdiag：429 限流等瞬时族只追加结构化诊断与原因码，不改原有错误文案与恢复语义。
+        # rejectdiag：429 限流等瞬时族只追加结构化诊断、状态码与原因码，不覆盖/添加 user_error。
         projection = {**fields, "rejection_diagnostic": diagnostic}
         if diagnostic.get("cause_code"):
             projection["cause_code"] = diagnostic["cause_code"]
@@ -487,19 +603,57 @@ def gateway_provider_error_projection(exc: BaseException) -> dict:
     return projection
 
 
-# LLM: 失败提示（user_error）是 TUI/IM/CLI 共用的展示字段；有拒绝诊断时在文案后追加结构化摘要
-#   （原因码 + 白名单编号类字段 + 已清洗的正文摘要）。只读结构化字段、不解析语言；瞬时族的投影键集合
-#   不变，本函数只改展示文本，不改异常类型、错误码或恢复语义。调用方：request_execution 失败分支，
-#   必须在投影合流之后调用（拒绝族投影会先覆盖 user_error），不另开展示通道。
-# 函数用途: 给 provider 拒绝的失败提示补上"原因码 + 请求编号 + 服务端说明"，让用户能对账；无诊断时原样返回。
 def provider_rejection_user_notice(user_error: object, projection: object) -> str:
     text = str(user_error or "")
-    diagnostic = projection.get("rejection_diagnostic") if isinstance(projection, dict) else None
-    provider = projection.get('provider_error') if isinstance(projection, dict) else None
-    if not isinstance(diagnostic, dict) and not isinstance(provider, dict):
+    if not isinstance(projection, dict):
         return text
+    diagnostic = projection.get("rejection_diagnostic")
+    provider = projection.get('provider_error')
     diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
     parts: list[str] = []
+    http_status = _valid_http_status(projection.get("http_status"))
+    if http_status is not None and f"HTTP {http_status}" not in text:
+        parts.append(f"HTTP {http_status}")
+    last_http_status = _valid_http_status(projection.get("last_http_status"))
+    if last_http_status is not None:
+        parts.append(f"最近失败=HTTP {last_http_status}")
+    else:
+        last_error_type = str(projection.get("last_error_type") or "").strip()
+        if last_error_type:
+            parts.append(f"最近异常={last_error_type}")
+    stage = str(projection.get("timeout_stage") or "").strip()
+    if stage:
+        stage_labels = {
+            "first_event": "等待首包超时",
+            "stream_idle": "流式空闲超时",
+            "wall_clock": "请求总超时",
+            "provider_declared": "网络读写超时",
+            "provider_wall": "请求超时",
+        }
+        label = stage_labels.get(stage, stage)
+        timeout_seconds = projection.get("timeout_seconds")
+        if not isinstance(timeout_seconds, bool) and isinstance(timeout_seconds, (int, float)) and timeout_seconds > 0:
+            parts.append(f"阶段={label}({float(timeout_seconds):g}s)")
+        else:
+            parts.append(f"阶段={label}")
+    host = str(projection.get("host") or "").strip()
+    if host:
+        parts.append(f"主机={host}")
+    errno_name = str(projection.get("errno_name") or "").strip()
+    if errno_name:
+        parts.append(f"错误码={errno_name}")
+    close_detail = str(projection.get("close_detail") or "").strip()
+    if close_detail:
+        parts.append(close_detail)
+    attempts = projection.get("attempts")
+    elapsed = projection.get("elapsed_seconds")
+    if type(attempts) is int and attempts > 0:
+        if not isinstance(elapsed, bool) and isinstance(elapsed, (int, float)) and elapsed > 0:
+            parts.append(f"已尝试 {attempts} 次、耗时 {float(elapsed):g}s")
+        else:
+            parts.append(f"已尝试 {attempts} 次")
+    elif not isinstance(elapsed, bool) and isinstance(elapsed, (int, float)) and elapsed > 0:
+        parts.append(f"耗时 {float(elapsed):g}s")
     cause = str(diagnostic.get("cause_code") or "")
     if cause:
         parts.append(f"原因码：{cause}")
@@ -519,8 +673,6 @@ def provider_rejection_user_notice(user_error: object, projection: object) -> st
     if excerpt:
         parts.append(f"服务端说明：{excerpt}")
     if type(provider) is dict:
-        from ..contracts.diagnostics import redact_diagnostic_text
-
         for key in ('code', 'type', 'param', 'request_id', 'message'):
             value = provider.get(key)
             if type(value) is str and value:

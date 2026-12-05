@@ -225,25 +225,62 @@ def provider_retry_event(
         "wait_seconds": wait_seconds,
         "error_type": str(error_type or ""),
     }
-    if isinstance(params, dict) and params.get("final") is True:
+    param_map = params if isinstance(params, dict) else {}
+    verbose_level = "normal" if (wait_seconds >= 2.0 or retry_attempt >= 2) else "full"
+    if param_map.get("final") is True:
         from .request_errors import gateway_client_error_message
 
-        error_code = str(params.get("error_code") or "")
+        error_code = str(param_map.get("error_code") or "")
         retry["final"] = True
         retry["error_code"] = error_code
         text = gateway_client_error_message(error_code)
-    elif retry["error_type"] == "ProviderRetryBlocked":
-        wait = f"，预计 {wait_seconds:g} 秒后继续" if wait_seconds else ""
-        text = f"正在等待同端点共享退避放行{wait}（{layer} {retry_attempt}/{retry_total}）"
     else:
+        http_status = param_map.get("http_status")
+        if type(http_status) is int and 100 <= http_status <= 599:
+            retry["http_status"] = http_status
+        else:
+            http_status = None
+        timeout_stage = str(param_map.get("timeout_stage") or "").strip()[:64]
+        if timeout_stage:
+            retry["timeout_stage"] = timeout_stage
+        errno_name = str(param_map.get("errno_name") or "").strip()[:40]
+        if errno_name:
+            retry["errno_name"] = errno_name
+        raw_cause = str(param_map.get("cause") or "").strip()[:120]
+        if raw_cause:
+            retry["cause"] = raw_cause
+        if http_status == 429:
+            reason = " HTTP 429 限流"
+        elif http_status == 530:
+            reason = " HTTP 530 上游网关异常"
+        elif http_status is not None and http_status >= 500:
+            reason = f" HTTP {http_status} 服务端异常"
+        elif http_status is not None:
+            reason = f" HTTP {http_status} 异常"
+        elif timeout_stage == "first_event":
+            reason = "等待首包超时"
+        elif timeout_stage == "stream_idle":
+            reason = "流式响应空闲超时"
+        elif timeout_stage in {"provider_declared", "send_request"}:
+            reason = "网络读写异常"
+        elif errno_name:
+            reason = f"连接异常（{errno_name}）"
+        elif raw_cause:
+            reason = f"连接断开（{raw_cause}）"
+        elif "Timeout" in str(retry["error_type"]):
+            reason = "模型接口超时"
+        elif "UsageLimit" in str(retry["error_type"]):
+            reason = "模型接口限流"
+        else:
+            reason = "模型服务临时不可用"
         text = (
-            f"模型服务暂时不可用，{wait_seconds:g} 秒后自动重连"
+            f"遇到{reason}（未产生新工具副作用），{wait_seconds:g} 秒后自动重连"
             f"（{layer} {retry_attempt}/{retry_total}）"
         )
     return {
         "kind": "runtime_progress",
         "text": text,
-        "verbose_level": "full",
+        "verbose_level": verbose_level,
         "retry": retry,
     }
 

@@ -673,8 +673,12 @@ foreground_unknown_auto_recover: true
 sandbox_full_access_other_owner_homes: "read_only"
 # 模型接口临时故障（响应流未完整结束、自动重试总时长用尽）导致回合失败时，自动重排续跑的最大次数。
 # 0 表示关闭；每个请求跨 Gateway 重启累计，用满后按失败收口（发“继续”可以手动接着做）。
-# 只对已有完成工具往返的回合生效：重排从已落盘历史继续，不重放工具，退避 30/120 秒。
+# 只对未收到不可重放副作用的失败生效：重排从已落盘历史继续，不重放工具。
 provider_transient_turn_resume_max_count: 2
+# 回合级供应商瞬态自动续跑的延迟阶梯（秒列表），依次对应第 1 次与后续重排等待；修改后重启生效。
+provider_transient_turn_resume_delays_seconds: [30.0, 120.0]
+# 单次执行槽内允许等待供应商退避的累计秒数上限；0 表示不在槽内提前让出执行槽，由槽内走完阶梯退避。
+provider_in_slot_backoff_max_seconds: 180.0
 # 后台会话全局线程池上限，默认128；不同 owner 和不同 thread 都可并发，同 thread
 # 仍由持久 run claim 保证单飞。超出的会话留在持久队列，不丢弃。重启 Gateway 后生效。
 background_owner_workers: 128
@@ -1013,6 +1017,16 @@ model_http_max_idle_connections: 0
 request_timeout: 240
 # 可重试的模型 HTTP 错误及 WebSocket 瞬态握手失败共用退避间隔，只接受非负有限数字列表。修改后重启加载。
 model_retry_backoff_seconds: [2.0, 5.0, 15.0]
+# 模型接口返回 Retry-After 响应头时的单次最长等待封顶秒数（默认 120.0 秒，0 表示不按头延长）。修改后重启加载。
+model_retry_after_max_seconds: 120.0
+# 模型重试退避等待的随机错峰抖动比例（0..2.0，默认 0.5 即在基准延迟上附加 0~50% 抖动；0 表示关闭抖动）。修改后重启加载。
+model_retry_jitter_ratio: 0.5
+# 单回合允许累计触发的工具与响应修复总次数上限（默认 10 次，0 表示不限制）。修改后重启加载。
+tool_loop_cumulative_repair_limit: 10
+# 模型返回无效工具调用参数时，允许自动引导模型修复的最大次数（默认 3 次，0 表示关闭自动修复）。修改后重启加载。
+tool_loop_invalid_argument_repair_limit: 3
+# 模型返回空正文且未调用工具时，局部纠正重试的允许次数上限（默认 3 次，0 表示不自动纠正）。修改后重启加载。
+model_empty_response_repair_count: 3
 # 单次流式模型调用在首个流式事件到达（TTFT）后的最长持续生成秒数（0 表示不限制，默认 900 秒）。
 # 仅约束首包到达后的流式生成时长，不打断大上下文预填充等待；到期后立即关闭当前流并按可恢复的 length 截断收口，保留已生成正文与思考，修改后重启加载。
 model_call_max_seconds: 900

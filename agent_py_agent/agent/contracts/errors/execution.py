@@ -306,7 +306,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="PROVIDER_QUEUE_TIMEOUT",
         category="transient",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
-        hint="模型接口排队超时或队列已满；稍后继续，不代表额度用尽，不重放已执行工具。",
+        hint="本地并发队列排队等待超时，本次请求尚未发出（无工具或计费副作用）。请稍后发送“继续”重试，或使用 /status 查看当前并发任务。",
         retryable=True,
     ),
     _error_entry(
@@ -1195,7 +1195,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="PROVIDER_TIMEOUT",
         category="model",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
-        hint="模型接口超时来自 typed provider error；退避后继续当前未完成部分，不要把它当成任务成功或业务失败。",
+        hint=(
+            "模型接口请求超时，未能完成本次采样（此前已完成工具与会话历史已保留）。"
+            "请稍后发送“继续”接着处理，或使用 /model 切换更稳定的模型服务。"
+        ),
         retryable=True,
     ),
     _error_entry(
@@ -1269,7 +1272,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="TRANSIENT_ERROR",
         category="model",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
-        hint="模型接口临时失败来自 typed provider error；按退避计划重试，保留已完成状态和产物。",
+        hint=(
+            "模型接口遇到临时故障（如限流 HTTP 429、网关过载 5xx 或瞬时断连），自动重试后仍未恢复；"
+            "已完成步骤与会话历史已保留。请稍后发送“继续”接着处理，或使用 /model 切换模型。"
+        ),
         retryable=True,
     ),
     _error_entry(
@@ -1567,6 +1573,20 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         category="model",
         action=RecoveryAction.CHANGE_STRATEGY,
         hint="模型因输出长度上限只返回了半截响应；不要执行不完整工具调用，缩小单轮范围、分阶段继续，或切换到允许更大输出的后端。",
+        retryable=True,
+    ),
+    _error_entry(
+        code="MODEL_RESPONSE_INCOMPLETE",
+        category="model",
+        action=RecoveryAction.CONTINUE,
+        hint="模型本轮响应未完整结束，此前已完成工具操作和历史已保留。请发送“继续”接着处理，或使用 /model 切换模型。",
+        retryable=True,
+    ),
+    _error_entry(
+        code="MODEL_RESPONSE_TRUNCATED",
+        category="model",
+        action=RecoveryAction.CONTINUE,
+        hint="本次模型输出达到上限，尚未形成完整正文；已有工具操作和历史保留。可直接发送“继续”接着生成，或使用 /model 切换支持更大输出的模型。",
         retryable=True,
     ),
     _error_entry(

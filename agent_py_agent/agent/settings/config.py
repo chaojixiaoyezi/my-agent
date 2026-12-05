@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -136,6 +137,40 @@ _LOG_LEVELS = {
     "error": logging.ERROR,
     "critical": logging.CRITICAL,
 }
+_STRICT_FLOAT = re.compile(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+
+
+# 函数用途: 校验浮点数参数处于允许区间内，拒绝布尔与非有限数值，供自助调参白名单使用。
+def _float_within(
+    low: float | None,
+    high: float | None = None,
+    *,
+    message: str,
+):
+    def validate(value: object) -> tuple[bool, str, object]:
+        if isinstance(value, bool) or value is None:
+            return False, message, 0.0
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            if not _STRICT_FLOAT.fullmatch(text):
+                return False, message, 0.0
+            try:
+                number = float(text)
+            except (ValueError, OverflowError):
+                return False, message, 0.0
+        else:
+            return False, message, 0.0
+        if not math.isfinite(number):
+            return False, message, 0.0
+        if low is not None and number < low:
+            return False, message, 0.0
+        if high is not None and number > high:
+            return False, message, 0.0
+        return True, "", number
+
+    return validate
 
 
 # LLM: Mirror 会话运行时 Default mode's assumptions-first boundary as model guidance,
@@ -1108,6 +1143,14 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         from .services._normalize import validate_central_parameters
 
         validate_central_parameters(self)
+        for seq_key in (
+            "model_retry_backoff_seconds",
+            "provider_transient_turn_resume_delays_seconds",
+        ):
+            valid_seq, seq_error, normalized_seq = _non_negative_numbers(getattr(self, seq_key))
+            if not valid_seq:
+                raise ValueError(f"{seq_key}: {seq_error}")
+            setattr(self, seq_key, list(normalized_seq))
         if type(self.gateway_receipt_monthly_partitions) is not bool:
             raise ValueError("gateway_receipt_monthly_partitions: 必须是布尔值")
         if self.tui_default_verbose_level not in {"off", "on", "full", "stream"}:
@@ -2000,7 +2043,15 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # Full Access下其他owner视图：read_only只读，isolate隐藏；合并不含当前owner的兄弟容器，保留本owner原H2/H3保护。
     sandbox_full_access_other_owner_homes: str = field(default="read_only", metadata={"choices": ("read_only", "isolate"), "yaml_only_choices": True})
     # 供应商临时故障的回合级自动续跑次数上限（0=关闭；跨 Gateway 重启累计，重排不重放工具）。
-    provider_transient_turn_resume_max_count: int = 2
+    provider_transient_turn_resume_max_count: int = field(
+        default=2,
+        metadata={
+            "bounds": (0, None),
+            "unit": "次",
+            "tunable_description": "供应商临时故障自动续跑最大次数（0 表示关闭，跨 Gateway 重启累计，不重放工具）",
+            "tunable_validate": _non_negative_int,
+        },
+    )
     # 后台会话全局线程池上限，默认128；超出留在持久队列，同thread仍由run claim单飞。
     background_owner_workers: int = field(
         default=128,
@@ -2766,6 +2817,88 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "tunable_validate": _non_negative_numbers,
         },
     )
+    # 模型接口返回 Retry-After 响应头时的单次最长等待封顶秒数；超过该值的服务端建议等待将按此封顶。
+    model_retry_after_max_seconds: float = field(
+        default=120.0,
+        kw_only=True,
+        metadata={
+            "bounds": (0.0, None),
+            "unit": "秒",
+            "tunable_description": "模型接口返回 Retry-After 时的最长等待上限秒数，默认 120.0 秒",
+            "tunable_validate": _float_within(
+                0.0, None, message="必须是不小于 0 的有限秒数",
+            ),
+        },
+    )
+    # 模型传输层与回合内重试退避延迟的随机错峰抖动比例（0..2.0；0 表示关闭抖动，0.5 表示在基准上加 0~50%）。
+    model_retry_jitter_ratio: float = field(
+        default=0.5,
+        kw_only=True,
+        metadata={
+            "bounds": (0.0, 2.0),
+            "unit": "倍",
+            "tunable_description": "模型重试退避等待的随机抖动比例（0~2.0，默认 0.5；0 表示关闭错峰抖动）",
+            "tunable_validate": _float_within(
+                0.0, 2.0, message="必须是 0~2.0 之间的有限数字（0 表示关闭抖动）",
+            ),
+        },
+    )
+    # 支持回合级重排的请求在单次执行槽内允许等待退避的累计秒数上限；0 表示不在槽内提前让出执行槽。
+    provider_in_slot_backoff_max_seconds: float = field(
+        default=180.0,
+        kw_only=True,
+        metadata={
+            "bounds": (0.0, None),
+            "unit": "秒",
+            "tunable_description": "单次执行槽内允许等待模型退避的最长秒数（默认 180.0 秒；0 表示不在槽内提前让出执行槽）",
+            "tunable_validate": _float_within(
+                0.0, None, message="必须是不小于 0 的有限秒数（0 表示槽内不提前让出执行槽）",
+            ),
+        },
+    )
+    # Gateway 回合级供应商瞬态自动续跑的阶梯退避秒数列表，默认 [30.0, 120.0]。
+    provider_transient_turn_resume_delays_seconds: list[float] = field(
+        default_factory=lambda: [30.0, 120.0],
+        kw_only=True,
+        metadata={
+            "unit": "秒",
+            "tunable_description": "供应商故障回合级自动续跑的延迟阶梯秒数列表，默认 [30.0, 120.0]",
+            "tunable_validate": _non_negative_numbers,
+        },
+    )
+    # 单个长任务回合内允许累计触发的模型修复重试总次数上限（0 表示不限）。
+    tool_loop_cumulative_repair_limit: int = field(
+        default=10,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "unit": "次",
+            "tunable_description": "单回合允许累计触发的工具/响应修复总次数上限（默认 10 次；0 表示不限制）",
+            "tunable_validate": _non_negative_int,
+        },
+    )
+    # 模型连续返回无效工具调用参数时，允许引导模型自修复的最大次数上限（0 表示关闭自动修复）。
+    tool_loop_invalid_argument_repair_limit: int = field(
+        default=3,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "unit": "次",
+            "tunable_description": "工具参数格式无效时的自动修复次数上限（默认 3 次；0 表示不自动重试）",
+            "tunable_validate": _non_negative_int,
+        },
+    )
+    # 模型仅输出空正文且未调用工具时，单次局部空回复纠正的允许次数上限（0 表示关闭空回复自动纠正）。
+    model_empty_response_repair_count: int = field(
+        default=3,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "unit": "次",
+            "tunable_description": "模型返回空正文时的局部纠正重试次数上限（默认 3 次；0 表示不自动纠正）",
+            "tunable_validate": _non_negative_int,
+        },
+    )
     # 单次流式模型调用首包到达（TTFT）后的最长持续生成秒数；0 表示关闭，正数秒到期按可恢复 length 截断收口。
     model_call_max_seconds: int = field(
         default=900,
@@ -2911,11 +3044,15 @@ def load_config(config_path: str | Path) -> AgentConfig:
     diagnostics: list[ConfigParseDiagnostic] = []
     raw = load_simple_yaml(path, diagnostics=diagnostics)
     # 旧mini-YAML对多行小数项保留文本；按本字段的数字序列schema归一，不改变其它列表或标量的旧解析。
-    if "model_retry_backoff_seconds" in raw:
-        valid, error, delays = _non_negative_numbers(raw["model_retry_backoff_seconds"], yaml_scalars=True)
-        if not valid:
-            raise ValueError("model_retry_backoff_seconds: " + error)
-        raw["model_retry_backoff_seconds"] = delays
+    for seq_key in (
+        "model_retry_backoff_seconds",
+        "provider_transient_turn_resume_delays_seconds",
+    ):
+        if seq_key in raw:
+            valid, error, delays = _non_negative_numbers(raw[seq_key], yaml_scalars=True)
+            if not valid:
+                raise ValueError(f"{seq_key}: {error}")
+            raw[seq_key] = delays
     grace_key = "legacy_segment_unlink_grace_days"
     if grace_key in raw:
         # 此值控制旧副本删除。显式配置无效时不能改用可能更短的默认宽限期。

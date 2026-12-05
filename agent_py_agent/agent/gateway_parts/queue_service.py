@@ -433,41 +433,21 @@ def claim_request(
 
             if history_preparation_waiting(pending_payload):
                 return None
-            claimed_probe_key = ""
             if pending_payload.get("cancel_requested") is not True:
                 claim_now = _claim_wall_now()
-                backoff_key, _backoff_gen, _backoff_deferred, retry_deadline = payload_provider_backoff_fields(
+                _backoff_key, _backoff_gen, _backoff_deferred, retry_deadline = payload_provider_backoff_fields(
                     pending_payload
                 )
                 deadline_expired = bool(retry_deadline > 0.0 and claim_now >= retry_deadline)
                 not_before = _pending_not_before(pending_payload)
                 if not_before > claim_now and not deadline_expired:
                     return None
-                if backoff_key and not deadline_expired:
-                    from ..backends.provider_backoff import (
-                        provider_backoff_route_state,
-                        try_claim_provider_backoff_probe,
-                    )
-
-                    open_until_wall, _probing, has_failures, _gen, _rec = provider_backoff_route_state(
-                        backoff_key, wall_now=claim_now,
-                    )
-                    if open_until_wall > claim_now:
-                        return None
-                    if has_failures:
-                        if not try_claim_provider_backoff_probe(backoff_key, request_path.stem):
-                            return None
-                        claimed_probe_key = backoff_key
             try:
                 move_pending_request(request_path, processing_path)
                 claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)
             except OSError as exc:
-                if claimed_probe_key:
-                    from ..backends.provider_backoff import release_provider_backoff_probe
-
-                    release_provider_backoff_probe(request_path.stem, key=claimed_probe_key, wake=True)
                 _report_gateway_side_effect_error(
                     "claim_gateway_request",
                     request_path.stem,
@@ -681,10 +661,8 @@ def archive_request(
             expected_lease_epoch=expected_lease_epoch,
             expected_lease_heartbeat_at=expected_lease_heartbeat_at,
         )
-        from ..backends.provider_backoff import release_provider_backoff_probe
         from .request_event_hub import notify_committed
 
-        release_provider_backoff_probe(request_id, wake=True)
         notify_committed(paths, request_id, "terminal", ref={"attempt_id": expected_execution_attempt_id})
         if not already_committed:
             from . import request_timeline

@@ -20,11 +20,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
 from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
+from ..concurrency.retry import apply_retry_jitter
+from ..contracts.diagnostics import redact_diagnostic_text
 from . import keepalive_transport
 from .errors import (
     ProviderConnectionError,
@@ -69,15 +73,25 @@ from .transport_timing import (
     instrument_connection,
 )
 
-_RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429, 502, 503, 504, 529})
+_RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529, 530})
 _RETRYABLE_HTTP_DELAYS_SECONDS = (2.0, 5.0, 15.0)
-# 重试等待上限 30 秒：服务商 Retry-After 超此值按 30 秒封顶，防无限等待。
-_MAX_RETRY_AFTER_SECONDS = 30.0
+# 默认 Retry-After 等待上限 120 秒：未传请求级配置时按此值封顶。
+_MAX_RETRY_AFTER_SECONDS = 120.0
 _NETWORK_IO_ERRORS = (
     urllib.error.URLError,
     TimeoutError,
     OSError,
     http.client.IncompleteRead,
+    http.client.BadStatusLine,
+)
+_TRANSIENT_HTTP_CLIENT_EXCEPTIONS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+)
+_TRANSIENT_SSL_EXCEPTIONS = (
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
 )
 _RETRYABLE_NETWORK_ERROR_MARKERS = frozenset(
     {
@@ -222,6 +236,9 @@ class GatewayRequest:
     backoff_profile: str = field(default="", repr=False, compare=False)
     # 可选的首条有效 SSE 事件后墙钟上限（秒）；None 表示关闭，仅首包后起算且不随后续帧续期。
     post_ttft_max_seconds: float | None = None
+    # 从 AgentConfig 注入的 Retry-After 上限与独立抖动比例；裸信封保持零抖动兼容既有确定性单测。
+    retry_after_max_seconds: float = _MAX_RETRY_AFTER_SECONDS
+    retry_jitter_ratio: float = 0.0
 
     # LLM: 新限制在信封创建时校验，不修改共享 backend 或普通请求默认值；校验失败不产生网络副作用。
     # 许可请求另须零重试、禁止重定向且有绝对期限，由同一校验入口拒绝。
@@ -241,6 +258,21 @@ class GatewayRequest:
                 valid = False
             if not valid:
                 raise ValueError("post_ttft_max_seconds 必须是大于 0 的有限数值")
+        for attr, raw_val in (
+            ("retry_after_max_seconds", self.retry_after_max_seconds),
+            ("retry_jitter_ratio", self.retry_jitter_ratio),
+        ):
+            try:
+                valid = (
+                    not isinstance(raw_val, bool)
+                    and isinstance(raw_val, (int, float))
+                    and math.isfinite(raw_val)
+                    and float(raw_val) >= 0.0
+                )
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError(f"{attr} 必须是大于等于 0 的有限数值")
 
     @property
     def url(self) -> str:
@@ -799,19 +831,37 @@ class _StreamIdleWatchdog:
 #   握手超时仍由调用方显式要求 stage="first_event"（修法 A 的回归规则），这里只额外标注 "handshake"。
 # 函数用途: 为首事件、流空闲和握手超时生成一致的结构化超时异常与用户可读诊断。
 def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str = "") -> ProviderTimeoutError:
+    host = _sanitized_host(request.url) or _sanitized_host(request.api_base)
     if stage == "wall_clock":
-        return ProviderTimeoutError("模型接口请求总期限已耗尽", stage="wall_clock")
+        return ProviderTimeoutError(
+            "模型接口请求总期限已耗尽",
+            stage="wall_clock",
+            details={"host": host, "stage": "wall_clock"},
+        )
     if stage == "first_event":
+        budget = _stream_first_event_timeout(request)
         return ProviderTimeoutError(
             "模型接口等待首个流式事件超时: "
-            f"first_event_timeout={_stream_first_event_timeout(request):g}s url={request.url}",
+            f"first_event_timeout={budget:g}s url={request.url}",
             stage="first_event",
             wait_phase=wait_phase,
+            details={
+                "host": host,
+                "timeout_seconds": budget,
+                "stage": "first_event",
+                **({"wait_phase": wait_phase} if wait_phase else {}),
+            },
         )
     return ProviderTimeoutError(
         f"模型接口流式响应空闲超时: request_timeout={request.timeout}s url={request.url}",
         stage="stream_idle",
         wait_phase=wait_phase,
+        details={
+            "host": host,
+            "timeout_seconds": request.timeout,
+            "stage": "stream_idle",
+            **({"wait_phase": wait_phase} if wait_phase else {}),
+        },
     )
 
 
@@ -1015,7 +1065,10 @@ def _open_gateway_request(request: GatewayRequest):
                     else _gateway_request_attempt(request, attempt, last_attempt))
         if response is not None:
             return response
-    raise RuntimeError("unreachable gateway retry state")
+    raise ProviderTransientError(
+        f"模型接口 HTTP 请求在重试循环结束后仍未收到响应（host={_sanitized_host(request.url)}）",
+        details={"stage": "gateway_retry_exhausted", "host": _sanitized_host(request.url)},
+    )
 
 
 class _ProviderOpenAdmission:
@@ -1083,20 +1136,31 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
     except urllib.error.HTTPError as exc:
         retry_scheduled = _request_http_retry(exc, request, attempt, last_attempt)
         controlled = provider_attempt_controls_transport_retries()
-        if exc.code == 429:
-            note_provider_transport_failure_time()
-        elif exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500:
-            note_provider_transport_failure_time()
-            after = _retry_after_header_seconds(exc)
-            finish_provider_transport_failure(minimum_delay=min(after or 0.0, _MAX_RETRY_AFTER_SECONDS))
-        if controlled and (exc.code in _RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500):
+        code = int(getattr(exc, "code", 0) or 0)
+        retryable_status = code in _RETRYABLE_HTTP_STATUS_CODES or code >= 500
+        after = _retry_after_header_seconds(exc)
+        bounded_after = (
+            min(after, max(0.0, float(request.retry_after_max_seconds)))
+            if after is not None
+            else 0.0
+        )
+        if code == 429 and _provider_error_indicates_quota_exhausted(_http_error_detail(exc)):
+            retryable_status = False
+        if retryable_status:
+            note_provider_transport_failure_time(error=exc, http_status=code)
+            finish_provider_transport_failure(
+                minimum_delay=bounded_after,
+                error=exc,
+                http_status=code,
+            )
+        if controlled and retryable_status:
             retry_scheduled = False
         retry_wait_seconds = _retry_delay_seconds(exc, attempt, request=request) if retry_scheduled else 0.0
         _emit_provider_attempt(
             {
                 **base_event,
                 "status": "failed",
-                "http_status": int(getattr(exc, "code", 0) or 0),
+                "http_status": code,
                 "error_type": type(exc).__name__,
                 "retry_scheduled": retry_scheduled,
                 "retry_attempt": attempt + 1 if retry_scheduled else 0,
@@ -1113,14 +1177,17 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
         retry_scheduled = _should_retry_network_error(exc, attempt, last_attempt)
         stale = getattr(exc, "stale_reused_connection", False) is True
         if not stale and _is_transient_network_error(exc):
-            finish_provider_transport_failure()
+            finish_provider_transport_failure(error=exc)
             if provider_attempt_controls_transport_retries():
                 retry_scheduled = False
         retry_wait_seconds = (0.0 if stale else _network_retry_delay_seconds(attempt, request=request)) if retry_scheduled else 0.0
+        socket_errno = _transient_socket_errno(exc)
         _emit_provider_attempt(
             {
                 **base_event,
                 **({"reason": "stale_reused_connection"} if stale else {}),
+                **({"socket_errno_name": errno.errorcode[socket_errno]}
+                   if socket_errno is not None and socket_errno in errno.errorcode else {}),
                 "status": "failed",
                 "error_type": type(exc).__name__,
                 "retry_scheduled": retry_scheduled,
@@ -1680,7 +1747,7 @@ def _should_retry_http_error(exc: urllib.error.HTTPError, attempt: int, last_att
     code = int(getattr(exc, "code", 0) or 0)
     if code == 429 and _provider_error_indicates_quota_exhausted(_http_error_detail(exc)):
         return False
-    return attempt < last_attempt and code in _RETRYABLE_HTTP_STATUS_CODES
+    return attempt < last_attempt and (code in _RETRYABLE_HTTP_STATUS_CODES or code >= 500)
 
 
 # LLM: 陈旧复用连接仅交给现有循环重试；显式零重试和原网络错误策略仍限制物理发送次数。
@@ -1690,13 +1757,17 @@ def _should_retry_network_error(exc: BaseException, attempt: int, last_attempt: 
                                       or _is_transient_network_error(exc))
 
 
-# LLM: 服务商 Retry-After 保持原封顶；无头部时只消费本请求冻结的序列。
-# 函数用途: 算出 HTTP 重试等待，不改变默认值及严格重试计数。
+# LLM: 服务商 Retry-After 优先（按配置的上限封顶）；无头部时对本请求序列应用独立随机抖动。
+# 函数用途: 算出 HTTP 重试等待，不跨请求阻塞且保持显式严格重试语义。
 def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, *, request: GatewayRequest) -> float:
     header_delay = _retry_after_header_seconds(exc)
+    local_delay = _network_retry_delay_seconds(attempt, request=request)
     if header_delay is not None:
-        return min(header_delay, _MAX_RETRY_AFTER_SECONDS)
-    return _network_retry_delay_seconds(attempt, request=request)
+        bounded = min(header_delay, max(0.0, float(request.retry_after_max_seconds)))
+        if float(request.retry_jitter_ratio) > 0.0 and local_delay > 0.0:
+            return max(local_delay, bounded)
+        return bounded
+    return local_delay
 
 
 def _request_retry_schedule(request: GatewayRequest) -> tuple[float, ...]:
@@ -1709,9 +1780,13 @@ def _request_retry_limit(request: GatewayRequest) -> int:
 
 
 def _network_retry_delay_seconds(attempt: int, *, request: GatewayRequest) -> float:
-    """显式次数长于请求退避表时，后续沿用表中最后一个间隔。"""
+    """显式次数长于请求退避表时，后续沿用表中最后一个间隔，并叠加请求级抖动。"""
     schedule = _request_retry_schedule(request)
-    return schedule[min(attempt, len(schedule) - 1)]
+    base = max(0.0, float(schedule[min(attempt, len(schedule) - 1)]))
+    ratio = max(0.0, float(request.retry_jitter_ratio))
+    if base <= 0.0 or ratio <= 0.0:
+        return base
+    return apply_retry_jitter(base, jitter_ratio=ratio)
 
 
 def _provider_retry_wait(delay_seconds: float) -> None:
@@ -1721,16 +1796,43 @@ def _provider_retry_wait(delay_seconds: float) -> None:
     wait_interruptibly(delay_seconds)
 
 
-def _retry_after_header_seconds(exc: urllib.error.HTTPError) -> float | None:
-    headers = getattr(exc, "headers", None)
-    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
+def retry_after_seconds_from_headers(headers: object, *, now_epoch: float | None = None) -> float | None:
+    """Parse Retry-After headers supporting numeric delta-seconds and RFC 7231 HTTP-dates."""
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if raw is None:
+        items_fn = getattr(headers, "raw_items", None) or getattr(headers, "items", None)
+        if callable(items_fn):
+            for name, val in items_fn():
+                if str(name or "").strip().lower() == "retry-after":
+                    raw = val
+                    break
     if raw is None:
         return None
-    try:
-        value = float(str(raw).strip())
-    except ValueError:
+    text = str(raw).strip()
+    if not text:
         return None
-    return max(0.0, value)
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        return max(0.0, numeric) if math.isfinite(numeric) else None
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    return max(0.0, parsed.timestamp() - now)
+
+
+def _retry_after_header_seconds(exc: urllib.error.HTTPError) -> float | None:
+    return retry_after_seconds_from_headers(getattr(exc, "headers", None))
 
 
 def _require_api_key(api_key: str) -> None:
@@ -1784,6 +1886,43 @@ def _dump_header_value(name: str, value: str) -> str:
 
 # LLM: 分类只读取结构化协议证据和集中登记的精确标记；普通400不因此变成可重试错误。
 # 函数用途: 保留请求拒绝、额度、上下文超限与临时服务失败的区别，供主子代理同样处理。
+def _sanitized_host(url_or_base: str) -> str:
+    text = str(url_or_base or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlsplit(text)
+    netloc = parsed.netloc.rsplit("@", 1)[-1].strip()
+    if netloc:
+        return redact_diagnostic_text(netloc)[:128]
+    host = parsed.path.split("/", 1)[0].rsplit("@", 1)[-1].strip()
+    return redact_diagnostic_text(host)[:128]
+
+
+def _sanitized_http_provider_error(detail: str) -> dict[str, Any]:
+    payload = _provider_error_payload(detail)
+    if not isinstance(payload, dict) or not payload:
+        return {}
+    raw = payload.get("error")
+    if isinstance(raw, dict) and raw:
+        source = {**payload, **raw}
+    elif isinstance(raw, str) and raw.strip():
+        source = {**payload, "message": raw}
+    else:
+        source = payload
+    sanitized: dict[str, Any] = {}
+    limits = {"code": 64, "error_code": 64, "type": 64, "param": 128, "message": 500, "request_id": 128}
+    for raw_key, limit in limits.items():
+        value = source.get(raw_key)
+        target_key = "code" if raw_key == "error_code" and "code" not in sanitized else raw_key
+        if target_key == "error_code":
+            continue
+        if isinstance(value, str) and value.strip():
+            sanitized[target_key] = redact_diagnostic_text(value).strip()[:limit]
+        elif target_key == "code" and type(value) is int and not isinstance(value, bool):
+            sanitized[target_key] = str(value)
+    return sanitized
+
+
 def _runtime_http_error(exc: urllib.error.HTTPError) -> RuntimeError:
     """Classify provider HTTP errors at the backend boundary."""
     from .rejection_diagnostics import provider_rejection_diagnostic
@@ -1797,27 +1936,39 @@ def _runtime_http_error(exc: urllib.error.HTTPError) -> RuntimeError:
     if code in _CONTEXT_WINDOW_HTTP_STATUS_CODES and _provider_error_indicates_context_window(
         detail
     ):
-        return ProviderContextWindowError(
+        err = ProviderContextWindowError(
             f"HTTP {exc.code}: {detail}",
             details={"status_code": code, "provider_error": _provider_error_payload(detail),
                      "rejection_diagnostic": diagnostic},
         )
+        err.status_code = code
+        return err
     if code == 429:
         payload = _provider_error_payload(detail)
         if _provider_error_indicates_quota_exhausted(detail):
-            return ProviderQuotaExhaustedError(
+            err = ProviderQuotaExhaustedError(
                 f"HTTP {exc.code}: {detail}",
                 details={"status_code": code, "provider_error": payload,
                          "rejection_diagnostic": diagnostic},
             )
+            err.status_code = code
+            return err
+        details: dict[str, Any] = {"status_code": code, "rejection_diagnostic": diagnostic}
+        if sanitized_provider_error := _sanitized_http_provider_error(detail):
+            details["provider_error"] = sanitized_provider_error
         return ProviderUsageLimitError(
             f"HTTP {exc.code}: {detail}",
-            details={"status_code": code, "rejection_diagnostic": diagnostic},
+            status_code=code,
+            details=details,
         )
     if code in _RETRYABLE_HTTP_STATUS_CODES or code >= 500:
+        details = {"status_code": code, "rejection_diagnostic": diagnostic}
+        if sanitized_provider_error := _sanitized_http_provider_error(detail):
+            details["provider_error"] = sanitized_provider_error
         return ProviderTransientError(
             f"HTTP {exc.code}: {detail}",
-            details={"status_code": code, "rejection_diagnostic": diagnostic},
+            status_code=code,
+            details=details,
         )
     details = {'status_code': code, 'provider_error': _provider_error_payload(detail),
                'rejection_diagnostic': diagnostic}
@@ -1848,10 +1999,16 @@ def _runtime_decode_error(exc: BaseException, request: GatewayRequest) -> Provid
     坏字节(非 UTF-8)或非 JSON 响应体不是任务本身的 bug:归一为 ProviderResponseError
     (可恢复),携带 error_code 便于上游识别,而不是让 UnicodeDecodeError/JSONDecodeError
     裸奔崩掉整轮。"""
+    host = _sanitized_host(request.url) or _sanitized_host(request.api_base)
     return ProviderResponseError(
         "模型接口返回了无法解码或非 JSON 的响应体: "
         f"url={request.url} 底层错误: {type(exc).__name__}: {exc}",
         error_code="MODEL_RESPONSE_NOT_DECODABLE",
+        details={
+            "host": host,
+            "exception_type": type(exc).__name__,
+            "reason": redact_diagnostic_text(str(exc))[:240],
+        },
     )
 
 
@@ -1859,8 +2016,7 @@ def _runtime_decode_error(exc: BaseException, request: GatewayRequest) -> Provid
 # 函数用途: 把底层网络异常归一为超时、瞬时供应故障或需要检查配置的连接错误。
 def _runtime_network_error(exc: BaseException, request: GatewayRequest) -> RuntimeError:
     """Classify network exceptions into timeout, transient provider flake, or config failure."""
-    parsed = urllib.parse.urlparse(request.url)
-    host = parsed.netloc or parsed.path.split("/", 1)[0] or request.api_base
+    host = _sanitized_host(request.url) or _sanitized_host(request.api_base)
     reason = _network_error_text(exc)
     if _is_timeout_exception(exc):
         return ProviderTimeoutError(
@@ -1869,22 +2025,37 @@ def _runtime_network_error(exc: BaseException, request: GatewayRequest) -> Runti
             f"request_timeout={request.timeout}s url={request.url} "
             f"底层错误: {reason}",
             stage="provider_declared",
+            details={
+                "host": host,
+                "exception_type": type(exc).__name__,
+                "timeout_seconds": request.timeout,
+            },
         )
     if _is_transient_network_error(exc):
         socket_errno = _transient_socket_errno(exc)
+        details: dict[str, Any] = {
+            "host": host,
+            "exception_type": type(exc).__name__,
+        }
+        if socket_errno is not None:
+            details["socket_errno"] = socket_errno
+            details["socket_errno_name"] = errno.errorcode.get(socket_errno, "")
         return ProviderTransientError(
             "网络请求失败: "
             f"模型接口 {host} 临时断开、拒绝连接或连接被重置（{request.url}）。"
             "本次请求可由重试/恢复/接管继续处理；"
             f"底层错误: {reason}",
-            details=({"socket_errno": socket_errno, "socket_errno_name": errno.errorcode.get(socket_errno, "")}
-                     if socket_errno is not None else None),
+            details=details,
         )
     return ProviderConnectionError(
         "网络请求失败: "
         f"无法连接模型接口 {host}（{request.url}）。"
         "请检查 DNS、网络/代理和 api_base 配置；"
-        f"底层错误: {reason}"
+        f"底层错误: {reason}",
+        details={
+            "host": host,
+            "exception_type": type(exc).__name__,
+        },
     )
 
 
@@ -1895,12 +2066,15 @@ def _is_timeout_exception(exc: BaseException) -> bool:
     return isinstance(reason, (TimeoutError, socket.timeout))
 
 
-# LLM: 瞬时判定先读 typed IncompleteRead/DNS/ECONNREFUSED，异常名字或 partial 正文不授予重试权；保持既有预算。
-# 函数用途: 将真实 HTTP 响应截断和瞬时连接错误送入现有有界重试，不把配置或普通错误文案当断流。
+# LLM: 瞬时判定只认结构化异常类型/errno与受控断连标记，绝不放行 ssl.SSLCertVerificationError 等真实配置/证书错。
+# 函数用途: 将真实 HTTP framing 断流、SSL EOF/ZeroReturn 和瞬时连接错误送入有界重试。
 def _is_transient_network_error(exc: BaseException) -> bool:
     if _is_timeout_exception(exc):
         return False
-    if any(isinstance(item, http.client.IncompleteRead) for item in _network_exception_chain(exc)):
+    chain = _network_exception_chain(exc)
+    if any(isinstance(item, ssl.SSLCertVerificationError) for item in chain):
+        return False
+    if any(isinstance(item, (*_TRANSIENT_HTTP_CLIENT_EXCEPTIONS, *_TRANSIENT_SSL_EXCEPTIONS)) for item in chain):
         return True
     if _is_dns_resolution_exception(exc):
         return True
@@ -2021,7 +2195,7 @@ def _provider_error_indicates_quota_exhausted(detail: str) -> bool:
     normalized = str(detail or "").lower().replace("-", "_").replace(" ", "_")
     if any(code in normalized for code in _HARD_QUOTA_ERROR_CODES):
         return True
-    if re.search(r"(?:^|\D)2056(?:\D|$)", str(detail or "")):
+    if "2056" in codes:
         return True
     return "token_plan" in normalized and any(
         marker in normalized for marker in ("用量上限", "购买积分", "upgrade", "exhausted")
@@ -2184,6 +2358,11 @@ def _iter_sse_data_lines(
             raise ProviderTimeoutError(
                 f"模型接口{label}超时: timeout={timeout}s url={url}",
                 stage=stage,
+                details={
+                    "host": _sanitized_host(url),
+                    "timeout_seconds": timeout,
+                    "stage": stage,
+                },
             )
         # provider 流里可能混入坏字节/非 UTF-8 切片(分块边界把多字节字符截断),
         # 用 errors="replace" 兜底,不让单行解码异常崩掉整条流式响应。

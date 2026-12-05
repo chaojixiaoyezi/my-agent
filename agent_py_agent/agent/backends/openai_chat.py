@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..tooling.runtime_contracts import ToolChoice
 from .base import ModelResponse, ProviderRequestOptions
@@ -469,7 +470,12 @@ def _openai_non_stream_response(
         blocks, malformed, dropped_names = _openai_tool_use_blocks(message)
     except Exception as exc:
         raise ProviderResponseError(
-            f"无法解析 OpenAI-compatible 响应: {response_preview(obj)}"
+            f"无法解析 OpenAI-compatible 响应: {response_preview(obj)}",
+            error_code="MODEL_RESPONSE_NOT_DECODABLE",
+            details={
+                "stage": "openai_response_shape",
+                "preview": redact_diagnostic_text(response_preview(obj))[:500],
+            },
         ) from exc
     finish_reason = str(choice.get("finish_reason") or "")
     incomplete = incomplete_response_fields(finish_reason, incomplete_reason="invalid_tool_arguments" if malformed else "")

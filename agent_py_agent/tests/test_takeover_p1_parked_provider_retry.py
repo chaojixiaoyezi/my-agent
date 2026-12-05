@@ -56,15 +56,13 @@ def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monke
     assert [event["status"] for event in wire.endpoint.response_events] == [503]
     assert not wire.terminal(request_id)
 
-    # 同一供应商窗口阻挡另一个回合的首发，不能把已知未发送记为实际失败。
+    # 独立退避下：同一供应商其他会话的请求不受 alpha 失败阻塞，可直接发出并正常完成。
+    with wire.endpoint.guard:
+        wire.endpoint.fail_alpha = False
     peer_id = wire.ask("peer-wire", conversation="peer-chat")
     assert wire.dispatch() == 1
-    peer = wire.pending(peer_id)
-    peer_recovery = peer["active_turn_recovery"]
-    assert peer_recovery["provider_first_failed_at"] == 0
-    assert peer_recovery["provider_retry_deadline_at"] == 0
-    assert wire.endpoint.attempts == ["alpha-wire"]
-    wire.stop(peer_id, peer, conversation="peer-chat")
+    assert wire.terminal(peer_id)["terminal_response"]["ok"] is True
+    assert wire.endpoint.attempts == ["alpha-wire", "peer-wire"]
 
     wire.restart(monkeypatch)
     wire.clock.advance_to(deadline + 0.01)
@@ -72,6 +70,6 @@ def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monke
     terminal = wire.terminal(request_id)
     assert terminal["lease_epoch"] > claim.lease_epoch
     assert terminal["terminal_response"]["error_code"] == "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
-    assert wire.endpoint.attempts == ["alpha-wire"]
+    assert wire.endpoint.attempts == ["alpha-wire", "peer-wire"]
     assert not wire.pending(request_id)
     assert not rw.admission.conversation_pins()

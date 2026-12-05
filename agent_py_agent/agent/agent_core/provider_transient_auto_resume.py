@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import TypeVar
 
 from ..backends import (
+    ProviderResponseError,
     ProviderStreamIncompleteError,
+    ProviderTimeoutError,
     is_provider_recoverable_error,
     is_provider_stream_timeout_error,
     is_provider_transient_error,
 )
-from ..backends.errors import ProviderConfigurationError
+from ..backends.errors import ProviderConfigurationError, provider_error_http_status
+from ..backends.gateway_helpers import retry_after_seconds_from_headers
 from ..backends.provider_backoff import (
-    PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS,
     PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED,
     ProviderRetryBlocked,
     ProviderRetryBudgetExpired,
@@ -26,8 +27,9 @@ from ..backends.provider_backoff import (
     provider_gateway_retry_active,
     reserve_known_provider_route,
 )
-from ..concurrency.interrupt import is_interrupted, register_interrupt_callback, wait_interruptibly
+from ..concurrency.interrupt import is_interrupted, wait_interruptibly
 from ..concurrency.retry import apply_retry_jitter
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..settings.runtime_guard_config import RuntimeGuardPolicy, runtime_guard_data
 
 _T = TypeVar("_T")
@@ -91,6 +93,116 @@ def run_with_provider_transient_auto_resume(
     ))
 
 
+# 响应不可解码或服务端声明超时的单轮有界补充重试次数上限（受阶梯与总预算双重封顶）。
+_BOUNDED_EXTRA_RETRY_COUNT = 2
+
+
+def _apply_configured_jitter(delay: float, jitter_ratio: float) -> float:
+    base = max(0.0, float(delay))
+    ratio = max(0.0, float(jitter_ratio))
+    if base <= 0.0 or ratio <= 0.0:
+        return base
+    if abs(ratio - 0.5) < 1e-12:
+        return apply_retry_jitter(base)
+    try:
+        return apply_retry_jitter(base, jitter_ratio=ratio)
+    except TypeError:
+        return apply_retry_jitter(base)
+
+
+def _error_retry_after_seconds(error: BaseException | None, shared: float, cap: float) -> float:
+    candidate = max(0.0, float(shared or 0.0))
+    if error is not None:
+        direct = getattr(error, "provider_retry_after_seconds", None)
+        if type(direct) in (int, float) and direct > 0:
+            candidate = max(candidate, float(direct))
+        details = getattr(error, "details", None)
+        if isinstance(details, dict):
+            raw_val = details.get("retry_after_seconds")
+            if type(raw_val) in (int, float) and raw_val > 0:
+                candidate = max(candidate, float(raw_val))
+            diag = details.get("rejection_diagnostic")
+            if isinstance(diag, dict):
+                parsed = retry_after_seconds_from_headers(diag.get("headers"))
+                if parsed is not None and parsed > 0:
+                    candidate = max(candidate, float(parsed))
+    if candidate <= 0.0:
+        return 0.0
+    if cap <= 0.0:
+        return 0.0
+    return min(candidate, cap)
+
+
+def _bounded_extra_retry_reason(exc: BaseException, extra_counts: dict[str, int], *, has_delays: bool) -> str:
+    if not has_delays:
+        return ""
+    if isinstance(exc, ProviderTimeoutError) and exc.stage == "provider_declared":
+        if extra_counts.get("provider_declared", 0) < _BOUNDED_EXTRA_RETRY_COUNT:
+            return "provider_declared"
+        return ""
+    if isinstance(exc, ProviderResponseError) and getattr(exc, "error_code", "") == "MODEL_RESPONSE_NOT_DECODABLE":
+        if extra_counts.get("not_decodable", 0) < _BOUNDED_EXTRA_RETRY_COUNT:
+            return "not_decodable"
+        return ""
+    return ""
+
+
+def _record_final_failure_context(
+    scope: object,
+    final: Exception,
+    *,
+    started: float,
+    logical_attempts: int,
+) -> None:
+    if (
+        getattr(scope, "replay_allowed", True)
+        and hasattr(scope, "note_failure")
+        and not getattr(scope, "last_error_type", "")
+    ):
+        scope.note_failure(error=final)
+    ctx = scope.failure_context() if hasattr(scope, "failure_context") else {}
+    elapsed = max(float(ctx.get("elapsed_seconds") or 0.0), round(max(0.0, time.monotonic() - started), 1))
+    attempts = max(int(ctx.get("attempts") or 0), logical_attempts)
+    for key, value in (
+        ("last_http_status", ctx.get("last_http_status")),
+        ("last_error_type", ctx.get("last_error_type") or type(final).__name__),
+        ("last_error_stage", ctx.get("last_error_stage") or getattr(final, "stage", "")),
+        ("last_host", ctx.get("last_host")),
+        ("last_errno_name", ctx.get("last_errno_name")),
+        ("elapsed_seconds", elapsed),
+        ("attempts", attempts),
+    ):
+        if value not in (None, "", 0, 0.0) and getattr(final, key, None) in (None, "", 0, 0.0):
+            setattr(final, key, value)
+
+
+def _retry_cause_params(error: BaseException | None) -> dict[str, object]:
+    if error is None:
+        return {}
+    params: dict[str, object] = {}
+    http_status = provider_error_http_status(error)
+    if http_status is not None:
+        params["http_status"] = http_status
+    details = getattr(error, "details", None)
+    if isinstance(details, dict):
+        stage = details.get("stage")
+        if isinstance(stage, str) and stage.strip():
+            params["timeout_stage"] = stage.strip()
+        errno_name = details.get("socket_errno_name") or details.get("errno_name")
+        if isinstance(errno_name, str) and errno_name.strip():
+            params["errno_name"] = errno_name.strip()[:40]
+        close_detail = details.get("close_detail")
+        if isinstance(close_detail, str) and close_detail.strip():
+            redacted = redact_diagnostic_text(close_detail).strip()[:120]
+            if redacted:
+                params["cause"] = redacted
+    if "http_status" not in params:
+        last_status = getattr(error, "last_http_status", None)
+        if type(last_status) is int and 100 <= last_status <= 599:
+            params["http_status"] = last_status
+    return params
+
+
 def run_with_provider_transient_auto_resume_steps(
     operation: Callable[[], _T],
     *,
@@ -106,18 +218,22 @@ def run_with_provider_transient_auto_resume_steps(
     identity = scope.begin_call()
     started = time.monotonic()
     index = 0
+    logical_attempts = 0
+    extra_counts: dict[str, int] = {}
     last_failure: Exception | None = None
     incomplete_result: tuple[_T] | None = None
     use_local_budget = not provider_gateway_retry_active()
     wait_started: float | None = None
-    # 闸门拒绝未开工，不能耗去逻辑重试次数。没有总预算时也按原阶梯运作，不让单调用无限等。
-    unlimited_gate_cutoff = started + max(PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS, sum(delays))
+    in_slot_max = scope.effective_in_slot_backoff_max_seconds()
+    jitter_ratio = scope.effective_jitter_ratio()
+    retry_after_cap = scope.effective_retry_after_max_seconds()
     blocked_key = ""
     while True:
         _raise_if_interrupted()
         check_provider_retry_start(scope)
         error = None
         result = None
+        logical_attempts += 1
         with provider_attempt_scope(scope) as physical:
             try:
                 if blocked_key:
@@ -126,9 +242,17 @@ def run_with_provider_transient_auto_resume_steps(
             except (InterruptedError, ProviderRetryBudgetExpired):
                 raise
             except Exception as exc:
-                _raise_unless_provider_transient(exc)
+                extra_reason = ""
+                try:
+                    _raise_unless_provider_transient(exc)
+                except Exception:
+                    extra_reason = _bounded_extra_retry_reason(exc, extra_counts, has_delays=bool(delays))
+                    if not extra_reason:
+                        raise
+                if extra_reason:
+                    extra_counts[extra_reason] = extra_counts.get(extra_reason, 0) + 1
                 error = exc
-                shared = exc.wait if isinstance(exc, ProviderRetryBlocked) else physical.finish("failed")
+                shared = exc.wait if isinstance(exc, ProviderRetryBlocked) else physical.finish("failed", error=exc)
             else:
                 if not (callable(resolved.should_retry_result) and resolved.should_retry_result(result)):
                     accepted = resolved.accept_result is None or resolved.accept_result(result)
@@ -139,83 +263,67 @@ def run_with_provider_transient_auto_resume_steps(
                     return result
                 shared = physical.finish("failed")
 
-        blocked = isinstance(error, ProviderRetryBlocked)
-        if blocked:
-            blocked_key = error.key
-        else:
-            blocked_key = physical.endpoint_key
-            last_failure = error
-            incomplete_result = (result,) if error is None else None
+        blocked_key = physical.endpoint_key
+        last_failure = error
+        incomplete_result = (result,) if error is None else None
         notice_error = error or ProviderStreamIncompleteError("model stream ended before completion")
-        wait = max(apply_retry_jitter(delays[index]) if index < len(delays) and not blocked else 0.0, shared)
-        notice = _RetryNotice(max(1, index + 1), len(delays), wait, notice_error)
+        step_wait = _apply_configured_jitter(delays[index], jitter_ratio) if index < len(delays) else 0.0
+        bounded_after = _error_retry_after_seconds(error, shared, retry_after_cap)
+        wait = max(step_wait, bounded_after)
+        notice = _RetryNotice(max(1, index + 1), max(1, len(delays)) if delays else 1, wait, notice_error)
         if callable(resolved.retry_guard) and not resolved.retry_guard():
             scope.replay_allowed = False
             if error is not None:
                 final = last_failure or error
+                _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
                 scope.annotate(final)
                 final.provider_retry_eligible = False
                 raise final
             return result
+        if not getattr(physical, "failure_recorded", False) and error is not None:
+            scope.note_failure(error=error)
         remaining = scope.remaining()
         # 显式 Gateway 期限从真实失败起算；没有该作用域的原调用仍保留原总预算口径。
         local_expired = use_local_budget and budget > 0 and time.monotonic() - started + wait >= budget
         expired = local_expired or (remaining is not None and wait >= remaining)
         if expired:
-            _emit_retry_notice(on_chunk, _RetryNotice(notice.attempt, notice.total, wait, notice_error, final=True))
+            _emit_retry_notice(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error, final=True))
             if incomplete_result is not None:
                 return incomplete_result[0]
             final = last_failure or error
             if final is not None:
+                _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
                 scope.annotate(final)
                 _mark_budget_exceeded(final, scope.budget_seconds or budget)
                 raise final
             return result
         now = time.monotonic()
-        if not blocked and wait_started is None:
+        if wait_started is None:
             wait_started = now
-        slot_wait = now - wait_started if wait_started is not None and not blocked else 0.0
-        if error is not None and scope.slot_release and (
-            slot_wait + wait > PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS
+        slot_wait = now - wait_started if wait_started is not None else 0.0
+        if error is not None and scope.slot_release and in_slot_max > 0.0 and (
+            slot_wait + wait > in_slot_max
         ):
             final = last_failure or error
+            _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
             scope.annotate(final, wait=wait)
             raise final
-        if (not blocked and index >= len(delays)) or (
-            blocked and remaining is None and now + wait >= unlimited_gate_cutoff
-        ):
+        if index >= len(delays):
             if error is not None:
                 final = last_failure or error
+                _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
                 scope.annotate(final)
                 raise final
             return result
-        if blocked and error.changed is not None:
-            limit = time.monotonic() + remaining if remaining is not None else unlimited_gate_cutoff
-            wake_at = min(limit, time.monotonic() + wait) if wait else limit
-            _emit_retry_notice(on_chunk, notice)
-            with error.changed.subscribe() as future, register_interrupt_callback(future.cancel):
-                if park:
-                    from ..concurrency.work_item_pool import ParkedFutureGroup
-
-                    wake = ParkedFutureGroup([future])
-                    wake.deadline = wake_at
-                    yield wake
-                else:
-                    try:
-                        future.result(timeout=max(0.0, wake_at - time.monotonic()))
-                    except (CancelledError, TimeoutError):
-                        pass
-            continue
-        if not blocked:
-            index += 1
-        _wait_before_retry(on_chunk, notice)
+        index += 1
+        _wait_before_retry(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error))
 
 
 # LLM: 到总时长上限不换异常类型：给触发本次判断的异常就地补两个结构化事实
 #   （error_code / retry_budget_seconds），随后由调用方裸 raise 原样重新抛出。后台 claim 结算、
 #   子代理失败类型、Goal 的 usage_limited 判定都按异常类型分路，保持类型才能让「到上限」与
-#   「跑满阶梯」对上层完全同口径；能进入本循环的异常不带 error_code（带码的 recoverable
-#   直接上抛），不会覆盖已有的码。
+#   「跑满阶梯」对上层完全同口径；若进入前已带有具体分类码，到达总时长上限时仍统一收口为
+#   PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED，并由 retry_scope 保留末次原始原因与状态码。
 # 函数用途: 给触发上限的异常补上结构化事实（就地修改，不新建异常、不改消息）。
 def _mark_budget_exceeded(exc: Exception, budget: float) -> None:
     exc.error_code = PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED
@@ -304,21 +412,33 @@ def _publish_typed_retry_notice(
     sink = getattr(on_chunk, "write_provider_retry", None)
     if not callable(sink):
         return False
-    payload: dict[str, object] = {
+    base_fields: dict[str, object] = {
         "scope": "model_turn",
         "attempt": notice.attempt,
         "total": notice.total,
         "delay_seconds": notice.delay,
         "error_type": type(notice.error).__name__,
     }
+    cause_params = _retry_cause_params(notice.error)
+    retry_fields = dict(base_fields)
     if notice.final:
         # 收口事实打包成一个结构化参数（final + error_code），显示层只读字段、不解析文案。
-        payload["params"] = {
+        retry_fields["params"] = {
+            **cause_params,
             "final": True,
             "error_code": PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED,
         }
+    elif cause_params:
+        retry_fields["params"] = cause_params
     try:
-        return bool(sink(**payload))
+        return bool(sink(**retry_fields))
+    except TypeError:
+        if notice.final or "params" not in retry_fields:
+            return False
+        try:
+            return bool(sink(**base_fields))
+        except Exception:
+            return False
     except Exception:
         return False
 
