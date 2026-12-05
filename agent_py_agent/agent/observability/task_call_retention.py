@@ -18,6 +18,7 @@ import zlib
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import deepcopy
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -153,6 +154,7 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         return result
     owner = Path(request.home.owner_home_dir)
     if cursor.get('complete'):
+        # 调度器已结清上一轮，本次重新入队时才从头评估留存。
         cursor.clear()
     phase = cursor.get('phase', 'packed')
     if phase == 'legacy_pack':
@@ -329,12 +331,13 @@ def advance_legacy_pack_without_unlink(request, result):
     packed = request.run_write(migrate)
     if packed is not None:
         result['items'] += packed['scanned']
-        if packed['complete']:
+        complete = packed['complete'] and not (packed['pending'] or packed['errors'])
+        if complete:
             cursor['legacy_pack_verified'] = True
-        if packed['complete'] and not result['complete']:
+        if complete and not result['complete']:
             # 伴生文件变化可能使工具投影尚未走完；让它先在静止的目录中完成分页。
             cursor['legacy_pack_complete'] = True
-        result['complete'] &= packed['complete']
+        result['complete'] &= complete
         result['errors'] = (result['errors'] + [
             {'code': 'TASK_PACK_SOURCE_SKIPPED', **error} for error in packed['errors']
         ])[:16]
@@ -387,7 +390,11 @@ def _maintain_legacy_task_calls(request, owner, result):
     if packed is not None:
         result.update(items=packed['scanned'], deleted_items=packed['unlinked'],
                       protected=packed['retained'] + packed['skipped'])
-        if packed['complete']:
+        if packed['errors']:
+            result['errors'] = [
+                {'code': 'TASK_PACK_SOURCE_SKIPPED', **error} for error in packed['errors']
+            ]
+        if packed['complete'] and not (packed['pending'] or packed['errors']):
             result['cursor']['complete'] = True
             result['complete'] = True
     return result
@@ -1976,36 +1983,10 @@ def _remove_covered(owner, db, receipt, now, unlink):
 def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
     result = _slice_receipt()
     saved = db.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()
-    state = json.loads(saved[0]) if saved else {}
-    if state.get('phase') == 'unlink':
-        # 后台线程只封段。删原件必须交还仍在执行的当次调用及其写门。
-        if unlink is None:
-            result['needs_unlink'] = True
-            return result
-        receipt = db.execute(
-            'SELECT * FROM legacy WHERE name>? AND packed_at<=? ORDER BY name LIMIT 1',
-            (state.get('after', ''), now - grace),
-        ).fetchone()
-        if receipt is None:
-            db.execute("DELETE FROM progress WHERE key='legacy'")
-            result['complete'] = True
-            return result
-        name = receipt['name']
-        version = [name, receipt['stamp']]
-        if state.get('verify_file') != version:
-            state.pop('verify_pos', None)
-        state['verify_file'] = version
-        outcome = None
-        try:
-            outcome = _purge_legacy(owner, db, receipt, state, now, unlink) if unlink(receipt, now) else 'retained'
-            result[outcome] += 1
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            _record_error(result, name, exc)
-        if outcome != 'partial':
-            state.pop('verify_file', None)
-            state.pop('verify_pos', None)
-            state['after'] = name
-    else:
+    previous = json.loads(saved[0]) if saved else None
+    state = deepcopy(previous) if previous is not None else {}
+    advance_unlink = state.get('phase') == 'unlink'
+    if not advance_unlink:
         if 'file' in state:
             names = [state['file']['name']]
         else:
@@ -2028,7 +2009,39 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
                 db.execute('RELEASE candidate')
         if state.get('directory_done') and 'file' not in state:
             state = {'phase': 'unlink'}
-    db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (json.dumps(state),))
+            # 已到目录末尾且本笔未处理新条目时，复用本笔确认到期回执或正常结清。
+            advance_unlink = not names and unlink is not None
+    if advance_unlink:
+        # 后台线程只封段。删原件必须交还仍在执行的当次调用及其写门。
+        if unlink is None:
+            result['needs_unlink'] = True
+            return result
+        receipt = db.execute(
+            'SELECT * FROM legacy WHERE name>? AND packed_at<=? ORDER BY name LIMIT 1',
+            (state.get('after', ''), now - grace),
+        ).fetchone()
+        if receipt is None:
+            if saved:
+                db.execute("DELETE FROM progress WHERE key='legacy'")
+            result['complete'] = True
+            return result
+        name = receipt['name']
+        version = [name, receipt['stamp']]
+        if state.get('verify_file') != version:
+            state.pop('verify_pos', None)
+        state['verify_file'] = version
+        outcome = None
+        try:
+            outcome = _purge_legacy(owner, db, receipt, state, now, unlink) if unlink(receipt, now) else 'retained'
+            result[outcome] += 1
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            _record_error(result, name, exc)
+        if outcome != 'partial':
+            state.pop('verify_file', None)
+            state.pop('verify_pos', None)
+            state['after'] = name
+    if state != previous:
+        db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (json.dumps(state),))
     result['scanned'] = 1
     return result
 
@@ -2098,7 +2111,7 @@ def _compact_legacy_slice(
             if entry.get('needs_unlink'):
                 return entry
             _merge_slice(result, entry)
-            if result['complete']:
+            if result['complete'] or entry['errors']:
                 break
         except TimeoutError:
             break
@@ -2280,7 +2293,8 @@ def compact_legacy_task_calls_slice(
         result['complete'] = (
             result['complete'] and issued == options and not owner.joinpath(*_LEGACY).is_dir()
         )
-        if result['complete'] or not entry['scanned']:
+        # 坏条目的续点已提交，下一拍从该续点继续，避免本拍带错误清掉末尾续点。
+        if result['complete'] or entry['errors'] or not entry['scanned']:
             break
     return result
 

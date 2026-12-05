@@ -342,6 +342,20 @@ def _retention_maintenance_due(
     return due is not None and due <= current
 
 
+def _last_daily_cleanup_at(marker: dict[str, Any]) -> float:
+    # 旧状态仅记录留存尝试时间。读回后单独保留每日清理的起点，续扫不再推迟它。
+    return _timestamp(marker.get('last_daily_cleanup_at', marker.get('last_attempt_at')))
+
+
+def _daily_cleanup_due(owner: Path, previous: dict[str, Any], current: float) -> bool:
+    last_cleanup = _last_daily_cleanup_at(previous)
+    if last_cleanup <= 0:
+        return True
+    policy = read_json_object_report(owner / 'retention.json', context='owner_maintenance.policy').payload
+    interval = _positive_interval(policy.get('maintenance_interval_seconds'))
+    return current - last_cleanup >= interval and not _pin_scan_held(previous, current, interval)
+
+
 def owner_retention_maintenance_at(
     owner_home: str | Path,
     *,
@@ -370,8 +384,9 @@ def owner_retention_maintenance_at(
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
-    daily_at = max(current, last_attempt + interval) if last_attempt > 0 else current
     pin_held = _pin_scan_held(marker, current, interval)
+    daily_anchor = last_attempt if pin_held else min(last_attempt, _last_daily_cleanup_at(marker))
+    daily_at = max(current, daily_anchor + interval) if daily_anchor > 0 else current
     if pin_held and not _retention_policy_matches(home, marker):
         return current
     retry_at = _partial_retry_at(marker, last_attempt)
@@ -652,12 +667,20 @@ def run_owner_retention_if_due(
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
-        projection = _advance_local_fts_projection(home, previous, current)
-        if not _retention_maintenance_due(home.owner_home_dir, now=current):
+        retention_due = _retention_maintenance_due(home.owner_home_dir, now=current)
+        try:
+            projection = _advance_local_fts_projection(home, previous, current)
+        except PermissionError:
+            if not retention_due:
+                raise
+            # 一个不可读的 FTS 候选保留原续点，仍让已到期的留存处理其他库。
+            projection = None
+        if not retention_due:
             return _write_local_fts_projection(state_path, previous, projection)
         if projection is not None:
             previous = {**previous, 'local_store_fts_upgrade': projection}
-        if _quota_only_continuation_due(home.owner_home_dir, previous, current):
+        daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
+        if not daily_due and _quota_only_continuation_due(home.owner_home_dir, previous, current):
             return _run_quota_continuation_slice(
                 state_path, home, previous, current,
                 quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
@@ -674,36 +697,33 @@ def run_owner_retention_if_due(
                             cursor=_partial_store_cursor(previous, "derived_records_pruned"))
                          if _retention_deletion_safe(retention)
                          else {"executed": False, "reason": "retention_not_safe"})
-        if not _retention_policy_missing(retention):
-            reclaim_owner_orphan_lock_files(home)
-        # 正文哈希缓存只是派生索引，孤儿键（换模型/迁移/绕过写入路径的改动留下）只有 index_all
-        # 会回收，那是手动命令；挂进这里让它在 owner 维护（默认每天一次）里自动收口。
-        dropped_cache_keys, reclaim_error = ((0, "MEMORY_RETENTION_POLICY_MISSING")
-                                             if _retention_policy_missing(retention)
-                                             else _reclaim_text_vector_cache_orphans(home))
+        effects = {'last_daily_cleanup_at': _last_daily_cleanup_at(previous)}
+        if daily_due:
+            policy_missing = _retention_policy_missing(retention)
+            if not policy_missing:
+                reclaim_owner_orphan_lock_files(home)
+            dropped_cache_keys, reclaim_error = ((0, 'MEMORY_RETENTION_POLICY_MISSING') if policy_missing
+                                                 else _reclaim_text_vector_cache_orphans(home))
+            effects.update(last_daily_cleanup_at=current, text_vector_cache_reclaimed=dropped_cache_keys,
+                           text_vector_cache_reclaim_error=reclaim_error,
+                           memory_archive_permissions=_tighten_archive_permissions(home),
+                           run_closeout_backfill=_backfill_hung_runs(home, now=current))
         # 共享索引的物理压缩由宿主级唯一通道（home_index_compact.run_global_index_compaction_slice）在任何 owner 的
         #   维护锁之外分页推进，这里不再压缩；两个键保留旧口径（恒为空）。
-        compacted, compact_failed = [], []
-        # memory_archive 的已有文件靠 S2/S3 的"下次写入收紧"覆盖不到，挂进这里在 owner 维护
-        # （默认每天一次）里收口；只收紧不放松、不跟随符号链接，结果原样写进维护状态。
-        permissions = _tighten_archive_permissions(home)
-        # rcb：历史悬挂 run 一次性补收口迁移（幂等；迁移记录写 runtime.db metadata，
-        # 重复调用是空操作）。失败只记结构化回执，绝不影响保留主流程。
-        run_closeout_backfill = _backfill_hung_runs(home, now=current)
-        local_events = (_run_owner_event_slice(
-                            home, now=current, config=config,
-                            cursor=_partial_store_cursor(previous, "local_store_events_maintenance"))
-                        if _lane_deletion_safe("local_events", retention, home) else
-                        {"executed": False, "reason": "legal_hold" if retention.legal_hold else "retention_refused"})
-        effects = {"text_vector_cache_reclaimed": dropped_cache_keys,
-                   "derived_records_pruned": derived_prune,
-                   "text_vector_cache_reclaim_error": reclaim_error,
-                   "indexes_compacted": compacted, "indexes_compact_failed": compact_failed,
-                   "memory_archive_permissions": permissions, "run_closeout_backfill": run_closeout_backfill,
-                   "local_store_events_maintenance": local_events,
-                   "storage_maintenance": run_owner_storage_maintenance_slice(home, previous, retention, now=current,
-                       quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries, state_locked=True,
-                       config=config, include_global_indexes=include_global_indexes)}
+        effects.update(derived_records_pruned=derived_prune, indexes_compacted=[], indexes_compact_failed=[])
+        local_cursor = _partial_store_cursor(previous, 'local_store_events_maintenance')
+        local_events_ran = False
+        if not _lane_deletion_safe('local_events', retention, home):
+            effects['local_store_events_maintenance'] = {
+                'executed': False, 'reason': 'legal_hold' if retention.legal_hold else 'retention_refused'}
+        elif daily_due or local_cursor is not None:
+            effects['local_store_events_maintenance'] = _run_owner_event_slice(
+                home, now=current, config=config, cursor=local_cursor)
+            local_events_ran = True
+        effects['storage_maintenance'] = run_owner_storage_maintenance_slice(
+            home, previous, retention, now=current, quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
+            state_locked=True, config=config, include_global_indexes=include_global_indexes,
+            local_events_already_ran=local_events_ran)
         if projection is not None:
             effects['local_store_fts_upgrade'] = projection
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
@@ -1776,6 +1796,14 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     )
     if pressure_due:
         quota_only = False
+    auxiliary = {}
+    applied = not pin_pending and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
+    own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
+                                legal_hold=bool(previous.get('legal_hold', False)))
+    local_cursor = _partial_store_cursor(previous, 'local_store_events_maintenance')
+    if local_cursor is not None and (applied or _own_store_deletion_safe(own_store, home)):
+        auxiliary['local_store_events_maintenance'] = _run_owner_event_slice(
+            home, now=current, config=config, cursor=local_cursor)
     if not quota_only:
         retention_stub = SimpleNamespace(
             load_errors=tuple(previous.get('load_errors') or ()),
@@ -1787,7 +1815,8 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             home, previous, retention_stub, now=current,
             quota_max_ms=raw_ms, quota_max_entries=raw_entries,
             state_locked=True, config=config,
-            include_global_indexes=include_global_indexes)
+            include_global_indexes=include_global_indexes,
+            local_events_already_ran='local_store_events_maintenance' in auxiliary)
         continuation = bool(storage.get('continuation_pending', storage.get('partial', False)))
         storage = {**storage, 'maintenance_epoch': expected[1] + 1}
     else:
@@ -1818,21 +1847,10 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                            partial=bool(pending) or bool(storage.get('errors')) or bool(storage.get('unbound_kinds')),
                            continuation_pending=continuation)
 
-    auxiliary = {}
-    applied = not pin_pending and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
-    # S2-2：本地事件按"本库自证"闸门续作；派生记录仍只认全局保留结论。
-    own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
-                                legal_hold=bool(previous.get('legal_hold', False)))
-    for key, allowed, operation in (
-        ('derived_records_pruned', lambda: applied, lambda cursor: _prune_local_store_derived_records(
-            home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
-            cursor=cursor)),
-        ('local_store_events_maintenance', lambda: applied or _own_store_deletion_safe(own_store, home),
-         lambda cursor: _run_owner_event_slice(home, now=current, config=config, cursor=cursor)),
-    ):
-        before = previous.get(key, {})
-        if before.get('partial') is True and allowed():
-            auxiliary[key] = operation(before.get('cursor'))
+    derived = previous.get('derived_records_pruned', {})
+    if derived.get('partial') is True and applied:
+        auxiliary['derived_records_pruned'] = _prune_local_store_derived_records(
+            home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc), cursor=derived.get('cursor'))
     continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
 
     pin_state = previous.get('retention_pin_pacing', {})
@@ -1906,7 +1924,7 @@ def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0,
 
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
-                                        config=None, include_global_indexes=False):
+                                        config=None, include_global_indexes=False, local_events_already_ran: bool = False):
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -2035,7 +2053,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     carried_checks = previous.get('storage_maintenance', {}).get('projection_check_pending', [])
     if (not isinstance(carried_checks, list)
             or len(carried_checks) > len(projection_kinds)
-            or any(not isinstance(key, str) or key not in projection_kinds for key in carried_checks)):
+            or any(not isinstance(key, str) or key not in projection_kinds for key in carried_checks)
+            or len(set(carried_checks)) != len(carried_checks)):
         raise ValueError('INVALID_PROJECTION_SOURCE_REVISIONS: '
                          'storage_maintenance.projection_check_pending requires registered projection kind list; '
                          f'actual_type={type(carried_checks).__name__}; '
@@ -2043,11 +2062,32 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                          f'max_count={len(projection_kinds)}; storage lanes not started')
     projection_check_only = set()
 
-    def projection_check_candidates():
-        # 声明已无probe的入口不重复发现；已声明或尚无证明者只安排合法adapter内的轻量检查。
-        return {key for key in projection_kinds
-                if not isinstance(source_revisions.get(key), dict)
-                or source_revisions[key].get('supported') is not False}
+    def schedule_projection_checks(pending, adapters):
+        candidates = {key for key in projection_kinds & adapters.keys() if not deletion_allowed(key)
+                      and (not isinstance(source_revisions.get(key), dict)
+                           or source_revisions[key].get('supported') is not False)}
+        checks = (candidates - pending) | (set(carried_checks) & pending & candidates)
+        for key in checks.copy():
+            previous_source = source_revisions.get(key)
+            if not (isinstance(previous_source, dict) and previous_source.get('supported') is True
+                    and _canonical_owner_home(home)):
+                continue
+            if key == 'task_call_telemetry' and not retention.legal_hold and isinstance(config, AgentConfig):
+                cursor = original.get('cursors', {}).get(key, {})
+                if (cursor.get('legacy_pack_verified') is not True or
+                        (cursor.get('legacy_pack_empty') is True and _legacy_task_pack_needed(home.owner_home_dir))):
+                    continue
+            projection = resolve_storage_lane(key, projection_only=True)
+            probe = getattr(projection, 'maintenance_source_revision', None)
+            # 读取失败继续交给原调度器记账；仅来源未变的已完成投影可跳过入队。
+            try:
+                if callable(probe) and probe(home) == previous_source.get('revision'):
+                    checks.discard(key)
+                    pending.discard(key)
+            except (OSError, ValueError):
+                continue
+        projection_check_only.update(checks)
+        return sorted(pending | checks)
 
     # LLM: 仅解析冻结入口并透传原写门；未合入时保留，领域异常由原调度器处理。
     # 函数用途: 将领域通道接到原调度器，未合入的入口只做保留核验。
@@ -2057,24 +2097,28 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         def step(cursor, budget):
             if kind.kind == 'global_indexes' and not global_allowed:
                 return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
+            if kind.kind == 'local_events' and local_events_already_ran:
+                # 旧回执的每日扫描或分页续点已推进；保留带预算通道的续点给下一拍。
+                return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
             outer = StorageLaneBudget(budget['items'], budget['bytes'], budget['deadline'])
             bounded = outer.capped(items=scan_limits.max_entries, size=scan_limits.max_bytes, ms=lane_ms)
             if bounded.exhausted():
                 return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
             if kind.kind in projection_kinds and not _canonical_owner_home(home):
                 raise ValueError('CANONICAL_OWNER_SCOPE_REQUIRED')
+            projection_only = not deletion_allowed(kind.kind)
             projection = (resolve_storage_lane(kind.kind, projection_only=True)
-                          if kind.kind in projection_kinds else None)
+                          if projection_only and kind.kind in projection_kinds else None)
             probe = getattr(projection, 'maintenance_source_revision', None)
             probe = probe if callable(probe) else None
             before = probe(home) if probe is not None else None
             previous_source = source_revisions.get(kind.kind, {})
-            if kind.kind in projection_kinds and probe is None:
+            if projection_only and kind.kind in projection_kinds and probe is None:
                 source_revisions[kind.kind] = {'supported': False}
-            projection_only = not deletion_allowed(kind.kind)
             pack_projection = False
             legacy_pack_needed = None
-            if kind.kind == 'task_call_telemetry' and projection_only and isinstance(config, AgentConfig):
+            if (kind.kind == 'task_call_telemetry' and projection_only and not retention.legal_hold
+                    and isinstance(config, AgentConfig)):
                 from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
 
                 pack_projection = projection is maintain_tool_call_projection_lane
@@ -2092,14 +2136,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     cursor = {**cursor, 'legacy_pack_complete': True}
             # 已确认需要实际刷新才转入领域待办；预算/yield前未到达的check必须跨拍保持只检查身份。
             projection_check_only.discard(kind.kind)
-            lane = (projection if kind.kind in projection_kinds and not retention_safe
+            lane = (projection if projection_only and kind.kind in projection_kinds
                     else resolve_storage_lane(kind.kind, projection_only=projection_only))
             if lane is None:
                 lane_fallbacks.append(kind.kind)
                 return preservation_receipt(kind, home, cursor, budget)
-            if pack_projection and cursor.get('phase') in {'packed', 'segments', 'legacy_pack'}:
-                # 删除资格切换时，共用通道游标可能还停在原退役阶段。
-                cursor = {}
             pacing = {}
             raw = None
             if kind.kind == 'task_call_telemetry' and not projection_only and isinstance(config, AgentConfig):
@@ -2125,7 +2166,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     # 原样发布旧库重建的持久事实，附加值不进入通道合同校验。
                     if isinstance(raw, dict) and isinstance(raw.get('legacy_rebuild'), dict):
                         pacing['legacy_rebuild'] = raw.pop('legacy_rebuild')
-                elif (pack_projection and not request.legal_hold and bounded.max_items > 1
+                elif (pack_projection and bounded.max_items > 1
                       and cursor.get('legacy_pack_complete') is not True):
                     # 共享本拍的总预算，工具投影持续有新数据时仍留出封段机会。
                     projection_budget = bounded.capped(items=bounded.max_items // 2,
@@ -2221,10 +2262,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if (original.get('continuation_pending') and original.get('retention_deletion_safe') is not True
                     and isinstance(previous_lanes, dict) and not expired):
                 pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
-                candidates = projection_check_candidates() & lane_adapters.keys()
-                projection_check_only.update((candidates - pending) | (set(carried_checks) & pending))
-                pending.update(candidates)
-                state['pending_kinds'] = sorted(pending)
+                state['pending_kinds'] = schedule_projection_checks(pending, lane_adapters)
             else:
                 state.pop('pending_kinds', None)
                 pass_started_at = float(now)
@@ -2252,7 +2290,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         with locked_json_path(_maintenance_state_path(home.owner_home_dir)):
             return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
                 quota_max_ms=raw_ms, quota_max_entries=raw_entries, state_locked=True,
-                config=config, include_global_indexes=include_global_indexes)
+                config=config, include_global_indexes=include_global_indexes,
+                local_events_already_ran=local_events_already_ran)
 
     expected = maintenance_fence(previous)
 
@@ -2478,11 +2517,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         # 新一轮：全部通道重新排入；本轮到最长时长时也在这里开新一轮（见 _storage_lane_pass_anchor）。
         original.pop('pending_kinds', None)
         pass_started_at = float(now)
-    elif isinstance(original.get('pending_kinds'), list):
-        candidates = projection_check_candidates()
-        projection_check_only.update((candidates - set(original['pending_kinds']))
-                                     | (set(carried_checks) & set(original['pending_kinds'])))
-        original['pending_kinds'] = sorted(set(original['pending_kinds']) | candidates)
     original['pass_started_at'] = pass_started_at
     state = run_storage_maintenance_slice(original, adapters,
         max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
