@@ -258,8 +258,10 @@ class GatewayRequest:
                 valid = False
             if not valid:
                 raise ValueError("post_ttft_max_seconds 必须是大于 0 的有限数值")
-        for attr in ("retry_after_max_seconds", "retry_jitter_ratio"):
-            raw_val = getattr(self, attr)
+        for attr, raw_val in (
+            ("retry_after_max_seconds", self.retry_after_max_seconds),
+            ("retry_jitter_ratio", self.retry_jitter_ratio),
+        ):
             try:
                 valid = (
                     not isinstance(raw_val, bool)

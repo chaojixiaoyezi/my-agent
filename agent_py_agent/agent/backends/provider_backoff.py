@@ -215,10 +215,12 @@ def _non_negative_optional(value: object) -> float | None:
 def _extract_http_status(error: BaseException | None) -> int | None:
     if error is None:
         return None
-    for attr in ("status_code", "code"):
-        raw = getattr(error, attr, None)
-        if type(raw) is int and 100 <= raw <= 599:
-            return raw
+    raw_status = getattr(error, "status_code", None)
+    if type(raw_status) is int and 100 <= raw_status <= 599:
+        return raw_status
+    raw_code = getattr(error, "code", None)
+    if type(raw_code) is int and 100 <= raw_code <= 599:
+        return raw_code
     details = getattr(error, "details", None)
     if isinstance(details, dict):
         for key in ("status_code", "http_status", "last_http_status"):
@@ -492,9 +494,36 @@ class ProviderRetryScope:
             attempts=int(ctx["attempts"] or 0),
         )
 
+    def refresh_error_metadata(self, error: BaseException | None) -> None:
+        """更新最后失败原因元数据但不重复累加尝试或失败计数。"""
+        if error is None or isinstance(error, (ProviderRetryBlocked, ProviderRetryBudgetExpired)):
+            return
+        resolved_status = _extract_http_status(error)
+        resolved_type = str(type(error).__name__ or "").strip()
+        resolved_stage = _extract_error_stage(error)
+        resolved_host = _extract_error_host(error)
+        resolved_errno = _extract_errno_name(error)
+        resolved_after = _extract_retry_after(error)
+        with self._lock:
+            if resolved_status is not None:
+                self.last_http_status = resolved_status
+            if resolved_type:
+                self.last_error_type = resolved_type
+            if resolved_stage:
+                self.last_error_stage = resolved_stage
+            if resolved_host:
+                self.last_host = resolved_host
+            if resolved_errno:
+                self.last_errno_name = resolved_errno
+            if resolved_after > 0:
+                self.last_retry_after_seconds = resolved_after
+
     def annotate(self, error: BaseException, *, wait: float = 0.0) -> None:
         if self.replay_allowed and error is not None and not isinstance(error, (ProviderRetryBlocked, ProviderRetryBudgetExpired)):
-            self.note_failure(error=error)
+            if self.failure_count == 0:
+                self.note_failure(error=error)
+            else:
+                self.refresh_error_metadata(error)
         ctx = self.failure_context()
         with self._lock:
             if self.logical_call_id:
@@ -511,9 +540,20 @@ class ProviderRetryScope:
             error.provider_backoff_key = raw_key
             error.provider_backoff_generation = 0
         error.provider_retry_not_before_at = time.time() + wait if (self.replay_allowed and wait > 0) else 0.0
-        for key, value in ctx.items():
-            if value not in (None, "", 0, 0.0) and getattr(error, key, None) in (None, "", 0, 0.0):
-                setattr(error, key, value)
+        if ctx["last_http_status"] is not None and getattr(error, "last_http_status", None) in (None, 0):
+            error.last_http_status = ctx["last_http_status"]
+        if ctx["last_error_type"] and not getattr(error, "last_error_type", ""):
+            error.last_error_type = ctx["last_error_type"]
+        if ctx["last_error_stage"] and not getattr(error, "last_error_stage", ""):
+            error.last_error_stage = ctx["last_error_stage"]
+        if ctx["last_host"] and not getattr(error, "last_host", ""):
+            error.last_host = ctx["last_host"]
+        if ctx["last_errno_name"] and not getattr(error, "last_errno_name", ""):
+            error.last_errno_name = ctx["last_errno_name"]
+        if float(ctx["elapsed_seconds"] or 0.0) > 0.0 and not getattr(error, "elapsed_seconds", 0.0):
+            error.elapsed_seconds = ctx["elapsed_seconds"]
+        if int(ctx["attempts"] or 0) > 0 and not getattr(error, "attempts", 0):
+            error.attempts = ctx["attempts"]
 
 
 class ProviderRetryBudgetExpired(ProviderTransientError):
@@ -658,6 +698,7 @@ class _AttemptScope:
     failed_at: float = 0.0
     failed_error: BaseException | None = field(default=None, repr=False)
     failed_http_status: int | None = None
+    failure_recorded: bool = False
     transports: int = 0
     pending: tuple[str, float] | None = None
     logical_success: Callable[[], None] | None = field(default=None, repr=False)
@@ -679,7 +720,8 @@ class _AttemptScope:
             if self.transports:
                 if self.pending is None or outcome == "failed":
                     self.pending = (outcome, minimum_delay)
-                if self.started and outcome == "failed":
+                if self.started and outcome == "failed" and not self.failure_recorded:
+                    self.failure_recorded = True
                     self.retry_scope.note_failure(
                         self.failed_at,
                         error=self.failed_error,
@@ -692,7 +734,8 @@ class _AttemptScope:
     def _finish_locked(self, outcome: str, minimum_delay: float) -> float:
         if not self.reserved:
             return self.failed_wait
-        if outcome == "failed" and self.started:
+        if outcome == "failed" and self.started and not self.failure_recorded:
+            self.failure_recorded = True
             self.retry_scope.note_failure(
                 self.failed_at,
                 error=self.failed_error,
@@ -814,6 +857,7 @@ def _reserve_provider_attempt(attempt: _AttemptScope, key: str, *, start: bool) 
         attempt.permit = _Attempt(key, _Circuit(), 0, False) if key else None
         attempt.reserved = True
         attempt.started = start
+        attempt.failure_recorded = False
     if start:
         attempt.retry_scope.note_attempt()
 

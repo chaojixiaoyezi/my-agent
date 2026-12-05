@@ -470,7 +470,7 @@ def gateway_model_response_error_projection(result: object) -> dict:
         return {}
     return {
         "ok": False,
-        "status": "unfinished" if empty_truncated else "failed",
+        "status": "failed",
         "error_code": code,
         "turn_end_reason": end,
         "user_error": gateway_client_error_message(code),

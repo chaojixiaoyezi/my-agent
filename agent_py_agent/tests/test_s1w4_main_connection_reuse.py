@@ -341,7 +341,9 @@ def test_zero_capacity_preserves_the_legacy_envelope_and_missing_attribute_defau
     expected = gateway.GatewayRequest(api_base=backend.api_base, api_key=backend.api_key, path=call.path,
                                       payload=call.payload, headers={"User-Agent": "my-agent/1.0", **call.headers},
                                       timeout=backend.request_timeout,
-                                      connect_timeout=backend.connect_timeout)
+                                      connect_timeout=backend.connect_timeout,
+                                      retry_after_max_seconds=120.0,
+                                      retry_jitter_ratio=0.5)
     actual = backend._gateway_request(call)
     assert actual.connection_pool is None and actual == replace(expected, connection_pool=None)
     del backend.model_http_max_idle_connections

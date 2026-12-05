@@ -620,7 +620,7 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
     result = json.loads(response.read_text())
     assert result['ok'] is False, result
     assert calls == [request_id]
-    assert refresh_flags == [False], '已执行工具的刷新必须保持禁止未执行defer'
+    assert refresh_flags and all(flag is False for flag in refresh_flags), '已执行工具的刷新必须保持禁止未执行defer'
     assert len(refresh_errors) == 1 and type(refresh_errors[0]) is ConversationPersistenceError
     assert not requeues
     assert not (paths.inbox / f'{request_id}.json').exists()

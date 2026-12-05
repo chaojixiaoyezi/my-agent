@@ -30,7 +30,12 @@ from ..common.fast_dataclass import fast_replace
 from ..concurrency.daemon_executor import DeferredCall
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..llm_scale.admission import admit_execution_provider, require_execution_authority
-from .errors import ProviderResponseError, ProviderTimeoutError, ProviderTransientError
+from .errors import (
+    ProviderQuotaExhaustedError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    ProviderTransientError,
+)
 from .gateway_helpers import (
     _POST_TTFT_WALL_CLOCK_STAGE,
     _PROVIDER_ATTEMPT_OBSERVER,
@@ -366,8 +371,16 @@ def _open_connection(request: GatewayRequest):
                     if after is not None
                     else 0.0
                 )
-                if retry and provider_attempt_controls_transport_retries():
-                    retry = False
+                controlled_retry = retry and provider_attempt_controls_transport_retries()
+                record_controlled_after = (
+                    provider_attempt_controls_transport_retries()
+                    and not retry
+                    and bounded_after > 0.0
+                    and _handshake_retryable_status(exc, status)
+                )
+                if controlled_retry or record_controlled_after:
+                    if controlled_retry:
+                        retry = False
                     if status:
                         note_provider_transport_failure_time(error=exc, http_status=status)
                     finish_provider_transport_failure(
@@ -675,20 +688,24 @@ def _raise_if_stopped(cause: BaseException | None = None) -> None:
         raise InterruptedError(_STOPPED_MESSAGE) from cause
 
 
+def _handshake_retryable_status(exc: BaseException, status: int) -> bool:
+    if status == 429:
+        body = getattr(getattr(exc, "response", None), "body", b"")
+        text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+        return not _provider_error_indicates_quota_exhausted(text)
+    if status:
+        return status in _RETRYABLE_HTTP_STATUS_CODES or status >= 500
+    return False
+
+
 # LLM: 状态码握手失败按 HTTP 同一可重试集合；其余走网络错误的瞬时判断。用户停止不重试。
 # 函数用途: 判断一次握手失败是否要重试。
 def _handshake_retry(exc: BaseException, request: GatewayRequest, attempt: int, last_attempt: int) -> bool:
     if _provider_is_interrupted() or attempt >= last_attempt or request.max_retries == 0:
         return False
     status = _status_code(exc)
-    if status == 429:
-        body = getattr(getattr(exc, "response", None), "body", b"")
-        text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
-        if _provider_error_indicates_quota_exhausted(text):
-            return False
-        return True
     if status:
-        return status in _RETRYABLE_HTTP_STATUS_CODES or status >= 500
+        return _handshake_retryable_status(exc, status)
     return _should_retry_network_error(exc, attempt, last_attempt)
 
 
@@ -717,7 +734,15 @@ def _handshake_error(exc: BaseException, request: GatewayRequest) -> BaseExcepti
     error = urllib.error.HTTPError(request.url, int(response.status_code), reason_phrase, headers,
                                    io.BytesIO(bytes(response.body or b"")))
     _dump_provider_rejection(error)
-    return _runtime_http_error(error)
+    translated = _runtime_http_error(error)
+    if not isinstance(translated, ProviderQuotaExhaustedError):
+        after = retry_after_seconds_from_headers(headers)
+        if after is not None and after > 0:
+            cap = max(0.0, float(request.retry_after_max_seconds))
+            bounded = min(after, cap) if cap > 0 else 0.0
+            if bounded > 0:
+                translated.provider_retry_after_seconds = bounded
+    return translated
 
 
 # LLM: 只认 websockets InvalidStatus 附带的响应状态码；没有就返回 0（网络类失败）。

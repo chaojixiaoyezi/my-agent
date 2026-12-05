@@ -39,7 +39,6 @@ from .request_active_index import (
     wake_active_index,
 )
 from .request_ready_schema import (
-    ReadyBackoffSource,
     advance_backoff_migration,
     ready_backoff_state,
 )

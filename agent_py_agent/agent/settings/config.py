@@ -1150,7 +1150,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             valid_seq, seq_error, normalized_seq = _non_negative_numbers(getattr(self, seq_key))
             if not valid_seq:
                 raise ValueError(f"{seq_key}: {seq_error}")
-            setattr(self, seq_key, [float(item) for item in normalized_seq])
+            setattr(self, seq_key, list(normalized_seq))
         if type(self.gateway_receipt_monthly_partitions) is not bool:
             raise ValueError("gateway_receipt_monthly_partitions: 必须是布尔值")
         if self.tui_default_verbose_level not in {"off", "on", "full", "stream"}:

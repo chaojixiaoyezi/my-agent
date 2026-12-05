@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.backends import provider_backoff
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
@@ -578,7 +579,7 @@ for _ in range(12):
         SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision FROM requests
         EXCEPT SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision
         FROM ready_backoff_rows)""") == [(0,)]
-    monkeypatch.setattr(ready, "provider_backoff_active_routes", lambda **_: {route: (now + 300, False, True, 1, False)})
+    assert provider_backoff.provider_backoff_active_routes() == {}
     future_page = ready.select_ready_requests(paths.inbox, now=now)
     assert [path for path, _ in future_page.candidates] == [second]
     assert future_page.next_due == now + 60

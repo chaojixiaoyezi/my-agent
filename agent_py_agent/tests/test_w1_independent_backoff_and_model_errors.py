@@ -18,10 +18,16 @@ import pytest
 from agent_py_agent.agent.agent_core import provider_transient_auto_resume as resume
 from agent_py_agent.agent.backends import (
     gateway_helpers,
-    http as http_backend,
-    provider_backoff as pb,
-    responses_websocket as ws_backend,
     responses_wire,
+)
+from agent_py_agent.agent.backends import (
+    http as http_backend,
+)
+from agent_py_agent.agent.backends import (
+    provider_backoff as pb,
+)
+from agent_py_agent.agent.backends import (
+    responses_websocket as ws_backend,
 )
 from agent_py_agent.agent.backends.base import BackendOptions
 from agent_py_agent.agent.backends.errors import (
@@ -360,7 +366,7 @@ def test_error_messages_have_no_jargon_and_project_three_elements():
         assert "typed provider error" not in msg.lower(), code
         assert msg != request_errors.gateway_client_error_message(None), code
 
-    # empty_truncated 保持 unfinished 而非 failed
+    # empty_truncated 必须保留 status="failed" 供终态闭集消费，同时附带可继续文案与 max-tokens 事实
     trunc_proj = request_errors.gateway_model_response_error_projection(
         SimpleNamespace(
             response="",
@@ -370,7 +376,10 @@ def test_error_messages_have_no_jargon_and_project_three_elements():
             turn_end_reason="max-tokens",
         )
     )
-    assert trunc_proj["status"] == "unfinished" and trunc_proj["ok"] is False
+    assert trunc_proj["status"] == "failed" and trunc_proj["ok"] is False
+    assert trunc_proj["error_code"] == "MODEL_RESPONSE_TRUNCATED"
+    assert trunc_proj["turn_end_reason"] == "max-tokens"
+    assert "继续" in trunc_proj["user_error"]
 
     # ProviderQueueTimeoutError / ProviderConnectionError 三要素投影
     q_err = ProviderQueueTimeoutError("queued out", details={"wait_seconds": 12.0})
@@ -478,3 +487,174 @@ def test_overflow_compact_turn_waits_and_reloads_on_canonical_history_changed(mo
     assert loads["n"] == 3
     assert len(waits) == 2
 
+
+def test_p1_1_empty_truncated_terminal_compatible_with_steer_plugin_and_history_index(tmp_path):
+    from dataclasses import asdict
+
+    from agent_py_agent.agent.gateway_parts import (
+        gateway_history_index,
+        queued_steer_expiry,
+        request_owner_binding,
+    )
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.plugin_host import requests as plugin_requests
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    paths = gateway_paths_from_root(tmp_path / "gw")
+    paths.terminal.mkdir(parents=True, exist_ok=True)
+    paths.inbox.mkdir(parents=True, exist_ok=True)
+
+    proj = request_errors.gateway_model_response_error_projection(
+        SimpleNamespace(
+            response="",
+            runtime_status="unfinished",
+            runtime_reason="MODEL_RESPONSE_TRUNCATED",
+            runtime_source="model_provider",
+            turn_end_reason="max-tokens",
+        )
+    )
+    assert proj["status"] == "failed"
+    assert proj["ok"] is False
+    assert proj["error_code"] == "MODEL_RESPONSE_TRUNCATED"
+    assert proj["turn_end_reason"] == "max-tokens"
+    assert "继续" in proj["user_error"]
+
+    turn_id = "turn-empty-trunc"
+    ended_at = 1_700_000_000.0
+    term_response = {
+        "id": turn_id,
+        "kind": "ask",
+        **proj,
+        "ended_at": ended_at,
+    }
+    frozen_owner = asdict(OwnerIdentity.local_main())
+    envelope = {
+        "schema_version": "gateway_terminal_request.v1",
+        "id": turn_id,
+        "kind": "ask",
+        "status": term_response["status"],
+        "ok": False,
+        "turn_phase": "closed",
+        "owner_id": "main",
+        request_owner_binding.REQUEST_OWNER_KEY: frozen_owner,
+        "conversation": {"channel": "chat", "channel_conversation_id": "conv-1", "channel_user_id": "local-agent"},
+        "completed_at": ended_at,
+        "error_code": term_response["error_code"],
+        "terminal_response": term_response,
+    }
+    write_json_file_atomic(paths.terminal / f"{turn_id}.json", envelope)
+
+    steer_req = {
+        "id": "steer-1",
+        "kind": "ask",
+        "owner_id": "main",
+        request_owner_binding.REQUEST_OWNER_KEY: frozen_owner,
+        "conversation": {"channel": "chat", "channel_conversation_id": "conv-1", "channel_user_id": "local-agent"},
+        "metadata": {"expected_turn_id": turn_id},
+    }
+    assert queued_steer_expiry.queued_steer_pre_acquire(paths, steer_req) == ""
+
+    view = plugin_requests._terminal_view(envelope)
+    assert view["status"] == "failed" and view["error_code"] == "MODEL_RESPONSE_TRUNCATED"
+
+    assert gateway_history_index._expired_history_body(json.dumps(term_response), cutoff=ended_at + 10.0) is True
+
+
+def test_p1_2_integer_sequence_parameters_roundtrip_via_set_parameter(tmp_path):
+    from agent_py_agent.agent.settings import parameter_changes as changes
+
+    cfg_path = tmp_path / "agent_config.yaml"
+    cfg_path.write_text("agent_name: test\n", encoding="utf-8")
+    paths = changes.WritePaths(user_path=cfg_path)
+    origin = changes.ChangeOrigin("test")
+
+    for key, raw_value, expected in (
+        ("model_retry_backoff_seconds", [1, 2], [1, 2]),
+        ("provider_transient_turn_resume_delays_seconds", [30, 120], [30, 120]),
+    ):
+        report = changes.set_parameter(key, raw_value, paths=paths, origin=origin)
+        assert report["ok"] is True, (key, report)
+        loaded = load_config(cfg_path)
+        actual = getattr(loaded, key)
+        assert actual == expected
+        assert all(type(x) is int for x in actual)
+
+
+def test_p2_1_physical_attempt_count_not_double_counted(monkeypatch):
+    monkeypatch.setattr(gateway_helpers, "_gateway_urlopen", lambda *_a, **_k: (_ for _ in ()).throw(
+        _http_error(429, b'{"error":{"message":"rate limited"}}')
+    ))
+    monkeypatch.setattr(resume, "wait_interruptibly", lambda _d: None)
+    monkeypatch.setattr(resume, "apply_retry_jitter", lambda v: v)
+    monkeypatch.setattr(resume, "provider_transient_retry_delays", lambda _p=None: (1.0, 2.0))
+
+    req = _gw_request(max_retries=0)
+    with pb.provider_retry_scope(slot_release=False) as scope:
+        with pytest.raises(ProviderUsageLimitError) as caught:
+            resume.run_with_provider_transient_auto_resume(lambda: gateway_helpers.post_json(req))
+        assert scope.failure_count == 3
+        assert scope.attempts == 3
+        assert caught.value.attempts == 3
+
+
+def test_p2_4_ws_handshake_max_retries_zero_still_forwards_retry_after(monkeypatch):
+    class _Handshake429(Exception):
+        def __init__(self, headers: dict[str, str], body: bytes):
+            self.response = SimpleNamespace(status_code=429, reason_phrase="Too Many Requests", headers=headers, body=body)
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _FakeConn:
+        def send(self, _data: str):
+            return None
+
+        def recv(self, timeout=None):
+            return '{"type":"response.completed","response":{"status":"completed"}}'
+
+        def close(self):
+            return None
+
+        def close_socket(self):
+            return None
+
+    def flaky(_req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _Handshake429({"Retry-After": "47"}, b'{"error":{"code":"rate_limit_exceeded"}}')
+        return _FakeConn()
+
+    monkeypatch.setattr(ws_backend, "_connect", flaky)
+    monkeypatch.setattr(resume, "wait_interruptibly", sleeps.append)
+    monkeypatch.setattr(resume, "apply_retry_jitter", lambda v: v)
+    monkeypatch.setattr(resume, "provider_transient_retry_delays", lambda _p=None: (5.0,))
+
+    req = _gw_request(max_retries=0, retry_after_max_seconds=120.0)
+    with pb.provider_retry_scope(slot_release=False):
+        events = resume.run_with_provider_transient_auto_resume(lambda: list(ws_backend.iter_responses_websocket(req)))
+    assert len(events) == 1
+    assert sleeps == [47.0]
+
+
+def test_p2_5_ws_close_cause_redacted_before_stream_retry_notice():
+    sent: list[dict[str, object]] = []
+
+    class _Sink:
+        def __call__(self, _text: str) -> None:
+            return None
+
+        def write_provider_retry(self, **fields: object) -> bool:
+            sent.append(dict(fields))
+            return True
+
+    err = ProviderTransientError(
+        "closed",
+        details={"close_detail": "服务器关闭码 1011，原因 Authorization: Bearer ws-secret-token-xyz sk-live-SECRET999999"},
+    )
+    resume._emit_retry_notice(_Sink(), resume._RetryNotice(1, 2, 3.0, err))
+    assert len(sent) == 1
+    cause = sent[0]["params"]["cause"]
+    assert "ws-secret-token-xyz" not in cause
+    assert "sk-live-SECRET999999" not in cause
+    assert "<redacted>" in cause

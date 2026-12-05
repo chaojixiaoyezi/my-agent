@@ -1045,8 +1045,9 @@ def _gateway_compact_overflowing_turn(
     load = build_gateway_compact_load_request(context, prompt, run_params, carried_archive_tool_calls)
     defer_compact = observer is not None
     force_compact = observer is None
+    effective_load = replace(load, defer_compact=defer_compact)
     refreshed = request_context.gateway_conversation_context(
-        replace(load, defer_compact=defer_compact), force_compact=force_compact,
+        effective_load, force_compact=force_compact,
     )
     _require_gateway_conversation_ready(request, refreshed)
     for attempt in range(3):
@@ -1060,7 +1061,7 @@ def _gateway_compact_overflowing_turn(
 
         wait_interruptibly(0.05 * (attempt + 1))
         refreshed = request_context.gateway_conversation_context(
-            replace(load, defer_compact=defer_compact), force_compact=force_compact,
+            effective_load, force_compact=force_compact,
         )
         _require_gateway_conversation_ready(request, refreshed)
     _require_gateway_history_coverage(context, refreshed, deferred=False)
@@ -1643,15 +1644,13 @@ def _copy_final_lease_fields(response: dict, request_path: Path) -> None:
     )
 
 
-def _positive_config_float(agent: object, key: str, default: float) -> float:
-    raw = getattr(getattr(agent, "config", None), key, None)
+def _positive_config_float(raw: object, default: float) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or float(raw) < 0.0:
         return default
     return float(raw)
 
 
-def _positive_config_int(agent: object, key: str, default: int) -> int:
-    raw = getattr(getattr(agent, "config", None), key, None)
+def _positive_config_int(raw: object, default: int) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         return default
     return raw
@@ -1667,10 +1666,11 @@ def _provider_transient_resume_delays(agent: object) -> tuple[float, ...]:
 
 
 def _resolved_tool_loop_repair_limits(agent: object) -> dict[str, int]:
+    cfg = getattr(agent, "config", None)
     return {
-        "cumulative_repair_limit": _positive_config_int(agent, "tool_loop_cumulative_repair_limit", 10),
-        "invalid_argument_repair_limit": _positive_config_int(agent, "tool_loop_invalid_argument_repair_limit", 3),
-        "empty_response_repair_count": _positive_config_int(agent, "model_empty_response_repair_count", 3),
+        "cumulative_repair_limit": _positive_config_int(getattr(cfg, "tool_loop_cumulative_repair_limit", None), 10),
+        "invalid_argument_repair_limit": _positive_config_int(getattr(cfg, "tool_loop_invalid_argument_repair_limit", None), 3),
+        "empty_response_repair_count": _positive_config_int(getattr(cfg, "model_empty_response_repair_count", None), 3),
     }
 
 
@@ -1683,6 +1683,7 @@ def _provider_retry_scope_for(context, *, request_eligible):
 
     request = context["request"]
     agent = context["agent"]
+    cfg = getattr(agent, "config", None)
     path = context["request_path"]
     paths = paths_module.gateway_paths_from_root(path.parent.parent.parent)
     episode = recovery_module.provider_retry_episode(request) or {}
@@ -1690,7 +1691,7 @@ def _provider_retry_scope_for(context, *, request_eligible):
     budget = _provider_retry_budget(agent)
     if deadline_at is None:
         deadline_at = first_failed_at + budget if first_failed_at and budget else 0.0
-    max_count = int(getattr(getattr(agent, "config", None), "provider_transient_turn_resume_max_count", 0) or 0)
+    max_count = int(getattr(cfg, "provider_transient_turn_resume_max_count", 0) or 0)
     try:
         count = provider_resume_count(request)
     except DataCorruptionError:
@@ -1708,9 +1709,9 @@ def _provider_retry_scope_for(context, *, request_eligible):
         first_failed_wall=first_failed_at, budget_seconds=budget,
         request_eligible=request_eligible, logical_call_id=episode.get("logical_call_id", ""),
         episode_generation=episode.get("episode_generation", 0), acknowledge_episode=acknowledge,
-        in_slot_backoff_max_seconds=_positive_config_float(agent, "provider_in_slot_backoff_max_seconds", 180.0),
-        retry_jitter_ratio=_positive_config_float(agent, "model_retry_jitter_ratio", 0.5),
-        retry_after_max_seconds=_positive_config_float(agent, "model_retry_after_max_seconds", 120.0),
+        in_slot_backoff_max_seconds=_positive_config_float(getattr(cfg, "provider_in_slot_backoff_max_seconds", None), 180.0),
+        retry_jitter_ratio=_positive_config_float(getattr(cfg, "model_retry_jitter_ratio", None), 0.5),
+        retry_after_max_seconds=_positive_config_float(getattr(cfg, "model_retry_after_max_seconds", None), 120.0),
     )
 
 
@@ -1853,8 +1854,6 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
     response["updated_at"] = ended_at
     if response.get("status") in {"cancelled", "interrupted"}:
         response.update(status_phase="interrupted", status_message="已停止")
-    elif response.get("status") == "unfinished":
-        response.update(status_phase="unfinished", status_message="输出达到长度上限，发送「继续」可接着处理")
     elif response.get("status") == "work_pending" or response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
         pass  # 冻结投影已按实际前台结果填入状态和文案。
     elif response.get("ok") is True:

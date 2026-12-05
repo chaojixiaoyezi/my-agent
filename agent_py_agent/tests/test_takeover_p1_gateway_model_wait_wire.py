@@ -297,8 +297,14 @@ def _provider(tmp_path, *, late_tool=False, tool_round=False):
         worker.join(timeout=4)
 
 
-def _agent(tmp_path, base, *, wall_deadline=False, short_deadline=False, setup_profiles=True, lease_timeout=60):
+def _agent(tmp_path, base, *, wall_deadline=False, short_deadline=False, setup_profiles=True,
+           lease_timeout=60, in_slot_backoff_max_seconds=None):
     home = tmp_path / "home"
+    extra = {}
+    if wall_deadline:
+        extra["provider_transient_turn_resume_max_count"] = 0
+    if in_slot_backoff_max_seconds is not None:
+        extra["provider_in_slot_backoff_max_seconds"] = in_slot_backoff_max_seconds
     config = AgentConfig(
         model_backend="echo", model_name="wire-bootstrap", my_agent_home=str(home),
         gateway_per_user_owner_scoping=True, gateway_global_inflight_limit=4,
@@ -306,7 +312,7 @@ def _agent(tmp_path, base, *, wall_deadline=False, short_deadline=False, setup_p
         gateway_processing_timeout_seconds=lease_timeout, request_timeout=2 if short_deadline else 30, prompt_files=[],
         dynamic_timeout_min=2 if short_deadline else 30, dynamic_timeout_max=3 if short_deadline else 120,
         enable_plugins=False, enable_subagents=False, enable_self_learning=False,
-        stream_enabled=not wall_deadline, **({"provider_transient_turn_resume_max_count": 0} if wall_deadline else {}),
+        stream_enabled=not wall_deadline, **extra,
     )
     agent = SimpleAgent(config, tmp_path / "workspace")
     for user in (("wire-a", "wire-b") if setup_profiles else ()):
@@ -392,14 +398,17 @@ def _prepare_real_owner_context(client, fake):
 
 @contextmanager
 def _gateway(tmp_path, monkeypatch, *, late_tool=False, wall_deadline=False, short_deadline=False,
-             pause_unwind=False, tool_round=False):
+             pause_unwind=False, tool_round=False, in_slot_backoff_max_seconds=None):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
     _limit_physical_pool(monkeypatch)
     with _provider(tmp_path, late_tool=late_tool, tool_round=tool_round) as (base, fake):
         if pause_unwind:
             _pause_native_unwind(monkeypatch, fake)
-        agent = _agent(tmp_path, base, wall_deadline=wall_deadline, short_deadline=short_deadline)
+        agent = _agent(
+            tmp_path, base, wall_deadline=wall_deadline, short_deadline=short_deadline,
+            in_slot_backoff_max_seconds=in_slot_backoff_max_seconds,
+        )
         with _serve_gateway(agent, tmp_path) as client:
             try:
                 _prepare_real_owner_context(client, fake)
@@ -549,7 +558,8 @@ def test_gateway_model_timeout_returns_before_late_endpoint_finishes(tmp_path, m
 
 
 def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_path, monkeypatch):
-    with _gateway(tmp_path, monkeypatch, tool_round=True, short_deadline=True) as (client, fake):
+    with _gateway(tmp_path, monkeypatch, tool_round=True, short_deadline=True,
+                  in_slot_backoff_max_seconds=30.0) as (client, fake):
         turn = client.ask("wire-a", _TOOL)
         assert fake.entered.wait(_START_SECONDS), "真实端点没有收到原工具结果"
         original = _fingerprint(client.processing(turn))

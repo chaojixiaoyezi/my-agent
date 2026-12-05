@@ -18,7 +18,6 @@ from ..backends import (
 from ..backends.errors import ProviderConfigurationError, provider_error_http_status
 from ..backends.gateway_helpers import retry_after_seconds_from_headers
 from ..backends.provider_backoff import (
-    PROVIDER_IN_SLOT_BACKOFF_MAX_SECONDS,
     PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED,
     ProviderRetryBlocked,
     ProviderRetryBudgetExpired,
@@ -30,6 +29,7 @@ from ..backends.provider_backoff import (
 )
 from ..concurrency.interrupt import is_interrupted, wait_interruptibly
 from ..concurrency.retry import apply_retry_jitter
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..settings.runtime_guard_config import RuntimeGuardPolicy, runtime_guard_data
 
 _T = TypeVar("_T")
@@ -193,7 +193,9 @@ def _retry_cause_params(error: BaseException | None) -> dict[str, object]:
             params["errno_name"] = errno_name.strip()[:40]
         close_detail = details.get("close_detail")
         if isinstance(close_detail, str) and close_detail.strip():
-            params["cause"] = close_detail.strip()[:120]
+            redacted = redact_diagnostic_text(close_detail).strip()[:120]
+            if redacted:
+                params["cause"] = redacted
     if "http_status" not in params:
         last_status = getattr(error, "last_http_status", None)
         if type(last_status) is int and 100 <= last_status <= 599:
@@ -278,7 +280,7 @@ def run_with_provider_transient_auto_resume_steps(
                 final.provider_retry_eligible = False
                 raise final
             return result
-        if scope.last_error_type == "" and error is not None:
+        if not getattr(physical, "failure_recorded", False) and error is not None:
             scope.note_failure(error=error)
         remaining = scope.remaining()
         # 显式 Gateway 期限从真实失败起算；没有该作用域的原调用仍保留原总预算口径。
@@ -320,8 +322,8 @@ def run_with_provider_transient_auto_resume_steps(
 # LLM: 到总时长上限不换异常类型：给触发本次判断的异常就地补两个结构化事实
 #   （error_code / retry_budget_seconds），随后由调用方裸 raise 原样重新抛出。后台 claim 结算、
 #   子代理失败类型、Goal 的 usage_limited 判定都按异常类型分路，保持类型才能让「到上限」与
-#   「跑满阶梯」对上层完全同口径；能进入本循环的异常不带 error_code（带码的 recoverable
-#   直接上抛），不会覆盖已有的码。
+#   「跑满阶梯」对上层完全同口径；若进入前已带有具体分类码，到达总时长上限时仍统一收口为
+#   PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED，并由 retry_scope 保留末次原始原因与状态码。
 # 函数用途: 给触发上限的异常补上结构化事实（就地修改，不新建异常、不改消息）。
 def _mark_budget_exceeded(exc: Exception, budget: float) -> None:
     exc.error_code = PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED

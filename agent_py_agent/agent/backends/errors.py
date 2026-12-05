@@ -56,7 +56,7 @@ class ProviderConnectionError(ProviderConfigurationError):
 
     error_code = "PROVIDER_CONNECTION_FAILED"
 
-    def __init__(self, message: str, *, details: object | None = None) -> None:
+    def __init__(self, message: str = "", *, details: object | None = None) -> None:
         ProviderConfigurationError.__init__(self, message)
         self.details = details
 
