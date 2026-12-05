@@ -378,12 +378,18 @@ class TuiAgentNavigationState:
                 if err_msg:
                     diagnostic_parts.append(err_msg[:240])
                 diagnostic_parts.append(outcome_label)
-                if req_id:
-                    diagnostic_parts.append(f"请求 {req_id[:128]}")
+                # 保留服务给出的结构化原因（原因码、异常类型、副作用状态），只做有界预览。
+                structured = json.dumps({'code': err_code, 'details': err.get('details', []),
+                    'effect_outcome': result.get('effect_outcome', 'unknown')}, ensure_ascii=False, sort_keys=True)
+                if len(structured) > 8192:
+                    structured = structured[:8192] + '…（诊断预览已截断，请保留原错误码核查服务回执）'
+                diagnostic_parts.append(structured)
                 diagnostic = " · ".join(diagnostic_parts)
+                # 去重签名不含每次刷新都会变化的请求编号，同一故障在实时刷新中只提示一次。
                 if history.get('read_error_signature') != diagnostic:
+                    request_part = f" · 请求 {req_id[:128]}" if req_id else ""
                     runtime.write_console(
-                        f"历史读取失败（只读，{diagnostic}）；核查后可 /history 重试；"
+                        f"历史读取失败（只读，{diagnostic}{request_part}）；核查后可 /history 重试；"
                         "游标过期请按 Ctrl+G 返回主会话再进入。"
                     )
                 history.update(read_error_code=err_code, read_error_signature=diagnostic)

@@ -186,7 +186,8 @@ def test_live_refresh_with_unread_history_reads_current_page(case, count):
     assert reply.message_id in nav._business_messages['background-a']
     assert texts(runtime).count('assistant：实时回复-未读旧页') == 1
     assert nav._business_history['background-a']['next_cursor'] == cursor
-    assert '/history' in runtime.notice() and 'partial' in runtime.notice()
+    # W4B 将覆盖状态本地化为中文标签：partial -> 部分。
+    assert '/history' in runtime.notice() and '会话覆盖：部分' in runtime.notice()
     refresh(case)
     assert texts(runtime).count('assistant：实时回复-未读旧页') == 1
 
@@ -232,7 +233,7 @@ def test_partial_history_continuation_only_advances_on_explicit_history(case):
     refresh(case)
     assert reply.message_id in case.nav._business_messages['background-a']
     assert case.nav._business_history['background-a']['next_cursor'] == cursor
-    assert 'partial' in runtime.notice() and '/history' in runtime.notice()
+    assert '会话覆盖：部分' in runtime.notice() and '/history' in runtime.notice()
     assert case.nav.load_more_business_messages()
     case.threads.join()
     assert case.transport.requests[-1]['params']['cursor'] == cursor
@@ -355,7 +356,8 @@ def test_single_read_failure_retains_cursor_retries_and_has_zero_fd_delta(case, 
     assert not case.nav._business_loading
     assert descriptor_count() - before_fds == 0
     assert case.nav._business_history.get('background-a', {}).get('next_cursor') == cursor
-    assert 'unknown' in runtime.notice(), '单次运输失败不能冒充完整空页'
+    # W4B 将 coverage=unknown 本地化为“未能完整核验”。
+    assert '未能完整核验' in runtime.notice(), '单次运输失败不能冒充完整空页'
     reply = append(case, '单次读取失败后的新回复')
     refresh(case)
     assert descriptor_count() - before_fds == 0

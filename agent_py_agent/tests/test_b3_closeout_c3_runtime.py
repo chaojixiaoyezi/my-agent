@@ -408,6 +408,7 @@ def test_uncertain_operation_verification_keeps_turn_done_and_surfaces_calm_noti
         _public_result,
         _ResultAccessContext,
     )
+    from agent_py_agent.cli.chat_parts import rendering
     from agent_py_agent.cli.chat_parts.tui_worker_paths import _calm_turn_notices
 
     gateway = startup_gateway
@@ -541,6 +542,8 @@ def test_uncertain_operation_verification_keeps_turn_done_and_surfaces_calm_noti
     assert any(b.kind == "system_message" and expected_core in b.text for b in snap.stable_blocks)
 
     # 5. Plain CLI prints calm [提示] without failure phrasing
+    # 同进程先前测试创建的 TUI 应用可能遗留全局输出 sink；此步只断言 plain CLI 的真实 stdout。
+    monkeypatch.setattr(rendering, "_TUI_OUTPUT_SINK", None)
     job = SimpleNamespace(user="请执行", request_id="plain-uncertain", inject=[], prompt_files=[], show_prompt=False)
     plain_ctx = PlainJobContext(
         job,

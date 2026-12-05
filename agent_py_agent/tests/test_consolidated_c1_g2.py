@@ -1538,7 +1538,8 @@ def test_transient_publication_io_refuses_next_overwrite_then_retries_exact_snap
         before = canonical.read_bytes()
         result = WorkflowsTool(tmp_path).execute({'action': 'save', 'workflow_id': 'flow',
             'definition': _definition('C', script_id='demo').to_dict(), 'expected_revision': 2})
-        assert result.ok is False and result.error_code == 'TOOL_EXECUTION_FAILED'
+        # W4A: 普通运行时异常统一为 TOOL_RUNTIME_ERROR（提示先核对资源状态、勿盲目重复调用）。
+        assert result.ok is False and result.error_code == 'TOOL_RUNTIME_ERROR'
         assert canonical.read_bytes() == before
         assert WorkflowStore(tmp_path).get_workflow('flow').body_markdown == 'B'
         assert history.pending_publication(tmp_path, 'workflow', 'flow') == proof

@@ -166,7 +166,8 @@ def test_unknown_effect_still_halts_the_loop():
             effect_outcome="unknown",
             reported_error_code="PROCESS_SESSION_CLEANUP_UNCONFIRMED",
             error_code=UNKNOWN,
-            handler_executed=False,
+            # W3: 只有处理器确实执行过的 unknown 才触发收口（未进入处理器的回放属于 not_started）。
+            handler_executed=True,
         ),
     )
     _mark_unknown_outcome_halt(None, record)

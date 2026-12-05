@@ -204,10 +204,14 @@ def test_creation_storage_error_is_not_invalid_arguments(monkeypatch):
         raise OSError("storage unavailable")
     monkeypatch.setattr(orchestration, "_prepare_create_subagents", fail)
     result = orchestration.execute_create_subagents_service(SimpleNamespace(), {"goal": "valid"})
-    assert result.error_code == "TOOL_EXECUTION_FAILED"
+    # W4A: 预检存储 OSError 归为不可盲目重放的 TOOL_PERSISTENCE_FAILED，仍不是参数错误且未开始执行；
+    # reason 带异常类型前缀，并附结构化 error_details。
+    assert result.error_code == "TOOL_PERSISTENCE_FAILED"
     assert result.effect_outcome == "not_started"
-    assert result.result_envelope == {"error_type": "OSError", "reason": "storage unavailable",
-                                      "failure_stage": "preflight", "partial_creation_possible": False}
+    assert result.result_envelope == {"error_type": "OSError", "reason": "OSError: storage unavailable",
+                                      "failure_stage": "preflight", "partial_creation_possible": False,
+                                      "error_details": {"exception_type": "OSError", "stage": "preflight",
+                                                        "summary": "OSError: storage unavailable"}}
 
 
 def test_parent_wait_load_failure_is_unavailable():

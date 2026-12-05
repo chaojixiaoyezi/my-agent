@@ -85,8 +85,10 @@ def test_failed_watermark_ack_is_repairable(tmp_path, monkeypatch):
     except OSError:
         pass
     recovered = store.load_run(run.workflow_run_id).steps[0]
+    # W4A CP-5: 待修复水位附有界脱敏的错误摘要与异常类型。
     assert recovered.escalation_result["watermark_publication"] == {
         "state": "repair", "value": {"cursor": 4},
+        "error": "OSError: simulated lost watermark ACK", "error_type": "OSError",
     }
     monkeypatch.setattr(step_watermarks, "save_workflow_step_watermark", publish)
     step_watermarks.commit_verified_watermark(engine=engine, run=run, step=recovered, spec={})

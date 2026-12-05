@@ -273,7 +273,9 @@ def test_archive_record_keeps_execution_facts() -> None:
     assert archive["failure_stage"] == "execution"
     assert archive["handler_executed"] is True
     assert archive["duration_ms"] == 17
-    assert "tool_result_envelope" not in archive
+    # W2: 归档信封只透传与顶层一致的失败控制字段，不携带输出正文或其它私有内容。
+    assert archive["tool_result_envelope"] == {key: archive[key] for key in (
+        "effect_outcome", "failure_stage", "recovery_hint", "recommended_action", "retryable")}
 
 
 def test_archive_record_keeps_typed_applied_approval() -> None:

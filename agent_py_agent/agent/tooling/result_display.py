@@ -43,6 +43,15 @@ def _text(value):
     return ' '.join(str(value or '').split())[:160]
 
 
+def _failure_reason(code, detail):
+    """有界展示失败原因；超长时只截断说明正文，末尾稳定错误码必须完整保留供排障引用。"""
+    text = ' '.join(error_summary_for_display(code, fallback_detail=detail).split())
+    suffix = '（' + code.strip().upper() + '）'
+    if len(text) <= 160 or len(suffix) >= 80 or not text.endswith(suffix):
+        return text[:160]
+    return text[:159 - len(suffix)] + '…' + suffix
+
+
 def workflow_result_display(action, data, *, ok, error_code=''):
     """展示真实名称、范围和状态，不将整份 JSON 或内部调用引用当作预览。"""
     run = data.get('run') if isinstance(data.get('run'), dict) else data
@@ -50,7 +59,7 @@ def workflow_result_display(action, data, *, ok, error_code=''):
     lines = ['工作流 · ' + _text(action) + ('：已暂停／待恢复' if paused else '：调用成功' if ok else '：失败')]
     if not ok:
         code = str(data.get('error_code') or error_code or 'TOOL_RUNTIME_ERROR').strip()
-        lines.append('原因：' + _text(error_summary_for_display(code, fallback_detail=_text(data.get('error')))))
+        lines.append('原因：' + _failure_reason(code, _text(data.get('error'))))
     rows = data.get('items', data.get('workflows'))
     if isinstance(rows, list):
         lines.append(f'本页 {len(rows)} 个工作流' + ('；还有下一页' if data.get('next_cursor') else ''))
@@ -87,7 +96,7 @@ def artifact_read_display(payload):
         code = str(payload.get('error_code') or 'TOOL_RUNTIME_ERROR').strip()
         return {
             'kind': 'summary',
-            'summary': '归档读取失败：' + _text(error_summary_for_display(code, fallback_detail=_text(payload.get('error') or payload.get('message')))),
+            'summary': '归档读取失败：' + _failure_reason(code, _text(payload.get('error') or payload.get('message'))),
             **{key: payload[key] for key in ('index_state', 'retry_after_ms') if key in payload},
         }
     lines = [f"已读取归档：{payload.get('content_chars', 0)} 字符"]

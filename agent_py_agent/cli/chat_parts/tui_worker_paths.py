@@ -99,6 +99,9 @@ def _worker_gateway_path(
         raise TimeoutError(
             f"gateway 请求等待超时: request_id={request_id} terminal={terminal_path}"
         )
+    if not response.get("request_id"):
+        # 失败诊断只回显公开 request_id；终态载荷常只有记录内部 id，这里补入本客户端提交并核验过的原请求编号。
+        response = {**response, "request_id": request_id}
     return _gateway_outcome(ctx, response)
 
 
@@ -234,14 +237,15 @@ def _format_gateway_client_failure(response: dict[str, Any]) -> str:
     from ...agent.gateway_parts.request_errors import gateway_client_error_message
 
     error_code = str(response.get("error_code") or "").strip()
-    raw_user_error = str(response.get("user_error") or "").strip()
-    fallback_generic = gateway_client_error_message(None)
-    if raw_user_error and raw_user_error.lower() != "unknown":
-        error = str(redact_sensitive_value(raw_user_error) or "").strip()
-    else:
-        error = ""
-    if not error or error.lower() == "unknown":
+    raw_user_error = str(response.get("user_error") or "")
+    # 网关给出的用户原文只脱敏、逐字节展示（含首尾空格）；空白或 unknown 才回落到错误码文案。
+    error = ""
+    if raw_user_error.strip() and raw_user_error.strip().lower() != "unknown":
+        error = str(redact_sensitive_value(raw_user_error) or "")
+    gateway_text = bool(error.strip())
+    if not gateway_text:
         error = gateway_client_error_message(error_code or None)
+    generic_text = not gateway_text and error == gateway_client_error_message(None)
 
     http_status = response.get("http_status")
     if type(http_status) is int and 100 <= http_status <= 599 and f"HTTP {http_status}" not in error:
@@ -264,11 +268,10 @@ def _format_gateway_client_failure(response: dict[str, Any]) -> str:
             error = f"{error} 可执行：{cmd}"
 
     already_has_diag = ("错误码 " in error or "请求 " in error or "请求编号：" in error)
+    # 具体错误码文案与网关原文保持原样；只有通用文案、瞬态/内部错误原文、可重试或带 HTTP 状态时才补公开诊断。
     needs_diag = (
-        not raw_user_error
-        or raw_user_error.lower() == "unknown"
-        or error == fallback_generic
-        or error_code.upper() in _DIAGNOSTIC_ERROR_CODES
+        generic_text
+        or (gateway_text and error_code.upper() in _DIAGNOSTIC_ERROR_CODES)
         or response.get("retryable") is True
         or (type(http_status) is int and 100 <= http_status <= 599)
     )
@@ -327,7 +330,8 @@ def _public_failure_diagnostics(response: dict[str, Any]) -> str:
     error_code = response.get("error_code")
     if isinstance(error_code, str) and error_code.isprintable() and error_code.strip():
         parts.append(f"错误码 {error_code.strip()[:120]}")
-    request_id = response.get("request_id") or response.get("id")
+    # 只展示公开的 request_id；记录内部 id 不作为请求编号回显。
+    request_id = response.get("request_id")
     if isinstance(request_id, str) and request_id.isprintable() and request_id.strip():
         parts.append(f"请求 {request_id.strip()[:120]}")
     duration = response.get("duration_seconds")

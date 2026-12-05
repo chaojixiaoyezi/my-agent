@@ -1075,19 +1075,10 @@ class WorkflowsTool(BaseTool):
             from ..contracts.error_taxonomy import error_contract
 
             # 只认宿主类型的结构化码和未执行证明；未知/已提交结果仍沿原保守控制，不解析正文猜状态。
-            status_code = getattr(exc, 'status', 0)
-            if exc.outcome == 'not_started' and error_contract(exc.code).code == exc.code:
-                code = exc.code
-            elif status_code == 403:
-                code = 'TOOL_PERMISSION_DENIED'
-            elif status_code == 404:
-                code = 'RESOURCE_NOT_FOUND'
-            elif status_code == 409:
-                code = 'REVISION_CONFLICT'
-            elif status_code in (400, 422):
-                code = 'TOOL_INVALID_ARGUMENTS'
-            else:
-                code = 'TOOL_RUNTIME_ERROR'
+            # HTTP 状态与执行结局相互独立（400 是构造默认值）：不能据状态码猜“参数错误/CAS 未写入”，
+            # 否则 unknown/committed 结果会带上“修参后重试”的提示而诱发重复副作用。
+            code = (exc.code if exc.outcome == 'not_started' and error_contract(exc.code).code == exc.code
+                    else 'TOOL_PERMISSION_DENIED' if exc.status == 403 else 'TOOL_EXECUTION_FAILED')
             outcome = _outcome('workflows', {'error_code': exc.code, 'error': exc.message,
                             'host_error': exc.to_payload()}, False,
                             code,

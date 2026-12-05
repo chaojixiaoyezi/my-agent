@@ -362,11 +362,14 @@ class Replayer:
                 if child_phase:
                     assert terminal["capability_closeout"]["acknowledged"] is True, terminal
         elif step.get("wait") == "provider_request":
-            wait_until(lambda: sum(not row["is_probe"] for row in self.provider.records) > before_calls,
+            # 默认观察本请求的首个模型 POST；provider_call=n 观察第 n 个（例如工具执行后的再次采样）。
+            calls = int(step.get("provider_call", 1))
+            wait_until(lambda: sum(not row["is_probe"] for row in self.provider.records) >= before_calls + calls,
                        self.bounds["condition_seconds"], self.bounds["poll_seconds"])
             with self.provider.condition:
-                record = [row for row in self.provider.records if not row["is_probe"]][before_calls]
+                record = [row for row in self.provider.records if not row["is_probe"]][before_calls + calls - 1]
                 self.requests[request_id]["provider_turn"] = record["turn"]
+                self.requests[request_id]["provider_calls"] = calls
             self.observe_start(request_id)
 
     # LLM: The start observation records a claimed execution only after its execution id is durable.
@@ -715,7 +718,8 @@ class Replayer:
         edge = self.recorder.event("process", "exit_proof", **self.fence(row), confirmed=True, proof_kind="subprocess_wait")
         self.last_stopped = {**self.fence(row), "edge": edge}
         self.gateway.start()
-        if boundary == "after_provider_post":
+        # 未启动任何变更型工具的模型等待由恢复安全重排（requeue）；否则原围栏保持 uncertain，不重放。
+        if boundary == "after_provider_post" and not step.get("requeue"):
             terminal = self.wait_terminal_payload(request_id)
             assert self.fence(terminal) == self.fence(row)
             assert terminal["terminal_response"]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
@@ -724,7 +728,7 @@ class Replayer:
                                       for base in (paths.processing, paths.inbox)),
                        self.bounds["condition_seconds"], self.bounds["poll_seconds"])
             assert sum(not record["is_probe"] for record in self.provider.records) == (
-                self.requests[request_id]["provider_count_before"] + 1
+                self.requests[request_id]["provider_count_before"] + self.requests[request_id]["provider_calls"]
             )
             return
 
@@ -740,12 +744,16 @@ class Replayer:
             return
 
         # 旧进程必须已经退出。真正的替代业务调用可能在一个只做历史准备的运输代次之后出现。
+        # 模型 POST 之后重排时，原请求已发出的调用不计为替代调用。
+        prior = self.requests[request_id]["provider_count_before"] + (
+            self.requests[request_id]["provider_calls"] if boundary == "after_provider_post" else 0)
+
         def replacement_claim():
             terminal = self.payload(request_id, terminal=True)
             assert terminal is None, terminal
             with self.provider.condition:
                 calls = [record for record in self.provider.records if not record["is_probe"]]
-                before = self.requests[request_id]["provider_count_before"]
+                before = prior
                 if len(calls) == before:
                     return None
                 assert len(calls) == before + 1
@@ -780,7 +788,7 @@ class Replayer:
                         "status", "execution_attempt_id", "lease_epoch", "conversation_claim", "active_turn_recovery",
                         "not_before_at", "request_stage_timing", "model_wait_closeout",
                     ) if key in current}
-            before = self.requests[request_id]["provider_count_before"]
+            before = prior
             with self.provider.condition:
                 calls = [record for record in self.provider.records if not record["is_probe"]]
                 observed = [{key: row.get(key) for key in ("turn", "gate_name", "waiting", "body_hash")}

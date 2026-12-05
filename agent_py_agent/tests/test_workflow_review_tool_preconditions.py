@@ -279,7 +279,8 @@ def test_workflow_plain_exception_text_cannot_impersonate_host_refusal(tmp_path,
 
     monkeypatch.setattr(tool, '_dispatch', fail)
     result = tool.execute({'action': 'list'})
-    assert result.error_code == 'TOOL_EXECUTION_FAILED'
+    # W4A: 普通 OSError 走通用运行时错误码；正文里的结构化码仍不能冒充宿主拒绝。
+    assert result.error_code == 'TOOL_RUNTIME_ERROR'
     assert result.reported_error_code != 'WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED'
     assert result.effect_outcome != 'not_started'
 

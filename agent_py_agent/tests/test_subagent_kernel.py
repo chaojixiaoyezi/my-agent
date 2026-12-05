@@ -350,7 +350,8 @@ def test_runtime_tool_progress_reports_status_save_error(tmp_path) -> None:
     )
 
     assert progress["status_save_error"]["context"] == "subagent_tool_progress.subagents.save"
-    assert progress["status_save_error"]["message"] == "state locked"
+    # W4A: 错误摘要统一带异常类型前缀（有界、脱敏）。
+    assert progress["status_save_error"]["message"] == "OSError: state locked"
 
 
 def test_tree_snapshot_carries_capreq_guidance_when_open(tmp_path):

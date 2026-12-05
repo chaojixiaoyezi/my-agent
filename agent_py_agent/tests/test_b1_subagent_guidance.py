@@ -344,7 +344,10 @@ def test_format_only_violation_text_is_unchanged() -> None:
     guidance = request.params.tool_context[-1].split("\n", 2)[2]
     assert guidance.startswith("上一轮没有形成可执行工具调用（工具协议格式无效")
     assert "不在本轮" not in guidance
+    # W3: 纯格式类协议违规（含 native）降级为可续跑 unfinished，收口文案随之统一；上方引导文案不变。
     assert decision.response.text == (
-        "本轮工具协议连续不符合运行约定，系统没有执行任何正文或伪工具块。"
-        "请重新发起请求，或改用当前模型真实支持的工具协议。"
+        "本轮工具协议连续不符合运行约定(未闭合或格式异常)，系统没有执行任何正文或伪工具块。"
+        "请改用结构化工具调用(tool_use)重新发起请求。"
     )
+    assert decision.response.runtime_status == "unfinished"
+    assert decision.response.runtime_reason == "PROTOCOL_VIOLATION"

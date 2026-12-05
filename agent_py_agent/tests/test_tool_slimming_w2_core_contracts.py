@@ -169,7 +169,8 @@ def test_partial_patch_single_io_error_preserves_evidence(
         result = registry.execute_tool(call, write_boundary=None, runtime_snapshot=snapshot).result
         assert result.ok is False
         assert result.error_code == "TOOL_PARTIAL_COMMIT"
-        assert result.metadata.get("reported_error_code") == "TOOL_EXECUTION_FAILED"
+        # W4A: 底层 I/O 原因按统一分类上报为 TOOL_RUNTIME_ERROR；控制码与副作用状态不变。
+        assert result.metadata.get("reported_error_code") == "TOOL_RUNTIME_ERROR"
         assert result.effect_outcome == "failed"
         assert result.retryable is False
         assert first.read_text(encoding="utf-8") == "value = 2\n"
@@ -203,7 +204,7 @@ def test_partial_patch_single_io_error_preserves_evidence(
         assert replayed.operation is not None and replayed.operation.replayed is True
         assert replayed.metadata.get("replayed_terminal_mutation") is True
         assert replayed.error_code == "TOOL_PARTIAL_COMMIT"
-        assert replayed.metadata.get("reported_error_code") == "TOOL_EXECUTION_FAILED"
+        assert replayed.metadata.get("reported_error_code") == "TOOL_RUNTIME_ERROR"
         assert replayed.effect_outcome == "failed"
         assert replayed.retryable is False
         replayed_envelope = replayed.metadata["handler_details"]
@@ -238,7 +239,8 @@ def test_partial_patch_single_io_error_preserves_evidence(
         direct_unknown = fs_patch_module.ApplyPatchTool(workspace).execute({"patch": unknown_patch})
         assert direct_unknown.ok is False
         assert direct_unknown.error_code == "TOOL_PARTIAL_COMMIT"
-        assert direct_unknown.reported_error_code == "TOOL_EXECUTION_FAILED"
+        # W4A: 写后 I/O 失败（副作用未证实）上报为 TOOL_PERSISTENCE_FAILED；控制码仍为部分提交/结果未知。
+        assert direct_unknown.reported_error_code == "TOOL_PERSISTENCE_FAILED"
         assert direct_unknown.effect_outcome == "unknown"
         assert direct_unknown.result_envelope["failed_path_effect"] == "unknown"
 
@@ -259,7 +261,7 @@ def test_partial_patch_single_io_error_preserves_evidence(
         ).result
         assert res_unknown.ok is False
         assert res_unknown.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
-        assert res_unknown.metadata.get("reported_error_code") == "TOOL_EXECUTION_FAILED"
+        assert res_unknown.metadata.get("reported_error_code") == "TOOL_PERSISTENCE_FAILED"
         assert res_unknown.effect_outcome == "unknown"
         assert res_unknown.retryable is False
         unknown_envelope = res_unknown.metadata["handler_details"]
@@ -341,7 +343,8 @@ def test_pre_effect_refusals_do_not_stall(
                 {"path": "module.py", "old_string": "False", "new_string": "True"},
                 "edit-read-io",
             )
-        assert res_read_err.error_code == "TOOL_EXECUTION_FAILED"
+        # W4A: 未开始执行的 OSError 统一为 TOOL_RUNTIME_ERROR（勿盲目重复），仍为 not_started。
+        assert res_read_err.error_code == "TOOL_RUNTIME_ERROR"
         assert res_read_err.effect_outcome == "not_started"
         assert op_read_err is not None and op_read_err.status == TOOL_OPERATION_FAILED
 

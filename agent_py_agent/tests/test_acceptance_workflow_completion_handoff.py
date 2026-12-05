@@ -100,7 +100,8 @@ def test_public_tool_retains_committed_run_on_completion_clock_failure(tmp_path,
     assert data['effect_outcome'] == 'unknown'
     assert data['error_code'] == 'WORKFLOW_COMPLETION_CLOCK_FAILED'
     assert data['error_type'] == error_type.__name__
-    assert data['error'] == '完成计时暂不可写'
+    # W4A: 回执错误摘要统一带异常类型前缀（有界、脱敏）。
+    assert data['error'] == f'{error_type.__name__}: 完成计时暂不可写'
     assert data['next_action'] == 'retry_same_key_completion_clock_only'
     # 宿主层沿既有枚举；领域精确阶段仍在 receipt.phase，不扩公共DTO枚举。
     assert first.failure_stage == 'effect_reconciliation'

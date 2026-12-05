@@ -291,7 +291,8 @@ def test_live_archive_records_assistant_archive_errors(tmp_path: Path, monkeypat
 
     errors = params.live_archive_state["live_archive_errors"]
     assert errors[0]["context"] == "live_archive.assistant_tool_round"
-    assert errors[0]["message"] == "raw archive locked"
+    # W4A: 错误摘要统一带异常类型前缀（有界、脱敏）。
+    assert errors[0]["message"] == "OSError: raw archive locked"
 
 
 def test_runtime_fact_progress_records_write_errors(tmp_path: Path, monkeypatch) -> None:
@@ -316,7 +317,7 @@ def test_runtime_fact_progress_records_write_errors(tmp_path: Path, monkeypatch)
 
     errors = params.live_archive_state["live_archive_errors"]
     assert errors[0]["context"] == "live_archive.runtime_fact.progress"
-    assert errors[0]["message"] == "runtime fact locked"
+    assert errors[0]["message"] == "OSError: runtime fact locked"
 
 
 def test_archive_run_turn_skips_tool_records_already_written_live():

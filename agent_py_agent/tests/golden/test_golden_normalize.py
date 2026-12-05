@@ -465,6 +465,22 @@ def test_business_duration_text_is_not_normalized_as_tool_elapsed():
     assert normalize(provider_message_trace(header + "set duration_ms=15;", "tool")) != normalize(provider_message_trace(header + "set duration_ms=30;", "tool"))
 
 
+# LLM: An externalized summary ends with the host execution-facts trailer; only that exact final tool line is timed.
+# 函数用途: Normalize the trailer's elapsed interval with direction kept, idempotently, and nowhere else.
+def test_execution_facts_trailer_elapsed_is_normalized_only_as_final_tool_line():
+    summary = "[tool=create_subagents; status=ok]\norchestration_summary:\n[tool-execution; handler_executed=true; {}duration_ms={}]"
+    for stage in ("", "failure_stage=execution; "):
+        positive = normalize(provider_message_trace(summary.format(stage, 395), "tool"))
+        assert positive == normalize(provider_message_trace(summary.format(stage, 378), "tool"))
+        assert positive != normalize(provider_message_trace(summary.format(stage, 0), "tool"))
+        assert positive != normalize(provider_message_trace(summary.format(stage, -3), "tool"))
+        assert normalize(positive) == positive
+    trailer = "[tool-execution; handler_executed=true; duration_ms={}]"
+    for content, role in ((trailer + "\nafter", "tool"), ("before\n" + trailer, "user"), (trailer, "tool"),
+                          ("before\n" + trailer + "; set", "tool")):
+        assert normalize(provider_message_trace(content.format(15), role)) != normalize(provider_message_trace(content.format(30), role))
+
+
 # LLM: Parsing and fixture exceptions return unchanged to the caller, never becoming an expected SLO target failure.
 # 函数用途: Reject broken JSON, invalid HTTP protocol and callback assertions in the open-loop driver.
 @pytest.mark.parametrize("error_kind", [ValueError, AssertionError])

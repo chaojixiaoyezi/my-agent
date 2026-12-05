@@ -1948,7 +1948,10 @@ def test_acceptance_retry_and_cancel_correction(tmp_path):
     rows = _events(writer)
     reset_index = next(index for index, row in enumerate(rows) if row["kind"] == "assistant_text_reset")
     assert rows[reset_index]["reason"] == "retry"
-    assert rows[reset_index + 1]["seq"] == 0
+    # a59b4a93a: 非 rich 客户端也在 reset 后收到白名单结构化重试进度；其后首个正文增量从 0 重新编号。
+    after_reset = rows[reset_index + 1:]
+    assert after_reset[0]["kind"] == "runtime_progress" and after_reset[0]["retry"]["attempt"] == 1
+    assert next(row for row in after_reset if row["kind"] == "assistant_text_delta")["seq"] == 0
     writer.close()
     assert _events(writer)[-1]["reason"] == "cancel"
     snapshot = writer.chunk_path.read_bytes()

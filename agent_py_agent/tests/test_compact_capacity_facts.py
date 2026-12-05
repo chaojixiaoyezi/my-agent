@@ -212,10 +212,12 @@ def test_tui_failure_line_shows_candidate_ceiling_and_summary_share() -> None:
         "candidates_tried": 2,
     }))
     rendered = _rendered(store)
+    # W4B: 失败行先给出可读原因并附原错误码，容量事实不变；加长后的行在 160 列处折行，固定开销按去折行文本核对。
     assert (
-        "COMPACT_CANDIDATE_TOO_LARGE · 候选 52,100 / 上限 49,152 tokens（摘要约 9,800） · 固定开销约 12,000"
+        "压缩后候选仍超出输入上限（COMPACT_CANDIDATE_TOO_LARGE） · 候选 52,100 / 上限 49,152 tokens（摘要约 9,800）"
         in rendered
     )
+    assert "固定开销约 12,000" in "".join(line.strip() for line in rendered.splitlines())
 
 
 def test_tui_failure_line_without_capacity_keeps_the_old_text() -> None:

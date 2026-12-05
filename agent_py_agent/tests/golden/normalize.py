@@ -178,12 +178,20 @@ def normalize(trace):
             value = value.replace(digest, canonical_digest).replace(digest[:12], canonical_digest[:12])
         # Only an actual tool-message header authorizes elapsed-time normalization, never arbitrary business text.
         if tool_header:
+            def elapsed(line):
+                return re.sub(r"(?<=duration_ms=)(-?\d+(?:\.\d+)?)(?=[;\]])",
+                    lambda match: "[timestamp#1..timestamp#2]" if float(match.group()) > 0 else
+                    "[timestamp#2..timestamp#1]" if float(match.group()) < 0 else "[timestamp#1..timestamp#1]", line)
+
             header, separator, payload = value.partition("\n")
             if re.fullmatch(r"\[tool-result; tool=[^;\]\n]+; status=[^;\]\n]+; handler_executed=(?:true|false); [^\]\n]*\]", header):
-                header = re.sub(r"(?<=duration_ms=)(-?\d+(?:\.\d+)?)(?=[;\]])",
-                    lambda match: "[timestamp#1..timestamp#2]" if float(match.group()) > 0 else
-                    "[timestamp#2..timestamp#1]" if float(match.group()) < 0 else "[timestamp#1..timestamp#1]", header)
+                header = elapsed(header)
             value = header + separator + payload
+            # The host's execution-facts trailer is the last line of an externalized tool summary; only that exact line is timed.
+            body, newline, trailer = value.rpartition("\n")
+            if newline and re.fullmatch(r"\[tool-execution; handler_executed=(?:true|false); (?:failure_stage=[^;\]\n]+; )?"
+                                        r"duration_ms=-?\d+(?:\.\d+)?\]", trailer):
+                value = body + newline + elapsed(trailer)
         if capability_probe:
             value = probe_text(value)
         # Rendered workspace / # Current Time clock snapshots are independent metadata substreams, not lifecycle clocks.

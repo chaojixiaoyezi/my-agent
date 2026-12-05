@@ -120,8 +120,11 @@ def test_drain_exception_logs_and_persists_unknown(tmp_path, monkeypatch, caplog
     saved = engine.store.load_run(run_record.workflow_run_id)
     assert saved.status == "failed" and saved.effect_outcome == "unknown"
     assert saved.steps[1].escalation_result["effect_state"] == "unknown"
+    # W4A CP-5: 排空诊断附有界脱敏的错误摘要与恢复入口提示。
     assert saved.steps[1].escalation_result["drain_diagnostic"] == {
         "code": "WORKFLOW_EXECUTION_FAILED", "phase": "drain", "error_type": "OSError",
+        "error": "OSError: simulated drain receipt error",
+        "next_action": "请先通过 inspect_run 查看该步骤断点与外部副作用状态，再决定是否按恢复入口继续。",
     }
     logged = [entry for entry in caplog.records if getattr(entry, "phase", None) == "drain"]
     assert len(logged) == 1

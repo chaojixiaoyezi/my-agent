@@ -37,7 +37,7 @@ from agent_py_agent.agent.gateway_parts.http_handlers import (
 )
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from agent_py_agent.cli.chat_parts import plain_handlers, slash_commands, tui
+from agent_py_agent.cli.chat_parts import plain_handlers, rendering, slash_commands, tui
 from agent_py_agent.cli.chat_parts.plain_state import ChatJob
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_background_agents import _format_bg_lifecycle_failure
@@ -60,6 +60,7 @@ from agent_py_agent.cli.chat_parts.tui_worker_local import _worker_local_path
 from agent_py_agent.cli.chat_parts.tui_worker_paths import (
     _format_gateway_client_failure,
     _gateway_outcome,
+    _worker_gateway_path,
 )
 
 
@@ -369,6 +370,8 @@ def test_feishu_ws_panel_and_delivery_service_log_exceptions_and_guide_users(
 def test_plain_handlers_print_failures_for_all_failed_gateway_turns_and_calm_notices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # 同进程先前测试创建的 TUI 应用可能遗留全局输出 sink；本用例只断言 plain CLI 的真实 stdout。
+    monkeypatch.setattr(rendering, "_TUI_OUTPUT_SINK", None)
     monkeypatch.setattr(plain_handlers, "check_gateway_alive", lambda _paths: True)
     monkeypatch.setattr(
         plain_handlers,
@@ -432,8 +435,9 @@ def test_tui_worker_paths_b5_diagnostics_and_e1_calm_max_tokens() -> None:
         cfg=SimpleNamespace(state_lock=threading.Lock(), last_token_estimate_ref=[0]),
     )
     # B5: even when user_error is populated on generic/transient errors, diagnostics attach
+    # (only the public request_id is echoed; the record-internal "id" is never shown as a request number).
     response = {
-        "id": "req-b5",
+        "request_id": "req-b5",
         "ok": False,
         "status": "failed",
         "error_code": "GATEWAY_WORKER_UNHANDLED_ERROR",
@@ -470,6 +474,36 @@ def test_tui_worker_paths_b5_diagnostics_and_e1_calm_max_tokens() -> None:
     assert snap.status.completion["status"] == "completed"
     assert any(b.role == "system" and "长度限制" in b.text for b in snap.stable_blocks)
     assert not any(b.role == "error" for b in snap.stable_blocks)
+
+
+def test_tui_gateway_failure_echoes_the_submitted_request_id_never_the_record_id(tmp_path: Path) -> None:
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    ctx = SimpleNamespace(
+        job=SimpleNamespace(gateway_request_id="gwreq-submitted", show_prompt=False),
+        cfg=SimpleNamespace(
+            stop_event=threading.Event(),
+            agent=SimpleNamespace(),
+            paths=gateway_paths_from_root(tmp_path),
+            args=SimpleNamespace(gateway_timeout=1),
+            running_request_id_ref=[""],
+            tui_runtime=TuiRuntime("w4b-gateway-path"),
+            state_lock=threading.Lock(),
+            last_token_estimate_ref=[0],
+        ),
+        turn_adapter=SimpleNamespace(
+            configure_gateway_permission_sink=lambda _sink: None,
+            clear_gateway_permission_sink=lambda: None,
+            on_gateway_event=lambda _event: None,
+        ),
+    )
+    # Real failed terminal payloads carry only the record "id"; B5 diagnostics echo the request id this client
+    # submitted and verified, never the record-internal id.
+    failed = {"id": "record-internal-id", "ok": False, "status": "failed", "error_code": "UNCLASSIFIED_FAILURE"}
+    _text, _recorded, summary = _worker_gateway_path(ctx, observer=lambda _request: failed)
+    assert summary.ok is False
+    assert summary.error == gateway_client_error_message(None) + "（错误码 UNCLASSIFIED_FAILURE · 请求 gwreq-submitted）"
+    assert "record-internal-id" not in summary.error
 
 
 def test_tui_runtime_normal_progress_and_timeout_request_id_preserved() -> None:

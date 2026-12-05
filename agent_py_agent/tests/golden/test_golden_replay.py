@@ -366,25 +366,63 @@ def test_replay_gateway_prepares_real_private_credential_before_start(tmp_path, 
         player.provider.close()
 
 
+def _model_posts(trace):
+    return [row for row in trace if row["source"] == "provider" and row["kind"] == "model_request" and not row["is_probe"]]
+
+
+# W3 D4: a crash during a model wait is retried only when the attempt has started no mutating tool;
+# once a write has run, the original fence must stay uncertain and nothing is replayed.
 @pytest.mark.sandbox_capability("ps", "background_launcher_identity")
-def test_restart_after_provider_post_stays_uncertain_without_replay(tmp_path, golden_parameters):
+def test_restart_after_provider_post_with_started_effect_stays_uncertain_without_replay(tmp_path, golden_parameters):
+    source = next(row for row in SCENARIOS if row["id"] == "restart_mid_processing_recovery")
+    ask, restart, complete = source["steps"]
+    command = "\"{{PYTHON}}\" -c \"from pathlib import Path;f=Path('{{OWNER_HOME}}/restart-effect').open('a');f.write('x');f.close()\""
+    scenario = {
+        **source,
+        "steps": [
+            {**ask, "wait": "provider_request", "provider_call": 2},
+            {**restart, "boundary": "after_provider_post"},
+            {**complete, "uncertain": True},
+        ],
+        "fake_model_script": [
+            {"tool_calls": [{"id": "fixture-effect", "type": "function", "function": {
+                "name": "run_command", "arguments": json.dumps({"command": command, "working_dir": "{{OWNER_HOME}}"})}}]},
+            {"wait_for_release": True},
+        ],
+    }
+    root = tmp_path / "effect-after-post"
+    trace = replay(root, scenario, golden_parameters)
+    assert_invariants(trace, {"im_send": 0}, scenario["forbidden_effects"])
+    [start] = [row for row in trace if row["source"] == "queue" and row["kind"] == "attempt_start"]
+    [terminal] = [row for row in trace if row["source"] == "queue" and row["kind"] == "attempt_terminal"]
+    assert terminal["execution_attempt_id"] == start["execution_attempt_id"]
+    assert terminal["lease_epoch"] == start["lease_epoch"]
+    assert len(_model_posts(trace)) == 2
+    assert (root / "gateway" / "home" / "owners" / "local" / "main" / "restart-effect").read_text() == "x"
+
+
+@pytest.mark.sandbox_capability("ps", "background_launcher_identity")
+def test_restart_after_provider_post_without_effects_requeues_once(tmp_path, golden_parameters):
     source = next(row for row in SCENARIOS if row["id"] == "restart_mid_processing_recovery")
     ask, restart, complete = source["steps"]
     scenario = {
         **source,
         "steps": [
             {**ask, "wait": "provider_request"},
-            {**restart, "boundary": "after_provider_post"},
-            {**complete, "uncertain": True},
+            {**restart, "boundary": "after_provider_post", "requeue": True},
+            complete,
         ],
-        "fake_model_script": [{"wait_for_release": True}],
+        "fake_model_script": [{"wait_for_release": True}, {"wait_for_release": "replacement-after-restart"}],
     }
-    trace = replay(tmp_path / "after-provider-post", scenario, golden_parameters)
-    assert_invariants(trace, {"im_send": 0}, scenario["forbidden_effects"])
-    [start] = [row for row in trace if row["source"] == "queue" and row["kind"] == "attempt_start"]
+    trace = replay(tmp_path / "requeue-after-post", scenario, golden_parameters)
+    assert_invariants(trace, scenario["expected_effects"], scenario["forbidden_effects"])
+    first, replacement = [row for row in trace if row["source"] == "queue" and row["kind"] == "attempt_start"]
     [terminal] = [row for row in trace if row["source"] == "queue" and row["kind"] == "attempt_terminal"]
-    assert terminal["execution_attempt_id"] == start["execution_attempt_id"]
-    assert terminal["lease_epoch"] == start["lease_epoch"]
+    assert replacement["execution_attempt_id"] != first["execution_attempt_id"]
+    assert replacement["lease_epoch"] > first["lease_epoch"]
+    assert (terminal["execution_attempt_id"], terminal["lease_epoch"], terminal["state"]) == (
+        replacement["execution_attempt_id"], replacement["lease_epoch"], "done")
+    assert len(_model_posts(trace)) == 2
 
 
 @pytest.mark.parametrize("wrong", ["attempt", "epoch", "request", "thread"])
