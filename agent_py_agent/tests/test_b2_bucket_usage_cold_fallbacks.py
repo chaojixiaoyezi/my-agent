@@ -49,6 +49,11 @@ def _swap_inode(path):
 def test_generation_change_between_passes_uses_the_original_locked_scan(tmp_path, monkeypatch):
     store, thread_id, path = _legacy_store(tmp_path)
     usage = store.model_usage
+    # Every pass hands its usage-source intent to the background drain, whose repair advances this same projection
+    # (128 rows a beat) between and inside the calls below; under load it completes the projection before a call and
+    # that call takes the hot path. Leave the intents to maintenance, as a full drain queue does, so only the passes
+    # under test move the projection.
+    monkeypatch.setattr(usage, "_refresh_usage_source", lambda *intent: None)
     real_prefix = ModelUsageStore._cold_append_prefix
     calls = {"count": 0}
 
