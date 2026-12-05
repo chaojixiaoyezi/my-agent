@@ -888,20 +888,17 @@ def _local_events_write_gate(request, policy_gate):
 
 # LLM: owner发现器是唯一路径来源；空闲预检不构造Store，实际维护只沿LocalStore原_local_write写门。
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
-# 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
+# 函数用途: 在同一预算内越过空闲库；遇到维护工作时先交付当前库的回执。
 def maintain_local_events_lane(
     request: StorageLaneRequest, *,
     workspace_exists: Callable[[Path, tuple[str, ...]], bool], directory_entry: DirectoryEntry,
 ) -> dict:
     from ..contracts.storage_lane_budget import (
-        STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
         lane_cycle_generation,
     )
-    from ..io.sqlite_scope import sqlite_connection_scope
-    from ..local_storage import LocalStore
 
     generation = lane_cycle_generation(request.cursor)
     cursor = {"cycle_generation": generation}
@@ -928,18 +925,37 @@ def maintain_local_events_lane(
     inherited = event_maintenance_deadline()
     if inherited is not None and inherited < budget.deadline:
         budget = replace(budget, deadline=inherited)
-    if budget.exhausted():
-        return {**receipt, "deferred_reason": "budget_exhausted"}
-    prior = dict(cursor)
-    db_path, complete = _local_events_database_page(
-        request, cursor, budget, receipt, workspace_exists=workspace_exists, directory_entry=directory_entry,
-    )
-    if complete:
-        generation = lane_cycle_generation(cursor, wrapped=True)
-        return {**receipt, "cursor": {"cycle_generation": generation}, "cycle_generation": generation,
-                "complete": not cursor.get("cycle_pending") and not receipt["errors"]}
-    if db_path is None:
-        return receipt
+    checked_idle = False
+    while not budget.exhausted(receipt["items"], receipt["bytes"]):
+        prior = dict(cursor)
+        db_path, complete = _local_events_database_page(
+            request, cursor, budget, receipt, workspace_exists=workspace_exists, directory_entry=directory_entry,
+        )
+        if complete:
+            generation = lane_cycle_generation(cursor, wrapped=True)
+            return {**receipt, "cursor": {"cycle_generation": generation}, "cycle_generation": generation,
+                    "complete": not cursor.get("cycle_pending") and not receipt["errors"]}
+        if db_path is None:
+            break
+        result = _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before)
+        if result is not None:
+            # 空闲库耗去本拍部分时间时，给后续库一拍完整预算。首库到期仍轮转，避免独占通道。
+            if checked_idle and result.get("deferred_reason") == "budget_exhausted":
+                return {**result, "cursor": prior}
+            return result
+        checked_idle = True
+    if budget.exhausted(receipt["items"], receipt["bytes"]):
+        receipt["deferred_reason"] = "budget_exhausted"
+    return receipt
+
+
+def _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before):
+    """处理一个已发现的库，确认空闲后允许继续枚举。"""
+    from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
+    from ..io.sqlite_scope import sqlite_connection_scope
+    from ..local_storage import LocalStore
+
+    cursor = receipt["cursor"]
     name = db_path.relative_to(request.home.owner_home_dir).as_posix()
     cycle_pending = bool(cursor.get("cycle_pending", False))
     cursor.update(after=name, phase="events", cycle_pending=cycle_pending)
@@ -964,7 +980,7 @@ def maintain_local_events_lane(
             segment_work = False
             if snapshot is not None:
                 segment_work = _local_events_extra_work(db_path, age_before)
-            vacuum = {"performed": False, "deferred_reason": "below_threshold"}
+            vacuum = {"performed": False}
             vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
             if vacuum_work and snapshot[2][0] == 0:
                 reason = _local_store_conversion_deferral(
@@ -995,16 +1011,22 @@ def maintain_local_events_lane(
                 )
                 receipt.update(deleted_items=deleted, bytes=scanned,
                                freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
-                cycle_pending = cycle_pending or event_work or vacuum_work or bool(
-                    deleted or mirrored or segments_pending or vacuum.get("performed"))
+                cycle_pending = cycle_pending or bool(
+                    deleted or mirrored or segments_pending or vacuum.get("performed") or receipt["errors"])
                 snapshot = after
             receipt["backlog"] = snapshot[0]
             pending = bool(snapshot[0] or snapshot[1] or snapshot[3] or _local_store_vacuum_due(snapshot[2]))
-            cycle_pending = cycle_pending or pending or event_maintenance_expired()
+            cycle_pending = cycle_pending or pending
+            if vacuum.get("deferred_reason") in {"busy", "budget_exhausted"}:
+                cycle_pending = True
             if "deferred_reason" in vacuum:
                 receipt["skipped"]["vacuum_deferred"] = 1
                 receipt["deferred_reason"] = vacuum["deferred_reason"]
-            receipt["cursor"].update(phase="events" if pending else "vacuum", cycle_pending=cycle_pending)
+            cursor.update(phase="events" if pending else "vacuum", cycle_pending=cycle_pending)
+            if event_maintenance_expired():
+                raise _EventStepBudgetExhausted
+            if not (initial_work or sealed is not None or pending or "deferred_reason" in vacuum):
+                return None
     except _LocalEventsAdmissionError as exc:
         original = exc.__cause__
         raise original from original.__cause__

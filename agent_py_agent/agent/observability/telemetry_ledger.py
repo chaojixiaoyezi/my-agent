@@ -876,35 +876,65 @@ def maintain_tool_call_projection_lane(request) -> dict:
 
     cursor = dict(request.cursor)
     result = dict(cursor=cursor, complete=False, items=0, bytes=0, errors=[])
-    if request.budget.exhausted():
+    budget = request.budget
+    if budget.max_items is None:
+        budget = budget.capped(items=128, size=8388608, ms=1500)
+
+    def exhausted():
+        return budget.exhausted(result['items'], result['bytes'])
+
+    def budget_exhausted():
+        result['deferred_reason'] = 'budget_exhausted'
         return result
-    if cursor.get('complete'):
-        cursor.pop('complete', None)
+
+    if exhausted():
+        return budget_exhausted()
     owner = Path(request.home.owner_home_dir)
-    if cursor.get('phase', 'active') in {'tasks', 'tools'}:
+    if cursor.get('phase', 'active') in {'packed', 'segments', 'tasks', 'tools', 'legacy_pack'}:
         # 同名 retire 通道（task_call_retention）的续点不属于本投影：丢弃后按成员代次重新定位，
         # 原 index generation/offset 仍由 OwnerReadIndex 续接；其余未知值照旧报错。
         cursor.clear()
     if cursor.get('phase', 'active') not in {'active', 'sealed'}:
         raise ValueError('INVALID_TELEMETRY_PROJECTION_PHASE')
-    membership = _tool_call_projection_source_revision(request.home)[0]
-    if cursor.get('source_membership_revision') != membership:
-        # 只有成员代次变化才废弃目录续点；活动卷追加继续原index offset，不重扫封口历史前缀。
+    revision = _tool_call_projection_source_revision(request.home)
+    membership = revision[0]
+    active_identity = revision[1][:2] if len(revision) > 1 and revision[1] is not None else None
+    previous_membership = cursor.get('source_membership_revision')
+    completed = cursor.get('complete') is True
+    anchor = cursor.get('sealed_anchor')
+    removed_anchor = False
+    if (membership != previous_membership and isinstance(anchor, str)
+            and _SEALED.fullmatch(anchor)):
+        try:
+            _volume_size(owner, anchor)
+        except FileNotFoundError:
+            removed_anchor = True
+    if (not isinstance(previous_membership, list) or previous_membership[:2] != membership[:2]
+            or (completed and previous_membership != membership) or removed_anchor
+            or cursor.get('active_identity', active_identity) != active_identity):
+        # 目录替换、活动卷轮转或已知封口卷退休会改变续扫范围。
         cursor.pop('scan', None)
-        cursor.update(phase='active', source_membership_revision=membership)
+        cursor.pop('scan_membership_revision', None)
+        cursor.pop('pending_seal', None)
+        cursor.pop('pending_seal_scan', None)
+        cursor.pop('sealed_anchor', None)
+        cursor['phase'] = 'active'
+    cursor.pop('complete', None)
+    cursor.update(source_membership_revision=cursor.get('scan_membership_revision', membership),
+                  active_identity=active_identity)
 
     def project(source):
-        remaining_items = None if request.budget.max_items is None else request.budget.max_items - result['items']
-        remaining_bytes = None if request.budget.max_bytes is None else request.budget.max_bytes - result['bytes']
-        remaining_ms = request.budget.remaining_ms()
+        remaining_items = budget.max_items - result['items']
+        remaining_bytes = None if budget.max_bytes is None else budget.max_bytes - result['bytes']
+        remaining_ms = budget.remaining_ms()
 
         def operation():
             index = OwnerReadIndex(owner)
             view = index.advance('telemetry', (*PARTS, source),
-                max_rows=128 if remaining_items is None else remaining_items,
+                max_rows=remaining_items,
                 max_bytes=8388608 if remaining_bytes is None else remaining_bytes,
                 max_ms=1500 if math.isinf(remaining_ms) else max(1, int(remaining_ms)),
-                skip_invalid_records=True, deadline=request.budget.deadline)
+                skip_invalid_records=True, deadline=budget.deadline)
             return view, index._last_advance_work
 
         view, work = request.run_write(operation)
@@ -914,32 +944,56 @@ def maintain_tool_call_projection_lane(request) -> dict:
             {'code': 'TELEMETRY_RECORD_SKIPPED', 'record_code': error['code'],
              'offset': error['offset'], 'stop': error['stop']}
             for error in view.get('record_errors', [])])[:16]
-        if view['status'] not in {'complete', 'partial'} and len(result['errors']) < 16:
+        if (view['status'] not in {'complete', 'partial'} and len(result['errors']) < 16
+                and not (source != 'tool_calls.jsonl' and view['reason'] == 'source_deleted')):
             result['errors'].append({'code': 'TELEMETRY_PROJECTION_UNAVAILABLE', 'reason': view['reason']})
         return view
 
     # 完成cursor只代表上一轮来源目录访问；原index generation/offset永远由OwnerReadIndex续接。
     active = project('tool_calls.jsonl')
-    if active['status'] != 'complete' or request.budget.exhausted(result['items'], result['bytes']):
-        return result
-    prior_scan = dict(cursor.get('scan', {}))
-    names, position, done = directory_page(owner, PARTS, prior_scan, 1)
-    result['items'] += position.pop('last_scanned', len(names))
-    cursor.update(phase='sealed', scan=position)
-    if not names:
-        result['complete'] = done
+    if active['status'] != 'complete':
+        return budget_exhausted() if exhausted() else result
+    while not exhausted():
+        source = cursor.get('pending_seal')
+        if source is not None:
+            position = cursor.get('pending_seal_scan')
+            if not isinstance(source, str) or _SEALED.fullmatch(source) is None or not isinstance(position, dict):
+                raise ValueError('INVALID_TELEMETRY_PROJECTION_SOURCE')
+            view = project(source)
+            if view['status'] != 'complete' and view['reason'] != 'source_deleted':
+                return budget_exhausted() if exhausted() else result
+            cursor.pop('pending_seal')
+            cursor['scan'] = cursor.pop('pending_seal_scan')
+            if view['reason'] not in {'source_deleted', 'source_absent'}:
+                cursor['sealed_anchor'] = source
+            continue
+        prior_scan = cursor.get('scan', {})
+        if 'scan_membership_revision' not in cursor:
+            cursor['scan_membership_revision'] = previous_membership if prior_scan else membership
+            cursor['source_membership_revision'] = cursor['scan_membership_revision']
+        names, position, done = directory_page(owner, PARTS, prior_scan, 1)
+        scanned = position.pop('last_scanned', len(names))
+        result['items'] += scanned
+        cursor['phase'] = 'sealed'
+        if names and _SEALED.fullmatch(names[0]):
+            # 原 scan 仅保存已验证的边界，旧版忽略待处理字段时也会重新检查此卷。
+            cursor.update(pending_seal=names[0], pending_seal_scan=position)
+        else:
+            cursor['scan'] = position
         if done:
+            observed = _tool_call_projection_source_revision(request.home)[0]
+            if cursor.pop('scan_membership_revision') != observed:
+                # 原生续点缓存的目录项可能早于新卷。走到末尾后再按原预算复扫，避免覆盖缺口。
+                cursor.pop('scan', None)
+                result['deferred_reason'] = 'projection_source_changed'
+                return result
+            result['complete'] = True
             cursor['complete'] = True
-        return result
-    source = names[0]
-    if _SEALED.fullmatch(source) is None:
-        return result
-    if request.budget.exhausted(result['items'], result['bytes']):
-        cursor['scan'] = prior_scan
-        return result
-    if project(source)['status'] != 'complete':
-        cursor['scan'] = prior_scan
-    return result
+            return result
+        if not scanned:
+            result['deferred_reason'] = 'directory_scan_pending'
+            return result
+    return budget_exhausted()
 
 
 # 原维护调度消费可选只读来源代次协议；函数不授予写权，也不初始化投影数据库。

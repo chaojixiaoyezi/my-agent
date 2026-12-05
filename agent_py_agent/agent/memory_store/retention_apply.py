@@ -206,7 +206,7 @@ def execute_retention_plan(
     # 双轨审查 D-P1-6：法律保留或策略变化让执行停下后，tmp/cache 的空目录清扫同样不做。直接路径没有逐步短门，
     #   每次 rmdir 前重查一次策略，变了就停在原处，本轮记 partial、下一片重新规划；短门路径由各步原 transition 核权。
     direct_check = None if commit_transition is not None else partial(_policy_unchanged, home, plan)
-    if not stopped:
+    if not stopped and not plan.scan_partial:
         for root in (home.owner_tmp_dir, home.owner_cache_dir):
             _prune_empty_ephemeral_dirs(Path(root), now=now.timestamp(), commit_transition=commit_transition,
                                         allowed=direct_check)

@@ -354,7 +354,7 @@ def test_projection_directory_continuation_restarts_only_after_membership_change
         return maintain_tool_call_projection_lane(StorageLaneRequest('task_call_telemetry', home, 200_000,
             cursor, StorageLaneBudget(128, 8192, None), False, True, None, lambda op: op()))
     first = advance({})
-    assert not first['complete'] and first['cursor']['scan']
+    assert first['complete'] is True
     unchanged = advance(first['cursor'])
     assert unchanged['cursor']['source_membership_revision'] == first['cursor']['source_membership_revision']
     sealed = owner.joinpath(*PARTS, 'tool_calls.0000000000000000002.jsonl')
