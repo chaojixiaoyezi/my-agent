@@ -25,7 +25,7 @@ class _PoolExpiry(DeferredCall):
     __slots__ = ("deadline",)
 
     def __init__(self, deadline: float, expire: Callable[[], None]) -> None:
-        super().__init__(expire)
+        DeferredCall.__init__(self, expire)
         self.deadline = deadline
 
     @property
