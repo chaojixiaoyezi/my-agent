@@ -6,13 +6,31 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from contextvars import Context
 from dataclasses import dataclass, field
-from threading import Lock, Timer
+from itertools import chain
+from threading import Lock
 from urllib.parse import urlsplit, urlunsplit
 
 from ..common import hot_json
+from ..concurrency.daemon_executor import DeferredCall, SharedDeferredCalls
 from .gateway_helpers import gateway_request_body
 from .provider_headers import current_provider_affinity, current_provider_session
+
+_POOL_EXPIRATIONS = SharedDeferredCalls("responses-ws-pool", resident=True)
+
+
+class _PoolExpiry(DeferredCall):
+    __slots__ = ("deadline",)
+
+    def __init__(self, deadline: float, expire: Callable[[], None]) -> None:
+        super().__init__(expire)
+        self.deadline = deadline
+
+    @property
+    def interval(self) -> float:
+        return max(0.001, self.deadline - time.monotonic())
 
 
 # LLM: 宿主ContextVar决定owner/thread隔离，所有认证/自定义头参与指纹；规范化模型名隔离socket与sticky状态。
@@ -76,7 +94,8 @@ class ResponsesSessionPool:
         self._lock = Lock()
         self._idle: OrderedDict[tuple, ConnectionEntry] = OrderedDict()
         self._states: OrderedDict[tuple, SessionState] = OrderedDict()
-        self._timer: Timer | None = None
+        self._timer: _PoolExpiry | None = None
+        self._schedule_generation = 0
 
     # LLM: TTL and LRU also bound HTTP sticky metadata; evicting a state revokes any concurrently borrowed entry's return.
     # 函数用途: 取得或新建同一身份的亲和状态，淘汰过期及超额会话。
@@ -95,9 +114,8 @@ class ResponsesSessionPool:
                 entry = self._idle.pop(old_key, None)
                 if entry is not None:
                     victims.append(entry)
-            self._schedule_locked()
-        for entry in victims:
-            entry.discard()
+            scheduled = self._schedule_locked()
+        self._finish_update(scheduled, victims)
         return state
 
     # LLM: Pop only after locked expiry/generation validation, so a paused pre-reset caller cannot borrow a new generation's socket.
@@ -118,6 +136,7 @@ class ResponsesSessionPool:
     # 函数用途: 仅将仍属有效会话的干净连接归还池，超额时按LRU关闭。
     def put(self, key, entry: ConnectionEntry, ttl: float, maximum: int) -> None:
         victims = []
+        scheduled = None
         with self._lock:
             if self._states.get(key) is not entry.state:
                 victims.append(entry)
@@ -129,9 +148,8 @@ class ResponsesSessionPool:
                 self._idle[key] = entry
                 while len(self._idle) > min(256, maximum):
                     victims.append(self._idle.popitem(last=False)[1])
-                self._schedule_locked()
-        for victim in victims:
-            victim.discard()
+                scheduled = self._schedule_locked()
+        self._finish_update(scheduled, victims)
 
     # LLM: 多值Headers遍历raw_items避免重复Cookie抛错；路由头仍必须唯一且同代，迟到响应不能复活旧会话。
     # 函数用途: 只记住合法的服务端路由状态，不保存完整响应头。
@@ -157,9 +175,8 @@ class ResponsesSessionPool:
             victims = [self._idle.pop(key) for key in keys if key in self._idle]
             for key in keys:
                 self._states.pop(key).turn_state_header = ""
-            self._schedule_locked()
-        for entry in victims:
-            entry.discard()
+            scheduled = self._schedule_locked()
+        self._finish_update(scheduled, victims)
 
     # LLM: Called only with lock held; returns victims so closing a network resource can never block the pool lock.
     # 函数用途: 从池内摘掉过期会话和连接。
@@ -171,26 +188,52 @@ class ResponsesSessionPool:
         expired = [key for key, entry in self._idle.items() if key not in self._states or entry.expires <= now]
         return [self._idle.pop(key) for key in expired]
 
-    # LLM: At most one pending timer per pool; timer callbacks recalculate under the same lock, including stale cancelled callbacks.
-    # 函数用途: 将下一次主动清理安排在最近的过期时刻。
-    def _schedule_locked(self) -> None:
+    def _schedule_locked(self) -> _PoolExpiry | None:
+        deadline = min((item.expires for item in chain(self._states.values(), self._idle.values())), default=None)
+        current_deadline = self._timer.deadline if self._timer is not None else None
+        if deadline == current_deadline:
+            return None
         if self._timer is not None:
             self._timer.cancel()
-        deadlines = [state.expires for state in self._states.values()] + [entry.expires for entry in self._idle.values()]
         self._timer = None
-        if deadlines:
-            self._timer = Timer(max(.001, min(deadlines) - time.monotonic()), self._expire)
-            self._timer.daemon = True
-            self._timer.start()
+        self._schedule_generation += 1
+        if deadline is None:
+            return None
+
+        generation = self._schedule_generation
+        # DeferredCall 会复制当前上下文。过期清理只依赖池自身，不能持有请求上下文。
+        self._timer = Context().run(_PoolExpiry, deadline, lambda: self._expire(generation))
+        return self._timer
+
+    def _finish_update(self, call: _PoolExpiry | None, victims: list[ConnectionEntry]) -> None:
+        try:
+            if call is not None:
+                # 首次登记可能启动线程，且调度器会跳过并发取消的句柄。
+                _POOL_EXPIRATIONS.start(call, call.interval)
+        except BaseException:
+            if call is not None:
+                # 启动失败可能已写入调度堆，撤销本次登记，让同一截止时间也能重试。
+                call.cancel()
+                with self._lock:
+                    if self._timer is call:
+                        self._timer = None
+                        self._schedule_generation += 1
+            raise
+        finally:
+            for entry in victims:
+                entry.discard()
 
     # LLM: Timer never borrows leases or performs network reads; it only closes expired idle descriptors.
     # 函数用途: 到期主动回收空闲连接，并安排下一次清理。
-    def _expire(self) -> None:
+    def _expire(self, generation: int) -> None:
         with self._lock:
+            # 取消时调度器可能已经领取旧回调，旧回调不得清除后来登记的句柄。
+            if generation != self._schedule_generation:
+                return
+            self._timer = None
             victims = self._prune_locked()
-            self._schedule_locked()
-        for entry in victims:
-            entry.discard()
+            scheduled = self._schedule_locked()
+        self._finish_update(scheduled, victims)
 
 
 # LLM: Exact wire bytes (including key order/types) must match both request options and input prefix; output uses the existing IR replay.
