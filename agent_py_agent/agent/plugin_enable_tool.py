@@ -181,14 +181,25 @@ class PluginEnableTool(BaseTool):
             if params.get("confirm") != verifier_confirmation_code(details):
                 return _confirmation_required({**details, "confirm_code": verifier_confirmation_code(details)})
             self._verifier_consent = verifier_consent_sha256(details)
+        self._enable_side_effect_started = False
+        self._enable_stage = "enable"
         try:
             result = self._enable()
         except PluginInstallationError as exc:
-            effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+            if exc.commit_state == "unknown":
+                effect = "unknown"
+            elif exc.commit_state == "not_committed" and not self._enable_side_effect_started:
+                effect = "not_started"
+            else:
+                effect = "failed"
             code = "TOOL_OPERATION_OUTCOME_UNKNOWN" if effect == "unknown" else "TOOL_RUNTIME_ERROR"
             return self._failure(
                 exc.reason, code, effect, exc.commit_state,
-                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "enable"},
+                error_details={
+                    "exception_type": type(exc).__name__,
+                    "reported_cause": exc.reason,
+                    "stage": self._enable_stage,
+                },
             )
         except EnvironmentPreparationError as exc:
             effect = "failed" if exc.exit_confirmed else "unknown"
@@ -277,23 +288,35 @@ class PluginEnableTool(BaseTool):
                 raise PluginInstallationError("revision_conflict", "安装事实已变化，请重新取得完整预览。")
             self._require_authorization()
             facts = _LegacyRetireFacts(self.context, self.target)
+            if entry.activation is not None:
+                self._enable_side_effect_started = True
+            self._enable_stage = "retire_previous"
             entry, self.previous_cleanup = _retire_before_enable(entry, facts)
+            if self.previous_cleanup is not None:
+                self._enable_side_effect_started = True
+        self._enable_stage = "prepare_activation"
         package = inspect_plugin_package(store.package_bytes(entry))
         operation = PluginEnvironmentOperation.bind(self.owner, self.repository, self.binding, self.plan,
                                                      host_credential_env_names=self.host_credential_env_names)
         preparing = (PluginActivation(self.plan, "preparing", permission_json=canonical_permission_json(self.grant))
                      if self._is_legacy else PluginActivation(self.plan, "preparing"))
         prepared = store.change_activation(PluginActivationRequest(self.plan.operation_id, entry.revision, preparing))
+        self._enable_side_effect_started = True
+        self._enable_stage = "authorize"
         self._require_authorization()
+        self._enable_stage = "prepare_environment"
         prepare_plugin_environment(self.owner, package, operation)
         operation.authorize()
+        self._enable_stage = "verify_candidate"
         tools, cleanup, pinned = self._candidate(operation, prepared.installation)
+        self._enable_stage = "authorize"
         self._require_authorization()
         operation.authorize()
         digest = (catalog_digest_of(pinned_tool_declarations(pinned)) if pinned is not None
                   else plugin_catalog_digest(entry.manifest))
         active = replace(prepared.installation.activation, phase="active", catalog_sha256=digest, pinned_catalog_json=pinned)
         assert digest == activation_catalog_digest(entry.manifest, active)
+        self._enable_stage = "publish_activation"
         published = store.change_activation(PluginActivationRequest(self.plan.operation_id, prepared.installation.revision, active))
         return {"plugin_id": entry.manifest.plugin_id, "enabled": True, "activation_id": active.activation_id,
                 "revision": published.installation.revision, "environment_ref": self.plan.environment_ref,
@@ -362,6 +385,7 @@ class PluginEnableTool(BaseTool):
         active = PluginContentActivation(operation_id, entry.manifest.plugin_id, entry.package_sha256,
                                          entry.revision, entry.settings_revision,
                                          verifier_consent_sha256=self._verifier_consent)
+        self._enable_stage = "publish_content"
         published = store.change_activation(PluginActivationRequest(operation_id, entry.revision, active))
         return {"plugin_id": entry.manifest.plugin_id, "enabled": True, "activation_id": active.activation_id,
                 "revision": published.installation.revision, "outcome": published.outcome,
@@ -407,6 +431,9 @@ class PluginEnableTool(BaseTool):
         elif effect == "unknown":
             message = f"插件启用结果尚未完全确认（{reason}），请先查询原请求状态。"
             next_action = "请先查看原管理请求与插件激活状态，未确认清理前不要重复发起启用。"
+        elif getattr(self, "_enable_side_effect_started", False):
+            message = f"插件启用失败（{reason}）：前置旧代停用或环境准备已执行，但最终启用发布未提交。"
+            next_action = "请先查看当前插件激活状态（preparing/revoked）与环境残留，清理或确认后再由管理员重新启用。"
         else:
             message = f"插件启用失败（{reason}），请核对失败阶段后再处理。"
             next_action = "请排查上述启用阶段原因后重新检查运行时与沙箱状态。"

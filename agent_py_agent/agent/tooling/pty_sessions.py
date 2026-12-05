@@ -1445,10 +1445,10 @@ class TerminalSessionTool(BaseTool):
 
             return self._error(
                 "COMMAND_FAILED",
-                f"启动终端会话失败: {compact_error_message(exc)}",
+                f"写入终端会话失败: {compact_error_message(exc)}",
                 effect_outcome="not_started",
-                next_action="请检查命令可执行文件、工作目录与当前权限后再启动终端会话。",
-                error_details=structured_exception_summary(exc, stage="start"),
+                next_action="请检查终端会话状态与写入权限后重新写入。",
+                error_details=structured_exception_summary(exc, stage="write"),
             )
         if session is None:
             return self._error("PROCESS_NOT_FOUND", f"PTY session 不存在: {session_id}；请用本工具 list 核对句柄",
@@ -1517,11 +1517,12 @@ class TerminalSessionTool(BaseTool):
             from ..runtime_errors import compact_error_message, structured_exception_summary
 
             return self._error(
-                "COMMAND_FAILED",
-                f"启动终端会话失败: {compact_error_message(exc)}",
-                effect_outcome="not_started",
-                next_action="请检查命令可执行文件、工作目录与当前权限后再启动终端会话。",
-                error_details=structured_exception_summary(exc, stage="start"),
+                "TOOL_OPERATION_OUTCOME_UNKNOWN",
+                f"调整终端尺寸失败: {compact_error_message(exc)}",
+                effect_outcome="unknown",
+                reported_error_code="COMMAND_FAILED",
+                next_action="调整终端尺寸时发生系统异常，终端当前尺寸状态未知；请先调用 terminal_session(action='list') 或 read 核对后再决定是否重试。",
+                error_details=structured_exception_summary(exc, stage="resize"),
             )
         return _resize_response(self, session_id, session)
 

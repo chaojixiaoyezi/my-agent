@@ -47,10 +47,14 @@ class PluginRemoveTool(BaseTool):
         entry = self.installation
         if entry is not None and entry.manifest.plugin_id != params["plugin"]:
             return self._failure(report, "plugin_conflict", "TOOL_INVALID_ARGUMENTS", "not_started")
+        deactivation_ran = False
+        deactivation_completed = False
         try:
             if entry is not None:
+                deactivation_ran = True
                 deactivated = deactivate_plugin(self.owner, self.repository, entry, self.operation_id)
                 report.update(deactivated.report)
+                deactivation_completed = True
                 entry = deactivated.installation
                 if not report["cleanup_confirmed"] or not report["released"]:
                     return self._failure(report, "release_unconfirmed", "PLUGIN_CLEANUP_UNCONFIRMED", "unknown")
@@ -63,7 +67,12 @@ class PluginRemoveTool(BaseTool):
                 report["storage_warning"] = exc.reason
             else:
                 report.update(commit_state=exc.commit_state, receipt=asdict(exc.receipt) if exc.receipt else None)
-                effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+                if exc.commit_state == "unknown":
+                    effect = "unknown"
+                elif exc.commit_state == "not_committed" and not deactivation_ran:
+                    effect = "not_started"
+                else:
+                    effect = "failed"
                 code = (
                     "TOOL_OPERATION_OUTCOME_UNKNOWN"
                     if effect == "unknown"
@@ -74,6 +83,7 @@ class PluginRemoveTool(BaseTool):
                     exc.reason,
                     code,
                     effect,
+                    deactivation_completed=deactivation_completed,
                     error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "remove"},
                 )
         except Exception as exc:  # noqa: BLE001 已进入可能写入的原链，不能猜未发生或替换新目标重试
@@ -97,6 +107,7 @@ class PluginRemoveTool(BaseTool):
         error_code: str,
         effect: str,
         *,
+        deactivation_completed: bool = False,
         error_details: dict[str, object] | None = None,
     ) -> ToolHandlerOutcome:
         if effect == "not_started":
@@ -105,6 +116,9 @@ class PluginRemoveTool(BaseTool):
         elif effect == "unknown":
             message = f"插件卸载尚未完整确认（{reason}），请先查询原请求或插件状态。"
             next_action = "请先查看原管理请求状态或插件目录，再决定是否再次卸载，不要盲目重放。"
+        elif deactivation_completed:
+            message = f"插件已完成停用与环境释放，但删除安装记录未提交（{reason}）。"
+            next_action = "插件已停用释放，请检查目录与安装存储状态后重新发起卸载以移除残留安装记录。"
         else:
             message = f"插件卸载失败（{reason}），请查看原请求状态。"
             next_action = "请根据上述原因检查插件状态后由管理员重新处理。"

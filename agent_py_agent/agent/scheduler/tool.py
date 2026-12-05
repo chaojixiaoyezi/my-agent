@@ -443,11 +443,11 @@ class ScheduleTool(BaseTool):
             return _error("update_delivery 只能修改通知策略", "SCHEDULE_DELIVERY_UPDATE_FIELDS_INVALID")
         repository = getattr(self.agent, "scheduler_repository", None)
         if repository is None:
-            return _error("当前 owner 的 scheduler 未装配", "TOOL_UNAVAILABLE")
+            return _error("当前 owner 的 scheduler 未装配", "TOOL_UNAVAILABLE", metadata_only=metadata_only)
         try:
             return self._execute(repository, action, params)
         except EventSourceInputError as exc:
-            outcome = _error(str(exc), exc.error_code, metadata_only=metadata_only)
+            outcome = _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
             if exc.error_code.startswith('FEISHU_'):
                 from ..user_space.feishu_authorization import permission_requirements
 
@@ -463,31 +463,37 @@ class ScheduleTool(BaseTool):
                 outcome.result_envelope['permission_requirements'] = requirements
             return outcome
         except GroupAuthorizationError as exc:
-            return _error(str(exc), exc.error_code, metadata_only=metadata_only)
+            return _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
         except ScheduleDeliveryTargetUnauthorized as exc:
-            return _error(str(exc), exc.error_code, metadata_only=metadata_only)
+            return _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
         except ScheduleValidationError as exc:
-            return _error(str(exc), "SCHEDULER_INVALID_SCHEDULE", metadata_only=metadata_only)
+            return _error(str(exc), "SCHEDULER_INVALID_SCHEDULE", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except SchedulerNotFoundError as exc:
-            return _error(str(exc), "SCHEDULER_NOT_FOUND", metadata_only=metadata_only)
+            return _error(str(exc), "SCHEDULER_NOT_FOUND", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except HostActorError as exc:
             from ..gateway_parts.schedule_diagnostics import schedule_authority_details
             current = getattr(self.agent, '_current_run_params', None)
-            outcome = _error(str(exc), exc.error_code, metadata_only=metadata_only)
+            outcome = _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
             outcome.result_envelope.update(schedule_authority_details(
                 repository.owner, actor=getattr(current, 'host_channel_actor', None)))
             return outcome
         except SchedulerConflictError as exc:
-            return _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only)
+            return _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except OwnerQuotaExceeded as exc:
-            return _error(str(exc), "OWNER_DISK_QUOTA_EXCEEDED", metadata_only=metadata_only)
-        except OwnerQuotaUnavailable:
-            return _error("owner 配额策略当前不可用，已拒绝写入", "OWNER_QUOTA_UNAVAILABLE")
+            return _error(str(exc), "OWNER_DISK_QUOTA_EXCEEDED", metadata_only=metadata_only, exception_type=type(exc).__name__)
+        except OwnerQuotaUnavailable as exc:
+            return _error(
+                "owner 配额策略当前不可用，已拒绝写入",
+                "OWNER_QUOTA_UNAVAILABLE",
+                metadata_only=metadata_only,
+                exception_type=type(exc).__name__,
+            )
         except SchedulerStateError as exc:
             outcome = _error(
                 str(exc), exc.error_code,
                 effect_outcome=str(exc.details.get("effect_outcome") or ("not_started" if metadata_only else "unknown")),
                 metadata_only=metadata_only,
+                exception_type=type(exc).__name__,
             )
             outcome.result_envelope.update({key: exc.details[key] for key in (
                 "asset_batch_pending", "next_action",
@@ -1166,7 +1172,7 @@ def _error(
     next_action: str = "",
 ) -> ToolHandlerOutcome:
     if metadata_only:
-        safe_err = message or f"scheduler 只读查询未成功（{exception_type or code}）"
+        safe_err = f"scheduler 只读查询未成功（{exception_type or code}）"
         body: dict[str, object] = {
             "ok": False,
             "error": safe_err,

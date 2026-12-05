@@ -45,6 +45,7 @@ from agent_py_agent.agent.capability.persona_tool import (
 )
 from agent_py_agent.agent.capability.session_history_read import (
     SessionHistoryRefusal,
+    _format_store_read_error,
     _message_entry,
     _owned_thread,
 )
@@ -53,12 +54,17 @@ from agent_py_agent.agent.contracts.error_taxonomy import (
     error_contract,
 )
 from agent_py_agent.agent.contracts.errors import error_summary_for_display
+from agent_py_agent.agent.plugin_deactivation import deactivate_plugin
+from agent_py_agent.agent.plugin_enable_tool import PluginEnableTool
+from agent_py_agent.agent.plugin_install_store import PluginInstallStore
+from agent_py_agent.agent.plugin_installation import PluginInstallationError
 from agent_py_agent.agent.plugin_remove_tool import PluginRemoveTool
 from agent_py_agent.agent.runtime_errors import (
     compact_error_message,
     structured_exception_summary,
 )
 from agent_py_agent.agent.scheduler.precheck import PrecheckToolFailure
+from agent_py_agent.agent.scheduler.repository import SchedulerNotFoundError
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
 from agent_py_agent.agent.tooling._filesystem_search import SearchTextTool
@@ -71,6 +77,10 @@ from agent_py_agent.agent.tooling.mcp_registration import build_proxy_tool
 from agent_py_agent.agent.tooling.models import (
     ToolHandlerOutcome,
     os_error_outcome,
+)
+from agent_py_agent.agent.tooling.pty_sessions import (
+    TerminalSessionTool,
+    pty_session_registry,
 )
 from agent_py_agent.agent.tooling.registry_invoke import (
     _format_tool_exception,
@@ -85,6 +95,7 @@ from agent_py_agent.agent.tooling.runtime_contracts import (
     ToolResult,
     format_tool_error_details_line,
 )
+from agent_py_agent.agent.tooling.shell import ShellTool, ShellToolOptions
 from agent_py_agent.agent.workflows.run_store import WorkflowExecutionError
 from agent_py_agent.agent.workflows.step_watermarks import commit_verified_watermark
 from agent_py_agent.agent.workflows.tool_steps import execute_tool_step
@@ -607,3 +618,214 @@ def test_tier4_capability_plugins_and_orchestration_clarity(tmp_path: Path) -> N
     assert SendGuidanceTool is not None
     assert callable(route_evolution_lesson)
     assert UpdatePersonaTool is not None
+
+
+def test_plugin_enable_distinguishes_pre_vs_post_side_effect_not_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_py_agent.tests.test_plugin_legacy_management import (
+        confirm,
+        fake_processes,
+        fake_settled_deactivation,
+        installed_manager,
+        preview,
+    )
+
+    outcomes: list[ToolHandlerOutcome] = []
+    original_execute = PluginEnableTool.execute
+
+    def spy_execute(self, params: dict):
+        outcome = original_execute(self, params)
+        outcomes.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(PluginEnableTool, "execute", spy_execute)
+
+    # Case 1: Pre-side-effect not_committed (preparing write itself refuses before any mutation) -> not_started.
+    pre_dir = tmp_path / "pre"
+    pre_dir.mkdir()
+    service_pre = installed_manager(pre_dir, legacy_sandbox_default=False)
+    pre_preview = preview(service_pre)
+    original_change = PluginInstallStore.change_activation
+
+    def fail_preparing(store, request):
+        if request.activation.phase == "preparing":
+            raise PluginInstallationError("storage_unavailable", "lock failed before preparing", commit_state="not_committed")
+        return original_change(store, request)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(PluginInstallStore, "change_activation", fail_preparing)
+        pre_res = confirm(service_pre, pre_preview, request="pre-confirm")
+    assert pre_res["state"] == "failed"
+    assert outcomes[-1].effect_outcome == "not_started"
+    assert "未触发任何启用或环境变更" in outcomes[-1].output
+
+    # Case 2: Post-preparing / post-environment publish raises not_committed -> failed, never not_started.
+    post_dir = tmp_path / "post_prep"
+    post_dir.mkdir()
+    service_post = installed_manager(post_dir, legacy_sandbox_default=False)
+    with monkeypatch.context() as ctx:
+        fake_processes(ctx)
+        post_preview = preview(service_post)
+
+        def fail_active(store, request):
+            if request.activation.phase == "active":
+                raise PluginInstallationError("storage_unavailable", "lock failed on publish", commit_state="not_committed")
+            return original_change(store, request)
+
+        ctx.setattr(PluginInstallStore, "change_activation", fail_active)
+        post_res = confirm(service_post, post_preview, request="post-confirm")
+    assert post_res["state"] == "failed"
+    assert outcomes[-1].effect_outcome == "failed"
+    assert outcomes[-1].error_code == "TOOL_RUNTIME_ERROR"
+    assert outcomes[-1].result_envelope["plugin_enable"]["commit_state"] == "not_committed"
+    assert "未触发任何启用或环境变更" not in outcomes[-1].output
+    assert "已执行" in outcomes[-1].output
+
+    # Case 3: Legacy re-enable after _retire_before_enable revokes/releases old generation, then raises not_committed -> failed.
+    retire_dir = tmp_path / "post_retire"
+    retire_dir.mkdir()
+    service_retire = installed_manager(retire_dir, legacy_sandbox_default=False)
+    with monkeypatch.context() as ctx:
+        fake_processes(ctx)
+        first_preview = preview(service_retire, request="first-preview")
+        assert confirm(service_retire, first_preview, request="first-confirm")["state"] == "succeeded"
+        fake_settled_deactivation(ctx)
+        reenable_preview = preview(service_retire, request="reenable-preview")
+
+        def drifted_retire(context, entry):
+            retired = deactivate_plugin(context.owner, context.repository, entry, "fixture-retire-drift")
+            return retired.installation, retired.report
+
+        ctx.setattr("agent_py_agent.agent.plugin_enable_tool.retire_for_enable", drifted_retire)
+        retire_res = confirm(service_retire, reenable_preview, request="retire-confirm")
+    assert retire_res["state"] == "failed"
+    assert retire_res["details"]["reason"] == "revision_conflict"
+    assert retire_res["details"]["commit_state"] == "not_committed"
+    assert outcomes[-1].effect_outcome == "failed"
+    assert "未触发任何启用或环境变更" not in outcomes[-1].output
+    assert "已执行" in outcomes[-1].output
+
+
+def test_plugin_remove_after_deactivation_maps_not_committed_to_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_py_agent.tests.test_plugin_legacy_management import (
+        confirm,
+        fake_processes,
+        fake_settled_deactivation,
+        installed_manager,
+        preview,
+    )
+
+    outcomes: list[ToolHandlerOutcome] = []
+    original_execute = PluginRemoveTool.execute
+
+    def spy_execute(self, params: dict):
+        outcome = original_execute(self, params)
+        outcomes.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(PluginRemoveTool, "execute", spy_execute)
+
+    # Pre-deactivation missing entry not_committed still maps to not_started.
+    rem_dir = tmp_path / "rem"
+    rem_dir.mkdir()
+    service = installed_manager(rem_dir, legacy_sandbox_default=False)
+    missing_tool = PluginRemoveTool(service.context.owner, None, "op-missing", None, "rev-1")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            PluginInstallStore,
+            "remove",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                PluginInstallationError("plugin_missing", "plugin absent", commit_state="not_committed")
+            ),
+        )
+        missing_out = missing_tool.execute(
+            {"plugin": "demo", "catalog_revision": "rev-1", "workspace": str(tmp_path), "permission_digest": "d"}
+        )
+    assert missing_out.effect_outcome == "not_started"
+    assert "尚未执行任何卸载动作" in missing_out.output
+
+    # Real deactivation succeeded (released=True, authority_revoked=True), then remove() raises not_committed -> failed.
+    fake_processes(monkeypatch)
+    fake_settled_deactivation(monkeypatch)
+    first_preview = preview(service, request="rem-enable-preview")
+    assert confirm(service, first_preview, request="rem-enable-confirm")["state"] == "succeeded"
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            PluginInstallStore,
+            "remove",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                PluginInstallationError("storage_unavailable", "remove lock unavailable", commit_state="not_committed")
+            ),
+        )
+        rem_res = service.command("/plugins remove sample-peek", revision=service.catalog().revision, request_id="rem-fail")
+    assert rem_res["state"] == "failed"
+    assert rem_res["details"]["released"] is True
+    assert rem_res["details"]["authority_revoked"] is True
+    assert rem_res["details"]["commit_state"] == "not_committed"
+    assert outcomes[-1].effect_outcome == "failed"
+    assert outcomes[-1].error_code == "TOOL_RUNTIME_ERROR"
+    assert "尚未执行任何卸载动作" not in outcomes[-1].output
+    assert "已完成停用与环境释放" in outcomes[-1].output and "未提交" in outcomes[-1].output
+
+
+def test_p2_rework_scheduler_metadata_only_pty_and_session_history_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P2-1: ScheduleTool metadata_only=True must never echo raw exception strings from callers.
+    monkeypatch.setattr(
+        ScheduleTool,
+        "_execute",
+        lambda *_a, **_k: (_ for _ in ()).throw(SchedulerNotFoundError("secret-job-alpha-name")),
+    )
+    sched_out = ScheduleTool(SimpleNamespace(scheduler_repository=object())).execute(
+        {"action": "get", "job_id": "job-1", "metadata_only": True}
+    )
+    assert not sched_out.ok
+    assert sched_out.error_code == "SCHEDULER_NOT_FOUND"
+    assert sched_out.effect_outcome == "not_started"
+    sched_body = json.loads(sched_out.output)
+    assert sched_body["metadata_only"] is True
+    assert sched_body["exception_type"] == "SchedulerNotFoundError"
+    assert sched_body["error"] == "scheduler 只读查询未成功（SchedulerNotFoundError）"
+    assert "secret-job-alpha-name" not in sched_out.output
+
+    # P2-2: TerminalSessionTool _write and _resize OSError handlers report accurate stage/message/effect_outcome.
+    shell = ShellTool(tmp_path, options=ShellToolOptions(workspace_roots=[tmp_path]))
+    pty_tool = TerminalSessionTool(shell)
+    monkeypatch.setattr(
+        pty_session_registry,
+        "write",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EIO, "write pipe failed")),
+    )
+    write_out = pty_tool.execute({"action": "write", "session_id": "pty-1", "data": "echo hi"})
+    assert not write_out.ok
+    assert write_out.error_code == "COMMAND_FAILED"
+    assert write_out.effect_outcome == "not_started"
+    assert "写入终端会话失败" in write_out.output and "启动终端会话失败" not in write_out.output
+    assert write_out.result_envelope["error_details"]["stage"] == "write"
+
+    monkeypatch.setattr(
+        pty_session_registry,
+        "resize",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EIO, "ioctl resize failed")),
+    )
+    resize_out = pty_tool.execute({"action": "resize", "session_id": "pty-1", "columns": 100, "rows": 40})
+    assert not resize_out.ok
+    assert resize_out.error_code == "TOOL_OPERATION_OUTCOME_UNKNOWN"
+    assert resize_out.reported_error_code == "COMMAND_FAILED"
+    assert resize_out.effect_outcome == "unknown"
+    assert "调整终端尺寸失败" in resize_out.output and "启动终端会话失败" not in resize_out.output
+    assert resize_out.result_envelope["error_details"]["stage"] == "resize"
+
+    # P2-3: _format_store_read_error must never emit "str: ..." prefix and must redact secrets.
+    assert _format_store_read_error("corrupt msg") == "corrupt msg"
+    dict_formatted = _format_store_read_error(
+        {"error_type": "DataCorruptionError", "message": "corrupt line 3 Bearer sk_secret_token_123"}
+    )
+    assert not dict_formatted.startswith("str:")
+    assert "DataCorruptionError: corrupt line 3" in dict_formatted
+    assert "sk_secret_token_123" not in dict_formatted

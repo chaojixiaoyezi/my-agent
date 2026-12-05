@@ -10,10 +10,11 @@ import json
 from typing import Any
 
 from ..common.opaque_id import OpaqueIdError, validate_path_segment
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.channels import project_user_reply
 from ..conversation.display_checkpoint import is_display_checkpoint
 from ..conversation.models import MessageLogEntry, is_audit_background_transcript_entry
-from ..runtime_errors import compact_error_message
+from ..runtime_errors import _MAX_ERROR_TEXT_CHARS, compact_error_message
 
 # 读取历史消息时默认返回的字符数。
 READ_DEFAULT_CHARS = 6_000
@@ -140,8 +141,14 @@ def _format_store_read_error(error: object) -> str:
         kind = str(raw.get("error_type") or raw.get("reason") or raw.get("code") or "").strip()
         msg = str(raw.get("message") or raw.get("error") or "").strip()
         text = f"{kind}: {msg}" if (kind and msg) else (msg or kind)
-        return compact_error_message(text)
-    return compact_error_message(raw)
+    else:
+        text = str(raw or "").strip()
+    if not text:
+        return ""
+    redacted = redact_diagnostic_text(text)
+    if len(redacted) <= _MAX_ERROR_TEXT_CHARS:
+        return redacted
+    return redacted[:_MAX_ERROR_TEXT_CHARS] + "\n... 已截断"
 
 
 def visible_conversation_row(row: MessageLogEntry) -> bool:
