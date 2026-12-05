@@ -430,7 +430,13 @@ class TuiControlOperationReconciler:
                 next_attempt_at=time.time() + delay,
             )
         )
-        if retry_saved and attempts == 1:
+        stop_delivery_confirmed = (
+            entry.command_kind == "stop"
+            and result.control_state == "stop_convergence_pending"
+            and result.delivery_status == "accepted"
+            and bool(operation_id)
+        )
+        if retry_saved and attempts == 1 and not stop_delivery_confirmed:
             self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))
 
     # LLM: A terminal server receipt is the authority for removing the durable row. Completion

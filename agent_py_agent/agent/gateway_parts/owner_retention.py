@@ -1094,7 +1094,7 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
                                   'effect_outcome=not_started; next_action=inspect archive index in maintenance') from exc
 
 
-def _packed_terminal_bytes(paths, relative, deadline):
+def _packed_terminal_bytes(paths, relative, deadline, *, wait_for_index: bool = False):
     directory, _, name = relative.rpartition("/")
     from .runtime_file_retention import (
         is_gateway_terminal_segment_key,
@@ -1103,7 +1103,8 @@ def _packed_terminal_bytes(paths, relative, deadline):
 
     if directory == "input_receipts" or not is_gateway_terminal_segment_key(directory, name):
         return None
-    return lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+    return lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline,
+                                           wait_for_index=wait_for_index)
 
 
 def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
@@ -1180,9 +1181,10 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permissi
         os.close(directory)
 
 
-def sealed_receipt_exists(paths, relative: str, *, probe_seconds: float | None = None) -> bool:
+def sealed_receipt_exists(paths, relative: str, *, probe_seconds: float | None = None,
+                          archive_wait_deadline: float | None = None) -> bool:
     """只核对现有定位器的主键，缺覆盖按原只读诊断上报。"""
-    deadline = _receipt_read_deadline()
+    deadline = _receipt_read_deadline(archive_wait_deadline)
     # 先给旧定位器一次主键探针，避免新版分段读取大帧耗完本拍。
     now = time.monotonic()
     if probe_seconds is not None and deadline is not None:
@@ -1197,7 +1199,8 @@ def sealed_receipt_exists(paths, relative: str, *, probe_seconds: float | None =
     except (DataCorruptionError, OSError, StoreSchemaNewerError, ValueError) as exc:
         legacy_error = exc
     check_io_deadline(deadline)
-    if _packed_terminal_bytes(paths, relative, deadline) is not None:
+    archive_options = {} if archive_wait_deadline is None else {"wait_for_index": True}
+    if _packed_terminal_bytes(paths, relative, deadline, **archive_options) is not None:
         return True
     if legacy_error is not None:
         raise legacy_error
@@ -1206,16 +1209,18 @@ def sealed_receipt_exists(paths, relative: str, *, probe_seconds: float | None =
 
 def gateway_terminal_exists(
     paths, name: str, *, include_sealed: bool = True, probe_seconds: float | None = None,
+    archive_wait_deadline: float | None = None,
 ) -> bool:
     """优先检查热终态；活领取的恢复扫描可以跳过封存索引。"""
     if include_sealed and probe_seconds is None:
-        check_io_deadline(_receipt_read_deadline())
+        check_io_deadline(_receipt_read_deadline(archive_wait_deadline))
     canonical = paths.terminal / name
     try:
         info = canonical.lstat()
     except FileNotFoundError:
+        archive_options = {} if archive_wait_deadline is None else {"archive_wait_deadline": archive_wait_deadline}
         return include_sealed and sealed_receipt_exists(
-            paths, str(canonical.relative_to(paths.root)), probe_seconds=probe_seconds,
+            paths, str(canonical.relative_to(paths.root)), probe_seconds=probe_seconds, **archive_options,
         )
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise DataCorruptionError("规范终态存在性要求原单链接普通文件")

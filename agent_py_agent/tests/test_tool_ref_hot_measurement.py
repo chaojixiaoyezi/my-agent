@@ -19,7 +19,16 @@ from agent_py_agent.agent.memory_archive.artifact import reader
 from agent_py_agent.agent.memory_store.promotion import LocalStoreToolEvidenceVerifier
 from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
 from agent_py_agent.tests.helper_tool_ref_isolation import run_measurement_isolated
-from agent_py_agent.tests.test_tool_ref_scope_measurement import _corpus, _install_meter
+from agent_py_agent.tests.test_tool_ref_scope_measurement import (
+    _corpus,
+    _install_meter,
+    expected_index_paths,
+)
+
+ARTIFACT_CALL_ID = "hit-0-tool_output"
+ARTIFACT_REF = f"request-hit:{ARTIFACT_CALL_ID}"
+ARTIFACT_CONTENT = "synthetic display"
+PRIMARY_ARTIFACT_MODES = frozenset({"artifact", "display", "estimate"})
 
 
 @pytest.mark.parametrize("mode", ["artifact", "display", "estimate", "promotion", "control", "carry"])
@@ -28,10 +37,11 @@ def test_large_hot_entry_read_work(monkeypatch, mode: str, request) -> None:
         return
     tmp_path: Path = request.getfixturevalue("tmp_path")
     index_bytes, corpus_sha256 = hot_corpus(tmp_path)
-    (tmp_path / "blobs/tool_outputs/hit-0-tool_output.txt").write_text(json.dumps({"kind": "tool_output", "content": "synthetic display"}))
+    primary_bytes = (tmp_path / "blobs/tool_outputs/index.jsonl").stat().st_size
     stats = {"json_loads": 0, "lookups": 0, "index_opens": 0, "read_bytes": 0}
+    opened_indexes = []
     with monkeypatch.context() as context:
-        _install_meter(context, stats)
+        _install_meter(context, stats, opened_indexes)
         gc.collect()
         tracemalloc.start()
         start = time.perf_counter()
@@ -44,25 +54,34 @@ def test_large_hot_entry_read_work(monkeypatch, mode: str, request) -> None:
     stats.update(mode=mode, index_bytes=index_bytes, corpus_sha256=corpus_sha256)
     print("\nE11E_HOT_MEASURE=" + json.dumps(stats, sort_keys=True))
     assert_hot_result(mode, result)
-    assert stats["lookups"] == 1  # 计规范索引枚举；artifact路径权限复核另有根目录枚举，不读取索引。
-    assert stats["index_opens"] == 1000
-    assert stats["read_bytes"] == index_bytes
-    expected = {"artifact": 16007, "display": 16007, "estimate": 16006, "promotion": 16006}
-    assert stats["json_loads"] == expected.get(mode, 16012)
+    expected_paths = expected_index_paths(tmp_path)
+    if mode in PRIMARY_ARTIFACT_MODES:
+        # 完整引用先查主索引，随后核验同一索引的缓存摘要。历史目录没有参与此次查找。
+        assert stats["lookups"] == 0
+        assert stats["index_opens"] == 2
+        assert opened_indexes == expected_paths[:1] * 2
+        assert stats["read_bytes"] == primary_bytes * 2
+        assert stats["json_loads"] == (18 if mode == "estimate" else 19)
+    else:
+        assert stats["lookups"] == 1
+        assert stats["index_opens"] == 1000
+        assert opened_indexes == expected_paths
+        assert stats["read_bytes"] == index_bytes
+        assert stats["json_loads"] == (16006 if mode == "promotion" else 16012)
     assert stats["peak_bytes"] < 3 * 1024 * 1024
 
 
 def invoke_hot(mode: str, root: Path):
     if mode == "artifact":
-        return ReadArtifactTool(root).execute({"artifact_ref": "hit-0-tool_output", "max_chars": 64})
+        return ReadArtifactTool(root).execute({"artifact_ref": ARTIFACT_REF, "max_chars": 64})
     if mode == "display":
         event = SimpleNamespace(result=SimpleNamespace(metadata={"archive_output_record": {
-            "output_externalized": True, "call_id": "hit-0-tool_output"}}),
+            "output_externalized": True, "call_id": ARTIFACT_CALL_ID, "scoped_call_id": ARTIFACT_REF}}),
             request=SimpleNamespace(agent=SimpleNamespace(root=root, owner_home=root), params=SimpleNamespace(task_attributes={})),
             call=SimpleNamespace(run_id="request-hit"))
         return display_archive._original_output(event)
     if mode == "estimate":
-        return reader.estimate_tool_output_artifact_size(reader.ReadToolOutputArtifactRequest(root, "hit-0-tool_output"))
+        return reader.estimate_tool_output_artifact_size(reader.ReadToolOutputArtifactRequest(root, ARTIFACT_REF))
     if mode == "promotion":
         verifier = LocalStoreToolEvidenceVerifier(object(), owner_id="synthetic", owner_root=root)
         return verifier.verify({"owner_id": "synthetic", "run_id": "request-hit", "call_id": "hit-0-tool_output", "tool": "read_file"})
@@ -74,9 +93,15 @@ def invoke_hot(mode: str, root: Path):
 def hot_corpus(root: Path) -> tuple[int, str]:
     _corpus(root)
     index = root / "blobs/tool_outputs/index.jsonl"
-    original = json.dumps(str(root / "hit-0-tool_output.txt")).encode()
-    canonical = json.dumps(str(root / "blobs/tool_outputs/hit-0-tool_output.txt")).encode()
-    index.write_bytes(index.read_bytes().replace(original, canonical))
+    artifact = index.parent / f"{ARTIFACT_CALL_ID}.txt"
+    body = ARTIFACT_CONTENT.encode()
+    digest = hashlib.sha256(body).hexdigest()
+    artifact.write_text(json.dumps({"kind": "tool_output", "content": ARTIFACT_CONTENT}), encoding="utf-8")
+    rows = [json.loads(line) for line in index.read_bytes().splitlines()]
+    for row in rows:
+        if row["call_id"] == ARTIFACT_CALL_ID:
+            row.update(path=str(artifact), scoped_call_id=ARTIFACT_REF, sha256=digest, size_bytes=len(body))
+    index.write_bytes(b"\n".join(json.dumps(row).encode() for row in rows) + b"\n")
     total, digest = 0, hashlib.sha256()
     for path in tool_output_index_paths_for_lookup(root):
         content = path.read_bytes()
@@ -87,13 +112,17 @@ def hot_corpus(root: Path) -> tuple[int, str]:
 
 def assert_hot_result(mode: str, result) -> None:
     if mode == "artifact":
-        assert result.ok is True
+        assert result.ok is True, result.output
+        payload = json.loads(result.output)
+        assert payload["content"] == ARTIFACT_CONTENT
+        assert payload["artifact_ref"] == ARTIFACT_REF
+        assert payload["content_hash_verified"] is True
         return
     if mode == "display":
-        assert result == "synthetic display"
+        assert result == ARTIFACT_CONTENT
         return
     if mode == "estimate":
-        assert result == 7
+        assert result == len(ARTIFACT_CONTENT.encode())
         return
     if mode == "promotion":
         assert result is None  # 原语料没有operation成功事实，不能因匹配身份而证明晋升成功

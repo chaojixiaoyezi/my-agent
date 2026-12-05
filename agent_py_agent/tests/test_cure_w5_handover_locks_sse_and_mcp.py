@@ -5,7 +5,7 @@
 - Guidance pending index read-only fast path under concurrency
 - Lease service non-blocking transition lock probing under contention
 - NetworkGatewayObserver monotonic deadline tracking and inactivity refreshes
-- Standalone MCP server mid-turn lazy reconnection and timeout defaults
+- Standalone MCP server run-boundary reconnection and timeout defaults
 """
 
 from __future__ import annotations
@@ -42,18 +42,14 @@ from agent_py_agent.agent.prompting_parts.builder import (
     PromptBuilder,
 )
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.tooling.mcp_client import (
-    MCPServerConfig,
-    MCPStdioClient,
-    MCPToolInfo,
+from agent_py_agent.agent.tooling.mcp_client import MCPServerConfig
+from agent_py_agent.agent.tooling.mcp_registration import MCPProxyTool, parse_mcp_servers
+from agent_py_agent.agent.tooling.process_session_records import ACTIVATION_PROCESS_SESSION_SCHEMA
+from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+from agent_py_agent.cli.chat_parts.gateway_client import (
+    GatewayChunkPollRequest,
+    NetworkGatewayObserver,
 )
-from agent_py_agent.agent.tooling.mcp_registration import (
-    MCPProxyTool,
-    build_proxy_tool,
-    parse_mcp_servers,
-    register_mcp_servers,
-)
-from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
 from agent_py_agent.cli.gateway_process import (
     record_standalone_stop,
     record_standalone_stop_observation,
@@ -198,6 +194,9 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
     client.activation_ref = activation_ref
 
     dead_record = {
+        "schema": ACTIVATION_PROCESS_SESSION_SCHEMA,
+        "pid_birth_token": "proc:100",
+        "child_launch_started": False,
         "session_id": "sess-dead",
         "activation_scope": {
             "owner_id": "local/main",
@@ -205,7 +204,7 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
             "plugin_id": "demo",
             "activation_id": act_id,
         },
-        "status": "stopped",
+        "status": "exited",
         "stop_requested": True,
         "pid": 9999998,
         "child_pid": 0,
@@ -221,13 +220,17 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
 
     with (
         patch("agent_py_agent.agent.plugin_runtime.ProcessSessionStore", return_value=mock_store),
-        patch("agent_py_agent.agent.plugin_runtime.is_pid_alive", return_value=False),
+        patch("agent_py_agent.agent.plugin_runtime._plugin_process_instance_gone", return_value=True) as gone,
     ):
         client.require_settled_previous_resources()
+        gone.assert_called_once_with(dead_record["pid"], dead_record["pid_birth_token"])
         assert len(mock_written) == 1
         assert mock_written[0]["termination"]["cleanup"]["confirmed"] is True
 
     live_record = {
+        "schema": ACTIVATION_PROCESS_SESSION_SCHEMA,
+        "pid_birth_token": "proc:100",
+        "child_launch_started": False,
         "session_id": "sess-live",
         "activation_scope": {
             "owner_id": "local/main",
@@ -249,10 +252,11 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
 
     with (
         patch("agent_py_agent.agent.plugin_runtime.ProcessSessionStore", return_value=mock_store_live),
-        patch("agent_py_agent.agent.plugin_runtime.is_pid_alive", return_value=True),
+        patch("agent_py_agent.agent.plugin_runtime._plugin_process_instance_gone", return_value=False) as gone,
     ):
         with pytest.raises(PluginResourceUnsettledError) as exc_info:
             client.require_settled_previous_resources()
+        gone.assert_called_once_with(live_record["pid"], live_record["pid_birth_token"])
         assert isinstance(exc_info.value, RuntimeError)
         assert isinstance(exc_info.value, ValueError)
 
@@ -331,19 +335,34 @@ def test_lease_service_refresh_nonblocking_under_contention(tmp_path: Path):
 
 
 # 6. NetworkGatewayObserver monotonic window and inactivity refreshes
-def test_network_gateway_observer_monotonic_and_activity_refreshes(tmp_path: Path):
-    """Verify NetworkGatewayObserver refreshes idle deadlines on SSE events and pending approvals."""
+def test_network_gateway_observer_monotonic_and_activity_refreshes(tmp_path: Path, monkeypatch):
+    """Verify the HTTP observer refreshes deadlines on progress and pending approvals."""
+    from agent_py_agent.cli.chat_parts import gateway_client
+
     observer = NetworkGatewayObserver("http://127.0.0.1:9999", None)
     observer._http_only = True
 
     events_received = []
     timeouts_called = []
+    wall_start = 2_000_000_000.0
+    elapsed = 0.0
 
-    request = SimpleNamespace(
+    def advance_wait(delay):
+        nonlocal elapsed
+        elapsed += delay
+        return False
+
+    monkeypatch.setattr(gateway_client, "time", SimpleNamespace(
+        monotonic=lambda: elapsed, time=lambda: wall_start, sleep=time.sleep,
+    ))
+
+    request = GatewayChunkPollRequest(
+        chunk_path=tmp_path / "req-obs.chunks.jsonl",
         terminal_path=tmp_path / "req-obs.json",
-        deadline=time.time() + 0.15,
-        inactivity_timeout_seconds=0.1,
+        deadline=wall_start + 0.15,
+        inactivity_timeout_seconds=0.3,
         is_wait_cancelled=lambda: False,
+        wait_for_cancel=advance_wait,
         on_wait_timeout=lambda: timeouts_called.append(1),
         on_chunk=lambda chunk: None,
         on_event=lambda ev: events_received.append(ev),
@@ -358,28 +377,17 @@ def test_network_gateway_observer_monotonic_and_activity_refreshes(tmp_path: Pat
         nonlocal progress_polls, result_polls
         if "progress" in path:
             progress_polls += 1
+            cursor = progress_polls - 1 if progress_polls <= 3 else 4
+            assert f"?since={cursor}&" in path
             if progress_polls <= 3:
-                return 200, {
-                    "events": [
-                        {
-                            "kind": "assistant_text_delta",
-                            "delta": f"chunk-{progress_polls}",
-                            "seq": progress_polls,
-                        }
-                    ],
-                    "next": progress_polls,
-                }
-            elif progress_polls == 4:
-                return 200, {
-                    "events": [
-                        {
-                            "kind": "agent_tool_approval",
-                            "status": "waiting_for_approval",
-                            "seq": 4,
-                        }
-                    ],
-                    "next": 4,
-                }
+                events = [{
+                    "kind": "assistant_text_delta",
+                    "delta": f"chunk-{progress_polls}",
+                    "seq": progress_polls,
+                }]
+                if progress_polls == 3:
+                    events.append({"kind": "agent_tool_approval", "status": "waiting_for_approval", "seq": 4})
+                return 200, {"events": events, "next": events[-1]["seq"]}
             return 200, {"events": [], "next": 4}
         else:
             result_polls += 1
@@ -387,24 +395,23 @@ def test_network_gateway_observer_monotonic_and_activity_refreshes(tmp_path: Pat
                 return 200, {"ok": True, "status": "completed"}
             return 202, {
                 "status": "processing",
-                "lease_heartbeat_at": time.time(),
-                "status_phase": "waiting_for_approval" if result_polls >= 3 else "executing",
+                # 第四轮只有审批状态，没有新事件或心跳，仍需跨过上次进度的超时点。
+                "status_phase": "waiting_for_approval" if result_polls == 4 else "executing",
             }
 
     observer.request_json = mock_request_json
 
-    start = time.monotonic()
     result = observer(request)
-    elapsed = time.monotonic() - start
 
     assert result == {"ok": True, "status": "completed"}
-    assert len(events_received) >= 4
-    assert elapsed >= 0.15
+    assert [event["seq"] for event in events_received] == [1, 2, 3, 4]
+    assert not timeouts_called
+    assert elapsed == pytest.approx(0.8)
 
 
-# 7. MCPStdioClient + MCPProxyTool lazy reconnect and default_timeout propagation
-def test_mcp_standalone_lazy_reconnect_and_timeout_propagation(tmp_path: Path):
-    """Verify standalone stdio server reconnects mid-turn and default_timeout propagates."""
+# 7. MCPProxyTool transport binding, run-boundary reconnect and default_timeout propagation
+def test_mcp_standalone_run_boundary_reconnect_and_timeout_propagation(tmp_path: Path):
+    """Verify the next run reconnects a standalone server and default_timeout propagates."""
     cfg_raw = {
         "command": sys.executable,
         "args": ["-c", "import sys; print('ready')"],
@@ -442,59 +449,46 @@ def test_mcp_standalone_lazy_reconnect_and_timeout_propagation(tmp_path: Path):
         "        args = req.get('params', {}).get('arguments', {})\n"
         "        resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'content': [{'type': 'text', 'text': args.get('text', '')}]}}\n"
         "        sys.stdout.write(json.dumps(resp) + '\\n'); sys.stdout.flush()\n"
-        "        if args.get('text') == 'die':\n"
-        "            sys.exit(0)\n"
     )
 
-    registry = SimpleNamespace(tools={})
     server_dict = {
         "echo_srv": {
             "command": sys.executable,
             "args": ["-c", echo_script],
             "timeout": 15.0,
+            "tool_effects": {"echo": "read_only"},
         }
     }
 
-    clients = register_mcp_servers(registry, server_dict, default_timeout=240.0)
-    assert len(clients) == 1
-    client = clients[0]
-
+    registry = ToolRegistry(ToolRegistryParams(
+        workspace_root=tmp_path, max_chars=6000, max_entries=100, max_matches=30,
+        web_max_chars=12000, http_timeout=30, catalog_limit=20, retrieval_limit=3,
+        vector_search_enabled=False, mcp_servers=server_dict, defer_mcp_connect=False,
+    ))
     try:
+        client, = registry._mcp_clients
         assert client.is_running()
-        tool = registry.tools["mcp__echo_srv__echo"]
+        tool_name = "mcp__echo_srv__echo"
+        tool = registry.tools[tool_name]
         assert isinstance(tool, MCPProxyTool)
-        # Standalone server leaves transport=None on MCPProxyTool to delegate to client
-        assert tool.transport is None
+        original_transport = client.connection()
+        assert tool.transport is original_transport
 
-        outcome1 = tool.execute({"text": "hello"})
-        assert outcome1.ok is True
-        assert "hello" in outcome1.output
+        outcome = tool.execute({"text": "hello"})
+        assert outcome.ok and "hello" in outcome.output
 
-        outcome_die = tool.execute({"text": "die"})
-        assert outcome_die.ok is True
-        time.sleep(0.1)
+        original_transport.binding.process.kill()
+        assert original_transport.inbox.closed.wait(5)
+        assert not tool.execute({"text": "stale"}).ok
+        assert registry.tools[tool_name] is tool
 
-        # Subprocess is now dead; verify next call transparently triggers lazy reconnect
-        outcome2 = tool.execute({"text": "revived"})
-        assert outcome2.ok is True
-        assert "revived" in outcome2.output
-
-        # Explicit transport pinning test (as in plugin activation)
-        bound_transport = client.connection()
-        pinned_proxy = build_proxy_tool(
-            client,
-            "echo_srv",
-            MCPToolInfo("echo", "echo", {"type": "object"}),
-            transport=bound_transport,
-        )
-        assert pinned_proxy.transport is bound_transport
-
-        client.disconnect(transport=bound_transport)
-        outcome_revoked = pinned_proxy.execute({"text": "stale"})
-        assert outcome_revoked.ok is False
+        registry.prepare_for_run_and_wait()
+        revived = registry.tools[tool_name]
+        assert revived is not tool
+        assert revived.transport is client.connection()
+        assert revived.transport is not original_transport
+        assert not tool.execute({"text": "still stale"}).ok
+        outcome = revived.execute({"text": "revived"})
+        assert outcome.ok and "revived" in outcome.output
     finally:
-        for c in clients:
-            try:
-                c.stop()
-            except Exception:
-                pass
+        registry.close_mcp_clients()

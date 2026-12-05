@@ -15,6 +15,8 @@ from agent_py_agent.tests.test_conveyor_m18_control_operation_retention import _
 def _isolated_sqlite_pool(monkeypatch):
     # 空闲连接登记与其缓存票据必须属于同一测试，避免继承前一台 Gateway 的缓存占用。
     registry = sqlite_pool._Registry()
+    # 测试让回执维护车道发起退休，借用连接时的自动退休不参与这次交错。
+    registry.next_retirement = float("inf")
     monkeypatch.setattr(sqlite_pool, "_REGISTRY", registry)
     monkeypatch.setattr(sqlite_pool, "_CAPACITY", sqlite_pool._CapacityLedger())
     yield

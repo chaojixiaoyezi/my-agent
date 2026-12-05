@@ -10,6 +10,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from types import TracebackType
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.cache_freshness import cache_entry_trustworthy
@@ -229,11 +230,14 @@ class HistorySnapshot(TranscriptReader):
         self.selection = None
         self.continuing = False
 
-    def __exit__(self, *exc):
+    def __exit__(
+        self, exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None, traceback: TracebackType | None = None,
+    ) -> None:
         try:
             self._close_cold(verify=False)
         finally:
-            super().__exit__(*exc)
+            super().__exit__(exc_type, exc_value, traceback)
 
     def _close_cold(self, *, verify=True):
         if self.cold is not None:

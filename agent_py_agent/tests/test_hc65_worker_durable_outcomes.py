@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -44,9 +44,16 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
     gate.note_ready_stale = stale_hints.append
     entered, resume = Event(), Event()
     original_page = request_ready_index.directory_page
+    maintenance_thread = None
+
+    def discover_legacy():
+        nonlocal maintenance_thread
+        maintenance_thread = current_thread()
+        return request_ready_index.reconcile_ready_slice(paths.inbox)
 
     def held_directory_page(directory, cookie, *, limit):
-        if directory == paths.inbox:
+        # 只阻塞后台发现，保留派发线程自身有界的原件补核。
+        if directory == paths.inbox and current_thread() is maintenance_thread:
             entered.set()
             assert resume.wait(10), "legacy discovery was never released"
         return original_page(directory, cookie, limit=limit)
@@ -59,22 +66,23 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
         return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        background = pool.submit(request_ready_index.reconcile_ready_slice, paths.inbox)
+        background = pool.submit(discover_legacy)
         try:
             assert entered.wait(5), "maintenance did not enter legacy discovery"
             first = pool.submit(dispatch)
-            assert first.result(timeout=1) == 1
+            claimed_before_discovery = first.result(timeout=1)
+            assert claimed_before_discovery == len(claims)
             assert not background.done()
-            assert [claim.request_id for claim in claims] == ["published"]
+            assert "published" in {claim.request_id for claim in claims}
             assert stale_hints == [("stale.json",)]
-            assert legacy.exists()
         finally:
             resume.set()
             background.result(timeout=5)
 
     gate.mark_ready_index_changed()
-    assert dispatch() == 2
-    assert {claim.request_id for claim in claims} == {"published", "stale", "legacy"}
+    claimed_after_discovery = dispatch()
+    assert claimed_after_discovery == 3 - claimed_before_discovery
+    assert sorted(claim.request_id for claim in claims) == ["legacy", "published", "stale"]
     stale = next(claim for claim in claims if claim.request_id == "stale")
     assert read_json_file(stale.path)["prompt"] == "new file revision"
     # 旧目录游标可能要先读完原页，再从新目录版本开始。

@@ -19,6 +19,8 @@ from ...common.json_io import (
     shared_json_file_lock,
 )
 from ...io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ...io.sqlite_pool import open_budgeted_sqlite
+from ...runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ...runtime_errors import runtime_error_report
 from ..compact_apply import (
     _apply_paths,
@@ -160,11 +162,15 @@ def _metadata_path_from_global_ledger(workspace: Path, apply_ref: str) -> Path |
                 return None
             try:
                 return _indexed_metadata_path(workspace, handle, target)
+            except (InterruptedError, RuntimeDatabaseDeferred):
+                raise
             except (OSError, sqlite3.Error):
                 handle.seek(0)
                 for line in handle:
                     if (path := _record_metadata_path(workspace, _decode_ledger_record(line), target)) is not None:
                         return path
+    except InterruptedError:
+        raise
     except OSError:
         return None
     return None
@@ -198,15 +204,17 @@ def _indexed_metadata_path(workspace: Path, handle: BinaryIO, target: str) -> Pa
     with locked_json_path(index):
         info = _prepare_index_file(index)
         try:
-            return _lookup_index(index, workspace, handle, target)
+            return _lookup_index(index, info, workspace, handle, target)
+        except RuntimeDatabaseDeferred:
+            raise
         except sqlite3.DatabaseError as exc:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
                 raise
             if not os.path.samestat(info, index.lstat()):
                 raise
             index.unlink()
-            _prepare_index_file(index)
-            return _lookup_index(index, workspace, handle, target)
+            info = _prepare_index_file(index)
+            return _lookup_index(index, info, workspace, handle, target)
 
 
 def _prepare_index_file(index: Path) -> os.stat_result:
@@ -214,14 +222,23 @@ def _prepare_index_file(index: Path) -> os.stat_result:
         os.close(os.open(index, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:
         pass
+    return _index_file_stat(index)
+
+
+def _index_file_stat(index: Path) -> os.stat_result:
     info = index.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _owner_uid_matches(info):
         raise OSError("invalid compact ledger index file")
     return info
 
 
-def _lookup_index(index: Path, workspace: Path, handle: BinaryIO, target: str) -> Path | None:
-    with closing(sqlite3.connect(index)) as db, db:
+def _lookup_index(index: Path, info: os.stat_result, workspace: Path, handle: BinaryIO, target: str) -> Path | None:
+    def verify_index() -> None:
+        if index.parent.resolve() != index.parent or not os.path.samestat(info, _index_file_stat(index)):
+            raise OSError("compact ledger index changed before opening")
+
+    uri = index.as_uri() + "?mode=rw"
+    with closing(open_budgeted_sqlite(index, uri, uri=True, before_connect=verify_index)) as db, db:
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         db.execute("BEGIN IMMEDIATE")

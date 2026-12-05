@@ -8,7 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_py_agent.cli.chat_parts import tui_actions
-from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationReconciler
+from agent_py_agent.cli.chat_parts.tui_control_delivery import (
+    TuiControlOperationReconciler,
+    _lane_entries,
+)
 from agent_py_agent.cli.chat_parts.tui_input_delivery import TuiActiveInputReconciler
 
 
@@ -61,11 +64,10 @@ def test_empty_control_and_settings_lanes_wait_idle_delay(tmp_path):
         stop = threading.Event()
         reconciler = _control(tmp_path, stop, idle_delay=30.0)
         wake = _Wake(stop)
-        if settings:
-            reconciler._settings_wake = wake
-        else:
-            reconciler._wake = wake
-        reconciler._run(settings=settings)
+        def select():
+            return _lane_entries(reconciler._read_entries(), settings)
+
+        reconciler._run(wake, select)
         assert len(wake.timeouts) == 1 and 29.0 < wake.timeouts[0] <= 30.0
 
 

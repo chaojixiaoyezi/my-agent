@@ -229,7 +229,7 @@ def test_actual_environment_uninstall_revokes_old_snapshot_and_preserves_core_to
     try:
         enable_with_confirmation(service, "sample-peek")
         entry = service.installations.snapshot()[0]
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         before = invoke_registered_tool(service, registry, name, {"path": str(source)})
         assert before["state"] == "succeeded", before
         old = registry.runtime_snapshot(run_id="old")
@@ -241,7 +241,7 @@ def test_actual_environment_uninstall_revokes_old_snapshot_and_preserves_core_to
         assert not list((service.context.owner.plugins_dir / "packages").glob("*.zip"))
         rejected = invoke_registered_tool(service, registry, name, {"path": str(source)}, request_id="old", snapshot=old)
         assert rejected["state"] == "failed", rejected
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert name not in registry.tools and "read_file" in registry.tools
         core = execute_registry_test_call(registry, "read_file", {"path": str(source)})
         assert core.ok, core

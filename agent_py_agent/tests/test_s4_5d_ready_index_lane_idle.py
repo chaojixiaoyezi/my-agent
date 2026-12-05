@@ -200,10 +200,14 @@ class _Lane:
         gate.note_inbox_changed = self.lanes._note_inbox_changed
         gate.ready_reconcile_in_background = True
         self.results = []
+        self.results_changed = threading.Condition()
 
         def step():
-            self.results.append(self.lanes._repair_ready_slice())
-            return self.results[-1]
+            result = self.lanes._repair_ready_slice()
+            with self.results_changed:
+                self.results.append(result)
+                self.results_changed.notify_all()
+            return result
 
         self.worker = threading.Thread(target=self.lanes._run, args=(gateway_loops._READY_INDEX_SITE, step),
                                        daemon=True)
@@ -253,7 +257,9 @@ def test_unregistered_drop_is_dispatched_promptly_while_lane_is_backed_off(tmp_p
         _write(paths.inbox / "external.json", _payload("external"))
         elapsed = _dispatch_until_claimed(paths, gate, "external")
         assert elapsed is not None and elapsed < 3.0, "未登记的放入应经派发侧目录戳唤醒车道后数秒内派发"
-        assert len(lane.results) > before
+        # 提交可先被派发读到，维护线程随后才登记此轮的结果。
+        with lane.results_changed:
+            assert lane.results_changed.wait_for(lambda: len(lane.results) > before, timeout=3.0)
 
 
 def test_confirm_failure_in_place_rewrite_is_dispatched_promptly(tmp_path, quiet, monkeypatch):

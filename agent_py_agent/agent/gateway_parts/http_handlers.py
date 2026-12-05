@@ -695,7 +695,7 @@ def _send_archived_terminal_result(
     )
     payload = terminal_report.payload
     if terminal_report.lock_busy and _all_user_access(access):
-        pending = (terminal_report.load_error or {}).get("error_type") == GatewayArchiveCoveragePending.__name__
+        pending = isinstance(terminal_report.source_error, GatewayArchiveCoveragePending)
         handler._send_json(503, {
             "request_id": access.request_id,
             "ok": False,

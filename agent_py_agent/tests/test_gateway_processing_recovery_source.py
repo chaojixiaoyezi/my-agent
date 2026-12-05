@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 )
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.gateway_parts.terminal_closeout_due import due_terminal_closeouts
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
@@ -163,7 +164,15 @@ def test_selected_recovery_can_probe_legacy_receipt_as_slice_expires(tmp_path, m
         paths, iter([claim.path]), context, deadline=slice_deadline, retry=deferred.append,
     )
     assert probes == ([] if live else [relative])
-    assert deferred == [claim.path] and not report.load_errors
+    assert not report.load_errors
+    due, _ = due_terminal_closeouts(paths)
+    if live:
+        assert deferred == [claim.path] and not due
+    else:
+        assert not deferred
+        assert [(entry.request_id, entry.attempt_id) for entry in due] == [
+            (claim.request_id, claim.execution_attempt_id),
+        ]
     assert report.summary['checked'] == 1 and report.summary['requeued'] == report.summary['archived'] == 0
     assert claim.path.read_bytes() == before and not queued.exists()
 

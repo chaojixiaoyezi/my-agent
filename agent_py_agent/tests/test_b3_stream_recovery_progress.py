@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts import durable_commit, io, recovery
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.terminal_closeout_due import due_terminal_closeouts
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayStartupRecovery
@@ -315,7 +316,9 @@ def test_startup_retries_exact_durability_confirmation_without_repeating_sync(pa
     # 新进程没有继承成功同步的内存见证；每次真实成功同步都超过一个片。
     monkeypatch.setattr(recovery, "_TERMINAL_SYNCED", OrderedDict())
     clock = [time.monotonic()]
+    wall_clock = [time.time()]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "time", lambda: wall_clock[0])
     syncs = []
     sync = durable_commit.reaffirm_durable_commit
 
@@ -345,7 +348,9 @@ def test_startup_retries_exact_durability_confirmation_without_repeating_sync(pa
     ))
     dispatcher._processing_recovery_scan = scan
     dispatcher._startup_processing_recovery = startup
-    dispatcher._recovery_context = lambda **kwargs: recovery._RecoveryContext(time.time(), 2, 1, True, None, None)
+    dispatcher._recovery_context = lambda *, startup=False, planned_restart=False: recovery._RecoveryContext(
+        time.time(), 2, 1, startup, None, None, planned_restart=planned_restart,
+    )
     dispatcher._recover_throttle = gateway_loops._RecoverThrottle(dispatcher.bootstrap_agent)
     diagnostics = []
     monkeypatch.setattr(gateway_loops, "_report_processing_recovery_failures", diagnostics.extend)
@@ -356,18 +361,24 @@ def test_startup_retries_exact_durability_confirmation_without_repeating_sync(pa
         assert startup.pending and scan.more and not published and not diagnostics
         assert syncs == [(canonical, "terminal")]
         assert claim.path.exists() and not marker.exists() and startup.failed == 0
-        dispatcher._recover_once()
-        assert startup.pending and scan.more and len(syncs) == 1 and not published
-        delay = scan.confirmation_delay()
-        assert delay is not None and 0 < delay <= 0.25
-        clock[0] += 0.26
-        dispatcher._recover_once()
-        assert startup.pending and scan.more and not published and not diagnostics
+        due, _ = due_terminal_closeouts(paths)
+        assert [(entry.request_id, entry.attempt_id) for entry in due] == [
+            (claim.request_id, claim.execution_attempt_id),
+        ]
+
+        delay = dispatcher._drain_deferred_closeouts()
+        assert delay is not None and delay > 0
         assert marker.exists() and claim.path.exists() and hot_attempts == [claim.path]
-        clock[0] += 0.26
+        assert syncs == [(canonical, "terminal")] and not published and not diagnostics
+        assert due_terminal_closeouts(paths)[0] == []
+
+        wall_clock[0] += delay
+        assert dispatcher._drain_deferred_closeouts() is None
+        assert marker.exists() and not claim.path.exists()
+        assert hot_attempts == [claim.path, claim.path]
+        assert due_terminal_closeouts(paths) == ([], None)
         dispatcher._recover_once()
         assert startup.pending and not scan.more and not published
-        assert marker.exists() and not claim.path.exists()
         dispatcher._recover_once()
         assert not startup.pending and published == [(True, True)] and not diagnostics
     finally:

@@ -97,7 +97,7 @@ def test_reads_do_not_elect_a_rebuilder_and_maintenance_restores_exact_locator(s
         for reader in (read_json_file_report, read_json_snapshot):
             first = reader(paths.responses / 'inflight.json')
             assert not first.payload and first.lock_busy and first.load_error is not None
-            assert first.load_error['error_type'] == 'GatewayArchiveCoveragePending'
+            assert isinstance(first.source_error, archive.GatewayArchiveCoveragePending)
         with pytest.raises(archive.GatewayArchiveCoveragePending):
             archive.lookup_sealed_receipt(paths, 'requests/terminal/first.json')
         with pytest.raises(archive.GatewayArchiveCoveragePending):
@@ -215,7 +215,7 @@ def test_healthy_locator_reads_without_electing_a_rebuilder(sealed):
     assert index.stat() == before and _cold_bytes(paths) == cold
 
 
-@pytest.mark.parametrize('index_damage', ['missing', 'corrupt'])
+@pytest.mark.parametrize('index_damage', ['missing', 'empty', 'no_schema', 'corrupt'])
 def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, index_damage):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
@@ -234,7 +234,7 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
         assert path.name.endswith('.lock')
         path.unlink()
     paths.terminal.rmdir()
-    _damage(index)
+    _damage(index, index_damage)
     if index_damage == 'corrupt':
         index.write_bytes(b'not a sqlite database')
 
@@ -242,7 +242,7 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
         before = _tree(paths.root)
         for _ in range(2):
             status, pending = _get_json(port, '/result/request-a', user='admin')
-            if index_damage == 'missing':
+            if index_damage != 'corrupt':
                 assert status == 503 and pending['status'] == 'initializing'
                 assert pending['error_code'] == 'GATEWAY_ARCHIVE_INDEX_PENDING'
                 assert pending['effect_outcome'] == 'not_started' and pending['next_action']
@@ -257,8 +257,14 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
         for tick in range(len(LANE_BINDINGS)):
             assert run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False,
                                               quota_max_ms=1000, quota_max_entries=4096).ran
-            if index.is_file() and index.read_bytes().startswith(b'SQLite format 3\x00'):
+            try:
+                restored = archive.lookup_sealed_receipt(paths, 'requests/terminal/request-a.json')
+            except (archive.GatewayArchiveCoveragePending, DataCorruptionError):
+                continue
+            if restored is not None:
                 break
+        else:
+            pytest.fail('维护未恢复已提交的终态回执定位')
         assert index.is_file() and not paths.terminal.exists()
         assert _cold_bytes(paths) == cold
         after = _tree(paths.root)

@@ -19,7 +19,11 @@ def _rows(count):
 
 def _insert_rows(path, rows):
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executemany("INSERT INTO scheduler_due_owners VALUES (?, ?, ?, ?, ?, ?)", rows)
+        conn.executemany(
+            "INSERT INTO scheduler_due_owners "
+            "(provider, owner_kind, owner_id, next_due_at, lease_until, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
 
 
 def _measured_minimum(index, monkeypatch, owner=None):
@@ -33,7 +37,8 @@ def _measured_minimum(index, monkeypatch, owner=None):
 
     def connect():
         conn = original()
-        # 只计量被测查询，不把连接准备和建索引的成本混入热查询。
+        # SQLite 可能把首次 schema 加载计入第一条查询。热查询只计搜索本身。
+        conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
         conn.set_progress_handler(progress, 1)
         return conn
 

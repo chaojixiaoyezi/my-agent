@@ -26,7 +26,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import Context, ContextVar
 from dataclasses import asdict, dataclass, field
-from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -526,23 +525,6 @@ def _control_reply_keeps_host_paths(agent: object, scope: GatewayControlScope) -
                                     getattr(getattr(agent, "home_paths", None), "root", None), payload)
 
 
-# model_profile_service、skill_control_service、settings_control_service 在导入期依赖本模块的 owner 解析。
-# 领域处理器在命令鉴权完成后按需导入，避免循环引用与无关模块初始化。
-_GATEWAY_PATH_CONTROL_HANDLERS = {
-    "users": (".users_control_service", "execute_users_control"),
-    "sessions": (".session_control", "execute_session_control"),
-    "memory": (".memory_candidate_control", "execute_memory_candidate_control"),
-}
-_GATEWAY_SCOPE_CONTROL_HANDLERS = {
-    "schedule": (".schedule_control", "execute_schedule_control"),
-    "delegate": (".delegation_control", "execute_delegation_control"),
-    "model": (".model_profile_service", "execute_model_text_control"),
-    "skills": (".skill_control_service", "execute_skill_control"),
-    "agents": (".agents_control_service", "execute_agents_control"),
-    "settings": (".settings_control_service", "execute_settings_control"),
-}
-
-
 # LLM: preserve_host_paths 只由上面的入口或 /sessions control 按本次查看者传入，只影响状态正文里的宿主路径展示。
 # 函数用途: 分派一条已鉴权的会话控制命令，返回未带 S12 展示标记的原结果。
 def _dispatch_gateway_conversation_control(
@@ -581,12 +563,43 @@ def _dispatch_gateway_conversation_control(
         return ConversationControlResult(command.kind, False, "当前身份或入口不能使用此命令。输入 /help 查看可用命令。", error_code=error)
     if command.kind == "help":
         return ConversationControlResult("help", True, render_command_help(access, command.value))
-    if route := _GATEWAY_PATH_CONTROL_HANDLERS.get(command.kind):
-        module, handler = route
-        return getattr(import_module(module, __package__), handler)(agent, paths, command, scope)
-    if route := _GATEWAY_SCOPE_CONTROL_HANDLERS.get(command.kind):
-        module, handler = route
-        return getattr(import_module(module, __package__), handler)(agent, command, scope)
+    # 领域处理器通过本模块解析 owner，在鉴权后按命令导入以避免循环引用。
+    if command.kind == "users":
+        from .users_control_service import execute_users_control
+
+        return execute_users_control(agent, paths, command, scope)
+    if command.kind == "sessions":
+        from .session_control import execute_session_control
+
+        return execute_session_control(agent, paths, command, scope)
+    if command.kind == "memory":
+        from .memory_candidate_control import execute_memory_candidate_control
+
+        return execute_memory_candidate_control(agent, paths, command, scope)
+    if command.kind == "schedule":
+        from .schedule_control import execute_schedule_control
+
+        return execute_schedule_control(agent, command, scope)
+    if command.kind == "delegate":
+        from .delegation_control import execute_delegation_control
+
+        return execute_delegation_control(agent, command, scope)
+    if command.kind == "model":
+        from .model_profile_service import execute_model_text_control
+
+        return execute_model_text_control(agent, command, scope)
+    if command.kind == "skills":
+        from .skill_control_service import execute_skill_control
+
+        return execute_skill_control(agent, command, scope)
+    if command.kind == "agents":
+        from .agents_control_service import execute_agents_control
+
+        return execute_agents_control(agent, command, scope)
+    if command.kind == "settings":
+        from .settings_control_service import execute_settings_control
+
+        return execute_settings_control(agent, command, scope)
     if command.kind == "delivery":
         return _execute_gateway_delivery_control(agent, command, scope)
     if command.kind == "group":

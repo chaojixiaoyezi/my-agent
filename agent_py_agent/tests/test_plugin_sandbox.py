@@ -173,7 +173,7 @@ def test_real_platform_sandbox_blocks_writes_outside_the_data_dir(tmp_path):
     (tmp_path / "input.txt").write_text("工作区内容")
     registry = plugin_registry(service, plugin_process_sandbox=True)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         write, read = plugin_tool_name(PLUGIN_ID, "write"), plugin_tool_name(PLUGIN_ID, "read")
         inside = invoke_registered_tool(service, registry, write, {"path": str(data_dir / "note.txt"), "text": "ok"},
                                         request_id="inside")
@@ -219,7 +219,7 @@ def test_node_sample_runs_inside_the_platform_sandbox(tmp_path, _background_proc
     (tmp_path / "notes.txt").write_text("沙箱里的笔记", encoding="utf-8")
     registry = plugin_registry(service, plugin_process_sandbox=True)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         greeting = invoke_registered_tool(service, registry, plugin_tool_name("hello-node", "hello"), {}, request_id="hello")
         assert "来自 Node.js" in json.dumps(greeting, ensure_ascii=False), greeting
         read = invoke_registered_tool(service, registry, plugin_tool_name("hello-node", "read_text"), {"path": "notes.txt"},

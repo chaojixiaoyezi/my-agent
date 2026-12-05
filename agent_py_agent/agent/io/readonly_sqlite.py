@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
 from ..common.json_io import check_io_deadline
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 
@@ -86,6 +87,10 @@ def _verify_sidefiles(path: Path, *, transient_unlinked=False) -> None:
         _regular_file_stat(path.with_name(path.name + suffix), require_owner=True, transient_unlinked=transient_unlinked)
 
 
+class _WalCoverageUnavailable(BlockingIOError):
+    """存在 WAL，但暂时缺少只读连接所需的 SHM。"""
+
+
 # LLM: S3-8a：提交一致性交给 SQLite 原生读事务（调用方 BEGIN 后首读即固定 SHARED 锁或 WAL 快照），换库只认主库
 #   (dev, ino) 与 .generation.lock 身份（库内 epoch 随 S8-2 引入）。-journal、-wal/-shm 的出现与消失都是正常生命周期：
 #   普通提交改 size/mtime、写者持 RESERVED 时存在 -journal，都不再算代次变化。唯一需要精确文件版本的是没有任何侧车的
@@ -108,7 +113,7 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     if main is None:
         raise FileNotFoundError(errno.ENOENT, 'readonly SQLite database is missing')
     if wal is not None and shm is None:
-        raise BlockingIOError(errno.EAGAIN, 'readonly SQLite WAL coverage unavailable')
+        raise _WalCoverageUnavailable(errno.EAGAIN, 'readonly SQLite WAL coverage unavailable')
     cold = wal is None and shm is None and journal is None
     return cold, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
 
@@ -241,6 +246,8 @@ class ProjectionPermissionRepairRequired(PermissionError):
 class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
     """只读投影连接：租期归还只回滚、收游标（跟踪连接归还从不 checkpoint，S2-8）。"""
 
+    _verified_cold_wal = False
+
 
 class ProjectionReadUnavailableError(OSError):
     """现存投影无法只读核实；调用方保留未知，按结构化原因决定是否延期。"""
@@ -352,7 +359,6 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             generation_path = path.with_name(path.name + ".generation.lock")
             lock_identity = _regular_identity(generation_path, require_owner=True)
             generation_guarded = lock_identity is not None and (parent_fd is not None or os.name == "nt")
-            generation = _read_wal_generation(path) if stable_wal_snapshot else None
             # S3-8a：只有保留了冷 WAL 的 immutable 连接才记下精确版本做前后比对。
             immutable_version = []
 
@@ -370,6 +376,25 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 _verify_sidefiles(path, transient_unlinked=True)
                 if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
+
+            generation = None
+            if stable_wal_snapshot:
+                while True:
+                    try:
+                        generation = _read_wal_generation(path)
+                        break
+                    except _WalCoverageUnavailable:
+                        # EXCLUSIVE 写者可能短暂只留下 WAL。等原生覆盖恢复，不绕过 WAL 去读主库。
+                        if not blocking or deadline is None:
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        check_read_cancelled()
+                        time.sleep(min(remaining, FILE_LOCK_RETRY_INTERVAL_SECONDS))
+                        check_read_cancelled()
+                        check_io_deadline(deadline)
+                        verify_read()
 
             native_timeout = max(0.0, timeout) if blocking else 0.0
 
@@ -398,6 +423,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                             error.sqlite_unclosed_factory_connection = probe
                         raise
                     if cold_wal:
+                        probe._verified_cold_wal = True
                         return probe
                     try:
                         probe.close()

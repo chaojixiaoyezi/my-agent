@@ -91,6 +91,7 @@ def test_subprocess_environment_drops_only_gateway_malloc_tuning(monkeypatch, sa
 # 函数用途: 确认handler开始时间不包含取得写锁前的等待，显式时刻仍原样保留。
 @pytest.mark.parametrize("requested_now,expected", [(0.0, 250.0), (None, 250.0), (123.0, 123.0)])
 def test_managed_claim_clock_is_sampled_after_write_lock(tmp_path, monkeypatch, requested_now, expected):
+    from agent_py_agent.agent.local_storage import tool_operations
     from agent_py_agent.agent.local_storage.tool_operations import (
         ToolOperationClaimRequest,
         new_tool_operation_holder,
@@ -129,7 +130,9 @@ def test_managed_claim_clock_is_sampled_after_write_lock(tmp_path, monkeypatch, 
             yield proxy
 
     monkeypatch.setattr(repo, "_runtime_connection", observed_connection)
-    monkeypatch.setattr(managed, "time", SimpleNamespace(time=lambda: clock["now"]))
+    controlled_time = SimpleNamespace(time=lambda: clock["now"])
+    monkeypatch.setattr(tool_operations, "time", controlled_time)
+    monkeypatch.setattr(managed, "time", controlled_time)
     request = ToolOperationClaimRequest(owner_id="owner", run_id="run", task_id="task", operation_id="op",
         tool="synthetic", args_hash="hash", idempotency_key="key", idempotency_scope="operation",
         idempotency_namespace="synthetic", holder=new_tool_operation_holder(), lease_expires_at=1000.0,

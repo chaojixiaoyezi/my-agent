@@ -3980,6 +3980,14 @@
       "description": "子进程并发估算可占有效内存的百分比上限（对应公式 min(C, floor(40% × M / rss_p95))）。"
     },
     {
+      "name": "FILE_LOCK_RETRY_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/common/directory_lock.py",
+      "value": 0.02,
+      "unit": "秒",
+      "category": "重试",
+      "description": "文件系统锁竞争期间重新核验身份和取消的间隔（秒）。"
+    },
+    {
       "name": "_DARWIN_KINFO_BUFFER_BYTES",
       "file": "agent_py_agent/agent/common/heartbeat.py",
       "value": 4096,
@@ -15906,14 +15914,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "派发循环停止后等待维护车道退出的总秒数；超时未退的车道是守护线程，其后续提交仍受后台关停门约束。"
-    },
-    {
-      "name": "_MEMORY_CURATOR_WORKER_COUNT",
-      "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 2,
-      "unit": "个",
-      "category": "其它",
-      "description": "记忆策展并发 worker 数 2"
     },
     {
       "name": "_OWNER_DISCOVERY_FAILURE_RETRY_SECONDS",

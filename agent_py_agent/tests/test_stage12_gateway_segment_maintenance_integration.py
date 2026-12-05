@@ -34,6 +34,10 @@ from agent_py_agent.agent.settings.live_switches import (
     refresh_live_switches,
 )
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_maintenance import (
+    _partial_retry_at,
+    owner_retention_maintenance_at,
+)
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
@@ -202,11 +206,13 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         originals.update(loose)
         owners.append(evidence)
 
+    retention_interval = 1
+
     def set_policy(path, *, owner_hold=False):
         policy = json.loads(path.read_bytes())
         policy.update(
             maintenance_enabled=True,
-            maintenance_interval_seconds=1,
+            maintenance_interval_seconds=retention_interval,
             legal_hold=owner_hold,
             legal_hold_task_ids=["legacy-0000"],
         )
@@ -318,15 +324,48 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         expected["tool_result_blobs", owner] = _RECORDS
 
     migration_elapsed = 0.0
+    retention_now = start
 
-    def periodic_until(predicate, *, advance_migration=True, advance_retention=True,
-                       migration_complete=None, retention_complete=None):
-        nonlocal offset, migration_elapsed
+    def next_retention_tick(pending_owners):
+        deadlines = []
+        for owner in pending_owners:
+            try:
+                marker = json.loads((owner / "data/maintenance.json").read_bytes())
+            except FileNotFoundError:
+                return retention_now
+            storage = marker.get("storage_maintenance", {})
+            cursor = storage.get("cursors", {}).get("task_call_telemetry", {})
+            lane_complete = ("task_call_telemetry" in storage.get("completed", ())
+                             or cursor.get("complete") is True)
+            if (marker.get("maintenance_partial") is True
+                    and marker.get("maintenance_partial_stalled") is not True and not lane_complete):
+                return retention_now
+            last_attempt = marker.get("last_attempt_at", 0)
+            # 配额可能单独到期；封段停滞时还要观察原留存周期与续片退避。
+            due = owner_retention_maintenance_at(owner, now=retention_now, marker=marker)
+            retry = _partial_retry_at(marker, last_attempt)
+            deadlines.extend(
+                deadline for deadline in (due, last_attempt + retention_interval, retry)
+                if deadline is not None and deadline > retention_now
+            )
+        return min(deadlines, default=retention_now)
+
+    def w3_progress(pending_owners):
+        return tuple((task_packed[owner], task_unlinked[owner], owner_completed[owner, now])
+                     for owner in pending_owners)
+
+    def periodic_until(predicate, *, advance_migration=True, migration_complete=None, retention_pending=None):
+        nonlocal offset, migration_elapsed, retention_now
+        retention_now = max(now, retention_now)
         for _ in range(8_000):
-            if advance_retention and (retention_complete is None or not retention_complete()):
-                report = retention.tick(now=now)
+            pending_owners = retention_pending() if retention_pending is not None else []
+            if pending_owners:
+                previous_progress = w3_progress(pending_owners)
+                report = retention.tick(now=retention_now)
                 assert not receipt_errors, receipt_errors
                 assert not report["failed"] and not report["refused"], report
+                if previous_progress == w3_progress(pending_owners):
+                    retention_now = next_retention_tick(retention_pending())
             if advance_migration and (migration_complete is None or not migration_complete()):
                 # 推进迁移车道的周期时钟。留存拍仍使用宿主截止时间。
                 migration_elapsed += 1.0
@@ -339,7 +378,8 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
             if predicate():
                 return
         pytest.fail(
-            f"周期维护未达到预期状态: now={now} grace={config.legacy_segment_unlink_grace_days} "
+            f"周期维护未达到预期状态: now={now} retention_now={retention_now} "
+            f"grace={config.legacy_segment_unlink_grace_days} "
             f"packed={migration_packed} unlinked={migration_unlinked} "
             f"task_packed={task_packed} task_unlinked={task_unlinked} "
             f"owner_calls={owner_calls} owner_graces={owner_graces}"
@@ -348,12 +388,12 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     def migration_packed_all():
         return migration_packed == expected
 
-    def retention_packed_all():
-        return all(task_packed[owner] == 2 * _RECORDS for owner, *_ in owners)
+    def pending_pack_owners():
+        return [owner for owner, *_ in owners if task_packed[owner] != 2 * _RECORDS]
 
     # 两条车道交替推进至各自达标，已达标车道停止发送额外拍。
-    periodic_until(lambda: migration_packed_all() and retention_packed_all(),
-                   migration_complete=migration_packed_all, retention_complete=retention_packed_all)
+    periodic_until(lambda: migration_packed_all() and not pending_pack_owners(),
+                   migration_complete=migration_packed_all, retention_pending=pending_pack_owners)
     assert not (migration_unlinked.total() or task_unlinked.total())
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     _verify_reads(owners, paths, inputs)
@@ -362,13 +402,16 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     publish_config(30)
     now = start + 8 * _DAY
     # 先独立运行 owner 拍，证明 W3 的部署配置刷新来自 owner 留存入口。
-    periodic_until(lambda: all(owner_completed[owner, now] for owner, *_ in owners), advance_migration=False)
+    periodic_until(
+        lambda: all(owner_completed[owner, now] for owner, *_ in owners),
+        advance_migration=False,
+        retention_pending=lambda: [owner for owner, *_ in owners if not owner_completed[owner, now]],
+    )
     # 上轮已完成的 legacy_pack 游标会先恢复到 packed 阶段。只采用实际合包调用的策略。
     observed_graces = {(owner, grace) for owner, grace, timestamp in owner_graces if timestamp == now}
     assert observed_graces == {(owner, 30 * _DAY) for owner, *_ in owners}, owner_graces
     periodic_until(
         lambda: all(migration_completed[kind, source, 30 * _DAY, now] for kind, source in expected),
-        advance_retention=False,
     )
     assert config.legacy_segment_unlink_grace_days == 30
     assert not (migration_unlinked.total() or task_unlinked.total())
@@ -382,6 +425,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     periodic_until(
         lambda: task_unlinked[base.owner_home_dir] == 2 * (_RECORDS - 1),
         advance_migration=False,
+        retention_pending=lambda: [base.owner_home_dir],
     )
     assert owner_graces[base.owner_home_dir, 0, now], owner_graces
     assert task_unlinked[scoped.home_dir] == 0
@@ -391,7 +435,6 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     periodic_until(
         lambda: migration_unlinked == Counter(expected_unheld)
         and all(migration_completed[kind, source, 0, now] for kind, source in scoped_sources),
-        advance_retention=False,
     )
     held_originals = {path: raw for path, raw in originals.items() if path.is_relative_to(scoped.home_dir)}
     assert all(path.read_bytes() == raw for path, raw in held_originals.items())
@@ -401,8 +444,9 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     periodic_until(
         lambda: task_unlinked[scoped.home_dir] == 2 * (_RECORDS - 1),
         advance_migration=False,
+        retention_pending=lambda: [scoped.home_dir],
     )
-    periodic_until(lambda: migration_unlinked == expected, advance_retention=False)
+    periodic_until(lambda: migration_unlinked == expected)
     assert config.legacy_segment_unlink_grace_days == 0
     protected = {owner / "data/telemetry/task_calls" / name for owner, *_ in owners
                  for name in ("legacy-0000.json", "legacy-0000.rounds.jsonl")}

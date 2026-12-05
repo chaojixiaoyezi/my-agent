@@ -378,6 +378,9 @@ def _projection_sidecar_identities(path: Path, *, require_owner: bool = False) -
 
 
 def projection_uses_wal(db: sqlite3.Connection) -> bool:
+    # immutable 冷读的 PRAGMA 可能返回 delete，持久格式由只读连接的准入检查核实。
+    if getattr(db, "_verified_cold_wal", False):
+        return True
     with closing(db.execute("PRAGMA journal_mode")) as cursor:
         cursor.row_factory = None
         return cursor.fetchone() == ("wal",)

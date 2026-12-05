@@ -16,6 +16,9 @@ from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
 
 # LLM: 包装真实读句柄，不改内容、close或异常；C层SQLite页读不混入此Python字节计数。
@@ -62,7 +65,7 @@ def _consumed_payload(request_id):
 # LLM: 规模测试只隔离深层业务修复，不替代另组真实终态证明；目录、canonical writer 和分页入口均为真实实现。
 # 函数用途: 复现一个新提交触发全目录 glob 与回执全量 scandir 的问题。
 @pytest.mark.parametrize("size", [10000, 100000])
-def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch, size):
+def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch, isolated_sqlite_cache, size):
     paths = gateway_paths_from_root(tmp_path)
     receipts = paths.root / "input_receipts"
     paths.terminal.mkdir(parents=True)
@@ -92,6 +95,9 @@ def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch,
     monkeypatch.setattr(recovery, "_recover_committed_terminal_processing",
                         lambda _p, _c, request_id, **_kw: repaired.add(request_id))
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
+    index_path = pending.RecoveryPendingIndex(paths.root).path
+    # WAL 写租约归还后可以缓存，退役该写者后再核对实际描述符是否全部释放。
+    sqlite_pool.discard_budgeted_writer(index_path)
     byte_count, native_pages, decodes = [0], [], []
     real_open, real_fdopen, real_page, real_load = Path.open, os.fdopen, pending.directory_page, json.loads
 
@@ -128,6 +134,7 @@ def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch,
     projected, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16)
     assert errors == [] and projected <= 16
     assert len(enumerated) <= 128
+    sqlite_pool.discard_budgeted_writer(index_path)
     assert _fd_count() == baseline
     assert new_id in repaired
     visits = []
@@ -143,12 +150,14 @@ def test_new_commit_and_receipt_tick_are_bounded_at_scale(tmp_path, monkeypatch,
     monkeypatch.setattr(inputs, "_reconcile_receipt_path", consume)
     summary = inputs.reconcile_gateway_input_receipts(paths, SimpleNamespace(), limit=64)
     assert summary["errors"] == 0 and len(visits) <= 64
+    sqlite_pool.discard_budgeted_writer(index_path)
     assert _fd_count() == baseline
     assert f"{new_id}.json" in visits
     first_visits = set(visits)
     visits.clear()
     summary = inputs.reconcile_gateway_input_receipts(paths, SimpleNamespace(), limit=64)
     assert summary["errors"] == 0 and len(visits) <= 64 and not first_visits.intersection(visits)
+    sqlite_pool.discard_budgeted_writer(index_path)
     assert _fd_count() == baseline
     assert byte_count[0] < 1024 * 1024 and len(decodes) < 1024
     assert len(native_pages) <= 3
@@ -394,29 +403,33 @@ def test_real_terminal_commit_during_tick_preserves_versions_and_settles_once(tm
     assert len(rows) == 2 and {row["id"] for row in rows} == {first, second}
 
 
-def test_canonical_change_uses_one_full_connection_and_initializes_schema_once(tmp_path, monkeypatch):
+def test_canonical_change_reuses_wal_writer_and_initializes_schema_once(tmp_path, monkeypatch, isolated_sqlite_cache):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
 
     original = pending.private_projection_connection
-    calls, statements = [], []
+    connections, statements = [], []
 
     @contextmanager
     def measured(path, *, blocking=True, deadline=None):
-        calls.append((blocking, deadline))
         with original(path, blocking=blocking, deadline=deadline) as db:
-            assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+            connections.append(db)
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
             db.set_trace_callback(statements.append)
-            yield db
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
 
     monkeypatch.setattr(pending, "private_projection_connection", measured)
     path = tmp_path / "input_receipts" / "one.json"
     pending.record_canonical_change(path)
     first_schema_count = sum("CREATE TABLE" in sql for sql in statements)
-    assert len(calls) == 1 and first_schema_count == 2
+    assert len(connections) == 1 and first_schema_count == 2
     pending.record_canonical_change(path)
-    assert len(calls) == 2
+    assert len(connections) == 2 and connections[1] is connections[0]
     assert sum("CREATE TABLE" in sql for sql in statements) == first_schema_count
     index = pending.RecoveryPendingIndex(tmp_path)
     assert index.page("receipt") == (("one", 2),)
@@ -432,9 +445,38 @@ def test_canonical_change_uses_one_full_connection_and_initializes_schema_once(t
     with migrated.connect() as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
     assert migrated.page("receipt") == (("one", 2),)
+    sqlite_pool.discard_budgeted_writer(index.path)
     index.path.unlink()
     pending.record_canonical_change(path)
     assert pending.RecoveryPendingIndex(tmp_path).page("receipt") == (("one", 1),)
+
+
+def test_canonical_change_refuses_missing_projection_with_surviving_wal(tmp_path, isolated_sqlite_cache):
+    from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        RuntimeDatabaseRecoveryRequired,
+        runtime_db_recovery_pending,
+    )
+
+    receipt = tmp_path / "input_receipts" / "one.json"
+    pending.record_canonical_change(receipt)
+    index = pending.RecoveryPendingIndex(tmp_path)
+    assert index.page("receipt") == (("one", 1),)
+    sidecars = [index.path.with_name(index.path.name + suffix) for suffix in ("-wal", "-shm")]
+    detached = index.path.with_name("detached.sqlite3")
+    index.path.rename(detached)
+    try:
+        before = [path.read_bytes() for path in sidecars]
+        with pytest.raises(RuntimeDatabaseRecoveryRequired) as refused:
+            pending.record_canonical_change(receipt)
+        assert refused.value.reason == "connection_generation_conflict"
+        assert refused.value.effect_outcome == "not_started"
+        assert runtime_db_recovery_pending(index.path)
+        assert not index.path.exists()
+        assert [path.read_bytes() for path in sidecars] == before
+    finally:
+        detached.rename(index.path)
+        sqlite_pool.discard_budgeted_writer(index.path)
 
 
 def test_canonical_change_concurrent_initialization_keeps_all_pending_versions(tmp_path):

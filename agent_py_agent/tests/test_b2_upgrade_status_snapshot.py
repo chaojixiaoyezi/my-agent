@@ -16,6 +16,7 @@ def _full_status(**changes):
         state="running", task="整理 /home/example/project/report.md", elapsed_seconds=125.0, queued_count=2,
         recent_progress="读取文件", subagent_total=3, subagent_running=1, subagent_done=1, subagent_failed=1,
         subagent_other_labels=(("宿主停机中断", 1),), model_name="echo-model", user_role="管理员",
+        active_mcp_subprocess_count=0,
         permission_mode="审批 auto（来源 owner）", compact_generation=4, verbose_level="normal",
         durable_work=(NamedConversationWorkStatus("goal", "g1", "running", 61.0),), quarantined_wakes=1,
     )
@@ -26,7 +27,8 @@ def _full_status(**changes):
 def test_tui_render_is_byte_identical_golden():
     expected = (
         "状态：运行中\n用户身份：管理员\n执行权限：审批 auto（来源 owner）\n任务：整理 report.md\n已运行：2分5秒\n"
-        "最近进展：读取文件\n执行情况：主代理 1；子代理 3（运行 1，完成 1，异常 1：宿主停机中断 1）\n等待中的消息：2\n"
+        "最近进展：读取文件\n执行情况：主代理 1；子代理 3（运行 1，完成 1，异常 1：宿主停机中断 1）\n"
+        "活跃 MCP 子进程：0\n等待中的消息：2\n"
         "模型：echo-model\n本会话累计模型用量：未知。\n上下文：当前占用未知（尚无本代调用快照）\n压缩次数：4\n"
         "过程显示：normal\nGoal：\n- g1｜1分1秒｜running\n"
         "已结案的后台唤醒：1 条（反复失败、不再自动领取；管理员可用 /wakes 查看）"

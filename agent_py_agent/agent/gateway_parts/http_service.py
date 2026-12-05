@@ -165,7 +165,7 @@ class _HTTPRequestBodyRejected(Exception):
                 next_action="请缩减请求体，或改用附件或产物传递大内容。",
                 limit=limit,
             )
-        super().__init__(self.payload["error_code"])
+        Exception.__init__(self, self.payload["error_code"])
 
 
 class HTTPReadDeadlineExpired(TimeoutError):

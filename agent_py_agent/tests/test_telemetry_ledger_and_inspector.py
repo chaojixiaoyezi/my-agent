@@ -441,12 +441,15 @@ def test_embedded_secrets_and_numeric_token_counts(tmp_path):
 # LLM: 保存和追加轮次必须使用同一脱敏出口，计数不受影响。
 # 函数用途: 验证任务各嵌套字段在真实文件中不泄露秘密。
 def _persisted_task_bytes(owner):
-    import base64
-    import json
+    from agent_py_agent.agent.observability.task_call_retention import _decode_frame
 
-    return b'\n'.join(base64.b64decode(json.loads(line)['raw'], validate=True)
-                      for segment in (owner / 'data/telemetry/task_calls_segments').glob('*.jsonl')
-                      for line in segment.read_bytes().splitlines())
+    bodies = [
+        _decode_frame(line)[1]
+        for segment in (owner / 'data/telemetry/task_calls_segments').glob('*.jsonl')
+        for line in segment.read_bytes().splitlines(keepends=True)
+    ]
+    assert bodies
+    return b'\n'.join(bodies)
 
 
 def test_task_recursive_persistence_redaction(tmp_path):
@@ -456,8 +459,7 @@ def test_task_recursive_persistence_redaction(tmp_path):
                    mounted_assets={"config": {"api_key": secret}}, artifacts=["https://u:" + secret + "@host"])
     inspector.upsert_task_call(payload)
     inspector.append_round("redact", {"note": "Authorization: Bearer " + secret, "prompt_tokens": 9})
-    text = _persisted_task_bytes(tmp_path).decode()
-    assert secret not in text
+    assert secret.encode() not in _persisted_task_bytes(tmp_path)
     assert inspector.get_task_call_detail("redact")["token_usage"]["total_tokens"] == 9
     assert payload["runs"][0]["password"] == secret
 
@@ -470,7 +472,7 @@ def test_task_goal_is_supported_and_redacted(tmp_path):
     inspector = TaskCallInspector(tmp_path)
     row = inspector.upsert_task_call(dict(task_id="goal", goal="password=" + secret))
     assert secret not in row["goal"]
-    assert secret not in _persisted_task_bytes(tmp_path).decode()
+    assert secret.encode() not in _persisted_task_bytes(tmp_path)
 
 
 # LLM: 无显式任务写入时也要从工具账本发现任务，并保留树身份与资产去重。

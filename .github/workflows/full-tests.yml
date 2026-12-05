@@ -20,6 +20,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # 回滚合同用 git archive 读取固定的旧版本提交。
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
@@ -71,15 +74,23 @@ jobs:
           batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
           workers = max(1, min(os.cpu_count() or 2, 2))
           root_tmp = Path(tempfile.mkdtemp(prefix="pytest_full_shards_"))
+          # 所有批次启动前建好父目录，避免相邻批次改变 SQLite 核验用的共享目录 ctime。
+          batch_roots = [root_tmp / f"b{i}" for i in range(len(batches))]
+          for batch_root in batch_roots:
+              batch_root.mkdir(mode=0o700)
 
           def run_batch(idx: int, batch: list[str]):
               t0 = time.monotonic()
-              basetemp = root_tmp / f"s_{idx}"
-              home_dir = root_tmp / f"h_{idx}"
-              home_dir.mkdir(parents=True, exist_ok=True)
+              batch_root = batch_roots[idx]
+              basetemp = batch_root / "s"
+              home_dir = batch_root / "h"
+              temp_dir = batch_root / "t"
+              home_dir.mkdir()
+              temp_dir.mkdir()
               env = os.environ.copy()
               env["HOME"] = str(home_dir)
               env["MY_AGENT_HOME"] = str(home_dir / ".my-agent")
+              env["TMPDIR"] = str(temp_dir)
               res = subprocess.run(
                   [sys.executable, "-m", "pytest", "-q", "-m", "not slow", "--tb=short", "--timeout=120", f"--basetemp={basetemp}", *batch],
                   capture_output=True,
@@ -88,6 +99,7 @@ jobs:
               )
               shutil.rmtree(basetemp, ignore_errors=True)
               shutil.rmtree(home_dir, ignore_errors=True)
+              shutil.rmtree(temp_dir, ignore_errors=True)
               return idx, res.returncode, time.monotonic() - t0, res.stdout, res.stderr, batch
 
           failed = []

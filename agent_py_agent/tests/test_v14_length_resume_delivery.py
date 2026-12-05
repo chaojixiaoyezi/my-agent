@@ -232,6 +232,7 @@ def test_new_then_process_restart_preserves_full_reply_and_deletion(monkeypatch,
     )
     from agent_py_agent.agent.gateway_parts.recovery import _finish_gateway_conversation_claim
     from agent_py_agent.tests.test_memory_tombstone_longevity import _old_store
+    from agent_py_agent.tests.test_s5_1_status_active_index import _drain
 
     fixture, calls = _gateway(monkeypatch, tmp_path, [("PREFIX_RESTART", "max_tokens"), ("SUFFIX_RESTART", "end_turn")])
     expected = "PREFIX_RESTART\n\nSUFFIX_RESTART"
@@ -243,6 +244,7 @@ def test_new_then_process_restart_preserves_full_reply_and_deletion(monkeypatch,
     closed = json.loads(fixture.context.request_path.read_text())
     closed.update(status="completed", turn_phase="closed")
     fixture.context.request_path.write_text(json.dumps(closed))
+    _drain(fixture.paths)
     command = parse_conversation_control("/new")
     assert command is not None and command.valid and command.kind == "new"
     result = execute_gateway_conversation_control(fixture.agent, fixture.paths, command,

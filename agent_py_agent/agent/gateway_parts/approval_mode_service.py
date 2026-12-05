@@ -21,18 +21,30 @@ class _InvalidApprovalModeRequest(ValueError):
     pass
 
 
-def _send_approval_error(handler, status, code, message, next_action, *, uncertain=False, **details):
+def _send_approval_error(
+    handler,
+    status: int,
+    code: str,
+    message: str,
+    next_action: str,
+    *,
+    uncertain: bool = False,
+    retryable: bool | None = None,
+) -> None:
     if uncertain:
-        details["status_path"] = "/client/permissions"
         next_action = '请先向 status_path 发送同一会话的 POST 请求，设置 operation 为 "get"，核对当前模式后再决定是否重试。'
-    handler._send_json(status, {
+    payload: dict[str, object] = {
         "ok": False,
         "error_code": code,
         "effect_outcome": "unknown" if uncertain else "not_started",
         "message": message,
         "next_action": next_action,
-        **details,
-    })
+    }
+    if retryable is not None:
+        payload["retryable"] = retryable
+    if uncertain:
+        payload["status_path"] = "/client/permissions"
+    handler._send_json(status, payload)
 
 
 # LLM: 复用可信源与原冷 host 绑定真实群 actor；唯一策略写入口持群能力锁复核，禁止客户端改禁用表或其它用户。

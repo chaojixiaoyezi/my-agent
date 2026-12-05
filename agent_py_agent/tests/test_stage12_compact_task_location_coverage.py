@@ -202,4 +202,8 @@ def test_corrupt_task_ref_projection_still_blocks_publication(tmp_path):
         apply_memory_compact(owner, _options())
     assert error.value.source_error["reason"] == "task_ref_lookup_failed"
     assert "recheck" not in error.value.source_error
-    assert not list((owner / "memory_archive").glob("runs/*/compact_applies/*"))
+    published = [
+        path for path in (owner / "memory_archive").glob("runs/*/compact_applies/*")
+        if path.name != "ledger.jsonl.lock"
+    ]
+    assert published == []

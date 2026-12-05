@@ -26,8 +26,6 @@ def test_same_entry_separate_peak_and_median3(monkeypatch, mode: str, request) -
     tmp_path: Path = request.getfixturevalue("tmp_path")
     scope_mode = mode in {"compact", "finalization"}
     index_bytes, corpus_sha256 = (_corpus if scope_mode else hot_corpus)(tmp_path)
-    (tmp_path / "blobs/tool_outputs/hit-0-tool_output.txt").write_text(
-        json.dumps({"kind": "tool_output", "content": "synthetic display"}), encoding="utf-8")
     bundle = tmp_path / "bundle.json"
     bundle.write_text('{"artifact_refs":{"items":[]}}', encoding="utf-8")
     stats = {"json_loads": 0, "lookups": 0, "index_opens": 0, "read_bytes": 0}

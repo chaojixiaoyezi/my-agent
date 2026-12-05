@@ -422,10 +422,10 @@ def test_nw08_control_outbox_enospc_backoff_and_recovery_with_real_http(tmp_path
     outbox_path = tmp_path / "control-outbox.json"
     orig_write = tui_control_delivery.write_json_file_atomic
 
-    def guarded_write(path, body_data):
+    def guarded_write(path, body_data, **kwargs):
         if disk_full[0] and str(path) == str(outbox_path):
             raise OSError(errno.ENOSPC, "No space left on device")
-        return orig_write(path, body_data)
+        return orig_write(path, body_data, **kwargs)
 
     monkeypatch.setattr(tui_control_delivery, "write_json_file_atomic", guarded_write)
 
@@ -511,10 +511,10 @@ def test_nw08_stop_event_wakes_enospc_backoff_immediately(tmp_path, monkeypatch)
     orig_write = tui_control_delivery.write_json_file_atomic
     disk_full = [False]
 
-    def guarded_write(path, body_data):
+    def guarded_write(path, body_data, **kwargs):
         if disk_full[0] and str(path) == str(outbox_path):
             raise OSError(errno.ENOSPC, "No space left on device")
-        return orig_write(path, body_data)
+        return orig_write(path, body_data, **kwargs)
 
     monkeypatch.setattr(tui_control_delivery, "write_json_file_atomic", guarded_write)
 

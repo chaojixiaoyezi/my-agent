@@ -227,7 +227,9 @@ def test_tui_waits_same_request_then_cleans_sink_and_notice(tmp_path, monkeypatc
             with chunk.open("a", encoding="utf-8") as target:
                 target.write(json.dumps({"kind": "assistant_final", "text": "后到"}) + "\n")
             _terminal(paths, ok=True, response="后到", current_context_token_estimate=42)
+        return False
 
+    monkeypatch.setattr(ctx.cfg.stop_event, "wait", advance)
     clock = SimpleNamespace(time=lambda: 100 + ticks[0], monotonic=lambda: ticks[0], sleep=advance)
     monkeypatch.setattr(chat, "time", clock)
     monkeypatch.setattr(tui, "time", clock)
@@ -249,13 +251,18 @@ def test_tui_waits_same_request_then_cleans_sink_and_notice(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("mode", ["omitted", "none", "injected"])
-def test_tui_cancellation_is_local_and_always_cleans_up(tmp_path, mode):
+def test_tui_cancellation_is_local_and_always_cleans_up(tmp_path, monkeypatch, mode):
     paths = gateway_paths_from_root(tmp_path)
     ctx, _notices, clears = _tui_context(paths)
     paths.processing.mkdir(parents=True, exist_ok=True)
     active = paths.processing / "req.json"
     active.write_text('{"status":"processing"}', encoding="utf-8")
-    ctx.cfg.stop_event.set()
+    def cancel_wait(_seconds):
+        assert ctx.turn_adapter.sink is not None
+        ctx.cfg.stop_event.set()
+        return True
+
+    monkeypatch.setattr(ctx.cfg.stop_event, "wait", cancel_wait)
     with pytest.raises(InterruptedError, match="观察已退出"):
         tui._worker_gateway_path(ctx, **_kwargs(mode, RecordingObserver(chat.poll_gateway_chunks)))
     assert active.read_text(encoding="utf-8") == '{"status":"processing"}'
@@ -435,7 +442,13 @@ def test_tui_observer_keeps_real_permission_sink_and_exact_binding(tmp_path, dec
         result = wait_for_gateway_permission_decision(request.chunk_path, expected)
         assert result.decision == ("unavailable" if decision_kind == "tampered" else decision)
         assert result.approved is (decision_kind == "approved")
-        assert not target.exists()
+        if decision_kind == "tampered":
+            assert json.loads(target.read_text(encoding="utf-8")) == payload
+            assert wait_for_gateway_permission_decision(request.chunk_path, approval).approved
+        receipt = json.loads(target.read_text(encoding="utf-8"))
+        assert receipt["state"] == "consumed" and receipt["binding"] == approval.binding
+        replay = wait_for_gateway_permission_decision(request.chunk_path, approval)
+        assert replay.decision == "unavailable" and not replay.approved
         return {"ok": True, "response": "原回复"}
 
     assert tui._worker_gateway_path(ctx, observer=RecordingObserver(observe))[2].ok

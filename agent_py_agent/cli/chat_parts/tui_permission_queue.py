@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from ...agent.contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest
-from ...agent.conversation.agent_control import AgentControlError
 
 # 已解决的外部申请保留 512 条
 _RESOLVED_EXTERNAL_COUNT = 512
@@ -294,6 +293,8 @@ class TuiPermissionRuntimeMixin:
         resolver = getattr(controller, "resolve", None)
         if not callable(resolver):
             return False
+        from ...agent.conversation.agent_control import AgentControlError
+
         try:
             return bool(resolver(permission_id, decision, feedback=feedback))
         except AgentControlError as error:

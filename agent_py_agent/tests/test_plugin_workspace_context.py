@@ -149,7 +149,7 @@ def test_explicit_and_registry_calls_use_same_host_context_chain(tmp_path):
         explicit = service.command('/plugins@sample-peek read "中文 input.txt"', revision=service.catalog().revision,
             request_id="explicit", request_permission=lambda p, **_: {"permission_id": p["permission_id"], "decision": "approved"})
         assert explicit["state"] == "succeeded", explicit
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         model = invoke_registered_tool(service, registry, plugin_tool_name("sample-peek", "read"), {"path": "中文 input.txt"})
         assert model["state"] == "succeeded", model
         for result in (explicit, model):

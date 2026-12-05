@@ -1341,7 +1341,10 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
     from agent_py_agent.cli import gateway_loops
 
     path = tmp_path / "agent.yaml"
-    settings = "cold_segment_period: week\ncold_segment_max_bytes: 0\nretention_scan_slice_entries: 9\n"
+    settings = (
+        "cold_segment_period: week\ncold_segment_max_bytes: 0\nretention_scan_slice_entries: 9\n"
+        "gateway_terminal_loose_grace_seconds: 42.0\n"
+    )
     path.write_text(settings + "legacy_segment_unlink_grace_days: 7\n", encoding="utf-8")
     context, _, base = _legacy_pack_context(tmp_path, load_config(path))
     _make_legacy_pack_roots(base)
@@ -1370,7 +1373,7 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
     assert calls == [
         ("gateway_terminal", context.paths, {
             "period": "week", "max_entries": 9, "max_ms": 75, "unlink_grace_seconds": 7 * 86400,
-            "allow_unlink": False,
+            "allow_unlink": False, "loose_grace_seconds": 42.0,
         }),
     ]
     with unlink_guards[0](None) as allow_unlink:

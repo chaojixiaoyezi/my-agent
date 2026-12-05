@@ -276,7 +276,8 @@ def test_file_preview_or_plan_without_start_does_not_reserve(file_state, monkeyp
     assert ctx.expected_attempt_ids == {}
 
 
-def test_file_candidate_collection_retains_original_supplied_identity(file_state, monkeypatch):
+@pytest.mark.parametrize("replace_launch", [False, True])
+def test_file_candidate_collection_retains_original_supplied_identity(file_state, monkeypatch, replace_launch):
     from agent_py_agent.agent.agent_core.orchestration.dispatch import runner_batches as module
     from agent_py_agent.agent.agent_core.orchestration.dispatch.params import DispatchParams
 
@@ -287,10 +288,21 @@ def test_file_candidate_collection_retains_original_supplied_identity(file_state
     monkeypatch.setattr(module, "conversation_lifecycle_decisions", lambda *_a, **_k: {task.id: SimpleNamespace(allowed=True)})
     _, jobs = module.collect_runner_candidates(SimpleNamespace(subagents=manager), ctx, 2, [task])
     assert len(jobs) == 1 and ctx.expected_attempt_ids == {task.id: expected}
-    _stop_file_run(manager, task.id)
+    if replace_launch:
+        from agent_py_agent.agent.subagents.file_runner_start import revoke_file_runner_start
+
+        manager.mutate(task.id, revoke_file_runner_start)
+        replacement = reserve_runner_start(manager, task.id, launch_id="replacement")
+        assert replacement != expected
+    else:
+        _stop_file_run(manager, task.id)
+
     before = manager.load(task.id)
-    with pytest.raises(RuntimeConflictError):
-        module.collect_runner_candidates(SimpleNamespace(subagents=manager), ctx, 2, [task])
+    records, jobs = module.collect_runner_candidates(SimpleNamespace(subagents=manager), ctx, 2, [task])
+    assert jobs == [] and ctx.expected_attempt_ids == {task.id: expected}
+    (record,) = records
+    assert record.run_id == task.id and record.action == "runner_reservation_invalid"
+    assert not record.applied and not record.ok
     assert manager.load(task.id) == before
 
 
@@ -705,7 +717,7 @@ def test_perf_a_default_registry_defers_until_run(tmp_path, monkeypatch):
     try:
         assert connected == [] and registry._mcp_connected_state == [False]
         assert registry._mcp_retry_state == {}
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert len(connected) == 1 and registry._mcp_connected_state == [True]
         assert next(iter(registry._mcp_retry_state.values()))[0] == 1
         assert registry.ensure_mcp_connected() is False

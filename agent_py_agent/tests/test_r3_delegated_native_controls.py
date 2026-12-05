@@ -82,7 +82,7 @@ def test_native_delegated_reads_return_owner_data_after_ordinary_edit(tmp_path, 
 def test_native_scope_error_precedes_invalid_operation_and_command(tmp_path, monkeypatch):
     with _gateway(tmp_path, monkeypatch) as (server, agent, _):
         for endpoint, body, domain_status, domain_code in (
-            ("permissions", {"operation": "unsupported"}, 400, None),
+            ("permissions", {"operation": "unsupported"}, 400, "APPROVAL_MODE_INVALID_REQUEST"),
             ("memory", {"operation": "unsupported"}, 200, "UNSUPPORTED_OPERATION"),
             ("models", {"operation": "unsupported"}, 400, None),
             ("plugins", {"operation": "command", "command": "invalid"}, 400, "INVALID_COMMAND_ARGUMENTS"),
@@ -93,6 +93,8 @@ def test_native_scope_error_precedes_invalid_operation_and_command(tmp_path, mon
             status, result = _post(server, agent, path, body)
             assert status == domain_status and result["ok"] is False, (endpoint, result)
             assert _error(result)[0] == domain_code
+            if endpoint == "permissions":
+                assert _error(result)[1] == "not_started"
             if domain_code is None:
                 assert result["message"]
 

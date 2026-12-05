@@ -444,7 +444,8 @@ class PackedRuntimeFile(bytes):
         return self.decode(encoding, errors)
 
 
-def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None) -> Path | PackedRuntimeFile | None:
+def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None,
+                        wait_for_segment_index: bool = False) -> Path | PackedRuntimeFile | None:
     if directory == "client_outbox":
         return _lookup_monthly_file(paths, directory, name, deadline=deadline)
     if directory not in ("input_receipts", "responses", "requests/terminal") or Path(name).name != name:
@@ -455,7 +456,8 @@ def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None) -> P
         return hot
     if directory == "input_receipts":
         try:
-            packed = lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+            packed = lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline,
+                                                     wait_for_index=wait_for_segment_index)
         except (DataCorruptionError, FileNotFoundError):
             old = _lookup_monthly_file(paths, directory, name, deadline=deadline)
             if old is not None:
@@ -814,7 +816,7 @@ def _present(path):
 
 
 @contextmanager
-def _segment_index(paths, *, write=False, deadline=None):
+def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
     index = paths.root / "archive" / _INDEX
     check_io_deadline(deadline)
     if not write:
@@ -824,7 +826,7 @@ def _segment_index(paths, *, write=False, deadline=None):
             yield None
             return
         try:
-            with readonly_sqlite_connection(index, blocking=False, deadline=deadline,
+            with readonly_sqlite_connection(index, blocking=wait_for_index and deadline is not None, deadline=deadline,
                                             require_private_directory=False) as db:
                 yield db
         except sqlite3.Error as exc:
@@ -976,9 +978,10 @@ def _read_row(paths, row, relative, *, stamp_only=False, deadline=None):
         raise DataCorruptionError("gateway_terminal_segment_readback_invalid") from exc
 
 
-def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, stamp_only=False):
+def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, stamp_only=False,
+                                    wait_for_index: bool = False):
     relative = "/".join(_key(directory, name))
-    with _segment_index(paths, deadline=deadline) as db:
+    with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
         row = db.execute(_ROW, (directory, name)).fetchone() if db is not None else None
     check_io_deadline(deadline)
     return _read_row(paths, row, relative, stamp_only=stamp_only, deadline=deadline) if row is not None else None

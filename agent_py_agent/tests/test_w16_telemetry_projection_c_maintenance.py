@@ -10,6 +10,7 @@ from agent_py_agent.agent.observability.telemetry_ledger import (
     ToolCallRecord,
     ToolTelemetryLedger,
 )
+from agent_py_agent.agent.user_space.storage_lanes import LANE_PROJECTION_BINDINGS
 
 
 def _owner_tick(home, previous, retention, *, now, include_global_indexes, config):
@@ -210,7 +211,7 @@ def _finish_projection(tick, state=None):
     ('projection_check_pending', None),
     ('projection_check_pending', 'invalid'),
     ('projection_check_pending', ['unregistered']),
-    ('projection_check_pending', ['thread_index'] * 4),
+    ('projection_check_pending', ['thread_index'] * (len(LANE_PROJECTION_BINDINGS) + 1)),
 ])
 def test_invalid_projection_revision_state_preserves_source_and_explains_repair(tmp_path, monkeypatch, field, invalid):
     from agent_py_agent.agent.contracts.error_taxonomy import classify_error

@@ -416,7 +416,9 @@ from pathlib import Path
 site_dir = Path(sys.argv[1]).resolve()
 bundle_path = Path(sys.argv[2]).resolve()
 entry_wheel = sys.argv[3]
-sys.path[:] = [str(site_dir), *[p for p in sys.path if "my-agent" not in p or "site-packages" in p]]
+repo_root = Path(sys.argv[4]).resolve()
+# 只移除本次源码树，保留安装在同名父目录下的 PBS 标准库。
+sys.path[:] = [str(site_dir), *[p for p in sys.path if not Path(p).resolve().is_relative_to(repo_root)]]
 
 import agent_py_agent.agent.plugin_runtime as pr
 mod_path = Path(pr.__file__).resolve()
@@ -429,7 +431,8 @@ ok_official = pr._verify_builtin_browser_lite_wheel(raw, entry_wheel)
 print(json.dumps({"import_path": str(mod_path), "ok_official": ok_official}))
 """
     proc = subprocess.run(
-        [sys.executable, "-I", "-c", probe_code, str(clean_site), str(official_browser_bundle), entry_wheel],
+        [sys.executable, "-I", "-c", probe_code, str(clean_site), str(official_browser_bundle), entry_wheel, str(ROOT)],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=30,

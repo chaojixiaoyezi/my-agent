@@ -35,12 +35,17 @@ def test_memory_error_does_not_block_non_destructive_lanes(tmp_path, monkeypatch
         request.run_write(lambda: commits.append(request.kind))
         return dict(cursor={}, complete=True, items=1, bytes=2)
 
-    monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', lambda kind, **kwargs: lane)
+    def resolve(kind, *, projection_only=False):
+        assert projection_only, kind
+        return lane
+
+    monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', resolve)
     with locked_json_path(home.owner_data_dir / 'maintenance.json'):
         state = maintenance.run_owner_storage_maintenance_slice(
             home, {}, retention, now=1, state_locked=True, config=config, include_global_indexes=True)
-    assert {request.kind for request in requests} == {'global_indexes', 'thread_index', 'task_call_telemetry'}
-    assert set(commits) == {'global_indexes', 'thread_index', 'task_call_telemetry'}
+    expected = {'global_indexes', 'thread_index', 'task_call_telemetry', 'process_sessions'}
+    assert {request.kind for request in requests} == expected
+    assert set(commits) == expected
     assert state['deletion_enabled'] is False
     assert state['deferred_reason'] == 'retention_not_safe'
 

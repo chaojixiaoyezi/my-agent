@@ -14,11 +14,13 @@ def test_bad_wake_does_not_hide_healthy_same_page(tmp_path, monkeypatch, caplog,
     broken, healthy = directory / 'bad.json', directory / 'healthy.json'
     broken.write_text(bad)
     healthy.write_text(json.dumps({'task_id': 'healthy'}))
-    original = discovery._recovery_source_page
-    def ordered(directory_arg, deadline_out):
-        page = original(directory_arg, deadline_out)
-        return tuple(sorted(page, key=lambda path: path.name))
-    monkeypatch.setattr(discovery, '_recovery_source_page', ordered)
+    original = discovery._directory_cursor_next
+
+    def ordered(home, parts, cursor, limit):
+        page = original(home, parts, cursor, limit)
+        return {**page, 'pending': sorted(page['pending'])}
+
+    monkeypatch.setattr(discovery, '_directory_cursor_next', ordered)
     assert discovery._has_pending_wake_signal(tmp_path / 'store', owner_home=tmp_path)
     assert broken.read_text() == bad
     assert 'OWNER_WAKE_RECORD_UNREADABLE' in caplog.text

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from email.message import Message
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,6 +118,9 @@ def request(case, body=None, *, actor="alice", credential=True, headers=()):
     payload = {"conversation_id": "same-name", "operation": "recent", "limit": 2, **(body or {})}
     raw = json.dumps(payload).encode()
     handler = GatewayHTTPHandler.__new__(GatewayHTTPHandler)
+    handler.server = SimpleNamespace(
+        request_queue_timeout=case.server.agent.config.gateway_http_queue_timeout_seconds,
+    )
     handler.command = "POST"
     handler.path = "/client/memory"
     handler.request_version = "HTTP/1.1"

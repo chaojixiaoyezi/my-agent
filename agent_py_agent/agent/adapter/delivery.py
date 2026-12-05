@@ -2015,8 +2015,20 @@ class GatewayReplyDeliveryWorker(
             self._log_record_error(record, exc, stage="poll", delivery_outcome="not_started")
             return None
 
-    def _deliver_observed_quarantine(self, record: PendingGatewayReply, **details) -> int:
-        self._terminalize_quarantine(record, **details)
+    def _deliver_observed_quarantine(
+        self,
+        record: PendingGatewayReply,
+        *,
+        reason: str,
+        denial_code: str = "",
+        category: str = "",
+    ) -> int:
+        self._terminalize_quarantine(
+            record,
+            reason=reason,
+            denial_code=denial_code,
+            category=category,
+        )
         return 0
 
     def _observe_control(

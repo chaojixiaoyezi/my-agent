@@ -1179,11 +1179,15 @@ def test_fact_cache_never_caches_unverified_snapshot_under_continuous_writes(
     owners = tmp_path / "owners"
     home = _owner_home(owners, "u1")
     store_root = _store_root(home)
-    counter = {"n": 0}
+    _write_wake(store_root, "churn")
+    wake = store_root / "wake_queue" / "normal" / "churn.json"
+    generation = 0
 
     def always_write() -> None:
-        counter["n"] += 1
-        _write_wake(store_root, f"churn-{counter['n']}")
+        nonlocal generation
+        generation += 1
+        # 保持单条待办，隔离摘要竞态与多条待办触发的分页逻辑。
+        write_json_file_atomic_unlocked(wake, {"status": "pending", "updated_at": generation})
 
     with _FactRaceInjector(fact_cache, always_write, times=99) as injector:
         kind = fact_cache._owner_fact_kind(home)

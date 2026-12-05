@@ -266,7 +266,7 @@ def test_node_sample_runs_through_host_and_honors_read_context(tmp_path):
     assert confirmation["mode"] == "wide" and confirmation["runtime"]["interpreter"]["path"] == os.path.realpath(NODE)
     registry = plugin_registry(service)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         greeting = invoke_registered_tool(service, registry, plugin_tool_name(plugin_id, "hello"), {"name": "测试"},
                                           request_id="hello")
         assert greeting["state"] == "succeeded" and "来自 Node.js" in json.dumps(greeting, ensure_ascii=False), greeting
@@ -295,7 +295,7 @@ def test_go_sample_builds_and_runs_through_host(tmp_path):
     assert confirmation["runtime"]["platform"] == host_platform_tag() and confirmation["runtime"]["files"][0]["executable"] is True
     registry = plugin_registry(service)
     try:
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         greeting = invoke_registered_tool(service, registry, plugin_tool_name(plugin_id, "hello"), {"name": "测试"},
                                           request_id="hello")
         assert greeting["state"] == "succeeded" and "来自 Go 程序" in json.dumps(greeting, ensure_ascii=False), greeting

@@ -431,7 +431,7 @@ def _install_and_enable_browser_lite(ctx, tmp_path: Path, bundle_path: Path, *, 
             runtime_repo=repo,
         )
     ).with_access_policy(access_mode="full-access", path_access_mode="full", owner_scope_root="")
-    registry.prepare_for_run()
+    registry.prepare_for_run_and_wait()
     client = next(item for item in registry._mcp_clients if isinstance(item, PluginMCPClient))
     return service, owner, workspace, registry, client, repo
 
@@ -957,7 +957,7 @@ def test_browser_fill_parameter_exclusivity_missing_field_and_consumer_verificat
                 )
                 assert disabled["state"] == "succeeded", disabled
                 enable_with_confirmation(service, "browser-lite", request_id="reenable-browser-lite")
-                registry.prepare_for_run()
+                registry.prepare_for_run_and_wait()
                 re_snapshot = registry.runtime_snapshot(run_id=background.task_id)
                 re_ctx = _invocation_context(re_snapshot, workspace, credential_use=cred_use)
                 re_open = registry.tools[plugin_tool_name("browser-lite", "open")]

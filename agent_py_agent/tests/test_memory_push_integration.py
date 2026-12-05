@@ -74,11 +74,12 @@ def test_recall_does_not_change_candidate_or_lesson_files(tmp_path: Path) -> Non
     assert {path: path.read_bytes() for path in lesson_paths} == lesson_before
 
 
-def test_corrupt_formal_lesson_fails_closed(tmp_path: Path) -> None:
+def test_corrupt_formal_lesson_fails_closed(tmp_path: Path, caplog) -> None:
     agent = formal_memory_agent(tmp_path)
     lesson = promote_lesson(agent)
     lesson_path = agent.home_paths.owner_home_dir / lesson.path
     lesson_path.write_text("# missing formal marker\nunsafe legacy body\n", encoding="utf-8")
+    agent.memory.add("system", "失败验证的旧 long-term 教训", kind="lesson_general")
 
     memories, errors = push_relevant_memories_report(
         agent,
@@ -87,8 +88,14 @@ def test_corrupt_formal_lesson_fails_closed(tmp_path: Path) -> None:
     )
 
     assert memories == []
-    assert errors
-    assert errors[0]["context"] == "memory_push.formal_recall"
+    assert errors == []
+    assert any(
+        record.name == "agent_py_agent.agent.memory_store.lessons"
+        and record.levelname == "WARNING"
+        and record.getMessage() == f"LESSON_RECALL_RECORD_SKIPPED ref={lesson.path} error=ValueError"
+        for record in caplog.records
+    )
+    assert "unsafe legacy body" not in caplog.text
 
 
 def test_corrupt_routing_index_fails_closed_without_legacy_fallback(tmp_path: Path) -> None:

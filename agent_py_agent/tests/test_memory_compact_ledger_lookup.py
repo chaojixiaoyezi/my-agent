@@ -6,13 +6,22 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.memory_archive import compact_apply
 from agent_py_agent.agent.memory_archive.compact import MemoryCompactPlanOptions
 from agent_py_agent.agent.memory_archive.compact_auto import (
     MemoryCompactAutoCycleOptions,
     run_memory_compact_auto_cycle,
 )
+from agent_py_agent.agent.memory_archive.compact_resume import (
+    MemoryCompactResumeOptions,
+    build_memory_compact_resume,
+)
 from agent_py_agent.agent.memory_archive.compact_resume import io as resume_io
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    RuntimeDatabaseRecoveryRequired,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.memory_compact_support import write_compact_fixture
 
@@ -99,6 +108,34 @@ def test_bare_id_index_rebuilds_and_preserves_legacy_rows(compact_root, monkeypa
     index.write_bytes(b"broken derived index")
     assert resume_io.resolve_compact_metadata_path(compact_root, first["apply_id"]) == metadata
     assert index.read_bytes().startswith(b"SQLite format 3\x00")
+
+
+@pytest.mark.parametrize(("error_type", "reason", "retryable"), [
+    (RuntimeDatabaseDeferred, "sqlite_connection_capacity", True),
+    (RuntimeDatabaseRecoveryRequired, "connection_generation_conflict", False),
+])
+def test_bare_id_admission_deferral_preserves_structured_error(compact_root, monkeypatch, error_type, reason, retryable):
+    first = _auto(compact_root)["apply_result"]
+    _seed_legacy_ledger(first, 10_000)
+    error = error_type(reason, effect_outcome="not_started")
+
+    def reject_connection(*args, **kwargs):
+        raise error
+
+    def unexpected_ledger_scan(line):
+        pytest.fail("连接未获准时不能回退全量账本扫描")
+
+    monkeypatch.setattr(sqlite_pool, "reserve_sqlite_connection_waiting", reject_connection)
+    monkeypatch.setattr(resume_io, "_decode_ledger_record", unexpected_ledger_scan)
+    result = build_memory_compact_resume(compact_root, MemoryCompactResumeOptions(apply_ref=first["apply_id"]))
+
+    assert result["status"] == "blocked_compact_metadata_load_error"
+    report = result["metadata_load_error"]
+    assert report["error_code"] == error.error_code
+    assert report["reason"] == reason
+    assert report["retryable"] is retryable
+    assert report["effect_outcome"] == "not_started"
+    assert result["next_actions"] == [report["next_action"]]
 
 
 @pytest.mark.parametrize(("field", "bad_value", "code"), [

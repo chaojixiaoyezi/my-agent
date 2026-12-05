@@ -15,11 +15,21 @@ _WAIT = 8
 
 
 def _claim(root, name):
-    path = root / name
-    path.write_text(json.dumps({
-        "id": name, "status": "processing", "execution_attempt_id": "attempt",
-        "lease_epoch": 1, "lease_owner": "worker",
-    }))
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_turn_transition,
+        write_json_file_atomic,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+
+    paths = gateway_paths_from_root(root / "gateway")
+    ensure_gateway_folders(paths)
+    path = paths.processing / f"{name}.json"
+    with gateway_turn_transition(paths, name):
+        write_json_file_atomic(path, {
+            "id": name, "status": "processing", "execution_attempt_id": "attempt",
+            "lease_epoch": 1, "lease_owner": "worker",
+        })
     return GatewayClaim(path, name, "attempt", 1, "worker")
 
 
@@ -51,11 +61,7 @@ class _HeldStart:
         return self.worker.done()
 
 
-def test_blocked_physical_start_uses_dedicated_probe_and_leaves_other_owner_runnable(tmp_path, monkeypatch):
-    # 真实入口的持久 prepared 记录另有生产集成测试，此处只控制模型启动时序。
-    from agent_py_agent.agent.gateway_parts import request_continuation
-
-    monkeypatch.setattr(request_continuation, "_record_model_wait", lambda *_args, **_kwargs: "recorded")
+def test_blocked_physical_start_uses_dedicated_probe_and_leaves_other_owner_runnable(tmp_path):
     entered, release = Event(), Event()
     first = _HeldStart(entered, release)
     second = _HeldStart(Event(), Event())
@@ -105,7 +111,6 @@ def test_settled_tool_resumes_without_probe_and_rechecks_claim(tmp_path, monkeyp
     from agent_py_agent.agent.gateway_parts import request_continuation
 
     held = _HeldStart(Event(), Event())
-    monkeypatch.setattr(request_continuation, "_record_model_wait", lambda *_args, **_kwargs: "recorded")
     claim = _claim(tmp_path, "tool")
     release_tool, subscribed, initial_probe = Event(), Event(), Event()
     reads = []
@@ -355,7 +360,7 @@ def test_claim_uses_one_ready_writer_and_returns_admission_quota(tmp_path, monke
     assert _claim_row(ledger, reserved, same_owner.stem) == (same_owner.stem,)
     index = ready._database(paths.inbox)
     row = "SELECT dirty FROM requests WHERE name=?"
-    assert _claim_row(index, row, path.name) == (1,)
+    assert _claim_row(index, row, path.name) is None
     assert {item for item, _ in ready.select_ready_requests(paths.inbox).candidates} == {same_owner, other_owner}
     ready.reconcile_ready_slice(paths.inbox, stale_names=(path.name, legacy.name))
     assert _claim_row(index, row, path.name) is None
@@ -415,17 +420,21 @@ def test_claim_observation_before_rename_and_same_name_requeue(tmp_path, monkeyp
     index = ready._database(paths.inbox)
     row = "SELECT revision, dirty FROM requests WHERE name=?"
 
+    claim_revisions = []
+
     def check_before_rename(source, destination):
         if (source, destination) == (path, target):
-            assert _claim_row(index, row, path.name)[1] == 1
+            revision, dirty = _claim_row(index, row, path.name)
+            assert dirty == 1
+            claim_revisions.append(revision)
         return replace(source, destination)
 
     with monkeypatch.context() as patch:
         patch.setattr(type(path), "replace", check_before_rename)
         claim = queue_service.claim_request(paths, path)
     assert claim is not None
-    old_revision, dirty = _claim_row(index, row, path.name)
-    assert dirty == 1
+    [old_revision] = claim_revisions
+    assert _claim_row(index, row, path.name) is None
     assert not ready.select_ready_requests(paths.inbox).candidates
 
     observed, resume = Event(), Event()
@@ -487,11 +496,19 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
             revisions.append(revision)
         return result
 
+    rename = type(path).replace
+
+    def record_claim_invalidation(source, destination):
+        if (source, destination) == (path, target):
+            revision, dirty = _claim_row(index, row, path.name)
+            assert dirty == 1
+            revisions.append(revision)
+        return rename(source, destination)
+
     def fail_claim_write(destination, *args, **kwargs):
         if destination == target:
-            revision, dirty = _claim_row(index, row, path.name)
-            assert dirty == 1 and not path.exists() and target.is_file()
-            revisions.append(revision)
+            assert _claim_row(index, row, path.name) is None
+            assert not path.exists() and target.is_file()
             raise OSError("injected failure writing the original processing lease")
         return write(destination, *args, **kwargs)
 
@@ -510,6 +527,7 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
             expected_payload=original,
         )
 
+    monkeypatch.setattr(type(path), "replace", record_claim_invalidation)
     monkeypatch.setattr(queue_service, "move_pending_request", pause_before_projection)
     monkeypatch.setattr(queue_service, "write_json_file_atomic", fail_claim_write)
     monkeypatch.setattr(request_worker, "update_json_file_atomic", record_update_read)
@@ -598,8 +616,8 @@ def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path,
             release.set()
         assert claiming.result() is not None
 
-    assert _claim_row(index, row, first.name) == (1,)
-    assert ready.reconcile_ready_slice(paths.inbox, stale_names=(first.name,))
+    assert _claim_row(index, row, first.name) is None
+    ready.reconcile_ready_slice(paths.inbox, stale_names=(first.name,))
     assert _claim_row(index, row, first.name) is None
     after = ready.select_ready_requests(paths.inbox, include_pins=True)
     assert {path for path, _ in after.candidates} == {sparse, eligible}

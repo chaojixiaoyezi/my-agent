@@ -231,7 +231,7 @@ def _historical_group_roots(group):
             directory = Path(attempt.path) / "work" / "blobs" / "tool_outputs"
             try:
                 # 旧 run 的首次索引发布只改内部目录，日期组代次不会变。
-                yield (directory, directory.resolve(strict=False)) if attempt.is_dir() else None
+                yield (attempt.name, str(directory.resolve(strict=False))) if attempt.is_dir() else None
             except OSError:
                 yield None
 
@@ -357,10 +357,15 @@ def _finish_historical_discovery(root, state, *, validate=True):
     if validate:
         state.read()
     if state.result is None:
-        paths = [pair for group in state.paths.values() for pair in group]
-        paths.sort(key=lambda pair: (pair[0].relative_to(root).parts[0] == "tasks", pair[0]))
+        # 每组内的目录深度相同。按原路径组件排序，只在发布时构造 Path，避免续读游标保留组件缓存。
+        groups = sorted(state.paths, key=lambda group: (group.parent.name == "tasks", group))
+        paths = (
+            Path(os.path.join(resolved, "index.jsonl"))
+            for group in groups
+            for _, resolved in sorted(state.paths[group], key=lambda pair: Path(pair[0]))
+        )
         state.result = _HistoricalIndexPaths(
-            dict.fromkeys(resolved / "index.jsonl" for _, resolved in paths), root, state,
+            dict.fromkeys(paths), root, state,
         )
     check_tool_output_index_deadline()
     return state.result
@@ -395,7 +400,8 @@ def tool_output_index_paths_for_lookup(
         owner = owner.expanduser().resolve(strict=False)
     sealed = sealed_tool_output_index_paths_in(owner)
     history = (
-        (path for path in historical_tool_output_index_paths(Path(root)) if os.path.lexists(path.parent))
+        (path for path in historical_tool_output_index_paths(Path(root))
+         if os.path.lexists(os.path.dirname(os.fspath(path))))
         if include_history else ()
     )
     return tuple(dict.fromkeys((*sealed, owner / "index.jsonl", *history)))

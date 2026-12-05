@@ -135,40 +135,47 @@ def test_output_only_does_not_project_malformed_small_call(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("mode", ["output", "call", "compact"])
 def test_scope_reads_only_candidates_and_compact_scans_once(tmp_path: Path, monkeypatch, mode: str) -> None:
-    noise = json.dumps({**index_row(tmp_path, "tool_output", "other", "noise"), "padding": "noise"}).encode()
-    hit = json.dumps(index_row(tmp_path, "tool_output", "needle/a", "hit")).encode()
-    paths = [write_index(tmp_path, noise + b"\n" + hit),
-             write_index(tmp_path / "runs/2026-10-08/z/work", noise + b"\n"),
-             write_index(tmp_path / "tasks/2026-10-08/a/work", hit)]
-    stats = {"loads": 0, "lookups": 0, "opens": 0}
+    noise = json.dumps({**index_row(tmp_path, "tool_output", "other", "noise"), "padding": "noise"})
+    output = json.dumps(index_row(tmp_path, "tool_output", "needle/a", "output-hit"))
+    call = json.dumps(index_row(tmp_path, "tool_call", "needle/a", "call-hit"))
+    paths = [write_index(tmp_path, f"{noise}\n{output}".encode()).resolve(),
+             write_index(tmp_path / "runs/2026-10-08/z/work", f"{noise}\n".encode()).resolve(),
+             write_index(tmp_path / "tasks/2026-10-08/a/work", call.encode()).resolve()]
+    decoded_lines = []
+    discovered_roots = []
+    opened_indexes = []
     real_loads, real_open = json.loads, Path.open
-    real_roots = tool_output_paths.tool_output_roots_for_lookup
+    real_history = tool_output_paths.historical_tool_output_index_paths
 
     def loads(text, *args, **kwargs):
-        stats["loads"] += 1
+        decoded_lines.append(text)
         return real_loads(text, *args, **kwargs)
 
-    def roots(root):
-        stats["lookups"] += 1
-        return real_roots(root)
+    def discover_history(root):
+        discovered_roots.append(root)
+        return real_history(root)
 
     def open_path(path, *args, **kwargs):
-        if path in paths:
-            stats["opens"] += 1
+        if path.name == "index.jsonl":
+            opened_indexes.append(path)
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(json, "loads", loads)
     monkeypatch.setattr(Path, "open", open_path)
-    monkeypatch.setattr(tool_output_paths, "tool_output_roots_for_lookup", roots)
+    monkeypatch.setattr(tool_output_paths, "historical_tool_output_index_paths", discover_history)
     scope = {"run_id": "needle/a"}
     if mode == "compact":
         result = compact_apply._source_refs(compact_plan(tmp_path, scope))
-        assert [item["call_id"] for item in result["tool_outputs"]] == ["hit", "hit"]
+        assert [item["call_id"] for item in result["tool_outputs"]] == ["output-hit"]
+        assert [item["call_id"] for item in result["tool_calls"]] == ["call-hit"]
+    elif mode == "output":
+        assert [item["call_id"] for item in refs.tool_output_source_refs(tmp_path, scope)] == ["output-hit"]
     else:
-        reader = refs.tool_output_source_refs if mode == "output" else refs.tool_call_source_refs
-        reader(tmp_path, scope)
-    # 四行沿旧合同C解码后立即释放，业务预筛仍只有两个候选；不建立历史对象列表。
-    assert stats == {"loads": 6, "lookups": 1, "opens": 3}
+        assert [item["call_id"] for item in refs.tool_call_source_refs(tmp_path, scope)] == ["call-hit"]
+    assert discovered_roots == [tmp_path]
+    assert opened_indexes == paths
+    # 四行各做一次旧合同的解码检查，只有两个候选进入业务解析。
+    assert decoded_lines == [noise, output, output, noise, call, call]
 
 
 @pytest.mark.parametrize("query,actual", [("[1]", "[ 1 ]"), ("['a']", '["a"]')])

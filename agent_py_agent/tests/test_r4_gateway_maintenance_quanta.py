@@ -9,7 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.common.json_io import locked_json_path, write_json_file_atomic_unlocked
+from agent_py_agent.agent.common.json_io import (
+    check_io_deadline,
+    locked_json_path,
+    write_json_file_atomic_unlocked,
+)
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import io, recovery
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
@@ -284,7 +288,9 @@ def test_dead_model_wait_finishes_after_scan_budget_and_skips_busy_original(tmp_
         scan.close()
 
 
-def test_projection_deadline_rolls_back_and_keeps_healthy_writer(tmp_path, monkeypatch, isolated_sqlite_cache):
+def test_projection_deadline_rolls_back_interrupted_write_and_commits_completed_write(
+    tmp_path, monkeypatch, isolated_sqlite_cache,
+):
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as projection
 
     paths = _paths(tmp_path)
@@ -299,10 +305,18 @@ def test_projection_deadline_rolls_back_and_keeps_healthy_writer(tmp_path, monke
         assert overdue._projection_checkpoint_disabled
         overdue.execute("INSERT INTO meta VALUES ('overdue', 'must rollback')")
         clock[0] += 1
+        check_io_deadline(timed.deadline)
     with index.connect() as resumed:
         assert resumed is overdue
         assert resumed.execute("SELECT value FROM meta WHERE key='overdue'").fetchone() is None
         assert resumed.execute("SELECT value FROM meta WHERE key='before'").fetchone() == ("retained",)
+    timed = RecoveryPendingIndex(paths.root, blocking=False, deadline=clock[0] + 0.075)
+    with timed.connect() as completed:
+        assert completed is overdue
+        completed.execute("INSERT INTO meta VALUES ('completed', 'retained')")
+        clock[0] += 1
+    with index.connect() as resumed:
+        assert resumed.execute("SELECT value FROM meta WHERE key='completed'").fetchone() == ("retained",)
     projection.discard_budgeted_writer(index.path)
 
 

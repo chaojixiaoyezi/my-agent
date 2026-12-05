@@ -18,6 +18,11 @@ from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
 
 
+def _ready_clock(tick):
+    # 截止时间可控，目录观察仍使用实际单调纳秒时钟。
+    return SimpleNamespace(time=time.time, monotonic=lambda: tick[0], monotonic_ns=time.monotonic_ns)
+
+
 def _sql(db, statement, params=()):
     with closing(sqlite3.connect(db, timeout=0)) as connection, connection:
         return connection.execute(statement, params).fetchall()
@@ -110,7 +115,7 @@ def test_expiry_during_batch_rolls_back_rows_checkpoints_and_wakes(tmp_path, mon
     audit_before = _sql(db, "SELECT name,next_at,dirty_after FROM audit")
     deadline = time.monotonic() + 60
     tick = [deadline - 1]
-    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    monkeypatch.setattr(ready, "time", _ready_clock(tick))
     publish = ready._publish
 
     def slow_publish(*args, **kwargs):
@@ -147,7 +152,7 @@ def test_expiry_during_cold_schema_initialization_keeps_selection_pending(tmp_pa
     db = ready._database(paths.inbox)
     deadline = time.monotonic() + 60
     tick = [deadline - 1]
-    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    monkeypatch.setattr(ready, "time", _ready_clock(tick))
     initialize = ready._initialize
 
     def expire_before_audit(connection):
@@ -198,7 +203,7 @@ def test_postcommit_expiry_replays_ready_and_future_callbacks(tmp_path, monkeypa
     _write(paths.inbox / "later.json", later)
     deadline = time.monotonic() + 60
     tick = [deadline - 1]
-    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    monkeypatch.setattr(ready, "time", _ready_clock(tick))
     confirm = ready._confirm_ready_batch
     wakes, future_callbacks, deferrals = [], [], []
     notifications = {
@@ -337,7 +342,7 @@ def test_timed_reconciliation_commits_only_the_observed_prefix(tmp_path, monkeyp
         _sql(db, "UPDATE sweep SET stamp=?,cookie=?,complete=0", (ready._inbox_stamp(paths.inbox), cookie))
 
     tick = [time.monotonic() + 30]
-    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    monkeypatch.setattr(ready, "time", _ready_clock(tick))
     observe = ready._observe
     reads, notifications = [], []
 
@@ -383,7 +388,7 @@ def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(t
         _write(path, _payload(path.stem))
     db = ready._database(paths.inbox)
     tick = [time.monotonic() + 30]
-    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    monkeypatch.setattr(ready, "time", _ready_clock(tick))
     observe = ready._observe
     reads, notifications, deferrals = [], [], []
     should_interrupt = True
@@ -520,7 +525,7 @@ def test_legacy_v3_migration_resumes_under_real_25ms_deadline(tmp_path, monkeypa
             connection.set_trace_callback(None)
 
     with monkeypatch.context() as patch:
-        patch.setattr(ready, "time", SimpleNamespace(time=lambda: time.time(), monotonic=lambda: tick[0]))
+        patch.setattr(ready, "time", _ready_clock(tick))
         patch.setattr(ready, "advance_backoff_migration", interrupted_migration)
         assert ready.reconcile_ready_slice(paths.inbox, deadline=tick[0] + 0.025, on_deferred=deferrals.append)
     assert deferrals[-1] == ready.ReadyReconcileDeferral("migration", "deadline", sqlite3.SQLITE_INTERRUPT)
