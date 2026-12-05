@@ -20,6 +20,7 @@ the worker creates a model turn.
 import copy
 import json
 import logging
+import math
 import os
 import stat
 import threading
@@ -1658,7 +1659,8 @@ def _is_transient_owner_resolution_error(exc: BaseException) -> bool:
             "RUNTIME_DATABASE_BUSY",
         }:
             return True
-        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+        # 只沿着显式原因链（__cause__）追踪，不把隐式异常上下文（__context__）误判成瞬态。
+        current = getattr(current, "__cause__", None)
     return False
 
 
@@ -1889,6 +1891,74 @@ def _process_claimed_gateway_request_path(
     return finish_immediate_steps(_process_claimed_gateway_request_path_steps(agent, paths, processing_path, worker_id, claim=claim, park=False))
 
 
+def _fail_owner_scope_unavailable(
+    paths: GatewayPaths,
+    processing_path: Path,
+    request_record: dict,
+    exc: BaseException,
+    *,
+    request_id: str,
+    expected_attempt_id: str,
+    expected_lease_epoch: int,
+) -> bool:
+    response = gateway_owner_scope_error_response(
+        processing_path, request_record, exc, request_id=request_id,
+    )
+    _finish_claimed_gateway_request(
+        paths, processing_path, request_id, response,
+        expected_execution_attempt_id=expected_attempt_id,
+        expected_lease_epoch=expected_lease_epoch,
+    )
+    return True
+
+
+def _transient_owner_resolution_retry_count(request_record: dict) -> int:
+    raw = request_record.get("owner_resolution_retry_count")
+    if isinstance(raw, bool) or type(raw) is not int or raw <= 0:
+        return 0
+    return raw
+
+
+def _requeue_or_fail_transient_owner_resolution(
+    agent,
+    paths: GatewayPaths,
+    processing_path: Path,
+    request_record: dict,
+    exc: BaseException,
+    *,
+    request_id: str,
+    expected_attempt_id: str,
+    expected_lease_epoch: int,
+) -> bool:
+    retries = _transient_owner_resolution_retry_count(request_record)
+    retry_limit = 3
+    if retries >= retry_limit:
+        scoped_exc = OwnerScopeUnavailableError(
+            f"瞬时建立 owner 隔离 agent 连续 {retries + 1} 次失败，已达重试上限: {exc}"
+        )
+        scoped_exc.__cause__ = exc
+        return _fail_owner_scope_unavailable(
+            paths,
+            processing_path,
+            request_record,
+            scoped_exc,
+            request_id=request_id,
+            expected_attempt_id=expected_attempt_id,
+            expected_lease_epoch=expected_lease_epoch,
+        )
+    config = getattr(agent, "config", None)
+    base_delay = recovery._provider_transient_resume_delay(retries + 1, config=config)
+    delay = recovery._jittered_delay(base_delay, config=config)
+    due = time.time() + max(delay, 1.0)
+    return _requeue_owner_capacity(
+        paths,
+        processing_path,
+        request_record,
+        not_before_at=due,
+        owner_resolution_retry_count=retries + 1,
+    )
+
+
 def _process_claimed_gateway_request_path_steps(
     agent: SimpleAgent,
     paths: GatewayPaths,
@@ -1964,18 +2034,29 @@ def _process_claimed_gateway_request_path_steps(
             request_agent = _resolve_request_agent(agent, request_payload, leases, **(
                 {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in request_payload else {}))
         except OwnerScopeUnavailableError as exc:
-            response = gateway_owner_scope_error_response(
-                processing_path, request_payload, exc, request_id=request_id,
-            )
-            _finish_claimed_gateway_request(
-                paths, processing_path, request_id, response,
-                expected_execution_attempt_id=expected_attempt_id,
+            return _fail_owner_scope_unavailable(
+                paths,
+                processing_path,
+                request_payload,
+                exc,
+                request_id=request_id,
+                expected_attempt_id=expected_attempt_id,
                 expected_lease_epoch=expected_lease_epoch,
             )
-            return True
         except Exception as exc:
-            if _is_transient_owner_resolution_error(exc):
+            if isinstance(exc, PoolCapacityExceededError):
                 return _requeue_owner_capacity(paths, processing_path, request_payload)
+            if _is_transient_owner_resolution_error(exc):
+                return _requeue_or_fail_transient_owner_resolution(
+                    agent,
+                    paths,
+                    processing_path,
+                    request_payload,
+                    exc,
+                    request_id=request_id,
+                    expected_attempt_id=expected_attempt_id,
+                    expected_lease_epoch=expected_lease_epoch,
+                )
             raise
 
         epoch_binding = _stamp_claim_owner_epoch(request_agent, processing_path, request_payload, expected_attempt_id)
@@ -2252,7 +2333,14 @@ def _requeue_lane_deferred(context, paths, deferred):
 
 # LLM: Only pre-business acquisition calls this; original turn lock plus JSON lease/fingerprint CAS retain identity and reject pending/terminal collisions.
 # 函数用途: 将尚未开始业务的同一claim回到inbox，成功退出原transition后释放内存actor，不生成终态或释放持久P3。
-def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_payload: dict) -> bool:
+def _requeue_owner_capacity(
+    paths: GatewayPaths,
+    processing_path: Path,
+    request_payload: dict,
+    *,
+    not_before_at: float | None = None,
+    owner_resolution_retry_count: int | None = None,
+) -> bool:
     request_id = str(request_payload.get("id") or processing_path.stem)
     transition = request_binding.GatewayActiveTurnTransition(processing_path, request_id, str(request_payload.get("execution_attempt_id") or ""))
     target = paths.inbox / processing_path.name
@@ -2271,10 +2359,16 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
             requeued = dict(current, status="pending")
             for key in ("execution_attempt_id", "lease_owner", "lease_started_at", "lease_heartbeat_at", "lease_process_identity", "lease_process", "turn_phase"):
                 requeued.pop(key, None)
+            if not_before_at is not None and math.isfinite(not_before_at) and not_before_at > 0:
+                requeued["not_before_at"] = float(not_before_at)
+                requeued["requeued_at"] = time.time()
+            if owner_resolution_retry_count is not None:
+                requeued["owner_resolution_retry_count"] = int(owner_resolution_retry_count)
             return requeued
 
         requeued = update_json_file_atomic(processing_path, pending, require_existing=True)
-        _record_admission_wait(_PendingGatewayRequest(processing_path, requeued), reason="owner_capacity")
+        wait_reason = "owner_resolution_backoff" if not_before_at is not None else "owner_capacity"
+        _record_admission_wait(_PendingGatewayRequest(processing_path, requeued), reason=wait_reason)
         move_pending_request(processing_path, target, requeued, inbox_paths=paths)
     _release_claimed_gateway_actor(paths, processing_path, request_payload, transition.execution_attempt_id)
     return True

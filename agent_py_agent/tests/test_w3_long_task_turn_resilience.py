@@ -262,9 +262,8 @@ def test_invalid_arguments_and_pending_invalidation_cap_produce_continuable_unfi
     )
 
 
-def test_identical_failure_halt_honors_hard_halt_switch_and_skips_transient_busy(tmp_path):
-    agent_no_halt = _make_agent(tmp_path)
-    params_soft = _make_params(hard_halt_enabled=False)
+def test_identical_failure_halt_skips_transient_busy_and_halts_at_threshold(tmp_path):
+    params = _make_params(hard_halt_enabled=False)
     call = ToolCall(
         call_id="c1",
         tool_name="write_file",
@@ -275,18 +274,19 @@ def test_identical_failure_halt_honors_hard_halt_switch_and_skips_transient_busy
         turn_id="t1",
         attempt_id="attempt-w3",
     )
-    busy = ToolResult.failed(
-        call,
-        "capacity busy",
-        error_code="SUBAGENT_CAPACITY_EXCEEDED",
-        failure_stage="runtime_gate",
-    )
-    for _ in range(5):
-        _tool_loop_service._mark_identical_failure_halt(
-            SimpleNamespace(params=params_soft, call=call, result=busy)
+    for code in ("SUBAGENT_CAPACITY_EXCEEDED", "TOOL_OPERATION_BUSY_CONFLICT"):
+        busy = ToolResult.failed(
+            call,
+            "capacity busy",
+            error_code=code,
+            failure_stage="runtime_gate",
         )
-    assert params_soft.identical_failure_streak is None
-    assert params_soft.repeated_failure_halt is None
+        for _ in range(5):
+            _tool_loop_service._mark_identical_failure_halt(
+                SimpleNamespace(params=params, call=call, result=busy)
+            )
+    assert params.identical_failure_streak is None
+    assert params.repeated_failure_halt is None
 
     perm_fail = ToolResult.failed(
         call,
@@ -296,18 +296,9 @@ def test_identical_failure_halt_honors_hard_halt_switch_and_skips_transient_busy
     )
     for _ in range(3):
         _tool_loop_service._mark_identical_failure_halt(
-            SimpleNamespace(params=params_soft, call=call, result=perm_fail)
+            SimpleNamespace(params=params, call=call, result=perm_fail)
         )
-    assert params_soft.repeated_failure_halt is None
-    assert params_soft.identical_failure_streak is None
-    assert any("PERMISSION_DENIED" in item and "权限" in item for item in params_soft.tool_context)
-
-    params_hard = _make_params(hard_halt_enabled=True)
-    for _ in range(3):
-        _tool_loop_service._mark_identical_failure_halt(
-            SimpleNamespace(params=params_hard, call=call, result=perm_fail)
-        )
-    assert params_hard.repeated_failure_halt == ("write_file", "code:PERMISSION_DENIED", 3)
+    assert params.repeated_failure_halt == ("write_file", "code:PERMISSION_DENIED", 3)
     text = identical_failure_closeout_text(IdenticalFailureStreak("write_file", "sha256:x", "PERMISSION_DENIED", 3))
     assert "PERMISSION_DENIED" in text
     assert "错误码" in text or "权限" in text

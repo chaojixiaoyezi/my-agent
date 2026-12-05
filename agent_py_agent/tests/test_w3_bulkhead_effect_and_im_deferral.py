@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -336,16 +337,21 @@ def test_provider_transient_resume_delays_honor_config_overrides():
     assert recovery._provider_transient_resume_delay(1, config=mock_cfg) == 30.0
 
 
-def test_request_worker_owner_resolution_defers_transient_sqlite_and_index_errors(tmp_path):
+def test_request_worker_owner_resolution_defers_with_pacing_and_terminates_at_cap(tmp_path):
     sqlite_busy = sqlite3.OperationalError("database is locked")
     sqlite_busy.sqlite_errorcode = 5
-    wrapped = RuntimeError("init failed")
-    wrapped.__cause__ = sqlite_busy
+    explicit_cause = RuntimeError("init failed")
+    explicit_cause.__cause__ = sqlite_busy
+
+    implicit_only = RuntimeError("implicit context only")
+    implicit_only.__context__ = SubagentRunIndexUnavailable("busy")
+    assert implicit_only.__cause__ is None
 
     assert request_worker._is_transient_owner_resolution_error(SubagentRunIndexUnavailable("busy")) is True
     assert request_worker._is_transient_owner_resolution_error(OwnerCapacityUnavailable("busy")) is True
     assert request_worker._is_transient_owner_resolution_error(BlockingIOError("lock")) is True
-    assert request_worker._is_transient_owner_resolution_error(wrapped) is True
+    assert request_worker._is_transient_owner_resolution_error(explicit_cause) is True
+    assert request_worker._is_transient_owner_resolution_error(implicit_only) is False
     assert request_worker._is_transient_owner_resolution_error(ValueError("bad schema")) is False
 
     feishu_owner = OwnerIdentity.provider_user("feishu", "u-1")
@@ -361,22 +367,26 @@ def test_request_worker_owner_resolution_defers_transient_sqlite_and_index_error
     agent = SimpleNamespace(
         root=gw_root,
         home_paths=SimpleNamespace(root=gw_root),
+        conversation_store=None,
         config=SimpleNamespace(
             owner_provider="local",
             owner_kind="main",
             gateway_workspace="gw-q",
             gateway_per_user_owner_scoping=True,
+            provider_transient_turn_resume_delays_seconds=[2.0, 5.0, 15.0],
+            model_retry_jitter_ratio=0.0,
         ),
         _owner_pool=_FailingPool(),
     )
     with pytest.raises(SubagentRunIndexUnavailable):
         request_worker._resolve_request_agent_for_owner(agent, feishu_owner)
 
-    # Full claim step requeues back to inbox instead of emitting permanent OWNER_SCOPE_UNAVAILABLE
+    # Full claim loop requeues 3 times with future not_before_at backoff, then converges to OWNER_SCOPE_UNAVAILABLE
     paths = gateway_paths_from_root(gw_root)
     ensure_gateway_folders(paths)
     req_id = "req-feishu-cold"
     proc = paths.processing / f"{req_id}.json"
+    pending_path = paths.inbox / f"{req_id}.json"
     body = {
         "schema_version": "gateway_request.v1",
         "id": req_id,
@@ -389,28 +399,87 @@ def test_request_worker_owner_resolution_defers_transient_sqlite_and_index_error
         "lease_owner": "w1",
         "metadata": {"channel": "feishu", "user_id": "u-1"},
     }
-    proc.write_text(json.dumps(body))
+    body["request_fingerprint_schema"] = gateway_io.GATEWAY_REQUEST_FINGERPRINT_SCHEMA
     body["request_fingerprint"] = gateway_io.gateway_request_fingerprint(body, req_id)
-    proc.write_text(json.dumps(body))
-    gen = request_worker._process_claimed_gateway_request_path_steps(
-        agent,
+
+    def _run_claim(record: dict) -> bool | None:
+        proc.write_text(json.dumps(record))
+        gen = request_worker._process_claimed_gateway_request_path_steps(
+            agent,
+            paths,
+            proc,
+            "w1",
+            claim=GatewayClaim(
+                path=proc,
+                request_id=req_id,
+                execution_attempt_id=str(record["execution_attempt_id"]),
+                lease_epoch=int(record["lease_epoch"]),
+                lease_owner="w1",
+            ),
+        )
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            return stop.value
+
+    current = dict(body)
+    for expected_retry in range(1, 4):
+        before = time.time()
+        assert _run_claim(current) is True
+        assert pending_path.is_file()
+        assert not (paths.terminal / f"{req_id}.json").exists()
+        requeued = json.loads(pending_path.read_text())
+        assert requeued["owner_resolution_retry_count"] == expected_retry
+        assert float(requeued["not_before_at"]) > before
+        assert request_worker._request_deferred_until_later(
+            request_worker._PendingGatewayRequest(pending_path, requeued)
+        ) is True
+        pending_path.unlink()
+        requeued.update(
+            status="processing",
+            execution_attempt_id=f"exec-{expected_retry + 1}",
+            lease_epoch=expected_retry + 1,
+            lease_owner="w1",
+        )
+        current = requeued
+
+    assert _run_claim(current) is True
+    terminal_file = paths.terminal / f"{req_id}.json"
+    assert terminal_file.is_file()
+    terminal_record = json.loads(terminal_file.read_text())
+    assert terminal_record["status"] == "failed"
+    assert terminal_record["terminal_response"]["error_code"] == "OWNER_SCOPE_UNAVAILABLE"
+
+    # PoolCapacityExceededError retains uncapped immediate capacity requeue without owner_resolution_retry_count
+    class _PoolCapFull:
+        def acquire_pinned(self, _owner):
+            raise request_worker.PoolCapacityExceededError("pool full")
+
+    cap_agent = SimpleNamespace(**{**vars(agent), "_owner_pool": _PoolCapFull()})
+    cap_id = "req-feishu-pool-cap"
+    cap_proc = paths.processing / f"{cap_id}.json"
+    cap_body = {**body, "id": cap_id}
+    cap_body["request_fingerprint"] = gateway_io.gateway_request_fingerprint(cap_body, cap_id)
+    cap_proc.write_text(json.dumps(cap_body))
+    cap_gen = request_worker._process_claimed_gateway_request_path_steps(
+        cap_agent,
         paths,
-        proc,
+        cap_proc,
         "w1",
         claim=GatewayClaim(
-            path=proc,
-            request_id=req_id,
+            path=cap_proc,
+            request_id=cap_id,
             execution_attempt_id="exec-1",
             lease_epoch=1,
             lease_owner="w1",
         ),
     )
-    outcome = None
     try:
         while True:
-            next(gen)
+            next(cap_gen)
     except StopIteration as stop:
-        outcome = stop.value
-    assert outcome is True
-    assert (paths.inbox / f"{req_id}.json").is_file()
-    assert not (paths.terminal / f"{req_id}.json").exists()
+        assert stop.value is True
+    cap_requeued = json.loads((paths.inbox / f"{cap_id}.json").read_text())
+    assert "not_before_at" not in cap_requeued
+    assert "owner_resolution_retry_count" not in cap_requeued

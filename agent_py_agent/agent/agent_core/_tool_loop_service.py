@@ -3730,17 +3730,6 @@ def _mark_identical_failure_halt(record: ToolCallRecordParams) -> None:
     threshold = configured_repeated_failure_halt_threshold(params)
     if params.repeated_failure_halt is not None or not identical_failure_limit_reached(streak, threshold):
         return
-    if not configured_hard_failure_halt_enabled(params):
-        object.__setattr__(params, "identical_failure_streak", None)
-        reason_text = describe_tool_error_code(streak.error_code)
-        context = getattr(params, "tool_context", None)
-        if isinstance(context, list):
-            context.append(
-                "[tool-system]\n"
-                f"工具 {streak.tool_name} 使用相同参数已连续失败 {streak.count} 次（{reason_text}）。"
-                "系统未开启硬停机保护，不会中断当前长任务；请立即停止原样重试，切换参数、改用替代工具或拆解步骤继续推进。"
-            )
-        return
     object.__setattr__(params, "identical_failure_halt", streak)
     object.__setattr__(params, "repeated_failure_halt", (streak.tool_name, f"code:{streak.error_code}", streak.count))
     object.__setattr__(params, "repeated_failure_halt_exhausted", True)
