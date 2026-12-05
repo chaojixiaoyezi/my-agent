@@ -1624,9 +1624,6 @@ def _resolve_request_owner_from_config(config, request_payload: dict, home_root=
 
 
 def _is_transient_owner_resolution_error(exc: BaseException) -> bool:
-    from ..subagents.services.persistence.owner_capacity import OwnerCapacityUnavailable
-    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
-
     seen: set[int] = set()
     current: BaseException | None = exc
     for _ in range(8):
@@ -1639,8 +1636,6 @@ def _is_transient_owner_resolution_error(exc: BaseException) -> bool:
                 PoolCapacityExceededError,
                 BlockingIOError,
                 TimeoutError,
-                SubagentRunIndexUnavailable,
-                OwnerCapacityUnavailable,
             ),
         ):
             return True

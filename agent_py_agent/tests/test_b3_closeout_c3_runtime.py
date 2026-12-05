@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -57,7 +58,7 @@ _MARKER = "[节点:main:after-tools:1:42640f7604a52b2d83765b4ac54a554f]"
 _REPLY = "后台代理正在继续处理。"
 _WORK = {"foreground_ended": True, "work_pending": True, "wakeable_root": "root-task-test"}
 _VERIFICATION = {
-    "schema": "operation_verification.v1", "scope": "current_request_only", "status": "uncertain",
+    "schema": "operation_verification.v1", "scope": "current_request_only", "status": "failed",
     "operation_count": 1, "omitted_operation_count": 0, "counts": {"unknown": 1},
     "operations": [{
         "tool": "run_command", "effect": "mutating", "verification_status": "unknown",
@@ -207,6 +208,12 @@ def test_live_marker_only_preserves_original_operation_and_native_record(startup
 ])
 def test_live_and_closed_replay_share_rich_terminal_status(startup_gateway, monkeypatch, text, work, verification, terminal, runtime):
     gateway = startup_gateway
+    if runtime.get("runtime_reason") == "MODEL_EMPTY_RESPONSE":
+        monkeypatch.setattr(
+            gateway.host,
+            "config",
+            replace(gateway.host.config, provider_transient_turn_resume_max_count=0),
+        )
     expected_status, display_status, error_code = terminal
     native = _controlled_result(monkeypatch, text=text, work=work, verification=verification, **runtime)
     session_id = "rich-terminal-session"
@@ -390,3 +397,191 @@ def test_not_started_operation_verification_keeps_turn_done_with_metadata(startu
     status, body = _observer(gateway).request_json("GET", f"/result/{request_id}")
     assert status == 200 and body["ok"] is True and body["status"] == "done" and body["error_code"] == ""
     assert body["channel_delivery"]["operation_verification"]["status"] == "not_started"
+
+
+def test_uncertain_operation_verification_keeps_turn_done_and_surfaces_calm_notices(startup_gateway, monkeypatch, capsys):
+    from unittest.mock import MagicMock, patch
+
+    from agent_py_agent.agent.adapter.manager import ChannelManager, _calm_im_turn_notices
+    from agent_py_agent.agent.gateway_parts.http_handlers import (
+        _archived_result_body,
+        _public_result,
+        _ResultAccessContext,
+    )
+    from agent_py_agent.cli.chat_parts.tui_worker_paths import _calm_turn_notices
+
+    gateway = startup_gateway
+    uncertain_verification = {
+        "schema": "operation_verification.v1",
+        "scope": "current_request_only",
+        "status": "uncertain",
+        "operation_count": 365,
+        "omitted_operation_count": 363,
+        "counts": {
+            "succeeded": 363,
+            "failed": 0,
+            "not_started": 0,
+            "unknown": 0,
+            "cancelled": 0,
+            "incomplete": 0,
+            "unverified": 2,
+        },
+        "operations": [
+            {
+                "tool": "write_file",
+                "effect": "mutating",
+                "verification_status": "unverified",
+                "error_code": "",
+                "effect_outcome": "unknown",
+                "handler_executed": True,
+                "operation_id": "secret-op-uncertain-1",
+                "call_id": "secret-call-uncertain-1",
+                "refs": ["/private/tmp/internal-secret/a.txt"],
+            },
+            {
+                "tool": "edit_file",
+                "effect": "mutating",
+                "verification_status": "unverified",
+                "error_code": "",
+                "effect_outcome": "unknown",
+                "handler_executed": True,
+                "operation_id": "secret-op-uncertain-2",
+                "call_id": "secret-call-uncertain-2",
+                "refs": ["/private/tmp/internal-secret/b.txt"],
+            },
+        ],
+    }
+    reply_text = "已完成 363 项变更，其余 2 项请按正文核对。"
+    _controlled_result(monkeypatch, text=reply_text, verification=uncertain_verification)
+    identity = {"user": "ou_feishu_uncertain", "channel": "feishu"}
+    request_id, _, _ = submit_chat_request(
+        gateway.paths,
+        content=ChatRequestContent(
+            "执行长任务批量变更",
+            [],
+            [],
+            True,
+            False,
+            None,
+            chat_session_id="uncertain-calm-session",
+            client_message_id="uncertain-calm-msg",
+        ),
+        agent=_client(gateway, **identity),
+    )
+    assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="uncertain-calm") == 1
+
+    # 1. Gateway /result stays ok=True, status="done", error_code="", with sanitized operation_verification
+    status, body = _observer(gateway, **identity).request_json("GET", f"/result/{request_id}")
+    assert status == 200
+    assert body["ok"] is True and body["status"] == "done" and body["error_code"] == ""
+    assert body["channel_delivery"]["operation_verification"]["status"] == "uncertain"
+    assert body["channel_delivery"]["operation_verification"]["operation_count"] == 365
+    serialized_http = json.dumps(body, ensure_ascii=False)
+    for leaked in ("secret-op-uncertain", "secret-call-uncertain", "/private/tmp/internal-secret"):
+        assert leaked not in serialized_http
+
+    # 2. Non-admin /result projection exposes sanitized public_operation_verification when delivery omits it
+    non_admin_access = _ResultAccessContext(
+        request_id=request_id,
+        user_id="ou_feishu_uncertain",
+        permission=SimpleNamespace(can_access_all_users=False),
+    )
+    archived_public = _archived_result_body(
+        SimpleNamespace(agent=None),
+        non_admin_access,
+        {
+            "id": request_id,
+            "ok": True,
+            "status": "done",
+            "response": reply_text,
+            "operation_verification": uncertain_verification,
+        },
+    )
+    assert archived_public["ok"] is True and archived_public["status"] == "done"
+    assert archived_public["operation_verification"]["schema"] == "operation_verification.public.v1"
+    assert archived_public["operation_verification"]["status"] == "uncertain"
+    archived_serialized = json.dumps(archived_public, ensure_ascii=False)
+    for leaked in ("secret-op-uncertain", "secret-call-uncertain", "/private/tmp/internal-secret"):
+        assert leaked not in archived_serialized
+
+    # 3. Non-admin Feishu _poll_gateway_once delivers reply + calm warning (never error)
+    expected_core = "本轮有 2 项操作副作用未完全确认（其余已照常完成）；如需核对请按正文确认单项，勿整轮重发。"
+    manager = ChannelManager(gateway_port=gateway.server.server.server_address[1])
+    manager._reply_poll_client.credentials = GatewayClientCredentials(gateway.client_home, configured_token=gateway.token)
+    pending = PendingGatewayReply(
+        request_id,
+        "feishu",
+        "ou_feishu_uncertain",
+        "om_uncertain",
+        conversation_id="oc_uncertain",
+    )
+    ok_resp = MagicMock()
+    ok_resp.status = 200
+    ok_resp.read.return_value = json.dumps(archived_public, ensure_ascii=False).encode("utf-8")
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.__exit__.return_value = False
+    with patch("agent_py_agent.agent.adapter.manager.open_authenticated_request", return_value=ok_resp):
+        delivered = manager._poll_gateway_once(pending, interval=0.0)
+    assert delivered is not None and not delivered.startswith("错误")
+    assert reply_text in delivered
+    assert f"提示：{expected_core}" in delivered
+
+    # 4. TUI renders calm info notice and keeps completion status = completed (not failed)
+    runtime = TuiRuntime("tui-uncertain")
+    runtime.begin_turn(request_id)
+    cfg = SimpleNamespace(state_lock=threading.Lock(), last_token_estimate_ref=[0])
+    ctx = SimpleNamespace(job=SimpleNamespace(show_prompt=False), cfg=cfg)
+    _, _, summary = _gateway_outcome(ctx, body)
+    assert summary.ok is True and summary.error == ""
+    assert expected_core in summary.notice
+    runtime.complete_turn(request_id, summary)
+    snap = runtime.store.snapshot()
+    assert snap.status.completion["status"] == "completed"
+    assert not any(b.role == "error" for b in snap.stable_blocks)
+    assert any(b.kind == "system_message" and expected_core in b.text for b in snap.stable_blocks)
+
+    # 5. Plain CLI prints calm [提示] without failure phrasing
+    job = SimpleNamespace(user="请执行", request_id="plain-uncertain", inject=[], prompt_files=[], show_prompt=False)
+    plain_ctx = PlainJobContext(
+        job,
+        _client(gateway, **identity),
+        SimpleNamespace(no_save=False),
+        gateway.paths,
+        [],
+        str,
+        current_session_id="plain-uncertain-session",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        orig_submit = NetworkGatewayObserver.submit
+        submitted = threading.Event()
+
+        def submit_and_signal(obs, payload):
+            reply = orig_submit(obs, payload)
+            submitted.set()
+            return reply
+
+        monkeypatch.setattr(NetworkGatewayObserver, "submit", submit_and_signal)
+        fut = pool.submit(_plain_gateway_handle, plain_ctx)
+        assert submitted.wait(5)
+        assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="plain-uncertain") == 1
+        assert fut.result(timeout=15)[0] == reply_text
+    assert plain_ctx.job.completion_status == "completed"
+    plain_out = capsys.readouterr().out
+    assert f"[提示] {expected_core}" in plain_out
+
+    # 6. Deduplication: skip duplicate warning when prose already contains explicit warning text
+    for dedup_text in (
+        "部分工具副作用的最终结果暂时无法确认，请按路径核对。",
+        "已完成主任务，剩余 1 项操作副作用待确认。",
+    ):
+        dedup_payload = _public_result(
+            {
+                "id": "req-dedup",
+                "ok": True,
+                "status": "done",
+                "response": dedup_text,
+                "operation_verification": uncertain_verification,
+            }
+        )
+        assert _calm_im_turn_notices(dedup_payload) == []
+        assert _calm_turn_notices(dedup_payload) == ""

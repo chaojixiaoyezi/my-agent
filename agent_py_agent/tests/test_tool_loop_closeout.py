@@ -131,5 +131,8 @@ def test_unknown_effect_cannot_become_retryable_when_contract_lookup_fails(monke
 
     monkeypatch.setattr(error_taxonomy, "error_contract", unavailable)
     assert unknown_outcome_runtime_reason(
-        ("write", "COMMAND_FAILED", "not_started", False),
+        ("write", "COMMAND_FAILED", "unknown", True, "mutating"),
     ) == "TOOL_OPERATION_OUTCOME_UNKNOWN"
+    assert unknown_outcome_runtime_reason(
+        ("write", "COMMAND_FAILED", "not_started", False),
+    ) == "REPEATED_TOOL_FAILURE"

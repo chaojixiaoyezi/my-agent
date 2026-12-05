@@ -324,7 +324,7 @@ def test_final_operation_verification_stays_structured_and_hides_protocol_labels
         verification,
     )
 
-    assert verification["status"] == "failed"
+    assert verification["status"] == "not_started"
     assert verification["counts"]["succeeded"] == 0
     assert verification["counts"]["not_started"] == 1
     assert "remember/list" in rendered
@@ -545,7 +545,7 @@ def test_expected_failed_operation_keeps_model_natural_final(tmp_path) -> None:
     assert result.response == "命令按要求执行并返回退出码 7；这是被观察结果，不是模型服务失败。"
     assert result.runtime_status == "ok"
     assert result.runtime_reason == ""
-    assert result.operation_verification["status"] == "failed"
+    assert result.operation_verification["status"] == "partial"
 
 
 # LLM: This backend proves natural model autonomy: after seeing the failed tool

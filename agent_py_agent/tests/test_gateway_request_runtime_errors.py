@@ -7,6 +7,7 @@ from agent_py_agent.agent.gateway_parts import request_binding, request_context,
 import errno
 import io
 import json
+import re
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -88,7 +89,8 @@ def test_rejection_projection_exposes_only_typed_http_status(status):
         assert f"HTTP {status}" in projection["user_error"]
     else:
         assert "http_status" not in projection
-        assert "HTTP" not in projection["user_error"]
+        assert "503" not in projection["user_error"]
+        assert not re.search(r"HTTP\s+\d", projection["user_error"])
 
 
 def _make_agent(tmp_path: Path) -> tuple[SimpleAgent, object]:

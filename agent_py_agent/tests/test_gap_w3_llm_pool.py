@@ -70,6 +70,10 @@ def test_retry_after_keeps_original_cap(monkeypatch):
     monkeypatch.setattr(gateway, '_provider_retry_wait', waits.append)
     with pytest.raises(HTTPError):
         gateway._open_gateway_request(request(retry_backoff_seconds=(1.0,)))
+    assert waits == [120.0]
+    waits.clear()
+    with pytest.raises(HTTPError):
+        gateway._open_gateway_request(request(retry_backoff_seconds=(1.0,), retry_after_max_seconds=30.0))
     assert waits == [30.0]
 
 

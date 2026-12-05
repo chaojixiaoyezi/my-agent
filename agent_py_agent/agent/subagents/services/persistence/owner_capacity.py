@@ -111,6 +111,10 @@ _IN_FLIGHT_INTENTS: dict[tuple[str, str, str], int] = {}
 _INTENT_PRUNE_EPOCHS: OrderedDict[str, tuple[str, int]] = OrderedDict()
 _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
 _ACTIVE_CAPACITY_SNAPSHOTS: dict[str, int] = {}
+_RECLAIM_SWEEP_LOCK = threading.Lock()
+_RECLAIM_SWEEP_STATE: OrderedDict[Path, tuple[str, bool]] = OrderedDict()
+# 过期预留清扫跟踪表最多保留的 owner 目录游标条目数，避免长跑无界增长。
+_RECLAIM_SWEEP_STATE_MAX_ENTRIES = 256
 _HEALTH_LOCK = threading.Lock()
 
 
@@ -131,7 +135,7 @@ def _initial_health_state() -> dict[str, object]:
 _HEALTH_STATE: dict[str, object] = _initial_health_state()
 
 
-def _bump_health(**increments: int) -> None:
+def _bump_health(increments: dict[str, int]) -> None:
     if not increments:
         return
     with _HEALTH_LOCK:
@@ -140,7 +144,7 @@ def _bump_health(**increments: int) -> None:
                 _HEALTH_STATE[key] = int(_HEALTH_STATE.get(key) or 0) + int(delta)
 
 
-def _set_health(**updates: object) -> None:
+def _set_health(updates: dict[str, object]) -> None:
     if not updates:
         return
     with _HEALTH_LOCK:
@@ -271,6 +275,9 @@ def _defer_capacity_settlement(index, error: Exception) -> None:
 
 class OwnerCapacityUnavailable(RuntimeError):
     """owner 级预留账本不可读、owner 锁忙或项目过多；不能当成零占用。"""
+
+    error_code = "OWNER_CAPACITY_UNAVAILABLE"
+    retryable = True
 
 
 # 类用途: 一条已写入 owner 账本的整批预留，供锁内核验与释放引用。
@@ -757,7 +764,7 @@ def _migrate_project_generation_in_tx(db, project: str, recorded: str, new_gener
         "UPDATE occupancy SET generation=? WHERE project=? AND generation=?",
         (new_generation, project, recorded),
     )
-    _bump_health(generation_migrations=1)
+    _bump_health({"generation_migrations": 1})
     return True
 
 
@@ -1591,7 +1598,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
                     deleted_orphaned_intents.append(run_id)
                 reconciled += 1
     if reconciled:
-        _bump_health(reconciled_prior_gen_runs=reconciled)
+        _bump_health({"reconciled_prior_gen_runs": reconciled})
     return reconciled, preserved
 
 
@@ -2081,7 +2088,7 @@ def _settle_vanished_project(projection, path: str, *, commit=None) -> bool:
 
     retired, pending = _capacity_write(commit, _apply)
     if retired:
-        _bump_health(settled_vanished_projects=1)
+        _bump_health({"settled_vanished_projects": 1})
         logger.info("OWNER_CAPACITY_VANISHED_PROJECT_RETIRED project=%s", Path(path).parent.name)
     return pending
 
@@ -2557,6 +2564,10 @@ def shutdown_owner_capacity_maintenance(root=None, *, timeout=_OWNER_CAPACITY_LO
 
         for directory in directories:
             invalidate(directory / _CapacityIndex.filename)
+    with _RECLAIM_SWEEP_LOCK:
+        for key in tuple(_RECLAIM_SWEEP_STATE):
+            if selected(key):
+                _RECLAIM_SWEEP_STATE.pop(key, None)
     return True
 
 
@@ -2608,6 +2619,7 @@ def _reset_capacity_after_fork():
     global _SUPERVISION_SINCE, _SUPERVISION_CHECKED
     global _IN_FLIGHT_INTENTS_LOCK, _IN_FLIGHT_INTENTS, _INTENT_PRUNE_EPOCHS
     global _ACTIVE_SNAPSHOTS_LOCK, _ACTIVE_CAPACITY_SNAPSHOTS
+    global _RECLAIM_SWEEP_LOCK, _RECLAIM_SWEEP_STATE
     global _INDEX_GENERATION_LOCK, _INDEX_GENERATION_CACHE
     global _HEALTH_LOCK, _HEALTH_STATE
     global _reservation_host
@@ -2636,6 +2648,8 @@ def _reset_capacity_after_fork():
     _INTENT_PRUNE_EPOCHS = OrderedDict()
     _ACTIVE_SNAPSHOTS_LOCK = threading.Lock()
     _ACTIVE_CAPACITY_SNAPSHOTS = {}
+    _RECLAIM_SWEEP_LOCK = threading.Lock()
+    _RECLAIM_SWEEP_STATE = OrderedDict()
 
 
 atexit.register(shutdown_owner_capacity_maintenance, timeout=0)
@@ -2667,6 +2681,54 @@ def _read_capacity_discovery(projection):
         _discovery_state(writer)
     with projection.committed() as db:
         return bool(_discovery_state(db)[0])
+
+
+def _advance_reclaim_sweep_cycle(
+    directory: Path,
+    cursor_before: str,
+    cursor_after: str,
+    freed: int,
+    *,
+    still_expired: bool,
+) -> bool:
+    """推进并判定过期预留清扫是否仍有未巡检游标；零回收完成整圈后返回 False。"""
+    key = Path(os.path.abspath(directory))
+    with _RECLAIM_SWEEP_LOCK:
+        if not still_expired:
+            _RECLAIM_SWEEP_STATE.pop(key, None)
+            return False
+        if freed > 0:
+            _RECLAIM_SWEEP_STATE[key] = (cursor_after, False)
+            _RECLAIM_SWEEP_STATE.move_to_end(key)
+            while len(_RECLAIM_SWEEP_STATE) > _RECLAIM_SWEEP_STATE_MAX_ENTRIES:
+                _RECLAIM_SWEEP_STATE.popitem(last=False)
+            return True
+        if cursor_after == cursor_before:
+            _RECLAIM_SWEEP_STATE.pop(key, None)
+            return False
+        state = _RECLAIM_SWEEP_STATE.get(key)
+        anchor, wrapped = (cursor_before, False) if state is None else state
+        step_wrapped = cursor_after <= cursor_before
+        if not anchor:
+            if step_wrapped:
+                _RECLAIM_SWEEP_STATE.pop(key, None)
+                return False
+            next_state = (anchor, False)
+        elif not wrapped:
+            if step_wrapped and cursor_after >= anchor:
+                _RECLAIM_SWEEP_STATE.pop(key, None)
+                return False
+            next_state = (anchor, step_wrapped)
+        else:
+            if step_wrapped or cursor_after >= anchor:
+                _RECLAIM_SWEEP_STATE.pop(key, None)
+                return False
+            next_state = (anchor, True)
+        _RECLAIM_SWEEP_STATE[key] = next_state
+        _RECLAIM_SWEEP_STATE.move_to_end(key)
+        while len(_RECLAIM_SWEEP_STATE) > _RECLAIM_SWEEP_STATE_MAX_ENTRIES:
+            _RECLAIM_SWEEP_STATE.popitem(last=False)
+        return True
 
 
 def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=None, on_progress=None):
@@ -2713,11 +2775,16 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
                         1_000_000_000.0 <= row["expires_at"] <= wall_now
                         for row in ledger_after["reservations"].values()
                     )
-                    if not still_expired or (freed == 0 and cursor_after == cursor_before):
-                        reclaim_more = False
+                    reclaim_more = _advance_reclaim_sweep_cycle(
+                        projection.workspace,
+                        cursor_before,
+                        cursor_after,
+                        freed,
+                        still_expired=still_expired,
+                    )
+                    if not reclaim_more:
                         break
-                    reclaim_more = True
-                _set_health(last_maintenance_at=time.time())
+                _set_health({"last_maintenance_at": time.time()})
         except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError, sqlite3.Error) as error:
             logger.debug("proactive owner reservation reclaim deferred: %s", type(error).__name__)
 
@@ -2726,7 +2793,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
             "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1",
         ).fetchone()
         incomplete_count = db.execute("SELECT count(*) FROM projects WHERE complete=0").fetchone()[0]
-    _set_health(stuck_incomplete_projects=int(incomplete_count or 0), last_maintenance_at=time.time())
+    _set_health({"stuck_incomplete_projects": int(incomplete_count or 0), "last_maintenance_at": time.time()})
     if progress is None:
         raise OwnerCapacityUnavailable("owner 容量维护游标缺失；请核查容量库存 schema")
     write_options = {"commit": commit, "on_progress": on_progress} if commit is not None else {}
@@ -2751,7 +2818,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
         if not after_project and not retry:
             with projection.committed() as db:
                 incomplete_final = db.execute("SELECT count(*) FROM projects WHERE complete=0").fetchone()[0]
-            _set_health(stuck_incomplete_projects=int(incomplete_final or 0), last_maintenance_at=time.time())
+            _set_health({"stuck_incomplete_projects": int(incomplete_final or 0), "last_maintenance_at": time.time()})
             return reclaim_more
         progress = following
     return True
@@ -2885,7 +2952,7 @@ def _reclaim_missing_reservation(directory, reservation_id, workspace, row):
                 return 0
             delta = _write_reclaimed_reservation(directory, ledger, reservation_id, row, *evidence)
             if delta > 0 or reservation_id not in ledger["reservations"]:
-                _bump_health(reclaimed_expired_reservations=1, reclaimed_expired_slots=max(0, delta))
+                _bump_health({"reclaimed_expired_reservations": 1, "reclaimed_expired_slots": max(0, delta)})
             return delta
 
 
@@ -2904,11 +2971,11 @@ def _reclaim_expired(directory, ledger, now, *, min_expires_at: float = 0.0):
                 freed += _reclaim_missing_reservation(directory, reservation_id, workspace, row)
             elif observation == "":
                 if partial_ids and not _reservation_creator_gone(row):
-                    _bump_health(reclaim_skipped_partial_ids=1)
+                    _bump_health({"reclaim_skipped_partial_ids": 1})
                     continue
                 with try_subagent_creation_guard(workspace) as acquired:
                     if not acquired:
-                        _bump_health(reclaim_skipped_busy=1)
+                        _bump_health({"reclaim_skipped_busy": 1})
                         logger.debug("subagent capacity expiry deferred: creation guard is busy")
                         continue
                     local = SubagentRunIndex(workspace, read_only=True)
@@ -2926,8 +2993,10 @@ def _reclaim_expired(directory, ledger, now, *, min_expires_at: float = 0.0):
                                     write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, current)
                                     freed += row["count"]
                                     _bump_health(
-                                        reclaimed_expired_reservations=1,
-                                        reclaimed_expired_slots=row["count"],
+                                        {
+                                            "reclaimed_expired_reservations": 1,
+                                            "reclaimed_expired_slots": row["count"],
+                                        }
                                     )
                         continue
                     if not unique_ids:
@@ -2938,8 +3007,10 @@ def _reclaim_expired(directory, ledger, now, *, min_expires_at: float = 0.0):
                                 write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, current)
                                 freed += row["count"]
                                 _bump_health(
-                                    reclaimed_expired_reservations=1,
-                                    reclaimed_expired_slots=row["count"],
+                                    {
+                                        "reclaimed_expired_reservations": 1,
+                                        "reclaimed_expired_slots": row["count"],
+                                    }
                                 )
                         continue
                     known, in_flight, local_complete = _read_reservation_settlement_evidence(
@@ -2966,8 +3037,10 @@ def _reclaim_expired(directory, ledger, now, *, min_expires_at: float = 0.0):
                             freed += delta
                             if delta > 0 or reservation_id not in current["reservations"]:
                                 _bump_health(
-                                    reclaimed_expired_reservations=1,
-                                    reclaimed_expired_slots=max(0, delta),
+                                    {
+                                        "reclaimed_expired_reservations": 1,
+                                        "reclaimed_expired_slots": max(0, delta),
+                                    }
                                 )
         except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError, sqlite3.Error) as error:
             logger.debug("subagent capacity expiry deferred: %s", error)

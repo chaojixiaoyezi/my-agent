@@ -50,9 +50,11 @@ def test_pending_invalidation_limit_keeps_counts_input_and_suppresses_old_public
     assert result.tool_rounds == 0 and result.executed_tools == []
     thread = agent.conversation_store.threads.list()[0]
     assert [row.guidance_id for row in agent.conversation_store.guidance.pending("thread", thread.thread_id)] == pending_id
-    assert result.response == ""
-    assert result.runtime_status == "failed" and result.runtime_reason == loop.PENDING_TURN_INPUT_LIMIT_REASON
-    assert result.turn_end_reason == "error"
+    assert result.response == "新补充消息频繁到达导致本轮生成多次被刷新，已完成工作已保留；请继续。"
+    assert old_text not in result.response
+    assert result.runtime_status == "unfinished" and result.runtime_reason == loop.PENDING_TURN_INPUT_LIMIT_REASON
+    assert result.runtime_source == "tool_loop"
+    assert result.turn_end_reason == "interrupted"
     assert old_text not in output
     assert result.canonical_native_messages  # 私有native事实仍保存，不从原块复活公开正文。
     rows = agent.conversation_store.messages.recent(thread.thread_id, limit=0)
@@ -189,7 +191,9 @@ def test_stuck_claim_with_persistent_lookup_warning_still_trips_invalidation_lim
         on_chunk=make_run_chunk_writer(SimpleNamespace(stop=lambda: None), {}))
     assert agent.backend.calls == 9
     assert result.runtime_reason == "pending_turn_input_invalidation_limit"
-    assert result.runtime_status == "failed" and result.response == ""
+    assert result.runtime_status == "unfinished"
+    assert result.response == "新补充消息频繁到达导致本轮生成多次被刷新，已完成工作已保留；请继续。"
+    assert old_text not in result.response
     assert states[-1]["_pending_turn_input_invalidations"] == 9
     assert claim_attempts and all(warnings)
     thread = agent.conversation_store.threads.list()[0]

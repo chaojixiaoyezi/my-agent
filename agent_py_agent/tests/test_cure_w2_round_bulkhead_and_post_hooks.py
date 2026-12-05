@@ -204,10 +204,12 @@ def test_parallel_tool_unexpected_crash_bulkhead_paired_events_and_isolation():
         (
             make_test_model_spec("read_file_a"),
             make_test_model_spec("read_file_b"),
+            make_test_model_spec("write_file_c"),
         ),
         policies={
-            "read_file_a": make_test_runtime_policy(concurrency_mode="parallel_safe"),
-            "read_file_b": make_test_runtime_policy(concurrency_mode="parallel_safe"),
+            "read_file_a": make_test_runtime_policy("read_only", concurrency_mode="parallel_safe"),
+            "read_file_b": make_test_runtime_policy("read_only", concurrency_mode="parallel_safe"),
+            "write_file_c": make_test_runtime_policy("mutating", concurrency_mode="parallel_safe"),
         },
     )
     params = SimpleNamespace(
@@ -223,11 +225,12 @@ def test_parallel_tool_unexpected_crash_bulkhead_paired_events_and_isolation():
     calls = [
         _make_call("read_file_a", 1),
         _make_call("read_file_b", 2),
+        _make_call("write_file_c", 3),
     ]
     records: list[Any] = []
 
     def execute_one(work: Any) -> ToolExecution:
-        if work.call.tool_name == "read_file_a":
+        if work.call.tool_name in {"read_file_a", "write_file_c"}:
             raise RuntimeError("simulated parallel worker crash")
         return _ok_execution(work.call)
 
@@ -243,13 +246,20 @@ def test_parallel_tool_unexpected_crash_bulkhead_paired_events_and_isolation():
 
     execute_tool_round(request)
 
-    assert len(records) == 2
+    assert len(records) == 3
     r_a = next(r for r in records if r.call.tool_name == "read_file_a")
     r_b = next(r for r in records if r.call.tool_name == "read_file_b")
+    r_c = next(r for r in records if r.call.tool_name == "write_file_c")
 
     assert r_a.result.ok is False
     assert r_a.result.reported_error_code == "INTERNAL_ERROR"
-    assert r_a.result.effect_outcome == "unknown"
+    assert r_a.result.effect_outcome == "not_started"
+    assert r_a.result.handler_executed is False
+
+    assert r_c.result.ok is False
+    assert r_c.result.reported_error_code == "INTERNAL_ERROR"
+    assert r_c.result.effect_outcome == "unknown"
+    assert r_c.result.handler_executed is True
 
     assert r_b.result.ok is True
 

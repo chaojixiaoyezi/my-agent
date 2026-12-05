@@ -510,7 +510,7 @@ def test_post_tool_empty_reply_recovers_while_zero_work_empty_fails(tmp_path):
     persisted = persist_gateway_assistant_result(context, conversation, worked_result)
     assert "已读取并整理结构" in persisted.channel_delivery["content"]
 
-    # host_notices preserved on not_started/partial, withheld strictly on uncertain
+    # host_notices preserved on not_started/partial/uncertain, withheld strictly on failed
     taken_calls: list[list[str]] = []
 
     def _fake_take(_store, _thread_id, ids):
@@ -543,7 +543,28 @@ def test_post_tool_empty_reply_recovers_while_zero_work_empty_fails(tmp_path):
             archive_tool_calls=(),
         )
         persist_gateway_assistant_result(context, conversation, uncertain_result, host_notices=(notice,))
-        assert len(taken_calls) == 1
+        assert len(taken_calls) == 2
+        failed_result = SimpleNamespace(
+            response="关键核验失败",
+            runtime_status="ok",
+            runtime_reason="",
+            runtime_source="",
+            turn_end_reason="completed",
+            tool_rounds=1,
+            executed_tools=["write_file"],
+            assistant_commentary_messages=(),
+            operation_verification={
+                "schema": "operation_verification.v1",
+                "status": "failed",
+                "operation_count": 1,
+                "counts": {"unknown": 1},
+                "operations": [],
+            },
+            canonical_native_messages=[],
+            archive_tool_calls=(),
+        )
+        persist_gateway_assistant_result(context, conversation, failed_result, host_notices=(notice,))
+        assert len(taken_calls) == 2
     finally:
         monkeypatch.undo()
 

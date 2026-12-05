@@ -461,9 +461,13 @@ def _preserve_archive_passthrough_fields(
         effect_source_ref = _settled_effect_source_ref(result, details)
         if effect_source_ref:
             output_record["effect_source_ref"] = effect_source_ref
-    for key in ("failure_stage", "recovery_hint", "recommended_action"):
+    for key, direct_value in (
+        ("failure_stage", getattr(result, "failure_stage", "")),
+        ("recovery_hint", getattr(result, "recovery_hint", "")),
+        ("recommended_action", getattr(result, "recommended_action", "")),
+    ):
         if not str(output_record.get(key) or "").strip():
-            value = str(getattr(result, key, "") or details.get(key) or "").strip()
+            value = str(direct_value or details.get(key) or "").strip()
             if value:
                 output_record[key] = value
     if not str(output_record.get("next_action") or "").strip():
@@ -1004,15 +1008,15 @@ def _compact_result_envelope(
     execution = _compact_tool_execution(envelope.get("tool_execution"))
     if execution:
         compact["tool_execution"] = execution
-    for key, attr in (
-        ("effect_outcome", "effect_outcome"),
-        ("effect_source_ref", "effect_source_ref"),
-        ("failure_stage", "failure_stage"),
-        ("recovery_hint", "recovery_hint"),
-        ("recommended_action", "recommended_action"),
+    for key, direct_value in (
+        ("effect_outcome", getattr(result, "effect_outcome", "")),
+        ("effect_source_ref", getattr(result, "effect_source_ref", "")),
+        ("failure_stage", getattr(result, "failure_stage", "")),
+        ("recovery_hint", getattr(result, "recovery_hint", "")),
+        ("recommended_action", getattr(result, "recommended_action", "")),
     ):
         if key not in compact:
-            text = str(getattr(result, attr, "") or "").strip()
+            text = str(direct_value or "").strip()
             if text:
                 compact[key] = text
     next_action = _sanitized_next_action(result, metadata=metadata, envelope=envelope)

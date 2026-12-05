@@ -657,7 +657,8 @@ class BufferedChunkStreamWriter(StreamLiveness):
         self._write_event({"kind": "tool_input_reset"})
         return True
 
-    # LLM: provider retry 只向显式 rich 客户端公开有界结构化进度；原始异常和 endpoint 不得进入公开 chunk。
+    # LLM: provider retry 对所有客户端（含 non-rich IM/Feishu）发布仅含白名单字段的结构化事件；
+    #   原始异常、HTML 与 endpoint 绝不进入公开 chunk，非私有通道会在 /progress 投影重建安全中文提示。
     #   params 是可选收口参数包（{"final": True, "error_code": ...}），原样交给 provider_retry_event 投影。
     # 函数用途: 在传输层或模型回合退避期间立即显示重连次数和等待秒数；到上限时显示收口提示。
     def write_provider_retry(
@@ -671,8 +672,6 @@ class BufferedChunkStreamWriter(StreamLiveness):
         params: dict | None = None,
     ) -> bool:
         self.reset_model_text("retry")
-        if not self.rich_transcript:
-            return False
         payload = provider_retry_event(scope=scope, attempt=attempt, total=total,
                                        delay_seconds=delay_seconds, error_type=error_type,
                                        params=params)

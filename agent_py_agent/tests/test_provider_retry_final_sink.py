@@ -187,7 +187,7 @@ def test_gateway_writer_final_event_uses_registered_user_copy_and_tui_projection
 
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert accepted is True and len(rows) == 1
-    assert rows[0]["kind"] == "runtime_progress" and rows[0]["verbose_level"] == "full"
+    assert rows[0]["kind"] == "runtime_progress" and rows[0]["verbose_level"] == "normal"
     assert rows[0]["text"] == FINAL_TEXT and "秒后自动重连" not in rows[0]["text"]
     assert rows[0]["retry"] == {
         "scope": "model_turn",
@@ -210,7 +210,7 @@ def test_normal_retry_event_keeps_legacy_field_set(tmp_path) -> None:
     writer.close()
 
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert rows[0]["text"] == "模型服务暂时不可用，2 秒后自动重连（连接 1/3）"
+    assert rows[0]["text"] == "遇到模型服务临时不可用（未产生新工具副作用），2 秒后自动重连（连接 1/3）"
     assert rows[0]["retry"] == {
         "scope": "transport",
         "attempt": 1,

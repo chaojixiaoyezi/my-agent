@@ -462,3 +462,49 @@ def test_hol_proactive_reclaim_partial_ids_pruned_pending_and_feishu_init_wake(o
     assert snap["reclaimed_expired_slots"] >= before_slots + 3
     assert snap["reclaimed_expired_reservations"] >= 2
     assert isinstance(snap["last_maintenance_at"], float)
+
+
+@pytest.mark.parametrize(("count", "expected_slices"), [(20, 1), (70, 2)], ids=["20-single-slice", "70-two-slices"])
+def test_maintain_capacity_slice_converges_when_expired_reservations_unreclaimable(owner, count, expected_slices):
+    blocked = _setup_project(owner, f"cycle-blocked-{count}")
+    directory = oc.owner_capacity_dir(blocked)
+    projection = oc._capacity_index(directory)
+    wall_now = time.time()
+
+    reservations = {
+        f"unreclaimable-{i:04d}": {
+            "workspace": str(blocked.workspace),
+            "count": 1,
+            "expires_at": wall_now - 100.0,
+            "reserved_at": wall_now - 400.0,
+            "run_ids": [f"blocked-run-{i:04d}"],
+            "published_pending_index": True,
+        }
+        for i in range(count)
+    }
+    with oc._owner_transaction(directory):
+        ledger = oc._read_ledger(directory)
+        ledger["reservations"] = reservations
+        ledger.pop("reclaim_after", None)
+        write_private_json_file_atomic_unlocked(directory / oc._LEDGER_NAME, ledger)
+
+    slices = []
+    for _ in range(6):
+        more = oc._maintain_capacity_slice(projection, page_limit=1)
+        slices.append(more)
+        if not more:
+            break
+
+    assert slices[-1] is False
+    assert len(slices) == expected_slices
+    assert len(oc._read_ledger(directory)["reservations"]) == count
+
+    # 下一轮独立维护巡检仍可重新扫一圈并同样有限收敛，不会永久卡死或空转。
+    follow_slices = []
+    for _ in range(6):
+        more = oc._maintain_capacity_slice(projection, page_limit=1)
+        follow_slices.append(more)
+        if not more:
+            break
+    assert follow_slices[-1] is False
+    assert len(follow_slices) == expected_slices

@@ -105,26 +105,54 @@ def test_failure_diagnostic_uses_canonical_compaction_time_without_body(monkeypa
     context = GatewayAskRunContext(agent=agent, request={"metadata": {"channel": "chat"}}, request_id="diagnostic-partial",
         request_path=paths.processing / "diagnostic-partial.json", response_path=paths.responses / "diagnostic-partial.json", on_chunk=None)
     monkeypatch.setattr(request_history, "time", SimpleNamespace(time=lambda: 160.0), raising=False)
+    # 已执行工具且无公开正文时，Gateway 优先给出工具汇总而非丢弃已完成工作；零工具空回复才触发 USER_REPLY_UNAVAILABLE。
+    persisted_with_tools = request_history.persist_gateway_assistant_result(
+        context, GatewayConversationContext(thread_id=thread.thread_id), result,
+    )
+    assert "read_file" in persisted_with_tools.channel_delivery["content"]
+
+    zero_work_thread = agent.conversation_store.threads.get_or_create(
+        {"canonical_user_id": "local-agent", "channel": "chat", "channel_conversation_id": "zero-work-diag"}
+    )
+    agent.conversation_store.threads.write(replace(zero_work_thread, compact_updated_at=40.0))
+    zero_work = replace(
+        result,
+        tool_rounds=0,
+        executed_tools=[],
+        user_reply_diagnostic={**result.user_reply_diagnostic, "tool_rounds": 0},
+    )
     with pytest.raises(UserReplyUnavailableError) as caught:
-        request_history.persist_gateway_assistant_result(context, GatewayConversationContext(thread_id=thread.thread_id), result)
+        request_history.persist_gateway_assistant_result(
+            context, GatewayConversationContext(thread_id=zero_work_thread.thread_id), zero_work,
+        )
     diagnostic = getattr(caught.value, "user_reply_diagnostic", None)
     assert diagnostic is not None
     assert diagnostic["seconds_since_last_compaction"] == 120.0
     assert set(diagnostic) == {"last_model_call", "empty_text_repairs", "empty_text_repair_limit",
                                "tool_rounds", "seconds_since_last_compaction"}
     assert "PRIVATE" not in json.dumps(diagnostic)
-    rows = agent.conversation_store.messages.recent(thread.thread_id, limit=0)
+    rows = agent.conversation_store.messages.recent(zero_work_thread.thread_id, limit=0)
     assert len(rows) == 1 and rows[0].content == ""
     assert canonical_native_messages_from_metadata(rows[0].metadata)
     assert rows[0].metadata["turn_end_reason"] == "error"
-    assert not getattr(result, "conversation_persist_degraded", False)
+    assert not getattr(zero_work, "conversation_persist_degraded", False)
     with pytest.raises(UserReplyUnavailableError):
-        request_history.persist_gateway_assistant_result(context, GatewayConversationContext(thread_id=thread.thread_id), result)
-    assert len(agent.conversation_store.messages.recent(thread.thread_id, limit=0)) == 1
+        request_history.persist_gateway_assistant_result(
+            context, GatewayConversationContext(thread_id=zero_work_thread.thread_id), zero_work,
+        )
+    assert len(agent.conversation_store.messages.recent(zero_work_thread.thread_id, limit=0)) == 1
 
 
 def test_gateway_empty_reply_failure_persists_diagnostic_in_response_and_terminal(monkeypatch, tmp_path):
+    from dataclasses import replace
+
     result, used = run_real_loop(monkeypatch, tmp_path / "sampling", reasoning_endings())
+    zero_work = replace(
+        result,
+        tool_rounds=0,
+        executed_tools=[],
+        user_reply_diagnostic={**result.user_reply_diagnostic, "tool_rounds": 0},
+    )
     agent, paths = _make_agent(tmp_path / "gateway")
     request_id = "gw-unavailable-diagnostic"
     request_path = paths.processing / f"{request_id}.json"
@@ -135,14 +163,14 @@ def test_gateway_empty_reply_failure_persists_diagnostic_in_response_and_termina
                          "channel_user_id": "local-agent", "canonical_user_id": "local-agent"},
     }), encoding="utf-8")
     calls = []
-    monkeypatch.setattr(agent, "run", lambda *_args, **_kwargs: calls.append(1) or result)
+    monkeypatch.setattr(agent, "run", lambda *_args, **_kwargs: calls.append(1) or zero_work)
     response = _handle_gateway_request(agent, request_path)
     assert response["error_code"] == "USER_REPLY_UNAVAILABLE"
     assert response["ok"] is False and response["status"] == "failed"
     assert response["response"] == "" and calls == [1] and len(used) == 4
     diagnostic = response.get("user_reply_diagnostic")
     assert diagnostic is not None, "空回复抛错不能让只存在运行结果的诊断丢失"
-    assert diagnostic["empty_text_repairs"] == 2 and diagnostic["tool_rounds"] == 1
+    assert diagnostic["empty_text_repairs"] == 2 and diagnostic["tool_rounds"] == 0
     assert diagnostic["seconds_since_last_compaction"] is None, "没有压缩时必须未知，不补零"
     assert "PRIVATE" not in json.dumps(diagnostic)
     _finish_claimed_gateway_request(paths, request_path, request_id, response,

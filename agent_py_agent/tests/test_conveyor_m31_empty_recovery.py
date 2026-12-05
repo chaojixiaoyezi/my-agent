@@ -173,7 +173,8 @@ def test_zero_tool_first_turn_can_repair_one_empty():
     params = SimpleNamespace(executed_tools=[], live_archive_state={})
     empty = ProviderResponseError("empty", error_code="MODEL_EMPTY_RESPONSE")
     assert loop._should_retry_empty_model_response(params, empty, 0)
-    assert not loop._should_retry_empty_model_response(params, empty, 1)
+    assert loop._should_retry_empty_model_response(params, empty, 2)
+    assert not loop._should_retry_empty_model_response(params, empty, 3)
 
 
 @pytest.mark.parametrize("transport", ["http", "ws"])
@@ -417,7 +418,7 @@ def test_first_turn_reuses_params_and_reports_both_empty_attempts(monkeypatch):
 
     params = SimpleNamespace(executed_tools=[], tool_context=[], effective_on_chunk=None,
                              run_id="run-1", live_archive_state={})
-    agent = SimpleNamespace(runtime_guard_policy=None)
+    agent = SimpleNamespace(config=SimpleNamespace(model_empty_response_repair_count=1), runtime_guard_policy=None)
     seen = []
 
     def sample(_agent, passed, rounds):
@@ -446,7 +447,7 @@ def test_steer_replaces_a_scheduled_empty_repair(monkeypatch):
     from agent_py_agent.agent.agent_core.tool_loop.model_turn import ModelTurnRequest
 
     params = SimpleNamespace(executed_tools=[], tool_context=[], effective_on_chunk=None, live_archive_state={})
-    agent = SimpleNamespace(runtime_guard_policy=None)
+    agent = SimpleNamespace(config=SimpleNamespace(model_empty_response_repair_count=1), runtime_guard_policy=None)
     newer_input = False
     seen = []
 

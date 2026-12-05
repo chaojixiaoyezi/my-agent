@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from ..runtime_errors import RecoverableRuntimeError
 from .model_capabilities import CAPABILITY_REQUEST_OPEN_STATUS
 from .models import (
     SUBAGENT_ENDED_STATUSES,
@@ -489,11 +490,13 @@ def _load_child_or_keep_active(
     parent: object,
 ) -> tuple[object | None, bool]:
     """加载直属孩子记录；遇到短暂存储/索引争用时按仍活跃保守处理，避免误判失踪。"""
-    from .services.persistence.run_index import SubagentRunIndexUnavailable
-
     try:
         return _load_exact_direct_child(manager, parent_run_id, child_run_id, parent=parent), False
-    except (OSError, TimeoutError, sqlite3.Error, SubagentRunIndexUnavailable):
+    except (OSError, TimeoutError, sqlite3.Error):
+        return None, True
+    except RecoverableRuntimeError as error:
+        if str(getattr(error, "error_code", "") or "").strip() != "SUBAGENT_RUN_INDEX_UNAVAILABLE":
+            raise
         return None, True
 
 

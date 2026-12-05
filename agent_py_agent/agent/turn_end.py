@@ -95,6 +95,100 @@ def turn_end_notice(reason: object) -> str:
     return ""
 
 
+_UNCERTAIN_OPERATION_STATUSES = ("unknown", "unverified", "incomplete")
+
+
+def _verification_from_outcome(value: object) -> object:
+    if isinstance(value, Mapping):
+        verification = value.get("operation_verification")
+        if not isinstance(verification, Mapping):
+            delivery = value.get("channel_delivery")
+            if isinstance(delivery, Mapping):
+                verification = delivery.get("operation_verification")
+        return verification
+    verification = getattr(value, "operation_verification", None)
+    if not isinstance(verification, Mapping):
+        delivery = getattr(value, "channel_delivery", None)
+        if isinstance(delivery, Mapping):
+            verification = delivery.get("operation_verification")
+    return verification
+
+
+def _outcome_response_text(value: object) -> str:
+    if isinstance(value, Mapping):
+        text = value.get("response")
+        if not isinstance(text, str) or not text:
+            delivery = value.get("channel_delivery")
+            if isinstance(delivery, Mapping):
+                text = delivery.get("content")
+        return text if isinstance(text, str) else ""
+    text = getattr(value, "response", "")
+    if not isinstance(text, str) or not text:
+        delivery = getattr(value, "channel_delivery", None)
+        if isinstance(delivery, Mapping):
+            text = delivery.get("content")
+    return text if isinstance(text, str) else ""
+
+
+def _uncertain_operation_count(verification: Mapping[str, object]) -> int:
+    counts = verification.get("counts")
+    if isinstance(counts, Mapping):
+        total = sum(
+            counts[key]
+            for key in _UNCERTAIN_OPERATION_STATUSES
+            if type(counts.get(key)) is int and counts[key] > 0
+        )
+        if total > 0:
+            return total
+    for field in ("operations", "groups"):
+        rows = verification.get(field)
+        if not isinstance(rows, list):
+            continue
+        total = 0
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            status = str(item.get("verification_status") or item.get("status") or "").strip().lower()
+            if status in _UNCERTAIN_OPERATION_STATUSES:
+                count = item.get("count")
+                total += count if type(count) is int and count > 0 else 1
+        if total > 0:
+            return total
+    op_count = verification.get("operation_count")
+    return op_count if type(op_count) is int and op_count > 0 else 0
+
+
+# LLM: 仅在 ok=True 的终态附带非致命提示；正文已含明确确认说明时去重不重复追加。
+# 函数用途: 统一 Feishu/TUI/Plain 三端共享的未完全确认及受控核验温和提示。
+def operation_verification_calm_notice(value: object) -> str:
+    verification = _verification_from_outcome(value)
+    if not isinstance(verification, Mapping):
+        return ""
+    v_status = str(verification.get("status") or "").strip().lower()
+    op_count = verification.get("operation_count")
+    uncertain_count = _uncertain_operation_count(verification) if v_status == "uncertain" else 0
+    has_ops = (
+        (type(op_count) is int and op_count > 0)
+        or bool(verification.get("groups"))
+        or bool(verification.get("operations"))
+        or uncertain_count > 0
+    )
+    if not has_ops:
+        return ""
+    if v_status == "not_started":
+        return "本轮请求中的变更操作未开始执行，原状态未受影响。"
+    if v_status == "partial":
+        return "本轮部分变更操作已完成，其余操作未全部完成；已有结果已保留，如需继续请核对当前状态。"
+    if v_status == "uncertain":
+        response_text = _outcome_response_text(value)
+        if "工具副作用的最终结果暂时无法确认" in response_text or "操作副作用" in response_text:
+            return ""
+        if uncertain_count > 0:
+            return f"本轮有 {uncertain_count} 项操作副作用未完全确认（其余已照常完成）；如需核对请按正文确认单项，勿整轮重发。"
+        return "本轮部分操作副作用未完全确认（其余已照常完成）；如需核对请按正文确认单项，勿整轮重发。"
+    return ""
+
+
 # LLM: 子代理生命周期只能由 turn_end_reason 映射；模型输出的 status/summary
 # 不能覆盖这里的 host-owned 结果。返回值依次为 task status、failure type、ok。
 # 函数用途: 将一轮结束原因投影成现有子代理状态，供持久化和父代理通知使用。
@@ -169,6 +263,7 @@ __all__ = [
     "should_continue_task",
     "infer_turn_end_reason",
     "normalize_turn_end_reason",
+    "operation_verification_calm_notice",
     "result_turn_end_reason",
     "subagent_outcome_for_turn_end",
     "turn_end_notice",

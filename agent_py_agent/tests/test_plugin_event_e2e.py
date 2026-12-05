@@ -156,15 +156,13 @@ def _prepare_case(agent, monkeypatch, case):
 
 
 def _assert_gateway_turn_outcome(result, execution, *, blocked_effect=None):
+    assert (result['ok'], result['status'], result.get('error_code', '')) == (True, 'done', '')
     if blocked_effect is None:
-        assert (result['ok'], result['status'], result.get('error_code', '')) == (True, 'done', '')
         return
-    assert (result['ok'], result['status'], result['error_code'], result['effect_outcome']) == (
-        False, 'failed', 'OPERATION_VERIFICATION_FAILED', 'not_started')
-    verification = result['operation_verification']
-    assert (verification['schema'], verification['status'], verification['operation_count']) == (
-        'operation_verification.v1', 'failed', 1)
-    operation, = verification['operations']
+    for verification in (result['operation_verification'], result['channel_delivery']['operation_verification']):
+        assert verification['status'] == 'not_started' and verification['operation_count'] == 1
+        assert verification['counts']['not_started'] == 1
+    operation, = result['operation_verification']['operations']
     assert (operation['tool'], operation['call_id'], operation['effect'], operation['verification_status']) == (
         execution.call.tool_name, execution.call.call_id, blocked_effect, 'not_started')
     assert (operation['error_code'], operation['failure_stage'], operation['handler_executed'],

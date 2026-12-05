@@ -136,7 +136,7 @@ def test_precheck_exception_counts_as_unavailable(tmp_path):
     tool.precheck_error = RuntimeError("boom")
     execution = _run(tmp_path, tool)
     assert execution.decision.status == "deny" and execution.result.reported_error_code == "TOOL_UNAVAILABLE"
-    assert execution.decision.evidence["reason"] == "precheck failed: RuntimeError" and tool.executions == 0
+    assert execution.decision.evidence["reason"] == "precheck failed: RuntimeError: boom" and tool.executions == 0
 
 
 def test_post_approval_denial_does_not_carry_applied_approval_fact(tmp_path):

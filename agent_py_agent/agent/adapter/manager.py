@@ -38,7 +38,7 @@ from ..gateway_parts.client_credentials import GatewayClientCredentials, gateway
 from ..gateway_parts.local_client_token import LocalClientCredentialError
 from ..gateway_parts.request_errors import gateway_client_error_message
 from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
-from ..turn_end import result_turn_end_reason, turn_end_notice
+from ..turn_end import operation_verification_calm_notice, result_turn_end_reason, turn_end_notice
 from ..user_space.home_layout import home_paths
 from .base import BaseChannelAdapter
 from .delivery import (
@@ -1350,18 +1350,9 @@ def _calm_im_turn_notices(body: dict[str, Any]) -> list[str]:
     length_notice = turn_end_notice(result_turn_end_reason(body))
     if length_notice:
         notices.append(f"提示：{length_notice}")
-    verification = body.get("operation_verification")
-    if not isinstance(verification, dict):
-        delivery = body.get("channel_delivery") if isinstance(body.get("channel_delivery"), dict) else {}
-        verification = delivery.get("operation_verification")
-    if isinstance(verification, dict):
-        v_status = str(verification.get("status") or "").strip().lower()
-        op_count = verification.get("operation_count")
-        has_ops = (type(op_count) is int and op_count > 0) or bool(verification.get("groups")) or bool(verification.get("operations"))
-        if has_ops and v_status == "not_started":
-            notices.append("提示：本轮请求中的变更操作未开始执行，原状态未受影响。")
-        elif has_ops and v_status == "partial":
-            notices.append("提示：本轮部分变更操作已完成，其余操作未全部完成；已有结果已保留，如需继续请核对当前状态。")
+    verification_notice = operation_verification_calm_notice(body)
+    if verification_notice:
+        notices.append(f"提示：{verification_notice}")
     return notices
 
 

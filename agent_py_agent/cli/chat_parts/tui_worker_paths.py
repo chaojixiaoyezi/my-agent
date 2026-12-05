@@ -306,26 +306,15 @@ def _format_local_client_failure(result: object, runtime_status: str = "") -> st
 
 def _calm_turn_notices(value: object) -> str:
     """收集长度限制与已妥善处理的操作核验温和提示，不触发红色失败横幅。"""
+    from ...agent.turn_end import operation_verification_calm_notice
+
     notices: list[str] = []
     length_notice = _model_length_error(value)
     if length_notice:
         notices.append(length_notice)
-    if isinstance(value, dict):
-        verification = value.get("operation_verification")
-        if not isinstance(verification, dict):
-            delivery = value.get("channel_delivery")
-            if isinstance(delivery, dict):
-                verification = delivery.get("operation_verification")
-    else:
-        verification = getattr(value, "operation_verification", None)
-    if isinstance(verification, dict):
-        v_status = str(verification.get("status") or "").strip().lower()
-        op_count = verification.get("operation_count")
-        has_ops = (type(op_count) is int and op_count > 0) or bool(verification.get("groups")) or bool(verification.get("operations"))
-        if has_ops and v_status == "not_started":
-            notices.append("本轮请求中的变更操作未开始执行，原状态未受影响。")
-        elif has_ops and v_status == "partial":
-            notices.append("本轮部分变更操作已完成，其余操作未全部完成；已有结果已保留，如需继续请核对当前状态。")
+    verification_notice = operation_verification_calm_notice(value)
+    if verification_notice:
+        notices.append(verification_notice)
     return " ".join(notices)
 
 

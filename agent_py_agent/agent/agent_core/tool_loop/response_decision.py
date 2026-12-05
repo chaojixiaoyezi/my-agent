@@ -75,11 +75,7 @@ _BLOCKING_PROTOCOL_VIOLATION_CODES = frozenset({
 })
 
 
-def _configured_decision_int(agent: object, key: str, default: int) -> int:
-    config = getattr(agent, "config", None)
-    if config is None:
-        return default
-    raw = getattr(config, key, default)
+def _configured_decision_int(raw: object, default: int) -> int:
     if isinstance(raw, bool) or type(raw) is not int or raw < 0:
         return default
     return raw
@@ -780,9 +776,10 @@ def _invalid_tool_arguments_decision(
     response = request.response
     if not _is_invalid_tool_arguments(response):
         return None
+    config = getattr(request.agent, "config", None)
     limit = _configured_decision_int(
-        request.agent,
-        "tool_loop_invalid_argument_repair_limit",
+        getattr(config, "tool_loop_invalid_argument_repair_limit", _INVALID_ARGUMENT_REPAIR_COUNT)
+        if config is not None else _INVALID_ARGUMENT_REPAIR_COUNT,
         _INVALID_ARGUMENT_REPAIR_COUNT,
     )
     if request.counters.invalid_arguments_repairs >= limit:
@@ -946,9 +943,10 @@ def _cumulative_repair_limit(
     runtime_status: str = "unfinished",
     agent: object | None = None,
 ) -> ToolLoopResponseDecision | None:
+    config = getattr(agent, "config", None)
     limit = _configured_decision_int(
-        agent,
-        "tool_loop_cumulative_repair_limit",
+        getattr(config, "tool_loop_cumulative_repair_limit", _MAX_CUMULATIVE_TURN_REPAIR_COUNT)
+        if config is not None else _MAX_CUMULATIVE_TURN_REPAIR_COUNT,
         _MAX_CUMULATIVE_TURN_REPAIR_COUNT,
     )
     if limit <= 0:

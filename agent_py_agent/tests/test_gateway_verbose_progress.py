@@ -467,12 +467,12 @@ def test_runtime_notice_is_not_mislabeled_as_model_commentary(tmp_path) -> None:
     assert not any(row.get("kind") == "assistant_commentary" for row in rows)
 
 
-@pytest.mark.parametrize(("scope", "delay", "error_type", "text"), [
-    ("transport", 2.0, "URLError", "模型服务暂时不可用，2 秒后自动重连（连接 1/3）"),
-    ("model_turn", 0.0, "ProviderRetryBlocked", "正在等待同端点共享退避放行（模型回合 1/3）"),
-    ("transport", 2.5, "ProviderRetryBlocked", "正在等待同端点共享退避放行，预计 2.5 秒后继续（连接 1/3）"),
+@pytest.mark.parametrize(("scope", "delay", "error_type", "text", "level"), [
+    ("transport", 2.0, "URLError", "遇到模型服务临时不可用（未产生新工具副作用），2 秒后自动重连（连接 1/3）", "normal"),
+    ("model_turn", 0.0, "ProviderRetryBlocked", "遇到模型服务临时不可用（未产生新工具副作用），0 秒后自动重连（模型回合 1/3）", "full"),
+    ("transport", 2.5, "ProviderRetryBlocked", "遇到模型服务临时不可用（未产生新工具副作用），2.5 秒后自动重连（连接 1/3）", "normal"),
 ], ids=["transient", "shared-without-wait", "shared-with-wait"])
-def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tmp_path, scope, delay, error_type, text) -> None:
+def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tmp_path, scope, delay, error_type, text, level) -> None:
     path = tmp_path / "request.chunks.jsonl"
     writer = BufferedChunkStreamWriter(path, rich_transcript=True)
 
@@ -492,7 +492,7 @@ def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tm
             "t": rows[0]["t"],
             "kind": "runtime_progress",
             "text": text,
-            "verbose_level": "full",
+            "verbose_level": level,
             "retry": {
                 "scope": scope,
                 "attempt": 1,

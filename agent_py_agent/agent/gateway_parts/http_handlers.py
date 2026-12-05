@@ -97,6 +97,7 @@ from ..plugin_host.owner_context import require_unmanaged_pool_owner
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.config import AgentConfig
 from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
+from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import TURN_END_REASONS, result_turn_end_reason
 from ..user_space.owner_resolver import (
     OwnerIdentity,
@@ -1344,19 +1345,32 @@ def _public_result(result: dict) -> dict[str, object]:
     }:
         public["interruption_reason"] = reason
     delivery = result.get("channel_delivery")
+    public_delivery: dict[str, object] | None = None
     if isinstance(delivery, dict):
-        public["channel_delivery"] = {
+        public_delivery = {
             key: delivery[key]
             for key in (
                 "content",
                 "artifact_names",
                 "internal_signal",
                 "projection_status",
-                "operation_verification",
                 "host_notices",
             )
             if key in delivery
         }
+        delivery_verification = delivery.get("operation_verification")
+        if isinstance(delivery_verification, dict):
+            public_delivery["operation_verification"] = public_operation_verification(delivery_verification)
+        public["channel_delivery"] = public_delivery
+    raw_verification = result.get("operation_verification")
+    if (
+        (public_delivery is None or "operation_verification" not in public_delivery)
+        and isinstance(raw_verification, dict)
+        and raw_verification.get("schema") in ("operation_verification.v1", "operation_verification.public.v1")
+    ):
+        sanitized_verification = public_operation_verification(raw_verification)
+        if sanitized_verification["operation_count"] > 0 or sanitized_verification["status"] != "none":
+            public["operation_verification"] = sanitized_verification
     if result.get("ok") is False and result.get("status") != "work_pending":
         error_code = str(public.get("error_code") or result.get("error_code") or "").strip() or "UNKNOWN_ERROR"
         public["error_code"] = error_code

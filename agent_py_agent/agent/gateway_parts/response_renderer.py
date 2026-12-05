@@ -116,9 +116,6 @@ def is_silent_user_stop(payload: Any) -> bool:
     )
 
 
-_UNCERTAIN_OPERATION_STATUSES = frozenset({"unknown", "unverified", "incomplete"})
-
-
 def _has_operation_verification_metadata(verification: Any) -> bool:
     return (
         isinstance(verification, dict)
@@ -127,30 +124,10 @@ def _has_operation_verification_metadata(verification: Any) -> bool:
 
 
 def gateway_operation_verification_failed(verification: Any) -> bool:
-    if not _has_operation_verification_metadata(verification):
-        return False
-    overall = str(verification.get("status") or "").strip().lower()
-    if overall == "uncertain":
-        return True
-    counts = verification.get("counts")
-    if isinstance(counts, dict) and any(
-        isinstance(counts.get(key), int)
-        and not isinstance(counts.get(key), bool)
-        and counts.get(key) > 0
-        for key in _UNCERTAIN_OPERATION_STATUSES
-    ):
-        return True
-    rows = verification.get("operations")
-    if not isinstance(rows, list):
-        rows = verification.get("groups")
-    if isinstance(rows, list):
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            item_status = str(item.get("verification_status") or item.get("status") or "").strip().lower()
-            if item_status in _UNCERTAIN_OPERATION_STATUSES:
-                return True
-    return False
+    return (
+        _has_operation_verification_metadata(verification)
+        and str(verification.get("status") or "").strip().lower() == "failed"
+    )
 
 
 def project_gateway_run_terminal_outcome(result: object, *, public_response: str, channel_delivery: dict) -> dict:

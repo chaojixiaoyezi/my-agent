@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2015,
+  "count": 2016,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12618,6 +12618,14 @@
       "unit": "条",
       "category": "其它",
       "description": "一次所有者容量回收检查处理的过期预约数量上限。"
+    },
+    {
+      "name": "_RECLAIM_SWEEP_STATE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/subagents/services/persistence/owner_capacity.py",
+      "value": 256,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "过期预留清扫跟踪表最多保留的 owner 目录游标条目数，避免长跑无界增长。"
     },
     {
       "name": "_TOMBSTONE_RETENTION_SECONDS",

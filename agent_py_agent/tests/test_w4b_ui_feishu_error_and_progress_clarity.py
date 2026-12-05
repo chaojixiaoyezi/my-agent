@@ -746,7 +746,7 @@ def test_tui_crash_renderer_tool_preview_menus_and_navigation(monkeypatch: pytes
 
 
 def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(tmp_path: Path) -> None:
-    """P1-1 真实生产者端到端：non-rich Feishu chunk 不得把内部 URL/IP/原始异常正文字段透传到 /progress。"""
+    """P1-1 真实生产者端到端：non-rich Feishu chunk 实时发布脱敏结构化重试进度，且绝不泄露 URL/IP/HTML。"""
     from email.message import Message
 
     from agent_py_agent.agent.agent_core.provider_transient_auto_resume import (
@@ -773,9 +773,18 @@ def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(t
         timeout=30.0,
     )
     net_exc = _runtime_network_error(ConnectionResetError(errno.ECONNRESET, "reset by peer"), req)
-    http_exc = _runtime_http_error(
+    rate_exc = _runtime_http_error(
         urllib.error.HTTPError(
             "https://llm-gw.corp-internal.example:8443/v1/responses",
+            429,
+            "Too Many Requests",
+            Message(),
+            io.BytesIO(b"rate limit exceeded from upstream 198.51.100.42"),
+        )
+    )
+    http_502_exc = _runtime_http_error(
+        urllib.error.HTTPError(
+            "http://llm-gw.corp-internal.example:8080/v1/responses",
             502,
             "Bad Gateway",
             Message(),
@@ -785,14 +794,37 @@ def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(t
         )
     )
     _emit_retry_notice(writer, _RetryNotice(attempt=1, total=3, delay=2.0, error=net_exc))
-    _emit_retry_notice(writer, _RetryNotice(attempt=2, total=3, delay=4.0, error=http_exc, final=True))
+    _emit_retry_notice(writer, _RetryNotice(attempt=2, total=3, delay=4.0, error=rate_exc))
+    _emit_retry_notice(writer, _RetryNotice(attempt=3, total=3, delay=8.0, error=http_502_exc))
     writer.close()
 
     raw_rows = chunk_path.read_text(encoding="utf-8").splitlines()
-    # 非私有通道必须过滤所有仅自由文本的 runtime_progress，不允许泄露内部端点或 HTML 正文
     events, cursor = _project_public_progress_rows(raw_rows, channel="feishu", next_cursor=len(raw_rows))
     assert cursor == len(raw_rows)
-    assert [ev for ev in events if ev.get("kind") == "runtime_progress"] == []
+    retry_events = [ev for ev in events if ev.get("kind") == "runtime_progress"]
+    assert len(retry_events) == 3
+
+    rendered_lines = [_render_gateway_progress(ev) for ev in retry_events]
+    assert all(line.strip() for line in rendered_lines)
+    assert "自动重连" in rendered_lines[0] and "模型回合 1/3" in rendered_lines[0]
+    assert "HTTP 429" in rendered_lines[1] and "模型回合 2/3" in rendered_lines[1]
+    assert "HTTP 502" in rendered_lines[2] and "模型回合 3/3" in rendered_lines[2]
+
+    combined = "\n".join(raw_rows) + "\n" + json.dumps(retry_events, ensure_ascii=False) + "\n" + "\n".join(rendered_lines)
+    for forbidden in (
+        "http://",
+        "https://",
+        "url=",
+        "host=",
+        "error=",
+        "198.51.100.42",
+        "corp-internal.example",
+        "<html>",
+        "<body>",
+        "reset by peer",
+        "sk-secret-key",
+    ):
+        assert forbidden not in combined
 
     # 即使构造带脏 text / reason 的结构化 retry/queue 事件，非私有通道也只从白名单字段重建安全中文文本
     dirty_structured = [
@@ -820,7 +852,7 @@ def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(t
     projected, _ = _project_public_progress_rows(dirty_structured, channel="feishu", next_cursor=1)
     assert len(projected) == 1
     rendered = _render_gateway_progress(projected[0])
-    combined = json.dumps(projected, ensure_ascii=False) + "\n" + rendered
+    combined_dirty = json.dumps(projected, ensure_ascii=False) + "\n" + rendered
     for forbidden in (
         "http://",
         "https://",
@@ -831,7 +863,7 @@ def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(t
         "corp-internal.example",
         "<html>",
     ):
-        assert forbidden not in combined
+        assert forbidden not in combined_dirty
     assert "HTTP 502" in projected[0]["text"] and "连接 2/3" in projected[0]["text"]
 
     # 本地私有通道仍保持原有可见行为
