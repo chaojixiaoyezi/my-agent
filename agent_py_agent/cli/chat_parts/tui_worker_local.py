@@ -17,7 +17,11 @@ from ...agent.gateway_parts.response_renderer import (
 )
 from ...agent.memory_archive.tokens import estimate_tokens
 from .tui_runtime import TuiTurnSummary
-from .tui_worker_paths import _model_length_error, _nonnegative_int
+from .tui_worker_paths import (
+    _calm_turn_notices,
+    _format_local_client_failure,
+    _nonnegative_int,
+)
 
 
 # LLM: local adapter 交给 core 同一个 worker 句柄；模型前绑定真实身份，启动前中断不能随线程注册丢失。
@@ -62,13 +66,14 @@ def _worker_local_path(ctx: Any) -> tuple[str, bool, TuiTurnSummary]:
     with ctx.cfg.state_lock:
         ctx.cfg.last_token_estimate_ref[0] = context_tokens
     runtime_status = str(getattr(result, "runtime_status", "ok") or "ok").lower()
-    error = _model_length_error(result)
-    ok = not error and runtime_status not in {"failed", "error", "cancelled"}
-    error = error or ("" if ok else str(getattr(result, "runtime_reason", "") or runtime_status))
+    ok = runtime_status not in {"failed", "error", "cancelled"}
+    notice = _calm_turn_notices(result) if ok else ""
+    error = "" if ok else _format_local_client_failure(result, runtime_status)
     summary = TuiTurnSummary(
         response_text=text,
         ok=ok,
         error=error,
+        notice=notice,
         context_tokens=context_tokens,
         output_tokens=estimate_tokens(text) if text else 0,
         tool_rounds=_nonnegative_int(getattr(result, "tool_rounds", 0)),

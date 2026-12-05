@@ -536,12 +536,15 @@ def test_gateway_truncated_reply_is_preserved_with_visible_failure(fields):
     ctx, runtime = _context()
     text, recorded, summary = _gateway_outcome(ctx, {"ok": True, "response": "接下来准备", **fields})
     assert text == "接下来准备" and recorded is False
-    assert summary.ok is False and "长度限制" in summary.error
+    assert summary.ok is True and summary.error == "" and "长度限制" in summary.notice
     adapter = runtime.begin_turn("truncated")
     adapter.finalize(summary)
     snapshot = runtime.store.snapshot()
+    assert snapshot.status.phase == "idle"
+    assert snapshot.status.completion["status"] == "completed"
     assert any(block.text == text for block in snapshot.stable_blocks)
-    assert any("长度限制" in block.text for block in snapshot.stable_blocks)
+    assert any(block.role == "system" and "长度限制" in block.text for block in snapshot.stable_blocks)
+    assert not any(block.role == "error" for block in snapshot.stable_blocks)
     assert not snapshot.has_active_work
 
 

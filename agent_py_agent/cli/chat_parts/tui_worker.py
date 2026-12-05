@@ -247,9 +247,18 @@ def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
             remote = bool(getattr(cfg, "use_gateway", False))
             summary = TuiTurnSummary(ok=False, interrupted=not remote, outcome_unknown=remote)
         except TimeoutError as exc:
-            summary = TuiTurnSummary(ok=False, error=str(exc), outcome_unknown=bool(getattr(cfg, "use_gateway", False)))
+            detail = str(exc).strip() or f"请求等待超时（{type(exc).__name__}）"
+            summary = TuiTurnSummary(ok=False, error=detail, outcome_unknown=bool(getattr(cfg, "use_gateway", False)))
         except Exception as exc:  # noqa: BLE001 worker 必须把任意执行异常收口为 typed failed turn
-            summary = TuiTurnSummary(ok=False, error=str(exc))
+            from ...agent.common.log_redaction import redact_sensitive_text
+
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            raw = redact_sensitive_text(str(exc)).strip()
+            empty_oserror = isinstance(exc, OSError) and not (exc.strerror or "").strip()
+            detail = "" if empty_oserror else raw
+            if not detail:
+                detail = f"执行异常（{type(exc).__name__}{errno_part}），请稍后重试或查看运行日志。"
+            summary = TuiTurnSummary(ok=False, error=detail)
         finally:
             try:
                 runtime.complete_turn(job.request_id, summary)

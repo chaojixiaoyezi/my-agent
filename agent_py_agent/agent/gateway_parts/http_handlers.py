@@ -226,6 +226,7 @@ from .request_worker import (
     admin_private_host_paths,
     private_channel_identity,
 )
+from .request_errors import gateway_client_error_message
 from .response_renderer import (
     OPERATION_VERIFICATION_FAILED,
     project_gateway_result_for_delivery,
@@ -911,6 +912,15 @@ def _project_public_progress_rows(lines, *, channel="", include=frozenset(), pre
                                **{key: progress[key] for key in ("model_call_id", "phase", "wait_state", "elapsed_seconds") if key in progress},
                                **_progress_preview_limit(row), **_progress_update_time(row)})
             continue
+        if row.get("kind") == "runtime_progress":
+            runtime_event = _public_runtime_progress_event(
+                row,
+                channel=channel,
+                preserve_host_paths=preserve_host_paths,
+            )
+            if runtime_event is not None:
+                events.append(runtime_event)
+            continue
         if row.get("kind") != "tool_progress":
             continue
         level = str(row.get("verbose_level") or "off")
@@ -924,6 +934,84 @@ def _project_public_progress_rows(lines, *, channel="", include=frozenset(), pre
             continue
         events.append({"level": level, **progress, **_progress_preview_limit(row), **_progress_update_time(row), "kind": "tool_progress"})
     return events, next_cursor
+
+
+# LLM: runtime_progress 只放行脱敏的文本与安全标量摘要（retry/provider_queue），绝不透传端点、密钥或原始异常体。
+# 函数用途: 让 Feishu/IM 轮询与 SSE 客户端实时看到模型退避重试与排队进度，消除长等待盲区。
+def _public_runtime_progress_event(
+    row: dict[str, object],
+    *,
+    channel: str,
+    preserve_host_paths: bool = False,
+) -> dict[str, object] | None:
+    retry = row.get("retry") if isinstance(row.get("retry"), dict) else None
+    provider_queue = row.get("provider_queue") if isinstance(row.get("provider_queue"), dict) else None
+    raw_level = row.get("verbose_level")
+    if isinstance(raw_level, str) and raw_level in {"off", "on", "normal", "full", "stream"}:
+        level = raw_level
+    else:
+        level = "normal" if (retry is not None or provider_queue is not None) else "off"
+    if retry is None and provider_queue is None and level not in {"on", "normal", "full", "stream"}:
+        return None
+    raw_text = str(row.get("text") or "")
+    sanitized_text = project_host_paths_for_channel(
+        project_user_reply(raw_text).content,
+        channel,
+        preserve_host_paths=preserve_host_paths,
+    )
+    sanitized_text = str(redact_sensitive_value(sanitized_text) or "").strip()[:500]
+    event: dict[str, object] = {"kind": "runtime_progress", "verbose_level": level}
+    if sanitized_text:
+        event["text"] = sanitized_text
+    if retry is not None:
+        safe_retry: dict[str, object] = {}
+        for key in ("scope", "error_type", "error_code", "stage", "reason", "cause_code"):
+            value = retry.get(key)
+            if isinstance(value, str) and value.strip():
+                cleaned = project_host_paths_for_channel(
+                    value.strip(),
+                    channel,
+                    preserve_host_paths=preserve_host_paths,
+                )
+                safe_retry[key] = str(redact_sensitive_value(cleaned) or "").strip()[:120]
+        for key in ("attempt", "total"):
+            value = retry.get(key)
+            if type(value) is int and value >= 0:
+                safe_retry[key] = value
+        http_status = retry.get("http_status")
+        if type(http_status) is int and 100 <= http_status <= 599:
+            safe_retry["http_status"] = http_status
+        wait_seconds = retry.get("wait_seconds")
+        if type(wait_seconds) in (int, float) and math.isfinite(float(wait_seconds)) and float(wait_seconds) >= 0:
+            safe_retry["wait_seconds"] = round(float(wait_seconds), 3)
+        if type(retry.get("final")) is bool:
+            safe_retry["final"] = retry["final"]
+        if safe_retry:
+            event["retry"] = safe_retry
+    if provider_queue is not None:
+        safe_queue: dict[str, object] = {}
+        phase = provider_queue.get("phase")
+        if isinstance(phase, str) and phase in {"waiting", "admitted", "cancelled"}:
+            safe_queue["phase"] = phase
+        for key in ("admission_wait_reason", "reason"):
+            value = provider_queue.get(key)
+            if isinstance(value, str) and value.strip():
+                safe_queue[key] = str(redact_sensitive_value(value.strip()) or "").strip()[:120]
+        for key in ("wait_seconds", "timeout_seconds"):
+            value = provider_queue.get(key)
+            if type(value) in (int, float) and math.isfinite(float(value)) and float(value) >= 0:
+                safe_queue[key] = round(float(value), 3)
+        for key in ("queue_position", "queued_count"):
+            value = provider_queue.get(key)
+            if type(value) is int and value >= 0:
+                safe_queue[key] = value
+        if safe_queue:
+            event["provider_queue"] = safe_queue
+    if "text" not in event and "retry" not in event and "provider_queue" not in event:
+        return None
+    event.update(_progress_preview_limit(row))
+    event.update(_progress_update_time(row))
+    return event
 
 
 def _public_committed_call(row: dict, *, include: frozenset[str]) -> dict:
@@ -1136,8 +1224,38 @@ def _public_result(result: dict) -> dict[str, object]:
             )
             if key in delivery
         }
-    if result.get("ok") is False and result.get("error_code"):
-        public["error"] = str(public.get("user_error") or "任务处理失败，请稍后重试。")
+    if result.get("ok") is False and result.get("status") != "work_pending":
+        error_code = str(public.get("error_code") or result.get("error_code") or "").strip() or "UNKNOWN_ERROR"
+        public["error_code"] = error_code
+        raw_user_error = str(public.get("user_error") or result.get("user_error") or "").strip()
+        if raw_user_error and raw_user_error.lower() != "unknown":
+            user_error = str(redact_sensitive_value(raw_user_error) or "").strip()
+        else:
+            user_error = ""
+        if not user_error or user_error.lower() == "unknown":
+            user_error = gateway_client_error_message(error_code)
+        public["user_error"] = user_error
+        public["error"] = user_error
+        http_status = result.get("http_status")
+        if type(http_status) is int and 100 <= http_status <= 599:
+            public["http_status"] = http_status
+        copy_commands = result.get("copy_commands")
+        if isinstance(copy_commands, list):
+            safe_commands = [
+                str(redact_sensitive_value(item.strip()) or "").strip()[:120]
+                for item in copy_commands[:4]
+                if isinstance(item, str) and item.strip()
+            ]
+            if safe_commands:
+                public["copy_commands"] = safe_commands
+        copy_command = result.get("copy_command")
+        if isinstance(copy_command, str) and copy_command.strip():
+            public["copy_command"] = str(redact_sensitive_value(copy_command.strip()) or "").strip()[:120]
+        for key in ("cause_code", "next_action"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip():
+                limit = 120 if key == "cause_code" else 300
+                public[key] = str(redact_sensitive_value(value.strip()) or "").strip()[:limit]
     return public
 
 

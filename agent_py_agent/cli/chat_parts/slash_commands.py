@@ -84,8 +84,9 @@ def _handle_business_command(user, ctx, include_plain_help):
             print_line=ctx.print_line,
             session_id=str(getattr(ctx, "conversation_id", "") or ""),
         )
-    except Exception:
-        ctx.print_line("业务命令失败；未重试，也未切换到其它宿主。")
+    except Exception as exc:
+        errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+        ctx.print_line(f"业务命令执行失败（{type(exc).__name__}{errno_part}）；未重试，也未切换到其它宿主。")
         return True
 
 
@@ -109,7 +110,12 @@ def _handle_permissions_command(user: str, ctx: SlashCommandContext, include_pla
 
     mode = user.removeprefix("/permissions").strip()
     result = request_permissions(ctx.agent, ctx.conversation_id, "set" if mode else "get", mode or None)
-    ctx.print_line(str(result.get("message") or "权限配置操作失败。"))
+    default_err = (
+        "保存权限模式失败（未确认生效），请按 F4 或输入 /permissions 核对当前模式。"
+        if mode
+        else "读取权限模式失败，请按 F4 或稍后重试 /permissions。"
+    )
+    ctx.print_line(str(result.get("message") or default_err))
     if not mode:
         ctx.print_line("用法：/permissions ask|auto|full-access；Full Access 仅本机管理员可用。")
     return True
@@ -373,14 +379,20 @@ def _tell_message(ctx: SlashCommandContext, target_thread_id: str, message: str)
     owner_kind = str(getattr(home, "owner_kind", "") or "").strip()
     owner_id = str(getattr(home, "owner_id", "") or "").strip()
     if not (provider and owner_kind and owner_id):
-        return "无法确定当前会话的 owner 身份；消息没有投递。（SESSION_IDENTITY_UNAVAILABLE）"
+        return _format_tell_code_error(
+            "无法确定当前会话的归属身份；消息没有投递，请确认会话归属设置后重试。",
+            "SESSION_IDENTITY_UNAVAILABLE",
+        )
     identity = OwnerIdentity(provider=provider, owner_kind=owner_kind, owner_id=owner_id)
     from ...agent.capability.config import CapabilityConfig
 
     # 配置读不到或损坏时也落到默认值（每对每小时 60），不能落到"不限制"。
     config = capability_config_for_agent(agent) or CapabilityConfig()
     if not session_messaging_tool_visible(home, config):
-        return "会话间消息当前对这类身份关闭。（SESSION_MESSAGING_DISABLED）"
+        return _format_tell_code_error(
+            "会话间消息功能当前对该身份关闭，消息没有投递；如需使用请检查能力配置。",
+            "SESSION_MESSAGING_DISABLED",
+        )
 
     store = getattr(agent, "conversation_store", None)
     threads = getattr(store, "threads", None)
@@ -388,8 +400,11 @@ def _tell_message(ctx: SlashCommandContext, target_thread_id: str, message: str)
         return "当前运行环境没有会话存储，不能发送会话消息。"
     try:
         thread, load_error = threads.load_report(target_thread_id)
-    except Exception:
-        return "读取目标会话失败；消息没有投递。（TOOL_EXECUTION_FAILED）"
+    except Exception as exc:
+        return _format_tell_code_error(
+            f"读取目标会话失败（{type(exc).__name__}），消息没有投递；请先用 /sessions threads 确认目标会话状态。",
+            "SESSION_TARGET_READ_FAILED",
+        )
     target_owner = identity if (load_error is None and thread is not None) else None
     target_channel = _thread_channel(thread) if thread is not None else ""
     decision = decide_session_messaging(
@@ -406,12 +421,15 @@ def _tell_message(ctx: SlashCommandContext, target_thread_id: str, message: str)
         )
     )
     if not decision.allowed:
-        return f"消息没有投递。（{decision.error_code}）"
+        return _tell_decision_failure_message(decision.error_code)
     limit = int(config.session_pair_hourly_limit or 0)
     from ...agent.conversation.session_pair_rate import pair_limit_reached, record_pair_message
 
     if pair_limit_reached(store, ctx.conversation_id, target_thread_id, limit):
-        return f"这一对会话每小时的消息条数已达上限（{limit}）；消息没有投递。（SESSION_TASK_RATE_LIMIT）"
+        return _format_tell_code_error(
+            f"这一对会话每小时的消息条数已达上限（{limit}），消息没有投递；请稍后再试。",
+            "SESSION_TASK_RATE_LIMIT",
+        )
     from uuid import uuid4
 
     from ...agent.conversation.session_messaging import (
@@ -434,10 +452,17 @@ def _tell_message(ctx: SlashCommandContext, target_thread_id: str, message: str)
             },
             dedupe_key=message_key,
         )
-        wake_id = ""
-        if str(getattr(thread, "status", "") or "active").strip() == "active":
-            wakes = getattr(store, "wakes", None)
-            if wakes is not None:
+    except Exception as exc:
+        return _format_tell_code_error(
+            f"写入目标会话消息箱失败（{type(exc).__name__}）；消息没有投递，请检查目标会话状态后重试。",
+            "TOOL_PERSISTENCE_FAILED",
+        )
+    record_pair_message(store, ctx.conversation_id, target_thread_id)
+    wake_id = ""
+    if str(getattr(thread, "status", "") or "active").strip() == "active":
+        wakes = getattr(store, "wakes", None)
+        if wakes is not None:
+            try:
                 signal = wakes.raise_signal(
                     {
                         "thread_id": target_thread_id,
@@ -450,11 +475,31 @@ def _tell_message(ctx: SlashCommandContext, target_thread_id: str, message: str)
                     }
                 )
                 wake_id = str(getattr(signal, "wake_signal_id", "") or "")
-    except Exception:
-        return "写入目标会话消息箱失败；消息没有投递。（TOOL_EXECUTION_FAILED）"
-    record_pair_message(store, ctx.conversation_id, target_thread_id)
+            except Exception as exc:
+                return (
+                    f"消息已耐久排队到 {target_thread_id}（{entry.guidance_id}），"
+                    f"但唤醒目标会话时失败（{type(exc).__name__}）；"
+                    "消息仍会在对方下个回合边界读取，请勿重复发送。"
+                )
     suffix = f"，已唤醒 {wake_id}" if wake_id else ""
     return f"消息已耐久排队到 {target_thread_id}（{entry.guidance_id}）{suffix}。目标会在回合边界读取；这不代表已执行。"
+
+
+def _format_tell_code_error(summary: str, error_code: str) -> str:
+    code = str(error_code or "").strip()
+    return f"{summary}（参考码：{code}）" if code else summary
+
+
+def _tell_decision_failure_message(error_code: object) -> str:
+    code = str(error_code or "").strip().upper()
+    explanations = {
+        "SESSION_TARGET_OUT_OF_SCOPE": "未找到目标会话或目标不在当前归属范围内，消息没有投递；请先用 /sessions threads 查看可用会话。",
+        "SESSION_TARGET_CHANNEL_UNSUPPORTED": "目标会话属于外部渠道会话，当前 /tell 仅支持本机会话之间投递，消息没有投递。",
+        "SESSION_MESSAGING_DISABLED": "会话间消息当前未开启，消息没有投递；请在能力配置中启用后重试。",
+        "SESSION_IDENTITY_UNAVAILABLE": "无法确认当前或目标会话归属身份，消息没有投递。",
+    }
+    explanation = explanations.get(code, "未通过跨会话投递权限校验，消息没有投递。")
+    return _format_tell_code_error(explanation, code)
 
 
 # LLM: 从 canonical thread 的 channel_bindings 取渠道；无绑定返回空串（本机会话）。
@@ -490,14 +535,24 @@ def _handle_remember_command(
                 "可用 /memory <关键词> 查询。"
             )
         else:
-            ctx.print_line(
-                "记忆保存失败："
-                + str(result.get("error_code") or "GATEWAY_UNAVAILABLE")
-            )
+            ctx.print_line(_format_gateway_memory_error("记忆保存失败", result))
         return True
     rec = ctx.agent.remember(user[len("/remember "):], kind="fact")
     ctx.print_line(f"已记住：{rec.content}")
     return True
+
+
+def _format_gateway_memory_error(prefix: str, result: object) -> str:
+    from ...agent.gateway_parts.request_errors import gateway_client_error_message
+
+    data = result if isinstance(result, dict) else {}
+    code = str(data.get("error_code") or "GATEWAY_UNAVAILABLE").strip()
+    user_error = str(data.get("user_error") or data.get("message") or "").strip()
+    if user_error:
+        return f"{prefix}：{user_error}（参考码：{code}）"
+    if code == "GATEWAY_UNAVAILABLE":
+        return f"{prefix}：无法连接 Gateway 服务，请先确认 `my-agent gateway status` 或重启服务后重试（参考码：{code}）。"
+    return f"{prefix}：{gateway_client_error_message(code)}（参考码：{code}）"
 
 
 def _handle_memory_command(
@@ -518,10 +573,7 @@ def _handle_memory_command(
                 include_status=True,
             )
         if not result.get("ok"):
-            ctx.print_line(
-                "记忆读取失败："
-                + str(result.get("error_code") or "GATEWAY_UNAVAILABLE")
-            )
+            ctx.print_line(_format_gateway_memory_error("记忆读取失败", result))
             return True
         if not query:
             _print_extraction_status(ctx, result.get("status"))

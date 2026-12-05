@@ -369,19 +369,30 @@ class TuiAgentNavigationState:
 
             if result.get('coverage') == 'unknown':
                 err = result.get('error') if isinstance(result.get('error'), dict) else {}
-                err_code = result.get('error_code') or err.get('code') or 'LOAD_FAILED'
+                err_code = str(result.get('error_code') or err.get('code') or 'LOAD_FAILED').strip()
+                err_msg = str(err.get('message') or result.get('message') or '').strip()
+                outcome_label = _effect_outcome_label(result.get('effect_outcome'))
+                req_id = str(result.get('request_id') or '').strip()
                 history = self._business_history.setdefault(thread_id, {'next_cursor': None})
-                diagnostic = json.dumps({'code': err_code, 'details': err.get('details', []),
-                    'effect_outcome': result.get('effect_outcome', 'unknown')}, ensure_ascii=False, sort_keys=True)
-                if len(diagnostic) > 8192:
-                    diagnostic = diagnostic[:8192] + '…（诊断预览已截断，请保留原错误码核查服务回执）'
+                diagnostic_parts = [f"参考码：{err_code}"]
+                if err_msg:
+                    diagnostic_parts.append(err_msg[:240])
+                diagnostic_parts.append(outcome_label)
+                if req_id:
+                    diagnostic_parts.append(f"请求 {req_id[:128]}")
+                diagnostic = " · ".join(diagnostic_parts)
                 if history.get('read_error_signature') != diagnostic:
-                    runtime.write_console('历史读取失败（只读） · request_id='
-                        + str(result.get('request_id') or 'unknown')[:128] + '：' + diagnostic
-                        + '；核查后可 /history 重试；游标过期请 Ctrl+G 返回再进入以读取新续点。')
+                    runtime.write_console(
+                        f"历史读取失败（只读，{diagnostic}）；核查后可 /history 重试；"
+                        "游标过期请按 Ctrl+G 返回主会话再进入。"
+                    )
                 history.update(read_error_code=err_code, read_error_signature=diagnostic)
-                runtime.set_notice(f'历史不可读（coverage=unknown）：{err_code} · 详细原因见本页诊断；/history 重试',
-                    duration_seconds=8.0, notice_kind='warning')
+                brief = f"{err_code}：{err_msg[:80]}" if err_msg else err_code
+                runtime.set_notice(
+                    f"历史暂时不可读（内容未能完整核验 · {brief}）；可按 /history 重试或 Ctrl+G 返回",
+                    duration_seconds=8.0,
+                    notice_kind='warning',
+                )
                 return
 
             # 正常刷新不消费旧续点；跨页缺口只重建更近的历史入口，更老未读页仍在其后方可达。
@@ -395,8 +406,8 @@ class TuiAgentNavigationState:
             boundary = result.get('history_boundary')
             reason = boundary.get('reason_code') if isinstance(boundary, dict) else None
             label = {'CANONICAL_HISTORY_NOT_RECORDED': '未记录', 'CANONICAL_HISTORY_EMPTY': '已记录空历史',
-                     'CANONICAL_HISTORY_UNREADABLE': '历史不可读', 'NO_PUBLIC_MESSAGES_IN_PAGE': '本页无公开消息'}.get(reason, reason or '边界未知')
-            runtime.set_notice('会话覆盖：' + str(result.get('coverage', 'unknown')) + ' · ' + str(label)
+                     'CANONICAL_HISTORY_UNREADABLE': '历史不可读', 'NO_PUBLIC_MESSAGES_IN_PAGE': '本页无公开消息'}.get(reason, reason or '边界暂未说明')
+            runtime.set_notice('会话覆盖：' + _coverage_label(result.get('coverage')) + ' · ' + str(label)
                 + continuation + ' · /help 命令 · Ctrl+G 返回', duration_seconds=6)
 
         # LLM: I/O在导航锁外；成功/失败显示均绑定原reset代次，finally始终释放本thread的加载标记。
@@ -414,7 +425,7 @@ class TuiAgentNavigationState:
                 err_code = type(exc).__name__
                 with self._lock:
                     runtime.apply_conversation_snapshot(generation, lambda: runtime.set_notice(
-                        f'完整会话读取失败（{err_code}），coverage=unknown；可执行 /history 重试或按 Ctrl+G 返回主会话',
+                        f'读取会话历史失败（{err_code}），内容覆盖状态未核验；可执行 /history 重试或按 Ctrl+G 返回主会话',
                         duration_seconds=8.0, notice_kind='warning'))
             finally:
                 with self._lock:
@@ -437,7 +448,8 @@ class TuiAgentNavigationState:
             error = row.get('error') if isinstance(row.get('error'), dict) else {}
             detail = ' · '.join(str(value) for value in (row['run_id'], status,
                 '主体已启动' if row.get('executed') is True else '主体未启动' if row.get('executed') is False else '主体启动未知',
-                row.get('effect_outcome'), error.get('code'), error.get('message')) if value)
+                _effect_outcome_label(row.get('effect_outcome')) if row.get('effect_outcome') else '',
+                error.get('code'), error.get('message')) if value)
             block_id = 'business-operation:' + key
             request_id = 'business-execution:' + row['run_id']
             if status == 'SUCCEEDED':
@@ -468,17 +480,19 @@ class TuiAgentNavigationState:
             while len(seen) > 256:
                 seen.pop(next(iter(seen)))
         children = activity.get('children', ())[:50]
-        lines = ['执行过程 · 覆盖 ' + str(activity.get('coverage', 'partial')),
+        lines = ['执行过程 · 覆盖：' + _coverage_label(activity.get('coverage', 'partial')),
                  '/details 按需查看调度阻拦、直属子代理与用量费用']
         current = activity.get('current_execution')
         if isinstance(current, dict):
             lines.append('当前执行 ' + str(current.get('run_id')) + ' · 尝试 ' + str(current.get('attempt_id')))
-        lines.extend('直属子代理 ' + str(row.get('run_id')) + ' · ' + str(row.get('status', 'unknown'))
+        lines.extend('直属子代理 ' + str(row.get('run_id')) + ' · ' + str(row.get('status') or '状态待确认')
                      for row in children)
         if not children:
             lines.append('无直属子代理' if activity.get('coverage') == 'complete' else '直属子代理资料不完整')
-        lines.extend(str(error.get('code', 'UNKNOWN')) + ' · ' + str(error.get('message', ''))
-                     for error in activity.get('errors', ()) if isinstance(error, dict))
+        lines.extend(
+            (str(error.get('code') or '未知错误') + ' · ' + str(error.get('message') or '')).strip(' ·')
+            for error in activity.get('errors', ()) if isinstance(error, dict)
+        )
         block = 'business-execution-coverage:' + thread_id
         exists = any(row.block_id == block for row in runtime.store.snapshot().active_blocks)
         runtime._publish('background_activity_updated' if exists else 'background_activity_started',
@@ -1204,6 +1218,29 @@ def _agent_activity_phase(
 # LLM: Startup copy is selected only from the authenticated lifecycle_phase scalar. It is a
 # transient TUI notice and must never infer status from task text, timestamps, or spinner frames.
 # 函数用途: 在子代理详情尚无 prompt/事件时，用大白话持续解释当前启动阶段。
+def _coverage_label(value: object) -> str:
+    """将会话覆盖状态转换为中文可读说明。"""
+    normalized = str(value or "").strip().lower()
+    return {
+        "complete": "完整",
+        "partial": "部分",
+        "unknown": "未能完整核验",
+    }.get(normalized, normalized or "未能完整核验")
+
+
+def _effect_outcome_label(value: object) -> str:
+    """将工具/查询副作用状态转换为中文可读说明。"""
+    normalized = str(value or "").strip().lower()
+    return {
+        "not_started": "未产生外部副作用",
+        "unknown": "结果待核",
+        "committed": "已提交",
+        "running": "执行中",
+        "failed": "执行失败",
+        "cancelled": "已取消",
+    }.get(normalized, str(value or "").strip() or "状态待确认")
+
+
 def _agent_startup_notice(lifecycle_phase: str) -> str:
     return {
         "queued": "子代理已创建，正在排队…",

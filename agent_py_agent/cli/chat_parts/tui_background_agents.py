@@ -633,36 +633,38 @@ def submit_business_input(event, params, text: str, *, has_media: bool = False) 
         return True
     if text in ('/pause', '/suspend', '/resume', '/retire'):
         action_name = 'suspend' if text in ('/pause', '/suspend') else ('resume' if text == '/resume' else 'retire')
+        action_label = '暂停' if action_name == 'suspend' else ('恢复' if action_name == 'resume' else '退役')
 
         async def run_lifecycle():
             import asyncio
-            get_res = await asyncio.to_thread(projection.client.call, 'background_agents.get', {'agent_id': agent_id})
-            if not get_res.get('ok'):
-                err = get_res.get('error') if isinstance(get_res.get('error'), dict) else {}
-                err_code = err.get('code') or get_res.get('error_code', 'GET_FAILED')
-                outcome = get_res.get('effect_outcome', 'not_started')
-                runtime.write_console(f"获取后台Agent状态失败：{err_code} (outcome: {outcome})")
-                runtime.set_notice(f"操作失败：{err_code} · {outcome}；可按 Ctrl+G 返回", duration_seconds=4)
-                event.app.invalidate()
-                return
-            agent_data = get_res.get('data', {}).get('agent', {})
-            rev = agent_data.get('revision')
-            call_params = {'agent_id': agent_id}
-            if action_name == 'retire':
-                call_params['disposition'] = 'drain'
-            prepared_call = projection.client.prepare(f'background_agents.{action_name}', call_params, expected_revision=rev)
-            res = await asyncio.to_thread(projection.client.send, prepared_call)
-            await asyncio.to_thread(projection.refresh)
-            if res.get('ok'):
-                new_rev = res.get('data', {}).get('revision', rev)
-                runtime.write_console(f"后台Agent {agent_id} {action_name} 成功：状态 {res.get('state', 'completed')}，版本 {new_rev}")
-                runtime.set_notice(f"状态更新：{action_name} 成功（版本 {new_rev}）", duration_seconds=4)
-            else:
-                err = res.get('error') if isinstance(res.get('error'), dict) else {}
-                err_code = err.get('code') or res.get('error_code', 'ACTION_FAILED')
-                outcome = res.get('effect_outcome', 'unknown')
-                runtime.write_console(f"后台Agent {action_name} 失败：{err_code} (outcome: {outcome})")
-                runtime.set_notice(f"执行失败：{err_code} · {outcome}；可按 Ctrl+G 返回", duration_seconds=4)
+            try:
+                get_res = await asyncio.to_thread(projection.client.call, 'background_agents.get', {'agent_id': agent_id})
+                if not get_res.get('ok'):
+                    console_msg, notice_msg = _format_bg_lifecycle_failure(f"读取后台 Agent 状态（{action_label}前）", get_res)
+                    runtime.write_console(console_msg)
+                    runtime.set_notice(notice_msg, duration_seconds=6)
+                    event.app.invalidate()
+                    return
+                agent_data = get_res.get('data', {}).get('agent', {})
+                rev = agent_data.get('revision')
+                call_params = {'agent_id': agent_id}
+                if action_name == 'retire':
+                    call_params['disposition'] = 'drain'
+                prepared_call = projection.client.prepare(f'background_agents.{action_name}', call_params, expected_revision=rev)
+                res = await asyncio.to_thread(projection.client.send, prepared_call)
+                await asyncio.to_thread(projection.refresh)
+                if res.get('ok'):
+                    new_rev = res.get('data', {}).get('revision', rev)
+                    runtime.write_console(f"后台Agent {agent_id} {action_label}成功：状态 {res.get('state', 'completed')}，版本 {new_rev}")
+                    runtime.set_notice(f"状态更新：{action_label}成功（版本 {new_rev}）", duration_seconds=4)
+                else:
+                    console_msg, notice_msg = _format_bg_lifecycle_failure(f"后台Agent {action_label}", res)
+                    runtime.write_console(console_msg)
+                    runtime.set_notice(notice_msg, duration_seconds=6)
+            except Exception as exc:
+                errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+                runtime.write_console(f"后台Agent {action_label}请求异常（{type(exc).__name__}{errno_part}）；请稍后重试或刷新状态。")
+                runtime.set_notice(f"{action_label}操作异常（{type(exc).__name__}），状态未确认；可按 Ctrl+G 返回重试", duration_seconds=6)
             event.app.invalidate()
 
         event.app.create_background_task(run_lifecycle())
@@ -738,3 +740,23 @@ def submit_business_input(event, params, text: str, *, has_media: bool = False) 
     params.input_area.buffer.reset()
     event.app.invalidate()
     return True
+
+
+def _format_bg_lifecycle_failure(action_label: str, result: object) -> tuple[str, str]:
+    """统一格式化后台 Agent 查询/生命周期控制失败（中文原因 + 真实副作用状态 + 下一步）。"""
+    data = result if isinstance(result, dict) else {}
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    err_code = str(err.get("code") or data.get("error_code") or "").strip()
+    message = str(err.get("message") or data.get("message") or "").strip()
+    outcome = str(data.get("effect_outcome") or "").strip().lower()
+    outcome_text = {
+        "not_started": "尚未更改后台代理状态，可安心重试",
+        "unknown": "变更是否生效尚未确认，请先刷新或 /details 核对后再决定是否重试",
+        "failed": "变更执行失败",
+        "cancelled": "操作已取消",
+    }.get(outcome, "请先刷新核对当前状态")
+    reason_text = message or (f"错误码 {err_code}" if err_code else "服务未返回成功结果")
+    code_suffix = f"（参考码：{err_code}）" if err_code and err_code not in reason_text else ""
+    console_msg = f"{action_label}失败：{reason_text}；{outcome_text}{code_suffix}"
+    notice_msg = f"{action_label}失败：{reason_text}（{outcome_text}）；可按 Ctrl+G 返回"
+    return console_msg, notice_msg

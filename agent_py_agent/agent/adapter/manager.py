@@ -30,12 +30,15 @@ from urllib.error import HTTPError
 
 from ..command_catalog import sensitive_command_name
 from ..common.authenticated_http import open_authenticated_request
+from ..common.log_redaction import redact_sensitive_value
 from ..conversation.host_notices import with_host_notice_lines
 from ..delivery import ChannelAdapterRegistry, DeliveryService, ReplyEnvelope
 from ..delivery.service import ChannelDeliveryContext as DeliveryContext
 from ..gateway_parts.client_credentials import GatewayClientCredentials, gateway_client_credentials
 from ..gateway_parts.local_client_token import LocalClientCredentialError
+from ..gateway_parts.request_errors import gateway_client_error_message
 from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
+from ..turn_end import result_turn_end_reason, turn_end_notice
 from ..user_space.home_layout import home_paths
 from .base import BaseChannelAdapter
 from .delivery import (
@@ -152,6 +155,8 @@ def _render_gateway_progress(event: dict[str, object]) -> str:
         return ""
     if kind == "assistant_commentary":
         return str(event.get("text") or "").strip()
+    if kind == "runtime_progress":
+        return _render_runtime_progress_event(event)
     if kind == "permission_requested":
         summary = str(event.get("summary") or event.get("tool") or "一个工具操作").strip()
         return f"代理请求：{summary}。回复 /approve <管理员密码> 允许本次，/deny 拒绝。"
@@ -168,8 +173,8 @@ def _render_gateway_progress(event: dict[str, object]) -> str:
         message = f"正在执行：{tool}"
     elif event.get("phase") == "running" and event.get("wait_state") == "handler_result":
         message = f"仍在执行：{tool}{elapsed_text}，等待工具结果"
-    elif status.startswith("失败"):
-        message = f"执行失败：{tool} {status}{elapsed_text}"
+    elif status.startswith("失败") or event.get("phase") == "failed":
+        message = _format_failed_tool_progress(event, tool=tool, status=status, elapsed_text=elapsed_text)
     elif status == "完成":
         message = f"执行完成：{tool}{elapsed_text}"
     else:
@@ -182,6 +187,69 @@ def _render_gateway_progress(event: dict[str, object]) -> str:
         if output:
             message += f"\n结果：\n{output}"
     return message
+
+
+def _render_runtime_progress_event(event: dict[str, object]) -> str:
+    """将 Gateway runtime_progress（重试/排队状态）渲染为平稳可读的 IM 提示。"""
+    text = str(redact_sensitive_value(str(event.get("text") or "").strip()) or "").strip()
+    retry = event.get("retry") if isinstance(event.get("retry"), dict) else None
+    queue = event.get("provider_queue") if isinstance(event.get("provider_queue"), dict) else None
+    if retry is not None:
+        status_code = retry.get("http_status")
+        if retry.get("final") is True:
+            err_code = str(retry.get("error_code") or "").strip()
+            if err_code:
+                return gateway_client_error_message(err_code)
+            return text or "本轮自动重试已停止。"
+        if text:
+            if type(status_code) is int and f"HTTP {status_code}" not in text and f" {status_code}" not in text:
+                return f"{text}（HTTP {status_code}）"
+            return text
+        attempt = retry.get("attempt")
+        total = retry.get("total")
+        wait = retry.get("wait_seconds")
+        parts = ["模型请求遇到临时波动"]
+        if type(status_code) is int:
+            parts.append(f"HTTP {status_code}")
+        if type(attempt) is int and type(total) is int and total > 0:
+            parts.append(f"第 {attempt}/{total} 次重试")
+        elif type(attempt) is int and attempt > 0:
+            parts.append(f"第 {attempt} 次重试")
+        if type(wait) in {int, float} and float(wait) > 0:
+            parts.append(f"等待 {float(wait):.1f}s")
+        return "，".join(parts)
+    if queue is not None:
+        if text:
+            return text
+        phase = str(queue.get("phase") or "")
+        pos = queue.get("queue_position")
+        if phase == "waiting":
+            return f"模型请求排队等待中（第 {pos} 位）" if type(pos) is int and pos > 0 else "模型请求排队等待中"
+        if phase == "admitted":
+            return "模型请求已获得调用名额，继续执行"
+    return text
+
+
+def _format_failed_tool_progress(
+    event: dict[str, object],
+    *,
+    tool: str,
+    status: str,
+    elapsed_text: str,
+) -> str:
+    """为失败工具进度补齐脱敏后的错误分类与下一步提示。"""
+    bits: list[str] = []
+    for key in ("error_category", "error_code", "reason"):
+        raw = event.get(key)
+        if isinstance(raw, str) and raw.strip():
+            cleaned = str(redact_sensitive_value(raw.strip()) or "").strip()[:120]
+            if cleaned and cleaned.lower() != "unknown" and cleaned not in bits:
+                bits.append(cleaned)
+    reason_suffix = f"：{' · '.join(bits)}" if bits else ""
+    next_action = str(redact_sensitive_value(str(event.get("next_action") or "").strip()) or "").strip()[:200]
+    next_suffix = f"；下一步：{next_action}" if next_action else ""
+    status_label = status or "失败"
+    return f"执行失败：{tool} {status_label}{elapsed_text}{reason_suffix}{next_suffix}".strip()
 
 
 # LLM: Provider idempotency is scoped to one logical channel message, not the whole Gateway request.
@@ -1013,6 +1081,26 @@ class _GatewayReplyPollClient:
         self.credentials = GatewayClientCredentials(home_paths().root)
         self.config = None
         self.progress_render_kind: str | None = None
+        self._poll_error_log_interval_seconds = 30.0
+        self._last_poll_error_log_at: dict[str, float] = {}
+
+    def _log_poll_exception(self, stage: str, request_id: str, exc: Exception) -> None:
+        key = f"{stage}:{type(exc).__name__}"
+        now = time.monotonic()
+        last = self._last_poll_error_log_at.get(key)
+        if last is not None and (now - last) < self._poll_error_log_interval_seconds:
+            return
+        if len(self._last_poll_error_log_at) >= 64:
+            self._last_poll_error_log_at.clear()
+        self._last_poll_error_log_at[key] = now
+        errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+        logger.warning(
+            "gateway reply poll failed stage=%s request_ref=%s error_type=%s%s",
+            stage,
+            provider_message_reference(request_id),
+            type(exc).__name__,
+            errno_part,
+        )
 
     # LLM: 原游标/身份/凭据不变；退休draft不截断合法committed事件，缺凭据在请求前失败，认证HTTP拒绝重定向。
     # 函数用途: 只读拉取原进度，保持合法committed事件顺序、游标/档位/等待状态，退休draft不再截断前文。
@@ -1210,13 +1298,25 @@ class _GatewayReplyPollClient:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
             if resp.status == 200 and (body.get("ok") or body.get("status") == "work_pending"):
-                return _reply_text_with_host_notices(body)
-            if resp.status == 200 and "error" in body:
+                text = _reply_text_with_host_notices(body)
+                if body.get("ok") and isinstance(text, str):
+                    notices = _calm_im_turn_notices(body)
+                    if notices:
+                        notice_block = "\n".join(notices)
+                        text = f"{text}\n\n{notice_block}" if text.strip() else notice_block
+                return text
+            if resp.status == 200 and (
+                body.get("ok") is False
+                or "error" in body
+                or "user_error" in body
+                or "error_code" in body
+            ):
+                formatted_error = _format_gateway_im_error(body, pending=pending)
                 if body.get("error_code") == OPERATION_VERIFICATION_FAILED:
                     text = _reply_text_with_host_notices(body)
-                    if text:
-                        return f"{text}\n\n错误: {body['error']}"
-                return f"错误: {body.get('error', 'unknown')}"
+                    if isinstance(text, str) and text.strip():
+                        return f"{text}\n\n错误：{formatted_error}"
+                return f"错误：{formatted_error}"
             time.sleep(interval)
             return None
         except urllib.error.HTTPError as exc:
@@ -1229,7 +1329,8 @@ class _GatewayReplyPollClient:
                 denial_code,
                 _gateway_poll_quarantine_category(exc.code, denial_code),
             ) from exc
-        except Exception:
+        except Exception as exc:
+            self._log_poll_exception("result", pending.request_id, exc)
             time.sleep(interval)
             return None
 
@@ -1241,6 +1342,92 @@ def _reply_text_with_host_notices(body: dict) -> object:
     delivery = body.get("channel_delivery") if isinstance(body.get("channel_delivery"), dict) else {}
     content = body.get("response", "")
     return with_host_notice_lines(content, delivery.get("host_notices")) if isinstance(content, str) else content
+
+
+def _calm_im_turn_notices(body: dict[str, Any]) -> list[str]:
+    """为 ok=True 的截断或已受控处理的操作核验补充温和提示，不触发错误告警。"""
+    notices: list[str] = []
+    length_notice = turn_end_notice(result_turn_end_reason(body))
+    if length_notice:
+        notices.append(f"提示：{length_notice}")
+    verification = body.get("operation_verification")
+    if not isinstance(verification, dict):
+        delivery = body.get("channel_delivery") if isinstance(body.get("channel_delivery"), dict) else {}
+        verification = delivery.get("operation_verification")
+    if isinstance(verification, dict):
+        v_status = str(verification.get("status") or "").strip().lower()
+        op_count = verification.get("operation_count")
+        has_ops = (type(op_count) is int and op_count > 0) or bool(verification.get("groups")) or bool(verification.get("operations"))
+        if has_ops and v_status == "not_started":
+            notices.append("提示：本轮请求中的变更操作未开始执行，原状态未受影响。")
+        elif has_ops and v_status == "partial":
+            notices.append("提示：本轮部分变更操作已完成，其余操作未全部完成；已有结果已保留，如需继续请核对当前状态。")
+    return notices
+
+
+def _format_gateway_im_error(
+    body: dict[str, Any],
+    *,
+    pending: PendingGatewayReply | None = None,
+) -> str:
+    """将 Gateway 终态失败投影为与 TUI 一致的三要素中文错误提示，绝不输出 'unknown'。"""
+    error_code = str(body.get("error_code") or "").strip()
+    request_id = str(body.get("request_id") or body.get("id") or "").strip()
+    http_status = body.get("http_status")
+    raw_user_error = str(body.get("user_error") or "").strip()
+    raw_error = str(body.get("error") or "").strip()
+    fallback_generic = gateway_client_error_message(None)
+    mapped = gateway_client_error_message(error_code or "UNKNOWN_ERROR")
+
+    primary = ""
+    if raw_user_error and raw_user_error.lower() != "unknown":
+        primary = str(redact_sensitive_value(raw_user_error) or "").strip()
+    elif raw_error and raw_error.lower() != "unknown" and (not error_code or mapped == fallback_generic):
+        primary = str(redact_sensitive_value(raw_error) or "").strip()
+    if not primary or primary.lower() == "unknown":
+        primary = mapped
+
+    if type(http_status) is int and 100 <= http_status <= 599 and f"HTTP {http_status}" not in primary:
+        primary = f"HTTP {http_status}：{primary}"
+
+    next_action = str(redact_sensitive_value(str(body.get("next_action") or "").strip()) or "").strip()
+    copy_commands = body.get("copy_commands")
+    first_cmd = ""
+    if isinstance(copy_commands, list):
+        for item in copy_commands:
+            if isinstance(item, str) and item.strip():
+                first_cmd = str(redact_sensitive_value(item.strip()) or "").strip()
+                break
+    if not first_cmd:
+        raw_cmd = str(body.get("copy_command") or "").strip()
+        if raw_cmd:
+            first_cmd = str(redact_sensitive_value(raw_cmd) or "").strip()
+    if next_action and next_action not in primary:
+        primary = f"{primary} 建议下一步：{next_action}"
+    elif first_cmd and first_cmd not in primary:
+        primary = f"{primary} 可执行：{first_cmd}"
+
+    diag_parts: list[str] = []
+    safe_code = error_code or "UNKNOWN_ERROR"
+    if safe_code not in primary:
+        diag_parts.append(f"错误码 {safe_code[:120]}")
+    if request_id and request_id.isprintable():
+        local_visible = pending is not None and (
+            pending.channel in {"chat", "local", "cli"}
+            or getattr(pending, "host_path_display", "") == "full"
+        )
+        if pending is None or local_visible:
+            if request_id not in primary:
+                diag_parts.append(f"请求 {request_id[:120]}")
+        else:
+            # 外部 IM 出站会按 DeliveryContext 把原始 request_id 替换成"当前请求"，
+            # 故此处使用与日志同源的匿名 request_ref，避免对账信息退化。
+            req_ref = provider_message_reference(request_id)
+            if req_ref and req_ref not in primary:
+                diag_parts.append(f"请求参考 {req_ref}")
+    if diag_parts:
+        primary = f"{primary}（{' · '.join(diag_parts)}）"
+    return primary
 
 
 # LLM: 固定回环认证接口拒绝HTTP跳转、日志不回显正文；IM 仍沿唯一入站/回复 worker；G3 凭据只在运输头使用，配置来源从 CLI Agent 绑定，不落到记录或模型上下文。

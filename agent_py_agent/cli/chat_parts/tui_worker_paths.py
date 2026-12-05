@@ -13,6 +13,26 @@ from .tui_runtime import TuiTurnSummary
 if TYPE_CHECKING:
     from .gateway_client import GatewayChatObserver
 
+_DIAGNOSTIC_ERROR_CODES = frozenset({
+    "UNKNOWN_ERROR",
+    "GATEWAY_WORKER_UNHANDLED_ERROR",
+    "TRANSIENT_ERROR",
+    "PROVIDER_TIMEOUT",
+    "PROVIDER_QUEUE_TIMEOUT",
+    "PROVIDER_CONNECTION_FAILED",
+    "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
+    "PROVIDER_RATE_LIMITED",
+    "PROVIDER_UNAVAILABLE",
+    "PROVIDERTRANSIENTERROR",
+    "PROVIDERTIMEOUTERROR",
+    "PROVIDERCONNECTIONERROR",
+    "MODEL_EMPTY_RESPONSE",
+    "MODEL_STREAM_INCOMPLETE",
+    "MODEL_RESPONSE_FAILED",
+    "MODEL_RESPONSE_NOT_DECODABLE",
+    "MODEL_RESPONSE_INCOMPLETE",
+})
+
 
 # 已分配的 Gateway 请求只续接同一编号的观察；提交回执丢失时先只读查询。
 # 未提交请求仍检查服务；观察超时不是任务终态，页面存活时保留同一请求与流游标，不重提业务。
@@ -183,17 +203,9 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
             )
     work_pending = response.get("status") == "work_pending"
     if not response.get("ok") and not work_pending:
-        from ...agent.gateway_parts.request_errors import (
-            gateway_client_error_message,
-            gateway_model_response_error_projection,
-        )
+        from ...agent.gateway_parts.request_errors import gateway_model_response_error_projection
 
-        error = str(
-            response.get("user_error")
-            or gateway_client_error_message(response.get("error_code"))
-        )
-        if not response.get("user_error") and error == gateway_client_error_message(None):
-            error += _public_failure_diagnostics(response)
+        error = _format_gateway_client_failure(response)
         show_reply = response.get("error_code") == OPERATION_VERIFICATION_FAILED or gateway_model_response_error_projection(response)
         text = str(response.get("response") or "") if show_reply else ""
         return text, False, TuiTurnSummary(response_text=text, ok=False, error=error, gateway_timing=gateway_timing)
@@ -201,12 +213,13 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
     context_tokens = current_context_token_estimate(response)
     with ctx.cfg.state_lock:
         ctx.cfg.last_token_estimate_ref[0] = context_tokens
-    error = "" if work_pending else _model_length_error(response)
+    notice = "" if work_pending else _calm_turn_notices(response)
     summary = TuiTurnSummary(
         response_text=text,
-        ok=not work_pending and not error,
+        ok=not work_pending,
         work_pending=work_pending,
-        error=error,
+        error="",
+        notice=notice,
         context_tokens=context_tokens,
         output_tokens=estimate_tokens(text) if text else 0,
         tool_rounds=_nonnegative_int(response.get("tool_rounds")),
@@ -215,16 +228,119 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
     return text, False, summary
 
 
+def _format_gateway_client_failure(response: dict[str, Any]) -> str:
+    """统一格式化 Gateway 失败响应（user_error -> 错误码文案 -> HTTP状态 -> 下一步 -> 有界诊断）。"""
+    from ...agent.common.log_redaction import redact_sensitive_value
+    from ...agent.gateway_parts.request_errors import gateway_client_error_message
+
+    error_code = str(response.get("error_code") or "").strip()
+    raw_user_error = str(response.get("user_error") or "").strip()
+    fallback_generic = gateway_client_error_message(None)
+    if raw_user_error and raw_user_error.lower() != "unknown":
+        error = str(redact_sensitive_value(raw_user_error) or "").strip()
+    else:
+        error = ""
+    if not error or error.lower() == "unknown":
+        error = gateway_client_error_message(error_code or None)
+
+    http_status = response.get("http_status")
+    if type(http_status) is int and 100 <= http_status <= 599 and f"HTTP {http_status}" not in error:
+        error = f"HTTP {http_status}：{error}"
+
+    next_action = str(redact_sensitive_value(str(response.get("next_action") or "").strip()) or "").strip()
+    if next_action and next_action not in error:
+        error = f"{error} 建议下一步：{next_action}"
+    else:
+        copy_commands = response.get("copy_commands")
+        cmd = ""
+        if isinstance(copy_commands, list):
+            for item in copy_commands:
+                if isinstance(item, str) and item.strip():
+                    cmd = str(redact_sensitive_value(item.strip()) or "").strip()
+                    break
+        if not cmd and isinstance(response.get("copy_command"), str):
+            cmd = str(redact_sensitive_value(response["copy_command"].strip()) or "").strip()
+        if cmd and cmd not in error:
+            error = f"{error} 可执行：{cmd}"
+
+    already_has_diag = ("错误码 " in error or "请求 " in error or "请求编号：" in error)
+    needs_diag = (
+        not raw_user_error
+        or raw_user_error.lower() == "unknown"
+        or error == fallback_generic
+        or error_code.upper() in _DIAGNOSTIC_ERROR_CODES
+        or response.get("retryable") is True
+        or (type(http_status) is int and 100 <= http_status <= 599)
+    )
+    if needs_diag and not already_has_diag:
+        error += _public_failure_diagnostics(response)
+    return error
+
+
+def _format_local_client_failure(result: object, runtime_status: str = "") -> str:
+    """将本地 Direct 模式失败的 runtime_reason / error_code 映射为可读中文提示。"""
+    from ...agent.common.log_redaction import redact_sensitive_value
+    from ...agent.gateway_parts.request_errors import gateway_client_error_message
+
+    raw_user_error = str(getattr(result, "user_error", "") or "").strip()
+    if raw_user_error and raw_user_error.lower() != "unknown":
+        return str(redact_sensitive_value(raw_user_error) or "").strip()
+    code = str(getattr(result, "error_code", "") or getattr(result, "runtime_reason", "") or "").strip()
+    status_norm = str(runtime_status or getattr(result, "runtime_status", "") or "").strip().lower()
+    if not code and status_norm == "cancelled":
+        return "本轮请求已取消，未生成最终回复；可重新发送继续。"
+    fallback_generic = gateway_client_error_message(None)
+    mapped = gateway_client_error_message(code or None) if code else fallback_generic
+    if code and mapped == fallback_generic:
+        upper = code.upper()
+        if upper in {"TOOL_EXECUTION_FAILED", "TOOL_ERROR", "TOOL_RUNTIME_ERROR"}:
+            mapped = "工具执行未能完成本轮任务，请检查失败工具输出并调整参数或目标后重试。"
+        elif upper == "REPEATED_IDENTICAL_TOOL_FAILURE":
+            mapped = "连续多次工具调用返回相同失败结果，系统已停止自动重复；请更换方法或调整目标参数后继续。"
+        elif status_norm == "cancelled" or code.lower() in {"cancelled", "user_stop", "aborted"}:
+            mapped = "本轮请求已取消，未生成最终回复；可重新发送继续。"
+        if upper not in mapped:
+            mapped = f"{mapped}（参考原因码：{code[:120]}）"
+    return mapped
+
+
+def _calm_turn_notices(value: object) -> str:
+    """收集长度限制与已妥善处理的操作核验温和提示，不触发红色失败横幅。"""
+    notices: list[str] = []
+    length_notice = _model_length_error(value)
+    if length_notice:
+        notices.append(length_notice)
+    if isinstance(value, dict):
+        verification = value.get("operation_verification")
+        if not isinstance(verification, dict):
+            delivery = value.get("channel_delivery")
+            if isinstance(delivery, dict):
+                verification = delivery.get("operation_verification")
+    else:
+        verification = getattr(value, "operation_verification", None)
+    if isinstance(verification, dict):
+        v_status = str(verification.get("status") or "").strip().lower()
+        op_count = verification.get("operation_count")
+        has_ops = (type(op_count) is int and op_count > 0) or bool(verification.get("groups")) or bool(verification.get("operations"))
+        if has_ops and v_status == "not_started":
+            notices.append("本轮请求中的变更操作未开始执行，原状态未受影响。")
+        elif has_ops and v_status == "partial":
+            notices.append("本轮部分变更操作已完成，其余操作未全部完成；已有结果已保留，如需继续请核对当前状态。")
+    return " ".join(notices)
+
+
 # LLM: 只消费公开标量；字段独立校验，不泄露raw error、不让控制字符或巨量数字撑坏终端。
 # 函数用途: 为通用失败提示生成有界错误码、请求编号、耗时和尝试次数后缀。
 def _public_failure_diagnostics(response: dict[str, Any]) -> str:
     import math
 
     parts = []
-    for field, label in (("error_code", "错误码"), ("request_id", "请求")):
-        value = response.get(field)
-        if isinstance(value, str) and value.isprintable() and value.strip():
-            parts.append(f"{label} {value.strip()[:120]}")
+    error_code = response.get("error_code")
+    if isinstance(error_code, str) and error_code.isprintable() and error_code.strip():
+        parts.append(f"错误码 {error_code.strip()[:120]}")
+    request_id = response.get("request_id") or response.get("id")
+    if isinstance(request_id, str) and request_id.isprintable() and request_id.strip():
+        parts.append(f"请求 {request_id.strip()[:120]}")
     duration = response.get("duration_seconds")
     if type(duration) in (int, float):
         try:

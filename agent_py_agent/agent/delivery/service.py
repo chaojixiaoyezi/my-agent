@@ -189,7 +189,14 @@ class DeliveryService:
                 return ProgressDeliveryReceipt(bool(identity), str(identity or ''), '' if identity else 'CHANNEL_PROGRESS_SEND_FAILED',
                     render_kind=render_kind, display_message_id=str(identity or ''), source_revision=revision,
                     reconcile_pending=not identity and reconcile_pending())
-        except Exception:
+        except Exception as exc:
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            _LOGGER.warning(
+                "channel progress delivery failed channel=%s error_type=%s%s",
+                getattr(context, "channel", ""),
+                type(exc).__name__,
+                errno_part,
+            )
             return ProgressDeliveryReceipt(False, message_id, 'CHANNEL_PROGRESS_IO_FAILED',
                 render_kind=render_kind, display_message_id=message_id, source_revision=revision,
                 reconcile_pending=reconcile_pending())
@@ -215,7 +222,14 @@ class DeliveryService:
                     attempt = replace(attempt, attachments=attachments)
             except _AttachmentBudgetExhausted:
                 return replace(prepared.receipt, delivery_status='rejected', error_code='CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED')
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as exc:
+                errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+                _LOGGER.warning(
+                    "channel attachment validation failed channel=%s error_type=%s%s",
+                    getattr(context, "channel", ""),
+                    type(exc).__name__,
+                    errno_part,
+                )
                 return replace(prepared.receipt, delivery_status='rejected', error_code='ARTIFACT_VALIDATION_FAILED')
             if state is None and self._host_delivery_store is not None and attempt.capabilities.component_receipts:
                 from ..adapter.delivery import deliver_host_envelope

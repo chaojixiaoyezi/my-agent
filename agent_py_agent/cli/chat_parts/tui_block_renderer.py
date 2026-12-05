@@ -1905,7 +1905,23 @@ def _compact_terminal_label(block: TuiBlock) -> str:
     metadata = block.metadata
     error_code = str(metadata.get("error_code") or "").strip()
     if error_code:
-        label = f"{label} · {error_code}"
+        reason_map = {
+            "COMPACT_MODEL_EMPTY_RESPONSE": "摘要模型返回空响应",
+            "COMPACT_REQUEST_NON_TEXT": "存在无法摘要的非文本内容",
+            "COMPACT_VISION_SUMMARY_FAILED": "随图摘要未完成，下次将自动改为归档引用",
+            "COMPACT_OSERROR": "恢复记录读取或校验失败",
+            "COMPACT_RECOVERY_EXHAUSTED": "恢复连续未取得新工具进展已达上限",
+            "COMPACT_SOURCE_EMPTY": "暂无可压缩的新历史来源",
+            "COMPACT_CANDIDATE_TOO_LARGE": "压缩后候选仍超出输入上限",
+        }
+        upper = error_code.upper()
+        reason = reason_map.get(upper)
+        if not reason and upper.startswith(("PROVIDER_", "MODEL_")):
+            reason = "模型调用异常"
+        if reason:
+            label = f"{label} · {reason}（{error_code}）"
+        else:
+            label = f"{label} · {error_code}"
     candidate, ceiling = metadata.get("candidate_tokens"), metadata.get("input_ceiling_tokens")
     if type(candidate) is int and type(ceiling) is int:
         label = f"{label} · 候选 {candidate:,} / 上限 {ceiling:,} tokens"
@@ -3451,7 +3467,17 @@ def _tool_status_text(block: TuiBlock) -> str:
     if block.phase in {"started", "delta", "running"}:
         return block.detail or "Running…"
     if block.phase == "failed":
-        return block.detail or "Failed"
+        if block.detail:
+            return block.detail
+        err_code = str(block.metadata.get("error_code") or "").strip()
+        next_action = str(block.metadata.get("next_action") or "").strip()
+        if err_code and next_action:
+            return f"执行失败（{err_code}）：{next_action}"
+        if err_code:
+            return f"执行失败（{err_code}）"
+        if next_action:
+            return f"执行失败：{next_action}"
+        return "执行失败（无详细输出）"
     if block.phase == "interrupted":
         return block.detail or "已中断"
     return block.detail or "Done"
