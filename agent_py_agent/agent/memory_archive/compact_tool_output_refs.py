@@ -409,6 +409,10 @@ def _carried_tool_call_record(row: dict[str, Any]) -> dict[str, Any]:
             record[key] = dict(value)
     if process := project_process_runtime_facts(row.get("tool_process")):
         record["tool_result_envelope"] = {"process": process}
+    for key in ("effect_outcome", "effect_source_ref"):
+        text = str(row.get(key) or "").strip()
+        if text:
+            record[key] = text
     _attach_carried_operation_facts(record, row.get("tool_operation"))
     return record
 
@@ -436,8 +440,26 @@ def _attach_carried_operation_facts(
         text = str(value.get(source_key) or "").strip()
         if text:
             record[target_key] = text
+    for source_key, target_key in (
+        ("effect_outcome", "effect_outcome"),
+        ("effect_source_ref", "effect_source_ref"),
+    ):
+        text = str(value.get(source_key) or "").strip()
+        if text:
+            record.setdefault(target_key, text)
     if isinstance(value.get("replayed"), bool):
         record["tool_operation_replayed"] = value.get("replayed") is True
+
+
+def _effect_fields_from_row(row: dict[str, Any]) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    op = row.get("tool_operation")
+    op = op if isinstance(op, dict) else {}
+    for key in ("effect_outcome", "effect_source_ref"):
+        text = str(row.get(key) or op.get(key) or "").strip()
+        if text:
+            fields[key] = text
+    return fields
 
 
 # LLM: A source ref carries the indexed call's exact identity and both parameter views; absent
@@ -470,6 +492,7 @@ def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": int(row.get("size_bytes", 0) or 0),
         "read_window": dict(row.get("read_window", {}) if isinstance(row.get("read_window"), dict) else {}),
         "page_window": dict(row.get("page_window", {}) if isinstance(row.get("page_window"), dict) else {}),
+        **_effect_fields_from_row(row),
     }
 
 
@@ -500,6 +523,7 @@ def _tool_call_ref(row: dict[str, Any]) -> dict[str, Any]:
         "output_externalized": bool(row.get("output_externalized")),
         "read_window": dict(row.get("read_window", {}) if isinstance(row.get("read_window"), dict) else {}),
         "page_window": dict(row.get("page_window", {}) if isinstance(row.get("page_window"), dict) else {}),
+        **_effect_fields_from_row(row),
     }
 
 

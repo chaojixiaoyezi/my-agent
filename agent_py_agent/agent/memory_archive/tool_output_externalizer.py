@@ -64,6 +64,7 @@ TOOL_OUTPUT_RECORD_SCHEMA = RuntimeMemorySchemaOptions("tool_output_archive_reco
 TOOL_OUTPUT_ARTIFACT_SCHEMA = RuntimeMemorySchemaOptions("tool_output_artifact")
 TOOL_OUTPUT_INDEX_SCHEMA = RuntimeMemorySchemaOptions("tool_output_index")
 _TOOL_FAILURE_STAGE_VALUES = frozenset(item.value for item in ToolFailureStage)
+_VALID_EFFECT_OUTCOMES = frozenset({"confirmed", "not_started", "failed", "unknown", "cancelled"})
 # 外置化时安全参数允许的最大嵌套深度；超过拒绝外置该参数（无物理单位）。
 _SAFE_PARAMETER_MAX_DEPTH = 4
 # 外置化时容器参数最多保留的条目数；防止海量条目撑爆外置载荷。
@@ -88,6 +89,8 @@ class ExternalizeToolOutputRequest:
     error_code: str = ""
     # Control flow uses error_code; diagnosis keeps the source/tool code separately.
     reported_error_code: str = ""
+    effect_outcome: str = ""
+    effect_source_ref: str = ""
     run_id: str = ""
     attempt_id: str = ""
     turn_id: str = ""
@@ -254,6 +257,13 @@ def _base_record(request: ExternalizeToolOutputRequest, output: str, digest: str
         "created_at": created_at,
     }
     record.update(_result_envelope_index_metadata(request.result_envelope))
+    op_meta = record.get("tool_operation") if isinstance(record.get("tool_operation"), dict) else {}
+    effect_outcome = _safe_effect_outcome(request.effect_outcome or op_meta.get("effect_outcome"))
+    effect_source_ref = _safe_effect_source_ref(request.effect_source_ref or op_meta.get("effect_source_ref"))
+    if effect_outcome:
+        record["effect_outcome"] = effect_outcome
+    if effect_source_ref:
+        record["effect_source_ref"] = effect_source_ref
     return record
 
 
@@ -294,6 +304,13 @@ def _write_output_artifact(request: ExternalizeToolOutputRequest, output: str, d
         "created_at": created_at,
         "content": output,
     }
+    op_meta = payload.get("tool_operation") if isinstance(payload.get("tool_operation"), dict) else {}
+    effect_outcome = _safe_effect_outcome(request.effect_outcome or op_meta.get("effect_outcome"))
+    effect_source_ref = _safe_effect_source_ref(request.effect_source_ref or op_meta.get("effect_source_ref"))
+    if effect_outcome:
+        payload["effect_outcome"] = effect_outcome
+    if effect_source_ref:
+        payload["effect_source_ref"] = effect_source_ref
     if len(encoded) >= _BLOB_SIDECAR_MIN_BYTES:
         _write_private_blob_atomic(path.with_suffix(".blob"), encoded)
         del payload["content"]
@@ -401,6 +418,10 @@ def _append_tool_call_index(request: ExternalizeToolOutputRequest, record: dict[
         "output_externalized": False,
         "created_at": created_at,
     }
+    if "effect_outcome" not in payload and (effect_outcome := _safe_effect_outcome(request.effect_outcome)):
+        payload["effect_outcome"] = effect_outcome
+    if "effect_source_ref" not in payload and (effect_source_ref := _safe_effect_source_ref(request.effect_source_ref)):
+        payload["effect_source_ref"] = effect_source_ref
     index_path = tool_output_root(request.root) / "index.jsonl"
     _append_index_with_witness(index_path, payload)
 
@@ -709,6 +730,10 @@ def _index_metadata_from_record(value: Any) -> dict[str, Any]:
             metadata[key] = dict(item)
         elif key.startswith("tool_output_") and isinstance(item, str):
             metadata[key] = item
+    if effect_outcome := _safe_effect_outcome(value.get("effect_outcome")):
+        metadata["effect_outcome"] = effect_outcome
+    if effect_source_ref := _safe_effect_source_ref(value.get("effect_source_ref")):
+        metadata["effect_source_ref"] = effect_source_ref
     if process := project_process_runtime_facts(value.get("tool_process")):
         metadata["tool_process"] = process
     if input_sources := _safe_input_sources(value.get("input_sources")):
@@ -765,6 +790,10 @@ def _safe_tool_operation(value: Any) -> dict[str, Any]:
         text = _single_line_text(value.get(key), max_chars=max_chars)
         if text:
             payload[key] = text
+    if op_effect := _safe_effect_outcome(value.get("effect_outcome")):
+        payload["effect_outcome"] = op_effect
+    if op_source_ref := _safe_effect_source_ref(value.get("effect_source_ref")):
+        payload["effect_source_ref"] = op_source_ref
     if isinstance(value.get("replayed"), bool):
         payload["replayed"] = value.get("replayed") is True
     original_execution = _safe_tool_execution(value.get("original_tool_execution"))
@@ -793,6 +822,15 @@ def _safe_input_sources(value: Any) -> list[dict[str, str]]:
             }
         )
     return sources
+
+
+def _safe_effect_outcome(value: Any) -> str:
+    text = _single_line_text(value, max_chars=64).lower()
+    return text if text in _VALID_EFFECT_OUTCOMES else ""
+
+
+def _safe_effect_source_ref(value: Any) -> str:
+    return _single_line_text(value, max_chars=1024)
 
 
 def _single_line_text(value: Any, *, max_chars: int) -> str:

@@ -373,6 +373,7 @@ class ToolExecutor:
                 failure_stage="runtime_gate",
                 facts=ToolFailureFacts(
                     duration_ms=_elapsed_ms(started_at),
+                    effect_outcome="not_started",
                     status="cancelled",
                     metadata={"input_sources": _source_dicts(sources)},
                 ),
@@ -508,6 +509,7 @@ def _execute_authorized(
     settled_at = getattr(outcome, "settled_at", None)
     states.append("succeeded" if outcome.ok else _outcome_state(outcome))
     states.append("reconciled")
+    outcome = _attach_settled_effect_to_outcome(call, decision, outcome)
     if request.host_output_redaction is not None:
         from .host_output_redaction import redact_host_tool_outcome
         redaction = request.host_output_redaction
@@ -620,6 +622,7 @@ def _pre_handler_failure_execution(
     states.append("failed")
     if not outcome.ok and not outcome.effect_outcome:
         outcome.effect_outcome = "not_started"
+    outcome = _attach_settled_effect_to_outcome(call, decision, outcome)
     if request.host_output_redaction is not None:
         from .host_output_redaction import redact_host_tool_outcome
         redaction = request.host_output_redaction
@@ -914,7 +917,12 @@ def _pre_execution_precheck(runtime: ToolRuntime) -> ToolAvailability | None:
     try:
         availability = method()
     except Exception as exc:
-        return ToolAvailability.unavailable(f"precheck failed: {type(exc).__name__}")
+        from ..runtime_errors import compact_error_message
+
+        detail = redact_sensitive_text(compact_error_message(exc))
+        err_name = type(exc).__name__
+        suffix = f": {detail}" if detail and detail != err_name else ""
+        return ToolAvailability.unavailable(f"precheck failed: {err_name}{suffix}")
     if not isinstance(availability, ToolAvailability) or availability.available:
         return None
     return availability
@@ -1768,6 +1776,44 @@ def _operation_from_outcome(
         result_ref=str(value.get("result_ref") or ""),
         replayed=value.get("replayed") is True,
     )
+
+
+def _compute_effect_settlement(
+    call: ToolCall,
+    decision: ActionDecision,
+    outcome: ToolHandlerOutcome,
+) -> tuple[ToolOperation | None, str, str]:
+    operation = _operation_from_outcome(call, outcome)
+    effect_outcome = _effect_outcome(decision, outcome, operation)
+    effect_source_ref = str(
+        outcome.effect_source_ref
+        or (operation.effect_source_ref if operation is not None else "")
+    ).strip()
+    return operation, effect_outcome, effect_source_ref
+
+
+def _attach_settled_effect_to_outcome(
+    call: ToolCall,
+    decision: ActionDecision,
+    outcome: ToolHandlerOutcome,
+) -> ToolHandlerOutcome:
+    """在输出外置与脱敏前把已结算的副作用终态和来源引用写入 outcome/envelope。"""
+    _operation, effect_outcome, effect_source_ref = _compute_effect_settlement(
+        call, decision, outcome,
+    )
+    if not outcome.ok and not outcome.effect_outcome and effect_outcome in {"not_started", "failed", "unknown"}:
+        outcome.effect_outcome = effect_outcome
+    if not outcome.effect_source_ref and effect_source_ref:
+        outcome.effect_source_ref = effect_source_ref
+    envelope = outcome.result_envelope
+    if isinstance(envelope, dict) and isinstance(envelope.get("tool_operation"), dict):
+        op_dict = dict(envelope["tool_operation"])
+        if effect_outcome and not op_dict.get("effect_outcome"):
+            op_dict["effect_outcome"] = effect_outcome
+        if effect_source_ref and not op_dict.get("effect_source_ref"):
+            op_dict["effect_source_ref"] = effect_source_ref
+        envelope["tool_operation"] = op_dict
+    return outcome
 
 
 def _effect_outcome(

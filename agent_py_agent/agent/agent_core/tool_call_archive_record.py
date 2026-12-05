@@ -23,6 +23,7 @@ from ..artifacts.registry import (
 from ..capability.package_output_projection import preserve_package_page_view
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
+from ..common.log_redaction import redact_sensitive_text, redact_sensitive_value
 from ..conversation.input_media import (
     import_input_media_bytes,
     input_media_root,
@@ -87,6 +88,10 @@ def archive_tool_output_projection(
     )
     policy.update({"trust": trust, "redaction": redaction})
     envelope["tool_output_policy"] = policy
+    settled_effect = _settled_effect_outcome(outcome, envelope)
+    settled_source_ref = _settled_effect_source_ref(outcome, envelope)
+    next_action = _sanitized_next_action(outcome, envelope=envelope)
+    error_details = _sanitized_error_details_dict(envelope.get("error_details"))
     request = ExternalizeToolOutputRequest(
         root=_tool_output_archive_root(agent, params),
         tool=call.tool_name,
@@ -95,6 +100,8 @@ def archive_tool_output_projection(
         ok=outcome.ok,
         error_code=str(outcome.error_code or ""),
         reported_error_code=str(outcome.reported_error_code or ""),
+        effect_outcome=settled_effect,
+        effect_source_ref=settled_source_ref,
         request_id=str(getattr(params, "request_id", "") or ""),
         conversation_request_id=_conversation_request_id(params),
         run_id=call.run_id,
@@ -110,10 +117,23 @@ def archive_tool_output_projection(
     )
     output_record = externalize_tool_output_record(request)
     output_record.update(write_tool_output_fail_safe_checkpoint(request))
+    summary_metadata: dict[str, object] = {"handler_details": envelope}
+    if next_action:
+        summary_metadata["next_action"] = next_action
+    if error_details is not None:
+        summary_metadata["error_details"] = error_details
     _attach_model_summary(output_record, SimpleNamespace(
         tool_name=call.tool_name, output=outcome.output, ok=outcome.ok,
-        error_code=outcome.error_code, recommended_action=outcome.recommended_action,
-        metadata={"handler_details": envelope}))
+        error_code=outcome.error_code, reported_error_code=outcome.reported_error_code,
+        recommended_action=outcome.recommended_action,
+        recovery_hint=outcome.recovery_hint,
+        retryable=bool(outcome.retryable) if not outcome.ok else None,
+        failure_stage=outcome.failure_stage,
+        effect_outcome=settled_effect,
+        effect_source_ref=settled_source_ref,
+        next_action=next_action,
+        output_trust=trust, output_redaction=redaction,
+        metadata=summary_metadata))
     _cap_output_preview(agent, output_record)
     preserve_package_page_view(outcome, output_record)
     # 读取工具已限制单页大小，output_externalized=false 是归档层的明确内联裁决。
@@ -262,6 +282,10 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
                              'raw_output_chars', 'raw_output_bytes', 'raw_output_sha256')
                             if key in record.result.metadata}}
     else:
+        fallback_envelope = _archive_result_envelope(
+            _result_details(record.result),
+            record.result,
+        )
         request = ExternalizeToolOutputRequest(
             root=_tool_output_archive_root(agent, record.params),
             tool=record.result.tool_name,
@@ -270,6 +294,8 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
             ok=record.result.ok,
             error_code=record.result.error_code,
             reported_error_code=record.result.reported_error_code,
+            effect_outcome=_settled_effect_outcome(record.result, fallback_envelope),
+            effect_source_ref=_settled_effect_source_ref(record.result, fallback_envelope),
             request_id=record.params.request_id,
             conversation_request_id=_conversation_request_id(record.params),
             run_id=record.call.run_id,
@@ -281,10 +307,7 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
             preview_chars=_config_int(agent, "tool_output_preview_chars"),
             parameters=dict(record.call.arguments),
             model_parameters=dict(record.model_visible_call.arguments),
-            result_envelope=_archive_result_envelope(
-                _result_details(record.result),
-                record.result,
-            ),
+            result_envelope=fallback_envelope,
         )
         try:
             output_record = externalize_tool_output_record(request)
@@ -342,9 +365,12 @@ def _attach_model_summary(output_record: dict[str, object], result: object) -> N
     )
 
     details = _result_details(result)
+    metadata = getattr(result, "metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
     trust, redaction = tool_output_projection_policy(details)
     trust = getattr(result, "output_trust", trust)
     redaction = getattr(result, "output_redaction", redaction)
+    _preserve_archive_passthrough_fields(output_record, result, metadata, details)
     if trust == "external_data":
         return
     from .orchestration.context.live_summary import orchestration_live_summary
@@ -363,6 +389,95 @@ def _attach_model_summary(output_record: dict[str, object], result: object) -> N
         return
     redacted = redact_tool_output_text(summary, redaction=redaction)
     output_record["model_summary"] = _bounded_model_summary(redacted)
+
+
+def _settled_effect_outcome(target: object, envelope: object = None) -> str:
+    explicit = str(getattr(target, "effect_outcome", "") or "").strip().lower()
+    if explicit:
+        return explicit
+    if isinstance(envelope, dict):
+        op = envelope.get("tool_operation")
+        if isinstance(op, dict):
+            op_effect = str(op.get("effect_outcome") or "").strip().lower()
+            if op_effect:
+                return op_effect
+    status = str(getattr(target, "status", "") or "").strip().lower()
+    error_code = str(getattr(target, "error_code", "") or "").strip().upper()
+    if getattr(target, "ok", False) is True or status == "succeeded":
+        return "confirmed"
+    if status == "cancelled" or error_code == "CANCELLED":
+        return "cancelled"
+    return ""
+
+
+def _settled_effect_source_ref(target: object, envelope: object = None) -> str:
+    direct = str(getattr(target, "effect_source_ref", "") or "").strip()
+    if direct:
+        return direct
+    operation = getattr(target, "operation", None)
+    if operation is not None:
+        op_ref = str(getattr(operation, "effect_source_ref", "") or "").strip()
+        if op_ref:
+            return op_ref
+    if isinstance(envelope, dict):
+        op = envelope.get("tool_operation")
+        if isinstance(op, dict):
+            ref = str(op.get("effect_source_ref") or op.get("reconciliation_source_ref") or "").strip()
+            if ref:
+                return ref
+    return ""
+
+
+def _sanitized_error_details_dict(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    cleaned = redact_sensitive_value(dict(raw))
+    return cleaned if isinstance(cleaned, dict) and cleaned else None
+
+
+def _sanitized_next_action(target: object, *, metadata: dict[str, object] | None = None,
+                           envelope: dict[str, object] | None = None) -> str:
+    for candidate in (
+        getattr(target, "next_action", ""),
+        metadata.get("next_action") if isinstance(metadata, dict) else "",
+        envelope.get("next_action") if isinstance(envelope, dict) else "",
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return redact_sensitive_text(candidate.strip())[:2048]
+    return ""
+
+
+def _preserve_archive_passthrough_fields(
+    output_record: dict[str, object],
+    result: object,
+    metadata: dict[str, object],
+    details: dict[str, object],
+) -> None:
+    if not str(output_record.get("effect_outcome") or "").strip():
+        effect_outcome = _settled_effect_outcome(result, details)
+        if effect_outcome:
+            output_record["effect_outcome"] = effect_outcome
+    if not str(output_record.get("effect_source_ref") or "").strip():
+        effect_source_ref = _settled_effect_source_ref(result, details)
+        if effect_source_ref:
+            output_record["effect_source_ref"] = effect_source_ref
+    for key in ("failure_stage", "recovery_hint", "recommended_action"):
+        if not str(output_record.get(key) or "").strip():
+            value = str(getattr(result, key, "") or details.get(key) or "").strip()
+            if value:
+                output_record[key] = value
+    if not str(output_record.get("next_action") or "").strip():
+        next_action = _sanitized_next_action(result, metadata=metadata, envelope=details)
+        if next_action:
+            output_record["next_action"] = next_action
+    if "retryable" not in output_record:
+        retryable = getattr(result, "retryable", None)
+        if type(retryable) is bool and (getattr(result, "ok", True) is not True or "retryable" in details):
+            output_record["retryable"] = retryable
+    if "error_details" not in output_record:
+        err_details = _sanitized_error_details_dict(metadata.get("error_details") or details.get("error_details"))
+        if err_details is not None:
+            output_record["error_details"] = err_details
 
 
 def _bounded_model_summary(value: str) -> str:
@@ -686,6 +801,8 @@ def _archive_result_envelope(
             "result_ref",
             "status",
             "replayed",
+            "effect_outcome",
+            "effect_source_ref",
         ):
             if key not in operation and key in typed_operation:
                 operation[key] = typed_operation[key]
@@ -823,9 +940,8 @@ def _compact_result_envelope(
     # B5 第 5 段：插件门决定由 executor 写在 ToolResult 的 metadata 顶层（不在 handler_details 里）；
     # 只有这一个键走 metadata 顶层，其余仍只从 handler_details 白名单读，避免任意 metadata 越过归档白名单。
     metadata = getattr(result, "metadata", None)
-    gate_decisions = metadata.get(PLUGIN_GATE_DECISION_EVIDENCE_KEY) if isinstance(metadata, dict) else None
-    if not envelope and not gate_decisions:
-        return {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    gate_decisions = metadata.get(PLUGIN_GATE_DECISION_EVIDENCE_KEY)
     keys = (
         "artifact_ref",
         "source_ref",
@@ -850,6 +966,11 @@ def _compact_result_envelope(
         "input_sources",
         "input_coercions",
         "input_facts",
+        "effect_outcome",
+        "effect_source_ref",
+        "failure_stage",
+        "recovery_hint",
+        "recommended_action",
         # 插件观察候选：plugin_observation.parse_observation 已按形状与数量夹过界，归档是它的唯一权威位置
         "observation",
         "observation_rejected",
@@ -883,6 +1004,29 @@ def _compact_result_envelope(
     execution = _compact_tool_execution(envelope.get("tool_execution"))
     if execution:
         compact["tool_execution"] = execution
+    for key, attr in (
+        ("effect_outcome", "effect_outcome"),
+        ("effect_source_ref", "effect_source_ref"),
+        ("failure_stage", "failure_stage"),
+        ("recovery_hint", "recovery_hint"),
+        ("recommended_action", "recommended_action"),
+    ):
+        if key not in compact:
+            text = str(getattr(result, attr, "") or "").strip()
+            if text:
+                compact[key] = text
+    next_action = _sanitized_next_action(result, metadata=metadata, envelope=envelope)
+    if next_action:
+        compact["next_action"] = next_action
+    if "retryable" in envelope and type(envelope["retryable"]) is bool:
+        compact["retryable"] = envelope["retryable"]
+    elif getattr(result, "ok", True) is not True:
+        retryable_flag = getattr(result, "retryable", None)
+        if type(retryable_flag) is bool:
+            compact["retryable"] = retryable_flag
+    err_details = _sanitized_error_details_dict(metadata.get("error_details") or envelope.get("error_details"))
+    if err_details is not None:
+        compact["error_details"] = err_details
     if (getattr(result, "tool_name", "") == "web_fetch" and getattr(result, "ok", False) is True
             and getattr(result, "handler_executed", False) is True):
         from ..conversation.lifecycle_wake_event import validate_protected_resource_check
@@ -940,6 +1084,8 @@ def _compact_tool_operation(value: object) -> dict[str, object]:
         "action",
         "idempotency_scope",
         "reconciliation_source_ref",
+        "effect_outcome",
+        "effect_source_ref",
     ):
         _copy_text_fact(compact, key, value.get(key))
     if "replayed" in value:
