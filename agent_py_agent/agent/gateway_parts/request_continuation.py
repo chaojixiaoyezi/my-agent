@@ -325,7 +325,13 @@ class _RequestContinuation:
             if self.steps is None:
                 self.steps = self.create_steps()
                 self.create_steps = None
-            self.parked = self.steps.send(outcome)
+            try:
+                self.parked = self.steps.send(outcome)
+            except BaseException:
+                # 生成器已结束，自身 finally 已结清它持有的物理工作。旧停泊（如纯计时重试）不再是未结义务，
+                # 收口须直接交付原结果或原异常，不得因旧停泊未退出而向已结束的生成器重发。
+                self.parked = None
+                raise
             self.prepared = False
             self.park_generation += 1
 

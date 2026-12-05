@@ -234,3 +234,46 @@ def test_actual_http_outer_unknown_preserves_type_and_debt_priority(tmp_path, mo
         dispatcher._collect_request_futures()
         assert future in dispatcher._request_futures and future.exception() is outer
         assert not approval.complete_approval_retirement_future(outer, dispatcher._request_futures[future][0])
+
+
+# LLM: 只用原 GatewayRequestContinuations 与原认领重试计时停泊（ParkedFutureGroup([Future()])，永不“物理退出”）；
+#   生成器在计时恢复后抛原异常或正常返回，TUI local/main 与飞书 owner 两种续片 owner 同判。
+# 函数用途: 证明计时停泊后的终态直接交付同一原 Future，不因旧停泊未退出而向已结束的生成器反复重发、吞掉原异常。
+@pytest.mark.parametrize('owner_key', ['local/main', 'ou_timer_park'], ids=['tui-local-main', 'feishu-owner'])
+@pytest.mark.parametrize('ending', ['error', 'value'])
+def test_terminal_slice_after_claim_retry_timer_park_settles_original_future(tmp_path, owner_key, ending):
+    from agent_py_agent.agent.concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+    claim = GatewayClaim(tmp_path / 'timer-park.json', 'timer-park', 'timer-park-attempt', 1, 'gateway')
+    claim.path.write_text(json.dumps({
+        'id': claim.request_id, 'status': 'processing', 'execution_attempt_id': claim.execution_attempt_id,
+        'lease_epoch': claim.lease_epoch, 'lease_owner': claim.lease_owner,
+    }), encoding='utf-8')
+    outer = OSError(errno.EIO, 'synthetic body failure after claim retry park')
+    slices = []
+
+    def steps():
+        slices.append('start')
+        yield from request_worker._wait_claim_retry(0.01, True)
+        slices.append('resumed')
+        if ending == 'error':
+            raise outer
+        return 'done'
+
+    body = DurableDaemonThreadPoolExecutor(1, thread_name_prefix='timer-park-body')
+    ready = DurableDaemonThreadPoolExecutor(1, thread_name_prefix='timer-park-ready')
+    reactor = GatewayRequestContinuations(body, max_running=1, max_owner_running=1, ready_executor=ready)
+    try:
+        future = reactor.submit(claim, steps, owner_key=owner_key)
+        if ending == 'error':
+            assert future.exception(5) is outer
+        else:
+            assert future.result(5) == 'done'
+        assert slices == ['start', 'resumed']
+        reactor.drain(cancel_active=False).result(5)
+    finally:
+        reactor.drain()
+        body.shutdown(wait=False, cancel_futures=True)
+        ready.shutdown(wait=False, cancel_futures=True)
