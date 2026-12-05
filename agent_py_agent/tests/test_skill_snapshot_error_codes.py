@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -30,12 +31,12 @@ STRUCTURED_CODE_ATTRIBUTES = {"error_code"}
 ALLOWED_CODE_VARIABLES = {("agent/capability/skill_snapshot.py", "read_in_package", "code")}
 
 
-def _product_sources() -> list[tuple[str, ast.Module]]:
+def _product_sources() -> list[tuple[str, str]]:
     sources = []
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         relative = path.relative_to(PACKAGE_ROOT).as_posix()
         if not (relative.startswith("tests/") or "/tests/" in relative):
-            sources.append((relative, ast.parse(path.read_text(encoding="utf-8"))))
+            sources.append((relative, path.read_text(encoding="utf-8")))
     return sources
 
 
@@ -60,13 +61,26 @@ def _extensions(tree: ast.Module, names: set[str]) -> set[str]:
     return _alias_names(tree, names) | _subclass_names(tree, names)
 
 
-def _family(trees: list[ast.Module]) -> set[str]:
-    """族名 = 两个基类 + 产品代码里对它们的别名导入与子类，迭代到不再增加。"""
+def _family(sources: list[tuple[str, str]]) -> tuple[set[str], list[tuple[str, ast.Module]]]:
+    """族名 = 两个基类 + 产品代码里对它们的别名导入与子类，迭代到不再增加；同时返回需要扫描的语法树。
+
+    别名导入、子类与抛出点都必须在源码里写出某个族名，所以只解析提到当前族名的文件，族名增加时再补解析新提到的文件。
+    标识符按 NFKC 归一（PEP 3131），提及判断也用归一后的文本，结果与逐文件全量解析相同。
+    """
     names = set(BASE_FAMILY)
+    pending = [(relative, source, unicodedata.normalize("NFKC", source)) for relative, source in sources]
+    trees: list[tuple[str, ast.Module]] = []
     while True:
-        grown = names.union(*(_extensions(tree, names) for tree in trees))
+        unmentioned = []
+        for relative, source, normalized in pending:
+            if any(name in normalized for name in names):
+                trees.append((relative, ast.parse(source)))
+            else:
+                unmentioned.append((relative, source, normalized))
+        pending = unmentioned
+        grown = names.union(*(_extensions(tree, names) for _relative, tree in trees))
         if grown == names:
-            return names
+            return names, trees
         names = grown
 
 
@@ -97,15 +111,15 @@ def _code_argument_violation(node: ast.Call, where: tuple[str, str]) -> str:
     return f"码参数不是结构化错误码：{ast.unparse(code)}"
 
 
-def _violations(trees: list[tuple[str, ast.Module]]) -> tuple[list[str], int]:
-    family = _family([tree for _relative, tree in trees])
+def _violations(sources: list[tuple[str, str]]) -> tuple[list[str], int]:
+    family, trees = _family(sources)
     calls = [(relative, function, node) for relative, tree in trees for function, node in _scoped_calls(tree, family)]
     checked = ((relative, node, _code_argument_violation(node, (relative, function))) for relative, function, node in calls)
     return [f"{relative}:{node.lineno} {problem}" for relative, node, problem in checked if problem], len(calls)
 
 
 def _sample(source: str, relative: str = "agent/capability/example.py") -> list[str]:
-    return _violations([(relative, ast.parse(source))])[0]
+    return _violations([(relative, source)])[0]
 
 
 def test_every_product_raise_site_passes_a_structured_code():
