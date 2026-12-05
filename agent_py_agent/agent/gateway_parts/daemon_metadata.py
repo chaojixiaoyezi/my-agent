@@ -23,6 +23,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..common import host_identity
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_private_lock_beneath_tightened,
@@ -35,7 +36,7 @@ except ImportError:  # pragma: no cover - Windows import guard.
     fcntl = None
 
 # Linux/容器的稳定主机身份来源，按顺序取第一份非空内容。
-_MACHINE_ID_PATHS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
+_MACHINE_ID_PATHS = host_identity.MACHINE_ID_PATHS
 # macOS gethostuuid 的等待上限秒数（timespec.tv_sec）；等不到按“取不到”处理，退回主机名。
 _HOST_UUID_WAIT_SECONDS = 5
 
@@ -218,36 +219,15 @@ def _cached_process_host_id() -> str:
 #   platform 只给测试指定平台用，产品调用不传。
 # 函数用途: 取当前主机不随网络变化的身份原文。
 def _stable_host_source(platform: str = sys.platform) -> str:
-    for path in _MACHINE_ID_PATHS:
-        try:
-            value = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if value:
-            return value
-    return _macos_platform_uuid() if platform == "darwin" else ""
-
-
-# LLM: ctypes 版 struct timespec（两个 long），只给 gethostuuid 传等待上限；字段顺序和类型不能改。
-# 类用途: gethostuuid 的等待时长参数。
-class _Timespec(ctypes.Structure):
-    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+    return host_identity.stable_host_source(platform, machine_id_paths=_MACHINE_ID_PATHS,
+                                            read_macos_uuid=_macos_platform_uuid)
 
 
 # LLM: 用 libc 的 gethostuuid() 取硬件 UUID（与 ioreg 显示的 IOPlatformUUID 是同一个值），不起子进程：首次取身份可能
 #   发生在任何代码路径里，起子进程会撞上调用方或测试对 subprocess 的替换。符号不存在或调用失败都返回空串，不抛异常。
 # 函数用途: 取 macOS 硬件 UUID。
 def _macos_platform_uuid() -> str:
-    try:
-        gethostuuid = ctypes.CDLL(None).gethostuuid
-    except (OSError, AttributeError):
-        return ""
-    gethostuuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(_Timespec)]
-    gethostuuid.restype = ctypes.c_int
-    buffer = ctypes.create_string_buffer(16)
-    if gethostuuid(buffer, ctypes.byref(_Timespec(_HOST_UUID_WAIT_SECONDS, 0))) != 0:
-        return ""
-    return str(uuid.UUID(bytes=buffer.raw[:16])).upper()
+    return host_identity.macos_platform_uuid(_HOST_UUID_WAIT_SECONDS)
 
 
 # LLM: 原字段的结构只选择同源OS观测，不解析自然文案/猜新身份。
