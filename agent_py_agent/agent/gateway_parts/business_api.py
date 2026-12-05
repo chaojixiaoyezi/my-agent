@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
@@ -371,7 +372,7 @@ class _BackgroundPort:
                 if service._projected_space_access:
                     projection = _BusinessRosterProjection(service, actor)
                     result = _business_view_call(self.services, service, action, params, actor,
-                        partial(projection.read, action), target_id=target_id)
+                        partial(projection.read, action), target_id=target_id, preflight_space=service._space)
                 else:
                     result = self._call(service, action, params, actor, expected_revision, idempotency_key,
                         projected=projected)
@@ -1868,6 +1869,16 @@ class _BusinessRosterSource:
     source_thread_id: str
 
 
+def _roster_space_visible(require_space, space_id, actor):
+    try:
+        require_space(space_id, actor)
+    except BusinessError as error:
+        if error.code in {'SPACE_NOT_FOUND', 'RESOURCE_NOT_FOUND'}:
+            return False
+        raise
+    return True
+
+
 class _BusinessRosterProjection(BackgroundAgentService):
     """复用名册的只读数据源，发布过程不接收可用于披露的请求身份。"""
 
@@ -1884,6 +1895,7 @@ class _BusinessRosterProjection(BackgroundAgentService):
         self.space_root = service.spaces.owner_root
         self.spaces_enabled = service.spaces.enabled
         self.catalog = None
+        self._list_space_visibility = None
 
     def _actor(self, actor):
         if actor is not self.source or actor.owner_id != self.host.home_paths.owner_id:
@@ -1894,6 +1906,14 @@ class _BusinessRosterProjection(BackgroundAgentService):
         return source
 
     def _space(self, space_id, actor):
+        visibility = self._list_space_visibility
+        if visibility is None or space_id is None:
+            return self._require_space(space_id, actor)
+        if space_id not in visibility:
+            visibility[space_id] = _roster_space_visible(self._require_space, space_id, actor)
+        return None
+
+    def _require_space(self, space_id, actor):
         self._actor(actor)
         if space_id is None:
             return None
@@ -1912,7 +1932,15 @@ class _BusinessRosterProjection(BackgroundAgentService):
 
     def read(self, action, params, projection_only):
         if action == 'background_agents.list':
-            return self.list(params, actor=self.source, projection_only=projection_only)
+            if params.get('space_id'):
+                return self.list(params, actor=self.source, projection_only=projection_only)
+            # 无空间筛选的名册只发布仍可用的归属。单次构建的裁决不留给下一轮。
+            build = copy(self)
+            visibility = build._list_space_visibility = {}
+            result = build.list(params, actor=build.source, projection_only=projection_only)
+            result['items'] = [row for row in result['items'] if row.get('space_id') is None
+                               or visibility.get(row['space_id'], False)]
+            return result
         return self.get(params['agent_id'], actor=self.source, projection_only=projection_only)
 
 
@@ -1951,7 +1979,7 @@ def _decode_view_cursor(token, scope, generation):
     raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_scope_or_generation_changed'})
 
 
-def _business_view_call(services, service, action, params, actor, call, *, target_id=None):
+def _business_view_call(services, service, action, params, actor, call, *, target_id=None, preflight_space=None):
     view = getattr(getattr(services, 'host', None), 'business_read_view', None)
     if action not in _BUSINESS_VIEW_ACTIONS or view is None:
         return call(params, False)
@@ -1960,6 +1988,7 @@ def _business_view_call(services, service, action, params, actor, call, *, targe
     if not storage.root.is_dir():
         raise BusinessError('RESOURCE_NOT_FOUND', details={
             'reason': 'read_view_owner_store_missing', 'next_action': '检查当前会话所属用户目录'})
+    requested_space = params.get('space_id') if action == 'background_agents.list' else None
     source = str(actor.source_thread_id)
     prefix = _business_view_prefix(service.store, owner)
     query = {key: value for key, value in params.items() if key != 'cursor'}
@@ -1971,6 +2000,11 @@ def _business_view_call(services, service, action, params, actor, call, *, targe
         source_cursor = _decode_view_cursor(cursor, first_scope, generation)
         source_params = {**params, 'cursor': source_cursor}
         scope += '\x1f' + cursor
+
+    catalog_path = getattr(getattr(service, 'spaces', None), 'state_path', None)
+    catalog_paths = (catalog_path, catalog_path.parent) if catalog_path is not None else ()
+    if requested_space is not None and preflight_space is not None:
+        preflight_space(requested_space, actor)
 
     def build():
         result = call(source_params, True)
@@ -1987,6 +2021,7 @@ def _business_view_call(services, service, action, params, actor, call, *, targe
             storage.guidance_dir,
             storage.wake_queue_dir,
             storage.wake_quarantine_dir,
+            *catalog_paths,
             *index_paths,
         ))
 
@@ -2002,9 +2037,9 @@ def _business_view_call(services, service, action, params, actor, call, *, targe
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_source_projection_changed'})
     if action == 'background_agents.list':
         spaces = set()
-        if space := params.get('space_id'):
-            service._space(space, actor)
-            spaces.add(space)
+        if requested_space is not None:
+            service._space(requested_space, actor)
+            spaces.add(requested_space)
         rows = result['items']
         result['items'] = _current_roster_rows(service, actor, rows, spaces=spaces)
         if len(result['items']) != len(rows):
@@ -2036,13 +2071,18 @@ def _business_view_call(services, service, action, params, actor, call, *, targe
 
 def _current_roster_rows(service, actor, rows, *, spaces):
     visible = []
+    fenced = set()
     for row in rows:
         current = service.store.threads.load_background_identity(row['agent_id'], owner_id=actor.owner_id)
         if current is None or current.space_id != row.get('space_id'):
             continue
         space = current.space_id
+        if space in fenced:
+            continue
         if space and space not in spaces:
-            service._space(space, actor)
+            if not _roster_space_visible(service._space, space, actor):
+                fenced.add(space)
+                continue
             spaces.add(space)
         visible.append(row)
     return visible
@@ -2065,9 +2105,10 @@ def _reflect_own_roster_creations(view, service, actor, owner, reader, params, r
         space = row.get('space_id')
         if space not in spaces:
             try:
-                service._space(space, actor)
+                if not _roster_space_visible(service._space, space, actor):
+                    continue
             except BusinessError as error:
-                if error.code in {'RESOURCE_NOT_FOUND', 'BUSINESS_ACCESS_DENIED'}:
+                if error.code == 'BUSINESS_ACCESS_DENIED':
                     continue
                 raise
             spaces.add(space)

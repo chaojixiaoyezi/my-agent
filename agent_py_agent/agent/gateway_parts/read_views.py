@@ -69,6 +69,13 @@ class ViewSnapshot:
                 "published_at": round(self.published_at, 3), "coverage": self.coverage, "state": state}
 
 
+@dataclass(frozen=True)
+class _RefreshFailure:
+    code: str
+    delay: float
+    retry_at: float
+
+
 @dataclass
 class _Scope:
     key: str
@@ -79,13 +86,25 @@ class _Scope:
     write_seq: int = 0
     building: bool = False
     queued: bool = False
-    last_error: str = ""
+    failure: _RefreshFailure | None = None
+    last_outcome: int = 0
+    started_attempts: int = 0
     attempts: int = 0
     seeded: bool = False
     last_access: float = _NEVER
     requested_after: float = _NEVER
     _watch_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _wakers: set[Callable] = field(default_factory=set, repr=False, compare=False)
+
+    @property
+    def last_error(self) -> str:
+        failure = self.failure
+        return failure.code if failure is not None else ""
+
+    @property
+    def retry_at(self) -> float:
+        failure = self.failure
+        return failure.retry_at if failure is not None else _NEVER
 
     def subscribe_published(self, wake: Callable) -> None:
         with self._watch_lock:
@@ -166,6 +185,7 @@ class ReadView:
         self._published = threading.Condition(self._lock)
         self._work = threading.Condition(self._lock)
         self._scopes: OrderedDict[str, _Scope] = OrderedDict()
+        self._evicted_failures: OrderedDict[tuple[str, str], _RefreshFailure] = OrderedDict()
         self._queue: OrderedDict[str, _OwnerQueue] = OrderedDict()
         self._pending_jobs = 0
         self._owner_bytes: dict[str, int] = {}
@@ -219,8 +239,8 @@ class ReadView:
         if snapshot.coverage != "complete":
             state = snapshot.coverage if snapshot.coverage in {"initializing", "unavailable"} else "stale"
         meta = snapshot.meta(state)
-        if entry.last_error:
-            meta["error"] = entry.last_error
+        if error := entry.last_error:
+            meta["error"] = error
             if meta["state"] == "ready":
                 meta["state"] = "stale"
         return snapshot, meta
@@ -293,7 +313,7 @@ class ReadView:
             # 已登记的数据仍在后台维护轮中；竞争时让本次 HTTP 立即返回真实未追平的水位。
             if not self._kick(entry, build=build, requested_after=requested_after, blocking=False):
                 return None
-        elif time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
+        elif entry.last_error or time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
             self._kick(entry, build=build, blocking=False)
         return entry
 
@@ -387,7 +407,7 @@ class ReadView:
 
     # 函数用途: 判断快照相对写序号、源 stamp 与刷新间隔是否已过期。
     def _stale(self, entry: _Scope, snapshot: ViewSnapshot) -> bool:
-        if snapshot.applied_seq < entry.write_seq:
+        if entry.last_error or snapshot.applied_seq < entry.write_seq:
             return True
         if time.monotonic() - snapshot.published_monotonic >= self.refresh_interval_seconds:
             return True
@@ -400,12 +420,13 @@ class ReadView:
         if remaining is not None:
             timeout = min(timeout, remaining)
         attempts = entry.attempts
-        self._kick(entry)
+        if not self._kick(entry):
+            return entry.snapshot
         deadline = time.monotonic() + timeout
         with self._published:
             while not (entry.snapshot is not None and done(entry.snapshot)) and entry.attempts == attempts:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or (not entry.queued and not entry.building):
                     break
                 self._published.wait(remaining)
             return entry.snapshot
@@ -420,7 +441,10 @@ class ReadView:
                 if not self._reserve_scope_locked():
                     return None
                 write_seq = self._writers.get((owner, scope), (0, ()))[0]
-                entry = self._scopes[scope] = _Scope(scope, owner, build, stamp, write_seq=write_seq)
+                failure = self._evicted_failures.pop((owner, scope), None)
+                if failure is not None and failure.retry_at <= time.monotonic():
+                    failure = None
+                entry = self._scopes[scope] = _Scope(scope, owner, build, stamp, write_seq=write_seq, failure=failure)
             else:
                 entry.build, entry.stamp = build, stamp
             self._touch_locked(entry)
@@ -485,7 +509,7 @@ class ReadView:
             if build is not None:
                 entry.build = build
             entry.requested_after = max(entry.requested_after, requested_after)
-            if entry.building or entry.queued:
+            if entry.building or entry.queued or time.monotonic() < entry.retry_at:
                 return True
             launch = self._reserve_worker_locked()
             entry.queued = True
@@ -544,7 +568,8 @@ class ReadView:
                     abandoned.append(job)
                     if isinstance(job, _Scope):
                         job.queued = False
-                        job.last_error = type(exc).__name__
+                        job.started_attempts += 1
+                        self._record_failure_locked(job, job.started_attempts, type(exc).__name__)
                         job.attempts += 1
             self._queue.clear()
             self._pending_jobs = 0
@@ -586,9 +611,10 @@ class ReadView:
                         finally:
                             with self._work:
                                 entry.building = False
-                                again = snapshot is not None and not entry.queued and (
-                                    entry.write_seq > snapshot.applied_seq
-                                    or entry.requested_after > snapshot.built_monotonic
+                                again = (
+                                    snapshot is not None and not entry.queued and time.monotonic() >= entry.retry_at
+                                    and (entry.write_seq > snapshot.applied_seq
+                                         or entry.requested_after > snapshot.built_monotonic)
                                 )
                                 if again:
                                     entry.queued = True
@@ -610,22 +636,27 @@ class ReadView:
     def _build_and_publish(self, entry: _Scope, *, raise_errors: bool, export: bool) -> ViewSnapshot | None:
         with self._lock:
             seq = self._seq
+            # 内联与后台可交错完成，较老的结果不能覆盖较新的故障状态。
+            entry.started_attempts += 1
+            attempt = entry.started_attempts
             build, stamp_fn = entry.build, entry.stamp
-        started = time.monotonic()
+            started = time.monotonic()
         stamp = _safe_stamp(stamp_fn) if stamp_fn is not None else None
         try:
             data, coverage = build()
             encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         except Exception as exc:
+            error = type(exc).__name__
             with self._published:
-                entry.last_error = type(exc).__name__
+                failure = self._record_failure_locked(entry, attempt, error)
                 entry.attempts += 1
                 self._published.notify_all()
             entry.notify_published()
             if raise_errors:
                 raise
-            _LOGGER.warning("READ_VIEW_BUILD_FAILED view=%s error=%s", self.name, type(exc).__name__)
+            self._log_failure(failure)
             return None
+        failure = None
         with self._published:
             current = entry.snapshot
             if self._scopes.get(entry.key) is not entry:
@@ -633,7 +664,7 @@ class ReadView:
             replaces = current is None or started >= current.built_monotonic
             if replaces and not self._reserve_snapshot_locked(entry, len(encoded)):
                 current = None
-                entry.last_error = "READ_VIEW_BYTE_LIMIT"
+                failure = self._record_failure_locked(entry, attempt, "READ_VIEW_BYTE_LIMIT")
             else:
                 if replaces:
                     changed = current is None or current.generation == 0 or current.coverage != coverage or current.encoded != encoded
@@ -645,11 +676,30 @@ class ReadView:
                         built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
                     if export and self.export_dir is not None and changed and current.coverage == "complete":
                         self._dirty[entry.key] = None
-                entry.last_error = ""
+                if attempt >= entry.last_outcome:
+                    entry.last_outcome = attempt
+                    entry.failure = None
             entry.attempts += 1
             self._published.notify_all()
         entry.notify_published()
+        self._log_failure(failure)
         return current
+
+    def _record_failure_locked(self, entry: _Scope, attempt: int, code: str) -> _RefreshFailure | None:
+        if self._scopes.get(entry.key) is not entry or attempt < entry.last_outcome:
+            return None
+        previous = entry.failure
+        # 退避沿用刷新周期，零周期时仍遵守写等待预算，最迟在空闲周期后可重试。
+        initial = max(READ_VIEW_WRITE_WAIT_SECONDS, self.refresh_interval_seconds)
+        delay = min(READ_VIEW_IDLE_WAKE_SECONDS, initial if previous is None else 2 * previous.delay)
+        entry.last_outcome = attempt
+        entry.failure = failure = _RefreshFailure(code, delay, time.monotonic() + delay)
+        return failure
+
+    def _log_failure(self, failure: _RefreshFailure | None) -> None:
+        if failure is not None:
+            _LOGGER.warning("READ_VIEW_BUILD_FAILED view=%s error=%s retry_delay_seconds=%g",
+                            self.name, failure.code, failure.delay)
 
     def _reserve_snapshot_locked(self, entry: _Scope, size: int) -> bool:
         if size > min(READ_VIEW_OWNER_MAX_BYTES, READ_VIEW_MAX_BYTES):
@@ -686,6 +736,14 @@ class ReadView:
                 return False
             del self._scopes[key]
             self._disarm_maintenance(key)
+            failure = entry.failure
+            if failure is not None and failure.retry_at > time.monotonic():
+                # 同一 scope 被逐出后仍遵守原退避。只保留诊断和期限，容量沿用 scope 上限。
+                failure_key = (entry.owner, key)
+                self._evicted_failures[failure_key] = failure
+                self._evicted_failures.move_to_end(failure_key)
+                while len(self._evicted_failures) > READ_VIEW_SCOPE_MAX_ENTRIES:
+                    self._evicted_failures.popitem(last=False)
             if entry.snapshot is not None:
                 self._account_locked(entry.owner, -len(entry.snapshot.encoded))
             return True
@@ -707,7 +765,7 @@ class ReadView:
                         self._disarm_maintenance(key)
                         continue
                     self._arm_maintenance(key)
-                if not (entry.building or entry.queued):
+                if not (entry.building or entry.queued) and now >= entry.retry_at:
                     due.append(entry)
             for _ in range(min(limit, len(self._dirty))):
                 key, _ = self._dirty.popitem(last=False)
