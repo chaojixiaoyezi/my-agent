@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from ....collaboration.handoff_board import (
 )
 from ....collaboration.store import CollaborationStore
 from ....runtime_context import current_subagent_run_id
+from ....runtime_errors import compact_error_message
 from ....tooling.models import (
     ApprovalPolicy,
     BaseTool,
@@ -439,11 +441,19 @@ class ManageHandoffBoardTool(BaseTool):
                     f"变更状态未知，请先调用 {read_hint} 读取当前状态并确认是否已落盘，"
                     "确认未生效后再保留原 idempotency_key/item_id 安全重试。"
                 )
-            err_summary = str(exc).splitlines()[0][:240] if str(exc) else ""
+            err_summary = compact_error_message(exc)
             message = f"执行失败 ({exc_type}): {err_summary}" if err_summary else f"执行失败 ({exc_type})"
+            if err_summary:
+                err_details["summary"] = err_summary
+            if isinstance(exc, (OSError, sqlite3.Error)):
+                err_code = "TOOL_PERSISTENCE_FAILED"
+            elif resolved_outcome == "unknown":
+                err_code = "TOOL_OPERATION_OUTCOME_UNKNOWN"
+            else:
+                err_code = "TOOL_RUNTIME_ERROR"
             return self._failure(
                 message,
-                "INTERNAL_ERROR",
+                err_code,
                 details=err_details,
                 effect_outcome=resolved_outcome,
             )
@@ -491,8 +501,8 @@ class ManageHandoffBoardTool(BaseTool):
                         from ....conversation.background_team_lifecycle import background_identity
                         if background_identity(thread_obj) is not None or getattr(thread_obj, "thread_kind", "") == "background_agent":
                             is_background_agent = True
-                except Exception:
-                    pass
+                except Exception as lookup_exc:
+                    logger.debug("handoff thread lookup failed (%s): %s", thread_id, type(lookup_exc).__name__, exc_info=True)
 
             subagents_mgr = getattr(agent, "subagents", None)
             subagent_runs_count = 0
@@ -501,19 +511,19 @@ class ManageHandoffBoardTool(BaseTool):
                 try:
                     report = subagents_mgr.list_runs_for_root_report(root_id)
                     subagent_runs_count = len(getattr(report, "runs", ()))
-                except Exception:
-                    pass
+                except Exception as lookup_exc:
+                    logger.debug("handoff list_runs_for_root_report failed: %s", type(lookup_exc).__name__, exc_info=True)
             if subagent_runs_count == 0 and thread_id and hasattr(subagents_mgr, "list_current_runs_report"):
                 try:
                     report = subagents_mgr.list_current_runs_report(thread_id=thread_id)
                     subagent_runs_count = len(getattr(report, "runs", ()))
-                except Exception:
-                    pass
+                except Exception as lookup_exc:
+                    logger.debug("handoff list_current_runs_report failed: %s", type(lookup_exc).__name__, exc_info=True)
             if subagent_runs_count == 0 and not root_id and not thread_id and hasattr(subagents_mgr, "list_runs"):
                 try:
                     subagent_runs_count = len(subagents_mgr.list_runs())
-                except Exception:
-                    pass
+                except Exception as lookup_exc:
+                    logger.debug("handoff list_runs failed: %s", type(lookup_exc).__name__, exc_info=True)
 
             if not parent_run_id and not is_background_agent and subagent_runs_count == 0:
                 message = "当前处于单代理前台独立执行环境，无需创建跨代理交接单；单代理步骤与进度管理请改用 Todo 工具推进，请勿重试 manage_handoff_board。"
@@ -545,8 +555,8 @@ class ManageHandoffBoardTool(BaseTool):
             try:
                 principal, _ = authoritative_self_principal(self.agent)
                 created_by = str(getattr(principal, "run_id", "") or "").strip()
-            except Exception:
-                pass
+            except Exception as lookup_exc:
+                logger.debug("handoff authoritative_self_principal failed: %s", type(lookup_exc).__name__, exc_info=True)
 
         thread_id, task_id = self._native_case_context()
         if self.agent is None:
@@ -837,8 +847,8 @@ class ManageHandoffBoardTool(BaseTool):
                 existing = service.store.load_handoff_item(case_id, item_id)
                 if existing is not None:
                     frozen_ver = existing.frozen_input_version
-            except Exception:
-                pass
+            except Exception as lookup_exc:
+                logger.debug("handoff load_handoff_item fallback failed: %s", type(lookup_exc).__name__, exc_info=True)
 
         item = service.record_ack(
             case_id=case_id,
@@ -956,20 +966,20 @@ class ManageHandoffBoardTool(BaseTool):
             if agent_root:
                 try:
                     authorized_roots.append(Path(agent_root).resolve())
-                except Exception:
-                    pass
+                except Exception as root_exc:
+                    logger.debug("handoff resolve agent root failed: %s", type(root_exc).__name__, exc_info=True)
             for wr in getattr(getattr(self.agent, "tools", None), "workspace_roots", ()) or ():
                 if wr:
                     try:
                         authorized_roots.append(Path(wr).resolve())
-                    except Exception:
-                        pass
+                    except Exception as root_exc:
+                        logger.debug("handoff resolve workspace_root failed: %s", type(root_exc).__name__, exc_info=True)
             try:
                 owner_root = runtime_owner_root(self.agent)
                 if owner_root:
                     authorized_roots.append(Path(owner_root).resolve())
-            except Exception:
-                pass
+            except Exception as root_exc:
+                logger.debug("handoff resolve owner_root failed: %s", type(root_exc).__name__, exc_info=True)
 
         try:
             adapter = ExternalMailboxAdapter(allowed_roots=authorized_roots)
@@ -1031,6 +1041,12 @@ class ManageHandoffBoardTool(BaseTool):
         }
         if "next_action" in det:
             envelope["next_action"] = det["next_action"]
+        if any(k in det for k in ("exception_type", "errno", "stage", "summary", "reported_cause")):
+            envelope["error_details"] = {
+                k: det[k]
+                for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+                if k in det
+            }
         outcome_data = {
             "ok": False,
             "error_code": error_code,

@@ -22,7 +22,7 @@ from ....conversation.session_task_dispatch import (
     session_task_dispatch_error,
     session_task_pair_limit_error,
 )
-from ....runtime_errors import runtime_error_report
+from ....runtime_errors import compact_error_message, runtime_error_report
 from ....tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -159,14 +159,20 @@ def _load_target(
     store = getattr(agent, "conversation_store", None)
     threads = getattr(store, "threads", None)
     if threads is None:
-        return session_task_dispatch_error("当前运行环境没有会话存储，不能派发会话任务。", error_code="TOOL_EXECUTION_FAILED")
+        return session_task_dispatch_error(
+            "当前运行环境没有会话存储，不能派发会话任务。",
+            error_code="TOOL_UNAVAILABLE",
+            effect_outcome="not_started",
+        )
     try:
         thread, load_error = threads.load_report(thread_id)
     except Exception as exc:  # noqa: BLE001
+        detail = compact_error_message(exc)
         return session_task_dispatch_error(
-            "读取目标会话失败；任务没有派发。",
-            error_code="TOOL_EXECUTION_FAILED",
+            f"读取目标会话失败（{type(exc).__name__}{f': {detail}' if detail else ''}）；任务没有派发。",
+            error_code="TOOL_RUNTIME_ERROR",
             details=runtime_error_report(exc, context="create_session_task.target"),
+            effect_outcome="not_started",
         )
     if load_error is not None or thread is None or session_target_owner_identity(agent, thread, sender_identity) is None:
         return None, None

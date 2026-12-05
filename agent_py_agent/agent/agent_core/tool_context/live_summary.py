@@ -189,6 +189,9 @@ def _process_summary(result: object, record: dict[str, object]) -> str:
 def _process_projection(data: dict, *, fallback: object = "") -> dict:
     summary = {key: data[key] for key in ("status", "session_id", "timed_out", "wait_timed_out",
                "wait_budget", "capture_complete") if key in data}
+    for err_key in ("error", "reason", "hint", "next_action", "effect_outcome", "failure_stage", "error_code"):
+        if data.get(err_key) not in (None, ""):
+            summary[err_key] = data[err_key]
     if "exit_code" in data or "return_code" in data:
         summary["exit_code"] = data.get("exit_code", data.get("return_code"))
     streams = {key: _head_tail(data[key]) for key in ("stdout", "stderr") if key in data}

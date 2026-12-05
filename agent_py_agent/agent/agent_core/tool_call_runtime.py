@@ -546,6 +546,7 @@ def _promote_conversation_task_for_work_tool(
         False,
         "CONVERSATION_TASK_BINDING_FAILED: 当前执行请求无法可靠绑定到持久任务，已阻止本次工作步骤。",
         error_code="CONVERSATION_TASK_BINDING_FAILED",
+        effect_outcome="not_started",
     )
 
 

@@ -448,12 +448,12 @@ def _cancel_error_code(error_payload: dict[str, object]) -> str:
 
     - invalid_status_filter：status 取值非法，改参数可修 → TOOL_INVALID_ARGUMENTS。
     - requested_run_id_not_in_visible_scope：显式目标不在可见范围，改参数可修 → TOOL_INVALID_ARGUMENTS。
-    - 其余（list_runs 抛错产出的 runtime_error_report）：运行时查询异常 → TOOL_EXECUTION_FAILED(可重试)。
+    - 其余（list_runs 抛错产出的 runtime_error_report）：运行时查询异常 → TOOL_RUNTIME_ERROR。
     """
     error = str(error_payload.get("error") or "")
     if error == "invalid_status_filter" or str(error_payload.get("reason") or "") == UNMATCHED_RUN_SCOPE_CODE:
         return "TOOL_INVALID_ARGUMENTS"
-    return "TOOL_EXECUTION_FAILED"
+    return "TOOL_RUNTIME_ERROR"
 
 
 def _status_filter(value: object) -> _StatusFilterResult:

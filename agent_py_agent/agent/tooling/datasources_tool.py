@@ -28,9 +28,11 @@ from .tool_spec import _spec
 
 # LLM: 结果已由DatasourceStore安全投影，不套会误删has_secret的资产描述符codec；失败不回显输入或驱动异常正文。
 # 函数用途: 构造结构化数据源工具回执。
-def _result(data, ok=True, code='', *, effect='', next_action=''):
+def _result(data, ok=True, code='', *, effect='', next_action='', error_details=None):
+    envelope = {'error_details': dict(error_details)} if error_details else {}
     return ToolHandlerOutcome('datasources', ok, json.dumps(data, ensure_ascii=False, allow_nan=False),
-                              error_code=code, effect_outcome=effect, next_action=next_action)
+                              error_code=code, effect_outcome=effect, next_action=next_action,
+                              result_envelope=envelope)
 
 
 def _datasource_model_spec():
@@ -236,12 +238,45 @@ class DatasourcesTool(BaseTool):
                 next_action='先调用 datasources(action="manifest_get") 获取最新 revision 后再决定是否重新提交。',
             )
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as error:
-            effect = 'unknown' if params['action'] in ('save', 'migrate', 'manifest_register', 'manifest_prune') else 'failed'
-            advice = '先用 list/get 核对现有规格与 revision；禁止原样盲重试写操作' if effect == 'unknown' else '核对数据源代号、配置和访问权限后重试'
-            return _result({'error': '数据源操作异常，无法确认写入结果' if effect == 'unknown' else '数据源读取或探测异常',
-                'exception_type': type(error).__name__, 'effect_outcome': effect,
-                'next_action': advice}, False,
-                           'DATASOURCE_OPERATION_FAILED', effect=effect, next_action=advice)
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            is_mutating = params['action'] in ('save', 'migrate', 'manifest_register', 'manifest_prune')
+            effect = 'unknown' if is_mutating else 'not_started'
+            advice = (
+                '写入或变更过程出现异常，请先用 list/get 核对现有规格与 revision；禁止原样盲重试。'
+                if effect == 'unknown'
+                else '读取或探测未触发写入，请核对数据源代号、配置和访问权限后再调整参数。'
+            )
+            if effect == 'unknown':
+                # LLM: 变更异常仅暴露类型与 errno，避免把写入路径上的凭据/私有负载回显进工具输出。
+                details = {'exception_type': type(error).__name__, 'stage': 'execute'}
+                if isinstance(error, OSError) and error.errno is not None:
+                    details['errno'] = error.errno
+                error_msg = f'数据源操作异常，无法确认写入结果（{type(error).__name__}）；禁止原样盲重试。'
+            else:
+                details = structured_exception_summary(error, stage='execute')
+                safe_summary = compact_error_message(error)
+                error_msg = (
+                    f'数据源读取或探测异常（{type(error).__name__}）: {safe_summary}'
+                    if safe_summary
+                    else f'数据源读取或探测异常（{type(error).__name__}）。'
+                )
+            body = {
+                'error': error_msg,
+                'exception_type': type(error).__name__,
+                'effect_outcome': effect,
+                'next_action': advice,
+            }
+            if isinstance(error, OSError) and error.errno is not None:
+                body['errno'] = error.errno
+            return _result(
+                body,
+                False,
+                'DATASOURCE_OPERATION_FAILED',
+                effect=effect,
+                next_action=advice,
+                error_details=details,
+            )
 
     # LLM: workspace仅宿主授权；save兼容两个凭据参数并交Store合并/冲突检查，读取只返回安全投影。
     # 函数用途: 将动作及凭据别名映射到同Owner领域接口。

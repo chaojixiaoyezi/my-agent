@@ -1065,7 +1065,7 @@ class WorkflowsTool(BaseTool):
         except AssetActionError as exc:
             return _outcome('workflows', exc.data, False, exc.code, effect_outcome='not_started')
         except WorkflowExecutionError as exc:
-            outcome = _outcome('workflows', exc.receipt, False, 'TOOL_EXECUTION_FAILED',
+            outcome = _outcome('workflows', exc.receipt, False, 'WORKFLOW_EXECUTION_FAILED',
                             effect_outcome=exc.receipt['effect_outcome'], failure_stage=(
                                 'effect_reconciliation' if exc.failure_stage == 'completion_clock' else 'execution'))
             # 提交后异常的精确宿主码只作原因展示，不能把原unknown控制改成未执行或重新开始。
@@ -1075,8 +1075,19 @@ class WorkflowsTool(BaseTool):
             from ..contracts.error_taxonomy import error_contract
 
             # 只认宿主类型的结构化码和未执行证明；未知/已提交结果仍沿原保守控制，不解析正文猜状态。
-            code = (exc.code if exc.outcome == 'not_started' and error_contract(exc.code).code == exc.code
-                    else 'TOOL_PERMISSION_DENIED' if exc.status == 403 else 'TOOL_EXECUTION_FAILED')
+            status_code = getattr(exc, 'status', 0)
+            if exc.outcome == 'not_started' and error_contract(exc.code).code == exc.code:
+                code = exc.code
+            elif status_code == 403:
+                code = 'TOOL_PERMISSION_DENIED'
+            elif status_code == 404:
+                code = 'RESOURCE_NOT_FOUND'
+            elif status_code == 409:
+                code = 'REVISION_CONFLICT'
+            elif status_code in (400, 422):
+                code = 'TOOL_INVALID_ARGUMENTS'
+            else:
+                code = 'TOOL_RUNTIME_ERROR'
             outcome = _outcome('workflows', {'error_code': exc.code, 'error': exc.message,
                             'host_error': exc.to_payload()}, False,
                             code,
@@ -1116,7 +1127,15 @@ class WorkflowsTool(BaseTool):
                                 False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
             return _outcome('workflows', {'error': str(exc)}, False, 'TOOL_INVALID_ARGUMENTS')
         except (OSError, RuntimeError, ImportError) as exc:
-            return _outcome('workflows', {'error': str(exc)}, False, 'TOOL_EXECUTION_FAILED')
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            err_code = 'TOOL_UNAVAILABLE' if isinstance(exc, ImportError) else 'TOOL_RUNTIME_ERROR'
+            return _outcome(
+                'workflows',
+                {'error': compact_error_message(exc), 'error_details': structured_exception_summary(exc, stage='execute')},
+                False,
+                err_code,
+            )
 
     def _build_failure_outcome_fields(
         self,
@@ -1133,11 +1152,11 @@ class WorkflowsTool(BaseTool):
         elif raw_code:
             from ..contracts.error_taxonomy import error_contract
 
-            code = raw_code if error_contract(raw_code).code == raw_code else ('WORKFLOW_FAILED' if is_run_action else 'TOOL_EXECUTION_FAILED')
+            code = raw_code if error_contract(raw_code).code == raw_code else ('WORKFLOW_FAILED' if is_run_action else 'TOOL_RUNTIME_ERROR')
         elif is_run_action:
             code = 'WORKFLOW_FAILED'
         else:
-            code = 'TOOL_EXECUTION_FAILED'
+            code = 'TOOL_RUNTIME_ERROR'
 
         if not is_run_action:
             next_action = str(data.get('next_action') or '').strip()

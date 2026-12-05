@@ -84,9 +84,16 @@ class PluginUpdateTool(BaseTool):
             return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, f"插件包格式无效：{exc}", error_code="TOOL_INVALID_ARGUMENTS",
                                       effect_outcome="not_started",
                                       result_envelope={PLUGIN_UPDATE_TOOL: {"reason": f"package_{exc.reason}"}})
-        except (OSError, ValueError, RuntimeError):
-            return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, "插件包来源不可读或格式无效。",
-                                      error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
+        except (OSError, ValueError, RuntimeError) as exc:
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "read_package"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return ToolHandlerOutcome(
+                PLUGIN_UPDATE_TOOL, False, f"插件包来源不可读或格式无效（{type(exc).__name__}）。",
+                error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
+                next_action="请检查新版本包路径、读取权限与格式后再提交更新。",
+                result_envelope={"error_details": details},
+            )
         previous = next((entry for entry in self.store.snapshot() if entry.manifest.plugin_id == plugin_id), None)
         if imported is not None and previous is not None and not previous.manifest.is_capability_pack:
             return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, "同名的是插件，能力包不会覆盖它。",
@@ -102,17 +109,40 @@ class PluginUpdateTool(BaseTool):
             ))
         except PluginInstallationError as exc:
             report.update(reason=exc.reason, commit_state=exc.commit_state, receipt=asdict(exc.receipt) if exc.receipt else None)
-            return ToolHandlerOutcome(
-                PLUGIN_UPDATE_TOOL, False, "插件更新未得到成功结果，请查看该请求状态。",
-                error_code="TOOL_INVALID_ARGUMENTS" if exc.reason in {"plugin_missing", "plugin_conflict"} else "TOOL_EXECUTION_FAILED",
-                effect_outcome="unknown" if exc.commit_state == "unknown" else ("not_started" if exc.commit_state == "not_committed" else "failed"),
-                result_envelope={PLUGIN_UPDATE_TOOL: report},
+            effect = "unknown" if exc.commit_state == "unknown" else ("not_started" if exc.commit_state == "not_committed" else "failed")
+            if effect == "not_started":
+                message = f"插件更新未提交（{exc.reason}），原安装未发生变化。"
+                next_action = "请核对插件标识、停用状态与目录修订版本后重新提交更新。"
+            elif effect == "unknown":
+                message = f"插件更新结果尚未确认（{exc.reason}），请先查询该请求状态。"
+                next_action = "请先查询原更新请求和已安装插件版本，勿直接重放更新。"
+            else:
+                message = f"插件更新失败（{exc.reason}），请查看该请求状态。"
+                next_action = "请核对更新失败原因后由管理员处理。"
+            code = (
+                "TOOL_OPERATION_OUTCOME_UNKNOWN"
+                if effect == "unknown"
+                else ("TOOL_INVALID_ARGUMENTS" if exc.reason in {"plugin_missing", "plugin_conflict"} else "TOOL_RUNTIME_ERROR")
             )
-        except Exception:  # noqa: BLE001 进入安装存储后意外异常保留未知，不自动执行第二次
+            return ToolHandlerOutcome(
+                PLUGIN_UPDATE_TOOL, False, message,
+                error_code=code, effect_outcome=effect, next_action=next_action,
+                result_envelope={
+                    PLUGIN_UPDATE_TOOL: report,
+                    "error_details": {"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "update"},
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 进入安装存储后意外异常保留未知，不自动执行第二次
             report["commit_state"] = "unknown"
-            return ToolHandlerOutcome(PLUGIN_UPDATE_TOOL, False, "插件更新结果尚未确认。",
-                                      error_code="TOOL_EXECUTION_FAILED", effect_outcome="unknown",
-                                      result_envelope={PLUGIN_UPDATE_TOOL: report})
+            details = {"exception_type": type(exc).__name__, "stage": "update"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return ToolHandlerOutcome(
+                PLUGIN_UPDATE_TOOL, False, f"插件更新结果尚未确认（{type(exc).__name__}）。",
+                error_code="TOOL_OPERATION_OUTCOME_UNKNOWN", effect_outcome="unknown",
+                next_action="请先查询原更新请求与插件目录状态，确认后再决定下一步。",
+                result_envelope={PLUGIN_UPDATE_TOOL: report, "error_details": details},
+            )
         report.update(outcome=result.outcome, commit_state=result.commit_state,
                       receipt=asdict(result.receipt) if result.receipt else None,
                       settings_restored=result.settings_restored, settings_reason=result.settings_reason,

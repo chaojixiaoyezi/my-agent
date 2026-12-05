@@ -25,6 +25,7 @@ from ..common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_context import current_subagent_run_id
 from ..runtime_db.recovery_guard import classify_sqlite_operational_error
+from ..runtime_errors import compact_error_message
 from ..settings.model_profiles import ModelProfileError
 from ..subagents.capability_scope import bind_creation_tool_authority
 from ..subagents.services.base import CreateRunParams, PreparedSubagentRun
@@ -593,7 +594,7 @@ def execute_create_subagents_service(
 
         # 名额预留与模型建议在物化前执行，只有物化会开始写入本批孩子的正式记录。
         if not materialization_started:
-            reason = redact_sensitive_text(str(exc))
+            reason = compact_error_message(exc)
             if index_preflight:
                 next_step = (
                     "先用 list_agents 核实运行账本；若仍报索引未就绪，请等待原提交或恢复完成后，"
@@ -601,24 +602,51 @@ def execute_create_subagents_service(
                 )
             else:
                 next_step = "请按上述原因检查预检所需的参数或运行状态，确认恢复后再提交同一派工请求。"
+            details_pre: dict[str, object] = {
+                "exception_type": type(exc).__name__,
+                "stage": "preflight",
+            }
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details_pre["errno"] = exc.errno
+            if reason:
+                details_pre["summary"] = reason
+            default_code = "TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) else "TOOL_RUNTIME_ERROR"
             return ToolHandlerOutcome(
                 "create_subagents", False,
                 f"子代理创建预检未通过：{type(exc).__name__}: {reason}。本次尚未创建子代理。" + next_step,
-                error_code=getattr(exc, "error_code", "") or "TOOL_EXECUTION_FAILED",
+                error_code=getattr(exc, "error_code", "") or default_code,
                 effect_outcome="not_started",
-                result_envelope={"error_type": type(exc).__name__, "reason": reason,
-                                 "failure_stage": "preflight", "partial_creation_possible": False},
+                next_action=next_step,
+                result_envelope={
+                    "error_type": type(exc).__name__,
+                    "reason": reason,
+                    "failure_stage": "preflight",
+                    "partial_creation_possible": False,
+                    "error_details": details_pre,
+                },
             )
 
+        summary = compact_error_message(exc)
+        details_unk: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "materialization"}
+        if isinstance(exc, OSError) and exc.errno is not None:
+            details_unk["errno"] = exc.errno
+        if summary:
+            details_unk["summary"] = summary
+        next_step = "可能已有部分创建；请先调用 list_agents 核对当前子代理状态后再决定后续动作，勿直接重复派工。"
         return ToolHandlerOutcome(
             "create_subagents",
             False,
-            f"子代理创建服务出错（{type(exc).__name__}），不是已经确认的参数错误。"
-            "可能已有部分创建；先用 list_agents 核对当前子代理，避免重复派工。",
-            error_code="TOOL_EXECUTION_FAILED",
+            f"子代理创建服务出错（{type(exc).__name__}{f': {summary}' if summary else ''}），不是已经确认的参数错误。"
+            + next_step,
+            error_code="TOOL_PERSISTENCE_FAILED" if isinstance(exc, (OSError, sqlite3.Error)) else "TOOL_OPERATION_OUTCOME_UNKNOWN",
             effect_outcome="unknown",
-            result_envelope={"error_type": type(exc).__name__, "partial_creation_possible": True,
-                             "error_category": "storage" if isinstance(exc, OSError) else "internal"},
+            next_action=next_step,
+            result_envelope={
+                "error_type": type(exc).__name__,
+                "partial_creation_possible": True,
+                "error_category": "storage" if isinstance(exc, OSError) else "internal",
+                "error_details": details_unk,
+            },
         )
     finally:
         release_owner_reservation(reservation, manager=getattr(agent, "subagents", None))

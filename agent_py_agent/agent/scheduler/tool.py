@@ -495,11 +495,32 @@ class ScheduleTool(BaseTool):
             return outcome
         except (OSError, SchedulerRepositoryError, ValueError) as exc:
             # 存储异常可能发生在落盘期间，工具无法证明副作用是否已发生。
-            return _error(str(exc), "SCHEDULER_UNAVAILABLE", effect_outcome="not_started" if metadata_only else "unknown", metadata_only=metadata_only)
-        except Exception:  # noqa: BLE001 - 元数据查询的未知失败也不能回显自由文本
+            from ..runtime_errors import compact_error_message
+
+            safe_msg = (
+                f"scheduler 只读查询失败（{type(exc).__name__}）"
+                if metadata_only
+                else compact_error_message(exc)
+            )
+            return _error(
+                safe_msg,
+                "SCHEDULER_UNAVAILABLE",
+                effect_outcome="not_started" if metadata_only else "unknown",
+                metadata_only=metadata_only,
+                exception_type=type(exc).__name__,
+                next_action="请稍后重试 scheduler 查询，或检查本地调度存储健康状态。",
+            )
+        except Exception as exc:  # noqa: BLE001 - 元数据查询的未知失败也不能回显自由文本
             if not metadata_only:
                 raise
-            return _error("", "SCHEDULER_UNAVAILABLE", metadata_only=True)
+            return _error(
+                f"scheduler 只读查询失败（{type(exc).__name__}）",
+                "SCHEDULER_UNAVAILABLE",
+                effect_outcome="not_started",
+                metadata_only=True,
+                exception_type=type(exc).__name__,
+                next_action="请稍后重试 scheduler 只读查询，或检查本地调度存储状态。",
+            )
 
     # LLM: 元数据查询原样早返回；写入沿原CAS，成功后退出policy锁再补本工具结构化job的姓名展示，不改变权限或效果字段。
     # 函数用途: 执行查询和监控控制，投递目录与policy别名沿同一owner校验，旧诊断查询仍排除正文和名字。
@@ -1141,13 +1162,33 @@ def _error(
     *,
     effect_outcome: str = "not_started",
     metadata_only: bool = False,
+    exception_type: str = "",
+    next_action: str = "",
 ) -> ToolHandlerOutcome:
+    if metadata_only:
+        safe_err = message or f"scheduler 只读查询未成功（{exception_type or code}）"
+        body: dict[str, object] = {
+            "ok": False,
+            "error": safe_err,
+            "error_code": code,
+            "effect_outcome": effect_outcome or "not_started",
+            "metadata_only": True,
+        }
+        if exception_type:
+            body["exception_type"] = exception_type
+        if next_action:
+            body["next_action"] = next_action
+    else:
+        body = {"ok": False, "error": message}
+        if next_action:
+            body["next_action"] = next_action
     return ToolHandlerOutcome(
         "schedule",
         False,
-        json.dumps({"ok": False, **({"error_code": code, "metadata_only": True} if metadata_only else {"error": message})}, ensure_ascii=False),
+        json.dumps(body, ensure_ascii=False),
         error_code=code,
         effect_outcome=effect_outcome,
+        next_action=next_action,
     )
 
 

@@ -246,17 +246,27 @@ class WebFetchTool(BaseTool):
 
         每个重定向跳也调本函数重新过网关,故内网/metadata 跳转会被拒。
         """
+        dns_error = ""
         try:
             host = (urlsplit(url).hostname or "").lower().strip("[]").rstrip(".")
             literal_ip = _canonical_ip(host)
             resolved = (literal_ip,) if literal_ip else tuple(str(ip) for ip in self.resolver(host))
-        except Exception:
+        except Exception as exc:
+            from ..runtime_errors import compact_error_message
+
+            dns_error = compact_error_message(exc)
             host, literal_ip, resolved = "", "", ()
         previous = resolved_by_host.get(host, ()) if resolved_by_host is not None and host else ()
         err = self.network_safety_error(
             "web_fetch", url, lambda _h: resolved, self._network_safety_settings(previous_resolved_ips=previous)
         )
         if err is not None:
+            if dns_error:
+                details = dict(err.result_envelope.get("error_details") or {})
+                details.setdefault("dns_error", dns_error)
+                err.result_envelope["error_details"] = details
+                if dns_error not in err.output:
+                    err = replace(err, output=f"{err.output} (dns_error: {dns_error})")
             return PinResult(None, err)
         if resolved_by_host is not None and host and not literal_ip and resolved:
             resolved_by_host.setdefault(host, resolved)

@@ -13,6 +13,7 @@ from ..common.opaque_id import OpaqueIdError, validate_path_segment
 from ..conversation.channels import project_user_reply
 from ..conversation.display_checkpoint import is_display_checkpoint
 from ..conversation.models import MessageLogEntry, is_audit_background_transcript_entry
+from ..runtime_errors import compact_error_message
 
 # 读取历史消息时默认返回的字符数。
 READ_DEFAULT_CHARS = 6_000
@@ -68,7 +69,12 @@ def _owned_thread(agent: object, thread_id: str) -> str:
                                     "使用检索结果 scope 里的 thread_id，或不传 thread_id 读当前会话。") from None
     thread, load_error = _conversation_store(agent).threads.load_report(thread_id)
     if load_error:
-        raise SessionHistoryRefusal("TOOL_EXECUTION_FAILED", "会话记录读取失败", "可原样重试一次。")
+        detail = _format_store_read_error(load_error)
+        raise SessionHistoryRefusal(
+            "TOOL_RUNTIME_ERROR",
+            f"会话记录读取失败：{detail}" if detail else "会话记录读取失败",
+            "请核对会话存储文件完整性后再重新查询，不要原样盲目重试。",
+        )
     if thread is None:
         raise SessionHistoryRefusal("TOOL_INVALID_ARGUMENTS", "本人会话库里没有这个会话",
                                     "使用检索结果 scope 里的 thread_id，或不传 thread_id 读当前会话。")
@@ -89,8 +95,19 @@ def require_current_thread(thread_id: str, source: str) -> str:
 def _message_entry(agent: object, thread_id: str, message_id: str) -> MessageLogEntry | None:
     store = _conversation_store(agent)
     entry, errors = store.messages.by_id_report(thread_id, message_id)
-    if errors or (entry is not None and entry.thread_id != thread_id):
-        raise SessionHistoryRefusal("TOOL_EXECUTION_FAILED", "会话记录读取失败", "可原样重试一次。")
+    if entry is not None and entry.thread_id != thread_id:
+        raise SessionHistoryRefusal(
+            "TOOL_RUNTIME_ERROR",
+            "消息记录所属会话与目标 thread_id 不一致。",
+            "请确认 message_id 与 thread_id 来自同一条检索结果。",
+        )
+    if errors:
+        detail = _format_store_read_error(errors)
+        raise SessionHistoryRefusal(
+            "TOOL_RUNTIME_ERROR",
+            f"会话消息读取失败：{detail}" if detail else "会话消息读取失败",
+            "请核对会话存储文件完整性或改用 session_search 重新定位消息。",
+        )
     return entry
 
 
@@ -113,6 +130,20 @@ def message_text(entry: MessageLogEntry) -> str:
 
 # LLM: 与模型可见历史同一口径：只收用户消息和助手最终答复，排除显示记录、后台审计投递和助手过程片段。
 # 函数用途: 判断一条记录是否属于可浏览的会话消息。
+# LLM: 归一化 threads.load_report / messages.by_id_report 返回的结构化读错误，脱敏并截断。
+# 函数用途: 生成可理解的只读错误原因摘要。
+def _format_store_read_error(error: object) -> str:
+    raw = error[0] if isinstance(error, (list, tuple)) and error else error
+    if isinstance(raw, BaseException):
+        return compact_error_message(raw)
+    if isinstance(raw, dict):
+        kind = str(raw.get("error_type") or raw.get("reason") or raw.get("code") or "").strip()
+        msg = str(raw.get("message") or raw.get("error") or "").strip()
+        text = f"{kind}: {msg}" if (kind and msg) else (msg or kind)
+        return compact_error_message(text)
+    return compact_error_message(raw)
+
+
 def visible_conversation_row(row: MessageLogEntry) -> bool:
     if row.role not in {"user", "assistant"} or is_display_checkpoint(row):
         return False

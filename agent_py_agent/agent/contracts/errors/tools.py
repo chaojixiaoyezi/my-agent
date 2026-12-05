@@ -626,4 +626,49 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.MANUAL_REVIEW,
         "用户配置写入失败或结果未核实；检查现行配置与原变更日志，确认后再修改。",
     ),
+    error_entry(
+        "DATASOURCE_WORKSPACE_NOT_AUTHORIZED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工作区未获宿主授权，本次数据源操作未执行；省略 workspace_root 以使用宿主绑定目录，或改用已授权工作区根路径。",
+    ),
+    error_entry(
+        "DATASOURCE_OPERATION_FAILED", "tool",
+        RecoveryAction.MANUAL_REVIEW,
+        "数据源操作发生异常；写类动作请先用 list/get 核对规格与 revision，读类动作请核对数据源代号、配置及权限后再调整参数。",
+    ),
+    error_entry(
+        "PTY_OWNER_SESSION_LIMIT_REACHED", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前 owner 的活跃终端会话数已达上限，本次未启动；请先用 terminal_session(action='list') 查看并关闭不再使用的会话，或改用 run_command。",
+    ),
+    error_entry(
+        "PTY_GLOBAL_SESSION_LIMIT_REACHED", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "宿主全局活跃终端会话数已达上限，本次未启动；请先关闭空闲终端会话后再试，或改用非交互式 run_command。",
+    ),
+    error_entry(
+        "PRECHECK_TOOL_FAILED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "只读预检工具执行未成功，本次后台任务未推进；请核对预检工具的 error_code、诊断信息及目标资源权限与状态。",
+    ),
+    error_entry(
+        "SCHEDULER_EXECUTION_TARGET_FAILED", "execution",
+        RecoveryAction.CHANGE_STRATEGY,
+        "定时任务的执行目标返回失败；请先读取原执行回执与 error_message 定位脚本或工作流错误，再决定后续动作。",
+    ),
+    error_entry(
+        "TUI_APPLICATION_ERROR", "runtime",
+        RecoveryAction.REPORT_BLOCKER,
+        "交互终端界面遇到运行异常退出；请保留错误摘要与日志上下文，先重试启动或改用 --plain 模式排查。",
+    ),
+    error_entry(
+        "TUI_NONZERO_EXIT", "execution",
+        RecoveryAction.REPORT_BLOCKER,
+        "交互终端以非零状态码退出；请核对退出原因、Gateway 连接状态与本地日志，再重新启动界面。",
+    ),
+    error_entry(
+        "TURN_INPUT_PROBE_FAILED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "轮次等待输入探测失败；请核对当前线程状态、未消费队列与原请求上下文，不要将其误判为工具参数错误。",
+    ),
 )

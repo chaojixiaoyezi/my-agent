@@ -77,6 +77,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 from .write_boundary import (
     BUILTIN_FILE_WRITE_POLICIES,
@@ -249,7 +250,14 @@ class WriteFileTool(FileSystemTool):
         except StaleFileVersionError as exc:
             return ToolHandlerOutcome("write_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
         except OSError as exc:
-            return ToolHandlerOutcome("write_file", False, f"读取原文件失败: {exc}", error_code="TOOL_EXECUTION_FAILED", effect_outcome="not_started")
+            return os_error_outcome(
+                "write_file",
+                exc,
+                action_label="读取原文件",
+                effect_outcome="not_started",
+                stage="pre_read",
+                is_mutating=False,
+            )
         except FileSourceUnavailableError as exc:
             return ToolHandlerOutcome("write_file", False, f"文件来源不可用: {exc}", error_code="TOOL_UNAVAILABLE", effect_outcome="not_started")
         except WriteScopeError as exc:
@@ -311,10 +319,14 @@ class WriteFileTool(FileSystemTool):
             # 有新目录留下时证明不成立，原样上抛，保持原有的副作用未知结局。
             if any(os.path.lexists(path) for path in missing_dirs):
                 raise
-            return ToolHandlerOutcome(
-                "write_file", False, f"写入前创建父目录失败，目标文件与目录均未改变: {exc}",
-                error_code="TOOL_EXECUTION_FAILED", effect_outcome="not_started",
-                recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+            return os_error_outcome(
+                "write_file",
+                exc,
+                action_label="写入前创建父目录",
+                effect_outcome="not_started",
+                stage="prepare_parent_dir",
+                is_mutating=False,
+                output_text=f"写入前创建父目录失败，目标文件与目录均未改变: {exc}",
             )
         diagnostics = FileSyntaxDiagnostics() if self.enable_file_syntax_diagnostics else None
         write_error = _atomic_write_or_error(self, target, request, diagnostics, missing_dirs=missing_dirs)
@@ -398,14 +410,15 @@ def _atomic_write_or_error(
             recommended_action=RecoveryAction.REWRITE_ARTIFACT_BYTES.value,
         )
     except OSError as exc:
-        return ToolHandlerOutcome(
+        pre_write = write_not_started(exc) and not any(os.path.lexists(path) for path in missing_dirs)
+        return os_error_outcome(
             "write_file",
-            False,
-            f"写入失败: {exc}",
-            error_code="TOOL_EXECUTION_FAILED",
+            exc,
+            action_label="写入文件",
             # 本次调用写前不存在的父目录若已被建出（准备阶段成功），整次调用不再是“未开始”，保持原未知结局。
-            effect_outcome=("not_started" if write_not_started(exc)
-                            and not any(os.path.lexists(path) for path in missing_dirs) else ""),
+            effect_outcome="not_started" if pre_write else "",
+            stage="write",
+            is_mutating=not pre_write,
         )
     update_syntax_diagnostics(diagnostics, observation)
     return None

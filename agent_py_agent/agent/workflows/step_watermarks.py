@@ -304,6 +304,8 @@ def commit_verified_watermark(
         run.revision = store.save_step_result(run_id, step).revision
 
     conflict = False
+    err_type = ''
+    summary = ''
     try:
         if observation_error is not None:
             raise observation_error
@@ -319,9 +321,14 @@ def commit_verified_watermark(
     except (OSError, RuntimeError, ValueError, TypeError) as error:
         if store is None:
             raise
+        from ..runtime_errors import compact_error_message
+
+        err_type = type(error).__name__
+        summary = compact_error_message(error)
         _LOG.warning('workflow watermark publication needs repair', extra={
             'error_code': 'WORKFLOW_EXECUTION_FAILED', 'workflow_run_id': run_id,
-            'step_id': step.step_id, 'error_type': type(error).__name__, 'phase': 'watermark_publication',
+            'step_id': step.step_id, 'error_type': err_type, 'error': summary,
+            'phase': 'watermark_publication',
         })
         state = 'repair'
         conflict = isinstance(error, _WatermarkConflict)
@@ -330,6 +337,9 @@ def commit_verified_watermark(
         state = 'published'
     if store is not None:
         changes = {'state': state, 'value': step.watermark}
+        if state == 'repair':
+            changes['error_type'] = err_type
+            changes['error'] = summary
         if conflict:
             changes['error_code'] = 'WORKFLOW_RUN_REVISION_CONFLICT'
         try:

@@ -15,7 +15,7 @@ class PrecheckToolFailure(RuntimeError):
     # LLM: 参数必须来自共享执行器的回执，不能传入用户提示词；异常仅作为宿主结构化失败载体。
     # 函数用途: 保存原错误码和真实工具调用编号，不复制工具正文。
     def __init__(self, error_code: str, call_id: str, result=None):
-        super().__init__("只读预检工具执行失败")
+        super().__init__(f"只读预检工具执行失败（{error_code or 'PRECHECK_TOOL_FAILED'}, call_id={call_id}）")
         self.tool_error_code = error_code
         self.call_id = call_id
         from ..conversation.required_user_action import required_action_from_result
@@ -72,8 +72,17 @@ def observe(agent, claim, spec: dict, *, run_kwargs: dict) -> dict:
     except InterruptedError:
         raise
     except Exception as exc:  # noqa: BLE001 - 预检失败沿原 run 留结构化原因，不等于无变化
-        result = {"status": "failed", "error_code": "SCHEDULER_PRECHECK_FAILED", "call_id": f"host-tool-{claim.run_id}",
-                  "error_type": type(exc).__name__, "observed_at": time.time()}
+        from ..runtime_errors import compact_error_message
+
+        result = {
+            "status": "failed",
+            "error_code": "SCHEDULER_PRECHECK_FAILED",
+            "call_id": f"host-tool-{claim.run_id}",
+            "error_type": type(exc).__name__,
+            "error": compact_error_message(exc),
+            "next_action": "请先检查预检工具的 error_code 与诊断信息，确认目标资源权限和格式后再恢复。",
+            "observed_at": time.time(),
+        }
         if isinstance(exc, PrecheckToolFailure):
             result.update(tool_error_code=exc.tool_error_code, call_id=exc.call_id)
             if exc.required_user_action is not None:

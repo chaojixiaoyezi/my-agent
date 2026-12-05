@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..memory_store.security import scan_memory_content
+from ..runtime_errors import compact_error_message
 from ..tooling.models import (
     ApprovalPolicy,
     BaseTool,
@@ -24,6 +25,7 @@ from ..tooling.models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
@@ -496,8 +498,27 @@ def _persona_read_result(
             }
         else:
             return None
-    except (OSError, PersonaRepositoryError) as exc:
-        return _err(f"读取人格状态失败: {exc}", "TOOL_EXECUTION_FAILED")
+    except OSError as exc:
+        return os_error_outcome(
+            "update_persona",
+            exc,
+            action_label="读取人格状态",
+            effect_outcome="not_started",
+            is_mutating=False,
+            stage="execution",
+        )
+    except PersonaRepositoryError as exc:
+        detail = compact_error_message(exc)
+        details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "execution"}
+        if detail:
+            details["summary"] = detail
+        return _err(
+            f"读取人格状态失败: {detail or type(exc).__name__}",
+            "TOOL_RUNTIME_ERROR",
+            effect_outcome="not_started",
+            error_details=details,
+            next_action="请检查人格文件格式与路径状态后重新读取，勿原样重复失败调用。",
+        )
     return ToolHandlerOutcome("update_persona", True, json.dumps(payload, ensure_ascii=False))
 
 
@@ -574,7 +595,19 @@ def _execute_persona_mutation(
             hint="配额策略恢复前拒绝写入。",
         )
     except (OSError, PersonaRepositoryError, ValueError) as exc:
-        return _err(f"写入失败: {exc}", "TOOL_EXECUTION_FAILED")
+        detail = compact_error_message(exc)
+        details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "persistence" if isinstance(exc, OSError) else "execution"}
+        if isinstance(exc, OSError) and exc.errno is not None:
+            details["errno"] = exc.errno
+        if detail:
+            details["summary"] = detail
+        code = "TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) else "TOOL_RUNTIME_ERROR"
+        return _err(
+            f"写入失败（{type(exc).__name__}）: {detail}" if detail else f"写入失败: {type(exc).__name__}",
+            code,
+            error_details=details,
+            next_action="写入可能已部分落盘，请先调用 list/status 核对当前人格文件版本后再决定后续操作。",
+        )
     payload["hint"] = _persona_write_hint(payload)
     return ToolHandlerOutcome("update_persona", True, json.dumps(payload, ensure_ascii=False))
 
@@ -624,6 +657,7 @@ def _err(
     copy_command: str = "",
     copy_commands: tuple[str, ...] | list[str] = (),
     next_action: str = "",
+    error_details: dict[str, object] | None = None,
 ) -> ToolHandlerOutcome:
     body: dict[str, object] = {"error": msg}
     if hint:
@@ -640,6 +674,7 @@ def _err(
         effect_outcome=effect_outcome,
         failure_stage="validation" if effect_outcome == "not_started" else "",
         next_action=next_action,
+        result_envelope={"error_details": dict(error_details)} if error_details else {},
     )
 
 

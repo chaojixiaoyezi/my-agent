@@ -926,7 +926,7 @@ def test_r6_wake_failure_after_append_is_repaired_once_by_replay(case, monkeypat
     route_wakes = [w for w in _thread_wakes(case) if (w.metadata or {}).get("origin_kind") == ROUTE_ORIGIN_KIND]
     other_op, other_payload = _guide(case.agent, case.child_id, "另一条", operation="op-other")
 
-    assert first.ok is False and first.error_code == "TOOL_EXECUTION_FAILED" and first.effect_outcome == "unknown"
+    assert first.ok is False and first.error_code == "TOOL_PERSISTENCE_FAILED" and first.effect_outcome == "unknown"
     assert pending_before == []
     assert len(results) == 2
     for result, payload in results:

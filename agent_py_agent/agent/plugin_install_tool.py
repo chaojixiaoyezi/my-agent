@@ -83,9 +83,19 @@ class PluginInstallTool(BaseTool):
             return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, f"插件包格式无效：{exc}", error_code="TOOL_INVALID_ARGUMENTS",
                                       effect_outcome="not_started",
                                       result_envelope={PLUGIN_INSTALL_TOOL: {"reason": f"package_{exc.reason}"}})
-        except (OSError, ValueError, RuntimeError):
-            return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, "插件包来源不可读或格式无效。",
-                                      error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
+        except (OSError, ValueError, RuntimeError) as exc:
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "read_package"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return ToolHandlerOutcome(
+                PLUGIN_INSTALL_TOOL,
+                False,
+                f"插件包来源不可读或格式无效（{type(exc).__name__}）。",
+                error_code="TOOL_INVALID_ARGUMENTS",
+                effect_outcome="not_started",
+                next_action="请检查插件包来源路径、读取权限及归档格式后重新发起安装。",
+                result_envelope={"error_details": details},
+            )
         scope = str(params.get("scope") or "private")
         if scope not in {"private", "public"}:
             return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, "范围必须是 private 或 public。",
@@ -102,15 +112,38 @@ class PluginInstallTool(BaseTool):
                 installation_scope=scope,
             ))
         except PluginInstallationError as exc:
+            effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+            if effect == "not_started":
+                message = f"插件安装未提交（{exc.reason}），当前已安装状态未变化。"
+                code = "TOOL_INVALID_ARGUMENTS" if exc.reason in {"plugin_missing", "plugin_conflict"} else "TOOL_RUNTIME_ERROR"
+                next_action = "请核对目录版本、插件包内容与安装条件后重新发起安装。"
+            elif effect == "unknown":
+                message = f"插件安装结果尚未确认（{exc.reason}），请先查询该请求状态。"
+                code = "TOOL_OPERATION_OUTCOME_UNKNOWN"
+                next_action = "请先查询原安装请求和当前插件目录，确认状态后再决定后续操作。"
+            else:
+                message = f"插件安装失败（{exc.reason}），请查看该请求状态。"
+                code = "TOOL_RUNTIME_ERROR"
+                next_action = "请检查失败原因后由管理员重新处理。"
             return ToolHandlerOutcome(
-                PLUGIN_INSTALL_TOOL, False, "插件安装未得到成功结果，请查看该请求状态。",
-                error_code="TOOL_EXECUTION_FAILED", effect_outcome="unknown" if exc.commit_state == "unknown" else "failed",
-                result_envelope={"plugin_install": {"reason": exc.reason, "commit_state": exc.commit_state,
-                                                    "receipt": asdict(exc.receipt) if exc.receipt else None}},
+                PLUGIN_INSTALL_TOOL, False, message,
+                error_code=code, effect_outcome=effect, next_action=next_action,
+                result_envelope={
+                    "plugin_install": {"reason": exc.reason, "commit_state": exc.commit_state,
+                                       "receipt": asdict(exc.receipt) if exc.receipt else None},
+                    "error_details": {"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "install"},
+                },
             )
-        except Exception:  # noqa: BLE001 进入安装存储后意外异常保留未知，不自动执行第二次
-            return ToolHandlerOutcome(PLUGIN_INSTALL_TOOL, False, "插件安装结果尚未确认。",
-                                      error_code="TOOL_EXECUTION_FAILED", effect_outcome="unknown")
+        except Exception as exc:  # noqa: BLE001 进入安装存储后意外异常保留未知，不自动执行第二次
+            details = {"exception_type": type(exc).__name__, "stage": "install"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return ToolHandlerOutcome(
+                PLUGIN_INSTALL_TOOL, False, f"插件安装结果尚未确认（{type(exc).__name__}）。",
+                error_code="TOOL_OPERATION_OUTCOME_UNKNOWN", effect_outcome="unknown",
+                next_action="请先查询原安装请求状态与插件目录，勿直接重放安装请求。",
+                result_envelope={"error_details": details},
+            )
         return ToolHandlerOutcome(
             PLUGIN_INSTALL_TOOL, True, "插件包已保存，当前停用。",
             result_envelope={"plugin_install": {

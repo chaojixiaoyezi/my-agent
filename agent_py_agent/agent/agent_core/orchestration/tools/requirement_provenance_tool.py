@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ....runtime_context import current_subagent_run_id
+from ....runtime_errors import compact_error_message, runtime_error_report
 from ....tooling.models import (
     ApprovalPolicy,
     BaseTool,
@@ -231,11 +232,19 @@ def _provenance_failure(
         payload["scope_warnings"] = list(scope_warnings)
     if recovery_code:
         details["recovery_code"] = recovery_code
+    err_details = {
+        k: details[k]
+        for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+        if k in details
+    }
+    envelope: dict[str, object] = {"details": details}
+    if err_details:
+        envelope["error_details"] = err_details
     return ToolHandlerOutcome(
         "manage_requirement_provenance",
         False,
         json.dumps(payload, ensure_ascii=False, indent=2),
-        result_envelope={"details": details},
+        result_envelope=envelope,
         error_code=error_code,
         effect_outcome=effect_outcome,
         recommended_action=recovery_code,
@@ -515,12 +524,24 @@ class RequirementProvenanceTool(BaseTool):
                 scope_warnings=scope_warnings,
             )
         except Exception as exc:  # noqa: BLE001 - 兜底异常处理
+            is_read = action == "query_provenance"
+            summary = compact_error_message(exc)
+            report = runtime_error_report(exc, context=f"manage_requirement_provenance.{action or 'unknown'}")
+            field_details: dict[str, object] = {
+                **report,
+                "action": action,
+                "stage": action or "execute",
+            }
+            if summary:
+                field_details["summary"] = summary
             return _provenance_failure(
-                "INTERNAL_ERROR",
-                f"需求溯源执行异常: {exc}",
-                error_code="TOOL_RUNTIME_ERROR",
-                effect_outcome="failed",
+                "PROVENANCE_RUNTIME_ERROR",
+                f"需求溯源执行异常（{type(exc).__name__}）: {summary or type(exc).__name__}",
+                error_code="TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) and not is_read else "TOOL_RUNTIME_ERROR",
+                effect_outcome="not_started" if is_read else "unknown",
                 scope_warnings=scope_warnings,
+                recovery_code="query_provenance" if not is_read else "",
+                field_details=field_details,
             )
 
     # LLM: 从当前 agent 与参数中解析权威验证上下文。

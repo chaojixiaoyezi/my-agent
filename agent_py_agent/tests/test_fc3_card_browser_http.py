@@ -1079,7 +1079,7 @@ def test_inspect_to_apply_navigation_wrong_origin_cross_form_and_revocation_tear
             {"selector": "#password", "credential_ref": ref, "field": "secret"},
             race_ctx,
         )
-        assert not race_fill.ok and race_fill.error_code == "TOOL_EXECUTION_FAILED"
+        assert not race_fill.ok and race_fill.error_code == "TOOL_RUNTIME_ERROR"
         assert race_fill.reported_error_code == "DOCUMENT_CHANGED"
         assert race_fill.effect_outcome == "not_started"
         verify_untouched = read_tool.execute_scoped({"selector": "#password"}, ctx)

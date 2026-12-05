@@ -48,6 +48,7 @@ from .models import (
     ToolRuntime,
     ToolRuntimeSnapshot,
     apply_tool_execution_facts,
+    classify_tool_os_error,
     tool_effect_for_runtime_policy,
 )
 from .registry_workspace import (
@@ -142,10 +143,31 @@ class BoundaryPathCopyRequest:
 
 
 # 函数用途: 组一条结构化工具错误(批3 长期助手 范式):error 说出了什么错,
-#   hint 给可操作下一步,JSON 形态便于模型解析,不再裸文本。
-def structured_tool_error(tool_name: str, error: str, hint: str, *, error_code: str) -> ToolHandlerOutcome:
+#   hint 给可操作下一步,同时写入一等 next_action/effect_outcome 便于渲染与恢复。
+def structured_tool_error(
+    tool_name: str,
+    error: str,
+    hint: str,
+    *,
+    error_code: str,
+    next_action: str = "",
+    effect_outcome: str = "",
+    reported_error_code: str = "",
+    error_details: dict[str, Any] | None = None,
+) -> ToolHandlerOutcome:
     payload = json.dumps({"error": error, "hint": hint}, ensure_ascii=False)
-    return ToolHandlerOutcome(tool_name, False, payload, error_code=error_code)
+    resolved_next = str(next_action or hint or "").strip()
+    envelope = {"error_details": dict(error_details)} if error_details else {}
+    return ToolHandlerOutcome(
+        tool_name,
+        False,
+        payload,
+        error_code=error_code,
+        reported_error_code=reported_error_code,
+        effect_outcome=effect_outcome,
+        result_envelope=envelope,
+        next_action=resolved_next,
+    )
 
 
 # 函数用途: 写边界校验(越界返回拒绝结果,合规返回 None)。
@@ -1142,6 +1164,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
         safe_summary = redact_sensitive_text(
             _truncate(str(exc) or type(exc).__name__, _MAX_EXCEPTION_MESSAGE_CHARS)
         )
+        is_mutating = _request_is_mutating(request)
         details: dict[str, Any] = {
             "exception_type": type(exc).__name__,
             "summary": safe_summary,
@@ -1149,18 +1172,33 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
         }
         if isinstance(exc, OSError) and exc.errno is not None:
             details["errno"] = exc.errno
+        if isinstance(exc, (OSError, UnicodeError)):
+            _, reported_cause, _, _ = classify_tool_os_error(
+                exc,
+                is_mutating=is_mutating,
+                effect_outcome="not_started" if not handler_started else "unknown",
+            )
+            details["reported_cause"] = reported_cause
+        hint = _tool_exception_next_action(
+            exc, handler_started=handler_started, is_mutating=is_mutating
+        )
         result = ToolHandlerOutcome(
             request.tool_name,
             False,
             json.dumps(
                 {
-                    "error": redact_sensitive_text(_format_tool_exception(exc)),
-                    "hint": "核对具体异常类型与执行阶段；副作用未证伪前禁止原样盲目重放。",
+                    "error": redact_sensitive_text(
+                        _format_tool_exception(
+                            exc, handler_started=handler_started, is_mutating=is_mutating
+                        )
+                    ),
+                    "hint": hint,
                 },
                 ensure_ascii=False,
             ),
             result_envelope={"error_details": details},
             error_code="TOOL_RUNTIME_ERROR",
+            next_action=hint,
             # 宿主接口错误自带结构化执行结局；明确未开始的拒绝不能被记成未知而停住整轮。
             effect_outcome="not_started" if not handler_started or _host_error_not_started(exc) else "",
         )
@@ -1395,13 +1433,61 @@ def _copy_boundary_path(request: BoundaryPathCopyRequest) -> None:
         request.params[request.target_key] = text
 
 
-def _format_tool_exception(exc: Exception) -> str:
-    if isinstance(exc, ValueError):
-        message = _truncate(str(exc), _MAX_EXCEPTION_MESSAGE_CHARS)
-        return f"工具执行失败: {message or exc.__class__.__name__}"
+def _request_is_mutating(request: AuthorizedToolDispatchRequest) -> bool:
+    policy = getattr(request.tool, "runtime_policy", None)
+    if policy is not None and hasattr(policy, "effect_resolver"):
+        try:
+            return tool_effect_for_runtime_policy(policy, request.tool_params) != "read_only"
+        except Exception:
+            return True
+    return True
+
+
+def _tool_exception_next_action(
+    exc: Exception,
+    *,
+    handler_started: bool = False,
+    is_mutating: bool = False,
+) -> str:
+    if handler_started and is_mutating:
+        return "变更阶段已启动且发生异常，副作用尚未证伪；请先通过只读查询核实当前目标状态后再调整方案，切勿直接原样重放。"
     if isinstance(exc, (OSError, UnicodeError)):
-        return f"工具执行失败: {exc.__class__.__name__}；请检查路径、权限或文件编码。"
-    return f"工具执行失败: {exc.__class__.__name__}；请检查参数后重试。"
+        _, _, _, default_next = classify_tool_os_error(
+            exc,
+            is_mutating=is_mutating,
+            effect_outcome="not_started" if not handler_started else "",
+        )
+        return default_next
+    return "核对具体异常类型与执行阶段；确认参数与目标状态后再继续。"
+
+
+def _format_tool_exception(
+    exc: Exception,
+    *,
+    handler_started: bool = False,
+    is_mutating: bool = False,
+) -> str:
+    summary = redact_sensitive_text(_truncate(str(exc or "").strip() or exc.__class__.__name__, _MAX_EXCEPTION_MESSAGE_CHARS))
+    errno_part = f", errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+    if isinstance(exc, (OSError, UnicodeError)):
+        _, reported_cause, category_label, _ = classify_tool_os_error(
+            exc,
+            is_mutating=is_mutating,
+            effect_outcome="not_started" if not handler_started else "unknown",
+        )
+        if handler_started and is_mutating:
+            return (
+                f"工具执行失败（{category_label}, {reported_cause}, {exc.__class__.__name__}{errno_part}）: "
+                f"{summary}；变更阶段已启动，请先只读核实目标状态，切勿原样重放。"
+            )
+        return (
+            f"工具执行失败（{category_label}, {reported_cause}, {exc.__class__.__name__}{errno_part}）: {summary}"
+        )
+    if isinstance(exc, ValueError):
+        return f"工具参数或数据格式异常 ({exc.__class__.__name__}): {summary}"
+    if handler_started and is_mutating:
+        return f"工具执行失败 ({exc.__class__.__name__}): {summary}；变更阶段已启动，请先核实状态，切勿直接原样重放。"
+    return f"工具执行失败 ({exc.__class__.__name__}): {summary}；请核对参数与目标状态后再继续。"
 
 
 def _truncate(text: str, max_chars: int) -> str:

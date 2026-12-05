@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ...runtime_errors import runtime_error_report
+from ...runtime_errors import compact_error_message, runtime_error_report
 from ...subagents.models import TaskStatus, task_status_in
 from ...tooling.models import (
     BaseTool,
@@ -153,10 +153,14 @@ def _authorized_guidance_target(
             effect_outcome="not_started",
         )
     except OSError as exc:
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="send_guidance.target")
+        if detail:
+            report["summary"] = detail
         return _guidance_error(
-            "读取目标子代理失败；消息没有投递。",
-            error_code="TOOL_EXECUTION_FAILED",
-            details=runtime_error_report(exc, context="send_guidance.target"),
+            f"读取目标子代理失败（{type(exc).__name__}{f': {detail}' if detail else ''}）；消息没有投递。",
+            error_code="TOOL_RUNTIME_ERROR",
+            details=report,
             effect_outcome="not_started",
         )
 
@@ -185,10 +189,14 @@ def _denied_or_routed(
             operation_key=str(params.get("__operation_id") or ""),
         )
     except Exception as exc:  # noqa: BLE001 - 转交写入结果未知必须如实上报
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="send_guidance.route")
+        if detail:
+            report["summary"] = detail
         return _guidance_error(
-            "无权直接给目标子代理发送消息；转交给有权父级时写入失败，结果未知。",
-            error_code="TOOL_EXECUTION_FAILED",
-            details={**details, **runtime_error_report(exc, context="send_guidance.route")},
+            f"无权直接给目标子代理发送消息；转交给有权父级期间发生异常（{type(exc).__name__}{f': {detail}' if detail else ''}），可能已写入父级队列，请先核对再决定后续操作。",
+            error_code="TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) else "TOOL_OPERATION_OUTCOME_UNKNOWN",
+            details={**details, **report},
             effect_outcome="unknown",
         )
     if not route or route.get("routed") is not True:
@@ -297,10 +305,15 @@ def _queue_guidance(
             }
         )
     except OSError as exc:
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="send_guidance.append")
+        if detail:
+            report["summary"] = detail
         return _guidance_error(
-            "写入子代理消息箱失败；消息没有投递。",
-            error_code="TOOL_EXECUTION_FAILED",
-            details=runtime_error_report(exc, context="send_guidance.append"),
+            f"写入子代理消息箱期间发生异常（{type(exc).__name__}{f': {detail}' if detail else ''}）；"
+            "消息可能已入队但未确认，请先核对后再决定是否继续处理。",
+            error_code="TOOL_PERSISTENCE_FAILED",
+            details=report,
             effect_outcome="unknown",
         )
     payload = {
@@ -404,15 +417,28 @@ def _guidance_error(
 ) -> ToolHandlerOutcome:
     payload: dict[str, object] = {
         "ok": False,
-        "error": "guidance_not_delivered",
+        "error": (
+            "guidance_outcome_unknown"
+            if effect_outcome == "unknown"
+            else "guidance_not_delivered"
+        ),
         "message": message,
     }
+    envelope: dict[str, object] = {}
     if details:
         payload["details"] = details
+        err_details = {
+            k: details[k]
+            for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+            if k in details
+        }
+        if err_details:
+            envelope["error_details"] = err_details
     return ToolHandlerOutcome(
         _TOOL_NAME,
         False,
         json.dumps(payload, ensure_ascii=False, indent=2),
         error_code=error_code,
         effect_outcome=effect_outcome,
+        result_envelope=envelope,
     )

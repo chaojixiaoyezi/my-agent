@@ -55,17 +55,27 @@ class PluginConfigureTool(BaseTool):
         try:
             content = read_plugin_source(params["source"], self.workspace, self.policy, max_bytes=PLUGIN_SETTINGS_BYTES)
             settings = canonical_plugin_settings(load_strict_json(content), existing.manifest.settings_schema)
-        except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
-            return self._failure("invalid_settings_source", "TOOL_INVALID_ARGUMENTS", "not_started")
+        except (OSError, ValueError, RuntimeError, TypeError, RecursionError) as exc:
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "reported_cause": "invalid_settings_source", "stage": "read_settings"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure("invalid_settings_source", "TOOL_INVALID_ARGUMENTS", "not_started", error_details=details)
         try:
             result = self.store.configure(PluginConfigureRequest(
                 existing.manifest.plugin_id, existing.package_sha256, self.operation_id, existing.revision, settings,
             ))
         except PluginInstallationError as exc:
-            return self._failure(exc.reason, "TOOL_EXECUTION_FAILED",
-                                 "unknown" if exc.commit_state == "unknown" else "failed", exc.commit_state)
-        except Exception:  # noqa: BLE001 存储写入后意外异常不能推断未提交或重试
-            return self._failure("configuration_unconfirmed", "TOOL_EXECUTION_FAILED", "unknown", "unknown")
+            effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+            code = "TOOL_OPERATION_OUTCOME_UNKNOWN" if effect == "unknown" else "TOOL_RUNTIME_ERROR"
+            return self._failure(
+                exc.reason, code, effect, exc.commit_state,
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "configure"},
+            )
+        except Exception as exc:  # noqa: BLE001 存储写入后意外异常不能推断未提交或重试
+            details = {"exception_type": type(exc).__name__, "reported_cause": "configuration_unconfirmed", "stage": "configure"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure("configuration_unconfirmed", "TOOL_OPERATION_OUTCOME_UNKNOWN", "unknown", "unknown", error_details=details)
         return ToolHandlerOutcome(PLUGIN_CONFIGURE_TOOL, True, "配置已保存，插件仍保持停用。",
                                   result_envelope={"plugin_configure": {
                                       "plugin_id": result.installation.manifest.plugin_id, "enabled": False,
@@ -75,10 +85,33 @@ class PluginConfigureTool(BaseTool):
 
     # LLM: 配置值、来源路径及值摘要不能进入原工具结果；真实提交分类由 Store 给出，不由异常正文推断。
     # 函数用途: 生成可查询且不泄露私有配置的失败回执。
-    def _failure(self, reason: str, error_code: str, effect: str,
-                 commit_state: str = "not_committed") -> ToolHandlerOutcome:
-        return ToolHandlerOutcome(PLUGIN_CONFIGURE_TOOL, False, "插件配置未得到成功结果，请查询原请求。",
-                                  error_code=error_code, effect_outcome=effect,
-                                  result_envelope={"plugin_configure": {
-                                      "reason": reason, "commit_state": commit_state,
-                                  }})
+    def _failure(
+        self,
+        reason: str,
+        error_code: str,
+        effect: str,
+        commit_state: str = "not_committed",
+        *,
+        error_details: dict[str, object] | None = None,
+    ) -> ToolHandlerOutcome:
+        if effect == "not_started":
+            message = f"插件配置前置校验未通过（{reason}），原配置未变更。"
+            next_action = "请核对插件目录版本、配置文件格式与权限后重新发起。"
+        elif effect == "unknown":
+            message = f"插件配置提交结果尚未确认（{reason}），请先查询原请求状态。"
+            next_action = "请先查询原配置请求状态，勿盲目重放。"
+        else:
+            message = f"插件配置未能写入（{reason}），请查询原请求。"
+            next_action = "请核对插件状态及写入阶段原因后重新配置。"
+        envelope: dict[str, object] = {"plugin_configure": {"reason": reason, "commit_state": commit_state}}
+        if error_details:
+            envelope["error_details"] = dict(error_details)
+        return ToolHandlerOutcome(
+            PLUGIN_CONFIGURE_TOOL,
+            False,
+            message,
+            error_code=error_code,
+            effect_outcome=effect,
+            next_action=next_action,
+            result_envelope=envelope,
+        )

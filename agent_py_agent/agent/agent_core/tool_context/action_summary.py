@@ -16,6 +16,12 @@ _TOP_LEVEL_KEYS = (
     "manifest_path",
     "code",
     "message",
+    "error",
+    "reason",
+    "hint",
+    "next_action",
+    "effect_outcome",
+    "failure_stage",
     "error_code",
     "recommended_action",
     "retryable",
@@ -54,6 +60,10 @@ def _has_error_fact(result: object, payload: dict[str, Any]) -> bool:
     return bool(
         not getattr(result, "ok", True)
         or payload.get("error_code")
+        or payload.get("error")
+        or payload.get("reason")
+        or payload.get("hint")
+        or payload.get("next_action")
         or payload.get("recommended_action")
         or payload.get("artifact_integrity")
     )
@@ -65,12 +75,20 @@ def _top_level_lines(payload: dict[str, Any], result: object) -> list[str]:
         value = payload.get(key)
         if value not in (None, "", [], {}):
             lines.append(f"- {key}: {_json_inline(value)}")
-    error_code = str(getattr(result, "error_code", "") or "")
-    if error_code and not payload.get("error_code"):
-        lines.append(f"- error_code: {error_code}")
-    recommended = str(getattr(result, "recommended_action", "") or "")
-    if recommended and not payload.get("recommended_action"):
-        lines.append(f"- recommended_action: {recommended}")
+    meta = getattr(result, "metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    for attr_key, fallback_val in (
+        ("error_code", str(getattr(result, "error_code", "") or "")),
+        ("recommended_action", str(getattr(result, "recommended_action", "") or "")),
+        ("effect_outcome", str(getattr(result, "effect_outcome", "") or "")),
+        ("failure_stage", str(getattr(result, "failure_stage", "") or "")),
+        ("next_action", str(getattr(result, "next_action", "") or meta.get("next_action") or "")),
+    ):
+        if fallback_val and not payload.get(attr_key):
+            lines.append(f"- {attr_key}: {_json_inline(fallback_val)}")
+    error_details = meta.get("error_details")
+    if isinstance(error_details, dict) and error_details:
+        lines.append(f"- error_details: {_json_inline(error_details)}")
     return lines
 
 

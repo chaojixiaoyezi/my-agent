@@ -13,7 +13,7 @@ from ....conversation.session_tasks import (
     SESSION_TASK_TERMINAL_STATUSES,
     SessionTaskUpdate,
 )
-from ....runtime_errors import runtime_error_report
+from ....runtime_errors import compact_error_message, runtime_error_report
 from ....tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -160,7 +160,7 @@ def _terminal_task_outcome(task: object) -> ToolHandlerOutcome:
     return ToolHandlerOutcome(_CANCEL_NAME, True, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-# LLM: 取消的实际动作 + 结果描述；异常按"状态未改变"的结构化失败返回，不谎称已停止。
+# LLM: 取消的实际动作 + 结果描述；异常保留真实 type/摘要并如实说明状态未知，不谎称状态未改变。
 # 函数用途: 执行取消并生成模型可读的回执载荷。
 def _cancel_and_describe(agent: object, task: object) -> dict[str, object] | ToolHandlerOutcome:
     store = _session_task_store(agent)
@@ -170,12 +170,19 @@ def _cancel_and_describe(agent: object, task: object) -> dict[str, object] | Too
     try:
         outcome = _apply_cancel(agent, store, task, bound_turn_id)
     except Exception as exc:  # noqa: BLE001
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="cancel_session_task.advance")
+        if detail:
+            report["summary"] = detail
         return _failure(
             _TaskFailure(
-                error_code="TOOL_EXECUTION_FAILED",
-                message="取消会话任务失败；状态未改变。",
+                error_code="TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) else "TOOL_OPERATION_OUTCOME_UNKNOWN",
+                message=(
+                    f"取消会话任务期间发生异常（{type(exc).__name__}{f': {detail}' if detail else ''}），"
+                    "任务状态可能已部分变更，请先调用 get_session_task 核对。"
+                ),
                 tool=_CANCEL_NAME,
-                details=runtime_error_report(exc, context="cancel_session_task.advance"),
+                details=report,
                 effect_outcome="unknown",
             )
         )
@@ -258,8 +265,10 @@ def _stop_target_turn(agent: object, task: object) -> object:
             target_thread=target_thread,
             turn_id=str(getattr(task, "conversation_request_id", "") or ""),
         )
-    except Exception:  # noqa: BLE001 - 异常不等于目标已停止
-        return SessionTaskStopOutcome(False, "停止控制执行失败；目标是否已停止未确认。")
+    except Exception as exc:  # noqa: BLE001 - 异常不等于目标已停止
+        detail = compact_error_message(exc)
+        suffix = f"（{type(exc).__name__}{f': {detail}' if detail else ''}）"
+        return SessionTaskStopOutcome(False, f"停止控制执行失败{suffix}；目标是否已停止未确认。")
 
 
 # LLM: 任务还没被目标接手时，撤队列就是把正文那条 guidance 的回执标成 rejected——回执一旦不是 pending，
@@ -281,8 +290,10 @@ def _withdraw_queued_body(agent: object, task: object) -> tuple[bool, str]:
             return True, ""
         if receipt.status == "rejected":
             return True, ""
-    except Exception:  # noqa: BLE001 - 撤队列失败不影响取消本身已记录
-        return False, "撤销队列条目失败。"
+    except Exception as exc:  # noqa: BLE001 - 撤队列失败不影响取消本身已记录
+        detail = compact_error_message(exc)
+        suffix = f"（{type(exc).__name__}{f': {detail}' if detail else ''}）"
+        return False, f"撤销队列条目失败{suffix}。"
     return False, "目标已经开始处理这条正文，取消只能标记状态。"
 
 
@@ -327,9 +338,10 @@ def _session_task_store(agent: object) -> object | ToolHandlerOutcome:
     if tasks is None:
         return _failure(
             _TaskFailure(
-                error_code="TOOL_EXECUTION_FAILED",
+                error_code="TOOL_UNAVAILABLE",
                 message="当前运行环境没有会话任务存储。",
                 tool=_GET_NAME,
+                effect_outcome="not_started",
             )
         )
     return tasks
@@ -340,13 +352,18 @@ def _session_task_store(agent: object) -> object | ToolHandlerOutcome:
 def _load_task(store: object, task_id: str, tool: str) -> object | ToolHandlerOutcome:
     try:
         task = store.load(task_id)
-    except (ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="session_task.load")
+        if detail:
+            report["summary"] = detail
         return _failure(
             _TaskFailure(
-                error_code="TOOL_EXECUTION_FAILED",
-                message="读取会话任务失败。",
+                error_code="TOOL_RUNTIME_ERROR",
+                message=f"读取会话任务失败（{type(exc).__name__}{f': {detail}' if detail else ''}）。",
                 tool=tool,
-                details=runtime_error_report(exc, context="session_task.load"),
+                details=report,
+                effect_outcome="not_started",
             )
         )
     if task is None:
@@ -486,14 +503,27 @@ def build_cancel_session_task_model_spec() -> ToolModelSpec:
 def _failure(failure: _TaskFailure) -> ToolHandlerOutcome:
     payload: dict[str, object] = {
         "ok": False,
-        "error": "session_task_operation_failed",
+        "error": (
+            "session_task_outcome_unknown"
+            if failure.effect_outcome == "unknown"
+            else "session_task_operation_failed"
+        ),
         "message": failure.message,
     }
+    envelope: dict[str, object] = {}
     if failure.details:
         payload["details"] = failure.details
+        err_details = {
+            k: failure.details[k]
+            for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+            if k in failure.details
+        }
+        if err_details:
+            envelope["error_details"] = err_details
     return ToolHandlerOutcome(
         failure.tool, False, json.dumps(payload, ensure_ascii=False, indent=2),
         error_code=failure.error_code, effect_outcome=failure.effect_outcome,
+        result_envelope=envelope,
     )
 
 

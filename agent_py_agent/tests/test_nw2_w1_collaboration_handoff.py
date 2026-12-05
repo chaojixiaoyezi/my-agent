@@ -579,7 +579,7 @@ def test_nw2_p7_01_handoff_board_tool_effect_outcome_contract(
     )
     read_err = tool.execute({"action": "list_items", "case_id": case_id})
     assert not read_err.ok
-    assert read_err.error_code == "INTERNAL_ERROR"
+    assert read_err.error_code == "TOOL_PERSISTENCE_FAILED"
     assert read_err.effect_outcome == "not_started"
     assert read_err.result_envelope["details"]["exception_type"] == "OSError"
 
@@ -656,7 +656,7 @@ def test_nw2_p7_01_handoff_board_tool_effect_outcome_contract(
             res = tool.execute(req_params)
 
         assert not res.ok
-        assert res.error_code == "INTERNAL_ERROR"
+        assert res.error_code == ("TOOL_PERSISTENCE_FAILED" if isinstance(raised_exc, OSError) else "TOOL_OPERATION_OUTCOME_UNKNOWN")
         assert res.effect_outcome == "unknown"
         assert res.result_envelope["effect_outcome"] == "unknown"
         det = res.result_envelope["details"]
@@ -693,7 +693,7 @@ def test_nw2_p7_01_handoff_board_tool_effect_outcome_contract(
             }
         )
     assert not mb_err.ok
-    assert mb_err.error_code == "INTERNAL_ERROR"
+    assert mb_err.error_code == "TOOL_PERSISTENCE_FAILED"
     assert mb_err.effect_outcome == "unknown"
     assert mb_err.result_envelope["details"]["errno"] == errno.EIO
 
@@ -716,7 +716,7 @@ def test_nw2_p7_01_handoff_board_tool_effect_outcome_contract(
             }
         )
     assert not explicit_res.ok
-    assert explicit_res.error_code == "INTERNAL_ERROR"
+    assert explicit_res.error_code == "TOOL_RUNTIME_ERROR"
     assert explicit_res.effect_outcome == "not_started"
 
 

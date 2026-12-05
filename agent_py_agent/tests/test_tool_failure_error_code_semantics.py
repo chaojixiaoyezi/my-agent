@@ -160,7 +160,7 @@ def test_apply_patch_delete_refused_by_the_filesystem_is_not_started(tmp_path: P
         r = ApplyPatchTool(ws).execute({"patch": "*** Begin Patch\n*** Delete File: locked/a.txt\n*** End Patch\n"})
     finally:
         locked.chmod(0o755)
-    assert r.ok is False and r.error_code == "TOOL_EXECUTION_FAILED" and r.effect_outcome == "not_started", r
+    assert r.ok is False and r.error_code == "TOOL_PERMISSION_DENIED" and r.effect_outcome == "not_started", r
     assert (locked / "a.txt").exists() and "什么都没改" in r.output
     assert r.result_envelope["failed_path_effect"] == "none" and r.result_envelope["partial_commit"] is False
 

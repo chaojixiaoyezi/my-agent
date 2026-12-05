@@ -38,7 +38,23 @@ ErrorCode = StrEnum("ErrorCode", {code: code for code in ERROR_CONTRACTS})
 
 def error_contract(code: str) -> ErrorContract:
     """查找公开错误码。未登记的外部错误继续使用保守的未知合同。"""
-    return ERROR_CONTRACTS.get(str(code or "").upper(), ERROR_CONTRACTS["UNKNOWN_ERROR"])
+    return ERROR_CONTRACTS.get(str(code or "").strip().upper(), ERROR_CONTRACTS["UNKNOWN_ERROR"])
+
+
+def error_summary_for_display(code: str, *, fallback_detail: str = "") -> str:
+    """将结构化错误码翻译为可读中文说明，并在需要时附带原始参考码。"""
+    normalized = str(code or "").strip().upper()
+    detail = str(fallback_detail or "").strip()
+    if normalized and normalized in ERROR_CONTRACTS:
+        hint = ERROR_CONTRACTS[normalized].recovery_hint
+        if detail and detail.upper() != normalized:
+            return f"{detail}；{hint}（{normalized}）"
+        return f"{hint}（{normalized}）"
+    if detail:
+        return f"{detail}（{normalized}）" if normalized else detail
+    if normalized:
+        return f"发生未分类故障（{normalized}）"
+    return "发生未分类故障（UNKNOWN_ERROR）"
 
 
 # LLM: 仅匹配文本中显式标注的结构化错误码键（如error_code=...或行首错误码），不解析普通描述句子。

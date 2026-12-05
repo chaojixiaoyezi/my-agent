@@ -1352,9 +1352,28 @@ class TerminalSessionTool(BaseTool):
                 ),
             )
         except AgentsContractError as exc:
-            return self._error("SANDBOX_UNAVAILABLE", exc.code, effect_outcome="not_started")
+            from ..contracts.error_taxonomy import error_contract
+
+            contract = error_contract(exc.code)
+            msg = f"{contract.recovery_hint}（{exc.code}）" if contract.code != "UNKNOWN_ERROR" else f"终端受控环境合同拒绝（{exc.code}）"
+            return self._error(
+                "SANDBOX_UNAVAILABLE",
+                msg,
+                effect_outcome="not_started",
+                reported_error_code=exc.code,
+                next_action=contract.recovery_hint if contract.code != "UNKNOWN_ERROR" else "请核对当前工作区或受控环境约束后再重试。",
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.code, "stage": "start"},
+            )
         except SandboxUnavailable as exc:
-            return self._error("SANDBOX_UNAVAILABLE", str(exc))
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            return self._error(
+                "SANDBOX_UNAVAILABLE",
+                compact_error_message(exc),
+                effect_outcome="not_started",
+                next_action="请检查进程沙箱配置及可用性后再启动终端会话。",
+                error_details=structured_exception_summary(exc, stage="start"),
+            )
         except PtySessionLimitError as exc:
             reported_code = (
                 "PTY_OWNER_SESSION_LIMIT_REACHED"
@@ -1384,7 +1403,15 @@ class TerminalSessionTool(BaseTool):
                 },
             )
         except OSError as exc:
-            return self._error("COMMAND_FAILED", str(exc))
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            return self._error(
+                "COMMAND_FAILED",
+                f"启动终端会话失败: {compact_error_message(exc)}",
+                effect_outcome="not_started",
+                next_action="请检查命令可执行文件、工作目录与当前权限后再启动终端会话。",
+                error_details=structured_exception_summary(exc, stage="start"),
+            )
         return self._ok(
             {
                 "status": "running",
@@ -1414,7 +1441,15 @@ class TerminalSessionTool(BaseTool):
                                       effect_outcome="unknown" if exc.written else "not_started",
                                       result_envelope={"bytes_written": exc.written, "bytes_requested": len(encoded)})
         except OSError as exc:
-            return self._error("COMMAND_FAILED", str(exc))
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            return self._error(
+                "COMMAND_FAILED",
+                f"启动终端会话失败: {compact_error_message(exc)}",
+                effect_outcome="not_started",
+                next_action="请检查命令可执行文件、工作目录与当前权限后再启动终端会话。",
+                error_details=structured_exception_summary(exc, stage="start"),
+            )
         if session is None:
             return self._error("PROCESS_NOT_FOUND", f"PTY session 不存在: {session_id}；请用本工具 list 核对句柄",
                                effect_outcome="not_started")
@@ -1479,7 +1514,15 @@ class TerminalSessionTool(BaseTool):
                 self._access_scope(params),
             )
         except OSError as exc:
-            return self._error("COMMAND_FAILED", str(exc))
+            from ..runtime_errors import compact_error_message, structured_exception_summary
+
+            return self._error(
+                "COMMAND_FAILED",
+                f"启动终端会话失败: {compact_error_message(exc)}",
+                effect_outcome="not_started",
+                next_action="请检查命令可执行文件、工作目录与当前权限后再启动终端会话。",
+                error_details=structured_exception_summary(exc, stage="start"),
+            )
         return _resize_response(self, session_id, session)
 
     # LLM: close 只访问当前权限，确认进程树退出才返回 closed；无法确认沿用工具未知副作用合同，
@@ -1513,9 +1556,27 @@ class TerminalSessionTool(BaseTool):
 
     # LLM: effect_outcome 只接受调用点掌握的执行事实，不能按错误文案猜测或统一放宽所有失败。
     # 函数用途: 构造工具失败结果，让执行器正确区分未执行与可能已发生的副作用。
-    def _error(self, code: str, message: str, *, effect_outcome: str = "") -> ToolHandlerOutcome:
-        return ToolHandlerOutcome(self.model_spec.name, False, message, error_code=code,
-                                  effect_outcome=effect_outcome)
+    def _error(
+        self,
+        code: str,
+        message: str,
+        *,
+        effect_outcome: str = "",
+        next_action: str = "",
+        reported_error_code: str = "",
+        error_details: dict[str, Any] | None = None,
+    ) -> ToolHandlerOutcome:
+        envelope = {"error_details": dict(error_details)} if error_details else {}
+        return ToolHandlerOutcome(
+            self.model_spec.name,
+            False,
+            message,
+            error_code=code,
+            reported_error_code=reported_error_code,
+            effect_outcome=effect_outcome,
+            result_envelope=envelope,
+            next_action=next_action,
+        )
 
 
 # LLM: fd 关闭不等于进程退出；以 poll 优先，PID 保持私有，不能把失去终端输出当作停止成功。
@@ -1595,7 +1656,10 @@ def _read_terminal_tail(session, max_bytes):
     try:
         with _borrow_session_fd(session, draining=True):
             return os.read(session.master_fd, max_bytes)
-    except OSError:
+    except OSError as exc:
+        logging.getLogger(__name__).debug(
+            "PTY tail read ended (%s, errno=%s)", type(exc).__name__, exc.errno
+        )
         return b""
 
 
@@ -1888,7 +1952,8 @@ def _drain_session_io(registry, session):
     def finish(error):
         os.close(fd)
         if error is not None:
-            logging.getLogger(__name__).warning("PTY_SHARED_READ_FAILED error=%s", type(error).__name__)
+            errno_info = f" errno={error.errno}" if isinstance(error, OSError) and error.errno is not None else ""
+            logging.getLogger(__name__).warning("PTY_SHARED_READ_FAILED error=%s%s", type(error).__name__, errno_info)
 
     try:
         watch_native_reads({fd: read_ready}, finish, observe=observe)
@@ -1938,7 +2003,14 @@ def _resize_response(tool, session_id, session):
         with _borrow_session_fd(session):
             actual = os.get_terminal_size(session.master_fd)
     except OSError as exc:
-        return tool._error("COMMAND_FAILED", str(exc))
+        from ..runtime_errors import compact_error_message, structured_exception_summary
+
+        return tool._error(
+            "COMMAND_FAILED",
+            f"调整终端窗口大小失败: {compact_error_message(exc)}",
+            next_action="请先用 terminal_session(action='list') 确认终端会话仍存活后再重试。",
+            error_details=structured_exception_summary(exc, stage="resize"),
+        )
     return tool._ok({"status": "resized", "session_id": session_id, "columns": actual.columns, "rows": actual.lines})
 
 

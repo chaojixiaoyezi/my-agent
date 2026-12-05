@@ -904,7 +904,7 @@ def test_judgment_exception_is_coded_and_grants_nothing(tmp_path, monkeypatch):
     result = _tool(agent).execute({"run_id": task.id, "decision": "grant", "reason": "测试"})
     payload = json.loads(result.output)
 
-    assert payload["errors"][0]["error_code"] == result.error_code == "TOOL_ERROR"
+    assert payload["errors"][0]["error_code"] == result.error_code == "TOOL_RUNTIME_ERROR"
     assert result.effect_outcome == "failed"
     assert agent.subagents.load(task.id).capability_grants == []
 

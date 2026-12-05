@@ -178,13 +178,24 @@ class WorkflowExecutionError(RuntimeError):
         except (TypeError, ValueError, OverflowError):
             self.receipt = {'workflow_id': record.workflow_id, 'status': record.status,
                 'needs_repair': record.needs_repair, **execution_receipt(record)}
+        from ..runtime_errors import compact_error_message
+
         self.error_code = 'WORKFLOW_EXECUTION_FAILED'
+        cause_code = str(getattr(error, 'error_code', '') or '').strip()
+        if cause_code and cause_code != self.error_code:
+            self.reported_error_code = cause_code
         if failure_stage == 'completion_clock':
             self.error_code = 'WORKFLOW_COMPLETION_CLOCK_FAILED'
             self.receipt.update(error_code=self.error_code, error_type=type(error).__name__,
-                error=str(error), terminal_committed=(record.status in ('succeeded', 'failed', 'cancelled')
+                error=compact_error_message(error), terminal_committed=(record.status in ('succeeded', 'failed', 'cancelled')
                     and _concurrency_settled(record)),
                 next_action='retry_same_key_completion_clock_only')
+        else:
+            self.receipt.setdefault('error_type', type(error).__name__)
+            self.receipt.setdefault('error', compact_error_message(error))
+            if cause_code and cause_code != self.error_code:
+                self.receipt.setdefault('reported_error_code', cause_code)
+            self.receipt.setdefault('next_action', '使用 inspect_run 查看断点详情及外部副作用状态后再按 resume_options 恢复。')
 
 
 def _explicit_effect_outcome(step):

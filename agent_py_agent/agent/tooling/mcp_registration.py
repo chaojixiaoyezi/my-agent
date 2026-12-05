@@ -311,14 +311,18 @@ class MCPProxyTool(BaseTool):
                 "not_started" if resolved_effect == "read_only" else "unknown"
             )
             stage = "pre_call" if exc.effect_outcome == "not_started" else "transport"
+            mapped_code = self._mapped_mcp_error_code(exc.code)
+            safe_summary = sanitize_credentials(str(exc or "").strip() or exc.code or type(exc).__name__)[:400]
             return self._error_result(
                 str(exc),
-                _ERROR_CODE_MAP.get(exc.code, "TOOL_EXECUTION_FAILED"),
+                mapped_code,
                 reported_error_code=exc.code,
                 effect_outcome=exc.effect_outcome,
                 details=exc.diagnostic_projection(),
                 error_details={
                     "stage": stage,
+                    "exception_type": type(exc).__name__,
+                    "summary": safe_summary,
                     "reported_cause": exc.code,
                     "resolved_effect": resolved_effect,
                     "side_effect_state": side_effect_state,
@@ -382,6 +386,18 @@ class MCPProxyTool(BaseTool):
             next_action=self._remote_error_next_action(resolved_effect),
         )
 
+    def _mapped_mcp_error_code(self, mcp_code: str) -> str:
+        if mcp_code == "MCP_CONNECTION_CLOSED":
+            revoked_fn = getattr(self, "_activation_revoked", None)
+            is_closed_fn = getattr(self.client, "is_closed", None)
+            permanently_closed = (
+                (callable(revoked_fn) and bool(revoked_fn()))
+                or (callable(is_closed_fn) and bool(is_closed_fn()))
+                or getattr(self.client, "deactivated", False) is True
+            )
+            return "TOOL_UNAVAILABLE" if permanently_closed else "TOOL_EXECUTION_FAILED"
+        return _ERROR_CODE_MAP.get(mcp_code, "TOOL_RUNTIME_ERROR")
+
     # LLM: 发送事实只接受 transport 的结构化结论；未发送拒绝不得记 UNKNOWN，已启动 writer 和清理异常不能改成未发生。
     # 函数用途: 返回 MCP 失败、精确清理信息与原操作账所需的执行边界，不暴露配置或完整进程记录。
     def _error_result(
@@ -420,12 +436,12 @@ _ERROR_CODE_MAP = {
     "MCP_CANCELLED": "CANCELLED",
     "MCP_TIMEOUT": "TOOL_TIMEOUT",
     "MCP_CONNECTION_CLOSED": "TOOL_EXECUTION_FAILED",
-    "MCP_PROTOCOL_ERROR": "TOOL_EXECUTION_FAILED",
-    "MCP_REMOTE_ERROR": "TOOL_EXECUTION_FAILED",
+    "MCP_PROTOCOL_ERROR": "TOOL_RUNTIME_ERROR",
+    "MCP_REMOTE_ERROR": "TOOL_RUNTIME_ERROR",
     "MCP_SERVER_START_FAILED": "TOOL_UNAVAILABLE",
     "MCP_CONFIG_INVALID": "TOOL_UNAVAILABLE",
     "PLUGIN_ACTIVATION_UNAVAILABLE": "TOOL_UNAVAILABLE",
-    "MCP_ERROR": "TOOL_EXECUTION_FAILED",
+    "MCP_ERROR": "TOOL_RUNTIME_ERROR",
 }
 
 

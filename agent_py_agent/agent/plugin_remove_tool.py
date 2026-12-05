@@ -63,11 +63,25 @@ class PluginRemoveTool(BaseTool):
                 report["storage_warning"] = exc.reason
             else:
                 report.update(commit_state=exc.commit_state, receipt=asdict(exc.receipt) if exc.receipt else None)
-                return self._failure(report, exc.reason, "TOOL_EXECUTION_FAILED",
-                                     "unknown" if exc.commit_state == "unknown" else "failed")
-        except Exception:  # noqa: BLE001 已进入可能写入的原链，不能猜未发生或替换新目标重试
+                effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+                code = (
+                    "TOOL_OPERATION_OUTCOME_UNKNOWN"
+                    if effect == "unknown"
+                    else ("TOOL_INVALID_ARGUMENTS" if exc.reason in {"plugin_missing", "plugin_conflict"} else "TOOL_RUNTIME_ERROR")
+                )
+                return self._failure(
+                    report,
+                    exc.reason,
+                    code,
+                    effect,
+                    error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "remove"},
+                )
+        except Exception as exc:  # noqa: BLE001 已进入可能写入的原链，不能猜未发生或替换新目标重试
             report["commit_state"] = "unknown"
-            return self._failure(report, "removal_unconfirmed", "TOOL_EXECUTION_FAILED", "unknown")
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "remove"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure(report, "removal_unconfirmed", "TOOL_OPERATION_OUTCOME_UNKNOWN", "unknown", error_details=details)
         report.update(removed=True, enabled=False, released=True, cleanup_confirmed=True,
                       outcome=result.outcome, commit_state=result.commit_state,
                       receipt=asdict(result.receipt) if result.receipt else None)
@@ -75,8 +89,34 @@ class PluginRemoveTool(BaseTool):
                                   result_envelope={PLUGIN_REMOVE_TOOL: report})
 
     # LLM: 失败沿结构化原结果保存，不回显私有路径或配置；removed=false 与可能已停用分别可见。
-    # 函数用途: 报告卸载未完成的具体阶段，供查询和后续明确管理动作判断。
-    def _failure(self, report: dict, reason: str, error_code: str, effect: str) -> ToolHandlerOutcome:
-        return ToolHandlerOutcome(PLUGIN_REMOVE_TOOL, False, "插件卸载尚未完整确认，请查看原请求。",
-                                  error_code=error_code, effect_outcome=effect,
-                                  result_envelope={PLUGIN_REMOVE_TOOL: {**report, "reason": reason}})
+    # 函数用途: 报告卸载未完成的具体阶段，区分未开始、失败与结果未知，供查询和后续明确管理动作判断。
+    def _failure(
+        self,
+        report: dict,
+        reason: str,
+        error_code: str,
+        effect: str,
+        *,
+        error_details: dict[str, object] | None = None,
+    ) -> ToolHandlerOutcome:
+        if effect == "not_started":
+            message = f"插件卸载前置校验未通过（{reason}），本次尚未执行任何卸载动作。"
+            next_action = "请刷新插件目录并核对插件名称及修订版本后重新发起卸载。"
+        elif effect == "unknown":
+            message = f"插件卸载尚未完整确认（{reason}），请先查询原请求或插件状态。"
+            next_action = "请先查看原管理请求状态或插件目录，再决定是否再次卸载，不要盲目重放。"
+        else:
+            message = f"插件卸载失败（{reason}），请查看原请求状态。"
+            next_action = "请根据上述原因检查插件状态后由管理员重新处理。"
+        envelope: dict[str, object] = {PLUGIN_REMOVE_TOOL: {**report, "reason": reason}}
+        if error_details:
+            envelope["error_details"] = dict(error_details)
+        return ToolHandlerOutcome(
+            PLUGIN_REMOVE_TOOL,
+            False,
+            message,
+            error_code=error_code,
+            effect_outcome=effect,
+            next_action=next_action,
+            result_envelope=envelope,
+        )

@@ -4,6 +4,7 @@
 from collections.abc import Mapping
 
 from ..common.log_redaction import redact_sensitive_value
+from ..contracts.errors import error_summary_for_display
 
 
 def short_tool_invocation(value: str, limit: int = 100) -> str:
@@ -48,7 +49,8 @@ def workflow_result_display(action, data, *, ok, error_code=''):
     paused = run.get('status') == 'paused_for_resume'
     lines = ['工作流 · ' + _text(action) + ('：已暂停／待恢复' if paused else '：调用成功' if ok else '：失败')]
     if not ok:
-        lines.append('原因：' + _text(data.get('error_code') or error_code or 'TOOL_EXECUTION_FAILED'))
+        code = str(data.get('error_code') or error_code or 'TOOL_RUNTIME_ERROR').strip()
+        lines.append('原因：' + _text(error_summary_for_display(code, fallback_detail=_text(data.get('error')))))
     rows = data.get('items', data.get('workflows'))
     if isinstance(rows, list):
         lines.append(f'本页 {len(rows)} 个工作流' + ('；还有下一页' if data.get('next_cursor') else ''))
@@ -82,9 +84,10 @@ def workflow_result_display(action, data, *, ok, error_code=''):
 def artifact_read_display(payload):
     """只展示归档读取窗口和完整性，call_id 等机器引用留在原结果中。"""
     if payload.get('ok') is not True:
+        code = str(payload.get('error_code') or 'TOOL_RUNTIME_ERROR').strip()
         return {
             'kind': 'summary',
-            'summary': '归档读取失败：' + _text(payload.get('error_code')),
+            'summary': '归档读取失败：' + _text(error_summary_for_display(code, fallback_detail=_text(payload.get('error') or payload.get('message')))),
             **{key: payload[key] for key in ('index_state', 'retry_after_ms') if key in payload},
         }
     lines = [f"已读取归档：{payload.get('content_chars', 0)} 字符"]

@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 import inspect
+import json
 from typing import Any
 
+from ..common.log_redaction import redact_sensitive_text
+from ..runtime_errors import compact_error_message
 from ..tooling.versioned_input_decoder import decode_retired_tool_call
 from .governance import tool_operation_receipt_matches
 from .models import output_value, payload, redact_bearer_values
@@ -524,7 +527,7 @@ def execute_tool_step(
         step.status = "failed"
         step.effect_id = effect_id
         step.error_code = getattr(exc, "error_code", "") or "WORKFLOW_TOOL_EXECUTION_FAILED"
-        step.error_message = str(exc)
+        step.error_message = compact_error_message(exc)
         step.needs_repair = True
         step.escalation_result["tool_receipt"] = {
             "schema": WORKFLOW_TOOL_RECEIPT_SCHEMA,
@@ -534,7 +537,8 @@ def execute_tool_step(
             "effect_outcome": getattr(exc, "effect_outcome", "failed"),
             "status": "failed",
             "error_code": step.error_code,
-            "output_summary": {"error": str(exc)},
+            "error_type": type(exc).__name__,
+            "output_summary": {"error": step.error_message},
         }
         return
 
@@ -546,8 +550,11 @@ def execute_tool_step(
     is_success = True
     err_code = ""
     err_msg = ""
+    reported_code = ""
+    next_action = ""
+    recovery_hint = ""
 
-    # (a) ToolHandlerOutcome 协议
+    # (a) ToolHandlerOutcome / ToolResult 协议
     if hasattr(raw_result, "ok"):
         is_success = bool(raw_result.ok)
         operation_id = str(getattr(raw_result, "operation_id", "") or "")
@@ -558,14 +565,27 @@ def execute_tool_step(
             parsed_result = raw_result.to_dict()
         if not is_success:
             err_code = str(getattr(raw_result, "error_code", "") or "WORKFLOW_TOOL_EXECUTION_FAILED")
-            err_msg = str(getattr(raw_result, "error_message", "") or getattr(raw_result, "message", "") or "Tool failed")
+            err_msg, reported_code, next_action, recovery_hint = _extract_outcome_error_info(raw_result, err_code)
 
     # (b) 字典结果协议
     elif isinstance(raw_result, dict):
         if raw_result.get("ok") is False or raw_result.get("status") == "failed":
             is_success = False
             err_code = str(raw_result.get("error_code") or "WORKFLOW_TOOL_EXECUTION_FAILED")
-            err_msg = str(raw_result.get("error_message") or raw_result.get("message") or raw_result.get("error") or "Tool failed")
+            reported_code = str(raw_result.get("reported_error_code") or "").strip()
+            next_action = redact_sensitive_text(str(raw_result.get("next_action") or "").strip())[:500]
+            recovery_hint = redact_sensitive_text(str(raw_result.get("recovery_hint") or "").strip())[:500]
+            raw_err = (
+                raw_result.get("error_message")
+                or raw_result.get("message")
+                or raw_result.get("error")
+                or raw_result.get("reason")
+                or next_action
+                or recovery_hint
+                or reported_code
+                or f"工具步骤失败（{err_code}）"
+            )
+            err_msg = redact_sensitive_text(str(raw_err).strip())[:500]
             effect_outcome = str(raw_result.get("effect_outcome") or "failed")
             operation_id = str(raw_result.get("operation_id") or "")
         else:
@@ -604,10 +624,22 @@ def execute_tool_step(
     else:
         step.status = "failed"
         step.error_code = err_code or "WORKFLOW_TOOL_EXECUTION_FAILED"
-        step.error_message = err_msg or "Tool execution failed"
+        step.error_message = err_msg or f"工具执行失败（{reported_code or step.error_code}）"
         step.needs_repair = True
-        summary = redact_bearer_values(payload(parsed_result if isinstance(parsed_result, dict) else {"error": err_msg}))
-        step.escalation_result["tool_receipt"] = {
+        if isinstance(parsed_result, dict):
+            summary_seed = dict(parsed_result)
+            if err_msg and not summary_seed.get("error"):
+                summary_seed["error"] = err_msg
+        else:
+            summary_seed = {"error": step.error_message}
+        if reported_code and reported_code != step.error_code and "reported_error_code" not in summary_seed:
+            summary_seed["reported_error_code"] = reported_code
+        if next_action and "next_action" not in summary_seed:
+            summary_seed["next_action"] = next_action
+        if recovery_hint and "recovery_hint" not in summary_seed:
+            summary_seed["recovery_hint"] = recovery_hint
+        summary = redact_bearer_values(payload(summary_seed))
+        receipt = {
             "schema": WORKFLOW_TOOL_RECEIPT_SCHEMA,
             "tool_name": tool_name,
             "effect_id": effect_id,
@@ -619,6 +651,61 @@ def execute_tool_step(
             "error_code": step.error_code,
             "output_summary": summary,
         }
+        if reported_code and reported_code != step.error_code:
+            receipt["reported_error_code"] = reported_code
+        if next_action:
+            receipt["next_action"] = next_action
+        if recovery_hint:
+            receipt["recovery_hint"] = recovery_hint
+        step.escalation_result["tool_receipt"] = receipt
+
+
+def _extract_outcome_error_info(raw_result: Any, err_code: str) -> tuple[str, str, str, str]:
+    metadata = getattr(raw_result, "metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    reported_code = str(
+        getattr(raw_result, "reported_error_code", "")
+        or metadata.get("reported_error_code")
+        or ""
+    ).strip()
+    next_action = str(
+        getattr(raw_result, "next_action", "")
+        or metadata.get("next_action")
+        or ""
+    ).strip()
+    recovery_hint = str(getattr(raw_result, "recovery_hint", "") or "").strip()
+    raw_output = str(getattr(raw_result, "output", "") or "").strip()
+    parsed_error = ""
+    if raw_output.startswith("{"):
+        try:
+            decoded = json.loads(raw_output)
+        except (TypeError, ValueError):
+            decoded = None
+        if isinstance(decoded, dict):
+            for key in ("error", "error_message", "message", "reason", "detail", "stderr_preview"):
+                val = decoded.get(key)
+                if isinstance(val, str) and val.strip():
+                    parsed_error = val.strip()
+                    break
+            if not next_action and isinstance(decoded.get("next_action"), str):
+                next_action = decoded["next_action"].strip()
+            if not next_action and isinstance(decoded.get("hint"), str):
+                next_action = decoded["hint"].strip()
+    raw_msg = (
+        str(getattr(raw_result, "error_message", "") or "").strip()
+        or str(getattr(raw_result, "message", "") or "").strip()
+        or parsed_error
+        or raw_output[:400]
+        or next_action
+        or recovery_hint
+        or (f"工具执行未成功（{reported_code or err_code}）")
+    )
+    return (
+        redact_sensitive_text(raw_msg)[:500],
+        reported_code,
+        redact_sensitive_text(next_action)[:500] if next_action else "",
+        redact_sensitive_text(recovery_hint)[:500] if recovery_hint else "",
+    )
 
 
 def _operation_receipt_identity(result):

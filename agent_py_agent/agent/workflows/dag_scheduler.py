@@ -20,6 +20,7 @@ from typing import Any
 
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..concurrency.interrupt import is_interrupted
+from ..runtime_errors import compact_error_message
 from .batching import (
     BatchContinuation,
     check_workflow_deadline,
@@ -790,15 +791,23 @@ def execute_workflow_dag(*, engine, record, definition, start, execution_state):
                     current = engine.store.load_run(record.workflow_run_id)
                     step = next(item for item in current.steps if item.step_id == done_sid)
                     code = 'WORKFLOW_EXECUTION_FAILED'
+                    summary = compact_error_message(exc)
+                    cause_code = str(getattr(exc, 'error_code', '') or '').strip()
                     _LOG.error("workflow drain completion failed", extra={
                         'error_code': code, 'workflow_run_id': record.workflow_run_id, 'step_id': done_sid,
-                        'phase': 'drain', 'error_type': type(exc).__name__, 'effect_outcome': 'unknown',
+                        'phase': 'drain', 'error_type': type(exc).__name__, 'error': summary, 'effect_outcome': 'unknown',
                     })
                     step.status, step.needs_repair, step.ended_at = 'failed', True, time.time()
                     step.error_code = code
-                    step.escalation_result['drain_diagnostic'] = {
+                    step.error_message = f"工作流排空完成失败（{type(exc).__name__}）: {summary}"
+                    diagnostic = {
                         'code': code, 'phase': 'drain', 'error_type': type(exc).__name__,
+                        'error': summary,
+                        'next_action': '请先通过 inspect_run 查看该步骤断点与外部副作用状态，再决定是否按恢复入口继续。',
                     }
+                    if cause_code and cause_code != code:
+                        diagnostic['reported_error_code'] = cause_code
+                    step.escalation_result['drain_diagnostic'] = diagnostic
                     settle_step_effect(step, marker=None, drain_failed=True)
                     _process_completed_step(done_sid, step, None)
                     active_futures.pop(fut)

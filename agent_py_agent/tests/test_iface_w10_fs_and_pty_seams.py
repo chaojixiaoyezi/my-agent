@@ -189,7 +189,7 @@ def test_snapshot_consistency_failure_remains_a_read_failure(tmp_path, params):
     (tmp_path / "text.txt").write_text("disk", encoding="utf-8")
     result = _read_tool(tmp_path, provider=_Provider(_Snapshot("hello", fail_check=2))).execute(
         {"path": "text.txt", **params})
-    assert not result.ok and result.error_code == "TOOL_EXECUTION_FAILED"
+    assert not result.ok and result.error_code == "TOOL_RUNTIME_ERROR"
     assert "snapshot changed" in result.output
     assert "file_version" not in result.result_envelope
 

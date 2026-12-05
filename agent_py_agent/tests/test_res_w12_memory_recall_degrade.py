@@ -114,7 +114,7 @@ def test_corrupt_legacy_rows_degrade_prompt_without_repair(recall_case, caplog, 
         assert agent.memory.path.read_bytes() == payload
         assert not agent.memory._pending_access
     tool_result = MemorySearchTool(agent).execute({"query": "sentinel"})
-    assert not tool_result.ok and tool_result.error_code == "TOOL_EXECUTION_FAILED"
+    assert not tool_result.ok and tool_result.error_code == "TOOL_RUNTIME_ERROR"
     with pytest.raises(MemoryAuthorityCorruptError, match="MEMORY_AUTHORITY_UNREADABLE"):
         agent.memory.add("user", "must not overwrite damaged authority", kind="fact", attributes={
             **rows[0].attributes, "subject_key": "replacement"})
@@ -163,7 +163,7 @@ def test_generation_loss_on_cached_agent_degrades_but_writes_stay_strict(recall_
         assert agent.memory is memory
         assert not memory._pending_access
     tool_result = MemorySearchTool(agent).execute({"query": "sentinel"})
-    assert not tool_result.ok and tool_result.error_code == "TOOL_EXECUTION_FAILED"
+    assert not tool_result.ok and tool_result.error_code == "TOOL_RUNTIME_ERROR"
     with pytest.raises(ValueError, match="MEMORY_GENERATION_UNREADABLE"):
         memory.add("user", "must not replace lost authority", kind="fact", attributes={
             **rows[0].attributes, "subject_key": "replacement"})

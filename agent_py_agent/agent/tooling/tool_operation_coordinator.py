@@ -932,15 +932,24 @@ def _execute_claimed_operation(
     except Exception as exc:
         if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, ToolCancelled, InterruptedError, KeyboardInterrupt)):
             raise
+        import sqlite3
+
+        from ..runtime_errors import compact_error_message, structured_exception_summary
+
         diagnostic = type(exc).__name__
+        summary = compact_error_message(exc)
+        err_code = "TOOL_PERSISTENCE_FAILED" if isinstance(exc, (OSError, sqlite3.Error)) else "TOOL_RUNTIME_ERROR"
+        details = structured_exception_summary(exc, stage=ToolFailureStage.EXECUTION.value)
         fallback = ToolHandlerOutcome(
             request.tool_name,
             False,
-            hot_json.dumps({"ok": False, "error": f"coordinator post-execution failed: {diagnostic}"}, ensure_ascii=False),
-            error_code="INTERNAL_ERROR",
+            hot_json.dumps({"ok": False, "error": f"coordinator post-execution failed ({diagnostic}): {summary}"}, ensure_ascii=False),
+            error_code=err_code,
+            reported_error_code="INTERNAL_ERROR",
             effect_outcome="unknown",
             failure_stage=ToolFailureStage.EXECUTION.value,
             handler_executed=True,
+            result_envelope={"error_details": details},
             next_action="请核对原工具操作是否已生效，确认前不要重复执行。",
         )
         storage_error = exc

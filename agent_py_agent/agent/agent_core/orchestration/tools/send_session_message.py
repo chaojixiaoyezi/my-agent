@@ -21,7 +21,7 @@ from ....conversation.session_messaging import (
     session_message_dedupe_key,
     session_target_owner_identity,
 )
-from ....runtime_errors import runtime_error_report
+from ....runtime_errors import compact_error_message, runtime_error_report
 from ....tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -176,7 +176,7 @@ def _send_input(params: dict[str, object]) -> _SendInput | ToolHandlerOutcome:
         # 执行器按 input_policy 注入；缺了是宿主装配缺陷，不退回按会话对的旧键（那会把不同消息当成重试）。
         return _error(
             "缺少本次调用的操作身份（宿主没有注入 __operation_id）；消息没有投递。",
-            error_code="TOOL_EXECUTION_FAILED",
+            error_code="TOOL_RUNTIME_ERROR",
             effect_outcome="not_started",
         )
     return _SendInput(target_thread_id=target, message=message, send_id=send_id)
@@ -223,15 +223,16 @@ def _load_target_thread(
     if threads is None:
         return _error(
             "当前运行环境没有会话存储，不能发送会话消息。",
-            error_code="TOOL_EXECUTION_FAILED",
+            error_code="TOOL_UNAVAILABLE",
             effect_outcome="not_started",
         )
     try:
         thread, load_error = threads.load_report(thread_id)
     except Exception as exc:  # noqa: BLE001 - 统一转成结构化失败
+        detail = compact_error_message(exc)
         return _error(
-            "读取目标会话失败；消息没有投递。",
-            error_code="TOOL_EXECUTION_FAILED",
+            f"读取目标会话失败（{type(exc).__name__}{f': {detail}' if detail else ''}）；消息没有投递。",
+            error_code="TOOL_RUNTIME_ERROR",
             details=runtime_error_report(exc, context="send_session_message.target"),
             effect_outcome="not_started",
         )
@@ -309,19 +310,31 @@ def _queue_admitted_message(
             dedupe_key=dedupe_key,
         )
         receipt = store.guidance.receipt(dedupe_key)
-        wake_id = _maybe_wake(store, target_thread, sender_thread_id, dedupe_key)
-    except Exception as exc:  # noqa: BLE001 - 统一转成结构化失败
+    except Exception as exc:  # noqa: BLE001 - append_once 可能已部分落盘，绝不谎称“没有投递”
+        detail = compact_error_message(exc)
+        report = runtime_error_report(exc, context="send_session_message.append")
+        if detail:
+            report["summary"] = detail
         return _error(
-            "写入目标会话消息箱失败；消息没有投递。",
-            error_code="TOOL_EXECUTION_FAILED",
-            details=runtime_error_report(exc, context="send_session_message.append"),
+            f"写入目标会话消息箱或核对回执期间发生异常（{type(exc).__name__}{f': {detail}' if detail else ''}）；"
+            "消息可能已入队但未确认，请先核对再决定后续操作，不要换参数重发。",
+            error_code="TOOL_PERSISTENCE_FAILED" if isinstance(exc, OSError) else "TOOL_OPERATION_OUTCOME_UNKNOWN",
+            details=report,
             effect_outcome="unknown",
         )
 
     # 投递成功后计入每对会话配额（与派活、回报共用同一计数），供限额判定。
     _record_pair(store, sender_thread_id, parsed.target_thread_id)
 
-    payload = {
+    wake_error = ""
+    try:
+        wake_id = _maybe_wake(store, target_thread, sender_thread_id, dedupe_key)
+    except Exception as exc:  # noqa: BLE001 - 消息已耐久入队，如实回报已入队仅唤醒失败
+        wake_id = ""
+        detail = compact_error_message(exc)
+        wake_error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+    payload: dict[str, object] = {
         "ok": True,
         "message_id": entry.guidance_id,
         "target_thread_id": parsed.target_thread_id,
@@ -331,10 +344,16 @@ def _queue_admitted_message(
         "wake_signal_id": wake_id,
         "delivery_timing": "next_turn_boundary_or_wake",
         "message": (
-            "消息已耐久排队；这不代表目标模型已经接收或执行。目标空闲时会以宿主事件被唤醒，"
+            f"消息已耐久排队（message_id={entry.guidance_id}），但唤醒目标会话失败（{wake_error}）；"
+            "目标仍会在下一次活动边界读取该消息，无需重发。"
+            if wake_error
+            else "消息已耐久排队；这不代表目标模型已经接收或执行。目标空闲时会以宿主事件被唤醒，"
             "忙碌时在下一个回合边界注入；后续以结构化消息状态和目标输出为准。"
         ),
     }
+    if wake_error:
+        payload["wake_status"] = "failed"
+        payload["wake_error"] = wake_error
     return ToolHandlerOutcome(_TOOL_NAME, True, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -433,14 +452,27 @@ def _error(
 ) -> ToolHandlerOutcome:
     payload: dict[str, object] = {
         "ok": False,
-        "error": "session_message_not_delivered",
+        "error": (
+            "session_message_outcome_unknown"
+            if effect_outcome == "unknown"
+            else "session_message_not_delivered"
+        ),
         "message": message,
     }
+    envelope: dict[str, object] = {}
     if details:
         payload["details"] = details
+        err_details = {
+            k: details[k]
+            for k in ("exception_type", "errno", "stage", "summary", "reported_cause")
+            if k in details
+        }
+        if err_details:
+            envelope["error_details"] = err_details
     return ToolHandlerOutcome(
         _TOOL_NAME, False, json.dumps(payload, ensure_ascii=False, indent=2),
         error_code=error_code, effect_outcome=effect_outcome,
+        result_envelope=envelope,
     )
 
 

@@ -33,6 +33,8 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    classify_tool_os_error,
+    os_error_outcome,
 )
 from .write_boundary import APPLY_PATCH_NAME, BUILTIN_FILE_WRITE_POLICIES
 
@@ -64,7 +66,18 @@ class PatchApplyError(OSError):
         self.touched = list(touched)
         self.failed_path = failed_path
         self.failed_effect = failed_effect
-        self.error_code = "STALE_VERSION" if isinstance(cause, StaleFileVersionError) else "TOOL_EXECUTION_FAILED"
+        self.cause = cause
+        if isinstance(cause, StaleFileVersionError):
+            self.error_code = "STALE_VERSION"
+        elif isinstance(cause, OSError):
+            code, _, _, _ = classify_tool_os_error(
+                cause,
+                is_mutating=failed_effect != "none",
+                effect_outcome="not_started" if failed_effect == "none" else "unknown",
+            )
+            self.error_code = code
+        else:
+            self.error_code = "TOOL_RUNTIME_ERROR"
 
 
 # LLM: The patch schema stays 会话运行时 and now routes small exact
@@ -270,12 +283,13 @@ class ApplyPatchTool(FileSystemTool):
                 effect_outcome="not_started",
             )
         except OSError as exc:
-            return ToolHandlerOutcome(
+            return os_error_outcome(
                 "apply_patch",
-                False,
-                f"补丁写入失败: {exc}",
-                error_code="TOOL_EXECUTION_FAILED",
+                exc,
+                action_label="补丁写入",
                 effect_outcome="not_started" if not patch_started else "",
+                stage="patch",
+                is_mutating=patch_started,
             )
         return attach_syntax_diagnostics(ToolHandlerOutcome(
             "apply_patch",

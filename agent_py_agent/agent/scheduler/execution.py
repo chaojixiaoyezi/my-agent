@@ -490,11 +490,26 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         if ok:
             raise
         parsed = output
-    message = str(parsed.get('error_message') or parsed.get('stderr_preview') or '') if isinstance(parsed, dict) else str(output or '')
+    from ..common.log_redaction import redact_sensitive_text
+
+    if isinstance(parsed, dict):
+        raw_message = (
+            parsed.get('error_message')
+            or parsed.get('stderr_preview')
+            or parsed.get('error')
+            or parsed.get('message')
+            or ''
+        )
+        message = redact_sensitive_text(str(raw_message or '').strip())[:500]
+    else:
+        message = redact_sensitive_text(str(output or '').strip())[:500]
     exit_code = parsed.get('exit_code') if isinstance(parsed, dict) and type(parsed.get('exit_code')) is int else None
+    resolved_code = '' if ok else (code or 'SCHEDULER_EXECUTION_TARGET_FAILED')
+    if not ok and not message:
+        message = f'定时执行目标失败（{resolved_code}）'
     outcome = {'schema': 'scheduler.target-outcome.v1', 'run_id': claim.run_id,
         'status': 'succeeded' if ok else 'failed', 'response': output,
-        'error_code': '' if ok else code or 'SCHEDULER_EXECUTION_TARGET_FAILED', 'error_message': message if not ok else '',
+        'error_code': resolved_code, 'error_message': message if not ok else '',
         **({'exit_code': exit_code} if exit_code is not None else {})}
     if not ok and isinstance(parsed, dict) and parsed.get('reason_code') == 'prior_run_unsettled':
         for extra_key in ('reason_code', 'running_run_id', 'effect_outcome', 'next_action', 'holder_phase'):

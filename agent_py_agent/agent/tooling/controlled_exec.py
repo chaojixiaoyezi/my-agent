@@ -142,7 +142,7 @@ class ControlledExecTool(BaseTool):
                 "RegistryToolInvokeRequest.write_boundary (write_boundary.controlled_exec_grants); "
                 "not_started: no command or file action was executed."
             ),
-            error_code="TOOL_EXECUTION_FAILED",
+            error_code="TOOL_UNAVAILABLE",
             effect_outcome="not_started",
             failure_stage="runtime_gate",
             next_action=(
@@ -221,9 +221,20 @@ def execute_controlled_exec_tool(request: ControlledExecToolRequest) -> ToolHand
                 next_action="先按本次审计回执核对进程出生身份、后代退出和命令副作用。确认前禁止原样重试。",
             )
         if execution.error_type:
+            err_type = str(execution.error_type or "")
+            if "Timeout" in err_type:
+                err_code = "TOOL_RUNTIME_ERROR" if execution.executed else "TOOL_TIMEOUT"
+                rep_code = "TOOL_TIMEOUT" if execution.executed else ""
+            elif "Permission" in err_type:
+                err_code = "TOOL_PERMISSION_DENIED"
+                rep_code = ""
+            else:
+                err_code = "COMMAND_FAILED" if execution.executed else "TOOL_RUNTIME_ERROR"
+                rep_code = ""
             return ToolHandlerOutcome(
                 "controlled_exec", False, _execution_payload(execution, grant.id),
-                error_code="TOOL_EXECUTION_FAILED",
+                error_code=err_code,
+                reported_error_code=rep_code,
                 effect_outcome="unknown" if execution.executed else "not_started",
                 next_action="检查审计中的异常类型、工作目录和可执行文件，再核对本次命令副作用。",
             )

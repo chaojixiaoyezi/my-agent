@@ -184,19 +184,41 @@ class PluginEnableTool(BaseTool):
         try:
             result = self._enable()
         except PluginInstallationError as exc:
-            return self._failure(exc.reason, "TOOL_EXECUTION_FAILED",
-                                 "unknown" if exc.commit_state == "unknown" else "failed", exc.commit_state)
+            effect = "not_started" if exc.commit_state == "not_committed" else ("unknown" if exc.commit_state == "unknown" else "failed")
+            code = "TOOL_OPERATION_OUTCOME_UNKNOWN" if effect == "unknown" else "TOOL_RUNTIME_ERROR"
+            return self._failure(
+                exc.reason, code, effect, exc.commit_state,
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "enable"},
+            )
         except EnvironmentPreparationError as exc:
-            return self._failure(exc.reason, "TOOL_EXECUTION_FAILED", "failed" if exc.exit_confirmed else "unknown")
+            effect = "failed" if exc.exit_confirmed else "unknown"
+            code = "TOOL_RUNTIME_ERROR" if exc.exit_confirmed else "TOOL_OPERATION_OUTCOME_UNKNOWN"
+            return self._failure(
+                exc.reason, code, effect,
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "prepare_environment"},
+            )
         except _PackCatalogInvalid:
-            return self._failure("pack_catalog_invalid", "MCP_PACK_CATALOG_INVALID", "failed")
-        except MCPError:
-            return self._failure("plugin_endpoint_failed", "TOOL_EXECUTION_FAILED", "failed")
+            return self._failure(
+                "pack_catalog_invalid", "MCP_PACK_CATALOG_INVALID", "failed",
+                error_details={"exception_type": "_PackCatalogInvalid", "reported_cause": "pack_catalog_invalid", "stage": "catalog"},
+            )
+        except MCPError as exc:
+            details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "endpoint"}
+            if getattr(exc, "code", ""):
+                details["reported_cause"] = str(exc.code)
+            return self._failure("plugin_endpoint_failed", "TOOL_RUNTIME_ERROR", "failed", error_details=details)
         except BackgroundLaunchError as exc:
-            return self._failure("plugin_launch_failed", "TOOL_EXECUTION_FAILED",
-                                 "failed" if exc.cleanup_confirmed else "unknown")
-        except Exception:  # noqa: BLE001 原执行链保留未确认结果，不能按异常文本推断已清理或重新准备
-            return self._failure("activation_unconfirmed", "TOOL_EXECUTION_FAILED", "unknown", "unknown")
+            effect = "failed" if exc.cleanup_confirmed else "unknown"
+            code = "TOOL_RUNTIME_ERROR" if exc.cleanup_confirmed else "TOOL_OPERATION_OUTCOME_UNKNOWN"
+            details = {"exception_type": type(exc).__name__, "stage": "launch"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure("plugin_launch_failed", code, effect, error_details=details)
+        except Exception as exc:  # noqa: BLE001 原执行链保留未确认结果，不能按异常文本推断已清理或重新准备
+            details = {"exception_type": type(exc).__name__, "stage": "enable"}
+            if isinstance(exc, OSError) and exc.errno is not None:
+                details["errno"] = exc.errno
+            return self._failure("activation_unconfirmed", "TOOL_OPERATION_OUTCOME_UNKNOWN", "unknown", "unknown", error_details=details)
         return ToolHandlerOutcome(PLUGIN_ENABLE_TOOL, True, "包版本已启用，新任务将读取该代贡献。",
                                   result_envelope={PLUGIN_ENABLE_TOOL: result})
 
@@ -209,7 +231,12 @@ class PluginEnableTool(BaseTool):
             # 跨方法刷新固定状态有意保持同源；下方码与身份双重比较失败时只能重新预览，不能自动采用新授权执行。
             self.runtime, self.target, self.plan, self.grant = refresh_enable_authorization(self.context, self.installation)
         except PluginInstallationError as exc:
-            return self._failure(exc.reason, "TOOL_EXECUTION_FAILED", "not_started")
+            return self._failure(
+                exc.reason,
+                "TOOL_RUNTIME_ERROR",
+                "not_started",
+                error_details={"exception_type": type(exc).__name__, "reported_cause": exc.reason, "stage": "authorization"},
+            )
         confirmation = self._confirmation()
         if params.get("confirm") == confirmation["confirm_code"] and params.get("authorization") == confirmation["authorization_id"]:
             return None
@@ -364,12 +391,43 @@ class PluginEnableTool(BaseTool):
         return {**details, "confirm_code": confirmation_code(details)}
 
     # LLM: 失败保存旧代清理事实，UNKNOWN 不洗成未发生；不回显配置或底层异常。
-    # 函数用途: 让原请求区分新启用失败和旧代已撤销、退出未知。
-    def _failure(self, reason, error_code, effect, commit_state="not_committed") -> ToolHandlerOutcome:
-        return ToolHandlerOutcome(PLUGIN_ENABLE_TOOL, False, "插件启用尚未得到完整确认，请查询原请求。",
-                                  error_code=error_code, effect_outcome=effect,
-                                  result_envelope={PLUGIN_ENABLE_TOOL: {"reason": reason, "commit_state": commit_state,
-                                      **({"previous_cleanup": self.previous_cleanup} if self.previous_cleanup else {})}})
+    # 函数用途: 让原请求区分未开始、失败和旧代已撤销、退出未知。
+    def _failure(
+        self,
+        reason,
+        error_code,
+        effect,
+        commit_state="not_committed",
+        *,
+        error_details: dict[str, object] | None = None,
+    ) -> ToolHandlerOutcome:
+        if effect == "not_started":
+            message = f"插件启用前置校验未通过（{reason}），未触发任何启用或环境变更。"
+            next_action = "请核对启用前置策略、目录版本或运行时依赖后再由管理员重新发起。"
+        elif effect == "unknown":
+            message = f"插件启用结果尚未完全确认（{reason}），请先查询原请求状态。"
+            next_action = "请先查看原管理请求与插件激活状态，未确认清理前不要重复发起启用。"
+        else:
+            message = f"插件启用失败（{reason}），请核对失败阶段后再处理。"
+            next_action = "请排查上述启用阶段原因后重新检查运行时与沙箱状态。"
+        envelope: dict[str, object] = {
+            PLUGIN_ENABLE_TOOL: {
+                "reason": reason,
+                "commit_state": commit_state,
+                **({"previous_cleanup": self.previous_cleanup} if self.previous_cleanup else {}),
+            }
+        }
+        if error_details:
+            envelope["error_details"] = dict(error_details)
+        return ToolHandlerOutcome(
+            PLUGIN_ENABLE_TOOL,
+            False,
+            message,
+            error_code=error_code,
+            effect_outcome=effect,
+            next_action=next_action,
+            result_envelope=envelope,
+        )
 
 
 # LLM: 启用前只检查固定快照、宿主策略和本机沙箱能力；拒绝结果不准备环境，也不改变激活状态。
@@ -385,11 +443,11 @@ def _preflight_failure(tool, params: dict) -> ToolHandlerOutcome | None:
     if is_pack_runtime and getattr(tool.owner, "identity", OwnerIdentity.local_main()) != OwnerIdentity.local_main():
         return tool._failure("pack_mcp_owner_unsupported", "PACK_MCP_OWNER_UNSUPPORTED", "not_started")
     if tool._is_v8 and not is_pack_runtime and not tool.events_enabled:
-        return tool._failure("plugin_events_disabled", "TOOL_EXECUTION_FAILED", "not_started")
+        return tool._failure("plugin_events_disabled", "PLUGIN_DISABLED", "not_started")
     if tool._is_v8 and not is_pack_runtime and not tool.events_owner_allowed:
-        return tool._failure("plugin_events_owner_not_allowed", "TOOL_EXECUTION_FAILED", "not_started")
+        return tool._failure("plugin_events_owner_not_allowed", "PLUGIN_PERMISSION_DENIED", "not_started")
     if tool.runtime_error:
-        return tool._failure(tool.runtime_error, "TOOL_EXECUTION_FAILED", "not_started")
+        return tool._failure(tool.runtime_error, "TOOL_RUNTIME_ERROR", "not_started")
     problem = _sandbox_problem(tool)
     if problem:
         return tool._failure(problem, _sandbox_error_code(problem), "not_started")
@@ -507,7 +565,7 @@ def _v8_interpreter_paths(manifest, runtime: PluginRuntimeFacts | None) -> Plugi
 def _sandbox_error_code(reason: str) -> str:
     if reason == "gateway_port_isolation_unavailable":
         return PLUGIN_GATEWAY_PORT_ISOLATION_ERROR_CODE
-    return "TOOL_EXECUTION_FAILED"
+    return "TOOL_RUNTIME_ERROR"
 
 
 # LLM: 启用前确认预览：结构化 state 供回执层识别，专用错误码不是参数错误；v6 程序确认与能力包检查程序确认共用。
