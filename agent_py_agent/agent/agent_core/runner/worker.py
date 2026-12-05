@@ -6,8 +6,10 @@ import inspect
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -29,6 +31,7 @@ from .activity_diagnostics import observe_runner_activity
 from .session_pool import (
     RunnerSessionPoolLease,
     RunnerTimeoutPersistenceError,
+    _HeartbeatTicker,
     _raise_unsettled_worker_error,
     runner_session_lease,
 )
@@ -64,16 +67,19 @@ class _TimedRunnerState:
     timed_out: bool = False
     persistence_error: BaseException | None = None
     committed_revision: int | None = None
+    session_exit_callback: weakref.ReferenceType | None = None
 
     def exit_is_confirmable(self) -> bool:
         if self.thread is None:
             return True
         if not self.cleanup_succeeded:
+            self.session_exit_callback = None
             return False
         if self.business_error is not None:
             try:
                 _raise_unsettled_worker_error(self.business_error)
             except Exception:
+                self.session_exit_callback = None
                 return False
         return True
 
@@ -272,6 +278,7 @@ def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResul
 
 
 def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
+    from ...backends.bounded_call import BoundedCallExitUnconfirmedError
     from ...core import SimpleAgent
     from ...user_space.managed_owner_generation import bind_managed_owner_generation
 
@@ -283,14 +290,19 @@ def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRu
         if (refusal := _managed_generation_refusal(params)) is not None:
             return refusal
         worker = _build_worker_agent(params.worker_agent_type or SimpleAgent, params)
+        pending_call_id = None
         try:
             if generation is not None and params.worker_agent_type is None:
                 # 子 worker 沿父执行的原代次复核，不能重新签发。
                 worker._managed_owner_generation = generation
             return _run_bound_subagent_worker(worker, params)
+        except BoundedCallExitUnconfirmedError as exc:
+            pending_call_id = exc.call_id
+            raise
         finally:
             if timed_state is None or timed_state.thread is None:
                 _close_worker_mcp_clients(worker)
+            _dispose_owned_worker_after_exit(worker, params, pending_call_id=pending_call_id)
 
 
 # LLM: 独立门面一律调用 close，包含尚未启动的声明租约和派生权限视图。
@@ -305,6 +317,62 @@ def _close_worker_mcp_clients(worker) -> bool:
         _LOGGER.warning("WORKER_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
         return False
     return True
+
+
+def _dispose_owned_worker_after_exit(
+    worker, params: RunSubagentWorkerParams, *, pending_call_id: str | None = None,
+) -> None:
+    if not isinstance(params, RunSubagentWorkerParams) or params.worker_agent_type is not None:
+        return
+    from ...backends.bounded_call import (
+        BoundedCallExitUnconfirmedError,
+        bounded_call_drain_snapshot,
+    )
+    from ...common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
+    from ...core import SimpleAgent
+
+    if type(worker) is not SimpleAgent:
+        return
+    owner = vars(worker).get("_ephemeral_runner_params")
+    if not isinstance(owner, weakref.ReferenceType) or owner() is not params:
+        return
+
+    reference = weakref.ref(worker)
+    state = params._timed_state
+
+    def dispose_when_idle() -> bool:
+        agent = reference()
+        if agent is None:
+            return True
+        if state is not None and state.thread is not None:
+            if state.thread.is_alive():
+                return False
+            callback = state.session_exit_callback
+            if callback is not None and callback() is not None:
+                return False
+        # 执行轮线程退场时，已发出“未确认退出”的底层调用仍可能借用实例。
+        pending_id = pending_call_id
+        if state is not None and isinstance(state.business_error, BoundedCallExitUnconfirmedError):
+            pending_id = state.business_error.call_id
+        if pending_id and any(call.call_id == pending_id for call in bounded_call_drain_snapshot()):
+            return False
+        # 会话收口可把此实例借给已登记的后台续派。最后一个使用方退出后才拆回指。
+        dispatches = getattr(agent, "_background_subagent_dispatches", None)
+        if dispatches and any(row.get("status") == "running" for row in dispatches.copy().values()):
+            return False
+        try:
+            agent.dispose_ephemeral_runtime_references()
+        except Exception:
+            _LOGGER.warning("WORKER_RUNTIME_DISPOSAL_UNAVAILABLE", exc_info=True)
+        return True
+
+    try:
+        if not dispose_when_idle():
+            lease = RunnerSessionPoolLease(manager=worker.subagents, run_id=params.run_id)
+            _HeartbeatTicker(lease, dispose_when_idle, interval=SUBPROCESS_LATE_EXIT_POLL_SECONDS,
+                             context=Context()).start()
+    except Exception:
+        _LOGGER.warning("WORKER_RUNTIME_DISPOSAL_UNAVAILABLE", exc_info=True)
 
 
 # LLM: builder已核原dispatch与canonical child，工作片沿原任务的授权、租约和收口规则运行。
@@ -322,14 +390,16 @@ def _run_bound_subagent_worker(worker, params):
 
     def after_exit() -> None:
         nonlocal post_exit_error
-        if result_for_exit is None:
-            return
         try:
-            _after_runner_session(worker, params, result_for_exit, attempt_id=attempt_id)
+            if result_for_exit is not None:
+                _after_runner_session(worker, params, result_for_exit, attempt_id=attempt_id)
         except Exception as exc:
             if threading.current_thread() is calling_thread:
                 post_exit_error = exc
             raise
+        finally:
+            if timed_state is not None:
+                timed_state.session_exit_callback = None
 
     if not params.dry_run:
         try:
@@ -380,6 +450,7 @@ def _run_bound_subagent_worker(worker, params):
             elif params.timeout_seconds <= 0:
                 result = _run_subagent_worker_interruptibly(worker, params, attempt_id=attempt_id)
             else:
+                timed_state.session_exit_callback = weakref.ref(after_exit)
                 result = _run_subagent_worker_with_timeout(worker, params, attempt_id=attempt_id)
                 if not timed_state.timed_out:
                     result_for_exit = result
@@ -388,7 +459,13 @@ def _run_bound_subagent_worker(worker, params):
             raise RunnerTimeoutPersistenceError(attempt_id) from exc
         if post_exit_error is exc or isinstance(exc, InterruptedError):
             raise
-        _raise_unsettled_worker_error(exc)
+        try:
+            _raise_unsettled_worker_error(exc)
+        except Exception:
+            # 未结执行轮不会安排会话退出回调。
+            if timed_state is not None:
+                timed_state.session_exit_callback = None
+            raise
         if params.dry_run:
             raise
         # 首次租约发布失败也要沿原结果门释放已领取的执行权，不能留下活进程持有的空运行轮。
@@ -533,6 +610,7 @@ def _build_worker_agent(simple_agent_cls, params: RunSubagentWorkerParams):
     finally:
         for worker in pending:
             _close_worker_mcp_clients(worker)
+            _dispose_owned_worker_after_exit(worker, params)
 
 
 # LLM: 交付前的异常由构造方清理，成功交付的实例由执行方清理。
@@ -566,6 +644,7 @@ def _build_worker_agent_in_scope(simple_agent_cls, params, pending):
         if not native_context:
             pending.pop()
             _close_worker_mcp_clients(context)
+            _dispose_owned_worker_after_exit(context, params)
         worker = _construct_worker(simple_agent_cls, params, effective_config)
         pending.append(worker)
         _attach_worker_runtime(worker, params)
@@ -628,6 +707,7 @@ def _worker_owner_context(config, params):
 # LLM: Inspect optional keyword support before calling; never retry after a constructor raises an internal TypeError.
 # 函数用途: 给真实Agent延迟MCP，旧构造器不接收新选项时保持兼容且不重复执行失败的构造。
 def _construct_worker(simple_agent_cls, params, config):
+    from ...core import SimpleAgent
     from ...tooling.registry import ToolRegistry
 
     options = {}
@@ -646,12 +726,15 @@ def _construct_worker(simple_agent_cls, params, config):
     if accepts_defer:
         options["defer_mcp_connect"] = True
     worker = simple_agent_cls(config, params.root, **options)
+    if simple_agent_cls is SimpleAgent and isinstance(params, RunSubagentWorkerParams) and params.worker_agent_type is None:
+        worker._ephemeral_runner_params = weakref.ref(params)
     try:
         tools = getattr(worker, "tools", None)
         if isinstance(tools, ToolRegistry):
             tools.defer_declared_mcp_start()
     except BaseException:
         _close_worker_mcp_clients(worker)
+        _dispose_owned_worker_after_exit(worker, params)
         raise
     return worker
 

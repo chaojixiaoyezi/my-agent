@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from dataclasses import FrozenInstanceError, fields, replace
 from types import SimpleNamespace
 
@@ -130,6 +131,11 @@ def test_protocol_worker_uses_real_attempt_lease_closeout_and_cleanup(host, time
     params = _reserved_params(host, timeout_seconds=timeout, local_store=store, backend_override=backend)
     result = runner._run_subagent_worker(params)
     task = host.subagents.load(params.run_id)
+    # 计时工作片可先返回业务结果，原线程退出后才会持久化会话终态。
+    deadline = time.monotonic() + 5
+    while timeout and task.attributes["runner_session"]["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        task = host.subagents.load(params.run_id)
     assert result.ok and result.status == task.status == "DONE"
     assert len(host.created) == 1 and len(host.calls) == 1
     worker = host.created[0]

@@ -32,6 +32,7 @@ from agent_py_agent.agent.artifacts.shell_protection import (
     snapshot_ready_artifacts,
 )
 from agent_py_agent.agent.common.json_io import append_private_jsonl_capped
+from agent_py_agent.agent.common.runtime_manifest import GATEWAY_ONLY_MALLOC_ENV_VARS
 from agent_py_agent.agent.concurrency.interrupt import is_interrupted
 from agent_py_agent.agent.contracts.gates.command_policy import (
     analyze_command,
@@ -130,8 +131,6 @@ _OWNER_SANDBOX_BOUNDARY_HINT = (
 _ACCESS_MODE_RANK = {"restricted": 0, "workspace-write": 1, "full-access": 2}
 _TOOL_DEADLINE_UNIX_ENV = "MY_AGENT_TOOL_DEADLINE_UNIX"
 _TOOL_DEADLINE_MARGIN_SECONDS_ENV = "MY_AGENT_TOOL_DEADLINE_MARGIN_SECONDS"
-# Gateway启动器的malloc调优仅属于Gateway，不应改变用户业务进程的分配器策略。
-_GATEWAY_ONLY_MALLOC_ENV_VARS = ("MALLOC_ARENA_MAX", "MALLOC_TRIM_THRESHOLD_", "MallocLargeCache")
 _INTERNAL_AGENT_PATH_RE = re.compile(
     r"(?P<prefix>(?:^|[\s'\";|&])(?:\S*/)?tasks/\S+/work/agents(?:/|\b)|(?:^|[\s'\";|&])work/agents(?:/|\b))",
     re.I,
@@ -546,7 +545,7 @@ def _subprocess_text_env(
     from ..path_access_policy import HOST_STATE_READ_ONLY_ENV
 
     env = dict(os.environ)
-    for name in _GATEWAY_ONLY_MALLOC_ENV_VARS:
+    for name in GATEWAY_ONLY_MALLOC_ENV_VARS:
         env.pop(name, None)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     # ptyleak 根因（2026-10-05）：PTY 里 git 等命令看到 TTY 就起分页器等按键，命令永不退出、

@@ -23,6 +23,7 @@ from pathlib import Path
 from ..agent.common.json_io import write_private_text_file_atomic
 from ..agent.common.nofollow_fs import ensure_private_dir
 from ..agent.common.runtime_manifest import (
+    apply_gateway_allocator_defaults,
     refuse_free_threaded_tracemalloc,
     strip_free_threaded_tracemalloc,
 )
@@ -215,10 +216,12 @@ def _spawn_daemon(cmd: list[str], log_path: Path) -> subprocess.Popen:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     else:
         start_new_session = True
+    environment = strip_free_threaded_tracemalloc({**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(log_path)})
+    apply_gateway_allocator_defaults(environment)
     with log_path.open("ab") as log_file:
         return subprocess.Popen(
             cmd, cwd=ROOT.parent, stdin=subprocess.DEVNULL,
-            env=strip_free_threaded_tracemalloc({**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(log_path)}),
+            env=environment,
             stdout=log_file, stderr=subprocess.STDOUT,
             creationflags=creationflags, start_new_session=start_new_session,
         )

@@ -289,8 +289,12 @@ def test_file_candidate_collection_retains_original_supplied_identity(file_state
     assert len(jobs) == 1 and ctx.expected_attempt_ids == {task.id: expected}
     _stop_file_run(manager, task.id)
     before = manager.load(task.id)
-    with pytest.raises(RuntimeConflictError):
-        module.collect_runner_candidates(SimpleNamespace(subagents=manager), ctx, 2, [task])
+    records, jobs = module.collect_runner_candidates(SimpleNamespace(subagents=manager), ctx, 2, [task])
+    assert jobs == [] and len(records) == 1
+    record = records[0]
+    assert (record.run_id, record.action, record.applied, record.ok) == (
+        task.id, module.RUNNER_RESERVATION_INVALID, False, False)
+    assert ctx.expected_attempt_ids == {task.id: expected}
     assert manager.load(task.id) == before
 
 
@@ -707,8 +711,9 @@ def test_perf_a_default_registry_defers_until_run(tmp_path, monkeypatch):
         assert registry._mcp_retry_state == {}
         registry.prepare_for_run()
         assert len(connected) == 1 and registry._mcp_connected_state == [True]
-        assert next(iter(registry._mcp_retry_state.values()))[0] == 1
+        # prepare_for_run 可异步重连，ensure 会等待同一轮连接写入退避记录。
         assert registry.ensure_mcp_connected() is False
+        assert next(iter(registry._mcp_retry_state.values()))[0] == 1
     finally:
         registry.close_mcp_clients()
 

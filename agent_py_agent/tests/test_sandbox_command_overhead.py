@@ -129,7 +129,10 @@ def test_managed_claim_clock_is_sampled_after_write_lock(tmp_path, monkeypatch, 
             yield proxy
 
     monkeypatch.setattr(repo, "_runtime_connection", observed_connection)
-    monkeypatch.setattr(managed, "time", SimpleNamespace(time=lambda: clock["now"]))
+    test_clock = SimpleNamespace(time=lambda: clock["now"])
+    monkeypatch.setattr(managed, "time", test_clock)
+    # 入参校验与写锁内采样使用同一条时间线。
+    monkeypatch.setattr("agent_py_agent.agent.local_storage.tool_operations.time", test_clock)
     request = ToolOperationClaimRequest(owner_id="owner", run_id="run", task_id="task", operation_id="op",
         tool="synthetic", args_hash="hash", idempotency_key="key", idempotency_scope="operation",
         idempotency_namespace="synthetic", holder=new_tool_operation_holder(), lease_expires_at=1000.0,

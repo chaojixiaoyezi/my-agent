@@ -40,7 +40,7 @@ def test_resolved_owner_reaches_real_thread_transport_and_resets(monkeypatch, tm
         _join_entry_threads(traces.created)
     assert sent == [(expected, sent[0][1])]
     assert sent[0][1] != main_ident
-    assert traces.resets and all(value == "" for value in traces.resets)
+    assert traces.resets and all(after == before for before, after in traces.resets)
     assert scope._OWNER.get() == ""
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
@@ -83,10 +83,12 @@ def _trace_entry_threads(monkeypatch):
         target = kw["target"]
 
         def traced(*args, **kwargs):
+            # 3.14t 默认继承出生线程的 Context，退出应恢复该线程的原值。
+            before = scope._OWNER.get()
             try:
                 return target(*args, **kwargs)
             finally:
-                traces.resets.append(scope._OWNER.get())
+                traces.resets.append((before, scope._OWNER.get()))
 
         kw["target"] = traced
         thread = original_thread(*a, **kw)
