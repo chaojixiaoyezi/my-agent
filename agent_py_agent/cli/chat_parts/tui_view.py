@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -181,7 +182,7 @@ class TuiFrameProvider:
         self._invalidate_callback: Callable[[], None] | None = None
         self.return_to_input: Callable[[], None] | None = None
         self._lock = threading.Lock()
-        self._subscribed_store_ids: set[int] = {id(state_store)}
+        self._subscribed_stores: weakref.WeakSet[TuiStateStore] = weakref.WeakSet((state_store,))
         self.state_store.subscribe(self.invalidate)
         if self.transcript_state is not None:
             self.transcript_state.set_invalidate_callback(self.invalidate)
@@ -208,8 +209,8 @@ class TuiFrameProvider:
             self._cached_block_positions = {}
             self._complete_index_sources = (None, None, 0)
             self._complete_index = ({}, ())
-            needs_subscription = id(state_store) not in self._subscribed_store_ids
-            self._subscribed_store_ids.add(id(state_store))
+            needs_subscription = state_store not in self._subscribed_stores
+            self._subscribed_stores.add(state_store)
         if self.transcript_state is not None:
             self.transcript_state.rebind_view_snapshot(state_store.snapshot())
         if needs_subscription:
