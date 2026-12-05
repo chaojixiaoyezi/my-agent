@@ -546,7 +546,8 @@ def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, proto
     monkeypatch.setattr(backend, "request_stream_iter", lines)
     try:
         assert backend.generate("hello", on_chunk=lambda _: None).text == "ok"
-        assert retained and not body.closed
+        # 对齐 responses.py，关闭流与并发限流无关，收集完成后立即释放底层响应。
+        assert retained and body.closed
         assert scope.provider_endpoint_counts(request()) == (0, 0)
     finally:
         for stream in retained:

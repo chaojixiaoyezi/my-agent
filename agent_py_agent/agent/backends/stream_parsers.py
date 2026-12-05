@@ -9,8 +9,18 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.tool_input_progress import TOOL_INPUT_PROGRESS_SCHEMA
+from .errors import (
+    ProviderContextWindowError,
+    ProviderQuotaExhaustedError,
+    ProviderRequestRejectedError,
+    ProviderResponseError,
+    ProviderTransientError,
+    ProviderUsageLimitError,
+)
 
 
 # LLM: 流事件同时承载用户可见文本、规范化工具调用和仅供下一轮回放的厂商原生 assistant 块；三类消费者必须彼此隔离。
@@ -94,6 +104,93 @@ def openai_reasoning_field(container: dict[str, Any]) -> tuple[bool, str | None]
     return present, None
 
 
+_SSE_ERROR_FIELDS = {"code": 64, "type": 64, "param": 128, "message": 500, "request_id": 128}
+_SSE_ERROR_TYPES = {
+    code: error_type
+    for error_type, codes in (
+        (ProviderRequestRejectedError, (
+            "authentication_error", "invalid_api_key", "invalid_token", "permission_denied", "permission_error",
+        )),
+        (ProviderContextWindowError, (
+            "context_length_exceeded", "context_window_exceeded", "context_length_error", "prompt_too_long",
+        )),
+        (ProviderQuotaExhaustedError, (
+            "billing_hard_limit_reached", "credits_depleted", "insufficient_quota", "quota_exceeded",
+            "token_plan_exhausted", "usage_limit_reached", "usage_not_included",
+        )),
+        (ProviderUsageLimitError, (
+            "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "subscription_sharing_usage_limit_exceeded",
+        )),
+        (ProviderTransientError, (
+            "api_error", "server_error", "internal_error", "internal_server_error", "server_is_overloaded",
+            "overloaded", "overloaded_error", "service_unavailable", "slow_down", "timeout",
+            "websocket_connection_limit_reached", "subscription_sharing_usage_unavailable",
+            "subscription_sharing_user_unavailable",
+        )),
+    )
+    for code in codes
+}
+_SSE_CONTEXT_WINDOW_MARKERS = (
+    "context length", "context window", "maximum context", "max context", "available context size",
+    "context size", "input too long", "prompt too long", "too many tokens", "token limit",
+)
+
+
+def _stream_error_details(event: dict[str, Any]) -> tuple[dict[str, str], bool]:
+    raw = event.get("error")
+    top = {key: event[key] for key in ("code", "message", "param") if key in event}
+    truncated = False
+    if isinstance(raw, str):
+        raw = {**top, "message": raw}
+    elif not isinstance(raw, dict):
+        truncated = raw is not None
+        raw = top
+
+    provider_error: dict[str, str] = {}
+    truncated = truncated or len(raw) != sum(key in raw for key in _SSE_ERROR_FIELDS)
+    for key, limit in _SSE_ERROR_FIELDS.items():
+        value = raw.get(key)
+        if key == "request_id" and not isinstance(value, str):
+            truncated = truncated or value is not None
+            value = event.get(key)
+        if isinstance(value, str) and value:
+            # 先脱敏再按字节裁剪，避免在可能的秘密中间截断。
+            safe = redact_diagnostic_text(value).encode("utf-8", errors="replace")[:limit]
+            provider_error[key] = safe.decode("utf-8", errors="ignore")
+            truncated = truncated or provider_error[key] != value
+        elif key == "code" and type(value) is int and value.bit_length() <= 64:
+            provider_error[key] = str(value)
+        elif value is not None and not isinstance(value, str):
+            truncated = True
+    return provider_error, truncated
+
+
+def _stream_error(event: dict[str, Any]) -> Exception:
+    provider_error, truncated = _stream_error_details(event)
+    details = {"event_type": "error", "provider_error": provider_error, "details_truncated": truncated}
+    message = "模型供应商在流中返回错误。"
+    if provider_error:
+        diagnostic = hot_json.dumps(provider_error, ensure_ascii=False, sort_keys=True)
+        message += f" 诊断：{diagnostic}"
+    # 代理可能同时返回通用 code 和可识别的供应商 type，按字段优先级分别判断。
+    for field in ("code", "type"):
+        code = provider_error.get(field, "").strip().lower()
+        error_type = _SSE_ERROR_TYPES.get(code)
+        if error_type is ProviderRequestRejectedError:
+            return ProviderRequestRejectedError(message + " 请检查凭据与供应商访问权限。", details=details)
+        if error_type is not None:
+            return error_type(message, details=details)
+    diagnostic_message = provider_error.get("message", "").lower().replace("_", " ")
+    if any(marker in diagnostic_message for marker in _SSE_CONTEXT_WINDOW_MARKERS):
+        return ProviderContextWindowError(message, details=details)
+    return ProviderResponseError(message, error_code="MODEL_RESPONSE_FAILED", details=details)
+
+
+def _is_stream_error(obj: dict[str, Any]) -> bool:
+    error = obj.get("error")
+    return obj.get("type") == "error" or isinstance(error, dict) or (isinstance(error, str) and bool(error))
+
+
 # LLM: SSE delta 是增量；工具参数过程只投影计数，完整工具仍在流结束解析，不能据进度提前执行。
 # 函数用途: 分离正文、思考和工具准备进度，保持空 thinking 字段及多工具独立序号。
 def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
@@ -109,9 +206,12 @@ def openai_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         obj = json_object_or_none(line)
         if obj is None:
             continue
-        choices = obj.get("choices", [])
-        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
-        delta = choice.get("delta", {}) if isinstance(choice.get("delta"), dict) else {}
+        if _is_stream_error(obj):
+            raise _stream_error(obj)
+        choices = obj.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        raw_delta = choice.get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
         content = delta.get("content")
         field_present, reasoning = openai_reasoning_field(delta)
         reasoning_present = reasoning_present or field_present
@@ -237,12 +337,16 @@ def anthropic_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
         obj = json_object_or_none(line)
         if obj is None:
             continue
+        if _is_stream_error(obj):
+            raise _stream_error(obj)
         event_type = obj.get("type", "")
         if event_type == "message_stop":
             saw_message_stop = True
             break
+        raw_delta = obj.get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
         if event_type == "message_delta":
-            stop_reason = str(obj.get("delta", {}).get("stop_reason", "") or "") or stop_reason
+            stop_reason = str(delta.get("stop_reason", "") or "") or stop_reason
         block, tool_input_progress = tool_acc.consume(event_type, obj)
         assistant_block = assistant_acc.consume(event_type, obj)
         if (
@@ -256,11 +360,11 @@ def anthropic_stream_events(lines: Iterable[str]) -> Iterator[StreamEvent]:
                 tool_input_progress=tool_input_progress,
             )
             continue
-        text = obj.get("delta", {}).get("text", "") if event_type == "content_block_delta" else ""
+        text = delta.get("text", "") if event_type == "content_block_delta" else ""
         thinking = (
-            obj.get("delta", {}).get("thinking", "")
+            delta.get("thinking", "")
             if event_type == "content_block_delta"
-            and obj.get("delta", {}).get("type") == "thinking_delta"
+            and delta.get("type") == "thinking_delta"
             else ""
         )
         usage = _anthropic_usage(obj, event_type)

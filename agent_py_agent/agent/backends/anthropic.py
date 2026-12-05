@@ -115,7 +115,7 @@ def _anthropic_stream_text_once(
         "/v1/messages", payload, headers, callbacks.first_event_timeout_seconds,
         getattr(callbacks, "total_deadline_seconds", None)))
     # message_stop/解析失败离开收集器后关同一个实际流，不等待生成器被回收。
-    with provider_stream_scope(stream, enabled=getattr(backend, "provider_max_concurrent_requests", 0) > 0):
+    with provider_stream_scope(stream):
         return collect_anthropic_stream_with_completion(
             stream, on_chunk=callbacks.on_chunk, on_thinking_delta=callbacks.on_thinking_delta,
             on_tool_input_progress=callbacks.on_tool_input_progress)
