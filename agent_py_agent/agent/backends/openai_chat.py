@@ -390,7 +390,6 @@ class OpenAICompatibleBackend(HttpBackend):
         stream = request_stream_lines(lines, (
             "/chat/completions", openai_stream_payload(payload), headers,
             observers.first_event_timeout_seconds, observers.total_deadline_seconds))
-        # collector 收到 DONE 可提前返回；即使其它调用方仍保留 stream 也立即释放名额。
         stripper = EmptyThinkPrefixStripper() if on_chunk is not None else None
 
         def _filtered_on_chunk(chunk: str) -> None:
@@ -400,7 +399,7 @@ class OpenAICompatibleBackend(HttpBackend):
             if cleaned:
                 on_chunk(cleaned)
 
-        with provider_stream_scope(stream, enabled=getattr(self, "provider_max_concurrent_requests", 0) > 0):
+        with provider_stream_scope(stream):
             text, usage, blocks, completion = collect_openai_stream_with_completion(
                 stream,
                 on_chunk=_filtered_on_chunk if on_chunk is not None else None,

@@ -654,16 +654,26 @@ def _capability_probe_tool(*, shallow: bool = False) -> dict[str, Any]:
     }
 
 
-# LLM: 限流开启后 collector 提前返回也必须关流归还名额；默认关闭保持原收尾，list 等无 close 的替身不动作。
-# 函数用途: 在需要归还名额时显式关闭同一个实际流；解析成功、提前结束和异常共用此出口。
+# 收集器可在流耗尽前返回或抛错，传输资源的释放独立于并发限流。
 @contextmanager
-def provider_stream_scope(lines, *, enabled: bool = True):
+def provider_stream_scope(lines):
+    close = getattr(lines, "close", None)
+    if not callable(close):
+        yield lines
+        return
     try:
         yield lines
-    finally:
-        close = getattr(lines, "close", None) if enabled else None
-        if callable(close):
+    except BaseException as error:
+        try:
             close()
+        except Exception:
+            if isinstance(error, GeneratorExit):
+                raise
+            # 保留已识别的供应商失败或取消，同时留下不含底层正文的清理诊断。
+            error.add_note("模型响应流清理失败。")
+        raise
+    else:
+        close()
 
 
 # LLM: HTTP 请求控制只在显式给出时透传；流入口与测试替身须保持既有调用合同，不在此重试。
@@ -1571,9 +1581,10 @@ class HttpBackend(BaseBackend):
                 )
             )
             source = post_stream_iter(request)
-            for line in self._iter_post_ttft_guarded_stream(source, path=path):
-                started = True
-                yield line
+            with provider_stream_scope(self._iter_post_ttft_guarded_stream(source, path=path)) as guarded:
+                for line in guarded:
+                    started = True
+                    yield line
         except ProviderConfigurationError as exc:
             if not started and not _physical_probe_marker.get() and (rejection := _off_list_request_rejection(exc, payload)):
                 raise rejection from exc

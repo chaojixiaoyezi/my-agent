@@ -1734,6 +1734,9 @@ def drive_model_steps(steps):
                 parked = steps.send(outcome)
             except StopIteration as stop:
                 return stop.value
+            finally:
+                # send 抛出的异常会保留本帧，交接后不能再从本帧持有其结果包装。
+                outcome = None
             try:
                 parked.start()
                 response = _wait_for_generation_result(
@@ -1842,7 +1845,9 @@ def _generate_through_wall_guard_steps(
                     parked.start()
                 result = yield parked
                 if result.exc is not None:
-                    raise result.exc
+                    exc = result.exc
+                    del result
+                    raise exc
                 return result.response
             finally:
                 if worker.proven_not_started():
@@ -1891,7 +1896,9 @@ def _wait_for_generation_result(
             if result is _INTERRUPT_WAKE_SENTINEL:
                 continue
             if result.exc is not None:
-                raise result.exc
+                exc = result.exc
+                del result
+                raise exc
             return result.response
 
 
