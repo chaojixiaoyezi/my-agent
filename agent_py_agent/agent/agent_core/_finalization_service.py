@@ -385,8 +385,17 @@ class FinalizationService:
         from .model.visible_response import accepted_final_text
 
         final_text = accepted_final_text(ctx, ctx.final_response, project=lambda text: text).rstrip()
+        commentary_messages = _assistant_commentary_messages(ctx.on_chunk)
+        has_work_or_commentary = (
+            int(getattr(ctx, "tool_rounds", 0) or 0) > 0
+            or bool(getattr(ctx, "executed_tools", None))
+            or bool(commentary_messages)
+        )
         if honest_text and not final_text and runtime_status == "ok" and commentary_only_response(ctx.final_response):
-            runtime_status, runtime_reason, runtime_source = "user_reply_unavailable", "USER_REPLY_UNAVAILABLE", "tool_loop"
+            if has_work_or_commentary:
+                final_text = honest_text
+            else:
+                runtime_status, runtime_reason, runtime_source = "user_reply_unavailable", "USER_REPLY_UNAVAILABLE", "tool_loop"
         delivery_artifacts = _structured_delivery_artifacts(ctx, agent=self._agent)
         delivery_diagnostics = (ctx.task_attributes or {}).get('child_delivery_diagnostics', [])
         return AgentRunResult(
@@ -402,7 +411,7 @@ class FinalizationService:
             final_response_provenance=response_provenance_projection(ctx.final_response),
             model_response=honest_text,
             user_reply_diagnostic=getattr(ctx.final_response, "user_reply_diagnostic", None),
-            assistant_commentary_messages=_assistant_commentary_messages(ctx.on_chunk),
+            assistant_commentary_messages=commentary_messages,
             tool_rounds=ctx.tool_rounds,
             executed_tools=ctx.executed_tools,
             archive_tool_calls=ctx.archive_tool_calls,

@@ -24,15 +24,20 @@ from ..assets.mutation_ledger import AssetMutationLedger, evolution_receipt
 from ..backends import ModelResponse, tool_ir
 from ..backends.errors import (
     ProviderResponseError,
+    ProviderTimeoutError,
     is_empty_provider_response_error,
+    is_provider_environment_fault,
+    is_provider_transient_error,
 )
 from ..capability import method_carry, package_selection_runtime, subagent_package_entries
+from ..common.cancellation import ToolCancelled
 from ..common.continuation import finish_immediate_steps
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.gates.tool_guardrail import (
     consecutive_same_failure_count,
     failure_class_of_result,
 )
+from ..contracts.model_call_ledger import find_model_call_admission_error
 from ..contracts.required_actions import settle_required_action
 from ..conversation import (
     compact_calibration,
@@ -78,6 +83,7 @@ from ..subagents.tool_failure_ledger import (
     authorization_failure_streak,
 )
 from ..tooling import runtime_contracts, tool_search_state
+from ..tooling.models import tool_effect_for_runtime_policy
 from ..tooling.operation_verification import render_current_turn_execution_facts
 from ..tooling.registry_workspace import effective_registry_cwd
 from . import compact_request_recovery, tool_request_projection
@@ -123,6 +129,9 @@ from .tool_context import (
 from .tool_context.call_reducer import render_tool_payload_for_live_prompt
 from .tool_context.reducer import render_tool_result_for_live_prompt
 from .tool_guard.call_guardrail import (
+    _resolved_effect as _resolved_guard_effect,
+)
+from .tool_guard.call_guardrail import (
     clear_consecutive_failure_segment,
     record_tool_guard_observation,
     tool_guardrail_records,
@@ -137,7 +146,9 @@ from .tool_guard.call_guardrail_config import (
     repeated_failure_halt_threshold as configured_repeated_failure_halt_threshold,
 )
 from .tool_guard.identical_failure import (
+    NON_POISONING_IDENTICAL_FAILURE_CODES,
     REPEATED_IDENTICAL_TOOL_FAILURE,
+    describe_tool_error_code,
     identical_failure_closeout_text,
     identical_failure_limit_reached,
     next_identical_failure_streak,
@@ -403,28 +414,56 @@ def _empty_model_response_shape(exc: Exception) -> str:
     return ""
 
 
-# 只消费供应商终态和本轮展示事实；已完成工具沿原一次纠正，绝不重放。
+def _configured_loop_int(agent: object, key: str, default: int) -> int:
+    config = getattr(agent, "config", None)
+    if config is None:
+        return default
+    raw = getattr(config, key, default)
+    if isinstance(raw, bool) or type(raw) is not int or raw < 0:
+        return default
+    return raw
+
+
+# 只消费供应商终态和本轮展示事实；已完成工具沿原配置上限纠正，绝不重放。
 def _should_retry_empty_model_response(
     params: ToolLoopExecuteParams,
     exc: Exception,
     provider_response_repairs: int,
+    *,
+    max_repairs: int = 3,
 ) -> bool:
-    if (provider_response_repairs >= 1 or not is_empty_provider_response_error(exc)
-            or _empty_model_response_shape(exc) != "empty_final" or _native_compact_interrupted(params)):
+    if (
+        max_repairs <= 0
+        or provider_response_repairs >= max_repairs
+        or not is_empty_provider_response_error(exc)
+        or _empty_model_response_shape(exc) != "empty_final"
+        or _native_compact_interrupted(params)
+    ):
+        return False
+    token = getattr(params, "cancellation_token", None)
+    if getattr(token, "cancelled", False):
         return False
     state = getattr(params, "live_archive_state", None)
     return bool(params.executed_tools) or not (isinstance(state, dict) and state.get("_model_output_displayed"))
 
 
-# LLM: 空响应且有待处理输入时，先丢旧自然回复再沿原邮箱注入本轮，不另开模型调用。
-# 函数用途: 让新会话输入替代不可用的旧响应。
+# LLM: 模型响应不可用或瞬态中断且有待处理输入时，丢弃过期自然回复并沿原邮箱注入本轮重采样。
+# 函数用途: 让并发新插话接管失败或空输出模型轮，避免整轮被错误杀死。
 def _pending_turn_input_supersedes_unusable_response(
     agent: object,
     params: ToolLoopExecuteParams,
     exc: Exception,
 ) -> bool:
     """Keep a 会话运行时 steer in the same turn when the stale call has no usable result."""
-    unusable = is_empty_provider_response_error(exc) and _empty_model_response_shape(exc) == 'empty_final'
+    if isinstance(exc, (InterruptedError, KeyboardInterrupt, ToolCancelled)):
+        return False
+    if find_model_call_admission_error(exc) is not None or is_provider_environment_fault(exc):
+        return False
+    unusable = (
+        is_empty_provider_response_error(exc)
+        or is_provider_transient_error(exc)
+        or isinstance(exc, (ProviderTimeoutError, ProviderResponseError))
+    )
     if not unusable or not has_pending_turn_input(agent, params):
         return False
     discard_pending_natural_user_reply(params)
@@ -2975,6 +3014,24 @@ def _pending_turn_input_invalidation_exhausted(params: ToolLoopExecuteParams) ->
 # LLM: 长度前缀只活在当前循环；finally 覆盖中断、供应商异常和旁路终态，未交付候选必须登记排除并消费。
 #   外层持有交付确认权；独立decision调用仍在它自己的同步返回边界记账。
 # 函数用途: 执行主子共用工具循环并带出只读诊断，仍按原响应、中断和预算推进。
+def _reset_repairs_on_fresh_tool_progress(
+    params: object,
+    counters: response_decision.ToolLoopRepairCounters,
+    before_fresh: int,
+) -> tuple[response_decision.ToolLoopRepairCounters, int]:
+    """本轮产生新成功工具调用时清零累计纠偏计数，并返回更新后的成功水位。"""
+    current_fresh = len(getattr(params, "fresh_successful_tools", ()) or ())
+    if current_fresh > before_fresh:
+        counters = response_decision.fast_replace(
+            counters,
+            protocol_repairs=0,
+            truncated_write_repairs=0,
+            truncated_output_repairs=0,
+            cumulative_turn_repairs=0,
+        )
+    return counters, current_fresh
+
+
 def execute_tool_loop(agent, params: ToolLoopExecuteParams) -> ToolLoopRunResult:
     return finish_immediate_steps(execute_tool_loop_steps(agent, params, park=False))
 
@@ -2997,6 +3054,7 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 break
             # R1-03：每轮续租执行权锁（fail-silent），活 worker 持续占有防误接管。
             _renew_exec_lock_if_held(agent, params)
+            before_drain_fresh = len(getattr(params, "fresh_successful_tools", ()) or ())
             if park:
                 tool_rounds, pending_final, drained, pending_prompt = yield from _pending_drain_outcome_steps(
                     agent, params, tool_rounds, park=True,
@@ -3004,6 +3062,9 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
             else:
                 tool_rounds, pending_final, drained, pending_prompt = _pending_drain_outcome(agent, params, tool_rounds)
             if drained and pending_final is None:
+                repair_counters, _ = _reset_repairs_on_fresh_tool_progress(
+                    params, repair_counters, before_drain_fresh
+                )
                 continue
             if drained:
                 final_response = pending_final
@@ -3027,13 +3088,19 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 break
             # /btw 可能在 provider 正在生成时到达；旧响应此时已过期，不能据此开工具或结束任务。
             if _pending_turn_input_invalidates_response(agent, params):
-                # 正常情况下下一轮就把输入注入本回合，不会连续作废；连续作废说明判据出了问题，
-                # 到上限就用结构化原因收尾（绝不无限重来）。
+                # 正常情况下下一轮就把输入注入本回合，不会连续作废；达到上限时按可续跑未完成状态退出。
                 if _pending_turn_input_invalidation_exhausted(params):
                     params.live_archive_state["turn_end_reason"] = PENDING_TURN_INPUT_LIMIT_REASON
                     # 达到原失效上限也不能把过期候选确认给用户；保留原块供审计，后续出口只认清空后的text。
-                    final_response = replace(final_response, text="", tool_use_blocks=[], runtime_status="failed",
-                        runtime_reason=PENDING_TURN_INPUT_LIMIT_REASON, runtime_source="tool_loop", turn_end_reason="error")
+                    final_response = replace(
+                        final_response,
+                        text="新补充消息频繁到达导致本轮生成多次被刷新，已完成工作已保留；请继续。",
+                        tool_use_blocks=[],
+                        runtime_status="unfinished",
+                        runtime_reason=PENDING_TURN_INPUT_LIMIT_REASON,
+                        runtime_source="tool_loop",
+                        turn_end_reason="",
+                    )
                     break
                 continue
             natural_reply_verdict, final_response = _natural_user_reply_step(agent, params, final_response)
@@ -3067,10 +3134,15 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
             step = _ToolStepRequest(
                 params=params, tool_rounds=tool_rounds, action=action, current_prompt=final_prompt,
             )
+            before_fresh = len(getattr(params, "fresh_successful_tools", ()) or ())
             if park:
                 final_prompt, final_response, tool_rounds = yield from _tool_step_or_limit_steps(agent, step, park=True)
             else:
                 final_prompt, final_response, tool_rounds = _tool_step_or_limit(agent, step)
+            if final_response is None:
+                repair_counters, _ = _reset_repairs_on_fresh_tool_progress(
+                    params, repair_counters, before_fresh
+                )
             if final_response:
                 break
 
@@ -3079,9 +3151,13 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 halt = getattr(params, "identical_failure_halt", None)
                 tool_name = getattr(halt, "tool_name", "") or "工具"
                 err_code = getattr(halt, "error_code", "") or REPEATED_IDENTICAL_TOOL_FAILURE
+                reason_text = describe_tool_error_code(err_code)
                 final_response = replace(
                     final_response,
-                    text=f"系统已结束本轮：{tool_name} 连续执行失败（{err_code}）。任务和目标已保留，请调整后重试。",
+                    text=(
+                        f"系统已暂停当前循环：工具 {tool_name} 连续执行失败。"
+                        f"原因说明：{reason_text} 已完成进度和持续目标均已保留，请调整后继续。"
+                    ),
                 )
 
 
@@ -3294,24 +3370,51 @@ def _model_turn_or_retry_steps(
             raise
         first_turn = tool_rounds == 0 and not loop_params.executed_tools
         state = getattr(loop_params, "live_archive_state", None)
+        empty_repair_limit = _configured_loop_int(agent, "model_empty_response_repair_count", 3)
         if first_turn and _empty_model_response_shape(exc) == "empty_final":
-            original = _clear_first_turn_empty_repair(loop_params)
-            if original is not None:
+            existing_repair = state.get("_first_turn_empty_repair") if isinstance(state, dict) else None
+            prior_attempts = []
+            if isinstance(existing_repair, dict):
+                raw_results = existing_repair.get("results")
+                if isinstance(raw_results, list):
+                    prior_attempts.extend(raw_results)
+                elif isinstance(existing_repair.get("result"), dict):
+                    prior_attempts.append(existing_repair["result"])
+            if provider_response_repairs >= empty_repair_limit or (
+                isinstance(existing_repair, dict) and len(prior_attempts) >= max(1, empty_repair_limit)
+            ):
+                _clear_first_turn_empty_repair(loop_params)
+                all_attempts = [*prior_attempts, _empty_attempt_facts(exc)]
                 raise ProviderResponseError(
-                    "MODEL_EMPTY_RESPONSE：首次调用与纠正调用均返回空输出。本轮未执行工具，没有工具副作用。"
-                    "请稍后重试，或切换模型后从原消息继续。",
+                    f"MODEL_EMPTY_RESPONSE：模型接口连续 {len(all_attempts)} 次返回空输出。本轮未执行工具，没有工具副作用。"
+                    "请稍后重试，或使用 /model 切换模型后从原消息继续。",
                     error_code="MODEL_EMPTY_RESPONSE",
-                    details={"attempts": [original["result"], _empty_attempt_facts(exc)], "side_effect_state": "not_started"},
+                    details={"attempts": all_attempts, "side_effect_state": "not_started"},
                 ) from exc
             if has_pending_turn_input(agent, loop_params):
+                _clear_first_turn_empty_repair(loop_params)
                 raise
         if not (first_turn or loop_params.executed_tools) or not _should_retry_empty_model_response(
-                loop_params, exc, provider_response_repairs):
+                loop_params, exc, provider_response_repairs, max_repairs=empty_repair_limit):
+            if first_turn:
+                _clear_first_turn_empty_repair(loop_params)
             raise
         loop_params.tool_context.append(_empty_model_response_retry_context(loop_params))
         if first_turn and isinstance(state, dict):
+            existing_repair = state.get("_first_turn_empty_repair")
+            prior_results = []
+            if isinstance(existing_repair, dict):
+                raw_results = existing_repair.get("results")
+                if isinstance(raw_results, list):
+                    prior_results.extend(raw_results)
+                elif isinstance(existing_repair.get("result"), dict):
+                    prior_results.append(existing_repair["result"])
+            attempt_fact = _empty_attempt_facts(exc)
+            prior_results.append(attempt_fact)
             state["_first_turn_empty_repair"] = {
-                "turn_id": state.get("_current_model_turn_id"), "result": _empty_attempt_facts(exc),
+                "turn_id": state.get("_current_model_turn_id"),
+                "result": prior_results[0],
+                "results": prior_results,
             }
         return _ModelTurnOutcome(
             build_tool_loop_prompt(agent, loop_params), None, False, True,
@@ -3614,11 +3717,29 @@ def _mark_identical_failure_halt(record: ToolCallRecordParams) -> None:
         object.__setattr__(params, "identical_failure_streak", None)
         _clear_identical_failure_halt(params)
         return
-    streak = next_identical_failure_streak(getattr(params, "identical_failure_streak", None), record.call.tool_name,
-                                           record.call.args_hash, str(record.result.error_code or ""))
+    err_code = str(getattr(record.result, "error_code", "") or "").strip()
+    if err_code.upper() in NON_POISONING_IDENTICAL_FAILURE_CODES:
+        return
+    streak = next_identical_failure_streak(
+        getattr(params, "identical_failure_streak", None),
+        record.call.tool_name,
+        record.call.args_hash,
+        err_code,
+    )
     object.__setattr__(params, "identical_failure_streak", streak)
     threshold = configured_repeated_failure_halt_threshold(params)
     if params.repeated_failure_halt is not None or not identical_failure_limit_reached(streak, threshold):
+        return
+    if not configured_hard_failure_halt_enabled(params):
+        object.__setattr__(params, "identical_failure_streak", None)
+        reason_text = describe_tool_error_code(streak.error_code)
+        context = getattr(params, "tool_context", None)
+        if isinstance(context, list):
+            context.append(
+                "[tool-system]\n"
+                f"工具 {streak.tool_name} 使用相同参数已连续失败 {streak.count} 次（{reason_text}）。"
+                "系统未开启硬停机保护，不会中断当前长任务；请立即停止原样重试，切换参数、改用替代工具或拆解步骤继续推进。"
+            )
         return
     object.__setattr__(params, "identical_failure_halt", streak)
     object.__setattr__(params, "repeated_failure_halt", (streak.tool_name, f"code:{streak.error_code}", streak.count))
@@ -3650,7 +3771,11 @@ def _identical_failure_response(agent, params: ToolLoopExecuteParams) -> ModelRe
         halt = getattr(params, "identical_failure_halt", None)
         tool_name = getattr(halt, "tool_name", "") or "工具"
         err_code = getattr(halt, "error_code", "") or REPEATED_IDENTICAL_TOOL_FAILURE
-        text = f"系统已结束本轮：{tool_name} 连续执行失败（{err_code}）。任务和目标已保留，请调整后重试。"
+        reason_text = describe_tool_error_code(err_code)
+        text = (
+            f"系统已暂停当前循环：{tool_name} 连续执行失败。"
+            f"原因说明：{reason_text} 已完成进度和持续目标均已保留，请调整后重试。"
+        )
     return ModelResponse(
         text=text,
         backend=backend,
@@ -3824,13 +3949,39 @@ def _inspect_unknown_original_operation(agent, record):
             'reason': 'original_operation_read_unavailable', 'replay_permitted': False}
 
 
+def _safe_resolved_guard_effect(record: ToolCallRecordParams) -> str:
+    if isinstance(getattr(record.result, "metadata", None), Mapping):
+        try:
+            return _resolved_guard_effect(record.params, record.call, record.result)
+        except Exception:
+            return "dangerous"
+    snapshot = getattr(record.params, "tool_runtime_snapshot", None)
+    runtime = (
+        snapshot.runtime(record.call.tool_name)
+        if snapshot is not None and callable(getattr(snapshot, "runtime", None))
+        else None
+    )
+    if runtime is None:
+        return "dangerous"
+    try:
+        return tool_effect_for_runtime_policy(
+            runtime.runtime_policy,
+            getattr(record.call, "arguments", {}) or {},
+        )
+    except Exception:
+        return "dangerous"
+
+
 def _mark_unknown_outcome_halt(agent, record: ToolCallRecordParams) -> None:
     if record.params.repeated_failure_halt is not None:
         return
     if getattr(record.params, "unknown_outcome_halt", None) is not None:
         return
     effect = str(getattr(record.result, "effect_outcome", "") or "").strip().lower()
-    if effect != "unknown":
+    handler_executed = bool(getattr(record.result, "handler_executed", False))
+    if effect != "unknown" or not handler_executed:
+        return
+    if _safe_resolved_guard_effect(record) == "read_only":
         return
     object.__setattr__(
         record.params,
@@ -3843,7 +3994,7 @@ def _mark_unknown_outcome_halt(agent, record: ToolCallRecordParams) -> None:
                 or ""
             ),
             effect,
-            bool(getattr(record.result, "handler_executed", False)),
+            handler_executed,
         ),
     )
     inspection = _inspect_unknown_original_operation(agent, record)

@@ -45,6 +45,7 @@ def _capacity_unavailable_result(exc: Exception) -> ToolHandlerOutcome:
         "请核实容量账本可读、父代理记录完整后再重试，不要原样盲目重试。",
         error_code="SUBAGENT_CAPACITY_UNAVAILABLE",
         effect_outcome="not_started",
+        metadata={"retryable": True},
     )
 
 
@@ -298,6 +299,7 @@ def subagent_quota_result(
         "ok": False,
         "error_code": "SUBAGENT_CAPACITY_EXCEEDED",
         "error": "本次请求的子代理数量超过当前可用容量；没有创建任何部分批次。",
+        "retryable": True,
         "requested": requested,
         "available": available,
         "limits": limits,
@@ -309,6 +311,7 @@ def subagent_quota_result(
         json.dumps(payload, ensure_ascii=False, indent=2),
         error_code="SUBAGENT_CAPACITY_EXCEEDED",
         effect_outcome="not_started",
+        metadata={"retryable": True},
     )
 
 

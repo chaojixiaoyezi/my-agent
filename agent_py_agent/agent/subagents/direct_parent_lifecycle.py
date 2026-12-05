@@ -12,6 +12,7 @@ keep this module responsible for wait markers and direct-parent wake decisions.
 
 import hashlib
 import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -99,7 +100,10 @@ def _mark_parent_wait_state(
     notice_keys: dict[str, str] = {}
     capability_keys: dict[str, str] = {}
     for child_id in candidate_ids:
-        child = _load_exact_direct_child(manager, parent_id, child_id, parent=parent)
+        child, keep_active = _load_child_or_keep_active(manager, parent_id, child_id, parent=parent)
+        if keep_active:
+            active_ids.append(child_id)
+            continue
         if child is None:
             continue
         status = str(getattr(child, "status", ""))
@@ -313,7 +317,10 @@ def _reconcile_parent_wait(
     attention: list[str] = []
     missing: list[str] = []
     for child_id in run_ids:
-        child = _load_exact_direct_child(manager, parent_id, child_id, parent=parent)
+        child, keep_active = _load_child_or_keep_active(manager, parent_id, child_id, parent=parent)
+        if keep_active:
+            active.append(child_id)
+            continue
         if child is None:
             missing.append(child_id)
             attention.append(child_id)
@@ -474,6 +481,22 @@ def current_activity_diagnostic(task: object) -> dict[str, object]:
 
 # LLM: A direct child must match both opaque id and canonical parent_id.
 # 函数用途: 读取一个直属孩子，拒绝跨树或跨层误绑。
+def _load_child_or_keep_active(
+    manager: Any,
+    parent_run_id: str,
+    child_run_id: str,
+    *,
+    parent: object,
+) -> tuple[object | None, bool]:
+    """加载直属孩子记录；遇到短暂存储/索引争用时按仍活跃保守处理，避免误判失踪。"""
+    from .services.persistence.run_index import SubagentRunIndexUnavailable
+
+    try:
+        return _load_exact_direct_child(manager, parent_run_id, child_run_id, parent=parent), False
+    except (OSError, TimeoutError, sqlite3.Error, SubagentRunIndexUnavailable):
+        return None, True
+
+
 def _load_exact_direct_child(manager: Any, parent_run_id: str, child_run_id: str, *, parent: object) -> object | None:
     try:
         child = manager.load(str(child_run_id or "").strip())

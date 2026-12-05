@@ -1622,8 +1622,48 @@ def _resolve_request_owner_from_config(config, request_payload: dict, home_root=
     return owner
 
 
-# LLM: Persisted owner identity remains authoritative; only pre-business pool capacity keeps its exact transient type, while other construction errors fail closed.
-# 函数用途: 取得唯一owner实例，可将原子租用交给调用方栈；容量不足不是永久身份错误。
+def _is_transient_owner_resolution_error(exc: BaseException) -> bool:
+    from ..subagents.services.persistence.owner_capacity import OwnerCapacityUnavailable
+    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        if isinstance(
+            current,
+            (
+                PoolCapacityExceededError,
+                BlockingIOError,
+                TimeoutError,
+                SubagentRunIndexUnavailable,
+                OwnerCapacityUnavailable,
+            ),
+        ):
+            return True
+        if isinstance(current, SQLiteError):
+            code = getattr(current, "sqlite_errorcode", None)
+            if type(code) is int and (code & 0xFF) in {5, 6}:
+                return True
+            msg = str(current).lower()
+            if "database is locked" in msg or "database table is locked" in msg or "busy" in msg:
+                return True
+        err_code = str(getattr(current, "error_code", "") or "").strip()
+        if err_code in {
+            "OWNER_CAPACITY_UNAVAILABLE",
+            "SUBAGENT_RUN_INDEX_UNAVAILABLE",
+            "RUNTIME_DB_RECOVERY_DEFERRED",
+            "RUNTIME_DATABASE_BUSY",
+        }:
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return False
+
+
+# LLM: Persisted owner identity remains authoritative; transient pool/SQLite/index errors keep their transient type so workers can requeue.
+# 函数用途: 取得唯一owner实例，可将原子租用交给调用方栈；瞬时容量/锁冲突不误判成永久身份错误。
 def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None = None):
 
     base_owner = owner_identity_from_config(getattr(agent, "config", None))
@@ -1634,9 +1674,9 @@ def _resolve_request_agent_for_owner(agent, owner, lease_stack: ExitStack | None
         if lease_stack is not None:
             return lease_stack.enter_context(_owner_pool(agent).acquire_pinned(owner))
         return _owner_pool(agent).get(owner)
-    except PoolCapacityExceededError:
-        raise
     except Exception as exc:
+        if _is_transient_owner_resolution_error(exc):
+            raise
         raise OwnerScopeUnavailableError(
             f"无法建立 owner 隔离 agent(provider={owner.provider}, kind={owner.owner_kind})"
         ) from exc
@@ -1923,8 +1963,6 @@ def _process_claimed_gateway_request_path_steps(
         try:
             request_agent = _resolve_request_agent(agent, request_payload, leases, **(
                 {"managed_paths": paths} if MANAGED_BUSINESS_INGRESS_KEY in request_payload else {}))
-        except PoolCapacityExceededError:
-            return _requeue_owner_capacity(paths, processing_path, request_payload)
         except OwnerScopeUnavailableError as exc:
             response = gateway_owner_scope_error_response(
                 processing_path, request_payload, exc, request_id=request_id,
@@ -1935,6 +1973,10 @@ def _process_claimed_gateway_request_path_steps(
                 expected_lease_epoch=expected_lease_epoch,
             )
             return True
+        except Exception as exc:
+            if _is_transient_owner_resolution_error(exc):
+                return _requeue_owner_capacity(paths, processing_path, request_payload)
+            raise
 
         epoch_binding = _stamp_claim_owner_epoch(request_agent, processing_path, request_payload, expected_attempt_id)
         captured_epoch = epoch_binding[1] if epoch_binding is not None else 0
@@ -2492,7 +2534,8 @@ def gateway_conversation_execution_identity(payload: dict) -> dict[str, str | in
 #   由调用方照常收失败终态（不让请求卡死）。身份取响应里的请求编号，与 processing 文件同源。
 # 函数用途: 把带 provider_transient_resume 标记的请求重排回队列。
 def _requeue_provider_transient_resume(paths, processing_path, response, conversation_store, *,
-                                       expected_execution_attempt_id, expected_lease_epoch) -> bool:
+                                       expected_execution_attempt_id, expected_lease_epoch,
+                                       config: object | None = None) -> bool:
     marker = response["provider_transient_resume"]
     return recovery.requeue_provider_transient_processing(
         paths,
@@ -2511,6 +2554,7 @@ def _requeue_provider_transient_resume(paths, processing_path, response, convers
             expected_execution_attempt_id=expected_execution_attempt_id,
             expected_lease_epoch=expected_lease_epoch,
         ),
+        config=config,
     )
 
 
@@ -2768,7 +2812,8 @@ def _finish_claimed_gateway_request_impl(
     if isinstance(response.get("provider_transient_resume"), dict):
         payload = read_json_file_report(processing_path).payload
         if _requeue_provider_transient_resume(paths, processing_path, response, conversation_store,
-                expected_execution_attempt_id=expected_execution_attempt_id, expected_lease_epoch=expected_lease_epoch):
+                expected_execution_attempt_id=expected_execution_attempt_id, expected_lease_epoch=expected_lease_epoch,
+                config=getattr(execution_agent, "config", None)):
             # 供应商临时故障自动续跑：回合不写终态，请求重排回队列（退避与累计次数在 recovery 里写）。
             _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id)
             return

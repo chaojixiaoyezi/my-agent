@@ -79,7 +79,7 @@ def project_gateway_stream_chunk(payload: dict[str, Any]) -> tuple[str, bool]:
     if kind == "tool_progress":
         return (text, False) if level in {"on", "full"} else ("", False)
     if kind == "runtime_progress":
-        return (text, False) if level == "full" else ("", False)
+        return (text, False) if level in {"normal", "on", "full"} else ("", False)
     return "", False
 
 
@@ -116,12 +116,41 @@ def is_silent_user_stop(payload: Any) -> bool:
     )
 
 
-def gateway_operation_verification_failed(verification: Any) -> bool:
+_UNCERTAIN_OPERATION_STATUSES = frozenset({"unknown", "unverified", "incomplete"})
+
+
+def _has_operation_verification_metadata(verification: Any) -> bool:
     return (
         isinstance(verification, dict)
         and verification.get("schema") in ("operation_verification.v1", "operation_verification.public.v1")
-        and verification.get("status") == "failed"
     )
+
+
+def gateway_operation_verification_failed(verification: Any) -> bool:
+    if not _has_operation_verification_metadata(verification):
+        return False
+    overall = str(verification.get("status") or "").strip().lower()
+    if overall == "uncertain":
+        return True
+    counts = verification.get("counts")
+    if isinstance(counts, dict) and any(
+        isinstance(counts.get(key), int)
+        and not isinstance(counts.get(key), bool)
+        and counts.get(key) > 0
+        for key in _UNCERTAIN_OPERATION_STATUSES
+    ):
+        return True
+    rows = verification.get("operations")
+    if not isinstance(rows, list):
+        rows = verification.get("groups")
+    if isinstance(rows, list):
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            item_status = str(item.get("verification_status") or item.get("status") or "").strip().lower()
+            if item_status in _UNCERTAIN_OPERATION_STATUSES:
+                return True
+    return False
 
 
 def project_gateway_run_terminal_outcome(result: object, *, public_response: str, channel_delivery: dict) -> dict:
@@ -140,7 +169,10 @@ def project_gateway_run_terminal_outcome(result: object, *, public_response: str
     if isinstance(evidence, dict) and isinstance(evidence.get("foreground_work"), dict):
         response["foreground_work"] = evidence["foreground_work"]
     verification = getattr(result, "operation_verification", None)
-    if gateway_operation_verification_failed(verification):
+    if _has_operation_verification_metadata(verification) and (
+        _int_value(verification, "operation_count") > 0
+        or gateway_operation_verification_failed(verification)
+    ):
         response["operation_verification"] = verification
     if is_silent_user_stop(result):
         return response  # 停止仍由原控制响应出口提交。

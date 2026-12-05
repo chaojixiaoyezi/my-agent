@@ -1,6 +1,7 @@
 """显式产物合同子代理的跨工具只读空转观察，不根据任务正文猜测写入要求。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import stat
 from pathlib import Path
@@ -53,7 +54,14 @@ def record_readonly_stall(agent: object, record: object, *, stage_progress: dict
     identity = (params.run_id, record.call.attempt_id)
     state = state_root.get("subagent_readonly_stall")
     if not isinstance(state, dict) or state.get("identity") != identity:
-        state = {"identity": identity, "readonly_calls": 0, "hinted": False, "halt_notified": False}
+        state = {
+            "identity": identity,
+            "readonly_calls": 0,
+            "novel_reads": 0,
+            "seen_reads": {},
+            "hinted": False,
+            "halt_notified": False,
+        }
         attrs = getattr(params, "task_attributes", None)
         attrs = attrs if isinstance(attrs, dict) else current_task_attributes(agent)
         task = SimpleNamespace(attributes=attrs or {}, allowed_write_roots=[],
@@ -68,6 +76,21 @@ def record_readonly_stall(agent: object, record: object, *, stage_progress: dict
         state.update(readonly_calls=0, hinted=False, halt_notified=False)
         _clear_stall_halt(params)
         return
+    seen_reads = state.setdefault("seen_reads", {})
+    read_sig = _readonly_observation_key(record.call)
+    novel_budget = max(halt_calls, hint_calls, 1)
+    if bool(getattr(record.result, "ok", False)) and read_sig and read_sig not in seen_reads:
+        if len(seen_reads) >= 256:
+            oldest = next(iter(seen_reads), None)
+            if oldest is not None:
+                seen_reads.pop(oldest, None)
+        seen_reads[read_sig] = True
+        novel_count = int(state.get("novel_reads", 0) or 0) + 1
+        state["novel_reads"] = novel_count
+        # 在有界探索配额内，读取新路径/新分页窗口属于真实调查推进，不惩罚为只读空转。
+        if novel_count <= novel_budget:
+            state["readonly_calls"] = 0
+            return
     count = state["readonly_calls"] + 1
     state["readonly_calls"] = count
     if hint_calls > 0 and count >= hint_calls and not state["hinted"]:
@@ -89,6 +112,31 @@ def record_readonly_stall(agent: object, record: object, *, stage_progress: dict
                 "run_id": params.run_id, "readonly_calls": count, "next_action": "handoff_to_parent",
                 "message": "本轮停止新的工具调用；仅依据已有证据说明已做、未做和阻塞，按未完成状态交直属父级接管。",
             }, ensure_ascii=False, sort_keys=True))
+
+
+def _readonly_observation_key(call: object) -> str:
+    tool_name = str(getattr(call, "tool_name", "") or "").strip()
+    args = getattr(call, "arguments", None)
+    if not tool_name:
+        return ""
+    if not isinstance(args, dict):
+        return tool_name
+    window_fields = {}
+    for key in (
+        "path", "file_path", "target_path", "directory", "dir", "root",
+        "pattern", "query", "command", "url", "offset", "limit",
+        "start_line", "end_line", "cursor", "page",
+    ):
+        if key in args and args[key] is not None:
+            val = args[key]
+            window_fields[key] = str(val)[:240] if isinstance(val, str) else val
+    encoded = json.dumps(
+        {"tool": tool_name, "args": window_fields or sorted(str(k) for k in args)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"{tool_name}:{hashlib.sha256(encoded.encode('utf-8')).hexdigest()[:16]}"
 
 
 # LLM: 仅识别本守卫的结构化错误码，不清理其它停止原因。

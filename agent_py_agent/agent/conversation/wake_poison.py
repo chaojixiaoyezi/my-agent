@@ -523,14 +523,20 @@ def _is_uncounted(error: Exception) -> bool:
 def _is_transient(error: Exception) -> bool:
     from ..backends.errors import ProviderTimeoutError, is_provider_transient_error
     from ..contracts.model_call_ledger import find_model_call_admission_error
+    from ..gateway_parts.request_errors import GatewayHistoryPreparationPending
     from ..runtime_db.operations import BackgroundFailedRootAuthorityRequired, RuntimeConflictError
+    from ..subagents.services.persistence.owner_capacity import OwnerCapacityUnavailable
+    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
     from .background_execution import BackgroundCompactSliceYield
     from .compact_guard import is_compact_transient_provider_failure, is_provider_quota_failure
 
     if isinstance(error, BackgroundFailedRootAuthorityRequired):
         return False
     if isinstance(error, (InterruptedError, BlockingIOError, TimeoutError, ProviderTimeoutError,
-                          RuntimeConflictError, BackgroundCompactSliceYield)):
+                          RuntimeConflictError, BackgroundCompactSliceYield,
+                          SubagentRunIndexUnavailable, OwnerCapacityUnavailable)):
+        return True
+    if isinstance(error, GatewayHistoryPreparationPending) and getattr(error, "retryable", False) is True:
         return True
     if is_provider_transient_error(error) or is_provider_quota_failure(error) or is_compact_transient_provider_failure(error):
         return True

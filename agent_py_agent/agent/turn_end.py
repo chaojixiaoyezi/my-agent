@@ -117,7 +117,9 @@ def subagent_outcome_for_turn_end(reason: object) -> tuple[str, str, bool]:
 # 只承接原有状态判据，不用任务质量、回复正文或工具名称推测续跑。
 CONTINUABLE_REASONS = frozenset({
     "TASK_PROGRESS_OPEN", "TOOL_ROUND_LIMIT_REACHED", "REPEATED_TOOL_FAILURE",
-    "TOOL_CALL_UNCLOSED", "MODEL_RESPONSE_TRUNCATED", "CONTEXT_OVERFLOW",
+    "TOOL_CALL_UNCLOSED", "PROTOCOL_VIOLATION", "CUMULATIVE_TURN_REPAIRS_EXCEEDED",
+    "MODEL_TOOL_ARGUMENTS_INVALID", "PENDING_TURN_INPUT_INVALIDATION_LIMIT",
+    "MODEL_RESPONSE_TRUNCATED", "CONTEXT_OVERFLOW",
     "CAPACITY_WAIT", "SUBAGENTS_ACTIVE",
 })
 
@@ -139,9 +141,15 @@ def should_continue_task(final_response: object) -> tuple[bool, str]:
         if reason in {"CAPACITY_WAIT", "SUBAGENTS_ACTIVE"}:
             expected = "resource_capacity" if reason == "CAPACITY_WAIT" else "subagent_lifecycle"
             return status == "unfinished" and source == expected, reason
-        if reason == "TOOL_CALL_UNCLOSED" and not (
+        if reason in {"TOOL_CALL_UNCLOSED", "PROTOCOL_VIOLATION"} and not (
             source == "tool_protocol_adapter" and status == "unfinished"
         ):
+            return False, reason or "not_continuable"
+        if reason in {
+            "CUMULATIVE_TURN_REPAIRS_EXCEEDED",
+            "MODEL_TOOL_ARGUMENTS_INVALID",
+            "PENDING_TURN_INPUT_INVALIDATION_LIMIT",
+        } and not (source == "tool_loop" and status == "unfinished"):
             return False, reason or "not_continuable"
         if reason == "MODEL_RESPONSE_TRUNCATED" and not (
             source == "tool_loop" and status == "unfinished"

@@ -204,10 +204,32 @@ def persist_gateway_assistant_result(
     channel_delivery["content"] = public_content
     channel_delivery["operation_verification"] = public_operation_verification(verification)
     outcome = project_gateway_run_terminal_outcome(result, public_response=public_content, channel_delivery=channel_delivery)
-    if outcome["status"] == "done":
-        if delivery_projection.internal_signal:
+    if outcome["status"] == "done" and (delivery_projection.internal_signal or not delivery_projection.content):
+        fallback_projection = _fallback_commentary_or_tool_summary_projection(
+            result,
+            preserve_internal_signal_block=bool(delivery_projection.internal_signal),
+        )
+        if fallback_projection is not None:
+            delivery_projection = fallback_projection
+            channel_delivery = delivery_projection.to_dict()
+            public_content = redact_structured_identifiers(
+                project_message_paths_for_channel(
+                    delivery_projection.content,
+                    gateway_conversation_channel(context, conversation),
+                    preserve_host_paths=gateway_request_preserves_host_paths(context.request),
+                ),
+                gateway_identifier_redactions(context, conversation, result=result),
+                channel=gateway_conversation_channel(context, conversation),
+                preserve_host_paths=gateway_request_preserves_host_paths(context.request),
+            )
+            channel_delivery["content"] = public_content
+            channel_delivery["operation_verification"] = public_operation_verification(verification)
+            outcome = project_gateway_run_terminal_outcome(
+                result, public_response=public_content, channel_delivery=channel_delivery,
+            )
+        elif delivery_projection.internal_signal:
             raise _unavailable_reply_error(context, conversation, result, "任务只返回了运行时内部信号，没有生成可交付给用户的回复")
-        if not delivery_projection.content:
+        else:
             persist_gateway_partial_result(context, conversation, result, end_reason="error", gateway_status="failed")
             _persist_gateway_assistant_commentaries(context, conversation, result)
             raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
@@ -262,6 +284,39 @@ def _append_or_queue_gateway_assistant(context, conversation, fields: dict[str, 
         return True
     _queue_gateway_conversation_repair(context.agent, context.request, conversation, **fields)
     return False
+
+
+def _fallback_commentary_or_tool_summary_projection(
+    result: object,
+    *,
+    preserve_internal_signal_block: bool,
+):
+    commentaries = [
+        str(item or "").strip()
+        for item in (getattr(result, "assistant_commentary_messages", None) or ())
+        if str(item or "").strip()
+    ]
+    for candidate in reversed(commentaries):
+        projected = project_user_reply(candidate, finalized=True)
+        if projected.content and not projected.internal_signal:
+            return projected
+    if preserve_internal_signal_block:
+        return None
+    tool_rounds = int(getattr(result, "tool_rounds", 0) or 0)
+    executed_tools = [
+        str(name or "").strip()
+        for name in (getattr(result, "executed_tools", None) or ())
+        if str(name or "").strip()
+    ]
+    if tool_rounds <= 0 and not executed_tools:
+        return None
+    tools_label = "、".join(dict.fromkeys(executed_tools[-6:])) if executed_tools else "工具调用"
+    summary = (
+        f"本轮已完成 {max(tool_rounds, 1)} 轮工具调用（{tools_label}），工具结果与会话历史已保留。"
+        "模型末轮未输出总结文本，发送「继续」即可生成完整汇总或继续下一步。"
+    )
+    projected = project_user_reply(summary, finalized=True)
+    return projected if projected.content and not projected.internal_signal else None
 
 
 # LLM: 诊断失败不能覆盖原USER_REPLY_UNAVAILABLE；线程缺失、未压缩或读取失败均记录None，不改成功/失败投递。

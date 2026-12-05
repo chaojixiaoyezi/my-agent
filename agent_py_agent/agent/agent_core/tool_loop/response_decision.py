@@ -66,6 +66,25 @@ _ACTIVE_TURN_EMPTY_REPLY_NUDGE = (
 )
 
 
+# 仅属于真实安全边界或工具权限拒止的协议违例，禁止自动续跑，需人工处理或切回工具集。
+_BLOCKING_PROTOCOL_VIOLATION_CODES = frozenset({
+    "TOOL_PROTOCOL_RUN_MISMATCH",
+    "TOOL_CHOICE_VIOLATION",
+    "TOOL_UNAVAILABLE",
+    "TOOL_CALL_IN_BODY",
+})
+
+
+def _configured_decision_int(agent: object, key: str, default: int) -> int:
+    config = getattr(agent, "config", None)
+    if config is None:
+        return default
+    raw = getattr(config, key, default)
+    if isinstance(raw, bool) or type(raw) is not int or raw < 0:
+        return default
+    return raw
+
+
 # 单回合累计纠偏总次数上限
 _MAX_CUMULATIVE_TURN_REPAIR_COUNT = 10
 
@@ -500,7 +519,12 @@ def _protocol_violation_decision(
         + unavailable
     )
     max_repairs = max(1, int(getattr(request.params, "max_protocol_repairs", 2) or 2))
-    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="failed"):
+    if exhausted := _cumulative_repair_limit(
+        request.response,
+        request.counters,
+        runtime_status="unfinished",
+        agent=request.agent,
+    ):
         return exhausted
     if request.counters.protocol_repairs < max_repairs:
         return ToolLoopResponseDecision(
@@ -509,30 +533,30 @@ def _protocol_violation_decision(
             [],
             _inc_protocol(request.counters),
         )
-    # 2026-08-15 3×3 真机(cell1/cell2/cell3 多实例同构): deepseek-v4-flash
-    # 高频输出未闭合工具块(约每 10-14 轮一次)。纯格式错误——整轮零执行
-    # 已保证安全(本轮 execute 权已取消, J.5 不变), 但任务级 blocked
-    # failed 会把长任务杀死。仅当 violations 全为格式类时降级为可续跑族
-    # (unfinished, CLI resume_loop 下一轮重发); 其他 violation 保持 blocked
-    # fail-closed。格式类 = TOOL_CALL_UNCLOSED + 旧 text 快照的
-    # PROTOCOL_VIOLATION(EXEC-31b 起 text 快照只能来自旧数据/配置错误,
-    # 纯协议错误); native 流边界守卫(tool_stream/boundary.py)产出的
-    # 未闭合块 violations 带 source_protocol=native, 不在降级集合内。
-    if violations and all(
-        str(v.code or "") in {"TOOL_CALL_UNCLOSED", "PROTOCOL_VIOLATION"}
-        and str(getattr(v, "source_protocol", "") or "") in {"text", ""}
+    has_blocking_violation = any(
+        str(getattr(v, "code", "") or "").strip().upper() in _BLOCKING_PROTOCOL_VIOLATION_CODES
         for v in violations
-    ):
+    )
+    if violations and not has_blocking_violation:
+        # 无论 text 还是 native 协议，纯格式/未闭合流边界错误均归为可续跑 unfinished，避免长任务被意外终止。
+        is_unclosed = all(
+            str(v.code or "").strip().upper() == "TOOL_CALL_UNCLOSED"
+            or (
+                str(v.code or "").strip().upper() == "PROTOCOL_VIOLATION"
+                and str(getattr(v, "source_protocol", "") or "") in {"text", ""}
+            )
+            for v in violations
+        )
         return ToolLoopResponseDecision(
             "break",
             ModelResponse(
                 text=(
-                    "本轮工具协议连续不符合运行约定(未闭合工具块)，系统没有执行"
+                    "本轮工具协议连续不符合运行约定(未闭合或格式异常)，系统没有执行"
                     "任何正文或伪工具块。请改用结构化工具调用(tool_use)重新发起请求。"
                 ),
                 backend=str(getattr(request.response, "backend", "") or ""),
                 runtime_status="unfinished",
-                runtime_reason="TOOL_CALL_UNCLOSED",
+                runtime_reason="TOOL_CALL_UNCLOSED" if is_unclosed else "PROTOCOL_VIOLATION",
                 runtime_source="tool_protocol_adapter",
             ),
             [],
@@ -756,7 +780,28 @@ def _invalid_tool_arguments_decision(
     response = request.response
     if not _is_invalid_tool_arguments(response):
         return None
-    if request.counters.invalid_arguments_repairs >= _INVALID_ARGUMENT_REPAIR_COUNT:
+    limit = _configured_decision_int(
+        request.agent,
+        "tool_loop_invalid_argument_repair_limit",
+        _INVALID_ARGUMENT_REPAIR_COUNT,
+    )
+    if request.counters.invalid_arguments_repairs >= limit:
+        if list(getattr(request.params, "executed_tools", None) or ()):
+            return ToolLoopResponseDecision(
+                "break",
+                ModelResponse(
+                    text=(
+                        "本轮工具参数多次未形成合法 JSON 对象，系统保留已完成工具进度；"
+                        "发送「继续」或自动续跑即可接着处理。"
+                    ),
+                    backend=str(getattr(response, "backend", "") or "tool_loop"),
+                    runtime_status="unfinished",
+                    runtime_reason="MODEL_TOOL_ARGUMENTS_INVALID",
+                    runtime_source="tool_loop",
+                ),
+                [],
+                request.counters,
+            )
         return None
     names = _truncated_tool_names_from_response(response)
     shown = "（" + "、".join(names) + "）" if names else ""
@@ -898,15 +943,24 @@ def _cumulative_repair_limit(
     response: object,
     counters: ToolLoopRepairCounters,
     *,
-    runtime_status: str,
+    runtime_status: str = "unfinished",
+    agent: object | None = None,
 ) -> ToolLoopResponseDecision | None:
-    exhausted = getattr(counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT
+    limit = _configured_decision_int(
+        agent,
+        "tool_loop_cumulative_repair_limit",
+        _MAX_CUMULATIVE_TURN_REPAIR_COUNT,
+    )
+    if limit <= 0:
+        return None
+    exhausted = getattr(counters, "cumulative_turn_repairs", 0) >= limit
     if not exhausted:
         return None
+    text = str(getattr(response, "text", "") or "").strip()
     return ToolLoopResponseDecision(
         "break",
         ModelResponse(
-            text=str(getattr(response, "text", "") or ""),
+            text=text or "本轮连续纠偏达到单回合上限，已完成工作与记录均已保留；发送「继续」即可接着推进。",
             backend=str(getattr(response, "backend", "") or "tool_loop"),
             runtime_status=runtime_status,
             runtime_reason="cumulative_turn_repairs_exceeded",
@@ -929,7 +983,12 @@ def _native_truncated_write_decision(
         return None
     if not _has_truncated_empty_write(calls):
         return None
-    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="failed"):
+    if exhausted := _cumulative_repair_limit(
+        request.response,
+        request.counters,
+        runtime_status="unfinished",
+        agent=request.agent,
+    ):
         return exhausted
     # 未完成响应整轮零执行，不会生成工具失败记录；预算只按本工具循环已追加的纠偏次数累计。
     attempts = int(request.counters.truncated_write_repairs) + 1
@@ -1161,7 +1220,12 @@ def _downgrade_next_call_reasoning(request: _NoToolCallsRequest) -> ToolLoopRepa
 def _truncated_output_resume_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDecision | None:
     if not _is_provider_length_truncated(request.response):
         return None
-    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="unfinished"):
+    if exhausted := _cumulative_repair_limit(
+        request.response,
+        request.counters,
+        runtime_status="unfinished",
+        agent=request.agent,
+    ):
         return exhausted
     if request.counters.truncated_output_repairs >= _TRUNCATED_OUTPUT_RESUME_COUNT:
         return None
@@ -1284,14 +1348,13 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
             #   于是同一策略原地打转——两个子代理各被截断 3/4 次、重启 4/5 个 attempt、耗掉 35 分钟才
             #   碰巧跑完。这里改成轮内续跑：先把断点续写指令回灌，同一个 run 再走一轮；超限才按
             #   unfinished 收口，让上游按既有恢复路径处理。
-            if getattr(request.counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT:
-                final_response = fast_replace(
-                    final_response,
-                    runtime_status="unfinished",
-                    runtime_reason="cumulative_turn_repairs_exceeded",
-                    runtime_source="tool_loop",
-                )
-                return ToolLoopResponseDecision("break", final_response, [], request.counters)
+            if exhausted := _cumulative_repair_limit(
+                final_response,
+                request.counters,
+                runtime_status="unfinished",
+                agent=request.agent,
+            ):
+                return exhausted
             if request.counters.truncated_output_repairs < _TRUNCATED_OUTPUT_RESUME_COUNT:
                 from ..tool_model_generation import arm_output_limit_resume_segment
 
@@ -1338,6 +1401,8 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
                 reset_fields["truncated_write_repairs"] = 0
             if hasattr(counters, "truncated_output_repairs"):
                 reset_fields["truncated_output_repairs"] = 0
+            if hasattr(counters, "cumulative_turn_repairs"):
+                reset_fields["cumulative_turn_repairs"] = 0
             clean_counters = fast_replace(counters, **reset_fields) if reset_fields else counters
         else:
             clean_counters = request.counters

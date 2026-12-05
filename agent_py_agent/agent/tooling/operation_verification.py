@@ -20,7 +20,16 @@ _MAX_VISIBLE_OPERATION_GROUP_COUNT = 12
 _MAX_REFS_PER_CALL_COUNT = 4
 _MUTATING_EFFECTS = frozenset({"mutating", "dangerous"})
 _PRE_HANDLER_FAILURE_STAGES = frozenset(
-    {"protocol", "authorization", "validation", "runtime_gate"}
+    {
+        "protocol",
+        "authorization",
+        "validation",
+        "runtime_gate",
+        "policy",
+        "preflight",
+        "materialization_pre_commit",
+        "availability",
+    }
 )
 _PUBLIC_VERIFICATION_STATUSES = frozenset(
     {
@@ -34,7 +43,7 @@ _PUBLIC_VERIFICATION_STATUSES = frozenset(
     }
 )
 _PUBLIC_OVERALL_STATUSES = frozenset(
-    {"none", "succeeded", "uncertain", "partial", "cancelled", "failed"}
+    {"none", "succeeded", "uncertain", "partial", "not_started", "cancelled", "failed"}
 )
 
 
@@ -326,15 +335,19 @@ def _verification_status(item: dict[str, object]) -> str:
         return "cancelled"
     if operation_status == "running":
         return "incomplete"
-    if operation_status == "failed":
-        return "not_started" if effect_outcome == "not_started" else "failed"
+    if effect_outcome == "not_started":
+        return "not_started"
     failure_stage = str(item.get("failure_stage") or "").strip().lower()
+    # 升级前遗留记录可能缺 effect_outcome，按前置阶段 + handler 未执行归为未启动。
     if (
-        item.get("ok") is not True
+        (operation_status == "failed" or item.get("ok") is not True)
+        and not effect_outcome
         and item.get("handler_executed") is not True
         and failure_stage in _PRE_HANDLER_FAILURE_STAGES
     ):
         return "not_started"
+    if operation_status == "failed" or effect_outcome == "failed":
+        return "failed"
     return "unverified"
 
 
@@ -398,11 +411,12 @@ def _overall_verification_status(operations: list[dict[str, object]]) -> str:
         return "succeeded"
     if "unknown" in statuses or "unverified" in statuses or "incomplete" in statuses:
         return "uncertain"
-    if "succeeded" in statuses:
-        return "partial"
     if statuses == {"cancelled"}:
         return "cancelled"
-    return "failed"
+    if "not_started" in statuses and statuses <= {"not_started", "cancelled"}:
+        return "not_started"
+    # 零物理不确定性时的已处理确定性失败或混合终态不再放大成整轮 failed。
+    return "partial"
 
 
 # LLM: 用户摘要按工具、Schema 动作和核验状态聚合；不得携带内部 operation/call 标识。
