@@ -10,6 +10,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import request_worker, stop_convergence
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -178,7 +179,17 @@ def test_scoped_feishu_new_retries_same_message_after_pool_capacity_returns(gate
         assert rejected["error_code"] == "OWNER_POOL_CAPACITY_EXCEEDED", rejected
         assert rejected["effect_outcome"] == "not_started" and rejected["retryable"] is True
         assert rejected["control_state"] == "prepared"
-        operation_id = rejected["operation_id"]
+        assert "operation_id" not in rejected
+        assert "status_path" not in rejected
+        operation_id, _ = operations.gateway_control_operation_identity(
+            GatewayControlScope(
+                user_id="wave-user",
+                channel="feishu",
+                conversation_id="wave-session",
+                metadata={"message_id": "retry-new"},
+            ),
+            "/new",
+        )
         receipt_path = operations.gateway_control_operation_path(paths, operation_id)
         assert read_json_file(receipt_path)["state"] == "prepared"
         assert pool.peek(target) is None
@@ -332,11 +343,21 @@ def test_control_reports_active_index_coverage_gap_without_acting(gateway, chann
     assert result["details"]["effect_outcome"] == "not_started"
     assert result["details"]["retryable"] is True
     assert result["details"]["activity_error_code"] == "STATUS_PROCESSING_RECORD_UNREADABLE"
+    assert "operation_id" not in result
+    assert "status_path" not in result
     assert claim.path.read_bytes() == corrupt
     assert not (paths.terminal / claim.path.name).exists()
 
-
-    operation_id = result["operation_id"]
+    user = "local-agent" if channel == "local" else "wave-user"
+    operation_id, _ = operations.gateway_control_operation_identity(
+        GatewayControlScope(
+            user_id=user,
+            channel=channel,
+            conversation_id="wave-session",
+            metadata={"message_id": "probe-with-gap"},
+        ),
+        command,
+    )
     receipt_path = operations.gateway_control_operation_path(paths, operation_id)
     assert read_json_file(receipt_path)["state"] == "prepared"
     claim.path.write_bytes(original)
