@@ -953,7 +953,7 @@ def _quarantine_receipt_index(paths, index, expected_identity):
 # LLM: 正常读不取维护锁；缺库/缺schema时非阻塞竞选，锁内重核，写者必须已持同一维护锁。
 # 函数用途: 打开同一Gateway归档索引，必要时从已提交段一次性恢复定位投影。
 def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=None, rebuild_stats=None):
-    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     if not writable:
         raise ValueError("gateway receipt index maintenance requires write authority")
     deadline = rebuild_budget[2] if rebuild_budget is not None else None
@@ -1010,9 +1010,9 @@ def _receipt_index(paths, *, writable=False, staging_time=None, rebuild_budget=N
     if not index.exists():
         descriptor = os.open(index, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         os.close(descriptor)
-    connection = open_budgeted_sqlite(index, str(index), timeout=timeout())
-    connection.execute(_RECEIPT_TABLE_SQL)
-    return connection
+    with close_sqlite_on_error(open_budgeted_sqlite(index, str(index), timeout=timeout())) as connection:
+        connection.execute(_RECEIPT_TABLE_SQL)
+        return connection
 
 
 class GatewayArchiveCoveragePending(BlockingIOError):

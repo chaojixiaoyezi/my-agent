@@ -64,19 +64,17 @@ _indexes += tuple(
 @contextmanager
 def _database(owner_home):
     """只补本扩展表，不实例化重型 Agent 或另建业务库。"""
-    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     path = runtime_db_path(Path(owner_home))
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = open_budgeted_sqlite(path, timeout=5)
-    conn.row_factory = sqlite3.Row
-    try:
+    with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=5)) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute(_table_ddl)
         for statement in _indexes:
             conn.execute(statement)
         with conn:
             yield conn
-    finally:
-        conn.close()
+    conn.close()
 
 
 def _json(value):

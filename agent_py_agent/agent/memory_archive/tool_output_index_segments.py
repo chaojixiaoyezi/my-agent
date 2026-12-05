@@ -700,7 +700,7 @@ def _pins_digest(pins) -> str:
 
 # 函数用途: 打开 owner runtime.db 只读连接用于批量解析 attempt/run 到 task 归属；缺失返回 (None, False)，不可读返回 (None, True)。
 def _open_retire_runtime_db(owner_home: Path) -> tuple[sqlite3.Connection | None, bool]:
-    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
     from ..runtime_db.schema import runtime_db_path
 
@@ -719,10 +719,10 @@ def _open_retire_runtime_db(owner_home: Path) -> tuple[sqlite3.Connection | None
         if wal.is_symlink() or shm.is_symlink() or (wal.exists() and not shm.is_file()):
             return None, True
         uri = sqlite_readonly_probe_uri(db)
-        conn = open_budgeted_sqlite(db, uri, uri=True, timeout=0.05)
-        conn.execute('PRAGMA query_only=ON')
-        conn.execute('BEGIN')
-        return conn, False
+        with close_sqlite_on_error(open_budgeted_sqlite(db, uri, uri=True, timeout=0.05)) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            conn.execute('BEGIN')
+            return conn, False
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return None, True
 

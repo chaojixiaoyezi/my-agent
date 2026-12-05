@@ -42,7 +42,7 @@ class MemoryReadIndex:
     # LLM: 创建前拒绝符号链接和多链接，初始种子0600；只读mode=ro不能意外创建缺失库。
     # 函数用途: 打开本次短连接，拒绝异常索引路径。
     def _connect(self, *, write=False):
-        from ..io.sqlite_pool import open_budgeted_sqlite
+        from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         if write:
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -53,9 +53,10 @@ class MemoryReadIndex:
         metadata = self.path.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise NoFollowPathError("invalid memory read index")
-        connection = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=0)
-        connection.row_factory = sqlite3.Row
-        return connection
+        uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
+        with close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)) as connection:
+            connection.row_factory = sqlite3.Row
+            return connection
 
     # LLM: 语义签名含坐标/ID/version/索引正文，touch不重置；仍以当前根绑定候选，旧格式索引需重建。
     # 函数用途: 查询派生水位，缺库时返回可观察的missing而非零条完整结果。

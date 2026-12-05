@@ -13,7 +13,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -1241,6 +1241,17 @@ def _release_collected_ticket(ticket) -> None:
 
 
 _UNSET_SQLITE_OPTION = object()
+
+
+@contextmanager
+def close_sqlite_on_error(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """初始化成功时把打开的连接交给调用方。失败时先关闭连接，再传播原异常。"""
+    try:
+        yield connection
+    except BaseException:
+        with suppress(BaseException):
+            connection.close()
+        raise
 
 
 def open_budgeted_sqlite(
