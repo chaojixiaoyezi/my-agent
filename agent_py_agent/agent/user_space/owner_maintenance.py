@@ -723,7 +723,8 @@ def run_owner_retention_if_due(
         effects['storage_maintenance'] = run_owner_storage_maintenance_slice(
             home, previous, retention, now=current, quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
             state_locked=True, config=config, include_global_indexes=include_global_indexes,
-            local_events_already_ran=local_events_ran)
+            local_events_already_ran=local_events_ran,
+            local_events_store_absent=_local_events_store_absent(effects.get('local_store_events_maintenance')))
         if projection is not None:
             effects['local_store_fts_upgrade'] = projection
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
@@ -739,6 +740,10 @@ def _partial_store_cursor(previous: dict[str, Any], key: str) -> dict | None:
     if isinstance(before, dict) and before.get("partial") is True and isinstance(before.get("cursor"), dict):
         return before["cursor"]
     return None
+
+
+def _local_events_store_absent(report: dict[str, Any] | None) -> bool:
+    return isinstance(report, dict) and report.get('executed') is False and report.get('reason') == 'no_local_store'
 
 
 # LLM: 可信owner维护沿原节拍续跑持久化清理身份；保留安全门、owner核验及未知执行错误原抛，不开放公开恢复参数。
@@ -1816,7 +1821,8 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             quota_max_ms=raw_ms, quota_max_entries=raw_entries,
             state_locked=True, config=config,
             include_global_indexes=include_global_indexes,
-            local_events_already_ran='local_store_events_maintenance' in auxiliary)
+            local_events_already_ran='local_store_events_maintenance' in auxiliary,
+            local_events_store_absent=_local_events_store_absent(auxiliary.get('local_store_events_maintenance')))
         continuation = bool(storage.get('continuation_pending', storage.get('partial', False)))
         storage = {**storage, 'maintenance_epoch': expected[1] + 1}
     else:
@@ -1924,7 +1930,8 @@ def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0,
 
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
-                                        config=None, include_global_indexes=False, local_events_already_ran: bool = False):
+                                        config=None, include_global_indexes=False, local_events_already_ran: bool = False,
+                                        local_events_store_absent: bool = False):
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -2098,11 +2105,17 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if kind.kind == 'global_indexes' and not global_allowed:
                 return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
             if kind.kind == 'local_events' and local_events_already_ran:
-                # 本拍已执行旧事件切片；仅在通道游标自身仍有未完续扫状态时保留续点，否则本拍不再重复扫描也不标为未完成。
+                # 本拍已执行旧事件切片：无 local.db（no_local_store）且通道无续点时无需额外页回收，直接收口；
+                # 存在真实 local.db 时延后到下一拍，避免同拍双扫并确保 local_events 通道（含增量 VACUUM）照常运行。
                 has_lane_continuation = bool(
                     cursor.get('after') or cursor.get('cycle_pending') or cursor.get('phase')
                 )
-                return {'cursor': cursor, 'complete': not has_lane_continuation, 'items': 0, 'bytes': 0}
+                return {
+                    'cursor': cursor,
+                    'complete': local_events_store_absent and not has_lane_continuation,
+                    'items': 0,
+                    'bytes': 0,
+                }
             outer = StorageLaneBudget(budget['items'], budget['bytes'], budget['deadline'])
             bounded = outer.capped(items=scan_limits.max_entries, size=scan_limits.max_bytes, ms=lane_ms)
             if bounded.exhausted():
@@ -2294,7 +2307,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
                 quota_max_ms=raw_ms, quota_max_entries=raw_entries, state_locked=True,
                 config=config, include_global_indexes=include_global_indexes,
-                local_events_already_ran=local_events_already_ran)
+                local_events_already_ran=local_events_already_ran,
+                local_events_store_absent=local_events_store_absent)
 
     expected = maintenance_fence(previous)
 

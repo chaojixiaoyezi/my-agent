@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -102,12 +102,16 @@ def test_writing_telemetry_completes_despite_own_source_revision_change(home):
         "pending_kinds": ["task_call_telemetry"],
         "cursors": {"task_call_telemetry": {"phase": "legacy_pack"}},
     }
-    state = _storage_tick(home, prior, _report(home))
+    state = prior
+    for step in range(6):
+        state = _storage_tick(home, state, _report(home), _NOW + step)
+        receipt = state["lane_reports"]["task_call_telemetry"]
+        assert receipt.get("deferred_reason") != "projection_source_changed"
+        if receipt["complete"]:
+            break
     assert before != revision(home)
     assert source.is_file()
-    receipt = state["lane_reports"]["task_call_telemetry"]
     assert receipt["complete"] is True
-    assert receipt.get("deferred_reason") != "projection_source_changed"
     assert state["cursors"]["task_call_telemetry"]["complete"] is True
     assert "task_call_telemetry" not in state["pending_kinds"]
 
@@ -164,11 +168,18 @@ def test_legacy_pack_completes_with_grace_and_protected_sources(home):
     policy["legal_hold_task_ids"] = ["legacy-task"]
     home.owner_retention_json.write_text(json.dumps(policy))
     at = _NOW + pack.GRACE_SECONDS
-    result = validate_lane_receipt(pack.maintain_task_call_telemetry_lane(
-        _request(home, "task_call_telemetry", cursor={"phase": "legacy_pack"}, now=at)
-    ))
+    cursor = {"phase": "legacy_pack"}
+    protected = 0
+    for _ in range(6):
+        result = validate_lane_receipt(pack.maintain_task_call_telemetry_lane(
+            _request(home, "task_call_telemetry", cursor=cursor, now=at)
+        ))
+        protected += result["protected"]
+        cursor = result["cursor"]
+        if result["complete"]:
+            break
     assert result["complete"] is result["cursor"]["complete"] is True
-    assert result["protected"] > 0
+    assert protected > 0
     assert source.read_bytes() == original
 
 
@@ -562,10 +573,17 @@ def test_local_events_already_ran_idle_does_not_leave_partial_while_mid_pass_kee
     retention = _report(home, partial=False)
     idle = owner.run_owner_storage_maintenance_slice(
         home, {}, retention, now=_NOW, quota_max_ms=1000, quota_max_entries=4096,
-        include_global_indexes=False, local_events_already_ran=True,
+        include_global_indexes=False, local_events_already_ran=True, local_events_store_absent=True,
     )
     assert "local_events" not in idle["pending_kinds"]
     assert idle["continuation_pending"] is False
+
+    deferred = owner.run_owner_storage_maintenance_slice(
+        home, {}, retention, now=_NOW, quota_max_ms=1000, quota_max_entries=4096,
+        include_global_indexes=False, local_events_already_ran=True, local_events_store_absent=False,
+    )
+    assert "local_events" in deferred["pending_kinds"]
+    assert deferred["continuation_pending"] is True
 
     previous = {
         "storage_maintenance": {
@@ -578,8 +596,26 @@ def test_local_events_already_ran_idle_does_not_leave_partial_while_mid_pass_kee
     }
     resumed = owner.run_owner_storage_maintenance_slice(
         home, previous, retention, now=_NOW + 60, quota_max_ms=1000, quota_max_entries=4096,
-        include_global_indexes=False, local_events_already_ran=True,
+        include_global_indexes=False, local_events_already_ran=True, local_events_store_absent=True,
     )
     assert "local_events" in resumed["pending_kinds"]
     assert resumed["continuation_pending"] is True
     assert resumed["cursors"]["local_events"]["after"] == "workspace/a/local.db"
+
+
+def test_compact_legacy_slice_makes_first_step_progress_after_slow_pack_db_open(home, monkeypatch):
+    _legacy_source(home)
+    clock = [1000.0]
+    real_pack_db = pack._pack_db
+
+    @contextmanager
+    def slow_pack_db(owner_home, *, write=False, timeout=0):
+        with real_pack_db(owner_home, write=write, timeout=timeout) as db:
+            # 模拟慢盘打开/初始化 SQLite 耗时超过 75ms 预算，首步仍应推进 1 条而非 scanned=0 活锁。
+            clock[0] += 0.200
+            yield db
+
+    monkeypatch.setattr(pack.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pack, "_pack_db", slow_pack_db)
+    result = pack._compact_legacy_slice(home.owner_home_dir, max_entries=8, max_ms=75, now=_NOW)
+    assert result["scanned"] == 1

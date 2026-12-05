@@ -183,7 +183,8 @@ def test_idle_retirement_from_another_thread_skips_active_lease(tmp_path, monkey
     index = SubagentRunIndex(tmp_path)
     sqlite_pool.invalidate(index.path)
     real_now = sqlite_pool._now
-    now = [real_now()]
+    # 取高于真实时钟的精确整数起点，避免 real_now() 跨 2 的幂次时 (a + 60) - a 浮点舍入略小于 60，同时防止后台线程提前回收。
+    now = [float(int(real_now()) + 1000)]
     # 拨动的池时钟只对本用例的主线程和借用线程生效：同进程其他线程照真实时间做借出巡检，不会提前退役或借走本用例的空闲连接。
     test_threads = {get_ident()}
     monkeypatch.setattr(sqlite_pool, "_now", lambda: now[0] if get_ident() in test_threads else real_now())

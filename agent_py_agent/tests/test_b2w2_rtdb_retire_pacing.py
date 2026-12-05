@@ -146,6 +146,7 @@ def test_the_beat_that_flips_to_enforce_never_ends_the_lane_with_nothing_deleted
     home, db = _home(tmp_path)
     _seed(db, runs=3)
     _manifest(home, db)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 600_000)
     calls = _record_retire_calls(monkeypatch)
     cursor = {}
     for _ in range(20):

@@ -2106,7 +2106,8 @@ def _compact_legacy_slice(
                 owner, relative_parts=PARTS, lock_name='.telemetry.lock', wait_check=check_deadline
             ):
                 with _pack_db(owner, write=True, timeout=max(0, deadline - time.monotonic())) as db:
-                    check_deadline()
+                    if result['scanned']:
+                        check_deadline()
                     entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes, unlink)
             if entry.get('needs_unlink'):
                 return entry

@@ -107,7 +107,21 @@ def _new_fd_paths(before, after):
     return sorted(path for fd, path in after.items() if path and path != before.get(fd))
 
 
+def _settle_projection_replay(case):
+    persistence = getattr(getattr(case.agent, "subagents", None), "persistence", None)
+    if persistence is None:
+        return
+    while True:
+        future = getattr(persistence, "_projection_replay", None)
+        if future is None:
+            return
+        future.result(timeout=60)
+        if getattr(persistence, "_projection_replay", None) is future:
+            return
+
+
 def _retire_idle_closeout_pools(case):
+    _settle_projection_replay(case)
     from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
     from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db
     from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
@@ -246,9 +260,8 @@ def test_live_pending_snapshot_resumes_only_pre_boundary_requests(tmp_path, monk
         later = case.agent.subagents.lifecycle.record_capability_request(child, RecordCapabilityRequestParams(
             problem="late independent request", needed_capability="network", requested_tools=["web_fetch"]))
         late_child, late_request = _blocked(case.agent, claim.request_id)
-        before = _fd_count()
-        close()
-        assert _fd_count() - before == 0
+        with _release_window_descriptor_balance(case):
+            close()
         proof = read_json_file(claim.path)["capability_closeout"]
         assert proof["acknowledged"] is True and proof["snapshot_pending"] is False
         assert proof["requests"] == {child: [original_request]}
