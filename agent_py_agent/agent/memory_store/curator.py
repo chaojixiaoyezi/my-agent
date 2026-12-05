@@ -1969,8 +1969,9 @@ class _CuratorPromotionMixin:
         if not self._promotion_backlog_enabled(effective_config=config):
             return 0, (), ()
         current = self.state_store.assert_lease(context.lease_id).candidate_scan_cursor
+        params = inspect.signature(self._promote_eligible).parameters
         # 旧写者整体替换非空游标；空游标是初次运行，仍走原窗口。
-        reseeding = bool(current) and ("retry" not in current or "scan_active" not in current)
+        reseeding = "retry_out" in params and bool(current) and ("retry" not in current or "scan_active" not in current)
         if reseeding and "retry" not in current:
             current = {}
         retry = dict(current.get("retry", {}))
@@ -2025,7 +2026,6 @@ class _CuratorPromotionMixin:
             cursor["active"] = bool(scan_active)
         if len(fresh) > free:
             cursor["active"] = True
-        params = inspect.signature(self._promote_eligible).parameters
         if "retry_out" not in params:
             result = self._promote_eligible(list(dict.fromkeys((*identifiers, *due))))
             if cursor:
