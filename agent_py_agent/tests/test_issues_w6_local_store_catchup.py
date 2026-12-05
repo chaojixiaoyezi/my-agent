@@ -143,20 +143,41 @@ def test_legal_hold_makes_no_commits_or_deletions(tmp_path, monkeypatch):
     assert report.get("deleted_items", 0) == report.get("freed_bytes", 0) == 0
 
 
-def test_workspace_databases_round_robin_and_clean_cycle(tmp_path):
+def test_workspace_databases_round_robin_and_clean_cycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(maintenance, "STEADY_STATE_EVENTS_KEEP_LAST", 1)
     home = home_paths(tmp_path / "home")
-    stores = [_store(home, name) for name in ("a", "b")]
-    expected = [store.db_path.relative_to(home.owner_home_dir).as_posix() for store in stores]
-    first = _lane(_request(home))
+    stores = {}
+    for name in ("a", "b"):
+        store = _store(home, name)
+        stores[store.db_path.relative_to(home.owner_home_dir).as_posix()] = store
+
+    idle = _lane(_request(home))
+    assert idle["complete"] is True
+    assert idle["cycle_generation"] == 1
+    assert idle["items"] >= 2
+    assert idle["cursor"] == {"cycle_generation": 1}
+
+    appended = {}
+    for path, store in stores.items():
+        ids = []
+        _append(store, ids, "prunable")
+        _append(store, ids, "retained")
+        appended[path] = ids
+
+    first = _lane(_request(home, cursor=idle["cursor"]))
+    first_path = first["cursor"]["after"]
+    assert first_path in stores
+    (second_path,) = stores.keys() - {first_path}
+    assert _db_ids(stores[first_path]) == appended[first_path][-1:]
+    assert _db_ids(stores[second_path]) == appended[second_path]
+
     second = _lane(_request(home, cursor=first["cursor"]))
-    finish = _lane(_request(home, cursor=second["cursor"]))
-    next_cycle = _lane(_request(home, cursor=finish["cursor"]))
-    assert {first["cursor"]["after"], second["cursor"]["after"]} == set(expected)
-    assert next_cycle["cursor"]["after"] == first["cursor"]["after"]
-    assert not first["complete"] and not second["complete"]
-    assert finish["complete"] and finish["items"] == 0
-    assert finish["cycle_generation"] == next_cycle["cycle_generation"] == 1
-    for report in (first, second, next_cycle):
+    assert second["cursor"]["after"] == second_path
+    assert _db_ids(stores[second_path]) == appended[second_path][-1:]
+    for report in (first, second):
+        assert report["complete"] is False
+        assert report["cycle_generation"] == 1
+        assert report["deleted_items"] == 1
         assert len(json.dumps(report["cursor"]).encode()) < 16 * 1024
         assert report["items"] == 1
         assert report["cursor"]["phase"] in {"events", "vacuum"}

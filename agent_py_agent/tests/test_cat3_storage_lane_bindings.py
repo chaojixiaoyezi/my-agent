@@ -208,11 +208,20 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
     monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', resolve)
     monkeypatch.setattr(owner_maintenance, '_owner_pressure', lambda home: None)
     monkeypatch.setattr(owner_maintenance, '_deferred_quota_reconciliation', lambda *args, **kwargs: {'complete': True})
-    retention = SimpleNamespace(applied=True, legal_hold=False, load_errors=[])
+    retention = SimpleNamespace(applied=True, legal_hold=False, load_errors=[], scan_partial=True)
     config = SimpleNamespace(retention_scan_slice_entries=128, retention_scan_slice_bytes=8192,
                              retention_scan_slice_ms=1000)
-    previous = {'storage_maintenance': {'continuation_pending': True, 'pending_kinds': list(_HISTORY_LANES),
-                                       'retention_deletion_safe': True}}
+    # 保全模式仍可续扫自证的运行历史，完整的投影仅保留待复核身份。
+    pending = ['runtime_history']
+    projection_checks = {'task_call_telemetry', 'thread_index'}
+    previous = {'storage_maintenance': {
+        'continuation_pending': True,
+        'pending_kinds': pending,
+        'next_kind': 'global_indexes',
+        'retention_deletion_safe': False,
+        'preservation_lanes': {'pending_kinds': pending},
+        'projection_source_revisions': {'process_sessions': {'supported': False}},
+    }}
     run_slice = owner_maintenance.run_storage_maintenance_slice
     def one_adapter(*args, **kwargs):
         if zero_budget and args[1]:
@@ -228,19 +237,32 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
             checks += 1
             return checks > 1
         return run_slice(*args, **kwargs, should_yield=should_yield)
-    options = dict(now=200_000, config=config, include_global_indexes=True)
+    options = dict(now=200_000, config=config, include_global_indexes=True, state_locked=True)
     with monkeypatch.context() as small:
         small.setattr(owner_maintenance, 'run_storage_maintenance_slice', one_adapter)
         first = owner_maintenance.run_owner_storage_maintenance_slice(home, previous, retention, **options)
     assert not first['errors'] and called == []
     if zero_budget:
         assert resolved == [], '外层零额度不得提前发现来源协议或解析领域'
-    assert {'task_call_telemetry', 'thread_index'} <= set(first['projection_check_pending'])
+    assert projection_checks <= set(first['projection_check_pending'])
     second = owner_maintenance.run_owner_storage_maintenance_slice(
         home, {'storage_maintenance': first}, retention, **options)
     assert not second['errors'] and not second['continuation_pending']
     assert second['projection_check_pending'] == []
-    assert set(called) == set(_HISTORY_LANES) and len(called) == len(_HISTORY_LANES)
-    ran = second['lane_reports']
-    assert not set(storage_lanes.LANE_PROJECTION_BINDINGS).intersection(ran)
+    assert called == pending
+    assert second['preservation_lanes']['ran'] == pending
     assert second['deletion_enabled'] is False
+
+    called.clear()
+    resolved.clear()
+    deletion_safe = {'storage_maintenance': {
+        **previous['storage_maintenance'],
+        'retention_deletion_safe': True,
+        'completed': sorted(projection_checks | {'global_indexes'}),
+    }}
+    complete_retention = SimpleNamespace(applied=True, legal_hold=False, load_errors=[], scan_partial=False)
+    state = owner_maintenance.run_owner_storage_maintenance_slice(home, deletion_safe, complete_retention, **options)
+    assert not state['errors'] and not state['continuation_pending']
+    assert state['retention_deletion_safe'] is True
+    assert state['projection_check_pending'] == []
+    assert resolved == called == state['completed'] == pending
