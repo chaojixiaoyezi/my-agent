@@ -1922,6 +1922,9 @@ def _handle_persistent_control_operation(
     payload = gateway_control_operation_status_payload(receipt)
     if receipt.submission_refusal is not None:
         # 副作用尚未开始；让原投递方按同一消息身份重试，避免进入只读回执轮询。
+        # prepared 回执只供服务端幂等恢复；拒收响应不得把它作为可轮询操作交给客户端。
+        payload.pop("operation_id", None)
+        payload.pop("status_path", None)
         handler._send_json(503, payload)
         return
     status = 202 if (
