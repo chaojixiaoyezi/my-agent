@@ -804,6 +804,17 @@ def _reissue_panel(adapter, state_path, owner_home, binding_ref, claims, actor, 
             _REPLACEMENT_SENDS.discard(claim_key)
 
 
+def _log_panel_exception(stage: str, exc: BaseException) -> None:
+    """记录飞书面板异常类型与 errno，避免静默吞掉排查线索。"""
+    errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+    logger.warning(
+        "feishu_panel_error stage=%s error_type=%s%s",
+        stage,
+        type(exc).__name__,
+        errno_part,
+    )
+
+
 def handle_panel_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, Any] | None:
     """处理飞书卡片 my_agent_panel_action 回调操作。"""
     value = norm.get("value") or {}
@@ -812,13 +823,14 @@ def handle_panel_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
 
     binding_ref = str(value.get("binding_ref") or "").strip()
     if not binding_ref:
-        return {"toast": {"type": "error", "content": "卡片绑定标识缺失。"}}
+        return {"toast": {"type": "error", "content": "卡片绑定标识缺失，请重新发送 /agents 打开新面板。"}}
 
     home_root = Path(getattr(adapter, "my_agent_home", "") or ".")
     try:
         claims = verify_panel_binding(home_root, binding_ref)
-    except Exception:
-        return {"toast": {"type": "error", "content": "卡片签名校验失败或已损坏。"}}
+    except Exception as exc:
+        _log_panel_exception("verify_panel_binding", exc)
+        return {"toast": {"type": "error", "content": "卡片签名校验失败或已失效，请重新发送 /agents 打开新面板。"}}
 
     actor = str(norm.get("operator_open_id") or "").strip()
     message_id = str(norm.get("message_id") or "").strip()
@@ -860,10 +872,12 @@ def handle_panel_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
             # 实时群成员资格检查
             try:
                 is_member = _current_group_member(adapter, base_group_chat_id, actor)
-            except GroupMembershipError:
-                return {"toast": {"type": "error", "content": "群成员状态暂时不可核验，请稍后重试。"}}
-            except Exception:
-                return {"toast": {"type": "error", "content": "群成员状态核验异常。"}}
+            except GroupMembershipError as exc:
+                _log_panel_exception("group_membership_public", exc)
+                return {"toast": {"type": "error", "content": "群成员状态暂时不可核验，请稍后点击卡片重试。"}}
+            except Exception as exc:
+                _log_panel_exception("group_membership_public_unexpected", exc)
+                return {"toast": {"type": "error", "content": "群成员状态核验失败，请稍后重试（若已退出该群请先确认群身份）。"}}
             if not is_member:
                 return {"toast": {"type": "error", "content": "您不在该群组中，无权操作此卡片。"}}
         elif audience == "dm_detail":
@@ -872,10 +886,12 @@ def handle_panel_card_action(adapter: Any, norm: dict[str, Any]) -> dict[str, An
             # 群成员资格核验（离开原群后立即丧失群任务私聊卡控制权）
             try:
                 is_member = _current_group_member(adapter, base_group_chat_id, actor)
-            except GroupMembershipError:
-                return {"toast": {"type": "error", "content": "群成员状态暂时不可核验，请稍后重试。"}}
-            except Exception:
-                return {"toast": {"type": "error", "content": "群成员状态核验异常。"}}
+            except GroupMembershipError as exc:
+                _log_panel_exception("group_membership_detail", exc)
+                return {"toast": {"type": "error", "content": "群成员状态暂时不可核验，请稍后点击卡片重试。"}}
+            except Exception as exc:
+                _log_panel_exception("group_membership_detail_unexpected", exc)
+                return {"toast": {"type": "error", "content": "群成员状态核验失败，请稍后重试（若已退出原群将无法查看详情）。"}}
             if not is_member:
                 return {"toast": {"type": "error", "content": "您已不在原群组中，无法查看该群任务详情。"}}
             # 私聊会话锁检查

@@ -302,7 +302,18 @@ def _print_tui_failure(app: object, *, exit_code: int, error: BaseException | No
     diagnostic = {key: value for key in ("error_code", "request_id", "diagnostic_ref")
                   if isinstance(value := getattr(error, key, facts.get(key)), str) and value}
     diagnostic.setdefault("error_code", "TUI_APPLICATION_ERROR" if error is not None else "TUI_NONZERO_EXIT")
-    _cprint("\n界面异常退出：" + json.dumps({"exit_code": exit_code, **diagnostic}, ensure_ascii=False))
+    error_type = type(error).__name__ if error is not None else ""
+    cause_hint = (
+        f"界面运行发生未预期异常（{error_type}，退出码 {exit_code}）。"
+        if error_type
+        else f"界面以非零状态退出（退出码 {exit_code}），未进入正常会话收尾。"
+    )
+    guidance = "排查建议：可先用 `my-agent --plain` 启动或检查运行日志；如需提交问题，请附带下方诊断编号。"
+    _cprint(
+        f"\n{cause_hint}\n{guidance}\n"
+        + "诊断信息："
+        + json.dumps({"exit_code": exit_code, **diagnostic}, ensure_ascii=False)
+    )
 
 
 # LLM: 只在 Gateway 模式启动；空闲判定复用 TUI 既有的结构化引用（运行/排队计数、审批协调器、输入框与焦点、导航深度、

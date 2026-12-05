@@ -92,6 +92,7 @@ class TuiTurnSummary:
     outcome_unknown: bool = False
     work_pending: bool = field(default=False, kw_only=True)
     gateway_timing: dict[str, float] | None = field(default=None, kw_only=True)
+    notice: str = field(default="", kw_only=True)
 
 
 # LLM: pending 对象只在 adapter 内桥接审批线程；request 是授权身份，Event/decision 仅负责唤醒同一等待者。
@@ -3026,30 +3027,66 @@ class TuiTurnEventAdapter:
             request_id=self.request_id,
         )
 
-    # LLM: verbose runtime progress 只在显式 full 时显示为 system block，off/on 行仍由上游策略隐藏。
+    # LLM: runtime_progress 允许 normal（重要自动重试/排队）与 full/stream 档位以平静 system block 呈现；
+    #   内部无重试/排队的 off 级行保持静默，不暴露底层连接明细。
     # 函数用途: 处理 Gateway runtime_progress 并返回是否消费。
     def _publish_runtime_progress(self, payload: dict[str, Any]) -> bool:
-        if str(payload.get("verbose_level") or "off").lower() != "full":
+        level = str(payload.get("verbose_level") or "off").strip().lower()
+        retry = payload.get("retry") if isinstance(payload.get("retry"), dict) else None
+        queue = payload.get("provider_queue") if isinstance(payload.get("provider_queue"), dict) else None
+        if level not in {"normal", "on", "full", "stream"} and not (retry and retry.get("final") is True):
             return True
-        text = str(payload.get("text") or "")
+        text = str(payload.get("text") or "").strip()
+        if retry is not None and retry.get("final") is True and retry.get("error_code"):
+            from ...agent.gateway_parts.request_errors import gateway_client_error_message
+
+            text = gateway_client_error_message(retry.get("error_code"))
+        elif not text and retry is not None:
+            status_code = retry.get("http_status")
+            attempt = retry.get("attempt")
+            total = retry.get("total")
+            wait = retry.get("wait_seconds")
+            parts = ["模型请求遇到临时波动"]
+            if type(status_code) is int:
+                parts.append(f"HTTP {status_code}")
+            if type(attempt) is int and type(total) is int and total > 0:
+                parts.append(f"第 {attempt}/{total} 次重试")
+            if type(wait) in {int, float} and float(wait) > 0:
+                parts.append(f"等待 {float(wait):.1f}s")
+            text = "，".join(parts)
+        elif not text and queue is not None:
+            phase = str(queue.get("phase") or "")
+            pos = queue.get("queue_position")
+            if phase == "waiting":
+                text = f"模型请求排队等待中（第 {pos} 位）" if type(pos) is int and pos > 0 else "模型请求排队等待中"
+            elif phase == "admitted":
+                text = "模型请求已获得调用名额，继续执行"
+        elif text and retry is not None:
+            status_code = retry.get("http_status")
+            if type(status_code) is int and f"HTTP {status_code}" not in text and f" {status_code}" not in text:
+                text = f"{text}（HTTP {status_code}）"
         if text:
             self._runtime_progress_index += 1
             self._publish(
                 "system_message",
                 "completed",
                 f"runtime:{self.request_id}:{self._runtime_progress_index}",
-                {"text": text},
+                {"text": text, "severity": "info"},
                 request_id=self.request_id,
             )
         return True
 
-    # LLM: typed summary确认终态；首次计时优先用网关数字，稳定请求后缀幂等去重，运输未知不结算。
-    # 函数用途: 发布确认终态和消息流计时尾标，保留旧 CLI 文本合同。
+    # LLM: typed summary确认终态；首次计时优先用网关数字，稳定请求后缀幂等去重，运输未知保留 request_id 等摘要且不误结算。
+    # 函数用途: 发布确认终态和消息流计时尾标，保留旧 CLI 文本合同；温和提示不发红字 turn_failed。
     def _publish_turn_terminal(self, summary: TuiTurnSummary) -> None:
         if summary.outcome_unknown:
+            detail = str(summary.error or "").strip()
+            console_msg = "最终状态待确认，请查询原请求；本地观察退出不表示任务结束。"
+            if detail:
+                console_msg = f"{console_msg}（{detail}）"
             with self.runtime._lock:
                 if self._display_current():
-                    self.runtime.write_console("最终状态待确认，请查询原请求；本地观察退出不表示任务结束。")
+                    self.runtime.write_console(console_msg)
             self._publish("turn_observation_ended", "updated", self.turn_block_id, {}, request_id=self.request_id)
             return
         if summary.interrupted:
@@ -3074,6 +3111,14 @@ class TuiTurnEventAdapter:
                 "failed",
                 f"error:{self.request_id}",
                 {"text": summary.error, "severity": "error"},
+                request_id=self.request_id,
+            )
+        if summary.notice:
+            self._publish(
+                "system_message",
+                "completed",
+                f"notice:{self.request_id}",
+                {"text": summary.notice, "severity": "info"},
                 request_id=self.request_id,
             )
 

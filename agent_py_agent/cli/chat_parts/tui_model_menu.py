@@ -107,8 +107,10 @@ def _request_data_sync(agent, session_id: str, operation: str, payload: dict) ->
     # 本地模型配置链（model_profiles→权限/能力/记忆归档）只在 --direct 模式需要；Gateway 瘦客户端不加载它。
     from ...agent.settings.model_provider_schema import ModelProfileError
 
+    is_gateway = getattr(agent, "gateway_client_only", False) is True
+    is_read = str(operation or "").strip().lower() in {"list", "get", "status", "probe", "catalog", "models"}
     try:
-        if getattr(agent, "gateway_client_only", False) is True:
+        if is_gateway:
             return agent.request_models(session_id=session_id, operation=operation, payload={
                 **payload, "metadata": {**(payload.get("metadata") or {}),
                     "client_capabilities": {"tui_streaming": True}}})
@@ -117,8 +119,22 @@ def _request_data_sync(agent, session_id: str, operation: str, payload: dict) ->
         return execute_local_model_operation(agent, session_id, operation, payload)
     except ModelProfileError as exc:
         return {"ok": False, "message": str(exc)}
-    except Exception:  # noqa: BLE001 不显示带有密钥或路径的未知异常
-        return {"ok": False, "message": "模型配置操作失败，请检查本机配置目录是否可写。"}
+    except Exception as exc:  # noqa: BLE001 不显示带有密钥或路径的未知异常
+        errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+        err_desc = f"{type(exc).__name__}{errno_part}"
+        if is_gateway:
+            msg = (
+                f"通过 Gateway 读取模型列表失败（{err_desc}），请确认服务运行及访问凭据后重试。"
+                if is_read
+                else f"通过 Gateway 保存模型配置失败（{err_desc}），变更未确认生效，请重试或查看服务日志。"
+            )
+        else:
+            msg = (
+                f"读取本机模型配置失败（{err_desc}），请检查本机配置目录是否可读且格式正确。"
+                if is_read
+                else f"保存本机模型配置失败（{err_desc}），请检查本机配置目录是否可写。"
+            )
+        return {"ok": False, "message": msg}
 
 
 # LLM: 只认成功回执里的 selected ID；未配置明确显示空状态，不用部署占位值，保存未选择不自动切换。

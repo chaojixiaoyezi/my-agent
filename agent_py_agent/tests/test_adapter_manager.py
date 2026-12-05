@@ -978,8 +978,9 @@ class TestChannelManagerDurableDelivery:
         request = urlopen.call_args.args[0]
         assert request.get_header("X-user-id") == "ou_private"
         assert request.get_header("X-channel") == "feishu"
-        assert text == "错误: 任务处理失败，请稍后重试。"
-        assert "GATEWAY_WORKER_UNHANDLED_ERROR" not in text
+        assert "执行未成功完成" in text
+        assert "GATEWAY_WORKER_UNHANDLED_ERROR" in text
+        assert "unknown" not in text and "ou_private" not in text
 
     def test_restart_recovers_pre_post_ingress_then_deduplicates_completed_delivery(
         self,

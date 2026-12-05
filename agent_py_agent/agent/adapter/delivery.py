@@ -122,7 +122,9 @@ def _dispatch_owner_live(identity: object) -> bool | None:
         return None
     try:
         return process_identity_is_live(identity)
-    except Exception:
+    except Exception as exc:
+        errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+        _LOGGER.debug("dispatch owner live check failed error_type=%s%s", type(exc).__name__, errno_part)
         return None
 
 
@@ -795,8 +797,9 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         except FileNotFoundError:
             return None
         except Exception as exc:
-            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s",
-                hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__)
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s%s",
+                hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__, errno_part)
             return None
 
     def _begin_pending(self, key: str) -> None:
@@ -1358,7 +1361,8 @@ class _GatewayQuarantineTerminalizeMixin:
             started, _sent = self._dispatch_message(record, _gateway_denial_text(denial_code), ("final", 0))
             return started
         except Exception as exc:
-            _LOGGER.warning("gateway auth denial reply failed request_id=%s error_type=%s", record.request_id, type(exc).__name__)
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            _LOGGER.warning("gateway auth denial reply failed request_id=%s error_type=%s%s", record.request_id, type(exc).__name__, errno_part)
             return record
 
     # LLM: 隔离的统一收口：auth 类（构造时按状态码 + error_code 定的结构化类别，见 QUARANTINE_CATEGORY_*）
@@ -1611,7 +1615,9 @@ class _GatewayReplyDispatchWorkerMixin:
         try:
             result = query(key)
             return result if type(result) is bool else None
-        except Exception:
+        except Exception as exc:
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            _LOGGER.warning("gateway dispatch query failed error_type=%s%s", type(exc).__name__, errno_part)
             return None
 
     # LLM: 已查询确认的 progress 只推进原游标；final 才写 sent 终态，两种身份不互相消费。
@@ -1697,7 +1703,8 @@ class _GatewayReplyDispatchWorkerMixin:
                                                 epoch=started.claim_epoch, release=False)
             return committed, bool(result)
         except Exception as exc:
-            _LOGGER.warning("gateway reply dispatch failed request_id=%s error_type=%s", record.request_id, type(exc).__name__)
+            errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
+            _LOGGER.warning("gateway reply dispatch failed request_id=%s error_type=%s%s", record.request_id, type(exc).__name__, errno_part)
             return started, False
 
     # LLM: bool False 不证明未发生；只有仍在去重窗口内的 provider 才能退避原键重发，其余收 unknown。

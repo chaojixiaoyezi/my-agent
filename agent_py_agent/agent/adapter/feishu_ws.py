@@ -397,7 +397,13 @@ class FeishuWsClient:
             result = self.on_payload(lark_group_event_payload(data))
             if not isinstance(result, FeishuEventDisposition) or result.status not in {'accepted', 'ignored'}:
                 raise FeishuRetryableEventError('FEISHU_GROUP_EVENT_UNAVAILABLE')
-        except Exception:
+        except Exception as exc:
+            errno_part = f' errno={exc.errno}' if isinstance(exc, OSError) and exc.errno is not None else ''
+            logger.warning(
+                'feishu_group_event status=retryable reason_code=FEISHU_GROUP_EVENT_UNAVAILABLE error_type=%s%s',
+                type(exc).__name__,
+                errno_part,
+            )
             raise FeishuRetryableEventError('FEISHU_GROUP_EVENT_UNAVAILABLE') from None
 
     # LLM: 锁内只操作现有进程缓存，不能把 inflight 当作完成；锁外才运行消费者。

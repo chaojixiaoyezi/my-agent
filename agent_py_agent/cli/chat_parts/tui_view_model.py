@@ -1538,6 +1538,8 @@ def _public_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "stream_index",
         "received_chars",
         "history_incomplete",
+        "next_action",
+        "effect_outcome",
         *COMPACT_CAPACITY_PROGRESS_FIELDS,
     }
     metadata = {key: payload[key] for key in allowed if key in payload}
@@ -1685,8 +1687,18 @@ def _tool_terminal_detail(event: TuiEvent, active: TuiBlock) -> str:
         or event.payload.get("detail")
         or active.detail
     )
-    return _tool_preview(event.payload.get("tool") or active.metadata.get("tool") or active.title,
-                         detail, event.payload)
+    failed = (
+        event.phase == "failed"
+        or event.kind == "tool_failed"
+        or event.payload.get("ok") is False
+        or bool(error_code)
+    )
+    return _tool_preview(
+        event.payload.get("tool") or active.metadata.get("tool") or active.title,
+        detail,
+        event.payload,
+        failed=failed,
+    )
 
 
 _MANAGEMENT_TOOL_LABELS = {
@@ -1752,7 +1764,28 @@ def _management_preview(tool: str, data: dict | list) -> str:
     return prefix + (f"{label}：{name}" if name else f"{label}结构化结果")
 
 
-def _tool_preview(tool: object, text: str, payload: Mapping) -> str:
+def _failed_json_preview(data: dict) -> str:
+    """从任意失败工具的结构化 JSON 提取可读错误信息、下一步提示与副作用状态。"""
+    parts: list[str] = []
+    message = (
+        _preview_label(data.get("error"), 140)
+        or _preview_label(data.get("message"), 140)
+        or _preview_label(data.get("reason"), 140)
+    )
+    if message:
+        parts.append(message)
+    next_hint = _preview_label(data.get("next_action"), 120) or _preview_label(data.get("hint"), 120)
+    if next_hint and next_hint not in (message or ""):
+        parts.append(f"下一步：{next_hint}")
+    outcome = str(data.get("effect_outcome") or "").strip().lower()
+    if outcome == "not_started":
+        parts.append("未产生副作用")
+    elif outcome == "unknown":
+        parts.append("执行结果未确认")
+    return " · ".join(parts)
+
+
+def _tool_preview(tool: object, text: str, payload: Mapping, *, failed: bool = False) -> str:
     """共用实时/历史预览；有界解析只影响显示，不从正文推导执行状态。"""
     if not isinstance(tool, str):
         return text
@@ -1760,11 +1793,11 @@ def _tool_preview(tool: object, text: str, payload: Mapping) -> str:
         reference = _artifact_call_label(text or payload.get("artifact_ref"))
         if reference:
             return reference
-    elif tool not in _MANAGEMENT_TOOL_LABELS:
+    elif tool not in _MANAGEMENT_TOOL_LABELS and not failed:
         return text
     if not text[:64].lstrip().startswith(("{", "[", '"')):
         return text
-    label = _MANAGEMENT_TOOL_LABELS.get(tool, "外置工具输出")
+    label = _MANAGEMENT_TOOL_LABELS.get(tool, "外置工具输出" if tool == "read_artifact" else tool)
     if len(text) > 16_384:
         return f"{label}（预览过长）"
     try:
@@ -1773,10 +1806,18 @@ def _tool_preview(tool: object, text: str, payload: Mapping) -> str:
             data = json.loads(data)
     except (ValueError, RecursionError):
         # 上游按字符截断的 JSON 不能冒充完整列表，更不能用正则猜数量。
-        return f"{label}（预览不完整）"
-    if tool != "read_artifact":
+        return text if (failed and tool not in _MANAGEMENT_TOOL_LABELS and tool != "read_artifact") else f"{label}（预览不完整）"
+    if tool in _MANAGEMENT_TOOL_LABELS:
         return _management_preview(tool, data) if isinstance(data, (dict, list)) else text
+    if tool != "read_artifact":
+        if failed and isinstance(data, dict):
+            summary = _failed_json_preview(data)
+            return summary or text
+        return text
     if not isinstance(data, dict) or not (reference := _artifact_call_label(data.get("artifact_ref"))):
+        if failed and isinstance(data, dict):
+            summary = _failed_json_preview(data)
+            return summary or text
         return text
     parts = [reference]
     mode = _preview_label(data.get("read_mode") or data.get("mode"), 32)

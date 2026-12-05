@@ -182,9 +182,14 @@ def _deliver_feishu_failure(agent, context, response, expected_error):
         assert worker.store.was_sent(pending.stable_id)
         _, duplicated = worker.enqueue(pending)
         assert not duplicated and worker.run_once() == 0
-        assert [(user, message.content) for user, message in receiver._send_calls] == [
-            (pending.user_id, f"错误: {expected_error}"),
-        ]
+        from agent_py_agent.agent.adapter.protocol import provider_message_reference
+
+        assert len(receiver._send_calls) == 1
+        delivered_user, delivered_message = receiver._send_calls[0]
+        assert delivered_user == pending.user_id
+        assert delivered_message.content.startswith("错误：")
+        assert expected_error in delivered_message.content
+        assert provider_message_reference(context.request_id) in delivered_message.content
     finally:
         server.stop()
 

@@ -275,7 +275,7 @@ def test_structured_tui_blocks_and_pagination_prepend(monkeypatch):
     threads.join()
 
     notice_text = active_runtime.notice()
-    assert "unknown" in notice_text
+    assert "未能完整核验" in notice_text
     assert "DATA_CORRUPTED" in notice_text
     assert "/history 重试" in notice_text
     assert active_runtime.notice_kind() == "warning"

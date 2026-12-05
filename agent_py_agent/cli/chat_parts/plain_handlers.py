@@ -16,7 +16,6 @@ from ...agent.conversation.control_commands import (
 )
 from ...agent.conversation.learning_source import LEARNING_SOURCE_KEY, user_dialogue_projection
 from ...agent.gateway_parts.response_renderer import (
-    OPERATION_VERIFICATION_FAILED,
     current_context_token_estimate,
     is_silent_user_stop,
     project_gateway_result_for_delivery,
@@ -118,8 +117,18 @@ def _plain_gateway_handle(
     response_text = response.get("response", "")
     terminal_response_streamed = terminal_response_streamed_ref[0] > 0
     _render_if_needed(ctx, response_text, terminal_response_streamed)
-    if response.get("error_code") == OPERATION_VERIFICATION_FAILED and response.get("user_error"):
-        _cprint(str(response["user_error"]))
+    if not response.get("ok") and response.get("status") != "work_pending":
+        from .tui_worker_paths import _format_gateway_client_failure
+
+        formatted_error = _format_gateway_client_failure(response)
+        if formatted_error:
+            _cprint(formatted_error)
+    elif response.get("ok"):
+        from .tui_worker_paths import _calm_turn_notices
+
+        notice = _calm_turn_notices(response)
+        if notice:
+            _cprint(f"[提示] {notice}")
     _print_gateway_timing(response)
     return response_text, terminal_response_streamed
 
@@ -170,6 +179,16 @@ def _plain_local_handle(ctx: PlainJobContext) -> tuple[str, bool]:
     else:
         ctx.job.completion_status = "completed"
     _render_if_needed(ctx, agent_response_text, stream_started_ref[0])
+    if runtime_status in {"failed", "error", "cancelled"} and not str(agent_response_text or "").strip():
+        from .tui_worker_paths import _format_local_client_failure
+
+        _cprint(_format_local_client_failure(result, runtime_status))
+    elif runtime_status not in {"failed", "error", "cancelled"}:
+        from .tui_worker_paths import _calm_turn_notices
+
+        notice = _calm_turn_notices(result)
+        if notice:
+            _cprint(f"[提示] {notice}")
     _print_local_timing(result)
     return agent_response_text, stream_started_ref[0]
 
