@@ -353,6 +353,7 @@
       "agent_py_agent.agent.capability.skill_service",
       "agent_py_agent.agent.capability.skill_snapshot",
       "agent_py_agent.agent.capability.skill_transfer",
+      "agent_py_agent.agent.capability.skill_transfer_control",
       "agent_py_agent.agent.capability.skill_transfer_import",
       "agent_py_agent.agent.capability.skill_transfer_manifest",
       "agent_py_agent.agent.capability.skill_transfer_memory",
@@ -649,6 +650,7 @@
       "agent_py_agent.agent.gateway_parts.control_service",
       "agent_py_agent.agent.gateway_parts.conversation_status_view",
       "agent_py_agent.agent.gateway_parts.daemon_control",
+      "agent_py_agent.agent.gateway_parts.delegation_control",
       "agent_py_agent.agent.gateway_parts.durable_commit",
       "agent_py_agent.agent.gateway_parts.end_task_control",
       "agent_py_agent.agent.gateway_parts.event_points",
@@ -734,9 +736,12 @@
       "agent_py_agent.agent.gateway_parts.schedule_control",
       "agent_py_agent.agent.gateway_parts.schedule_diagnostics",
       "agent_py_agent.agent.gateway_parts.scoped_locks",
+      "agent_py_agent.agent.gateway_parts.session_control",
       "agent_py_agent.agent.gateway_parts.session_setting_control",
       "agent_py_agent.agent.gateway_parts.session_status_roots",
       "agent_py_agent.agent.gateway_parts.session_task_stop",
+      "agent_py_agent.agent.gateway_parts.settings_control_service",
+      "agent_py_agent.agent.gateway_parts.skill_control_service",
       "agent_py_agent.agent.gateway_parts.standalone_inventory",
       "agent_py_agent.agent.gateway_parts.standalone_lifecycle",
       "agent_py_agent.agent.gateway_parts.standalone_runtime_inventory",
@@ -1970,6 +1975,14 @@
     [
       "agent_py_agent.agent.gateway_parts.control_service",
       "agent_py_agent.agent.gateway_parts.request_worker"
+    ],
+    [
+      "agent_py_agent.agent.gateway_parts.control_service",
+      "agent_py_agent.agent.gateway_parts.settings_control_service"
+    ],
+    [
+      "agent_py_agent.agent.gateway_parts.control_service",
+      "agent_py_agent.agent.gateway_parts.skill_control_service"
     ],
     [
       "agent_py_agent.agent.gateway_parts.event_points",
