@@ -15,6 +15,18 @@ from ...common.fast_dataclass import fast_frozen, fast_replace
 from ...subagents.tool_failure_ledger import REPEATED_IDENTICAL_TOOL_FAILURE
 from ...tooling.runtime_contracts import tool_arguments_hash
 
+NON_POISONING_IDENTICAL_FAILURE_CODES = frozenset({
+    "SUBAGENT_CAPACITY_EXCEEDED",
+    "SUBAGENT_CAPACITY_UNAVAILABLE",
+    "RUNTIME_DB_RECOVERY_DEFERRED",
+    "TOOL_OPERATION_BUSY_CONFLICT",
+    "TOOL_OPERATION_IN_FLIGHT",
+    "RUNTIME_DATABASE_BUSY",
+    "TURN_INPUT_PENDING",
+    "CONTEXT_COMPACT_DEFERRED",
+    "RUNTIME_TRANSITION_DEFERRED",
+})
+
 
 # LLM: 三个身份字段全部来自宿主 ToolCall/ToolResult；count 是当前回合内的连续次数，不跨回合持久化。
 # 类用途: 表示当前回合里“同一个调用拿到同一个失败”的连续段，供硬上限判定和收口说明使用。
@@ -55,15 +67,36 @@ def identical_failure_limit_reached(streak: IdenticalFailureStreak | None, thres
     return threshold > 0 and streak is not None and streak.count >= threshold
 
 
+# LLM: 按结构化错误码翻译成非技术人员可读的中文原因与下一步，同时保留错误码供排障。
+# 函数用途: 消除裸露英文错误码，给出明确原因和可执行操作建议。
+def describe_tool_error_code(error_code: str) -> str:
+    code = str(error_code or "").strip().upper()
+    if not code:
+        return "执行未成功（无详细错误码），请调整参数或换用其他方法重试。"
+    try:
+        from ...contracts.error_taxonomy import error_contract
+
+        contract = error_contract(code)
+    except Exception:
+        contract = None
+    hint = str(getattr(contract, "recovery_hint", "") or "").strip() if contract else ""
+    if hint:
+        return f"{hint}（错误码：{code}）"
+    return f"该调用因 {code} 未能成功完成，请检查输入参数、可用权限或换用替代步骤后继续。"
+
+
 # LLM: 文案只由结构化字段拼出，给用户/父级和下一轮模型看；状态与续跑判定由 runtime_reason 承担，不能反向解析本文案。
 #   for_child 只切换交接对象的说法（子代理交直属父级，主代理等用户），不改变任何状态。
 # 函数用途: 生成当前回合被硬上限结束时的宿主说明，替代一次额外的收口模型调用。
 def identical_failure_closeout_text(streak: IdenticalFailureStreak, *, for_child: bool = False) -> str:
-    head = (f"系统已结束本轮：工具 {streak.tool_name} 以相同参数连续 {streak.count} 次返回同一错误"
-            f"（{streak.error_code or '无错误码'}），原样重试不会有进展。")
+    reason_text = describe_tool_error_code(streak.error_code)
+    head = (
+        f"系统已暂停当前循环：工具 {streak.tool_name} 以相同参数连续 {streak.count} 次未能成功执行。"
+        f"原因说明：{reason_text} 继续原样重试不会产生新进展。"
+    )
     if for_child:
-        return head + "本轮按阻塞交直属父代理处理，请父代理调整输入或改派后再继续。"
-    return head + "任务和持续目标都保留，本轮之后不会自动续跑；请调整需求或发送新消息后再继续。"
+        return head + "本轮已按阻塞状态交由直属父代理接管，请父代理调整方案或改派后继续。"
+    return head + "已完成的进度和持续目标均已保留，请调整输入或发送新消息后继续。"
 
 
 # LLM: 归档记录按工具结果原顺序排列；与工具循环逐条累加同一口径（ok 缺省视为成功，参数摘要用同一哈希），
@@ -77,9 +110,12 @@ def identical_failure_halt_facts(records: Iterable[object]) -> dict[str, object]
         if record.get("ok") is not False:
             streak, last = None, None
             continue
+        code = str(record.get("error_code") or "").strip()
+        if code.upper() in NON_POISONING_IDENTICAL_FAILURE_CODES:
+            continue
         parameters = record.get("parameters") if isinstance(record.get("parameters"), dict) else {}
         streak = next_identical_failure_streak(streak, str(record["tool"]).strip(),
-                                               tool_arguments_hash(parameters), str(record.get("error_code") or ""))
+                                               tool_arguments_hash(parameters), code)
         last = record
     if streak is None or last is None:
         return {}
@@ -90,8 +126,10 @@ def identical_failure_halt_facts(records: Iterable[object]) -> dict[str, object]
 
 
 __all__ = [
+    "NON_POISONING_IDENTICAL_FAILURE_CODES",
     "REPEATED_IDENTICAL_TOOL_FAILURE",
     "IdenticalFailureStreak",
+    "describe_tool_error_code",
     "identical_failure_closeout_text",
     "identical_failure_halt_facts",
     "identical_failure_limit_reached",

@@ -484,16 +484,18 @@ def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monke
                 status, accepted = _post(server, agent, "/ask", message)
                 assert status == 202, accepted
                 terminal = _terminal(server, agent, accepted["request_id"])
-            assert not terminal["ok"] and terminal["status"] == "failed", terminal
-            assert terminal["error_code"] == "OPERATION_VERIFICATION_FAILED", terminal
-            assert terminal["effect_outcome"] == "not_started" and terminal["response"] == "fixture-complete", terminal
+            assert terminal["ok"] and terminal["status"] == "done", terminal
+            assert terminal.get("error_code", "") == "", terminal
+            assert terminal["response"] == "fixture-complete", terminal
             public_verification = terminal["channel_delivery"]["operation_verification"]
+            assert public_verification["status"] == "not_started"
             assert public_verification["operation_count"] == public_verification["counts"]["not_started"] == 2
             assert {(group["tool"], group["status"], group["count"]) for group in public_verification["groups"]} == {
                 ("write_file", "not_started", 1), (probe_name, "not_started", 1),
             }
             terminal_path = paths.terminal / f"{accepted['request_id']}.json"
             verification = json.loads(terminal_path.read_bytes())["terminal_response"]["operation_verification"]
+            assert verification["status"] == "not_started"
             assert verification["operation_count"] == verification["counts"]["not_started"] == 2
             operations = {operation["call_id"]: operation for operation in verification["operations"]}
             assert set(operations) == {"denied-write", "denied-default"}

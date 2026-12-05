@@ -62,3 +62,57 @@ def test_missing_registry_still_projects_unknown_without_raising():
     rendered = render_current_turn_execution_facts(SimpleNamespace(), _records(3))
     body = json.loads(rendered.split("```json\n", 1)[1].split("\n```", 1)[0])
     assert {call["effect"] for call in body["calls"]} == {"unknown"}
+
+
+def test_operation_verification_separates_not_started_and_partial_from_uncertain():
+    agent, _ = _counted_agent()
+    not_started = [{
+        "tool": "write_file",
+        "call_id": "call-ns",
+        "turn_id": "turn-1",
+        "tool_round": 1,
+        "ok": False,
+        "status": "failed",
+        "handler_executed": False,
+        "error_code": "DELEGATED_SCOPE_DENIED",
+        "effect_outcome": "",
+        "failure_stage": "policy",
+        "parameters": {"path": "out.txt"},
+    }]
+    ns_result = build_operation_verification(agent, not_started)
+    assert ns_result["status"] == "not_started"
+    assert ns_result["counts"]["not_started"] == 1
+    assert sum(ns_result["counts"].values()) == 1
+
+    deterministic_mix = not_started + [{
+        "tool": "write_file",
+        "call_id": "call-fail",
+        "turn_id": "turn-1",
+        "tool_round": 1,
+        "ok": False,
+        "status": "failed",
+        "handler_executed": True,
+        "error_code": "PERMISSION_DENIED",
+        "effect_outcome": "failed",
+        "parameters": {"path": "out2.txt"},
+    }]
+    partial_result = build_operation_verification(agent, deterministic_mix)
+    assert partial_result["status"] == "partial"
+    assert partial_result["counts"]["not_started"] == 1
+    assert partial_result["counts"]["failed"] == 1
+    assert sum(partial_result["counts"].values()) == 2
+
+    uncertain = not_started + [{
+        "tool": "write_file",
+        "call_id": "call-unk",
+        "turn_id": "turn-1",
+        "tool_round": 1,
+        "ok": False,
+        "status": "failed",
+        "handler_executed": True,
+        "effect_outcome": "unknown",
+        "parameters": {"path": "out3.txt"},
+    }]
+    uncertain_result = build_operation_verification(agent, uncertain)
+    assert uncertain_result["status"] == "uncertain"
+    assert uncertain_result["counts"]["unknown"] == 1

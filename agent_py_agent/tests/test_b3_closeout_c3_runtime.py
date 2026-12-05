@@ -57,11 +57,11 @@ _MARKER = "[节点:main:after-tools:1:42640f7604a52b2d83765b4ac54a554f]"
 _REPLY = "后台代理正在继续处理。"
 _WORK = {"foreground_ended": True, "work_pending": True, "wakeable_root": "root-task-test"}
 _VERIFICATION = {
-    "schema": "operation_verification.v1", "scope": "current_request_only", "status": "failed",
-    "operation_count": 1, "omitted_operation_count": 0, "counts": {"not_started": 1},
+    "schema": "operation_verification.v1", "scope": "current_request_only", "status": "uncertain",
+    "operation_count": 1, "omitted_operation_count": 0, "counts": {"unknown": 1},
     "operations": [{
-        "tool": "run_command", "effect": "mutating", "verification_status": "not_started",
-        "error_code": "TOOL_UNAVAILABLE", "effect_outcome": "not_started", "handler_executed": False,
+        "tool": "run_command", "effect": "mutating", "verification_status": "unknown",
+        "error_code": "INTERNAL_ERROR", "effect_outcome": "unknown", "handler_executed": True,
         "operation_id": "operation-test-internal",
     }],
 }
@@ -179,7 +179,7 @@ def test_live_marker_only_preserves_original_operation_and_native_record(startup
     response = canonical["terminal_response"]
     assert canonical["status"] == response["status"] == "failed"
     assert response["error_code"] == OPERATION_VERIFICATION_FAILED
-    assert response["effect_outcome"] == "not_started" and response["retryable"] is False
+    assert response["effect_outcome"] == "unknown" and response["retryable"] is False
     assert response["operation_verification"] == _VERIFICATION
     assert response["response"] == response["channel_delivery"]["content"] == ""
     thread_id = canonical["conversation_claim"]["thread_id"]
@@ -346,7 +346,7 @@ def test_legacy_http_result_contract_and_canonical_bytes(startup_gateway, sealed
         assert body["error"] == ""
         assert _reply_poll(gateway, request_id, user="alice") == _REPLY
     if shape == "operation":
-        assert body["effect_outcome"] == "not_started" and body["retryable"] is False
+        assert body["effect_outcome"] == "unknown" and body["retryable"] is False
         assert _MARKER not in body["response"]
         assert "原操作需要核对。" in body["response"] and "已有材料继续保留。" in body["response"]
         assert _MARKER not in json.dumps(body.get("channel_delivery"), ensure_ascii=False)
@@ -367,3 +367,26 @@ def test_pending_target_allows_queued_input_and_is_closed_for_receipt(tmp_path):
     receipt = SimpleNamespace(target_turn_id=target, prepared_request=request)
     canonical = {"terminal_response": {"expected_turn_id": target}}
     assert _queued_receipt_target_ended(paths, receipt, canonical)
+
+
+def test_not_started_operation_verification_keeps_turn_done_with_metadata(startup_gateway, monkeypatch):
+    gateway = startup_gateway
+    verification = {
+        "schema": "operation_verification.v1", "scope": "current_request_only", "status": "not_started",
+        "operation_count": 1, "omitted_operation_count": 0, "counts": {"not_started": 1},
+        "operations": [{
+            "tool": "write_file", "effect": "mutating", "verification_status": "not_started",
+            "error_code": "DELEGATED_SCOPE_DENIED", "effect_outcome": "not_started", "handler_executed": False,
+            "operation_id": "operation-not-started-info",
+        }],
+    }
+    _controlled_result(monkeypatch, text="受限写入未执行，已如实告知。", verification=verification)
+    request_id, _, _ = submit_chat_request(
+        gateway.paths, content=ChatRequestContent("检查并告知限制", [], [], True, False, None,
+                                                  chat_session_id="not-started-info", client_message_id="ns-ok"),
+        agent=_client(gateway),
+    )
+    assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="not-started-info") == 1
+    status, body = _observer(gateway).request_json("GET", f"/result/{request_id}")
+    assert status == 200 and body["ok"] is True and body["status"] == "done" and body["error_code"] == ""
+    assert body["channel_delivery"]["operation_verification"]["status"] == "not_started"

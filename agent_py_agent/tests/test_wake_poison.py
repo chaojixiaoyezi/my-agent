@@ -208,6 +208,36 @@ class TestError:
         assert verdict_for_error(SkillSnapshotError("SKILL_TASK_BINDING_INVALID", "detail a")) == verdict_for_error(
             SkillSnapshotError("SKILL_TASK_BINDING_INVALID", "detail b"))
 
+    def test_owner_capacity_run_index_and_retryable_history_preparation_are_uncounted(self):
+        from agent_py_agent.agent.gateway_parts.request_errors import (
+            GatewayHistoryPreparationPending,
+        )
+        from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
+            OwnerCapacityUnavailable,
+        )
+        from agent_py_agent.agent.subagents.services.persistence.run_index import (
+            SubagentRunIndexUnavailable,
+        )
+
+        assert verdict_for_error(SubagentRunIndexUnavailable("index busy")).kind == WAKE_VERDICT_NEUTRAL
+        assert verdict_for_error(OwnerCapacityUnavailable("owner lock busy")).kind == WAKE_VERDICT_NEUTRAL
+
+        retryable_history = GatewayHistoryPreparationPending(
+            {"id": "req-1"},
+            "thread-1",
+            {"preflight_reason": "background_repair_pending"},
+        )
+        assert retryable_history.retryable is True
+        assert verdict_for_error(retryable_history).kind == WAKE_VERDICT_NEUTRAL
+
+        stuck_history = GatewayHistoryPreparationPending(
+            {"id": "req-2"},
+            "thread-1",
+            {"repair_error": True},
+        )
+        assert stuck_history.retryable is False
+        assert verdict_for_error(stuck_history) == _failure("error:GATEWAY_HISTORY_INDEX_PENDING")
+
 
 class TestReport:
     def test_handled_report_is_success(self):

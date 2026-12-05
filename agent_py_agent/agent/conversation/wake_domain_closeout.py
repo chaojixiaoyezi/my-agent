@@ -13,6 +13,7 @@
 # 模块用途: 唤醒结案时收回派活或准确认证通知工作片并保留原提示；原claim CAS防抢占，不停计划或改凭据。
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from ..common import hot_json
@@ -132,10 +133,13 @@ def _fail_session_task(agent: Any, signal: WakeSignal, failure_code: str) -> Non
         if current is None or current.status in SESSION_TASK_TERMINAL_STATUSES:
             return
         failed = tasks.advance(task_id, SessionTaskUpdate(status=SESSION_TASK_FAILED, failure_code=failure_code))
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         _log("wake_domain_closeout_failed", signal, {"domain": "session_task", "error_type": type(exc).__name__})
         return
-    report_task_result(agent, failed)
+    try:
+        report_task_result(agent, failed)
+    except Exception as exc:  # noqa: BLE001 - 回报投递失败不得反噬唤醒收尾
+        _log("wake_domain_report_failed", signal, {"domain": "session_task", "error_type": type(exc).__name__})
 
 
 # LLM: 只读回执，不改它（做法 2）。消息还没结束（不是 consumed/rejected）时返回 message_dedupe_key 与回执当前状态，供提示的
@@ -153,9 +157,12 @@ def _pending_message_details(agent: Any, signal: WakeSignal) -> dict[str, str]:
     return {SESSION_MESSAGE_KEY_FIELD: key, "message_receipt_status": receipt.status}
 
 
-# 函数用途: 给唤醒所在会话留一条宿主提示（同来源同原因码替换旧的）；写不进去只返回。
+# 函数用途: 给唤醒所在会话留一条宿主提示（同来源同原因码替换旧的）；写不进去只记录并返回。
 def _notify(agent: Any, signal: WakeSignal, notice: HostNotice) -> None:
-    queue_host_notice(agent.conversation_store, signal.thread_id, notice, replace_same_code=True)
+    try:
+        queue_host_notice(agent.conversation_store, signal.thread_id, notice, replace_same_code=True)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        _log("wake_notice_write_failed", signal, {"error_type": type(exc).__name__})
 
 
 # 函数用途: 唤醒信封的 reason（小写、去空白）。

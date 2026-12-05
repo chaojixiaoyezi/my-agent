@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
@@ -21,6 +22,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ...runtime_db.operations import RuntimeConflictError
 from ..models import SUBAGENT_FAILURE_STATUSES, SubAgentRunnerResult, TaskStatus
 from .persistence.run_index import SubagentRunIndexUnavailable
 
@@ -565,10 +567,13 @@ def advance_pending_closeout(
         kind = str(fact.get("evidence_kind") or "")
         if kind == "runner_result":
             file_revision = _runner_result_file_revision(fact)
-        current_revision = repo.runner_closeout_evidence_revision(
-            agent_run_id=str(fact.get("agent_run_id") or ""), kind=kind,
-            ref=str(fact.get("evidence_ref") or ""), file_revision=file_revision or (),
-        )
+        try:
+            current_revision = repo.runner_closeout_evidence_revision(
+                agent_run_id=str(fact.get("agent_run_id") or ""), kind=kind,
+                ref=str(fact.get("evidence_ref") or ""), file_revision=file_revision or (),
+            )
+        except (OSError, TimeoutError, sqlite3.Error, SubagentRunIndexUnavailable, RuntimeConflictError):
+            return {"advanced": False, "state": CLOSEOUT_WAITING_FOR_EVIDENCE}
         if current_revision is None or current_revision == fact.get("evidence_revision"):
             return {"advanced": False, "state": CLOSEOUT_WAITING_FOR_EVIDENCE}
     remaining = _closeout_retry_backoff_remaining(fact, time.time())

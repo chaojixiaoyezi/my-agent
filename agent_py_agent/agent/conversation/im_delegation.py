@@ -237,6 +237,16 @@ def _prepare_capability_resolution(params, children):
     return replace(params, allowed_tools=["resolve_capability_requests"])
 
 
+_TRANSIENT_CHILD_CREATION_ERROR_CODES = frozenset({
+    "SUBAGENT_CAPACITY_EXCEEDED",
+    "SUBAGENT_CAPACITY_UNAVAILABLE",
+    "RUNTIME_DB_RECOVERY_DEFERRED",
+    "TOOL_OPERATION_BUSY_CONFLICT",
+    "TOOL_OPERATION_IN_FLIGHT",
+    "RUNTIME_DATABASE_BUSY",
+})
+
+
 # LLM: 自动派工显式传父工具上界与原输入媒体sha；原本人send_message留主sender通知，其它获准业务工具/图片沿原G1，不借attrs扩大权限。
 # 函数用途: 沿原执行账创建同owner业务孩子并转交原附件，不改手工默认或自动批准。
 def _start_child(agent, params, task, allowed):
@@ -272,10 +282,21 @@ def _start_child(agent, params, task, allowed):
                              "run_scope": runtime_run_scope(agent, params).to_dict(), "call_origin": "host_command"},
     )
     result = execution.result
-    if result.error_code == "SUBAGENT_CAPACITY_EXCEEDED":
-        raise BackgroundCapacityDeferred("im_subagent_capacity")
     if not result.ok:
-        raise DataCorruptionError(f"委派未确认启动：{result.error_code}")
+        metadata = getattr(result, "metadata", None)
+        retryable_flag = getattr(result, "retryable", False) is True or (
+            isinstance(metadata, dict) and metadata.get("retryable") is True
+        )
+        raw_code = str(getattr(result, "error_code", "") or "").strip()
+        reported_code = str(getattr(result, "reported_error_code", "") or "").strip()
+        if (
+            raw_code in _TRANSIENT_CHILD_CREATION_ERROR_CODES
+            or reported_code in _TRANSIENT_CHILD_CREATION_ERROR_CODES
+            or retryable_flag
+        ):
+            raise BackgroundCapacityDeferred("im_subagent_capacity")
+        code = raw_code or reported_code
+        raise DataCorruptionError(f"委派未确认启动：{code or 'UNKNOWN_ERROR'}")
     payload = json.loads(result.output)
     ids = payload.get("created_run_ids", []) + payload.get("reused_run_ids", [])
     if not ids or any(not isinstance(value, str) or not value for value in ids):

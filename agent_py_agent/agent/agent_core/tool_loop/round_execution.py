@@ -87,7 +87,7 @@ from ...backends import ModelResponse
 from ...common import hot_json
 from ...common.continuation import finish_immediate_steps
 from ...common.fast_dataclass import fast_frozen, fast_replace
-from ...common.log_redaction import redact_sensitive_value
+from ...common.log_redaction import redact_sensitive_text, redact_sensitive_value
 from ...concurrency.interrupt import is_interrupted, register_interrupt_callback
 from ...contracts.model_call_ledger import (
     MODEL_CALL_ADMISSION_CLOSED_ERROR_CODE,
@@ -116,6 +116,7 @@ from ...runtime_context import (
 from ...tooling.action_policy import ActionDecision
 from ...tooling.concurrency import ToolConcurrencyDescriptor, describe_tool_concurrency
 from ...tooling.executor import ToolExecution
+from ...tooling.models import tool_effect_for_runtime_policy
 from ...tooling.owner_tool_scheduler import (
     ToolWorkItem,
     execute_work_items,
@@ -513,9 +514,11 @@ def _execute_parallel_step(
     resumed_at = time.time()
     transition_index = 0
     for outcome_idx, outcome_call, started_at, execution in outcomes:
+        approval_tracker = [False]
         try:
             execution = yield from _resolve_tool_approval_steps(
                 request, outcome_idx, outcome_call, execution, park=park,
+                handler_state=approval_tracker,
             )
         except _MUST_PROPAGATE_TOOL_EXCEPTIONS:
             raise
@@ -527,6 +530,13 @@ def _execute_parallel_step(
                 getattr(outcome_call, "tool_name", getattr(outcome_call, "name", "tool")),
                 exc_info=True,
             )
+            effect_outcome, handler_executed = _bulkhead_effect_and_executed(
+                request,
+                outcome_call,
+                exc,
+                handler_entered=approval_tracker[0],
+                execution=execution,
+            )
             wrote_output, transition = _record_bulkhead_fallback(
                 request,
                 outcome_idx,
@@ -534,7 +544,8 @@ def _execute_parallel_step(
                 started_at,
                 exc,
                 started_emitted=True,
-                effect_outcome="unknown",
+                effect_outcome=effect_outcome,
+                handler_executed=handler_executed,
             )
         else:
             wrote_output, transition = _record_execution(
@@ -596,6 +607,8 @@ def _execute_serial_step(
     call = calls[position]
     started_at = time.monotonic()
     started_emitted = False
+    handler_state = [False]
+    execution = None
     try:
         if _should_defer_orchestration(progress.stateful_orchestration_seen, call.tool_name):
             _emit_tool_progress(ToolProgressEvent(request, idx, call, "started", "开始"))
@@ -614,9 +627,14 @@ def _execute_serial_step(
                     idx,
                     call,
                     model_call=_model_visible_call(request, idx, call),
-                ), emit_started=True, park=park,
+                ), emit_started=True, park=park, handler_state=handler_state,
             )
-            execution = yield from _resolve_tool_approval_steps(request, idx, call, execution, park=park)
+            if getattr(getattr(execution, "decision", None), "status", "") == "ask":
+                # 首次仅命中审批询问，尚未执行实际 handler。
+                handler_state[0] = False
+            execution = yield from _resolve_tool_approval_steps(
+                request, idx, call, execution, park=park, handler_state=handler_state,
+            )
     except _MUST_PROPAGATE_TOOL_EXCEPTIONS:
         raise
     except Exception as exc:
@@ -627,6 +645,13 @@ def _execute_serial_step(
             getattr(call, "tool_name", getattr(call, "name", "tool")),
             exc_info=True,
         )
+        effect_outcome, handler_executed = _bulkhead_effect_and_executed(
+            request,
+            call,
+            exc,
+            handler_entered=handler_state[0],
+            execution=execution,
+        )
         wrote_output, transition = _record_bulkhead_fallback(
             request,
             idx,
@@ -634,7 +659,8 @@ def _execute_serial_step(
             started_at,
             exc,
             started_emitted=started_emitted,
-            effect_outcome="unknown",
+            effect_outcome=effect_outcome,
+            handler_executed=handler_executed,
         )
     else:
         wrote_output, transition = _record_execution(request, idx, started_at, execution)
@@ -713,7 +739,9 @@ def _resolve_tool_approval(
     ))
 
 
-def _resolve_tool_approval_steps(request, idx, original_call, execution, *, park):
+def _resolve_tool_approval_steps(
+    request, idx, original_call, execution, *, park, handler_state: list[bool] | None = None,
+):
     if execution.decision.status != "ask":
         return execution
     if (closed := _closed_admission_execution(request, original_call)) is not None:
@@ -745,7 +773,8 @@ def _resolve_tool_approval_steps(request, idx, original_call, execution, *, park
     elif time.time() >= approval_deadline(approval_request):
         decision = ToolApprovalDecision(approval_request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT")
     return (yield from _apply_tool_approval_decision(
-        request, idx, original_call, execution, approval_request, decision, park=park,
+        request, idx, original_call, execution, approval_request, decision,
+        park=park, handler_state=handler_state,
     ))
 
 
@@ -774,7 +803,10 @@ def _consume_tool_approval(request, execution, approval_request, consumer):
 
 # LLM: 批准后仍原绑定/actor重入唯一executor；关门不写批准，拒绝/无人审批事实不改变。
 # 函数用途: 落本轮内存审批绑定并执行或拒绝同一调用。
-def _apply_tool_approval_decision(request, idx, original_call, execution, approval_request, decision, *, park):
+def _apply_tool_approval_decision(
+    request, idx, original_call, execution, approval_request, decision,
+    *, park, handler_state: list[bool] | None = None,
+):
     if decision.approved:
         if (closed := _closed_admission_execution(request, original_call)) is not None:
             return carry_gate_decisions(execution, closed)  # 等审批期间宿主停机关门：批准了也不再执行
@@ -794,6 +826,7 @@ def _apply_tool_approval_decision(request, idx, original_call, execution, approv
                 actor=request.actor,
             ),
             park=park,
+            handler_state=handler_state,
         )
         resumed = _with_applied_approval_fact(
             resumed,
@@ -1136,8 +1169,12 @@ def _started_parallel_call(request, idx, call, context, queued, *, bulkhead: boo
     execution = _queued_call_gate(request, call) if queued else None
     if execution is None:
         _emit_tool_progress(ToolProgressEvent(request, idx, call, "started", "开始"))
+        handler_state = [False]
         try:
-            execution = _execute_parallel_call(request, idx, call, context)
+            execution = _execute_parallel_call(
+                request, idx, call, context,
+                on_enter=lambda: handler_state.__setitem__(0, True),
+            )
         except _MUST_PROPAGATE_TOOL_EXCEPTIONS:
             raise
         except Exception as exc:
@@ -1148,30 +1185,17 @@ def _started_parallel_call(request, idx, call, context, queued, *, bulkhead: boo
                 getattr(call, "tool_name", getattr(call, "name", "tool")),
                 exc_info=True,
             )
-            output_json = hot_json.dumps(
-                {
-                    "ok": False,
-                    "error_code": "INTERNAL_ERROR",
-                    "effect_outcome": "unknown",
-                    "retryable": False,
-                    "cause": f"{type(exc).__name__}: {str(exc)[:240]}",
-                    "error": f"工具执行发生内部异常（{type(exc).__name__}: {str(exc)[:160]}），请勿使用完全相同的参数原样盲目重试；请检查参数或改用替代工具推进。",
-                },
-                ensure_ascii=False,
+            effect_outcome, handler_executed = _bulkhead_effect_and_executed(
+                request, call, exc, handler_entered=handler_state[0],
             )
-            fallback_result = ToolResult.failed(
+            fallback_result = _build_bulkhead_fallback_result(
                 call,
-                output_json,
-                error_code="INTERNAL_ERROR",
-                failure_stage="runtime_gate",
-                facts=ToolFailureFacts(
-                    status="failed",
-                    effect_outcome="unknown",
-                    duration_ms=max(0, int((time.monotonic() - started_at) * 1000)),
-                    metadata={"reported_error_code": "INTERNAL_ERROR", "retryable": False},
-                ),
+                started_at,
+                exc,
+                effect_outcome=effect_outcome,
+                handler_executed=handler_executed,
             )
-            execution = _synthetic_execution(call, fallback_result, "INTERNAL_ERROR")
+            execution = _synthetic_execution(call, fallback_result, fallback_result.error_code or "INTERNAL_ERROR")
     return idx, call, started_at, execution
 
 
@@ -1193,10 +1217,17 @@ def _execute_parallel_call(
     idx: int,
     call: ToolCall,
     context: _ParallelThreadContext,
+    *,
+    on_enter: Callable[[], None] | None = None,
 ) -> ToolExecution:
-    return run_with_parallel_thread_context(request.agent, context, lambda: request.execute_one(
-        ToolCallExecuteParams(request.params, request.tool_rounds, idx, call,
-            model_call=_model_visible_call(request, idx, call))))
+    def _invoke():
+        if on_enter is not None:
+            on_enter()
+        return request.execute_one(
+            ToolCallExecuteParams(request.params, request.tool_rounds, idx, call,
+                model_call=_model_visible_call(request, idx, call)))
+
+    return run_with_parallel_thread_context(request.agent, context, _invoke)
 
 
 # LLM: 串行与批准重试共用单项边界及控制通道；启用等待答复时使用工作线程，并同步工作区晋升。
@@ -1207,7 +1238,7 @@ def _execute_owned_serial(request, work, *, emit_started=False):
     ))
 
 
-def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
+def _execute_owned_serial_steps(request, work, *, emit_started=False, park, handler_state: list[bool] | None = None):
     started_at = time.monotonic()
 
     def record_before_input_error(results, error):
@@ -1218,7 +1249,7 @@ def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
     waiting = park or wait_input_reply_enabled(request)
     context = _capture_parallel_thread_context(request.agent) if scheduler is not None or waiting else None
     promoted = []
-    invoke = partial(_owned_serial_call, request, work, context, emit_started, scheduler is not None, promoted)
+    invoke = partial(_owned_serial_call, request, work, context, emit_started, scheduler is not None, promoted, handler_state)
     item = ToolWorkItem(work.call.call_id, invoke, getattr(request.params, "cancellation_token", None),
                        lambda: _synthetic_execution(work.call, _interrupted_result(work.call), "CANCELLED"), True,
                        priority='control' if _is_control_lane_call(work.call, _request_tool_snapshot(request)) else 'normal')
@@ -1245,18 +1276,22 @@ def _execute_owned_serial_steps(request, work, *, emit_started=False, park):
 
 # LLM: 正额度排队后重查屏障；直接准入的等待线程沿原已通过的屏障，独立安装线程上下文并保留晋升。
 # 函数用途: 检查串行排队后的屏障，按需安装宿主线程身份并记录工作区晋升。
-def _owned_serial_call(request, work, context, emit_started, queued, promoted):
+def _owned_serial_call(request, work, context, emit_started, queued, promoted, handler_state: list[bool] | None = None):
     execution = _queued_call_gate(request, work.call) if queued else None
     if execution is not None:
         return execution
     if emit_started:
         _emit_tool_progress(ToolProgressEvent(request, work.idx, work.call, "started", "开始"))
     if context is None:
+        if handler_state is not None:
+            handler_state[0] = True
         return request.execute_one(work)
 
     # LLM: 工作线程内完成工作区晋升后先捕获最新值，外层finally再恢复worker线程原身份。
     # 函数用途: 在worker线程执行串行工具并把晋升后的task_workspace带回主轮线程。
     def _run_on_worker():
+        if handler_state is not None:
+            handler_state[0] = True
         result = request.execute_one(work)
         if hasattr(request.agent, "_current_run_task_workspace"):
             promoted.append(getattr(request.agent, "_current_run_task_workspace", None))
@@ -1487,6 +1522,118 @@ def _record_execution(
     return False, _runtime_transition_after_tool(result)
 
 
+def _resolved_call_effect(
+    request: ToolRoundExecutionRequest,
+    call: ToolCall,
+    execution: ToolExecution | None = None,
+) -> str:
+    if execution is not None:
+        evidence = getattr(getattr(execution, "decision", None), "evidence", None)
+        if isinstance(evidence, dict):
+            effect = str(evidence.get("resolved_effect") or "").strip().lower()
+            if effect in {"read_only", "mutating", "dangerous"}:
+                return effect
+        metadata = getattr(getattr(execution, "result", None), "metadata", None)
+        decision = metadata.get("action_decision") if isinstance(metadata, dict) else None
+        if isinstance(decision, dict):
+            effect = str(decision.get("resolved_effect") or "").strip().lower()
+            if effect in {"read_only", "mutating", "dangerous"}:
+                return effect
+    snapshot = _request_tool_snapshot(request)
+    runtime = (
+        snapshot.runtime(call.tool_name)
+        if callable(getattr(snapshot, "runtime", None))
+        else snapshot.get(call.tool_name)
+        if callable(getattr(snapshot, "get", None))
+        else None
+    )
+    if runtime is None:
+        return "dangerous"
+    try:
+        return tool_effect_for_runtime_policy(
+            getattr(runtime, "runtime_policy", None),
+            call.arguments,
+        )
+    except Exception:
+        return "dangerous"
+
+
+def _bulkhead_effect_and_executed(
+    request: ToolRoundExecutionRequest,
+    call: ToolCall,
+    exc: BaseException,
+    *,
+    handler_entered: bool,
+    execution: ToolExecution | None = None,
+) -> tuple[str, bool]:
+    explicit_outcome = str(getattr(exc, "effect_outcome", "") or "").strip().lower()
+    if explicit_outcome == "not_started" or getattr(exc, "handler_executed", None) is False:
+        return "not_started", False
+    if _resolved_call_effect(request, call, execution) == "read_only" or not handler_entered:
+        return "not_started", False
+    return "unknown", True
+
+
+def _build_bulkhead_fallback_result(
+    call: ToolCall,
+    started_at: float,
+    exc: BaseException,
+    *,
+    effect_outcome: str,
+    handler_executed: bool,
+) -> ToolResult:
+    raw_code = str(getattr(exc, "error_code", "") or "").strip()
+    error_code = raw_code or "INTERNAL_ERROR"
+    safe_cause = redact_sensitive_text(f"{type(exc).__name__}: {str(exc)[:240]}")
+    safe_detail = redact_sensitive_text(str(exc)[:160])
+    retryable = False
+    hint = ""
+    try:
+        from ...contracts.error_taxonomy import error_contract
+        from ...runtime_errors import runtime_error_report
+
+        report = runtime_error_report(exc)
+        if not raw_code and isinstance(report.get("error_code"), str) and report["error_code"].strip():
+            raw_hint_code = report["error_code"].strip()
+            contract = error_contract(raw_hint_code)
+            hint = str(getattr(contract, "recovery_hint", "") or "").strip() if contract else ""
+        else:
+            contract = error_contract(error_code)
+            hint = str(getattr(contract, "recovery_hint", "") or "").strip() if contract else ""
+    except Exception:
+        hint = ""
+    side_effect_note = "本次操作未产生写副作用" if effect_outcome == "not_started" else "操作副作用状态未确认"
+    error_msg = (
+        f"工具执行发生内部异常（{type(exc).__name__}: {safe_detail}，{side_effect_note}）。"
+        + (f"{hint}；" if hint else "")
+        + "请勿使用完全相同的参数原样盲目重试；请检查参数或改用替代工具推进。"
+    )
+    output_json = hot_json.dumps(
+        {
+            "ok": False,
+            "error_code": error_code,
+            "effect_outcome": effect_outcome,
+            "retryable": retryable,
+            "cause": safe_cause,
+            "error": error_msg,
+        },
+        ensure_ascii=False,
+    )
+    return ToolResult.failed(
+        call,
+        output_json,
+        error_code=error_code,
+        failure_stage="runtime_gate",
+        facts=ToolFailureFacts(
+            status="failed",
+            effect_outcome=effect_outcome,
+            handler_executed=handler_executed,
+            duration_ms=max(0, int((time.monotonic() - started_at) * 1000)),
+            metadata={"reported_error_code": error_code, "retryable": retryable},
+        ),
+    )
+
+
 def _record_bulkhead_fallback(
     request: ToolRoundExecutionRequest,
     idx: int,
@@ -1496,29 +1643,19 @@ def _record_bulkhead_fallback(
     *,
     started_emitted: bool = True,
     effect_outcome: str = "unknown",
+    handler_executed: bool | None = None,
 ) -> tuple[bool, dict[str, str] | None]:
-    output_json = hot_json.dumps(
-        {
-            "ok": False,
-            "error_code": "INTERNAL_ERROR",
-            "effect_outcome": effect_outcome,
-            "retryable": False,
-            "cause": f"{type(exc).__name__}: {str(exc)[:240]}",
-            "error": f"工具执行发生内部异常（{type(exc).__name__}: {str(exc)[:160]}），请勿使用完全相同的参数原样盲目重试；请检查参数或改用替代工具推进。",
-        },
-        ensure_ascii=False,
+    resolved_handler_executed = (
+        bool(handler_executed)
+        if handler_executed is not None
+        else (effect_outcome == "unknown")
     )
-    fallback_result = ToolResult.failed(
+    fallback_result = _build_bulkhead_fallback_result(
         call,
-        output_json,
-        error_code="INTERNAL_ERROR",
-        failure_stage="runtime_gate",
-        facts=ToolFailureFacts(
-            status="failed",
-            effect_outcome=effect_outcome,
-            duration_ms=max(0, int((time.monotonic() - started_at) * 1000)),
-            metadata={"reported_error_code": "INTERNAL_ERROR", "retryable": False},
-        ),
+        started_at,
+        exc,
+        effect_outcome=effect_outcome,
+        handler_executed=resolved_handler_executed,
     )
     if started_emitted:
         try:
@@ -1910,12 +2047,13 @@ def _append_compact_deferred_notice(
 def _input_probe_failed_result(call: ToolCall, *, error: BaseException) -> ToolResult:
     cancelled = isinstance(error, (cancellation.ToolCancelled, InterruptedError, KeyboardInterrupt))
     cause_code = str(getattr(error, "error_code", "") or "TURN_INPUT_PROBE_FAILED")
+    cause_text = redact_sensitive_text(mcp_client.sanitize_credentials(str(error)))[:500]
     payload = {"error_code": cause_code, "error_type": type(error).__name__,
-        "cause": mcp_client.sanitize_credentials(str(error))[:500], "effect_outcome": "not_started",
+        "cause": cause_text, "effect_outcome": "not_started",
         "error": "输入安全点核验中断，本工具尚未启动；已完成工具的原结果保持不变。",
         "next_action": "先按原输入异常核验执行上下文，再判断是否需要未启动调用；禁止重做已完成前缀。"}
     return ToolResult.failed(call, hot_json.dumps(payload, ensure_ascii=False),
-        error_code="CANCELLED" if cancelled else "TOOL_ERROR", failure_stage="runtime_gate",
+        error_code="CANCELLED" if cancelled else "TOOL_RUNTIME_ERROR", failure_stage="runtime_gate",
         facts=ToolFailureFacts(status="cancelled" if cancelled else "failed",
             effect_outcome="not_started", handler_executed=False,
             metadata={"reported_error_code": cause_code, "input_probe_error_type": type(error).__name__}))
@@ -1927,6 +2065,12 @@ def _input_pending_deferred_result(call: ToolCall) -> ToolResult:
         "TURN_INPUT_PENDING: 新输入已到达；本调用未启动。请先结合新输入判断是否仍需该调用，勿原样盲目重试。",
         error_code="TURN_INPUT_PENDING",
         failure_stage="runtime_gate",
+        facts=ToolFailureFacts(
+            status="failed",
+            effect_outcome="not_started",
+            handler_executed=False,
+            metadata={"reported_error_code": "TURN_INPUT_PENDING", "retryable": True},
+        ),
     )
 
 
@@ -1936,6 +2080,12 @@ def _compact_deferred_result(call: ToolCall) -> ToolResult:
         "CONTEXT_COMPACT_DEFERRED: 当前上下文需要先 compact/resume；本次工具调用未执行，恢复后从同一目标继续。",
         error_code="CONTEXT_COMPACT_DEFERRED",
         failure_stage="runtime_gate",
+        facts=ToolFailureFacts(
+            status="failed",
+            effect_outcome="not_started",
+            handler_executed=False,
+            metadata={"reported_error_code": "CONTEXT_COMPACT_DEFERRED", "retryable": True},
+        ),
     )
 
 
@@ -1984,6 +2134,12 @@ def _runtime_transition_deferred_result(call: ToolCall) -> ToolResult:
         "RUNTIME_TRANSITION_DEFERRED: 前一调用改变了耐久运行上下文；本调用未执行，必须从新快照重新发起。",
         error_code="RUNTIME_TRANSITION_DEFERRED",
         failure_stage="runtime_gate",
+        facts=ToolFailureFacts(
+            status="failed",
+            effect_outcome="not_started",
+            handler_executed=False,
+            metadata={"reported_error_code": "RUNTIME_TRANSITION_DEFERRED", "retryable": True},
+        ),
     )
 
 

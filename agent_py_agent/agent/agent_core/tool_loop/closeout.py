@@ -36,6 +36,10 @@ def unknown_outcome_runtime_reason(halt: tuple | None) -> str:
     reported_code = str(values[1] if len(values) > 1 else "").strip().upper()
     effect = str(values[2] if len(values) > 2 else "").strip().lower()
     handler_executed = bool(values[3] if len(values) > 3 else True)
+    resolved_effect = str(values[4] if len(values) > 4 else "").strip().lower()
+    # 未进入实际 handler 或只读工具绝不能升格为副作用未知阻塞。
+    if not handler_executed or resolved_effect == "read_only" or effect != "unknown":
+        return "REPEATED_TOOL_FAILURE"
     try:
         from ...contracts.error_taxonomy import error_contract
 

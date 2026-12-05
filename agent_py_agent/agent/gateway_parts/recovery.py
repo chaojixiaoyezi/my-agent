@@ -818,6 +818,18 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
     phase = marker["phase"]
     cancelled = payload.get("cancel_requested") is True
     stop_reason = marker.get("reason")
+    if (
+        not cancelled
+        and phase == "prepared"
+        and generation == "same_generation"
+        and _model_wait_has_no_mutating_operations(request_path.stem, payload, context)
+    ):
+        resumes = _unplanned_resume_count(payload)
+        failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
+        within_attempts = context.startup or context.max_attempts <= 0 or failures < context.max_attempts
+        within_resumes = not _counts_as_unplanned_resume(context) or resumes < MAX_UNPLANNED_RESUME_COUNT
+        if within_attempts and within_resumes:
+            return _requeue_stale_processing(paths, request_path, payload, context)
     reason = "earlier_model_wait_process_unconfirmed" if generation == "earlier_legacy" else "previous_gateway_exit"
     if cancelled:
         reason = "request_cancelled"
@@ -848,6 +860,107 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
     return _commit_stale_processing_failure(
         source, failure, response, wait_for_turn=context.wait_for_terminal_turn, model_wait_source=payload,
     )
+
+
+def _model_wait_runtime_repo(record: dict, agent: object):
+    home_root = getattr(getattr(agent, "home_paths", None), "root", None)
+    if home_root is not None:
+        try:
+            from ..runtime_db.repository import RuntimeRepository
+            from ..runtime_db.schema import runtime_db_path
+            from ..user_space.owner_resolver import resolve_owner_home
+            from .request_worker import _resolve_request_owner_identity
+
+            owner = _resolve_request_owner_identity(agent, record)
+            home = resolve_owner_home(home_root, owner)
+            db_path = runtime_db_path(home.home_dir)
+            if not db_path.is_file():
+                return None
+            return RuntimeRepository(db_path, read_only=True, existing_only=True)
+        except Exception:
+            return None
+    return getattr(getattr(agent, "subagents", None), "runtime_db", None) or getattr(agent, "runtime_db", None)
+
+
+def _is_declared_readonly_operation(agent: object, op_type: str) -> bool:
+    if op_type == "read_only":
+        return True
+    tools = getattr(agent, "tools", None)
+    snapshot_fn = getattr(tools, "runtime_snapshot", None)
+    if not callable(snapshot_fn):
+        return False
+    try:
+        snapshot = snapshot_fn()
+        runtime = snapshot.runtime(op_type) if callable(getattr(snapshot, "runtime", None)) else None
+        resolver = getattr(getattr(runtime, "runtime_policy", None), "effect_resolver", None)
+        if resolver is None:
+            return False
+        strategy = str(getattr(resolver, "strategy", "") or "").strip().lower()
+        default_effect = str(getattr(resolver, "default", "") or "").strip().lower()
+        by_param = getattr(resolver, "by_parameter", ())
+        return strategy == "declared" and default_effect == "read_only" and not by_param
+    except Exception:
+        return False
+
+
+def _model_wait_has_no_mutating_operations(request_id: str, record: dict, context) -> bool:
+    """确认本轮中断的模型等待尚未启动任何变更型工具调用时才允许安全重排，无法确证一律保持 fail-closed。"""
+    agent = getattr(context, "agent", None)
+    if agent is None:
+        return False
+    repo = _model_wait_runtime_repo(record, agent)
+    if repo is None:
+        return False
+    from .request_binding import gateway_runtime_authority
+
+    authority = gateway_runtime_authority(record, request_id)
+    attempt_id = str(authority.get("attempt_id") or "").strip() if authority else ""
+    try:
+        if not attempt_id:
+            main_run = repo.main_agent_run_for_task(request_id) if callable(getattr(repo, "main_agent_run_for_task", None)) else None
+            if main_run is None:
+                return False
+            attempt_id = str(main_run["current_attempt_id"] or "").strip() if "current_attempt_id" in main_run.keys() else ""
+            if not attempt_id:
+                return False
+        if callable(getattr(repo, "attempt_has_uncertain_operation_effects", None)) and repo.attempt_has_uncertain_operation_effects(attempt_id):
+            return False
+        with repo._runtime_connection() as conn:
+            rows = conn.execute(
+                "SELECT operation_type, status, handler_started_at, outcome_json FROM tool_operations WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchall()
+    except Exception:
+        return False
+    if not rows:
+        return True
+    for row in rows:
+        status = str(row["status"] or "").strip().lower()
+        op_type = str(row["operation_type"] or "").strip().lower()
+        started_at = row["handler_started_at"] or 0
+        if status in {"cancelled", "not_started"} or (started_at <= 0 and status == "claimed"):
+            continue
+        if _is_declared_readonly_operation(agent, op_type):
+            continue
+        raw_outcome = row["outcome_json"]
+        if isinstance(raw_outcome, str) and raw_outcome.strip():
+            try:
+                outcome = json.loads(raw_outcome)
+            except Exception:
+                return False
+            if isinstance(outcome, dict):
+                nested = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                if (
+                    outcome.get("effect_outcome") == "not_started"
+                    or outcome.get("handler_executed") is False
+                    or outcome.get("resolved_effect") == "read_only"
+                    or outcome.get("effect") == "read_only"
+                    or nested.get("effect_outcome") == "not_started"
+                    or nested.get("handler_executed") is False
+                ):
+                    continue
+        return False
+    return True
 
 
 def _fail_unreadable_processing(
@@ -2349,10 +2462,14 @@ def requeue_provider_transient_processing(
     processing_path: Path,
     request_id: str,
     resume: ProviderTransientResume,
+    *,
+    config: object | None = None,
 ) -> bool:
     try:
         with gateway_turn_transition(paths, request_id):
-            return _provider_transient_requeue_locked(paths, processing_path, request_id, resume)
+            return _provider_transient_requeue_locked(
+                paths, processing_path, request_id, resume, config=config,
+            )
     except OSError as exc:
         _report_gateway_side_effect_error("requeue_provider_transient_request", request_id, exc)
         return False
@@ -2366,6 +2483,8 @@ def _provider_transient_requeue_locked(
     processing_path: Path,
     request_id: str,
     resume: ProviderTransientResume,
+    *,
+    config: object | None = None,
 ) -> bool:
     report = read_json_file_report(
         processing_path, context="gateway.recovery.provider_transient.read"
@@ -2383,7 +2502,9 @@ def _provider_transient_requeue_locked(
     if target.exists() or gateway_terminal_exists(paths, processing_path.name):
         return False
     dead_attempt_id = str(fresh.get("execution_attempt_id") or "").strip()
-    requeued = _provider_transient_requeued_payload(fresh, request_id, dead_attempt_id, resume)
+    requeued = _provider_transient_requeued_payload(
+        fresh, request_id, dead_attempt_id, resume, config=config,
+    )
     deadline_at = requeued["active_turn_recovery"]["provider_retry_deadline_at"]
     if deadline_at and requeued["not_before_at"] >= deadline_at:
         return False
@@ -2510,7 +2631,14 @@ def _provider_transient_requeued_payload(
     request_id: str,
     dead_attempt_id: str,
     resume: ProviderTransientResume,
+    *,
+    config: object | None = None,
 ) -> dict:
+    effective_config = (
+        config
+        or getattr(resume, "config", None)
+        or getattr(getattr(resume, "conversation_store", None), "config", None)
+    )
     now = time.time()
     first_failed_at, deadline_at = provider_retry_recovery_times(fresh)
     episode = provider_retry_episode(fresh)
@@ -2545,14 +2673,15 @@ def _provider_transient_requeued_payload(
             first_failed_at = min(now, _valid_provider_retry_time(resume.first_failed_at))
         if deadline_at is None:
             deadline_at = _valid_provider_retry_time(resume.deadline_at)
-        wait = _provider_transient_resume_delay(resume.resume_count)
+        wait = _provider_transient_resume_delay(resume.resume_count, config=effective_config)
     not_before = _valid_provider_retry_time(resume.not_before_at)
     base_due = max(now + max(wait, 0.0), not_before)
-    due = max(now + _jittered_delay(wait), not_before)
+    due = max(now + _jittered_delay(wait, config=effective_config), not_before)
     if deadline_at and due >= deadline_at > base_due:
         # LLM: 抖动只用于错峰，不能把原本赶得上请求期限的续跑推过期限（调用方见 due>=期限即放弃续跑）。
         due = base_due
     requeued = dict(fresh)
+    requeued.pop("model_wait_closeout", None)
     requeued.update(
         {
             "status": "pending",
@@ -2608,21 +2737,35 @@ def _provider_transient_requeued_payload(
     return requeued
 
 
-# LLM: 退避固定 30/120 秒：回合内重试已耗尽分钟级预算，续跑是最后手段，30 秒给服务端瞬态恢复窗口；
-#   第二次 120 秒避免两次续跑紧挨着打在同一故障上。两个值都是内部常量，不进配置。
-# 函数用途: 按已用次数给出下一次续跑的固定退避秒数。
-def _provider_transient_resume_delay(resume_count: int) -> float:
-    return 120.0 if max(0, int(resume_count)) > 1 else 30.0
+# 函数用途: 按已用次数与配置给出下一次续跑的退避秒数（默认 30/120 秒）。
+def _provider_transient_resume_delay(resume_count: int, *, config: object | None = None) -> float:
+    raw_delays = (
+        getattr(config, "provider_transient_turn_resume_delays_seconds", (30.0, 120.0))
+        if config is not None
+        else (30.0, 120.0)
+    )
+    delays: list[float] = []
+    if isinstance(raw_delays, (list, tuple)):
+        for item in raw_delays:
+            if not isinstance(item, bool) and isinstance(item, (int, float)) and math.isfinite(item) and item >= 0:
+                delays.append(float(item))
+    if not delays:
+        delays = [30.0, 120.0]
+    index = min(max(0, int(resume_count) - 1), len(delays) - 1)
+    return delays[index]
 
 
-# LLM: 抖动沿 concurrency.retry.apply_retry_jitter 的默认比例（只往后加 0~50%，不提前）：同一次断网里同时失败的
-#   几十个回合不再拿到同一放行秒数。2026-11-27 60 路压测：双隧道断开 1 分钟，固定 120 秒退避让 GPU 空转 5.5 分钟后
-#   同秒惊群重新认领。负值或零按立即放行处理。
+# LLM: 抖动沿 concurrency.retry.apply_retry_jitter 与配置比例（只往后加，不提前）；负值或零按立即放行处理。
 # 函数用途: 给一段重排延迟加上错峰抖动。
-def _jittered_delay(delay: float) -> float:
+def _jittered_delay(delay: float, *, config: object | None = None) -> float:
+    if delay <= 0:
+        return 0.0
     from ..concurrency.retry import apply_retry_jitter
 
-    return apply_retry_jitter(delay) if delay > 0 else 0.0
+    raw_ratio = getattr(config, "model_retry_jitter_ratio", 0.5) if config is not None else 0.5
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)) or not math.isfinite(raw_ratio) or raw_ratio < 0:
+        return apply_retry_jitter(delay)
+    return apply_retry_jitter(delay, jitter_ratio=min(1.0, float(raw_ratio)))
 
 
 # LLM: 只披露结构化身份字段（逻辑调用 ID 与代次），不含请求正文；供数据损坏错误写清是哪一项失配。
@@ -4252,6 +4395,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
         conversation_store = _recovery_conversation_store(context.agent, fresh, paths, leases)
     _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
+    requeued.pop("model_wait_closeout", None)
     if context.startup and not context.planned_restart:
         due = max(context.now + 10, _valid_provider_retry_time(fresh.get("not_before_at")))
         _, deadline_at = provider_retry_recovery_times(fresh)
