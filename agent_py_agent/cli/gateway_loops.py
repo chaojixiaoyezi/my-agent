@@ -2803,11 +2803,11 @@ class _OwnerWakeHints:
         cursors, backlog = _backlog_lanes(marker)
         with self._notice_lock:
             seen = self._continuation_seen.get(owner)
-            if seen is not None and seen[0] == epoch:
+            if backlog and seen is not None and seen[0] == epoch:
                 return seen[2]
             pause = self._continuation_pause
             advanced = marker.get("maintenance_partial_stalled") is not True and any(
-                seen is None or seen[1].get(kind) != cursors.get(kind) for kind in backlog)
+                kind in cursors and (seen is None or seen[1].get(kind) != cursors[kind]) for kind in backlog)
             due = current + pause if pause is not None and advanced else None
             self._continuation_seen[owner] = (epoch, cursors, due)
             return due
@@ -2818,7 +2818,7 @@ class _OwnerWakeHints:
 _BUDGET_BOUND_REASONS = frozenset({"budget_exhausted", "budget", "byte_budget",
                                    "tool_output_index_compaction", "tool_output_offset_pages"})
 # 不算推进的游标键（与 owner 维护进度摘要同一口径）：另有时刻键（*_at）；旧库改建回执是事实不是待办。
-_NON_PROGRESS_KEYS = frozenset({"maintenance_epoch", "pressure", "legacy_rebuild"})
+_NON_PROGRESS_KEYS = frozenset({"maintenance_epoch", "pressure", "legacy_rebuild", "oldest_due_age_seconds"})
 
 
 # 函数用途: 递归去掉游标里不算推进的键，只留位置事实。
@@ -2831,8 +2831,18 @@ def _settled_progress(value):
     return value
 
 
-# LLM: 积压通道 = 本片未完成且只因片预算用尽而停（或无延后原因的待续工作，例如影子周期刚切到删除模式）；源变更重扫、
-#   繁忙、前台余量不足、保全与策略类延后都是外部等待，仍交扫描间隔兜底。游标去掉时刻键与事实回执后按规范 JSON 文本比较。
+def _lane_has_backlog(report):
+    if not isinstance(report, dict) or report.get("complete") is not False:
+        return False
+    reason = report.get("deferred_reason")
+    if reason is not None:
+        return isinstance(reason, str) and reason in _BUDGET_BOUND_REASONS
+    # 无计量的旧回执沿用未完成合同。当前回执明确零工作时由普通扫描复查。
+    return not ("items" in report or "bytes" in report) or any(
+        type(value) is int and value > 0 for value in (report.get("items"), report.get("bytes"), report.get("backlog")))
+
+
+# LLM: 已出队通道、仅待复核投影来源和外部等待交普通扫描。游标去掉时刻键及事实回执再比较。
 # 函数用途: 从 owner 维护标记取出各存储通道的游标文本与本片的积压通道集合。
 def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     storage = marker.get("storage_maintenance")
@@ -2840,13 +2850,14 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     cursors = storage.get("cursors") if isinstance(storage, dict) else None
     if not isinstance(reports, dict) or not isinstance(cursors, dict):
         return {}, frozenset()
+    pending = storage.get("pending_kinds")
+    checks = storage.get("projection_check_pending")
     observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
                 for kind, cursor in cursors.items()}
     backlog = frozenset(kind for kind, report in reports.items()
-                        if isinstance(report, dict) and report.get("complete") is False
-                        and (report.get("deferred_reason") is None
-                             or (type(report.get("deferred_reason")) is str
-                                 and report["deferred_reason"] in _BUDGET_BOUND_REASONS)))
+                        if (not isinstance(pending, list) or kind in pending)
+                        and (not isinstance(checks, list) or kind not in checks)
+                        and _lane_has_backlog(report))
     return observed, backlog
 
 
@@ -3115,6 +3126,7 @@ class _GatewayStorageMigrationController:
         self._pass_progress = False
         self._pass_scan_progress = False
         self._pack_pause = 0.0
+        self._quiet_slot = False
         self._host_next_at = 0.0
         self._host_started_in_pass = False
         self._host_pending = False
@@ -3140,11 +3152,25 @@ class _GatewayStorageMigrationController:
                 upgrader.join(timeout=2)
 
     def _run_cold_slices(self, stop_event: threading.Event) -> None:
-        def delay(progressed: object) -> float:
-            return self._pack_pause if progressed else max(self._pack_pause, self._idle_seconds)
+        def tick_pass() -> bool:
+            wall, cpu = time.monotonic(), _thread_time()
+            continuing = self.tick()
+            if self._budget is None:
+                return continuing
+            deadline = wall + self._budget["slice_seconds"]
+            # 同拍只合并已确认的安静槽。预算用完、到轮尾或遇到实际工作即交还调度。
+            for _ in range(1, self._budget["max_rows"]):
+                if not (continuing and self._quiet_slot and time.monotonic() < deadline) or stop_event.is_set():
+                    break
+                continuing = self.tick()
+            self._pack_pause = max(self._pack_pause, self._cpu_pause(wall, cpu))
+            return continuing
+
+        def delay(continuing: object) -> float:
+            return self._pack_pause if continuing else max(self._pack_pause, self._idle_seconds)
 
         _run_periodic_ticks(
-            stop_event, lambda: self.tick(), _STORAGE_MIGRATION_SITE, delay,
+            stop_event, tick_pass, _STORAGE_MIGRATION_SITE, delay,
             error_wait=lambda backoff: _wait_after_loop_error(backoff, self._idle_seconds),
             skip_zero_success_wait=True,
         )
@@ -3156,8 +3182,10 @@ class _GatewayStorageMigrationController:
         )
 
         self._pack_pause = 0.0
+        self._quiet_slot = False
         if self._budget is None:
             return False
+        self._pack_pause = self._budget["slice_seconds"]
         pack_ready = self._pack_paths is not None and self._ready_event is not None and self._ready_event.is_set()
         if pack_ready and not self._host_before_owner and self._host_due():
             if self._host_pack_turn():
@@ -3185,6 +3213,7 @@ class _GatewayStorageMigrationController:
 
         archive_turns = len(DOMAIN_ORDER)
         if self._owner_slot < archive_turns:
+            wall, cpu = time.monotonic(), _thread_time()
             try:
                 receipt = run_storage_migration_slice(self._owner, **self._budget)
             except Exception as exc:
@@ -3194,7 +3223,14 @@ class _GatewayStorageMigrationController:
             if receipt.get("reason") == "foreground" and not self._owner_yielded:
                 self._owner_yielded = True
                 return True
-            self._pass_progress |= bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
+            archived = bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
+            self._pass_progress |= archived
+            if archived:
+                # 已在域入口偿还的节流计入墙钟，只等仍欠的 CPU 预算。
+                self._pack_pause = self._cpu_pause(wall, cpu)
+            else:
+                self._quiet_slot = (receipt.get("complete") is True and not (
+                    receipt.get("yielded") or receipt.get("error") or receipt.get("reason")))
         elif pack_ready:
             kind = _OWNER_LEGACY_PACK_KINDS[self._owner_slot - archive_turns]
             directory, source = _legacy_owner_pack_target(kind, self._owner)
@@ -3281,6 +3317,7 @@ class _GatewayStorageMigrationController:
         if still_idle is None:
             return None
         wall, cpu = time.monotonic(), _thread_time()
+        receipt = None
         try:
             config = self._agent.config
             refresh_live_switches(config)
@@ -3322,7 +3359,9 @@ class _GatewayStorageMigrationController:
             _print_gateway_loop_error("gateway_storage_migration.legacy_pack", kind, exc)
             return False
         finally:
-            self._pack_pause = max(0.0, (_thread_time() - cpu) / self.cpu_budget - (time.monotonic() - wall))
+            self._pack_pause = self._cpu_pause(wall, cpu)
+            if receipt is None:
+                self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
 
         if receipt is None:
             return None
@@ -3342,15 +3381,22 @@ class _GatewayStorageMigrationController:
         ))
         scanned = receipt.get("scanned_entries") or receipt.get("scanned") or receipt.get("visited")
         partial_scan = receipt.get("complete") is False and bool(scanned) and not (errors or failure)
+        if not packed_or_unlinked:
+            self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
+        self._quiet_slot = receipt.get("complete") is True and not (packed_or_unlinked or errors or failure)
         self._pass_progress |= packed_or_unlinked
         self._pass_scan_progress |= partial_scan
         return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
+
+    def _cpu_pause(self, wall: float, cpu: float) -> float:
+        return max(0.0, (_thread_time() - cpu) / self.cpu_budget - (time.monotonic() - wall))
 
     def _end_pass(self) -> bool:
         self._cursor = None
         self._on_base = self._base_home is not None
         self._owner_pass_end = False
         self._host_started_in_pass = False
+        self._quiet_slot = False
         progressed = self._pass_progress or self._pass_scan_progress
         if self._pass_scan_progress and not self._pass_progress:
             # 仅检查项有继续点，按一个片间隔接续，避免反复遇到保护记录时空转。
