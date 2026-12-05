@@ -172,10 +172,12 @@ class HostOutputStreamRedactor:
         self._matches = [0]
         self._terminal_kind: list[int] = [0]  # 0=none, 1=legacy_mask, 2=credential_redacted
         self._max_pattern_len = 0
+        patterns: list[bytes] = []
         for value in dict.fromkeys(secret_values):
             if not value:
                 continue
             encoded = value.encode('utf-8')
+            patterns.append(encoded)
             self._max_pattern_len = max(self._max_pattern_len, len(encoded))
             node = 0
             for byte in encoded:
@@ -190,6 +192,13 @@ class HostOutputStreamRedactor:
             self._matches[node] = max(self._matches[node], len(encoded))
             kind = 2 if encoded in self._cred_set else 1
             self._terminal_kind[node] = max(self._terminal_kind[node], kind)
+        self._pattern_re = None
+        self._prefix_start_re = None
+        if not self._credential_mode and patterns:
+            alternatives = b'|'.join(re.escape(value) for value in sorted(patterns, key=len, reverse=True))
+            self._pattern_re = re.compile(b'(?=(' + alternatives + b'))')
+            starts = b'|'.join(re.escape(bytes((byte,))) for byte in self._edges[0])
+            self._prefix_start_re = re.compile(starts)
         if not self._credential_mode:
             queue = deque(self._edges[0].values())
             while queue:
@@ -203,6 +212,9 @@ class HostOutputStreamRedactor:
                     queue.append(child)
         self._state = 0
         self._pending: deque[int] = deque()
+        self._regex_pending = bytearray() if self._pattern_re is not None else None
+        self._regex_masked = bytearray() if self._pattern_re is not None else None
+        self._aho_mode = False
         self._cred_buf = bytearray()
         self._masked_suffix = 0
         self._line = bytearray()
@@ -218,6 +230,11 @@ class HostOutputStreamRedactor:
         """丢弃尚未公开的跨块前缀与行缓冲，绝不在 reset/重连/关闭时提前释放疑似秘密前缀。"""
         self._state = 0
         self._pending.clear()
+        if self._regex_pending is not None:
+            self._regex_pending.clear()
+        if self._regex_masked is not None:
+            self._regex_masked.clear()
+        self._aho_mode = False
         self._cred_buf.clear()
         self._masked_suffix = 0
         self._line.clear()
@@ -347,6 +364,95 @@ class HostOutputStreamRedactor:
             del buf[:pos]
         return bytes(out)
 
+    def _feed_pattern_redactor(self, chunk: bytes) -> bytes:
+        assert self._regex_pending is not None and self._regex_masked is not None
+        raw = self._regex_pending + chunk
+        masked = self._regex_masked + bytearray(len(chunk))
+        if self._pattern_re is not None:
+            covered_until = 0
+            for match in self._pattern_re.finditer(raw):
+                start, end = match.span(1)
+                if start < covered_until < end:
+                    # 密集重叠命中交给自动机线性收敛，避免 lookahead 逐起点重复扫描长密钥。
+                    return self._feed_aho_buffer(raw, masked)
+                start = max(start, covered_until)
+                if end > start:
+                    masked[start:end] = b'\x01' * (end - start)
+                    covered_until = end
+        hold_count = self._suffix_prefix_length(raw)
+        if hold_count > len(chunk):
+            # 超长未决前缀改由自动机增量推进，避免每块重扫整段保留区。
+            return self._feed_aho_buffer(raw, masked)
+        safe_count = len(raw) - hold_count
+        output = bytearray(raw[:safe_count])
+        for index, is_masked in enumerate(masked[:safe_count]):
+            if is_masked and output[index] not in (10, 13):
+                output[index] = 42
+        self._regex_pending = raw[safe_count:]
+        self._regex_masked = masked[safe_count:]
+        return self._generic_feed(bytes(output))
+
+    def _feed_aho_buffer(self, data: bytearray, previously_masked: bytearray | None = None) -> bytes:
+        self._aho_mode = True
+        if self._regex_pending is not None:
+            self._regex_pending.clear()
+        if self._regex_masked is not None:
+            self._regex_masked.clear()
+        output = bytearray()
+        for index, byte in enumerate(data):
+            while self._state and byte not in self._edges[self._state]:
+                self._state = self._failure[self._state]
+            self._state = self._edges[self._state].get(byte, 0)
+            self._pending.append(byte)
+            if previously_masked is not None and previously_masked[index] and byte not in (10, 13):
+                self._pending[-1] = 42
+            matched = self._matches[self._state]
+            if matched:
+                start = (len(self._pending) - 1 if self._masked_suffix >= matched - 1
+                         else max(0, len(self._pending) - matched))
+                for pending_index in range(start, len(self._pending)):
+                    if self._pending[pending_index] not in (10, 13):
+                        self._pending[pending_index] = 42
+                self._masked_suffix = max(matched, self._masked_suffix + 1)
+            else:
+                self._masked_suffix = 0
+            count = len(self._pending) - self._depth[self._state]
+            if count:
+                output.extend(self._pending.popleft() for _ in range(count))
+                self._masked_suffix = min(self._masked_suffix, len(self._pending))
+        return self._generic_feed(bytes(output))
+
+    def _suffix_prefix_length(self, raw: bytearray) -> int:
+        if not raw or self._prefix_start_re is None:
+            return 0
+        # C 正则只枚举可作为密钥起点的位置，再用 trie 校验实际未决尾缀。
+        for candidate in self._prefix_start_re.finditer(raw):
+            node = 0
+            start = candidate.start()
+            for index in range(start, len(raw)):
+                next_node = self._edges[node].get(raw[index])
+                if next_node is None:
+                    break
+                node = next_node
+            else:
+                return len(raw) - start
+        return 0
+
+    def _finish_pattern_redactor(self) -> bytes:
+        assert self._regex_pending is not None and self._regex_masked is not None
+        raw = self._regex_pending
+        masked = self._regex_masked
+        tail_prefix_len = self._suffix_prefix_length(raw)
+        if tail_prefix_len:
+            masked[-tail_prefix_len:] = b'\x01' * tail_prefix_len
+        tail = bytearray(raw)
+        for index, is_masked in enumerate(masked):
+            if is_masked and tail[index] not in (10, 13):
+                tail[index] = 42
+        self._regex_pending.clear()
+        self._regex_masked.clear()
+        return self._generic_feed(bytes(tail), final=True)
+
     def feed(self, chunk: bytes) -> bytes:
         if self._credential_mode:
             if chunk:
@@ -361,29 +467,11 @@ class HostOutputStreamRedactor:
                 ):
                     return self._generic_feed(settled, final=False)
             return self._generic_feed(settled, final=False)
-        # Aho-Corasick 前缀状态只保留可能跨块命中的尾部，普通提示立即通过。
-        output = bytearray()
-        for byte in chunk:
-            while self._state and byte not in self._edges[self._state]:
-                self._state = self._failure[self._state]
-            self._state = self._edges[self._state].get(byte, 0)
-            self._pending.append(byte)
-            matched = self._matches[self._state]
-            if matched:
-                start = (len(self._pending) - 1 if self._masked_suffix >= matched - 1
-                         else max(0, len(self._pending) - matched))
-                for index in range(start, len(self._pending)):
-                    if self._pending[index] not in (10, 13):
-                        self._pending[index] = 42
-                self._masked_suffix = max(matched, self._masked_suffix + 1)
-            else:
-                self._masked_suffix = 0
-            count = len(self._pending) - self._depth[self._state]
-            if count:
-                for _ in range(count):
-                    output.append(self._pending.popleft())
-                self._masked_suffix = min(self._masked_suffix, len(self._pending))
-        return self._generic_feed(bytes(output))
+        if not self._max_pattern_len:
+            return self._generic_feed(chunk)
+        if self._aho_mode:
+            return self._feed_aho_buffer(bytearray(chunk))
+        return self._feed_pattern_redactor(chunk)
 
     def finish(self) -> bytes:
         if self._credential_mode:
@@ -398,12 +486,14 @@ class HostOutputStreamRedactor:
                 ):
                     return self._generic_feed(settled, final=True)
             return self._generic_feed(settled, final=True)
-        # EOF、取消或读错都不能证明这个前缀不是凭据；收尾只释放原长遮蔽值。
-        # 普通非敏感尾部早已通过前缀状态机交给 generic 行缓冲，不受此处影响。
-        tail = bytes(byte if byte in (10, 13) else 42 for byte in self._pending)
-        self._pending.clear()
-        self._state = 0
-        return self._generic_feed(tail, final=True)
+        if not self._max_pattern_len:
+            return self._generic_feed(b'', final=True)
+        if self._aho_mode:
+            tail = bytes(byte if byte in (10, 13) else 42 for byte in self._pending)
+            self._pending.clear()
+            self._state = 0
+            return self._generic_feed(tail, final=True)
+        return self._finish_pattern_redactor()
 
 
 def redact_source_window(read_window: Callable[[int, int], str], *, offset: int,
