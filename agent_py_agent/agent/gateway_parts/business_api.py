@@ -1540,7 +1540,11 @@ def native_business_context(handler, server):
     from ..observability.concurrency_metrics import owner_model_activity_provider
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .control_service import resolve_gateway_scope_owner
-    from .http_handlers import _gateway_control_scope, _request_channel
+    from .http_handlers import (
+        _gateway_control_scope,
+        _request_channel,
+        _request_group_chat_metadata,
+    )
     base = server.agent
     if base is None:
         raise HostAPIError('HOST_NOT_READY', 503)
@@ -1551,8 +1555,11 @@ def native_business_context(handler, server):
     user_id, channel = _request_channel(handler)
     # 客户端可用原X-Conversation-Id选择本人已有会话作为W2来源；缺省仍为default，owner/通道/用户由认证头决定。
     conversation = str(headers.get('X-Conversation-Id') or '').strip() if headers is not None else ''
-    scope = _gateway_control_scope(handler, {'conversation_id': conversation} if conversation else {},
-        user_id=user_id, channel=channel)
+    scope_body: dict = {'conversation_id': conversation} if conversation else {}
+    # 群聊调用方与 /ask 同一 owner 裁决：转交认证头里的群聊身份，否则会落到发送者个人 owner。
+    if group_chat := _request_group_chat_metadata(handler):
+        scope_body['metadata'] = group_chat
+    scope = _gateway_control_scope(handler, scope_body, user_id=user_id, channel=channel)
     from .managed_workspace_submit import require_managed_portal_principal
 
     owner, scope, managed_owner_hint = _native_business_owner(handler, base, scope)

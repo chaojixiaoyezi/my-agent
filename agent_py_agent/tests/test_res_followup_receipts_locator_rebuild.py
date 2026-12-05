@@ -251,7 +251,8 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
                 assert pending['result_load_error']['error_type'] == 'DataCorruptionError'
             for key in ('request-a', 'unknown-request'):
                 status, denied = _get_json(port, f'/result/{key}', user='bob')
-                assert status == 403 and 'result_load_error' not in denied
+                # 索引覆盖未就绪时归属无法核对，普通用户同样得可重试 503（H17C-05）；损坏仍按拒绝处理。
+                assert status == (403 if index_damage == 'corrupt' else 503) and 'result_load_error' not in denied
         assert before == _tree(paths.root)
 
         for tick in range(len(LANE_BINDINGS)):

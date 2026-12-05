@@ -202,13 +202,35 @@ def _multipart_header_value(value: str) -> str:
 
 
 # LLM: message_id、原名和资源 key 只作为文件名数据；任何一段都不能携带路径或覆盖另一条消息的目录。
+#   文件系统按 UTF-8 字节限制单段长度（常见 255）；整名按字节截断，并给原子写临时名（约 38 字节）等装饰留余量。
 # 函数用途: 为入站附件生成保留扩展名且无路径分隔符的文件名，供原子落盘入口使用。
 def safe_media_filename(message_id: str, media: dict[str, str], key: str, suffix: str) -> str:
     """入站媒体落盘文件名:保留原名+扩展名、去路径分隔防穿越、前缀 message_id 防同名覆盖。"""
     orig = str(media.get("file_name") or "")
-    message_id = "".join(c for c in message_id if c.isalnum() or c in "-_")[:120] or "message"
+    message_id = _utf8_prefix("".join(c for c in message_id if c.isalnum() or c in "-_")[:120], 120) or "message"
     if orig:
-        safe = "".join(c for c in orig if c.isalnum() or c in "-_.")[:80].strip(".") or "file"
-        return f"{message_id}-{safe}"
+        safe = "".join(c for c in orig if c.isalnum() or c in "-_.").strip(".") or "file"
+        return _bounded_media_name(f"{message_id}-", safe, "")
     safe_key = "".join(c for c in key if c.isalnum() or c in "-_")[:48]
-    return f"{message_id}-{safe_key}{suffix}"
+    return _bounded_media_name(f"{message_id}-", safe_key, suffix)
+
+
+# LLM: 扩展名只在短且非空时保留，避免超长“扩展名”挤掉全部主名；截断只发生在完整字符边界。
+# 函数用途: 把“前缀 + 主名 + 扩展名”限制在 max_bytes 个 UTF-8 字节内，优先保留前缀与扩展名。
+def _bounded_media_name(prefix: str, name: str, suffix: str, *, max_bytes: int = 180) -> str:
+    stem, extension = name, suffix
+    if not extension:
+        dot = name.rfind(".")
+        if 0 < dot < len(name) - 1 and len(name[dot:].encode("utf-8")) <= 16:
+            stem, extension = name[:dot], name[dot:]
+    budget = max_bytes - len(prefix.encode("utf-8")) - len(extension.encode("utf-8"))
+    stem = _utf8_prefix(stem, budget).rstrip(".")
+    return f"{prefix}{stem}{extension}"
+
+
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    """返回编码后不超过 max_bytes 字节的最长字符前缀。"""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max(0, max_bytes)].decode("utf-8", "ignore")

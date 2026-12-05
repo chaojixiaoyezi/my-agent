@@ -5,6 +5,7 @@ from __future__ import annotations
 模块用途: 先保存外部消息的可信身份和规范正文，再由一个后台线程推进媒体、Gateway 提交、占位和结果回送。
 """
 
+import errno
 import hashlib
 import json
 import logging
@@ -1205,6 +1206,12 @@ class GatewayAdapterDeliveryWorker:
             except InboundMediaInputError as exc:
                 return replace(record, state='submitted', submission={'ok': False, 'kind': 'input_error',
                     'error_code': exc.error_code, 'message': str(exc)}, **common)
+            except OSError as exc:
+                # 同一附件名每次重试都会同样超长；按原输入错误收口，不能无限退避堵住同会话队头。
+                if not _filename_too_long(exc):
+                    raise
+                return replace(record, state='submitted', submission={'ok': False, 'kind': 'input_error',
+                    'error_code': InboundMediaInputError.error_code, 'message': _FILENAME_TOO_LONG_MESSAGE}, **common)
             return replace(
                 record,
                 state="payload_ready",
@@ -1335,6 +1342,22 @@ class GatewayAdapterDeliveryWorker:
         finally:
             auth_stop.set()
             self.store.close()
+
+
+_FILENAME_TOO_LONG_MESSAGE = '附件文件名过长，无法保存，本条消息没有提交。请缩短附件文件名后重新发送。'
+
+
+# LLM: 只认结构化 errno（含有界异常链），不解析异常文案；其余 OSError 仍是暂态/权限/路径问题，沿原退避。
+# 函数用途: 判断准备附件失败是否为确定的文件名超长。
+def _filename_too_long(exc: BaseException) -> bool:
+    current: BaseException | None = exc
+    for _ in range(4):
+        if current is None:
+            return False
+        if isinstance(current, OSError) and current.errno == errno.ENAMETOOLONG:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 # LLM: Immutable ingress identity includes authenticated route and canonical body digest; state,

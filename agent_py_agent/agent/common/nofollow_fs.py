@@ -656,13 +656,16 @@ def write_chunks_atomic_beneath(
         if durable:
             os.fsync(parent_fd)
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        # 清理本身也会失败（如超长临时名再报 ENAMETOOLONG）；父目录描述符必须无条件关闭。
         try:
-            os.unlink(temporary_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            pass
-        os.close(parent_fd)
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(parent_fd)
 
 
 # LLM: 私有写/私有锁共用的锚点规则（pdp 2026-10-04，3a 裁定）：最近的已存在祖先本身是符号链接时

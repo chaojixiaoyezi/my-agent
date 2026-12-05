@@ -37,6 +37,7 @@ from ..delivery.service import ChannelDeliveryContext as DeliveryContext
 from ..gateway_parts.client_credentials import GatewayClientCredentials, gateway_client_credentials
 from ..gateway_parts.local_client_token import LocalClientCredentialError
 from ..gateway_parts.request_errors import gateway_client_error_message
+from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
 from ..turn_end import operation_verification_calm_notice, result_turn_end_reason, turn_end_notice
 from ..user_space.home_layout import home_paths
@@ -435,6 +436,10 @@ def _gateway_ask_payload(msg: IncomingMessage, *, input_media: tuple[dict, ...] 
             and quoted.get('channel') == msg.channel == 'feishu' and chat_type in {'group', 'p2p'}
             and quoted.get('chat_id') == chat_id and quoted.get('current_message_id') == msg.message_id):
         metadata['quoted_message_references'] = dict(quoted)
+    frozen_owner = incoming_metadata.get(REQUEST_OWNER_KEY)
+    if isinstance(frozen_owner, dict):
+        # 登记入站时冻结的 owner 原样作为断言提交，Gateway 在签发首个输入回执前核对，不在提交时另行裁决。
+        metadata[REQUEST_OWNER_KEY] = dict(frozen_owner)
     payload: dict[str, object] = {
         "kind": "ask",
         "prompt": msg.content,
@@ -445,6 +450,16 @@ def _gateway_ask_payload(msg: IncomingMessage, *, input_media: tuple[dict, ...] 
         payload["channel_conversation_id"] = conversation_id
     if input_media:
         payload['input_media'] = list(input_media)
+    return payload
+
+
+# LLM: 已登记入站带冻结 owner 时，附件目录与话题背景必须落在同一 owner，不能在准备阶段按当前绑定重新裁决。
+# 函数用途: 生成供本地 owner 解析使用的载荷；冻结 owner 提升为顶层宿主字段，未冻结时与 Gateway 正文相同。
+def _owner_resolution_payload(msg: IncomingMessage) -> dict[str, object]:
+    payload = _gateway_ask_payload(msg)
+    metadata = payload["metadata"]
+    if isinstance(metadata, dict) and REQUEST_OWNER_KEY in metadata:
+        payload[REQUEST_OWNER_KEY] = metadata[REQUEST_OWNER_KEY]
     return payload
 
 
@@ -562,6 +577,7 @@ def _gateway_ask_input_receipt(status: int, code: str) -> dict[str, object]:
         "GATEWAY_INBOX_PAYLOAD_TOO_LARGE": size_hint,
         "GATEWAY_WORKSPACE_INVALID": "工作目录无效或超出允许范围。请核对当前会话的工作区设置后重新发送。",
         "INVALID_ARGUMENTS": argument_hint,
+        "GATEWAY_REQUEST_OWNER_CHANGED": "这条消息登记后账号归属已变化（例如管理员绑定或用户隔离设置调整），本条没有执行。请直接重新发送这条消息。",
     }
     if code in known:
         label, guidance = code, known[code]
@@ -872,7 +888,7 @@ def _inbound_media_destination(agent: object, msg: IncomingMessage) -> Path:
     if agent is None:
         raise ValueError("INBOUND_MEDIA_OWNER_UNAVAILABLE")
     root = Path(agent.home_paths.root)
-    identity = _resolve_request_owner_identity(agent, _gateway_ask_payload(msg))
+    identity = _resolve_request_owner_identity(agent, _owner_resolution_payload(msg))
     owner = resolve_owner_home(root, identity)
     destination = owner_input_media_root(owner.home_dir)
     descriptor = open_directory_beneath(root, destination.relative_to(root).parts, create=True)
@@ -987,7 +1003,7 @@ def _bridge_topic_context(manager, msg, original_content):
         from .inbound_notes import read_inbound_notes
         from .topic_seed import remember_topic_seed, take_topic_seed
 
-        identity = _resolve_request_owner_identity(agent, _gateway_ask_payload(msg))
+        identity = _resolve_request_owner_identity(agent, _owner_resolution_payload(msg))
         owner = resolve_owner_home(agent.home_paths.root, identity)
         chat_id = msg.metadata.get('feishu_chat_id')
         provider_thread = msg.metadata.get('feishu_thread_id')
@@ -1743,16 +1759,17 @@ class ChannelManager:
             return False
 
     def _gateway_ingress_owner(self, msg: IncomingMessage) -> dict[str, object]:
-        from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, bind_request_owner
+        from ..gateway_parts.request_owner_binding import bind_request_owner
 
-        frozen = bind_request_owner(self._inbound_media_agent, _gateway_ask_payload(msg))
+        payload = _gateway_ask_payload(msg)
+        # 冻结/复核都只认本次认证解析；记录里已有的旧断言不能参与，否则复核会被旧值短路。
+        payload["metadata"].pop(REQUEST_OWNER_KEY, None)
+        frozen = bind_request_owner(self._inbound_media_agent, payload)
         return {REQUEST_OWNER_KEY: frozen[REQUEST_OWNER_KEY], "owner_id": frozen["owner_id"]}
 
     def _gateway_ingress_metadata(
         self, msg: IncomingMessage, *, freeze_owner: bool, pending_auth: bool = False,
     ) -> dict[str, object]:
-        from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
-
         metadata = dict(getattr(msg, "metadata", {}) or {})
         metadata.pop("reply_policy", None)
         if pending_auth:

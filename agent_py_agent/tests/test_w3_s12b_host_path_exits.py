@@ -206,7 +206,7 @@ def test_adapter_progress_poll_projects_steps_with_the_pending_display(monkeypat
 
 
 # 函数用途: 以真实鉴权中间件读取一次 /progress，返回公开事件 JSON 文本。
-def _read_progress(server, request_id, *, user, channel="feishu", admin=""):  # noqa: F811
+def _read_progress(server, request_id, *, user, channel="feishu", admin="", expect=200):  # noqa: F811
     from agent_py_agent.agent.auth.manager import AuthManager
     from agent_py_agent.agent.auth.middleware import AuthMiddleware
 
@@ -220,8 +220,8 @@ def _read_progress(server, request_id, *, user, channel="feishu", admin=""):  # 
         _send_json=lambda code, payload: sent.append((code, payload)))
     http.handle_progress(handler, server)
     [(status, payload)] = sent
-    assert status == 200, payload
-    return json.dumps(payload["events"], ensure_ascii=False)
+    assert status == expect, payload
+    return json.dumps(payload.get("events", []), ensure_ascii=False)
 
 
 # 函数用途: 给请求写一条模型过程说明，模拟执行侧已落盘的进度行。
@@ -236,12 +236,16 @@ def _write_commentary(server, request_id):  # noqa: F811
     ("ou_admin", "p2p", "ou_admin", "feishu", "", True),
     ("ou_admin", "group", "ou_admin", "feishu", "", False),
     ("ou_admin", "p2p", "ou_boss", "feishu", "ou_boss", False),
-    ("ou_admin", "p2p", "ou_admin", "http", "", False),
+    ("ou_admin", "p2p", "ou_admin", "http", "", None),
 ])
 def test_progress_poll_keeps_full_paths_only_for_the_requests_own_im_viewer(
         server, user, chat, viewer, channel, admin, full):  # noqa: F811
     _result, request_id = _admit(server, user, chat)
     _write_commentary(server, request_id)
+    if full is None:
+        # 同名 user_id 换到另一渠道不能读这条飞书请求的进度（H17C-03），自然也看不到完整路径。
+        assert _read_progress(server, request_id, user=viewer, channel=channel, admin=admin, expect=403) == "[]"
+        return
     events = _read_progress(server, request_id, user=viewer, channel=channel, admin=admin)
     assert (_PATH in events) is full and "lexer.py" in events
 

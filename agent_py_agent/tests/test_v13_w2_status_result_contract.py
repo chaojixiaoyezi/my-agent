@@ -150,6 +150,8 @@ def test_result_done_component_roundtrip_pins_projected_body(tmp_path, monkeypat
     handler = Handler({})
     handler.path = f"/result/{request_id}"
     monkeypatch.setattr(http_handlers, "_request_identity", lambda _: ("alice", None))
+    # 结果读取同时核对认证通道（H17C-03）；替身中间件不实现 extract_identity，通道与身份一起替换。
+    monkeypatch.setattr(http_handlers, "_request_channel", lambda _: ("alice", "local"))
     http_handlers.handle_result(handler, SimpleNamespace(paths=paths, agent=None))
     status, payload = handler.reply
     assert status == 200 and payload["status"] == "done"

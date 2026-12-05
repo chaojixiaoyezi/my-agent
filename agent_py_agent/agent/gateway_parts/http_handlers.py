@@ -40,6 +40,7 @@ from ..attempt.egress_broker import egress_status
 from ..auth.middleware import (
     LOCAL_CREDENTIAL_REQUIRED,
     _handler_peer_ip,
+    _header_value,
     require_admin_handler,
     require_trusted_source,
 )
@@ -223,7 +224,7 @@ from .request_context import (
 from .request_continuation import read_model_wait_closeout
 from .request_errors import gateway_client_error_message
 from .request_history import gateway_request_preserves_host_paths
-from .request_owner_binding import bind_request_owner, frozen_request_owner
+from .request_owner_binding import REQUEST_OWNER_KEY, bind_request_owner, frozen_request_owner
 from .request_space import REQUEST_SPACE_KEY
 from .request_worker import (
     _admin_channel_identity_enabled_for_config,
@@ -247,7 +248,8 @@ from .workspace_scope import (
 _IMMEDIATE_NOTICE_RESPONSE_MARGIN_SECONDS = 0.25
 
 
-# LLM: 结果读取只携认证所得用户与原权限对象，冻结容器不创建授权；修改同步结果ACL测试。
+# LLM: 结果读取只携认证所得用户、通道与原权限对象，冻结容器不创建授权；修改同步结果ACL测试。
+#   channel=None 只给未传通道的旧调用方，按原 user_id 判定；本模块的读端点一律传入认证通道。
 # 类用途: 保存一次结果请求的精确身份和权限，避免多个读取出口各自猜测范围。
 @dataclass(frozen=True)
 class _ResultAccessContext:
@@ -255,6 +257,7 @@ class _ResultAccessContext:
     request_id: str
     user_id: str
     permission: Any
+    channel: str | None = None
 
 
 # LLM: 保留原认证/解析请求上下文，字段不是新的owner或执行授权；调用方仍走原准入门。
@@ -344,12 +347,44 @@ def _request_channel(handler) -> tuple[str, str]:
 
 
 # LLM: 只消费既有permission与payload归属，不从正文猜权限；跨用户放行仍限原管理员能力。
+#   原始 user_id 会跨渠道重名，记录带认证通道（metadata.channel）时普通用户必须同通道同用户；
+#   只有不带通道字段的旧记录沿原 user_id 判定，记录有通道时从不放宽。
 # 函数用途: 在HTTP返回前核对结果是否属于当前用户或其已有全用户读取范围。
-def _can_read_payload(payload: dict, user_id: str, permission: Any) -> bool:
+def _can_read_payload(payload: dict, user_id: str, permission: Any, channel: str | None = None) -> bool:
     if permission is None or permission.can_access_all_users:
         return True
     payload_user = payload.get("user_id", payload.get("metadata", {}).get("user_id", ""))
-    return payload_user == user_id
+    if payload_user != user_id:
+        return False
+    metadata = payload.get("metadata")
+    payload_channel = metadata.get("channel") if isinstance(metadata, dict) else None
+    if channel is None or payload_channel is None or payload_channel == "":
+        return True
+    return _normalized_channel(payload_channel) == _normalized_channel(channel)
+
+
+def _normalized_channel(value: object) -> str:
+    return str(value or "").strip().casefold()
+
+
+# 函数用途: 由认证身份构造一次结果/进度读取的访问上下文（含通道）。
+def _result_access(handler, request_id: str) -> _ResultAccessContext:
+    user_id, permission = _request_identity(handler)
+    return _ResultAccessContext(request_id, user_id, permission, _request_channel(handler)[1])
+
+
+# LLM: 群聊结构化身份与 X-User-Id/X-Channel 同一信任级别（来自已认证适配器头）；只转交群聊类型，
+#   私聊/缺失/冲突副本一律不生效，私聊与本机管理员的 owner 裁决保持不变。
+# 函数用途: 从请求头取出可交给 owner 解析器的群聊类型与群聊编号。
+def _request_group_chat_metadata(handler) -> dict[str, str]:
+    headers = getattr(handler, "headers", None)
+    if headers is None:
+        return {}
+    chat_type = str(_header_value(headers, "X-Channel-Chat-Type") or "").strip().lower()
+    chat_id = str(_header_value(headers, "X-Channel-Chat-Id") or "").strip()
+    if chat_type in {"", "p2p", "private"} or not chat_id:
+        return {}
+    return {"channel_chat_type": chat_type, "channel_chat_id": chat_id}
 
 
 # LLM: Control receipts are issued to an authenticated channel+user pair. Raw user ids can collide
@@ -624,8 +659,7 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
             (paths.processing / basename).exists() or (paths.inbox / basename).exists()
         ):
             return
-    user_id, permission = _request_identity(handler)
-    access = _ResultAccessContext(request_id, user_id, permission)
+    access = _result_access(handler, request_id)
     if _send_archived_terminal_result(
         handler,
         server,
@@ -670,8 +704,8 @@ def handle_input_status(handler, server) -> None:
     if receipt is None:
         _send_request_denial(handler, 404, "not found", request_id)
         return
-    user_id, permission = _request_identity(handler)
-    if not _can_read_payload(receipt.prepared_request, user_id, permission):
+    access = _result_access(handler, request_id)
+    if not _can_read_payload(receipt.prepared_request, access.user_id, access.permission, access.channel):
         _send_request_denial(handler, 403, "forbidden", request_id)
         return
     handler._send_json(200, gateway_http_input_status_payload(receipt))
@@ -698,7 +732,8 @@ def _send_archived_terminal_result(
         include_sealed=include_sealed,
     )
     payload = terminal_report.payload
-    if terminal_report.lock_busy and _all_user_access(access):
+    # 索引忙/覆盖初始化只说明暂时无法核对归属，普通用户也回可重试 503，不能当越权 403 让渠道隔离待回送。
+    if terminal_report.lock_busy:
         pending = isinstance(terminal_report.source_error, GatewayArchiveCoveragePending)
         handler._send_json(503, {
             "request_id": access.request_id,
@@ -723,7 +758,7 @@ def _send_archived_terminal_result(
                         result_load_error=terminal_report.load_error)
         handler._send_json(status, _denial_body(handler, body))
         return True
-    if not _can_read_payload(payload, access.user_id, access.permission):
+    if not _can_read_payload(payload, access.user_id, access.permission, access.channel):
         _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     if terminal_report.durability_pending:
@@ -780,11 +815,16 @@ def handle_progress(handler, server) -> None:
     request_id = parsed.path[len("/progress/") :]
     if not _request_resource_available(handler, server, request_id):
         return
-    user_id, permission = _request_identity(handler)
-    access = _ResultAccessContext(request_id, user_id, permission)
+    access = _result_access(handler, request_id)
+    user_id, permission = access.user_id, access.permission
     access_state = _can_read_finished_request(server.paths, access)
     if access_state is _FinishedRequestAccess.NOT_FOUND:
         _send_request_denial(handler, 404, "not found", request_id)
+        return
+    if access_state is _FinishedRequestAccess.BUSY:
+        handler._send_json(503, {"request_id": request_id, "ok": False, "status": "waiting",
+                                 "error_code": "GATEWAY_LOCK_BUSY", "effect_outcome": "not_started",
+                                 "next_action": "稍后按原 request_id 重新读取进度。请勿重发任务。"})
         return
     if access_state is not _FinishedRequestAccess.ALLOWED:
         _send_request_denial(handler, 403, "forbidden", request_id)
@@ -1241,7 +1281,7 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
     # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
     # load report 中的服务器路径。管理员仍保留完整诊断视图。
     can_read = (
-        _can_read_payload(payload, access.user_id, access.permission)
+        _can_read_payload(payload, access.user_id, access.permission, access.channel)
         if payload else _all_user_access(access)
     )
     if not can_read:
@@ -1414,6 +1454,8 @@ class _FinishedRequestAccess(Enum):
     ALLOWED = "allowed"
     NOT_FOUND = "not_found"
     DENIED = "denied"
+    # 封存索引忙或覆盖初始化中：归属暂不可核，调用方回可重试 503。
+    BUSY = "busy"
 
 
 # LLM: /progress 读权限的唯一权威判定：只看请求记录里的结构化 user_id 与当前身份，不读输出正文；
@@ -1431,7 +1473,7 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
             continue
         found_request = True
         payload, load_error = _read_payload_report(request_path, context="gateway.http_result_request.read")
-        if load_error or not _can_read_payload(payload, access.user_id, access.permission):
+        if load_error or not _can_read_payload(payload, access.user_id, access.permission, access.channel):
             return _FinishedRequestAccess.DENIED
     if found_request:
         return _FinishedRequestAccess.ALLOWED
@@ -1440,7 +1482,9 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
                                    context="gateway.http_result_request.sealed_read")
     if sealed.load_error is None and not sealed.payload:
         return _FinishedRequestAccess.NOT_FOUND
-    if sealed.load_error or not _can_read_payload(sealed.payload, access.user_id, access.permission):
+    if sealed.lock_busy:
+        return _FinishedRequestAccess.BUSY
+    if sealed.load_error or not _can_read_payload(sealed.payload, access.user_id, access.permission, access.channel):
         return _FinishedRequestAccess.DENIED
     return _FinishedRequestAccess.ALLOWED
 
@@ -1896,7 +1940,7 @@ def _prepare_http_gateway_input(server, scope, payload):
 
     if REQUEST_SPACE_KEY in payload:
         raise ValueError("客户端不能指定宿主受理空间快照")
-    prepared = bind_request_owner(server.agent, payload)
+    prepared = _bind_http_request_owner(server.agent, payload)
     prepared = _freeze_http_ask_workspace(server.agent, prepared)
     if server.agent is not None and admin_private_host_paths(
             server.agent.config, server.agent.home_paths.root, prepared):
@@ -1907,6 +1951,22 @@ def _prepare_http_gateway_input(server, scope, payload):
     if space is not None:
         prepared[REQUEST_SPACE_KEY] = space
     return prepared
+
+
+# LLM: 适配层登记时冻结的 owner 断言（metadata.host_request_owner.v1）与本次认证解析不同，是确定的归属变化而非存储损坏；
+#   回 409 结构化码让渠道按输入错误收口，不能落到 503 被无限重试堵住同会话队头。一致时与原 bind 结果逐字段相同。
+# 函数用途: 绑定请求 owner，并把适配层断言不一致区分为可执行的确定拒绝。
+def _bind_http_request_owner(agent, payload):
+    metadata = payload.get("metadata")
+    if agent is None or not isinstance(metadata, dict) or REQUEST_OWNER_KEY not in metadata:
+        return bind_request_owner(agent, payload)
+    asserted = metadata[REQUEST_OWNER_KEY]
+    unasserted = {**payload, "metadata": {key: value for key, value in metadata.items() if key != REQUEST_OWNER_KEY}}
+    prepared = bind_request_owner(agent, unasserted)
+    if prepared.get(REQUEST_OWNER_KEY) != asserted:
+        raise HostAPIError("GATEWAY_REQUEST_OWNER_CHANGED", 409,
+                           message="消息登记后账号归属已变化，本条没有执行。请重新发送这条消息。")
+    return {**prepared, "metadata": {**prepared["metadata"], REQUEST_OWNER_KEY: asserted}}
 
 
 # LLM: Lifecycle 请求只接受 close/reset 枚举且不进入模型队列；owner 仍由已认证 scope 解析。
