@@ -1,11 +1,9 @@
 """已消费本人输入的公开回复欠账；只保存身份，不复制正文或凭据。"""
 from __future__ import annotations
 
-import os
 import sqlite3 as sqlite3
 from contextlib import closing
 
-from ..common.nofollow_fs import open_private_lock_beneath
 from ..runtime_errors import DataCorruptionError
 
 # 每次公开答复最多固定这一页义务，后续输入沿FIFO等待下一次交付。
@@ -17,11 +15,15 @@ def direct_user_input(entry) -> bool:
     return metadata.get('kind') == 'active_turn_user_input' and not metadata.get('origin_kind')
 
 
+# LLM: H17D-03：不得用原始FD打开再关闭库文件来预建私有文件：POSIX记录锁按(进程, inode)归属，同进程关闭该inode上的任一FD
+#   都会释放本进程在它上面的全部fcntl锁，另一线程连接正持有的SQLite锁会被悄悄放掉。改用sqlite_scope的出生原语：已存在的库
+#   只做不跟随链接的身份检查、不打开；缺失时在临时名上建0600私有文件、先关闭再链接到正式名，永不触碰在用的inode。
+# 函数用途: 打开（必要时私有新建）回复欠账库并确保表结构。
 def _connection(storage):
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import ensure_private_sqlite_birth
     path = storage.guidance_reply_obligations_path
-    descriptor = open_private_lock_beneath(storage.root, (path.name,))
-    os.close(descriptor)
+    ensure_private_sqlite_birth(path)
     connection = open_budgeted_sqlite(path, timeout=5)
     try:
         connection.execute('PRAGMA auto_vacuum = INCREMENTAL')

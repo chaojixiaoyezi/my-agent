@@ -659,7 +659,8 @@ class OwnerQuotaAdmission:
                         ledger['usage_authoritative'] = False
                         _drop_quota_metadata(cursor, invalidated=True)
             elif synced and cursor.get('complete') is False:
-                # 进行中的对账不因受控写重来：已扫过的路径补差额，变过目录项的窗口作废重枚举；目录核对不通过即置脏。
+                # 进行中的对账不因受控写重来：已扫过的路径补差额，变过目录项的窗口与排序准备就地修补（不从偏移0重枚举）；
+                #   目录核对不通过即置脏。
                 if not _apply_quota_pass_changes(root, cursor, {
                         path: (self._before[path], after[path], self._before_inodes[path], after_inodes[path])
                         for path in self._before}, self._before_children):
@@ -1673,7 +1674,8 @@ def _verified_quota_baseline(root, ledger, touched=(), reservation=None, *, veri
 
 # LLM: 按声明路径逐层重开父目录，取当前目录戳和子项后像，把声明子项的前后贡献相减相加（含物理项与普通文件数）。
 #   limit给定（对账中的扫描行）时只调整字典序<=limit的子项且保留原目录戳；create为False时不为无行目录补行。
-#   返回每个受影响目录的新行、目录戳是否与旧行一致、目录项是否有增删；目录换身份或计数为负即抛错，由调用方关闭式处理。
+#   返回每个受影响目录的新行、目录戳是否与旧行一致、目录项增删明细（(排序名, 现存否) 元组，目录名带'/'，无增删为空元组）；
+#   目录换身份或计数为负即抛错，由调用方关闭式处理。
 # 函数用途: 计算一次声明变更对逐目录摘要的增量。
 def _quota_declared_rows(root, dirs, before_children, *, limit=None, create=True, membership=None):
     grouped = {}
@@ -1721,13 +1723,17 @@ def _quota_declared_rows(root, dirs, before_children, *, limit=None, create=True
                 raise ValueError('quota directory identity changed')
             else:
                 vouched = row[:4] == stamp
-            dentries = False
+            dentries = []
             for name, before, is_dir in children:
                 try:
-                    after = _quota_child_row(parts, name, os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+                    info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                 except FileNotFoundError:
-                    after = None
-                dentries = dentries or (before is None) != (after is None)
+                    info = after = None
+                else:
+                    after = _quota_child_row(parts, name, info)
+                if (before is None) != (after is None):
+                    directory = stat.S_ISDIR(info.st_mode) if info is not None else is_dir
+                    dentries.append((name + '/' if directory else name, after is not None))
                 if limit is not None and '/'.join((*parts, name)) + ('/' if is_dir else '') > limit:
                     continue
                 if _quota_membership_valid(membership) and _quota_membership_name(parts, name):
@@ -1747,7 +1753,7 @@ def _quota_declared_rows(root, dirs, before_children, *, limit=None, create=True
                     raise ValueError('quota directory summary underflow')
             if limit is None:
                 row[:4] = stamp
-            changed[rel] = (row, vouched, dentries)
+            changed[rel] = (row, vouched, tuple(dentries))
         finally:
             os.close(descriptor)
     return changed
@@ -1813,7 +1819,86 @@ def _refresh_quota_baseline(root, cursor, before_children):
     return True
 
 
-# LLM: 对账进行中时受控写不让本轮重来：字典序已走过的路径直接补字节与inode差额，增删过目录项的目录作废名称窗口与排序准备。
+# 函数用途: 从有序候选名单里移出一个名字（普通项与目录项两种写法都移出）。
+def _quota_window_discard(names, name):
+    import bisect
+
+    base = name.rstrip('/')
+    for key in (base, base + '/'):
+        index = bisect.bisect_left(names, key)
+        if index < len(names) and names[index] == key:
+            del names[index]
+
+
+# LLM: H17C-07：受控写增删了某目录的目录项时，就地修补该目录的持久候选窗口与排序准备，枚举续点照常保留，宽目录
+#   （>65536项、每片只枚举一段）不再因每次受控写从偏移0重新枚举而永远走不完。删掉的名字移出；新名字须在续点之后、且落在
+#   修补前的窗口覆盖区间内（未溢出的窗口到目录尾，溢出的窗口到原末名，排序准备另受持久上界约束）才插入，区间外的由后续
+#   窗口枚举到。修补后超出持久名字条数或字节上限时裁掉最大的名字并标记溢出（排序准备同时把上界收到新末名），裁掉的名字由
+#   后续窗口重新枚举，不漏也不重复计费。排序准备若带着恢复用的原生目录块缓冲，缓冲里可能仍有刚删掉的名字：记进有界的
+#   gone名单，恢复枚举时跳过；名单超过一个排序批次，或排序准备靠逐项计数重放恢复（目录变了计数不可靠）时退回旧做法作废它。
+# 函数用途: 把一次已结算受控写的目录项增删并入进行中对账的目录窗口与排序准备。
+def _patch_quota_dir_windows(cursor, rel, flips):
+    import bisect
+
+    last = cursor.get('last_relpath') if isinstance(cursor.get('last_relpath'), str) else ''
+    prefix = rel + '/' if rel else ''
+    batches = cursor.get('dir_batch')
+    batch = batches.get(rel) if isinstance(batches, dict) else None
+    if isinstance(batch, dict):
+        names = batch.get('names')
+        if not isinstance(names, list) or not names and batch.get('overflow') is not False:
+            batches.pop(rel, None)
+        else:
+            limit = names[-1] if batch.get('overflow') is not False else None
+            for name, present in flips:
+                _quota_window_discard(names, name)
+                if present and prefix + name > last and (limit is None or name <= limit):
+                    bisect.insort(names, name)
+            counts = [item.get('names') for item in batches.values()
+                      if isinstance(item, dict) and isinstance(item.get('names'), list)]
+            total = sum(len(item) for item in counts)
+            size = sum(len(os.fsencode(name)) for item in counts for name in item)
+            while names and (total > _QUOTA_MAX_PERSISTED_DIR_ENTRIES or size > _QUOTA_MAX_PERSISTED_NAME_BYTES):
+                size -= len(os.fsencode(names.pop()))
+                total -= 1
+                batch['overflow'] = True
+            if not names and batch.get('overflow') is not False:
+                batches.pop(rel, None)
+    prep = cursor.get('prep')
+    if not isinstance(prep, dict) or '/'.join(prep.get('parts') or []) != rel:
+        return
+    names, after, bound = prep.get('names'), prep.get('after'), prep.get('bound')
+    if not isinstance(names, list) or not isinstance(after, str) or prep.get('block_skip'):
+        cursor['prep'] = None
+        return
+    limit = (names[-1] if names else after) if prep.get('overflow') else bound
+    gone = list(prep.get('gone') or [])
+    buffered = bool(prep.get('native_pending'))
+    for name, present in flips:
+        _quota_window_discard(names, name)
+        base = name.rstrip('/')
+        if present:
+            if base in gone:
+                gone.remove(base)
+            if name > after and prefix + name > last and (limit is None or name <= limit):
+                bisect.insort(names, name)
+        elif buffered and name > after and base not in gone:  # 续点及之前的名字本就不会被收进候选
+            bisect.insort(gone, base)
+    if len(gone) > _QUOTA_SORT_BATCH_ENTRIES:
+        cursor['prep'] = None
+        return
+    if gone:
+        prep['gone'] = gone
+    else:
+        prep.pop('gone', None)
+    size = sum(len(os.fsencode(name)) for name in names)
+    while len(names) > _QUOTA_MAX_PERSISTED_DIR_ENTRIES or size > _QUOTA_MAX_PERSISTED_NAME_BYTES:
+        size -= len(os.fsencode(names.pop()))
+        prep['overflow'] = True
+        prep['bound'] = names[-1]
+
+
+# LLM: 对账进行中时受控写不让本轮重来：字典序已走过的路径直接补字节与inode差额，增删过目录项的目录就地修补名称窗口与排序准备。
 #   完整行（本轮已走完的新行与尚未走到的旧行）按声明前后贡献全额补差并像完整基线一样核对；核对不通过的目录把目录时间清零，
 #   让发布前的漂移清点必然重扫补正，并返回False由调用方置脏。扫描中的目录行只补已走过的子项，保留首次打开时的目录戳。
 #   没有旧基线时只给已走过的新建目录补行；正在扫描的目录不另建完整行，由扫描行走完后接替。
@@ -1850,13 +1935,9 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
         _drop_quota_metadata(cursor, invalidated=True)
         cursor.update(dir_batch={}, prep=None)
         return False
-    batches = cursor.get('dir_batch') if isinstance(cursor.get('dir_batch'), dict) else {}
-    prep = cursor.get('prep')
     for rel, (_row, _vouched, dentries) in changed.items():
         if dentries:
-            batches.pop(rel, None)
-            if isinstance(prep, dict) and '/'.join(prep.get('parts') or []) == rel:
-                cursor['prep'] = None
+            _patch_quota_dir_windows(cursor, rel, dentries)
     if tracked:
         if not failed and _quota_membership_valid(membership):
             cursor['root_membership'] = membership
@@ -2465,6 +2546,10 @@ def _valid_quota_prep_cursor(prep):
     bound = prep.get('bound')
     if bound is not None and (not isinstance(bound, str) or any(name > bound for name in names)):
         return False
+    gone = prep.get('gone', [])
+    if (not isinstance(gone, list) or len(gone) > _QUOTA_SORT_BATCH_ENTRIES or gone != sorted(set(gone))
+            or not all(_valid_quota_parts((name,)) for name in gone)):
+        return False
     pending = prep.get('native_pending')
     controls = prep.get('control_names', [])
     if (not isinstance(controls, list) or controls != sorted(set(controls))
@@ -2582,8 +2667,11 @@ def _quota_sorted_names(root, parts, after, state=None, descriptor=None):
         key = '/'.join(parts)
         cached = batches.get(key)
         # root的时间戳被每片账本原子替换扰动；缓存只作枚举加速，准入另核root名称全集和文件指纹。
+        # H17C-07：子目录同样只认身份（设备号+inode）：目录时间变了只说明期间有增删，不能让宽目录每次增删都从偏移0重枚举。
+        #   受控写的增删已由结算就地修补进窗口与排序准备；准入外新增由发布前的漂移清点按首次打开时的目录戳重扫补正，
+        #   准入外删除在逐名stat时照旧失败关闭。
         def same_directory(saved):
-            return saved == dir_id or not parts and isinstance(saved, list) and saved[:2] == dir_id[:2]
+            return isinstance(saved, list) and saved[:2] == dir_id[:2]
 
         if cached is not None and same_directory(cached.get('dir_id')):
             remaining = cached['names']
@@ -2595,9 +2683,12 @@ def _quota_sorted_names(root, parts, after, state=None, descriptor=None):
             batches.pop(key, None)
         prep = state.get('prep') if isinstance(state, dict) else None
         pending = None
+        # 逐项计数重放（非原生后端）在目录变化后会错位，子目录只有目录戳未变才按计数续；原生块缓冲续点不受影响。
         if (isinstance(prep, dict) and tuple(prep.get('parts', ())) == parts
-                and prep.get('after') == after and same_directory(prep.get('dir_id'))):
+                and prep.get('after') == after and same_directory(prep.get('dir_id'))
+                and (not parts or not prep.get('block_skip') or prep.get('dir_id') == dir_id)):
             names = list(prep.get('names', ()))
+            gone = list(prep.get('gone', ()))
             controls = list(prep.get('control_names', ()))
             overflow = prep.get('overflow', False)
             raw_count = int(prep.get('enumerated', 0))
@@ -2614,6 +2705,8 @@ def _quota_sorted_names(root, parts, after, state=None, descriptor=None):
             raw_count = 0
             bound = None
             replay_remaining = 0
+            gone = []
+        gone_names = frozenset(gone)
         names_bytes = sum(len(os.fsencode(name)) for name in names)
         last_pos = _safe_dir_lseek(descriptor, 0, os.SEEK_CUR)
         block_pos = last_pos
@@ -2635,7 +2728,9 @@ def _quota_sorted_names(root, parts, after, state=None, descriptor=None):
                     replay_remaining -= 1
                     yield None
                     continue
-                name = entry.name + ('/' if entry.is_dir(follow_symlinks=False) else '')
+                # 受控写已删掉、却还留在恢复的原生目录块缓冲里的名字不再收进候选（不对它stat，它已不在）。
+                name = '' if entry.name in gone_names else entry.name + (
+                    '/' if entry.is_dir(follow_symlinks=False) else '')
                 # 两个固定控制文件另存，避免4096个payload恰好被控制项挤出窗口而整目录重扫。
                 control = not parts and name in (_QUOTA_LEDGER, _QUOTA_LOCK_BASENAME + '.lock')
                 if name > after and control:
@@ -2668,6 +2763,8 @@ def _quota_sorted_names(root, parts, after, state=None, descriptor=None):
                         'control_names': controls,
                         'overflow': overflow, 'bound': bound,
                     }
+                    if gone:
+                        state['prep']['gone'] = gone
                     state['_checkpoint_fn'] = getattr(entries, 'checkpoint', None)
                 yield None
             if isinstance(state, dict):

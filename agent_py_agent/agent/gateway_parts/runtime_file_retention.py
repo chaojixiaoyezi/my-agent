@@ -1803,18 +1803,57 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
     return result
 
 
+# LLM: H17D-01 第一个退出点：_publish 的 SQLite 事务已提交、尚未把段帧提交位改成 1 时退出。索引是提交权威，提交位只是丢失
+#   SQLite 时识别回滚尾帧的离线后备：提交位仍为 0、但索引里同一路径的定位器正指向这一帧（段名、偏移、摘要、原路径都相同）的帧
+#   已经提交。索引里没有、或指向别处的 0 位帧仍是事务回滚遗留，照旧跳过。
+# 函数用途: 判断一帧提交位为 0 的段帧是否已由正式索引提交。
+def _frame_committed_by_index(index, segment, offset, record):
+    if index is None:
+        return False
+    directory, name = record["original_relpath"].rsplit("/", 1)
+    row = index.execute(_ROW, (directory, name)).fetchone()
+    return (row is not None and row[0] == segment and row[1] == offset and row[3] == record["sha256"]
+            and row[4] == record["original_relpath"])
+
+
+# LLM: H17D-01 第二个退出点：write_consumed_gateway_input_locked 已发表 consumed 段帧、尚未删掉旧热前像（queued 等）时退出。
+#   同一原输入的旧热前像不是内容冲突：热件与段帧须都是合法输入回执、同一 request_id（与文件名一致）、同一
+#   prepared_payload_digest，且热件尚未 consumed、段帧已是 consumed，才按已发表正文覆盖；任一项不符仍按冲突拒绝。
+# 函数用途: 判断热原件是否是已发表 consumed 输入回执的同一请求旧前像。
+def _superseded_input_preimage(parts, hot, published):
+    if tuple(parts[:-1]) != ("input_receipts",):
+        return False
+    from .input_delivery_service import GatewayInputReceipt, _validate_prepared_request
+
+    try:
+        old = GatewayInputReceipt.from_dict(json.loads(hot))
+        new = GatewayInputReceipt.from_dict(json.loads(published))
+        _validate_prepared_request(old)
+        _validate_prepared_request(new)
+    except (ValueError, TypeError, KeyError, AttributeError, DataCorruptionError, StandaloneSourceUnproven):
+        return False
+    return (old.state != "consumed" and new.state == "consumed" and old.request_id == new.request_id
+            and parts[-1] == new.request_id + ".json"
+            and old.prepared_payload_digest == new.prepared_payload_digest)
+
+
 def unpack_segments_to_legacy(paths: GatewayPaths, *, since_ts: float | None = None) -> dict:
     """离线展开。段自身带完整路径和摘要；已有不同内容的热原件始终保留。"""
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError("invalid_gateway_unpack_timestamp")
     result = dict(restored=0, unchanged=0, conflicts=0, invalid=0)
+    index = None
 
     def restore_segment(name):
         fd = open_readonly_file_beneath(paths.root, (*_SEGMENTS, name))
         with os.fdopen(fd, "rb") as source:
             if os.fstat(fd).st_nlink != 1:
                 raise ValueError("gateway_terminal_segment_multiple_links")
-            while frame := source.readline(_MAX_FRAME + 1):
+            while True:
+                offset = source.tell()
+                frame = source.readline(_MAX_FRAME + 1)
+                if not frame:
+                    break
                 if len(frame) > _MAX_FRAME:
                     result["invalid"] += 1
                     while frame and not frame.endswith(b"\n"):
@@ -1822,18 +1861,23 @@ def unpack_segments_to_legacy(paths: GatewayPaths, *, since_ts: float | None = N
                     continue
                 try:
                     record, raw = _decode(frame)
-                    if not record["published"] or (since_ts is not None and record["packed_at"] < since_ts):
+                    if since_ts is not None and record["packed_at"] < since_ts:
+                        continue
+                    if not record["published"] and not _frame_committed_by_index(index, name, offset, record):
                         continue
                     parts = tuple(record["original_relpath"].split("/"))
                     with locked_rooted_json_path(paths.root, parts):
                         current = _snapshot(paths, parts)
-                        outcome = cold_segment_engine.restore_missing_copy(
-                            current.content if current is not None else None,
-                            raw,
-                            lambda: write_bytes_atomic_beneath(paths.root, parts, raw),
-                        )
+                        content = current.content if current is not None else None
+                        if content is not None and content != raw and _superseded_input_preimage(parts, content, raw):
+                            write_bytes_atomic_beneath(paths.root, parts, raw)
+                            outcome = "restored"
+                        else:
+                            outcome = cold_segment_engine.restore_missing_copy(
+                                content, raw, lambda: write_bytes_atomic_beneath(paths.root, parts, raw),
+                            )
                         result[outcome] += 1
-                except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                except (OSError, ValueError, AttributeError, KeyError, TypeError, sqlite3.Error):
                     result["invalid"] += 1
 
     def count_segment_error(_name, _exc):
@@ -1844,10 +1888,16 @@ def unpack_segments_to_legacy(paths: GatewayPaths, *, since_ts: float | None = N
     except FileNotFoundError:
         return result
     try:
-        cold_segment_engine.scan_segments(
-            folder, lambda name: bool(_SEGMENT.fullmatch(name)), restore_segment,
-            on_error=count_segment_error, errors=(OSError, ValueError),
-        )
+        with ExitStack() as held:
+            try:
+                index = held.enter_context(_segment_index(paths))
+            except (DataCorruptionError, BlockingIOError):
+                # 索引缺失或读不了时只认段帧自身的提交位，与原离线展开一致。
+                index = None
+            cold_segment_engine.scan_segments(
+                folder, lambda name: bool(_SEGMENT.fullmatch(name)), restore_segment,
+                on_error=count_segment_error, errors=(OSError, ValueError),
+            )
     finally:
         os.close(folder)
     return result

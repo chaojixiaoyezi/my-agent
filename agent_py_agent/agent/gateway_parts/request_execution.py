@@ -19,7 +19,7 @@ import math
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -2059,29 +2059,40 @@ def _handle_gateway_request_steps(
             worker_id,
         )
     )
-    chunk_path = claimed_request_chunk_path(request_path, context["request_id"])
-    chunk_path_abs, _ = open_chunk_stream(chunk_path)
-    chunk_writer = BufferedChunkStreamWriter(
-        chunk_path_abs,
-        interactive_approvals=_gateway_request_interactive_approvals(agent, context["request"]),
-        rich_transcript=_gateway_client_supports_rich_transcript(context["request"]),
-        delivery_channel=request_history.gateway_request_channel(context["request"]),
-        preserve_host_paths=request_history.gateway_request_preserves_host_paths(context["request"]),
-    )
+    # H17D-04：租约心跳一启动，到进入下方 try/finally（由它停心跳、关写者）之前的每个出口都必须停掉心跳：打开分块流、
+    #   构造写者、turn_started、指纹计算或审批退休观察进入失败时，按后进先出关写者、停心跳再原样上抛，心跳线程不得泄漏续租。
+    with ExitStack() as setup_cleanup:
+        setup_cleanup.callback(_stop_gateway_request_lease, lease_stop, lease_thread)
+        chunk_path = claimed_request_chunk_path(request_path, context["request_id"])
+        chunk_path_abs, _ = open_chunk_stream(chunk_path)
+        chunk_writer = BufferedChunkStreamWriter(
+            chunk_path_abs,
+            interactive_approvals=_gateway_request_interactive_approvals(agent, context["request"]),
+            rich_transcript=_gateway_client_supports_rich_transcript(context["request"]),
+            delivery_channel=request_history.gateway_request_channel(context["request"]),
+            preserve_host_paths=request_history.gateway_request_preserves_host_paths(context["request"]),
+        )
+        setup_cleanup.callback(chunk_writer.close)
 
-    chunk_writer.im_approval_agent = agent
-    _record_gateway_stage(stage_timings, "request_runtime_setup_ms", runtime_setup_started_mono)
-    execution_started_mono = time.monotonic()
-    with _measure_gateway_stage(stage_timings, "turn_started_ms"):
-        event_context = turn_started(agent, context['request'],
-                                     thread_id_of=lambda: _gateway_turn_thread_id(agent, context, chunk_writer))
+        chunk_writer.im_approval_agent = agent
+        _record_gateway_stage(stage_timings, "request_runtime_setup_ms", runtime_setup_started_mono)
+        execution_started_mono = time.monotonic()
+        with _measure_gateway_stage(stage_timings, "turn_started_ms"):
+            event_context = turn_started(agent, context['request'],
+                                         thread_id_of=lambda: _gateway_turn_thread_id(agent, context, chunk_writer))
+        # 原body与catch共用只读原对象；core Params已恢复也不重挂，观察绝不授执行权。
+        observation_scope = ExitStack()
+        retirement_observation = observation_scope.enter_context(
+            agent_tool_approval.approval_retirement_request_observation(
+                agent, request_path, context["request"],
+                io.gateway_request_fingerprint(context["request"], context["request_id"])))
+        # 观察已进入：此后停心跳、关写者交给下方 finally，观察退出交给下方 with；这里只解除建立期的兜底。
+        setup_cleanup.pop_all()
     failure: Exception | None = None
     uncertain = False
     history_preparation_pending = False
 
-    # 原body与catch共用只读原对象；core Params已恢复也不重挂，观察绝不授执行权。
-    with agent_tool_approval.approval_retirement_request_observation(agent, request_path, context["request"],
-            io.gateway_request_fingerprint(context["request"], context["request_id"])) as retirement_observation:
+    with observation_scope:
         try:
             with _measure_gateway_stage(stage_timings, "execution_body_ms"):
                 _publish_gateway_turn_resumed(chunk_writer, context["request"], context["request_id"])

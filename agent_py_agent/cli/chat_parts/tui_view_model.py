@@ -314,6 +314,8 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     ) -> None:
         self.stable_blocks: list[TuiBlock] = []
         self.active_blocks: dict[str, TuiBlock] = {}
+        # H17D-07：活动块尚未并入 text 的追加片段（按块），只在本 reducer 内部可见；任何非追加事件处理前与每次快照前并入。
+        self._pending_text: dict[str, list[str]] = {}
         self.pending_steers: list[TuiPendingSteer] = []
         self.queued_inputs: list[TuiQueuedInput] = []
         # 已确认(consumed)插话的身份集合:确认是终态,任何迟到/重放的"已提交/已入队"事件都不得
@@ -498,6 +500,9 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         if handler is None:
             self.record_diagnostic("UNKNOWN_EVENT_KIND", event)
             return
+        if handler != self._handle_block_delta:
+            # 其它处理器可能读、冻结、改名或丢弃活动块：先把待并入的流式片段写回 text，它们看到的永远是完整正文。
+            self._flush_pending_text()
         try:
             handler(event)
             self._touch_active_status(event)
@@ -526,6 +531,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: snapshot 按 stable 顺序和 active 插入顺序复制，不暴露内部可变容器。
     # 函数用途: 返回当前不可变渲染快照，同时保留与任务运行状态分离的刷新健康。
     def snapshot(self) -> TuiViewSnapshot:
+        self._flush_pending_text()
         return TuiViewSnapshot(
             stable_blocks=tuple(self.stable_blocks),
             active_blocks=tuple(self.active_blocks.values()),
@@ -732,6 +738,9 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         self._start_display_block(event)
 
     # LLM: delta须命中active；显式assistant replace_text只替该活动正文，stable仍拒绝，普通/思考delta保追加。
+    #   H17D-07：追加不再在状态锁内做 block.text + value（长思考块每个 delta 复制整段正文，总量 O(N^2)）：片段先记进本块
+    #   的待并入列表，按“新段不短于前一段就合并”压实（每个字节至多被复制 O(log N) 次，列表长度 O(log N)），快照或任何
+    #   非追加事件处理前一次性并入 text；对外的 block.text 与快照内容逐字不变。
     # 函数用途: 追加活动文本或用同源完整候选替换当前半句，不提前冻结或修改稳定历史。
     def _handle_block_delta(self, event: TuiEvent) -> None:
         block = self.active_blocks.get(event.block_id)
@@ -739,15 +748,33 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             self.record_diagnostic("DELTA_WITHOUT_ACTIVE_BLOCK", event)
             return
         value = str(event.payload.get("text") or "")
-        text = value if event.kind == "assistant_delta" and event.payload.get("replace_text") is True else block.text + value
         detail = block.detail + str(event.payload.get("detail") or "")
+        if event.kind == "assistant_delta" and event.payload.get("replace_text") is True:
+            # 完整候选替换整段正文：尚未并入的旧片段一并作废。
+            self._pending_text.pop(event.block_id, None)
+            block = replace(block, text=value)
+        elif value:
+            parts = self._pending_text.setdefault(event.block_id, [])
+            parts.append(value)
+            while len(parts) > 1 and len(parts[-1]) >= len(parts[-2]):
+                tail = parts.pop()
+                parts[-1] = parts[-1] + tail
         self.active_blocks[event.block_id] = replace(
             block,
             phase="delta",
-            text=text,
             detail=detail,
             updated_seq=event.seq,
         )
+
+    # 函数用途: 把各活动块待并入的流式片段一次性写回 text（块已不在时丢弃其片段）。
+    def _flush_pending_text(self) -> None:
+        if not self._pending_text:
+            return
+        pending, self._pending_text = self._pending_text, {}
+        for block_id, parts in pending.items():
+            block = self.active_blocks.get(block_id)
+            if block is not None and parts:
+                self.active_blocks[block_id] = replace(block, text="".join((block.text, *parts)))
 
     # LLM: canonical final 可接替已验证的同片候选 ID，不能删除稳定历史或其它角色；重放无副作用。
     # 函数用途: 将完整正文原子替换活动半句并固定为历史，避免先删再添造成闪烁或两份回复。

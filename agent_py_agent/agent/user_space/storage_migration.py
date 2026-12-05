@@ -1611,7 +1611,7 @@ def _retention_policy(owner_root: Path):
 
 # LLM: 空闲片的廉价判定：小事实里的最早可退役时刻（封存时刻下界的最小值）加 audit_days 未到就不读清单；到了才整份读一次清单，
 #   在一片字节预算内挑出到期段退役。策略缺失/不安全、整 owner legal hold、audit_days<=0（永久保留）一律不退役。
-#   进程内备忘（以策略文件身份为准，策略一改即重判）：被 hold 的段记下后不再重读（段内容不变）；完整扫过一遍仍无可退役段时，
+#   进程内备忘（以策略文件身份为准，策略一改即重判）：被 hold 的段与磁盘上已不在的段记下后不再重读、重查；完整扫过一遍仍无可退役段时，
 #   记下下次检查时刻 = min(下一段到期, now + audit_days)，之前的空闲片不再读清单，否则一个被 hold 的到期段（或期间结束早于
 #   保留期的旧记录）会让每次空闲片都整份读清单。之后新封存的段封存时刻不早于本次扫描、最早 now + audit_days 才到期，所以这一
 #   时刻不受之后清单变化影响；它连同策略身份记进检查点，新进程的空闲片同样不必为退役判定读清单。
@@ -1622,7 +1622,9 @@ def _retire_runtime_if_due(owner_root: Path, key: str, checkpoint: dict, small: 
     if not isinstance(retire_from, (int, float)):
         return 0, None
     policy = _retention_policy(owner_root)
-    if policy is None or policy.legal_hold or int(policy.audit_days) <= 0:
+    # 退役是删除动作，与运行库保留通道同口径：owner 关闭维护（maintenance_enabled=false）时迁移照常封存，但不退役任何段。
+    if (policy is None or policy.legal_hold or not policy.maintenance_enabled
+            or int(policy.audit_days) <= 0):
         return 0, None
     cutoff = now - int(policy.audit_days) * _seal_day_seconds()
     if retire_from > cutoff:
@@ -1683,7 +1685,9 @@ def _merge_retired_ranges(existing: object, removed: list[dict]) -> list[list[in
 #   时逐段读出各行的 agent_run_id，属于被 hold 的任务（或身份链不可判定）的段保留；读段字节以一片字节预算为界（至少一段）。
 #   顺序：检查点先记待删意图 -> 清单发布（段记录移入紧凑退役摘要：段数、行数、字节、覆盖到的最大偏移与摘要链）-> 删文件、
 #   fsync 目录、删空月目录 -> 清掉意图；任一步之后崩溃都幂等（路径仍在段目录里就不删）。续点、代次、待补表不动，保留期覆盖不变。
-#   封存时刻未知（观测失败、段文件不在）的段本轮保留、报告错误码，本轮不算完整扫过（下次到访照常重试）；其余段照常独立判定。
+#   封存时刻观测失败（EIO 等，可恢复）的段本轮保留、报告错误码，本轮不算完整扫过（下次到访照常重试）；其余段照常独立判定。
+#   段文件不在（ENOENT）是不会自愈的完整性事实：记录保留、本轮报告一次错误码，路径记进备忘的跳过集合，本轮仍算完整扫过，
+#   下次检查时刻照常落定；否则这一条记录会让之后每个空闲片都整份重读清单、重查全部段（策略一改备忘即重判）。
 # 函数用途: 推进一片运行域冷段退役，返回 (退役的段数, 下一段到期的时刻, 是否完整扫过段目录, 可恢复的观测错误码或 None)。
 def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, cutoff: float, now: float,
                           max_bytes: int, held_paths: set) -> tuple[int, float | None, bool, str | None]:
@@ -1705,7 +1709,11 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
         try:
             sealed = _seal_time(owner_root, item)
         except StorageMigrationError as exc:
-            failure, complete = failure or exc.code, False
+            failure = failure or exc.code
+            if exc.code == "STORAGE_MIGRATION_SEGMENT_MISSING":
+                held_paths.add(item["relative_path"])
+            else:
+                complete = False
             continue
         if sealed is None:
             continue

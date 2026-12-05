@@ -437,6 +437,9 @@ class GatewayAdmission:
         self._lock = threading.Lock()
         self._owner_limit = max(0, int(owner_limit))
         self._per_user: dict[str, int] = {}
+        # H17C-09：owner 容量按冻结的规范 owner 计数，与按发送者计的单用户小坑分开记；每次占位记下所属 owner，归还时按原占位扣回。
+        self._per_owner: dict[str, int] = {}
+        self._owner_of: dict[tuple[str, str], list[str]] = {}
         self._per_conversation: dict[str, int] = {}
         self._total = 0
         self._pins: OrderedDict[str, ConversationPin] = OrderedDict()
@@ -448,12 +451,14 @@ class GatewayAdmission:
         global_limit: int,
         *,
         conversation_key: str = "",
+        owner_key: str = "",
     ) -> bool:
         return self.try_acquire_report(
             user_key,
             user_limit,
             global_limit,
             conversation_key=conversation_key,
+            owner_key=owner_key,
         ) == ""
 
     # LLM: 准入失败必须给出**结构化原因**(哪一层限流),排队等待信号与诊断都只认这个原因码,
@@ -462,6 +467,8 @@ class GatewayAdmission:
     #   request_id 为空的旧调用方不参与钉住核对。
     #   S5-9：new_work_gate 只由派发路径给受内存闸约束的新请求（_memory_gated_request）传入，其余各层都放行后最后判（锁内 O(1)，不采样），
     #   恢复期额度只在真能占到名额时消耗；返回的内存原因码同样留在 pending 排队，不拒绝。
+    #   H17C-09：owner_capacity 数的是在飞的不同 owner（owner_key，派发路径传冻结的规范 owner 身份），不是不同发送者；
+    #   未传 owner_key 的旧调用方沿用发送者键，行为不变。
     # 函数用途: 尝试获取准入并返回容量、会话忙或内存余量原因，不在池内等待。
     def try_acquire_report(
         self,
@@ -470,6 +477,7 @@ class GatewayAdmission:
         global_limit: int,
         *,
         conversation_key: str = "",
+        owner_key: str = "",
         owner_limit: int | None = None,
         pool_can_acquire: Callable[[], bool] | None = None,
         pre_acquire: Callable[[], str] | None = None,
@@ -484,6 +492,7 @@ class GatewayAdmission:
             if rejection:
                 return rejection
         pool_available = pool_can_acquire is None or pool_can_acquire()
+        owner = owner_key or user_key
         with self._lock:
             if self._pin_blocks(conversation_key, request_id, execution_attempt_id, lease_epoch):
                 return "conversation_pinned"
@@ -492,7 +501,7 @@ class GatewayAdmission:
             if self._per_user.get(user_key, 0) >= max(1, user_limit):
                 return "user_inflight"
             capacity = self._owner_limit if owner_limit is None else owner_limit
-            if capacity > 0 and not self._per_user.get(user_key, 0) and len(self._per_user) >= capacity:
+            if capacity > 0 and not self._per_owner.get(owner, 0) and len(self._per_owner) >= capacity:
                 return "owner_capacity"
             if not pool_available:
                 return "owner_capacity"
@@ -504,6 +513,8 @@ class GatewayAdmission:
             if held:
                 return held
             self._per_user[user_key] = self._per_user.get(user_key, 0) + 1
+            self._per_owner[owner] = self._per_owner.get(owner, 0) + 1
+            self._owner_of.setdefault((user_key, conversation_key), []).append(owner)
             if conversation_key:
                 self._per_conversation[conversation_key] = (
                     self._per_conversation.get(conversation_key, 0) + 1
@@ -529,6 +540,10 @@ class GatewayAdmission:
             if conversation_key and self._per_conversation.get(conversation_key, 0) <= 0:
                 return
             _decrement_admission_counter(self._per_user, user_key)
+            owners = self._owner_of.get((user_key, conversation_key))
+            _decrement_admission_counter(self._per_owner, owners.pop(0) if owners else user_key)
+            if owners is not None and not owners:
+                del self._owner_of[(user_key, conversation_key)]
             if conversation_key:
                 _decrement_admission_counter(self._per_conversation, conversation_key)
             self._total = max(0, self._total - 1)
@@ -657,6 +672,20 @@ def request_user_key(payload: dict) -> str:
         if canonical:
             return canonical
     return "anonymous"
+
+
+# LLM: H17C-09：owner 容量的记账键取入口冻结的规范 owner（host_request_owner.v1）：同一飞书群的多名发言人是一个 owner，
+#   不同渠道同名的发送者是不同 owner。只有旧载荷没有冻结字段时才沿用发送者键；冻结字段损坏不在准入裁决（执行入口照旧
+#   失败关闭），这里同样按发送者键记账。前缀与分隔符让 owner 键不会撞上任何发送者键。
+# 函数用途: 返回 owner 容量记账用的 owner 键。
+def request_owner_key(payload: dict) -> str:
+    try:
+        owner = frozen_request_owner(payload or {})
+    except DataCorruptionError:
+        owner = None
+    if owner is None:
+        return request_user_key(payload)
+    return "\x1f".join(("owner", owner.provider, owner.owner_kind, owner.owner_id))
 
 
 # LLM: 顺序键与准入会话投影共用原三元组，保持既有分隔符和strip/回退字节，不读线程或物化owner。
@@ -1027,6 +1056,7 @@ def _admit_and_submit(
             limits.user_inflight,
             limits.global_inflight,
             conversation_key=conversation_key,
+            owner_key=request_owner_key(request.payload),
             owner_limit=limits.owner_inflight or None,
             pool_can_acquire=partial(limits.pool_can_acquire, request.payload) if limits.pool_can_acquire is not None else None,
             request_id=request.path.stem,

@@ -620,6 +620,10 @@ class PtySessionRegistry:
                         if bind_egress is not None:
                             bind_egress(process)
                         self._drain(session)
+            # H17D-05：空闲巡检的启动属于本会话登记的收口范围：线程起不来（如 RuntimeError: can't start new thread）时，
+            #   已登记、已在排空的会话随下方兜底一起关闭再上抛，不留下调用方不知道、也没有空闲兜底的终端。
+            if not cancelled and not cancellation_requested():
+                _ensure_sweeper_started(self)
         except BaseException:
             if registered:
                 try:
@@ -630,7 +634,6 @@ class PtySessionRegistry:
         if cancelled or cancellation_requested():
             self.close(session_id)
             raise ToolCancelled("PTY 启动已被取消")
-        _ensure_sweeper_started(self)
         return session
 
     # LLM: Listing is an exact-scope projection over the bounded in-memory registry; never expose
@@ -953,6 +956,8 @@ def _session_idle_timeout(registry: PtySessionRegistry, session: PtySession) -> 
 
 
 # LLM: 只有已登记的正超时未退役会话才启动线程；登记和start同持原锁，封住已登记未启动的并发重复窗口。
+#   H17D-05：start成功后才记入注册表（自由线程下其它线程只会看到已在运行的巡检线程）；start抛错时不留下从未运行的
+#   线程对象，异常交给调用方的登记收口，下次登记照常重试。
 # 函数用途: 按需启动唯一PTY空闲巡检线程，导入和空注册表构造零线程。
 def _ensure_sweeper_started(registry: PtySessionRegistry) -> None:
     with registry._lock:
@@ -963,8 +968,8 @@ def _ensure_sweeper_started(registry: PtySessionRegistry) -> None:
             return
         thread = threading.Thread(target=_idle_sweeper_loop, args=(registry,),
                                   name="pty-idle-sweeper", daemon=True)
-        registry._idle_thread = thread
         thread.start()
+        registry._idle_thread = thread
 
 
 # LLM: 每个会话独立计算有效超时，跳过自身0值而非整表早退；父进程poll不解除后代责任，回执仍沿原close。
