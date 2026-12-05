@@ -16,7 +16,6 @@ from ...agent.conversation.control_commands import (
 )
 from ...agent.conversation.learning_source import LEARNING_SOURCE_KEY, user_dialogue_projection
 from ...agent.gateway_parts.response_renderer import (
-    OPERATION_VERIFICATION_FAILED,
     current_context_token_estimate,
     is_silent_user_stop,
     project_gateway_result_for_delivery,

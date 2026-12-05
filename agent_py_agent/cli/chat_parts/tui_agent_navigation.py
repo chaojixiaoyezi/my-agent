@@ -436,7 +436,6 @@ class TuiAgentNavigationState:
 
     def _publish_business_activity(self, thread_id: str, runtime: TuiRuntime, activity: dict) -> None:
         """同原聊天runtime发表真实operation状态块；只保留有界去重窗口，不派活。"""
-        import json
 
         seen = self._business_tools.setdefault(thread_id, {})
         for row in activity.get('tools', ())[:160]:

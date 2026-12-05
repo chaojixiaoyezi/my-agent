@@ -19,19 +19,26 @@ from agent_py_agent.agent.adapter.feishu_agent_panel import (
     sign_panel_binding,
 )
 from agent_py_agent.agent.adapter.feishu_ws import FeishuRetryableEventError, FeishuWsClient
-from agent_py_agent.agent.adapter.manager import ChannelManager, _render_gateway_progress
+from agent_py_agent.agent.adapter.manager import (
+    ChannelManager,
+    _calm_im_turn_notices,
+    _render_gateway_progress,
+)
 from agent_py_agent.agent.adapter.protocol import provider_message_reference
 from agent_py_agent.agent.conversation.channels import ChannelTargetDecision
 from agent_py_agent.agent.delivery import ChannelAdapterRegistry, ReplyEnvelope
 from agent_py_agent.agent.delivery.registry import ChannelCapabilities
 from agent_py_agent.agent.delivery.service import ChannelDeliveryContext, DeliveryService
 from agent_py_agent.agent.gateway_parts.http_handlers import (
+    _archived_result_body,
     _project_public_progress_rows,
     _public_result,
+    _ResultAccessContext,
 )
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli.chat_parts import plain_handlers, slash_commands, tui
+from agent_py_agent.cli.chat_parts.plain_state import ChatJob
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_background_agents import _format_bg_lifecycle_failure
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
@@ -48,7 +55,6 @@ from agent_py_agent.cli.chat_parts.tui_runtime import (
     TuiStateStore,
     TuiTurnSummary,
 )
-from agent_py_agent.cli.chat_parts.plain_state import ChatJob
 from agent_py_agent.cli.chat_parts.tui_worker import _tui_worker_body
 from agent_py_agent.cli.chat_parts.tui_worker_local import _worker_local_path
 from agent_py_agent.cli.chat_parts.tui_worker_paths import (
@@ -306,7 +312,10 @@ def test_feishu_ws_panel_and_delivery_service_log_exceptions_and_guide_users(
     )
     assert bad_card is not None and "/agents" in bad_card["toast"]["content"]
 
-    from agent_py_agent.agent.adapter.feishu_agent_panel import _panel_state_path, _write_panel_state
+    from agent_py_agent.agent.adapter.feishu_agent_panel import (
+        _panel_state_path,
+        _write_panel_state,
+    )
 
     _write_panel_state(
         _panel_state_path(resolved.home_dir, "abcd1234"),
@@ -734,3 +743,166 @@ def test_tui_crash_renderer_tool_preview_menus_and_navigation(monkeypatch: pytes
     assert "覆盖：部分" in rendered
     assert "未产生外部副作用" in rendered
     assert "coverage=unknown" not in rendered
+
+
+def test_p1_1_non_rich_feishu_retry_notice_never_leaks_endpoints_or_raw_bodies(tmp_path: Path) -> None:
+    """P1-1 真实生产者端到端：non-rich Feishu chunk 不得把内部 URL/IP/原始异常正文字段透传到 /progress。"""
+    from email.message import Message
+
+    from agent_py_agent.agent.agent_core.provider_transient_auto_resume import (
+        _emit_retry_notice,
+        _RetryNotice,
+    )
+    from agent_py_agent.agent.backends.gateway_helpers import (
+        GatewayRequest,
+        _runtime_http_error,
+        _runtime_network_error,
+    )
+    from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
+
+    chunk_path = tmp_path / "feishu.chunks.jsonl"
+    writer = BufferedChunkStreamWriter(chunk_path, rich_transcript=False, delivery_channel="feishu")
+    writer.set_verbose_level("stream")
+
+    req = GatewayRequest(
+        api_base="https://llm-gw.corp-internal.example:8443/v1",
+        api_key="sk-secret-key",
+        path="/responses",
+        payload={},
+        headers={},
+        timeout=30.0,
+    )
+    net_exc = _runtime_network_error(ConnectionResetError(errno.ECONNRESET, "reset by peer"), req)
+    http_exc = _runtime_http_error(
+        urllib.error.HTTPError(
+            "https://llm-gw.corp-internal.example:8443/v1/responses",
+            502,
+            "Bad Gateway",
+            Message(),
+            io.BytesIO(
+                b"<html><body>upstream 198.51.100.42:9000 (llm-pool-7.corp-internal.example) unreachable</body></html>"
+            ),
+        )
+    )
+    _emit_retry_notice(writer, _RetryNotice(attempt=1, total=3, delay=2.0, error=net_exc))
+    _emit_retry_notice(writer, _RetryNotice(attempt=2, total=3, delay=4.0, error=http_exc, final=True))
+    writer.close()
+
+    raw_rows = chunk_path.read_text(encoding="utf-8").splitlines()
+    # 非私有通道必须过滤所有仅自由文本的 runtime_progress，不允许泄露内部端点或 HTML 正文
+    events, cursor = _project_public_progress_rows(raw_rows, channel="feishu", next_cursor=len(raw_rows))
+    assert cursor == len(raw_rows)
+    assert [ev for ev in events if ev.get("kind") == "runtime_progress"] == []
+
+    # 即使构造带脏 text / reason 的结构化 retry/queue 事件，非私有通道也只从白名单字段重建安全中文文本
+    dirty_structured = [
+        json.dumps(
+            {
+                "kind": "runtime_progress",
+                "verbose_level": "normal",
+                "text": (
+                    "error=https://llm-gw.corp-internal.example:8443/v1/responses "
+                    "host=llm-pool-7.corp-internal.example 198.51.100.42:9000"
+                ),
+                "retry": {
+                    "scope": "transport",
+                    "attempt": 2,
+                    "total": 3,
+                    "wait_seconds": 3.0,
+                    "http_status": 502,
+                    "error_type": "ProviderTransientError",
+                    "reason": "url=https://llm-gw.corp-internal.example:8443 198.51.100.42",
+                },
+            },
+            ensure_ascii=False,
+        )
+    ]
+    projected, _ = _project_public_progress_rows(dirty_structured, channel="feishu", next_cursor=1)
+    assert len(projected) == 1
+    rendered = _render_gateway_progress(projected[0])
+    combined = json.dumps(projected, ensure_ascii=False) + "\n" + rendered
+    for forbidden in (
+        "http://",
+        "https://",
+        "url=",
+        "host=",
+        "error=",
+        "198.51.100.42",
+        "corp-internal.example",
+        "<html>",
+    ):
+        assert forbidden not in combined
+    assert "HTTP 502" in projected[0]["text"] and "连接 2/3" in projected[0]["text"]
+
+    # 本地私有通道仍保持原有可见行为
+    local_events, _ = _project_public_progress_rows(raw_rows, channel="chat", next_cursor=len(raw_rows))
+    assert any(ev.get("kind") == "runtime_progress" for ev in local_events)
+
+
+def test_p1_2_non_admin_feishu_receives_calm_max_tokens_notice() -> None:
+    """P1-2 端到端：非管理员 Feishu 用户读取 _public_result 后仍可触发温和 max-tokens 长度提示。"""
+    non_admin_access = _ResultAccessContext(
+        request_id="req-feishu-max-tokens",
+        user_id="ou_regular_feishu_user",
+        permission=SimpleNamespace(can_access_all_users=False),
+    )
+    server = SimpleNamespace(agent=None)
+    public_body = _archived_result_body(
+        server,
+        non_admin_access,
+        {
+            "id": "req-feishu-max-tokens",
+            "ok": True,
+            "status": "done",
+            "turn_end_reason": "max-tokens",
+            "response": "截断前已完成部分总结。",
+            "error_code": "",
+        },
+    )
+    assert public_body["turn_end_reason"] == "max-tokens"
+    notices = _calm_im_turn_notices(public_body)
+    assert any("长度限制" in item for item in notices)
+
+    manager = ChannelManager(gateway_port=8420)
+    manager._reply_poll_client.credentials = SimpleNamespace(headers=lambda: {})
+    pending = PendingGatewayReply(
+        "req-feishu-max-tokens",
+        "feishu",
+        "ou_regular_feishu_user",
+        "om_1",
+        conversation_id="oc_1",
+    )
+    with patch(
+        "agent_py_agent.agent.adapter.manager.open_authenticated_request",
+        return_value=_ok_http_response(public_body),
+    ):
+        delivered = manager._poll_gateway_once(pending, interval=0.0)
+    assert delivered is not None
+    assert "截断前已完成部分总结。" in delivered
+    assert "提示：本次模型响应达到长度限制，回复可能不完整。" in delivered
+    assert not delivered.startswith("错误")
+
+    # 即使仅保留 runtime_status/runtime_reason 或出现非法 turn_end_reason，公开结果也保持安全闭合枚举
+    inferred_public = _public_result(
+        {
+            "id": "req-inferred",
+            "ok": True,
+            "status": "done",
+            "runtime_status": "unfinished",
+            "runtime_reason": "MODEL_RESPONSE_TRUNCATED",
+            "response": "部分回复",
+        }
+    )
+    assert inferred_public["turn_end_reason"] == "max-tokens"
+    assert any("长度限制" in item for item in _calm_im_turn_notices(inferred_public))
+
+    unsafe_public = _public_result(
+        {
+            "id": "req-unsafe-enum",
+            "ok": True,
+            "status": "done",
+            "turn_end_reason": "raw exception trace",
+            "response": "ok",
+        }
+    )
+    assert "turn_end_reason" not in unsafe_public
