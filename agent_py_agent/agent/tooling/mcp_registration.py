@@ -538,6 +538,19 @@ def _host_identity_owner(registry: Any, config: MCPServerConfig) -> Any:
     return owner if type(owner) is OwnerHomeResult else None
 
 
+# LLM: Issue #213：只读身份同样只取宿主构造注册表时冻结的规范 owner（core 按本 Agent 配置解析的 plugin_owner），
+#   且其规范 owner_id 必须等于本注册表计数与隔离所用的 operation_owner_id；取不到或不一致即不绑定（失败关闭），
+#   不读 raw 配置、插件、模型或子代理参数。与 host_identity_mode 无关：所有普通全局条目都按本 owner 注入。
+# 函数用途: 为普通全局 MCP 条目取得本注册表核实过的调用者规范身份。
+def _host_owner_identity(registry: Any) -> Any:
+    from ..user_space.owner_resolver import OwnerHomeResult, OwnerIdentity
+
+    owner = getattr(registry, "_plugin_owner", None)
+    if type(owner) is not OwnerHomeResult or type(owner.identity) is not OwnerIdentity:
+        return None
+    return owner.identity if owner.owner_id == getattr(registry, "operation_owner_id", None) else None
+
+
 # LLM: 初次发现/恢复共用原 transport；工厂只由可信宿主注入，raw server 配置不能伪造内部字段或绕过权限链。
 # 函数用途: 用宿主工厂启动声明的 MCP 服务并注册工具，保留暂时失败的客户端供后续运行恢复。
 def register_mcp_servers(
@@ -604,11 +617,13 @@ def build_mcp_clients(
         return []
 
     factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
+    owner_identity = _host_owner_identity(registry)
     clients: list[MCPStdioClient] = []
     try:
         for config in configs:
             config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
                              host_identity_owner=_host_identity_owner(registry, config),
+                             host_owner_identity=owner_identity,
                              runtime_owner_id=getattr(registry, "operation_owner_id", ""))
             try:
                 clients.append(factory(config))

@@ -200,8 +200,9 @@ def _started(owner, popen_envs, name="platform"):
     return client, popen_envs[-1][api.HOST_API_TOKEN_ENV]
 
 
-# LLM: 缺省关闭是原行为：父进程环境里即使有宿主 API 变量，子进程环境也必须与原 build_safe_env 结果逐字节相同。
-# 函数用途: 验证未开启条目经生产注册表接线后，环境与基线一致且没有任何宿主身份变量。
+# LLM: 缺省关闭是原行为：父进程环境里即使有宿主 API 变量，子进程环境也必须与原 build_safe_env 结果逐字节相同；
+#   Issue #213 起普通条目另带本 owner 的四项只读身份变量（与 host_identity_mode 无关），宿主 API 地址与凭据仍一概不出现。
+# 函数用途: 验证未开启条目经生产注册表接线后，环境等于基线加只读身份且没有任何宿主 API 凭据变量。
 @pytest.mark.parametrize("mode", [None, "off"])
 def test_default_off_entry_env_is_byte_identical_and_has_no_host_identity_vars(
         tmp_path, monkeypatch, owners, popen_envs, mode):
@@ -212,7 +213,8 @@ def test_default_off_entry_env_is_byte_identical_and_has_no_host_identity_vars(
     try:
         client = registry._mcp_clients[0]
         assert client.is_running()
-        expected = build_safe_env({"PROBE_VISIBLE": "fixture-value"})
+        expected = {**build_safe_env({"PROBE_VISIBLE": "fixture-value"}),
+                    **mcp_client.host_owner_identity_env(owners["admin"].identity)}
         assert popen_envs == [expected]
         assert not set(HOST_VARS) & set(popen_envs[0])
         assert not set(HOST_VARS) & set(_child_env(client))

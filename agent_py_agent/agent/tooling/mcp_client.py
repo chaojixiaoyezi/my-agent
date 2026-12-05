@@ -30,6 +30,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import queue
 import random
 import re
 import subprocess
@@ -72,7 +73,7 @@ from .process_session_store import ProcessSessionStore, process_session_store_ro
 if TYPE_CHECKING:
     from ..plugin_activation_ref import PluginActivationRef
     from ..plugin_observation import PluginToolObservation, PluginToolObservationRef
-    from ..user_space.owner_resolver import OwnerHomeResult
+    from ..user_space.owner_resolver import OwnerHomeResult, OwnerIdentity
 
 # my-agent 侧协商的 MCP 协议版本。2024-11-05 是稳定且被绝大多数 server 接受的版本；
 # server 在 initialize 回包里必须返回已支持版本；未知版本不能按成功握手继续。
@@ -101,6 +102,18 @@ _SECRET_ENV_HINT = re.compile(r"(?:token|key|secret|password|passwd|pwd|auth|cre
 # 全局 mcp_servers 条目的调用者身份凭据模式：off（缺省，环境与原行为一致）或 owner_readonly（只读解析绑定 owner 本人）。
 HOST_IDENTITY_OWNER_READONLY = "owner_readonly"
 _HOST_IDENTITY_MODES = frozenset({"off", HOST_IDENTITY_OWNER_READONLY})
+
+# Issue #213：宿主给普通 mcp_servers 子进程注入的只读调用者身份变量名。值只取注册层冻结的规范 OwnerIdentity：
+#   PROVIDER / KIND / ID 依次是 OwnerIdentity.provider / owner_kind / owner_id，三者合起来唯一确定 owner
+#   （local+main+main、local+user+<uid>、feishu+user+<open_id>、feishu+group+<chat_id>）；
+#   ROLE 仅规范 local/main 为 admin，其余为 user。配置 env 里的同名键一律剥离，模型参数、插件与用户配置都不能指定或覆盖。
+HOST_OWNER_PROVIDER_ENV = "MY_AGENT_OWNER_PROVIDER"
+HOST_OWNER_KIND_ENV = "MY_AGENT_OWNER_KIND"
+HOST_OWNER_ID_ENV = "MY_AGENT_OWNER_ID"
+HOST_CALLER_ROLE_ENV = "MY_AGENT_CALLER_ROLE"
+HOST_OWNER_IDENTITY_ENV_NAMES = frozenset({
+    HOST_OWNER_PROVIDER_ENV, HOST_OWNER_KIND_ENV, HOST_OWNER_ID_ENV, HOST_CALLER_ROLE_ENV,
+})
 
 
 def sanitize_credentials(text: str) -> str:
@@ -147,6 +160,23 @@ def build_safe_env(user_env: dict[str, str] | None, *, host_credential_env_names
     return env
 
 
+# LLM: 角色与 plugin_host.mcp_identity.live_owner_facts / auth.models.Role 同口径：仅规范 local/main 为 admin，
+#   本地普通、飞书用户与飞书群一律 user；审计组成员是可随时变化的账号事实，不冻结进启动期环境。
+#   只认 OwnerIdentity 精确类型，其它对象（含缺省 None）一律返回空（失败关闭，不猜身份）。
+# 函数用途: 由宿主冻结的规范身份生成子进程只读身份变量。
+def host_owner_identity_env(identity: object) -> dict[str, str]:
+    from ..user_space.owner_resolver import OwnerIdentity
+
+    if type(identity) is not OwnerIdentity:
+        return {}
+    return {
+        HOST_OWNER_PROVIDER_ENV: identity.provider,
+        HOST_OWNER_KIND_ENV: identity.owner_kind,
+        HOST_OWNER_ID_ENV: identity.owner_id,
+        HOST_CALLER_ROLE_ENV: "admin" if identity == OwnerIdentity.local_main() else "user",
+    }
+
+
 @dataclass
 class MCPToolInfo:
     """一个从 server ``tools/list`` 发现的工具（name/description/inputSchema）。"""
@@ -191,7 +221,8 @@ class MCPServerConfig:
     tool_observations: dict[str, PluginToolObservation | PluginToolObservationRef] = field(default_factory=dict)
     # 只由 Root config/Registry/插件宿主构造注入，from_mapping 不读取这个内部字段。
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
-    # 部署者在全局 mcp_servers 条目显式写 owner_readonly 才发放调用者身份凭据；缺省 off，不注入任何宿主身份变量。
+    # 部署者在全局 mcp_servers 条目显式写 owner_readonly 才发放调用者身份凭据；缺省 off，不注入宿主 API 地址与凭据
+    #   （Issue #213 的四项只读身份变量与本项无关，普通条目一律按核实的 owner 注入）。
     host_identity_mode: str = "off"
     # 只由宿主 MCP 注册层按本 Agent 的规范 owner 注入；from_mapping 不读取，配置、插件与模型都不能指定。
     host_identity_owner: OwnerHomeResult | None = field(default=None, repr=False)
@@ -200,6 +231,10 @@ class MCPServerConfig:
     # eager_surfaces 中的接入面首轮直出该服务工具。两者只收窄目录或改变展示时机，不授予权限，也不改变 effect/approval。
     allowed_surfaces: tuple[str, ...] | None = None
     eager_surfaces: tuple[str, ...] = ()
+    # 部署者在宿主全局条目显式写布尔 true 才投影给本地受管普通账号（Issue #213）；缺省 false，管理员与飞书装配不变。
+    shared_to_managed_users: bool = False
+    # 只由宿主 MCP 注册层按本注册表的规范 owner 注入（Issue #213）；from_mapping 不读取，配置、插件与模型都不能指定。
+    host_owner_identity: OwnerIdentity | None = field(default=None, repr=False)
 
     # LLM: Parse deployment-owned structure only. Reject malformed catalog categories instead of
     # silently changing whether a server's tools are direct or deferred.
@@ -261,6 +296,8 @@ class MCPServerConfig:
             tool_observations=tool_observations,
             host_identity_mode=_configured_host_identity_mode(
                 raw.get("host_identity_mode", "off"), server_name=name, env=env),
+            shared_to_managed_users=_configured_shared_to_managed_users(
+                raw.get("shared_to_managed_users", False), server_name=name),
         )
 
     def effect_for_tool(self, tool_name: str) -> str:
@@ -324,6 +361,20 @@ def _configured_host_identity_mode(value: object, *, server_name: str, env: dict
                 f"{HOST_API_TOKEN_ENV}；身份凭据只由宿主为每个子进程发放。该服务未启动，请删除这两项后重启 Gateway",
                 code="MCP_CONFIG_INVALID",
             )
+    return value
+
+
+# LLM: 共享开关与 host_identity_mode 同口径严格解析：只接受缺省或布尔 true / false；字符串、数字、空值一律按配置错误，
+#   整条服务不启动，不把拼写错误猜成共享或不共享。
+# 函数用途: 校验全局 MCP 条目是否显式共享给本地受管普通账号。
+def _configured_shared_to_managed_users(value: object, *, server_name: str) -> bool:
+    if type(value) is not bool:
+        raise MCPError(
+            f"MCP server '{server_name}' 的 shared_to_managed_users 无效（实际类型 {type(value).__name__}）："
+            "只接受布尔 true 或 false（不接受字符串、数字或空值）。"
+            "该服务未启动（not_started），请修正 desktop.yaml 的这一项后重启 Gateway",
+            code="MCP_CONFIG_INVALID",
+        )
     return value
 
 
@@ -471,30 +522,179 @@ _Publication = TypeVar("_Publication")
 
 _LIVE_MCP_CLIENTS: weakref.WeakSet[MCPStdioClient] = weakref.WeakSet()
 _PENDING_MCP_CLEANUP: set[MCPStdioClient] = set()
+# H17D-08：与上面两份全宿主登记同步维护的按 runtime_owner_id 分桶索引；/status 只快照本 owner 的桶，空桶即删。
+_LIVE_MCP_CLIENTS_BY_OWNER: dict[str, weakref.WeakSet[MCPStdioClient]] = {}
+_PENDING_MCP_CLEANUP_BY_OWNER: dict[str, set[MCPStdioClient]] = {}
+# 客户端未经确认清理就被回收时，GC 回调只调用可重入的 C SimpleQueue.put 记下 owner、不取锁；
+#   之后持 _EXIT_HOOK_LOCK 的生命周期入口（/status 计数与客户端启动）再剪掉已无存活成员的桶，按 owner 的键不随回收累积。
+_COLLECTED_MCP_OWNERS: queue.SimpleQueue[str] = queue.SimpleQueue()
 _EXIT_HOOK_LOCK = threading.Lock()
 _EXIT_HOOK_REGISTERED = False
 _MCP_REAPER_RUNNING = False
+# H17D-06：回收线程启动失败后不早于该单调时刻再试（None 表示没有待退避的失败），线程耗尽时不让每个入口都重复尝试。
+_MCP_REAPER_RETRY_AT: float | None = None
 
 
 def _reset_mcp_lifecycle_after_fork() -> None:
     global _LIVE_MCP_CLIENTS, _PENDING_MCP_CLEANUP, _EXIT_HOOK_LOCK, _MCP_REAPER_RUNNING
+    global _LIVE_MCP_CLIENTS_BY_OWNER, _PENDING_MCP_CLEANUP_BY_OWNER, _COLLECTED_MCP_OWNERS, _MCP_REAPER_RETRY_AT
     _LIVE_MCP_CLIENTS = weakref.WeakSet()
     _PENDING_MCP_CLEANUP = set()
+    _LIVE_MCP_CLIENTS_BY_OWNER = {}
+    _PENDING_MCP_CLEANUP_BY_OWNER = {}
+    _COLLECTED_MCP_OWNERS = queue.SimpleQueue()
     _EXIT_HOOK_LOCK = threading.Lock()
     _MCP_REAPER_RUNNING = False
+    _MCP_REAPER_RETRY_AT = None
 
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_mcp_lifecycle_after_fork)
 
 
+# LLM: 分桶键取首次登记时的 runtime_owner_id 并固定在客户端上，撤销登记不受之后配置对象替换影响；空 owner 不分桶（计数入口对空 owner 恒为 0）。
+# 函数用途: 返回客户端在按 owner 索引里的固定键。
+def _lifecycle_owner_key(client: MCPStdioClient) -> str:
+    owner = getattr(client, "_lifecycle_owner", "")
+    if not owner:
+        owner = str(getattr(client.config, "runtime_owner_id", "") or "")
+        client._lifecycle_owner = owner
+    return owner
+
+
+# 函数用途: GC 回调，只把 owner 放进无锁队列，GC 调用栈里绝不取 MCP 锁。
+def _note_collected_mcp_owner(owner: str) -> None:
+    _COLLECTED_MCP_OWNERS.put(owner)
+
+
+# 函数用途: 判断弱引用桶里是否已没有存活客户端（已死但尚未移除的弱引用不算成员）。
+def _live_bucket_empty(bucket: weakref.WeakSet[MCPStdioClient]) -> bool:
+    for _client in bucket:
+        return False
+    return True
+
+
+# LLM: 调用方持 _EXIT_HOOK_LOCK；只做集合与字典操作，不调用客户端方法或取客户端锁。终结器每个客户端只登记一次，不随重连增长。
+#   每次启动先排空 GC 记下的 owner（摊销 O(1)），即使长期没有 /status，空桶与队列积压也不超过峰值存活客户端数。
+# 函数用途: 登记已启动的客户端及其 owner 分桶。
+def _track_live_client_locked(client: MCPStdioClient) -> None:
+    _prune_collected_owner_buckets_locked()
+    _LIVE_MCP_CLIENTS.add(client)
+    owner = _lifecycle_owner_key(client)
+    if not owner:
+        return
+    bucket = _LIVE_MCP_CLIENTS_BY_OWNER.get(owner)
+    if bucket is None:
+        bucket = _LIVE_MCP_CLIENTS_BY_OWNER[owner] = weakref.WeakSet()
+    bucket.add(client)
+    if getattr(client, "_owner_index_finalizer", None) is None:
+        finalizer = weakref.finalize(client, _note_collected_mcp_owner, owner)
+        finalizer.atexit = False
+        client._owner_index_finalizer = finalizer
+
+
+# 函数用途: 撤销已确认清理的客户端登记，空桶即删（调用方持 _EXIT_HOOK_LOCK）。
+def _untrack_live_client_locked(client: MCPStdioClient) -> None:
+    _LIVE_MCP_CLIENTS.discard(client)
+    owner = getattr(client, "_lifecycle_owner", "")
+    bucket = _LIVE_MCP_CLIENTS_BY_OWNER.get(owner) if owner else None
+    if bucket is not None:
+        bucket.discard(client)
+        if _live_bucket_empty(bucket):
+            del _LIVE_MCP_CLIENTS_BY_OWNER[owner]
+
+
+# 函数用途: 把未确认退出的客户端交给后台回收并登记到其 owner 分桶（调用方持 _EXIT_HOOK_LOCK）。
+def _add_pending_cleanup_locked(client: MCPStdioClient) -> None:
+    _PENDING_MCP_CLEANUP.add(client)
+    owner = _lifecycle_owner_key(client)
+    if owner:
+        _PENDING_MCP_CLEANUP_BY_OWNER.setdefault(owner, set()).add(client)
+
+
+# 函数用途: 移出已回收或不再可重试的客户端，空桶即删（调用方持 _EXIT_HOOK_LOCK）。
+def _discard_pending_cleanup_locked(client: MCPStdioClient) -> None:
+    _PENDING_MCP_CLEANUP.discard(client)
+    owner = getattr(client, "_lifecycle_owner", "")
+    bucket = _PENDING_MCP_CLEANUP_BY_OWNER.get(owner) if owner else None
+    if bucket is not None:
+        bucket.discard(client)
+        if not bucket:
+            del _PENDING_MCP_CLEANUP_BY_OWNER[owner]
+
+
+# LLM: 调用方持 _EXIT_HOOK_LOCK；只处理 GC 记下的 owner，每个回收事件摊销 O(1)，不扫描全部分桶。
+# 函数用途: 剪掉成员已全部被回收的存活分桶。
+def _prune_collected_owner_buckets_locked() -> None:
+    while True:
+        try:
+            owner = _COLLECTED_MCP_OWNERS.get_nowait()
+        except queue.Empty:
+            return
+        bucket = _LIVE_MCP_CLIENTS_BY_OWNER.get(owner)
+        if bucket is not None and _live_bucket_empty(bucket):
+            del _LIVE_MCP_CLIENTS_BY_OWNER[owner]
+
+
+# LLM: 调用方持 _EXIT_HOOK_LOCK；只在有待回收客户端、没有回收线程且不在启动失败退避期内时认领唯一启动资格，进程内至多一个回收线程。
+# 函数用途: 决定本入口是否负责（重新）启动后台回收线程。
+def _claim_mcp_reaper_locked() -> bool:
+    global _MCP_REAPER_RUNNING
+    if _MCP_REAPER_RUNNING or not _PENDING_MCP_CLEANUP:
+        return False
+    if _MCP_REAPER_RETRY_AT is not None and time.monotonic() < _MCP_REAPER_RETRY_AT:
+        return False
+    _MCP_REAPER_RUNNING = True
+    return True
+
+
+# LLM: 只在锁外启动线程；启动失败（如线程数耗尽）交还启动资格并记退避时刻，待回收客户端原样留在登记里，
+#   由之后 stop_owned_mcp_client / active_mcp_subprocess_count / 客户端 start 的惰性检查重试；不另起计时线程，也不在调用方原地 stop。
+# 函数用途: 启动后台回收线程，失败时保留重试入口。
+def _start_mcp_reaper() -> None:
+    global _MCP_REAPER_RUNNING, _MCP_REAPER_RETRY_AT
+    started = False
+    try:
+        reaper = threading.Thread(target=_reap_pending_mcp_clients, name="mcp-reaper", daemon=True)
+        Context().run(reaper.start)
+        started = True
+    except RuntimeError as exc:
+        logging.getLogger(__name__).warning("MCP_REAPER_START_FAILED: %s", type(exc).__name__)
+    finally:
+        if not started:
+            with _EXIT_HOOK_LOCK:
+                _MCP_REAPER_RUNNING = False
+                _MCP_REAPER_RETRY_AT = time.monotonic() + SUBPROCESS_LATE_EXIT_POLL_SECONDS
+
+
+# 函数用途: 在客户端生命周期入口做一次回收线程惰性重启检查，无待回收客户端时只是一次短锁。
+def _ensure_mcp_reaper() -> None:
+    with _EXIT_HOOK_LOCK:
+        reaper = _claim_mcp_reaper_locked()
+    if reaper:
+        _start_mcp_reaper()
+
+
+# LLM: H17D-08：锁内只取本 owner 两个分桶的快照（O(本 owner 客户端)），不复制全宿主登记；has_unreaped_process 在锁外逐个读。
+#   同一次短锁顺带做回收线程的惰性重启检查（H17D-06），真正起线程在锁外。
 def active_mcp_subprocess_count(owner_id: str) -> int:
     """统计本宿主当前 owner 已启动且尚未回收的 MCP 子进程。"""
     if not owner_id:
         return 0
     with _EXIT_HOOK_LOCK:
-        clients = set(_LIVE_MCP_CLIENTS) | _PENDING_MCP_CLEANUP
-    return sum(client.has_unreaped_process() for client in clients if client.config.runtime_owner_id == owner_id)
+        _prune_collected_owner_buckets_locked()
+        clients = set(_PENDING_MCP_CLEANUP_BY_OWNER.get(owner_id, ()))
+        bucket = _LIVE_MCP_CLIENTS_BY_OWNER.get(owner_id)
+        if bucket is not None:
+            live = list(bucket)
+            if live:
+                clients.update(live)
+            else:
+                del _LIVE_MCP_CLIENTS_BY_OWNER[owner_id]
+        reaper = _claim_mcp_reaper_locked()
+    if reaper:
+        _start_mcp_reaper()
+    return sum(client.has_unreaped_process() for client in clients)
 
 
 # LLM: 只在锁内快照弱引用，锁外逐个stop避免重入；退出收尾异常不能妨碍其余实例清理。
@@ -511,7 +711,6 @@ def _stop_live_mcp_clients() -> None:
 
 def stop_owned_mcp_client(client: MCPStdioClient) -> None:
     """永久撤销连接，若进程尚未确认退出则移交原客户端供后台继续回收。"""
-    global _MCP_REAPER_RUNNING
     try:
         receipt = client.stop()
         if receipt is None or receipt.confirmed:
@@ -527,17 +726,10 @@ def stop_owned_mcp_client(client: MCPStdioClient) -> None:
     if not isinstance(client, MCPStdioClient) or not client.cleanup_has_retry_target():
         return
     with _EXIT_HOOK_LOCK:
-        _PENDING_MCP_CLEANUP.add(client)
-        if _MCP_REAPER_RUNNING:
-            return
-        _MCP_REAPER_RUNNING = True
-    try:
-        reaper = threading.Thread(target=_reap_pending_mcp_clients, name="mcp-reaper", daemon=True)
-        Context().run(reaper.start)
-    except RuntimeError as exc:
-        with _EXIT_HOOK_LOCK:
-            _MCP_REAPER_RUNNING = False
-        logging.getLogger(__name__).warning("MCP_REAPER_START_FAILED: %s", type(exc).__name__)
+        _add_pending_cleanup_locked(client)
+        reaper = _claim_mcp_reaper_locked()
+    if reaper:
+        _start_mcp_reaper()
 
 
 def _reap_pending_mcp_clients() -> None:
@@ -557,7 +749,7 @@ def _reap_pending_mcp_clients() -> None:
                 if is_temporary_managed_cleanup_error(exc) and client.cleanup_has_retry_target():
                     continue
             with _EXIT_HOOK_LOCK:
-                _PENDING_MCP_CLEANUP.discard(client)
+                _discard_pending_cleanup_locked(client)
         time.sleep(SUBPROCESS_LATE_EXIT_POLL_SECONDS * random.uniform(0.5, 1.5))
 
 
@@ -616,6 +808,9 @@ class MCPStdioClient:
         self._launch_cleanup_pending: tuple[dict[str, object], list[dict[str, Any]]] | None = None
         # 当前子进程的调用者身份凭据租约；只有宿主注册层绑定 owner 且部署者显式开启时才存在。
         self._identity_lease: _HostIdentityLease | None = None
+        # 按 owner 生命周期索引的固定键与回收终结器；首次登记时填写，只由模块生命周期函数在 _EXIT_HOOK_LOCK 内读写。
+        self._lifecycle_owner = ""
+        self._owner_index_finalizer: weakref.finalize | None = None
         # 最近一次目录发布的结构化结果（published / rejected / unavailable），由注册层写，状态投影只读
         self.publication: MCPPublication | None = None
 
@@ -667,9 +862,11 @@ class MCPStdioClient:
             return dict(self._transport.capabilities) if self._transport is not None else {}
 
     # LLM: 启动串行化但不持状态锁等待握手；退出钩子仅注册一次模块函数并弱追踪，stop撤销后候选不可发布。
+    #   入口先在不持客户端锁时做一次回收线程惰性重启检查，之前启动失败而滞留的待回收客户端借此重试。
     # 函数用途: 启动一个服务并返回本次固定连接，失败只清理本次候选。
     def start(self) -> MCPTransport:
         global _EXIT_HOOK_REGISTERED
+        _ensure_mcp_reaper()
         deadline = time.monotonic() + self.config.connect_timeout
         with bounded_mcp_lock(self._connect_lock, deadline, closed=self._closed):
             with self._state_lock:
@@ -686,7 +883,7 @@ class MCPStdioClient:
                     raise MCPError("MCP 启动进程清理尚未确认，须在运行边界重连", code="MCP_CLEANUP_UNKNOWN")
                 self._starting = True
                 with _EXIT_HOOK_LOCK:
-                    _LIVE_MCP_CLIENTS.add(self)
+                    _track_live_client_locked(self)
                     if not _EXIT_HOOK_REGISTERED:
                         atexit.register(_stop_live_mcp_clients)
                         _EXIT_HOOK_REGISTERED = True
@@ -696,7 +893,8 @@ class MCPStdioClient:
         return None
 
     # LLM: 插件只走原托管启动；两种进程都先擦洗 host 默认继承再叠加原 native env，来源不从 RPC 参数读取。
-    #   普通 MCP 仅在显式开启身份模式且注册层绑定 owner 时，于擦洗后再叠加本子进程专属身份凭据；启动失败即撤销。
+    #   普通 MCP 在擦洗与配置 env 之后先剥离同名保留身份键、再叠加注册层绑定的只读身份（Issue #213）；
+    #   仅在显式开启身份模式且注册层绑定 owner 时，再叠加本子进程专属身份凭据；启动失败即撤销。
     # 函数用途: 启动固定来源的进程和读线程，完成握手并保留未知清理事实。
     def _start_transport(self) -> MCPTransport:
         transport = None
@@ -714,6 +912,7 @@ class MCPStdioClient:
                 process = managed.hosted.process
             else:
                 env = build_safe_env(self.config.env, host_credential_env_names=self.config.host_credential_env_names)
+                self._apply_host_owner_identity(env)
                 lease = self._issue_host_identity(env)
                 process = subprocess.Popen(
                     [self.config.command, *self.config.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -784,6 +983,17 @@ class MCPStdioClient:
                 for stream in (process.stdin, process.stdout, process.stderr):
                     if stream is not None and not stream.closed:
                         stream.close()
+
+    # LLM: 只改普通 MCP 子进程环境：先剥离配置 env 带来的同名保留键（只记键名，不记值），再叠加注册层冻结的规范身份；
+    #   未绑定身份时只剥离不注入（失败关闭，不猜 owner）。不改 argv、cwd、路径、网络或审批；插件托管启动不经过这里。
+    # 函数用途: 把宿主核实的调用者只读身份写入本次子进程环境，配置不能覆盖。
+    def _apply_host_owner_identity(self, env: dict[str, str]) -> None:
+        dropped = sorted(name for name in HOST_OWNER_IDENTITY_ENV_NAMES if env.pop(name, None) is not None)
+        if dropped:
+            logging.getLogger(__name__).warning(
+                "MCP server '%s' 的 env 自带宿主保留身份变量 %s，已忽略；调用者身份只由宿主按本 owner 注入",
+                self.config.name, ", ".join(dropped))
+        env.update(host_owner_identity_env(self.config.host_owner_identity))
 
     # LLM: 只有注册层绑定规范owner且部署者显式owner_readonly才发放；未绑定owner、群owner或宿主API未运行均不注入任何变量。
     #   每次启动都先换下并撤销旧租约（重连替换子进程即作废旧令牌），同一客户端任何时刻至多一枚有效凭据。
@@ -988,7 +1198,7 @@ class MCPStdioClient:
             receipt = transport.terminate()
             if receipt.confirmed:
                 with _EXIT_HOOK_LOCK:
-                    _LIVE_MCP_CLIENTS.discard(self)
+                    _untrack_live_client_locked(self)
             return receipt
         if unclaimed is not None:
             return self._stop_unclaimed_process(unclaimed)
@@ -998,11 +1208,11 @@ class MCPStdioClient:
             receipt = self._retry_launch_cleanup()
             if receipt.confirmed:
                 with _EXIT_HOOK_LOCK:
-                    _LIVE_MCP_CLIENTS.discard(self)
+                    _untrack_live_client_locked(self)
             return receipt
         if not starting:
             with _EXIT_HOOK_LOCK:
-                _LIVE_MCP_CLIENTS.discard(self)
+                _untrack_live_client_locked(self)
         return ProcessTerminationReceipt("launch_pending" if starting else "not_started", not starting, None, 0)
 
     # LLM: 临时失败只关闭调用方持有的 transport；传入旧连接不能改变或清理新连接。

@@ -1,4 +1,5 @@
-# LLM: 已登记普通账号只由本工厂冷读启用账号、规范home与有限宿主运行白名单装配；不克隆管理员凭据、完全访问、MCP/扩展或路径覆盖。
+# LLM: 已登记普通账号只由本工厂冷读启用账号、规范home与有限宿主运行白名单装配；不克隆管理员凭据、完全访问、扩展或路径覆盖，
+#   宿主 MCP 只投影部署者逐条显式 shared_to_managed_users: true 的条目（Issue #213），子进程身份按受管 owner 注入。
 #   原普通池对已登记账号的拒绝保持不变；本池独立准入，模型由owner自己的选择在每片解析。
 #   池按精确代次键缓存，租用在池锁内原子登记，容量经原普通池公开pin共享；构造与关闭都在池锁外，旧代次待最后租用释放后关闭。
 # 模块用途: 为受管派单与业务控制提供独立准入、有界租用的受限owner执行宿主。
@@ -26,8 +27,9 @@ from ..plugin_host.errors import HostAPIError
 from ..settings.defaults import register_resident_owner_capacity
 from ..settings.netns_egress_config import NETNS_DEPLOYMENT_KEYS
 
-# 有限宿主运行白名单：只含时限、预算与产品开关。凭据、访问模式/写根/私网、MCP/扩展、路径覆盖、
+# 有限宿主运行白名单：只含时限、预算与产品开关。凭据、访问模式/写根/私网、扩展、路径覆盖、
 # 提示文件与模型投影一律不复制；模型由受管用户自己的选择（或管理员显式共享的初始模型）逐片解析。
+# MCP 不在白名单内整体复制，只经 _managed_shared_mcp_servers 投影显式共享的条目。
 _HOST_OPERATIONAL_FIELDS = (
     "business_spaces_enabled", "timezone", "week_start", "stream_enabled", "request_timeout",
     "provider_max_concurrent_requests", "max_tool_rounds", "max_parallel_tool_calls",
@@ -65,7 +67,23 @@ def managed_local_user_id(home_root, owner) -> str | None:
     return uid if LocalUserStore(home_root).get(uid) is not None else None
 
 
-# LLM: 全新AgentConfig只接收白名单运行字段与owner三字段；不经dataclasses.replace继承管理员配置。
+# LLM: Issue #213：只投影宿主全局 mcp_servers 里部署者逐条写布尔 true 的 shared_to_managed_users 条目；
+#   保留名 computer_use、非映射条目以及缺省、false、字符串或其它值一律不投影（失败关闭）。条目深拷贝，effect/审批声明原样保留；
+#   配置 env 里的宿主保留身份键在子进程启动时剥离，身份由 MCP 启动层按本受管 owner 注入。
+# 函数用途: 取出可共享给本地受管普通账号的宿主 MCP 服务表。
+def _managed_shared_mcp_servers(host_options) -> dict:
+    from ..tooling.computer_use_profile import COMPUTER_USE_MCP_SERVER_NAME
+
+    servers = (host_options.get("mcp_servers") if isinstance(host_options, Mapping)
+               else getattr(host_options, "mcp_servers", None))
+    if not isinstance(servers, Mapping):
+        return {}
+    return {name: copy.deepcopy(entry) for name, entry in servers.items()
+            if name != COMPUTER_USE_MCP_SERVER_NAME and isinstance(entry, dict)
+            and entry.get("shared_to_managed_users") is True}
+
+
+# LLM: 全新AgentConfig只接收白名单运行字段、显式共享的 MCP 条目与owner三字段；不经dataclasses.replace继承管理员配置。
 # 函数用途: 构造受管owner的受限运行配置。
 def managed_owner_config(home_root, owner, host_options):
     from ..settings.config import AgentConfig
@@ -75,14 +93,14 @@ def managed_owner_config(home_root, owner, host_options):
         value = host_options.get(name, _MISSING) if isinstance(host_options, Mapping) else getattr(host_options, name, _MISSING)
         if value is not _MISSING:
             values[name] = copy.deepcopy(value)
-    return AgentConfig(**values, my_agent_home=str(home_root), my_agent_owner_provider="local",
-                       my_agent_owner_kind="user", my_agent_owner_id=owner.owner_id)
+    return AgentConfig(**values, mcp_servers=_managed_shared_mcp_servers(host_options), my_agent_home=str(home_root),
+                       my_agent_owner_provider="local", my_agent_owner_kind="user", my_agent_owner_id=owner.owner_id)
 
 
-# LLM: 摘要只覆盖白名单与owner字段，用于精确代次键；不是授权凭据。
+# LLM: 摘要只覆盖白名单、显式共享的 MCP 条目与owner字段，用于精确代次键；共享集合变化即换新代次，不是授权凭据。
 # 函数用途: 计算受限运行配置的稳定摘要。
 def managed_config_digest(config) -> str:
-    values = {name: getattr(config, name) for name in (*_HOST_OPERATIONAL_FIELDS, *_OWNER_FIELDS)}
+    values = {name: getattr(config, name) for name in (*_HOST_OPERATIONAL_FIELDS, "mcp_servers", *_OWNER_FIELDS)}
     return hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
