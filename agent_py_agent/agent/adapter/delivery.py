@@ -204,7 +204,8 @@ def _terminal_claim_receipt(record: PendingGatewayReply, disposition: str, reaso
         'channel_chat_type': record.channel_chat_type, 'channel_chat_id': record.channel_chat_id,
         'reply_policy': record.reply_policy,
         'payload_sha256': record.dispatch.get('payload_sha256', ''),
-        'progress_draft': dict(record.progress_draft),
+        # 步骤散列只供在途卡片去重；终态仍需保留展示步骤与宿主投递摘要。
+        'progress_draft': {key: value for key, value in record.progress_draft.items() if key != 'step_id_hashes'},
     }
     if reason:
         receipt["reason"] = str(reason)
@@ -596,6 +597,9 @@ class _GatewayReplyClaimStoreMixin:
 # 类用途: 保存待回送记录和已发送回执，进程重启后可继续同一个 Gateway 请求。
 class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     """原子 pending 记录和短期 sent 回执。"""
+
+    # 诊断与旧回执回收共用单文件读取上限。
+    _receipt_read_limit_bytes = 1024 * 1024
 
     # LLM: Only successful durable writes enter the time-ordered retirement map.
     # 函数用途: 保存同一存储共享的维护游标与成功落盘时刻。
@@ -1144,7 +1148,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             cleanup()
             with self._lock:
                 self._volatile_sent.add(stable_id)
-                self._volatile_receipts[stable_id] = dict(receipt)
             return True
 
     # LLM: Receipt inspection is a diagnostic projection for typed terminal state, not a second
@@ -1169,7 +1172,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         else:
             from ..common.nofollow_fs import read_bytes_beneath
             try:
-                raw = read_bytes_beneath(self.root, ('sent', _record_key(stable_id) + '.json'), max_bytes=1024 * 1024)
+                raw = read_bytes_beneath(self.root, ('sent', _record_key(stable_id) + '.json'),
+                                         max_bytes=self._receipt_read_limit_bytes)
                 if raw is None:
                     return {'state': 'missing', 'delivery_outcome': 'unknown', 'next_step': '核对原 provider 回执；禁止仅凭缺失重发'}
                 value = json.loads(raw)
@@ -2482,6 +2486,10 @@ def _sent_receipt_window(store: GatewayReplyDeliveryStore, deadline: float) -> l
     return None
 
 
+def _receipt_file_version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 # LLM: Only the existing pending-lock holder may unlink a receipt and then its own lock name.
 # 函数用途: 核验文件、活跃 pending 和终态后才删除，未知或隔离回执永久保留。
 def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: float, *, diagnostics: dict | None = None) -> tuple[str, int, float]:
@@ -2503,25 +2511,44 @@ def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: 
                 return "identity_changed", 0, 0.0
             if pending.exists() or pending.is_symlink():
                 return "pending_active", 0, 0.0
-            if current.st_size > 64 * 1024:
+            oversized = current.st_size > 64 * 1024
+            if current.st_size > store._receipt_read_limit_bytes:
                 return "oversized", 0, 0.0
+            if oversized and current.st_nlink != 1:
+                return "not_regular", 0, 0.0
+            if oversized and current.st_mtime >= cutoff:
+                return "young", 0, 0.0
+            version = _receipt_file_version(current)
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as handle:
                 opened = os.fstat(handle.fileno())
-                if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                if _receipt_file_version(opened) != version:
                     return "identity_changed", 0, 0.0
-                payload = json.loads(handle.read(64 * 1024))
+                raw = handle.read(opened.st_size)
+            if len(raw) != opened.st_size:
+                return "identity_changed", 0, 0.0
+            try:
+                payload = json.loads(raw)
+            except (ValueError, RecursionError):
+                return "oversized" if oversized else "unreadable", 0, 0.0
             if not isinstance(payload, dict):
                 return "unreadable", 0, 0.0
             if payload.get("disposition", "sent") not in ("sent", "discarded"):
                 return "disposition_protected", 0, 0.0
+            if oversized:
+                # 旧控制回执以 operation_id 命名，普通回执以 request_id 命名。
+                stable_id = payload.get("operation_id") or payload.get("request_id")
+                if not isinstance(stable_id, str) or not stable_id or store._sent_path(stable_id).name != name:
+                    return "identity_mismatch", 0, 0.0
+                if payload.get("cleanup_status") == "pending":
+                    return "pending_active", 0, 0.0
             stamp = payload.get("sent_at")
             sent_at = stamp if type(stamp) in (int, float) and math.isfinite(stamp) else current.st_mtime
             if sent_at > cutoff:
                 cleanup()
                 return "young", 0, 0.0
             final = path.lstat()
-            if (final.st_dev, final.st_ino) != (current.st_dev, current.st_ino):
+            if _receipt_file_version(final) != version:
                 return "identity_changed", 0, 0.0
             path.unlink()
             deleted_size = final.st_size
