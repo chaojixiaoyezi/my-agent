@@ -776,7 +776,8 @@ def test_tool_loop_reports_empty_final_model_response_after_retry():
 
         with pytest.raises(ProviderResponseError, match="流式响应没有文本内容"):
             agent.run("读取 notes 后总结", save=False, allowed_tools=["read_file"])
-        assert agent.backend.calls == 3
+        # 工具轮 + 首次空响应 + 按 model_empty_response_repair_count（W1 注册、W3 接入）纠正，用尽后如实抛错。
+        assert agent.backend.calls == 2 + cfg.model_empty_response_repair_count
 
 
 def test_tool_loop_retries_once_when_final_model_response_is_empty_after_tool():

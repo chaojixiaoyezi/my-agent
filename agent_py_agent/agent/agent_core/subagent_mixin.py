@@ -583,7 +583,8 @@ def _subagent_run_failure_evidence(exc: BaseException, failure_type: str = "") -
 
     details = exc.details if isinstance(exc.details, dict) else {}
     attempts = details.get("attempts")
-    samples = attempts[:2] if isinstance(attempts, list) and attempts else [details]
+    # 采样次数由 model_empty_response_repair_count 封顶（首次+纠正次数）；逐次保留，不截成旧的两次。
+    samples = attempts if isinstance(attempts, list) and attempts else [details]
     sampling_attempts = []
     for sample in samples:
         if not isinstance(sample, dict):

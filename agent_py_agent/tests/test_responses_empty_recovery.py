@@ -117,13 +117,21 @@ def test_disconnect_then_completed_empty_uses_bounded_repair_then_returns_final(
 
 
 def test_repeated_completed_empty_exhausts_existing_one_repair_without_silent_final(monkeypatch):
-    connections = [FakeConnection(completed_events("")), FakeConnection(completed_events(""))]
+    # 纠正预算是 W1 注册、W3 接入的 model_empty_response_repair_count：每次只重采样，用尽后如实抛错，绝不静默收口。
+    budget = AgentConfig().model_empty_response_repair_count
+    assert budget >= 1
+    connections = [FakeConnection(completed_events("")) for _ in range(budget + 1)]
     agent, params, used = install_ws_sampling(monkeypatch, connections)
-    outcome = service._model_turn_or_retry(agent, params, 159, 0)
-    assert outcome.retry_after_provider_response
+    repairs = 0
+    for _ in range(budget):
+        outcome = service._model_turn_or_retry(agent, params, 159, repairs)
+        assert outcome.retry_after_provider_response and outcome.response is None
+        assert outcome.provider_response_repairs == repairs + 1
+        repairs = outcome.provider_response_repairs
     with pytest.raises(ProviderResponseError) as caught:
-        service._model_turn_or_retry(agent, params, 159, outcome.provider_response_repairs)
-    assert caught.value.error_code == "MODEL_EMPTY_RESPONSE" and len(used) == 2
+        service._model_turn_or_retry(agent, params, 159, repairs)
+    assert caught.value.error_code == "MODEL_EMPTY_RESPONSE" and len(used) == budget + 1
+    assert params.executed_tools == ["read_file"], "用尽纠正预算也不重放任何工具"
 
 
 def run_real_loop(monkeypatch, tmp_path, endings):

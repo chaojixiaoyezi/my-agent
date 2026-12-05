@@ -131,8 +131,10 @@ def test_empty_stream_keeps_provider_evidence_on_the_original_subagent_attempt(t
 
     result = agent.run_subagent(task.id, dry_run=False, probe=False)
     loaded = agent.subagents.load(task.id)
+    # 首次空响应 + 按 model_empty_response_repair_count 纠正，全部留在原 attempt，不另起 runner 重试。
+    sampled = 1 + agent.config.model_empty_response_repair_count
 
-    assert len(sent) == 2
+    assert len(sent) == sampled
     assert result.status == loaded.status == "FAILED"
     assert not result.ok and loaded.runner_attempts == 1 and not loaded.runner_active_attempt_id
     assert loaded.failure_type == "model_empty_response"
@@ -144,7 +146,7 @@ def test_empty_stream_keeps_provider_evidence_on_the_original_subagent_attempt(t
     assert result.error_details["effect_outcome"] == "not_started"
     assert result.error_details["next_action"]
     attempts = result.error_details["sampling_attempts"]
-    assert len(attempts) == 2
+    assert len(attempts) == sampled
     assert all(item["response_shape"] == "empty_final" and item["stream_end_frame"] is True for item in attempts)
     canonical_path = canonical_state_path_for_task(loaded)
     assert canonical_path is not None
@@ -170,7 +172,8 @@ def test_empty_stream_after_a_committed_write_does_not_replay_the_tool(tmp_path,
     result = agent.run_subagent(task.id, dry_run=False, probe=False)
     loaded = agent.subagents.load(task.id)
 
-    assert len(sent) == 3 and loaded.runner_attempts == 1
+    # 写入轮 + 首次空响应 + 按配置预算纠正；已提交写入绝不重放。
+    assert len(sent) == 2 + agent.config.model_empty_response_repair_count and loaded.runner_attempts == 1
     assert result.error_code == "MODEL_EMPTY_RESPONSE"
     assert (Path(agent.home_paths.owner_home_dir) / "record.txt").read_text(encoding="utf-8") == "已写入"
     run = agent.subagents.runtime_db.agent_run_for_run_id(task.id)

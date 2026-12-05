@@ -205,10 +205,12 @@ def persist_gateway_assistant_result(
     channel_delivery["operation_verification"] = public_operation_verification(verification)
     outcome = project_gateway_run_terminal_outcome(result, public_response=public_content, channel_delivery=channel_delivery)
     if outcome["status"] == "done" and (delivery_projection.internal_signal or not delivery_projection.content):
+        # 兜底只替正常完成的轮补总结；等待输入、表达失败或核心已判 USER_REPLY_UNAVAILABLE 时不得冒充回复。
+        completed = str(getattr(result, "runtime_status", "") or "ok").strip().lower() == "ok"
         fallback_projection = _fallback_commentary_or_tool_summary_projection(
             result,
             preserve_internal_signal_block=bool(delivery_projection.internal_signal),
-        )
+        ) if completed else None
         if fallback_projection is not None:
             delivery_projection = fallback_projection
             channel_delivery = delivery_projection.to_dict()

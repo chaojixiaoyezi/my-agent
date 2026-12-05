@@ -1027,8 +1027,9 @@ def _assert_no_tool_events(bundle):
         bundle.watch.hub.stats(str(bundle.owner.home_dir)))
     assert not any(event['type'] in {'tool_call_started', 'tool_call_finished'} for event in events)
     ended = next(event['facts'] for event in events if event['type'] == 'turn_ended')
-    assert (ended['status'], ended['error_code'], ended['tool_calls']) == (
-        'failed', 'OPERATION_VERIFICATION_FAILED', 1)
+    # 门拒/审批拒绝的调用核验为 not_started（零副作用），网关终态是 done（见 _assert_gateway_turn_outcome）；
+    # 观察事件必须与同一终态一致，不能再投影成整轮 OPERATION_VERIFICATION_FAILED。
+    assert (ended['status'], ended['error_code'], ended['tool_calls']) == ('done', '', 1)
     _assert_distinct_connections(bundle)
 
 

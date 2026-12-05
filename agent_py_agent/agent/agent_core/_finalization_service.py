@@ -386,13 +386,13 @@ class FinalizationService:
 
         final_text = accepted_final_text(ctx, ctx.final_response, project=lambda text: text).rstrip()
         commentary_messages = _assistant_commentary_messages(ctx.on_chunk)
-        has_work_or_commentary = (
+        # 只有本轮真实工具进度才允许把末轮过程消息升格为回复；过程消息本身不算工作，零工作仍诚实失败。
+        has_tool_work = (
             int(getattr(ctx, "tool_rounds", 0) or 0) > 0
             or bool(getattr(ctx, "executed_tools", None))
-            or bool(commentary_messages)
         )
         if honest_text and not final_text and runtime_status == "ok" and commentary_only_response(ctx.final_response):
-            if has_work_or_commentary:
+            if has_tool_work:
                 final_text = honest_text
             else:
                 runtime_status, runtime_reason, runtime_source = "user_reply_unavailable", "USER_REPLY_UNAVAILABLE", "tool_loop"
