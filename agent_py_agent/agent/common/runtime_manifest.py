@@ -23,6 +23,17 @@ _SQLITE_REQUIRED_OPTIONS = ("ENABLE_FTS5",)
 _TRACEMALLOC_GUARD_LOCK = threading.Lock()
 _TRACEMALLOC_GUARD: str | None = None
 
+_GATEWAY_GLIBC_DEFAULTS = {"MALLOC_ARENA_MAX": "2", "MALLOC_TRIM_THRESHOLD_": "131072"}
+_GATEWAY_MIMALLOC_DEFAULTS = {
+    "MIMALLOC_ABANDONED_PAGE_PURGE": "1",
+    "MIMALLOC_ABANDONED_RECLAIM_ON_FREE": "1",
+    "MIMALLOC_MAX_SEGMENT_RECLAIM": "100",
+    "MIMALLOC_PURGE_DELAY": "50",
+    "MIMALLOC_ARENA_PURGE_MULT": "2",
+    "MIMALLOC_OS_TAG": "240",
+}
+GATEWAY_ONLY_MALLOC_ENV_VARS = (*_GATEWAY_GLIBC_DEFAULTS, *_GATEWAY_MIMALLOC_DEFAULTS, "MallocLargeCache")
+
 
 # LLM: 判据只看实际 GIL：free-threaded 构建在导入 C 扩展后可能重新启用 GIL，此时追踪不再有死锁风险。
 # 函数用途: 判断当前进程是否禁止分配追踪（free-threaded 且 GIL 关闭）。
@@ -57,6 +68,17 @@ def strip_free_threaded_tracemalloc(environment: dict) -> dict:
     if not sysconfig.get_config_var("Py_GIL_DISABLED") or environment.get("PYTHON_GIL") == "1":
         return environment
     return {key: value for key, value in environment.items() if key != "PYTHONTRACEMALLOC"}
+
+
+def apply_gateway_allocator_defaults(environment: dict[str, str]) -> dict[str, str]:
+    """为即将启动的 Gateway 进程补充分配器默认值，服务管理器的显式设置优先。"""
+    for name, value in _GATEWAY_GLIBC_DEFAULTS.items():
+        environment.setdefault(name, value)
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and environment.get("PYTHON_GIL") != "1":
+        for name, value in _GATEWAY_MIMALLOC_DEFAULTS.items():
+            if name != "MIMALLOC_OS_TAG" or sys.platform == "darwin":
+                environment.setdefault(name, value)
+    return environment
 
 
 # LLM: 回移植只修同一 minor 线（3.44.x 自 3.44.6、3.50.x 自 3.50.7）；其余版本必须不低于 3.51.3。

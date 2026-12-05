@@ -419,11 +419,15 @@ def _gateway_popen_options() -> tuple[int, bool]:
 # LLM: 只影响新Gateway子进程；复制环境不污染父进程，cwd锁到原状态根，不从调用者源码目录抢先导入。
 # 函数用途: 用安全Python搜索路径拉起后台Gateway，日志和原进程组配置保持。
 def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
-    from ..agent.common.runtime_manifest import strip_free_threaded_tracemalloc
+    from ..agent.common.runtime_manifest import (
+        apply_gateway_allocator_defaults,
+        strip_free_threaded_tracemalloc,
+    )
 
     creationflags, start_new_session = _gateway_popen_options()
     environment = strip_free_threaded_tracemalloc(
         {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
+    apply_gateway_allocator_defaults(environment)
     with paths.log.open("ab") as log_file:
         return subprocess.Popen(
             command,

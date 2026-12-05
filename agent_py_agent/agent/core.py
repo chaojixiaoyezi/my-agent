@@ -727,6 +727,39 @@ class SimpleAgent(
                 logging.getLogger(__name__).warning("AGENT_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
             raise
 
+    def dispose_ephemeral_runtime_references(self) -> None:
+        """独占 worker 退场后断开实例回指，让引用计数立即释放它。"""
+        owned = vars(self)
+        registry = owned.get("tools")
+        if registry is None:
+            return
+        # 注册表自己持有 MCP 目录门面。即使已关闭 MCP，它仍会经工具、配置回调持有 agent。
+        with registry._tool_catalog_lock:
+            registry.tools.clear()
+            registry._live_tool_gate_readers.clear()
+            registry._construction_params = replace(
+                registry._construction_params, remote_push_agent=None, file_source_resolver=None,
+                capability_provider=None, owner_policy_reader=None, network_boundary_check=None,
+                mcp_servers_provider=None, self_context_provider=None, allowed_private_hosts_provider=None,
+            )
+        # 这些协作者内部也有环。只丢弃 agent 到它们的正向引用不能释放反向闭包。
+        if cache := owned.get("_local_business_services_cache"):
+            _, _, services = cache
+            services.background = None
+        self.subagents.owner_policy_snapshot = None
+        self.subagents.enqueue_lesson_candidates = None
+        self.capability_router._skill_snapshot_provider = None
+        self.capability_router._ensure_mcp_catalog = None
+        self.skills_service.plugin_roots = self.skills_service.package_provider = None
+        self.skills_service.policy_provider = None
+        self.skills_service.learning_recommended_limit_provider = None
+        self.skills_service.learning_explore_percent_provider = None
+        self.conversation_store.threads.model_default = None
+        self.scheduler_service.cancel_retry_config_provider = None
+        self.scheduler_repository.interval_overlap_policy_provider = None
+        # 运行中还会按需创建持有本实例的服务（例如 subagent lifecycle）；一起释放正向引用。
+        owned.clear()
+
     # LLM: 只在需要动态目录时触发实例连接；即使其他调用方已连接仍同步specs，目录登记不授予工具执行权限。
     # 函数用途: 将按需发现的工具补齐到代理自身及调用方提供的能力路由器。
     def ensure_mcp_catalog_ready(self, router: CapabilityRouter | None = None) -> None:

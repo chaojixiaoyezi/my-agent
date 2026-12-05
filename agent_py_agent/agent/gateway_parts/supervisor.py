@@ -17,7 +17,10 @@ from itertools import islice
 from pathlib import Path
 
 from ..common.nofollow_fs import read_bytes_beneath
-from ..common.runtime_manifest import strip_free_threaded_tracemalloc
+from ..common.runtime_manifest import (
+    apply_gateway_allocator_defaults,
+    strip_free_threaded_tracemalloc,
+)
 from ..common.strict_json import load_strict_json
 from .daemon_control import (
     RunningPidReport,
@@ -411,9 +414,7 @@ def _gateway_process_flags() -> tuple[int, bool]:
 # 函数用途: 在同一宿主目录记录启动日志并创建原Gateway进程，不复制配置或业务状态。
 def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start_new_session: bool):
     supervisor._paths.root.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    environment.setdefault("MALLOC_ARENA_MAX", "2")
-    environment.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+    environment = apply_gateway_allocator_defaults(os.environ.copy())
     environment["MY_AGENT_HOME"] = str(supervisor._agent.home_paths.root.resolve())
     environment["MY_AGENT_CONFIG"] = str(Path(supervisor.config_path).expanduser().resolve())
     environment["MY_AGENT_DAEMON_LOG_PATH"] = str(supervisor._paths.log)
