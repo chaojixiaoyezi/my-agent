@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from ....contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
+from ....conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS
 from ....observability import health_metrics
 from ....subagents import runner_completion_wake
 from ....subagents.capability_auto_grant import auto_grant_open_requests
@@ -485,7 +486,8 @@ def _record_orphan_revivals(manager: Any, run_ids: list[str], generation: str,
 #   用户停止、无进展熔断、父级等待、OPEN 申请/缺口及 provider_transient_redispatch_limit）、会话生命周期门、
 #   孤儿复活账（退避/预算/隔离）、RuntimeDB 恢复阻断和进程共享供应商退避窗口全部放行后，才经同一 durable 后台
 #   启动（reserve_runner_start CAS）重派；provider_retry_count 仍只由真实启动推进。额度用尽只写一次
-#   retry_budget_exhausted 回执并保持原终态。非供应类失败不进入本步。
+#   retry_budget_exhausted 回执并保持原终态。非供应类失败不进入本步。会话生命周期门对带会话身份的失败 run 恒为
+#   run_link_closed（关联只是本 run 失败终态的投影），其余门全部放行后先 CAS 重开该关联再启动，未派出则原样恢复。
 # 函数用途: 周期监督里把供应恢复后的供应类失败 run 重新派出去，返回动作摘要。
 def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     from ....subagents.models import (
@@ -524,10 +526,17 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     decisions = conversation_lifecycle_decisions(agent, tasks)
     eligible: list[Any] = []
     exhausted: list[Any] = []
+    # run_id -> 本 run 自身失败终态投影出的会话关联状态；其余门全部放行后才在启动前 CAS 重开。
+    reopen: dict[str, str] = {}
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
-        if decision is None or not decision.allowed:
+        if decision is None:
             continue
+        if not decision.allowed:
+            closed_status = _own_failure_link_status(task, decision)
+            if not closed_status:
+                continue
+            reopen[str(task.id)] = closed_status
         if has_fresh_runner_session(task) or _has_live_abandoned_runner_attempt(task):
             continue
         if _is_dispatch_runner_candidate(task, policy=policy):
@@ -553,16 +562,100 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         summary["provider_supply_recovery_blocks"] = blocks
     if not ready:
         return summary
+    ready, reopened, reopen_missed = _reopen_provider_supply_links(agent, ready, reopen)
+    if reopen:
+        summary.update(provider_supply_link_reopened=len(reopened), provider_supply_link_reopen_missed=reopen_missed)
+    if not ready:
+        return summary
     from ..background.dispatch import auto_start_tasks
 
-    result = auto_start_tasks(agent, ready, {}, retry_failed=True)
+    try:
+        result = auto_start_tasks(agent, ready, {}, retry_failed=True)
+    except BaseException:
+        _close_unlaunched_provider_supply_links(agent, manager, reopened, set())
+        raise
     started, reused = _split_auto_start_result(result)
+    if reopened:
+        summary["provider_supply_link_restored"] = _close_unlaunched_provider_supply_links(
+            agent, manager, reopened, {*started, *reused})
     _record_orphan_revivals(manager, started, generation, bindings, reason="provider_supply_failure")
     summary.update(provider_supply_redispatched=len(started), provider_supply_launch_reused=len(reused),
                    provider_supply_run_ids=started, provider_supply_start_status=str(result.get("status") or ""))
     if started:
         _LOGGER.info("PROVIDER_SUPPLY_REDISPATCHED reason=provider_supply_recovered runs=%s", ",".join(started[:16]))
     return summary
+
+
+# LLM: 子代理收口时 runner_completion_wake 把 run 自身终态（FAILED/TIMEOUT）原样投影到会话关联，生命周期门
+#   因此对每个带会话身份的供应类失败都返回 run_link_closed——这是本 run 自己失败的投影，不是用户停止、父级关闭或
+#   被取代。只有关联状态与 canonical 终态逐字一致时才视为可重开；cancelled/superseded/taken_over/completed 等
+#   其它关闭原因、父级关闭（parent_link_closed）及任何 HOLD 都不在此列。只读结构化字段，不解析任何文本。
+# 函数用途: 返回可在全部门放行后 CAS 重开的关联终态（小写）；不可重开时返回空串。
+def _own_failure_link_status(task: Any, decision: Any) -> str:
+    if str(getattr(decision, "reason", "") or "") != "run_link_closed":
+        return ""
+    status = str(getattr(task, "status", "") or "").strip().lower()
+    link_status = str(getattr(decision, "task_status", "") or "").strip().lower()
+    return status if status and link_status == status else ""
+
+
+# LLM: 与 _reactivate_user_stopped_conversation_link 同一 CAS 口径：expected_status 只放行仍停在本 run 失败投影
+#   的关联；并发的用户停止、父级收口或另一次重开任何一个先写，CAS 都落空，本 run 不派出。
+# 函数用途: 在启动前把供应类失败 run 的会话关联从自身失败投影重开为 active，返回可派出的任务、已重开编号与落空数。
+def _reopen_provider_supply_links(
+    agent: Any, tasks: list[Any], reopen: dict[str, str],
+) -> tuple[list[Any], dict[str, str], int]:
+    if not reopen:
+        return tasks, {}, 0
+    update = getattr(getattr(getattr(agent, "conversation_store", None), "tasks", None), "update_status", None)
+    ready: list[Any] = []
+    reopened: dict[str, str] = {}
+    missed = 0
+    for task in tasks:
+        run_id = str(getattr(task, "id", "") or "")
+        closed_status = reopen.get(run_id)
+        if closed_status is None:
+            ready.append(task)
+            continue
+        link = None
+        if callable(update):
+            try:
+                link = update({"task_id": run_id, "status": THREAD_TASK_LINK_ACTIVE_STATUS,
+                               "expected_status": closed_status})
+            except Exception:
+                _LOGGER.warning("provider supply link reopen failed (run_id=%s)", run_id, exc_info=True)
+        if link is None:
+            missed += 1
+            continue
+        reopened[run_id] = closed_status
+        ready.append(task)
+    return ready, reopened, missed
+
+
+# LLM: 重开后未真正派出（未启动也未复用现存启动）的 run 恢复原失败投影，父级不会看到幽灵活跃孩子。只在 canonical
+#   仍是同一终态且没有执行轮指针时回写，并以 expected_status=active 做 CAS；已有执行轮的交给 runner 收口重新投影。
+# 函数用途: 把本次重开但没派出的会话关联恢复为 run 自身终态，返回恢复条数；单条失败只记日志。
+def _close_unlaunched_provider_supply_links(
+    agent: Any, manager: Any, reopened: dict[str, str], launched: set[str],
+) -> int:
+    update = getattr(getattr(getattr(agent, "conversation_store", None), "tasks", None), "update_status", None)
+    if not callable(update):
+        return 0
+    restored = 0
+    for run_id, closed_status in reopened.items():
+        if run_id in launched:
+            continue
+        try:
+            current = manager.load(run_id)
+            status = str(getattr(current, "status", "") or "").strip()
+            if status.lower() != closed_status or str(getattr(current, "runner_active_attempt_id", "") or "").strip():
+                continue
+            if update({"task_id": run_id, "status": status,
+                       "expected_status": THREAD_TASK_LINK_ACTIVE_STATUS}) is not None:
+                restored += 1
+        except Exception:
+            _LOGGER.warning("provider supply link restore failed (run_id=%s)", run_id, exc_info=True)
+    return restored
 
 
 # LLM: 只按与候选门同一口径的计数判断：坏账（计数未知）不算用尽，交原人工复核路径。

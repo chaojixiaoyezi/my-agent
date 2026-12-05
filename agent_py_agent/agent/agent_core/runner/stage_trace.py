@@ -319,7 +319,46 @@ def _runner_activity_public_fields(bundle: RunnerStageTraceBundle) -> dict[str, 
             "delay_seconds": max(0.0, _float_value(payload.get("delay_seconds"))),
             "error_type": str(payload.get("error_type") or "")[:80],
         }
+    if bundle.event_type == "runner_model_request_failed":
+        # 摘要只给中文类别；结构化类名随活动条目保留，机器消费方不必反解中文文案。
+        return {"error_type": str(payload.get("error_type") or "")[:80]}
     return {}
+
+
+# LLM: 展示层只要简短中文类别；trace 载荷与活动条目里的 error_type 仍是原始类名，机器消费方读结构化字段，
+#   不读这段文案。按异常类名登记（载荷只带类名）；未登记类型落统一中文兜底，英文类名不进 TUI 活动行。
+_PROVIDER_ERROR_LABELS = {
+    "ProviderUsageLimitError": "供应商限流",
+    "ProviderQuotaExhaustedError": "供应商额度已耗尽",
+    "ProviderTransientError": "模型接口临时故障",
+    "ProviderStreamIncompleteError": "模型输出流中断",
+    "ProviderQueueTimeoutError": "模型请求排队超时",
+    "ProviderTimeoutError": "模型接口请求超时",
+    "ProviderContextWindowError": "上下文超出模型窗口",
+    "ProviderResponseError": "模型响应异常",
+    "ProviderRecoverableError": "模型接口可恢复故障",
+    "ProviderConfigurationError": "模型供应商配置无效",
+    "ProviderModelCapabilityError": "模型能力与请求不匹配",
+    "ModelNotConfiguredError": "尚未配置模型",
+    "ProviderConnectionError": "无法连接模型供应商",
+    "ProviderRequestRejectedError": "供应商拒绝了请求",
+    "ProviderRequestShapeInvalidError": "请求结构不被供应商接受",
+    "ProviderRetryBudgetExpired": "自动重试已到总时长上限",
+    "ProviderRetryBlocked": "供应商退避窗口未放行",
+    "TimeoutError": "请求超时",
+    "ConnectionError": "网络连接中断",
+}
+
+
+# 函数用途: 把 typed 异常类名（或异常对象，按继承链就近匹配）翻译成简短中文类别；未知类型返回中文兜底。
+def provider_error_label(error: object) -> str:
+    names = ([cls.__name__ for cls in type(error).__mro__] if isinstance(error, BaseException)
+             else [str(error or "").strip()])
+    for name in names:
+        label = _PROVIDER_ERROR_LABELS.get(name)
+        if label:
+            return label
+    return "模型接口异常"
 
 
 # LLM: 活动摘要只由 typed stage 与工具名生成；禁止摘抄 prompt、response、工具输出或模型思考正文。
@@ -338,8 +377,7 @@ def _runner_activity_summary(bundle: RunnerStageTraceBundle) -> tuple[str, str]:
             return f"模型已选择工具：{tool_names[0]}", tool_names[0]
         return "模型已生成回复", ""
     if bundle.event_type == "runner_model_request_failed":
-        error_type = str(payload.get("error_type") or "模型错误").strip()
-        return f"模型请求失败：{error_type}", ""
+        return f"模型请求失败：{provider_error_label(payload.get('error_type'))}", ""
     if bundle.event_type == "runner_model_stream_active":
         kind = str(payload.get("stream_kind") or "output")
         if kind == "thinking":

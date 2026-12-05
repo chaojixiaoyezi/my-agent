@@ -785,6 +785,8 @@ def test_subagent_run_failure_classifies_provider_timeout(tmp_path):
     assert not result.ok
     assert recorded.failure_type == "provider_timeout"
     assert "模型接口请求超时" in result.message
+    assert result.message.startswith("PROVIDER_TIMEOUT：模型接口请求超时")
+    assert "request_timeout=17s" not in result.message
     failed = next(
         record
         for record in _trace_records(agent.subagents.workspace)
@@ -819,13 +821,23 @@ def test_subagent_run_failure_classifies_provider_transient(tmp_path, monkeypatc
 
     assert not result.ok
     assert recorded.failure_type == "transient_error"
-    assert "模型接口临时断开" in result.message
+    # 三要素主文案：结构化码 + 中文原因、副作用状态、下一步；不夹带供应商原始正文。
+    assert result.message.startswith("TRANSIENT_ERROR：模型接口临时故障；本次模型调用未执行任何工具")
+    assert "网络请求失败" not in result.message
+    assert recorded.error_code == result.error_code == "TRANSIENT_ERROR"
+    assert recorded.error_details["cause"]["error_type"] == "ProviderTransientError"
+    assert recorded.error_details["effect_outcome"] == "not_started"
+    assert recorded.failure_handoff.recommended_next_action == recorded.error_details["next_action"]
     failed = next(
         record
         for record in _trace_records(agent.subagents.workspace)
         if record["event_type"] == "runner_model_request_failed"
     )
     assert failed["error_type"] == "ProviderTransientError"
+    activity = next(item for item in recorded.attributes["recent_runtime_activity"]
+                    if item["kind"] == "runner_model_request_failed")
+    assert activity["summary"] == "模型请求失败：模型接口临时故障"
+    assert activity["error_type"] == "ProviderTransientError"
 
 
 def _read_debug_detail(path_text: str) -> str:

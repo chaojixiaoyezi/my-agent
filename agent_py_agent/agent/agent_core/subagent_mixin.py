@@ -10,11 +10,17 @@ from ..backends import (
     is_provider_timeout_error,
     is_provider_transient_error,
 )
-from ..backends.errors import is_empty_provider_response_error
+from ..backends.errors import (
+    ProviderConfigurationError,
+    ProviderRecoverableError,
+    is_empty_provider_response_error,
+    is_provider_usage_limit_error,
+    provider_error_http_status,
+)
 from ..capability.config import CapabilityConfig
 from ..memory_archive import write_recovery_snapshot
 from ..memory_archive.snapshots import RecoverySnapshotInput
-from ..runtime_errors import runtime_error_report
+from ..runtime_errors import fallback_error_code, runtime_error_report
 from ..subagents import ParentPlannerRecord
 from ..subagents.manager_runner_result_payload import RecordRunnerResultParams
 from ..subagents.models import (
@@ -35,6 +41,7 @@ from .planner_service import (
 )
 from .planner_service import build_parent_planner_state as _build_parent_planner_state
 from .runner.prompts import _build_subagent_runner_prompt
+from .runner.stage_trace import provider_error_label
 from .runtime.owner_roots import runtime_owner_root
 from .subagent.finalize_helpers import (
     FinalizedRecoverySnapshotRequest,
@@ -238,11 +245,8 @@ def _write_subagent_recovery_snapshot(agent, snapshot: RecoverySnapshotParams) -
 
 def _handle_subagent_run_failure(agent, params: SubagentRunFailureParams):
     failure_type = _subagent_run_failure_type(params.exc)
-    error_code, error_details = _subagent_run_failure_evidence(params.exc)
-    message = (
-        f"{error_code}：模型接口返回空响应，该次采样未触发工具执行。{error_details['next_action']}"
-        if error_code else f"runner 执行失败: {params.exc}"
-    )
+    error_code, error_details = _subagent_run_failure_evidence(params.exc, failure_type)
+    message = _subagent_run_failure_message(params.exc, error_code, error_details)
     failed_result = agent.subagents.runner_result.record_runner_result(
         RecordRunnerResultParams(
             run_id=params.run_id,
@@ -572,10 +576,10 @@ def _subagent_run_failure_type(exc: BaseException) -> str:
     return FailureType.RUNNER_ERROR.value
 
 
-def _subagent_run_failure_evidence(exc: BaseException) -> tuple[str, dict[str, object]]:
+def _subagent_run_failure_evidence(exc: BaseException, failure_type: str = "") -> tuple[str, dict[str, object]]:
     """保留已知空响应的协议证据，不把采样内的零工具调用扩大成整轮零副作用。"""
     if not is_empty_provider_response_error(exc):
-        return "", {}
+        return _provider_request_failure_evidence(exc, failure_type)
 
     details = exc.details if isinstance(exc.details, dict) else {}
     attempts = details.get("attempts")
@@ -601,3 +605,89 @@ def _subagent_run_failure_evidence(exc: BaseException) -> tuple[str, dict[str, o
         "sampling_attempts": sampling_attempts,
         "next_action": "先核对 checkpoint 和已有工具结果，再从已保存的进度继续。若持续返回空响应，可切换模型或缩小单轮范围。",
     }
+
+
+# LLM: 只认 typed 模型供应异常（或会话层已判成额度用完的包装）；程序错误仍走原 runner_error 文案，不冒充供应故障。
+#   错误码：异常自带的 error_code（额度/窗口/配置/排队/到总时长上限等）是权威，原样保留；用量限流用已登记的
+#   PROVIDER_REJECTION_RATE_LIMITED；其余与 Gateway 共用 fallback_error_code（PROVIDER_TIMEOUT / TRANSIENT_ERROR）。
+#   cause 只放结构化事实（类型、HTTP 状态、超时阶段、重试次数与耗时），不复制供应商正文，正文仍只在模型调用账本。
+#   失败的这次模型调用没有被采纳的回复，所以本次采样的工具一个都没执行（effect_outcome=not_started）；
+#   此前已完成的工具与 checkpoint 不受影响。
+# 函数用途: 给子代理的模型供应失败生成结构化错误码与三要素证据（原因、副作用状态、下一步）。
+def _provider_request_failure_evidence(exc: BaseException, failure_type: str) -> tuple[str, dict[str, object]]:
+    quota = failure_type == FailureType.PROVIDER_QUOTA_EXHAUSTED.value
+    if not quota and not isinstance(exc, (ProviderRecoverableError, ProviderConfigurationError)):
+        return "", {}
+    own_code = str(getattr(exc, "error_code", "") or "").strip()
+    if own_code:
+        error_code = own_code
+    elif quota:
+        error_code = "PROVIDER_QUOTA_EXHAUSTED"
+    elif is_provider_usage_limit_error(exc):
+        error_code = "PROVIDER_REJECTION_RATE_LIMITED"
+    else:
+        error_code = fallback_error_code(exc)
+    cause: dict[str, object] = {"error_type": type(exc).__name__, "label": provider_error_label(exc)}
+    http_status = provider_error_http_status(exc)
+    if http_status is None and type(getattr(exc, "last_http_status", None)) is int:
+        http_status = exc.last_http_status
+    if http_status is not None:
+        cause["http_status"] = http_status
+    stage = getattr(exc, "stage", "")
+    if isinstance(stage, str) and stage:
+        cause["timeout_stage"] = stage
+    for key, target in (("attempts", "provider_attempts"), ("elapsed_seconds", "elapsed_seconds"),
+                        ("retry_budget_seconds", "retry_budget_seconds")):
+        value = getattr(exc, key, None)
+        if type(value) in (int, float) and value > 0:
+            cause[target] = value
+    if getattr(exc, "provider_retry_eligible", None) is False:
+        cause["provider_retry_eligible"] = False
+    return error_code, {
+        "phase": "provider_request",
+        "cause": cause,
+        "effect_scope": "provider_request_tools",
+        "effect_outcome": "not_started",
+        "next_action": _provider_failure_next_action(error_code, failure_type),
+    }
+
+
+# LLM: 下一步只按结构化错误码与失败类型选；供应类失败（瞬断/超时/限流）由监督在部署的同 run 重派上限内自动重派。
+# 函数用途: 为子代理模型供应失败给出可执行的中文下一步。
+def _provider_failure_next_action(error_code: str, failure_type: str) -> str:
+    from ..subagents.models import PROVIDER_SUPPLY_FAILURE_TYPES
+
+    if error_code == "PROVIDER_QUOTA_EXHAUSTED" or failure_type == FailureType.PROVIDER_QUOTA_EXHAUSTED.value:
+        return "不要用同一凭据原地重试：补充额度或切换已配置的可用模型后，由直属父级显式重派。"
+    if error_code == "MODEL_CONTEXT_WINDOW_EXCEEDED":
+        return "先压缩历史或拆小任务范围再重派，不要原样重发整段上下文。"
+    if failure_type in PROVIDER_SUPPLY_FAILURE_TYPES:
+        return ("供应恢复后系统会在同 run 重派上限（provider_transient_redispatch_limit）内自动重派；"
+                "直属父级也可稍后显式重派或改用其它模型，不要立即原样连打。")
+    return "核对模型配置、网络与请求参数后，由直属父级重派或改用其它模型；不要原样重放同一请求。"
+
+
+# LLM: 三要素：错误码 + 具体原因，副作用状态，下一步；只拼结构化事实，不夹带供应商原始正文或 JSON。
+# 函数用途: 生成子代理失败结果的主文案；未识别的程序错误保留原 runner 文案。
+def _subagent_run_failure_message(exc: BaseException, error_code: str, error_details: dict[str, object]) -> str:
+    if not error_code:
+        return f"runner 执行失败: {exc}"
+    if is_empty_provider_response_error(exc):
+        return f"{error_code}：模型接口返回空响应，该次采样未触发工具执行。{error_details['next_action']}"
+    cause = error_details.get("cause")
+    cause = cause if isinstance(cause, dict) else {}
+    facts = []
+    if "http_status" in cause:
+        facts.append(f"HTTP {cause['http_status']}")
+    if cause.get("timeout_stage"):
+        facts.append(f"阶段 {cause['timeout_stage']}")
+    label = str(cause.get("label") or provider_error_label(exc))
+    reason = f"{label}（{'，'.join(facts)}）" if facts else label
+    attempts = cause.get("provider_attempts")
+    if type(attempts) is int and attempts > 1:
+        reason += f"，自动重试共 {attempts} 次"
+        if type(cause.get("elapsed_seconds")) in (int, float):
+            reason += f"、耗时 {cause['elapsed_seconds']:g}s"
+        reason += " 后停止"
+    return (f"{error_code}：{reason}；本次模型调用未执行任何工具，此前已完成的工具结果与 checkpoint 均已保留。"
+            f"{error_details['next_action']}")

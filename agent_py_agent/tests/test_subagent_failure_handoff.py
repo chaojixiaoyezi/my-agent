@@ -199,12 +199,16 @@ def test_empty_correction_can_succeed_and_timeout_keeps_its_own_classification(t
     loaded = agent.subagents.load(task.id)
 
     assert loaded.runner_attempts == 1
-    assert result.error_code == loaded.error_code == ""
     if kind == "timeout":
         assert len(sent) == 2 and result.status == "FAILED"
         assert loaded.failure_type == "provider_timeout"
         assert loaded.failure_handoff.failure_type == "provider_timeout"
+        # 超时保留自己的分类与结构化码，不被空响应证据覆盖。
+        assert result.error_code == loaded.error_code == "PROVIDER_TIMEOUT"
+        assert loaded.error_details["cause"]["timeout_stage"] == "wall_clock"
+        assert loaded.error_details["phase"] == "provider_request"
     else:
+        assert result.error_code == loaded.error_code == ""
         assert len(sent) == 2 and result.status == "DONE" and result.ok
         assert loaded.failure_type == ""
         assert not Path(loaded.failure_handoff_json).exists()

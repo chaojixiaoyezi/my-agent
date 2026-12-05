@@ -606,7 +606,9 @@ def _restore_submitted_turn_input(agent: object, params: object, provider_call_i
         )
 
     restored = int(_run_active_turn_transition(params, "restore", restore))
-    if restored and str(state.get("_guidance_submission_id") or "").strip() in {"", provider_call_id}:
+    # 账本迁移正常返回即证明这次调用的提交批次已记 rejected；父级 send_guidance 写入的无去重键条目没有回执，
+    # 不计入退回条数，但同样已随批次退回。不能用条数判定，否则在途标记残留会让两层重试守卫永久拒绝重发。
+    if str(state.get("_guidance_submission_id") or "").strip() in {"", provider_call_id}:
         state.pop("_guidance_submission_id", None)
     return restored
 
