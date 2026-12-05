@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 from ..command_catalog import sensitive_command_name
 from ..common.authenticated_http import open_authenticated_request
@@ -66,6 +67,7 @@ from .ingress import (
     GatewayIngressAdvance,
     GatewayIngressRecord,
     GatewayIngressStore,
+    _structured_error_code,
     build_gateway_ingress_record,
 )
 from .ingress_index import (
@@ -462,30 +464,48 @@ def _gateway_poll_quarantine_reason(endpoint: str, status_code: int, denial_code
     return f"gateway_{endpoint}_{category}_http_{code}"
 
 
-# LLM: G2b 拒绝路径：401/403 的响应体会带结构化 error_code（g2bfix1 约定 LOCAL_CREDENTIAL_REQUIRED），
-#   只有读取结构化字段、且只在鉴权拒绝这一格，才把它带进隔离异常；读不出就留空，由下游退回通用码。
-# 函数用途: 从 HTTPError 响应体里取服务端原因码，只认单层 JSON 的字符串字段。
-def _gateway_http_error_code(exc: object) -> str:
-    code = int(getattr(exc, "code", 0) or 0)
-    if code not in {401, 403, 404}:
-        return ""
+def _gateway_http_error_code(exc: HTTPError) -> str:
+    """错误体只能消费一次。只取顶层机器码，响应过大或不可读时按 HTTP 状态处理。"""
     try:
-        payload = json.loads(exc.read().decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001 读不出响应体不是拒绝路径的失败，退回通用码即可
+        with exc:
+            payload = json.loads(exc.read(16384))
+    except Exception:  # noqa: BLE001 响应解码失败不能覆盖原 HTTP 状态。
         return ""
-    raw = payload.get("error_code") if isinstance(payload, dict) else None
-    return str(raw).strip() if isinstance(raw, str) else ""
+    return _structured_error_code(payload.get("error_code")) if isinstance(payload, dict) else ""
 
 
-# LLM: /ask 的 401/403 收口成 G3 同款 credential_error。HTTPError 响应体只能读一次，所以原因码只读一次，
-#   原因码和用户文案共用这一份（9b 终审：读两次时第二次读空，文案退成通用版）。调用方负责 `raise ... from exc`。
-# 函数用途: 把 Gateway 对 /ask 的鉴权拒绝转成带结构化原因码和中文提示的 LocalClientCredentialError。
-def _ask_auth_denial_error(exc: object) -> LocalClientCredentialError:
-    denial_code = _gateway_http_error_code(exc)
+def _gateway_poll_denial_code(exc: HTTPError) -> str:
+    # 保留既有对账合同。普通限流和服务端故障只按状态等待，无需读错误体。
+    return _gateway_http_error_code(exc) if exc.code in {401, 403, 404} else ""
+
+
+def _ask_auth_denial_error(denial_code: str) -> LocalClientCredentialError:
     return LocalClientCredentialError(
         denial_code or "GATEWAY_AUTH_DENIED",
         _gateway_denial_user_message(denial_code),
     )
+
+
+def _gateway_ask_input_receipt(status: int, code: str) -> dict[str, object]:
+    size_hint = "消息超过入队大小上限。请精简或拆分消息后重新发送。"
+    argument_hint = "消息参数未通过校验。请核对当前会话和提交内容后重新发送。"
+    known = {
+        "IDEMPOTENCY_CONFLICT": "消息标识或会话状态与现有请求冲突。请先用 /status 查看当前会话，需要重建时发送 /new，再发送新消息。",
+        "GATEWAY_INBOX_PAYLOAD_TOO_LARGE": size_hint,
+        "GATEWAY_WORKSPACE_INVALID": "工作目录无效或超出允许范围。请核对当前会话的工作区设置后重新发送。",
+        "INVALID_ARGUMENTS": argument_hint,
+    }
+    if code in known:
+        label, guidance = code, known[code]
+    else:
+        label = f"HTTP_{status}"
+        guidance = {
+            400: argument_hint,
+            409: "消息与当前请求状态冲突。请用 /status 查看当前会话，需要重建时发送 /new，再发送新消息。",
+            413: size_hint,
+        }.get(status, "Gateway 拒绝了这条消息。请联系管理员核对 Gateway 接入配置后重新发送。")
+    return {"ok": False, "kind": "input_error", "error_code": code or label,
+            "message": f"本次提交未受理（{label}）。{guidance}"}
 
 
 # LLM: 给用户的中文提示按结构化原因码二选一；不解析服务端 message，也不把内部 reason 串露出给用户。
@@ -602,6 +622,10 @@ class _ChannelIngressCoordinator:
             )
         except LocalClientCredentialError as exc:
             return {"ok": False, "kind": "credential_error", "error_code": exc.reason_code, "message": str(exc)}
+        except HTTPError as exc:
+            if getattr(exc, "quarantine_category", None) == "config":
+                return _gateway_ask_input_receipt(exc.code, exc.error_code)
+            raise
         return asdict(submission)
 
     # LLM: 确定的凭据/输入拒绝沿原幂等回复结算，不POST或创建watcher；普通受理仍只认原提交回执。
@@ -627,7 +651,7 @@ class _ChannelIngressCoordinator:
             if ingress_lane(record)[1]:
                 return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
             if not self._manager._send_gateway_reply(_gateway_ingress_message(record), record.ingress_id, record.submission["message"]):
-                raise RuntimeError("gateway credential error delivery was not accepted")
+                raise RuntimeError("gateway rejection reply delivery was not accepted")
             return GatewayIngressAdvance("completed")
         submission = _gateway_ingress_submission(record)
         _log_feishu_ingress_stage(record, 'submission', submission=submission)
@@ -1008,7 +1032,7 @@ class _GatewayReplyPollClient:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            denial_code = _gateway_http_error_code(exc)
+            denial_code = _gateway_poll_denial_code(exc)
             if _gateway_poll_http_wait(exc.code, denial_code):
                 return [], pending.progress_cursor
             raise GatewayReplyQuarantineError(
@@ -1072,7 +1096,7 @@ class _GatewayReplyPollClient:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            denial_code = _gateway_http_error_code(exc)
+            denial_code = _gateway_poll_denial_code(exc)
             if _gateway_poll_http_wait(exc.code, denial_code):
                 return "pending"
             raise GatewayReplyQuarantineError(
@@ -1123,7 +1147,7 @@ class _GatewayReplyPollClient:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            denial_code = _gateway_http_error_code(exc)
+            denial_code = _gateway_poll_denial_code(exc)
             if _gateway_poll_http_wait(exc.code, denial_code):
                 return None
             raise GatewayReplyQuarantineError(
@@ -1196,7 +1220,7 @@ class _GatewayReplyPollClient:
             time.sleep(interval)
             return None
         except urllib.error.HTTPError as exc:
-            denial_code = _gateway_http_error_code(exc)
+            denial_code = _gateway_poll_denial_code(exc)
             if _gateway_poll_http_wait(exc.code, denial_code):
                 time.sleep(interval)
                 return None
@@ -1666,12 +1690,15 @@ class ChannelManager:
         try:
             with open_authenticated_request(req, timeout=30) as resp:
                 result = json.loads(resp.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as exc:
-            # LLM: G2b 拒绝路径：401/403 是确定性鉴权拒绝，重试不会变好；按 G3 凭据拒绝同一口径收口成
-            #   credential_error，由原 ingress 收尾给用户一句可见原因，不再无上限退避重发。判据只看状态码
-            #   与结构化 error_code，其它状态（5xx/429 等）照旧上抛交给退避重试。
-            if int(getattr(exc, "code", 0) or 0) in {401, 403}:
-                raise _ask_auth_denial_error(exc) from exc
+        except HTTPError as exc:
+            code = _gateway_http_error_code(exc)
+            # 响应只能读一次。退避日志和 FIFO 回执共享机器码，直接调用者仍收到原 HTTPError。
+            exc.error_code = code
+            if _gateway_poll_http_wait(exc.code, code):
+                raise
+            exc.quarantine_category = _gateway_poll_quarantine_category(exc.code, code)
+            if exc.quarantine_category == "auth":
+                raise _ask_auth_denial_error(code) from exc
             raise
         request_id = str(result.get("request_id") or "").strip()
         status = str(result.get("status") or "queued").strip().lower()
