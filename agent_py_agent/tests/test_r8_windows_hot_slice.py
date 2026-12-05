@@ -119,6 +119,48 @@ def test_write_after_path_snapshot_is_still_seen_by_final_native_probe(hot_sourc
     assert not result.rows and result.continuation is None
 
 
+# LLM: 模拟NTFS粗时钟：同一刻度内的等长改写并还原mtime后，FD与路径的ctime/变更代次读数都不变；不伪造正文或FD身份。
+# 函数用途: 核对变更时钟未沉淀时末次核验复读已消费热字节，拒绝同刻度改写，未改写的新鲜源照常出行。
+@pytest.mark.parametrize('rewrite', [True, False], ids=['same-granule-rewrite', 'unchanged'])
+def test_same_granule_rewrite_is_rejected_while_change_clock_is_unsettled(hot_source, tmp_path, monkeypatch, rewrite):
+    path = tmp_path / hot_source.name
+    path.write_bytes(hot_source.read_bytes())
+    granule = path.stat().st_ctime_ns
+    real_fstat = os.fstat
+
+    class Granule:
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return granule if name == 'st_ctime_ns' else getattr(self.info, name)
+
+    def path_snapshot(target):
+        info = Granule(Path(target).lstat())
+        return info, info.st_ctime_ns
+
+    monkeypatch.setattr(message_scan, 'os', SimpleNamespace(**{**vars(os), 'fstat': lambda fd: Granule(real_fstat(fd))}))
+    monkeypatch.setattr(message_scan, 'file_descriptor_change_ns', lambda _fd, info: info.st_ctime_ns)
+    monkeypatch.setattr(message_scan, 'file_identity_snapshot', path_snapshot)
+    budget = RetentionScanBudget(4, 4096, time.monotonic() + 5)  # 只核同刻度改写，不测25ms预算
+    if not rewrite:
+        result = slices.read_after_slice(path, '', 1, budget)
+        assert not result.partial and [row['message_id'] for row in result.rows] == ['msg-0']
+        return
+
+    def rewrite_after_snapshot(target):
+        captured = path_snapshot(target)
+        before = target.stat()
+        target.write_bytes(target.read_bytes().replace(b'synthetic', b'Synthetic', 1))
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return captured
+
+    _inject_after_row(monkeypatch, 'file_identity_snapshot', rewrite_after_snapshot)
+    result = slices.read_after_slice(path, '', 1, budget)
+    assert result.partial and result.reason == 'source_changed'
+    assert not result.rows and result.continuation is None
+
+
 @pytest.mark.parametrize('late_change, reason', [(True, 'source_changed'), (False, 'source_identity_unavailable')])
 def test_final_native_probe_is_required_even_when_all_stat_fields_match(hot_source, monkeypatch, late_change, reason):
     original = message_scan.file_identity_snapshot

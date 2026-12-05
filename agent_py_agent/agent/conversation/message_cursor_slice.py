@@ -214,6 +214,40 @@ def _selected_sources(reader, target_address, anchor):
                      or (at is not None and source.start <= at < source.end)))
 
 
+def _note_hot_bytes(reader, handle, start, raw, consumed):
+    # 只记决定本片输出的行（定位命中行与尾段行）；冷段已按清单SHA核验且不可变，只记热文件物理区间，相邻行并段。
+    physical = start if handle is reader.hot else start - reader.base
+    if consumed is None or physical < 0:
+        return
+    if consumed and consumed[-1][1] == physical:
+        consumed[-1][1] += len(raw)
+        consumed[-1][2].update(raw)
+    else:
+        consumed.append([physical, physical + len(raw), hashlib.sha256(raw)])
+
+
+def _hot_bytes_unchanged(hot, consumed):
+    # 绕过缓冲区从原FD复读，结束后恢复OS偏移，缓冲读取器状态保持不变（Windows无pread）。
+    descriptor = hot.fileno()
+    position = os.lseek(descriptor, 0, os.SEEK_CUR)
+    try:
+        for start, end, digest in consumed:
+            os.lseek(descriptor, start, os.SEEK_SET)
+            current = hashlib.sha256()
+            remaining = end - start
+            while remaining:
+                raw = os.read(descriptor, remaining)
+                if not raw:
+                    return False
+                current.update(raw)
+                remaining -= len(raw)
+            if current.digest() != digest.digest():
+                return False
+        return True
+    finally:
+        os.lseek(descriptor, position, os.SEEK_SET)
+
+
 def _anchor(start, raw, *, limit=65536):
     # 延续同完整FileStamp与粗时间门；尾锚只快速否定，不使巨大原行成为驻留缓存。
     suffix = raw[-limit:]
@@ -264,6 +298,8 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
         if progress.blocked_reason:
             return MessageReadOutcome(partial=True, continuation=progress, reason=progress.blocked_reason)
         rows, errors, positions = [], [], []
+        # 变更时钟尚在粗时间窗内时才记决定本片输出的热字节，末次核验后复读比对；已沉淀的源不记。
+        consumed = None if source_stamp_is_trustworthy(stamp, changed_ns) else []
         seen = bytearray(progress.seen)
         handle = reader.hot if progress.phase == 'locate' else reader
         handle.seek(progress.offset)
@@ -305,6 +341,7 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
                     if prefix is not None:
                         prefix.observe(start, handle.tell(), observed_id)
                     if observed_id == target:
+                        _note_hot_bytes(reader, handle, start, raw, consumed)
                         physical_end = handle.tell()
                         exact = cursor_io.MessageCursor(stamp, start, physical_end, cursor_io._freeze_seen(seen), changed_ns=changed_ns)
                         handle = reader
@@ -312,6 +349,7 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
                         anchor = (anchor[0] + reader.base, anchor[1] + reader.base, anchor[2])
                         phase = 'tail'
                     continue
+                _note_hot_bytes(reader, handle, start, raw, consumed)
                 row, error = cursor_io._tail_row(raw, path)
                 if error is not None:
                     errors.append(error)
@@ -338,6 +376,10 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
                     or current.manifest_stamp != fence.manifest_stamp
                     or current.source != fence.source and not current.accepts(fence.source, fence.lineage)
                     or fence.lineage is not None and current.lineage != fence.lineage):
+                return MessageReadOutcome(partial=True, reason="source_changed")
+            if consumed and not _hot_bytes_unchanged(reader.hot, consumed):
+                # 变更时钟仍在粗时间窗内时，同一时钟刻度的等长改写不改任何元数据（NTFS ChangeTime、Linux粗ctime），
+                # 只能复读本片已消费的热字节核对；已沉淀的代次由原句柄同源时钟证明。
                 return MessageReadOutcome(partial=True, reason="source_changed")
             prefix_verified = not errors and source_stamp_is_trustworthy(stamp, changed_ns)
             if exact is not None and not errors and fence.trusted:
