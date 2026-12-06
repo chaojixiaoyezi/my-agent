@@ -242,9 +242,28 @@ def _write_local_fts_projection(path, previous, projection):
     require_maintenance_fence(_read_fts_maintenance_state(path), expected)
     payload = {**previous, 'schema_generation': 1, 'schema_version': 'owner-maintenance.v1',
                'maintenance_epoch': expected[1] + 1, 'local_store_fts_upgrade': projection}
+    # 同轮的storage快照随top-level一起前进，否则下一次配额续片会以两者不同轮拒绝；落后的快照不补齐轮次，整份丢弃。
+    storage = previous.get('storage_maintenance')
+    if isinstance(storage, dict) and maintenance_fence(storage) == expected:
+        payload['storage_maintenance'] = {**storage, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1}
+    elif _storage_fence_lagging(previous):
+        del payload['storage_maintenance']
     write_json_file_atomic_unlocked(path, payload)
     refresh_owner_quota_host_rows(path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, 'index_maintenance')
+
+
+# LLM: storage_maintenance是同一maintenance.json里的续作快照，须与top-level同代际、同轮次发表。同代际但轮次落后的快照
+#   （旧版FTS投影写者只推进top-level轮次）无法证明其游标仍属当前轮次：不补齐轮次后续用，由调用方整份丢弃并改走完整维护。
+#   轮次更大或代际不同的快照不在此列，配额续片门照旧以MAINTENANCE_FENCE_CONFLICT拒绝。
+# 函数用途: 判断维护状态里的storage_maintenance快照是否落后于top-level维护轮次。
+def _storage_fence_lagging(marker: dict) -> bool:
+    storage = marker.get('storage_maintenance')
+    if not isinstance(storage, dict):
+        return False
+    generation, epoch = maintenance_fence(marker)
+    storage_generation, storage_epoch = maintenance_fence(storage)
+    return storage_generation == generation and storage_epoch < epoch
 
 
 @dataclass(frozen=True)
@@ -384,6 +403,9 @@ def owner_retention_maintenance_at(
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
+    if _storage_fence_lagging(marker):
+        # 落后的storage快照是待偿欠账：立即到期，由完整维护丢弃旧续点并发表同轮快照，不等配额续片撞围栏。
+        return current
     pin_held = _pin_scan_held(marker, current, interval)
     daily_anchor = last_attempt if pin_held else min(last_attempt, _last_daily_cleanup_at(marker))
     daily_at = max(current, daily_anchor + interval) if daily_anchor > 0 else current
@@ -677,6 +699,9 @@ def run_owner_retention_if_due(
             projection = None
         if not retention_due:
             return _write_local_fts_projection(state_path, previous, projection)
+        if _storage_fence_lagging(previous):
+            # 不续旧storage快照的游标与旧裁决：去掉后配额续片不再适用，本拍由保留服务重新判定，各通道从头开新一轮。
+            previous = {key: value for key, value in previous.items() if key != 'storage_maintenance'}
         if projection is not None:
             previous = {**previous, 'local_store_fts_upgrade': projection}
         daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
