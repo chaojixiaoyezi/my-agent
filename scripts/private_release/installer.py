@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import ctypes
 import errno
 import fcntl
@@ -161,9 +162,38 @@ def _wrapper_identity(pid, prefix):
         if not script.is_absolute():
             script = Path(f'/proc/{pid}/cwd').resolve(strict=True) / script
         script = script.resolve(strict=True)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # 非UTF-8参数无法证明是本安装脚本；直接扫描会遇到任意shell，不能因此让清理整体失败。
         return None
     return identity if script.is_relative_to(prefix) and script.is_file() else None
+
+
+# LLM: 安装器自身及整条祖先链（含包装脚本、无tty自动化调用的更新链）永不作为清理目标；读不到父进程即止，不猜。
+# 函数用途: 返回当前安装器进程链上的PID集合。
+def _installer_ancestors():
+    chain, pid = {os.getpid(), os.getppid()}, os.getppid()
+    while pid > 1 and len(chain) < 256:
+        details = _process_details(pid)
+        if details is None or details['ppid'] in chain:
+            break
+        pid = details['ppid']
+        chain.add(pid)
+    return chain
+
+
+# LLM: 直接扫/proc补齐此刻没有解释器子进程的休眠包装脚本（旧逻辑只经子进程PPID发现会漏）；归属仍只由_wrapper_identity
+#   证明（同uid、无tty、shell首个脚本参数是prefix内真实文件），bash -c、共享脚本、交互shell和excluded内PID一律不选。
+# 函数用途: 返回可交给pidfd安全停止的本安装休眠包装脚本PID到出生身份的映射。
+def _sleeping_wrapper_targets(prefix, excluded):
+    try:
+        pids = sorted(int(entry.name) for entry in Path('/proc').iterdir() if entry.name.isdigit())
+    except FileNotFoundError:
+        return {}
+    targets = {}
+    for pid in pids:
+        if pid not in excluded and (identity := _wrapper_identity(pid, prefix)) is not None:
+            targets[pid] = identity
+    return targets
 
 
 # LLM: 原观察须仍属同uid本prefix且无tty，父子关系在父身份捕获前后重核；旧PPID不授予停止权。
@@ -251,6 +281,7 @@ def _wait_for_processes(targets, timeout):
 
 
 # LLM: 仅在原服务stop成功后调用；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
+#   休眠包装脚本另经/proc直接发现；本轮父子关系已变的旧PPID与安装器祖先链不经直接扫描升级为目标，留给最终安装阻断。
 # 函数用途: 清理本安装残留旧解释器并打印PID/PPID/命令行，返回原诊断供更新回执使用。
 def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 5.0) -> list[dict]:
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
@@ -258,6 +289,11 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 5.0) -
     prefix = prefix.resolve()
     rows = [row for row in inspect_active_processes(prefix) if not row['interactive']]
     targets = _orphan_targets(prefix, rows)
+    moved = {row['ppid'] for row in rows
+             if (current := _process_details(row['pid'])) is not None and current['ppid'] != row['ppid']}
+    sleeping = _sleeping_wrapper_targets(prefix, _installer_ancestors() | moved | set(targets))
+    wrappers = [row for row in map(_process_details, sleeping) if row is not None]
+    targets = {**sleeping, **targets}
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid, identity in targets.items():
             _signal_process(pid, identity, sig)
@@ -265,10 +301,57 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 5.0) -
     remaining = [pid for pid, identity in targets.items() if _process_identity(pid) == identity]
     if remaining:
         raise ValueError(f'遗留后台进程清理未完成，活动 PID: {remaining}')
+    for row in wrappers:
+        print(f"已清理本安装休眠包装脚本：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
     cleaned = [row for row in rows if row['pid'] in targets]
     for row in cleaned:
         print(f"已清理遗留后台进程：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
     return cleaned
+
+
+# 更新切换前的有界沉降：每轮先等短命脚本自然退出，再按原边界清理；3轮×(2秒+2×0.5秒)≈9秒上限。
+_UPDATE_SETTLE_PASSES = 3
+_UPDATE_SETTLE_WAIT_SECONDS = 2.0
+_UPDATE_SETTLE_POLL_SECONDS = 0.2
+_UPDATE_SETTLE_CLEANUP_TIMEOUT = 0.5
+
+
+# LLM: 仅--update路径在安装锁内调用；出现交互(tty)进程立即返回，不等待也不发信号；清理沿原同uid、无tty、出生身份与pidfd边界，
+#   不扩大到外部父进程。是否放行仍由调用方按返回的PID判定，清理失败只作诊断返回。
+# 函数用途: 收敛停服务与切换之间新出现的本安装非交互后台进程，返回仍活动的PID与最后一次清理错误。
+def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | None]:
+    cleanup_error = None
+    for _ in range(_UPDATE_SETTLE_PASSES):
+        deadline = time.monotonic() + _UPDATE_SETTLE_WAIT_SECONDS
+        while True:
+            pids = active_processes(prefix)
+            if not pids:
+                return [], cleanup_error
+            if any(row is not None and row['interactive'] for row in map(_process_details, pids)):
+                return pids, cleanup_error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_UPDATE_SETTLE_POLL_SECONDS, remaining))
+        try:
+            cleanup_orphan_background_processes(prefix, timeout=_UPDATE_SETTLE_CLEANUP_TIMEOUT)
+        except (OSError, ValueError) as error:
+            cleanup_error = error
+    return active_processes(prefix), cleanup_error
+
+
+# LLM: 旧错误前缀逐字保留供调用方识别；详情补父命令行，末尾给出查看父进程的准确ps命令，不推测、不停止外部父进程。
+# 函数用途: 生成活动进程阻断安装时的可操作诊断。
+def _busy_installation_error(prefix: Path, pids: list[int], cleanup_error: BaseException | None = None) -> ValueError:
+    rows = inspect_active_processes(prefix)
+    details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
+        + (f" 父进程: {row['parent_cmdline']}" if row.get('parent_cmdline') else '') for row in rows)
+    cleanup = f"；自动清理未完成：{cleanup_error}" if cleanup_error is not None else ''
+    parents = sorted({row['ppid'] for row in rows if row['ppid'] > 1})
+    hint = (f"；下一步：用 ps -fp {','.join(map(str, parents))} 查看父进程" if parents
+            else f"；下一步：用 ps -fp {','.join(map(str, pids))} 查看进程来源")
+    return ValueError(f"请先退出本安装的 TUI 并停止 Gateway 后重试；活动 PID: {pids}；详情: {details}{cleanup}{hint}"
+                      "，若为本安装目录外的常驻循环或 cron 任务，请先暂停它再重试更新")
 
 
 # LLM: 启动入口固定解析安装记录；数据与配置是持久路径，-B 显式禁止隔离解释器在不可变版本写缓存。
@@ -732,9 +815,28 @@ def _current_release_dir(prefix: Path) -> Path | None:
         return None
 
 
+# main()对同一bundle已全量校验后，经此作用域把清单与--update沉降开关交给install；保持install(bundle, prefix)两参调用形态，
+# 既有替身按两参签名替换install，新增关键字从main传入会使其TypeError。
+_MAIN_INSTALL_OPTIONS = contextvars.ContextVar('private_release_main_install_options', default=None)
+
+
+# LLM: 只在main作用域内生效且绑定准确bundle路径；出作用域即复位，直接调用install不受影响。
+# 函数用途: 以main已校验的清单与--update沉降开关调用install。
+def _install_from_main(bundle: Path, prefix: Path, manifest: dict, *, settle_background_on_update: bool) -> dict:
+    token = _MAIN_INSTALL_OPTIONS.set({'bundle': bundle, 'verified_manifest': manifest,
+                                       'settle_background_on_update': settle_background_on_update})
+    try:
+        return install(bundle, prefix)
+    finally:
+        _MAIN_INSTALL_OPTIONS.reset(token)
+
+
 # LLM: 修改范围限于标记安装目录；校验、版本冲突及活动PID均在切换前拒绝，新增详情不改变旧错误前缀。
-# 函数用途: 保留数据并原子切换不可变版本；阻断时展示PID/PPID/命令以定位遗留脚本。
-def install(bundle: Path, prefix: Path) -> dict:
+#   verified_manifest仅供调用方已对同一bundle全量verify时跳过重复哈希；复制后的staging/已装目录仍全量校验且须与之相同。
+#   settle_background_on_update仅--update停服务成功后开启：锁内对非交互本安装进程有界等待与再清理，默认立即阻断。
+# 函数用途: 保留数据并原子切换不可变版本；阻断时展示PID/PPID/父命令行与下一步命令以定位遗留脚本。
+def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = False,
+            verified_manifest: dict | None = None) -> dict:
     from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
         ADOPTION_RECEIPT_FILENAME,
         inspect_release_identity,
@@ -742,7 +844,11 @@ def install(bundle: Path, prefix: Path) -> dict:
         verify_and_settle_release_activation,
     )
 
-    manifest = verify(bundle)
+    if (scoped := _MAIN_INSTALL_OPTIONS.get()) is not None and scoped['bundle'] == bundle:
+        settle_background_on_update = settle_background_on_update or scoped['settle_background_on_update']
+        if verified_manifest is None:
+            verified_manifest = scoped['verified_manifest']
+    manifest = verify(bundle) if verified_manifest is None else verified_manifest
     prefix = prefix.expanduser().resolve()
     if any(character in str(prefix) for character in "\n\r\0"):
         raise ValueError("安装路径不能包含控制字符")
@@ -755,9 +861,11 @@ def install(bundle: Path, prefix: Path) -> dict:
     with (prefix / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if pids := active_processes(prefix):
-            details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
-                for row in inspect_active_processes(prefix))
-            raise ValueError(f"请先退出本安装的 TUI 并停止 Gateway 后重试；活动 PID: {pids}；详情: {details}")
+            cleanup_error = None
+            if settle_background_on_update:
+                pids, cleanup_error = _settle_update_background(prefix)
+            if pids:
+                raise _busy_installation_error(prefix, pids, cleanup_error)
         record = {"schema": SCHEMA, "prefix": str(prefix), "data": str(prefix / "data"), "workspace": str(workspace_path(prefix)), "owner_uid": os.getuid()}
         if marker.exists():
             existing = json.loads(marker.read_text(encoding="utf-8"))
@@ -773,12 +881,14 @@ def install(bundle: Path, prefix: Path) -> dict:
             if (target / "release.json").read_bytes() != (bundle / "release.json").read_bytes():
                 raise ValueError("同版本已有不同内容，必须使用新的发行版本号")
             prune_runtime_bytecode(target, manifest)
-            verify(target)
+            if verify(target) != manifest:
+                raise ValueError("发行包在校验后已改变，请重新取得完整安装包")
         else:
             staging = releases / f".staging-{os.getpid()}"
             try:
                 shutil.copytree(bundle, staging, symlinks=True)
-                verify(staging)
+                if verify(staging) != manifest:
+                    raise ValueError("发行包在校验后已改变，请重新取得完整安装包")
                 staging.rename(target)
             finally:
                 if staging.exists():
@@ -1175,28 +1285,79 @@ def _wait_legacy_adapter_exited(prefix: Path, timeout: float = 15.0) -> bool:
     return not _service_alive(paths.adapter_pid)
 
 
+# --update 已成功切换后由 main 传给 update_services(restore=...) 的恢复请求：元组内容仍是更新前服务状态（三/六元组不变），
+# 类型表示再确保 Gateway、已配置飞书与本安装已启用的 Supervisor 在线；失败回滚只传普通元组，从不扩大启动范围。
+class CompletedUpdateRestore(tuple):
+    pass
+
+
+# LLM: 复用投递注册表的“已配置”判定（feishu_app_id/secret 经 SecretRef 解析后非空），配置沿本安装原路径读取；不联网、不打印凭据。
+# 函数用途: 判断本安装是否已配置飞书通道，供--update成功后自动后台启动适配器。
+def _feishu_configured(prefix: Path) -> bool:
+    from agent_py_agent.agent.delivery.registry import _configured_secret_fields
+    from agent_py_agent.agent.settings import load_config
+
+    config = load_config(prefix / 'data' / 'config' / 'agent_config.yaml')
+    return _configured_secret_fields(config, ('feishu_app_id', 'feishu_app_secret'))
+
+
+# LLM: 仅本人systemctl存在、unit名来自本安装回执或固定默认、合并后有效ExecStart指向本prefix且is-enabled为enabled时才认作本安装
+#   已装守望；只读，任一不满足返回None，不启动其它安装或运维已停用的unit。
+# 函数用途: 找出--update成功后应确保在线的本安装Supervisor用户服务名。
+def _installed_supervisor_unit(prefix: Path, root: Path) -> str | None:
+    if shutil.which('systemctl') is None:
+        return None
+    unit = _supervisor_unit_name(root)
+    base, drop_ins = _supervisor_unit_files(unit)
+    effective = _effective_exec_start([base, *drop_ins]) if base.is_file() else None
+    argv = _exec_start_argv(effective[2]) if effective is not None else []
+    if not argv or not Path(argv[0]).resolve().is_relative_to(prefix.resolve()):
+        return None
+    result = subprocess.run(['systemctl', '--user', 'is-enabled', unit], timeout=30, check=False,
+                            capture_output=True, text=True)
+    return unit if (result.stdout or '').strip() in ('enabled', 'enabled-runtime') else None
+
+
 # LLM: 独立尝试每个原活跃组件，收集错误后一起报；准确维护根由停止调用栈或当前原路径解析传入。
+#   CompletedUpdateRestore（仅--update成功）另确保Gateway、已配置飞书（--daemon后台）与本安装已启用Supervisor在线，并打印一行启动摘要。
 # 函数用途: 先撤维护锁再恢复原连接和守望，一个组件失败不丢掉其它恢复义务。
 def _restore_update_services(prefix, root, original):
     _maintenance_lock(root, remove=True)
-    commands = ([['gateway', 'start', '--ready-timeout', '60']] if original[0] else []) + (
-        [['adapter', 'start', '--daemon', '--channel', original[2]]] if original[1] else [])
-    operations = [('cli', arguments) for arguments in commands]
-    if len(original) > 3:
-        supervisor_alive, unit_active, unit = original[3:]
-        if unit_active:
-            operations.append(('systemd', unit))
-        elif supervisor_alive:
-            operations.append(('cli', ['gateway', 'supervisor-start']))
+    gateway, adapter, channel = original[:3]
+    supervisor_alive, unit_active, unit = original[3:] if len(original) > 3 else (False, False, None)
+    completed = isinstance(original, CompletedUpdateRestore)
     errors = []
-    for kind, value in operations:
+    if completed:
+        gateway = True
+        try:
+            if not adapter and _feishu_configured(prefix):
+                adapter, channel = True, 'feishu'
+        except (OSError, ValueError) as error:
+            errors.append(f'飞书配置未确认，未自动启动适配器：{error}')
+        try:
+            if not (unit_active or supervisor_alive) and (installed := _installed_supervisor_unit(prefix, root)):
+                unit_active, unit = True, installed
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            errors.append(f'Supervisor用户服务状态未确认：{error}')
+    operations = ([('cli', ['gateway', 'start', '--ready-timeout', '60'], 'Gateway')] if gateway else []) + (
+        [('cli', ['adapter', 'start', '--daemon', '--channel', channel], f'{channel} 通道适配器（--daemon）')]
+        if adapter else [])
+    if unit_active:
+        operations.append(('systemd', unit, f'Supervisor 用户服务 {unit}'))
+    elif supervisor_alive:
+        operations.append(('cli', ['gateway', 'supervisor-start'], 'Supervisor'))
+    started = []
+    for kind, value, label in operations:
         try:
             if kind == 'systemd':
                 _control_supervisor_unit('start', value)
             else:
                 _run_update_commands(prefix, [value])
+            started.append(label)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(str(error))
+    if completed:
+        print('离线更新完成，已在后台启动：' + ('、'.join(started) or '无'), flush=True)
     if errors:
         raise ValueError('原实例服务恢复未完成：' + '；'.join(errors))
     return original
@@ -1279,6 +1440,7 @@ def _linux_bwrap_preflight(prefix: Path) -> str | None:
 
 
 # LLM: 安装切换沿原服务排空；主失败与恢复失败必须同时报告，中断亦尝试原恢复，不将超时/未知签成功。
+#   失败回滚只恢复更新前在运行的组件；仅--update成功才确保Gateway、已配置飞书与本安装已启用Supervisor在线。
 # 函数用途: 校验并更新原实例，恢复原连接；保留安装首因且不掩盖恢复欠账。
 def main() -> int:
     parser = argparse.ArgumentParser(description="my-agent 临时离线安装 / 更新")
@@ -1292,7 +1454,7 @@ def main() -> int:
             print(json.dumps({"verified": verify(bundle)["version"]}, ensure_ascii=False))
             return 0
         prefix = resolve_install_prefix(args.prefix)
-        verify(bundle)
+        manifest = verify(bundle)
         services = None
         unit_plan = None
         prior_current_dir = _current_release_dir(prefix)
@@ -1312,7 +1474,8 @@ def main() -> int:
                 services = update_services(prefix)
                 unit_plan = plan
                 apply_supervisor_unit_reconcile(unit_plan)
-            result = install(bundle, prefix)
+            # 停服务后不再重复全量哈希bundle，缩短停服务到锁内活动进程检查的窗口；停过服务才在锁内有界沉降。
+            result = _install_from_main(bundle, prefix, manifest, settle_background_on_update=services is not None)
         except BaseException as error:
             if _adoption_blocks_old_resume(prefix, error):
                 if not isinstance(error, Exception):
@@ -1338,7 +1501,7 @@ def main() -> int:
             raise
         else:
             if services is not None:
-                update_services(prefix, restore=services)
+                update_services(prefix, restore=CompletedUpdateRestore(services) if args.update else services)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"安装失败：{error}", file=sys.stderr)
         return 1
