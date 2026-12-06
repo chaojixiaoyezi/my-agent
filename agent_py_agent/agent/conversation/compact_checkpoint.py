@@ -8,13 +8,18 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
     _sync_parent_directory,
     append_private_jsonl_records_unlocked,
@@ -34,7 +39,16 @@ from .compact_tool_identity import compact_tool_refs
 from .message_replay import message_rows_iterator
 from .models import ConversationThread, MessageLogEntry
 from .store_io import (
+    _ERRORS,
+    _MAX_RECORD_BYTES,
+    _NODE,
     CompactEvidenceIndex,
+    _database,
+    _invalid_immutable_index,
+    _node_body,
+    _raw,
+    _reference,
+    _relative,
     _touch_node,
     evidence_node_store,
     read_evidence,
@@ -54,6 +68,20 @@ MAX_ACTIVE_COMPACT_CHECKPOINTS = 32
 _ACTIVE_CHECKPOINT_HIGH_WATER_COUNT = 64
 # 活动检查点账本整理与单行写入共用的字节预算。
 _ACTIVE_CHECKPOINT_BYTE_BUDGET = 2 * 1024 * 1024
+# 证据索引节点原字节记忆的总字节上限（32 MiB），超出按最久未用淘汰。
+COMPACT_EVIDENCE_NODE_MEMO_MAX_BYTES = 32 * 1024 * 1024
+# 证据索引节点原字节记忆最多保留的节点数。
+COMPACT_EVIDENCE_NODE_MEMO_MAX_NODES = 65536
+# 每个记忆节点在原字节之外计入的固定开销字节（键元组与字典槽位的保守估计）。
+_NODE_MEMO_OVERHEAD_BYTES = 256
+# 批量查询会话内每条只读连接的 SQLite 页缓存上限（8 MiB）：同层与跨层查询复用已读 B 树页，查询结束即随连接释放。
+_SESSION_PAGE_CACHE_BYTES = 8 * 1024 * 1024
+# 按层批量点查段索引头与段卷记录时每条 IN 查询的参数个数（不足以首个参数补齐，语句文本固定可复用预编译）。
+_PACKED_LOOKUP_BATCH_COUNT = 128
+
+_NODE_MEMO_LOCK = threading.Lock()
+_NODE_MEMO: OrderedDict[tuple, bytes] = OrderedDict()
+_NODE_MEMO_TOTAL = {"bytes": 0}
 
 if TYPE_CHECKING:
     from ..agent_core.runtime.context_compactor import RuntimeCompactPolicy
@@ -800,7 +828,373 @@ def _checkpoint_descriptor(row):
     return {'checkpoint_id': row['checkpoint_id'], 'generation': row['generation'], 'created_at': row['created_at']}
 
 
+# LLM: R3-2 计时：三段互斥，索引查询时间在外层读文件/解析阶段里扣除，三段之和约等于 compact_load；计时对象只属于
+#   一次加载（ContextVar 按线程/上下文隔离），并发回合互不累加。计时直接绑定 time.perf_counter，不受替换本模块
+#   time（检查点时间戳）的影响。
+# 类用途: 累计一次 Compact 加载的读文件、解析、索引查询耗时（毫秒）与缓存模式。
+@dataclass(slots=True)
+class _CompactLoadTiming:
+    read_ms: float = 0.0
+    parse_ms: float = 0.0
+    index_ms: float = 0.0
+    index_depth: int = 0
+    mode: str = "bypass"
+
+    # 函数用途: 计量一个读文件或解析阶段，扣除其中嵌套的索引查询耗时。
+    @contextmanager
+    def phase(self, name: str):
+        started = perf_counter()
+        index_before = self.index_ms
+        try:
+            yield
+        finally:
+            spent = max(0.0, (perf_counter() - started) * 1000 - (self.index_ms - index_before))
+            if name == "read":
+                self.read_ms += spent
+            else:
+                self.parse_ms += spent
+
+
+_COMPACT_LOAD_TIMING: ContextVar[_CompactLoadTiming | None] = ContextVar("compact_load_timing", default=None)
+
+
+# 函数用途: 在上下文内把一次加载的计时对象设为当前计时（退出即恢复）。
+@contextmanager
+def _compact_load_timing(timing: _CompactLoadTiming):
+    token = _COMPACT_LOAD_TIMING.set(timing)
+    try:
+        yield timing
+    finally:
+        _COMPACT_LOAD_TIMING.reset(token)
+
+
+# LLM: 只计最外层索引调用（嵌套 get/range_max 不重复计）；没有活动计时的调用方零开销。
+# 函数用途: 把本线程一次证据索引查询的耗时记入当前加载计时。
+@contextmanager
+def _index_query_timer():
+    timing = _COMPACT_LOAD_TIMING.get()
+    if timing is None:
+        yield
+        return
+    timing.index_depth += 1
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        timing.index_depth -= 1
+        if not timing.index_depth:
+            timing.index_ms += (perf_counter() - started) * 1000
+
+
+# 函数用途: 读取一个路径的文件代次指纹；不存在返回 None，其它读错误照常上抛。
+def _path_stamp(path: Path):
+    try:
+        return cache_stat_signature(os.stat(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+# LLM: 值是已按内容地址（sha256+长度）核验过的不可变原字节；键带 owner 根和段库/段目录代次，段库或段卷被删除、替换、
+#   改写都会换键，原记忆随 LRU 退役，删除后的自愈仍由原读取路径判定。锁内只做字典操作。
+# 函数用途: 读取一个记忆节点的原字节。
+def _memo_get(key):
+    with _NODE_MEMO_LOCK:
+        raw = _NODE_MEMO.get(key)
+        if raw is not None:
+            _NODE_MEMO.move_to_end(key)
+        return raw
+
+
+# 函数用途: 记住一个已核验节点的原字节，并按条数与字节上限淘汰最久未用项。
+def _memo_put(key, raw: bytes) -> None:
+    with _NODE_MEMO_LOCK:
+        if key in _NODE_MEMO:
+            _NODE_MEMO.move_to_end(key)
+            return
+        _NODE_MEMO[key] = raw
+        _NODE_MEMO_TOTAL["bytes"] += len(raw) + _NODE_MEMO_OVERHEAD_BYTES
+        while _NODE_MEMO and (len(_NODE_MEMO) > COMPACT_EVIDENCE_NODE_MEMO_MAX_NODES
+                              or _NODE_MEMO_TOTAL["bytes"] > COMPACT_EVIDENCE_NODE_MEMO_MAX_BYTES):
+            _, old = _NODE_MEMO.popitem(last=False)
+            _NODE_MEMO_TOTAL["bytes"] -= len(old) + _NODE_MEMO_OVERHEAD_BYTES
+
+
+# 函数用途: 清空证据节点原字节记忆（仅测试与诊断使用；生产按 LRU 有界淘汰，键含段存储身份戳，重建后自然失配）。
+def clear_compact_evidence_node_memo() -> None:
+    with _NODE_MEMO_LOCK:
+        _NODE_MEMO.clear()
+        _NODE_MEMO_TOTAL["bytes"] = 0
+
+
+# 函数用途: 返回证据节点记忆的当前条数及估算字节。
+def compact_evidence_node_memo_stats() -> dict[str, int]:
+    with _NODE_MEMO_LOCK:
+        return {"nodes": len(_NODE_MEMO), "node_bytes": _NODE_MEMO_TOTAL["bytes"]}
+
+
+# LLM: 一次查询内本线程最多同时持有段索引库与一个段卷两条只读连接（与原 read_packed 嵌套打开的上限相同），
+#   不跨查询保留连接，也不持有跨语句事务；连接打开仍走原 _database 的身份、侧车与准入校验。
+# 类用途: 证据索引一次批量查询的只读连接会话与节点记忆代次。
+class _NodeReadSession:
+    __slots__ = ("root", "scope", "_stack", "_index_db", "_volume", "_volume_stack", "_volume_db")
+
+    # 函数用途: 绑定 owner Compact 根并冻结本次查询的段库/段目录代次。
+    def __init__(self, root: Path):
+        self.root = root
+        segments = root / "segments"
+        self.scope = (_path_stamp(segments / "index.sqlite3"), _path_stamp(segments))
+        self._stack = ExitStack()
+        self._index_db = None
+        self._volume = None
+        self._volume_stack = None
+        self._volume_db = None
+
+    # 函数用途: 惰性打开并复用段索引库只读连接。
+    def index_db(self):
+        if self._index_db is None:
+            db = self._stack.enter_context(_database(self.root))
+            db.execute(f"PRAGMA cache_size=-{_SESSION_PAGE_CACHE_BYTES // 1024}")
+            self._index_db = db
+        return self._index_db
+
+    # 函数用途: 打开指定段卷的只读连接，换卷时先关闭上一卷。
+    def volume_db(self, name: str):
+        if name != self._volume:
+            self._close_volume()
+            stack = ExitStack()
+            try:
+                db = stack.enter_context(_database(self.root, name))
+                db.execute(f"PRAGMA cache_size=-{_SESSION_PAGE_CACHE_BYTES // 1024}")
+            except BaseException:
+                stack.close()
+                raise
+            self._volume, self._volume_stack, self._volume_db = name, stack, db
+        return self._volume_db
+
+    # 函数用途: 关闭当前段卷连接。
+    def _close_volume(self):
+        stack, self._volume, self._volume_stack, self._volume_db = self._volume_stack, None, None, None
+        if stack is not None:
+            stack.close()
+
+    # 函数用途: 关闭本会话打开的全部连接。
+    def close(self):
+        try:
+            self._close_volume()
+        finally:
+            self._stack.close()
+
+
+# LLM: R3-2：与 CompactEvidenceIndex 同一引用、封印、路由与读取校验；只改变物理读取方式：批量查询按层读取、同会话
+#   复用连接、命中内容寻址记忆时免去 SQLite。任何异常形态（缺头、坏长度、段缺失、坏节点、写批次暂存中）一律交回原
+#   _load，由原实现给出与基线完全相同的回退或错误。写路径（put/_save/write_batch）原样继承。
+# 类用途: 供 Compact 摘要视图与覆盖查询使用的只读加速证据索引。
+class CachedCompactEvidenceIndex(CompactEvidenceIndex):
+    # 函数用途: 绑定原索引参数（与 CompactEvidenceIndex 同名同默认值）并创建按线程隔离的读取会话槽。
+    def __init__(self, root, parts, *, ordered=False, period="day", max_bytes=DEFAULT_MAX_BYTES):
+        super().__init__(root, parts, ordered=ordered, period=period, max_bytes=max_bytes)
+        self._reads = threading.local()
+
+    # 函数用途: 判断本线程是否有尚未落盘的写批次（此时必须走原读取器以看见暂存节点）。
+    def _staging(self) -> bool:
+        return getattr(self._local, "pending", None) is not None
+
+    # 函数用途: 为本线程打开或复用一次查询的读取会话，最外层退出时关闭连接。
+    @contextmanager
+    def _read_session(self):
+        session = getattr(self._reads, "session", None)
+        if session is not None:
+            yield session
+            return
+        session = _NodeReadSession(Path(self.root))
+        self._reads.session = session
+        try:
+            yield session
+        finally:
+            self._reads.session = None
+            session.close()
+
+    # 函数用途: 单键查询；带预算或暂存时沿原实现，其余在读取会话内复用连接与记忆。
+    def get(self, reference, key: str, *, read_budget=None):
+        if read_budget is not None or self._staging():
+            return super().get(reference, key, read_budget=read_budget)
+        with _index_query_timer(), self._read_session():
+            return super().get(reference, key)
+
+    # LLM: 与原深度优先 get_many 同一结果，坏节点照常抛错；按层批量读取让同层节点共用一次连接并按段卷分组，避免原实现
+    #   每节点开关两条 SQLite 连接。带取消检查的调用方（可中断的压缩/后台路径）与写批次暂存中一律沿原逐节点读取器，
+    #   保持原“每读一个节点前检查一次取消”的响应粒度与可观测调用序列；Gateway 加载不带取消检查。
+    # 函数用途: 按共享前缀批量点查，只读取请求键经过的分支。
+    def get_many(self, reference, keys, *, check_cancelled=None):
+        if check_cancelled is not None or self._staging():
+            return super().get_many(reference, keys, check_cancelled=check_cancelled)
+        with _index_query_timer(), self._read_session() as session:
+            routes = {key: self._route(key) for key in dict.fromkeys(keys)}
+            values = dict.fromkeys(routes)
+            level = [(reference, list(routes))] if routes else []
+            depth = 0
+            while level:
+                live = [(current, group) for current, group in level if current is not None]
+                if not live:
+                    break
+                nodes = self._load_level(session, [current for current, _ in live])
+                following = []
+                for (_current, group), node in zip(live, nodes, strict=True):
+                    if "entries" in node:
+                        entries = node["entries"]
+                        for key in group:
+                            values[key] = entries.get(key)
+                        continue
+                    if depth == 64:
+                        raise _invalid_immutable_index("immutable index depth exceeds hash width")
+                    branches: dict[str, list] = {}
+                    for key in group:
+                        branches.setdefault(routes[key][depth], []).append(key)
+                    children = node["children"]
+                    following.extend((children.get(digit), matching) for digit, matching in branches.items())
+                level = following
+                depth += 1
+            return values
+
+    # 函数用途: 有序索引范围最大值查询；在读取会话内复用连接与记忆。
+    def range_max(self, reference, boundary: str):
+        if self._staging():
+            return super().range_max(reference, boundary)
+        with _index_query_timer(), self._read_session():
+            return super().range_max(reference, boundary)
+
+    # LLM: 只有本线程处于读取会话时才走加速读取；put/items 等会话外调用与带预算读取沿原实现。
+    # 函数用途: 读取一个有界不可变节点。
+    def _load(self, reference, *, read_budget=None):
+        session = getattr(self._reads, "session", None)
+        if session is None or read_budget is not None or self._staging():
+            return super()._load(reference, read_budget=read_budget)
+        return self._load_level(session, (reference,))[0]
+
+    # LLM: 记忆命中仍重新解析出独立字典（调用方可改动返回节点）；未命中的同层节点先查段头再按段卷分组读取。
+    # 函数用途: 读取一层节点，返回与引用同序的节点列表。
+    def _load_level(self, session: _NodeReadSession, references):
+        root_key = str(self.root)
+        nodes: list = [None] * len(references)
+        misses = []
+        for position, reference in enumerate(references):
+            ref = _reference(reference)
+            memo_key = (root_key, session.scope, self.parts, ref["ref"])
+            raw = _memo_get(memo_key)
+            if raw is not None and len(raw) == ref["byte_length"]:
+                nodes[position] = _node_body(raw)
+            else:
+                misses.append((position, reference, ref, memo_key))
+        if misses:
+            self._read_packed_level(session, misses, nodes)
+        return nodes
+
+    # LLM: 校验与原 read_packed 逐项相同（头存在、长度与封印、段内 sha256、节点长度与形状）。段索引 heads 以 path 为主键、
+    #   items 以 (path, sha) 为主键、段卷 records 以 (original_relpath, sha256) 为主键，所以按层 IN 批量查询与原逐条
+    #   fetchone 逐行相同。批量查询失败、头缺失或不合规、记录缺失/分片/损坏的节点不在此判错：记录先交原 _raw 逐条读取，
+    #   仍不满足的节点全部交回原 _load，保留原有的旧散文件回退与错误类型。
+    # 函数用途: 从段索引与段卷批量读取一层未命中节点并写入记忆。
+    def _read_packed_level(self, session: _NodeReadSession, misses, nodes) -> None:
+        delegate = []
+        by_volume: dict[str, list] = {}
+        heads = self._packed_heads(session, misses)
+        # 按节点名（同命名空间下即段内路径序）分组，相邻键共用 B 树页；结果仍按引用原位置写回，不改变返回顺序。
+        for item in sorted(misses, key=lambda item: item[2]["ref"]):
+            head = heads.get(item[2]["ref"]) if heads is not None else None
+            if head is None:
+                delegate.append(item)
+            else:
+                by_volume.setdefault(head[0], []).append((item, head))
+        for volume, items in sorted(by_volume.items()):
+            try:
+                segment = session.volume_db(volume)
+            except _ERRORS:
+                delegate.extend(item for item, _head_row in items)
+                continue
+            records = _packed_records(segment, [head[1] for _item, head in items])
+            for item, (_volume, path, sha, size) in items:
+                position, _reference_value, ref, memo_key = item
+                try:
+                    raw = records.get((path, sha, size)) if records is not None else None
+                    if raw is None:
+                        raw = _raw(segment, "records", session.root, path, sha, size)
+                    elif hashlib.sha256(raw).hexdigest() != sha:
+                        raise OSError("COMPACT_EVIDENCE_SEGMENT_DAMAGED：请保留原件并从备份核实段")
+                    if len(raw) != ref["byte_length"]:
+                        raise _invalid_immutable_index("immutable index byte length mismatches")
+                    node = _node_body(raw)
+                except _ERRORS:
+                    delegate.append(item)
+                    continue
+                _memo_put(memo_key, raw)
+                nodes[position] = node
+        for position, reference, _ref, _memo_key in sorted(delegate, key=lambda item: item[0]):
+            nodes[position] = CompactEvidenceIndex._load(self, reference)
+
+    # LLM: 与原 _load 两次 read_packed 同一先后（先原路径、再两位分片别名）与同一长度/封印校验；返回 {节点名: (段卷,
+    #   相对路径, sha256, 字节数)}，头缺失或不合规的节点不在结果中（交回原 _load，原实现此时走旧散文件回退）。
+    #   打开段索引或批量查询本身失败时返回 None，由调用方把整层交回原读取器。
+    # 函数用途: 按层批量查询一组节点在段索引中的可见版本。
+    def _packed_heads(self, session: _NodeReadSession, misses):
+        try:
+            db = session.index_db()
+            candidates = []
+            for _position, _reference_value, ref, _memo_key in misses:
+                name = ref["ref"]
+                candidates.append((ref, _relative((*self.parts, name)), _relative((*self.parts, name[:2], name))))
+            found = {}
+            for chunk in _lookup_chunks([path for _ref, *paths in candidates for path in paths]):
+                for path, volume, sha, size in db.execute(_PACKED_HEADS_SQL, chunk):
+                    found[path] = (volume, sha, size)
+        except _ERRORS:
+            return None
+        heads = {}
+        for ref, first, alias in candidates:
+            name, path, head = ref["ref"], first, found.get(first)
+            if head is None:
+                path, head = alias, found.get(alias)
+            if head is None:
+                continue
+            volume, sha, stored = head
+            if (type(stored) is not int or not 0 < stored <= min(ref["byte_length"], _MAX_RECORD_BYTES)
+                    or (_NODE.fullmatch(name) and sha != name[:-5])):
+                continue
+            heads[name] = (volume, path, sha, stored)
+        return heads
+
+
+_LOOKUP_PLACEHOLDERS = ",".join("?" * _PACKED_LOOKUP_BATCH_COUNT)
+_PACKED_HEADS_SQL = ("SELECT h.path,i.volume,i.sha,i.size FROM heads h JOIN items i ON i.path=h.path AND i.sha=h.sha "
+                     f"WHERE h.path IN ({_LOOKUP_PLACEHOLDERS})")
+_PACKED_RECORDS_SQL = ("SELECT original_relpath,sha256,size,raw FROM records "
+                       f"WHERE original_relpath IN ({_LOOKUP_PLACEHOLDERS}) AND span IS NULL AND length(raw)=size")
+
+
+# 函数用途: 把去重后的查询参数按固定个数分块，末块以首个参数补齐（重复参数不改变 IN 的结果）。
+def _lookup_chunks(values):
+    unique = list(dict.fromkeys(values))
+    for start in range(0, len(unique), _PACKED_LOOKUP_BATCH_COUNT):
+        chunk = unique[start:start + _PACKED_LOOKUP_BATCH_COUNT]
+        yield chunk + [chunk[0]] * (_PACKED_LOOKUP_BATCH_COUNT - len(chunk))
+
+
+# LLM: 只批量取内联完整记录（span 为空且长度等于 size，与原 _raw 的内联分支同一条件）；分片、缺失或不合规记录不在结果中，
+#   由调用方交原 _raw 逐条读取。批量查询失败返回 None，调用方整卷逐条走原 _raw。
+# 函数用途: 按层批量读取一组相对路径在某个段卷中的内联记录，键为 (相对路径, sha256, 字节数)。
+def _packed_records(segment, paths):
+    found = {}
+    try:
+        for chunk in _lookup_chunks(paths):
+            for path, sha, size, raw in segment.execute(_PACKED_RECORDS_SQL, chunk):
+                found[(path, sha, size)] = raw
+    except _ERRORS:
+        return None
+    return found
+
 __all__ = [
+    "COMPACT_EVIDENCE_NODE_MEMO_MAX_BYTES",
+    "COMPACT_EVIDENCE_NODE_MEMO_MAX_NODES",
+    "CachedCompactEvidenceIndex",
     "CompactCheckpointRequest",
     "LiveToolCompactCheckpointRequest",
     "scoped_compact_checkpoint_id",
@@ -808,4 +1202,6 @@ __all__ = [
     "committed_live_tool_compact_source_refs",
     "write_live_tool_compact_checkpoint",
     "write_compact_checkpoint",
+    "clear_compact_evidence_node_memo",
+    "compact_evidence_node_memo_stats",
 ]

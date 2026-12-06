@@ -8,30 +8,42 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
+import stat
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from ..backends.request_content import compact_source_supported
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.cancellation import ToolCancelled
 from ..common.continuation import finish_immediate_steps
 from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 from ..memory_archive import estimate_tokens
+from ..runtime_errors import DataCorruptionError
 from ..tooling.runtime_contracts import ToolChoice
+from . import transcript_generation
 from .channels import project_user_reply
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
 from .compact_checkpoint import (
     CompactCheckpointRequest,
+    _compact_load_timing,
     _compact_root,
+    _CompactLoadTiming,
+    _path_stamp,
+    clear_compact_evidence_node_memo,
+    compact_evidence_node_memo_stats,
     write_compact_checkpoint,
 )
 from .compact_guard import (
@@ -108,6 +120,7 @@ from .compact_provider_surface import (
 )
 from .compact_scope import CompactScope
 from .message_replay import (
+    MessageRowAddress,
     MessageSnapshotRows,
     concatenate_message_rows,
     filtered_message_rows,
@@ -484,12 +497,15 @@ def _compact_integrity_failure_tripped(thread: ConversationThread, threshold: in
 
 # LLM: 显式scope沿固定尾界验证身份/锚点；只对已确认缺失的派生头做CAS重置并重试一次，完整性及取消错误仍传播。
 #   同一压缩头的完整性错误在本进程连续达到压缩熔断阈值后也按同一 CAS 重置（_compact_integrity_failure_tripped）。
+#   R3-2：Gateway 显式传入 gateway_plan 时改走同 owner/线程的有界增量缓存（_load_gateway_compact_source），缓存只是派生加速：
+#   新鲜度证据不全或任何异常形态都回到这里的原完整选择；未传 plan 的调用方（后台、子代理、控制面）行为不变。
 # 函数用途: 冻结历史地址及策略；缺失压缩头时保住原文，不调用摘要或覆盖并发提交。
 def load_conversation_compact_source(
     agent: SimpleAgent, store: ConversationStore, thread: ConversationThread, *, exclude_request_id: str = "",
     scope: CompactScope | None = None,
     selector_factory: MessageSelectorFactory | None = None,
     interrupt_check: CompactInterruptCheck | None = None,
+    gateway_plan: GatewayCompactLoadPlan | None = None,
 ) -> ConversationCompactSource:
     from ..agent_core.runtime.context_compactor import runtime_compact_policy
     from ..io.sqlite_scope import sqlite_connection_reuse
@@ -506,40 +522,58 @@ def load_conversation_compact_source(
             view = CompactSummaryView(operation_evidence=thread.compact_operation_evidence or {})
             pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
             return ConversationCompactSource(thread, tuple(pending), runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}))
-        from .compact_summary_view import (
-            AppliedCompactContext,
-            resolve_compact_summary_view,
-        )
+        if gateway_plan is not None and interrupt_check is None:
+            return _load_gateway_compact_source(
+                agent, store, thread, scope=scope, exclude_request_id=exclude_request_id, plan=gateway_plan,
+            )
+        from .compact_summary_view import AppliedCompactContext
 
-        for attempt in range(2):
-            try:
-                view = resolve_compact_summary_view(agent, thread, scope)
-                selected = select_message_snapshot(
-                    store.messages, thread.thread_id, selector_factory=selector_factory,
-                    exclude_message_ids=view.source_message_ids, exclude_through_message_ids=view.legacy_message_end_ids,
-                    interrupt_check=interrupt_check, publish_positions=False,
-                )
-                break
-            except OSError as exc:
-                if attempt or (not isinstance(exc, FileNotFoundError) and str(exc) not in (
-                    'conversation compact checkpoint chain is incomplete',
-                    'conversation compact checkpoint chain ended early',
-                    'conversation compact pointer is incomplete',
-                ) and not _compact_integrity_failure_tripped(
-                    thread, runtime_compact_policy(agent, thread=thread).failure_threshold,
-                )):
-                    raise
-                thread = _reset_unreachable_compact_head(store, thread, reason=str(exc))
-        if _compact_integrity_failures:
-            with _compact_integrity_lock:
-                _compact_integrity_failures.pop(
-                    (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
+        thread, view, selected = select_compact_source(
+            agent, store, thread, scope, selector_factory=selector_factory, interrupt_check=interrupt_check,
+        )
         pending = _without_current_request_suffix(selected, exclude_request_id)
         pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
         return ConversationCompactSource(
             thread, pending, runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}),
             compact_context=AppliedCompactContext(thread.thread_id, scope, view),
         )
+
+
+# LLM: 原 load_conversation_compact_source 的视图解析+行选择主体原样抽出（含缺失头 CAS 重置与完整性计数清理），
+#   普通入口与增量缓存的完整回填共用同一实现，不得各写一份；返回的 thread 可能已被重置。
+# 函数用途: 解析摘要视图并在同一视图下选择未覆盖历史地址，返回（线程, 视图, 选中快照）。
+def select_compact_source(
+    agent: SimpleAgent, store: ConversationStore, thread: ConversationThread, scope: CompactScope, *,
+    selector_factory: MessageSelectorFactory | None = None,
+    interrupt_check: CompactInterruptCheck | None = None,
+):
+    from ..agent_core.runtime.context_compactor import runtime_compact_policy
+    from .compact_summary_view import resolve_compact_summary_view
+
+    for attempt in range(2):
+        try:
+            view = resolve_compact_summary_view(agent, thread, scope)
+            selected = select_message_snapshot(
+                store.messages, thread.thread_id, selector_factory=selector_factory,
+                exclude_message_ids=view.source_message_ids, exclude_through_message_ids=view.legacy_message_end_ids,
+                interrupt_check=interrupt_check, publish_positions=False,
+            )
+            break
+        except OSError as exc:
+            if attempt or (not isinstance(exc, FileNotFoundError) and str(exc) not in (
+                'conversation compact checkpoint chain is incomplete',
+                'conversation compact checkpoint chain ended early',
+                'conversation compact pointer is incomplete',
+            ) and not _compact_integrity_failure_tripped(
+                thread, runtime_compact_policy(agent, thread=thread).failure_threshold,
+            )):
+                raise
+            thread = _reset_unreachable_compact_head(store, thread, reason=str(exc))
+    if _compact_integrity_failures:
+        with _compact_integrity_lock:
+            _compact_integrity_failures.pop(
+                (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
+    return thread, view, selected
 
 
 # LLM: 只重置合同列出的派生字段；同锁内比较观察到的head与代次，并发新head及所有非compact字段均保留。
@@ -2764,6 +2798,40 @@ def _bounded_compact_text(text: str, limit: int) -> str:
     )
 
 
+# LLM: 一行对操作证据账本的全部输入，只取 assistant 结构化 metadata，不读正文；逐行贡献按原顺序合并，结果与原逐行
+#   扫描逐字段相同。贡献只读共享：合并只读取它，不修改其中字典，缓存复用方须自行深拷贝合并结果再交出。
+# 类用途: 冻结单行的外置失败、公开核验、路径提示与“带核验对象”标志，供单遍扫描和增量缓存共用。
+@dataclass(frozen=True, slots=True)
+class _OperationEvidenceContribution:
+    failures: tuple[tuple[str, str], ...]
+    verification: dict[str, object] | None
+    tool_refs: tuple[dict[str, str], ...]
+    has_verification: bool
+
+
+# LLM: 筛选与原 _merge_compact_operation_evidence / merge_compact_tool_refs 逐条一致：非 assistant 或后台审计行
+#   不计数（返回 None）；核验对象按原 schema 判定后规范成公开形态，路径提示沿用同一行提取。
+# 函数用途: 计算一行的操作证据贡献，供单遍合并或按行缓存。
+def _operation_evidence_contribution(row: MessageLogEntry) -> _OperationEvidenceContribution | None:
+    from ..tooling.operation_verification import public_operation_verification
+    from .compact_tool_refs import row_compact_tool_refs
+
+    if row.role != "assistant" or is_audit_background_transcript_entry(row):
+        return None
+    metadata = row.metadata if isinstance(row.metadata, dict) else {}
+    failures = []
+    for item in _terminal_externalized_results(row).values():
+        if isinstance(item, dict) and isinstance(ref := item.get("artifact_ref"), str) and 0 < len(ref) <= 1024 and ref.isprintable():
+            code = item.get("error_code")
+            if isinstance(code, str) and 0 < len(code) <= 128 and code.isprintable():
+                failures.append((ref, code))
+    raw = metadata.get("operation_verification")
+    verification = (public_operation_verification(raw)
+                    if isinstance(raw, dict) and raw.get("schema") == "operation_verification.public.v1" else None)
+    return _OperationEvidenceContribution(tuple(failures), verification, tuple(row_compact_tool_refs(row)),
+                                          isinstance(raw, dict))
+
+
 # LLM: compact 可以压缩自然语言，但不能压缩掉或改写程序记录的操作终态；该账本只合并
 # assistant metadata 的 operation_verification 和匹配原生工具的路径参数，不读消息正文。
 # 函数用途: 合并公开操作核验与原样历史路径提示；和摘要同一次 checkpoint/CAS 提交，不依赖模型记住目录。
@@ -2771,8 +2839,16 @@ def _merge_compact_operation_evidence(
     previous: object,
     rows: list[MessageLogEntry],
 ) -> dict[str, object]:
-    from ..tooling.operation_verification import public_operation_verification
-    from .compact_tool_refs import merge_compact_tool_refs
+    return _fold_compact_operation_evidence(previous, [_operation_evidence_contribution(row) for row in rows])
+
+
+# LLM: 与原逐行合并同一累计顺序与上限；只读贡献，不读文件、不修改贡献内的共享字典。
+# 函数用途: 把先前账本与按行贡献合并成新的操作证据账本。
+def _fold_compact_operation_evidence(
+    previous: object,
+    contributions: Sequence[_OperationEvidenceContribution | None],
+) -> dict[str, object]:
+    from .compact_tool_refs import merge_compact_tool_ref_lists
 
     prior = (
         previous
@@ -2789,24 +2865,16 @@ def _merge_compact_operation_evidence(
     counts = _operation_counts(prior.get("counts"))
     events = _operation_events(prior.get("events"))
     failures = list(prior.get("unresolved_tool_outputs") or [])[-5:]
-    for row in rows:
-        if row.role != "assistant" or is_audit_background_transcript_entry(row):
+    for contribution in contributions:
+        if contribution is None:
             continue
         assistant_message_count += 1
-        metadata = row.metadata if isinstance(row.metadata, dict) else {}
-        for item in _terminal_externalized_results(row).values():
-            if isinstance(item, dict) and isinstance(ref := item.get("artifact_ref"), str) and 0 < len(ref) <= 1024 and ref.isprintable():
-                code = item.get("error_code")
-                if isinstance(code, str) and 0 < len(code) <= 128 and code.isprintable():
-                    failures = [entry for entry in failures if isinstance(entry, dict) and entry.get("artifact_ref") != ref]
-                    failures = [*failures, {"artifact_ref": ref, "code": code}][-5:]
-        raw = metadata.get("operation_verification")
-        if (
-            not isinstance(raw, dict)
-            or raw.get("schema") != "operation_verification.public.v1"
-        ):
+        for ref, code in contribution.failures:
+            failures = [entry for entry in failures if isinstance(entry, dict) and entry.get("artifact_ref") != ref]
+            failures = [*failures, {"artifact_ref": ref, "code": code}][-5:]
+        verification = contribution.verification
+        if verification is None:
             continue
-        verification = public_operation_verification(raw)
         verified_assistant_message_count += 1
         operation_count += _nonnegative_int(verification.get("operation_count"))
         current_counts = _operation_counts(verification.get("counts"))
@@ -2839,27 +2907,37 @@ def _merge_compact_operation_evidence(
             operation_event_count - len(events),
         ),
         "events": events,
-        "observed_tool_paths": merge_compact_tool_refs(prior.get("observed_tool_paths"), rows),
+        "observed_tool_paths": merge_compact_tool_ref_lists(
+            prior.get("observed_tool_paths"),
+            (contribution.tool_refs for contribution in contributions if contribution is not None),
+        ),
         **({"unresolved_tool_outputs": failures} if failures else {}),
     }
 
 
-# LLM: 原始近期回合保留自己的结构化核验；有证据即短路时关闭文件，不能仅保留正文而丢掉核验。
+# LLM: 原始近期回合保留自己的结构化核验；单遍读取每行一次（原实现最多三遍重读正文），迭代器提前退出时仍关闭文件，
+#   不能仅保留正文而丢掉核验。结果与“先判有无核验、再完整合并”的原两步完全相同。
 # 函数用途: 从尚未压缩的近期 assistant metadata 提取操作核验；没有 assistant 时不注入空账本。
 def _recent_operation_evidence(
     rows: Sequence[MessageLogEntry],
 ) -> dict[str, object] | None:
+    contributions: list[_OperationEvidenceContribution] = []
     with message_rows_iterator(rows) as iterator:
-        has_evidence = any(
-            row.role == "assistant"
-            and not is_audit_background_transcript_entry(row)
-            and isinstance(row.metadata, dict)
-            and isinstance(row.metadata.get("operation_verification"), dict)
-            for row in iterator
-        )
-    if not has_evidence:
+        for row in iterator:
+            contribution = _operation_evidence_contribution(row)
+            if contribution is not None:
+                contributions.append(contribution)
+    return _recent_operation_evidence_from_contributions(contributions)
+
+
+# LLM: 与 _recent_operation_evidence 同一判定：没有任何带核验对象的 assistant 行时不产生账本。
+# 函数用途: 由已按行冻结的贡献求近期操作证据，供单遍扫描与缓存派生共用。
+def _recent_operation_evidence_from_contributions(
+    contributions: Sequence[_OperationEvidenceContribution | None],
+) -> dict[str, object] | None:
+    if not any(contribution is not None and contribution.has_verification for contribution in contributions):
         return None
-    return _merge_compact_operation_evidence({}, rows)
+    return _fold_compact_operation_evidence({}, contributions)
 
 
 # LLM: 会话摘要证据投影；只消费结构化来源，模型摘要不授予操作成功或身份，联测Gateway压缩。
@@ -2927,13 +3005,471 @@ def _summary_content(row: MessageLogEntry) -> object:
     return structured if len(structured) > 1 else content
 
 
+# LLM: R3-2 Gateway Compact 加载的进程内派生加速层：只缓存已由原完整选择（select_compact_source）验证过的结果投影，
+#   不新增权威、不改任何磁盘格式。新鲜度按 (owner 根, 线程) 精确比对：history_revision、线程压缩字段、Compact 账本/
+#   归档/证据目录与段索引的文件代次指纹；热转写只接受本进程写者登记的纯追加（transcript_generation 锚点）做增量，
+#   其余任何变化（重写、截断、冷转、删除、回滚）都丢弃条目回到原完整加载。缓存值全部不可变（冻结 dataclass/tuple），
+#   每次请求派生新对象并深拷贝可变账本；锁内只做字典操作，不做 SQLite/文件 I/O，CPython 3.14t 并发回合不共享可变状态。
+# 增量加载缓存最多保留的会话条目数（按 owner 根与线程计）。
+COMPACT_LOAD_CACHE_MAX_ENTRIES = 256
+# 增量加载缓存全部条目估算字节上限（48 MiB），超出按最久未用淘汰。
+COMPACT_LOAD_CACHE_MAX_BYTES = 48 * 1024 * 1024
+# 单个会话条目可入缓存的估算字节上限（8 MiB）；超过只返回本次结果、不入缓存。
+COMPACT_LOAD_CACHE_ENTRY_MAX_BYTES = 8 * 1024 * 1024
+# 每个缓存行（地址 + 行事实）在变长字段之外计入的固定开销字节。
+_ROW_OVERHEAD_BYTES = 320
+# 每个缓存条目在视图与行之外计入的固定开销字节。
+_ENTRY_OVERHEAD_BYTES = 4096
+
+_LOAD_CACHE_LOCK = threading.Lock()
+_LOAD_CACHE: OrderedDict[tuple[str, str], _LoadEntry] = OrderedDict()
+_LOAD_CACHE_TOTAL = {"bytes": 0}
+
+
+# LLM: 只给 history_row_selected 的“当前请求”参数占位：与任何 JSON 值都不相等，从而得到与请求无关的中性选择；
+#   每个请求再按行冻结的 gateway_request_id 精确剔除自己的行，结果与原按请求选择逐行相同。
+# 类用途: 表示“没有当前请求”的比较哨兵。
+class _NoCurrentRequest:
+    __slots__ = ()
+
+    # 函数用途: 与任何值比较都不相等。
+    def __eq__(self, other):
+        return False
+
+    __hash__ = object.__hash__
+
+
+_NO_CURRENT_REQUEST = _NoCurrentRequest()
+
+
+# LLM: 请求号只决定逐行剔除与尾部未提交 user 截断，选择器与缓存派生由同一字段构造，二者不能漂移；timing 只回填观测值。
+# 类用途: Gateway 一次 Compact 加载的增量计划（选择用请求号 + 可选三段计时回填字典）。
+@dataclass(frozen=True, slots=True)
+class GatewayCompactLoadPlan:
+    current_request_id: str
+    timing: dict | None = field(default=None, compare=False, repr=False)
+
+    # LLM: 与原 Gateway 选择器同一规则（history_row_selected），替身加载器拿到的也是这一份。
+    # 函数用途: 生成按本计划请求号选择历史行的选择器。
+    def selector_factory(self, _positions):
+        from .history_projection import history_row_selected
+
+        return partial(history_row_selected, current_request_id=self.current_request_id)
+
+
+# LLM: 行事实只含选择与截尾所需的结构化字段及操作证据贡献，不含正文；gateway_request_id 只保留 str（其它 JSON
+#   值永远不等于请求号）。is_user/request_key 与 _without_current_request_suffix 的判定逐字相同。
+# 类用途: 缓存中一条中性选中行的请求相关事实。
+@dataclass(frozen=True, slots=True)
+class _RowFacts:
+    gateway_request_id: str | None
+    is_user: bool
+    request_key: str
+    evidence: _OperationEvidenceContribution | None
+    size_bytes: int
+
+
+# LLM: 条目整体不可变；snapshot 是已折叠的中性选择快照（只含地址与摘要），view 只经 AppliedCompactContext 深拷贝交出。
+# 类用途: 一个 (owner 根, 线程) 的已验证 Compact 加载结果与其新鲜度证据。
+@dataclass(frozen=True, slots=True)
+class _LoadEntry:
+    key: tuple[str, str]
+    static: tuple
+    revision: tuple
+    hot: tuple
+    anchor: object
+    scope: object
+    view: object
+    folded_ids: frozenset
+    snapshot: object
+    facts: tuple[_RowFacts, ...]
+    view_bytes: int
+    size_bytes: int
+
+
+# LLM: 新鲜度证据：静态部分（消息路径、scope、线程压缩字段、后端可读性键、转写清单与冷归档目录、Compact 账本/元数据/
+#   归档目录、段索引库与段目录、证据目录）必须逐项相同；revision/hot 是热转写代次，只有经登记纯追加才可增量前进。
+# 类用途: 一次加载开始时冻结的完整新鲜度戳。
+@dataclass(frozen=True, slots=True)
+class _Freshness:
+    static: tuple
+    revision: tuple
+    hot: tuple | None
+    settled: bool
+
+
+# LLM: owner 根来自原 home_paths（与 _compact_root 同一校验），消息路径来自原 store；任一缺失即不可缓存，走原路径。
+# 函数用途: 定位本次加载的 owner Compact 根与规范消息文件路径。
+def _load_cache_locate(agent, store, thread):
+    messages = getattr(store, "messages", None)
+    storage = getattr(messages, "storage", None)
+    if storage is None or not callable(getattr(messages, "history_revision", None)):
+        return None
+    try:
+        root = _compact_root(agent, thread.thread_id)
+        path = Path(storage.message_path(thread.thread_id))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return root, path
+
+
+# LLM: 线程字段只取摘要视图实际读取的压缩字段（head、代次、边界、摘要哈希、提交收据、owner 身份），活动时间等
+#   每轮变化的字段不入戳；摘要以 sha256 入戳，不复制正文。
+# 函数用途: 生成线程压缩状态的新鲜度戳。
+def _load_cache_thread_stamp(thread) -> tuple:
+    metadata = thread.metadata if isinstance(getattr(thread, "metadata", None), dict) else {}
+    receipt = metadata.get("compact_commit_boundary")
+    return (
+        thread.thread_id, str(getattr(thread, "owner_id", "") or ""), str(getattr(thread, "owner_home", "") or ""),
+        str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0),
+        str(getattr(thread, "compacted_through_message_id", "") or ""),
+        int(getattr(thread, "compacted_through_byte_offset", 0) or 0),
+        hashlib.sha256(str(getattr(thread, "summary", "") or "").encode("utf-8", "surrogatepass")).hexdigest(),
+        json.dumps(receipt, sort_keys=True, default=repr),
+    )
+
+
+# LLM: 目录戳覆盖“删除/新增文件”（目录 mtime 随之变化）；文件戳覆盖原地改写。冷归档段与内容寻址节点只增不改，删除
+#   必然改变所在目录。ctime 进入 2 秒粗时间窗内的戳不能证明“之后未变”，此时只返回本次结果、不入缓存（racily-clean）。
+# 函数用途: 冻结一次加载的完整新鲜度戳。
+def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -> _Freshness:
+    from .compact_summary_view import _backend_view_key
+
+    tid = thread.thread_id
+    revision = tuple(store.messages.history_revision(tid))
+    hot = transcript_generation.path_signature(path)
+    archive = path.parent / "archive" / tid
+    transcript_static = (revision[0] if revision else None, _path_stamp(archive), _path_stamp(archive / "index"))
+    evidence = root / "evidence" / tid
+    compact_static = (
+        _path_stamp(root / "conversations" / f"{tid}.jsonl"),
+        _path_stamp(root / "conversations" / f"{tid}.meta.json"),
+        _path_stamp(root / "archive" / tid),
+        _path_stamp(root / "segments" / "index.sqlite3"),
+        _path_stamp(root / "segments"),
+        _path_stamp(evidence),
+        _path_stamp(evidence / "indexes"),
+        _path_stamp(evidence / "timeline"),
+    )
+    static = (str(path), scope, _load_cache_thread_stamp(thread), _backend_view_key(getattr(agent, "backend", None)),
+              transcript_static, compact_static)
+    stamps = [item for item in (*transcript_static, *compact_static) if item is not None]
+    settled = all(cache_entry_trustworthy(item[4]) for item in stamps)
+    return _Freshness(static, revision, hot, settled)
+
+
+# 函数用途: 估算一条行事实的常驻字节数。
+def _load_cache_fact_bytes(gateway_request_id, request_key, evidence) -> int:
+    return (_ROW_OVERHEAD_BYTES + len(gateway_request_id or "") + len(request_key)
+            + (len(repr(evidence)) if evidence is not None else 0))
+
+
+# LLM: 与 _without_current_request_suffix / history_row_selected / _recent_operation_evidence 读取同一组字段，
+#   按已折叠的行计算证据贡献（与原“先折叠后求证据”的顺序相同）。
+# 函数用途: 从一条中性选中行提取请求相关事实。
+def _load_cache_row_facts(row: MessageLogEntry) -> _RowFacts:
+    metadata = row.metadata
+    gateway_request_id = metadata.get("gateway_request_id") if isinstance(metadata, dict) else None
+    gateway_request_id = gateway_request_id if type(gateway_request_id) is str else None
+    request_key = (
+        str(metadata.get("conversation_request_id") or metadata.get("gateway_request_id") or "")
+        if isinstance(metadata, dict) else ""
+    )
+    evidence = _operation_evidence_contribution(row)
+    return _RowFacts(gateway_request_id, str(row.role or "").strip().lower() == "user", request_key, evidence,
+                     _load_cache_fact_bytes(gateway_request_id, request_key, evidence))
+
+
+# 函数用途: 估算摘要视图的常驻字节数（摘要正文、操作账本、累计视图元数据与供应商记录）。
+def _load_cache_view_bytes(view) -> int:
+    return (len(str(view.summary).encode("utf-8", "surrogatepass")) + len(repr(view.operation_evidence))
+            + len(repr(view.carried_metadata)) + len(repr(view.provider_compaction))
+            + len(repr(tuple(view.legacy_message_end_ids))))
+
+
+# 函数用途: 估算整个缓存条目的常驻字节数。
+def _load_cache_entry_bytes(view_bytes: int, facts, snapshot) -> int:
+    return _ENTRY_OVERHEAD_BYTES + view_bytes + sum(fact.size_bytes for fact in facts) + 96 * len(snapshot.addresses)
+
+
+# LLM: 同键新条目整体替换旧条目；按条数与估算字节双上限淘汰最久未用项，锁内无 I/O。
+# 函数用途: 保存一个已验证条目。
+def _load_cache_put(entry: _LoadEntry) -> None:
+    if entry.size_bytes > COMPACT_LOAD_CACHE_ENTRY_MAX_BYTES:
+        _load_cache_discard(entry.key)
+        return
+    with _LOAD_CACHE_LOCK:
+        previous = _LOAD_CACHE.pop(entry.key, None)
+        if previous is not None:
+            _LOAD_CACHE_TOTAL["bytes"] -= previous.size_bytes
+        _LOAD_CACHE[entry.key] = entry
+        _LOAD_CACHE_TOTAL["bytes"] += entry.size_bytes
+        while _LOAD_CACHE and (len(_LOAD_CACHE) > COMPACT_LOAD_CACHE_MAX_ENTRIES
+                               or _LOAD_CACHE_TOTAL["bytes"] > COMPACT_LOAD_CACHE_MAX_BYTES):
+            _, old = _LOAD_CACHE.popitem(last=False)
+            _LOAD_CACHE_TOTAL["bytes"] -= old.size_bytes
+
+
+# 函数用途: 读取一个条目并标记为最近使用。
+def _load_cache_get(key):
+    with _LOAD_CACHE_LOCK:
+        entry = _LOAD_CACHE.get(key)
+        if entry is not None:
+            _LOAD_CACHE.move_to_end(key)
+        return entry
+
+
+# 函数用途: 丢弃一个已失效条目。
+def _load_cache_discard(key) -> None:
+    with _LOAD_CACHE_LOCK:
+        previous = _LOAD_CACHE.pop(key, None)
+        if previous is not None:
+            _LOAD_CACHE_TOTAL["bytes"] -= previous.size_bytes
+
+
+# LLM: 生产不调用：条目按 LRU 与字节上限淘汰；owner 退役后其条目只会老化淘汰，同路径重建的 owner 因文件身份戳不同只会重新填充。
+# 函数用途: 清空增量加载缓存与证据节点记忆（仅测试与诊断使用）。
+def clear_compact_load_cache() -> None:
+    with _LOAD_CACHE_LOCK:
+        _LOAD_CACHE.clear()
+        _LOAD_CACHE_TOTAL["bytes"] = 0
+    clear_compact_evidence_node_memo()
+
+
+# 函数用途: 返回缓存与节点记忆的当前条数及估算字节（诊断与有界性测试使用）。
+def compact_load_cache_stats() -> dict[str, int]:
+    with _LOAD_CACHE_LOCK:
+        entries, entry_bytes = len(_LOAD_CACHE), _LOAD_CACHE_TOTAL["bytes"]
+    return {"entries": entries, "entry_bytes": entry_bytes, **compact_evidence_node_memo_stats()}
+
+
+# LLM: 原完整加载（视图解析 + 原 select_message_snapshot，即 select_compact_source），选择器换成与请求无关的中性规则；
+#   返回条目可能因不满足新鲜度条件而不入缓存，但派生仍用同一条目，保证首轮与后续轮同一算法。
+# 函数用途: 完整回填一个条目，返回（条目, 加载后线程, 是否可入缓存）。
+def _load_cache_fill(agent, store, thread, scope, located, freshness: _Freshness, timing: _CompactLoadTiming):
+    from .history_projection import history_row_selected
+
+    neutral = partial(history_row_selected, current_request_id=_NO_CURRENT_REQUEST)
+    with timing.phase("read"):
+        loaded_thread, view, selected = select_compact_source(
+            agent, store, thread, scope, selector_factory=lambda _positions: neutral,
+        )
+    folded_ids = view.folded_tool_result_messages()
+    snapshot = _fold_compact_tail(selected, folded_ids)
+    with timing.phase("parse"):
+        facts = []
+        with message_rows_iterator(snapshot) as rows:
+            for row in rows:
+                facts.append(_load_cache_row_facts(row))
+        facts = tuple(facts)
+        if len(facts) != len(snapshot.addresses):
+            raise DataCorruptionError("compact load snapshot rows mismatch their addresses",
+                                      record_family="conversation.messages", invariant="stable_source_during_replay",
+                                      record_key=f"thread:{thread.thread_id}")
+        view_bytes = _load_cache_view_bytes(view)
+    root, path = located
+    entry = _LoadEntry(
+        (str(root), thread.thread_id), freshness.static, freshness.revision, freshness.hot, None, scope, view,
+        folded_ids, snapshot, facts, view_bytes, _load_cache_entry_bytes(view_bytes, facts, snapshot),
+    )
+    hot = freshness.hot
+    if (loaded_thread is not thread or hot is None or not freshness.settled
+            or snapshot.through - hot[2] not in (0, snapshot.hot_base)):
+        return entry, loaded_thread, False
+    with timing.phase("read"):
+        after = _load_cache_freshness(agent, store, thread, scope, root, path)
+    if after != freshness:
+        return entry, loaded_thread, False
+    anchor = transcript_generation.observe(hot, transcript_generation.ctime_settled(hot))
+    if anchor is None:
+        return entry, loaded_thread, False
+    return replace(entry, anchor=anchor), loaded_thread, True
+
+
+# LLM: 只读 [旧尾界, 新尾界) 这段已登记纯追加字节；读取前后热文件代次必须仍是本次戳，否则放弃增量。
+# 函数用途: 读取热转写新追加的完整字节段。
+def _load_cache_read_appended(path: Path, start: int, hot: tuple) -> bytes | None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != hot[:2] or info.st_size < hot[2]:
+            return None
+        handle.seek(start)
+        raw = handle.read(hot[2] - start)
+    if len(raw) != hot[2] - start or transcript_generation.path_signature(path) != hot:
+        return None
+    return raw
+
+
+# LLM: 新行与原选择同一判定：空白行跳过；坏行、线程不符、display 之外的重复/缺失 ID 一律放弃增量交回完整加载（原实现
+#   在这些情况下报错或跳过并告警）；display 跳过；中性选择器、覆盖成员判定（逐 ID 精确查询）、折叠均与原路径一致。
+#   新行位置必在 legacy 覆盖终点之后，覆盖证明只约束旧前缀，与原选择对新行的处理相同。
+# 函数用途: 把追加字节解析成新的中性选中地址与行事实；无法证明等价时返回 None。
+def _load_cache_appended_rows(entry: _LoadEntry, raw: bytes, thread_id: str):
+    from .display_checkpoint import is_display_checkpoint
+    from .history_projection import history_row_selected
+    from .message_scan import _message_from_line
+
+    coverage = entry.view.source_message_ids
+    addresses, facts, seen = [], [], set()
+    start, position = entry.snapshot.through, 0
+    while position < len(raw):
+        end = raw.index(b"\n", position) + 1
+        line, offset = raw[position:end], start + position
+        position = end
+        try:
+            if not line.decode("utf-8").strip():
+                continue
+            row = _message_from_line(line, thread_id)
+        except Exception:  # noqa: BLE001 - 任何解码/模式异常都回到原完整加载给出原行为
+            return None
+        if is_display_checkpoint(row):
+            continue
+        if not row.message_id or row.message_id in seen:
+            return None
+        seen.add(row.message_id)
+        if not history_row_selected(row, current_request_id=_NO_CURRENT_REQUEST) or row.message_id in coverage:
+            continue
+        if row.message_id in entry.folded_ids:
+            row = _fold_compact_tool_results(row)
+        addresses.append(MessageRowAddress(offset, len(line), hashlib.sha256(line).digest()))
+        facts.append(_load_cache_row_facts(row))
+    return tuple(addresses), tuple(facts)
+
+
+# LLM: 静态戳逐项相同、热文件同 dev/ino 只变长、且经 transcript_generation 登记纯追加链接到当前代次时，才只解析新增
+#   尾部；新条目沿用原视图与旧行，地址/尾界按原坐标系（热坐标或冷热虚拟坐标）续接。
+# 函数用途: 尝试把条目增量推进到当前热转写代次，失败返回 None。
+def _load_cache_extend(entry: _LoadEntry, freshness: _Freshness, path: Path, thread_id: str,
+                       timing: _CompactLoadTiming):
+    hot, old = freshness.hot, entry.hot
+    if hot is None or hot[:2] != old[:2] or hot[2] <= old[2] or not freshness.settled:
+        return None
+    anchor = transcript_generation.follow(entry.anchor, hot)
+    if anchor is None:
+        return None
+    with timing.phase("read"):
+        try:
+            raw = _load_cache_read_appended(path, old[2], hot)
+        except OSError:
+            return None
+    if raw is None or not raw.endswith(b"\n"):
+        return None
+    with timing.phase("parse"):
+        appended = _load_cache_appended_rows(entry, raw, thread_id)
+    if appended is None:
+        return None
+    addresses, facts = appended
+    snapshot = replace(entry.snapshot, through=entry.snapshot.through + len(raw),
+                       addresses=entry.snapshot.addresses + addresses)
+    facts = entry.facts + facts
+    return replace(entry, revision=freshness.revision, hot=hot, anchor=anchor, snapshot=snapshot, facts=facts,
+                   size_bytes=_load_cache_entry_bytes(entry.view_bytes, facts, snapshot))
+
+
+# LLM: 按请求逐行剔除 gateway_request_id 相等的行（与原选择器相同），再按原规则截掉尾部当前请求未提交的 user 行；
+#   操作证据由所保留行的冻结贡献合并，等价于原单遍求值；可变账本深拷贝后交出，视图由 AppliedCompactContext 深拷贝。
+# 函数用途: 从条目派生本请求的 ConversationCompactSource。
+def _load_cache_derive(entry: _LoadEntry, agent, thread, exclude_request_id: str, current_request_id: str):
+    from ..agent_core.runtime.context_compactor import runtime_compact_policy
+    from .compact_summary_view import AppliedCompactContext
+
+    facts = entry.facts
+    keep = [index for index, fact in enumerate(facts)
+            if fact.gateway_request_id is None or fact.gateway_request_id != current_request_id]
+    expected = str(exclude_request_id or "").strip()
+    if expected:
+        while keep and facts[keep[-1]].is_user and facts[keep[-1]].request_key == expected:
+            keep.pop()
+    snapshot = entry.snapshot
+    if len(keep) != len(facts):
+        addresses = snapshot.addresses
+        snapshot = replace(snapshot, addresses=tuple(addresses[index] for index in keep))
+    evidence = _recent_operation_evidence_from_contributions([facts[index].evidence for index in keep])
+    return ConversationCompactSource(
+        thread, snapshot, runtime_compact_policy(agent, thread=thread), deepcopy(dict(evidence or {})),
+        compact_context=AppliedCompactContext(thread.thread_id, entry.scope, entry.view),
+    )
+
+
+# 函数用途: 把本次加载计时写回计划指定的字典（毫秒保留一位小数）。
+def _load_cache_record_timing(plan: GatewayCompactLoadPlan, timing: _CompactLoadTiming) -> None:
+    if plan.timing is None:
+        return
+    plan.timing.update(
+        compact_read_file=round(timing.read_ms, 1), compact_parse=round(timing.parse_ms, 1),
+        compact_index_query=round(timing.index_ms, 1), compact_cache_hit=timing.mode in ("hit", "delta"),
+        compact_cache_mode=timing.mode,
+    )
+
+
+# LLM: 入口只由 load_conversation_compact_source 在 Gateway 传入 plan 时调用（已在 sqlite_connection_reuse 内）；
+#   命中=静态戳与热代次全同；增量=静态戳同、热文件经登记纯追加前进；其余完整回填。缓存不可用（缺 owner 根/消息路径、
+#   戳读取失败）时直接走原完整加载，不入缓存。
+# 函数用途: 以有界增量缓存加载 Gateway 本轮 Compact 来源，并回填三段计时与命中标志。
+def _load_gateway_compact_source(agent, store, thread, *, scope, exclude_request_id: str,
+                                 plan: GatewayCompactLoadPlan) -> ConversationCompactSource:
+    timing = _CompactLoadTiming()
+    try:
+        with _compact_load_timing(timing):
+            return _load_gateway_compact_source_timed(agent, store, thread, scope, exclude_request_id, plan, timing)
+    finally:
+        _load_cache_record_timing(plan, timing)
+
+
+# 函数用途: 增量缓存加载主体（命中、增量或完整回填）。
+def _load_gateway_compact_source_timed(agent, store, thread, scope, exclude_request_id, plan, timing):
+    located = _load_cache_locate(agent, store, thread)
+    freshness = None
+    if located is not None:
+        try:
+            with timing.phase("read"):
+                freshness = _load_cache_freshness(agent, store, thread, scope, *located)
+        except (OSError, ValueError, TypeError, DataCorruptionError):
+            freshness = None
+    if freshness is None:
+        timing.mode = "bypass"
+        with timing.phase("read"):
+            return load_conversation_compact_source(
+                agent, store, thread, exclude_request_id=exclude_request_id, scope=scope,
+                selector_factory=plan.selector_factory,
+            )
+    key = (str(located[0]), thread.thread_id)
+    entry = _load_cache_get(key)
+    if entry is not None and (entry.scope != scope or entry.static != freshness.static):
+        entry = None
+    if entry is not None:
+        if entry.revision == freshness.revision and entry.hot == freshness.hot and freshness.settled:
+            timing.mode = "hit"
+        else:
+            entry = _load_cache_extend(entry, freshness, located[1], thread.thread_id, timing)
+            if entry is not None:
+                timing.mode = "delta"
+                _load_cache_put(entry)
+    loaded_thread = thread
+    if entry is None:
+        _load_cache_discard(key)
+        timing.mode = "fill"
+        entry, loaded_thread, storable = _load_cache_fill(agent, store, thread, scope, located, freshness, timing)
+        if storable:
+            _load_cache_put(entry)
+    with timing.phase("parse"):
+        return _load_cache_derive(entry, agent, loaded_thread, exclude_request_id, plan.current_request_id)
+
+
 __all__ = [
+    "COMPACT_LOAD_CACHE_ENTRY_MAX_BYTES",
+    "COMPACT_LOAD_CACHE_MAX_BYTES",
+    "COMPACT_LOAD_CACHE_MAX_ENTRIES",
     "ConversationCompactCircuitOpenError",
     "ConversationCompactError",
     "ConversationCompactResult",
     "ConversationContextUsage",
     "ConversationScope",
     "ConversationSummarizer",
+    "GatewayCompactLoadPlan",
+    "clear_compact_load_cache",
+    "compact_load_cache_stats",
     "conversation_scope",
     "inspect_conversation_context",
     "prepare_conversation_context",

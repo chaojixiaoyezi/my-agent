@@ -640,11 +640,12 @@ def _validated_carried_metadata(row):
 # 函数用途: 以固定深度根构建精确但延迟的摘要视图，密文只水合真正选中的记录。
 def _resolve_carried_view(agent, thread, scope):
     from .compact_checkpoint import (
+        CachedCompactEvidenceIndex,
         _compact_root,
         _readability_key,
         load_latest_committed_compact_checkpoint,
     )
-    from .store_io import CompactEvidenceIndex, segment_policy
+    from .store_io import segment_policy
 
     head = load_latest_committed_compact_checkpoint(agent, thread)
     if head is None:
@@ -654,8 +655,11 @@ def _resolve_carried_view(agent, thread, scope):
     _validated_carried_metadata(head)
     root = _compact_root(agent, thread.thread_id)
     period, max_bytes = segment_policy(agent)
-    index = CompactEvidenceIndex(root, ('evidence', thread.thread_id, 'indexes'), period=period, max_bytes=max_bytes)
-    timeline = CompactEvidenceIndex(root, ('evidence', thread.thread_id, 'timeline'), ordered=True, period=period, max_bytes=max_bytes)
+    # R3-2：只读加速索引与原 CompactEvidenceIndex 同引用/封印/校验，按层批量读节点并复用连接；异常形态交回原读取器。
+    index = CachedCompactEvidenceIndex(root, ('evidence', thread.thread_id, 'indexes'), period=period,
+                                       max_bytes=max_bytes)
+    timeline = CachedCompactEvidenceIndex(root, ('evidence', thread.thread_id, 'timeline'), ordered=True,
+                                          period=period, max_bytes=max_bytes)
     selected = _carried_selected_row(agent, head, scope, index, timeline)
     if selected is None:
         return CompactSummaryView()

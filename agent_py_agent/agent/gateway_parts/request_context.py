@@ -36,6 +36,7 @@ from ..conversation import history_projection
 from ..conversation.compact import (
     ConversationCompactOptions,
     ConversationScope,
+    GatewayCompactLoadPlan,
     conversation_scope,
     load_conversation_compact_source,
     prepare_conversation_context,
@@ -102,6 +103,8 @@ _COVERAGE_ONLY_WARNINGS = frozenset({"task_context_window"})
 
 # 会话上下文准备总耗时达到或超过该毫秒数时记录慢准备警告日志（1 秒）。
 _CONTEXT_PREP_SLOW_LOG_MS = 1000
+# Compact 加载的三个子段名（IC-R3-TIMELINE-STEPS 合同键，按 compact_load 之后的顺序写入 context_prep_steps_ms）。
+_COMPACT_LOAD_PART_NAMES = ("compact_read_file", "compact_parse", "compact_index_query")
 
 
 # LLM: 当前请求持有同一个 agent、队列记录与流 sink；字段只传递已解析输入，不创建存储或执行权。
@@ -231,6 +234,12 @@ class GatewayConversationContext:
     compact_source: ConversationCompactSource | None = field(default=None, repr=False)
     load_warnings: tuple[dict, ...] = ()
     prep_steps_ms: dict[str, float] = field(default_factory=dict, kw_only=True, repr=False)
+    # LLM: IC-R3-TIMELINE-STEPS（R3-3 经 getattr 读取，字段名不得改）：顶层步骤与 prep_steps_ms 同值，另含 compact_load 的
+    #   三个子段 compact_read_file / compact_parse / compact_index_query（毫秒，三者之和约等于 compact_load，不与顶层相加）。
+    # 字段用途: 本轮上下文准备的分步耗时（含 Compact 加载三段拆分），供请求时间线与慢准备日志使用。
+    context_prep_steps_ms: dict[str, float] = field(default_factory=dict, kw_only=True, repr=False)
+    # 字段用途: 本轮 Compact 加载是否复用了进程内增量缓存（完全命中或仅解析新增尾部）；回填或未走缓存为 False。
+    compact_cache_hit: bool = field(default=False, kw_only=True)
     # LLM: 60TUI-2.5：由 load_warnings 中会降低上下文完整性的项投影成结构化原因（来源、错误码、错误类型、覆盖），
     #   不含正文；仅覆盖说明类告警（task_context_window）不算降级。调用方与日志据此区分降级上下文与完整上下文。
     # 字段用途: 本轮上下文部分覆盖的结构化原因；空元组即完整覆盖。
@@ -962,6 +971,7 @@ def gateway_conversation_context(
             purpose=HistoryReadPurpose.PRE_EXECUTION if inputs.allow_history_defer else HistoryReadPurpose.STATUS,
         )
     scope = conversation_scope(agent, thread, spec)
+    compact_timing: dict[str, object] = {}
     with _measure_context_prep_step(steps, "compact_load"):
         thread, history_rows, _history_token_budget, recent_operation_evidence, compact_source, compact_context = (
             _load_gateway_compact_context(
@@ -969,6 +979,7 @@ def gateway_conversation_context(
                 store,
                 thread,
                 force=force_compact,
+                timing=compact_timing,
             )
         )
     if store.messages.history_revision(thread.thread_id) != revision:
@@ -1034,12 +1045,19 @@ def gateway_conversation_context(
             extra={"context_coverage": "partial", "context_partial_reasons": list(partial_reasons)},
         )
     total_ms = round(sum(steps.values()), 1)
+    context_prep_steps_ms = _context_prep_steps_with_compact_parts(steps, compact_timing)
+    compact_cache_hit = compact_timing.get("compact_cache_hit") is True
     if total_ms >= _CONTEXT_PREP_SLOW_LOG_MS:
         logger.warning(
-            "GATEWAY_CONTEXT_PREP_SLOW thread=%s total_ms=%d steps=%s",
+            "GATEWAY_CONTEXT_PREP_SLOW thread=%s total_ms=%d steps=%s compact_read_file=%d compact_parse=%d "
+            "compact_index_query=%d compact_cache_hit=%s compact_cache=%s",
             thread.thread_id,
             int(total_ms),
             ",".join(f"{k}:{int(v)}" for k, v in steps.items()),
+            *(int(context_prep_steps_ms[name]) for name in _COMPACT_LOAD_PART_NAMES),
+            "true" if compact_cache_hit else "false",
+            str(compact_timing.get("compact_cache_mode") or "none"),
+            extra={"context_prep_steps_ms": dict(context_prep_steps_ms), "compact_cache_hit": compact_cache_hit},
         )
     return GatewayConversationContext(
         thread_id=thread.thread_id,
@@ -1075,8 +1093,23 @@ def gateway_conversation_context(
         compact_context=compact_context,
         compact_source=compact_source,
         prep_steps_ms=steps,
+        context_prep_steps_ms=context_prep_steps_ms,
+        compact_cache_hit=compact_cache_hit,
         partial_reasons=partial_reasons,
     )
+
+
+# LLM: IC-R3-TIMELINE-STEPS：顶层步骤值原样复制，三个 Compact 子段紧随 compact_load；加载器未回填（替身或早退）时记 0.0。
+# 函数用途: 生成含 Compact 三段拆分的上下文准备分步耗时（新字典，不改顶层 steps）。
+def _context_prep_steps_with_compact_parts(steps: dict[str, float], compact_timing: dict[str, object]) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for name, value in steps.items():
+        result[name] = value
+        if name == "compact_load":
+            for part in _COMPACT_LOAD_PART_NAMES:
+                raw = compact_timing.get(part)
+                result[part] = round(float(raw), 1) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+    return result
 
 
 # LLM: 预检只绑定准确线程，不新增模型配置读取；车道内已进入该线程的选模作用域后再冻结标签，避免owner默认覆盖显式档案。
@@ -1247,21 +1280,18 @@ def _load_gateway_compact_context(
     *,
     force: bool = False,
     loaded: ConversationCompactSource | None = None,
+    timing: dict[str, object] | None = None,
 ) -> tuple[object, object, int, dict[str, object], ConversationCompactSource | None, AppliedCompactContext]:
     """Prepare compact state and preserve the original thread on a reported failure."""
     try:
         scope = THREAD_COMPACT_SCOPE
-        # LLM: 与_gateway_history_source共用唯一选择规则；显式force压缩保留同请求已完成检查点并由_without_current_request_suffix切尾部未提交user。
-        # 函数用途: 让Compact来源与模型主种子逐ID一致，排除后台审计、非聊天及未完成本请求历史位置。
-        def selector_factory(_positions):
-            return partial(
-                history_projection.history_row_selected,
-                current_request_id="" if force else inputs.request_id,
-            )
-
+        # LLM: 与_gateway_history_source共用唯一选择规则（history_row_selected）；显式force压缩保留同请求已完成检查点并由
+        #   _without_current_request_suffix切尾部未提交user。R3-2：选择器与增量缓存派生由同一计划的请求号构造，不会漂移；
+        #   替身加载器忽略 gateway_plan 时行为与原来相同。
+        plan = GatewayCompactLoadPlan(current_request_id="" if force else inputs.request_id, timing=timing)
         source = loaded if loaded is not None else load_conversation_compact_source(
             inputs.agent, store, thread, exclude_request_id=inputs.request_id,
-            scope=scope, selector_factory=selector_factory,
+            scope=scope, selector_factory=plan.selector_factory, gateway_plan=plan,
         )
         # 真实来源以 source.thread 为准；缺少该字段的旧只读适配器保留输入，不遮住 prepare 的类型化失败。
         source_thread = source.thread if hasattr(source, "thread") else thread

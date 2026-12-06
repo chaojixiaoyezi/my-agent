@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2026,
+  "count": 2036,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4972,6 +4972,30 @@
       "description": "强制收口移交。"
     },
     {
+      "name": "COMPACT_LOAD_CACHE_ENTRY_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单个会话条目可入缓存的估算字节上限（8 MiB）；超过只返回本次结果、不入缓存。"
+    },
+    {
+      "name": "COMPACT_LOAD_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 50331648,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "增量加载缓存全部条目估算字节上限（48 MiB），超出按最久未用淘汰。"
+    },
+    {
+      "name": "COMPACT_LOAD_CACHE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 256,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "增量加载缓存最多保留的会话条目数（按 owner 根与线程计）。"
+    },
+    {
       "name": "_COMPACT_VERBATIM_TOOL_RESULT_COUNT",
       "file": "agent_py_agent/agent/conversation/compact.py",
       "value": 4,
@@ -4986,6 +5010,38 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "空响应回退文本最多 12000 字符：控制重放体积。"
+    },
+    {
+      "name": "_ENTRY_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每个缓存条目在视图与行之外计入的固定开销字节。"
+    },
+    {
+      "name": "_ROW_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 320,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每个缓存行（地址 + 行事实）在变长字段之外计入的固定开销字节。"
+    },
+    {
+      "name": "COMPACT_EVIDENCE_NODE_MEMO_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_checkpoint.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "证据索引节点原字节记忆的总字节上限（32 MiB），超出按最久未用淘汰。"
+    },
+    {
+      "name": "COMPACT_EVIDENCE_NODE_MEMO_MAX_NODES",
+      "file": "agent_py_agent/agent/conversation/compact_checkpoint.py",
+      "value": 65536,
+      "unit": "个节点",
+      "category": "上限预算",
+      "description": "证据索引节点原字节记忆最多保留的节点数。"
     },
     {
       "name": "MAX_ACTIVE_COMPACT_CHECKPOINTS",
@@ -5018,6 +5074,30 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单份检查点冷证据或供应商记录允许保存的最大字节数。"
+    },
+    {
+      "name": "_NODE_MEMO_OVERHEAD_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_checkpoint.py",
+      "value": 256,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每个记忆节点在原字节之外计入的固定开销字节（键元组与字典槽位的保守估计）。"
+    },
+    {
+      "name": "_PACKED_LOOKUP_BATCH_COUNT",
+      "file": "agent_py_agent/agent/conversation/compact_checkpoint.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "按层批量点查段索引头与段卷记录时每条 IN 查询的参数个数（不足以首个参数补齐，语句文本固定可复用预编译）。"
+    },
+    {
+      "name": "_SESSION_PAGE_CACHE_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_checkpoint.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "其它",
+      "description": "批量查询会话内每条只读连接的 SQLite 页缓存上限（8 MiB）：同层与跨层查询复用已读 B 树页，查询结束即随连接释放。"
     },
     {
       "name": "_CHECKPOINT_CHUNK_BYTES",
