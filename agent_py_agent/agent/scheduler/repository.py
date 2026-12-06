@@ -691,6 +691,21 @@ class _SchedulerJobOperations:
                 return
             self._write_store_unlocked(store, admission)
 
+    # LLM: 仅管理员显式结清入口（runtime-stale-attempts --settle）调用；CAS 复核同一取消事实身份且仍为未确认的 waiting，
+    #   结构化回执随原 run 进入终态历史。不改 claim、任务终态或其它 run；身份变化返回 False 留待重新预览。
+    # 函数用途: 以管理员结清回执确认一次长期未确认的定时运行取消清理。
+    def record_admin_cancel_settlement(self, run_id, *, expected, receipt) -> bool:
+        with self._mutation_scope() as (store, admission):
+            run, _error = self._parse_run(store["runs"].get(run_id))
+            if (run is None or run.get("status") != "waiting" or not run.get("cancel_requested_at")
+                    or run.get("cancel_cleanup_confirmed") is True
+                    or any(run.get(key) != expected.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
+                return False
+            store["runs"][run_id] = {**run, "cancel_cleanup_confirmed": True,
+                                     "cancel_cleanup_settlement": deepcopy(dict(receipt))}
+            self._write_store_unlocked(store, admission)
+        return True
+
     # LLM: 取消范围由原job tombstone与准确ID决定；逐id点查终态，不解析整个历史，归属仍逐次校验。
     # 函数用途: 为冷启动及重复删除取回尚待取消的准确执行，包含已归档的排队运行。
     def pending_cancellation_runs(self):

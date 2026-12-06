@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
+import subprocess
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -17,7 +19,7 @@ from threading import Lock
 
 from ..concurrency.interrupt import is_interruptible_registered
 from ..conversation.goal_delegation import transition_delegated_goal
-from ..runtime_db.operations import RuntimeConflictError
+from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES, RuntimeConflictError
 from ..runtime_db.run_cancellation import (
     RuntimeCancellationConflict,
     RuntimeCancellationTarget,
@@ -27,6 +29,7 @@ from ..runtime_errors import runtime_error_report
 from ..tooling import process_resource_stop as process_resources
 from ..tooling.process_resource_stop import FrozenProcessStop
 from ..tooling.process_scope import ProcessExecutionScope
+from . import cancellation_hosts
 from .cancellation_hosts import (
     FrozenRunnerStop,
     cleanup_runner_stop,
@@ -36,8 +39,14 @@ from .cancellation_hosts import (
 )
 from .lesson_ledger import LessonIdentity, append_run_status
 from .model_capabilities import capability_request_requires_parent_resolution
-from .models import SUBAGENT_RECOVERY_CLOSED_STATUSES, FailureType, SubAgentTask, TaskStatus
-from .runner_session_liveness import runner_session_of
+from .models import (
+    SUBAGENT_RECOVERY_CLOSED_STATUSES,
+    SUBAGENT_TERMINAL_STATUSES,
+    FailureType,
+    SubAgentTask,
+    TaskStatus,
+)
+from .runner_session_liveness import has_fresh_runner_session, runner_session_of
 from .task_control import TASK_CONTROL_ATTR
 
 # 停止后的投影：默认仍是原 CANCELLED；显式任务控制只可选择 PAUSED/ABANDONED，且必须带已落盘的精确控制代次。
@@ -68,7 +77,18 @@ class CancelSubagentTaskRequest:
             raise ValueError("显式停止投影只接受带精确控制代次的 PAUSED/ABANDONED")
 
 
+# LLM: 缺权威且停止前已终态的旧记录（身份不全或与其它记录共用宿主）不交付可发信号的PID；创建锁内只冻结记录过的
+#   宿主PID与出生令牌、各runner会话是否已自行收尾（工具退出证明），以及会话宿主是否齐全。清理阶段不重读任务。
+# 类用途: 缺权威旧记录的退出核对依据，仅供只读三态核对，不授权信号。
+@dataclass(frozen=True)
+class LegacyRunnerExitBasis:
+    hosts: tuple[tuple[int, str], ...]
+    sessions_closed: bool
+    complete: bool
+
+
 # LLM: 只携带准备阶段选中的原资源和回执；不持 agent、查询回调或可扩大范围的 selector。
+#   legacy_exit 只在缺权威、停止前已终态且宿主身份不可用/共享时冻结，供清理期只读核对。
 # 类用途: 把一个子代理已经关闭的权限及资源交给锁外清理。
 @dataclass(frozen=True)
 class FrozenSubagentStop:
@@ -76,6 +96,7 @@ class FrozenSubagentStop:
     runner: FrozenRunnerStop
     resources: FrozenProcessStop | None = None
     confirm_cleanup: Callable[[], None] | None = None
+    legacy_exit: LegacyRunnerExitBasis | None = None
 
 
 # LLM: fixed stops 与 failures 来自同一创建事务；失败不能丢掉其它已经关闭和冻结的成员。
@@ -264,7 +285,127 @@ def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, fai
         partial(_confirm_orphan_cleanup, manager, request, authority)
         if authority_absent and (resources is not None or not request.kill_process) else None
     )
-    return FrozenSubagentStop(report, runner, resources, confirm_cleanup)
+    legacy_exit = None
+    if (authority_absent and request.task.status in SUBAGENT_TERMINAL_STATUSES
+            and runner.report.get("status") in {"identity_unavailable", "shared_host_cooperative"}):
+        legacy_exit = legacy_runner_exit_basis(request.task)
+    return FrozenSubagentStop(report, runner, resources, confirm_cleanup, legacy_exit)
+
+
+# LLM: 只读冻结快照；记录过的宿主取后台启动、取消/缺权威停止回执与进程外会话的 PID+出生令牌。进程内会话的宿主是
+#   Gateway 本身，只看它是否自行收尾。字段形状不合法返回 None（不提供任何退出依据）；进程外会话缺 PID 记为不齐全。
+# 函数用途: 从停止前已终态的子代理记录中冻结旧宿主退出核对依据。
+def legacy_runner_exit_basis(task: SubAgentTask) -> LegacyRunnerExitBasis | None:
+    attrs = getattr(task, "attributes", None)
+    if not isinstance(attrs, dict):
+        return None
+    hosts: set[tuple[int, str]] = set()
+    complete = True
+
+    def add(pid: object, token: object) -> bool:
+        if pid in (None, "", 0):
+            return True
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+            return False
+        hosts.add((pid, token if isinstance(token, str) else ""))
+        return True
+
+    start = attrs.get("background_start") or {}
+    history = attrs.get("runner_session_history", [])
+    current = attrs.get("runner_session")
+    if not isinstance(start, dict) or not isinstance(history, list):
+        return None
+    if not add(start.get("pid"), start.get("pid_birth_token")):
+        return None
+    for key in ("cancel_subagents", "orphan_stop_pending"):
+        holder = attrs.get(key) or {}
+        receipt = holder.get("stop_receipt") or {} if isinstance(holder, dict) else None
+        if not isinstance(receipt, dict) or not add(receipt.get("pid"), receipt.get("birth_token")):
+            return None
+    sessions = [*history, *([current] if current is not None else [])]
+    closed = bool(sessions)
+    for session in sessions:
+        if not isinstance(session, dict) or session.get("run_id", task.id) != task.id:
+            return None
+        ended = session.get("ended_at")
+        if not (session.get("status") in {"completed", "failed"}
+                and type(ended) in (int, float) and math.isfinite(ended) and ended > 0):
+            closed = False
+        if session.get("in_process") is not True:
+            if not session.get("worker_pid"):
+                complete = False
+            elif not add(session.get("worker_pid"), session.get("worker_birth_token")):
+                return None
+    return LegacyRunnerExitBasis(tuple(sorted(hosts)), closed, complete)
+
+
+# LLM: 三态：确证退出（PID 不存在、僵尸或出生令牌证明换代）/确认存活（同出生令牌仍在）/未知（无令牌而 PID 仍在、
+#   观察失败）。只读，不发信号；未知绝不改写成退出。
+# 函数用途: 核对一个记录过的旧宿主在本机的存活状态。
+def recorded_host_state(pid: int, birth_token: str) -> str:
+    try:
+        if cancellation_hosts._process_instance_terminated(pid, birth_token):
+            return "exited"
+        if birth_token:
+            current = cancellation_hosts.capture_process_birth_token(pid)
+            if current and cancellation_hosts._birth_token_matches(pid, birth_token, current):
+                return "alive"
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return "unknown"
+
+
+# LLM: 仅当会话全部自行收尾、进程外会话宿主齐全、且每个记录过的宿主都确证退出时才给出退出回执；
+#   其余（含任一未知）返回 None，保持原未确认失败，交管理员显式结清。
+# 函数用途: 为缺权威旧记录生成与原“已退出”同口径的只读退出证明。
+def _legacy_exit_report(basis: LegacyRunnerExitBasis | None) -> dict[str, object] | None:
+    if basis is None or not basis.complete or not basis.sessions_closed:
+        return None
+    if any(recorded_host_state(pid, token) != "exited" for pid, token in basis.hosts):
+        return None
+    return {"status": "exited", "host_exited": True, "tools_exit_confirmed": True,
+            "exit_proof": "legacy_recorded_hosts_exited",
+            "recorded_pids": sorted({pid for pid, _token in basis.hosts})}
+
+
+# LLM: 只读，仅供管理员显式结清（runtime-stale-attempts --settle）判断父定时运行的一个子代理能否随父结清：须已终态、
+#   无活动执行轮、无新鲜心跳、权威执行账缺失或已终态；记录过的宿主逐个三态核对，只有“确认存活”拒绝。
+#   身份不明（无出生令牌而 PID 仍在、进程外会话缺 PID、会话未自行收尾）如实记为 unknown，不改写成已退出。
+# 函数用途: 返回一个子代理的管理员结清事实与原因码，不写任何记录、不发信号。
+def admin_stop_settlement_facts(manager: object, task: SubAgentTask) -> dict[str, object]:
+    facts: dict[str, object] = {"run_id": str(task.id), "status": str(task.status), "eligible": False}
+    if task.status not in SUBAGENT_TERMINAL_STATUSES:
+        return {**facts, "reason_code": "CHILD_NOT_TERMINAL"}
+    if task.runner_active_attempt_id:
+        return {**facts, "reason_code": "CHILD_ATTEMPT_ACTIVE"}
+    if has_fresh_runner_session(task):
+        return {**facts, "reason_code": "CHILD_RUNNER_HEARTBEAT_FRESH"}
+    repo = getattr(manager, "runtime_db", None)
+    authority = "not_managed"
+    if repo is not None:
+        try:
+            row = repo.agent_run_for_run_id(task.id)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            return {**facts, "reason_code": "CHILD_AUTHORITY_UNREADABLE"}
+        if row is not None and row["status"] not in AGENT_RUN_TERMINAL_STATUSES:
+            return {**facts, "reason_code": "CHILD_AUTHORITY_ACTIVE"}
+        authority = "absent" if row is None else "terminal"
+    basis = legacy_runner_exit_basis(task)
+    states = [(pid, recorded_host_state(pid, token)) for pid, token in (basis.hosts if basis is not None else ())]
+    alive = sorted({pid for pid, state in states if state == "alive"})
+    if alive:
+        return {**facts, "reason_code": "CHILD_RUNNER_STILL_ALIVE", "alive_pids": alive}
+    attrs = task.attributes if isinstance(task.attributes, dict) else {}
+    published = attrs.get("runner_session") is not None or bool(attrs.get("runner_session_history"))
+    if basis is not None and basis.complete and basis.sessions_closed and all(state == "exited" for _pid, state in states):
+        runner_exit = "exited"
+    elif basis is not None and basis.complete and not basis.hosts and not published:
+        runner_exit = "not_started"
+    else:
+        runner_exit = "unknown"
+    unknown = sorted({pid for pid, state in states if state == "unknown"})
+    return {**facts, "eligible": True, "reason_code": "CHILD_TERMINAL_NO_LIVE_RUNNER", "authority": authority,
+            "runner_exit": runner_exit, **({"unknown_pids": unknown} if unknown else {})}
 
 
 def _note_stop_failure(failed, deferred, exc, step):
@@ -425,20 +566,30 @@ def cleanup_subagent_stops(batch: FrozenSubagentStops, *, redo_window_seconds: f
 # 仅保留最近 1024 条停止失败签名，避免去重表随历史运行无限增长。
 _STOP_FAILURE_LOG_COUNT = 1024
 _stop_failure_signatures = OrderedDict()
+# 退避已到上限后已发过管理员结清提示的 (run_id → 失败签名)；同签名后续重试只记 DEBUG。
+_stop_failure_escalations = OrderedDict()
 _stop_failure_log_lock = Lock()
 _stop_retry_logging = ContextVar("subagent_stop_retry_logging", default=None)
+# 只靠本机观察无法自行确认的宿主/工具退出类失败：退避到上限后不再每拍告警，改为提示管理员显式结清。
+_ADMIN_SETTLE_REASON_CODES = frozenset({
+    "RUNNER_EXIT_UNCONFIRMED", "RUNNER_WORKER_EXIT_UNCONFIRMED", "RUNNER_TOOL_EXIT_UNCONFIRMED",
+})
+_ADMIN_SETTLE_NEXT_ACTION = "my-agent runtime-stale-attempts --settle"
 
 
 @contextmanager
-def subagent_stop_retry_logging(*, attempts: int, next_retry_s: float):
-    """为一次实际的调度重试传递尝试次数与下一次退避间隔。"""
-    token = _stop_retry_logging.set((attempts, next_retry_s, set()))
+def subagent_stop_retry_logging(*, attempts: int, next_retry_s: float, backoff_saturated: bool = False):
+    """为一次实际的调度重试传递尝试次数、下一次退避间隔，以及退避是否已到上限。"""
+    token = _stop_retry_logging.set((attempts, next_retry_s, set(), backoff_saturated))
     try:
         yield
     finally:
         _stop_retry_logging.reset(token)
 
 
+# LLM: 同签名去重只在无重试上下文时生效；调度重试照常告警，但退避到上限后、失败全属“无法自行确认退出”类时，
+#   首次告警附管理员结清提示，此后同 run 同签名只记 DEBUG，避免每 15 分钟无限刷屏。签名变化或回到未饱和即恢复告警。
+# 函数用途: 记录停止未确认的失败签名并按重试上下文决定告警级别。
 def _log_unconfirmed_stops(failed):
     failures = {}
     for failure in failed:
@@ -446,23 +597,35 @@ def _log_unconfirmed_stops(failed):
         run_id = str(failure.get("run_id") or "-")
         failures.setdefault(run_id, set()).add(reason)
     retry = _stop_retry_logging.get()
-    attempts, next_retry_s, emitted = retry if retry is not None else (1, 0.0, set())
+    attempts, next_retry_s, emitted, saturated = retry if retry is not None else (1, 0.0, set(), False)
     for run_id, reasons in failures.items():
         signature = tuple(sorted(reasons))
         key = (run_id, signature)
+        escalated = saturated and run_id != "-" and set(signature) <= _ADMIN_SETTLE_REASON_CODES
         with _stop_failure_log_lock:
             previous = _stop_failure_signatures.get(run_id)
             _stop_failure_signatures[run_id] = signature
             _stop_failure_signatures.move_to_end(run_id)
             if len(_stop_failure_signatures) > _STOP_FAILURE_LOG_COUNT:
                 _stop_failure_signatures.popitem(last=False)
+            repeated = escalated and _stop_failure_escalations.get(run_id) == signature
+            if escalated:
+                _stop_failure_escalations[run_id] = signature
+                _stop_failure_escalations.move_to_end(run_id)
+                if len(_stop_failure_escalations) > _STOP_FAILURE_LOG_COUNT:
+                    _stop_failure_escalations.popitem(last=False)
+            elif retry is not None:
+                _stop_failure_escalations.pop(run_id, None)
         if key in emitted or (previous == signature and retry is None):
             continue
         emitted.add(key)
-        logging.getLogger(__name__).warning(
-            "SUBAGENT_STOP_UNCONFIRMED run_id=%s reason_code=%s attempts=%d next_retry_s=%.3f",
-            run_id, ",".join(signature), attempts, next_retry_s,
-        )
+        message = "SUBAGENT_STOP_UNCONFIRMED run_id=%s reason_code=%s attempts=%d next_retry_s=%.3f"
+        values = [run_id, ",".join(signature), attempts, next_retry_s]
+        if escalated:
+            message += " escalation=admin_settle_required next_action=%s"
+            values.append(_ADMIN_SETTLE_NEXT_ACTION)
+        log = logging.getLogger(__name__)
+        (log.debug if repeated else log.warning)(message, *values)
 
 
 # LLM: 逐项异常只记入失败，不中断其它停止项；共享宿主不发信号，独占 runner 升级后仍活或身份不明必须失败。
@@ -485,7 +648,12 @@ def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
             pid_report = (cleanup_runner_stop(stop.runner, strict_exit=True) if authority_absent
                           else cleanup_runner_stop(stop.runner))
             runner_status = stop.runner.report.get("status")
-            if runner_status == "cooperative_requested":
+            legacy_exit = (_legacy_exit_report(stop.legacy_exit)
+                           if authority_absent and report["thread_interrupt"] != "attempt_signaled" else None)
+            if legacy_exit is not None:
+                # 停止前已终态的旧记录：记录过的宿主全部确证退出且会话均已自行收尾，按原退出口径确认，零信号。
+                pid_report = {**pid_report, **legacy_exit}
+            elif runner_status == "cooperative_requested":
                 if (not authority_absent and pid_report.get("host_exited") is False
                         and pid_report.get("identity_confirmed") is True):
                     pid_report.update(escalate_exclusive_runner_stop(stop.runner))

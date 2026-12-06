@@ -141,6 +141,7 @@ def cmd_runtime_stale_attempts(args) -> int:
     from ..agent.conversation.runtime_reconciliation import (
         reconcile_owner_runtime,
         settle_runtime_stale_attempts,
+        stale_scheduler_cancellations,
     )
 
     agent = make_agent(args)
@@ -149,11 +150,13 @@ def cmd_runtime_stale_attempts(args) -> int:
         print(json.dumps({"ok": False, "error": "当前 home 没有权威运行库，无法列出悬挂运行轮。"}, ensure_ascii=False))
         return 1
     apply = bool(getattr(args, "settle", False))
-    result = settle_runtime_stale_attempts(agent, days=max(0.0, float(getattr(args, "older_than_days", 1.0) or 0.0))) if apply else {
+    days = max(0.0, float(getattr(args, "older_than_days", 1.0) or 0.0))
+    result = settle_runtime_stale_attempts(agent, days=days) if apply else {
         "settled_agent_run_ids": [],
         "released_resource_lock_ids": [],
         "settled_capability_run_ids": [],
         "unproven_capability_requests": [],
+        "scheduler_cancellations": stale_scheduler_cancellations(agent, older_than_seconds=days * 86400.0, apply=False),
         "remaining": repo.unidentified_stale_attempts(),
     }
     refresh = result.get("gateway_state_refresh", {})
@@ -179,6 +182,15 @@ def cmd_runtime_stale_attempts(args) -> int:
             f"- capability {item['run_id'] or '-'} root={item['root_id'] or '-'} "
             f"parent={item['parent_id'] or '-'} reason={item['reason_code']}"
         )
+    cancellations = result.get("scheduler_cancellations") or []
+    if cancellations:
+        # 定时运行取消清理长期未确认：--settle 只结清超龄、子代理已终态且无确认存活宿主的运行。
+        print(f"scheduler_cancellations={len(cancellations)} "
+              f"settled_cancellations={sum(1 for item in cancellations if item.get('settled'))}")
+        for item in cancellations:
+            print(f"- scheduler-cancel {item['run_id'] or '-'} status={item.get('status') or '-'} "
+                  f"age_days={float(item.get('age_seconds') or 0.0) / 86400.0:.1f} reason={item['reason_code']}"
+                  + (" settled" if item.get("settled") else ""))
     if remaining and not settled:
         print("剩余记录可能仍活跃、身份不可核验或指针损坏；可安全结清的运行会取消并解除 unknown 阻塞。")
     reconciliation = result["runtime_reconciliation"]

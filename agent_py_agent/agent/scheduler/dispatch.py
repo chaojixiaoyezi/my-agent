@@ -304,7 +304,10 @@ def _retry_cancellations(service, *, page=None, retries=None):
             continue
         attempts = 1 if previous is None else previous.attempts + 1
         delay = initial if previous is None else min(maximum, previous.delay * 2)
-        with capture_cancel_confirmation() as receipts, subagent_stop_retry_logging(attempts=attempts, next_retry_s=delay):
+        # 退避已到上限且非首试：缺权威旧宿主无法自行确认时只首次告警并提示管理员结清。
+        saturated = attempts > 1 and delay >= maximum
+        with capture_cancel_confirmation() as receipts, subagent_stop_retry_logging(
+                attempts=attempts, next_retry_s=delay, backoff_saturated=saturated):
             if page.expired():
                 page.resume_phase = True
                 return
@@ -318,6 +321,85 @@ def _retry_cancellations(service, *, page=None, retries=None):
             page.after.draft = receipts[0]
             page.resume_phase = True
             return
+
+
+# LLM: 仅管理员显式运维入口（runtime-stale-attempts）调用，调度自动重试不走这里。只处理超龄、取消意图已落盘而清理仍未确认的
+#   waiting 运行与已归档墓碑：持久任务须已终态或缺失、执行 claim 无存活/未知、主执行账已终态、每个子代理已终态且无确认存活宿主。
+#   身份不明的旧宿主如实写进结清回执，不改写成已退出；结清后沿原等待对账收口，不发信号、不重放工具。
+# 函数用途: 列出（apply=True 时结清）取消清理长期未确认的定时运行，返回逐条事实与原因码。
+def settle_stale_cancellations(agent, repository, *, older_than_seconds, apply, now=None):
+    current = time.time() if now is None else float(now)
+    service = getattr(agent, 'scheduler_service', None)
+    return [_stale_cancellation_item(agent, repository, service, run, current=current,
+                                     older_than_seconds=older_than_seconds, apply=apply)
+            for run in repository.pending_cancellation_runs() if run.get('cancel_cleanup_confirmed') is not True]
+
+
+def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply):
+    import math
+    import sqlite3
+    from collections import Counter
+
+    from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from ..subagents.cancellation import admin_stop_settlement_facts
+    from .active_run_closeout import _task_execution_claim_live_or_unknown
+    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerCancelCleanupProof
+    from .service import scheduler_terminal_status_for_task
+
+    run_id = str(run['run_id'])
+    stamps = [value for key in ('cancel_requested_at', 'updated_at', 'waiting_since', 'ended_at')
+              if type(value := run.get(key)) in (int, float) and math.isfinite(value)]
+    age = max(0.0, current - max(stamps, default=0.0))
+    item = {'kind': 'scheduler_cancellation', 'run_id': run_id, 'job_id': str(run.get('job_id') or ''),
+            'status': str(run.get('status') or ''), 'age_seconds': round(age, 3), 'eligible': False, 'settled': False}
+    if age < older_than_seconds:
+        return {**item, 'reason_code': 'OLDER_THAN_FILTER'}
+    active = repository.get_active_run(run_id)
+    if active is not None and (active.get('status') != 'waiting'
+                               or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
+        return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}
+    link, error = agent.conversation_store.tasks.load_report(run_id)
+    if error:
+        return {**item, 'reason_code': 'SCHEDULED_TASK_UNREADABLE'}
+    if link is not None and (link.thread_id != run.get('thread_id') or scheduler_terminal_status_for_task(
+            str(getattr(link, 'status', '') or '').strip().lower()) is None):
+        return {**item, 'reason_code': 'SCHEDULED_TASK_ACTIVE'}
+    if service is None or _task_execution_claim_live_or_unknown(service, run, task_missing=link is None):
+        return {**item, 'reason_code': 'SCHEDULER_CLAIM_LIVE_OR_UNKNOWN'}
+    runtime = getattr(agent.subagents, 'runtime_db', None)
+    try:
+        main = runtime.main_agent_run_for_task(run_id) if runtime is not None else None
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return {**item, 'reason_code': 'MAIN_AUTHORITY_UNREADABLE'}
+    if main is not None and main['status'] not in AGENT_RUN_TERMINAL_STATUSES:
+        return {**item, 'reason_code': 'MAIN_AUTHORITY_ACTIVE'}
+    try:
+        children = agent.subagent_runs_for_request(run_id)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        return {**item, 'reason_code': 'CHILD_INDEX_UNAVAILABLE', 'error_type': type(exc).__name__}
+    facts = [admin_stop_settlement_facts(agent.subagents, child) for child in children]
+    blocked = next((row for row in facts if not row['eligible']), None)
+    if blocked is not None:
+        return {**item, 'children': len(facts), 'reason_code': blocked['reason_code'], 'child_run_id': blocked['run_id']}
+    unknown = sorted(row['run_id'] for row in facts if row['runner_exit'] == 'unknown')
+    receipt = {'schema': 'scheduler-cancel-admin-settlement.v1', 'source': 'runtime-stale-attempts',
+               'admin_authorized': True, 'settled_at': current, 'older_than_seconds': older_than_seconds,
+               'cancel_requested_at': run.get('cancel_requested_at'), 'children': len(facts),
+               'runner_exit_counts': dict(Counter(row['runner_exit'] for row in facts)),
+               'unknown_runner_run_ids': unknown[:STORAGE_LANE_SLICE_ENTRIES]}
+    item.update(eligible=True, reason_code='CANCEL_CLEANUP_SETTLEABLE', settlement=receipt)
+    if not apply:
+        return item
+    if active is not None:
+        if not repository.record_admin_cancel_settlement(run_id, expected=run, receipt=receipt):
+            return {**item, 'reason_code': 'SOURCE_CHANGED'}
+        service.reconcile_waiting_run(run_id)
+        remaining = repository.get_active_run(run_id)
+        # 墓碑在终态写入时随已确认取消一并撤下；缺任务记录的已删计划需等待对账再次确认后收口。
+        return {**item, 'settled': True, 'status': str((remaining or {}).get('status') or 'terminal')}
+    repository.record_cancel_cleanup(run_id, confirmed=True, proof=SchedulerCancelCleanupProof(run, active=False))
+    settled = all(row['run_id'] != run_id for row in repository.pending_cancellation_runs())
+    return {**item, 'settled': settled, **({} if settled else {'reason_code': 'SOURCE_CHANGED'})}
 
 
 # LLM: 原服务唯一入口委托到此；经queued_runs(exclude_active_lanes=True)按同job/rule车道筛选候选，job级准入在prepare/wake前原子提交。

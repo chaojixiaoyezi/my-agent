@@ -74,8 +74,9 @@ def canonical_gateway_terminal_reason(paths, root_id):
 
 
 # LLM: 仅向conversation桥接层传入本owner的Gateway终态核验回调，不直接耦合subagents子模块。
+#   older_than_seconds 只门控“定时父级已不在调度权威”这一较弱证明；精确终态证明不受年龄限制。
 # 函数用途: 结清错失父级关闭窗口的孤立能力申请，并显式报告仍未证清的记录。
-def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[str, str]]]:
+def _settle_orphaned_capability_requests(agent, older_than_seconds=None) -> tuple[list[str], list[dict[str, str]]]:
     from .agent_activity import settle_orphaned_capability_requests
 
     subagents = getattr(agent, "subagents", None)
@@ -87,11 +88,30 @@ def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[st
     default_budget = default_config_int("retention_scan_slice_entries")
     configured = getattr(getattr(agent, "config", None), "retention_scan_slice_entries", default_budget)
     page_budget = configured if type(configured) is int and configured > 0 else default_budget
+    absent = {} if older_than_seconds is None else {
+        "absent_parent_reason": lambda root_id: scheduler_parent_absent_reason(agent, root_id),
+        "older_than_seconds": older_than_seconds,
+    }
     return settle_orphaned_capability_requests(
         agent,
         canonical_terminal_reason=lambda root_id: canonical_parent_terminal_reason(agent, root_id),
         page_budget=page_budget,
+        **absent,
     )
+
+
+# LLM: 管理员显式入口的定时取消欠账：列出或结清取消清理长期未确认的 waiting/墓碑运行；扫描失败如实报告，不中断其它结清。
+# 函数用途: 为 runtime-stale-attempts 返回定时取消欠账的逐条结果。
+def stale_scheduler_cancellations(agent, *, older_than_seconds: float, apply: bool) -> list[dict[str, object]]:
+    repository = getattr(agent, 'scheduler_repository', None)
+    if repository is None:
+        return []
+    from ..scheduler.dispatch import settle_stale_cancellations
+    try:
+        return settle_stale_cancellations(agent, repository, older_than_seconds=older_than_seconds, apply=apply)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return [{'kind': 'scheduler_cancellation', 'run_id': '', 'eligible': False, 'settled': False,
+                 'reason_code': 'PROOF_INCOMPLETE', 'error_type': type(exc).__name__}]
 
 
 def _refresh_stale_attempt_count(agent, repo, remaining):
@@ -154,7 +174,8 @@ def settle_runtime_stale_attempts(agent, *, days: float) -> dict[str, object]:
         if scanner._stale_lock_cursor == (0.0, ""):
             break
     settled = repo.settle_unidentified_attempts(older_than_seconds=seconds)
-    capabilities, unproven = _settle_orphaned_capability_requests(agent)
+    cancellations = stale_scheduler_cancellations(agent, older_than_seconds=seconds, apply=True)
+    capabilities, unproven = _settle_orphaned_capability_requests(agent, older_than_seconds=seconds)
     remaining = repo.unidentified_stale_attempts()
     refresh = {'status': 'not_applicable'}
     if agent.home_paths.owner_id == 'local/main':
@@ -164,6 +185,7 @@ def settle_runtime_stale_attempts(agent, *, days: float) -> dict[str, object]:
         'released_resource_lock_ids': released,
         'settled_capability_run_ids': capabilities,
         'unproven_capability_requests': unproven,
+        'scheduler_cancellations': cancellations,
         'remaining_unidentified_stale_attempts': len(remaining),
         'remaining': remaining,
         'gateway_state_refresh': refresh,
@@ -192,11 +214,28 @@ class _SchedulerEffectReadonlyReadOnlyHistory:
                     or state.get('cursor', 0) < (before['stamp'][2] if before['stamp'] else 0)):
                 self._errors.append('SCHEDULER_HISTORY_INDEX_INCOMPLETE')
                 return [], self._errors
-            rows = conn.execute('SELECT payload FROM history_effects WHERE generation=? AND run_id=?',
-                (state['generation'], run_id)).fetchall()
+            # v2 索引只存原行字节的 SHA-256 与定位：按定位回读原行并核验摘要，不把摘要当 JSON。
+            rows = conn.execute('SELECT e.payload,e.position,v.line_length FROM history_effects AS e '
+                'LEFT JOIN history_line_versions AS v USING(generation,run_id,position) '
+                'WHERE e.generation=? AND e.run_id=?', (state['generation'], run_id)).fetchall()
+            records = []
+            if rows:
+                import os
+
+                from ..scheduler.history_index import _open_history_source
+                size = before['stamp'][2] if before['stamp'] else 0
+                with os.fdopen(_open_history_source(index.source), 'rb') as handle:
+                    for row in rows:
+                        line = index._read_raw_line(handle, row['position'], row['line_length'], size)
+                        if hashlib.sha256(line).hexdigest() != row['payload']:
+                            raise ValueError('scheduler history line changed during proof')
+                        record = json.loads(line)
+                        if not isinstance(record, dict) or record.get('run_id') != run_id:
+                            raise ValueError('scheduler history line identity changed during proof')
+                        records.append(record)
             if self._history_snapshot(index.source) != before:
                 raise ValueError('scheduler history changed during proof')
-            return [json.loads(row[0]) for row in rows], []
+            return records, []
 
 
 def _scheduler_effect_readonly(repository, run_id):
@@ -257,26 +296,9 @@ def inspect_parent_terminal(agent, root_id: str) -> dict[str, object]:
                         return {**result, 'reason_code': 'CURRENT_ATTEMPT_ACTIVE'}
                     if row['current_attempt_id'] and current is None:
                         return {**result, 'reason_code': 'PROOF_INCOMPLETE'}
-                    link, error = agent.conversation_store.tasks.load_report(row['task_id'])
-                    if error and error.get('error_type') != 'FileNotFoundError':
-                        return {**result, 'reason_code': 'PROOF_INCOMPLETE'}
-                    if link is not None:
-                        from .task_state import conversation_task_link_is_terminal
-                        if link.thread_id != row['thread_id']:
-                            return {**result, 'reason_code': 'PARENT_MISMATCH'}
-                        if not conversation_task_link_is_terminal(link.status):
-                            return {**result, 'reason_code': 'DURABLE_TASK_ACTIVE'}
-                        from ..scheduler.active_run_closeout import _claim_may_still_execute
-                        from .run_claim import detached_task_claim_scope_id
-                        if link.cancellation_scope == 'foreground':
-                            scope_id = ''
-                        elif link.cancellation_scope == 'detached':
-                            scope_id = detached_task_claim_scope_id(link.thread_id, row['task_id'])
-                        else:
-                            return {**result, 'reason_code': 'PROOF_INCOMPLETE'}
-                        claim, claim_error = agent.conversation_store.claims.load_report(link.thread_id, claim_scope_id=scope_id)
-                        if claim_error or (claim and _claim_may_still_execute(claim, link.thread_id, row['task_id'], scope_id)):
-                            return {**result, 'reason_code': 'CURRENT_ATTEMPT_ACTIVE'}
+                    blocked = _durable_task_block_reason(agent, row['task_id'], row['thread_id'])
+                    if blocked:
+                        return {**result, 'reason_code': blocked}
         # 定时运行必须精确查 effect_run；无记录不能借 srun 前缀猜已结束。
         scheduler = getattr(agent, 'scheduler_repository', None)
         scheduled = _scheduler_effect_readonly(scheduler, root_id) if scheduler is not None else None
@@ -287,7 +309,13 @@ def inspect_parent_terminal(agent, root_id: str) -> dict[str, object]:
             if scheduled.get('status') not in {'done', 'failed', 'cancelled', 'skipped'}:
                 return {**result, 'reason_code': 'SCHEDULER_LEASE_ACTIVE', 'proof_source': 'scheduler.effect_run'}
             if not result['observed_identity']:
-                return {**result, 'reason_code': 'PROOF_INCOMPLETE', 'proof_source': 'scheduler.effect_run'}
+                # 旧定时父级没有同名运行账：以调度终态历史为准，但同任务的执行账、持久任务与 claim 仍须全部已结束。
+                blocked = (_task_runtime_block_reason(repo, root_id)
+                           or _durable_task_block_reason(agent, root_id, str(scheduled.get('thread_id') or '')))
+                if blocked:
+                    return {**result, 'reason_code': blocked, 'proof_source': 'scheduler.effect_run'}
+                return {**result, 'eligible': True, 'terminal_reason': 'parent_turn_ended',
+                        'reason_code': 'PARENT_TERMINAL_PROVEN', 'proof_source': 'scheduler.effect_run'}
             result['proof_source'] = 'runtime_db+scheduler.effect_run'
         if result['observed_identity']:
             return {**result, 'eligible': True, 'terminal_reason': 'parent_turn_ended', 'reason_code': 'PARENT_TERMINAL_PROVEN'}
@@ -308,9 +336,89 @@ def inspect_parent_terminal(agent, root_id: str) -> dict[str, object]:
     return result
 
 
+# LLM: 与运行账分支同一口径：持久任务缺失或已终态，且其车道 claim 不可能仍在执行；thread_id 为空时按任务记录的线程核 claim。
+# 函数用途: 返回阻止父级终态证明的持久任务原因码，无阻断返回 None。
+def _durable_task_block_reason(agent, task_id, thread_id):
+    link, error = agent.conversation_store.tasks.load_report(task_id)
+    if error and error.get('error_type') != 'FileNotFoundError':
+        return 'PROOF_INCOMPLETE'
+    if link is None:
+        return None
+    from .task_state import conversation_task_link_is_terminal
+    if thread_id and link.thread_id != thread_id:
+        return 'PARENT_MISMATCH'
+    if not conversation_task_link_is_terminal(link.status):
+        return 'DURABLE_TASK_ACTIVE'
+    from ..scheduler.active_run_closeout import _claim_may_still_execute
+    from .run_claim import detached_task_claim_scope_id
+    if link.cancellation_scope == 'foreground':
+        scope_id = ''
+    elif link.cancellation_scope == 'detached':
+        scope_id = detached_task_claim_scope_id(link.thread_id, task_id)
+    else:
+        return 'PROOF_INCOMPLETE'
+    claim, claim_error = agent.conversation_store.claims.load_report(link.thread_id, claim_scope_id=scope_id)
+    if claim_error or (claim and _claim_may_still_execute(claim, link.thread_id, task_id, scope_id)):
+        return 'CURRENT_ATTEMPT_ACTIVE'
+    return None
+
+
+# LLM: 按任务（而非同名 run_id）只读核对运行账；任一执行账未终态或 unknown 都阻断，无库或无行不阻断。
+# 函数用途: 返回同一任务下仍可能执行的运行账原因码，无阻断返回 None。
+def _task_runtime_block_reason(repo, task_id):
+    if repo is None or not Path(repo.db_path).is_file():
+        return None
+    with _snapshot(repo.db_path) as conn:
+        statuses = {row[0] for row in conn.execute(
+            'SELECT ar.status FROM agent_runs ar JOIN task_runs tr USING(task_run_id) WHERE tr.task_id=?', (task_id,))}
+    if 'unknown' in statuses:
+        return 'ATTEMPT_UNKNOWN'
+    return 'ROOT_ACTIVE' if statuses - AGENT_RUN_TERMINAL_STATUSES else None
+
+
 def canonical_parent_terminal_reason(agent, root_id: str) -> str | None:
     proof = inspect_parent_terminal(agent, root_id)
     return proof['terminal_reason'] if proof['eligible'] else None
+
+
+# LLM: 仅管理员显式结清（runtime-stale-attempts --settle，且申请行超过 --older-than-days）在精确证明失败后使用。
+#   srun 父级须在调度权威里彻底不存在：活动账（含坏记录）、取消墓碑与历史都无此 id；同名/同任务运行账无行；
+#   Gateway 待处理/处理中无此请求；持久任务缺失或已终态且 claim 不可能仍在执行。任一读不清都不证明。
+# 函数用途: 证明一个已不在调度权威中的旧定时父级回合已经结束。
+def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
+    scheduler = getattr(agent, 'scheduler_repository', None)
+    if scheduler is None or not _segment(root_id) or not root_id.startswith('srun_'):
+        return None
+    from collections.abc import Mapping
+
+    try:
+        store = scheduler._store_snapshot(readonly=True, include_clock=False)
+        if root_id in store['runs'] or any(
+                isinstance(raw, Mapping) and root_id in (raw.get('cancel_pending_run_ids') or ())
+                for raw in store['jobs'].values()):
+            return None
+        if _scheduler_effect_readonly(scheduler, root_id) is not None:
+            return None
+        repo = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
+        if repo is not None and Path(repo.db_path).is_file():
+            with _snapshot(repo.db_path) as conn:
+                if conn.execute('SELECT 1 FROM agent_runs WHERE run_id=? UNION ALL SELECT 1 FROM agent_runs ar '
+                                'JOIN task_runs tr USING(task_run_id) WHERE tr.task_id=? LIMIT 1',
+                                (root_id, root_id)).fetchone() is not None:
+                    return None
+        from ..gateway_parts.paths import gateway_paths
+        paths = gateway_paths(agent)
+        for folder in (paths.inbox, paths.processing):
+            try:
+                (folder / (root_id + '.json')).lstat()
+                return None
+            except FileNotFoundError:
+                pass
+        if _durable_task_block_reason(agent, root_id, ''):
+            return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, KeyError, TypeError):
+        return None
+    return 'parent_turn_ended'
 
 
 def _capability_loader(agent, budget):

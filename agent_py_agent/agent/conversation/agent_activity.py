@@ -1780,6 +1780,13 @@ def maintain_registered_creation_roots(home, cursor, *, now, deadline, limit):
     return {"after_project": after, "examined": examined, "retired": retired}
 
 
+# 函数用途: 按记录自身的创建/更新时间计算申请行年龄；时间缺失或非法时按 0（最新）处理，绝不放宽门槛。
+def _run_age_seconds(run: object) -> float:
+    stamps = [value for value in (getattr(run, "created_at", 0.0), getattr(run, "updated_at", 0.0))
+              if type(value) in (int, float) and math.isfinite(value)]
+    return time.time() - max(stamps) if stamps and max(stamps) > 0 else 0.0
+
+
 def _safe_opaque_run_segment(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -1840,6 +1847,8 @@ def settle_orphaned_capability_requests(
     *,
     canonical_terminal_reason,
     page_budget: int,
+    absent_parent_reason=None,
+    older_than_seconds: float | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
     from ..runtime_errors import DataCorruptionError
     from ..subagents.capability_request_expiry import (
@@ -1892,6 +1901,10 @@ def settle_orphaned_capability_requests(
                 })
                 continue
             reason = canonical_terminal_reason(root_id) if _safe_opaque_run_segment(root_id) else None
+            if (reason is None and absent_parent_reason is not None and older_than_seconds is not None
+                    and _safe_opaque_run_segment(root_id) and _run_age_seconds(run) >= older_than_seconds):
+                # 仅管理员显式结清：超龄申请的定时父级已不在调度权威中时，才用“已不存在”证明替代精确终态。
+                reason = absent_parent_reason(root_id)
             direct_parent_terminal = False
             if reason is not None and _safe_opaque_run_segment(parent_id):
                 if parent_id == root_id:
