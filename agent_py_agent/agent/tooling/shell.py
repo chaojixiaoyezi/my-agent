@@ -1173,6 +1173,11 @@ def _build_shell_tool_model_spec(
                     "pattern": "^cred_[0-9a-f]{32}$",
                     "description": "同步脚本读 MY_AGENT_CREDENTIAL_FILE；工具参数只填宿主引用。",
                 },
+                "credential_target": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "目标系统URL或别名；每次从本空间凭据池解析并注入 MY_AGENT_CREDENTIAL_FILE，缺失即失败。",
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -1393,6 +1398,26 @@ class ShellTool(BaseTool):
         context: ToolInvocationContext | None = None,
     ) -> ToolHandlerOutcome | None:
         _ = context
+        target = params.get("credential_target")
+        if target is not None:
+            if not isinstance(target, str) or not target.strip() or params.get("credential_ref") is not None:
+                return _shell_credential_prestart_error(
+                    self.model_spec.name,
+                    error_code="TOOL_INVALID_ARGUMENTS",
+                    failure_stage="validation",
+                    message="credential_target 必须是非空的系统 URL 或别名，且不能与 credential_ref 同时使用；未启动子进程。",
+                    next_action='请只传一个：run_command(command="python3 query.py", credential_target="https://系统地址或别名")。',
+                    field_name="credential_target",
+                )
+            if _wants_background(params):
+                return _shell_credential_prestart_error(
+                    self.model_spec.name,
+                    error_code="TOOL_INVALID_ARGUMENTS",
+                    failure_stage="validation",
+                    message="run_command 携卡执行不支持 run_in_background=true 后台会话，未解密且未启动子进程。",
+                    next_action="请移除 run_in_background 参数，以前台同步方式携 credential_target 调用。",
+                    field_name="run_in_background",
+                )
         if "credential_ref" not in params or params.get("credential_ref") is None:
             return None
         from ..user_space.task_credential_material import is_valid_credential_ref
@@ -1491,8 +1516,14 @@ class ShellTool(BaseTool):
                 context=context,
                 listen_scope=_background_listen_scope(params),
             )
+        resolved = _resolve_shell_space_credential(self, params, command, context)
+        if isinstance(resolved, ToolHandlerOutcome):
+            return resolved
+        resolution_facts = None
+        if resolved is not None:
+            params, resolution_facts = {**params, "credential_ref": resolved[0]}, resolved[1]
         if params.get("credential_ref") is not None:
-            return _execute_credentialed_shell_command(
+            outcome = _execute_credentialed_shell_command(
                 tool=self,
                 params=params,
                 command=command,
@@ -1501,6 +1532,7 @@ class ShellTool(BaseTool):
                 sandbox_roots=(sandbox_write_roots, sandbox_read_roots, sandbox_protected_paths),
                 context=context,
             )
+            return _record_shell_credential_use(outcome, params, resolution_facts, context)
         return _execute_with_artifact_protection(
             _ShellArtifactExecutionRequest(
                 tool=self,
@@ -2865,6 +2897,67 @@ class _ShellCredentialRuntime:
 # 类用途: 携卡命令在名额内、启动前复核凭据与调用权未通过；命令没有启动，原复核错误挂在 __cause__ 上。
 class _CredentialRecheckRefused(Exception):
     pass
+
+
+# LLM: 显式 credential_target 或“命令声明读取 MY_AGENT_CREDENTIAL_FILE 且URL/监控目标唯一命中本空间池”时才解析；
+#   每次执行重新解析（轮换零改动）；缺失/歧义在启动前结构化失败，未解密、未启动。
+# 函数用途: 为 run_command 解析本次应携带的空间凭据，返回 (credential_ref, facts)、None 或前置失败回执。
+def _resolve_shell_space_credential(tool, params, command, context):
+    if params.get("credential_ref") is not None or _wants_background(params):
+        return None
+    from ..user_space.task_credential_groups import resolve_execution_credential
+    from ..user_space.task_credential_material import CREDENTIAL_FILE_ENV
+    from ..user_space.task_credential_storage import CredentialInputError
+
+    explicit = params.get("credential_target")
+    declared = CREDENTIAL_FILE_ENV in command
+    if explicit is None and not declared:
+        return None
+    cred_use = getattr(context, "credential_use", None) if context is not None else None
+    if cred_use is None or not callable(getattr(cred_use, "resolve_space_target", None)):
+        if explicit is None:
+            return None
+        return _shell_credential_prestart_error(
+            tool.model_spec.name, error_code="CREDENTIAL_NOT_AUTHORIZED", failure_stage="authorization",
+            message="当前调用缺少宿主授权凭据上下文，未解析 credential_target、未启动子进程。",
+            next_action="请通过标准已授权会话工具链调用 run_command。")
+    try:
+        selection, facts = resolve_execution_credential(
+            cred_use, explicit_target=explicit, texts=(command,), consumption_declared=declared, consumer="shell")
+    except CredentialInputError as exc:
+        envelope_extra = {"credential_space": {**exc.diagnostic, "message": str(exc)}} if exc.diagnostic.get("reason") else {}
+        outcome = _shell_credential_prestart_error(
+            tool.model_spec.name, error_code=exc.code,
+            failure_stage="validation" if exc.code == "TOOL_INVALID_ARGUMENTS" else "authorization",
+            message=str(exc), next_action=str(exc.diagnostic.get("card_guidance") or str(exc)),
+            field_name="credential_target")
+        outcome.result_envelope.update(envelope_extra)
+        return outcome
+    if selection is None:
+        return None
+    return selection.credential_ref, facts
+
+
+# LLM: 只补充不含秘密的解析事实并记有界使用轨迹（task/job、ref、origin、结果）；不改变原执行结果。
+# 函数用途: 记录一次携卡 run_command 的空间凭据使用。
+def _record_shell_credential_use(outcome, params, facts, context):
+    telemetry = outcome.result_envelope.get("credential_execution") if isinstance(outcome.result_envelope, dict) else None
+    if facts is not None:
+        outcome.result_envelope["credential_resolution"] = facts
+    cred_use = getattr(context, "credential_use", None) if context is not None else None
+    agent = getattr(cred_use, "_agent", None)
+    if agent is None or not isinstance(telemetry, dict) or not telemetry.get("effective_credential_ref"):
+        return outcome
+    from ..user_space.task_credential_verification import record_credential_usage
+
+    with contextlib.suppress(Exception):
+        bind = getattr(cred_use, "_bound_run_params", None)
+        with (bind() if callable(bind) else contextlib.nullcontext()):
+            record_credential_usage(
+                agent, credential_ref=telemetry["effective_credential_ref"], origin=telemetry.get("origin", ""),
+                outcome=("succeeded" if outcome.ok else "not_started" if outcome.effect_outcome == "not_started" else "failed"),
+                consumer="run_command")
+    return outcome
 
 
 # LLM: T7-11：凭据与调用权在排队等名额之前核过一次，等待期间可能被撤销、过期、轮换，任务也可能已失效。

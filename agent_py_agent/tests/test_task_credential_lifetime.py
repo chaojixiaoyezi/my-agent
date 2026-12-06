@@ -53,10 +53,14 @@ def test_explicit_finite_credential_keeps_absolute_deadline(background, monkeypa
 def test_capability_default_is_used_and_explicit_request_wins(background):
     background.agent._capability_config_runtime_snapshot = SimpleNamespace(
         config=CapabilityConfig(im_task_credentials_ttl_seconds=120))
-    _, path, _, _ = _card(background)
+    # R1 后 local/main 带 URL 默认 owner 空间池（默认长期有效）；任务级默认 TTL 只作用于显式 task 卡。
+    _, path, _, _ = _card(background, options=CredentialCardOptions(access_scope='task'))
     assert read_json_object_report(path, context='test').payload['ttl_seconds'] == 120
-    _, explicit_path, _, _ = _card(background, options=CredentialCardOptions(ttl_seconds=0))
+    _, explicit_path, _, _ = _card(background, options=CredentialCardOptions(ttl_seconds=0, access_scope='task'))
     assert read_json_object_report(explicit_path, context='test').payload['ttl_seconds'] == 0
+    _, owner_path, _, _ = _card(background)
+    owner_row = read_json_object_report(owner_path, context='test').payload
+    assert (owner_row['access_scope'], owner_row['ttl_seconds']) == ('owner', 0)
 
 
 def test_rejection_notice_requires_original_current_scope_and_generation(background):

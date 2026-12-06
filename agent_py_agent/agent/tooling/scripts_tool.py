@@ -47,7 +47,9 @@ def _dispatch(tool, params, *, context=None):
     notifier = getattr(tool, 'im_notifier', None)
     ctx = (bind_asset_im_notifier(tool.owner_home, notifier)
            if callable(notifier) and _ASSET_IM_NOTIFIER.get() is None else nullcontext())
-    dispatch_kwargs = {'context': context} if (context is not None and params.get('credential_ref') is not None) else {}
+    wants_context = (params.get('credential_ref') is not None or params.get('credential_target') is not None
+                     or params.get('action') == 'run')
+    dispatch_kwargs = {'context': context} if (context is not None and wants_context) else {}
     with ctx:
         if params['action'] in ('list', 'get', 'preview', 'run', 'resume', 'inspect_run', 'check_sources',
                                 'versions', 'diff', 'impact', 'status'):
@@ -64,6 +66,94 @@ def _dispatch(tool, params, *, context=None):
                     restored_from=params.get('to_version') if params['action'] == 'rollback' else None) as state:
                 data = tool._dispatch(params, **dispatch_kwargs)
                 return {**data, 'version_recording': state['recording']} if isinstance(data, dict) and state['recording'] else data
+
+
+# LLM: 只读脚本正式descriptor里声明的访问目标，规范为origin；非URL目标忽略，不授予任何权限。
+# 函数用途: 返回固化脚本声明访问的 origin 列表。
+def _declared_script_origins(desc_payload, *, include_endpoint=False):
+    from ..user_space.task_credentials import credential_origin
+
+    raw_targets = (desc_payload.get('descriptor') or desc_payload).get('access_targets') or ()
+    declared: list[str] = []
+    for tgt in raw_targets:
+        url_candidate = ''
+        if isinstance(tgt, dict):
+            url_candidate = str(tgt.get('url') or tgt.get('origin') or tgt.get('target')
+                                or (tgt.get('endpoint') if include_endpoint else '') or '').strip()
+        elif isinstance(tgt, str):
+            url_candidate = tgt.strip()
+        if url_candidate.startswith(('http://', 'https://')):
+            try:
+                origin = credential_origin(url_candidate)
+            except ValueError:
+                continue
+            if origin not in declared:
+                declared.append(origin)
+    return declared
+
+
+# LLM: 只收集运行输入中的字符串（有界条数），供隐式解析匹配URL；不记录、不外传。
+# 函数用途: 扁平化 inputs 里的字符串值。
+def _input_texts(value, *, limit=64):
+    texts: list[str] = []
+    stack = [value]
+    while stack and len(texts) < limit:
+        item = stack.pop()
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return texts
+
+
+# LLM: 显式 credential_target 每次从本空间池解析；隐式仅在脚本descriptor声明了凭据需求(credential_refs)时，
+#   按输入URL/声明访问目标/凭据别名/监控声明唯一命中本空间池才附加；缺失或歧义在启动前结构化失败。
+# 函数用途: 为固化脚本运行决定本次携带的空间凭据引用与解析事实。
+def _resolve_script_space_credential(params, desc_payload, declared_origins, context):
+    from ..user_space.task_credential_groups import resolve_execution_credential
+    from ..user_space.task_credential_storage import CredentialInputError
+
+    explicit = params.get('credential_target')
+    cred_use = getattr(context, 'credential_use', None) if context is not None else None
+    raw_refs = (desc_payload.get('descriptor') or desc_payload).get('credential_refs') or ()
+    declared = bool(raw_refs)
+    if explicit is None and not declared:
+        return None, None
+    if cred_use is None or not callable(getattr(cred_use, 'resolve_space_target', None)):
+        if explicit is None:
+            return None, None
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '当前固化脚本运行缺少宿主授权凭据上下文，未解析 credential_target、未启动。',
+                                   stage='authorization', effect_outcome='not_started')
+    aliases = [str(item.get('alias')) for item in raw_refs if isinstance(item, dict) and item.get('alias')]
+    selection, facts = resolve_execution_credential(
+        cred_use, explicit_target=explicit, texts=_input_texts(params.get('inputs', {})),
+        declared_targets=[*declared_origins, *aliases], consumption_declared=declared, consumer='shell')
+    if selection is None:
+        return None, None
+    return selection.credential_ref, facts
+
+
+# LLM: 只记不含秘密的有界使用轨迹；失败不改变脚本结果。
+# 函数用途: 记录一次携卡固化脚本运行的空间凭据使用。
+def _record_script_credential_use(context, run_data, telemetry, cred_ref):
+    import contextlib
+
+    cred_use = getattr(context, 'credential_use', None)
+    agent = getattr(cred_use, '_agent', None)
+    if agent is None:
+        return
+    effective = (telemetry or {}).get('effective_credential_ref') if isinstance(telemetry, dict) else ''
+    from ..user_space.task_credential_verification import record_credential_usage
+
+    ok = isinstance(run_data, dict) and run_data.get('ok') is True
+    with contextlib.suppress(Exception):
+        bind = getattr(cred_use, '_bound_run_params', None)
+        with (bind() if callable(bind) else contextlib.nullcontext()):
+            record_credential_usage(agent, credential_ref=effective or cred_ref,
+                                    origin=(telemetry or {}).get('origin', '') if isinstance(telemetry, dict) else '',
+                                    outcome='succeeded' if ok else 'failed', consumer='scripts')
 
 
 # LLM: 注入对象来自宿主，显式不同Owner仍拒绝，不能借依赖注入跨Owner执行。
@@ -94,6 +184,15 @@ def _validate(tool, params):
                             effect_outcome='not_started',
                             next_action='请传入合法的 Skill 稳定引用（先通过 skill_search 查询准确 skill_id）。')
     action = params['action']
+    if params.get('credential_target') is not None and (
+            name != 'scripts' or action != 'run' or params.get('credential_ref') is not None):
+        advice = ('credential_target 仅允许在 scripts(action="run", script_id="...", credential_target="<系统URL或别名>") '
+                  '单次运行时传入，且不能与 credential_ref 同时使用；未解密、未启动。')
+        return _outcome(name, {'error': 'credential_target 参数组合无效', 'error_code': 'TOOL_INVALID_ARGUMENTS',
+                               'failure_stage': 'validation', 'effect_outcome': 'not_started',
+                               'field': 'credential_target', 'next_action': advice},
+                        False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started', failure_stage='validation',
+                        next_action=advice)
     if 'credential_ref' in params and params.get('credential_ref') is not None:
         if name != 'scripts' or action != 'run':
             advice = (
@@ -499,7 +598,9 @@ class ScriptsTool(BaseTool):
             'timeout_seconds': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 3600,
                 'description': 'run 单次受控运行超时秒数（0 到 3600 秒之间）。'},
             'credential_ref': {'type': 'string', 'pattern': '^cred_[0-9a-f]{32}$',
-                'description': '仅 action="run" 可选传入宿主凭据引用（同步脚本从 MY_AGENT_CREDENTIAL_FILE 单次打开只读读入内存，因 /dev/fd 描述符共享偏移量勿重复打开；其它动作不接受且不解密）。'}})
+                'description': '仅 action="run" 可选传入宿主凭据引用（同步脚本从 MY_AGENT_CREDENTIAL_FILE 单次打开只读读入内存，因 /dev/fd 描述符共享偏移量勿重复打开；其它动作不接受且不解密）。'},
+            'credential_target': {'type': 'string', 'minLength': 1,
+                'description': '仅 action="run"：目标系统URL或别名，每次从本空间凭据池解析并注入 MY_AGENT_CREDENTIAL_FILE；缺失即失败。'}})
     model_spec = _typed_descriptor_spec(model_spec)
     runtime_policy = _policy('scripts', ('list', 'get', 'check_sources', 'versions', 'diff'), ('run', 'delete'))
 
@@ -606,6 +707,7 @@ class ScriptsTool(BaseTool):
             return _outcome('scripts', _with_launch_id(params, exc.data, exc), False, exc.code, effect_outcome='not_started')
         except (CredentialInputError, SandboxUnavailable) as exc:
             cred_ref = str(params.get('credential_ref') or '')
+            space = getattr(exc, 'diagnostic', {}) if isinstance(exc, CredentialInputError) else {}
             classified = classify_credential_exception(
                 exc,
                 tool_name='scripts',
@@ -630,6 +732,10 @@ class ScriptsTool(BaseTool):
                     launch_id=str(getattr(exc, 'launch_id', '') or ''),
                 ),
             }
+            if space.get('reason'):
+                err_body['credential_space'] = {**space, 'message': classified['message']}
+                classified['next_action'] = str(space.get('card_guidance') or classified['next_action'])
+                err_body['next_action'] = classified['next_action']
             return _outcome(
                 'scripts',
                 _with_launch_id(params, err_body, exc),
@@ -733,6 +839,12 @@ class ScriptsTool(BaseTool):
                     'code_sha256': record['code_sha256'], 'source_scope': 'owner',
                     'execution_definition_ref': record['execution_definition_ref']}
             cred_ref = params.get('credential_ref')
+            resolution = None
+            desc_payload = _raw(old)
+            declared_origins = _declared_script_origins(desc_payload)
+            if cred_ref is None:
+                cred_ref, resolution = _resolve_script_space_credential(
+                    params, desc_payload, _declared_script_origins(desc_payload, include_endpoint=True), context)
             if cred_ref is not None:
                 if context is None or getattr(context, 'credential_use', None) is None:
                     raise CredentialInputError(
@@ -743,35 +855,25 @@ class ScriptsTool(BaseTool):
                     )
                 if callable(getattr(context, 'execution_authority_check', None)):
                     context.execution_authority_check()
-                desc_payload = _raw(old)
                 raw_refs = (desc_payload.get('descriptor') or desc_payload).get('credential_refs') or ()
                 declared_refs = {
                     str(item.get('credential_ref')).strip()
                     for item in raw_refs
                     if isinstance(item, dict) and str(item.get('credential_ref') or '').strip()
                 }
-                if declared_refs and cred_ref not in declared_refs:
+                declared_aliases = {str(item.get('alias')).strip().lower() for item in raw_refs
+                                    if isinstance(item, dict) and item.get('alias')}
+                # 按目标解析出的轮换新引用不在旧允许列表时，只要脚本声明访问该origin或同一系统别名仍可用（轮换零改动）。
+                if declared_refs and cred_ref not in declared_refs and not (
+                        resolution is not None
+                        and (resolution.get('origin') in _declared_script_origins(desc_payload, include_endpoint=True)
+                             or (resolution.get('alias') and resolution.get('alias') in declared_aliases))):
                     raise CredentialInputError(
                         'CREDENTIAL_NOT_AUTHORIZED',
                         '传入的 credential_ref 不在该固化脚本 descriptor.credential_refs 允许列表中，未解密。',
                         stage='authorization',
                         effect_outcome='not_started',
                     )
-                raw_targets = (desc_payload.get('descriptor') or desc_payload).get('access_targets') or ()
-                declared_origins: list[str] = []
-                from ..user_space.task_credentials import credential_origin
-
-                for tgt in raw_targets:
-                    url_candidate = ''
-                    if isinstance(tgt, dict):
-                        url_candidate = str(tgt.get('url') or tgt.get('origin') or tgt.get('target') or '').strip()
-                    elif isinstance(tgt, str):
-                        url_candidate = tgt.strip()
-                    if url_candidate.startswith(('http://', 'https://')):
-                        try:
-                            declared_origins.append(credential_origin(url_candidate))
-                        except ValueError:
-                            pass
                 if 'expected_script_pin' not in options and type(desc_payload.get('revision')) is int and desc_payload['revision'] >= 1 and desc_payload.get('code_sha256'):
                     options['expected_script_pin'] = {
                         'script_id': script_id,
@@ -799,6 +901,9 @@ class ScriptsTool(BaseTool):
                     telemetry = getattr(runner, '_last_credential_telemetry', None)
                     if isinstance(telemetry, dict) and isinstance(run_data, dict):
                         run_data = {**run_data, 'credential_execution': telemetry}
+                    if resolution is not None and isinstance(run_data, dict):
+                        run_data = {**run_data, 'credential_resolution': resolution}
+                    _record_script_credential_use(context, run_data, telemetry, cred_ref)
                 return run_data
             try:
                 result = run_script_with_datasources(self.owner_home, script_id, params.get('inputs', {}),

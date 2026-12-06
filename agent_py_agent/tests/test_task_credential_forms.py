@@ -73,10 +73,11 @@ def test_rejected_candidate_does_not_replace_old_and_never_sends_card(background
     from agent_py_agent.agent.user_space.task_credential_verification import (
         record_credential_verification,
     )
-    ref, path, body, sent = _card(background)
+    # 任务级卡语义：被拒的替换候选不退役旧卡（空间池轮换语义见 test_space_shared_credential_pool）。
+    ref, path, body, sent = _card(background, options=CredentialCardOptions(access_scope='task'))
     row = read_json_object_report(path, context='test').payload
     submit_credential_card(background.agent, row, body)
-    new_ref, _ = request_credential_card(background.agent, url='https://example.com/api', authentication='basic', options=CredentialCardOptions(refresh_ref=ref))
+    new_ref, _ = request_credential_card(background.agent, url='https://example.com/api', authentication='basic', options=CredentialCardOptions(refresh_ref=ref, access_scope='task'))
     new_path = credential_path(background.agent.home_paths.owner_home_dir, new_ref)
     pending = read_json_object_report(new_path, context='test').payload
     submit_credential_card(background.agent, pending, {**body, **{key:pending[key] for key in ('reference','message_id','chat_id')}})
@@ -137,7 +138,7 @@ def _next_request(ctx, *, other_thread=False):
 
 @pytest.mark.parametrize('ready', [False, True])
 def test_next_request_same_thread_can_reissue_without_reading_old_credentials(background, ready):
-    ref, path, body, _ = _card(background)
+    ref, path, body, _ = _card(background, options=CredentialCardOptions(access_scope='task'))
     old = read_json_object_report(path, context='test').payload
     if ready:
         submit_credential_card(background.agent, old, body)
@@ -160,7 +161,7 @@ def test_next_request_same_thread_can_reissue_without_reading_old_credentials(ba
 
 
 def test_next_request_other_thread_cannot_reissue(background):
-    ref, path, _body, sent = _card(background)
+    ref, path, _body, sent = _card(background, options=CredentialCardOptions(access_scope='task'))
     old = read_json_object_report(path, context='test').payload
     _next_request(background, other_thread=True)
     count = len(sent)

@@ -362,7 +362,8 @@ def test_owner_credential_rejection_marks_verification_status(tmp_path):
     assert discovery.get("selected_credential_ref") == ""
 
     # Using rejected credential raises error
-    with pytest.raises(ValueError, match="凭据未就绪、已过期或已撤销"):
+    # owner 空间池内无其它可用凭据：结构化“均不可用”错误，含卡片指引。
+    with pytest.raises(ValueError, match="本空间该系统凭据均不可用"):
         credential_headers(case.agent, case.reference, "https://example.com/api")
 
 
@@ -402,7 +403,8 @@ def test_bound_admin_feishu_dm_defaults_to_owner_scope_and_cross_task_reuse(tmp_
     assert "Synthetic-API-Secret-123" in secrets
 
 
-def test_local_main_chat_channel_defaults_to_task_scope(tmp_path):
+def test_local_main_chat_channel_defaults_to_owner_scope_with_url(tmp_path):
+    # R1：local/main TUI 与飞书私聊同口径，有 URL 即 owner 空间池；无 URL 仍为 task。
     agent = _agent(tmp_path, kind="main")
     agent.config.feishu_session_lock_enabled = False
     store = agent.conversation_store
@@ -425,8 +427,8 @@ def test_local_main_chat_channel_defaults_to_task_scope(tmp_path):
     )
     from agent_py_agent.agent.user_space.task_credential_groups import new_credential_access_scope
 
-    access_scope = new_credential_access_scope(agent, scope, url="https://example.com/api")
-    assert access_scope == "task"
+    assert new_credential_access_scope(agent, scope, url="https://example.com/api") == "owner"
+    assert new_credential_access_scope(agent, scope, url="") == "task"
 
 
 def test_v2_signature_and_schema_version_invariants_and_drift_rejection(tmp_path):

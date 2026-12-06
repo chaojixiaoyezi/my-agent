@@ -66,10 +66,14 @@ def test_login_error_keeps_real_http_or_transport_fact(background, monkeypatch, 
     assert row['verification_status'] == ('rejected' if status == 401 else 'unverified')
     if status == 401:
         assert result.result_envelope['credential_authentication'] == {
-            'status': 'rejected', 'http_status': 401, 'record_updated': True, 'user_action_required': True,
-            'credential_ref': reference, 'generation': row['generation']}
+            'status': 'rejected', 'outcome': 'rejected', 'http_status': 401, 'record_updated': True,
+            'user_action_required': True, 'credential_ref': reference, 'generation': row['generation']}
     else:
-        assert 'credential_authentication' not in result.result_envelope
+        # R3：403 与不可达只附加分类事实，明确不判定密码错误、不写回。
+        auth = result.result_envelope['credential_authentication']
+        assert auth['outcome'] == ('forbidden' if status == 403 else 'unreachable')
+        assert auth['password_rejected'] is False and auth['record_updated'] is False
+        assert all(value not in str(auth) for value in values.values())
     second = tool.execute({'url': 'https://example.com/api', 'credential_ref': reference, 'mode': 'text'})
     if status == 401:
         assert not second.ok and len(sends) == 1
@@ -166,7 +170,9 @@ def test_http_200_without_declared_session_is_not_password_rejection(background,
         FetchRawRequest('web_fetch', 'https://example.com/api', 'GET', {}, None, 5),
         send=lambda request: RawResponseParts(200, {}, body, request.url))
     assert not result.ok and result.error_code == 'CREDENTIAL_INPUT_UNAVAILABLE'
-    assert result.result_envelope == {'http_status': 200}
+    assert result.result_envelope['http_status'] == 200
+    assert 'credential_authentication' not in result.result_envelope
+    assert set(result.result_envelope) <= {'http_status', 'credential_selection'}
     assert 'UnexpectedLoginResponseCanary' not in result.output
     row = read_json_object_report(path, context='test').payload
     assert row['verification_status'] == 'unverified' and 'session_ciphertext' not in row

@@ -210,7 +210,8 @@ def test_real_group_new_member_request_finds_and_uses_original_shared_reference(
 
 
 @pytest.mark.parametrize('status', [401, 403])
-def test_real_own_failure_never_switches_until_explicit_revoke_then_find_uses_a(tmp_path, monkeypatch, status):
+def test_member_failure_is_classified_without_retry_and_next_find_uses_pool(tmp_path, monkeypatch, status):
+    # R2/R3：同一次调用失败不换账号重试；401 把该凭据标记 rejected，下次 find 改选同群 A；403 不判密码错误。
     from agent_py_agent.agent.tooling.web_fetch_runtime import RawResponseParts
     from agent_py_agent.tests.test_group_shared_credentials import _group_case, _issue
     ctx = _group_case(tmp_path)
@@ -230,25 +231,20 @@ def test_real_own_failure_never_switches_until_explicit_revoke_then_find_uses_a(
                 result_envelope={'http_status': status})
         return RawResponseParts(200, {}, b'{}', request.url)
     monkeypatch.setattr('agent_py_agent.agent.tooling.web_fetch_tools.fetch_raw_response', send)
-    failure = _fetch_with_reference(ctx, a)  # 模型即便直传A引用，宿主也必须用本人B，不能借共享引用绕优先级。
+    failure = _fetch_with_reference(ctx, b)
     assert not failure.ok
+    assert sends == ['Bearer SyntheticGroupSecret-ou_actor_b']
+    auth = failure.metadata['handler_details']['credential_authentication']
+    assert auth['outcome'] == ('rejected' if status == 401 else 'forbidden')
     after_failure, _ = _credential_operation(ctx.agent, {'operation': 'find', 'url': 'https://example.com/api'})
     facts = after_failure.metadata['handler_details']['credential_discovery']
     assert facts['own_credential_present']
-    assert facts['selected_credential_ref'] in {'', b} and facts['selected_credential_ref'] != a
-    assert sends == ['Bearer SyntheticGroupSecret-ou_actor_b']
-    revoked, _ = _credential_operation(ctx.agent, {'operation': 'revoke', 'credential_ref': b})
-    assert revoked.ok, (revoked.error_code, revoked.output)
-    after_revoke, _ = _credential_operation(ctx.agent, {'operation': 'find', 'url': 'https://example.com/api'})
-    facts = after_revoke.metadata['handler_details']['credential_discovery']
-    assert not facts['own_credential_present'] and facts['selected_credential_ref'] == a
-    assert _fetch_with_reference(ctx, a).ok
-    assert sends == ['Bearer SyntheticGroupSecret-ou_actor_b', 'Bearer SyntheticGroupSecret-ou_actor_a']
+    assert facts['selected_credential_ref'] == (a if status == 401 else b)
+    if status == 401:
+        assert _fetch_with_reference(ctx, b).ok and sends[-1] == 'Bearer SyntheticGroupSecret-ou_actor_a'
     assert len(ctx.sent) == sent_before
 
 
-# LLM: 查询与随后HTTP共用原当前run的网络上界；只做真实工具调用，不把预检测试的network-disabled边界借作后续网络授权。
-# 函数用途: 在同一活动任务中执行发现或明确撤销，保持权限快照与实际HTTP一致。
 def _credential_operation(agent, params):
     import uuid
 
@@ -428,7 +424,9 @@ def test_saved_reference_status_remains_authorized_metadata_not_discovery(tmp_pa
     assert payload['credential_ref'] == reference and payload['status'] == 'ready'
     assert payload['origin'] == 'https://example.com:443'
     assert set(payload) == {'credential_ref', 'status', 'origin', 'expires_at', 'authentication', 'authentication_configured', 'verification_status', 'replaces_ref',
-                            'access_scope', 'origin_task_id', 'usable_in_current_task', 'secret_present'}
+                            'access_scope', 'origin_task_id', 'usable_in_current_task', 'secret_present',
+                            'alias', 'submitter', 'submitted_at', 'last_verified_at', 'effective_status'}
+    assert payload['effective_status'] == 'unverified' and payload['last_verified_at'] is None
     assert payload['secret_present'] is True and payload['usable_in_current_task'] is True
     assert payload['authentication'] == 'bearer' and payload['authentication_configured'] is True
     assert _SECRET not in result.output and 'ciphertext' not in result.output

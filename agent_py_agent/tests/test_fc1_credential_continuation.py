@@ -1467,9 +1467,13 @@ def test_group_topic_credential_wake_routes_back_to_original_topic(tmp_path):
     )
     reports = scheduler.tick_thread(thread_id, now=time.time())
     assert len(reports) == 1
-    assert sent_messages and sent_messages[0][0] == "oc_synthetic"
-    assert sent_messages[0][0] != "ou_actor_a"
-    assert "TOPIC_OK_99" in sent_messages[0][1].content
+    # R6：提交卡会向本群发一条去重的“凭据已提交”通知（零明文）；话题续跑回复仍单独路由回原话题。
+    notices = [item for item in sent_messages if item[1].content.startswith("[凭据通知]")]
+    replies = [item for item in sent_messages if not item[1].content.startswith("[凭据通知]")]
+    assert len(notices) == 1 and all("TopicSecret_88" not in item[1].content for item in sent_messages)
+    assert replies and replies[0][0] == "oc_synthetic"
+    assert replies[0][0] != "ou_actor_a"
+    assert "TOPIC_OK_99" in replies[0][1].content
     # 错误路由只按结构化异常类型裁决，不解析自然语言文案。
     assert tc._map_credential_use_error(ValueError("任意已过期文案")).code == "CREDENTIAL_NOT_AUTHORIZED"
     assert tc._map_credential_use_error(tc._CredentialUnavailableError("x")).code == "CREDENTIAL_INPUT_UNAVAILABLE"

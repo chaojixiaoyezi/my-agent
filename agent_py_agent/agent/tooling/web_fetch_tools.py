@@ -375,6 +375,13 @@ class WebFetchTool(BaseTool):
                     "若请求为非幂等变更操作请先核实远端状态，禁止盲目重放写操作。"
                 ),
             )
+            if request.credential_ref:
+                # 携凭据请求的 DNS/连接/超时只分类为不可达，明确未判定密码错误、未改写凭据状态。
+                response.result_envelope["credential_authentication"] = {
+                    "outcome": "unreachable", "status": "unreachable", "password_rejected": False,
+                    "record_updated": False, "credential_ref": request.credential_ref,
+                    "message": "目标不可达（DNS/连接/超时）；未判定密码错误",
+                }
         active_secrets = tuple(registered_secrets)
         if isinstance(response, ToolHandlerOutcome) and active_secrets:
             response = replace(
@@ -489,6 +496,8 @@ class _WebFetchRequest:
     refresh: bool = False
     secrets_to_redact: tuple[str, ...] = ()
     credential_ref: str = ""
+    # 宿主空间池自动匹配结论（无秘密字段外露，仅宿主内部使用）；None 表示未做自动匹配。
+    auto_selection: object | None = None
 
 
 def _credential_input_error_next_action(exc: CredentialInputError) -> str:
@@ -605,6 +614,8 @@ def _execute_single_request(
     *,
     credential_use: object | None = None,
 ) -> ToolHandlerOutcome:
+    # 自动匹配必须在缓存判断之前：命中空间凭据的请求带 credential_ref，绝不读写公共缓存。
+    request = _with_space_credential(tool, request, credential_use)
     cache_key = request.method == "GET" and not request.headers and request.body_text is None and not request.credential_ref
     cached = _cache_get(tool, request.url, request.fmt) if cache_key and not request.refresh else None
     cache_hit = cached is not None
@@ -615,7 +626,7 @@ def _execute_single_request(
                 return pin.error
     response = cached or tool._fetch_raw_request(request, credential_use=credential_use)
     if isinstance(response, ToolHandlerOutcome):
-        return response
+        return _space_credential_outcome(response, request)
     if cache_key and not cache_hit:
         _cache_put(tool, request.url, request.fmt, response)
     result = format_fetch_result(
@@ -631,6 +642,7 @@ def _execute_single_request(
     )
     if response.credential_selection is not None:
         result = replace(result, result_envelope={**result.result_envelope, 'credential_selection': response.credential_selection})
+    result = _space_credential_outcome(result, request)
     if response.protected_resource_check is not None:
         result = replace(result, result_envelope={
             **result.result_envelope, 'protected_resource_check': response.protected_resource_check,
@@ -643,6 +655,59 @@ def _execute_single_request(
         max_chars=max_chars,
     ))
     return result
+
+
+# LLM: 未给 credential_ref 时才从本空间池按同origin预选；显式同名认证头优先（不自动注入），解析失败按公开请求处理。
+#   预选不授权、不解密：选中后仍经原 credential_authenticator 的全部身份/范围/代次门。
+# 函数用途: 为单页 web_fetch 自动附加本空间凭据引用或记录“无凭据”结论供 401/403 诊断。
+def _with_space_credential(tool: WebFetchTool, request: _WebFetchRequest, credential_use: object | None) -> _WebFetchRequest:
+    if request.credential_ref or credential_use is None or not getattr(tool, "credential_authenticator", None):
+        return request
+    finder = getattr(credential_use, "space_credential_for_url", None)
+    if not callable(finder):
+        return request
+    selection = finder(request.url)
+    status = getattr(selection, "status", "")
+    if selection is None or status == "disabled":
+        return request
+    if status == "selected":
+        from ..user_space.task_credential_groups import credential_injected_header_names
+
+        if credential_injected_header_names(selection.row) & {str(key).lower() for key in request.headers}:
+            return request
+        return replace(request, credential_ref=selection.credential_ref, auto_selection=selection)
+    return replace(request, auto_selection=selection)
+
+
+# LLM: 自动选中时只补充选择事实；无可用凭据且服务端回 401/403 时给出“本空间无该系统凭据”三要素诊断，其它结果原样返回。
+# 函数用途: 把空间池自动匹配结论并入 web_fetch 回执。
+def _space_credential_outcome(result: ToolHandlerOutcome, request: _WebFetchRequest) -> ToolHandlerOutcome:
+    selection = request.auto_selection
+    if selection is None or not isinstance(result, ToolHandlerOutcome):
+        return result
+    if getattr(selection, "status", "") == "selected":
+        facts = dict(result.result_envelope.get("credential_selection") or {})
+        facts.update(schema="credential-selection.v1", auto_resolved=True, requested_credential_ref="",
+                     effective_credential_ref=facts.get("effective_credential_ref") or selection.credential_ref,
+                     selection_reason=selection.reason, origin=selection.origin, alias=selection.alias,
+                     pool_scope=selection.pool_scope)
+        return replace(result, result_envelope={**result.result_envelope, "credential_selection": facts})
+    status = result.result_envelope.get("http_status")
+    if result.ok or status not in (401, 403):
+        return result
+    from ..user_space.task_credential_groups import space_credential_error
+
+    error = space_credential_error(selection, stage="http_response", effect_outcome=result.effect_outcome or "succeeded")
+    diagnostic = {**error.diagnostic, "http_status": status, "unauthenticated_request_sent": True,
+                  "credential_attached": False, "message": str(error)}
+    return replace(
+        result,
+        output=f"{error}（目标返回 HTTP {status}，本次为未携带凭据的普通请求。）\n{result.output}",
+        error_code="CREDENTIAL_INPUT_UNAVAILABLE",
+        result_envelope={**result.result_envelope, "credential_space": diagnostic},
+        next_action=(f"本次已发送未携带凭据的普通请求并收到 HTTP {status}；"
+                     f"请由本空间成员用 {diagnostic['card_guidance']} 发送安全凭据卡后重试，勿在聊天发送密码。"),
+    )
 
 
 def _extract_urls(tool: WebFetchTool, params: dict[str, Any]) -> list[str]:

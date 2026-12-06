@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2019,
+  "count": 2026,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14826,6 +14826,62 @@
       "unit": "个",
       "category": "其它",
       "description": "片内前两次让步询问一律不让步，未在片首暂停的片因此至少推进一批（运行域一个表批次，调度两行，审计/工具三行）。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_EXPIRY_WARNING_SECONDS",
+      "file": "agent_py_agent/agent/user_space/task_credential_groups.py",
+      "value": 259200,
+      "unit": "秒",
+      "category": "其它",
+      "description": "凭据到期前提前多少秒发出一次去重的到期提醒；单张卡可用 expiry_warning_seconds 覆盖。"
+    },
+    {
+      "name": "CREDENTIAL_VERIFIED_REFRESH_SECONDS",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已验证凭据再次成功时，距上次写回超过该秒数才刷新 verified_at，避免每次成功调用都重写记录。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_JOB_BINDING_COUNT",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 512,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个空间记录声明了凭据目标的监控数量上限，超出丢弃最久未更新的绑定。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_JOB_TARGETS_COUNT",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "单个监控可声明的凭据目标（origin 或系统别名）数量上限。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_NOTIFICATION_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 256,
+      "unit": "条",
+      "category": "其它",
+      "description": "每个空间保留的去重通知条数上限（含已投递与投递失败），超出丢弃最旧。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_USAGE_COALESCE_SECONDS",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一凭据/任务/结果在该秒数内重复使用不再写账（避免高频调用写放大）；超出后才在同一条上累计窗口次数并刷新最近时间。"
+    },
+    {
+      "name": "SPACE_CREDENTIAL_USAGE_TRAIL_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/task_credential_verification.py",
+      "value": 16,
+      "unit": "条",
+      "category": "其它",
+      "description": "每条凭据保留的最近使用记录条数上限，超出丢弃最旧，365 天运行也不会无界增长。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

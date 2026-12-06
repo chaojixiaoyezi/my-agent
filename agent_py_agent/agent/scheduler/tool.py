@@ -270,6 +270,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "expected_version": {"type": "integer", "minimum": 1, "description": "更新现有任务时使用 get/list 返回的 version。"},
                 "name": {"type": "string", "description": "create 必填的简短名称；update 可选。"},
                 "prompt": {"type": "string", "description": "到点后执行的完整用户要求，执行与通知身份由宿主固定。"},
+                "credential_targets": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1},
+                    "description": "可选：本监控依赖的系统URL或别名；每次运行从本空间凭据池解析，换卡/轮换无需改任务。"},
                 "schedule_kind": {"type": "string", "enum": ["at", "every", "cron", "event_source"], "description": "计划类型。"},
                 "event_source": subschemas["event_source"],
                 "at": {
@@ -626,12 +628,24 @@ class ScheduleTool(BaseTool):
             if coverage:
                 payload["coverage"] = coverage
             return _success(action, payload)
+        targets = params.get("credential_targets") if action in {"create", "update"} else None
+        if targets is not None:
+            targets = _credential_targets(targets)
+            if isinstance(targets, ToolHandlerOutcome):
+                return targets
+            params = {key: value for key, value in params.items() if key != "credential_targets"}
+            if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS):
+                job = repository.get_job(job_id)
+                return _with_credential_targets(self.agent, _success(action, {"job": _job_projection(job, include_prompt=True)}),
+                                                job_id, targets)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
                 outcome = self._create(repository, params, prepared)
             else:
                 outcome = self._mutate_existing(repository, action, params, prepared)
+        if targets is not None and outcome.ok:
+            outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
@@ -1136,6 +1150,62 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
             "response_preview": str(run.get("response") or "")[:500],
         })
     return payload
+
+
+_UPDATE_FIELD_KEYS = frozenset({"name", "prompt", "misfire_grace_seconds", "policy", "execution", "execution_target",
+                                "precheck", "postcheck", "delivery", "rules", "skill_ids", "schedule_kind", "at",
+                                "after_seconds", "every_seconds", "anchor_at", "cron", "timezone", "event_source",
+                                "delivery_policy", "notify_mode"})
+
+
+# LLM: 只做形态校验与规范化（origin或系统别名），不读凭据、不改调度账；非法项明确拒绝不猜。
+# 函数用途: 规范化监控声明的凭据目标列表。
+def _credential_targets(raw):
+    from ..user_space.task_credential_groups import parse_credential_target
+    from ..user_space.task_credential_storage import CredentialInputError
+    from ..user_space.task_credential_verification import SPACE_CREDENTIAL_JOB_TARGETS_COUNT
+
+    if not isinstance(raw, list) or len(raw) > SPACE_CREDENTIAL_JOB_TARGETS_COUNT:
+        return _error(f"credential_targets 必须是最多 {SPACE_CREDENTIAL_JOB_TARGETS_COUNT} 项的字符串数组", "TOOL_INVALID_ARGUMENTS")
+    normalized: list[str] = []
+    for item in raw:
+        try:
+            _kind, value = parse_credential_target(item)
+        except CredentialInputError as exc:
+            return _error(str(exc), "TOOL_INVALID_ARGUMENTS")
+        if value not in normalized:
+            normalized.append(value)
+    return normalized
+
+
+# LLM: 绑定只存目标文本（不存引用），运行时每次按当前空间池解析；预检只报告可用性与发卡指引，不阻断创建、不解密。
+# 函数用途: 保存监控凭据目标并把逐项预检结果并入调度回执。
+def _with_credential_targets(agent, outcome, job_id, targets):
+    from ..user_space.task_credential_groups import select_space_credential, space_credential_error
+    from ..user_space.task_credential_storage import CredentialInputError
+    from ..user_space.task_credential_verification import bind_job_credential_targets
+
+    bind_job_credential_targets(agent, job_id, targets)
+    report = []
+    for target in targets:
+        try:
+            selection = select_space_credential(agent, target, notify_expiry=False)
+        except CredentialInputError as exc:
+            report.append({"target": target, "status": "unavailable", "message": str(exc)})
+            continue
+        except (LookupError, OSError, RuntimeError, ValueError) as exc:
+            report.append({"target": target, "status": "unavailable", "message": f"当前无法核验空间凭据（{type(exc).__name__}），运行时将重新解析。"})
+            continue
+        item = {"target": target, "status": selection.status, "credential_ref": selection.credential_ref,
+                "selection_reason": selection.reason}
+        if selection.status != "selected":
+            error = space_credential_error(selection)
+            item.update(message=str(error), card_guidance=error.diagnostic.get("card_guidance", ""))
+        report.append(item)
+    payload = json.loads(outcome.output)
+    payload["credential_targets"] = report
+    return replace(outcome, output=json.dumps(payload, ensure_ascii=False),
+                   result_envelope={**outcome.result_envelope, "credential_targets": report})
 
 
 def _success(action: str, payload: dict[str, object]) -> ToolHandlerOutcome:

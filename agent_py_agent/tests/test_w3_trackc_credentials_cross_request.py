@@ -12,6 +12,7 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
 from agent_py_agent.agent.tooling.task_credential_tool import RequestCredentialsTool
 from agent_py_agent.agent.user_space import task_credentials
 from agent_py_agent.agent.user_space.task_credentials import (
+    CredentialCardOptions,
     credential_headers,
     list_credentials_for_owner,
     manage_credential_for_owner,
@@ -42,7 +43,8 @@ def _call(agent, **params):
 
 
 def _submitted(ctx):
-    ref, path, body, _sent = _card(ctx)
+    # 本文件验证任务级卡；R1 后 local/main 带 URL 默认 owner 空间池，故显式指定 task。
+    ref, path, body, _sent = _card(ctx, options=CredentialCardOptions(access_scope="task"))
     assert resolve_private_interaction(ctx.agent, body, channel="feishu", actor_id="ou_synthetic")["ok"]
     return ref, path
 

@@ -181,12 +181,7 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
         except ValueError as exc:
             raise _map_credential_use_error(exc) from None
         path = credential_path(home_paths.owner_home_dir, row['credential_ref'])
-        selection = {
-            'schema': 'credential-selection.v1',
-            'requested_credential_ref': reference,
-            'effective_credential_ref': row['credential_ref'],
-            'access_scope': row.get('access_scope', 'task'),
-        }
+        selection = _selection_facts(reference, row['credential_ref'], row.get('access_scope', 'task'), row)
         if row['authentication'] == 'collected':
             return _with_credential_selection(_collected_preflight_outcome(reference, row), selection), ()
         expected_generation = int(row.get('generation', 1))
@@ -216,12 +211,7 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
         if effective_ref != row['credential_ref']:
             path = credential_path(home_paths.owner_home_dir, effective_ref)
             row = read_credential_row(path, stage='credential_use')
-            selection = {
-                'schema': 'credential-selection.v1',
-                'requested_credential_ref': reference,
-                'effective_credential_ref': effective_ref,
-                'access_scope': effective_scope,
-            }
+            selection = _selection_facts(reference, effective_ref, effective_scope, row)
 
     turn_red = turn_credential_redaction(agent)
     cipher = _cipher(agent.home_paths.owner_home_dir, existing_only=True)
@@ -236,6 +226,12 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
             raise
         except Exception as exc:
             _scrub_exception_secrets(exc, secrets)
+            if isinstance(exc, OSError):
+                from .task_credential_verification import record_credential_usage
+
+                # DNS/连接/超时只记“不可达”，绝不当作密码错误或改写凭据状态。
+                record_credential_usage(agent, credential_ref=row.get('credential_ref'), origin=row.get('origin'),
+                                        outcome='unreachable', consumer='web_fetch')
             raise
 
     secrets = list(values.values())
@@ -521,10 +517,29 @@ def _collected_preflight_outcome(requested_ref: str, row: dict) -> ToolHandlerOu
     )
 
 
+# LLM: 选择事实只含opaque引用、范围、origin/别名与选择原因，绝不含账号、密文或认证头。
+# 函数用途: 构造工具/任务日志中的凭据选择事实（R4：显式引用或空间池替代）。
+def _selection_facts(requested, effective, access_scope, row):
+    import logging
+
+    facts = {
+        'schema': 'credential-selection.v1',
+        'requested_credential_ref': requested,
+        'effective_credential_ref': effective,
+        'access_scope': access_scope,
+        'selection_reason': 'explicit' if requested == effective else 'space_pool',
+        'origin': str(row.get('origin') or ''),
+        'alias': str(row.get('alias') or ''),
+    }
+    logging.getLogger(__name__).info('credential_selection requested_ref=%s effective_ref=%s access_scope=%s reason=%s',
+                                     requested, effective, access_scope, facts['selection_reason'])
+    return facts
+
+
 # LLM: 只有宿主认证入口可构造本事实；引用均已原路径校验，绝不复制账号、密文或认证头，不能据展示裁决权限。
-# 函数用途: 让工具审计准确记录请求引用与实际使用的凭据，便于确认群成员使用了哪个账号范围。
+# 函数用途: 让工具审计准确记录请求引用与实际使用的凭据（群与owner空间同样记录），便于确认使用了哪个账号。
 def _with_credential_selection(response, selection):
-    if selection['access_scope'] != 'group':
+    if selection['access_scope'] not in ('group', 'owner'):
         return response
     if isinstance(response, ToolHandlerOutcome):
         return replace(response, result_envelope={**response.result_envelope, 'credential_selection': selection})

@@ -303,6 +303,9 @@ def verify_credential_row_signature_for_home(owner_home, row):
         valid = valid and payload.get('access_scope', 'task') == row.get('access_scope', 'task')
         if isinstance(payload, dict) and (row.get('schema_version') == 'task_credential.v2' or payload.get('schema_version') == 'task_credential.v2'):
             valid = valid and all(payload.get(k) == row.get(k) for k in ('schema_version', 'origin', 'collection_mode'))
+        if isinstance(payload, dict) and ('alias' in row or 'alias' in payload):
+            # 系统别名参与空间池解析，必须与宿主签名一致，防止改写记录把凭据挂到别的系统名下。
+            valid = valid and payload.get('alias') == row.get('alias')
         if isinstance(payload, dict) and ('browser_consumer' in row or 'browser_consumer' in payload):
             valid = (
                 valid

@@ -193,7 +193,29 @@ def _render(action: str, result: dict) -> str:
         lines.append(f"- {row.get('credential_ref')} scope={row.get('access_scope')} status={row.get('status')} "
                      f"origin={row.get('origin')} task={row.get('origin_task_id') or '-'} expires_at={row.get('expires_at')} "
                      f"secret_present={str(row.get('secret_present')).lower()}{flags}")
+        if action == "list":
+            consumers = ",".join(_consumer_label(item) for item in row.get("recent_consumers") or ()) or "-"
+            lines.append(f"  alias={row.get('alias') or '-'} submitter={row.get('submitter') or '-'} "
+                         f"submitted_at={row.get('submitted_at')} last_verified_at={row.get('last_verified_at')} "
+                         f"verification_status={row.get('verification_status') or '-'} "
+                         f"effective_status={row.get('effective_status') or '-'} "
+                         f"replaced_by={row.get('replaced_by') or '-'} usage_count={row.get('usage_count', 0)} "
+                         f"consumers={consumers}")
+    if action == "list":
+        ledger = result.get("ledger") if isinstance(result.get("ledger"), dict) else {}
+        for job_id, targets in sorted((ledger.get("job_targets") or {}).items()):
+            lines.append(f"job {job_id} credential_targets={','.join(targets)}")
     return "\n".join(lines)
+
+
+# LLM: 只拼接账内opaque任务/监控编号、时间与分类结果，不读凭据记录。
+# 函数用途: 把一条最近消费者账目渲染成紧凑标签。
+def _consumer_label(item) -> str:
+    if not isinstance(item, dict):
+        return "-"
+    who = item.get("job_id") and f"job:{item['job_id']}" or item.get("task_id") and f"task:{item['task_id']}" or "-"
+    return f"{who}@{item.get('consumer') or '-'}/{item.get('outcome') or '-'}"
+
 
 
 __all__ = ["add_credential_subcommands", "cmd_credentials", "cmd_portal_credentials"]

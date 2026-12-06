@@ -286,13 +286,18 @@ def test_absolute_expiry_releases_dependency_and_ready_cannot_revive(background)
     assert len(background.store.wakes.pending()) == 1
 
 
-def test_cancelled_root_rejects_callback_and_does_not_resume(background):
-    _ref, path, body, _sent = _card(background)
+@pytest.mark.parametrize('access_scope', ['task', 'owner'])
+def test_cancelled_root_rejects_callback_and_does_not_resume(background, access_scope):
+    _ref, path, body, _sent = _card(background, options=CredentialCardOptions(access_scope=access_scope))
     row = read_json_object_report(path, context='test').payload
     arm_input_dependency(background.agent, row['input_id'])
     background.store.tasks.update_status({'task_id':background.task_id,'status':'cancelled'})
-    with pytest.raises(ValueError):
-        resolve_private_interaction(background.agent, body, channel='feishu', actor_id='ou_synthetic')
+    if access_scope == 'task':
+        with pytest.raises(ValueError):
+            resolve_private_interaction(background.agent, body, channel='feishu', actor_id='ou_synthetic')
+    else:
+        # R1：local/main 带 URL 的卡属 owner 空间池，与原任务解耦可脱离保存；但绝不唤醒已取消的原任务。
+        assert resolve_private_interaction(background.agent, body, channel='feishu', actor_id='ou_synthetic')['ok']
     reconcile_input_dependencies(background.agent, task_id=background.task_id)
     assert background.store.wakes.pending() == []
     assert not task_has_waiting_input(background.agent, background.task_id)

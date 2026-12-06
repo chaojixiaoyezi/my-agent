@@ -1,13 +1,17 @@
 # LLM: 群共享只读取原私密凭据row；当前typed actor、完整实时成员和显式access_scope共同授权，摘要安全公开authentication与authentication_configured，不创建索引或缓存。
-# 模块用途: 按实际填写人优先解析本群凭据并返回含认证状态的安全摘要；本人未撤销的不可用记录不自动降到别人，主动撤销后才允许共享候选。
+#   一个空间=一个凭据池：提交人只作账本元数据，不再作同群使用门；跨群/跨owner仍由owner目录与群身份严格隔离。
+# 模块用途: 空间凭据池（群=group、飞书私聊与local/main=owner）：按origin/别名与“显式引用→最近验证→最近提交”解析当前凭据，
+#   计算轮换/撤销后的有效状态、安全账本与“本空间无该系统凭据”诊断，并提供群共享发现摘要；损坏记录只计数跳过，不阻断整个空间池。
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from ..capability.runtime_config_reload import capability_config_for_agent
 from ..common.nofollow_fs import open_directory_beneath, read_text_beneath
@@ -24,8 +28,9 @@ _RETIRED = frozenset({'revoked', 'cancelled', 'failed'})
 _MANAGEMENT = frozenset({'configure', 'update', 'revoke', 'share'})
 
 
-# LLM: 默认选择只在部署能力明确开启的群生效；私聊/旧task不升级，启用群缺实时身份则失败而非降级发卡。
-# 函数用途: 在原申请入口决定新凭据采用群共享还是原任务作用域，不写记录或发送卡片。
+# LLM: 默认选择只在部署能力明确开启的群生效；启用群缺实时身份则失败而非降级发卡。
+#   飞书私聊与本机 local/main（含 TUI 发起）同为 owner 空间：带 URL 即 owner 池，不再看发起线程通道，保持 Feishu/TUI 对等。
+# 函数用途: 在原申请入口决定新凭据采用群共享、owner空间池还是原任务作用域，不写记录或发送卡片。
 def new_credential_access_scope(agent, scope, *, url: str = "") -> str:
     owner_kind = getattr(agent.home_paths, 'owner_kind', '')
     if owner_kind == 'group':
@@ -35,26 +40,13 @@ def new_credential_access_scope(agent, scope, *, url: str = "") -> str:
         _context(agent, scope)
         return 'group'
     has_url = isinstance(url, str) and bool(url.strip())
-    if owner_kind == 'user':
+    if owner_kind in ('user', 'main'):
         return 'owner' if has_url else 'task'
-    if owner_kind == 'main' and has_url:
-        store = getattr(agent, 'conversation_store', None)
-        if store is not None:
-            root_task_id = getattr(scope, 'root_task_id', '')
-            link, link_err = store.tasks.load_report(root_task_id) if root_task_id else (None, 'empty')
-            link_thread_id = getattr(link, 'thread_id', '') if (not link_err and link is not None) else ''
-            origin_thread_id = link_thread_id or getattr(scope, 'thread_id', '')
-            if origin_thread_id:
-                thread, thread_err = store.threads.load_report(origin_thread_id)
-                channel = getattr(thread, 'channel', '')
-                if not channel and getattr(thread, 'channel_bindings', None):
-                    channel = getattr(thread.channel_bindings[0], 'channel', '')
-                if not thread_err and channel == 'feishu':
-                    return 'owner'
     return 'task'
 
 
-# LLM: group失败直接抛错；use核own优先，管理限原请求人/填写人，notification必须仍是未被替换的精确旧row而非resolver新ref。
+# LLM: group失败直接抛错；use只核调用者是本群当前成员且该row仍是池内当前可用记录（不核提交人）；
+#   管理仍限原请求人/填写人，notification必须仍是未被替换的精确旧row而非resolver新ref。
 # 函数用途: 给原使用和管理入口复用群授权；返回False只表示旧task记录仍须走原门。
 def group_credential_access(agent, row, scope, operation='use') -> bool:
     if _access_scope(row) != 'group':
@@ -65,42 +57,40 @@ def group_credential_access(agent, row, scope, operation='use') -> bool:
         if actor.actor_id not in (row.get('actor_id'), row.get('submitter_actor_id')):
             _denied('只有原请求人或实际填写人可以管理这份群凭据。')
     elif operation == 'use':
-        rows = _rows(agent, owner, chat)
+        rows = _pool_rows(agent, owner, row['origin'])
         _require_current_row(row, rows)
-        active = _current_rows(rows)
-        own = _own_rows(active, actor.actor_id, row['origin'])
-        if (own and row.get('submitter_actor_id') != actor.actor_id) or row not in active or not _usable(row):
-            _denied('自己的同站点凭据优先；不可用时请决定更新或撤销，未自动使用别人的凭据。')
+        if row['credential_ref'] in _superseded(rows) or not _usable(row):
+            _denied('该群凭据已被替换、撤销、拒绝或过期，未使用；请改用本群当前可用凭据。')
     elif operation == 'notification':
-        rows = _rows(agent, owner, chat)
+        rows = _pool_rows(agent, owner, row['origin'])
         _require_current_row(row, rows)
-        if row not in _current_rows(rows):
+        if row['credential_ref'] in _superseded(rows):
             _denied('此凭据已被成功替换，不再发送旧认证拒绝通知。')
     elif operation != 'status':
         _denied('群凭据操作无效。')
     return True
 
 
-# LLM: 旧group handle仅定位本群准确origin，解析不写别名/复制密文；一次HTTP前选择实际row，失败不在同请求换账号重试。
+# LLM: 旧group handle仅定位本群准确origin(+别名)，解析不写别名/复制密文；一次HTTP前选择实际row，失败不在同请求换账号重试。
+#   显式引用仍可用即直接使用；已被替换/撤销/拒绝/过期时按空间池“最近验证→最近提交”改用当前凭据（轮换零改动）。
 # 函数用途: 将监控或旧引用解析为本次实际可用凭据，调用方必须以返回row记录认证结果及requested/effective引用。
 def resolve_group_credential(agent, row, scope, *, origin) -> dict:
+
     if _access_scope(row) != 'group':
         _denied('只有明确共享的群凭据可以解析当前可用引用。')
-    actor, owner, chat = _context(agent, scope)
+    _actor, owner, chat = _context(agent, scope)
     _validate_group_row(row, owner, chat)
     target = _origin(origin)
     if not target or row['origin'] != target:
         _denied('群凭据引用不属于此接口。')
-    rows = _rows(agent, owner, chat)
-    _require_current_row(row, rows)
-    candidates, own_present = _candidates(rows, actor.actor_id, target)
-    if not candidates:
-        _denied('自己的凭据尚不可用，请决定更新或撤销。' if own_present else '本群没有可用的同站点凭据。')
-    if own_present:
-        return _stable(candidates)[0]
-    exact = next((item for item in candidates if item['credential_ref'] == row['credential_ref']), None)
-    same_submitter = [item for item in candidates if item.get('submitter_actor_id') == row.get('submitter_actor_id')]
-    return exact or _stable(same_submitter or candidates)[0]
+    _require_current_row(row, _pool_rows(agent, owner, target))
+    alias = str(row.get('alias') or '')
+    selection = select_space_credential(agent, ('alias', alias) if alias else ('origin', target),
+                                        explicit_ref=row['credential_ref'], authorize=False, scope=scope,
+                                        require_origin=target)
+    if selection.status != 'selected':
+        raise space_credential_error(selection, stage='group_authorization')
+    return selection.row
 
 
 # LLM: 摘要只白名单标量，不复制headers/query/note/用户名/密文/任意metadata；name筛选不能把本人不可用误判成没有本人凭据。
@@ -130,8 +120,8 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
         signed_own_tasks.append(row)
-    active = _current_rows(rows)
-    active_combined_refs = {row['credential_ref'] for row in _current_rows([*rows, *signed_own_tasks])}
+    active = _active_rows(rows)
+    active_combined_refs = {row['credential_ref'] for row in _active_rows([*rows, *signed_own_tasks])}
     active_own_tasks = [row for row in signed_own_tasks if row['credential_ref'] in active_combined_refs]
     enabled = getattr(capability_config_for_agent(agent), 'im_group_shared_credentials_enabled', False) is True
     usable_own_tasks = [
@@ -153,20 +143,9 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         )
     ]
     if enabled:
-        group_candidates, group_own_present = (
-            _candidates(rows, actor.actor_id, origin)
-            if origin
-            else ([], bool(_own_rows(active, actor.actor_id, None)))
-        )
-        own_present = group_own_present or bool(own_scope_tasks)
-        if origin:
-            pool = (
-                [row for row in group_candidates if row.get('submitter_actor_id') == actor.actor_id] + usable_own_tasks
-                if own_present
-                else group_candidates
-            )
-        else:
-            pool = []
+        # 提交人只是元数据：own_present 仅如实告知，不改变候选集合或顺序。
+        own_present = bool(_own_rows(active, actor.actor_id, origin or None)) or bool(own_scope_tasks)
+        pool = ([row for row in active if row['origin'] == origin and _usable(row)] + usable_own_tasks) if origin else []
         candidates = [row for row in pool if not name or row.get('credential_name') == name]
         visible_group = [
             row for row in rows
@@ -196,11 +175,12 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
             if operation == 'find'
             else []
         )
-    selected_row = _stable(candidates)[0] if candidates else None
+
+    selected_row = sorted(candidates, key=selection_key)[0] if candidates else None
     selected = selected_row['credential_ref'] if selected_row is not None else ''
-    reason = ('own_credential' if own_present else 'group_credential') if selected else (
+    reason = ('own_credential' if selected_row.get('submitter_actor_id') == actor.actor_id else 'group_credential') if selected else (
         'group_sharing_disabled' if (not enabled and not own_present) else 'list_only' if not origin else
-        'own_credential_unavailable' if own_present else 'no_usable_credential')
+        'no_usable_credential')
     active_refs = {row['credential_ref'] for row in active}
     group_entries = [
         _summary(
@@ -224,7 +204,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         )
         for row in _stable(visible_own_tasks)
     ]
-    return {
+    result = {
         'credentials': group_entries + task_entries,
         'shareable_credentials': [
             _summary(row, actor.actor_id)
@@ -245,9 +225,17 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         'usable_in_current_task': selected_row is not None,
         'available_consumers': _available_consumers(selected_row, usable=True) if selected_row is not None else [],
         'selection_reason': reason,
+        'selection_priority': (
+            ('most_recently_verified' if selection_key(selected_row)[0] == 0 else 'most_recently_submitted')
+            if selected_row is not None else ''
+        ),
         'own_credential_present': own_present,
         'group_sharing_enabled': enabled,
+        'unreadable': getattr(all_rows, 'unreadable', 0),
     }
+    if operation == 'list':
+        result['ledger'] = _space_ledger(agent, owner, 'group' if enabled else '')
+    return result
 
 
 # LLM: 个人站点凭据按owner/actor/origin发现，不跨人/跨群，支持list和find操作，不返回密码或密文。
@@ -322,7 +310,8 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
                 continue
             if not isinstance(row.get('origin'), str) or not row['origin']:
                 continue
-            if row.get('owner') != owner or row.get('channel') != channel or row.get('actor_id') != actor_id:
+            # owner 空间即一个池：提交/请求人只是元数据，只核原owner身份。
+            if row.get('owner') != owner:
                 continue
             if row.get('credential_ref') + '.json' != file_name:
                 continue
@@ -333,8 +322,8 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
             owner_rows.append(row)
     from .task_credentials import credential_public_view, credential_usable_in_task
 
-    active = _current_rows(owner_rows)
-    active_combined = _current_rows([*owner_rows, *[r for r in task_rows if r.get('origin')]])
+    active = _active_rows(owner_rows)
+    active_combined = _active_rows([*owner_rows, *[r for r in task_rows if r.get('origin')]])
     active_refs = {r['credential_ref'] for r in active}
     active_all_refs = {r['credential_ref'] for r in active_combined}
     own = _own_rows(active, actor_id, origin or None)
@@ -371,7 +360,8 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
         if (not origin or r.get('origin') == origin)
         and (not name or r.get('credential_name') == name)
     ]
-    selected_row = _stable(usable_candidates)[0] if (operation == 'find' and usable_candidates) else None
+
+    selected_row = sorted(usable_candidates, key=selection_key)[0] if (operation == 'find' and usable_candidates) else None
     selected = selected_row['credential_ref'] if selected_row is not None else ''
     own_present = bool(own or own_task_scope)
     reason = (
@@ -425,7 +415,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
             'submitted_at': r.get('submitted_at'),
             'expires_at': r.get('ready_expires_at', r.get('expires_at')),
         })
-    return {
+    result = {
         'status': 'ok',
         'operation': operation,
         'access_scope': 'owner',
@@ -445,8 +435,22 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
         'usable_in_current_task': selected_row is not None,
         'available_consumers': _available_consumers(selected_row, usable=True) if selected_row is not None else [],
         'selection_reason': reason,
+        'selection_priority': (
+            ('most_recently_verified' if selection_key(selected_row)[0] == 0 else 'most_recently_submitted')
+            if selected_row is not None else ''
+        ),
         'credentials': owner_entries + task_entries,
     }
+    if operation == 'list':
+        result['ledger'] = _space_ledger(agent, owner, 'owner')
+    return result
+
+
+# LLM: 调用方已完成本空间身份核验（群实时成员门/owner执行门）；账本只含白名单元数据与有界消费轨迹，零明文。
+# 函数用途: 生成 list 操作附带的完整安全空间账本。
+def _space_ledger(agent, owner, pool_scope):
+
+    return space_ledger(agent.home_paths.owner_home_dir, owner, pool_scope)
 
 
 # LLM: 调用方须在凭据写锁外执行；不缓存成员，只核当前原claim/child attempt及原HostActor，status/revoke可不要求开关。
@@ -537,40 +541,71 @@ def _rows(agent, owner, chat, *, include_task=False):
             names = sorted(os.listdir(descriptor))
         finally:
             os.close(descriptor)
-        rows = []
+        rows = _RowList()
         for name in names:
             if re.fullmatch(r'cred_[0-9a-f]{32}\.json', name) is None:
                 continue
             try:
                 text = read_text_beneath(home, (*PRIVATE_INTERACTIONS_OWNER_PARTS, name))
-            except UnicodeError:
-                _denied('凭据记录编码损坏，未自动改用其它人的凭据。')
-            if text is None:
-                _denied('凭据记录在读取期间变化，请重试。')
-            try:
-                row = json.loads(text)
-            except (UnicodeError, ValueError):
-                _denied('凭据记录损坏，未自动改用其它人的凭据。')
-            if _access_scope(row) == 'owner':
+                row = json.loads(text) if text is not None else None
+                if row is None or _access_scope(row) == 'owner':
+                    if row is None:
+                        rows.unreadable += 1
+                    continue
+                if _access_scope(row) == 'task' and (not include_task or not isinstance(row.get('presentation'), dict)
+                        or row['presentation'].get('kind') != 'group'):
+                    continue
+                _validate_group_row(row, owner, chat)
+                if row['credential_ref'] + '.json' != name:
+                    _denied('凭据记录与引用冲突。')
+            except (OSError, UnicodeError, ValueError):
+                # 共享池里损坏/越界记录只是不可用，不能阻断其它成员的可用凭据；只计数，不记录内容。
+                rows.unreadable += 1
                 continue
-            if _access_scope(row) == 'task' and (not include_task or not isinstance(row.get('presentation'), dict)
-                    or row['presentation'].get('kind') != 'group'):
-                continue
-            _validate_group_row(row, owner, chat)
-            if row['credential_ref'] + '.json' != name:
-                _denied('凭据记录与引用冲突。')
             rows.append(row)
         return rows
 
 
-# LLM: 请求row必须仍等于原记录；旧handle可已revoked但不能伪造scope/代次来跨群定位，也不复活旧密文。
+class _RowList(list):
+    """本次读取的原row集合，附带损坏/越界而被跳过的记录数。"""
+
+    unreadable = 0
+
+
+# LLM: 只读本群池内同origin已签名记录（复用空间池读取器），损坏记录跳过；不建索引或缓存。
+# 函数用途: 取得判断替换/轮换与当前性所需的同origin群池记录。
+def _pool_rows(agent, owner, origin):
+
+    rows, _unreadable = read_space_credential_rows(agent.home_paths.owner_home_dir)
+    return pool_member_rows(agent.home_paths.owner_home_dir, owner, 'group', rows, match=('origin', origin))
+
+
+# LLM: 委托空间池的替换链/同提交人轮换判定，群与owner空间同一口径。
+# 函数用途: 返回本次集合中已被替换的 {旧ref: 新ref}。
+def _superseded(rows):
+
+    return superseded_credentials(rows)
+
+
+# LLM: 统一用空间池的替换/轮换判定排除已退役记录，环路失败关闭（成员全部退役）而不是抛出阻断整个池。
+# 函数用途: 返回本次集合中仍为当前的记录。
+def _active_rows(rows):
+    retired = _superseded(rows)
+    return [row for row in rows if row['credential_ref'] not in retired]
+
+
+# LLM: 请求row的身份/代次/状态/密文必须仍等于原记录；旧handle可已revoked但不能伪造scope/代次来跨群定位，也不复活旧密文。
+#   只比较授权相关字段：验证时间、使用轨迹等账本元数据并发更新不应让同一记录失效。
 # 函数用途: 在解析前拒绝已更换、损坏或并发改变的调用投影。
 def _require_current_row(row, rows):
-    if not any(item == row for item in rows):
+    keys = ('credential_ref', 'owner', 'channel', 'actor_id', 'submitter_actor_id', 'scope', 'origin', 'alias',
+            'access_scope', 'generation', 'status', 'ready_expires_at', 'reference', 'ciphertext', 'authentication',
+            'auth_config', 'header_name', 'presentation', 'replaces_ref', 'replaces_generation')
+    if not any(all(item.get(key) == row.get(key) for key in keys) for item in rows):
         _denied('凭据记录已经变化，请重新读取原引用。')
 
 
-# LLM: own只取实际填写人；主动撤销及未成功输入不占own池，未撤销拒绝/过期/待配置仍阻止换人。
+# LLM: own只取实际填写人；主动撤销及未成功输入不计入。结果只作 own_credential_present 元数据，不再阻止使用他人凭据（R2）。
 # 函数用途: 取得当前发起人的同origin原记录集合，名称和请求者不影响归属。
 def _own_rows(rows, actor_id, origin):
     return [row for row in rows if (origin is None or row['origin'] == origin) and row.get('submitter_actor_id') == actor_id
@@ -598,52 +633,6 @@ def _available_consumers(row, *, usable: bool) -> list[str]:
     if auth == 'collected':
         return ['run_command', 'browser_fill']
     return []
-
-
-# LLM: 使用门和发现共用own池裁决，不能先过滤失效/名称后把本人记录变成不存在。
-# 函数用途: 返回可推荐集合及本人存在事实，不选更高权限替代账号。
-def _candidates(rows, actor_id, origin):
-    active = _current_rows(rows)
-    own = _own_rows(active, actor_id, origin)
-    return [row for row in (own or active) if row['origin'] == origin and _usable(row)], bool(own)
-
-
-# LLM: superseded仅是原replacement事实的本次只读投影；真实提交+同群同origin+原代次+合法请求者缺一不可，取消未填不能退休旧key。
-# 函数用途: 排除已被成功替换的旧row，避免用户撤销新key后旧key复活；不修改任何记录或建立引用别名。
-def _current_rows(rows):
-    indexed = {row['credential_ref']: row for row in rows}
-    retired, edges = set(), {}
-    for row in rows:
-        old_ref = row.get('replaces_ref')
-        old = indexed.get(old_ref) if isinstance(old_ref, str) else None
-        if (old is None or row.get('status') not in ('ready', 'expired', 'revoked')
-                or not _submitted(row) or row['origin'] != old['origin']
-                or type(row.get('replaces_generation')) is not int or type(old.get('generation')) is not int
-                or row['replaces_generation'] != old['generation'] or old['generation'] < 1
-                or row.get('actor_id') not in (old.get('actor_id'), old.get('submitter_actor_id'))):
-            continue
-        if old_ref == row['credential_ref']:
-            _denied('凭据替换关系损坏，未自动切换凭据。')
-        edges[row['credential_ref']] = old_ref
-        retired.add(old_ref)
-    checked = set()
-    for reference in edges:
-        seen = set()
-        while reference in edges and reference not in checked:
-            if reference in seen:
-                _denied('凭据替换关系损坏，未自动切换凭据。')
-            seen.add(reference)
-            reference = edges[reference]
-        checked.update(seen)
-    return [row for row in rows if row['credential_ref'] not in retired]
-
-
-# LLM: replacement完成事实只取原提交时间/ready期限；坏期限不能使旧本人记录消失并触发借他人key。
-# 函数用途: 验证原row曾成功提交，主动撤销后无需仍保存密文。
-def _submitted(row):
-    submitted, deadline = row.get('submitted_at'), row.get('ready_expires_at')
-    return (_finite(submitted) and submitted > 0 and _finite(deadline) and deadline >= 0
-        and (deadline > 0 or type(row.get('ttl_seconds')) is int and row['ttl_seconds'] == 0))
 
 
 # LLM: 时间元数据允许有限int/float，拒绝bool/NaN/无限及整数溢出；坏值不能参与授权投影。
@@ -718,3 +707,513 @@ def _shareable(agent, row, actor_id):
 # 函数用途: 统一拒绝群凭据越界或缺事实，保留原凭据工具的安全错误协议。
 def _denied(message):
     raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', message, stage='group_authorization', effect_outcome='not_started')
+
+
+# ---- 空间凭据池（R1/R2/R4/R7/R8）：群与 owner 空间共用的读取、选择、账本与执行解析 ----
+
+_LOGGER = logging.getLogger(__name__)
+_FILE_RE = re.compile(r'cred_[0-9a-f]{32}\.json\Z')
+_ALIAS_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
+_HTTP_AUTH = frozenset({'basic', 'bearer', 'header', 'signature', 'login'})
+_KNOWN_AUTH = _HTTP_AUTH | {'collected'}
+_SUBMITTED_STATES = frozenset({'ready', 'expired', 'revoked'})
+MISSING_SPACE_CREDENTIAL_TEXT = '本空间无该系统凭据'
+
+# 凭据到期前提前多少秒发出一次去重的到期提醒；单张卡可用 expiry_warning_seconds 覆盖。
+SPACE_CREDENTIAL_EXPIRY_WARNING_SECONDS = 3 * 86400
+
+
+# LLM: 别名只是本空间可读系统标识，不是权限；只接受小写ASCII短标识，非法输入明确拒绝不猜测。
+# 函数用途: 规范化可选系统别名，空值返回空串。
+def normalize_credential_alias(value) -> str:
+    if value is None or value == '':
+        return ''
+    if not isinstance(value, str):
+        raise ValueError('系统别名无效')
+    alias = value.strip().lower()
+    if not _ALIAS_RE.fullmatch(alias):
+        raise ValueError('系统别名无效：只允许小写字母、数字、点、下划线和连字符，最长 64 个字符')
+    return alias
+
+
+# LLM: 目标只认 http(s) URL（取规范origin）或系统别名两种形态；不接受引用、账号或任意文本。
+# 函数用途: 将任务提供的 credential_target 解析为 ('origin', origin) 或 ('alias', alias)。
+def parse_credential_target(value) -> tuple[str, str]:
+    from .task_credentials import credential_origin
+
+    if not isinstance(value, str) or not value.strip():
+        raise CredentialInputError('TOOL_INVALID_ARGUMENTS', 'credential_target 必须是目标系统 URL 或系统别名。',
+                                   stage='validation', diagnostic={'field': 'credential_target'})
+    text = value.strip()
+    if text.lower().startswith(('http://', 'https://')):
+        try:
+            return 'origin', credential_origin(text)
+        except ValueError:
+            raise CredentialInputError('TOOL_INVALID_ARGUMENTS', 'credential_target URL 无效：需要完整的 http/https 地址且不含账号或片段。',
+                                       stage='validation', diagnostic={'field': 'credential_target'}) from None
+    try:
+        return 'alias', normalize_credential_alias(text)
+    except ValueError as exc:
+        raise CredentialInputError('TOOL_INVALID_ARGUMENTS', f'credential_target 无效：{exc}。',
+                                   stage='validation', diagnostic={'field': 'credential_target'}) from None
+
+
+# LLM: 群仅在部署开启群共享时成池；个人私聊与 local/main 均按 owner 成池；其它来源不成池。
+# 函数用途: 返回当前空间的凭据池范围，空串表示本空间没有共享池。
+def space_pool_scope(agent) -> str:
+    kind = getattr(getattr(agent, 'home_paths', None), 'owner_kind', '')
+    if kind == 'group':
+        enabled = getattr(capability_config_for_agent(agent), 'im_group_shared_credentials_enabled', False) is True
+        return 'group' if enabled else ''
+    return 'owner' if kind in ('user', 'main') else ''
+
+
+# LLM: 只枚举本owner受保护目录的cred文件并沿no-follow原语读取；坏文件计数跳过，不跟随符号链接、不记录内容。
+# 函数用途: 读取空间内全部凭据记录（含非池范围），返回(rows, unreadable)。
+def read_space_credential_rows(owner_home) -> tuple[list[dict], int]:
+    home = Path(owner_home)
+    try:
+        descriptor = open_directory_beneath(home, PRIVATE_INTERACTIONS_OWNER_PARTS)
+    except FileNotFoundError:
+        return [], 0
+    try:
+        names = sorted(os.listdir(descriptor))
+    finally:
+        os.close(descriptor)
+    rows, unreadable = [], 0
+    for name in names:
+        if _FILE_RE.fullmatch(name) is None:
+            continue
+        try:
+            text = read_text_beneath(home, (*PRIVATE_INTERACTIONS_OWNER_PARTS, name))
+            row = json.loads(text) if text else None
+        except (OSError, UnicodeError, ValueError):
+            unreadable += 1
+            continue
+        if not isinstance(row, dict) or row.get('kind') != 'task_credential' or row.get('credential_ref') != name[:-5]:
+            unreadable += 1
+            continue
+        rows.append(row)
+    return rows, unreadable
+
+
+# LLM: 只认原提交事实（提交时间+ready期限或显式不限期），坏时间不能让旧记录被视为已提交。
+# 函数用途: 判断一条记录是否曾成功提交过秘密。
+def credential_was_submitted(row) -> bool:
+    submitted, deadline = row.get('submitted_at'), row.get('ready_expires_at')
+    return (row.get('status') in _SUBMITTED_STATES and _finite(submitted) and submitted > 0
+            and _finite(deadline) and deadline >= 0
+            and (deadline > 0 or (type(row.get('ttl_seconds')) is int and row['ttl_seconds'] == 0)))
+
+
+# LLM: 群行须属本群且schema原样，个人行须v2；签名用宿主现有交互密钥核验，不创建密钥。坏签名只是不入池。
+# 函数用途: 从空间全部记录中筛出属于当前池的、身份可核验的记录。
+def pool_member_rows(owner_home, owner: dict, pool_scope: str, rows, *, match=None) -> list[dict]:
+    from .task_credential_forms import verify_credential_row_signature_for_home
+
+    members = []
+    for row in rows:
+        if row.get('access_scope', 'task') != pool_scope or row.get('owner') != owner:
+            continue
+        if match is not None and not _matches(row, *match):
+            continue
+        if not isinstance(row.get('origin'), str) or not row['origin']:
+            continue
+        if pool_scope == 'owner' and row.get('schema_version') != 'task_credential.v2':
+            continue
+        if pool_scope == 'group':
+            presentation = row.get('presentation')
+            if (row.get('schema_version') != 'task_credential.v1' or not isinstance(presentation, dict)
+                    or presentation.get('kind') != 'group' or presentation.get('chat_id') != owner.get('owner_id')):
+                continue
+        try:
+            verify_credential_row_signature_for_home(owner_home, row)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            continue
+        members.append(row)
+    return members
+
+
+# LLM: 替换链沿原replaces_ref/代次/提交事实；同一提交人对同一origin+别名的新提交视为轮换，旧记录退役；环路成员全部退役（失败关闭）。
+# 函数用途: 计算池内已被替换/轮换的记录，返回 {旧ref: 新ref}。
+def superseded_credentials(rows) -> dict[str, str]:
+    indexed = {row['credential_ref']: row for row in rows if isinstance(row.get('credential_ref'), str)}
+    replaced: dict[str, str] = {}
+    for row in rows:
+        old_ref = row.get('replaces_ref')
+        old = indexed.get(old_ref) if isinstance(old_ref, str) else None
+        if (old is None or old_ref == row['credential_ref'] or not credential_was_submitted(row)
+                or row.get('origin') != old.get('origin')
+                or type(row.get('replaces_generation')) is not int or type(old.get('generation')) is not int
+                or row['replaces_generation'] != old['generation'] or old['generation'] < 1
+                or row.get('actor_id') not in (old.get('actor_id'), old.get('submitter_actor_id'))):
+            continue
+        # 环路中的每个成员都作为某条边的旧端出现，因此全部退役（失败关闭），不会让任一旧秘密复活。
+        replaced[old_ref] = row['credential_ref']
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        submitter = row.get('submitter_actor_id')
+        if not credential_was_submitted(row) or not isinstance(submitter, str) or not submitter:
+            continue
+        groups.setdefault((row.get('origin'), str(row.get('alias') or ''), submitter), []).append(row)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda item: (item['submitted_at'], int(item.get('generation') or 0), item['credential_ref']))
+        newest = ordered[-1]['credential_ref']
+        for item in ordered[:-1]:
+            replaced.setdefault(item['credential_ref'], newest)
+    return replaced
+
+
+# LLM: 有效状态只投影原结构事实；被替换/轮换按revoked呈现并另给replaced_by，不推断密码正确性。
+# 函数用途: 计算账本与选择共用的 effective_status。
+def effective_credential_status(row, *, now=None, replaced_by='') -> str:
+    now = time.time() if now is None else now
+    status = row.get('status')
+    if status in ('pending', 'cancelled', 'failed'):
+        return status
+    if status == 'revoked' or replaced_by:
+        return 'revoked'
+    if status == 'expired':
+        return 'expired'
+    if status != 'ready':
+        return 'unknown'
+    if row.get('verification_status') == 'rejected':
+        return 'rejected'
+    if credential_ready_expired(row, now=now):
+        return 'expired'
+    return 'valid' if row.get('verification_status') == 'verified' else 'unverified'
+
+
+# LLM: 可用只看原结构事实；HTTP 消费方另要求已声明宿主认证方案，collected 仅供脚本/浏览器原字段读取。
+# 函数用途: 判断一条池内记录当前能否交给指定消费方。
+def credential_row_usable(row, *, now=None, consumer='any') -> bool:
+    now = time.time() if now is None else now
+    usable = (row.get('status') == 'ready' and row.get('verification_status') in (None, 'unverified', 'verified')
+              and row.get('authentication') in _KNOWN_AUTH
+              and isinstance(row.get('ciphertext'), str) and bool(row['ciphertext'])
+              and credential_was_submitted(row) and not credential_ready_expired(row, now=now))
+    return usable and (consumer != 'http' or row.get('authentication') in _HTTP_AUTH)
+
+
+# LLM: 选择键固定：已验证者按最近验证时间优先，其余按最近提交时间，最后以opaque ref打破同分，重复选择结果稳定。
+# 函数用途: 生成R4多账号选择排序键。
+def selection_key(row) -> tuple:
+    verified_at = row.get('verified_at')
+    submitted = row.get('submitted_at') if _finite(row.get('submitted_at')) else 0
+    if row.get('verification_status') == 'verified' and _finite(verified_at):
+        return (0, -verified_at, -submitted, row['credential_ref'])
+    return (1, 0, -submitted, row['credential_ref'])
+
+
+# LLM: 只按记录声明的认证方案推出将注入的头名，供 web_fetch 自动匹配避开调用方显式同名头；不读秘密。
+# 函数用途: 返回一条凭据在HTTP注入时会占用的请求头名（小写）。
+def credential_injected_header_names(row) -> frozenset[str]:
+    auth = row.get('authentication')
+    config = row.get('auth_config') if isinstance(row.get('auth_config'), dict) else {}
+    if auth in ('basic', 'bearer'):
+        names = {'authorization'}
+    elif auth == 'header':
+        names = {str(row.get('header_name') or 'Authorization').lower()}
+    elif auth == 'signature':
+        names = {str(config.get('header') or 'X-Signature').lower()}
+    elif auth == 'login':
+        names = {str(config.get('token_header') or 'Authorization').lower(), 'cookie',
+                 str(config.get('csrf_header') or 'X-CSRF-Token').lower()}
+    else:
+        names = set()
+    return frozenset(names)
+
+
+def _matches(row, kind: str, value: str) -> bool:
+    return row.get('origin') == value if kind == 'origin' else str(row.get('alias') or '') == value
+
+
+@dataclass(frozen=True)
+class SpaceCredentialSelection:
+    """一次空间池解析的结论；row 为宿主记录投影（含密文字段，仅供宿主内部继续授权与解密），绝不直接返回模型。"""
+
+    status: str
+    target_kind: str
+    target: str
+    pool_scope: str
+    row: dict | None = None
+    reason: str = ''
+    origin: str = ''
+    alias: str = ''
+    known_count: int = 0
+    usable_count: int = 0
+
+    @property
+    def credential_ref(self) -> str:
+        return str(self.row['credential_ref']) if self.row else ''
+
+    def public(self) -> dict:
+        return {'schema': 'space-credential-selection.v1', 'status': self.status, 'target_kind': self.target_kind,
+                'target': self.target, 'pool_scope': self.pool_scope, 'credential_ref': self.credential_ref,
+                'selection_reason': self.reason, 'origin': self.origin, 'alias': self.alias,
+                'known_count': self.known_count, 'usable_count': self.usable_count}
+
+
+def _current_scope(agent):
+    from ..conversation.tool_approval_scope import ToolApprovalScopeUnavailable, tool_approval_scope
+
+    current = getattr(agent, '_current_run_params', None)
+    if current is None:
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '当前调用缺少活动任务上下文，未解析空间凭据。',
+                                   stage='execution_scope')
+    try:
+        return tool_approval_scope(agent, str(current.run_id or current.task_id))
+    except ToolApprovalScopeUnavailable:
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '当前任务执行范围不可用，未解析空间凭据。',
+                                   stage='execution_scope') from None
+
+
+# LLM: 群调用者须是本群当前成员（复用原实时成员门）；个人/local/main 须当前活动执行；只核调用身份，不核提交人。
+# 函数用途: 在使用空间池前确认调用者属于本空间且执行仍有效。
+def authorize_space_caller(agent, pool_scope, scope=None):
+
+    scope = scope if scope is not None else _current_scope(agent)
+    if pool_scope == 'group':
+        _context(agent, scope)
+        return scope
+    if getattr(agent.home_paths, 'owner_kind', '') not in ('user', 'main') or not _scope_is_current(agent, scope):
+        raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '当前任务执行已失效或不属于本空间，未使用空间凭据。',
+                                   stage='authorization')
+    return scope
+
+
+# LLM: 只读当前owner目录；authorize=False 仅用于随后必经原授权门（web_fetch认证器）的预选，避免重复成员REST。
+# 函数用途: 按R4顺序为目标(origin或别名)选择本空间当前可用凭据，并触发去重的到期提醒。
+def select_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None,
+                            notify_expiry=True, require_origin='', now=None) -> SpaceCredentialSelection:
+    kind, value = target if isinstance(target, tuple) else parse_credential_target(target)
+    pool_scope = space_pool_scope(agent)
+    if not pool_scope:
+        return SpaceCredentialSelection('disabled', kind, value, '')
+    home = agent.home_paths.owner_home_dir
+    owner = asdict(owner_identity_from_config(agent.config))
+    from .task_credential_storage import credential_stage
+
+    with credential_stage('space_pool_read'):
+        rows, _unreadable = read_space_credential_rows(home)
+        matching = pool_member_rows(home, owner, pool_scope, rows, match=(kind, value))
+    if require_origin:
+        matching = [row for row in matching if row.get('origin') == require_origin]
+    submitted = [row for row in matching if credential_was_submitted(row)]
+    if not submitted:
+        return SpaceCredentialSelection('missing', kind, value, pool_scope, origin=value if kind == 'origin' else '',
+                                        alias=value if kind == 'alias' else '')
+    if authorize:
+        authorize_space_caller(agent, pool_scope, scope)
+    replaced = superseded_credentials(matching)
+    now = time.time() if now is None else now
+    current = [row for row in submitted if row['credential_ref'] not in replaced]
+    usable = [row for row in current if credential_row_usable(row, now=now, consumer=consumer)]
+    if notify_expiry:
+        _notify_expiring(agent, current, now)
+    explicit = next((row for row in usable if row['credential_ref'] == explicit_ref), None) if explicit_ref else None
+    if explicit is not None:
+        chosen, reason = explicit, 'explicit'
+    elif usable:
+        chosen = sorted(usable, key=selection_key)[0]
+        reason = 'most_recently_verified' if selection_key(chosen)[0] == 0 else 'most_recently_submitted'
+    else:
+        status = 'unusable'
+        if consumer == 'http' and any(credential_row_usable(row, now=now) for row in current):
+            status = 'unconfigured'
+        sample = sorted(current or submitted, key=selection_key)[0]
+        return SpaceCredentialSelection(status, kind, value, pool_scope, origin=str(sample.get('origin') or ''),
+                                        alias=str(sample.get('alias') or ''), known_count=len(current))
+    _LOGGER.info('space_credential_selection target_kind=%s pool_scope=%s credential_ref=%s reason=%s candidates=%s',
+                 kind, pool_scope, chosen['credential_ref'], reason, len(usable))
+    return SpaceCredentialSelection('selected', kind, value, pool_scope, row=chosen, reason=reason,
+                                    origin=str(chosen.get('origin') or ''), alias=str(chosen.get('alias') or ''),
+                                    known_count=len(current), usable_count=len(usable))
+
+
+# LLM: 到期提醒按 ref+代次+期限去重，阈值读卡上声明或已登记默认常数；通知失败不影响选择。
+# 函数用途: 对临近ready期限的当前凭据发出一次到期提醒。
+def _notify_expiring(agent, rows, now):
+    from .task_credential_verification import notify_credential_event
+
+    for row in rows:
+        deadline = row.get('ready_expires_at')
+        if row.get('status') != 'ready' or not _finite(deadline) or deadline <= 0 or now >= deadline:
+            continue
+        threshold = row.get('expiry_warning_seconds')
+        if type(threshold) is not int or threshold < 0:
+            threshold = SPACE_CREDENTIAL_EXPIRY_WARNING_SECONDS
+        if deadline - now <= threshold:
+            notify_credential_event(agent, 'expiring', row, extra=str(int(deadline)))
+
+
+# LLM: 三要素文案：准确原因、未发生的副作用、可执行下一步（安全卡），不含秘密；error_code 用已注册码。
+# 函数用途: 将解析失败转成结构化凭据错误。
+def space_credential_error(selection: SpaceCredentialSelection, *, stage='credential_resolution',
+                           effect_outcome='not_started') -> CredentialInputError:
+    label = selection.target
+    url_hint = selection.origin or ('https://<目标系统地址>' if selection.target_kind == 'alias' else selection.target)
+    alias_hint = f', alias="{selection.alias or selection.target}"' if selection.target_kind == 'alias' else ''
+    card = f'request_credentials(operation="request", url="{url_hint}"{alias_hint})'
+    if selection.status == 'unconfigured':
+        message = (f'本空间该系统凭据尚未配置 HTTP 认证方案（{label}）；本次未注入凭据。'
+                   f'请对已有引用调用 request_credentials(operation="configure", ...) 后重试，或改用 run_command/scripts 读取原字段。')
+    elif selection.status == 'unusable':
+        message = (f'本空间该系统凭据均不可用（已被拒/已过期/已撤销）（{label}）；本次未使用任何凭据。'
+                   f'请由本空间成员用 {card} 发送安全凭据卡更新，勿在聊天发送密码。')
+    elif selection.status == 'disabled':
+        message = '当前来源未启用空间凭据池（群需开启群共享凭据）；本次未使用任何凭据。请在支持的空间发起或由管理员开启。'
+    else:
+        message = (f'{MISSING_SPACE_CREDENTIAL_TEXT}（{label}）；本次未使用任何凭据。'
+                   f'请由本空间成员用 {card} 发送安全凭据卡填写，勿在聊天发送密码。')
+    diagnostic = {'reason': selection.status, 'target': label, 'target_kind': selection.target_kind,
+                  'origin': selection.origin, 'alias': selection.alias, 'pool_scope': selection.pool_scope,
+                  'card_guidance': card}
+    return CredentialInputError('CREDENTIAL_INPUT_UNAVAILABLE', message, stage=stage, effect_outcome=effect_outcome,
+                                diagnostic=diagnostic)
+
+
+# LLM: 解析失败一律抛结构化错误，调用方据此 fail-fast；成功只返回宿主记录，引用之外的字段不得交给模型。
+# 函数用途: 将显式 credential_target 解析成本空间当前应使用的凭据记录。
+def require_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None):
+    selection = select_space_credential(agent, target, consumer=consumer, explicit_ref=explicit_ref,
+                                        authorize=authorize, scope=scope)
+    if selection.status != 'selected':
+        raise space_credential_error(selection)
+    return selection
+
+
+# LLM: 账本行只投影白名单标量与有界轨迹，不含账号、密文、请求头、备注或任意metadata。
+# 函数用途: 生成 list/CLI 共用的一条空间凭据账本记录。
+def ledger_entry(row, *, owner_home, replaced_by='', now=None) -> dict:
+    from .task_credential_verification import read_credential_usage
+
+    now = time.time() if now is None else now
+    usage = read_credential_usage(owner_home, row['credential_ref'])
+    consumers, seen = [], set()
+    for item in reversed(usage):
+        key = (item.get('job_id') or '', item.get('task_id') or '')
+        if key in seen:
+            continue
+        seen.add(key)
+        consumers.append({'task_id': item.get('task_id') or '', 'job_id': item.get('job_id') or '',
+                          'last_at': item.get('last_at'), 'outcome': item.get('outcome'), 'consumer': item.get('consumer')})
+    verification = row.get('verification_status') if row.get('verification_status') in ('unverified', 'verified', 'rejected') else 'unverified'
+    return {
+        'credential_ref': row['credential_ref'], 'origin': str(row.get('origin') or ''), 'alias': str(row.get('alias') or ''),
+        'access_scope': str(row.get('access_scope') or 'task'),
+        'submitter': str(row.get('submitter_actor_id') or ''), 'requester': str(row.get('actor_id') or ''),
+        'submitted_at': row.get('submitted_at'),
+        'last_verified_at': row.get('verified_at') if verification == 'verified' else None,
+        'last_verification_at': row.get('verified_at'),
+        'verification_status': verification,
+        'effective_status': effective_credential_status(row, now=now, replaced_by=replaced_by),
+        'status': str(row.get('status') or 'unknown'),
+        'authentication': row.get('authentication') if row.get('authentication') in _KNOWN_AUTH else 'unknown',
+        'expires_at': row.get('ready_expires_at') if row.get('status') != 'pending' else row.get('expires_at'),
+        'replaces_ref': str(row.get('replaces_ref') or ''), 'replaced_by': replaced_by,
+        'secret_present': bool(row.get('ciphertext') or row.get('session_ciphertext')),
+        'recent_consumers': consumers[:8], 'usage_count': len(usage),
+    }
+
+
+# LLM: 账本按池成员与同目录旧task记录分开展示；只读，不写通知；坏记录只计数。
+# 函数用途: 生成一个空间的完整安全账本（凭据、监控目标声明、通知外发箱）。
+def space_ledger(owner_home, owner: dict, pool_scope: str) -> dict:
+    from .task_credential_verification import (
+        all_job_credential_targets,
+        read_credential_notifications,
+    )
+
+    rows, unreadable = read_space_credential_rows(owner_home)
+    members = pool_member_rows(owner_home, owner, pool_scope, rows) if pool_scope else []
+    replaced = superseded_credentials(members)
+    now = time.time()
+    entries = [ledger_entry(row, owner_home=owner_home, replaced_by=replaced.get(row['credential_ref'], ''), now=now)
+               for row in sorted(members, key=lambda item: (item.get('origin', ''), str(item.get('alias') or ''),
+                                                              selection_key(item)))]
+    notices = read_credential_notifications(owner_home)
+    return {'schema': 'space-credential-ledger.v1', 'pool_scope': pool_scope, 'owner_id': str(owner.get('owner_id') or ''),
+            'credentials': entries, 'job_targets': all_job_credential_targets(owner_home),
+            'notifications': notices[-32:], 'unreadable': unreadable}
+
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>()\[\]{}|\\^`,;]+", re.IGNORECASE)
+
+
+# LLM: 只做文本中的显式 http(s) URL 提取并规范origin；非法URL跳过，不猜主机名。
+# 函数用途: 从命令或脚本输入文本中提取规范 origin 列表（保持出现顺序、去重）。
+def origins_in_texts(texts) -> list[str]:
+    from .task_credentials import credential_origin
+
+    found: list[str] = []
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        for match in _URL_RE.finditer(text):
+            try:
+                origin = credential_origin(match.group(0).rstrip('.'))
+            except ValueError:
+                continue
+            if origin not in found:
+                found.append(origin)
+    return found
+
+
+# LLM: 显式 credential_target 每次执行重新解析（缺失即fail-fast）；隐式解析只在调用明确声明读取凭据文件/凭据时启用，
+#   且仅当命令/输入中的URL或监控声明目标唯一命中本空间池时才附加，避免把秘密交给无关命令。
+# 函数用途: 为 run_command/scripts 决定本次应携带的空间凭据，返回 (selection, facts) 或 (None, None)。
+def resolve_execution_credential(credential_use, *, explicit_target=None, texts=(), declared_targets=(),
+                                 consumption_declared=False, consumer='shell'):
+    if explicit_target is not None:
+        selection = credential_use.resolve_space_target(explicit_target, consumer=consumer)
+        return selection, _execution_facts(selection, explicit_target, auto=False)
+    if not consumption_declared:
+        return None, None
+    pool_origins, pool_aliases = credential_use.space_targets()
+    text_origins = origins_in_texts(texts)
+    job_targets = list(credential_use.job_credential_targets() or ())
+    candidates: list[str] = [origin for origin in text_origins if origin in pool_origins]
+    if not candidates:
+        for raw in [*declared_targets, *job_targets]:
+            try:
+                kind, value = parse_credential_target(raw)
+            except CredentialInputError:
+                continue
+            if ((kind == 'origin' and value in pool_origins) or (kind == 'alias' and value in pool_aliases)) and value not in candidates:
+                candidates.append(value)
+    if len(candidates) > 1:
+        raise CredentialInputError('TOOL_INVALID_ARGUMENTS',
+                                   f'本次调用同时匹配本空间多个系统凭据（{", ".join(candidates[:4])}），未自动选择；'
+                                   '请显式传 credential_target="<系统URL或别名>" 后重试。',
+                                   stage='validation', diagnostic={'field': 'credential_target', 'candidates': candidates[:8]})
+    if candidates:
+        selection = credential_use.resolve_space_target(candidates[0], consumer=consumer)
+        return selection, _execution_facts(selection, candidates[0], auto=True)
+    unknown = [origin for origin in text_origins if origin not in pool_origins]
+    for raw in [*declared_targets, *job_targets]:
+        try:
+            kind, value = parse_credential_target(raw)
+        except CredentialInputError:
+            continue
+        if value not in unknown:
+            unknown.append(value)
+    if unknown:
+        kind, value = parse_credential_target(unknown[0])
+        raise space_credential_error(SpaceCredentialSelection('missing', kind, value, '',
+                                                              origin=value if kind == 'origin' else '',
+                                                              alias=value if kind == 'alias' else ''))
+    raise CredentialInputError('TOOL_INVALID_ARGUMENTS',
+                               '本次调用声明读取 MY_AGENT_CREDENTIAL_FILE，但未指明目标系统且无法从URL或监控声明唯一确定；'
+                               '未解密、未启动。请传 credential_target="<系统URL或别名>"。',
+                               stage='validation', diagnostic={'field': 'credential_target'})
+
+
+# LLM: 事实只含opaque ref/目标/选择原因，无账号或秘密。
+# 函数用途: 生成执行类工具的空间凭据解析事实。
+def _execution_facts(selection, target, *, auto):
+    return {'schema': 'credential-resolution.v1', 'credential_target': str(target), 'auto_resolved': bool(auto),
+            'credential_ref': selection.credential_ref, 'selection_reason': selection.reason,
+            'origin': selection.origin, 'alias': selection.alias, 'pool_scope': selection.pool_scope}

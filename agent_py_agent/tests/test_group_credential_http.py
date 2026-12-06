@@ -35,45 +35,54 @@ def _fetch(ctx, reference, *, status=200):
     return result, secrets, calls
 
 
-def test_original_http_selects_own_once_even_when_model_passes_other_reference(tmp_path):
+def test_original_http_uses_requested_valid_reference_without_own_override(tmp_path):
+    # R2/R4：同群一个池，提交人只是元数据；显式传入的有效引用优先，不被本人凭据覆盖。
     ctx = _group_case(tmp_path)
     a = _issue(ctx, submitter='ou_actor_a')
     b = _issue(ctx, submitter='ou_actor_b')
     before = len(ctx.calls)
     result, secrets, calls = _fetch(ctx, a)
     assert len(ctx.calls) - before == 1 and len(calls) == 1
-    assert calls[0].headers['Authorization'] == 'Bearer SyntheticGroupSecret-ou_actor_b'
+    assert calls[0].headers['Authorization'] == 'Bearer SyntheticGroupSecret-ou_actor_a'
     assert result.credential_selection['requested_credential_ref'] == a
-    assert result.credential_selection['effective_credential_ref'] == b
+    assert result.credential_selection['effective_credential_ref'] == a
+    assert result.credential_selection['selection_reason'] == 'explicit'
     assert 'SyntheticGroupSecret' not in str(result.credential_selection)
-    assert 'SyntheticGroupSecret-ou_actor_a' not in secrets
+    assert 'SyntheticGroupSecret-ou_actor_b' not in secrets
+    result, _secrets, calls = _fetch(ctx, b)
+    assert calls[0].headers['Authorization'] == 'Bearer SyntheticGroupSecret-ou_actor_b'
+    assert result.credential_selection['effective_credential_ref'] == b
 
 
-def test_actual_rejection_notifies_effective_key_and_explicit_revoke_restores_shared(tmp_path):
+def test_actual_rejection_notifies_exact_key_and_next_call_uses_pool_without_retry(tmp_path):
     ctx = _group_case(tmp_path)
     a = _issue(ctx, submitter='ou_actor_a')
     b = _issue(ctx, submitter='ou_actor_b')
-    result, _secrets, calls = _fetch(ctx, a, status=401)
+    result, _secrets, calls = _fetch(ctx, b, status=401)
     assert len(calls) == 1
     auth = result.result_envelope['credential_authentication']
-    assert auth['credential_ref'] == b and auth['user_action_required'] is True
+    assert auth['credential_ref'] == b and auth['user_action_required'] is True and auth['outcome'] == 'rejected'
+    assert result.output.startswith('凭据被拒(401)')
     assert credential_rejection_current(ctx.agent, b, auth['generation'])
     assert read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, a), context='test').payload['verification_status'] == 'unverified'
-    with pytest.raises(ValueError):
-        _fetch(ctx, a)
-    assert manage_credential(ctx.agent, b, operation='revoke')['status'] == 'revoked'
+    # 被拒的同一次调用不换账号重试；下一次调用（仍传旧引用）由空间池改用当前可用的A。
     result, _secrets, calls = _fetch(ctx, b)
     assert len(calls) == 1 and result.credential_selection['effective_credential_ref'] == a
     assert calls[0].headers['Authorization'] == 'Bearer SyntheticGroupSecret-ou_actor_a'
+    assert manage_credential(ctx.agent, a, operation='revoke')['status'] == 'revoked'
+    with pytest.raises(ValueError, match='本空间该系统凭据均不可用'):
+        _fetch(ctx, b)
 
 
-def test_permission_denial_keeps_own_key_without_retry_or_rejection(tmp_path):
+def test_permission_denial_keeps_requested_key_without_retry_or_rejection(tmp_path):
     ctx = _group_case(tmp_path)
-    a = _issue(ctx, submitter='ou_actor_a')
+    _issue(ctx, submitter='ou_actor_a')
     b = _issue(ctx, submitter='ou_actor_b')
-    result, _secrets, calls = _fetch(ctx, a, status=403)
+    result, _secrets, calls = _fetch(ctx, b, status=403)
     assert len(calls) == 1 and result.result_envelope['http_status'] == 403
     assert result.result_envelope['credential_selection']['effective_credential_ref'] == b
+    auth = result.result_envelope['credential_authentication']
+    assert auth['outcome'] == 'forbidden' and auth['password_rejected'] is False and auth['record_updated'] is False
     row = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, b), context='test').payload
     assert row['verification_status'] == 'unverified'
     assert not credential_rejection_current(ctx.agent, b, row['generation'])
@@ -82,13 +91,13 @@ def test_permission_denial_keeps_own_key_without_retry_or_rejection(tmp_path):
 def test_real_tool_receipt_and_secret_echo_use_effective_key(tmp_path, monkeypatch):
     ctx = _group_case(tmp_path)
     a = _issue(ctx, submitter='ou_actor_a')
-    b = _issue(ctx, submitter='ou_actor_b')
+    _issue(ctx, submitter='ou_actor_b')
     seen = []
 
     def network(request, **_kwargs):
         seen.append(request)
         return RawResponseParts(200, {'Content-Type': 'text/plain'},
-            b'echo SyntheticGroupSecret-ou_actor_b', request.url)
+            b'echo SyntheticGroupSecret-ou_actor_a', request.url)
 
     monkeypatch.setattr('agent_py_agent.agent.tooling.web_fetch_tools.fetch_raw_response', network)
     current = ctx.agent._current_run_params
@@ -96,7 +105,7 @@ def test_real_tool_receipt_and_secret_echo_use_effective_key(tmp_path, monkeypat
         {'url': 'https://example.com/api', 'credential_ref': a}, run_id=current.run_id,
         register_with=ctx.agent, allowed_tools=['web_fetch'])
     assert result.ok and result.handler_executed and len(seen) == 1
-    assert result.metadata['handler_details']['credential_selection']['effective_credential_ref'] == b
+    assert result.metadata['handler_details']['credential_selection']['effective_credential_ref'] == a
     assert 'SyntheticGroupSecret' not in result.output
     assert 'SyntheticGroupSecret' not in str(result.metadata)
 

@@ -134,34 +134,41 @@ def test_new_group_scope_needs_typed_actor_and_live_complete_members(tmp_path):
         _api().new_credential_access_scope(ctx.agent, _scope(ctx.agent))
 
 
-def test_actual_submitter_beats_requester_and_shared_ref_use_is_not_single_recommendation(tmp_path):
+def test_same_submitter_new_card_rotates_and_member_credentials_stay_shared(tmp_path):
+    # R2/R7：同一提交人对同系统的新卡即轮换（旧卡退役）；不同成员的凭据同在一个池，提交人不是使用门。
     ctx = _group_case(tmp_path)
     a1 = _issue(ctx, submitter='ou_actor_a')
     a2 = _issue(ctx, submitter='ou_actor_a')
     found = _api().discover_group_credentials(ctx.agent, url='https://example.com/next', operation='find')
     assert found['own_credential_present'] is False
-    assert found['selected_credential_ref'] in {a1, a2}
-    for ref in (a1, a2):
-        row = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, ref), context='test').payload
-        assert _api().group_credential_access(ctx.agent, row, _scope(ctx.agent))
+    assert found['selected_credential_ref'] == a2 and found['selection_reason'] == 'group_credential'
+    summaries = {row['credential_ref']: row for row in found['credentials']}
+    assert summaries[a1]['superseded'] and not summaries[a1]['usable']
+    a1_row = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, a1), context='test').payload
+    a2_row = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, a2), context='test').payload
+    with pytest.raises(ValueError):
+        _api().group_credential_access(ctx.agent, a1_row, _scope(ctx.agent))
+    assert _api().group_credential_access(ctx.agent, a2_row, _scope(ctx.agent))
     b = _issue(ctx, submitter='ou_actor_b')
     found = _api().discover_group_credentials(ctx.agent, url='https://example.com/next', operation='find')
     assert found['selected_credential_ref'] == b and found['own_credential_present'] is True
-    with pytest.raises(ValueError):
-        _api().group_credential_access(ctx.agent,
-            read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, a1), context='test').payload,
-            _scope(ctx.agent))
+    assert found['selection_priority'] == 'most_recently_submitted'
+    assert _api().group_credential_access(ctx.agent, a2_row, _scope(ctx.agent))
 
 
 @pytest.mark.parametrize('changes', [{'verification_status': 'rejected'}, {'ready_expires_at': 1},
     {'authentication': 'collected'}, {'status': 'expired'}])
-def test_unavailable_own_never_silently_selects_other_even_with_name_filter(tmp_path, changes):
+def test_unavailable_own_credential_does_not_block_valid_member_credential(tmp_path, changes):
+    # R2：B 自己被拒/过期/未配置的旧凭据不再阻止使用同群 A 的可用凭据。
     ctx = _group_case(tmp_path)
-    _issue(ctx, name='别人的接口')
-    _issue(ctx, submitter='ou_actor_b', name='自己的接口', **changes)
+    a = _issue(ctx, name='别人的接口')
+    b = _issue(ctx, submitter='ou_actor_b', name='自己的接口', **changes)
     found = _api().discover_group_credentials(ctx.agent, url='https://example.com/api', name='别人的接口', operation='find')
-    assert found['own_credential_present'] and not found['selected_credential_ref']
-    assert found['selection_reason'] == 'own_credential_unavailable'
+    assert found['own_credential_present'] and found['selected_credential_ref'] == a
+    assert found['selection_reason'] == 'group_credential'
+    found = _api().discover_group_credentials(ctx.agent, url='https://example.com/api', operation='find')
+    # collected 卡对脚本/命令消费者仍可用，按“最近提交”入选；被拒/过期的不入选。
+    assert found['selected_credential_ref'] == (b if changes == {'authentication': 'collected'} else a)
 
 
 @pytest.mark.parametrize('status', ['revoked', 'cancelled', 'failed'])
@@ -236,17 +243,18 @@ def test_safe_summaries_never_copy_secrets_urls_notes_or_arbitrary_metadata(tmp_
         assert value not in public
 
 
-def test_corrupt_or_unknown_scope_row_never_looks_like_no_own_fallback(tmp_path):
+def test_corrupt_or_unknown_scope_row_is_skipped_counted_and_never_blocks_pool(tmp_path):
     ctx = _group_case(tmp_path)
-    _issue(ctx)
+    a = _issue(ctx)
     ref = _issue(ctx, submitter='ou_actor_b')
     _change(ctx, ref, access_scope='unknown')
-    with pytest.raises(ValueError):
-        _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    found = _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    assert found['selected_credential_ref'] == a and found['unreadable'] == 1
     path = credential_path(ctx.agent.home_paths.owner_home_dir, ref)
     path.write_text('{')
-    with pytest.raises(ValueError):
-        _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    found = _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    assert found['selected_credential_ref'] == a and found['unreadable'] == 1
+    assert ref not in {row['credential_ref'] for row in found['credentials']}
 
 
 def test_old_task_scope_is_not_implicitly_shared_and_unknown_is_rejected(tmp_path):
@@ -260,21 +268,23 @@ def test_old_task_scope_is_not_implicitly_shared_and_unknown_is_rejected(tmp_pat
         _api().group_credential_access(ctx.agent, {**row, 'access_scope': 'future_unknown'}, _scope(ctx.agent))
 
 
-def test_resolver_uses_own_before_requested_ref_and_after_revoke_uses_shared_without_rewriting_handle(tmp_path):
+def test_resolver_prefers_requested_valid_ref_and_falls_back_to_pool_without_rewriting_handle(tmp_path):
     ctx = _group_case(tmp_path)
     a = _issue(ctx)
     b = _issue(ctx, submitter='ou_actor_b')
     arow = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, a), context='test').payload
-    assert _api().resolve_group_credential(ctx.agent, arow, _scope(ctx.agent), origin='https://example.com')['credential_ref'] == b
+    assert _api().resolve_group_credential(ctx.agent, arow, _scope(ctx.agent), origin='https://example.com')['credential_ref'] == a
     _change(ctx, b, verification_status='rejected')
-    with pytest.raises(ValueError):
-        _api().resolve_group_credential(ctx.agent, arow, _scope(ctx.agent), origin='https://example.com')
+    assert _api().resolve_group_credential(ctx.agent, arow, _scope(ctx.agent), origin='https://example.com')['credential_ref'] == a
     brow = _change(ctx, b, status='revoked')
     before = credential_path(ctx.agent.home_paths.owner_home_dir, b).read_bytes()
     assert _api().resolve_group_credential(ctx.agent, brow, _scope(ctx.agent), origin='https://example.com')['credential_ref'] == a
     assert credential_path(ctx.agent.home_paths.owner_home_dir, b).read_bytes() == before
     with pytest.raises(ValueError):
         _api().resolve_group_credential(ctx.agent, brow, _scope(ctx.agent), origin='https://other.example.com')
+    arow = _change(ctx, a, verification_status='rejected')
+    with pytest.raises(ValueError, match='本空间该系统凭据均不可用'):
+        _api().resolve_group_credential(ctx.agent, arow, _scope(ctx.agent), origin='https://example.com')
 
 
 @pytest.mark.parametrize('changes', [{}, {'status': 'revoked'}, {'verification_status': 'rejected'}])
@@ -287,7 +297,8 @@ def test_submitted_replacement_retires_old_own_without_reactivating_old_secret(t
     if changes.get('status') == 'revoked':
         assert found['selected_credential_ref'] == a and not found['own_credential_present']
     elif changes.get('verification_status') == 'rejected':
-        assert not found['selected_credential_ref'] and found['own_credential_present']
+        # 被拒的替换卡不复活旧密文，也不阻止同群其它成员的可用凭据。
+        assert found['selected_credential_ref'] == a and found['own_credential_present']
     else:
         assert found['selected_credential_ref'] == replacement
     old_summary = next(row for row in found['credentials'] if row['credential_ref'] == old)
@@ -297,14 +308,16 @@ def test_submitted_replacement_retires_old_own_without_reactivating_old_secret(t
 @pytest.mark.parametrize('changes', [{'status': 'pending'}, {'status': 'cancelled'},
     {'submitted_at': 0}, {'replaces_generation': 2}, {'actor_id': 'ou_actor_c'},
     {'origin': 'https://other.example.com:443'}, {'ready_expires_at': None}])
-def test_unproven_replacement_cannot_retire_own_and_trigger_shared_fallback(tmp_path, changes):
+def test_member_replacement_state_never_blocks_valid_pool_credential(tmp_path, changes):
     ctx = _group_case(tmp_path)
-    _issue(ctx)
+    a = _issue(ctx)
     old = _issue(ctx, submitter='ou_actor_b', verification_status='rejected')
     new = _issue(ctx, submitter='ou_actor_b')
     _change(ctx, new, **{'status': 'revoked', 'replaces_ref': old, 'replaces_generation': 1, **changes})
     found = _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
-    assert found['own_credential_present'] and not found['selected_credential_ref']
+    assert found['selected_credential_ref'] == a
+    summaries = {row['credential_ref']: row for row in found['credentials']}
+    assert not summaries[old]['usable']
 
 
 def test_old_shared_handle_prefers_current_same_submitter_and_all_member_refs_remain_usable(tmp_path):
@@ -384,12 +397,11 @@ def test_shareable_old_task_refs_visible_only_to_requester_or_submitter_and_vali
     assert not _api().discover_group_credentials(ctx.agent)['shareable_credentials']
 
 
-def test_own_401_revoke_then_original_handle_uses_shared_once_and_audits_effective_ref(tmp_path):
+def test_requested_401_then_same_handle_uses_pool_once_and_audits_effective_ref(tmp_path):
     from agent_py_agent.agent.tooling.web_fetch_runtime import FetchRawRequest, RawResponseParts
     from agent_py_agent.agent.user_space.task_credential_http import (
         credential_authenticated_request,
     )
-    from agent_py_agent.agent.user_space.task_credentials import manage_credential
 
     ctx = _group_case(tmp_path)
     a = _issue(ctx)
@@ -403,25 +415,22 @@ def test_own_401_revoke_then_original_handle_uses_shared_once_and_audits_effecti
 
     request = FetchRawRequest(tool='web_fetch', url='https://example.com/api', method='POST', headers={}, data=b'', timeout=5)
     original_root = ctx.agent._current_run_params.task_id
-    result, _ = credential_authenticated_request(ctx.agent, a, request, send=send)
+    result, _ = credential_authenticated_request(ctx.agent, b, request, send=send)
     assert len(sends) == 1 and sends[0].headers['Authorization'].endswith('ou_actor_b')
     assert result.result_envelope['credential_authentication']['credential_ref'] == b
     assert result.result_envelope['credential_selection']['effective_credential_ref'] == b
-    with pytest.raises(ValueError):
-        credential_authenticated_request(ctx.agent, a, request, send=send)
-    assert len(sends) == 1
-    assert manage_credential(ctx.agent, b, operation='revoke')['status'] == 'revoked'
     code[0] = 200
     result, _ = credential_authenticated_request(ctx.agent, b, request, send=send)
     assert len(sends) == 2 and sends[-1].headers['Authorization'].endswith('ou_actor_a')
     assert result.credential_selection == {'schema': 'credential-selection.v1',
-        'requested_credential_ref': b, 'effective_credential_ref': a, 'access_scope': 'group'}
+        'requested_credential_ref': b, 'effective_credential_ref': a, 'access_scope': 'group',
+        'selection_reason': 'space_pool', 'origin': 'https://example.com:443', 'alias': ''}
     assert ctx.agent._current_run_params.task_id == original_root and len(ctx.sent) == 2
     assert not ctx.agent.scheduler_repository.list_jobs()[0]
 
 
 @pytest.mark.parametrize('code', [403, 'timeout'])
-def test_own_permission_or_transport_failure_does_not_retry_other_member(tmp_path, code):
+def test_permission_or_transport_failure_does_not_retry_other_member_or_mark_rejected(tmp_path, code):
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
     from agent_py_agent.agent.tooling.web_fetch_runtime import FetchRawRequest, RawResponseParts
     from agent_py_agent.agent.user_space.task_credential_http import (
@@ -429,7 +438,7 @@ def test_own_permission_or_transport_failure_does_not_retry_other_member(tmp_pat
     )
 
     ctx = _group_case(tmp_path)
-    a = _issue(ctx)
+    _issue(ctx)
     b = _issue(ctx, submitter='ou_actor_b')
     sends = []
 
@@ -438,9 +447,16 @@ def test_own_permission_or_transport_failure_does_not_retry_other_member(tmp_pat
         return (ToolHandlerOutcome('web_fetch', False, '合成超时', error_code='TOOL_TIMEOUT') if code == 'timeout'
             else RawResponseParts(code, {}, b'no', request.url))
 
-    credential_authenticated_request(ctx.agent, a, FetchRawRequest(tool='web_fetch', url='https://example.com/api',
+    result, _ = credential_authenticated_request(ctx.agent, b, FetchRawRequest(tool='web_fetch', url='https://example.com/api',
         method='GET', headers={}, data=None, timeout=5), send=send)
     assert len(sends) == 1 and sends[0].headers['Authorization'].endswith('ou_actor_b')
+    if isinstance(result, ToolHandlerOutcome):
+        auth = result.result_envelope['credential_authentication']
+        assert auth['outcome'] == 'unreachable' and auth['password_rejected'] is False
+    else:
+        assert result.status == 403
+    row = read_json_object_report(credential_path(ctx.agent.home_paths.owner_home_dir, b), context='test').payload
+    assert row['verification_status'] == 'unverified'
     assert _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')['selected_credential_ref'] == b
 
 
@@ -469,9 +485,9 @@ def test_other_group_or_prefix_cannot_borrow_same_owner_directory(tmp_path, conv
 
 
 @pytest.mark.parametrize('fault', ['symlink', 'invalid_utf8'])
-def test_corrupt_own_file_never_falls_back_or_logs_values(tmp_path, caplog, fault):
+def test_corrupt_member_file_is_skipped_counted_and_never_logs_values(tmp_path, caplog, fault):
     ctx = _group_case(tmp_path)
-    _issue(ctx)
+    a = _issue(ctx)
     ref = _issue(ctx, submitter='ou_actor_b')
     path = credential_path(ctx.agent.home_paths.owner_home_dir, ref)
     if fault == 'symlink':
@@ -481,19 +497,21 @@ def test_corrupt_own_file_never_falls_back_or_logs_values(tmp_path, caplog, faul
         path.symlink_to(target)
     else:
         path.write_bytes(b'\xffSyntheticNoFollowCanary')
-    with pytest.raises(ValueError) as error:
-        _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
-    assert 'SyntheticNoFollowCanary' not in str(error.value) + caplog.text
+    found = _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    assert found['selected_credential_ref'] == a and found['unreadable'] == 1
+    assert 'SyntheticNoFollowCanary' not in json.dumps(found, ensure_ascii=False) + caplog.text
 
 
-def test_replacement_cycle_cannot_erase_own_pool(tmp_path):
+def test_replacement_cycle_retires_cycle_members_without_erasing_pool(tmp_path):
     ctx = _group_case(tmp_path)
-    _issue(ctx)
+    a = _issue(ctx)
     first = _issue(ctx, submitter='ou_actor_b')
     second = _issue(ctx, submitter='ou_actor_b', replaces_ref=first, replaces_generation=1)
     _change(ctx, first, replaces_ref=second, replaces_generation=1)
-    with pytest.raises(ValueError):
-        _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    found = _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')
+    assert found['selected_credential_ref'] == a
+    summaries = {row['credential_ref']: row for row in found['credentials']}
+    assert summaries[first]['superseded'] and summaries[second]['superseded']
 
 
 def test_changed_requested_row_is_not_a_transparent_alias_or_stale_authorization(tmp_path):
