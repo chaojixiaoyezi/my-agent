@@ -75,8 +75,8 @@ def credential_response_outcome(agent, path, row, response, *, login_response=Fa
     elif outcome in ('forbidden', 'unreachable', 'blocked'):
         _LOGGER.info('credential_authentication outcome=%s credential_ref=%s password_rejected=false',
                      outcome, row.get('credential_ref'))
-    if outcome == 'rejected' and recorded:
-
+    # 单任务私卡（access_scope='task'）沿既有 required_user_action 通知槽交付；空间共享池凭据（group/owner）在此去重通知本空间。
+    if outcome == 'rejected' and recorded and str(row.get('access_scope') or 'task') != 'task':
         notify_credential_event(agent, 'rejected', {**row, 'verification_status': 'rejected'})
     if outcome != 'rejected':
         if login_response and isinstance(response, ToolHandlerOutcome):
