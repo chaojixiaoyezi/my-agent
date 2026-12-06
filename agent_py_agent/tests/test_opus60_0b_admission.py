@@ -351,10 +351,10 @@ def test_missing_original_request_closes_pin_but_unknown_terminal_is_kept(gatewa
     claim_b = executor.latest("B")
     original_exists = request_binding.gateway_terminal_exists
 
-    def terminal_unknown_for_a(paths_, name):
+    def terminal_unknown_for_a(paths_, name, **kwargs):
         if name == "A.json":
             raise rw.DataCorruptionError("terminal unknown")
-        return original_exists(paths_, name)
+        return original_exists(paths_, name, **kwargs)
 
     monkeypatch.setattr(request_binding, "gateway_terminal_exists", terminal_unknown_for_a)
     with pytest.raises(ConversationLaneDeferred):

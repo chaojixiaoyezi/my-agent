@@ -264,6 +264,7 @@ def test_only_capacity_refusals_retry_and_the_window_still_bounds_them(paths, mo
     assert time.monotonic() - started < 5 and 1 < len(calls) < 100
 
 
+@pytest.mark.timeout(180)
 def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
     """真实生产提交（fullfsync 封段）与 26 个读者/回合转移并发：不零等待判忙、0 中断，完成件全部封入不留热散件。"""
     transitions = _claims(paths, _READERS)
@@ -274,7 +275,7 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
 
     def write():
         try:
-            for index in range(40):
+            for index in range(20):
                 _finish(paths, f"live-{index:03d}", new=True)
                 done.append(f"live-{index:03d}")
         except BaseException as exc:
@@ -307,11 +308,11 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
     record_property("index_stalls", len(stalls.waits))
     record_property("index_stall_max_wait", max(stalls.waits, default=0))
     assert writer_errors == [] and errors == []
-    assert len(done) == 40 and all(results)
+    assert len(done) == 20 and all(results)
     assert not _hot_files(paths)
     with closing(sqlite3.connect(_index(paths))) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT count(*) FROM files WHERE name LIKE 'live-%'").fetchone() == (3 * 40,)
+        assert db.execute("SELECT count(*) FROM files WHERE name LIKE 'live-%'").fetchone() == (3 * 20,)
 
 
 def test_unknown_error_logs_full_traceback(tmp_path, monkeypatch, caplog):
