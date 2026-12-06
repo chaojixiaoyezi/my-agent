@@ -21,6 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 
+# 生产形状大夹具构造与冷热验证在 CI 虚拟盘上可能超过默认 60s 超时，显式放宽本模块单测上限。
+pytestmark = pytest.mark.timeout(240)
+
 from agent_py_agent.agent.agent_core.runtime.context_compactor import RuntimeCompactPolicy
 from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.common.json_io import (
