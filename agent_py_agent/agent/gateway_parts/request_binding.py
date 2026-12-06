@@ -452,7 +452,9 @@ class GatewayActiveTurnTransition:
                     or turn_phase not in ({"open", "closing"} if allow_closing else {"open"})
                     or (payload.get("cancel_requested") is True and not allow_closing)
                     or str(payload.get("execution_attempt_id") or "") != self.execution_attempt_id
-                    or gateway_terminal_exists(paths, f"{self.request_id}.json")
+                    # 原请求仍在 processing 且持 T：封存方在 T 内核到 in-flight 就不移走热终态，热 lstat 已精确，
+                    # 不在每次插话/工具等待转移里读封存索引（索引写者提交时只会多一次锁竞争）。
+                    or gateway_terminal_exists(paths, f"{self.request_id}.json", include_sealed=False)
                 ):
                     raise InterruptedError("Gateway active turn closed before provider admission")
             except DataCorruptionError as exc:

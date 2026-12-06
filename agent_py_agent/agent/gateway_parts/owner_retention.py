@@ -1061,10 +1061,11 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None, wait_for_index: 
             continue
         raise DataCorruptionError('GATEWAY_ARCHIVE_INDEX_CORRUPT: unexpected WAL sidecars; '
                                   'effect_outcome=not_started; next_action=inspect archive index in maintenance')
+    from .runtime_file_retention import _archive_index_connection
+
     try:
-        with readonly_sqlite_connection(
-            index, blocking=wait_for_index and deadline is not None, deadline=deadline, require_private_directory=False,
-        ) as connection:
+        with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
+                                       wait_for_index=wait_for_index) as connection:
             try:
                 row = connection.execute(_RECEIPT_ROW_SQL, (relative,)).fetchone()
                 if row is not None:

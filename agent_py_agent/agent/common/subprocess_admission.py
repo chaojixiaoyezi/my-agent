@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from pathlib import Path
 
 from ..observability import health_metrics
 from . import capacity_profile, memory_headroom
@@ -43,6 +44,35 @@ _runner_gate: SubprocessAdmissionGate | None = None
 # 类用途: 表示等待子进程准入名额超过调用方截止时间的超时异常。
 class SubprocessAdmissionTimeout(TimeoutError):
     pass
+
+
+# LLM: 公平份额按 owner 身份记账。调用方有的传 owner 短名（local/main、受管用户 uid），有的传 owner home 或其中的
+#   工作目录路径；路径按 path_access_policy 的规范布局（owners/local/<id>、owners/local/users/<uid>、
+#   owners/providers/<p>/<users|groups>/<id>）归一到同一键，受管用户取 uid（与 foreground_admission_owner_key 一致）。
+#   只做路径运算、不读文件；不在任何 owner home 里的路径原样作键。
+# 函数用途: 把调用方给的 owner 键归一成准入记账用的规范 owner 键。
+def canonical_admission_owner_key(owner_key: object) -> str:
+    raw = str(owner_key or "").strip()
+    if not raw:
+        return "local/main"
+    if not os.path.isabs(raw):
+        return raw
+    from ..path_access_policy import owner_home_containing
+
+    path = Path(os.path.normpath(raw))
+    # 取最外层能对上 owner 布局的 owners 段，工作区里同名目录不会被当成数据根。
+    for depth, part in enumerate(path.parts):
+        if part.casefold() != "owners":
+            continue
+        root = Path(*path.parts[:depth])
+        home = owner_home_containing(path, root)
+        if home is None:
+            continue
+        identity = home.parts[depth + 1:]
+        if len(identity) == 3 and tuple(part.casefold() for part in identity[:2]) == ("local", "users"):
+            return identity[2]
+        return "/".join(identity)
+    return raw
 
 
 # LLM: 轻量 slots 凭据，只保存 owner/类别/状态与退出确证事实，不持有 Agent 或请求对象引用。exit_probe 只在子进程
@@ -186,7 +216,7 @@ class SubprocessAdmissionGate:
         check_cancelled: Callable[[], None] | None = None,
         on_queued: Callable[[], None] | None = None,
     ) -> SubprocessLease:
-        owner = str(owner_key or "local/main")
+        owner = canonical_admission_owner_key(owner_key)
         kind_label = _normalize_kind(kind)
         if not capacity_profile.is_gateway_hosted():
             health_metrics.SUBPROCESS_ADMISSION.add(f"{kind_label}:unhosted")

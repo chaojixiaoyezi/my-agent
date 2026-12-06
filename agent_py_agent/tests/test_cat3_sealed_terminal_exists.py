@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts import (
     queued_steer_expiry,
     recovery,
     request_worker,
+    runtime_file_retention,
 )
 from agent_py_agent.agent.gateway_parts import (
     owner_retention as archive,
@@ -153,7 +154,9 @@ def test_index_query_is_exact_and_connection_is_closed(sealed, monkeypatch, brok
 
     @contextmanager
     def connection(_path, **options):
-        assert options["blocking"] is False
+        # 封存索引读撞上写者提交时有界原生忙等，不零等待即判忙；没有调用方截止时也不无限等。
+        assert options["blocking"] is True and "deadline" not in options
+        assert options["timeout"] == runtime_file_retention._ARCHIVE_INDEX_LOCK_WAIT_SECONDS
         try:
             yield SimpleNamespace(execute=execute)
         finally:
@@ -243,12 +246,38 @@ def test_control_does_not_accept_input_for_sealed_turn(sealed, corrupt):
 
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_active_turn_cannot_cross_provider_boundary(sealed, corrupt):
+    # 已封存（或封存未知）的请求在领取时就被拒绝，不会成为在途原回合（见 test_admission_does_not_reuse_terminal_processing）。
+    # 原回合在途时封存方在 T 内核到 processing 就不移走热终态，所以回合转移只认热终态：封存索引损坏/忙不打断已领取的
+    # 原回合，热终态一出现即拒绝再次提交模型。
     path = _processing(sealed)
     if corrupt:
         _corrupt_index(sealed)
     transition = GatewayActiveTurnTransition(path, sealed.key, 'attempt-a')
+    assert transition('submit', lambda: 'admitted') == 'admitted'
+    write_json_file_atomic(sealed.paths.terminal / path.name, sealed.canonical)
     with pytest.raises(InterruptedError):
-        transition('submit', lambda: pytest.fail('终态或未知终态不能重新提交模型'))
+        transition('submit', lambda: pytest.fail('热终态出现后不能重新提交模型'))
+
+
+def test_sealer_keeps_hot_terminal_while_original_turn_is_in_flight(sealed):
+    # 回合转移只查热终态的前提：同一请求仍在 processing 时，封存切片不得封存并移走它的热终态。
+    paths, key = sealed.paths, 'in-flight-request'
+    original = dict(sealed.original, id=key)
+    response = dict(sealed.response, id=key)
+    canonical = recovery._terminal_gateway_request_payload(key, original, response)
+    for folder, body in ((paths.terminal, canonical), (paths.done, canonical), (paths.responses, response)):
+        write_json_file_atomic(folder / f'{key}.json', body)
+    recovery.mark_gateway_terminal_projection_complete(paths, key, response)
+    write_json_file_atomic(paths.processing / f'{key}.json', original)
+    resume_after = ''
+    for _ in range(5):
+        result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000, resume_after=resume_after)
+        assert not result['errors'], result
+        resume_after = result['resume_after']
+        if not resume_after:
+            break
+    assert (paths.terminal / f'{key}.json').exists()
+    assert not archive.sealed_receipt_exists(paths, f'requests/terminal/{key}.json')
 
 
 @pytest.mark.parametrize('corrupt', [False, True])

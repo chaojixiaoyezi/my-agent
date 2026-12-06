@@ -754,6 +754,8 @@ _DEFAULT_BYTES = 50 * 1024 * 1024
 _TERMINAL_LOOSE_QUEUE_ENTRIES = 4096
 # 单次完成最多访问的旧散件对数，包含队列满时的淘汰。
 _TERMINAL_LOOSE_DUE_BATCH_COUNT = 4
+# 封存索引（回滚日志）读写双方等对方占锁的原生忙等上限（秒）：写者提交持 PENDING/EXCLUSIVE 时读者有界等完，不零等待即判忙。
+_ARCHIVE_INDEX_LOCK_WAIT_SECONDS = 1.0
 _terminal_loose_roots_lock = threading.Lock()
 _terminal_loose_roots: dict[Path, _TerminalLooseQueue] = {}
 
@@ -815,6 +817,37 @@ def _present(path):
     return True
 
 
+# LLM: 回滚日志提交期间读者拿不到 SHARED，零等待会把毫秒级提交变成整轮失败；读者在等提交时各占一条单库连接额度，
+#   后到者又会因额度暂满被拒。两类暂不可读共用同一有界窗口：调用方截止更紧或显式等索引时到截止为止，否则
+#   _ARCHIVE_INDEX_LOCK_WAIT_SECONDS。忙等只在撞锁或额度满时发生，无竞争读路径不变；窗口用尽仍按原错误上报。
+# 函数用途: 打开封存索引只读连接，写者提交与连接额度暂满都在有界窗口内等完。
+@contextmanager
+def _archive_index_connection(index, connect, *, deadline=None, wait_for_index: bool = False):
+    from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
+    from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS
+
+    window = time.monotonic() + _ARCHIVE_INDEX_LOCK_WAIT_SECONDS
+    if deadline is not None and (wait_for_index or deadline <= window):
+        options, window = {"deadline": deadline}, deadline
+    else:
+        options = {"timeout": _ARCHIVE_INDEX_LOCK_WAIT_SECONDS}
+    while True:
+        stack = ExitStack()
+        try:
+            db = stack.enter_context(connect(index, blocking=True, require_private_directory=False, **options))
+        except ProjectionReadUnavailableError as exc:
+            # 连接池已按自身上限排队等过一轮；窗口未尽就隔一个重试间隔重新排队，不超过同一窗口。
+            remaining = window - time.monotonic()
+            if exc.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
+                raise
+            time.sleep(min(remaining, FILE_LOCK_RETRY_INTERVAL_SECONDS))
+            continue
+        with stack:
+            yield db
+        return
+
+
 @contextmanager
 def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
     index = paths.root / "archive" / _INDEX
@@ -826,14 +859,16 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             yield None
             return
         try:
-            with readonly_sqlite_connection(index, blocking=wait_for_index and deadline is not None, deadline=deadline,
-                                            require_private_directory=False) as db:
+            with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
+                                           wait_for_index=wait_for_index) as db:
                 yield db
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff
             if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise BlockingIOError("gateway_terminal_segment_index_busy") from exc
             raise DataCorruptionError("gateway_terminal_segment_index_unreadable") from exc
+        # 有界忙等分支不把截止交给只读连接，读完仍按调用方截止复核。
+        check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
     with _projection_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
@@ -844,7 +879,8 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
                 raise DataCorruptionError("gateway_terminal_segment_index_missing")
             ensure_private_sqlite_birth(index, parent_fd=parent)
             identity = _regular_identity(index, require_owner=True)
-        timeout = max(0, min(1., deadline - time.monotonic())) if deadline is not None else 1.
+        timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
+                   if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
         with closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)) as db:
             verify()
             if not identity or _regular_identity(index, require_owner=True) != identity:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2018,
+  "count": 2019,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8138,6 +8138,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "排空轮询间隔 0.25 秒：平滑等待在途请求排空后重启。"
+    },
+    {
+      "name": "_ARCHIVE_INDEX_LOCK_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "封存索引（回滚日志）读写双方等对方占锁的原生忙等上限（秒）：写者提交持 PENDING/EXCLUSIVE 时读者有界等完，不零等待即判忙。"
     },
     {
       "name": "_COHORT_RETENTION_SECONDS",

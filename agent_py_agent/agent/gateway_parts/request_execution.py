@@ -2198,6 +2198,10 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     if isinstance(error, InterruptedError) and _apply_model_wait_interruption(context, response):
         return False
     _apply_gateway_request_failure(agent, context, response, error)
+    if response.get("error_code") == "UNKNOWN_ERROR":
+        # 未登记码的意外异常在终态里只剩“类型: 消息”；完整调用栈记进 gateway.log，生产事故可直接定位抛出点。
+        logger.error("GATEWAY_REQUEST_UNKNOWN_ERROR request_id=%s error_type=%s", context["request_id"],
+                     type(error).__name__, exc_info=error)
     if isinstance(error, ProviderTimeoutError) and error.stage == "wall_clock":
         marker = _matching_model_wait_closeout(context)
         if marker is not None and marker["phase"] == "timeout":
