@@ -11,8 +11,10 @@ import sqlite3
 import stat
 import time
 from collections.abc import Iterable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
@@ -27,6 +29,31 @@ from ..common.nofollow_fs import ensure_private_dir, open_readonly_file_beneath
 from ..io.sqlite_scope import ensure_private_sqlite_birth
 
 logger = logging.getLogger(__name__)
+
+# 当前调度账本写事务里待补的历史投影（每项是一次已提交规范追加的派生索引写）；None 表示不延后、原地投影。
+_DEFERRED_PROJECTIONS: ContextVar[list | None] = ContextVar("scheduler_history_deferred_projections", default=None)
+
+
+# LLM: R2：调度账本写事务（quota→资产根→store.json 锁）内只做规范 JSONL 追加，派生 SQLite 投影登记到这里，
+#   最外层事务释放全部锁之后再逐项补写；嵌套事务共用最外层清单。补写失败只告警，滞后由后台回填片续上，
+#   不改变规范账本已提交的事实。清单只活在一次事务里，不跨事务保留。
+# 函数用途: 让调度账本写锁不跨历史索引的 SQLite 写入。
+@contextmanager
+def deferred_history_projections():
+    if _DEFERRED_PROJECTIONS.get() is not None:
+        yield
+        return
+    pending: list = []
+    token = _DEFERRED_PROJECTIONS.set(pending)
+    try:
+        yield
+    finally:
+        _DEFERRED_PROJECTIONS.reset(token)
+        for project in pending:
+            try:
+                project()
+            except Exception:
+                logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended stage=flush", exc_info=True)
 
 
 def _deadline_options(deadline):
@@ -349,6 +376,14 @@ class SchedulerHistoryIndex:
             self._append_bounded(records, deadline, source_proof[0])
             return
         options = _deadline_options(deadline)
+        if _DEFERRED_PROJECTIONS.get() is not None:
+            # 调度账本写锁内：只持源锁追加规范行，投影等账本锁释放后补写。
+            with locked_json_path(self.source, **options):
+                seal_private_jsonl_tail_unlocked(self.source)
+                sealed = _snapshot(self.source)
+                append_private_jsonl_records_unlocked(self.source, records)
+                self._defer_projection(records, sealed, deadline)
+            return
         with locked_json_path(self.source, **options), closing(self._connect(**options)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -380,13 +415,35 @@ class SchedulerHistoryIndex:
             seal_private_jsonl_tail_unlocked(self.source)
             sealed = _snapshot(self.source)
             append_private_jsonl_records_unlocked(self.source, records)
-            try:
-                with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    state, start, position = self._index_appended_rows(conn, records, sealed)
-                    self._save_append(conn, state, start, position)
-            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-                self._report_deferred_append(records, exc)
+            if _DEFERRED_PROJECTIONS.get() is not None:
+                self._defer_projection(records, sealed, deadline)
+                return
+            self._project_appended(records, sealed, deadline)
+
+    # LLM: 记下追加后的源指纹；补写时重新取源锁并核对指纹未变（期间无其它追加/换代），否则放弃本次投影交回填片。
+    # 函数用途: 把一次已提交规范追加的投影登记到当前账本写事务，锁释放后补写。
+    def _defer_projection(self, records, sealed, deadline):
+        appended = _snapshot(self.source)
+        _DEFERRED_PROJECTIONS.get().append(partial(self._project_deferred, records, sealed, appended, deadline))
+
+    def _project_deferred(self, records, sealed, appended, deadline):
+        try:
+            with locked_json_path(self.source, blocking=False):
+                if _snapshot(self.source) != appended:
+                    raise SchedulerHistorySourceChanged("调度历史源在投影补写前已变化，交后台回填。")
+                self._project_appended(records, sealed, deadline)
+        except BlockingIOError as exc:
+            self._report_deferred_append(records, exc)
+
+    # 函数用途: 在已提交的规范追加之后写本批派生投影；失败只告警，由回填片续上。
+    def _project_appended(self, records, sealed, deadline):
+        try:
+            with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                state, start, position = self._index_appended_rows(conn, records, sealed)
+                self._save_append(conn, state, start, position)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            self._report_deferred_append(records, exc)
 
     def _index_appended_rows(self, conn, records, before):
         state = self._prepare(self._state(conn), before)

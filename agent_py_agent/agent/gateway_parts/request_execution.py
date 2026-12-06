@@ -578,6 +578,7 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
                     prep_steps = getattr(conversation, "prep_steps_ms", None)
                     if isinstance(prep_steps, dict):
                         context.stages["conversation_prep_steps_ms"] = dict(prep_steps)
+                _note_gateway_context_build(context, request, conversation)
                 _require_gateway_conversation_ready(request, conversation)
                 _require_gateway_history_coverage(context, conversation, deferred=True)
                 _acknowledge_gateway_history_preparation(context, conversation)
@@ -590,6 +591,42 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
             except BaseException:
                 observer.settle_preparation_failure()
                 raise
+
+
+# LLM: IC-R3-TIMELINE-STEPS：分项只从会话上下文对象的结构化属性读取（context_prep_steps_ms / compact_cache_hit），
+#   总耗时取本段实测的 conversation_prep_ms；纯诊断，读取失败不影响执行。
+# 函数用途: 把本次上下文构建分项登记到请求时间线。
+def _note_gateway_context_build(context: request_context.GatewayAskRunContext, request: dict, conversation: object) -> None:
+    try:
+        stages = context.stages if isinstance(context.stages, dict) else {}
+        request_timeline.note_context_build(
+            context.request_id, conversation, stages.get("conversation_prep_ms"),
+            attempt_id=str(request.get("execution_attempt_id") or ""),
+        )
+    except Exception:
+        logger.debug("GATEWAY_REQUEST_TIMELINE context build unavailable", exc_info=True)
+
+
+# LLM: 只累计本请求自己的落盘耗时（审计/终态前持久化），请求编号与执行尝试编号取自宿主请求记录。
+# 函数用途: 把一次请求记录持久化耗时登记到时间线 db_write_ms。
+def _note_gateway_db_write(context: dict, kind: str, started: float) -> None:
+    request = context.get("request") if isinstance(context, dict) else None
+    request_id = str(context.get("request_id") or "") if isinstance(context, dict) else ""
+    if not isinstance(request, dict) or not request_id:
+        return
+    request_timeline.add_db_write(
+        request_id, (time.monotonic() - started) * 1000.0, kind=kind,
+        attempt_id=str(request.get("execution_attempt_id") or ""),
+    )
+
+
+# LLM: 终态响应交给 worker 落盘的时刻；终态记录持久化耗时 = terminal_visible - 本时刻（只在会写终态的出口调用）。
+# 函数用途: 在请求时间线上标记终态交接点。
+def _stamp_gateway_terminal_handoff(context: dict) -> None:
+    request = context.get("request") if isinstance(context, dict) else None
+    if isinstance(request, dict):
+        request_timeline.stamp_handoff(str(context.get("request_id") or ""),
+                                       attempt_id=str(request.get("execution_attempt_id") or ""))
 
 
 # LLM: 只在取得会话执行车道后调用，绑定宿主解析的 owner/thread/task，普通客户端不扩展公开范围。
@@ -1889,6 +1926,7 @@ def _complete_gateway_request_audit(
     agent: SimpleAgent, context: dict, request_path: Path, response: dict
 ) -> None:
     stages = context.get("stage_timings")
+    audit_started = time.monotonic()
     with _measure_gateway_stage(stages, "completed_audit_ms"):
         audit_request_completed(
             agent,
@@ -1899,6 +1937,7 @@ def _complete_gateway_request_audit(
                 response_path=context["response_path"],
             ),
         )
+    _note_gateway_db_write(context, "audit", audit_started)
     if stages:
         # 完成审计发生在 ended_at 之后；单列耗时，不回写业务结束时间或旧 total_ms 口径。
         response["stages_ms"] = dict(stages)
@@ -2047,6 +2086,7 @@ def _handle_gateway_request_steps(
     if skip_execution:
         _finalize_gateway_response(context, response)
         _complete_gateway_request_audit(agent, context, request_path, response)
+        _stamp_gateway_terminal_handoff(context)
         return response
     runtime_setup_started_mono = time.monotonic()
     lease_stop, lease_thread = _start_gateway_request_lease(
@@ -2153,6 +2193,7 @@ def _handle_gateway_request_steps(
     _finalize_gateway_response(context, response)
     _complete_gateway_request_audit(agent, context, request_path, response)
     turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
+    _stamp_gateway_terminal_handoff(context)
     return response
 
 

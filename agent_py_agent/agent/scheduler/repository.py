@@ -82,7 +82,11 @@ from .event_source_repository import SchedulerEventSourceOperations
 from .event_sources import sync_event_sources
 from .execution_policy import normalize_execution, normalize_execution_target, normalize_precheck
 from .history_archive import STORE_PREIMAGE_NAME, capture_store_preimage
-from .history_index import SchedulerHistoryIndex, SchedulerHistorySourceChanged
+from .history_index import (
+    SchedulerHistoryIndex,
+    SchedulerHistorySourceChanged,
+    deferred_history_projections,
+)
 from .monitor_state import (
     adapt_definition_generations,
     definition_generation,
@@ -131,6 +135,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # 查询和显式恢复等原资产根锁时共用有界等待。
 _ASSET_LOCK_WAIT_SECONDS = 2.0
+# owner agent 构造时迁移旧监控别名取调度写锁（quota/资产根/账本）的总等待上限；超时延后交调度拍收敛，不拖住用户请求准入。
+_ALIAS_MIGRATION_LOCK_WAIT_SECONDS = 0.5
 
 
 # LLM: 60-TUI 实测预约在资产根 LOCK_EX 上排了 41 分钟，后台主循环整段冻结；整拍共用一个单调钟截止点，
@@ -2083,7 +2089,9 @@ class _SchedulerStoreSupport:
         _check_scheduler_write_budget(deadline)
         quota_options = {} if deadline is None else {"blocking": False}
         lock_options = {} if deadline is None else {"deadline_s": deadline}
-        with self.quota_enforcer.admission(**quota_options) as admission, ExitStack() as locks:
+        # 历史派生投影登记在最外层，quota/资产根/账本锁全部释放后才补写（R2：写锁不跨历史索引 SQLite）。
+        with deferred_history_projections(), self.quota_enforcer.admission(**quota_options) as admission, \
+                ExitStack() as locks:
             home = self.root.parent.parent
             _check_scheduler_write_budget(deadline)
             if asset_lock and self.root.parts[-2:] == ('data', 'scheduler') and not asset_root_lock_held(home):
@@ -3206,6 +3214,7 @@ class SchedulerRepository(
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
         self._store_payload_cache_epoch = 0
         self._bounded_store_source: _SchedulerStoreSource | None = None
+        self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
         self._history_source_parts: tuple[str, ...] = ()
         self._history_source_seen = False
@@ -3224,6 +3233,63 @@ class SchedulerRepository(
         # 只读状态入口不创建目录或历史投影；执行入口的回填仍由后台调度拍推进。
         self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
                                if initialize_storage else None)
+
+    # LLM: R2 根因：owner agent 构造（用户请求 claimed→admitted 路径）调用本方法，原实现无界等待调度写锁
+    #   （quota→资产根→store.json），调度写方持锁做重 I/O 时用户请求被拖住几十秒、同会话后续消息再排队。
+    #   这里先无锁读已提交账本：没有缺别名的有效监控就不取任何锁；确需迁移时沿调度拍有界预算取锁（合计不超过
+    #   _ALIAS_MIGRATION_LOCK_WAIT_SECONDS），忙则抛 SchedulerStoreBusyError（effect_outcome=not_started），调用方记延后，
+    #   调度拍 asset 阶段经 converge_deferred_monitor_aliases 收敛。迁移内容与 CAS 仍由原 mixin 实现。
+    # 函数用途: 让旧监控别名迁移不再无界阻塞 owner agent 构造。
+    def migrate_monitor_aliases(self) -> None:
+        from ..assets import AssetLockBusy
+
+        if not self._monitor_aliases_pending():
+            self._monitor_aliases_deferred = False
+            return
+        outer = _SCHEDULER_TICK_DEADLINE.get()
+        deadline = time.monotonic() + _ALIAS_MIGRATION_LOCK_WAIT_SECONDS
+        if outer is not None:
+            deadline = min(deadline, outer)
+        try:
+            with scheduler_tick_deadline(deadline):
+                super().migrate_monitor_aliases()
+        except AssetLockBusy as exc:
+            self._monitor_aliases_deferred = True
+            raise SchedulerStoreBusyError(
+                "调度资产根锁繁忙，旧监控别名迁移尚未开始。",
+                error_code="SCHEDULER_STORE_BUSY",
+                details={"lock_kind": "asset_root", "effect_outcome": "not_started",
+                         "next_action": "调度拍 asset 阶段重试别名迁移。"},
+            ) from exc
+        except (SchedulerStoreBusyError, SchedulerTickBudgetExhausted, OwnerQuotaUnavailable):
+            self._monitor_aliases_deferred = True
+            raise
+        finally:
+            if outer is None:
+                self._release_tick_store_source()
+        self._monitor_aliases_deferred = False
+
+    # 函数用途: 调度拍 asset 阶段收敛 owner 构造时因写锁繁忙而延后的旧监控别名迁移；无延后时不读账本。
+    def converge_deferred_monitor_aliases(self) -> None:
+        if getattr(self, "_monitor_aliases_deferred", False):
+            self.migrate_monitor_aliases()
+
+    # LLM: 只读原子发布的账本字节（不取锁，读到的是某一代完整已提交内容）；只判断是否存在缺别名的有效监控，
+    #   不写账、不授权。读失败按"需要迁移"处理，交给有界加锁路径给出原结构化错误。
+    # 函数用途: 无锁预检是否需要迁移旧监控别名。
+    def _monitor_aliases_pending(self) -> bool:
+        try:
+            content = _read_store_bytes(self.store_path)
+        except SchedulerStateError:
+            return True
+        if content is None:
+            return False
+        try:
+            store = self._load_store_from_bytes_unlocked(content)
+            jobs, _errors = self._valid_jobs(store)
+        except SchedulerStateError:
+            return True
+        return any(not job.get("alias") for job in jobs)
 
     # LLM: 已冻结 dict 且无迁移时只读深复制；忙碌或首次冻结和显式来源迁移始终委托原 mixin 的锁/CAS/证明校验。
     # 函数用途: 避免 queued 运行每拍重复准备来源时取得原 owner 变更锁，并发写繁忙时退回加锁路径。

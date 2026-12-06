@@ -70,7 +70,8 @@ def test_bad_quota_preserves_write_refusal_and_original_bytes(tmp_path, caplog):
     home.owner_quota_json.write_text('{', encoding='utf-8')
     with caplog.at_level(logging.WARNING):
         agent = construct()
-    assert 'phase=aliases error=OwnerQuotaUnavailable' in caplog.text
+    # R2：没有待迁移的旧监控时别名迁移只做无锁预检，不再取 quota 准入；坏 quota 仍在真实写入时拒绝。
+    assert 'phase=aliases' not in caplog.text
     with pytest.raises(OwnerQuotaUnavailable):
         with agent.owner_quota.admission():
             pass

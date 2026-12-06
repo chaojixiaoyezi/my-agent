@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2036,
+  "count": 2039,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8116,12 +8116,28 @@
       "description": "以原 requests 主键作迁移边界，每次写锁最多拷贝这一页。新写入由同库触发器同步。"
     },
     {
+      "name": "REQUEST_TIMELINE_LOCK_WAIT_MIN_MS",
+      "file": "agent_py_agent/agent/gateway_parts/request_timeline.py",
+      "value": 50.0,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "认领到开工之间实测的记录锁等待达到该毫秒数才算锁争用；更短的等待属于正常加锁开销。"
+    },
+    {
       "name": "REQUEST_TIMELINE_MAX_ENTRIES",
       "file": "agent_py_agent/agent/gateway_parts/request_timeline.py",
       "value": 4096,
       "unit": "条",
       "category": "上限预算",
       "description": "进程内最多同时跟踪的请求时间线条数，超过按最久未用淘汰。"
+    },
+    {
+      "name": "_CLAIM_COMMIT_MAX_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_timeline.py",
+      "value": 600.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "认领提交窗口（lease_started_at 到认领时间线落点）超过该秒数视为跨进程旧认领，不计入本进程写盘耗时。"
     },
     {
       "name": "GATEWAY_DISPATCH_LOCK_WAIT_SECONDS",
@@ -11842,6 +11858,14 @@
       "unit": "个路径",
       "category": "上限预算",
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
+    },
+    {
+      "name": "_ALIAS_MIGRATION_LOCK_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/repository.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "比例阈值",
+      "description": "owner agent 构造时迁移旧监控别名取调度写锁（quota/资产根/账本）的总等待上限；超时延后交调度拍收敛，不拖住用户请求准入。"
     },
     {
       "name": "_ASSET_LOCK_WAIT_SECONDS",

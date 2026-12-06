@@ -99,6 +99,16 @@ class _OrderedKeySweep:
     reservation_limit: int | None = None
 
 
+# LLM: 资产批量恢复照旧先做；随后收敛 owner 构造时因写锁繁忙延后的旧监控别名迁移（同一拍预算，忙则按原阶段退避重试）。
+# 函数用途: 调度拍 asset 阶段。
+def _asset_phase(repo):
+    result = repo.recover_pending_asset_batch()
+    converge = getattr(repo, "converge_deferred_monitor_aliases", None)
+    if converge is not None:
+        converge()
+    return result
+
+
 class SchedulerTickProgress:
     """一个 owner 的准备阶段轮询；权威操作各自按原账本提交。"""
 
@@ -122,7 +132,7 @@ class SchedulerTickProgress:
         repo = service.repository
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         operations = (
-            ("asset", lambda page: repo.recover_pending_asset_batch()),
+            ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),

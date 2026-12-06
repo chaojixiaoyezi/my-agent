@@ -20,6 +20,7 @@ from ..conversation.run_claim import (
     conversation_run_lane,
 )
 from ..runtime_errors import DataCorruptionError
+from . import request_timeline
 from .io import (
     gateway_turn_transition,
     read_json_file_report,
@@ -113,8 +114,13 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
         return current
 
     paths = gateway_paths_from_root(root)
+    write_started = time.monotonic()
     with gateway_turn_transition(paths, expected[0]):
+        locked_at = time.monotonic()
         update_json_file_atomic(path, update, require_existing=True)
+    # R3：阶段记录本身就是本请求的持久化写入；取 T 锁的等待单列，供时间线判别锁争用。
+    request_timeline.add_db_write(expected[0], (time.monotonic() - write_started) * 1000.0, kind="stage_record",
+                                  attempt_id=expected[1], lock_wait_ms=(locked_at - write_started) * 1000.0)
     if result:
         request["request_stage_timing"] = result
         active = current_request_stage_timing()
@@ -148,12 +154,16 @@ def record_gateway_request_progress(path: Path, request: dict, *, thread_id: str
         updated = True
         return current
 
+    write_started = time.monotonic()
     try:
         # writer 的提交锁内也会发布活动；不能等持有 T、正在收口同一 writer 的线程。
         transition("reserve", lambda: update_json_file_atomic(path, update, require_existing=True), blocking=False)
     except (OSError, InterruptedError, TypeError, ValueError):
         # 展示遥测失败不能使模型回合失败，也不能绕过原关闭/撤权门重建 processing。
         return False
+    if updated:
+        request_timeline.add_db_write(request_id, (time.monotonic() - write_started) * 1000.0,
+                                      kind="progress_record", attempt_id=attempt_id)
     return updated
 
 
