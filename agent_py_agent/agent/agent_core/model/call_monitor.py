@@ -9,10 +9,12 @@ from ...contracts.model_call_ledger import ModelCallLedger, ModelCallRecord
 
 # LLM: 首事件估计和显式排队预算均为请求级参数；排队预算不能变成健康流的总时限。参数减量第 3 批 D 组（2026-09-27）起
 #   estimated_prefill_tokens_per_second 与 probe_* 的字段默认值就是生产值（原配置项已删除），call_runtime 不再传入。
+#   预填充先验 2000 token/s（2026-12-07 起，原 200）：200 在 31.6 万 token 上推出 3168 秒首包等待，真机快模型首包卡死近 53 分钟；
+#   同模型实测更慢时由 _estimate_from_observed_ttft 按实测速度上调，不靠压低先验兜底。
 # 类用途: 保存首 token 预算所需的吞吐、上下限与 probe 采样策略。
 @dataclass(frozen=True)
 class FirstTokenTimeoutOptions:
-    estimated_prefill_tokens_per_second: float = 200.0
+    estimated_prefill_tokens_per_second: float = 2000.0
     base_first_token_seconds: float = 3.0
     safety_margin: float = 1.5
     min_timeout_seconds: float = 5.0
@@ -37,6 +39,8 @@ class FirstTokenTimeoutParams:
     ledger: ModelCallLedger
     options: FirstTokenTimeoutOptions = FirstTokenTimeoutOptions()
     context: FirstTokenTimeoutContext = FirstTokenTimeoutContext()
+    # 本次调用的模型名（与账本 record.model 同口径）；空串表示不按同模型实测首包估计。
+    model: str = ""
 
 
 # LLM: 估计值只描述首事件窗口，排队时间单列，不可用它当作模型健康流的总执行时限。
@@ -64,16 +68,29 @@ class FirstTokenTimeoutEstimate:
 
 
 # LLM: 排队是用户配置的额外首事件预算，不从静默推断上游状态；不更改 prefill 估计或流式 idle。
+#   来源优先级：① 5k/10k 合成探针回归；② 同模型近期真实首包实测（params.model 非空且样本够）；③ 固定先验速率。
+#   同模型最近一次结局是首事件超时（之后没有任何首包）时，本次预算至少为那次首包预算 × 安全边际（仍受上下限夹取）：
+#   慢模型尚无成功样本时不会每次重试都按同一个偏短预算超时。
 # 函数用途: 计算排队加预填充的等待窗口，供主代理、子代理共用同一取消和超时通道。
 def estimate_first_token_timeout(params: FirstTokenTimeoutParams) -> FirstTokenTimeoutEstimate:
     input_tokens = max(0, int(params.input_tokens))
-    probe_estimate = _estimate_from_required_probes(
+    estimate = _estimate_from_required_probes(
         input_tokens=input_tokens,
         ledger=params.ledger,
         options=params.options,
         context=params.context,
     )
-    estimate = probe_estimate or _estimate_from_estimated_rate(input_tokens=input_tokens, options=params.options)
+    if estimate is None:
+        estimate = _estimate_from_observed_ttft(
+            input_tokens=input_tokens,
+            model=str(params.model or ""),
+            ledger=params.ledger,
+            options=params.options,
+        )
+    if estimate is None:
+        estimate = _estimate_from_estimated_rate(input_tokens=input_tokens, options=params.options)
+    estimate = _escalate_after_first_event_timeout(estimate, model=str(params.model or ""), ledger=params.ledger,
+                                                   options=params.options)
     queue = max(0.0, min(86400.0, float(params.options.queue_wait_seconds)))
     return replace(estimate, timeout_seconds=estimate.timeout_seconds + queue, queue_wait_seconds=queue)
 
@@ -139,6 +156,98 @@ def _estimate_from_required_probes(
     )
 
 
+# LLM: 同模型实测首包只按结构化账本事实（输入量、供应商报告的缓存命中量、首包延迟）估计，不读正文。风险不对称：
+#   实测更慢只会上调（慢自建模型按实测未命中速度外推到整段冷预填充）；实测更快也只把安全边际从"冷预填充先验"上
+#   拿掉，冷预填充先验本身（全部输入按先验速率重算 + 实测首包）始终是下限，防止缓存突然失效被提前掐断。
+#   没有足够长的未命中输入可测速时不下调，结果不低于固定先验估计。
+# 函数用途: 用同模型近期真实首包延迟估计本次首事件预算；样本不足返回 None 交给固定先验。
+def _estimate_from_observed_ttft(
+    *,
+    input_tokens: int,
+    model: str,
+    ledger: ModelCallLedger,
+    options: FirstTokenTimeoutOptions,
+) -> FirstTokenTimeoutEstimate | None:
+    if not model:
+        return None
+    records = _observed_window_records(ledger.records(), model, int(options.probe_window_samples))
+    if len(records) < max(1, int(options.probe_min_samples)):
+        return None
+    margin = _positive_or_default(options.safety_margin, 1.0)
+    prior_rate = _positive_or_default(options.estimated_prefill_tokens_per_second, 1.0)
+    base_seconds = max(0.0, float(options.base_first_token_seconds))
+    rate_min_tokens = max(1, int(options.cache_suspected_min_input_tokens))
+    warm_seconds = _trimmed_mean([float(record.first_token_latency_seconds or 0.0) for record in records])
+    # 每条样本只测未命中部分：扣掉先验固定开销后的"秒/未命中 token"；未命中量太少（开销主导）或
+    # 供应商没报缓存却被判疑似缓存命中的样本不能代表冷预填充速度，只参与实测首包均值。
+    seconds_per_token = [
+        max(0.0, float(record.first_token_latency_seconds or 0.0) - base_seconds) / uncached
+        for record in records
+        if (uncached := _uncached_input_tokens(record)) >= rate_min_tokens
+        and not (record.cache_suspected and record.cached_input_tokens <= 0)
+    ]
+    if seconds_per_token:
+        observed_seconds_per_token = _trimmed_mean(seconds_per_token)
+        prefill_seconds = input_tokens * observed_seconds_per_token
+        proven_faster_than_prior = observed_seconds_per_token * prior_rate <= 1.0
+    else:
+        prefill_seconds = input_tokens / prior_rate
+        proven_faster_than_prior = False
+    expected_seconds = max(prefill_seconds + base_seconds, warm_seconds)
+    cold_floor_seconds = input_tokens / prior_rate + max(base_seconds, warm_seconds)
+    if not proven_faster_than_prior:
+        cold_floor_seconds *= margin
+    timeout_seconds = _clamp_timeout(max(expected_seconds * margin, cold_floor_seconds), options)
+    return FirstTokenTimeoutEstimate(
+        timeout_seconds=timeout_seconds,
+        prefill_seconds=prefill_seconds,
+        first_token_seconds=expected_seconds - prefill_seconds,
+        source=f"observed_ttft_n{len(records)}",
+    )
+
+
+# LLM: 只认同模型账本里的结构化终态：最近一条有结局的同模型调用是 first_event 超时才上调；任一条已到首包
+#   （成功或首包后失败）都说明模型能在预算内出首包，不再上调。上调量取那次实际用的首包预算（不含排队），
+#   连续超时时逐次翻倍直到上限；结果仍按 [min, max] 夹取，不越过 model_first_event_timeout_max_seconds。
+# 函数用途: 同模型刚发生首事件超时时把本次首包预算抬到上次预算 × 安全边际。
+def _escalate_after_first_event_timeout(
+    estimate: FirstTokenTimeoutEstimate,
+    *,
+    model: str,
+    ledger: ModelCallLedger,
+    options: FirstTokenTimeoutOptions,
+) -> FirstTokenTimeoutEstimate:
+    if not model:
+        return estimate
+    expired_budget = _last_first_event_timeout_budget(ledger.records(), model)
+    if expired_budget <= 0:
+        return estimate
+    escalated = _clamp_timeout(expired_budget * _positive_or_default(options.safety_margin, 1.0), options)
+    if escalated <= estimate.timeout_seconds:
+        return estimate
+    return replace(estimate, timeout_seconds=escalated, source=f"{estimate.source}_after_first_event_timeout")
+
+
+def _last_first_event_timeout_budget(records: tuple[ModelCallRecord, ...], model: str) -> float:
+    """同模型最近一条有结局的调用若是首事件超时，返回它当时的首包预算（不含排队）；否则返回 0。"""
+    for record in reversed(records):
+        if record.model != model or record.is_probe:
+            continue
+        if record.first_token_latency_seconds is not None:
+            return 0.0
+        if record.status != "timed_out" or record.timeout_stage != "first_event":
+            continue
+        planned = record.metadata.get("first_token_timeout_estimate")
+        if isinstance(planned, dict):
+            try:
+                return max(0.0, float(planned.get("timeout_seconds") or 0.0)
+                           - float(planned.get("queue_wait_seconds") or 0.0))
+            except (TypeError, ValueError):
+                pass
+        return max(0.0, float(record.elapsed_seconds or 0.0) - float(record.backend_dispatch_wait_seconds or 0.0))
+    return 0.0
+
+
 def _estimate_from_estimated_rate(
     *,
     input_tokens: int,
@@ -186,10 +295,45 @@ def _probe_window_records(
 
 def _window_latency_seconds(records: list[ModelCallRecord]) -> float:
     """至少三条样本时去掉最大和最小值，一两条样本直接取均值。"""
-    values = sorted(float(record.first_token_latency_seconds or 0.0) for record in records)
-    if len(values) >= 3:
-        values = values[1:-1]
-    return sum(values) / max(1, len(values))
+    return _trimmed_mean([float(record.first_token_latency_seconds or 0.0) for record in records])
+
+
+def _trimmed_mean(values: list[float]) -> float:
+    """至少三个值时去掉最大和最小值再取均值，一两个值直接取均值，空列表为 0。"""
+    ordered = sorted(values)
+    if len(ordered) >= 3:
+        ordered = ordered[1:-1]
+    return sum(ordered) / max(1, len(ordered))
+
+
+def _observed_window_records(
+    records: tuple[ModelCallRecord, ...],
+    model: str,
+    window: int,
+) -> list[ModelCallRecord]:
+    """同模型最近 window 条真实首包样本（时间倒序）：非探针、已到首包或完成、有首包延迟且输入量为正。"""
+    matched = [
+        record
+        for record in reversed(records)
+        if (
+            not record.is_probe
+            and record.model == model
+            and record.status in {"first_token", "finished"}
+            and record.first_token_latency_seconds is not None
+            and record.input_tokens > 0
+        )
+    ]
+    return matched[: max(1, int(window))]
+
+
+def _uncached_input_tokens(record: ModelCallRecord) -> float:
+    """按供应商报告的缓存命中比例折算本条估算输入里未命中的部分；未报告缓存时整段算未命中。"""
+    reported = max(0, int(record.accounted_input_tokens or 0))
+    basis = reported if reported > 0 else max(0, int(record.input_tokens))
+    cached = max(0, int(record.cached_input_tokens or 0))
+    if basis <= 0 or cached <= 0:
+        return float(max(0, int(record.input_tokens)))
+    return max(0, int(record.input_tokens)) * (1.0 - min(1.0, cached / basis))
 
 
 def _ordered_probe_tokens(probe_tokens: tuple[int, int]) -> tuple[int, int]:

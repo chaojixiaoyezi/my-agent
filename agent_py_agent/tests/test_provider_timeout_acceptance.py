@@ -1205,9 +1205,25 @@ def test_watchdog_without_hard_deadline_keeps_idle_only_semantics():
 
 # 函数用途: 流式总时限与配置联动——输入量足够大时，硬期限 ≥ 首包预算 + request_timeout。
 def test_auxiliary_stream_total_deadline_covers_first_event_budget():
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        ModelCallFirstTokenParams,
+        ModelCallLedger,
+        ModelCallLedgerContext,
+        ModelCallStartedParams,
+    )
     from agent_py_agent.agent.conversation import auxiliary_model_call as cab
 
     agent = _cab_auxiliary_agent_dynamic(request_timeout=240, dynamic_max=10800)
+    # 预填充先验 2000 token/s 后，只有同模型实测慢（这里约 200 token/s）才会让首包预算超过默认 1800 秒总时限。
+    clock = [0.0]
+    ledger = ModelCallLedger(context=ModelCallLedgerContext(now=lambda: clock[0]))
+    for index in range(3):
+        call_id = f"cab-slow-{index}"
+        ledger.started(ModelCallStartedParams(call_id=call_id, backend="cab", model="cab-loopback",
+                                              input_tokens=20_000))
+        clock[0] += 103.0
+        ledger.first_token(ModelCallFirstTokenParams(call_id=call_id))
+    agent._model_call_ledger = ledger
     # 输入量要真的到 20 万 token 档，预算才会超过默认 1800 秒总时限（估算按字符粗算，留足余量）。
     request = SimpleNamespace(agent=agent, prompt="历史片段。" * 60_000, messages=[], tools=[],
                               system_instruction="", response_schema=None)

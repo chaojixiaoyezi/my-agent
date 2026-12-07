@@ -491,11 +491,11 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 239, "deployment": 205}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 240, "deployment": 205}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
     assert len(DEPLOYMENT_ONLY_KEYS) == 180
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 458
+    assert len(registry) == 459
     for key in (
         "model_retry_after_max_seconds",
         "model_retry_jitter_ratio",
@@ -505,6 +505,7 @@ def test_listed_parameter_classification_has_exact_counts():
         "tool_loop_cumulative_repair_limit",
         "tool_loop_invalid_argument_repair_limit",
         "model_empty_response_repair_count",
+        "model_first_event_timeout_max_seconds",
     ):
         spec = registry[key]
         assert spec.tier == "advanced" and spec.writable and spec.user_editable

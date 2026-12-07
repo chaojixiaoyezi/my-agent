@@ -7,6 +7,7 @@ import http.client
 import io
 import ipaddress
 import json
+import logging
 import math
 import re
 import socket
@@ -186,6 +187,7 @@ _DUMP_SCAN_CHARS = 16_000
 _ATTEMPT_TIMING_ATTR = "_my_agent_attempt_timing"
 _PROVIDER_ATTEMPT_OBSERVER = threading.local()
 _POST_TTFT_WALL_CLOCK_STAGE = "post_ttft_wall_clock"
+_logger = logging.getLogger(__name__)
 
 
 # LLM: 仅表示首条有效 SSE 事件后达到配置的 model_call_max_seconds 墙钟上限；不继承 ProviderTransientError，
@@ -644,6 +646,7 @@ def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
                     initial_deadline=initial_deadline,
                     hard_deadline=request.deadline,
                     post_ttft_max_seconds=request.post_ttft_max_seconds,
+                    first_event_timeout=_stream_first_event_timeout(request),
                 )
                 # 流结束前先裁决停止：停止关 socket 让读取以正常 EOF 结束时，不能当作完整流静默收尾。
                 if response_guard.settle_completion():
@@ -833,6 +836,7 @@ class _StreamIdleWatchdog:
 def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str = "") -> ProviderTimeoutError:
     host = _sanitized_host(request.url) or _sanitized_host(request.api_base)
     if stage == "wall_clock":
+        _log_stream_timeout("wall_clock", None, host, wait_phase)
         return ProviderTimeoutError(
             "模型接口请求总期限已耗尽",
             stage="wall_clock",
@@ -840,6 +844,7 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
         )
     if stage == "first_event":
         budget = _stream_first_event_timeout(request)
+        _log_stream_timeout("first_event", budget, host, wait_phase)
         return ProviderTimeoutError(
             "模型接口等待首个流式事件超时: "
             f"first_event_timeout={budget:g}s url={request.url}",
@@ -852,6 +857,7 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
                 **({"wait_phase": wait_phase} if wait_phase else {}),
             },
         )
+    _log_stream_timeout("stream_idle", request.timeout, host, wait_phase)
     return ProviderTimeoutError(
         f"模型接口流式响应空闲超时: request_timeout={request.timeout}s url={request.url}",
         stage="stream_idle",
@@ -862,6 +868,19 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
             "stage": "stream_idle",
             **({"wait_phase": wait_phase} if wait_phase else {}),
         },
+    )
+
+
+# LLM: 只写阶段、预算秒数、脱敏主机名与等待位置，绝不写 URL 路径/查询串、提示词、响应正文、请求头或凭据；
+#   网关未配 handler 时落到 stderr，由网关收进 gateway.log，运维据此看清一次长时间等待为何被掐断。
+# 函数用途: 在抛出流式超时（首事件、流空闲、总期限）前打一行可 grep 的结构化 WARNING。
+def _log_stream_timeout(stage: str, timeout_seconds: float | None, host: str, wait_phase: str = "") -> None:
+    _logger.warning(
+        "MODEL_STREAM_TIMEOUT stage=%s timeout_s=%s host=%s wait_phase=%s",
+        stage,
+        "-" if timeout_seconds is None else f"{float(timeout_seconds):g}",
+        host or "-",
+        wait_phase or "-",
     )
 
 
@@ -2324,6 +2343,7 @@ def _iter_sse_data_lines(
     initial_deadline: float | None = None,
     hard_deadline: float | None = None,
     post_ttft_max_seconds: float | None = None,
+    first_event_timeout: float | None = None,
 ) -> Iterator[str]:
     if initial_deadline is None:
         initial_deadline = time.monotonic() + _stream_deadline_offset(timeout)
@@ -2355,6 +2375,13 @@ def _iter_sse_data_lines(
                     max_seconds=float(post_ttft_max_seconds or 0.0),
                 )
             label = "流式响应空闲" if seen_data else "等待首个流式事件"
+            # 首事件阶段记真实首包预算（调用方传入），流空闲记滚动空闲窗口，总期限无单阶段预算。
+            logged_budget: float | None = timeout
+            if stage == "wall_clock":
+                logged_budget = None
+            elif stage == "first_event" and first_event_timeout is not None:
+                logged_budget = first_event_timeout
+            _log_stream_timeout(stage, logged_budget, _sanitized_host(url))
             raise ProviderTimeoutError(
                 f"模型接口{label}超时: timeout={timeout}s url={url}",
                 stage=stage,

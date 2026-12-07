@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from weakref import ref
 
@@ -119,7 +119,7 @@ def start_model_call_record(
         context_snapshot = model_visible_context_snapshot(agent, params, prompt, usage_binding=binding)
     input_tokens = context_snapshot.current_tokens
     estimate = estimate_first_token_timeout(FirstTokenTimeoutParams(
-        input_tokens=input_tokens, ledger=ledger, options=first_token_timeout_options(agent)))
+        input_tokens=input_tokens, ledger=ledger, options=first_token_timeout_options(agent), model=model_name(agent)))
     # 宿主组 ID 跨物理重试复用；输入指纹仍供未建立宿主生命周期的底层调用去重。
     logical_call_id = (
         getattr(request, "logical_call_id", "")
@@ -564,7 +564,8 @@ def effective_model_request_timeout_seconds(agent: object, first_token_timeout_s
         return 0.0
     if not has_dynamic_timeout_config(agent):
         return base_timeout
-    options = first_token_timeout_options(agent)
+    # 请求总超时只按 dynamic_timeout_min/max 夹取，不受首事件专用上限 model_first_event_timeout_max_seconds 收紧。
+    options = _dynamic_timeout_options(agent)
     dynamic_timeout = _clamp_dynamic_request_timeout(
         max(0.0, float(first_token_timeout_seconds)) + _output_generation_timeout_seconds(agent, token_budget=token_budget),
         options,
@@ -593,10 +594,23 @@ def has_dynamic_timeout_config(agent: object) -> bool:
     return any(hasattr(config, name) for name in ("dynamic_timeout_min", "dynamic_timeout_max"))
 
 
-# LLM: 上下限与排队预算来自当前工作片配置；预填充吞吐（200 token/s）与 probe 统计参数就是 FirstTokenTimeoutOptions 的字段默认值，
+# LLM: 上下限与排队预算来自当前工作片配置；预填充吞吐（2000 token/s）与 probe 统计参数就是 FirstTokenTimeoutOptions 的字段默认值，
 #   安全边际取 dynamic_timeout.DYNAMIC_TIMEOUT_SAFETY_MARGIN（参数减量第 3 批 D 组起都不再是配置项）；不修改共享 backend 的流式 idle。
+#   首事件上限再取 model_first_event_timeout_max_seconds（>0 时与 dynamic_timeout_max 取小、且不低于下限；0 或缺失沿用
+#   dynamic_timeout_max）；排队预算仍在估算夹取之后另加，不被该上限截掉。
 # 函数用途: 从当前代理配置读取慢模型首事件预算的上下限与排队预算，其余用代码常量，供主代理和各级子代理共用。
 def first_token_timeout_options(agent: object) -> FirstTokenTimeoutOptions:
+    options = _dynamic_timeout_options(agent)
+    cap = float_config(getattr(agent, "config", None), "model_first_event_timeout_max_seconds", 0.0)
+    if cap <= 0:
+        return options
+    capped = max(options.min_timeout_seconds, min(options.max_timeout_seconds, cap))
+    return replace(options, max_timeout_seconds=capped)
+
+
+# LLM: 只读 dynamic_timeout_min/max 与排队预算，不含首事件专用上限；请求总超时据此夹取（非流式总时限仍可到 dynamic_timeout_max）。
+# 函数用途: 读取动态超时的原始上下限与排队预算。
+def _dynamic_timeout_options(agent: object) -> FirstTokenTimeoutOptions:
     config = getattr(agent, "config", None)
     return FirstTokenTimeoutOptions(
         safety_margin=DYNAMIC_TIMEOUT_SAFETY_MARGIN,

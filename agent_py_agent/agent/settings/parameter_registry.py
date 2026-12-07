@@ -609,6 +609,11 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         lambda config: max(0, int(getattr(config, "model_call_max_seconds", 0) or 0)),
         "0 表示关闭；正数秒仅在流式模型调用收到首个事件（TTFT）后起算，到期立即关闭当前流并按可恢复 length 截断收口，不打断首包预填充等待",
     ),
+    "model_first_event_timeout_max_seconds": (
+        lambda config: max(0, int(getattr(config, "model_first_event_timeout_max_seconds", 0) or 0)),
+        "0 表示不单设上限、首包预算沿用 dynamic_timeout_max；正数秒与 dynamic_timeout_max 取小（不低于 dynamic_timeout_min）"
+        "作为流式首个事件前的等待上限，到期按 first_event 超时进入自动重试；model_queue_wait_seconds 另加在上限之外",
+    ),
     "background_process_settled_ttl_seconds": (
         lambda config: max(0, int(getattr(config, "background_process_settled_ttl_seconds", 0) or 0)),
         "0 关闭；正数秒仅在 Gateway 冷启动时执行一次只清理已证实终态且超过该空闲秒数的遗留后台进程，"

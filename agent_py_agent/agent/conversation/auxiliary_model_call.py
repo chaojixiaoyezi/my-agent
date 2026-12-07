@@ -311,6 +311,7 @@ def _auxiliary_first_event_budget(request: AuxiliaryModelCallRequest, input_toke
                 input_tokens=max(0, int(input_tokens)),
                 ledger=model_call_ledger(request.agent),
                 options=first_token_timeout_options(request.agent),
+                model=model_name(request.agent),
             )
         )
         return max(0.0, float(estimate.timeout_seconds)) or None
