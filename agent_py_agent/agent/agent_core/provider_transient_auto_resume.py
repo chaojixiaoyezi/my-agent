@@ -2,6 +2,7 @@
 # 模块用途: 在可恢复网络故障中等待并重试当前模型调用，保留中断和既有次数预算，不重放工具副作用。
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from ..contracts.diagnostics import redact_diagnostic_text
 from ..settings.runtime_guard_config import RuntimeGuardPolicy, runtime_guard_data
 
 _T = TypeVar("_T")
+_logger = logging.getLogger(__name__)
 
 DEFAULT_PROVIDER_TRANSIENT_RETRY_DELAYS_SECONDS = RuntimeGuardPolicy().provider_transient_auto_resume_delays_seconds
 # 一整个模型调用的自动重试总时长上限；0 表示不限（只受上面的次数阶梯约束）。
@@ -288,6 +290,7 @@ def run_with_provider_transient_auto_resume_steps(
         expired = local_expired or (remaining is not None and wait >= remaining)
         if expired:
             _emit_retry_notice(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error, final=True))
+            _log_retry_decision(notice, budget_exhausted=True, reason="time_budget")
             if incomplete_result is not None:
                 return incomplete_result[0]
             final = last_failure or error
@@ -304,11 +307,13 @@ def run_with_provider_transient_auto_resume_steps(
         if error is not None and scope.slot_release and in_slot_max > 0.0 and (
             slot_wait + wait > in_slot_max
         ):
+            _log_retry_decision(notice, budget_exhausted=True, reason="in_slot_wait")
             final = last_failure or error
             _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
             scope.annotate(final, wait=wait)
             raise final
         if index >= len(delays):
+            _log_retry_decision(notice, budget_exhausted=True, reason="attempts_exhausted")
             if error is not None:
                 final = last_failure or error
                 _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
@@ -316,7 +321,26 @@ def run_with_provider_transient_auto_resume_steps(
                 raise final
             return result
         index += 1
+        _log_retry_decision(notice, budget_exhausted=False, reason="retry")
         _wait_before_retry(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error))
+
+
+# LLM: 只写序号、等待秒数、异常类名、超时阶段（仅 ProviderTimeoutError 的结构化 stage）与是否耗尽，
+#   绝不写异常消息（可能含 URL）、提示词、响应正文或凭据；网关把 stderr 收进 gateway.log 供运维定位长等待。
+# 函数用途: 进入退避等待或放弃重试时打一行可 grep 的结构化 WARNING。
+def _log_retry_decision(notice: _RetryNotice, *, budget_exhausted: bool, reason: str) -> None:
+    stage = notice.error.stage if isinstance(notice.error, ProviderTimeoutError) else ""
+    _logger.warning(
+        "PROVIDER_TRANSIENT_AUTO_RESUME attempt=%d total=%d wait_s=%.1f error_type=%s stage=%s "
+        "budget_exhausted=%s reason=%s",
+        notice.attempt,
+        notice.total,
+        max(0.0, float(notice.delay)),
+        type(notice.error).__name__,
+        redact_diagnostic_text(str(stage or "")).strip()[:40] or "-",
+        "true" if budget_exhausted else "false",
+        reason,
+    )
 
 
 # LLM: 到总时长上限不换异常类型：给触发本次判断的异常就地补两个结构化事实

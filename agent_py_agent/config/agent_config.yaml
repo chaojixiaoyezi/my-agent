@@ -585,9 +585,10 @@ dynamic_timeout_min: 30
 # 口径：这个上限也参与压缩等辅助调用的流式总时限——那里的硬期限取
 # max(1800 秒, 首包预算 + request_timeout)，所以调大本项会同步放宽辅助调用的总时限，
 # 不会出现"配置放开了、辅助调用仍被 1800 秒截断"的情况。
+# 流式首包预算另受 model_first_event_timeout_max_seconds 封顶（设 0 时才沿用本项）。
 dynamic_timeout_max: 10800
 # 没有足够实测 probe 样本时输出吞吐的保守估计（token/s）：只决定非流式请求总预算；流式输出只受滚动 idle 和显式 /stop 约束。
-# 预填充吞吐（200 token/s）、安全边际（2.0）与 probe 统计参数已是代码常量（agent_core/dynamic_timeout、model/call_monitor）。
+# 预填充吞吐先验（2000 token/s）、安全边际（2.0）与 probe 统计参数已是代码常量（agent_core/dynamic_timeout、model/call_monitor）。
 # 20 与 10800 秒上限可覆盖极慢场景；小请求仍按真实 token 估算，不会一律等待 3 小时。
 estimated_output_tokens_per_second: 20.0
 # 「模型速度画像」文件的路径。
@@ -1030,6 +1031,10 @@ model_empty_response_repair_count: 3
 # 单次流式模型调用在首个流式事件到达（TTFT）后的最长持续生成秒数（0 表示不限制，默认 900 秒）。
 # 仅约束首包到达后的流式生成时长，不打断大上下文预填充等待；到期后立即关闭当前流并按可恢复的 length 截断收口，保留已生成正文与思考，修改后重启加载。
 model_call_max_seconds: 900
+# 单次流式模型调用等待首个流式事件（TTFT 前，含预填充）的预算上限秒数（默认 360 秒，0 表示不单设上限、沿用 dynamic_timeout_max）。
+# 首包预算仍按输入量与同模型实测首包估算，只是不超过本值（也不低于 dynamic_timeout_min）；到期按 first_event 超时自动重试。
+# 极慢的自建模型可调大或设 0；model_queue_wait_seconds 另加在本上限之外，修改后重启加载。
+model_first_event_timeout_max_seconds: 360
 
 # 模型单次回答最多生成多少 token（含推理内容），所有模型统一 64K。
 # 未计量的直接调用/探针仍取 min(本值,窗口÷4)，窗口没填时沿128K旧兜底；后端 max_tokens 保持这个冻结值。

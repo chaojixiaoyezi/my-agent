@@ -2910,6 +2910,17 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "tunable_validate": _non_negative_int,
         },
     )
+    # 流式模型调用等待首个流式事件（TTFT 前）的预算上限秒数；0 表示不单设上限、沿用 dynamic_timeout_max。
+    model_first_event_timeout_max_seconds: int = field(
+        default=360,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "unit": "秒",
+            "tunable_description": '流式模型调用等待首个流式事件（TTFT 前）的预算上限秒数（默认 360，0 表示不单设上限、沿用 dynamic_timeout_max；排队预算另加）',
+            "tunable_validate": _non_negative_int,
+        },
+    )
     # 自定义工具沿本人插件权限；默认关闭，不加载或执行任何新工具。
     custom_tools_enabled: bool = field(
         default=False,

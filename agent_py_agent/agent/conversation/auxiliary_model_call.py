@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from queue import Empty, Queue
 from threading import Event, Lock, local
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..agent_core.model.call_runtime import (
     compact_summary_output_reserve_tokens,
@@ -56,6 +56,9 @@ from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_
 from ..memory_archive import estimate_tokens
 from ..tooling.runtime_contracts import ToolChoice
 from .compact_calibration import CompactRequestCalibration, calibrated_compact_request_tokens
+
+if TYPE_CHECKING:
+    from ..agent_core.model.call_monitor import FirstTokenTimeoutEstimate
 
 # LLM: 辅助模型共享调用账与并发入口；精确 thread 写入 metadata，独立快照身份归原 store，不解析正文身份。
 # 模块用途: 让压缩等辅助请求进入统一消耗与成本统计，原快照去重允许迟到物理事实补记。
@@ -259,6 +262,8 @@ def _start_auxiliary_call(
     logical_call_id = f"auxiliary:{_purpose(request.purpose)}:{identity[:24]}"
     call_id = f"{logical_call_id}:attempt-1:{identity[24:32]}"
     input_tokens = request.token_budget.input_tokens if request.token_budget is not None else _auxiliary_input_tokens(request)
+    # 首包预算与主调用同样在登记前估算并随记录保存：首事件超时后的上调按它扣掉排队预算，不用含排队的实际等待。
+    first_event_estimate = _auxiliary_first_event_estimate(request, input_tokens)
     ledger.started(
         ModelCallStartedParams(
             call_id=call_id,
@@ -279,6 +284,8 @@ def _start_auxiliary_call(
                 "auxiliary": True,
                 "server_managed_output": bool(request.token_budget and request.token_budget.server_managed_output),
                 "compact_downshift_reason": _compact_downshift_reason(request, backend),
+                **({"first_token_timeout_estimate": first_event_estimate.to_dict()}
+                   if first_event_estimate is not None else {}),
             },
         )
     )
@@ -294,6 +301,17 @@ def _start_auxiliary_call(
 #   估算失败或无动态超时配置时返回 None，让传输层保持原有基础读超时（不引入新行为）。
 # 函数用途: 按辅助调用自己的输入估算，给出应当传给传输层的首事件预算秒数。
 def _auxiliary_first_event_budget(request: AuxiliaryModelCallRequest, input_tokens: int) -> float | None:
+    estimate = _auxiliary_first_event_estimate(request, input_tokens)
+    if estimate is None:
+        return None
+    return max(0.0, float(estimate.timeout_seconds)) or None
+
+
+# LLM: 与 _auxiliary_first_event_budget 同一口径，只多保留估算明细（含排队预算），供账本记录保存；失败返回 None。
+# 函数用途: 按辅助调用的输入估算完整的首事件预算估计。
+def _auxiliary_first_event_estimate(
+    request: AuxiliaryModelCallRequest, input_tokens: int,
+) -> FirstTokenTimeoutEstimate | None:
     try:
         from ..agent_core.model.call_monitor import (
             FirstTokenTimeoutParams,
@@ -311,9 +329,10 @@ def _auxiliary_first_event_budget(request: AuxiliaryModelCallRequest, input_toke
                 input_tokens=max(0, int(input_tokens)),
                 ledger=model_call_ledger(request.agent),
                 options=first_token_timeout_options(request.agent),
+                model=model_name(request.agent),
             )
         )
-        return max(0.0, float(estimate.timeout_seconds)) or None
+        return estimate
     except Exception:  # noqa: BLE001 - 估算是增强；失败退回基础读超时，不改变调用成败
         return None
 
