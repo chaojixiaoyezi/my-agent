@@ -2511,6 +2511,72 @@ def _subagent_run_has_wake_fact(
     return str(payload.get("thread_id") or payload.get("conversation_thread_id") or "") if include_thread else True
 
 
+# LLM: 与 _subagent_run_has_wake_fact 互补的只读预筛：投影仍 RUNNING（不是收口待重放）、目标工作区仍在、运行账已是终态且
+#   无待消费闹钟——唤醒规则有意不把这种形态当活（owner 不进硬登记、也不常驻），它却仍占着 owner 子代理名额。
+#   静默只按投影 updated_at 预判，不比创建锁内的权威证明更严；读错不当候选，下一轮重读。
+# 函数用途: 判定一个投影目录是否是 Gateway 孤儿回收的候选。
+def _subagent_run_is_orphan_candidate(owner_home: Path, run_dir: Path, *, now: float, stale_after_seconds: float) -> bool:
+    from .subagents.services.persistence.locator_hygiene import (
+        projection_runtime_facts,
+        read_projection_object,
+        wake_projection_fields,
+    )
+
+    state = run_dir / "state.json"
+    try:
+        payload = wake_projection_fields(state, os.lstat(state), _read_wake_state)
+        if payload.get("runtime_closeout_pending") or str(payload.get("status") or "").strip().upper() != "RUNNING":
+            return False
+        if _subagent_projection_is_dangling_orphan(owner_home, run_dir, payload):
+            return False
+        runtime_status, pending = projection_runtime_facts(owner_home, run_dir.name, payload)
+        if pending or runtime_status not in AGENT_RUN_TERMINAL_STATUSES:
+            return False
+        updated_at = float(read_projection_object(state).get("updated_at") or 0.0)
+    except (OSError, UnicodeError, ValueError, TypeError, sqlite3.Error):
+        return False
+    return now - updated_at >= stale_after_seconds
+
+
+# 函数用途: 有界核对一个 owner 的子代理投影里是否有孤儿回收候选；超大目录沿原分页预算跨轮续扫，只报已见到的候选。
+def _owner_has_orphaned_subagent_run(owner_home: Path, *, stale_after_seconds: float) -> bool:
+    from .subagents.services.persistence.locator_hygiene import agent_projection_page
+
+    now = time.time()
+    try:
+        _runs, _exhausted, positive = agent_projection_page(
+            owner_home, _SUBAGENT_SCAN_MAX_DIRS, purpose="orphan",
+            observe=lambda run: _subagent_run_is_orphan_candidate(
+                owner_home, run, now=now, stale_after_seconds=stale_after_seconds),
+        )
+    except OSError:
+        return False
+    return positive
+
+
+# LLM: Gateway 孤儿回收用的冷 owner 发现：沿原有界 owner 目录分页（唤醒种入、owner 维护与本发现各持游标），每个 owner
+#   只做一次有界投影预筛；到期带“最后已核对 owner”的游标返回且每次至少核对一个，不写盘、不登记、不建实例。
+#   阈值缺失或非正时不做静默预筛（只多一次无效核对）；权威证明与结清仍在 settle_orphaned_running_page 的创建锁内完成。
+# 函数用途: 分页找出名下有“运行账已收口、投影仍 RUNNING 且静默超过阈值”子代理的 owner。
+def discover_orphaned_subagent_owner_page(
+    owners_dir: str | Path,
+    *,
+    limit: int,
+    after_cursor: OwnerWakeCursor | None,
+    stale_after_seconds: object,
+    deadline: float,
+) -> OwnerHomeDiscoveryPage:
+    quiet = float(stale_after_seconds) if type(stale_after_seconds) in (int, float) and stale_after_seconds > 0 else 0.0
+    page = discover_owner_home_page(owners_dir, limit=limit, after_cursor=after_cursor)
+    found: list[OwnerHomeDiscoveryTarget] = []
+    for index, target in enumerate(page.targets):
+        if index and time.monotonic() >= deadline:
+            return OwnerHomeDiscoveryPage(tuple(found), _identity_cursor(page.targets[index - 1].identity), page.scanned)
+        if _owner_has_orphaned_subagent_run(target.home_dir, stale_after_seconds=quiet):
+            found.append(target)
+    return OwnerHomeDiscoveryPage(tuple(found), page.next_cursor, page.scanned)
+
+
 # 任务状态指纹缓存的最大条目数上限。
 _TASK_STATUS_CACHE_MAX_ENTRIES_COUNT = 131072
 # 任务状态指纹缓存的分片数量（2 的幂，用于降低多核锁竞争）。
@@ -4179,6 +4245,7 @@ __all__ = [
     "OwnerWakeCursor",
     "OwnerWakeDiscoveryPage",
     "OwnerWakeSeedPage",
+    "discover_orphaned_subagent_owner_page",
     "discover_owner_home_page",
     "discover_wake_pending_owner_page",
     "discover_wake_pending_owners",

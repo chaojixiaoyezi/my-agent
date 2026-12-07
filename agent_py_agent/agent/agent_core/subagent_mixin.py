@@ -558,11 +558,15 @@ def _planner_record_status(parsed, state: dict) -> tuple[bool, str, str, str]:
 #   额度用完只读会话层唯一判定 conversation.compact_guard.is_provider_quota_failure，含大线程压缩调用撞额度的
 #   ConversationCompactError 包装，与唤醒、车道、策略失败账、毒丸同口径（懒导入，避免 agent_core 初始化时拉起会话层）。
 #   改动时联测 test_provider_transient_auto_resume 的子代理额度用例与 test_subagent_compact_recovery。
+#   定时副作用准入拒绝是来源已暂停/撤销或无法核验的业务事实，原样重跑只会再被拒：记 STATUS_FAILED，不进自动重跑名单。
 # 函数用途: 给失败的子代理 run 选失败类型，决定它按额度不足、超时、临时故障还是程序错误收尾。
 def _subagent_run_failure_type(exc: BaseException) -> str:
     from ..contracts.model_call_ledger import find_model_call_admission_error
     from ..conversation.compact_guard import is_provider_quota_failure
+    from ..scheduler.effect_scope import SchedulerEffectRejected
 
+    if isinstance(exc, SchedulerEffectRejected):
+        return FailureType.STATUS_FAILED.value
     if find_model_call_admission_error(exc) is not None:
         return FailureType.MODEL_CALL_ADMISSION_CLOSED.value
     if is_provider_timeout_error(exc):
@@ -578,6 +582,10 @@ def _subagent_run_failure_type(exc: BaseException) -> str:
 
 def _subagent_run_failure_evidence(exc: BaseException, failure_type: str = "") -> tuple[str, dict[str, object]]:
     """保留已知空响应的协议证据，不把采样内的零工具调用扩大成整轮零副作用。"""
+    from ..scheduler.effect_scope import SchedulerEffectRejected
+
+    if isinstance(exc, SchedulerEffectRejected):
+        return _scheduler_effect_rejection_evidence(exc)
     if not is_empty_provider_response_error(exc):
         return _provider_request_failure_evidence(exc, failure_type)
 
@@ -605,6 +613,21 @@ def _subagent_run_failure_evidence(exc: BaseException, failure_type: str = "") -
         "effect_outcome": "not_started",
         "sampling_attempts": sampling_attempts,
         "next_action": "先核对 checkpoint 和已有工具结果，再从已保存的进度继续。若持续返回空响应，可切换模型或缩小单轮范围。",
+    }
+
+
+# LLM: 定时副作用准入在模型请求发出前拒绝：错误码由宿主类型给出、原样落盘；下一步取错误合同登记的恢复提示，不另写文案。
+# 函数用途: 给定时来源未准许开始的子代理模型调用生成结构化错误码与三要素证据。
+def _scheduler_effect_rejection_evidence(exc: BaseException) -> tuple[str, dict[str, object]]:
+    from ..contracts.errors import error_contract
+
+    error_code = str(getattr(exc, "error_code", "") or "")
+    return error_code, {
+        "phase": "scheduler_effect_admission",
+        "cause": {"error_type": type(exc).__name__, "label": "定时来源未准许开始"},
+        "effect_scope": "provider_request_tools",
+        "effect_outcome": "not_started",
+        "next_action": error_contract(error_code).recovery_hint,
     }
 
 

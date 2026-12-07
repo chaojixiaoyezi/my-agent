@@ -165,6 +165,8 @@ def _pressure_kept_owners(supervisor, now: float) -> dict:
 
 
 # LLM: 原逐条复核原样保留：在途线程、未完成策展、无家目录、持久硬事实为真或读不准都保留实例；登记与池按观察时刻 CAS。
+#   该 owner 调度器的孤儿回收还有在途分片或未走完的续扫时同样保留：只剩孤儿残留的 owner 没有唤醒硬事实，
+#   中途逐出会丢掉多片续扫、残留继续占名额。
 # 函数用途: 复核一个空闲候选并在确认空闲时逐出，返回逐出数（0 或 1）。
 def _release_idle_owner(supervisor, pool, candidate, has_hard_facts) -> int:
     key, agent, touched = candidate
@@ -173,6 +175,8 @@ def _release_idle_owner(supervisor, pool, candidate, has_hard_facts) -> int:
         return 0
     future = supervisor._curator_inflight.get(id(agent))
     if future is not None and not future.done():
+        return 0
+    if _owner_has_active_orphan_reclaim(supervisor, id(agent)):
         return 0
     home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
     if not home:
@@ -269,10 +273,21 @@ class _OwnerRetireMaintenance:
     deferred: list[_OwnerIdleObservation] = field(default_factory=list)
 
 
+# LLM: 只剩孤儿残留的 owner 没有唤醒硬事实，退役取证会判它可退；调度器的孤儿回收还有在途分片（含已完成未收割的）或
+#   未走完的续扫时一律算忙，否则逐出会随实例丢掉调度器与多片续扫，残留继续占名额。两条保留路径共用这一判定。
+# 函数用途: 判断 owner 实例的调度器是否还有在途或待续的孤儿回收。
+def _owner_has_active_orphan_reclaim(supervisor: object, agent_id: int) -> bool:
+    scheduler = (getattr(supervisor, "_owner_schedulers", None) or {}).get(agent_id)
+    return getattr(scheduler, "_orphan_reclaim_future", None) is not None \
+        or getattr(scheduler, "_orphan_reclaim_sweep", None) is not None
+
+
+# 函数用途: 退役扫描与摘除前复核 owner 是否忙：策展在途、在册线程或调度器孤儿回收未完都不退役。
 def _owner_retirement_busy(supervisor, agent_id):
     future = supervisor._curator_inflight.get(agent_id)
     busy = getattr(supervisor, "_owner_retirement_busy", None) or supervisor._active_threads_for_owner
-    return (future is not None and not future.done()) or busy(agent_id)
+    return (future is not None and not future.done()) or busy(agent_id) \
+        or _owner_has_active_orphan_reclaim(supervisor, agent_id)
 
 
 def _scan_owner_retirement(supervisor, maintenance, seconds, started):

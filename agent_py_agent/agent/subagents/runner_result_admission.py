@@ -26,6 +26,10 @@ def reject_stale_runner_result(
     dry_run = params.dry_run
     if not dry_run and (_task_text_attr(task, "status").upper() == "TAKEN_OVER" or _task_text_attr(task, "takeover_by")):
         return make_rejected_runner_result(task, dry_run, False, "ignored runner result for already taken-over run")
+    conflict = _observed_run_status_conflict(runtime_db, task, params)
+    if conflict:
+        _record_conflict_diagnostic(runtime_db, task, params, conflict=conflict)
+        return make_rejected_runner_result(task, dry_run, False, conflict)
     normalized_attempt_id = str(attempt_id or "").strip()
     if normalized_attempt_id:
         if normalized_attempt_id in _task_list_attr(task, "runner_abandoned_attempt_ids"):
@@ -40,6 +44,24 @@ def reject_stale_runner_result(
             _record_conflict_diagnostic(runtime_db, task, params, conflict=conflict)
             return make_rejected_runner_result(task, dry_run, False, conflict)
     return None
+
+
+# LLM: Gateway 孤儿回收的结果不带 attempt，只带创建锁内读到的运行账终态（observed_run_status）：写投影前按 run 再核一次，
+#   已变化就是真实冲突，拒绝且不碰投影，下一轮按新读到的终态重新证明；收口时的同一核对只兜住此后的窄窗口与 WAL 重放。
+# 函数用途: 核对孤儿收口观察到的运行账终态是否仍是当前终态，不一致时返回拒绝原因。
+def _observed_run_status_conflict(
+    runtime_db: RuntimeRepository | None,
+    task: SubAgentTask,
+    params: RecordRunnerResultParams,
+) -> str:
+    observed = str(getattr(params, "observed_run_status", "") or "").strip()
+    if not observed or runtime_db is None or params.dry_run:
+        return ""
+    run = runtime_db.agent_run_for_run_id(str(task.id or ""))
+    current = str(run["status"] or "") if run is not None else ""
+    if current == observed:
+        return ""
+    return f"ignored orphan settlement: runtime run status changed from {observed} to {current or 'missing'}"
 
 
 # LLM: 冲突诊断只使用调用方传入的原 RuntimeDB，不从结果服务或 manager 重新解析依赖。

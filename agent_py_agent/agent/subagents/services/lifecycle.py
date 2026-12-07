@@ -50,6 +50,9 @@ from .lifecycle_runner_attempts import (
 from .lifecycle_runner_attempts import (
     reconcile_dead_runner_attempt as reconcile_dead_runner_attempt_for_manager,
 )
+from .lifecycle_runner_attempts import (
+    settle_orphaned_running_page as settle_orphaned_running_page_for_manager,
+)
 
 
 @dataclass(frozen=True)
@@ -542,6 +545,26 @@ class SubAgentLifecycleService:
             run_id,
             attempt_id,
             reason=reason,
+        )
+
+    # LLM: Gateway 孤儿回收段专用；证明与收口规则见 lifecycle_runner_attempts.settle_orphaned_running_run。
+    # 函数用途: 推进一页“执行者已退出却仍挂 RUNNING”的子代理结清，返回下一页游标（None 表示本轮走完）。
+    def settle_orphaned_running_page(
+        self,
+        *,
+        owner_home: object,
+        after: str,
+        deadline: float,
+        limit: int,
+        stale_after_seconds: object = None,
+    ) -> str | None:
+        return settle_orphaned_running_page_for_manager(
+            self.manager,
+            owner_home=owner_home,
+            after=after,
+            deadline=deadline,
+            limit=limit,
+            stale_after_seconds=stale_after_seconds,
         )
 
     def _match_memory_routes(

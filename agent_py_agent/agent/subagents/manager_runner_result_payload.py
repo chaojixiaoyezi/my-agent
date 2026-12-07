@@ -53,6 +53,9 @@ class RecordRunnerResultParams:
     structured_repair_error: str = ""
     error_code: str = ""
     error_details: dict[str, object] = field(default_factory=dict)
+    # Gateway 孤儿回收在创建锁内读到的运行账终态（done/failed/cancelled）；非空时 run 级收口只核对这一终态、
+    #   不改写运行账，父级交付照常进行。普通 runner 结果保持空串，原终态冲突判定不变。
+    observed_run_status: str = ""
 
 
 @dataclass

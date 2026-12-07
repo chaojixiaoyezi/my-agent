@@ -13,6 +13,7 @@ from ...runtime_db.operations import RuntimeConflictError
 from ...runtime_errors import DataCorruptionError
 from ..models import (
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
+    FailureType,
     SubAgentTask,
     TaskStatus,
     task_status_in,
@@ -539,6 +540,183 @@ def _rebindable_previous_attempt_ids(
         if str(row["attempt_id"] or "").strip() != recovered
         and str(row["status"] or "").strip().lower() in safe_statuses
     )
+
+
+# LLM: Gateway 孤儿回收的子代理残留段：一页 RUNNING 候选来自本地运行索引的状态成员（有界、按 run_id 续读），
+#   逐条在原创建锁内复核后收口；创建锁忙或到期就停在已处理的最后一条，下片接着读，不在锁外等待。
+#   只处理托管且工作区位于本 owner home 下的管理器；索引覆盖不全时结束本轮，等下个回收周期，不在规划拍里热重试。
+# 函数用途: 推进一页僵尸子代理结清，返回下一页游标；None 表示本轮已走完或本工作区不在 Gateway 权威范围内。
+def settle_orphaned_running_page(
+    manager: object,
+    *,
+    owner_home: object,
+    after: str,
+    deadline: float,
+    limit: int,
+    stale_after_seconds: object = None,
+) -> str | None:
+    import logging
+    from pathlib import Path
+
+    from ...common.owner_write_errors import SubagentCreationGuardBusy
+    from ...runtime_db.execution_mode import ExecutionMode
+    from .persistence.run_index import SubagentRunIndexUnavailable
+
+    if getattr(manager, "runtime_db", None) is None or getattr(manager, "execution_mode", None) is not ExecutionMode.MANAGED:
+        return None
+    try:
+        if not Path(manager.workspace).resolve().is_relative_to(Path(str(owner_home)).resolve()):
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    quiet_seconds = _orphan_quiet_seconds(stale_after_seconds)
+    try:
+        page = manager.persistence.run_index.candidate_page(
+            statuses=(TaskStatus.RUNNING.value,), after=after, limit=limit, tolerate_pending=True,
+        )
+    except SubagentRunIndexUnavailable:
+        return None
+    cursor = after
+    for run_id in page.run_ids:
+        if time.monotonic() >= deadline:
+            return cursor
+        try:
+            settle_orphaned_running_run(manager, run_id, stale_after_seconds=quiet_seconds)
+        except SubagentCreationGuardBusy:
+            return cursor
+        except Exception:  # noqa: BLE001 单条坏记录只记诊断并跳过，不能卡住同页其它残留
+            logging.getLogger(__name__).warning("orphaned running settle deferred run_id=%s", run_id, exc_info=True)
+        cursor = run_id
+    return page.after or None
+
+
+# LLM: 只结清“执行者已退出、运行却仍挂 RUNNING”的托管子代理，证明全部取结构化事实并在同一把创建锁内复核：
+#   - runner 会话仍是 starting/running 属崩溃形态，归死执行者监督（续派或按运行账补投影），这里不抢，避免把可续跑的运行判失败；
+#   - 有新鲜心跳、未过期的后台启动预留、待重放的收口事实或待处理的停止/暂停控制都不动；
+#   - 运行账仍有在册执行轮（running/pending）先交原孤儿 attempt 回收封存；unknown 等 recovery_block 只能人工恢复；
+#   - 运行账已收口/已回收（proof=runtime_terminal），或任务上已没有活动执行轮（proof=runner_absent），且静默超过部署阈值才收口。
+#   运行账已按完成收口（run=done、当前执行轮不是 failed/cancelled）时按 DONE 补齐投影，与 capability_auto_sweep
+#   的运行账终态补投影同一口径；其余沿原结果服务按 FAILED 落账（不进自动重跑名单）。运行账已是终态时把读到的终态
+#   随结果交给收口，只核对一致、不改写运行账，父级 TaskLink 与等待中的父会话照常收到交付。
+#   运行索引与 owner 名额随原保存链释放，已有产出与工件不动。
+# 函数用途: 复核一个子代理是否已证明无人执行；成立时按运行账终态收口并通知父级，返回证明类别，不成立返回空串。
+def settle_orphaned_running_run(manager: object, run_id: str, *, stale_after_seconds: float) -> str:
+    with manager.creation_guard(blocking=False):
+        task = manager.load(run_id)
+        cause = _orphaned_running_proof(manager, task, now=time.time(), stale_after_seconds=stale_after_seconds)
+        if cause is None:
+            return ""
+        manager.runner_result.record_runner_result(_orphan_settlement_params(run_id, cause))
+        settled = manager.load(run_id)
+        if task_status_in(settled.status, {TaskStatus.RUNNING.value}):
+            return ""
+        manager.actions._append_task_work_log(
+            settled, f"gateway_orphan_reclaim: settled RUNNING->{settled.status} proof={cause['proof']}",
+        )
+        return str(cause["proof"])
+
+
+# LLM: observed 是创建锁内读到的运行账终态，随结果交给收口只做一致核对；运行账未收口时为空串，按目标终态正常结算。
+# 函数用途: 按无人执行证明组装孤儿收口结果：运行账已完成的补 DONE（未经核验、无失败码），其余 FAILED + 结构化原因码。
+def _orphan_settlement_params(run_id: str, cause: dict[str, Any]) -> Any:
+    from ...contracts.errors import error_contract
+    from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from ..manager_runner_result_payload import RecordRunnerResultParams
+
+    run_status = str(cause["runtime_run_status"])
+    observed = run_status if run_status in AGENT_RUN_TERMINAL_STATUSES else ""
+    if run_status == "done" and cause["runtime_attempt_status"] not in {"failed", "cancelled"}:
+        return RecordRunnerResultParams(
+            run_id=run_id, dry_run=False, ok=True,
+            message=f"Gateway 孤儿回收：运行账已按完成收口，执行者已退出（静默 {cause['quiet_seconds']} 秒）；"
+                    "已按运行账补齐完成投影，产出未经核验。",
+            status=TaskStatus.DONE.value, turn_end_reason="completed", verification_status="UNVERIFIED",
+            observed_run_status=observed,
+        )
+    code = "SUBAGENT_RUNNER_ORPHAN_SETTLED"
+    hint = error_contract(code).recovery_hint
+    return RecordRunnerResultParams(
+        run_id=run_id, dry_run=False, ok=False,
+        message=f"{code}：执行者已退出，运行静默 {cause['quiet_seconds']} 秒仍停在 RUNNING（{cause['proof']}）。{hint}",
+        status=TaskStatus.FAILED.value, turn_end_reason="error", verification_status="UNVERIFIED",
+        failure_type=FailureType.STATUS_FAILED.value, error_code=code,
+        error_details={"phase": "gateway_orphan_reclaim", "cause": cause, "next_action": hint},
+        observed_run_status=observed,
+    )
+
+
+# 函数用途: 只读判定一条 RUNNING 子代理的无人执行证明，返回结构化原因；任何一项不成立返回 None。
+def _orphaned_running_proof(
+    manager: object, task: SubAgentTask, *, now: float, stale_after_seconds: float,
+) -> dict[str, object] | None:
+    from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from ..process_control import background_start_record_stale
+    from ..runner_session_liveness import has_fresh_runner_session, runner_session_of
+    from .runtime_closeout import pending_closeout
+
+    repo = getattr(manager, "runtime_db", None)
+    if repo is None or not task_status_in(task.status, {TaskStatus.RUNNING.value}):
+        return None
+    if pending_closeout(task) is not None or task_control_blocks_execution(task):
+        return None
+    session = runner_session_of(task)
+    session_status = str(session.get("status") or "").strip()
+    if session_status in {"starting", "running"} or has_fresh_runner_session(task, now=now):
+        return None
+    attrs = task.attributes if isinstance(task.attributes, dict) else {}
+    start = attrs.get("background_start")
+    start = start if isinstance(start, dict) else {}
+    if str(start.get("status") or "").strip() in {"reserved", "launching", "running"} \
+            and not background_start_record_stale(task, start):
+        return None
+    quiet_since = max(_orphan_timestamp(value) for value in (
+        session.get("heartbeat_at"), session.get("ended_at"), start.get("updated_at"),
+        getattr(task, "updated_at", 0.0), getattr(task, "heartbeat_at", 0.0),
+    ))
+    if now - quiet_since < stale_after_seconds:
+        return None
+    run_id = str(task.id or "").strip()
+    active_attempt = str(getattr(task, "runner_active_attempt_id", "") or "").strip()
+    run = repo.agent_run_for_run_id(run_id)
+    run_status = attempt_status = ""
+    if run is not None:
+        if repo.agent_run_recovery_block_for_run_id(run_id) is not None:
+            return None
+        current = str(run["current_attempt_id"] or "").strip()
+        attempt = repo.get_attempt(current) if current else None
+        attempt_status = str(attempt["status"] or "").strip() if attempt is not None else ""
+        run_status = str(run["status"] or "").strip()
+        if attempt_status in {"running", "pending"}:
+            return None
+    if run_status in AGENT_RUN_TERMINAL_STATUSES or attempt_status in {"done", "failed", "cancelled", "recovered"}:
+        proof = "runtime_terminal"
+    elif not active_attempt:
+        proof = "runner_absent"
+    else:
+        return None
+    return {
+        "proof": proof,
+        "runtime_run_status": run_status or ("unregistered" if run is None else ""),
+        "runtime_attempt_status": attempt_status,
+        "runner_session_status": session_status or "absent",
+        "quiet_seconds": int(now - quiet_since),
+    }
+
+
+# 函数用途: 取部署键 lease_stale_without_heartbeat_seconds 作静默阈值；缺失或非正数时用随包缺省值。
+def _orphan_quiet_seconds(configured: object) -> float:
+    if type(configured) in (int, float) and configured > 0:
+        return float(configured)
+    from ...settings.defaults import default_config_int
+
+    return float(default_config_int("lease_stale_without_heartbeat_seconds"))
+
+
+def _orphan_timestamp(value: object) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _persist_runtime_task_id(task: SubAgentTask, task_id: str) -> None:

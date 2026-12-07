@@ -60,7 +60,7 @@ from ..runtime_context import (
     current_subagent_attempt_id,
     current_subagent_run_id,
 )
-from ..scheduler.effect_scope import scheduler_effect_scope
+from ..scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_scope
 from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
     clear_next_call_reasoning_level,
@@ -2363,7 +2363,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             if isinstance(liveness, _CallLiveness):
                 _submit_guidance_before_send(state, liveness)
             result = backend.generate(prompt, **kwargs)
-        except (InterruptedError, ToolCancelled, ModelCallAbandonedError):
+        except (InterruptedError, ToolCancelled, ModelCallAbandonedError, SchedulerEffectRejected):
             if attempt is not None:
                 attempt.finish(retry=False)
             raise

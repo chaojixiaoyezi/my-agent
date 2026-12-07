@@ -22,7 +22,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ...runtime_db.operations import RuntimeConflictError
+from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES, RuntimeConflictError
 from ..models import SUBAGENT_FAILURE_STATUSES, SubAgentRunnerResult, TaskStatus
 from .persistence.run_index import SubagentRunIndexUnavailable
 
@@ -116,8 +116,13 @@ def _noop_outcome(state: str, reason: str) -> dict[str, Any]:
 #   一律收口 failed——runner 已退出时 run 必须有账；BLOCKED 是可恢复等待（rcob 修正），
 #   PENDING/RUNNING/PLANNING/PAUSED 等可恢复形态同样不收口，避免把等待/待续跑误判成结束。
 #   返回空串表示"本次不需要 run 级收口"。
+#   Gateway 孤儿回收的结果另带创建锁内读到的运行账终态（observed_run_status）：运行账已收口时以它为目标，
+#   只核对一致、不改写运行账；普通 runner 结果不带这一字段，与运行账终态不一致时仍判冲突。
 # 函数用途: 把 runner 结论映射成 runtime.db 的 run 终态，或表示无需收口。
 def closeout_target_run_status(params: Any, result: Any, task: Any) -> str:
+    observed = str(getattr(params, "observed_run_status", "") or "").strip()
+    if observed in AGENT_RUN_TERMINAL_STATUSES:
+        return observed
     raw = str(
         getattr(result, "status", "")
         or getattr(params, "status", "")
@@ -203,6 +208,15 @@ def settle_runtime_run_for_result(
     }
     if expected_run and expected_run != agent_run_id:
         return {**base, "state": CLOSEOUT_STALE_ATTEMPT, "reason": "runtime_run_replaced", "retryable": False}
+    observed = str(getattr(params, "observed_run_status", "") or "")
+    if observed:
+        # 孤儿回收只核对创建锁内读到的运行账终态，绝不写运行账：仍一致即幂等收口；已变化是真实冲突，照常拒绝交付。
+        current = str(authority["status"] or "") if "status" in authority.keys() else ""
+        if current == observed == target:
+            return {**base, "state": CLOSEOUT_ALREADY_CONSISTENT, "reason": "already_terminal",
+                    "retryable": False, "observed_run_status": current}
+        return {**base, "state": CLOSEOUT_CONFLICT, "reason": "observed_run_status_changed",
+                "retryable": False, "observed_run_status": current}
     runner_receipt = None
     if "status" in authority.keys() and authority["status"] == "unknown" and attempt_id:
         fact = replay_fact if replay_fact is not None else pending_closeout(task)
@@ -385,6 +399,10 @@ def record_pending_closeout(
         digest = _runner_result_digest(asdict(result))
     if digest:
         fact["runner_result_digest"] = digest
+    # 孤儿回收核对过的运行账终态随事实落盘，重放时仍按它核对一致，不按结果状态重新推导成冲突。
+    observed = str(getattr(params, "observed_run_status", "") or "")
+    if observed:
+        fact["observed_run_status"] = observed
     if outcome.get("state") == CLOSEOUT_WAITING_FOR_EVIDENCE:
         for field in ("evidence_revision", "evidence_kind", "evidence_ref"):
             fact[field] = outcome[field]
@@ -810,6 +828,7 @@ class _CloseoutReplayParams:
         self.run_id = str(fact.get("run_id") or "")
         self.attempt_id = str(fact.get("attempt_id") or "")
         self.turn_end_reason = str(fact.get("turn_end_reason") or "")
+        self.observed_run_status = str(fact.get("observed_run_status") or "")
         self.dry_run = False
 
 
