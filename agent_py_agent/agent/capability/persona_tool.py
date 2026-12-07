@@ -531,6 +531,8 @@ def _execute_persona_mutation(
     repository: PersonaRepository,
     request: _PersonaToolRequest,
 ) -> ToolHandlerOutcome:
+    from ..plugin_host.errors import HostAPIError
+
     try:
         from ..user_space.group_authorization_context import group_capability_guard
 
@@ -594,6 +596,9 @@ def _execute_persona_mutation(
             "OWNER_QUOTA_UNAVAILABLE",
             hint="配额策略恢复前拒绝写入。",
         )
+    except HostAPIError as exc:
+        # HostAPIError 继承 ValueError，必须先于通用分支：其 outcome 由抛出方声明（人格锁/待审在写入前拒绝）。
+        return _host_api_error(exc)
     except (OSError, PersonaRepositoryError, ValueError) as exc:
         detail = compact_error_message(exc)
         details: dict[str, object] = {"exception_type": type(exc).__name__, "stage": "persistence" if isinstance(exc, OSError) else "execution"}
@@ -637,6 +642,38 @@ def _user_persona_shape_error(*, action: str, content: str) -> ToolHandlerOutcom
             hint="用一次 operations 批量调用提交多个单行事实。",
         )
     return None
+
+
+# 宿主人格治理拒绝的本人可读提示；其余宿主错误码只回显码与安全消息。
+_HOST_ERROR_HINTS = {
+    "PERSONA_LOCKED_BY_ADMIN": "管理员已锁定该人格；如需修改请联系管理员。",
+    "PERSONA_CHANGE_PENDING_ADMIN_REVIEW": "已提交管理员审核，批准后由宿主应用；不要重复提交同一修改。",
+}
+
+
+# LLM: effect_outcome 只取抛出方显式声明的 HostAPIError.outcome；committed 在失败回执中按 unknown 保守结算。
+#   not_started 时明确人格未改，绝不提示可能部分落盘；审核单号同时进正文与结构化信封，供本人与上层追踪。
+# 函数用途: 把宿主结构化拒绝转为保留错误码、结局与审核单号的画像工具回执。
+def _host_api_error(exc) -> ToolHandlerOutcome:
+    effect_outcome = "not_started" if exc.outcome == "not_started" else "unknown"
+    review_id = str(getattr(exc, "review_id", "") or "")
+    body: dict[str, object] = {"error": f"{exc.code}: {exc.message}"}
+    if hint := _HOST_ERROR_HINTS.get(exc.code, ""):
+        body["hint"] = hint
+    if review_id:
+        body["review_id"] = review_id
+    next_action = ("人格未修改；按提示联系管理员或等待审核结果，勿原样重复调用。" if effect_outcome == "not_started"
+                   else "写入结果不确定，请先调用 list/status 核对当前人格文件版本后再决定后续操作。")
+    return ToolHandlerOutcome(
+        "update_persona",
+        False,
+        json.dumps(body, ensure_ascii=False),
+        error_code=exc.code,
+        effect_outcome=effect_outcome,
+        failure_stage="validation" if effect_outcome == "not_started" else "",
+        next_action=next_action,
+        result_envelope={"error_details": {"review_id": review_id}} if review_id else {},
+    )
 
 
 def _persona_source(agent: object) -> str:

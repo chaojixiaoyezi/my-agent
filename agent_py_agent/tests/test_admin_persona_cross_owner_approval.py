@@ -253,6 +253,103 @@ def test_provider_governance_mirror_lands_only_on_host_state_paths(fx, owner_id)
         assert not policy.check_write(path).allowed, parts
 
 
+@pytest.mark.parametrize("owner_id", ["local/alice", _FEISHU_USER])
+def test_locked_self_edit_settles_not_started_through_runtime_operation_store(fx, owner_id, tmp_path):
+    from agent_py_agent.agent.capability.persona_tool import UpdatePersonaTool
+    from agent_py_agent.agent.local_storage import LocalStore
+
+    home = fx.homes[owner_id]
+    (home.home_dir / "SOUL.md").write_text("owner soul\n")
+    assert _set(fx, owner_id, persona_mode="admin_locked", expected_revision=0).ok
+    agent = SimpleNamespace(persona_repository=PersonaRepository.from_owner_result(home), _current_run_params=None,
+                            home_paths=home_paths_with_owner(home_paths(fx.root), home))
+    snapshot = runtime_snapshot_for_tools({"update_persona": UpdatePersonaTool(agent)}, run_id="self-edit-run")
+    call = canonical_test_call(snapshot, "update_persona", {"action": "add", "target": "soul", "content": "self soul"},
+                               call_id="self-edit", operation_id="self-edit-op", idempotency_key="self-edit-key")
+    request = build_tool_approval_request(call, request_id="self-edit", round_number=1, call_index=0,
+                                          description="确认人格修改", owner_id=owner_id)
+    binding = request.approved_binding(ToolApprovalDecision(request.permission_id, "approved"))
+    store = LocalStore(tmp_path / "operations.db", enable_fts=False)
+    execution = ToolExecutor().execute(ToolExecutorRequest(
+        call=call, runtime_snapshot=snapshot, workspace_root=home.home_dir, workspace_roots=(home.home_dir,),
+        write_boundary={"approved_actions": [binding]}, approval_mode="auto", operation_store=store,
+        operation_store_required=True, operation_owner_id=owner_id))
+
+    result = execution.result
+    local = owner_id.startswith("local/")
+    assert result.handler_executed is True
+    assert result.error_code == ("PERSONA_CHANGE_PENDING_ADMIN_REVIEW" if local else "PERSONA_LOCKED_BY_ADMIN")
+    assert result.effect_outcome == "not_started"
+    rows = store.list_tool_operations(owner_id=owner_id, run_id="self-edit-run")
+    assert [row.status for row in rows] == ["failed"]
+    body = json.loads(result.output)
+    if local:
+        review_id = body["review_id"]
+        assert review_id.startswith("grv-") and result.metadata["error_details"] == {"review_id": review_id}
+        assert (fx.root / "data/managed_user_governance/alice/governance_reviews" / f"{review_id}.json").is_file()
+    else:
+        assert "review_id" not in body and "error_details" not in result.metadata
+    assert (home.home_dir / "SOUL.md").read_text() == "owner soul\n"
+
+
+def _finite_quota_with_reconciled_baseline(home, *, max_disk_mb=64, files=200, size=10):
+    from agent_py_agent.agent.user_space import owner_quota as quota
+
+    policy = json.loads(home.quota_json.read_text())
+    home.quota_json.write_text(json.dumps({**policy, "max_disk_mb": max_disk_mb}))
+    bulk = home.home_dir / "workspace/bulk"
+    bulk.mkdir(parents=True, exist_ok=True)
+    for index in range(files):
+        (bulk / f"f{index:04d}.txt").write_bytes(b"x" * size)
+    for _ in range(200):
+        if quota.reconcile_owner_quota_slice(home.home_dir, max_entries=128, max_ms=50)["complete"]:
+            break
+    else:
+        pytest.fail("quota reconciliation did not converge")
+    assert json.loads((home.home_dir / ".owner-quota-ledger.json").read_text())["dirty_since"] is None
+    return quota.owner_quota_enforcer_from_policy(home.home_dir, quota_path=home.quota_json)
+
+
+@pytest.mark.parametrize("fields", [
+    {"soul_md": "admin soul\n", "agents_md": "admin agents\n", "user_md": "admin user\n"},
+    {"soul_md": "BASE SOUL", "agents_md": "BASE AGENTS", "user_md": "admin user\n", "persona_mode": "admin_base_plus_user"},
+], ids=["full_replace", "base_plus_user"])
+@pytest.mark.parametrize("owner_id", ["local/alice", _FEISHU_USER])
+def test_admin_persona_write_keeps_finite_quota_baseline_authoritative(fx, owner_id, fields):
+    from agent_py_agent.agent.user_space import owner_quota as quota
+
+    home = fx.homes[owner_id]
+    if fields.get("persona_mode"):
+        (home.home_dir / "SOUL.md").unlink(missing_ok=True)  # 底线模式补建缺失正文也是新目录项
+    enforcer = _finite_quota_with_reconciled_baseline(home)
+    # >128 项基线：前台有界快照读不完，下一次计费写只能靠已对账基线核验。
+    assert quota._quota_baseline_exceeds(json.loads((home.home_dir / ".owner-quota-ledger.json").read_text()), 128)
+    assert _set(fx, owner_id, expected_revision=0, **fields).ok
+    ledger = json.loads((home.home_dir / ".owner-quota-ledger.json").read_text())
+    assert ledger["dirty_since"] is None and not ledger["reservations"]
+    target = home.home_dir / "workspace/next.txt"
+    with enforcer.admission() as admission:
+        assert admission.check([quota.OwnerQuotaChange(target, 5)]) is not None
+        target.write_bytes(b"hello")
+    ledger = json.loads((home.home_dir / ".owner-quota-ledger.json").read_text())
+    assert ledger["dirty_since"] is None and quota._verified_quota_baseline(home.home_dir, ledger)
+
+
+@pytest.mark.parametrize("owner_id", ["local/alice", _FEISHU_USER])
+def test_admin_persona_write_over_quota_is_refused_before_any_change(fx, owner_id):
+    home = fx.homes[owner_id]
+    _finite_quota_with_reconciled_baseline(home, max_disk_mb=1, files=1, size=1024 * 1024 - 4096)
+    before = {name: (home.home_dir / name).read_bytes() for name in ("SOUL.md", "AGENTS.md") if (home.home_dir / name).exists()}
+    refused = _set(fx, owner_id, agents_md="x" * 65536, persona_mode="admin_locked", expected_revision=0)
+    assert not refused.ok and refused.error_code == "OWNER_DISK_QUOTA_EXCEEDED"
+    assert refused.effect_outcome == "not_started"
+    assert {name: (home.home_dir / name).read_bytes() for name in before} == before
+    view = _report(fx.tool.execute({"action": "get_user_persona", "target_owner_id": owner_id}))
+    assert view["revision"] == 0 and view["persona_mode"] == "user_autonomous"
+    # 拒绝后无半提交栅栏：同修订的小改动可直接成功。
+    assert _set(fx, owner_id, persona_mode="admin_locked", expected_revision=0).ok
+
+
 def test_ungoverned_provider_owner_keeps_original_contract_without_creating_authority(fx):
     home = fx.homes[_FEISHU_GROUP]
     before = _snapshot(fx.root)

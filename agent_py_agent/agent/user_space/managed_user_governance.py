@@ -847,9 +847,17 @@ def _persona_view(control: _GovernanceControl, home: OwnerHomeResult, *, allow_a
 
 
 # LLM: 人格CAS/幂等在同锁检查；先发表可恢复applying栅栏，失败不以旧修订暴露半个人格。
+#   锁序 owner quota -> persona -> policy（同正式记忆写口）：owner根SOUL/AGENTS/USER是用户计费永久资产，
+#   须在原owner准入内预留并结算，不能在准入外改动目录摘要令该owner下一次计费写变成reconciliation_pending。
 # 函数用途: 将管理员人格设定写入authority和受管用户文件。
 def _write_managed_persona(control, home, payload, expected_revision, idempotency_key):
     from hashlib import sha256
+
+    from .owner_quota import (
+        OwnerQuotaExceeded,
+        OwnerQuotaUnavailable,
+        owner_quota_enforcer_from_policy,
+    )
 
     if type(idempotency_key) is not str or len(idempotency_key) > 256:
         raise ValueError("invalid idempotency key")
@@ -864,27 +872,62 @@ def _write_managed_persona(control, home, payload, expected_revision, idempotenc
         raise ValueError("persona transaction too large")
     intent = sha256(encoded).hexdigest()
     receipt = ("persona_operations", sha256(idempotency_key.encode()).hexdigest() + ".json") if idempotency_key else None
-    with control.locked("persona"):
-        state = control.store.read_json((*control.prefix, "persona_state.json")) or {"revision": 0}
-        if state.get("status") == "applying":
-            if state.get("intent") != intent:
-                raise HostAPIError("GOVERNANCE_OPERATION_INCOMPLETE", 409)
-            return _finish_persona_transaction(control, home, state)
-        existing = control.store.read_json((*control.prefix, *receipt)) if receipt else None
-        if existing:
-            if existing["intent"] != intent:
-                raise HostAPIError("IDEMPOTENCY_CONFLICT", 409)
-            return existing["result"]
-        current = _persona_view(control, home)
-        _require_revision(expected_revision, current["revision"])
-        transaction = {"revision": current["revision"] + 1, "status": "applying", "intent": intent,
-                       "payload": payload, "receipt": list(receipt) if receipt else None,
-                       "mode": payload["persona_mode"] or current["persona_mode"], "updated_by": "local/main", "updated_at": now_utc()}
-        control.write(("persona_state.json",), transaction)
-        return _finish_persona_transaction(control, home, transaction)
+    enforcer = owner_quota_enforcer_from_policy(home.home_dir, quota_path=home.quota_json)
+    try:
+        with enforcer.admission() as admission, control.locked("persona"):
+            state = control.store.read_json((*control.prefix, "persona_state.json")) or {"revision": 0}
+            if state.get("status") == "applying":
+                if state.get("intent") != intent:
+                    raise HostAPIError("GOVERNANCE_OPERATION_INCOMPLETE", 409)
+                _admit_persona_owner_files(control, home, state, admission)
+                return _finish_persona_transaction(control, home, state)
+            existing = control.store.read_json((*control.prefix, *receipt)) if receipt else None
+            if existing:
+                if existing["intent"] != intent:
+                    raise HostAPIError("IDEMPOTENCY_CONFLICT", 409)
+                return existing["result"]
+            current = _persona_view(control, home)
+            _require_revision(expected_revision, current["revision"])
+            transaction = {"revision": current["revision"] + 1, "status": "applying", "intent": intent,
+                           "payload": payload, "receipt": list(receipt) if receipt else None,
+                           "mode": payload["persona_mode"] or current["persona_mode"], "updated_by": "local/main", "updated_at": now_utc()}
+            # 先预留再发表applying：超额或配额不可用时不留栅栏、不改任何文件。
+            _admit_persona_owner_files(control, home, transaction, admission)
+            control.write(("persona_state.json",), transaction)
+            return _finish_persona_transaction(control, home, transaction)
+    except OwnerQuotaExceeded as error:
+        raise HostAPIError("OWNER_DISK_QUOTA_EXCEEDED", 413, message="目标owner磁盘配额不足，本次未写入人格。") from error
+    except OwnerQuotaUnavailable as error:
+        # 准入结算可能发生在写入之后，不声明未开始。
+        raise HostAPIError("OWNER_QUOTA_UNAVAILABLE", 503, outcome="unknown",
+                           message="目标owner配额暂不可用，请稍后核对人格状态。") from error
 
 
-# LLM: 调用方持persona锁；先发表applying修订，读口阻断半像，同意图失败重试只恢复原计划。
+# LLM: 只登记owner根SOUL/AGENTS/USER；宿主authority与config/memory下*_ADMIN_BASE镜像属宿主状态，沿原语义不登记。
+#   admin_base_plus_user下SOUL/AGENTS仅在缺失时补空文件，新目录项同样登记；路径须与准入根同一owner目录。
+# 函数用途: 在原owner准入内按最终字节预留本次人格事务将改动的owner根正文。
+def _admit_persona_owner_files(control, home, transaction, admission) -> None:
+    from .owner_quota import OwnerQuotaChange
+
+    payload, mode = transaction["payload"], transaction["mode"]
+    changes = []
+    for target in ("soul", "agents", "user"):
+        text = payload[f"{target}_md"]
+        if text is None:
+            continue
+        name = f"{target.upper()}.md"
+        if mode == "admin_base_plus_user" and target != "user":
+            if read_bytes_beneath(home.root, (*control.owner_prefix, name), max_bytes=2097152) is not None:
+                continue
+            size = 0
+        else:
+            size = len(text.encode("utf-8"))
+        changes.append(OwnerQuotaChange(home.home_dir / name, size))
+    if changes:
+        admission.check(changes)
+
+
+# LLM: 调用方持owner配额准入与persona锁且已登记owner根写入；先发表applying修订，读口阻断半像，同意图失败重试只恢复原计划。
 # 函数用途: 重放未完成的人格文件同步，以单一完成点解除半提交栅栏。
 def _finish_persona_transaction(control, home, transaction):
     payload, mode = transaction["payload"], transaction["mode"]
