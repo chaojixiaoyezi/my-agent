@@ -222,10 +222,12 @@ def test_start_record_first_token_budget_uses_corrected_input(tmp_path: Path) ->
     """gate1 修正后, 首 token 预算按出站可见量估计(大 IR 不再被 min clamp 掩盖)。"""
     agent = _agent(root=tmp_path, protocol="native")
     params = _params(protocol="native", prompt=PROMPT)
-    _record_ir_rounds(agent, params, rounds=20, body_chars=2000)
+    # 预填充先验 2000 token/s 下，(输入/2000 + 3) * 2 > 30 需要输入超过 2.4 万 token；20 轮 × 4000 字符约 3.2 万。
+    _record_ir_rounds(agent, params, rounds=20, body_chars=4000)
 
     request = SimpleNamespace(prompt=PROMPT, agent=agent, params=params)
     _, _, estimate = start_model_call_record(request)
+    assert estimate.prefill_seconds * 2000.0 > 24_000  # 前提：出站可见量确实越过 min clamp 档
     assert estimate.timeout_seconds > 30.0  # 超过 min clamp: 大 IR 预算被正确抬高
 
     small_agent = _agent(root=tmp_path, protocol="native")

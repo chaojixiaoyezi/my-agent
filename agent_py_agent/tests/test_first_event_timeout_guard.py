@@ -364,6 +364,86 @@ def test_first_event_escalation_scope_queue_and_fallbacks() -> None:
     assert _estimate(agent, 15_000, ledger=bare).timeout_seconds == 360.0
 
 
+def _first_event_timeout_then(ledger: ModelCallLedger, clock: _Clock, agent: SimpleNamespace) -> None:
+    _timed_out_attempt(ledger, clock, agent, index=0, input_tokens=15_000)
+    assert _estimate(agent, 15_000, ledger=ledger).timeout_seconds == 60.0  # 前提：已进入上调
+
+
+def test_finished_call_without_visible_first_token_clears_escalation() -> None:
+    # 纯工具调用 / 结构化 / 非流式完成不经可见文本首包回调：finished 但 first_token_latency 为 None，仍是同模型的成功结局。
+    clock = _Clock()
+    ledger = ModelCallLedger(context=ModelCallLedgerContext(now=clock.now))
+    agent = _agent()
+    _first_event_timeout_then(ledger, clock, agent)
+    ledger.started(ModelCallStartedParams(call_id="tool-only", backend="test", model=MODEL, input_tokens=15_000))
+    clock.value += 8.0
+    # 在途（还没结局）的同模型调用不清除上调。
+    assert _estimate(agent, 15_000, ledger=ledger).timeout_seconds == 60.0
+    finished = ledger.finished(ModelCallFinishParams(call_id="tool-only", output_tokens=20))
+    assert finished.status == "finished" and finished.first_token_latency_seconds is None
+    cleared = _estimate(agent, 15_000, ledger=ledger)
+    assert cleared.timeout_seconds == 30.0 and cleared.source == "estimated_rate"
+
+
+@pytest.mark.parametrize("stage", ["stream_idle", "wall_clock"])
+def test_non_first_event_timeout_clears_escalation(stage: str) -> None:
+    clock = _Clock()
+    ledger = ModelCallLedger(context=ModelCallLedgerContext(now=clock.now))
+    agent = _agent()
+    _first_event_timeout_then(ledger, clock, agent)
+    _timed_out_attempt(ledger, clock, agent, index=1, input_tokens=15_000, stage=stage)
+    assert _estimate(agent, 15_000, ledger=ledger).timeout_seconds == 30.0
+
+
+def test_auxiliary_first_event_timeout_escalates_without_queued_wait() -> None:
+    from agent_py_agent.agent.conversation import auxiliary_model_call as cab
+
+    clock = _Clock()
+    ledger = ModelCallLedger(context=ModelCallLedgerContext(now=clock.now))
+    agent = _agent(ledger=ledger, model_queue_wait_seconds=1800.0)
+    request = cab.AuxiliaryModelCallRequest(agent, "压缩这段历史", purpose="auxiliary")
+    backend = SimpleNamespace(name="aux-test", stream_enabled=True)
+    _, call_id, input_tokens = cab._start_auxiliary_call(request, backend)
+    planned = ledger.record(call_id).metadata["first_token_timeout_estimate"]
+    assert planned["queue_wait_seconds"] == 1800.0
+    assert planned["timeout_seconds"] == pytest.approx(30.0 + 1800.0)
+    assert cab._auxiliary_first_event_budget(request, input_tokens) == pytest.approx(planned["timeout_seconds"])
+
+    # 真实等待含 1800 秒排队预算：按实际等待上调会直接顶到 360；应只按首包预算 30 秒翻倍。
+    stall = ProviderTimeoutError("first event stalled", stage="first_event")
+    cab._record_auxiliary_failure(ledger, cab._AuxiliaryFailureCall(
+        call_id=call_id, exc=stall, started_at=time.monotonic() - 1830.0, label="aux-test"))
+    assert ledger.record(call_id).status == "timed_out"
+    escalated = _estimate(agent, input_tokens, ledger=ledger)
+    assert escalated.timeout_seconds == pytest.approx(60.0 + 1800.0)
+    assert escalated.queue_wait_seconds == 1800.0
+
+
+def _non_stream_request(*, stream_enabled: bool, **overrides: object) -> SimpleNamespace:
+    agent = _agent(**overrides)
+    agent.backend = SimpleNamespace(name="plain", model_name=MODEL, max_tokens=8192, stream_enabled=stream_enabled)
+    return SimpleNamespace(agent=agent, prompt="", params=None)
+
+
+@pytest.mark.parametrize("cap", [360, 60])
+def test_non_streaming_request_timeout_not_capped_by_first_event_cap(cap: int) -> None:
+    from agent_py_agent.agent.agent_core.model.call_runtime import start_model_call_record
+
+    snapshot = SimpleNamespace(current_tokens=500_000, usage_binding=None,
+                               to_public_dict=lambda: {"current_tokens": 500_000})
+    plain = _non_stream_request(stream_enabled=False, **{KEY: cap})
+    _, _, plain_estimate = start_model_call_record(plain, context_snapshot=snapshot)
+    # 非流式：首包估算只受 dynamic_timeout_max 夹取，(500000/2000 + 3) * 2 = 506 秒。
+    assert plain_estimate.timeout_seconds == pytest.approx(506.0)
+    plain_total = effective_model_request_timeout_seconds(plain.agent, plain_estimate.timeout_seconds)
+    assert plain_total == pytest.approx(506.0 + 8192 / 20.0)
+
+    streaming = _non_stream_request(stream_enabled=True, **{KEY: cap})
+    _, _, stream_estimate = start_model_call_record(streaming, context_snapshot=snapshot)
+    assert stream_estimate.timeout_seconds == pytest.approx(max(30.0, float(cap)))
+    assert plain_total > effective_model_request_timeout_seconds(streaming.agent, stream_estimate.timeout_seconds)
+
+
 # ---------------------------------------------------------------- 4. 快模型与缓存
 
 

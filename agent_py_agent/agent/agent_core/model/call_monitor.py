@@ -206,8 +206,9 @@ def _estimate_from_observed_ttft(
     )
 
 
-# LLM: 只认同模型账本里的结构化终态：最近一条有结局的同模型调用是 first_event 超时才上调；任一条已到首包
-#   （成功或首包后失败）都说明模型能在预算内出首包，不再上调。上调量取那次实际用的首包预算（不含排队），
+# LLM: 只认同模型账本里的结构化终态：最近一条已有结局的同模型调用是 first_event 超时才上调；其它任何结局
+#   （已到首包、完成——含纯工具调用/结构化/非流式这类不经可见文本首包回调的完成、失败、非 first_event 超时）
+#   都清掉上调，只跳过还在等首包的在途调用。上调量取那次实际用的首包预算（不含排队），
 #   连续超时时逐次翻倍直到上限；结果仍按 [min, max] 夹取，不越过 model_first_event_timeout_max_seconds。
 # 函数用途: 同模型刚发生首事件超时时把本次首包预算抬到上次预算 × 安全边际。
 def _escalate_after_first_event_timeout(
@@ -231,12 +232,11 @@ def _escalate_after_first_event_timeout(
 def _last_first_event_timeout_budget(records: tuple[ModelCallRecord, ...], model: str) -> float:
     """同模型最近一条有结局的调用若是首事件超时，返回它当时的首包预算（不含排队）；否则返回 0。"""
     for record in reversed(records):
-        if record.model != model or record.is_probe:
+        if record.model != model or record.is_probe or record.status == "started":
             continue
-        if record.first_token_latency_seconds is not None:
+        if (record.status != "timed_out" or record.timeout_stage != "first_event"
+                or record.first_token_latency_seconds is not None):
             return 0.0
-        if record.status != "timed_out" or record.timeout_stage != "first_event":
-            continue
         planned = record.metadata.get("first_token_timeout_estimate")
         if isinstance(planned, dict):
             try:

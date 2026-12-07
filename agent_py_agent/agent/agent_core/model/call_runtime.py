@@ -118,8 +118,15 @@ def start_model_call_record(
         binding = capture_context_usage_binding(agent, params)
         context_snapshot = model_visible_context_snapshot(agent, params, prompt, usage_binding=binding)
     input_tokens = context_snapshot.current_tokens
+    # 首事件专用上限只管流式首包等待；后端明确非流式时首包估算按 dynamic_timeout_max 夹取，
+    # 否则会经 effective_model_request_timeout_seconds 截短非流式请求总超时。
+    timeout_options = (
+        _dynamic_timeout_options(agent)
+        if getattr(getattr(agent, "backend", None), "stream_enabled", None) is False
+        else first_token_timeout_options(agent)
+    )
     estimate = estimate_first_token_timeout(FirstTokenTimeoutParams(
-        input_tokens=input_tokens, ledger=ledger, options=first_token_timeout_options(agent), model=model_name(agent)))
+        input_tokens=input_tokens, ledger=ledger, options=timeout_options, model=model_name(agent)))
     # 宿主组 ID 跨物理重试复用；输入指纹仍供未建立宿主生命周期的底层调用去重。
     logical_call_id = (
         getattr(request, "logical_call_id", "")
