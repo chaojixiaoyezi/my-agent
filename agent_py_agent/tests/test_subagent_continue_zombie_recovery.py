@@ -749,6 +749,112 @@ def test_retention_keeps_feishu_owner_while_orphan_reclaim_is_in_flight(tmp_path
     assert pool.peek(identity) is None and not supervisor._owner_schedulers and registry.snapshot() == []
 
 
+# LLM: 生产 Gateway 走 tick_owner_retirement（主拍扫描 → 退役执行器取证 → 主拍摘除 → 执行器关闭）。50 条残留超出小目录窗口，
+#   取证走待唤醒索引，原实现判可退（SETTLED），只有调度器孤儿回收状态能挡住退役：取证后才开始的分片在摘除前复核时挡住；
+#   扫描时分片在途、已完成未收割、续扫未完都跳过；走完后照常退役。首片在结清处挂起，在途状态确定可断言。
+@pytest.mark.parametrize("owner", ["feishu_user", "feishu_group"])
+def test_production_owner_retirement_keeps_feishu_owner_until_orphan_reclaim_completes(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.gateway_parts import owner_retention
+    from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
+    from agent_py_agent.agent.owner_scoped_pool import shared_active_owner_registry
+    from agent_py_agent.agent.subagents.services import lifecycle_runner_attempts as attempts
+
+    identity = _scoped_identity(owner)
+    base = _gateway_base(tmp_path)
+    pool = _owner_pool(base)
+    scoped = pool.get(identity)
+    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    zombies = [_production_zombie(scoped, root, index) for index in range(_OWNER_CAP)]
+
+    # Gateway 唤醒发现周期性核这个 owner（顺带刷新退役取证要用的待唤醒索引回执）：只剩孤儿残留、没有硬事实。
+    #   放在旁线程读：任务账续扫按线程记账，同线程整圈后 60 秒内只回“未知”。
+    def wake_discovery_sees_no_hard_facts() -> bool:
+        seen: list[object] = []
+        reader = threading.Thread(target=lambda: seen.append(
+            discovery._owner_has_hard_facts(Path(scoped.home_paths.owner_home_dir))))
+        reader.start()
+        reader.join(60)
+        return seen == [False]
+    assert wake_discovery_sees_no_hard_facts()
+    registry = shared_active_owner_registry(base)
+    registry.record(identity)
+    scheduler = _gateway(scoped)
+    supervisor = SimpleNamespace(
+        _base_agent=SimpleNamespace(config=AgentConfig(owner_agent_idle_seconds=_IDLE_SECONDS)), _owner_pool=pool,
+        _managed_owner_pool=None, _registry=registry, _active_threads_for_owner=lambda _agent_id: False,
+        _curator_inflight={}, _owner_schedulers={id(scoped): scheduler}, _next_owner_retire_at=0.0,
+    )
+    readiness, original_readiness = [], discovery.owner_retirement_readiness
+    monkeypatch.setattr(discovery, "owner_retirement_readiness",
+                        lambda home, **kwargs: readiness.append(original_readiness(home, **kwargs)) or readiness[-1])
+    release, original_settle = threading.Event(), attempts.settle_orphaned_running_run
+
+    def held_settle(*args, **kwargs):
+        assert release.wait(60)
+        return original_settle(*args, **kwargs)
+    monkeypatch.setattr(attempts, "settle_orphaned_running_run", held_settle)
+
+    def tick(*, scan: bool = True) -> None:
+        if scan:
+            supervisor._next_owner_retire_at = 0.0
+        owner_retention.tick_owner_retirement(supervisor, slow_seconds=60)
+
+    def drain() -> None:
+        while supervisor._owner_retire_maintenance.future is not None:
+            supervisor._owner_retire_maintenance.future.result(timeout=60)
+            tick(scan=False)
+
+    def kept(reason: str) -> None:
+        assert supervisor._owner_retire_maintenance.future is None, reason
+        assert pool.peek(identity) is scoped and id(scoped) in supervisor._owner_schedulers, reason
+        assert registry.snapshot() == [identity], reason
+
+    try:
+        time.sleep(_IDLE_SECONDS * 2)
+        tick()
+        assert supervisor._owner_retire_maintenance.checking, "空闲且无孤儿回收：进入退役取证"
+        supervisor._owner_retire_maintenance.future.result(timeout=60)
+        assert readiness == [discovery.OwnerRetirementState.SETTLED], "只剩孤儿残留时原取证判可退"
+        scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
+        future = scheduler._orphan_reclaim_future
+        assert future is not None and not future.done()
+        tick(scan=False)
+        drain()
+        kept("取证后才开始的分片在摘除前复核时挡住退役")
+
+        tick()
+        assert not future.done()
+        kept("扫描时分片在途不退役")
+        release.set()
+        future.result(timeout=120)
+        slot = conversation_runtime._ORPHAN_RECLAIM_SLOT
+        assert slot.acquire(timeout=30)
+        slot.release()
+        assert scheduler._orphan_reclaim_future is future
+        tick()
+        kept("分片已完成未收割不退役")
+        scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
+        assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is not None
+        assert 0 < oc.owner_active_count(scoped.subagents) < _OWNER_CAP
+        tick()
+        kept("续扫未走完不退役")
+        assert readiness == [discovery.OwnerRetirementState.SETTLED], "忙时扫描即跳过，不再取证"
+
+        _gateway_reclaim(scheduler)
+        assert all(scoped.subagents.load(run_id).error_code == _SETTLED for run_id in zombies)
+        assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is None
+        assert wake_discovery_sees_no_hard_facts()
+        tick()
+        drain()
+        assert readiness[-1] is discovery.OwnerRetirementState.SETTLED
+        assert pool.peek(identity) is None and not supervisor._owner_schedulers and registry.snapshot() == [], \
+            "续扫走完后照常退役"
+    finally:
+        release.set()
+        owner_retention.shutdown_owner_retirement(supervisor)
+
+
 # LLM: create_subagents 原绑定把每个子代理挂进父会话活动链接；同一会话 40 个运行账已 cancelled 的僵尸超过 /status 单次核读上限，
 #   原 FAILED 收口与运行账终态冲突被拒、交付被跳过，链接永不退出、/status 一直证据不完整。结清后必须逐个交付：链接退出、
 #   父会话收到唤醒、没有 closeout_blocked，/status 恢复正常。local/main 与飞书 owner 同一断言。
