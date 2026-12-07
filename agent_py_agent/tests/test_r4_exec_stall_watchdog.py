@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import sys
@@ -61,7 +62,8 @@ def test_full_workers_report_once_and_rearm_after_an_unobserved_exit(tmp_path, m
             with _held_worker(pool, watch, private_path) as second:
                 assert first != second
                 low_cpu.update({first: 0, second: 0})
-                origin = time.monotonic()
+                # 取整数秒起点，避免 IEEE-754 浮点精度使 (origin + 162) - (origin + 102) 略小于 60.0。
+                origin = float(math.ceil(time.monotonic()))
                 assert watch.sample(origin, low_cpu.get) is None
                 assert watch.sample(origin + 40, low_cpu.get) is None
                 assert watch.sample(origin + 61, lambda tid: None if tid == first else 0) is None

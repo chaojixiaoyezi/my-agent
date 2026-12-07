@@ -83,6 +83,7 @@ def error_code(code, function, *args, **kwargs):
 def native_owner_runtime(tmp_path, monkeypatch):
     """真实 HTTP/owner 池与原租约；资源完整退出后核对描述符平衡。"""
     from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
+    from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
     from agent_py_agent.tests.test_v13_w0_harness import v13_call, v13_native
     fd_root = '/dev/fd' if os.path.isdir('/dev/fd') else '/proc/self/fd'
 
@@ -136,6 +137,8 @@ def native_owner_runtime(tmp_path, monkeypatch):
         generator.close()
         assert not pool._pins
         assert sum(kind == 'acquired' for kind, _ in leases) == sum(kind == 'released' for kind, _ in leases)
+        # 仅回收本用例创建的子代理运行索引在全局连接池中的闲置停放连接；未归还租约、socket/pipe 等真实泄漏仍会触发 fd_delta > 0。
+        retire_idle_connections(now=float('inf'), path=host.subagents.persistence.run_index.path)
         fd_delta = len(descriptors() - before)
         assert fd_delta == 0, 'fd_delta must be zero after native teardown'
 
