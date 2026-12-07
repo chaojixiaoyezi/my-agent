@@ -595,26 +595,18 @@ def settle_orphaned_running_page(
 #   - 有新鲜心跳、未过期的后台启动预留、待重放的收口事实或待处理的停止/暂停控制都不动；
 #   - 运行账仍有在册执行轮（running/pending）先交原孤儿 attempt 回收封存；unknown 等 recovery_block 只能人工恢复；
 #   - 运行账已收口/已回收（proof=runtime_terminal），或任务上已没有活动执行轮（proof=runner_absent），且静默超过部署阈值才收口。
-#   收口沿原结果服务按 FAILED 落账（不进自动重跑名单），运行索引与 owner 名额随原保存链释放，已有产出与工件不动。
-# 函数用途: 复核一个子代理是否已证明无人执行；成立时按结构化原因码失败收口，返回证明类别，不成立返回空串。
+#   运行账已按完成收口（run=done、当前执行轮不是 failed/cancelled）时按 DONE 补齐投影，与 capability_auto_sweep
+#   的运行账终态补投影同一口径；其余沿原结果服务按 FAILED 落账（不进自动重跑名单）。运行账已是终态时把读到的终态
+#   随结果交给收口，只核对一致、不改写运行账，父级 TaskLink 与等待中的父会话照常收到交付。
+#   运行索引与 owner 名额随原保存链释放，已有产出与工件不动。
+# 函数用途: 复核一个子代理是否已证明无人执行；成立时按运行账终态收口并通知父级，返回证明类别，不成立返回空串。
 def settle_orphaned_running_run(manager: object, run_id: str, *, stale_after_seconds: float) -> str:
-    from ...contracts.errors import error_contract
-    from ..manager_runner_result_payload import RecordRunnerResultParams
-
     with manager.creation_guard(blocking=False):
         task = manager.load(run_id)
         cause = _orphaned_running_proof(manager, task, now=time.time(), stale_after_seconds=stale_after_seconds)
         if cause is None:
             return ""
-        code = "SUBAGENT_RUNNER_ORPHAN_SETTLED"
-        hint = error_contract(code).recovery_hint
-        manager.runner_result.record_runner_result(RecordRunnerResultParams(
-            run_id=run_id, dry_run=False, ok=False,
-            message=f"{code}：执行者已退出，运行静默 {cause['quiet_seconds']} 秒仍停在 RUNNING（{cause['proof']}）。{hint}",
-            status=TaskStatus.FAILED.value, turn_end_reason="error", verification_status="UNVERIFIED",
-            failure_type=FailureType.STATUS_FAILED.value, error_code=code,
-            error_details={"phase": "gateway_orphan_reclaim", "cause": cause, "next_action": hint},
-        ))
+        manager.runner_result.record_runner_result(_orphan_settlement_params(run_id, cause))
         settled = manager.load(run_id)
         if task_status_in(settled.status, {TaskStatus.RUNNING.value}):
             return ""
@@ -622,6 +614,35 @@ def settle_orphaned_running_run(manager: object, run_id: str, *, stale_after_sec
             settled, f"gateway_orphan_reclaim: settled RUNNING->{settled.status} proof={cause['proof']}",
         )
         return str(cause["proof"])
+
+
+# LLM: observed 是创建锁内读到的运行账终态，随结果交给收口只做一致核对；运行账未收口时为空串，按目标终态正常结算。
+# 函数用途: 按无人执行证明组装孤儿收口结果：运行账已完成的补 DONE（未经核验、无失败码），其余 FAILED + 结构化原因码。
+def _orphan_settlement_params(run_id: str, cause: dict[str, Any]) -> Any:
+    from ...contracts.errors import error_contract
+    from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from ..manager_runner_result_payload import RecordRunnerResultParams
+
+    run_status = str(cause["runtime_run_status"])
+    observed = run_status if run_status in AGENT_RUN_TERMINAL_STATUSES else ""
+    if run_status == "done" and cause["runtime_attempt_status"] not in {"failed", "cancelled"}:
+        return RecordRunnerResultParams(
+            run_id=run_id, dry_run=False, ok=True,
+            message=f"Gateway 孤儿回收：运行账已按完成收口，执行者已退出（静默 {cause['quiet_seconds']} 秒）；"
+                    "已按运行账补齐完成投影，产出未经核验。",
+            status=TaskStatus.DONE.value, turn_end_reason="completed", verification_status="UNVERIFIED",
+            observed_run_status=observed,
+        )
+    code = "SUBAGENT_RUNNER_ORPHAN_SETTLED"
+    hint = error_contract(code).recovery_hint
+    return RecordRunnerResultParams(
+        run_id=run_id, dry_run=False, ok=False,
+        message=f"{code}：执行者已退出，运行静默 {cause['quiet_seconds']} 秒仍停在 RUNNING（{cause['proof']}）。{hint}",
+        status=TaskStatus.FAILED.value, turn_end_reason="error", verification_status="UNVERIFIED",
+        failure_type=FailureType.STATUS_FAILED.value, error_code=code,
+        error_details={"phase": "gateway_orphan_reclaim", "cause": cause, "next_action": hint},
+        observed_run_status=observed,
+    )
 
 
 # 函数用途: 只读判定一条 RUNNING 子代理的无人执行证明，返回结构化原因；任何一项不成立返回 None。

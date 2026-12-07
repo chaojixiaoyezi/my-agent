@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.orchestration.lifecycle import _bind_tasks_to_conversation
 from agent_py_agent.agent.agent_core.runner import worker
 from agent_py_agent.agent.agent_core.runner.dispatch import _runner_retry_reason
 from agent_py_agent.agent.agent_core.runner.session_pool import (
@@ -38,11 +40,13 @@ from agent_py_agent.agent.conversation.im_task_status import (
 )
 from agent_py_agent.agent.conversation.task_promotion import _terminal_successor_task_id
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
     set_current_subagent_context,
 )
 from agent_py_agent.agent.runtime_db.executor_liveness import mark_exited_attempt_unknown
+from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.scheduler.effect_scope import (
     SchedulerEffectRejected,
     scheduler_effect_scope,
@@ -55,6 +59,7 @@ from agent_py_agent.agent.subagents.services.lifecycle_runner_attempts import (
 )
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
 from agent_py_agent.agent.subagents.services.runtime_closeout import pending_closeout
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_rf_w8_owner_capacity_unsupervised import (
     _age_index,
     _observed_for,
@@ -96,6 +101,15 @@ def _clean_capacity_supervision():
     yield
     oc._SUPERVISION_CHECKED.clear()
     oc._SUPERVISION_SINCE.clear()
+
+
+# LLM: Q-26：进程级 SQLite 缓存额度（96）在同一进程的测试之间共用；本文件每个 owner 都开多库，前面的用例（及 CI 同批的
+#   其它文件）留下的闲置连接会占满缓存名额，之后每次取连接都重开不缓存，单个用例从约 15 秒拖到 30–45 秒。
+#   每个用例开始前按闲置期限到期回收一遍。
+# 函数用途: 用例开始前回收同进程别的测试留下的闲置与停放连接。
+@pytest.fixture(autouse=True)
+def _retire_leftover_idle_connections():
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 
 class _CountingBackend(EchoBackend):
@@ -220,16 +234,20 @@ def _age(manager, run_id: str, seconds: float = _STALE_SECONDS) -> None:
 
 # LLM: 生产落盘形态逐步用原 API 复现：执行轮已激活并发布会话 → 模型调用前被中断按 InterruptedError 收口，
 #   运行账先记 cancelled、会话正常退出 → 旧 worker 跳过 FAILED 结果门，规范记录停在 RUNNING →
-#   执行轮引用被放弃清空 → 两周无人续写。
+#   执行轮引用被放弃清空 → 两周无人续写。给 thread_id 时按 create_subagents 原绑定把子代理挂进父会话活动链接；
+#   runtime_status 换成 done/failed 得到运行账其它终态的同形残留。
 # 函数用途: 造一个与事故现场同形的占槽僵尸，返回 run_id。
-def _production_zombie(agent: SimpleAgent, root: str, index: int, *, age: bool = True) -> str:
+def _production_zombie(agent: SimpleAgent, root: str, index: int, *, age: bool = True, thread_id: str = "",
+                       runtime_status: str = "cancelled") -> str:
     manager = agent.subagents
-    child = _child(agent, root, f"定时续接巡检 #{index}")
+    child = _child(agent, root, f"定时续接巡检 #{index}", thread_id=thread_id)
+    if thread_id:
+        assert _bind_tasks_to_conversation(agent, [child]) == []
     attempt = manager.lifecycle.prepare_runner_attempt(child.id).runner_active_attempt_id
     agent_run_id = manager.runtime_db.agent_run_for_run_id(child.id)["agent_run_id"]
     with runner_session_lease(RunnerSessionPoolLease(manager=manager, run_id=child.id,
                                                      worker_id=f"subagent-worker:{child.id}", attempt_id=attempt)):
-        manager.runtime_db.settle_agent_run(agent_run_id=agent_run_id, status="cancelled", attempt_id=attempt)
+        manager.runtime_db.settle_agent_run(agent_run_id=agent_run_id, status=runtime_status, attempt_id=attempt)
     manager.lifecycle.abandon_runner_attempt(child.id, attempt, reason="runner_exited_without_result")
     if age:
         _age(manager, child.id)
@@ -572,6 +590,295 @@ def test_unmanaged_projects_keep_rf_w8_mark_only_contract(tmp_path):
     assert settle_orphaned_running_page(manager, owner_home=tmp_path / "owner-home", after="",
                                         deadline=time.monotonic() + 30, limit=100) is None
     assert manager.load(stuck.id).status != "FAILED" and _index_active(manager, stuck.id) == 1
+
+
+# ---------------------------------------------------------------- Part 3 跟进：冷 owner 发现、保留拍、父级交付与 done 投影
+
+# 超过 /status 单次核读的活动链接上限（control_service._STATUS_VIEW_MAX_TASK_LINKS=32）的同会话子代理数。
+_BOUND_CHILDREN = 40
+# 保留拍测试里的空闲期限（秒）：远小于造残留的耗时，候选一定已空闲。
+_IDLE_SECONDS = 0.05
+
+
+# 函数用途: 建一个开了按用户分 owner 的 Gateway 基础 agent（local/main），scoped owner 由原 owner 池构造。
+def _gateway_base(tmp_path: Path, **options) -> SimpleAgent:
+    root = tmp_path / "workspace"
+    root.mkdir(exist_ok=True)
+    return SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), enable_tools=False,
+                                   memory_path="memory.jsonl", gateway_per_user_owner_scoping=True, **options), root)
+
+
+def _owner_key(identity: OwnerIdentity) -> tuple[str, str, str]:
+    return identity.provider, identity.owner_kind, identity.owner_id
+
+
+def _scoped_identity(owner: str) -> OwnerIdentity:
+    options = _OWNERS[owner][0]
+    if options["my_agent_owner_kind"] == "group":
+        return OwnerIdentity.provider_group("feishu", options["my_agent_owner_id"])
+    return OwnerIdentity.provider_user("feishu", options["my_agent_owner_id"])
+
+
+# 函数用途: 只读统计该 owner 运行账里某类事件条数。
+def _runtime_event_count(agent: SimpleAgent, event_type: str) -> int:
+    path = runtime_db_path(Path(agent.home_paths.owner_home_dir))
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
+        return connection.execute("SELECT count(*) FROM runtime_events WHERE event_type=?", (event_type,)).fetchone()[0]
+
+
+# LLM: 事故现场：Gateway 重启后冷飞书 owner 名下只有运行账已 cancelled 的 RUNNING 残留——唤醒规则有意不把它当活，owner 不进硬登记、
+#   没有常驻调度器，也没有用户来消息。Gateway 孤儿回收控制器（常驻循环与同步入口）自己发现并分片结清，原唤醒合同不变。
+#   常驻循环里结清片与种入发现并发，收口在途时 owner 会被短暂判成硬事实登记进硬登记表；tick_turns_hard 把这一步确定化：
+#   转硬后控制器照样把本轮结清走完，不停在等常驻调度器接手的空档里。
+@pytest.mark.parametrize(("owner", "entry"), [("feishu_user", "loop"), ("feishu_group", "tick"),
+                                              ("feishu_user", "tick_turns_hard")])
+def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_without_traffic(
+        tmp_path, monkeypatch, owner, entry):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
+    from agent_py_agent.agent.owner_scoped_pool import shared_active_owner_registry
+    from agent_py_agent.cli import gateway_loops
+
+    identity = _scoped_identity(owner)
+    scoped = _owner_pool(_gateway_base(tmp_path)).get(identity)
+    manager, home = scoped.subagents, Path(scoped.home_paths.owner_home_dir)
+    assert home.relative_to(tmp_path / "home").parts == _OWNERS[owner][1]
+    first, visit = _derived_roots(f"srun_{uuid.uuid4().hex}")
+    zombies = [_production_zombie(scoped, first if index % 2 else visit, index) for index in range(_OWNER_CAP)]
+    for run_id in zombies:
+        _assert_production_shape(manager, run_id, manager.load(run_id).root_id)
+    assert oc.owner_active_count(manager) == _OWNER_CAP
+    assert _owner_reservation(scoped).error_code == "SUBAGENT_CAPACITY_EXCEEDED"
+    # 原唤醒合同：运行账已收口的 RUNNING 投影不是唤醒事实，冷 owner 不会因此被种进硬登记。
+    assert discovery._has_unfinished_subagent_run(home) is False and discovery._owner_has_hard_facts(home) is False
+
+    restarted = _gateway_base(tmp_path, orphan_supervision_interval_seconds=1)
+    monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: restarted)
+    reconciler = gateway_loops._GatewayOrphanReconciler(SimpleNamespace(agent=restarted, config_path=tmp_path / "x"))
+    registry = shared_active_owner_registry(restarted)
+    if entry == "loop":
+        stop = threading.Event()
+        loop = threading.Thread(target=reconciler.run, args=(stop,), name="orphan-reconcile-probe", daemon=True)
+        loop.start()
+        try:
+            deadline = time.monotonic() + 180
+            while (oc.owner_active_count(manager) or reconciler._orphan_owners) and time.monotonic() < deadline:
+                time.sleep(0.2)
+        finally:
+            stop.set()
+            loop.join(30)
+            for future in list(reconciler._owner_inflight.values()):
+                future.result(timeout=60)
+        assert not loop.is_alive()
+    else:
+        for index in range(200):
+            reconciler.tick()
+            if index == 0 and entry == "tick_turns_hard":
+                assert list(reconciler._orphan_owners) == [_owner_key(identity)]
+                assert 0 < oc.owner_active_count(manager) < _OWNER_CAP, "第一片只结清了一部分"
+                registry.record(identity)
+            if not oc.owner_active_count(manager) and not reconciler._orphan_owners:
+                break
+
+    assert oc.owner_active_count(manager) == 0, "冷 owner 的占槽残留全部结清"
+    for run_id in zombies:
+        task = manager.load(run_id)
+        assert (task.status, task.error_code, task.failure_type) == ("FAILED", _SETTLED, "status_failed")
+        assert task.error_details["cause"]["proof"] == "runtime_terminal"
+        assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled", "运行账终态原样保留"
+        assert _index_active(manager, run_id) == 0 and pending_closeout(task) is None
+    assert _runtime_event_count(scoped, "closeout_blocked") == 0
+    if entry == "tick":
+        assert registry.hard_snapshot() == [], "全程没有入站流量，也没有把残留当成唤醒硬事实"
+    assert not reconciler._orphan_owners and not reconciler._orphan_settle_after, "走完即出名单、不留续点"
+    admitted = _owner_reservation(scoped)
+    assert isinstance(admitted, oc.OwnerCapacityReservation), "名额从 50/50 恢复，新的创建可获准"
+    assert oc.release_owner_reservation(admitted, manager=manager)
+
+
+# LLM: 只剩孤儿残留的飞书 owner 没有唤醒硬事实；它的调度器孤儿回收还在多片续扫时，保留拍不得把实例逐出（否则续扫丢失、
+#   残留继续占名额）。在途分片、已完成未收割的分片与已收割未走完的续扫都要保留；走完后同一保留拍照常逐出。
+#   池、调度器、孤儿回收分片都是原实现；持久硬事实判定先用原实现核对为 False，再按 test_gateway_owner_retention 同口径替身成 False，
+#   只让调度器孤儿回收状态决定去留。
+@pytest.mark.parametrize("owner", ["feishu_user", "feishu_group"])
+def test_retention_keeps_feishu_owner_while_orphan_reclaim_is_in_flight(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.gateway_parts.owner_retention import release_idle_owner_agents
+    from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
+    from agent_py_agent.agent.owner_scoped_pool import shared_active_owner_registry
+
+    identity = _scoped_identity(owner)
+    base = _gateway_base(tmp_path)
+    pool = _owner_pool(base)
+    scoped = pool.get(identity)
+    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    zombies = [_production_zombie(scoped, root, index) for index in range(_OWNER_CAP)]
+    assert discovery._owner_has_hard_facts(Path(scoped.home_paths.owner_home_dir)) is False, "只剩孤儿残留"
+    monkeypatch.setattr(discovery, "_owner_has_hard_facts", lambda _home: False)
+    registry = shared_active_owner_registry(base)
+    registry.record(identity)
+    scheduler = _gateway(scoped)
+    supervisor = SimpleNamespace(
+        _base_agent=SimpleNamespace(config=AgentConfig(owner_agent_idle_seconds=_IDLE_SECONDS)), _owner_pool=pool,
+        _registry=registry, _active_threads_for_owner=lambda _identity: 0, _curator_inflight={},
+        _owner_schedulers={id(scoped): scheduler},
+    )
+    key = _owner_key(identity)
+    slot = conversation_runtime._ORPHAN_RECLAIM_SLOT
+
+    scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
+    future = scheduler._orphan_reclaim_future
+    assert future is not None
+    time.sleep(_IDLE_SECONDS * 2)
+    assert [candidate[0] for candidate in pool.idle_candidates(_IDLE_SECONDS)] == [key]
+    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "分片在途不逐出"
+    future.result(timeout=120)
+    assert slot.acquire(timeout=30)
+    slot.release()
+    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "分片已完成未收割不逐出"
+    scheduler._reclaim_orphaned_attempts(now=time.time(), deadline=time.monotonic() + 0.25)
+    assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is not None
+    assert 0 < oc.owner_active_count(scoped.subagents) < _OWNER_CAP
+    assert release_idle_owner_agents(supervisor) == 0 and pool.peek(identity) is scoped, "续扫未走完不逐出"
+    assert registry.snapshot() == [identity] and id(scoped) in supervisor._owner_schedulers
+
+    _gateway_reclaim(scheduler)
+    assert all(scoped.subagents.load(run_id).error_code == _SETTLED for run_id in zombies)
+    assert scheduler._orphan_reclaim_future is None and scheduler._orphan_reclaim_sweep is None
+    assert release_idle_owner_agents(supervisor) == 1, "续扫走完后照常逐出"
+    assert pool.peek(identity) is None and not supervisor._owner_schedulers and registry.snapshot() == []
+
+
+# LLM: create_subagents 原绑定把每个子代理挂进父会话活动链接；同一会话 40 个运行账已 cancelled 的僵尸超过 /status 单次核读上限，
+#   原 FAILED 收口与运行账终态冲突被拒、交付被跳过，链接永不退出、/status 一直证据不完整。结清后必须逐个交付：链接退出、
+#   父会话收到唤醒、没有 closeout_blocked，/status 恢复正常。local/main 与飞书 owner 同一断言。
+@pytest.mark.parametrize("owner", ["local_main", "feishu_user"])
+def test_orphan_settlement_retires_bound_task_links_wakes_parent_and_restores_status(tmp_path, owner):
+    from agent_py_agent.agent.gateway_parts.control_service import (
+        _STATUS_VIEW_MAX_TASK_LINKS,
+        GatewayControlScope,
+        build_gateway_status_snapshot,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
+
+    agent = _agent(tmp_path, owner)
+    manager, store = agent.subagents, agent.conversation_store
+    thread, chat_id, actor = _feishu_origin(agent, owner)
+    root = f"gwreq-msg-{uuid.uuid4().hex}"
+    children = [_production_zombie(agent, root, index, thread_id=thread.thread_id) for index in range(_BOUND_CHILDREN)]
+    assert _BOUND_CHILDREN > _STATUS_VIEW_MAX_TASK_LINKS
+    assert set(store.threads.load(thread.thread_id).active_task_ids) == set(children)
+    paths = gateway_paths_from_root(tmp_path / "spool")
+    for folder in (paths.inbox, paths.processing, paths.terminal):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    # 函数用途: 按 Gateway 原入口读本会话 /status：宿主配置是 local/main，scoped owner 走已认证 owner 解析。
+    def status():
+        return build_gateway_status_snapshot(
+            paths, GatewayControlScope(actor, "feishu", chat_id), AgentConfig(my_agent_home=str(tmp_path / "home")),
+            tmp_path / "home", owner_identity_from_config(agent.config))
+
+    result, coverage = status()
+    assert (coverage, result["error_code"], result["coverage_gaps"]) == (
+        "unknown", "CONVERSATION_STATUS_COVERAGE_UNKNOWN", ["STATUS_TASK_LINKS_UNSETTLED"])
+
+    _gateway_reclaim(_gateway(agent))
+
+    assert not set(store.threads.load(thread.thread_id).active_task_ids), "全部 TaskLink 退出活动集"
+    for run_id in children:
+        task = manager.load(run_id)
+        assert (task.status, task.error_code) == ("FAILED", _SETTLED) and pending_closeout(task) is None
+        assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled", "运行账终态原样保留"
+        assert store.wakes.delivery_receipt(thread.thread_id, f"subagent-finished:{run_id}:FAILED") == "pending"
+    assert _runtime_event_count(agent, "closeout_blocked") == 0
+    result, coverage = status()
+    assert coverage == "partial" and result["ok"] is True and "coverage_gaps" not in result
+    assert result["task_status"]["state"] == "idle"
+
+
+# LLM: 运行账已按完成收口（done）的残留按 DONE 补投影（未经核验、无失败码），不能被孤儿回收改判 FAILED；
+#   cancelled/failed 仍按 FAILED + 原因码。三种终态混排到 50/50，运行账一律原样保留、逐个交付父级且没有 closeout_blocked。
+@pytest.mark.parametrize("owner", ["local_main", "feishu_user"])
+def test_runtime_done_orphans_settle_done_and_every_terminal_shape_delivers(tmp_path, owner):
+    agent = _agent(tmp_path, owner)
+    manager, store = agent.subagents, agent.conversation_store
+    thread, _chat_id, _actor = _feishu_origin(agent, owner)
+    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    shapes = ("done", "cancelled", "failed")
+    runs = {_production_zombie(agent, root, index, thread_id=thread.thread_id, runtime_status=shapes[index % 3]):
+            shapes[index % 3] for index in range(_OWNER_CAP)}
+    assert {manager.load(run_id).status for run_id in runs} == {"RUNNING"}
+    assert oc.owner_active_count(manager) == _OWNER_CAP
+
+    _gateway_reclaim(_gateway(agent))
+
+    links = set(store.threads.load(thread.thread_id).active_task_ids)
+    for run_id, runtime_status in runs.items():
+        task = manager.load(run_id)
+        assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == runtime_status
+        if runtime_status == "done":
+            assert (task.status, task.error_code, task.failure_type, task.verification_status) == (
+                "DONE", "", "", "UNVERIFIED")
+        else:
+            assert (task.status, task.error_code, task.failure_type) == ("FAILED", _SETTLED, "status_failed")
+            assert task.error_details["cause"]["runtime_run_status"] == runtime_status
+        assert run_id not in links and _runner_retry_reason(task, 3) == "" and pending_closeout(task) is None
+        assert store.wakes.delivery_receipt(thread.thread_id, f"subagent-finished:{run_id}:{task.status}") == "pending"
+    assert _runtime_event_count(agent, "closeout_blocked") == 0
+    assert oc.owner_active_count(manager) == 0
+
+
+# LLM: 真实冲突照常拦下：创建锁内读到的运行账终态（done）到收口时已不成立（运行账是 cancelled）。孤儿收口在写投影前被拒：
+#   不改写运行账、不交付父级、投影仍 RUNNING 并占名额、静默期不重置，落一条带原因的 closeout_blocked；收口层的同一核对
+#   （窄窗口与 WAL 重放的兜底）同样判冲突。下一轮按新读到的终态重新证明即一致收口。普通 runner 结果的终态冲突见真 worker 用例。
+@pytest.mark.parametrize("owner", ["local_main", "feishu_user"])
+def test_orphan_settlement_with_stale_observed_runtime_status_is_still_a_conflict(tmp_path, owner):
+    from agent_py_agent.agent.subagents.services.lifecycle_runner_attempts import (
+        _orphan_settlement_params,
+        _orphaned_running_proof,
+        settle_orphaned_running_run,
+    )
+    from agent_py_agent.agent.subagents.services.runtime_closeout import (
+        settle_runtime_run_for_result,
+    )
+
+    agent = _agent(tmp_path, owner)
+    manager, store = agent.subagents, agent.conversation_store
+    thread, _chat_id, _actor = _feishu_origin(agent, owner)
+    run_id = _production_zombie(agent, _derived_roots(f"srun_{uuid.uuid4().hex}")[0], 0,
+                                thread_id=thread.thread_id, runtime_status="cancelled")
+    cause = _orphaned_running_proof(manager, manager.load(run_id), now=time.time(), stale_after_seconds=60)
+    assert cause is not None and cause["runtime_run_status"] == "cancelled"
+    stale = _orphan_settlement_params(run_id, {**cause, "runtime_run_status": "done", "runtime_attempt_status": "done"})
+    assert (stale.status, stale.observed_run_status) == ("DONE", "done")
+
+    manager.runner_result.record_runner_result(stale)
+
+    task = manager.load(run_id)
+    assert task.status == "RUNNING" and pending_closeout(task) is None
+    assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled"
+    assert run_id in set(store.threads.load(thread.thread_id).active_task_ids)
+    assert store.wakes.delivery_receipt(thread.thread_id, f"subagent-finished:{run_id}:DONE") == ""
+    path = runtime_db_path(Path(agent.home_paths.owner_home_dir))
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
+        blocked = [json.loads(row[0]) for row in connection.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type='closeout_blocked' ORDER BY seq")]
+    assert [(item["reason"], item["conflict"]) for item in blocked] == [(
+        "runner_result_conflict", "ignored orphan settlement: runtime run status changed from done to cancelled")]
+    assert oc.owner_active_count(manager) == 1
+    backstop = settle_runtime_run_for_result(manager.runtime_db, task, stale, None)
+    assert (backstop["state"], backstop["reason"], backstop["observed_run_status"]) == (
+        "conflict", "observed_run_status_changed", "cancelled")
+    assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled"
+
+    assert settle_orphaned_running_run(manager, run_id, stale_after_seconds=60) == "runtime_terminal"
+    task = manager.load(run_id)
+    assert (task.status, task.error_code) == ("FAILED", _SETTLED)
+    assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled"
+    assert run_id not in set(store.threads.load(thread.thread_id).active_task_ids)
+    assert store.wakes.delivery_receipt(thread.thread_id, f"subagent-finished:{run_id}:FAILED") == "pending"
+    assert _runtime_event_count(agent, "closeout_blocked") == 1 and oc.owner_active_count(manager) == 0
 
 
 # ---------------------------------------------------------------- Part 4：/status 残留占槽
