@@ -705,8 +705,10 @@ def _approval_decision(
     investigation: bool = False,
 ) -> tuple[ActionDecision | None, bool]:
     mode = runtime.runtime_policy.approval_policy.mode
-    human_required = investigation or runtime.runtime_policy.approval_policy.require_human
     always_effects = runtime.runtime_policy.approval_policy.always_effects
+    # 本人确认只覆盖 always 声明的 effect 范围；同一工具其余只读/普通写动作沿原审批模式，不被连带弹窗。
+    always_matches = mode == "always" and (not always_effects or effect in always_effects)
+    human_required = investigation or (runtime.runtime_policy.approval_policy.require_human and always_matches)
     sandbox_mode = runtime.runtime_policy.sandbox_policy.mode
     effect_contained = sandbox_effect_is_contained(
         runtime.runtime_policy.sandbox_policy,
@@ -720,8 +722,9 @@ def _approval_decision(
         and effect_contained
     ):
         return None, False
-    required = human_required or (
-        (mode == "always" and (not always_effects or effect in always_effects))
+    required = (
+        human_required
+        or always_matches
         or (mode == "mutating" and effect in {"mutating", "dangerous"})
         or (mode == "dangerous" and effect == "dangerous")
     )

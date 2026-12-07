@@ -1,4 +1,5 @@
 # LLM: 管理员工具只供可信管理员主代理；已授权管理操作免逐次确认，执行时仍核 local/main 与主代理身份。
+#   例外：set_user_persona 跨 owner 改写人格，归 dangerous 且每次须本人一键确认（auto/Full Access 不免除）。
 #   账号沿原 LocalUserLifecycle/Store；控制与资源仍写目标原 tool_policy.json，密码只进原账号散列字段。
 #   本地用户名和规范 owner 引用只用于定位目标，不从模型参数或自然语言取得管理员身份。
 #   改动须同步 owner_admin_controls、audit_records 工具、错误码块与 test_decision_audit_controls。
@@ -51,6 +52,8 @@ _ACTION_ALIASES = {"list_owners": "list", "set_controls": "set", "grant_resource
                    "revoke_resource": "resource_revoke"}
 _USER_ACTIONS = frozenset({"create_user", "list_users", "get_user", "set_user_password", "enable_user", "disable_user"})
 _NETWORK_ACTIONS = frozenset({"get_network_policy", "update_network_policy"})
+# 唯一须本人逐次确认的动作：跨 owner 改写人格正文/模式。
+_HUMAN_CONFIRMED_ACTION = "set_user_persona"
 # 拒绝原因码到错误码：身份/范围类是权限拒绝，策略文件坏了按持久化阻塞，其余按参数错误
 _REASON_CODES = {"not_admin": "ADMIN_CONTROL_DENIED", "admin_self_only": "ADMIN_CONTROL_DENIED",
                  "policy_unreadable": "TOOL_PERSISTENCE_FAILED"}
@@ -60,10 +63,12 @@ _CONTROL_DESCRIPTIONS = {
     "cross_owner_audit_allowed": "是否允许本机管理员主代理执行跨用户审计（仅 owner_id=local/main 可设）。",
 }
 _GOVERNANCE_FIELD_DESCRIPTIONS = {
-    "target_owner_id": "受管治理目标用户标识（如 local/alice 或 alice；与 owner_id/user_id 三选一）。",
-    "soul_md": "set_user_persona 时写入的目标用户 SOUL.md 正文。",
-    "agents_md": "set_user_persona 时写入的目标用户 AGENTS.md 正文。",
-    "user_md": "set_user_persona 时写入的目标用户 USER.md 正文。",
+    "target_owner_id": "受管治理目标标识（与 owner_id/user_id 三选一）：本地用户填 alice、local/alice 或 local/users/alice；"
+                       "get_user_persona/set_user_persona 还可填飞书个人 providers/feishu/users/ou_xxx（或其飞书登录账号名）、"
+                       "飞书群 providers/feishu/groups/oc_xxx 及其它已建档 providers/<平台>/<users|groups>/<id>；不可填 local/main。",
+    "soul_md": "set_user_persona 时整份替换目标 SOUL.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
+    "agents_md": "set_user_persona 时整份替换目标 AGENTS.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
+    "user_md": "set_user_persona 时整份替换目标 USER.md 的完整新正文（先 get_user_persona 读取原文再改）；省略则不改。",
     "category": "记忆查询或写入时的记忆类别过滤或目标类别。",
     "status_filter": "列表查询时的状态筛选值（如 pending、approved、active）。",
     "entry_id": "mutate_user_memory 编辑或删除已有正式记忆时的条目 ID。",
@@ -90,8 +95,9 @@ _GOVERNANCE_FIELD_DESCRIPTIONS = {
     "patch_override": "decide_governance_review 批准时可选的策略补丁覆盖对象。",
     "payload_override": "provision_user_assets 或批复审核时可选的资产请求参数覆盖对象。",
     "action_match": "治理规则或资源匹配条件对象（至少包含一个匹配键）。",
-    "expected_revision": "并发更新受管用户状态、人格或审核单时的非负整数 CAS 修订号。",
-    "persona_mode": "set_user_persona 时的人格管控模式枚举。",
+    "expected_revision": "并发更新受管用户状态、人格或审核单时的非负整数 CAS 修订号；set_user_persona 填 get_user_persona 返回的 revision。",
+    "persona_mode": "set_user_persona 时的人格管控模式：user_autonomous 本人自治，admin_locked 锁定 SOUL/AGENTS 禁止目标自改，"
+                    "admin_base_plus_user 把本次 SOUL/AGENTS 作为管理员底线前置于目标自有正文。",
     "operation": "mutate_user_memory 的具体记忆治理子操作枚举。",
     "asset_kind": "provision_user_assets 或 toggle_user_asset 的资产类型枚举。",
     "decision": "decide_governance_review 的批复结论（approve 或 reject_with_feedback）。",
@@ -150,9 +156,15 @@ class AdminControlsTool(BaseTool):
             "绑定动作还须提供新的 login_username。"
             "get/set/list_owners、网络策略和飞书账号名管理的 owner_id 可填写规范 Owner ID、open_id、"
             "登录账号名（如 zhangsan，忽略大小写）或唯一显示名（如 张三）；显示名重名时按候选改用规范 Owner ID。"
-            "user_overview/set_governance_policy/get_user_persona/set_user_persona/list_user_memories/mutate_user_memory、"
+            "user_overview/set_governance_policy/list_user_memories/mutate_user_memory、"
             "provision_user_assets/toggle_user_asset/dispatch_user_task/list_user_tasks/list_governance_reviews/decide_governance_review"
-            "只管理已登记的普通本地用户，支持人格锁、记忆审核、资产配发、任务派单和带CAS批复。"
+            "只管理已登记的普通本地用户，支持记忆审核、资产配发、任务派单和带CAS批复。"
+            "get_user_persona/set_user_persona 管理非管理员目标的 AGENTS.md、SOUL.md、USER.md 与 persona_mode，"
+            "目标可以是本地用户、飞书个人用户或飞书群（规范 Owner ID 或飞书登录账号名）。"
+            "管理员要求修改他人或群的 AGENTS/SOUL/USER 时，先 get_user_persona 读取全文与 revision，"
+            "再直接调用 set_user_persona（带 expected_revision 和完整新正文）；它每次都会弹出本人一键确认，"
+            "确认框显示目标、动作、修订号与正文预览，批准后才写入，不要让管理员手动输入 /agents 等命令。"
+            "只在管理员明确要求时调用 set_user_persona；群人格影响全体群成员，须按管理员原话谨慎修改。"
             "本地账号专用动作的 user_id 是准确用户名；输出不含密码或散列。"
             "resources 查看指定 owner 的云资源许可；resource_grant/resource_revoke 按 resource 精确登记/撤销。"
             "resource 含 provider、resource_type、resource_token、operations；飞书 sheet 操作为 sheet_meta/sheet_read/sheet_append/sheet_update/sheet_add/sheet_rename，"
@@ -236,6 +248,7 @@ class AdminControlsTool(BaseTool):
                 "管理员要求关闭或开启某个用户的审计工具",
                 "管理员明确允许或收回 my-agent 跨用户审计",
                 "管理员私聊要求查看或配置普通用户网络出站策略",
+                "管理员要求查看或修改本地用户、飞书用户或飞书群的 AGENTS.md、SOUL.md、USER.md（先读后写，写入由本人一键确认）",
             ),
             avoid_when=("普通用户问自己的设置时（用 user_config 或 audit_records）",),
             examples=(
@@ -244,15 +257,20 @@ class AdminControlsTool(BaseTool):
                 '{"action":"set_controls","owner_id":"local/alice","controls":{"decision_model_allowed":true,"audit_allowed":false}}',
                 '{"action":"grant_resource","owner_id":"local/alice","resource":{"provider":"feishu","resource_type":"docx","resource_token":"doccnExampleToken","operations":["document_read"]}}',
                 '{"action":"get_network_policy","owner_id":"local/alice"}',
+                '{"action":"get_user_persona","target_owner_id":"providers/feishu/users/ou_example_001"}',
+                '{"action":"set_user_persona","target_owner_id":"providers/feishu/groups/oc_example_001",'
+                '"agents_md":"# 群协作规则\\n- 回答前先确认需求","expected_revision":3}',
             ),
             default_deferred=True,
             deferred_summary="管理员专用：创建和管理本地用户、决策/审计控制及精确资源授权",
         ),
     )
+    # LLM: 仅 set_user_persona 归 dangerous 并要求本人一键确认（auto/Full Access 也不免除）；其余动作沿原 read_only/mutating 不弹窗。
     runtime_policy = ToolRuntimePolicy(
-        effect_resolver=EffectResolverPolicy("mutating", by_parameter=(("action", tuple((action, "read_only") for action in
-            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", FEISHU_LOGIN_USERNAME_READ_ACTION, *GOVERNANCE_READ_ACTIONS))),)),
-        approval_policy=ApprovalPolicy("never"),
+        effect_resolver=EffectResolverPolicy("mutating", by_parameter=(("action", (*((action, "read_only") for action in
+            ("list", "resources", "get", "list_owners", "list_users", "get_user", "get_network_policy", FEISHU_LOGIN_USERNAME_READ_ACTION, *GOVERNANCE_READ_ACTIONS)),
+            (_HUMAN_CONFIRMED_ACTION, "dangerous"))),)),
+        approval_policy=ApprovalPolicy("always", always_effects=("dangerous",), require_human=True),
         sandbox_policy=SandboxPolicy("none"),
         concurrency_policy=ConcurrencyPolicy("serial"),
         idempotency_policy=IdempotencyPolicy("operation"),
@@ -278,10 +296,39 @@ class AdminControlsTool(BaseTool):
             return ToolAvailability.unavailable("admin controls are managed only by the main administrator agent")
         return ToolAvailability.ready()
 
+    # LLM: 人格写入只认执行器注入的当次人工批准证明（绑定同一规范调用、owner 与有效期）；缺证明、过期或不匹配都在
+    #   写入前拒绝，后台/定时/自主回合不能以模式或参数代替本人点击。其余动作原样委托 execute。
+    # 函数用途: 在统一调用入口核验 set_user_persona 的本人确认，再进入原治理领域服务。
+    def execute_scoped(self, params: dict, context) -> ToolHandlerOutcome:
+        if params.get("action") != _HUMAN_CONFIRMED_ACTION:
+            return self.execute(params)
+        refusal = self._caller_refusal()
+        if refusal is not None:
+            return refusal
+        proof = getattr(context, "human_approval_check", None)
+        try:
+            if not callable(proof):
+                raise PermissionError("HUMAN_RESPONSE_REQUIRED")
+            proof()
+        except PermissionError:
+            return _human_confirmation_required()
+        return _managed_control(self._agent.home_paths, params, config_provider=lambda: self._agent.config)
+
+    # LLM: 每次执行都重核真实 local/main 与主代理身份；不读模型参数或显示名。
+    # 函数用途: 返回非管理员或子代理调用的统一拒绝，可执行时返回 None。
+    def _caller_refusal(self) -> ToolHandlerOutcome | None:
+        from ..user_space.approval_mode import is_permission_admin
+
+        if not is_permission_admin(getattr(self._agent, "home_paths", None)):
+            return _refuse("not_admin", "只有本机管理员能使用此工具。")
+        if (current_subagent_run_id(self._agent)
+                or getattr(getattr(self._agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
+            return _refuse("not_admin", "用户授权只能由管理员主会话管理。")
+        return None
+
     # LLM: list/resources 只读；写入复用原受保护策略与锁，执行复核 local/main 和 runner/registry，不能借管理员对象冒充主代理。
     # 函数用途: 在主代理权限门后执行原控制与本地账号管理，返回不含凭据的回执。
     def execute(self, params: dict) -> ToolHandlerOutcome:
-        from ..user_space.approval_mode import is_permission_admin
         from ..user_space.managed_owner_identity import (
             ManagedOwnerIdentityError,
             ManagedOwnerIdentitySnapshot,
@@ -290,11 +337,12 @@ class AdminControlsTool(BaseTool):
 
         home = getattr(self._agent, "home_paths", None)
         action = params.get("action")
-        if not is_permission_admin(home):
-            return _refuse("not_admin", "只有本机管理员能使用此工具。")
-        if (current_subagent_run_id(self._agent)
-                or getattr(getattr(self._agent, "tools", None), "owner_type", "main_agent") != "main_agent"):
-            return _refuse("not_admin", "用户授权只能由管理员主会话管理。")
+        refusal = self._caller_refusal()
+        if refusal is not None:
+            return refusal
+        if action == _HUMAN_CONFIRMED_ACTION:
+            # 直接调用不持执行器的人工批准证明，人格写入只能经原审批入口。
+            return _human_confirmation_required()
         if action in FEISHU_LOGIN_USERNAME_OPERATIONS.values():
             return _feishu_login_username_control(home, params)
         if {"open_id", "login_username"} & params.keys():
@@ -504,6 +552,15 @@ def _refuse(reason: str, message: str) -> ToolHandlerOutcome:
     code = _REASON_CODES.get(reason, "TOOL_INVALID_ARGUMENTS")
     return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"reason": reason, "message": message}, ensure_ascii=False),
                               error_code=code, effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": reason}})
+
+
+# LLM: 写入前拒绝，不留副作用；提示模型等待原审批入口的本人确认，不让管理员改走手工命令。
+# 函数用途: 生成人格写入缺少有效本人确认时的统一拒绝回执。
+def _human_confirmation_required() -> ToolHandlerOutcome:
+    report = {"reason": "human_confirmation_required",
+              "message": "set_user_persona 需要管理员在确认框中本人一键批准这一次调用；本次未写入。"}
+    return ToolHandlerOutcome(TOOL_NAME, False, json.dumps(report, ensure_ascii=False), error_code="HUMAN_RESPONSE_REQUIRED",
+                              effect_outcome="not_started", result_envelope={TOOL_NAME: {"reason": report["reason"]}})
 
 
 def _network_control(agent, home, params) -> ToolHandlerOutcome:

@@ -409,9 +409,15 @@ def test_admin_tool_preserves_persona_cas_and_denies_ordinary_actor(managed):
     root, service, home = managed
     admin_home = home_paths_with_owner(home_paths(root), resolve_owner_home(root, OwnerIdentity.local_main()))
     admin = AdminControlsTool(SimpleNamespace(home_paths=admin_home))
-    saved = admin.execute({"action": "set_user_persona", "target_owner_id": "alice", "soul_md": "tool persona", "expected_revision": 0})
+    # 人格写入只认执行器注入的本人批准证明；直接 execute 不持证明，写入前拒绝。
+    unconfirmed = admin.execute({"action": "set_user_persona", "target_owner_id": "alice", "soul_md": "x", "expected_revision": 0})
+    assert not unconfirmed.ok and unconfirmed.error_code == "HUMAN_RESPONSE_REQUIRED"
+    approved = SimpleNamespace(human_approval_check=lambda: None)
+    saved = admin.execute_scoped({"action": "set_user_persona", "target_owner_id": "alice", "soul_md": "tool persona",
+                                  "expected_revision": 0}, approved)
     assert saved.ok and json.loads(saved.output)["revision"] == 1
-    stale = admin.execute({"action": "set_user_persona", "target_owner_id": "alice", "soul_md": "stale", "expected_revision": 0})
+    stale = admin.execute_scoped({"action": "set_user_persona", "target_owner_id": "alice", "soul_md": "stale",
+                                  "expected_revision": 0}, approved)
     assert not stale.ok and stale.reported_error_code == "REVISION_CONFLICT"
     assert json.loads(stale.output)["error_code"] == "REVISION_CONFLICT"
     ordinary = AdminControlsTool(SimpleNamespace(home_paths=home_paths_with_owner(home_paths(root), home)))

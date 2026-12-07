@@ -130,7 +130,15 @@ def test_registration_audit_for_main_and_user_admin_controls_only_for_local_main
     assert {"audit_records", "admin_controls"} <= visible["main"]
     assert "audit_records" in visible["alice"] and "admin_controls" not in visible["alice"]
     assert not {"audit_records", "admin_controls"} & visible["group"]
-    assert AdminControlsTool.runtime_policy.approval_policy.mode == "never"
+    from agent_py_agent.agent.tooling.models import tool_effect_for_runtime_policy
+
+    approval = AdminControlsTool.runtime_policy.approval_policy
+    # 只有跨 owner 人格写入要求本人确认；其它动作的 effect 不在 always_effects 内，保持原免确认。
+    assert (approval.mode, approval.always_effects, approval.require_human) == ("always", ("dangerous",), True)
+    effects = {action: tool_effect_for_runtime_policy(AdminControlsTool.runtime_policy, {"action": action})
+               for action in ("list_owners", "get_user_persona", "set_controls", "create_user", "set_user_persona")}
+    assert effects == {"list_owners": "read_only", "get_user_persona": "read_only", "set_controls": "mutating",
+                       "create_user": "mutating", "set_user_persona": "dangerous"}
 
 
 def test_owner_controls_default_fail_closed_and_keep_other_policy_fields(tmp_path, monkeypatch):

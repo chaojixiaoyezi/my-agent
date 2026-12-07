@@ -140,7 +140,8 @@ def test_original_denial_and_plain_http_never_adopt(agent, tmp_path):
                                 actor=actor)['accepted_version'] is None
 
 
-@pytest.mark.parametrize('effects', [(), ('read_only',)])
+# MCP 代理调用 effect 为 dangerous：空集合或包含该 effect 的本人确认都覆盖管理员 auto/Full Access。
+@pytest.mark.parametrize('effects', [(), ('dangerous',)])
 def test_human_mcp_policy_overrides_admin_auto_and_effect_filter(tmp_path, effects):
 
     from agent_py_agent.agent.tooling.models import ApprovalPolicy
@@ -153,6 +154,20 @@ def test_human_mcp_policy_overrides_admin_auto_and_effect_filter(tmp_path, effec
     assert outcome.decision.status == 'ask'
     assert outcome.decision.evidence['human_confirmation_required'] is True
     assert client.calls == []
+
+
+def test_human_policy_only_covers_declared_always_effects(tmp_path):
+    from agent_py_agent.agent.tooling.models import ApprovalPolicy
+    from agent_py_agent.tests.test_admin_full_access_mcp import invoke, mcp_case
+
+    # 本人确认只作用于 always_effects 声明的 effect；未声明的 dangerous 调用沿 always 范围外的原合同，不连带弹窗。
+    _, registry, client, tool = mcp_case(tmp_path)
+    tool.runtime_policy = replace(tool.runtime_policy,
+        approval_policy=ApprovalPolicy('always', always_effects=('read_only',), require_human=True))
+    outcome = invoke(registry, tool)
+    assert outcome.decision.status == 'allow'
+    assert 'human_confirmation_required' not in outcome.decision.evidence
+    assert len(client.calls) == 1
 
 
 def test_human_prompt_shows_exact_targets_and_only_one_time_choice(agent, tmp_path):

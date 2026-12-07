@@ -245,6 +245,27 @@ def _source_enumeration_stamps(root):
     return stamps
 
 
+# LLM: 存在即按普通文件印记；缺失时印记最深既有祖先目录，首次创建任一中间段或文件都会改变该目录身份。
+# 函数用途: 让可缺失的治理依赖参与来源备忘复核，而不因缺文件关闭整根备忘。
+def _record_optional_source_input(path, stamps):
+    ancestor = path
+    while True:
+        try:
+            info = os.stat(ancestor, follow_symlinks=False)
+            break
+        except FileNotFoundError:
+            if ancestor.parent == ancestor:
+                raise
+            ancestor = ancestor.parent
+    if ancestor != path:
+        _record_source_directory(ancestor, stamps)
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("optional source input is not a regular file")
+    _record_source_directory(path.parent, stamps)
+    stamps[path] = _source_stamp(info)
+
+
 def _source_configuration_stamps(homes, directories):
     if directories is None:
         return ()
@@ -258,6 +279,8 @@ def _source_configuration_stamps(homes, directories):
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return ()
                 directories[path] = _source_stamp(info)
+            for path in AgentsSourceRepository.configuration_optional_input_paths(home):
+                _record_optional_source_input(path, directories)
     except (OSError, ValueError, RuntimeError):
         return ()
     # 先重验配置叶，再重验祖先及枚举目录，防止父路径置换把相同叶节点伪装成命中。

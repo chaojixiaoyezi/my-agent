@@ -350,7 +350,7 @@ def test_full_access_rechecks_the_managed_owner_governance_authority(owner_sourc
     alice = root / "owners/local/alice"
     _source_config(alice, revision=4)
     governance = _GovernanceControl(root, "alice")
-    policy = dict(_default_policy("alice"), revision=1)
+    policy = dict(_default_policy("local/alice"), revision=1)
     governance.write(("governance_policy.json",), policy)
     full = sources.process_source_configurations(main, full_access=True)
     assert full == uncached() and dict(full)[str(alice)][-1] == 4

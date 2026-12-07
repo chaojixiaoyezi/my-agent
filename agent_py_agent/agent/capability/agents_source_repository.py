@@ -89,6 +89,15 @@ class AgentsSourceRepository:
         return (config, root / "local_users" / f"{owner_home.name}.json",
                 _GovernanceControl(root, owner_home.name).policy_path)
 
+    # LLM: provider用户/群的治理策略多数不存在，不能因缺文件让整根来源印记失效；由消费者按缺失印记最深既有祖先处理。
+    # 函数用途: 列出可缺失但会改变来源有效配置（admin_locked）的宿主治理文件。
+    @staticmethod
+    def configuration_optional_input_paths(owner_home: Path) -> tuple[Path, ...]:
+        from ..user_space.managed_user_governance import provider_owner_governance
+
+        provider = provider_owner_governance(owner_home)
+        return (provider[2],) if provider is not None else ()
+
     # LLM: 只返回不可变v1结果；默认原文不改换行/BOM，本地失败不fallback到其它来源。
     # 函数用途: 加载当前已配置的来源并交回正文、摘要或固定失败码。
     def load(self) -> AgentsSourceLoadResult:

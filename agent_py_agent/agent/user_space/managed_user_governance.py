@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 from collections import OrderedDict
@@ -14,10 +15,12 @@ from threading import RLock
 from typing import Any
 
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..common.path_segments import safe_path_segment
 from ..plugin_host.errors import HostAPIError
 from .local_user_lifecycle import now_utc
 from .local_user_store import LocalUserStore
@@ -88,23 +91,92 @@ def resolve_managed_local_user(root_dir: Path, target_user_or_owner_id: str) -> 
     return uid, identity, home
 
 
+# LLM: 本地三种写法先走原resolver及目录身份核验（零迁移）；裸名未命中本地才交原飞书登录名/显示名解析。
+#   provider用户/群只认规范providers/<p>/<users|groups>/<id>且owner目录已由宿主建档：逐段nofollow打开，
+#   链接、缺目录或local/main一律范围拒绝；解析不创建目录、不授管理员身份。
+# 函数用途: 把人格治理目标解析为宿主控制、规范身份和owner路径。
+def resolve_managed_persona_owner(root_dir: Path, target: str) -> tuple[_GovernanceControl, OwnerIdentity, OwnerHomeResult]:
+    from .managed_owner_identity import ManagedOwnerIdentityError, resolve_managed_owner_target
+    from .owner_resolver import owner_identity_from_owner_id, resolve_owner_home
+
+    if type(target) is not str:
+        raise ManagedUserScopeDeniedError()
+    parts = target.split("/")
+    if len(parts) == 1 or parts[0] == "local":
+        try:
+            return _local_persona_owner(root_dir, target)
+        except ManagedUserScopeDeniedError:
+            if len(parts) != 1 or target.strip() in {"main", ""}:
+                raise
+    elif parts[0] != "providers":
+        raise ManagedUserScopeDeniedError()
+    try:
+        owner_id = resolve_managed_owner_target(root_dir, target)
+    except ManagedOwnerIdentityError as error:
+        # 未登记与本地/provider缺目录同为范围拒绝；格式、重名及身份源故障保留原结构化码。
+        if error.code == "OWNER_IDENTITY_NOT_FOUND":
+            raise ManagedUserScopeDeniedError() from None
+        raise
+    if owner_id.startswith("local/"):
+        return _local_persona_owner(root_dir, owner_id)
+    try:
+        identity = owner_identity_from_owner_id(owner_id)
+    except ValueError:
+        raise ManagedUserScopeDeniedError() from None
+    control = _GovernanceControl(root_dir, provider_owner=identity)
+    home = resolve_owner_home(root_dir, identity)
+    if home.owner_id != control.owner_id or home.home_dir != home.root.joinpath(*control.owner_prefix):
+        raise ManagedUserScopeDeniedError()
+    try:
+        os.close(open_directory_beneath(home.root, control.owner_prefix, require_dir_fd=True))
+    except OSError:
+        raise ManagedUserScopeDeniedError() from None
+    return control, identity, home
+
+
+# LLM: 原本地resolver与目录身份核验不变；已登记但owner目录缺失或被换成链接时与provider同为范围拒绝，其余IO故障原样上抛。
+# 函数用途: 解析本地受管用户的人格治理目标并返回原布局控制。
+def _local_persona_owner(root_dir: Path, target: str) -> tuple[_GovernanceControl, OwnerIdentity, OwnerHomeResult]:
+    try:
+        uid, identity, home = resolve_managed_local_user(root_dir, target)
+    except OSError as error:
+        if isinstance(error, (FileNotFoundError, NotADirectoryError, NoFollowPathError)) or error.errno == errno.ELOOP:
+            raise ManagedUserScopeDeniedError() from None
+        raise
+    return _GovernanceControl(root_dir, uid), identity, home
+
+
 # LLM: 默认只保留旧用户自治；治理必须由显式策略启用，不凭可编辑镜像推断管理员批准。
 # 函数用途: 返回尚未设定治理策略时的零修订视图。
-def _default_policy(uid: str) -> dict[str, Any]:
-    return {"schema_version": _POLICY_SCHEMA, "owner_id": f"local/{uid}", "revision": 0,
+def _default_policy(owner_id: str) -> dict[str, Any]:
+    return {"schema_version": _POLICY_SCHEMA, "owner_id": owner_id, "revision": 0,
             "updated_at": "", "updated_by": "", "persona_mode": "user_autonomous", "memory_curate_mode": "user_autonomous",
             "role_title": "", "role_tags": [], **copy.deepcopy(_POLICY_FIELDS)}
 
 
-# LLM: 根和UID只来自可信构造及resolver；原LocalUserStore提供nofollow、有界JSON及跨进程锁。
+# LLM: 根和UID/provider身份只来自可信构造及resolver；原LocalUserStore提供nofollow、有界JSON及跨进程锁。
+#   本地用户沿原data/managed_user_governance/<uid>与owners/local/<uid>（零迁移）；provider用户/群另占
+#   providers/<provider>/<users|groups>/<subject>子树，owner_id与owner目录均由规范身份推出，不接受路径。
 # 类用途: 在宿主唯一权威位置存取治理控制数据，并更新可见镜像。
 class _GovernanceControl:
-    # LLM: 冷绑定原存储，不创建目录或读取用户镜像。
-    # 函数用途: 准备宿主控制数据的路径前缀。
-    def __init__(self, root: Path, uid: str):
+    # LLM: 冷绑定原存储，不创建目录或读取用户镜像；provider_owner只收已规范化的非local身份。
+    # 函数用途: 准备宿主控制数据与目标owner文件的路径前缀。
+    def __init__(self, root: Path, uid: str = "", *, provider_owner: OwnerIdentity | None = None):
         self.store = LocalUserStore(root)
-        self.uid = uid
-        self.prefix = ("data", "managed_user_governance", uid)
+        if provider_owner is None:
+            self.uid = uid
+            self.owner_id = f"local/{uid}"
+            self.prefix = ("data", "managed_user_governance", uid)
+            self.owner_prefix = ("owners", "local", uid)
+            return
+        if uid or provider_owner.provider == "local" or provider_owner.owner_kind not in {"user", "group"}:
+            raise ManagedUserScopeDeniedError()
+        bucket = "groups" if provider_owner.owner_kind == "group" else "users"
+        subject = (provider_owner.provider, bucket, provider_owner.owner_id)
+        self.uid = None
+        self.owner_id = "providers/" + "/".join(subject)
+        self.prefix = ("data", "managed_user_governance", "providers", *subject)
+        self.owner_prefix = ("owners", "providers", *subject)
 
     # LLM: 与policy读写共用原store根和prefix，仅投影权威地址，不读取内容、创建目录或授予身份。
     # 函数用途: 供宿主消费者检查治理文件是否存在，避免各调用方重造路径。
@@ -117,11 +189,11 @@ class _GovernanceControl:
     def policy(self) -> dict[str, Any]:
         value = self.store.read_json((*self.prefix, "governance_policy.json"))
         if value is None:
-            return _default_policy(self.uid)
-        if (value.get("schema_version") != _POLICY_SCHEMA or value.get("owner_id") != f"local/{self.uid}"
+            return _default_policy(self.owner_id)
+        if (value.get("schema_version") != _POLICY_SCHEMA or value.get("owner_id") != self.owner_id
                 or type(value.get("revision")) is not int or value["revision"] < 1):
             raise HostAPIError("GOVERNANCE_STORE_INVALID", 503)
-        _policy_patch(_default_policy(self.uid), {key: value[key] for key in _editable_policy_keys() if key in value})
+        _policy_patch(_default_policy(self.owner_id), {key: value[key] for key in _editable_policy_keys() if key in value})
         return value
 
     # LLM: authority先发布，镜像失败须显式报partial；从不以用户镜像恢复或覆盖authority。
@@ -131,7 +203,7 @@ class _GovernanceControl:
         _invalidate_compact_policy_cache(self.store.root)
         if mirror is not None:
             try:
-                self.store.write_json(("owners", "local", self.uid, *mirror), value)
+                self.store.write_json((*self.owner_prefix, *mirror), value)
             except HostAPIError as error:
                 raise HostAPIError("GOVERNANCE_MIRROR_FAILED", 503, message="Authority committed; visibility mirror failed.") from error
 
@@ -139,6 +211,17 @@ class _GovernanceControl:
     # 函数用途: 串行化同一用户的一次控制事务。
     def locked(self, name: str = "policy"):
         return self.store.locked((*self.prefix, f".{name}.lock"))
+
+    # LLM: 本地与provider共用一处策略锁/CAS/镜像写口；updated_by只记录宿主固定管理员，不授权限。
+    # 函数用途: 在策略锁内按CAS合并补丁并发表新修订。
+    def commit_policy(self, policy_patch: dict[str, Any], expected_revision: int | None, updated_by: str) -> dict[str, Any]:
+        with self.locked():
+            current = self.policy()
+            _require_revision(expected_revision, current["revision"])
+            value = _policy_patch(current, policy_patch)
+            value.update(revision=current["revision"] + 1, updated_at=now_utc(), updated_by=updated_by)
+            self.write(("governance_policy.json",), value, ("config", "governance_policy.json"))
+            return value
 
 
 # LLM: 可编辑字段由现行政策合同声明，修订和归属从不由patch决定。
@@ -374,6 +457,14 @@ class ManagedUserGovernanceService:
             raise ManagedUserScopeDeniedError()
         return result
 
+    # LLM: 人格治理另覆盖已建档provider用户/群；管理员身份仍只认宿主注入的local/main，其余治理域不扩大。
+    # 函数用途: 校验人格治理的管理员与目标边界，返回目标宿主控制。
+    def _persona_target(self, target_owner_id: str):
+        result = resolve_managed_persona_owner(self.root_dir, target_owner_id)
+        if self.actor_owner != OwnerIdentity.local_main():
+            raise ManagedUserScopeDeniedError()
+        return result
+
     # LLM: 权威策略锁内CAS后原子发表，镜像只供展示；拒绝从请求伪造审计actor。
     # 函数用途: 更新受管用户治理模式、审核和执行策略。
     def set_policy(self, target_owner_id: str, policy_patch: dict[str, Any], expected_revision: int | None = None,
@@ -381,14 +472,7 @@ class ManagedUserGovernanceService:
         uid, _identity, _home = self._target(target_owner_id)
         if updated_by != "local/main":
             raise ManagedUserScopeDeniedError()
-        control = _GovernanceControl(self.root_dir, uid)
-        with control.locked():
-            current = control.policy()
-            _require_revision(expected_revision, current["revision"])
-            value = _policy_patch(current, policy_patch)
-            value.update(revision=current["revision"] + 1, updated_at=now_utc(), updated_by=updated_by)
-            control.write(("governance_policy.json",), value, ("config", "governance_policy.json"))
-            return value
+        return _GovernanceControl(self.root_dir, uid).commit_policy(policy_patch, expected_revision, updated_by)
 
     # LLM: 读取宿主权威政策及原仓库计数，不回显密码或散列；任务只报告有界近期覆盖，不外推全量。
     # 函数用途: 返回单个受管用户的治理概览。
@@ -511,11 +595,10 @@ class ManagedUserGovernanceService:
             _invalidate_compact_policy_cache(self.root_dir)
             return result
 
-    # LLM: 正文仅限登记受管用户；模式和修订读取宿主authority，不信任镜像版本。
+    # LLM: 正文限登记受管本地用户及已建档provider用户/群；模式和修订读取宿主authority，不信任镜像版本。
     # 函数用途: 读取受管人格全文、管理员底线和修订。
     def get_persona(self, target_owner_id: str) -> dict[str, Any]:
-        uid, _identity, home = self._target(target_owner_id)
-        control = _GovernanceControl(self.root_dir, uid)
+        control, _identity, home = self._persona_target(target_owner_id)
         with control.locked("persona"):
             return _persona_view(control, home)
 
@@ -524,12 +607,11 @@ class ManagedUserGovernanceService:
     def set_persona(self, target_owner_id: str, soul_md: str | None = None, agents_md: str | None = None,
                     user_md: str | None = None, persona_mode: str | None = None, updated_by: str = "local/main",
                     expected_revision: int | None = None, idempotency_key: str = "") -> dict[str, Any]:
-        uid, _identity, home = self._target(target_owner_id)
+        control, _identity, home = self._persona_target(target_owner_id)
         if updated_by != "local/main":
             raise ManagedUserScopeDeniedError()
         payload = {"soul_md": soul_md, "agents_md": agents_md, "user_md": user_md, "persona_mode": persona_mode}
-        return _write_managed_persona(self, _GovernanceControl(self.root_dir, uid), home, payload,
-                                      expected_revision, idempotency_key)
+        return _write_managed_persona(control, home, payload, expected_revision, idempotency_key)
 
     # LLM: 只调用目标原记忆和候选仓库；分类/状态过滤不改变权威来源。
     # 函数用途: 列出受管用户正式记忆与候选。
@@ -633,9 +715,13 @@ def _managed_overview_counts(home: OwnerHomeResult) -> dict[str, Any]:
     }
 
 
-# LLM: 只有规范owners/local/uid且已登记者适用治理；IM/main/独立测试目录维持原合同。
+# LLM: 规范owners/local/uid且已登记者，及已有管理员治理策略的owners/providers/<p>/<users|groups>/<id>适用治理；
+#   main、未治理provider与独立测试目录维持原合同。
 # 函数用途: 从人格仓库的可信owner目录找到对应宿主治理控制。
 def _persona_governance(owner_home: Path):
+    provider = provider_owner_governance(owner_home)
+    if provider is not None:
+        return _provider_persona_governance(*provider)
     home = Path(owner_home).absolute()
     if home.name == "main" or tuple(home.parts[-3:-1]) != ("owners", "local"):
         return None
@@ -646,7 +732,43 @@ def _persona_governance(owner_home: Path):
     return _GovernanceControl(root, uid), identity, resolved
 
 
+# LLM: 只做路径运算，从规范owners/providers/<p>/<users|groups>/<id>推出根、身份及宿主策略文件；非规范段名不当作受管目标，
+#   不解析根、不读写文件（每轮人格加载与来源备忘都会走这里，未治理owner是常态）。
+# 函数用途: 给人格执行门和来源依赖印记取得provider用户/群的根、身份与治理策略路径。
+def provider_owner_governance(owner_home: Path) -> tuple[Path, OwnerIdentity, Path] | None:
+    home = Path(owner_home).absolute()
+    if tuple(home.parts[-5:-3]) != ("owners", "providers") or home.parts[-2] not in {"users", "groups"}:
+        return None
+    provider, bucket, subject = home.parts[-3:]
+    if provider == "local" or any(not part or part != safe_path_segment(part) for part in (provider, subject)):
+        return None
+    identity = (OwnerIdentity.provider_user if bucket == "users" else OwnerIdentity.provider_group)(provider, subject)
+    root = home.parents[4]
+    return root, identity, root.joinpath("data", "managed_user_governance", "providers", provider, bucket, subject,
+                                         "governance_policy.json")
+
+
+# LLM: provider用户/群没有本地账号登记；仅当宿主authority已有管理员治理策略时才进入同一套执行门，
+#   未治理owner维持原自治合同，不为普通人格/记忆读写新建治理目录或锁。快速否定只用一次lstat：确认不存在才判未治理，
+#   其它错误或存在时走原nofollow有界读取，链接/损坏照常失败关闭。
+# 函数用途: 为已被管理员治理的provider用户/群返回宿主控制、身份和规范路径。
+def _provider_persona_governance(root: Path, identity: OwnerIdentity, policy_path: Path):
+    from .owner_resolver import resolve_owner_home
+
+    try:
+        os.lstat(policy_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        pass
+    control = _GovernanceControl(root, provider_owner=identity)
+    if control.store.read_json((*control.prefix, "governance_policy.json")) is None:
+        return None
+    return control, identity, resolve_owner_home(control.store.root, identity)
+
+
 # LLM: 普通写、批量和原生切源共守宿主authority，不能以confirmed/source或可伪造镜像绕过。
+#   审核单仓库只登记本地受管用户；provider用户/群锁定时直接PERSONA_LOCKED_BY_ADMIN失败关闭，不建无法批复的悬空审核单。
 # 函数用途: 锁定的人格变更转待审或拒绝，非受管用户保持原样。
 def require_managed_persona_write(owner_home: Path, target: str, requested_action: dict,
                                  *, admin_override: bool = False) -> None:
@@ -661,7 +783,7 @@ def require_managed_persona_write(owner_home: Path, target: str, requested_actio
     policy = control.policy()
     if policy["persona_mode"] != "admin_locked":
         return
-    if not policy["review_required_for"]["persona_changes"]:
+    if not policy["review_required_for"]["persona_changes"] or control.uid is None:
         raise HostAPIError("PERSONA_LOCKED_BY_ADMIN", 403)
     from hashlib import sha256
 
@@ -670,7 +792,7 @@ def require_managed_persona_write(owner_home: Path, target: str, requested_actio
     action = copy.deepcopy(requested_action)
     action["target"] = target
     if action.get("operation", "mutate") == "mutate":
-        raw = read_bytes_beneath(control.store.root, ("owners", "local", control.uid, f"{target.upper()}.md"),
+        raw = read_bytes_beneath(control.store.root, (*control.owner_prefix, f"{target.upper()}.md"),
                                  max_bytes=2097152) or b""
         action.setdefault("expected_sha256", sha256(raw).hexdigest())
         if not action["expected_sha256"]:
@@ -702,8 +824,8 @@ def prepend_managed_persona_base(repository, target: str, snapshot):
 
 # LLM: 文本通过同一宿主根nofollow有界读取；缺文件为空，链接/损坏必须报错。
 # 函数用途: 读取目标用户一份可见文本而不物化目录。
-def _owner_text(home: OwnerHomeResult, parts: tuple[str, ...]) -> str:
-    raw = read_bytes_beneath(home.root, ("owners", "local", home.identity.owner_id, *parts), max_bytes=2097152)
+def _owner_text(control: _GovernanceControl, home: OwnerHomeResult, parts: tuple[str, ...]) -> str:
+    raw = read_bytes_beneath(home.root, (*control.owner_prefix, *parts), max_bytes=2097152)
     return raw.decode("utf-8") if raw is not None else ""
 
 
@@ -717,7 +839,7 @@ def _persona_view(control: _GovernanceControl, home: OwnerHomeResult, *, allow_a
     result = {"target_owner_id": home.owner_id, "owner_id": home.owner_id, "revision": state["revision"],
               "persona_mode": policy["persona_mode"]}
     for name in ("SOUL.md", "AGENTS.md", "USER.md"):
-        result[name] = _owner_text(home, (name,))
+        result[name] = _owner_text(control, home, (name,))
     for name in ("SOUL_ADMIN_BASE.md", "AGENTS_ADMIN_BASE.md"):
         raw = read_bytes_beneath(home.root, (*control.prefix, "persona", name), max_bytes=2097152)
         result[name] = raw.decode("utf-8") if raw is not None else ""
@@ -726,7 +848,7 @@ def _persona_view(control: _GovernanceControl, home: OwnerHomeResult, *, allow_a
 
 # LLM: 人格CAS/幂等在同锁检查；先发表可恢复applying栅栏，失败不以旧修订暴露半个人格。
 # 函数用途: 将管理员人格设定写入authority和受管用户文件。
-def _write_managed_persona(service, control, home, payload, expected_revision, idempotency_key):
+def _write_managed_persona(control, home, payload, expected_revision, idempotency_key):
     from hashlib import sha256
 
     if type(idempotency_key) is not str or len(idempotency_key) > 256:
@@ -747,7 +869,7 @@ def _write_managed_persona(service, control, home, payload, expected_revision, i
         if state.get("status") == "applying":
             if state.get("intent") != intent:
                 raise HostAPIError("GOVERNANCE_OPERATION_INCOMPLETE", 409)
-            return _finish_persona_transaction(service, control, home, state)
+            return _finish_persona_transaction(control, home, state)
         existing = control.store.read_json((*control.prefix, *receipt)) if receipt else None
         if existing:
             if existing["intent"] != intent:
@@ -759,12 +881,12 @@ def _write_managed_persona(service, control, home, payload, expected_revision, i
                        "payload": payload, "receipt": list(receipt) if receipt else None,
                        "mode": payload["persona_mode"] or current["persona_mode"], "updated_by": "local/main", "updated_at": now_utc()}
         control.write(("persona_state.json",), transaction)
-        return _finish_persona_transaction(service, control, home, transaction)
+        return _finish_persona_transaction(control, home, transaction)
 
 
 # LLM: 调用方持persona锁；先发表applying修订，读口阻断半像，同意图失败重试只恢复原计划。
 # 函数用途: 重放未完成的人格文件同步，以单一完成点解除半提交栅栏。
-def _finish_persona_transaction(service, control, home, transaction):
+def _finish_persona_transaction(control, home, transaction):
     payload, mode = transaction["payload"], transaction["mode"]
     for target in ("soul", "agents", "user"):
         text = payload[f"{target}_md"]
@@ -774,14 +896,14 @@ def _finish_persona_transaction(service, control, home, transaction):
         if mode == "admin_base_plus_user" and target != "user":
             base_name = f"{target.upper()}_ADMIN_BASE.md"
             write_bytes_atomic_beneath(home.root, (*control.prefix, "persona", base_name), data)
-            write_bytes_atomic_beneath(home.root, ("owners", "local", control.uid, "memory", base_name), data)
-            if read_bytes_beneath(home.root, ("owners", "local", control.uid, name), max_bytes=2097152) is None:
-                write_bytes_atomic_beneath(home.root, ("owners", "local", control.uid, name), b"")
+            write_bytes_atomic_beneath(home.root, (*control.owner_prefix, "memory", base_name), data)
+            if read_bytes_beneath(home.root, (*control.owner_prefix, name), max_bytes=2097152) is None:
+                write_bytes_atomic_beneath(home.root, (*control.owner_prefix, name), b"")
         else:
             write_bytes_atomic_beneath(home.root, (*control.prefix, "persona", name), data)
-            write_bytes_atomic_beneath(home.root, ("owners", "local", control.uid, name), data)
+            write_bytes_atomic_beneath(home.root, (*control.owner_prefix, name), data)
     if payload["persona_mode"] is not None and control.policy()["persona_mode"] != mode:
-        service.set_policy(home.owner_id, {"persona_mode": mode})
+        control.commit_policy({"persona_mode": mode}, None, "local/main")
     result = _persona_view(control, home, allow_applying=True)
     if transaction["receipt"]:
         control.write(tuple(transaction["receipt"]), {"intent": transaction["intent"], "status": "applied", "result": result})
