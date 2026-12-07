@@ -964,7 +964,10 @@ def render_conversation_task_status(
                 lines.append(f"独立后台任务：排队 {settings['queued']}；运行/汇总 {settings['running']}；待输入 {settings.get('waiting_input', 0)}（等待不占执行资源）")
             if "subagent_running" in settings:
                 root_limit, owner_limit = settings["root_subagent_limit"], settings["owner_subagent_limit"]
-                lines.append(f"后台子代理：运行 {settings['subagent_running']}；等待/受阻 {settings.get('subagent_waiting', 0)}（待输入 {settings.get('subagent_waiting_input', 0)}）；每根上限 {root_limit or '不限'}；用户上限 {owner_limit or '不限'}")
+                # 维护标为无人监管、仍占名额的残留只在大于 0 时附在用户上限后；为 0 时整行与原文逐字相同。
+                residual = settings.get("subagent_unsupervised_residual", 0)
+                residual_text = f"（其中异常残留占槽 {residual}）" if type(residual) is int and residual > 0 else ""
+                lines.append(f"后台子代理：运行 {settings['subagent_running']}；等待/受阻 {settings.get('subagent_waiting', 0)}（待输入 {settings.get('subagent_waiting_input', 0)}）；每根上限 {root_limit or '不限'}；用户上限 {owner_limit or '不限'}{residual_text}")
     goals = [item for item in status.durable_work or () if item.kind == "goal"]
     if goals:
         lines.append("Goal：")

@@ -468,11 +468,15 @@ def _run_bound_subagent_worker(worker, params):
             raise
         if params.dry_run:
             raise
+        from ...scheduler.effect_scope import SchedulerEffectRejected
+
         # 首次租约发布失败也要沿原结果门释放已领取的执行权，不能留下活进程持有的空运行轮。
+        # 定时副作用准入拒绝是业务拒绝，同样按 FAILED 收口释放名额，并保留宿主给出的结构化错误码。
         result = worker.subagents.runner_result.record_runner_result(RecordRunnerResultParams(
             run_id=params.run_id, attempt_id=attempt_id, dry_run=False, ok=False,
             message=f"runner worker failed: {exc}", status="FAILED",
             verification_status="UNVERIFIED", failure_type=FailureType.RUNNER_WORKER_ERROR.value,
+            error_code=exc.error_code if isinstance(exc, SchedulerEffectRejected) else "",
         ))
     if timed_state is not None and timed_state.committed_revision is not None:
         _reconcile_timed_out_runner(

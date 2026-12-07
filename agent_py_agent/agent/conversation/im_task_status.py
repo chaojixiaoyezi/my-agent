@@ -120,4 +120,39 @@ def _im_task_status_facts(home, config, store, subagents, thread, scope, *, inpu
     result["subagent_waiting_input"] = sum(status == 'BLOCKED' and run_id in input_runs for run_id, status in children)
     result["root_subagent_limit"] = config.max_subagents
     result["owner_subagent_limit"] = owner_policy().max_subagents
+    residual = _unsupervised_capacity_residual(home)
+    if residual:
+        result["subagent_unsupervised_residual"] = residual
     return result
+
+
+# LLM: 只读 owner 容量投影里被维护标为无人监管的活跃占用（RF-W8 合同 read_unsupervised_residual），非阻塞只读事务、不建库；
+#   库未建、读失败或为 0 时不加字段，/status 原文逐字不变。它是附加诊断，读不到不能把整块后台状态变成不可用。
+# 函数用途: 返回本 owner 被标为无人监管、仍占名额的子代理运行数。
+def _unsupervised_capacity_residual(home) -> int:
+    import sqlite3
+    from pathlib import Path
+
+    from ..contracts.owner_capacity_residual import (
+        OWNER_CAPACITY_DATABASE_NAME,
+        owner_capacity_directory,
+        read_unsupervised_residual,
+    )
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    workspace = getattr(home, "owner_workspace_dir", None)
+    if not isinstance(workspace, str | Path) or not str(workspace).strip():
+        return 0
+    path = owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
+    try:
+        if not path.is_file():
+            return 0
+        with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                count = read_unsupervised_residual(connection)["active_runs"]
+            finally:
+                connection.rollback()
+    except (OSError, sqlite3.Error, ValueError):
+        return 0
+    return count if type(count) is int and count > 0 else 0

@@ -21,6 +21,7 @@ from ..common.cancellation import conversation_request_attempt_interrupt_name
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted, register_interruptible
 from ..runtime_db.operations import BackgroundFailedRootAuthorityRequired, RuntimeStopFenced
+from ..scheduler.effect_scope import SchedulerEffectRejected
 from ..settings.thread_model_selection import is_model_configuration_unavailable
 from .background_execution import (
     BackgroundCapacityDeferred,
@@ -337,8 +338,9 @@ def run_with_heartbeat(
         except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             unsettled = True
             raise
-        except (InterruptedError, BackgroundCommitRefused):
+        except (InterruptedError, BackgroundCommitRefused, SchedulerEffectRejected):
             # 回合中断只关闭本次执行权；目标续跑和任务资源停止分别由原控制入口负责。
+            # 定时副作用准入拒绝同样一个副作用都没开始：原定时运行交回调度器按暂停/撤销收口，不记成后台失败。
             status, attempt_status = "cancelled", WAKE_CLAIM_CANCELLED
             if current_slice_restart_parked():
                 admission = WAKE_ADMISSION_HOST_RESTART_PARK

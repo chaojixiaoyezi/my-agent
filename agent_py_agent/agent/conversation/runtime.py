@@ -3143,6 +3143,8 @@ class _OrphanReclaimSweep:
     now: float
     after: str | None = ""
     pending: tuple[str, ...] = ()
+    # 子代理残留段游标："" 从头读，None 表示本轮已走完；attempt 段走完后才推进。
+    subagent_after: str | None = ""
 
 
 def _settle_orphan_attempt(repo, attempt_id: str) -> None:
@@ -3159,7 +3161,11 @@ def _settle_orphan_attempt(repo, attempt_id: str) -> None:
         _HEARTBEAT_LOGGER.info("orphan attempt reclaimed: %s -> %s", attempt_id, result.get("status"))
 
 
-def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budget: float):
+# LLM: 先按执行权锁过期回收孤儿 attempt，再交子代理残留段：前段把过期执行轮封存成运行账终态，后段同一轮即可据此结清；
+#   两段共用本片预算与游标，到期即带游标返回。subagents 为空（直接调度器或非托管）时只跑原 attempt 段。
+# 函数用途: 推进一片 Gateway 孤儿回收，返回续扫快照；None 表示本轮已走完。
+def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budget: float,
+                              subagents=None, stale_after_seconds=None):
     from ..runtime_db.recovery_guard import classify_sqlite_operational_error
     from ..runtime_db.repository import RuntimeRepository
     from ..runtime_db.schema import runtime_db_path
@@ -3170,7 +3176,7 @@ def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budg
     repo = RuntimeRepository(path, existing_only=True)
     deadline = time.monotonic() + budget
     pending, after = sweep.pending, sweep.after
-    if not pending:
+    if not pending and after is not None:
         try:
             rows, after = repo.find_orphaned_attempts_page(
                 now=sweep.now, after=after, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,
@@ -3182,14 +3188,25 @@ def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budg
         pending = tuple(str(row["attempt_id"]) for row in rows)
     for index, attempt_id in enumerate(pending):
         if time.monotonic() >= deadline:
-            return _OrphanReclaimSweep(sweep.now, after, pending[index:])
+            return _OrphanReclaimSweep(sweep.now, after, pending[index:], sweep.subagent_after)
         try:
             _settle_orphan_attempt(repo, attempt_id)
         except Exception as exc:
             if classify_sqlite_operational_error(exc) == "bounded_backoff":
-                return _OrphanReclaimSweep(sweep.now, after, pending[index:])
+                return _OrphanReclaimSweep(sweep.now, after, pending[index:], sweep.subagent_after)
             _HEARTBEAT_LOGGER.warning("orphan reclaim deferred attempt=%s", attempt_id, exc_info=True)
-    return None if after is None else _OrphanReclaimSweep(sweep.now, after)
+    if after is not None:
+        return _OrphanReclaimSweep(sweep.now, after, (), sweep.subagent_after)
+    lifecycle = getattr(subagents, "lifecycle", None)
+    if lifecycle is None or sweep.subagent_after is None:
+        return None
+    if time.monotonic() >= deadline:
+        return _OrphanReclaimSweep(sweep.now, None, (), sweep.subagent_after)
+    following = lifecycle.settle_orphaned_running_page(
+        owner_home=owner_home, after=sweep.subagent_after, deadline=deadline,
+        limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, stale_after_seconds=stale_after_seconds,
+    )
+    return None if following is None else _OrphanReclaimSweep(sweep.now, None, (), following)
 
 
 # 类用途: 应用段开始时冻结的一份对账快照：未完成任务、待处理字条涉及的任务、输入期限字条涉及的任务与排好序的候选。
@@ -4478,9 +4495,14 @@ class _BackgroundSchedulerTickMixin:
         budget = deadline - time.monotonic()
         if budget <= 0 or not _ORPHAN_RECLAIM_SLOT.acquire(blocking=False):
             return
+        agent = getattr(getattr(self, "runtime", None), "agent", None)
+        subagents = getattr(agent, "subagents", None)
+        # 没有子代理工作区时保持原三参调用，只回收孤儿 attempt。
+        extra = () if subagents is None else (
+            subagents, getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None))
         try:
             future = _wake_reconcile_discovery_executor().submit(
-                _run_orphan_reclaim_slice, owner_home, sweep or _OrphanReclaimSweep(now), budget,
+                _run_orphan_reclaim_slice, owner_home, sweep or _OrphanReclaimSweep(now), budget, *extra,
             )
         except Exception:
             _ORPHAN_RECLAIM_SLOT.release()

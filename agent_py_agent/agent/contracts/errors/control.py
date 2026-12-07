@@ -801,6 +801,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
+        "SUBAGENT_RUNNER_ORPHAN_SETTLED", "orchestration",
+        RecoveryAction.CHANGE_STRATEGY,
+        (
+            "Gateway 核实该子代理已没有存活的执行者（运行账已收口或没有活动执行轮），按失败收口并释放名额；"
+            "已有产出与工件原样保留，不会自动重跑。需要时由直属父级先读取已有产出，再决定是否重新派工。"
+        ),
+    ),
+    error_entry(
         "BACKGROUND_DISPATCH_STARTUP", "orchestration",
         RecoveryAction.REPAIR_CHANNEL,
         "后台派工启动失败来自结构化启动健康检查；修复启动链路后再重新派工。",

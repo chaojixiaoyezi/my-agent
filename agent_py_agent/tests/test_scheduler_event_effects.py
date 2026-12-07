@@ -89,6 +89,12 @@ def test_E09_pause_committed_before_model_backend_entry_blocks_sampling(tmp_path
         pass
     assert len(case.backend.prompts) == 0, '取消已提交且模型尚未开始，不得再调用模型backend'
     assert case.channels.attempts == []
+    # 准入拒绝不是后台失败：原定时运行仍由暂停收口成 cancelled，不记 failed、不进失败退避。
+    case.scheduler.tick(now=1100)
+    history = [json.loads(line) for line in case.repo.history_path.read_text().splitlines() if line.strip()]
+    expected = 'job_paused' if timing == 'before_tick' else 'EVENT_SOURCE_RETIRED'
+    assert [(row['status'], row['error_code']) for row in history] == [('cancelled', expected)]
+    assert len(case.backend.prompts) == 0 and case.channels.attempts == []
 
 
 @pytest.mark.parametrize('timing', ['before_origin_validation', 'after_origin_validation'])
@@ -232,8 +238,12 @@ def test_full_prior_run_leases_only_reclaimed_with_original_death_proof(tmp_path
     assert case.repo.get_active_run(old['run_id']) is None
 
 
+# 定时续接派生根（task_promotion：-continue-<8位hex>，回访再加 -visit-<n>）与原根同一结论。
+@pytest.mark.parametrize('root_suffix', ['', '-continue-{digest}', '-continue-{digest}-visit-2'])
 @pytest.mark.parametrize('pause', [False, True])
-def test_event_subagent_explicit_send_uses_original_root_and_actual_transport_boundary(tmp_path, pause):
+def test_event_subagent_explicit_send_uses_original_root_and_actual_transport_boundary(tmp_path, pause, root_suffix):
+    import hashlib
+
     from agent_py_agent.agent.capability.channel_message_tool import _deliver_with_scheduler_scope
     from agent_py_agent.agent.conversation.channels import DeliveryContext, ReplyEnvelope
     from agent_py_agent.agent.runtime_context import (
@@ -244,7 +254,8 @@ def test_event_subagent_explicit_send_uses_original_root_and_actual_transport_bo
 
     case = _case(tmp_path)
     run = _running(case)
-    child = SubAgentTask(id='child-original', goal='合成任务', thought='', plan=[], root_id=run['run_id'], parent_id=run['run_id'])
+    root = run['run_id'] + root_suffix.format(digest=hashlib.sha256(b'om_event').hexdigest()[:8])
+    child = SubAgentTask(id='child-original', goal='合成任务', thought='', plan=[], root_id=root, parent_id=root)
     case.agent.subagents.save(child)
     if pause:
         _pause(case)

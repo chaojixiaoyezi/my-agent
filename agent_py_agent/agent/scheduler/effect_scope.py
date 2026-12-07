@@ -5,13 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from contextlib import contextmanager
 from dataclasses import asdict
 
 
 # LLM: 只有开始CAS明确未获准才抛此类型；运输已开始后的中断不能冒充not_started。
+#   是业务拒绝而非用户停止：不继承 InterruptedError，执行轮按 FAILED 收口并释放名额，不能记成取消或进入瞬断重试。
 # 类用途: 让模型和工具出口保留同一结构化拒绝码。
-class SchedulerEffectRejected(InterruptedError):
+class SchedulerEffectRejected(RuntimeError):
     # LLM: code只能由宿主选择，不含平台响应、任务正文或凭据。
     # 函数用途: 保存准确未开始错误码，不改变原运行或回执。
     def __init__(self, code):
@@ -19,10 +21,23 @@ class SchedulerEffectRejected(InterruptedError):
         super().__init__(code)
 
 
+# LLM: 与 conversation/task_promotion._terminal_successor_task_id 的派生语法逐字对应：{原根}-continue-{8位hex}，
+#   可选 -visit-{n}（n 从 2 起）。原根限不含连字符的 srun_ 身份；其它后缀、多层派生一律不认，原样交给原查询拒绝。
+_DERIVED_SCHEDULED_ROOT = re.compile(r'(srun_[0-9A-Za-z_]+)-continue-[0-9a-f]{8}(?:-visit-(?:[2-9]|[1-9][0-9]+))?')
+
+
+# LLM: 只做身份字符串还原，不读 scheduler；非派生身份与非 srun_ 身份原样返回。
+# 函数用途: 把定时续接派生出的任务身份还原成原定时运行根。
+def _canonical_scheduled_root(value):
+    match = _DERIVED_SCHEDULED_ROOT.fullmatch(value)
+    return match.group(1) if match else value
+
+
 # LLM: 子代理根只取原SubAgentTask.root_id，当前runner上下文不允许以模型自报参数冒充其它run。
+#   定时续接派生的身份先还原成原根再查，直接 task_id 与子代理 root_id 两条路径同一规则。
 # 函数用途: 找到当前任务所属的原scheduler根，普通前台任务快速返回空。
 def _scheduled_root(agent, task_id):
-    value = str(task_id or '')
+    value = _canonical_scheduled_root(str(task_id or ''))
     from ..runtime_context import current_subagent_run_id
 
     child = current_subagent_run_id(agent)
@@ -31,7 +46,7 @@ def _scheduled_root(agent, task_id):
     seen = set()
     while child and child not in seen:
         if child.startswith('srun_'):
-            return child
+            return _canonical_scheduled_root(child)
         seen.add(child)
         try:
             task = agent.subagents.load(child)
