@@ -508,16 +508,17 @@ def _round_skill_events(conn, run_ids) -> dict[str, list[dict]]:
 
 # LLM: 抽取在连接外完成（扫描索引、哈希文件），只有读标记与最后的写入进入短事务；skill 事件读与写同属一次连接。
 #   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
-#   只保留/补登 pending，留给维护拍。scan 透传给 collect_round_calls（偏移页、是否允许整份扫描、截止时刻）。
+#   只保留/补登 pending，留给维护拍。use_pages / allow_full_scan / deadline 原样交给 collect_round_calls。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
-def extract_rounds(owner_home, rounds, *, now=None, **scan) -> dict:
+def extract_rounds(owner_home, rounds, *, now=None, use_pages=False, allow_full_scan=True, deadline=None) -> dict:
     current = time.time() if now is None else float(now)
     rounds = [item for item in rounds if item is not None]
     if not rounds:
         return {"rounds": 0, "calls": 0, "unreadable": [], "deferred": []}
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    calls, unreadable, observed, deferred = collect_round_calls(owner_home, rounds, marks, **scan)
+    calls, unreadable, observed, deferred = collect_round_calls(owner_home, rounds, marks, use_pages=use_pages,
+                                                                allow_full_scan=allow_full_scan, deadline=deadline)
     scripts = registered_script_hashes(owner_home)
     hash_file = file_hasher()
     with usage_connection(owner_home) as conn:
