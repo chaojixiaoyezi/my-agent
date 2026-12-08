@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts import supervisor as sv
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.cli import adapter, adapter_daemon
 from agent_py_agent.cli import supervisor as cli
 
 UNIT = "my-agent-gw-supervisor.service"
@@ -292,3 +293,107 @@ def test_start_without_enabled_unit_keeps_old_behaviour(cli_case, monkeypatch, v
     assert [entry for entry in cli_case.calls if entry[0] == "start"] == []
     cli_case.spawn.assert_called_once()
     assert cli_case.spawn.call_args.args[0][-2:] == ["gateway", "supervisor"]
+
+
+# LLM: 只提供前台入口用到的manager方法；on_start在启动后模拟外部停止请求或信号。
+# 类用途: 适配器管理器替身，不连接飞书或Gateway。
+class _Manager:
+
+    # LLM: 只保存回调与计数。
+    # 函数用途: 初始化替身。
+    def __init__(self, on_start=None, start_error=None):
+        self.on_start, self.start_error, self.stopped = on_start, start_error, 0
+
+    # LLM: 按用例抛错或触发回调。
+    # 函数用途: 模拟启动全部通道。
+    def start_all(self):
+        if self.start_error is not None:
+            raise self.start_error
+        if self.on_start is not None:
+            self.on_start()
+
+    # LLM: 固定通道状态。
+    # 函数用途: 返回运行通道状态。
+    def runtime_channel_statuses(self):
+        return [{"name": "feishu", "running": True}]
+
+    # LLM: 固定通道名。
+    # 函数用途: 返回已注册通道。
+    def list_adapters(self):
+        return ["feishu"]
+
+    # LLM: 只计数。
+    # 函数用途: 模拟停止全部通道。
+    def stop_all(self):
+        self.stopped += 1
+
+
+# LLM: 真实前台入口+真实停止文件协议；信号处理器被捕获而非装入本进程，"信号"由调用捕获的产品处理器模拟。
+# 函数用途: 以指定停止来源运行一次前台适配器并返回状态文件内容。
+def _run_adapter(monkeypatch, gpaths, trigger):
+    handlers = {}
+    monkeypatch.setattr(adapter.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
+
+    # LLM: 启动后模拟外部停止来源：adapter stop写的真实请求文件，和/或服务管理器的SIGTERM。
+    # 函数用途: 在等待循环前发布停止来源。
+    def on_start():
+        if trigger in ("stop_request", "both"):
+            adapter_daemon._write_stop_request(gpaths, pid=os.getpid())
+        if trigger in ("signal", "both"):
+            monkeypatch.setattr(adapter.signal, "signal", lambda number, handler: (
+                handlers.__setitem__(number, handler), handler(number, None) if number == signal.SIGTERM else None))
+
+    manager = _Manager(on_start=on_start, start_error=RuntimeError("feishu ws failed") if trigger == "error" else None)
+    monkeypatch.setattr(adapter, "ChannelManager", lambda **kwargs: manager)
+    monkeypatch.setattr("agent_py_agent.agent.adapter.manager.configure_gateway_client", lambda manager, agent: None)
+    monkeypatch.setattr(adapter, "_register_requested_adapters", lambda manager, channel, agent: None)
+    agent = SimpleNamespace(config=SimpleNamespace(gateway_port=1, im_stream_preview_max_chars=100))
+    if trigger == "error":
+        with pytest.raises(RuntimeError, match="feishu ws failed"):
+            adapter._run_adapter_foreground(agent, SimpleNamespace(channel="feishu"), gpaths)
+    else:
+        assert adapter._run_adapter_foreground(agent, SimpleNamespace(channel="feishu"), gpaths) == 0
+    assert manager.stopped == 1 and not gpaths.adapter_pid.exists()
+    assert not adapter_daemon.adapter_stop_path(gpaths.root).exists()
+    return json.loads((gpaths.root / "adapter_state.json").read_text(encoding="utf-8"))
+
+
+# (d)+(e) 停止原因如实记录，并驱动真实监护恢复：信号停止/异常退出被拉起，显式adapter stop（含同时收到信号）保持停止。
+@pytest.mark.parametrize("trigger,state,reason,restarted", [
+    ("signal", "stopped", "signal", True),
+    ("stop_request", "stopped", "user request", False),
+    ("both", "stopped", "user request", False),
+    ("error", "failed", "unhandled_error", True),
+])
+def test_adapter_stop_reason_is_recorded_and_drives_supervisor_restart(case, monkeypatch, trigger, state, reason, restarted):
+    payload = _run_adapter(monkeypatch, case._paths, trigger)
+    assert (payload["state"], payload["reason"]) == (state, reason)
+    monkeypatch.setattr(case, "_is_gateway_healthy", lambda **kwargs: True)
+    spawn = Mock()
+    monkeypatch.setattr(sv.subprocess, "Popen", spawn)
+    assert sv._run_health_check(case, 0) == 0
+    assert spawn.called is restarted
+    if restarted:
+        command = spawn.call_args.args[0]
+        assert command[-5:-1] == ["adapter", "start", "--daemon", "--channel"]
+
+
+# (e) 恢复判定：running照旧、failed与非用户原因stopped恢复；用户停止、缺原因、starting不恢复。
+@pytest.mark.parametrize("record,expected", [
+    ({"state": "running"}, True),
+    ({"state": "failed", "reason": "unhandled_error"}, True),
+    ({"state": "stopped", "reason": "signal"}, True),
+    ({"state": "stopped", "reason": "user request"}, False),
+    ({"state": "stopped"}, False),
+    ({"state": "stopped", "reason": ""}, False),
+    ({"state": "starting"}, False),
+])
+def test_supervisor_adapter_restart_decision(case, monkeypatch, record, expected):
+    (case._paths.root / "adapter_state.json").write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(case, "_is_gateway_healthy", lambda **kwargs: True)
+    monkeypatch.setattr(case, "_check_adapter_health", lambda: False)
+    spawn = Mock()
+    monkeypatch.setattr(sv.subprocess, "Popen", spawn)
+    assert sv._run_health_check(case, 0) == 0
+    assert spawn.called is expected
+    assert case._restart_adapter() is False

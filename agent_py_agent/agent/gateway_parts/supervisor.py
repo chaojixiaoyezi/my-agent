@@ -894,7 +894,7 @@ def _run_health_check(supervisor, consecutive_failures: int) -> int:
     if healthy:
         _record_supervisor_fault(supervisor, "gateway_recovered", recovered=True)
         _reset_stable_restart_budget(supervisor, now)
-        if not adapter_healthy and read_adapter_state(supervisor._paths.root / "adapter_state.json").get("state") == "running":
+        if not adapter_healthy and _adapter_should_run(read_adapter_state(supervisor._paths.root / "adapter_state.json")):
             supervisor._restart_adapter()
         return 0
     _observe_supervisor_failure(supervisor, "gateway_health_unconfirmed")
@@ -930,14 +930,24 @@ def _reset_stable_restart_budget(supervisor, now: float) -> None:
         supervisor._log_info("Gateway已稳定健康运行满600秒，重置监护重启计数。")
 
 
-# LLM: 仅恢复明确running且PID已死/缺失的Adapter；未知PID读错误拒绝，单调时钟确保失败尝试也至少间隔30秒。
+# LLM: 只有显式adapter stop（reason="user request"）是停用意图；failed及信号等非用户原因的stopped与running同样应在线；
+#   缺原因或其它状态（starting等）保守不恢复。
+# 函数用途: 按adapter_state记录判断适配器是否应由监护自动拉起。
+def _adapter_should_run(state: dict) -> bool:
+    status, reason = state.get("state"), state.get("reason")
+    if status in ("running", "failed"):
+        return True
+    return status == "stopped" and isinstance(reason, str) and reason not in ("", "user request")
+
+
+# LLM: 仅恢复应在线（running/failed/非用户原因stopped）且PID已死/缺失的Adapter；未知PID读错误拒绝，单调时钟确保失败尝试也至少间隔30秒。
 # 函数用途: 用同一配置/home环境拉起原通道，不杀进程、不改用户停止意图。
 def restart_adapter(supervisor) -> bool:
     supervisor._resolve_agent_and_paths()
     if read_maintenance_lock(supervisor._paths) is not None:
         return False
     state = read_adapter_state(supervisor._paths.root / "adapter_state.json")
-    if state.get("state") != "running":
+    if not _adapter_should_run(state):
         return False
     report = get_running_pid_report(supervisor._paths.adapter_pid, cleanup_stale=False)
     if report.pid is not None or report.load_error is not None:
