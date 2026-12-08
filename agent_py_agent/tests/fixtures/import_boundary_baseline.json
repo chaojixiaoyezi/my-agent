@@ -1057,6 +1057,7 @@
       "agent_py_agent.agent.scheduler.history_archive",
       "agent_py_agent.agent.scheduler.history_index",
       "agent_py_agent.agent.scheduler.monitor_pool",
+      "agent_py_agent.agent.scheduler.monitor_shadow",
       "agent_py_agent.agent.scheduler.monitor_state",
       "agent_py_agent.agent.scheduler.notification_binding",
       "agent_py_agent.agent.scheduler.pinned_targets",

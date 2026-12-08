@@ -108,6 +108,12 @@ def execute_schedule_control(agent, command, scope):
             history, failures = repo.history(job_id=job['job_id'], limit=3)
             text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or '未知'}" for run in history)
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
+        if operation == 'shadow':
+            stage = 'shadow'
+            from ..scheduler.monitor_shadow import shadow_rounds_text
+            text = shadow_rounds_text(agent, repo, job['job_id'])
+            return _result(True, _space_label(scope) + f"\n监控名（{job.get('alias', job['job_id'])}）影子运行：\n" + text,
+                           {'job_id': job['job_id']})
         if operation not in {'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from ..scheduler.control import authorize_job
             owner_agent = _control_agent(agent, repo)
@@ -235,6 +241,10 @@ def _monitor_detail(agent, repository, job):
     lines.append('前置检查：' + _per_rule(rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
                  + '；后置检查：' + _per_rule(rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
     lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
+    from ..scheduler.monitor_shadow import shadow_status_line
+    shadow = shadow_status_line(agent, repository, job['job_id'])
+    if shadow:
+        lines.append(shadow)
     return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
 
 
