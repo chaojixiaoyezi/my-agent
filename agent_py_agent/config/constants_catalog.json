@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2046,
+  "count": 2051,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11906,6 +11906,46 @@
       "unit": "个路径",
       "category": "上限预算",
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
+    },
+    {
+      "name": "_CREATION_BASIS_MAX_SIZE",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 500,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "creation_basis（用户要求另建监控的原话）最多的字符数。"
+    },
+    {
+      "name": "_DESCRIPTION_PREVIEW_SIZE",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 200,
+      "unit": "个",
+      "category": "其它",
+      "description": "list 动作与描述符摘要里描述预览最多的字符数。"
+    },
+    {
+      "name": "_DESCRIPTION_SIDECAR_MAX_BYTES",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单个描述旁路文件的读取上限：4000 字正文加 20 条历史远低于此值，超限按无描述处理。"
+    },
+    {
+      "name": "_RECENT_MONITOR_CANDIDATES_MAX_COUNT",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "SCHEDULER_RECENT_MONITOR_EXISTS 回执里最多列出的候选监控数。"
+    },
+    {
+      "name": "_USES_MAX_COUNT",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "一组 uses（顶层或单条规则）最多的条目数。"
     },
     {
       "name": "_ALIAS_MIGRATION_LOCK_WAIT_SECONDS",
