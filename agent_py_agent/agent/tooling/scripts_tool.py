@@ -15,8 +15,17 @@ from ..assets.asset_dependents import (
     model_metadata,
     require_revision,
 )
-from ..assets.asset_description import DESCRIPTION_KEY, AssetDescriptionError
-from ..assets.description_scope import description_scope
+from ..assets.asset_description import (
+    DESCRIPTION_KEY,
+    AssetDescriptionError,
+    public_description_fields,
+)
+from ..assets.description_scope import (
+    description_list_fields,
+    description_scope,
+    read_description_block,
+    read_description_blocks,
+)
 from ..assets.descriptor import (
     REQUIRED_DEFINITION_KEYS,
     AssetDescriptor,
@@ -335,6 +344,25 @@ def _outcome(name, data, ok=True, code='', *, effect_outcome='', failure_stage='
             if field_name in plain:
                 setattr(outcome, field_name, plain[field_name])
     return outcome
+
+
+# LLM: 只有 Owner 层记录有描述旁路文件；全局、项目层一律给空描述。列表只带前 200 字、描述版本与来源，不带历史；
+#   一次列目录后只读确有旁路文件的资产。
+# 函数用途: 给工具 list 的每一行补描述摘要字段（descriptor_of 取行里的描述符字典）。
+def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
+    owned = [descriptor_of(row)['id'] for row in rows if descriptor_of(row).get('scope_layer', 'owner') == 'owner']
+    blocks = read_description_blocks(owner_home, kind, owned)
+    return [row | description_list_fields(blocks.get(descriptor_of(row)['id'])
+                                          if descriptor_of(row).get('scope_layer', 'owner') == 'owner' else None)
+            for row in rows]
+
+
+# LLM: get 只在顶层带一次完整描述与历史（不在 metadata 里重复）；非 Owner 层记录给空描述。
+# 函数用途: 读取一个资产在 get 输出里的完整描述字段。
+def _get_description_fields(owner_home, kind, descriptor):
+    owned = descriptor.get('scope_layer', 'owner') == 'owner'
+    block = read_description_block(owner_home, kind, descriptor['id']) if owned else None
+    return public_description_fields(block, include_history=True)
 
 
 # LLM: R2 与描述格式错误都在写入前或锁内写入前拒绝，effect 固定 not_started；控制码用参数修正类，原码放回执。
@@ -810,7 +838,8 @@ class ScriptsTool(BaseTool):
     def _dispatch(self, params, *, context=None):
         action, store = params['action'], self._store()
         if action == 'list':
-            return {'scripts': _plain(store.list_scripts())}
+            return {'scripts': _with_list_descriptions(self.owner_home, 'script', _plain(store.list_scripts()),
+                                                       lambda row: row)}
         if action == 'promote_draft':
             return self._promote_draft(params)
         script_id = params['script_id']
@@ -830,8 +859,9 @@ class ScriptsTool(BaseTool):
             with description_scope(self.owner_home, 'script', script_id, params.get('description')):
                 return self._save(params, old)
         if action == 'get':
-            return _plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
-                                                  workspace_root=self._workspace_root())
+            return (_plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
+                                                   workspace_root=self._workspace_root())
+                    | _get_description_fields(self.owner_home, 'script', old))
         if action == 'check_sources':
             from ..workflows.datasource_runtime import project_script_asset_fields
             return project_script_asset_fields(self.owner_home, old, workspace_root=self._workspace_root(), refresh_timestamp=True)

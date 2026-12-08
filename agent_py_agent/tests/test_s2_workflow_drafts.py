@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.assets.description_scope import read_description_block
 from agent_py_agent.agent.assets.revision_history import get_draft, list_versions
 from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.core import SimpleAgent
@@ -106,7 +107,7 @@ def test_draft_is_not_a_scheduler_execution_target(tmp_path, group):
         resolve_execution_target(agent, {'kind': 'workflow', 'asset_id': 'daily', 'pinned_version': 1})
 
 
-# LLM: 发布=完整保存 + R2：缺描述拒绝且草稿保留；成功发布后草稿删除、版本 1，描述块写入正式定义。
+# LLM: 发布=完整保存 + R2：缺描述拒绝且草稿保留；成功发布后草稿删除、版本 1，描述块写入旁路文件。
 # 函数用途: 验证发布要求描述与完整校验。
 def test_publish_requires_description_and_full_validation(owner_home):
     _candidates(owner_home)
@@ -123,7 +124,8 @@ def test_publish_requires_description_and_full_validation(owner_home):
     assert data['version_recording']['version'] == 1 and data['publish_complete'] is True
     assert get_draft(owner_home, 'workflow', 'daily') is None
     stored = WorkflowStore(owner_home).get_workflow('daily')
-    assert stored.descriptor.metadata['asset_description']['text'] == '每天拉告警、分诊、发值班群'
+    assert 'asset_description' not in stored.descriptor.metadata
+    assert read_description_block(owner_home, 'workflow', 'daily')['text'] == '每天拉告警、分诊、发值班群'
     assert [step.script_id for step in stored.steps] == ['fetch_alerts', '', 'send_report']
 
 

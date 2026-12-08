@@ -66,12 +66,14 @@ from .scripts_tool import (
     _annotate_shared_asset_defs,
     _description_refusal,
     _dispatch,
+    _get_description_fields,
     _outcome,
     _owner,
     _plain,
     _policy,
     _post_commit_failure,
     _validate,
+    _with_list_descriptions,
 )
 from .tool_spec import _spec
 
@@ -1211,9 +1213,10 @@ class WorkflowsTool(BaseTool):
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()
         if action == 'list':
-            return {'workflows': [_plain(item) for item in store.list_workflows()
-                                  if item.descriptor.metadata.get('hidden') is not True
-                                  and workflow_list_matches(item, params, default_lifecycle='all')]}
+            return {'workflows': _with_list_descriptions(self.owner_home, 'workflow', [
+                _plain(item) for item in store.list_workflows()
+                if item.descriptor.metadata.get('hidden') is not True
+                and workflow_list_matches(item, params, default_lifecycle='all')], lambda row: row['descriptor'])}
         workflow_id = params['workflow_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'workflow', workflow_id, limit=params.get('limit', 20))}
@@ -1276,7 +1279,8 @@ class WorkflowsTool(BaseTool):
         if definition is None:
             raise ValueError('工作流不存在')
         if action == 'get':
-            return _plain(definition) | workflow_projection(self.owner_home, definition, **self._skill_options())
+            return (_plain(definition) | workflow_projection(self.owner_home, definition, **self._skill_options())
+                    | _get_description_fields(self.owner_home, 'workflow', definition.descriptor.to_dict()))
         if action == 'delete':
             return {'deleted': store.delete_workflow(workflow_id)}
         if action in ('bind_skill', 'unbind_skill'):
@@ -1306,13 +1310,19 @@ class WorkflowsTool(BaseTool):
     # LLM: 只读草稿与当前 owner 的脚本/skill 清单，确定性计算，不调用模型、不写盘、不发布。
     # 函数用途: 为 complete_draft 收集候选并返回逐步建议与差异。
     def _complete_draft(self, workflow_id):
-        from ..assets.description_scope import skill_roots
+        from ..assets.asset_description import DESCRIPTION_KEY
+        from ..assets.description_scope import read_description_blocks, skill_roots
         from ..assets.script_store import ScriptStore
         from ..assets.workflow_draft import complete_draft
 
         draft, payload = self._read_draft(workflow_id)
         options = self._skill_options()
         scripts = ScriptStore(self.owner_home, workspace_root=options['workspace_root']).list_scripts()
+        # 脚本描述在旁路文件：只为匹配打分临时放回行内 metadata，建议输出不带描述正文。
+        blocks = read_description_blocks(self.owner_home, 'script', [row['id'] for row in scripts
+                                                                     if row.get('scope_layer', 'owner') == 'owner'])
+        scripts = [{**row, 'metadata': {**(row.get('metadata') or {}), DESCRIPTION_KEY: blocks[row['id']]}}
+                   if row['id'] in blocks and row.get('scope_layer', 'owner') == 'owner' else row for row in scripts]
         skills = list_owner_skill_descriptors(self.owner_home, skill_roots(self.owner_home), **options)
         defaults = {item.name: item.default for item in fields(WorkflowStepSpec)
                     if item.name in ('timeout_seconds', 'on_error')}

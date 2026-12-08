@@ -74,13 +74,31 @@ def _execute(owner_agent, command, *, surface, label, usage_provider):
         return ConversationControlResult(
             kind, False, f'{label}\n当前空间没有{_LABELS[kind]} {wanted}。输入 /{kind} 查看列表。{_notice(view)}',
             details={'load_error_codes': view['errors']}, error_code='ASSET_NOT_FOUND')
-    item = matches[0]
+    item = {**matches[0], **_full_description(home, kind, matches[0])}
     if kind == 'workflow':
         item = {**item, 'draft': _draft_facts(home, item['id'])}
     usage = _usage(usage_provider, home, kind, item['id']) if usage_provider else None
     text = render_asset_detail(kind, item, surface=surface, usage=usage, zone=zone)
     return ConversationControlResult(kind, True, f'{label}\n{text}{_notice(view)}',
                                      details={'id': item['id'], 'load_error_codes': view['errors']})
+
+
+# LLM: 列表行只有预览；详情只读这一个资产的描述：工作流与固定脚本读一个旁路文件，skill 预览被截断时才按目录读
+#   skill_meta.json 全文。读不到按行内预览显示，不让只读视图失败。
+# 函数用途: 返回详情要覆盖到行上的完整描述字段。
+def _full_description(home, kind, row):
+    from ..assets.asset_description import public_description_fields
+    from ..assets.description_scope import read_description_block
+    from ..assets.skill_adapter import read_skill_description_block
+
+    if kind != 'skill':
+        owned = row['scope_layer'] == 'owner'
+        return public_description_fields(read_description_block(home, kind, row['id']) if owned else None)
+    if not row.get('description_truncated'):
+        return {}
+    block = read_skill_description_block(home, {'id': row['id'], 'metadata': {
+        'source': row.get('source', ''), 'stable_id': row.get('stable_id', '')}})
+    return public_description_fields(block) if block is not None else {}
 
 
 # LLM: 使用统计来自领域外钩子（S3），读失败只让这一项显示"-"，不能让只读视图整体失败。
@@ -117,6 +135,7 @@ def _notice(view):
 def collect_asset_view(owner_agent, kind, *, used_by=True):
     from dataclasses import fields
 
+    from ..assets.description_scope import read_description_blocks
     from ..assets.descriptor import AssetDescriptor
     from ..assets.monitor_adapter import list_monitor_descriptors
     from ..assets.script_store import ScriptStore
@@ -155,6 +174,9 @@ def collect_asset_view(owner_agent, kind, *, used_by=True):
             if edge['from'] != edge['to'] and edge['from'] in names and not names[edge['from']].get('missing'):
                 incoming.setdefault(edge['to'], set()).add(edge['from'])
     monitors = _monitors_by_workflow(loaded['monitor'])
+    # 列表只读描述预览：一次列目录，只读确有旁路文件的 Owner 层资产。
+    blocks = read_description_blocks(home, kind, [raw['id'] for raw in loaded[kind]
+                                                  if raw.get('scope_layer', 'owner') == 'owner'])
     rows = []
     for raw in loaded[kind]:
         metadata = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
@@ -163,7 +185,8 @@ def collect_asset_view(owner_agent, kind, *, used_by=True):
         sources = sorted(incoming.get(f"{kind}:{raw['id']}", ()))
         users = [{'kind': names[source]['kind'], 'id': names[source]['id'], 'name': names[source]['name']}
                  for source in sources]
-        rows.append(_row(home, kind, raw, metadata, users, monitors.get(raw['id'], {})))
+        block = blocks.get(raw['id']) if raw.get('scope_layer', 'owner') == 'owner' else None
+        rows.append(_row(home, kind, raw, metadata, users, monitors.get(raw['id'], {}), block))
     return {'owner_home': home, 'errors': errors,
             kind: sorted(rows, key=lambda row: (row['name'].casefold(), row['id']))}
 
@@ -226,23 +249,24 @@ def _monitors_by_workflow(monitors):
     return result
 
 
-# LLM: 描述字段沿 W0 公共投影；skill 没有显式块时退回 SKILL.md 描述（版本 0）。
+# LLM: 行里只放描述预览（工作流与固定脚本来自旁路文件，skill 来自目录预览块）；skill 没有显式块时退回 SKILL.md 描述（版本 0）。
 # 函数用途: 把一个原始描述符整理成视图行。
-def _row(home, kind, raw, metadata, used_by, monitors):
-    from ..assets.asset_description import description_block_of, public_description_fields
-    from ..assets.description_scope import skill_description_fields
+def _row(home, kind, raw, metadata, used_by, monitors, block):
+    from ..assets.asset_description import DESCRIPTION_KEY, public_description_fields
+    from ..assets.description_scope import description_preview_block, skill_description_fields
     from ..assets.revision_history import peek_latest_version
 
     row = {'kind': kind, 'id': raw['id'], 'name': raw.get('name') or raw['id'], 'enabled': raw.get('enabled', True),
            'scope_layer': raw.get('scope_layer', 'owner'), 'used_by': used_by,
            'runtime_summary': raw.get('runtime_summary') or {}, 'refs': raw.get('refs') or {}}
     if kind == 'skill':
+        preview = metadata.get(DESCRIPTION_KEY) if isinstance(metadata.get(DESCRIPTION_KEY), dict) else {}
         row.update(skill_description_fields(raw), version=str(raw.get('version') or ''),
                    source=metadata.get('source', ''), stable_id=metadata.get('stable_id', ''),
-                   when_to_use=raw.get('when_to_use', ''))
+                   when_to_use=raw.get('when_to_use', ''), description_truncated=preview.get('truncated') is True)
         return row
     latest = peek_latest_version(home, kind, raw['id']) if row['scope_layer'] == 'owner' else None
-    row.update(public_description_fields(description_block_of(metadata)), version=latest['version'] if latest else None,
+    row.update(public_description_fields(description_preview_block(block)), version=latest['version'] if latest else None,
                monitors=monitors)
     if kind == 'workflow':
         row['steps'] = [step.get('step_id', '') for step in raw.get('steps', ())]

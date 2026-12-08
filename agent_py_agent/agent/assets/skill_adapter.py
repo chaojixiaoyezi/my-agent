@@ -27,7 +27,8 @@ from . import (
     skill_asset_id,
     valid_skill_reference,
 )
-from .asset_description import DESCRIPTION_KEY
+from .asset_description import DESCRIPTION_KEY, AssetDescriptionError
+from .description_scope import description_preview_block
 from .descriptor import AssetDescriptor, AssetRefs, clean_json
 
 # 常量用途: 启停前像核对在任何写入之前失败时的结构化原因，调用方据此确认本次没有写入原生字节。
@@ -205,13 +206,42 @@ def _catalog_projection(descriptor, source, stable_id, content_hash, text, inclu
 
 
 # LLM: 显式描述块只认 skill_meta.json 顶层键；SKILL.md 头部或 metadata 里的同名键一律丢弃，避免正文伪造描述历史。
-# 函数用途: 把侧文件里的描述块放进描述符 metadata，目录发现和授权快照两条路径共用。
+#   描述符只放无历史的预览块（正文前 200 字），列表、拓扑、插件出口不带全文和历史；详情按需读侧文件全文。
+# 函数用途: 把侧文件里的描述块压成预览放进描述符 metadata，目录发现和授权快照两条路径共用。
 def _with_sidecar_description(descriptor, side):
     descriptor.pop(DESCRIPTION_KEY, None)
     descriptor['metadata'].pop(DESCRIPTION_KEY, None)
-    if isinstance(side.get(DESCRIPTION_KEY), dict):
-        descriptor['metadata'][DESCRIPTION_KEY] = side[DESCRIPTION_KEY]
+    preview = description_preview_block(side.get(DESCRIPTION_KEY)) if isinstance(side.get(DESCRIPTION_KEY), dict) else None
+    if preview is not None:
+        descriptor['metadata'][DESCRIPTION_KEY] = preview
     return descriptor
+
+
+# LLM: 按发现根逐个核对来源与稳定引用，必须唯一命中；只读当前 owner 目录发现结果，不跟随链接。
+# 函数用途: 找到一个 skill 描述符对应的准确目录。
+def _owner_skill_directory(home, descriptor):
+    source = descriptor['metadata'].get('source', '')
+    stable = descriptor['metadata'].get('stable_id', '')
+    matches = []
+    for path, found in _catalog_paths(home):
+        try:
+            if found == source and _catalog_descriptor(path, found, '', False)['metadata']['stable_id'] == stable:
+                matches.append(path.parent)
+        except (ValueError, OSError):
+            continue
+    if len(matches) != 1:
+        raise AssetDescriptionError('ASSET_NOT_FOUND', f"skill {descriptor['id']} 的目录不唯一或不存在")
+    return _directory(matches[0])
+
+
+# LLM: 目录描述符只带预览块；详情要全文与历史时才按目录读 skill_meta.json，找不到或没有显式块返回 None。
+# 函数用途: 读取一个 skill 的完整显式描述块。
+def read_skill_description_block(owner_home, descriptor):
+    try:
+        meta = _sidecar(_owner_skill_directory(Path(owner_home).absolute(), descriptor))
+    except (AssetDescriptionError, OSError, ValueError):
+        return None
+    return dict(meta[DESCRIPTION_KEY]) if isinstance(meta.get(DESCRIPTION_KEY), dict) else None
 
 
 # LLM: 来源和内容hash来自发现事实；稳定引用保留原生Unicode名称，安全资产ID仍从实际目录派生。
