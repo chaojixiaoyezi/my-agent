@@ -16,8 +16,8 @@ _SKILL_MODES = frozenset({'llm_skill_analysis', 'hybrid'})
 
 
 # LLM: ASCII 词按字母数字切分，中文按单字连续串取二元组；只用于确定性排序，不做语义猜测。
-# 函数用途: 把名称和描述切成可比较的词集合。
-def _tokens(*texts):
+# 函数用途: 把一组名称和描述文本切成可比较的词集合。
+def _tokens(texts):
     found = set()
     for text in texts:
         if not isinstance(text, str):
@@ -37,7 +37,7 @@ def _candidate(kind, row):
     reference = (metadata.get('stable_id') or row['id']) if kind == 'skill' else row['id']
     return {'kind': kind, 'id': row['id'], 'reference': reference, 'name': row.get('name', ''),
             'summary': row.get('summary', ''),
-            'tokens': _tokens(row['id'].replace('_', ' ').replace('-', ' '), row.get('name'), row.get('summary'), text)}
+            'tokens': _tokens((row['id'].replace('_', ' ').replace('-', ' '), row.get('name'), row.get('summary'), text))}
 
 
 # LLM: 得分=步骤词被候选覆盖的比例，同分按共同词数和 id 排序，结果完全确定；低于门槛不算匹配。
@@ -122,7 +122,7 @@ def complete_draft(workflow_id, draft, payload, *, scripts, skills, step_default
             ups = '、'.join(upstream[step['step_id']]) or '无'
             downs = '、'.join(downstream[step['step_id']]) or '无'
             after['description'] = f"{step['name']}。上一步：{ups}；下一步：{downs}。"
-        words = _tokens(step['name'], step.get('description'))
+        words = _tokens((step['name'], step.get('description')))
         proposals, needs = [], []
         for kind, modes, present, rows in (('script', _SCRIPT_MODES, step.get('script_id'), script_rows),
                                            ('skill', _SKILL_MODES, step.get('skill_ids'), skill_rows)):
