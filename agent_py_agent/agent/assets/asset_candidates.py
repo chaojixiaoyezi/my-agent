@@ -352,8 +352,9 @@ def _upsert(owner_home, detected, jobs_by_id, *, now) -> tuple[int, int]:
 
 # LLM: 内容寻址：绝对路径直接读，相对路径依次在给定根下找；只读常规文件、不跟随末级链接、有字节上限，sha256 必须等于
 #   指纹里的内容 sha，否则视为文件已改（SOURCE_CHANGED）或找不到（SOURCE_UNAVAILABLE）；疑似凭据路径一律不读。
+#   beneath 为 owner 根边界（见 _owner_bounds）时只读根内文件，见 _read_source。
 # 函数用途: 取得与指纹完全一致的源文件文本，返回 (文本或 None, 失败码)。
-def _source_text(path: str, sha: str, roots, *, max_bytes=4 * 1024 * 1024) -> tuple[str | None, str]:
+def _source_text(path: str, sha: str, roots, *, max_bytes=4 * 1024 * 1024, beneath=None) -> tuple[str | None, str]:
     if not path or not sha or path.startswith('~'):
         return None, 'SOURCE_UNAVAILABLE'
     if _SECRET_PATH.search(path):
@@ -361,22 +362,9 @@ def _source_text(path: str, sha: str, roots, *, max_bytes=4 * 1024 * 1024) -> tu
     targets = [path] if path.startswith('/') else [os.path.join(str(root), path) for root in roots if root]
     changed = False
     for target in dict.fromkeys(targets):
-        try:
-            descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        except OSError:
+        raw = _read_source(target, beneath, max_bytes)
+        if raw is None:
             continue
-        try:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-                continue
-            chunks = []
-            while chunk := os.read(descriptor, 1 << 20):
-                chunks.append(chunk)
-        except OSError:
-            continue
-        finally:
-            os.close(descriptor)
-        raw = b''.join(chunks)
         if hashlib.sha256(raw).hexdigest() != sha:
             changed = True
             continue
@@ -387,13 +375,73 @@ def _source_text(path: str, sha: str, roots, *, max_bytes=4 * 1024 * 1024) -> tu
     return None, 'SOURCE_CHANGED' if changed else 'SOURCE_UNAVAILABLE'
 
 
-# LLM: S3 记录的相对路径相对于调用时的工作目录（run_command 的 working_dir），统计里不存目录本身；候选根依次为调用方
-#   给的工作区（工具当前项目）、来源监控会话的 cwd/workspace_root、owner 工作区、owner 根，去重保序。读取按内容寻址，
-#   根猜错只会找不到或 sha 不符，不会读错文件。
+# LLM: scoped owner 只读自己 owner 根内的文件：路径按文本落在根内，才自真实根逐级不跟随链接地读（链接、硬链接、非普通
+#   文件、超限、根外路径一律不读），监控记录里的绝对路径或工作目录借不到别的 owner 与宿主文件；本机管理员（beneath 为
+#   None）沿原样打开（末级不跟随）。读不到都返回 None。
+# 函数用途: 按 owner 边界读出一个候选源文件的全部字节。
+def _read_source(target: str, beneath, max_bytes: int) -> bytes | None:
+    if beneath is not None:
+        from ..common.nofollow_fs import read_bytes_beneath
+
+        normalized = os.path.normpath(target)
+        for root in beneath:
+            if normalized.startswith(root + os.sep):
+                try:
+                    return read_bytes_beneath(beneath[-1], tuple(normalized[len(root) + 1:].split(os.sep)),
+                                              max_bytes=max_bytes)
+                except (OSError, ValueError):
+                    return None
+        return None
+    try:
+        descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        chunks = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+        return b''.join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 本机管理员（local/main）的源文件可在任意根下；其它 owner 只认自己的 owner 根（配置写法与真实路径两种前缀都认，
+#   真实根放最后，读取一律自真实根下行）。
+# 函数用途: 返回读源文件时的 owner 根边界 (文本根, 真实根)，本机管理员返回 None。
+def _owner_bounds(paths):
+    from ..contracts.owner_access import is_local_admin_owner
+
+    if is_local_admin_owner(paths):
+        return None
+    home = str(paths.owner_home_dir)
+    return os.path.normpath(os.path.abspath(home)), os.path.realpath(home)
+
+
+# LLM: S3 记录的相对路径相对于调用时的工作目录（run_command 的 working_dir），每次调用都记下该目录；候选根依次为调用方
+#   给的工作区（工具当前项目）、这条证据最近调用记下的目录、来源监控会话的 cwd/workspace_root、owner 工作区、owner 根，
+#   去重保序。读取按内容寻址，根猜错只会找不到或 sha 不符，不会读错文件。
 # 函数用途: 返回读取源文件时尝试的根目录。
 def _source_roots(paths, workspace_root=None, extra=()) -> list[str]:
     roots = (workspace_root, *extra, getattr(paths, 'owner_workspace_dir', None), getattr(paths, 'owner_home_dir', None))
     return list(dict.fromkeys(str(root) for root in roots if root))
+
+
+# LLM: 模型自选 working_dir、任务工作区、Gateway 会话没有 cwd 时，只有调用记录知道相对路径的基准；只取绝对目录，
+#   是否越过 owner 边界由 _read_source 判定。
+# 函数用途: 返回这条证据（监控、路径、内容）最近调用记下的工作目录，作为相对路径的候选根。
+def _invocation_roots(paths, job_id, payload) -> list[str]:
+    from .asset_usage import invocation_dirs
+
+    evidence = payload.get('evidence') or {}
+    path, sha = str(evidence.get('path') or ''), str(evidence.get('content_sha256') or '')
+    if not job_id or not path or not sha or path.startswith('/'):
+        return []
+    return [cwd for cwd in invocation_dirs(paths.owner_home_dir, job_id, path, sha) if os.path.isabs(cwd)]
 
 
 # LLM: 定时轮次在监控自己的会话里跑，工具 working_dir 默认就是该会话的 cwd；只读一次调度记录与会话记录，
@@ -436,7 +484,7 @@ def _register_script(paths, payload, *, name, description, by_kind, by_display, 
     interpreter, entrypoint = _interpreter(evidence['path'])
     if not interpreter:
         raise AssetCandidateError('SCRIPT_INTERPRETER_UNSUPPORTED', f"只支持 .py/.sh/.bash：{evidence['path']}")
-    code, error = _source_text(evidence['path'], evidence['content_sha256'], roots)
+    code, error = _source_text(evidence['path'], evidence['content_sha256'], roots, beneath=_owner_bounds(paths))
     if code is None:
         raise AssetCandidateError(error, f"源文件不可用或已改动：{evidence['path']}")
     code_sha = hashlib.sha256(code.encode('utf-8')).hexdigest()
@@ -482,7 +530,7 @@ def _register_skill(paths, payload, *, name, description, by_kind, by_display, r
 
     home = Path(paths.owner_home_dir).absolute()
     evidence = payload['evidence']
-    content, error = _source_text(evidence['path'], evidence['content_sha256'], roots)
+    content, error = _source_text(evidence['path'], evidence['content_sha256'], roots, beneath=_owner_bounds(paths))
     if content is None:
         raise AssetCandidateError(error, f"源文档不可用或已改动：{evidence['path']}")
     proposal = payload.get('proposal') or {}
@@ -680,7 +728,8 @@ def _promote(paths, kind, job_id, payload, *, name=None, description=None, actor
              agent=None):
     by_kind, by_display = _actor(actor)
     owner_home = Path(paths.owner_home_dir)
-    roots = [] if kind == 'workflow' else _source_roots(paths, workspace_root, _thread_roots(paths, job_id, agent))
+    roots = [] if kind == 'workflow' else _source_roots(
+        paths, workspace_root, (*_invocation_roots(paths, job_id, payload), *_thread_roots(paths, job_id, agent)))
     if kind == 'script':
         asset, text = _register_script(paths, payload, name=name, description=description, by_kind=by_kind,
                                        by_display=by_display, roots=roots)

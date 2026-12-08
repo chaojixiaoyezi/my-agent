@@ -1,7 +1,9 @@
 """S5 固化候选与修复任务：job50 形状夹具经真实调度库与 S3 抽取路径（生产形状 working_dir 行），local/main 与飞书 scoped owner 同口径。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -72,12 +74,13 @@ def _repository(home):
 
 
 # LLM: 与 _owner_conversation_store 同一路径口径（无 agent 配置时按 owner 默认规范路径）建一个真实会话。
-# 函数用途: 为监控建一个 cwd 在 owner 根之外的真实会话，返回 (会话库, thread_id)。
+# 函数用途: 为监控建一个 cwd 在给定工作区的真实会话（workspace 为 None 时同 Gateway 会话不记 cwd），返回 (会话库, thread_id)。
 def _thread(home, workspace):
     root = resolve_runtime_paths_for_agent(SimpleNamespace(), Path(home.owner_home_dir).resolve(), home).paths[
         "conversation_workspace"]
     store = ConversationStore(root)
-    thread = store.threads.create(cwd=str(workspace), workspace_root=str(workspace), owner_id=home.owner_id,
+    cwd = "" if workspace is None else str(workspace)
+    thread = store.threads.create(cwd=cwd, workspace_root=cwd, owner_id=home.owner_id,
                                   owner_home=str(home.owner_home_dir))
     return store, thread.thread_id
 
@@ -110,10 +113,16 @@ def _round_calls(monitor, day, position):
 
 # LLM: 每个监控 days×per_day 轮（job50：3 天 ×72 轮、每 20 分钟一轮），另加窗口外 5 轮旧脚本；全部经真实
 #   SchedulerRepository 产生，工具索引行与生产同形（parameters.working_dir 为绝对路径，没有 cwd 键），再经 S3 抽取。
+#   工作区与生产同形：TUI 在 owner 根外的项目目录（会话 cwd），飞书在自己的 owner 工作区（scoped owner 只读 owner 根内
+#   的源文件）；gateway_shape 同 E2E 实测的 Gateway 形状——会话不记 cwd，轮次在 owner 根下的任务目录 tasks/fixture 里跑；
+#   calls 可替换每轮调用。
 # 函数用途: 构建 job50 形状夹具，返回 {'jobs', 'threads', 'store', 'workspace', 'rounds'}。
-def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, register=False):
+def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, register=False, gateway_shape=False,
+           calls=None):
     home = _owner(tmp_path / "home", owner_kind)
-    workspace = tmp_path / "project"
+    workspace = (Path(home.owner_home_dir) / "tasks" / "fixture" if gateway_shape
+                 else tmp_path / "project" if owner_kind == "local" else Path(home.owner_workspace_dir))
+    round_calls = calls or _round_calls
     for rel, text in FILES.items():
         (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
         (workspace / rel).write_text(text, encoding="utf-8")
@@ -123,7 +132,7 @@ def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, reg
     start = now - days * 86400 + 600
     store, jobs, threads = None, [], []
     for monitor in range(monitors):
-        store, thread_id = _thread(home, workspace)
+        store, thread_id = _thread(home, None if gateway_shape else workspace)
         job, _ = repo.create_job(SchedulerJobCreateRequest(
             name=f"job50_{monitor}", prompt="巡检", thread_id=thread_id, source_request_id=f"req-job50-{monitor}",
             schedule={"kind": "every", "every_seconds": 1200, "anchor_at": start - 7 * 86400, "timezone": "UTC"},
@@ -135,7 +144,7 @@ def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, reg
     rounds = 0
     plan = [(start - 4 * 3600 - 86400 + position * 1200, [("python3 tmp/old_probe.py", 0)], monitor)
             for monitor in range(monitors) for position in range(5)]
-    plan += [(start + day * 86400 + position * 1200 + monitor * 3, _round_calls(monitor, day, position), monitor)
+    plan += [(start + day * 86400 + position * 1200 + monitor * 3, round_calls(monitor, day, position), monitor)
              for day in range(days) for position in range(per_day) for monitor in range(monitors)]
     with index.open("a", encoding="utf-8") as handle:
         for begin, calls, monitor in plan:
@@ -261,6 +270,71 @@ def test_job50_detection_auto_registers_script_skill_and_workflow_draft(tmp_path
 
 
 # 规模（10x，local/main）：60 个候选与设计一致；首拍按每拍登记上限分几拍追平；稳态拍无新增；候选表增长有界。
+# Gateway 形状（E2E 实测）：会话不记 cwd，轮次在 owner 根下的任务目录 tasks/fixture 里按相对路径跑脚本；S3 每次调用记下
+#   working_dir，S5 自动固化据此找到源文件（此前退避 SOURCE_UNAVAILABLE、工作流草稿永远等不到）；两类 owner 同口径。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tmp_path, backfill, owner_kind):
+    built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
+    home, owner, workspace = built["home"], Path(built["home"].owner_home_dir), built["workspace"]
+    result = ac.refresh_owner_asset_candidates(None, home, now=NOW)
+    assert result["promoted"] == 6 and result["blocked"] == 0, result
+    assert Counter(item["status"] for item in _items(home)) == {"auto_promoted": 6}
+    scripts = ScriptStore(owner)
+    for rel, script_id in {"monitor/run_round.sh": "run_round", "monitor/judge.py": "judge",
+                           "tools/rz_search.py": "rz_search", "tmp/sum_bundle.py": "sum_bundle"}.items():
+        assert scripts.get_script(script_id)["code"] == FILES[rel]
+    assert FILES["monitor/ROUND_PROCEDURE.md"] in (owner / "skills" / "round_procedure" / "SKILL.md").read_text()
+    with closing(sqlite3.connect(usage_store.usage_db_path(owner))) as conn:
+        assert {row[0] for row in conn.execute("SELECT DISTINCT cwd FROM usage_invocations")} == {str(workspace)}
+
+
+# 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
+#   SOURCE_UNAVAILABLE，owner 根下任何文件都没有它的内容），本机管理员同样的调用照常固化（原行为）。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_auto_promotion_never_reads_sources_outside_a_scoped_owner_home(tmp_path, backfill, owner_kind):
+    marker = "owner-boundary-marker-5e1f"
+    outside = tmp_path / "elsewhere" / "probe.py"
+    outside.parent.mkdir()
+    outside.write_text(f"print('{marker}')\n", encoding="utf-8")
+    built = _build(tmp_path, owner_kind, register=True, gateway_shape=True,
+                   calls=lambda monitor, day, position: [*_round_calls(monitor, day, position), (f"python3 {outside}", 0)])
+    home, owner = built["home"], Path(built["home"].owner_home_dir)
+    ac.refresh_owner_asset_candidates(None, home, now=NOW)
+    probe = [item for item in _items(home) if item["kind"] == "script" and item["evidence"]["path"] == str(outside)]
+    assert len(probe) == 1 and probe[0]["evidence"]["content_sha256"], probe
+    holders = [path for path in owner.rglob("*") if path.is_file() and marker.encode() in path.read_bytes()]
+    if owner_kind == "local":
+        assert probe[0]["status"] == "auto_promoted"
+        assert ScriptStore(owner).get_script(probe[0]["promoted_asset"]["id"])["code"] == outside.read_text()
+        assert holders
+    else:
+        assert probe[0]["status"] == "pending" and probe[0]["blocked"]["code"] == "SOURCE_UNAVAILABLE", probe
+        assert holders == []
+
+
+# 源文件边界：scoped owner 只读 owner 根内的普通文件——经目录链接、硬链接、绝对路径或根外的根都读不到，根内文件照常；
+#   本机管理员不设边界（原行为：末级不跟随，中间目录链接可走）。
+def test_source_reads_stay_inside_a_scoped_owner_home(tmp_path):
+    assert ac._owner_bounds(_owner(tmp_path / "home", "local")) is None
+    home = _owner(tmp_path / "home", "feishu")
+    owner, bounds = Path(home.owner_home_dir), ac._owner_bounds(home)
+    workspace, outside = owner / "workspace", tmp_path / "elsewhere"
+    workspace.mkdir(parents=True, exist_ok=True)
+    outside.mkdir()
+    code = "print('boundary')\n"
+    sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    for folder in (workspace, outside):
+        (folder / "probe.py").write_text(code, encoding="utf-8")
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+    os.link(outside / "probe.py", workspace / "hard.py")
+    assert ac._source_text("probe.py", sha, [workspace], beneath=bounds) == (code, "")
+    for path, roots in (("link/probe.py", [workspace]), ("hard.py", [workspace]), (str(outside / "probe.py"), []),
+                        ("probe.py", [outside])):
+        assert ac._source_text(path, sha, roots, beneath=bounds) == (None, "SOURCE_UNAVAILABLE"), path
+    assert ac._source_text("link/probe.py", sha, [workspace], beneath=None) == (code, "")
+    assert ac._source_text(str(outside / "probe.py"), sha, [], beneath=None) == (code, "")
+
+
 @pytest.mark.slow
 def test_job50_10x_detection_catches_up_in_bounded_passes(tmp_path, backfill):
     built = _build(tmp_path, "local", monitors=10, register=True)

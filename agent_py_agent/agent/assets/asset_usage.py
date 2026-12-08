@@ -279,3 +279,19 @@ def round_invocations(owner_home, run_id) -> list[dict]:
     return [{"kind": kind, "fingerprint": fingerprint, "path": path, "content_sha256": sha, "args": args,
              "exit_code": exit_code, "started_at": _iso(started), "asset_id": asset_id or None}
             for kind, fingerprint, path, sha, args, exit_code, started, asset_id in rows]
+
+
+# LLM: 记录的相对路径以调用时的 working_dir 为基准；取同一监控、同一路径与内容最近的至多 limit 次调用记下的目录，
+#   新到旧去重。早期构建的表没有 cwd 列、库或表不存在时返回空列表。
+# 函数用途: 返回某监控调用某个脚本/文档时用过的工作目录，供 S5 自动固化找源文件。
+def invocation_dirs(owner_home, job_id, path, content_sha256, *, limit=64) -> list[str]:
+    with _reader(owner_home) as conn:
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute("SELECT cwd FROM usage_invocations WHERE job_id=? AND path=? AND content_sha256=? "
+                                "ORDER BY ended_at DESC LIMIT ?",
+                                (str(job_id), str(path), str(content_sha256), int(limit))).fetchall()
+        except sqlite3.Error:
+            return []
+    return list(dict.fromkeys(row[0] for row in rows if row[0]))

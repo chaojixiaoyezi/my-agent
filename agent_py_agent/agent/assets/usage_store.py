@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS usage_invocations(run_id TEXT NOT NULL, seq INTEGER N
     rule_id TEXT NOT NULL, kind TEXT NOT NULL, fingerprint TEXT NOT NULL, path TEXT NOT NULL,
     content_sha256 TEXT NOT NULL, args TEXT NOT NULL, exit_code INTEGER, started_at REAL NOT NULL,
     ended_at REAL NOT NULL, asset_id TEXT NOT NULL, label TEXT NOT NULL, primary_call INTEGER NOT NULL,
-    PRIMARY KEY(run_id, seq));
+    cwd TEXT NOT NULL DEFAULT '', PRIMARY KEY(run_id, seq));
 CREATE INDEX IF NOT EXISTS usage_invocations_job_time ON usage_invocations(job_id, ended_at);
 CREATE TABLE IF NOT EXISTS run_asset_usage(run_id TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
     source TEXT NOT NULL, job_id TEXT NOT NULL, rule_id TEXT NOT NULL, count INTEGER NOT NULL,
@@ -73,6 +73,9 @@ def usage_connection(owner_home):
     with RunSummaryIndex(owner_home).connection() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='usage_skill_outcomes_time'").fetchone() is None:
             conn.executescript(_DDL)
+        elif not any(row[1] == "cwd" for row in conn.execute("PRAGMA table_info(usage_invocations)")):
+            # 早期构建建的调用表没有 cwd 列：补上（旧行为空串，S5 找源文件时退回其它根）。
+            conn.execute("ALTER TABLE usage_invocations ADD COLUMN cwd TEXT NOT NULL DEFAULT ''")
         yield conn
 
 
@@ -460,7 +463,7 @@ def build_round_rows(facts, calls, skill_events, scripts, hash_file, *, now, cov
                                 record["path"],
                                 record["content_sha256"], record["args"], call["exit_code"],
                                 call["at"] or facts["ended_at"], facts["ended_at"], asset_id, record["label"],
-                                int(index == 0)))
+                                int(index == 0), call["cwd"]))
     for event in skill_events:
         if event["event"] in _ACTIVE_SKILL_EVENTS:
             add_usage("skill", event["skill_id"], "active", event["skill_id"])
@@ -496,7 +499,7 @@ def write_round_rows(conn, built_rounds) -> None:
         conn.execute(f"DELETE FROM run_asset_usage WHERE run_id IN ({marks})", chunk)
     for item in built_rounds:
         conn.execute("INSERT OR REPLACE INTO usage_rounds VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item["round"])
-        conn.executemany("INSERT INTO usage_invocations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item["invocations"])
+        conn.executemany("INSERT INTO usage_invocations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item["invocations"])
         conn.executemany("INSERT INTO run_asset_usage VALUES(?,?,?,?,?,?,?,?,?,?,?)", item["usage"])
         conn.executemany("INSERT OR IGNORE INTO usage_skill_outcomes VALUES(?,?,?,?)", item["outcomes"])
 
