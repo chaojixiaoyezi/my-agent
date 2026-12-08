@@ -1072,10 +1072,10 @@ def test_descriptor_diagnostic_reaches_actual_asset_tool_result(tmp_path, kind):
     home = tmp_path / kind
     if kind == 'script':
         tool = ScriptsTool(home)
-        params = {'action': 'register', 'script_id': 'test', 'descriptor': descriptor, 'code': 'print("{}")'}
+        params = {'action': 'register', 'description': '测试描述', 'script_id': 'test', 'descriptor': descriptor, 'code': 'print("{}")'}
     else:
         tool = WorkflowsTool(home)
-        params = {'action': 'save', 'workflow_id': 'test',
+        params = {'action': 'save', 'description': '测试描述', 'workflow_id': 'test',
                   'definition': {'descriptor': descriptor, 'steps': [], 'body_markdown': ''}}
     result = tool.execute(params)
     assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS', result.output

@@ -169,6 +169,12 @@ class ScriptStore(_AssetStore):
                     '_run_summary_generation': uuid.uuid4().hex})
             if old and old["entrypoint"].casefold() == entrypoint.casefold():
                 entrypoint = options["entrypoint"] = old["entrypoint"]
+            # 描述块只由描述作用域写入；其它写入口一律沿用锁内旧块，R2 在锁内对照旧记录判定。
+            from .asset_descriptions import merge_description, script_logic_ref
+            descriptor = replace(descriptor, metadata=merge_description(
+                self.owner_home, 'script', descriptor.id, old.get('metadata') if old else None, descriptor.metadata,
+                created=old is None, logic_changed=lambda: script_logic_ref(
+                    descriptor.to_dict() | options | {'code': code}) != script_logic_ref(old)))
             files = {entrypoint: code}
             if old and old["entrypoint"] != entrypoint:
                 files[old["entrypoint"]] = None

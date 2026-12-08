@@ -1536,7 +1536,7 @@ def test_transient_publication_io_refuses_next_overwrite_then_retries_exact_snap
         assert proof['phase'] == 'committed' and proof['snapshot']['pins']['scripts']['demo']['version'] == 1
         canonical = tmp_path / 'workflows/flow/workflow.json'
         before = canonical.read_bytes()
-        result = WorkflowsTool(tmp_path).execute({'action': 'save', 'workflow_id': 'flow',
+        result = WorkflowsTool(tmp_path).execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'flow',
             'definition': _definition('C', script_id='demo').to_dict(), 'expected_revision': 2})
         # W4A: 普通运行时异常统一为 TOOL_RUNTIME_ERROR（提示先核对资源状态、勿盲目重复调用）。
         assert result.ok is False and result.error_code == 'TOOL_RUNTIME_ERROR'
@@ -1570,7 +1570,7 @@ def _composition_rollback_call(tool, params):
 # LLM: 所有输入都是公开工作流格式，不向历史或 Store 注入替身。
 # 函数用途: 构造带真实脚本依赖的工作流。
 def _workflow(identifier, body):
-    return {'action': 'save', 'workflow_id': identifier, 'definition': {
+    return {'action': 'save', 'description': '测试描述', 'workflow_id': identifier, 'definition': {
         'descriptor': {'name': identifier, 'access_targets': [], 'data_sources': [],
                        'credential_refs': [], 'io_contract': {}},
         'body_markdown': body,
@@ -1582,7 +1582,7 @@ def _workflow(identifier, body):
 def _fixture(home, *, ordinary_history=False):
     scripts, tool, store = ScriptsTool(home), WorkflowsTool(home), WorkflowStore(home)
     for identifier in ('s1', 's2'):
-        _composition_rollback_call(scripts, {'action': 'register', 'script_id': identifier, 'code': 'print(1)\n',
+        _composition_rollback_call(scripts, {'action': 'register', 'description': '测试描述', 'script_id': identifier, 'code': 'print(1)\n',
                        'descriptor': {'name': identifier, 'access_targets': [], 'data_sources': [],
                                       'credential_refs': [], 'io_contract': {}}})
     _composition_rollback_call(tool, _workflow('wf-base', 'base v1'))
@@ -1594,7 +1594,7 @@ def _fixture(home, *, ordinary_history=False):
     binding = save_monitor_binding(home, 'm1', workflow_ids=['wf-base'], appended_steps=tail)
     assert binding['metadata']['composition']['base_version'] == 1
     for identifier in ('s1', 's2'):
-        _composition_rollback_call(scripts, {'action': 'update', 'script_id': identifier, 'code': 'print(2)\n',
+        _composition_rollback_call(scripts, {'action': 'update', 'description': '测试描述', 'script_id': identifier, 'code': 'print(2)\n',
                        'expected_revision': 1})
     _composition_rollback_call(tool, {**_workflow('wf-base', 'base v2'), 'expected_revision': 1})
     second = save_monitor_composition(home, 'm1', 'wf-base', 2, tail)

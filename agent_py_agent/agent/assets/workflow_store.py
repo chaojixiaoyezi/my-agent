@@ -395,6 +395,12 @@ class WorkflowStore(_AssetStore):
             metadata['_run_summary_generation'] = previous.descriptor.metadata['_run_summary_generation']
         else:
             metadata.pop('_run_summary_generation', None)
+        # 描述块只由描述作用域写入；其它写入口一律沿用锁内旧块，R2 在锁内对照旧定义判定。
+        from .asset_descriptions import merge_description, workflow_logic_ref
+        metadata = merge_description(
+            self.owner_home, 'workflow', definition.descriptor.id,
+            previous.descriptor.metadata if previous is not None else None, metadata, created=previous is None,
+            logic_changed=lambda: workflow_logic_ref(definition.to_dict()) != workflow_logic_ref(previous.to_dict()))
         definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
         definition = with_workflow_step_refs(definition)
         business = definition.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA)

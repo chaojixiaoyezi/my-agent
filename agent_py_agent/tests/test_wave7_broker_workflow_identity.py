@@ -122,12 +122,12 @@ def test_script_source_guard_stops_before_execution(tmp_path):
 # 函数用途: 覆盖ScriptsTool与WorkflowsTool的公开CAS透传。
 def test_tools_revision_conflict_is_structured(tmp_path):
     row = save_script(tmp_path)
-    result = ScriptsTool(tmp_path).execute({'action': 'update', 'script_id': 'collect', 'code': 'changed', 'expected_revision': row['revision'] + 1})
+    result = ScriptsTool(tmp_path).execute({'action': 'update', 'description': '测试描述', 'script_id': 'collect', 'code': 'changed', 'expected_revision': row['revision'] + 1})
     assert not result.ok and json.loads(result.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
     assert ScriptStore(tmp_path).get_script('collect')['code'] != 'changed'
     definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), ())
     saved = WorkflowStore(tmp_path).save_workflow(definition)
-    result = WorkflowsTool(tmp_path).execute({'action': 'save', 'workflow_id': 'daily', 'definition': saved.to_dict(),
+    result = WorkflowsTool(tmp_path).execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'daily', 'definition': saved.to_dict(),
         'expected_revision': saved.descriptor.revision + 1})
     assert not result.ok and json.loads(result.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
 

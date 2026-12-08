@@ -12,7 +12,7 @@ from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 # LLM: 仅构造临时测试资产，不读取当前用户资产。
 # 函数用途: 提供满足标准Key的脚本参数。
 def script_params(*, metadata=None, code='print(1)\n'):
-    return {'action': 'register', 'script_id': 'demo', 'code': code, 'descriptor': {
+    return {'action': 'register', 'description': '测试描述', 'script_id': 'demo', 'code': code, 'descriptor': {
         'name': 'demo', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
         'io_contract': {}, 'metadata': metadata or {}}}
 
@@ -20,7 +20,7 @@ def script_params(*, metadata=None, code='print(1)\n'):
 # LLM: 步骤绑定是真实结构化引用，不运行脚本。
 # 函数用途: 提供工作流创建参数。
 def workflow_params(*, metadata=None):
-    return {'action': 'save', 'workflow_id': 'flow', 'definition': {'descriptor': {
+    return {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow', 'definition': {'descriptor': {
         'name': 'flow', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
         'io_contract': {}, 'metadata': metadata or {}}, 'steps': [
             {'step_id': 'fetch', 'name': 'fetch', 'mode': 'deterministic_script', 'script_id': 'demo'}]}}
@@ -74,11 +74,11 @@ def test_workflow_draft_publish_and_missing_draft(tmp_path):
     call(tool, {**params, 'action': 'draft'})
     assert tool._store().get_workflow('flow') is None
     assert latest_version(tmp_path, 'workflow', 'flow') is None
-    data = call(tool, {'action': 'publish', 'workflow_id': 'flow', 'summary_line': '首次发布'})
+    data = call(tool, {'action': 'publish', 'description': '测试描述', 'workflow_id': 'flow', 'summary_line': '首次发布'})
     assert data['version_recording']['version'] == 1
     assert latest_version(tmp_path, 'workflow', 'flow')['summary_line'] == '首次发布'
     assert call(tool, {'action': 'get', 'workflow_id': 'flow'})['draft']['exists'] is False
-    result = tool.execute({'action': 'publish', 'workflow_id': 'flow'})
+    result = tool.execute({'action': 'publish', 'description': '测试描述', 'workflow_id': 'flow'})
     assert not result.ok and json.loads(result.output)['error_code'] == 'ASSET_DRAFT_NOT_FOUND'
     assert result.effect_outcome != 'confirmed'
 
@@ -92,7 +92,7 @@ def test_rollback_appends_version_and_lists_history(tmp_path, kind):
     tool = ScriptsTool(tmp_path) if kind == 'script' else WorkflowsTool(tmp_path)
     first = script_params() if kind == 'script' else workflow_params()
     call(tool, first)
-    changed = {**first, 'action': 'update', 'code': 'print(2)\n'} if kind == 'script' else workflow_params()
+    changed = {**first, 'action': 'update', 'description': '测试描述', 'code': 'print(2)\n'} if kind == 'script' else workflow_params()
     if kind == 'workflow':
         changed['definition']['body_markdown'] = '第二版'
     call(tool, changed)
@@ -181,7 +181,7 @@ def test_publish_history_failure_retains_draft(tmp_path, monkeypatch):
         raise OSError('simulated I/O error')
 
     monkeypatch.setattr(revision_history, 'record_version', fail_record)
-    result = tool.execute({'action': 'publish', 'workflow_id': 'flow'})
+    result = tool.execute({'action': 'publish', 'description': '测试描述', 'workflow_id': 'flow'})
     assert get_draft(tmp_path, 'workflow', 'flow') is not None
     assert tool._store().get_workflow('flow') is not None
     assert not result.ok and result.effect_outcome != 'confirmed'

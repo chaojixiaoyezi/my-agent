@@ -27,6 +27,7 @@ from . import (
     skill_asset_id,
     valid_skill_reference,
 )
+from .asset_description import DESCRIPTION_KEY
 from .descriptor import AssetDescriptor, AssetRefs, clean_json
 
 # 常量用途: 启停前像核对在任何写入之前失败时的结构化原因，调用方据此确认本次没有写入原生字节。
@@ -203,14 +204,25 @@ def _catalog_projection(descriptor, source, stable_id, content_hash, text, inclu
     return descriptor
 
 
+# LLM: 显式描述块只认 skill_meta.json 顶层键；SKILL.md 头部或 metadata 里的同名键一律丢弃，避免正文伪造描述历史。
+# 函数用途: 把侧文件里的描述块放进描述符 metadata，目录发现和授权快照两条路径共用。
+def _with_sidecar_description(descriptor, side):
+    descriptor.pop(DESCRIPTION_KEY, None)
+    descriptor['metadata'].pop(DESCRIPTION_KEY, None)
+    if isinstance(side.get(DESCRIPTION_KEY), dict):
+        descriptor['metadata'][DESCRIPTION_KEY] = side[DESCRIPTION_KEY]
+    return descriptor
+
+
 # LLM: 来源和内容hash来自发现事实；稳定引用保留原生Unicode名称，安全资产ID仍从实际目录派生。
 # 函数用途: 从发现文件生成来源固定的资产描述符。
 def _catalog_descriptor(path, source, owner_id, include_body):
     text = _text(path.parent, 'SKILL.md')
     if text is None:
         raise FileNotFoundError('Skill正文不存在')
-    meta = _merged_metadata(_frontmatter(text), _sidecar(path.parent))
-    descriptor = _descriptor(path.parent, meta, owner_id)
+    side = _sidecar(path.parent)
+    meta = _merged_metadata(_frontmatter(text), side)
+    descriptor = _with_sidecar_description(_descriptor(path.parent, meta, owner_id), side)
     name = meta.get('name') or path.parent.name
     stable_id = valid_skill_reference(f'{source}:{name}')
     return _catalog_projection(descriptor, source, stable_id, sha256(text.encode('utf-8')).hexdigest(), text, include_body)
@@ -230,10 +242,11 @@ def _freeze_skill_asset_metadata(entry):
         raise FileNotFoundError('Skill正文不存在')
     if sha256(text.encode('utf-8')).hexdigest() != entry.content_sha256:
         raise SkillSnapshotError('SKILL_SNAPSHOT_STALE', f'skill={entry.stable_id}')
-    meta = _merged_metadata(_frontmatter(text), _sidecar(directory))
+    side = _sidecar(directory)
+    meta = _merged_metadata(_frontmatter(text), side)
     if not entry.enabled or meta.get('enabled', True) is False:
         raise SkillSnapshotError('ASSET_DISABLED_BY_OWNER', f'skill={entry.stable_id}')
-    descriptor = _descriptor(directory, meta, '')
+    descriptor = _with_sidecar_description(_descriptor(directory, meta, ''), side)
     fields = {key: descriptor[key] for key in
               ('version', 'access_targets', 'data_sources', 'credential_refs', 'io_contract')}
     return descriptor['refs'], descriptor['metadata'], fields

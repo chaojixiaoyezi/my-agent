@@ -172,7 +172,7 @@ def test_script_kind_defaults_but_explicit_conflict_is_structured(tmp_path):
 
     descriptor = {'name': 'sample', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}
     tool = ScriptsTool(tmp_path)
-    conflict = tool.execute({'action': 'register', 'script_id': 'sample', 'descriptor': {**descriptor, 'kind': 'workflow'}, 'code': 'pass'})
+    conflict = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'sample', 'descriptor': {**descriptor, 'kind': 'workflow'}, 'code': 'pass'})
     assert not conflict.ok and conflict.effect_outcome == 'not_started'
     data = json.loads(conflict.output)
     assert conflict.error_code == 'TOOL_INVALID_ARGUMENTS'
@@ -183,7 +183,7 @@ def test_script_kind_defaults_but_explicit_conflict_is_structured(tmp_path):
     from agent_py_agent.agent.assets.script_store import ScriptStore
 
     assert ScriptStore(tmp_path).get_script('sample') is None
-    saved = tool.execute({'action': 'register', 'script_id': 'sample', 'descriptor': descriptor, 'code': 'print("{}")'})
+    saved = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'sample', 'descriptor': descriptor, 'code': 'print("{}")'})
     assert saved.ok and json.loads(saved.output)['kind'] == 'script'
 
 

@@ -40,7 +40,7 @@ def _sample_descriptor(asset_id: str, kind: str) -> dict[str, object]:
 def _register_script(scripts_tool: ScriptsTool, script_id: str, code: str) -> None:
     outcome = scripts_tool.execute(
         {
-            "action": "register",
+            "action": "register", "description": "测试描述",
             "script_id": script_id,
             "descriptor": _sample_descriptor(script_id, "script"),
             "code": code,
@@ -86,7 +86,7 @@ def test_real_workflows_and_scripts_schemas_prune_unreachable_defs_and_preserve_
 
     # 裁剪后的 provider schema 仍可通过正常 save 请求校验
     valid_save = {
-        "action": "save",
+        "action": "save", "description": "测试描述",
         "workflow_id": "pruned-check",
         "definition": {
             "descriptor": {
@@ -221,7 +221,7 @@ def test_workflow_run_failure_returns_actionable_partial_steps_receipt(tmp_path:
     workflows_tool = WorkflowsTool(tmp_path, engine=WorkflowEngine(tmp_path))
     saved = workflows_tool.execute(
         {
-            "action": "save",
+            "action": "save", "description": "测试描述",
             "workflow_id": "daily",
             "definition": {
                 "descriptor": _sample_descriptor("daily", "workflow"),
@@ -266,7 +266,7 @@ def test_workflow_run_first_step_failure_reports_not_started_and_sanitizes_long_
     workflows_tool = WorkflowsTool(tmp_path, engine=WorkflowEngine(tmp_path))
     workflows_tool.execute(
         {
-            "action": "save",
+            "action": "save", "description": "测试描述",
             "workflow_id": "single-step",
             "definition": {
                 "descriptor": _sample_descriptor("single-step", "workflow"),
@@ -336,7 +336,7 @@ def test_workflow_unknown_effect_still_triggers_reconciliation_without_advising_
     )
     workflows_tool.execute(
         {
-            "action": "save",
+            "action": "save", "description": "测试描述",
             "workflow_id": "unknown-flow",
             "definition": {
                 "descriptor": _sample_descriptor("unknown-flow", "workflow"),

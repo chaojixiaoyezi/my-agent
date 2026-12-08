@@ -21,6 +21,8 @@ from ..assets.asset_dependents import (
     require_revision,
     workflow_projection,
 )
+from ..assets.asset_description import AssetDescriptionError
+from ..assets.asset_descriptions import description_scope
 from ..assets.descriptor import AssetDescriptor, asset_descriptor_from_definition
 from ..assets.revision_history import (
     blob_get,
@@ -60,6 +62,7 @@ from .models import BaseTool
 from .scripts_tool import (
     _annotate_schema_properties,
     _annotate_shared_asset_defs,
+    _description_refusal,
     _dispatch,
     _outcome,
     _owner,
@@ -565,6 +568,10 @@ class WorkflowsTool(BaseTool):
                 'description': 'diff 对比的目标整数版本号或 rollback 要恢复到的历史版本号（>= 1）。'},
             'summary_line': {'type': 'string', 'maxLength': 120,
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
+            'description': {'type': 'string', 'maxLength': 4000,
+                'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
+                                '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'
+                                '不产生新逻辑版本。不要写进 metadata。')},
             'include_monitors': {'type': 'boolean',
                 'description': 'impact/status 查询时是否一并包含关联监控引用。'},
             'status_cursor': {'type': 'array', 'minItems': 2, 'maxItems': 2,
@@ -1064,6 +1071,8 @@ class WorkflowsTool(BaseTool):
             return _post_commit_failure('workflows', exc, params=params)
         except AssetActionError as exc:
             return _outcome('workflows', exc.data, False, exc.code, effect_outcome='not_started')
+        except AssetDescriptionError as exc:
+            return _description_refusal('workflows', exc)
         except WorkflowExecutionError as exc:
             outcome = _outcome('workflows', exc.receipt, False, 'WORKFLOW_EXECUTION_FAILED',
                             effect_outcome=exc.receipt['effect_outcome'], failure_stage=(
@@ -1213,7 +1222,9 @@ class WorkflowsTool(BaseTool):
             if raw is None:
                 raise AssetActionError('ASSET_HISTORY_BLOB_MISSING')
             definition = self._from_flat(json.loads(raw))
-            data = self._save_definition(definition.to_dict(), workflow_id, params.get('expected_revision'))
+            # 发布=完整校验+R2：逻辑相对已发布版本（或新建）有变化时必须同时给出 description。
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+                data = self._save_definition(definition.to_dict(), workflow_id, params.get('expected_revision'))
             recording = (_VERSION_OPERATION.get() or {}).get('recording', {})
             if recording.get('recorded') is not True:
                 return {**data, 'publish_complete': False, 'committed': True, 'effect_outcome': 'unknown'}
@@ -1235,8 +1246,12 @@ class WorkflowsTool(BaseTool):
                 return self._save_definition(self._from_flat(payload).to_dict(), workflow_id, params['expected_revision'])
         if action == 'save':
             if 'source_ref' in params:
-                return self._save_package_template(params['source_ref'], workflow_id, params.get('expected_revision'))
-            return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
+                # 从包模板派生同样是创建，描述必填。
+                with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+                    return self._save_package_template(params['source_ref'], workflow_id,
+                                                       params.get('expected_revision'))
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+                return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
         definition = store.get_workflow(workflow_id)
         if definition is None:
             raise ValueError('工作流不存在')

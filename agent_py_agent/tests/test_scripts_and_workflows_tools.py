@@ -15,13 +15,13 @@ def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, fie
 
     tool = api[0](tmp_path / 'owner')
     code = 'token = 1\nprint("{}")\n'
-    registered = tool.execute({'action': 'register', 'script_id': 'audit',
+    registered = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'audit',
                               'descriptor': descriptor('audit'), 'code': code})
     assert registered.ok, registered.output
     replacement = 'token = 2\nprint("new")\n'
     patch = {'timeout_seconds': 30, 'descriptor': {**descriptor('audit'), 'name': '新说明'},
              'code': replacement}
-    updated = tool.execute({'action': 'update', 'script_id': 'audit', field: patch[field]})
+    updated = tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'audit', field: patch[field]})
     assert updated.ok, updated.output
     expected = replacement if field == 'code' else code
     raw = ScriptStore(tool.owner_home).get_script('audit')['code']
@@ -61,7 +61,7 @@ def test_native_chinese_skill_snapshot_can_save_and_bind(tmp_path, api, director
     tool = api[1](home, skill_snapshot_provider=lambda: snapshot)
     definition = {'descriptor': descriptor('audit', 'workflow'), 'steps': [
         {'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_ids': [reference]}]}
-    saved = tool.execute({'action': 'save', 'workflow_id': 'audit', 'definition': definition})
+    saved = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'audit', 'definition': definition})
     assert saved.ok, saved.output
     bound = tool.execute({'action': 'bind_skill', 'workflow_id': 'audit', 'step_id': 'judge', 'skill_id': reference})
     assert bound.ok, bound.output
@@ -160,8 +160,8 @@ def test_script_crud_and_summary(api, tmp_path):
     assert {'id', 'name', 'access_targets', 'data_sources', 'credential_refs', 'used_by', 'runtime_summary'} <= rows[0].keys()
     assert 'code' not in rows[0]
     assert call(tool, 'get', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
-    assert not tool.execute({'action': 'register', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass'}).ok
-    assert not tool.execute({'action': 'update', 'script_id': 'absent', 'code': 'pass'}).ok
+    assert not tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass'}).ok
+    assert not tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'absent', 'code': 'pass'}).ok
     call(tool, 'update', script_id='collect', code='print(\'{"value": 2}\')')
     assert call(scripts(tmp_path / 'one'), 'get', script_id='collect')['code'].endswith('2}\')')
     assert call(scripts(tmp_path / 'two'), 'list')['scripts'] == []
@@ -177,7 +177,7 @@ def test_required_extraction_keys(api, tmp_path, field):
     tool = api[0](tmp_path)
     data = descriptor()
     del data[field]
-    result = tool.execute({'action': 'register', 'script_id': 'collect', 'descriptor': data, 'code': 'pass'})
+    result = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'collect', 'descriptor': data, 'code': 'pass'})
     assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS'
     assert not (tmp_path / 'scripts/collect/script.json').exists()
 
@@ -188,7 +188,7 @@ def test_required_extraction_keys(api, tmp_path, field):
                                    {'entrypoint': 'script.json'}, {'timeout_seconds': 0},
                                    {'interpreter': 'python3 -c pass'}, {'descriptor': descriptor('wrong')}])
 def test_invalid_script_registration(api, tmp_path, params):
-    args = {'action': 'register', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass', **params}
+    args = {'action': 'register', 'description': '测试描述', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass', **params}
     result = api[0](tmp_path).execute(args)
     assert not result.ok
     assert not (tmp_path / 'scripts/collect/script.json').exists()
@@ -306,7 +306,7 @@ def test_symlink_code_refused(api, tmp_path):
     leaf.unlink()
     leaf.symlink_to(marker)
     assert not tool.execute({'action': 'get', 'script_id': 'collect'}).ok
-    assert not tool.execute({'action': 'update', 'script_id': 'collect', 'code': 'new'}).ok
+    assert not tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'collect', 'code': 'new'}).ok
     assert marker.read_text() == 'keep'
 
 
@@ -328,7 +328,7 @@ def test_tool_policies_and_schemas(api, tmp_path):
 # LLM: 纯参数预检不能创建Owner或调用后端；未知动作、错类型与条件缺参须在claim前拒绝。
 # 函数用途: 验证直接调用及宿主preclaim验证共用参数规则。
 @pytest.mark.parametrize(('which', 'params'), [
-    (0, {'action': 'run'}), (0, {'action': 'register', 'script_id': 'x', 'code': 'pass'}),
+    (0, {'action': 'run'}), (0, {'action': 'register', 'description': '测试描述', 'script_id': 'x', 'code': 'pass'}),
     (0, {'action': 'record_candidate', 'script_id': 'x', 'source_id': 'apps'}),
     (0, {'action': 'run', 'script_id': 'x', 'override_data_sources': 'bad'}),
     (1, {'action': 'resume'}), (1, {'action': 'bind_skill', 'workflow_id': 'w', 'step_id': 's'}),
@@ -431,7 +431,7 @@ def test_canonical_executor_reads_and_denied_run(api, tmp_path):
 # 函数用途: 证明路径样式编号在无IO预检就被拒绝。
 @pytest.mark.parametrize(('which', 'params'), [
     (0, {'action': 'get', 'script_id': '../escape'}),
-    (0, {'action': 'update', 'script_id': 'collect', 'entrypoint': '../evil.py'}),
+    (0, {'action': 'update', 'description': '测试描述', 'script_id': 'collect', 'entrypoint': '../evil.py'}),
     (1, {'action': 'resume', 'workflow_run_id': '../../other'}),
     (1, {'action': 'bind_skill', 'workflow_id': 'daily', 'step_id': 'judge', 'skill_id': '../secret'}),
 ])
@@ -572,7 +572,7 @@ def test_default_workflow_skill_analysis(api, tmp_path, mode, match):
     (0, {'action': 'run', 'script_id': 'x', 'inputs': '{}'}),
     (0, {'action': 'run', 'script_id': 'x', 'override_data_sources': '[]'}),
     (0, {'action': 'update_sources', 'script_id': 'x', 'source_id': 'a', 'add': '["x"]'}),
-    (1, {'action': 'save', 'workflow_id': 'x', 'definition': '{}'}),
+    (1, {'action': 'save', 'description': '测试描述', 'workflow_id': 'x', 'definition': '{}'}),
     (1, {'action': 'run', 'workflow_id': 'x', 'inputs': '{}'}),
 ])
 def test_native_json_parameters_only(api, tmp_path, which, params):
@@ -739,13 +739,13 @@ def test_full_access_approval_and_deterministic_effect_outcomes(api, tmp_path):
 
     # descriptor 缺省自动补齐 id/kind，且退出码失败不能证明业务未写，返回 effect_outcome='unknown'
     desc_without_id_kind = {k: v for k, v in descriptor('collect', 'script').items() if k not in ('id', 'kind')}
-    assert scripts.execute({'action': 'register', 'script_id': 'collect', 'descriptor': desc_without_id_kind, 'code': 'import sys; sys.exit(9)'}).ok
+    assert scripts.execute({'action': 'register', 'description': '测试描述', 'script_id': 'collect', 'descriptor': desc_without_id_kind, 'code': 'import sys; sys.exit(9)'}).ok
     failed = scripts.execute({'action': 'run', 'script_id': 'collect'})
     assert not failed.ok and failed.effect_outcome == 'unknown'
     failed.handler_executed = True
     assert _operation_status_for_result(failed) == TOOL_OPERATION_UNKNOWN
 
-    invalid = scripts.execute({'action': 'register', 'script_id': 'bad', 'descriptor': {'name': 'x'}, 'code': 'pass'})
+    invalid = scripts.execute({'action': 'register', 'description': '测试描述', 'script_id': 'bad', 'descriptor': {'name': 'x'}, 'code': 'pass'})
     assert not invalid.ok and invalid.effect_outcome == 'not_started'
     invalid.handler_executed = True
     assert _operation_status_for_result(invalid) == TOOL_OPERATION_FAILED
@@ -1290,7 +1290,7 @@ def test_workflow_model_definition_types_reject_strings_then_accept_corrected_sa
     tool = WorkflowsTool(tmp_path)
     definition = {'descriptor': {'name': '类型修正', 'access_targets': [], 'data_sources': [],
                                 'credential_refs': [], 'io_contract': {}}, 'steps': []}
-    request = {'action': 'save', 'workflow_id': 'typed-definition', 'definition': definition}
+    request = {'action': 'save', 'description': '测试描述', 'workflow_id': 'typed-definition', 'definition': definition}
     schema = tool.model_spec.input_schema
     from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_anthropic_tool
 
@@ -1327,7 +1327,7 @@ def test_scripts_descriptor_schema_rejects_bad_nested_type_then_corrected_regist
     tool = ScriptsTool(tmp_path)
     body = {'name': '脚本类型校验', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
             'io_contract': {'inputs': ['value'], 'outputs': ['result']}}
-    request = {'action': 'register', 'script_id': 'typed-script', 'descriptor': body,
+    request = {'action': 'register', 'description': '测试描述', 'script_id': 'typed-script', 'descriptor': body,
                'code': 'import json,sys\nx=json.load(sys.stdin)\nprint(json.dumps({"result":x["value"]}))\n'}
     wrong = deepcopy(request)
     wrong['descriptor']['access_targets'] = ''
@@ -1364,7 +1364,7 @@ def test_scripts_descriptor_schema_preserves_complex_json_and_rejects_undeclared
         'io_contract': {'inputs': [{'name': 'values', 'type': 'array'}], 'outputs': ['result'],
                         'output_types': {'result': 'array'}},
         'metadata': {'examples': [{'values': [1, None, True, '中文'], 'mime': 'application/x-future-test'}]}}
-    args = {'action': 'register', 'script_id': 'complex-script', 'descriptor': descriptor_value,
+    args = {'action': 'register', 'description': '测试描述', 'script_id': 'complex-script', 'descriptor': descriptor_value,
             'code': 'import json\nprint(json.dumps({"result": [1,2]}))\n'}
     assert validate_tool_input(args, tool.model_spec.input_schema).ok
     saved = tool.execute(args)
