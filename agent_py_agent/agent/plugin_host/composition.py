@@ -17,10 +17,13 @@ def domain_name(action: str) -> str:
     from .business_action_specs import business_plugin_actions
     if action in business_plugin_actions():
         return "business"
+    from .action_specs_asset_graph import ASSET_GRAPH_ACTIONS
     from .action_specs_audit_bots import AUDIT_BOT_ACTIONS
     from .action_specs_substrate import SUBSTRATE_ACTIONS
     from .action_specs_v2_ext import V2_ACTIONS
     from .action_specs_v2_portal import PORTAL_V2_ACTIONS
+    if action in ASSET_GRAPH_ACTIONS:
+        return "asset_graph"
     if action in SUBSTRATE_ACTIONS:
         return 'substrate'
     if action in PORTAL_V2_ACTIONS:
@@ -62,6 +65,9 @@ def domain_ready(action: str, ports: HostDomainPorts) -> bool:
     if name == "capabilities_v2":
         from .capabilities_v2_handlers import capabilities_v2_ready
         return capabilities_v2_ready(action, ports)
+    if name == "asset_graph":
+        from .asset_graph_v2_handlers import asset_graph_ready
+        return asset_graph_ready(action, ports)
     if name == "host":
         return True
     port = {"conversation": ports.conversation, "local_users": ports.local_users,
@@ -141,6 +147,9 @@ def _invoke(authorized: AuthorizedCall, ports: HostDomainPorts):
     if name == "capabilities_v2":
         from .capabilities_v2_handlers import call_capabilities_v2
         return call_capabilities_v2(authorized, ports)
+    if name == "asset_graph":
+        from .asset_graph_v2_handlers import call_asset_graph
+        return call_asset_graph(authorized, ports)
     if name == "host":
         return discover(authorized, ports)
     if name == "conversation":

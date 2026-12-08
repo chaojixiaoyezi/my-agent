@@ -419,6 +419,10 @@ def test_legacy_143_actions_remain_byte_equivalent():
     specs = action_specs()
     # GAP158-W7 新增三个工作区写动作；它们不属于原 143 项冻结合同。
     added_actions = {"workspace.files.mkdir", "workspace.files.write", "workspace.files.delete"}
+    # 资产图 Wave 2 新增九个 assets.* 动作（action_specs_asset_graph），同样不属于原 143 项。
+    from agent_py_agent.agent.plugin_host.action_specs_asset_graph import ASSET_GRAPH_ACTIONS
+
+    added_actions |= ASSET_GRAPH_ACTIONS
     assert added_actions <= specs.keys()
     old = {name: {"name": spec.name, "mode": spec.mode, "capabilities": sorted(spec.capabilities),
                   "schema": spec.payload_schema, "scope_requirements": list(spec.scope_requirements),
