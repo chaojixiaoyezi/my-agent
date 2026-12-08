@@ -3,6 +3,7 @@
 # 模块用途: 管理自学Skill试用、3/4/5阶梯淘汰与恢复、80/20探索推荐、有界游标维护与安全可恢复归档。
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import time
@@ -1000,8 +1001,10 @@ def _fold_skill_usage(
             return fresh, updated, "retired"
         return fresh, fresh.skills.get(current.name, updated), "changed"
 
-    hurt_now = max(0, int(maint.get("hurt_count") or 0))
-    uses_now = max(0, int(maint.get("uses_since_hurt") or 0))
+    _track_minor_edit(store, current, maint, cur_sha)
+    if maint != updated.maintenance:
+        updated = replace(current, maintenance=maint)
+    hurt_now, uses_now = _effective_strike_counts(maint)
     if bound_record and hurt_now < MAX_STRIKE_COUNT and uses_now >= BASE_ESTABLISH_USES_COUNT + hurt_now:
         if maint.get("state") in {"trial", "active"} and maint.get("quality") != "established":
             maint["quality"] = "established"
@@ -1015,6 +1018,95 @@ def _fold_skill_usage(
     if updated is not current:
         return replace(registry, skills={**registry.skills, current.name: updated}), updated, "changed"
     return registry, current, "unchanged"
+
+
+# LLM: "小改动"精确定义：CRLF/CR 归一为 LF；去掉 YAML 头里的 description 字段（含缩进或块标量续行）；
+#   再把所有空白串压成一个空格并去首尾。两版正文在此规范化后逐字节相同即为小改动（只改描述、格式或空白）。
+# 函数用途: 计算 SKILL.md 的小改动指纹，用于判断版本变化是否应保留转正计数。
+def skill_minor_fingerprint(text: str) -> str:
+    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept, index = [], 0
+    if lines and lines[0].strip() == "---":
+        end = next((pos for pos in range(1, len(lines)) if lines[pos].strip() == "---"), None)
+        if end is not None:
+            kept.append(lines[0])
+            index, skipping = 1, False
+            while index < end:
+                line = lines[index]
+                if skipping and (line.startswith((" ", "\t")) or not line.strip()):
+                    index += 1
+                    continue
+                skipping = line.split(":", 1)[0].strip() == "description" and ":" in line
+                if not skipping:
+                    kept.append(line)
+                index += 1
+    kept.extend(lines[index:])
+    return hashlib.sha256(" ".join("\n".join(kept).split()).encode("utf-8")).hexdigest()
+
+
+# LLM: 读当前版本正文并核对 sha，与所有权核验同一锚点和 no-follow 读法；读不到或 sha 不符返回 None，不猜版本。
+# 函数用途: 取当前登记版本的 SKILL.md 正文。
+def _current_skill_text(store: SkillLearningStore, current: LearnedSkill) -> str | None:
+    try:
+        is_archived = current.maintenance.get("state") == "archived"
+        anchor = store.directory if is_archived else store.skills_root
+        dir_parts = (("archived", current.name) if is_archived else
+                     store.skill_path(current.name, record=current).parent.relative_to(store.skills_root).parts)
+        text = read_text_beneath(anchor, (*dir_parts, "SKILL.md"))
+    except (NoFollowPathError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    if text is None or skill_content_sha256(text) != str(current.sha256 or "").lower():
+        return None
+    return text
+
+
+# LLM: 版本 sha 变化时才读一次正文算指纹：与上一版指纹相同（小改动）就把上一版的有效计数（含携带部分）
+#   及负反馈数一起带到新版本，等同于这次编辑没有发生；不同则清空携带。新版本出现负反馈后携带的使用次数作废，
+#   携带的负反馈数保留，只会更严不会放松。basis 每次折叠都刷新为当前有效计数，供下一次小改动继承。
+# 函数用途: 维护小改动携带计数，使只改描述/格式/空白的新版本不清零转正计数。
+def _track_minor_edit(store: SkillLearningStore, current: LearnedSkill, maint: dict, cur_sha: str) -> None:
+    if not cur_sha:
+        return
+    basis = maint.get("minor_edit_basis") if isinstance(maint.get("minor_edit_basis"), dict) else None
+    if basis is None or basis.get("sha256") != cur_sha:
+        text = _current_skill_text(store, current)
+        if text is None:
+            return
+        fingerprint = skill_minor_fingerprint(text)
+        if basis is not None and basis.get("fingerprint") == fingerprint:
+            maint["minor_edit_carry"] = {"uses": max(0, int(basis.get("uses") or 0)),
+                                         "hurt": max(0, int(basis.get("hurt") or 0))}
+        else:
+            maint.pop("minor_edit_carry", None)
+        basis = {"sha256": cur_sha, "fingerprint": fingerprint}
+    carry = maint.get("minor_edit_carry")
+    if isinstance(carry, dict) and (int(maint.get("hurt_count") or 0) > 0 or int(maint.get("strike_epoch") or 0) > 0):
+        maint["minor_edit_carry"] = carry = {"uses": 0, "hurt": max(0, int(carry.get("hurt") or 0))}
+    hurt, uses = _effective_strike_counts(maint)
+    maint["minor_edit_basis"] = {**basis, "uses": uses, "hurt": hurt}
+
+
+# LLM: 原规则输入 = 当前版本计数 + 小改动携带；没有携带时与旧口径完全一致。
+# 函数用途: 返回(有效负反馈数, 有效自上次负反馈以来的使用数)。
+def _effective_strike_counts(maint: dict) -> tuple[int, int]:
+    carry = maint.get("minor_edit_carry") if isinstance(maint.get("minor_edit_carry"), dict) else {}
+    hurt = max(0, int(maint.get("hurt_count") or 0)) + max(0, int(carry.get("hurt") or 0))
+    uses = max(0, int(maint.get("uses_since_hurt") or 0)) + max(0, int(carry.get("uses") or 0))
+    return hurt, uses
+
+
+# LLM: 与 _fold_skill_usage 的转正条件同一口径（基础次数 + 有效负反馈数 - 有效使用数）；已 established 为 0，
+#   负反馈已达上限或不在 trial/active 状态时无法转正，返回 None。只读，不改维护投影。
+# 函数用途: 计算"还差几次有效使用才能转正"。
+def uses_to_establish(maint: dict) -> int | None:
+    if maint.get("quality") == "established":
+        return 0
+    if maint.get("state", "trial") not in {"trial", "active"}:
+        return None
+    hurt, uses = _effective_strike_counts(maint)
+    if hurt >= MAX_STRIKE_COUNT:
+        return None
+    return max(0, BASE_ESTABLISH_USES_COUNT + hurt - uses)
 
 
 def _verify_single_ownership(store: SkillLearningStore, current: LearnedSkill) -> str:
