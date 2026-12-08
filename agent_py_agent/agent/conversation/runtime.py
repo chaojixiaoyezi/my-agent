@@ -3474,7 +3474,7 @@ def _skip_pending_wake_signal(
 
     if (
         not _wake_survives_inactive_root(signal)
-        and _wake_signal_root_is_inactive(scheduler.store, signal)
+        and _wake_signal_root_is_inactive(scheduler.store, signal, agent=scheduler.runtime.agent)
     ):
         completion = process_completion_delivery_state(scheduler.runtime.agent, signal)
         if not completion:
@@ -3484,6 +3484,8 @@ def _skip_pending_wake_signal(
 
                 # 停放的定时执行已不再 active（停止、结束、删除或暂停计划之后）：续跑不会再来，先撤下同任务的停放标记（S11）。
                 clear_user_input_yield_parked(scheduler.store, signal.thread_id, str(signal.root_task_id or ""))
+            # 定时运行已结束而链接仍 active（派生续接残留、强杀或恢复后的根）：顺带按运行终态 CAS 收掉这条链接。
+            _close_ended_scheduled_wake_root(scheduler.store, signal, agent=scheduler.runtime.agent, now=current)
             scheduler._mark_signal(signal, current, handled)
             return True
         if completion != "ready":
@@ -3811,8 +3813,10 @@ def _observation_batch_semantics(
 
 
 # LLM: 优先按 task_id 单条读取任务关联判断根任务是否已非 active；不兼容直读的测试桩回退 list_report。
+#   链接仍 active、同线程且给了 agent 时，再看 scheduler：定时身份（根号或派生号）的运行已确定结束也算非 active；
+#   未定状态、缺仓库或查询失败保持原结果。
 # 函数用途: 判断唤醒信号绑定的根任务是否已离开 active 状态。
-def _wake_signal_root_is_inactive(store: object, signal: WakeSignal) -> bool:
+def _wake_signal_root_is_inactive(store: object, signal: WakeSignal, *, agent: object | None = None) -> bool:
     root_task_id = str(getattr(signal, "root_task_id", "") or "").strip()
     if not root_task_id:
         return False
@@ -3827,7 +3831,9 @@ def _wake_signal_root_is_inactive(store: object, signal: WakeSignal) -> bool:
             return False
         if str(getattr(link, "thread_id", "") or "") != str(signal.thread_id or ""):
             return False
-        return str(getattr(link, "status", "") or "").strip().lower() != "active"
+        if str(getattr(link, "status", "") or "").strip().lower() != "active":
+            return True
+        return bool(_ended_scheduled_run_status(agent, signal))
     try:
         links, _load_errors = tasks_store.list_report(signal.thread_id)
     except Exception:
@@ -3837,6 +3843,48 @@ def _wake_signal_root_is_inactive(store: object, signal: WakeSignal) -> bool:
         and str(getattr(link, "status", "") or "").strip().lower() != "active"
         for link in links
     )
+
+
+# LLM: 只读 scheduler 准确运行，不写任何账；根号与同语法派生号还原到同一根，多层派生与非 srun_ 身份不查。运行线程须与 wake 一致；
+#   只有 done/failed/cancelled/skipped 算已确定结束，unknown、queued/claimed/running/waiting、缺仓库或查询异常一律返回空串。
+# 函数用途: 返回唤醒所属定时运行已确定的终态；不是定时身份或尚未确定结束时返回空串。
+def _ended_scheduled_run_status(agent: object | None, signal: WakeSignal) -> str:
+    effect_run = getattr(getattr(agent, "scheduler_repository", None), "effect_run", None)
+    if not callable(effect_run):
+        return ""
+    from ..scheduler.effect_scope import _canonical_scheduled_root
+
+    root = _canonical_scheduled_root(str(getattr(signal, "root_task_id", "") or "").strip())
+    if not root.startswith("srun_") or "-" in root:
+        return ""
+    try:
+        run = effect_run(root)
+    except Exception:
+        return ""
+    if not isinstance(run, dict) or str(run.get("thread_id") or "") != str(signal.thread_id or ""):
+        return ""
+    status = str(run.get("status") or "")
+    return status if status in {"done", "failed", "cancelled", "skipped"} else ""
+
+
+# LLM: 只在"迟到唤醒直接消费"分支调用；链接仍 active、同线程且定时运行已确定结束时沿原 CAS（expected_status=active）
+#   写入与运行一致的现有状态：done→completed、failed→failed、cancelled/skipped→cancelled。任何失败只记告警，不影响消费。
+# 函数用途: 顺带结束已结束定时运行遗留的活动任务链接，之后的迟到唤醒直接按已结束根处理。
+def _close_ended_scheduled_wake_root(store: object, signal: WakeSignal, *, agent: object | None, now: float) -> None:
+    root_task_id = str(getattr(signal, "root_task_id", "") or "").strip()
+    try:
+        link, error = store.tasks.load_report(root_task_id)
+        if (error is not None or link is None or link.thread_id != signal.thread_id
+                or str(link.status or "").strip().lower() != "active"):
+            return
+        status = {"done": "completed", "failed": "failed", "cancelled": "cancelled",
+                  "skipped": "cancelled"}.get(_ended_scheduled_run_status(agent, signal))
+        if status:
+            store.tasks.update_status({"task_id": root_task_id, "status": status,
+                                       "expected_status": "active", "now": now})
+    except Exception as exc:  # noqa: BLE001 - 残留链接收口失败不影响迟到唤醒的消费
+        logging.getLogger(__name__).warning("ended scheduled wake root close failed: task_id=%s error=%s",
+                                            root_task_id, type(exc).__name__)
 
 
 # LLM: 路由在原执行前读取；report 非 None 才按原顺序确认观察，不把路由选择等同外发成功。

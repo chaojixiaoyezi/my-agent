@@ -214,3 +214,111 @@ def test_closure_selects_only_own_derived_links_among_amplified_foreign_links(tm
     assert all(_status(store, task_id) == "active" for task_id in foreign)
     links, errors = store.tasks.active_report(thread.thread_id)
     assert not errors and {link.task_id for link in links} >= set(foreign)
+
+
+# ---- 迟到唤醒：定时运行已确定结束而链接仍 active（派生续接残留，或强杀/恢复后的根）----
+
+LATE_REASON = "subagent_runner_finished"
+LINK_STATUS_FOR_RUN = {"done": "completed", "failed": "failed", "cancelled": "cancelled", "skipped": "cancelled"}
+
+
+# LLM: 真实调度账本把运行推进到指定状态；根链接与一条派生链接都保持 active，模拟收口遗漏或强杀后的残留。
+# 函数用途: 准备"运行状态已定、链接仍 active"的现场，返回 agent、存储、线程、claim 与派生 id。
+def _run_in_state(tmp_path, channel, status):
+    agent, store, thread, _other, claim = _setup(tmp_path, channel)
+    agent.scheduler_repository.mark_run_running(claim.run_id, claim.claim_id, now=1_002)
+    derived = f"{claim.run_id}-continue-0123abcd"
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": derived, "goal": "续接", "now": 1_002})
+    if status == "waiting":
+        assert agent.scheduler_service.park_waiting(claim, now=1_003)
+    elif status != "running":
+        assert agent.scheduler_service.finish(claim, status=status, error_code="" if status == "done" else "X",
+                                              error_message="" if status == "done" else "x", now=1_003)
+    assert agent.scheduler_repository.effect_run(claim.run_id)["status"] == status
+    return agent, store, thread, claim, derived
+
+
+# LLM: 原 BackgroundMainAgentScheduler 与 runtime；run_once 只记录，任何模型回合都会留下调用记录。
+# 函数用途: 构造真实后台调度器并返回回合调用记录。
+def _scheduler(agent):
+    from agent_py_agent.agent.conversation import runtime
+
+    executor = runtime.BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store)
+    calls = []
+    executor.run_once = lambda request: calls.append(request) or SimpleNamespace()
+    return runtime.BackgroundMainAgentScheduler({"runtime": executor, "store": agent.conversation_store}), calls
+
+
+def _skip(scheduler, signal, handled):
+    from agent_py_agent.agent.conversation import runtime
+
+    return runtime._skip_pending_wake_signal(scheduler, signal, current=2_000.0, reported=set(),
+                                             handled=handled, attempted=set())
+
+
+def _late_wake(store, thread, root, *, reason=LATE_REASON, metadata=None):
+    request = {"thread_id": thread.thread_id, "root_task_id": root, "reason": reason, "now": 1_500}
+    if metadata is not None:
+        request["metadata"] = metadata
+    return store.wakes.raise_signal(request)
+
+
+@pytest.mark.parametrize("channel", sorted(CHANNELS))
+@pytest.mark.parametrize("kind", ["root", "derived"])
+@pytest.mark.parametrize("status", sorted(LINK_STATUS_FOR_RUN))
+def test_late_wake_of_ended_scheduled_run_is_consumed_and_stale_link_closed(tmp_path, channel, kind, status):
+    agent, store, thread, claim, derived = _run_in_state(tmp_path, channel, status)
+    root = claim.run_id if kind == "root" else derived
+    scheduler, calls = _scheduler(agent)
+    signal = _late_wake(store, thread, root)
+    handled = set()
+    assert _skip(scheduler, signal, handled) is True
+    assert signal.wake_signal_id in handled and store.wakes.pending_one(signal.wake_signal_id) is None
+    assert calls == []
+    assert _status(store, root) == LINK_STATUS_FOR_RUN[status]
+    untouched = derived if kind == "root" else claim.run_id
+    assert _status(store, untouched) == "active"
+    # 链接已收口后，下一条迟到唤醒直接走原"非 active 根"分支。
+    again = _late_wake(store, thread, root)
+    assert _skip(scheduler, again, set()) is True and store.wakes.pending_one(again.wake_signal_id) is None
+
+
+@pytest.mark.parametrize("channel", sorted(CHANNELS))
+@pytest.mark.parametrize("state", ["running", "waiting", "unknown", "lookup_error", "no_repository", "other_thread"])
+def test_late_wake_keeps_original_behaviour_when_run_not_definitively_ended(tmp_path, monkeypatch, channel, state):
+    status = {"running": "running", "waiting": "waiting", "unknown": "unknown"}.get(state, "done")
+    agent, store, thread, claim, derived = _run_in_state(tmp_path, channel, status)
+    if state == "lookup_error":
+        def broken(_run_id):
+            raise OSError("synthetic scheduler lookup failure")
+        monkeypatch.setattr(agent.scheduler_repository, "effect_run", broken)
+    elif state == "no_repository":
+        monkeypatch.setattr(agent, "scheduler_repository", None)
+    elif state == "other_thread":
+        real = agent.scheduler_repository.effect_run
+        monkeypatch.setattr(agent.scheduler_repository, "effect_run",
+                            lambda run_id: {**real(run_id), "thread_id": "thread-elsewhere"})
+    scheduler, calls = _scheduler(agent)
+    for root in (claim.run_id, derived):
+        signal = _late_wake(store, thread, root)
+        handled = set()
+        _skip(scheduler, signal, handled)
+        assert signal.wake_signal_id not in handled
+        assert store.wakes.pending_one(signal.wake_signal_id) is not None
+        assert _status(store, root) == "active"
+    assert calls == []
+
+
+@pytest.mark.parametrize("channel", sorted(CHANNELS))
+def test_scheduler_and_cached_owner_delivery_wakes_still_survive_ended_run(tmp_path, channel):
+    agent, store, thread, claim, derived = _run_in_state(tmp_path, channel, "done")
+    scheduler, _calls = _scheduler(agent)
+    due = _late_wake(store, thread, claim.run_id, reason="scheduled_job_due")
+    cached = _late_wake(store, thread, derived, metadata={"owner_delivery": {
+        "schema_version": "wake-owner-delivery.v1", "reason": LATE_REASON, "task_id": derived, "content": "已冻结的结果"}})
+    for signal, root in ((due, claim.run_id), (cached, derived)):
+        handled = set()
+        assert _skip(scheduler, signal, handled) is False
+        assert signal.wake_signal_id not in handled
+        assert store.wakes.pending_one(signal.wake_signal_id) is not None
+        assert _status(store, root) == "active"
