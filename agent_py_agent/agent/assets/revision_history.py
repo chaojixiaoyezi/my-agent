@@ -475,6 +475,19 @@ def latest_version(owner_home, kind, asset_id) -> dict | None:
         return _record(owner_home, kind, asset_id, latest) if latest else None
 
 
+# LLM: 只读查看专用：不取资产锁、不建目录、不重建索引；索引经原子替换写入，读到的总是某个完整索引，坏或缺返回 None。
+# 函数用途: 无锁读取资产最新发布版本的索引行，供列表视图逐项显示版本号。
+def peek_latest_version(owner_home, kind, asset_id) -> dict | None:
+    _identity(kind, asset_id)
+    try:
+        index = _read_json(owner_home, (*_HISTORY_PARTS, 'versions', kind, f'{asset_id}.json'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not _valid_index(index, kind, asset_id) or not index['latest']:
+        return None
+    return index['versions'][-1]
+
+
 # LLM: 不使用当前代码兜底，删除资产后仍可按原编号读取。
 # 函数用途: 精确读取一个发布版本。
 def get_version(owner_home, kind, asset_id, version: int) -> dict | None:
