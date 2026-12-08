@@ -301,7 +301,8 @@ def test_update_services_uses_canonical_prefix_paths_and_restores_old_channel(tm
     original = installer.update_services(prefix)
     assert original == (True, True, "feishu")
     assert [row[1:3] for row in commands] == [["adapter", "stop"], ["gateway", "stop"]]
-    assert ("--drain" in commands[-1]) == bool(protocol)
+    # --update 统一走快速停止（兼容所有旧发行），即使发行声明 drain.v1 也不再排空或等后台停止。
+    assert commands[-1][1:] == ["gateway", "stop", "--timeout", "3", "--kill"]
     installer.update_services(prefix, restore=original)
     assert commands[-2][1:3] == ["gateway", "start"]
     assert commands[-1][1:] == ["adapter", "start", "--daemon", "--channel", "feishu"]
@@ -506,6 +507,69 @@ def test_update_maintenance_lock_supervisor_stop_restore_and_order(update_instal
     assert commands[-1] == expected
     assert commands[0][1:3] == ['gateway', 'start']
     assert commands[1][1:] == ['adapter', 'start', '--daemon', '--channel', 'feishu']
+
+
+# LLM: 真实子进程充当原Gateway并按原PID记录格式登记；停止命令与遗留清理被拦截，清理替身只决定该进程是否退出。
+# 函数用途: 证明旧CLI停止非零/超时后先清理遗留进程，再只按Gateway PID存活决定放行或回滚。
+@pytest.mark.parametrize('failure', ['exit_code_2', 'timeout'])
+@pytest.mark.parametrize('exits_after_cleanup', [True, False])
+def test_update_fast_stop_decides_by_gateway_pid_after_cleanup(update_installation, monkeypatch, capsys,
+                                                               failure, exits_after_cleanup):
+    from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+
+    case = update_installation
+    gateway = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    try:
+        write_pid_record(case.service / 'gateway.pid', process_identity=build_process_identity(gateway.pid))
+        stop_request = installer._update_service_paths(case.prefix).stop_request
+        stop_request.write_text('{}')
+        launcher = str(case.prefix / 'bin/my-agent-preview')
+        commands, stop_timeouts = [], []
+        original_run = subprocess.run
+
+        def run(command, **kwargs):
+            if command[0] != launcher:
+                return original_run(command, **kwargs)
+            commands.append(command[1:])
+            if command[1:3] != ['gateway', 'stop']:
+                return subprocess.CompletedProcess(command, 0)
+            stop_timeouts.append(kwargs.get('timeout'))
+            if failure == 'timeout':
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+            return subprocess.CompletedProcess(command, 2)
+
+        def cleanup(prefix):
+            assert prefix == case.prefix and commands[-1][:2] == ['gateway', 'stop']
+            commands.append(['cleanup'])
+            if exits_after_cleanup:
+                gateway.kill()
+                gateway.wait(timeout=5)
+            return []
+
+        monkeypatch.setattr(installer.subprocess, 'run', run)
+        monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
+        stop_command = ['gateway', 'stop', '--timeout', '3', '--kill']
+        if exits_after_cleanup:
+            assert installer.update_services(case.prefix) == (True, False, 'all')
+            assert commands == [stop_command, ['cleanup']]
+            assert not (case.service / 'gateway.pid').exists() and not stop_request.exists()
+            assert (case.service / 'maintenance_lock.json').is_file()
+            out = capsys.readouterr().out
+            assert '离线更新步骤：gateway stop（等待 Gateway 正常退出，超时 3 秒后强制结束）' in out
+            assert '已确认原进程已退出，继续离线更新' in out
+        else:
+            with pytest.raises(ValueError, match='原实例服务控制未完成：gateway stop') as error:
+                installer.update_services(case.prefix)
+            assert '遗留进程清理后仍在运行' in str(error.value)
+            assert commands[:2] == [stop_command, ['cleanup']]
+            assert commands[2:] == [['gateway', 'start', '--ready-timeout', '60']]
+            assert (case.service / 'gateway.pid').exists() and stop_request.exists()
+            assert not (case.service / 'maintenance_lock.json').exists()
+        assert stop_timeouts == [installer._UPDATE_STOP_COMMAND_TIMEOUT_SECONDS]
+    finally:
+        gateway.kill()
+        gateway.wait(timeout=5)
 
 
 def test_legacy_restore_tuple_always_removes_maintenance_lock(update_installation, monkeypatch):

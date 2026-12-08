@@ -81,7 +81,8 @@ class ProcessSessionCleanupError(RuntimeError):
 
 
 # LLM: 固定 v2/v3/v4 同一句柄，先落停止意图再发信号；完整 session 清理写 termination.cleanup，原命令终态及 child 回执不重写。
-# 记录已是 unknown（上一次停止未按期确认）时，重试若按出生身份证明两级实例都不存在，即确认清理并转 killed；首次停止仍要求终态或本次回执。
+# 记录已是 unknown（上一次停止未按期确认，或 host 失联后留下且无 termination）时，若按出生身份证明两级实例都不存在且无未结义务，
+# 本次即确认清理并转 killed；running/starting 的首次停止仍要求终态或本次回执。
 # host 读到停止意图会自己清理 child、写回已确认回执并退出，与本函数锁外采集并发：见 _host_exit_settled_receipts。
 # 函数用途: 停止准确资源并持久保存完整退出确认，自然结束的命令也能留下清理证据；重试能结清实例已消失的旧未知记录。
 @dataclass(frozen=True)
@@ -341,11 +342,9 @@ def stop_process_session(
             else:
                 tree_observation_complete = None
 
-            # 上一次停止已把记录写成 unknown（当时实例未按期退出）；重试时仅在先前不完整状态与所有未决实例
-            # 及纯 PID 遗留项都已按个体出生身份真正核销后，才能结清旧未知记录。
-            retried_after_unknown = current["status"] == "unknown" and isinstance(
-                prior_cleanup_obj, dict,
-            )
+            # 记录已是 unknown：可能是上一次停止未按期确认，也可能是 host 失联后留下、根本没有 termination 的记录；
+            # 两者都仅在两级实例按出生身份证明消失、先前不完整状态与所有未决实例及纯 PID 遗留项都已核销后才结清。
+            settle_unknown = current["status"] == "unknown"
             unsettled_obligations = (
                 bool(remaining_unresolved)
                 or bool(prior.bare_unresolved_pids)
@@ -358,7 +357,7 @@ def stop_process_session(
                 and child_known
                 and instances_gone
                 and not unsettled_obligations
-                and (known_terminal or bool(settled) or retried_after_unknown)
+                and (known_terminal or bool(settled) or settle_unknown)
                 and all(receipt.confirmed for receipt in settled)
             )
             if not known_terminal:

@@ -280,10 +280,10 @@ def _wait_for_processes(targets, timeout):
         time.sleep(min(0.05, remaining))
 
 
-# LLM: 仅在原服务stop成功后调用；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
+# LLM: 在原服务停止命令之后调用（旧CLI失败/超时亦然）；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
 #   休眠包装脚本另经/proc直接发现；本轮父子关系已变的旧PPID与安装器祖先链不经直接扫描升级为目标，留给最终安装阻断。
 # 函数用途: 清理本安装残留旧解释器并打印PID/PPID/命令行，返回原诊断供更新回执使用。
-def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 5.0) -> list[dict]:
+def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -> list[dict]:
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
         raise ValueError('进程清理超时必须是非负有限数')
     prefix = prefix.resolve()
@@ -309,11 +309,13 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 5.0) -
     return cleaned
 
 
-# 更新切换前的有界沉降：每轮先等短命脚本自然退出，再按原边界清理；3轮×(2秒+2×0.5秒)≈9秒上限。
-_UPDATE_SETTLE_PASSES = 3
-_UPDATE_SETTLE_WAIT_SECONDS = 2.0
-_UPDATE_SETTLE_POLL_SECONDS = 0.2
+# 更新切换前的有界沉降：每轮先等短命脚本自然退出，再按原边界清理；2轮×(0.5秒+2×0.5秒)≈3秒上限。
+_UPDATE_SETTLE_PASSES = 2
+_UPDATE_SETTLE_WAIT_SECONDS = 0.5
+_UPDATE_SETTLE_POLL_SECONDS = 0.1
 _UPDATE_SETTLE_CLEANUP_TIMEOUT = 0.5
+# 离线更新停服务命令的子进程上限：gateway stop 自带3秒宽限后强杀，15秒覆盖旧CLI冷启动；启动命令另沿原上限。
+_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS = 15
 
 
 # LLM: 仅--update路径在安装锁内调用；出现交互(tty)进程立即返回，不等待也不发信号；清理沿原同uid、无tty、出生身份与pidfd边界，
@@ -1243,7 +1245,7 @@ def skill_link_preflight(prefix: Path) -> list[dict]:
     return found
 
 
-# LLM: 原gateway/adapter控制失败仍硬拒绝；旧发行adapter stop仅等5秒时补等最多15秒确认进程已退；supervisor-stop允许旧CLI无此命令。
+# LLM: 恢复/启动动作失败仍硬拒绝，失败文案沿原前缀追加等待说明与退出码；停服务改走下方有界停止。
 # 函数用途: 串行执行准确安装启动器的服务动作，不使用shell或按名字杀进程。
 def _run_update_commands(prefix, commands):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
@@ -1251,14 +1253,55 @@ def _run_update_commands(prefix, commands):
         waiting = _update_step_waiting(arguments)
         print(f"离线更新步骤：{' '.join(arguments[:2])}（{waiting}）", flush=True)
         result = subprocess.run([launcher, *arguments], timeout=6000, check=False)
-        if result.returncode and arguments[:2] == ['adapter', 'stop'] and _wait_legacy_adapter_exited(prefix):
-            continue
-        if result.returncode and arguments[:2] != ['gateway', 'supervisor-stop']:
+        if result.returncode:
             hint = f"；可用 {launcher} gateway status 确认是否仍在冷启动" if arguments[:2] == ['gateway', 'start'] else ''
             raise ValueError('原实例服务控制未完成：' + ' '.join(arguments[:2])
                              + f"（{waiting}；退出码 {result.returncode}{hint}）")
-        if result.returncode:
-            print('Supervisor停止命令未成功，继续原服务排空与遗留进程核验（旧发行可能不支持该命令）')
+
+
+# LLM: 旧CLI可能卡在死host的后台进程记录上，停止命令子进程按固定上限收口；非零或超时只记录不中断，
+#   由调用方在遗留进程清理后按目标PID存活定夺。旧发行adapter stop补等确认退出；supervisor-stop允许旧CLI无此命令。
+# 函数用途: 串行执行离线更新的快速停止命令，返回未成功命令及其失败说明。
+def _run_update_stop_commands(prefix, commands):
+    launcher = str(prefix / 'bin' / 'my-agent-preview')
+    failures = []
+    for arguments in commands:
+        waiting = _update_step_waiting(arguments)
+        print(f"离线更新步骤：{' '.join(arguments[:2])}（{waiting}）", flush=True)
+        try:
+            code = subprocess.run([launcher, *arguments], timeout=_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS,
+                                  check=False).returncode
+        except subprocess.TimeoutExpired:
+            code = None
+        if code == 0 or (arguments[:2] == ['adapter', 'stop'] and _wait_legacy_adapter_exited(prefix)):
+            continue
+        if arguments[:2] == ['gateway', 'supervisor-stop']:
+            print('Supervisor停止命令未成功，继续原服务停止与遗留进程核验（旧发行可能不支持该命令）')
+            continue
+        outcome = f"{_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS} 秒未返回" if code is None else f"退出码 {code}"
+        failures.append((arguments[:2], f"{waiting}；{outcome}"))
+    return failures
+
+
+# LLM: 只在遗留进程清理之后按原PID记录与内核存活判定；仅已确认退出的服务删陈旧PID/停止请求（共用的Gateway停止请求
+#   须Gateway与Supervisor都已退出），失败/超时的停止命令只有目标服务仍存活才沿原前缀拒绝，从而触发原回滚。
+# 函数用途: 收尾快速停服务：清掉已退出服务的陈旧记录，旧CLI假失败但进程已退时提示并放行。
+def _finish_update_stop(paths, failures):
+    supervisor_pid = paths.root / 'supervisor.pid'
+    alive = {'gateway': _service_alive(paths.pid), 'adapter': _service_alive(paths.adapter_pid),
+             'supervisor': _service_alive(supervisor_pid)}
+    stale = {'gateway': (paths.pid,), 'adapter': (paths.adapter_pid, paths.root / 'adapter_stop.request'),
+             'supervisor': (supervisor_pid,)}
+    if not alive['gateway'] and not alive['supervisor']:
+        stale['gateway'] += (paths.stop_request,)
+    for service, files in stale.items():
+        if not alive[service]:
+            for path in files:
+                path.unlink(missing_ok=True)
+    for command, detail in failures:
+        if alive[command[0]]:
+            raise ValueError('原实例服务控制未完成：' + ' '.join(command) + f"（{detail}；遗留进程清理后仍在运行）")
+        print(f"旧版停止命令未正常完成（{' '.join(command)}：{detail}），已确认原进程已退出，继续离线更新", flush=True)
 
 
 # LLM: 只按本次命令自带的等待参数说明在等什么、等多久，不另设超时；失败文案沿原前缀追加同一说明与退出码。
@@ -1268,12 +1311,14 @@ def _update_step_waiting(arguments):
         return f"等待 Gateway HTTP 就绪，超时 {arguments[arguments.index('--ready-timeout') + 1]} 秒"
     if '--background-timeout' in arguments[:-1]:
         return f"等待请求排空并停止后台任务，后台超时 {arguments[arguments.index('--background-timeout') + 1]} 秒"
+    if '--timeout' in arguments[:-1] and '--kill' in arguments:
+        return f"等待 Gateway 正常退出，超时 {arguments[arguments.index('--timeout') + 1]} 秒后强制结束"
     return "等待命令完成"
 
 
-# LLM: 旧发行adapter stop发SIGTERM后仅等5秒，此处补等最多15秒，仅在原adapter_pid确实退出后清理遗留文件并放行。
+# LLM: 旧发行adapter stop发SIGTERM后仅等5秒，此处补等最多2秒，仅在原adapter_pid确实退出后清理遗留文件并放行。
 # 函数用途: 兼容旧版CLI停止超时过短导致的飞书通道收尾假失败。
-def _wait_legacy_adapter_exited(prefix: Path, timeout: float = 15.0) -> bool:
+def _wait_legacy_adapter_exited(prefix: Path, timeout: float = 2.0) -> bool:
     paths = _update_service_paths(prefix)
     deadline = time.monotonic() + max(0.1, float(timeout))
     while time.monotonic() < deadline:
@@ -1364,6 +1409,7 @@ def _restore_update_services(prefix, root, original):
 
 
 # LLM: 原三元组兼容；Supervisor活跃才扩展六元组，配置先验、锁先于stop；任意中断沿原已捕获root恢复，不重解析权限。
+#   停服务走快速有界命令（gateway stop --timeout 3 --kill，兼容旧发行），旧CLI失败/超时也先做遗留进程清理再按PID存活定夺。
 # 函数用途: 暂停本安装守望与服务，清理遗留进程；失败仍撤维护锁并尝试所有原恢复义务。
 def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
     paths = _update_service_paths(prefix)
@@ -1386,11 +1432,11 @@ def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
     try:
         if unit_active:
             _control_supervisor_unit('stop', unit)
-        drain = ['--drain'] if protocols.get('offline_update') == 'drain.v1' else []
         commands = ([['gateway', 'supervisor-stop']] if supervisor_alive else []) + (
-            [['adapter', 'stop']] if adapter_alive else []) + [['gateway', 'stop', *drain, '--stop-background', '--background-timeout', '30']]
-        _run_update_commands(prefix, commands)
+            [['adapter', 'stop']] if adapter_alive else []) + [['gateway', 'stop', '--timeout', '3', '--kill']]
+        failures = _run_update_stop_commands(prefix, commands)
         cleanup_orphan_background_processes(prefix)
+        _finish_update_stop(paths, failures)
     except BaseException as error:
         try:
             _restore_update_services(prefix, paths.root, original)

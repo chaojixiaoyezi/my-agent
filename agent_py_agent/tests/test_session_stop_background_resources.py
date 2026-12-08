@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ from agent_py_agent.agent.gateway_parts.background_resource_report import (
     session_background_processes,
 )
 from agent_py_agent.agent.tooling import background_process_launch as launch
+from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
 from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope, ProcessExecutionScope
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
@@ -39,7 +42,15 @@ class _FakeCommand:
     operation = "stop"
 
 
-def _seed_running(tmp_path: Path, session_id: str, *, thread: str, owner: str) -> dict[str, object]:
+def _seed_running(
+    tmp_path: Path,
+    session_id: str,
+    *,
+    thread: str,
+    owner: str,
+    host: tuple[int, str] = (12345, "host-birth"),
+    child: tuple[int, str] = (54321, "child-birth"),
+) -> dict[str, object]:
     """按生产预留路径建一条 running 记录（沙箱拿不到出生身份，只对该项打桩）。
 
     store 根显式用生产同一个函数算：ShellTool 写记录时就是
@@ -55,7 +66,7 @@ def _seed_running(tmp_path: Path, session_id: str, *, thread: str, owner: str) -
     with patch.object(launch, "capture_process_birth_token", lambda _pid: "launcher-birth"):
         record = launch._reservation(request, session_id)
     record.update(
-        pid=12345, pid_birth_token="host-birth", child_pid=54321, child_pid_birth_token="child-birth",
+        pid=host[0], pid_birth_token=host[1], child_pid=child[0], child_pid_birth_token=child[1],
         child_launch_started=True, started_at=1.0, status="running",
     )
     store = ProcessSessionStore(request.store_root)
@@ -83,9 +94,19 @@ def test_session_filter_keeps_only_exact_thread():
     assert session_background_processes(rows, "") == []
 
 
+# 函数用途: 起一个立刻退出的真实进程并回收，返回其 PID 与出生身份，作为"按出生身份已消失"的实例。
+def _vanished_instance() -> tuple[int, str]:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    token = capture_process_birth_token(proc.pid) or "vanished-birth"
+    proc.wait(timeout=10)
+    return proc.pid, token
+
+
 def test_stop_without_running_turn_reclaims_session_resources(tmp_path: Path):
     owner = tmp_path / "owner"
-    _seed_running(tmp_path, "bg-session-stop", thread="t-stop", owner=str(owner))
+    child = _vanished_instance()
+    _seed_running(tmp_path, "bg-session-stop", thread="t-stop", owner=str(owner),
+                  host=_vanished_instance(), child=child)
     agent = _FakeAgent(tmp_path, owner)
     execution = ChatControlExecution(
         agent, False, ChatControlState(
@@ -99,13 +120,41 @@ def test_stop_without_running_turn_reclaims_session_resources(tmp_path: Path):
     # 关键：不再回"当前没有运行中的内容"，而是真的去回收本会话资源。
     assert "没有运行中的内容" not in result.message
     assert result.kind == "stop"
-    assert "已受理停止 1 个后台资源" in result.message
+    # 原 host 已不在：没人消费停止意图，按出生身份证明两级实例都已消失后直接结清，而不是空等超时报未确认。
+    assert "已停止本会话遗留的 1 个后台资源" in result.message
     # 回执要列出实际停掉的资源（pid + task/run 归属），不能只给一个数量。
+    assert f"pid {child[0]}" in result.message
+    assert "task task-1" in result.message
+    assert "run run-1" in result.message
+    assert "尚未确认退出" not in result.message
+    assert result.ok is True
+    store = ProcessSessionStore(process_session_store_root(tmp_path, str(owner)))
+    assert store.load("bg-session-stop").record["status"] == "killed"
+
+
+def test_stop_without_running_turn_reports_unconfirmed_resources_honestly(tmp_path: Path):
+    """停止未确认时如实报"未确认退出"并带明细，不能伪报已停。"""
+    owner = tmp_path / "owner-unconfirmed"
+    _seed_running(tmp_path, "bg-session-unconfirmed", thread="t-unconfirmed", owner=str(owner))
+    agent = _FakeAgent(tmp_path, owner)
+    execution = ChatControlExecution(
+        agent, False, ChatControlState(
+            running=False, queued_count=0, prompt="", started_at=0.0,
+            session_id="t-unconfirmed", request_id="", local_run=None,
+        ),
+    )
+    with patch(
+        "agent_py_agent.agent.gateway_parts.background_resource_report.stop_background_processes",
+        return_value=[{"session_id": "bg-session-unconfirmed", "stopped": False,
+                       "reason": "still_running_after_request"}],
+    ):
+        result = _execute_local_stop(execution, _FakeCommand())
+
+    assert "已受理停止 1 个后台资源" in result.message
     assert "pid 54321" in result.message
     assert "task task-1" in result.message
     assert "run run-1" in result.message
     assert "尚未确认退出" in result.message
-    # 测试里没有真实 host 去回收进程，所以这里必须如实报"未确认退出"，不能伪报已停。
     assert result.ok is False
     assert result.error_code == "TASK_RESOURCE_STOP_UNCONFIRMED"
 

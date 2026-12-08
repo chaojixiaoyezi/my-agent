@@ -212,11 +212,11 @@ def test_update_transient_child_in_race_window_settles_inside_lock(race, monkeyp
     events = []
 
     def spawn_transient():
-        # 外部周期任务(PPID不在本安装)恰在停服务后拉起一个1.2秒就退出的本安装解释器脚本。
+        # 外部周期任务(PPID不在本安装)恰在停服务后拉起一个0.25秒就退出的本安装解释器脚本（短于单轮0.5秒自然等待）。
         _proc_entry(case.proc, FAKE_PID + 90, case.shell, argv=['bash', str(case.tmp / 'cron_loop.sh')])
         _proc_entry(case.proc, FAKE_PID + 10, python, ppid=FAKE_PID + 90,
                     argv=['python3', 'tools/monitor.py', '--quiet'])
-        exit_at = case.clock.now + 1.2
+        exit_at = case.clock.now + 0.25
         held = []
 
         def tick(now):
@@ -230,7 +230,7 @@ def test_update_transient_child_in_race_window_settles_inside_lock(race, monkeyp
     assert installer.main() == 0
     assert (case.prefix / 'current').resolve().name == 'test.2'
     assert case.held and all(case.held)  # 等待全程持有.install.lock
-    assert 1.2 <= case.clock.slept < 2.0
+    assert 0.25 <= case.clock.slept < installer._UPDATE_SETTLE_WAIT_SECONDS
     assert case.sent == []  # 自然退出，不发任何信号
     assert verified.count(bundle) == 1  # main已全量校验，停服务后不再重复哈希bundle
     assert [event for event, _ in events] == ['stop', 'restore']
@@ -320,7 +320,7 @@ def test_update_persistent_unowned_respawning_child_rolls_back_with_actionable_e
     assert f'父进程: bash {loop}' in err and f'ps -fp {parent}' in err and 'cron' in err
     assert parent not in [pid for pid, _, _ in case.sent]
     assert {pid for pid, _, _ in case.sent} == set(children[:-1]) and all(held for _, _, held in case.sent)
-    assert case.clock.slept <= 10.0  # 有界：3轮自然等待+清理
+    assert case.clock.slept <= 3.0  # 有界：2轮×(0.5秒自然等待+清理两阶段各0.5秒)
     assert (case.prefix / 'current').resolve().name == 'test.1'
     assert [event for event, _ in events] == ['stop', 'restore']
     assert type(events[1][1]) is tuple  # 失败回滚只恢复原状态，不走更新成功的确保启动
@@ -374,7 +374,7 @@ def test_update_success_starts_stopped_gateway_and_configured_feishu_daemon(stop
     assert installer.main() == 0
     assert (case.prefix / 'current').resolve().name == 'test.2'
     assert case.commands == [
-        ['gateway', 'stop', '--stop-background', '--background-timeout', '30'],
+        ['gateway', 'stop', '--timeout', '3', '--kill'],
         ['gateway', 'start', '--ready-timeout', '60'],
         ['adapter', 'start', '--daemon', '--channel', 'feishu']]
     assert not (case.service / 'maintenance_lock.json').exists()
@@ -385,7 +385,7 @@ def test_update_success_starts_stopped_gateway_and_configured_feishu_daemon(stop
 def test_update_success_without_feishu_starts_gateway_only(stopped_installation, capsys):
     case = stopped_installation
     assert installer.main() == 0
-    assert case.commands == [['gateway', 'stop', '--stop-background', '--background-timeout', '30'],
+    assert case.commands == [['gateway', 'stop', '--timeout', '3', '--kill'],
                              ['gateway', 'start', '--ready-timeout', '60']]
     assert '离线更新完成，已在后台启动：Gateway\n' in capsys.readouterr().out
 
@@ -400,7 +400,7 @@ def test_update_failure_rollback_does_not_start_previously_stopped_services(stop
     monkeypatch.setattr(installer, 'initialize_data', fail)
     assert installer.main() == 1
     assert 'synthetic switch failure' in capsys.readouterr().err
-    assert case.commands == [['gateway', 'stop', '--stop-background', '--background-timeout', '30']]
+    assert case.commands == [['gateway', 'stop', '--timeout', '3', '--kill']]
     assert (case.prefix / 'current').resolve().name == 'test.1'
     assert not (case.service / 'maintenance_lock.json').exists()
 

@@ -88,14 +88,27 @@ def test_malformed_cleanup_does_not_become_resource_authority(tmp_path, cleanup)
         store.write({**record, "termination": {"cleanup": cleanup}})
 
 
-def test_unknown_without_persisted_cleanup_cannot_be_confirmed_by_gone_pids(tmp_path, monkeypatch):
+# host 失联留下的 unknown 记录根本没有 termination：两级实例按出生身份都已消失且无未结义务时，首次停止即结清。
+def test_host_lost_unknown_without_persisted_cleanup_settles_on_first_stop_when_instances_are_gone(tmp_path, monkeypatch):
     store, record = _bound_record(tmp_path, "unknown")
+    assert "termination" not in record
     monkeypatch.setattr(cleanup_module, "_terminate_frozen_instances", lambda *_: ())
     monkeypatch.setattr(cleanup_module, "_process_instance_terminated", lambda *_: True)
     result = stop_process_session(store, record)
-    assert not result.confirmed and not result.terminations
+    assert result.confirmed and not result.terminations
     after = ProcessSessionStore(store.root).load(record["session_id"]).record
-    assert after["status"] == "unknown" and after["stop_requested"]
+    assert after["status"] == "killed" and after["stop_requested"] and after["finished_at"]
+    assert after["termination"]["cleanup"] == {"confirmed": True, "instances": []}
+
+
+def test_host_lost_unknown_without_persisted_cleanup_stays_unknown_while_an_instance_lives(tmp_path, monkeypatch):
+    store, record = _bound_record(tmp_path, "unknown")
+    monkeypatch.setattr(cleanup_module, "_terminate_frozen_instances", lambda *_: ())
+    monkeypatch.setattr(cleanup_module, "_process_instance_terminated", lambda pid, _birth: pid != record["child_pid"])
+    result = stop_process_session(store, record)
+    assert not result.confirmed
+    after = ProcessSessionStore(store.root).load(record["session_id"]).record
+    assert after["status"] == "unknown"
     assert after["termination"]["cleanup"] == {"confirmed": False, "instances": []}
 
 

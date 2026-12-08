@@ -37,6 +37,7 @@ from ..runtime_db.operations import (
 from ..runtime_db.schema import runtime_db_path
 from ..scheduler.store_snapshot import read_atomic_store_bytes
 from ..settings.config import DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES
+from ..tooling.process_registry import _process_instance_terminated
 from ..tooling.process_resource_stop import (
     FrozenProcessStop,
     cleanup_process_stop,
@@ -292,7 +293,8 @@ def list_running_background_processes(
 
 
 # LLM: 停止只按已登记的精确执行身份冻结意图（owner + thread/root task 或 run 维度），不构造通配目标；
-#   随后等待原 host 回收终态，按真实终态报告结果——不把"已请求"说成"已停止"。
+#   原 host 仍活才等它回收终态，host 已死（含等待中途死亡）立即按出生身份直接回收，按真实终态报告结果——
+#   不把"已请求"说成"已停止"，也不为没人消费的停止意图空等超时。
 # 函数用途: 停止给定的已登记后台进程，返回每个会话的停止结果。
 def stop_background_processes(
     store_root: str | Path,
@@ -322,7 +324,11 @@ def stop_background_processes(
             results.append({"session_id": session_id, "stopped": False, "reason": type(exc).__name__})
             continue
         session_ids = tuple(str(row.get("session_id") or "") for row in receipt.records) or (session_id,)
-        stopped = _wait_all_terminal(store, session_ids, timeout_seconds)
+        try:
+            stopped = _settle_requested_stop(store, session_ids, timeout_seconds)
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            results.append({"session_id": session_id, "stopped": False, "reason": type(exc).__name__})
+            continue
         results.append({
             "session_id": session_id,
             "stopped": stopped,
@@ -342,28 +348,66 @@ def _owner_home(store: ProcessSessionStore) -> str:
     return ""
 
 
-# LLM: 只按会话记录的终态字段判定；超时即报未停止，不猜测进程已经退出。
-# 函数用途: 等待给定的会话记录全部进入终态。
-def _wait_all_terminal(
+# LLM: 只按会话记录的终态字段判定"已停止"；缺失或读取错误按尚未终态处理。原 host（尚无 host 时为启动方）仍活就等它消费
+#   停止意图，已死（含等待中途死亡）的会话每个只直接回收一次，不空等超时；到期或只剩回收未确认的会话即报未停止。
+# 函数用途: 让给定会话全部进入终态，返回是否成功。
+def _settle_requested_stop(
     store: ProcessSessionStore, session_ids: tuple[str, ...], timeout_seconds: float,
 ) -> bool:
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    pending, reclaimed = list(session_ids), set()
     while True:
-        if all(_is_terminal(store, session_id) for session_id in session_ids):
+        waiting = []
+        for session_id in pending:
+            record = store.load(session_id).record
+            if record and record.get("status") in PROCESS_TERMINAL_STATUSES:
+                continue
+            if record and session_id not in reclaimed and not _record_owner_alive(record):
+                reclaimed.add(session_id)
+                if _reclaim_dead_host_session(store, record):
+                    continue
+            waiting.append(session_id)
+        if not waiting:
             return True
-        if time.monotonic() >= deadline:
+        if reclaimed.issuperset(waiting) or time.monotonic() >= deadline:
             return False
+        pending = waiting
         time.sleep(_POLL_SECONDS)
 
 
-# LLM: 读单条记录用同一 load 契约；缺失或读取错误都按"尚未终态"处理，避免把不可读当成已完成。
-# 函数用途: 判断一条托管会话是否已进入终态。
-def _is_terminal(store: ProcessSessionStore, session_id: str) -> bool:
-    report = store.load(session_id)
-    record = report.record
-    if not record:
-        return False
-    return record.get("status") in PROCESS_TERMINAL_STATUSES
+# LLM: 有 host 时看 host 实例；host 尚未登记时看启动方——启动方仍活会自己按停止意图撤销启动，不能抢写同一记录。
+#   出生身份读不出的活 PID 按存活处理，只有内核/出生身份证明消失才算死。
+# 函数用途: 判断会话记录的原持有进程是否仍存活。
+def _record_owner_alive(record: dict[str, object]) -> bool:
+    pid, birth = int(record.get("pid") or 0), str(record.get("pid_birth_token") or "")
+    if pid <= 0:
+        pid, birth = int(record.get("launcher_pid") or 0), str(record.get("launcher_birth_token") or "")
+    return pid > 0 and not _process_instance_terminated(pid, birth)
+
+
+# LLM: host 已死时没人消费停止意图：直接走原清理入口按 host/child 出生身份终止仍活的 child 进程组并写终态。
+#   running/starting 首次清理按原合同只能落 unknown；仅当两级实例都已证死时同一调用内再结清一次，未结义务由清理入口自行拦截。
+# 函数用途: 直接回收 host 已死的会话，返回记录是否已进入终态。
+def _reclaim_dead_host_session(store: ProcessSessionStore, record: dict[str, object]) -> bool:
+    result = stop_process_session(store, record)
+    if (
+        not result.confirmed
+        and not result.authority_missing
+        and record.get("status") in ("starting", "running")
+        and result.record.get("status") == "unknown"
+        and _leader_instances_terminated(result.record)
+    ):
+        result = stop_process_session(store, result.record)
+    return result.record.get("status") in PROCESS_TERMINAL_STATUSES
+
+
+# 函数用途: 判断记录登记的 host 与 child 两级实例是否都已按出生身份证明消失（未登记的一级视为不存在）。
+def _leader_instances_terminated(record: dict[str, object]) -> bool:
+    return all(
+        not record.get(pid_key)
+        or _process_instance_terminated(int(record[pid_key]), str(record.get(birth_key) or ""))
+        for pid_key, birth_key in (("pid", "pid_birth_token"), ("child_pid", "child_pid_birth_token"))
+    )
 
 
 # LLM: 会话内停止入口只筛出属于本会话的记录，再交给上面对话级逻辑停止；不新增第二种停止路径，
