@@ -1979,6 +1979,13 @@ def imported(name, *args, **kwargs):
         raise ImportError("synthetic missing libpq/binary")
     return original_import(name, *args, **kwargs)
 builtins.__import__ = imported
+import importlib
+real_import_module = importlib.import_module
+def import_module(name, package=None):
+    if name.split(".")[0] in {"agent_py_agent", "psycopg", "lark_oapi", "mcp", "PIL", "cryptography"}:
+        return sys.modules.setdefault(name, types.ModuleType(name))
+    return real_import_module(name, package)
+importlib.import_module = import_module
 exec(args[1])
 ''')
     python = root / "bin/python3"

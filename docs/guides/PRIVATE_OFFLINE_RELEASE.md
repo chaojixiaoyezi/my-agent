@@ -172,11 +172,17 @@ export PATH="$HOME/.local/bin:$PATH"
 内嵌 SQLite 落在 WAL-reset 损坏缺陷范围（3.7.0–3.51.2，3.44.6+/3.50.7+ 回移植除外）时，脚本以非零退出，拒绝产出运行时。
 基座解释器须换成内嵌 SQLite ≥3.51.3 的构建。Gateway 启动日志与 `/status` 的 `runtime_manifest` 报出同一组事实。
 
-要求自由线程 ABI 的发行线可向 `build.py` 传入 `--require-free-threaded`。该检查使用包内解释器，
-要求编译标志 `Py_GIL_DISABLED` 为 1，且隔离启动时 GIL 关闭。发行后还应核对 `release.json` 的
-`python_layout` 和 Gateway 加载生产依赖后的实际 GIL 状态。
+发行运行时只有自由线程 CPython 3.14t 一种，GIL 版 3.14 不再出包。`prepare_runtime.sh` 拒绝编译标志
+`Py_GIL_DISABLED` 不为 1 或 `-I` 启动时 GIL 已开启的基座；装完依赖后在 `-I` 下导入生产入口与原生依赖，
+任一导入重新打开 GIL 即拒绝并报出模块，须改装对应的 cp314t wheel。`build.py` 默认用包内解释器做同样检查，
+不合格以 `RELEASE_FREE_THREADING_REQUIRED` 拒绝出包；`--require-free-threaded` 仅保留为兼容参数，传入与否行为相同。
+`release.json` 的 `python_layout` 必须是 `python3.14t`，安装器拒绝安装其它布局的载荷。旧版安装包自带旧安装器，
+紧急回滚到旧的 GIL 版不受影响。部署后核对 `gateway_state.json` 与 `/status`：`free_threaded_build=true`、
+`gil_enabled=false`；运行中若有扩展重新打开 GIL，启动日志与 `/status` 的 `runtime_manifest` 出现告警
+`python_gil_enabled`（只告警，不拒绝启动），须排查并替换对应扩展。
 
-纯 Python 修复且依赖未变时，可从已校验上一版载荷复用 Ubuntu 20.04 同源 runtime/native；业务必须重新从准确 Git 提交构建 wheel，清理发行副本中的旧业务目录及旧 dist-info 后安装，不沿用旧业务 pyc。重生成清单前删除旧 release.json，防止它被纳入自身文件哈希。最终包继续执行 verify-only、原位置更新/数据字节保留、版本/新模块导入及 TUI smoke；复用运行时不等于跳过新包验证，也不把上一版三系统结果当本次重新验证。
+纯 Python 修复且依赖未变时，可从已校验上一版载荷复用 Ubuntu 20.04 同源 runtime/native，前提是该载荷
+`release.json` 的 `python_layout` 为 `python3.14t`；GIL 版载荷（`python3.14`）的运行时不得复用，须用 3.14t 基座重新准备。业务必须重新从准确 Git 提交构建 wheel，清理发行副本中的旧业务目录及旧 dist-info 后安装，不沿用旧业务 pyc。重生成清单前删除旧 release.json，防止它被纳入自身文件哈希。最终包继续执行 verify-only、原位置更新/数据字节保留、版本/新模块导入及 TUI smoke；复用运行时不等于跳过新包验证，也不把上一版三系统结果当本次重新验证。
 
 普通 wheel 从构建源码的 Git HEAD 生成 `my-agent-release.json`，安装时随 wheel 更新运行时前缀，
 同时保留一份在该 wheel 的分发元数据里。冻结源码导出不含 Git 时，请在构建 wheel 时传入

@@ -45,6 +45,10 @@ def verify(root: Path) -> dict:
     layout = manifest.get("python_layout")
     if layout is not None and (not isinstance(layout, str) or not re.fullmatch(r"python3\.\d+t?", layout)):
         raise ValueError("发行清单 python_layout 无效，请重新取得完整安装包")
+    # 本安装器只安装自身所在载荷：发行只接受自由线程运行时；回滚旧 GIL 版由旧载荷自带的安装器执行，不经此处。
+    if layout is not None and not layout.endswith("t"):
+        raise ValueError(f"RELEASE_FREE_THREADING_REQUIRED：发行包运行时布局 {layout} 不是自由线程（python3.Xt），"
+                         "拒绝安装；请改用 3.14t 运行时重新构建的安装包")
     actual = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() or path.is_symlink()}
     if actual != set(manifest["files"]) | {"release.json"}:
         raise ValueError("发行成员清单不完整或包含额外文件")
@@ -1279,8 +1283,46 @@ def _run_update_stop_commands(prefix, commands):
             print('Supervisor停止命令未成功，继续原服务停止与遗留进程核验（旧发行可能不支持该命令）')
             continue
         outcome = f"{_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS} 秒未返回" if code is None else f"退出码 {code}"
+        if arguments[:2] == ['gateway', 'stop']:
+            outcome += _update_blocking_sessions(prefix)
         failures.append((arguments[:2], f"{waiting}；{outcome}"))
     return failures
+
+
+# LLM: 仅在 gateway stop 失败后只读列出本安装各 owner（本地 TUI 主用户与飞书等渠道用户/群）登记表里仍非终态的托管后台会话；
+#   登记表地址沿 process_session_store_root 单一口径，读取沿 gateway stop 同一列表入口；不发信号、不写记录，读取异常只折成说明，
+#   不掩盖原停止失败。
+# 函数用途: 生成停止失败摘要里的阻塞后台会话明细（session_id、状态、记录路径），没有时返回空串。
+def _update_blocking_sessions(prefix):
+    try:
+        from agent_py_agent.agent.gateway_parts.background_resource_report import (
+            list_running_background_processes,
+        )
+        from agent_py_agent.agent.settings import load_config
+        from agent_py_agent.agent.tooling.process_session_store import (
+            ProcessSessionStore,
+            process_session_store_root,
+        )
+        from agent_py_agent.agent.user_space.home_layout import home_paths
+        from agent_py_agent.agent.user_space.home_root import configured_home_root
+
+        config = load_config(prefix / 'data' / 'config' / 'agent_config.yaml')
+        owners = home_paths(configured_home_root(config, env={'MY_AGENT_HOME': str(prefix / 'data')})).owners_dir
+        homes = [path for pattern in ('local/*', 'providers/*/users/*', 'providers/*/groups/*')
+                 for path in sorted(owners.glob(pattern)) if not path.name.startswith('.') and path.is_dir()]
+        rows, unreadable = [], 0
+        for root in dict.fromkeys(process_session_store_root(home, home) for home in homes):
+            if not root.is_dir():
+                continue
+            running, errors = list_running_background_processes(root)
+            unreadable += len(errors)
+            store = ProcessSessionStore(root)
+            rows.extend(f"{facts['session_id']}（状态 {facts['status']}，记录 {store.record_path(facts['session_id'])}）"
+                        for facts in running)
+    except Exception as error:  # noqa: BLE001 - 诊断失败不能替换原停止失败
+        return f"；后台会话登记未能读取（{type(error).__name__}）"
+    summary = f"；仍未结束的后台会话 {len(rows)} 个：" + "、".join(rows) if rows else ""
+    return summary + (f"；另有 {unreadable} 条后台会话记录读取失败" if unreadable else "")
 
 
 # LLM: 只在遗留进程清理之后按原PID记录与内核存活判定；仅已确认退出的服务删陈旧PID/停止请求（共用的Gateway停止请求

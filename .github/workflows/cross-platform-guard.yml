@@ -18,7 +18,7 @@ jobs:
           - macos-latest
           - windows-latest
         python-version:
-          - "3.14"
+          - "3.14t"
 
     steps:
       - name: Check out repository
@@ -35,6 +35,10 @@ jobs:
           python -m pip install -U pip
           python -m pip install -e ".[dev]"
           python -m pip check
+
+      - name: Assert the GIL stays disabled
+        shell: bash
+        run: python -c 'import sys; assert not sys._is_gil_enabled(), "GIL is enabled"'
 
       - name: Compile Python sources
         run: python -m compileall -q agent_py_agent scripts
