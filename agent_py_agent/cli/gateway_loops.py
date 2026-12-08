@@ -6309,6 +6309,7 @@ class _GatewayOwnerMaintenanceController:
                                    owner_home, not_before=not_before)
 
     def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:
+        from ..agent.assets.asset_candidates import refresh_owner_asset_candidates
         from ..agent.user_space.owner_maintenance import (
             advance_scheduler_history_slice,
             refresh_owner_asset_usage,
@@ -6334,6 +6335,8 @@ class _GatewayOwnerMaintenanceController:
             # 使用账高频刷新：base 与有调度历史的 scoped owner 每个维护拍都经过这里，历史投影刚确认完整；启动保护期内不跑。
             #   按 owner 戳到期才真跑（默认 15 分钟、单次 5 s 预算），在同一后台提交门内、任何调度锁之外，故障内部隔离。
             refresh_owner_asset_usage(getattr(self, "_base_agent", None), home)
+            # 固化候选与修复任务（S5）：紧跟使用账刷新、同一间隔与到期戳语义，不调用模型，故障内部隔离。
+            refresh_owner_asset_candidates(getattr(self, "_base_agent", None), home)
         return progress.progressed and progress.checkpoint.needs_catch_up(STORAGE_LANE_SLICE_BYTES)
 
     def _advance_base_scheduler_history(self) -> None:
