@@ -5,7 +5,8 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../sync_local_runtime.sh"
 root="${1:?传入构建目录}"
 source_dir="${2:?传入冻结源码目录}"
-"$root/bin/python3" -I -c 'import sys; sys.exit("离线发行需要 Python ≥3.14，请选择 Python 3.14 或 3.14t 运行时。") if sys.version_info < (3, 14) else None'
+# 只接受自由线程基座：编译标志 Py_GIL_DISABLED=1，且 -I 启动时 GIL 关闭；否则在复制运行时和 pip 之前拒绝。
+"$root/bin/python3" -I -c 'import sys, sysconfig; sys.exit("离线发行需要 Python ≥3.14，请选择 Python 3.14t（自由线程）运行时。") if sys.version_info < (3, 14) else None; sys.exit("RELEASE_FREE_THREADING_REQUIRED：基座 Python 不是自由线程构建（Py_GIL_DISABLED 不为 1）或 -I 启动时 GIL 已开启。尚未复制运行时，请改用 Python 3.14t 基座。") if sysconfig.get_config_var("Py_GIL_DISABLED") != 1 or getattr(sys, "_is_gil_enabled", lambda: True)() else None'
 mkdir -p "$root/bundle/runtime" "$root/wheels"
 for item in bin lib include share; do cp -a "$root/$item" "$root/bundle/runtime/"; done
 # 这是新复制的发行运行时，不再由构建机的 uv 管理；不修改宿主 Python。
@@ -23,3 +24,17 @@ PSYCOPG_IMPL=python "$python_bin" -c 'import psycopg; print("psycopg", psycopg._
 "$python_bin" -c 'import agent_py_agent, ssl, sqlite3; print("runtime", agent_py_agent.__version__, ssl.OPENSSL_VERSION, sqlite3.sqlite_version)'
 # S0-1：内嵌 SQLite 必须已含 WAL-reset 损坏缺陷修复（≥3.51.3，或 3.44.6+/3.50.7+ 同线回移植）；否则拒绝产出运行时。
 "$python_bin" -c 'import sys; from agent_py_agent.agent.common.runtime_manifest import runtime_manifest; m = runtime_manifest(); print("runtime_manifest", m["python"]["version"], m["sqlite"]["version"], m["sqlite"]["source_id"], ",".join(m["warnings"]) or "ok"); sys.exit(1 if "sqlite_wal_reset_affected" in m["warnings"] else 0)'
+# 装完依赖后在 -I 下逐个导入生产入口（CLI、Gateway、飞书适配器、Supervisor）及原生依赖；任一导入重新打开 GIL 就拒绝产出运行时，
+#   报出触发的模块与解释器给出的扩展名，提示改装 cp314t 自由线程 wheel。
+PSYCOPG_IMPL=python "$python_bin" -I -c '
+import importlib, sys, warnings
+names = ("agent_py_agent", "agent_py_agent.__main__", "agent_py_agent.cli.gateway_process", "agent_py_agent.cli.adapter", "agent_py_agent.cli.supervisor", "lark_oapi", "mcp", "PIL.Image", "cryptography.hazmat.bindings._rust", "psycopg", "psycopg.pq")
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    for name in names:
+        importlib.import_module(name)
+        if getattr(sys, "_is_gil_enabled", lambda: True)():
+            hints = "；".join(str(item.message) for item in caught if "GIL" in str(item.message)) or "解释器未给出扩展名"
+            sys.exit(f"RELEASE_FREE_THREADING_REQUIRED：导入 {name} 后 GIL 被重新打开（{hints}）。请改装该依赖的 cp314t 自由线程 wheel 后重新准备运行时。")
+print("free_threading gil_enabled=False modules=%d" % len(names))
+'

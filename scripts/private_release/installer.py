@@ -45,6 +45,10 @@ def verify(root: Path) -> dict:
     layout = manifest.get("python_layout")
     if layout is not None and (not isinstance(layout, str) or not re.fullmatch(r"python3\.\d+t?", layout)):
         raise ValueError("发行清单 python_layout 无效，请重新取得完整安装包")
+    # 本安装器只安装自身所在载荷：发行只接受自由线程运行时；回滚旧 GIL 版由旧载荷自带的安装器执行，不经此处。
+    if layout is not None and not layout.endswith("t"):
+        raise ValueError(f"RELEASE_FREE_THREADING_REQUIRED：发行包运行时布局 {layout} 不是自由线程（python3.Xt），"
+                         "拒绝安装；请改用 3.14t 运行时重新构建的安装包")
     actual = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() or path.is_symlink()}
     if actual != set(manifest["files"]) | {"release.json"}:
         raise ValueError("发行成员清单不完整或包含额外文件")

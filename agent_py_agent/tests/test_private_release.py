@@ -945,9 +945,9 @@ def _prepare_python_build(case, python_dir):
 
 
 # LLM: 真实调用构建/清单核验/安装；解释器与原生资源是合成文件，未证明Linux运行时可启动。
-# 函数用途: 验证两个受支持布局都能构建归档、首装并升级旧安装。
+# 函数用途: 验证唯一受支持的自由线程布局能构建归档、首装并升级旧安装（GIL 布局的拒绝见 test_stage12_release_abi.py）。
 @pytest.mark.parametrize("python_dir,version", [
-    ("python3.14", "3.14.4"), ("python3.14t", "3.14.4"),
+    ("python3.14t", "3.14.4"),
 ])
 def test_python_runtime_bundle_builds_verifies_installs_and_upgrades(c4_build_case, tmp_path, monkeypatch, python_dir, version):
     case = c4_build_case

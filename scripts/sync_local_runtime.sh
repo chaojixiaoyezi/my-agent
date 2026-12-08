@@ -30,6 +30,9 @@ import sys
 import sysconfig
 
 runtime = Path(sys.argv[1])
+# 本机候选同样只接受自由线程构建，且 -I 启动时 GIL 关闭。
+if sysconfig.get_config_var("Py_GIL_DISABLED") != 1 or getattr(sys, "_is_gil_enabled", lambda: True)():
+    sys.exit("候选解释器不是自由线程构建（Py_GIL_DISABLED 不为 1）或 -I 启动时 GIL 已开启。尚未安装，请改用 Python 3.14t 候选运行时。")
 paths = [Path(sys.prefix), Path(sysconfig.get_path("data"))]
 site = Path(sysconfig.get_path("purelib"))
 if any(path.resolve() != runtime for path in paths) or not site.resolve().is_relative_to(runtime):

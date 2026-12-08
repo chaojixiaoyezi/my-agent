@@ -25,11 +25,11 @@ SCHEMA = "my-agent.private-release.v1"
 HELPER_ARCHES = ("x86_64", "aarch64")
 
 
-# 校验字节码格式，并按随包解释器的版本和 ABI 定位已经安装的业务包。
-def _bundled_runtime(root: Path, *, require_free_threaded: bool = False) -> tuple[str, Path]:
+# 校验字节码格式，并按随包解释器的版本和 ABI 定位已经安装的业务包；离线发行只接受自由线程 ABI 且隔离启动时 GIL 关闭。
+def _bundled_runtime(root: Path) -> tuple[str, Path]:
     interpreter = root / "runtime/bin/python3"
     if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
-        raise ValueError(f"缺少可执行的随包 Python：{interpreter}。请先准备 3.14 或 3.14t 运行时。")
+        raise ValueError(f"缺少可执行的随包 Python：{interpreter}。请先准备 3.14t（自由线程）运行时。")
     probe = (
         "import importlib.util, platform, sys, sysconfig; "
         "print(platform.python_version()); print(importlib.util.MAGIC_NUMBER.hex()); "
@@ -46,10 +46,10 @@ def _bundled_runtime(root: Path, *, require_free_threaded: bool = False) -> tupl
     if parsed is None:
         raise ValueError("随包 Python 解释器未返回有效版本号。请检查 runtime/bin/python3。")
     if tuple(map(int, parsed.groups())) < (3, 14):
-        raise ValueError(f"离线发行需要 Python ≥3.14（当前 {version}）。请重新准备 3.14 或 3.14t 运行时。")
-    if require_free_threaded and (abi != "t" or gil_enabled != "False"):
+        raise ValueError(f"离线发行需要 Python ≥3.14（当前 {version}）。请重新准备 3.14t（自由线程）运行时。")
+    if abi != "t" or gil_enabled != "False":
         raise ValueError(
-            f"RELEASE_FREE_THREADING_REQUIRED：--require-free-threaded 要求自由线程 ABI 且启动时 GIL=False，"
+            f"RELEASE_FREE_THREADING_REQUIRED：离线发行只接受自由线程 ABI（Py_GIL_DISABLED=1）且隔离启动时 GIL=False，"
             f"随包 Python {version} 实测 Py_GIL_DISABLED={int(abi == 't')}、GIL={gil_enabled}。"
             "尚未修改发行目录或写出安装包。请选用 3.14t 基座重新运行 prepare_runtime.sh，"
             "确认 bundle/runtime/bin/python3 在 -I 下以 GIL 关闭启动，再重试构建。"
@@ -246,10 +246,10 @@ def main() -> int:
     parser.add_argument("--commit", help="冻结源码的完整 Git SHA，须与 wheel 已知提交一致")
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--require-free-threaded", action="store_true",
-                        help="要求随包解释器是自由线程 ABI 且隔离启动时 GIL 关闭")
+                        help="兼容参数，传入与否行为相同：发行始终要求随包解释器是自由线程 ABI 且隔离启动时 GIL 关闭")
     args = parser.parse_args()
     root = args.bundle.resolve()
-    python_version, package = _bundled_runtime(root, require_free_threaded=args.require_free_threaded)
+    python_version, package = _bundled_runtime(root)
     commit = write_release_identity(root, package, args.commit)
     relocate_console_scripts(root / "runtime")
     copy_native_assets(root, package)

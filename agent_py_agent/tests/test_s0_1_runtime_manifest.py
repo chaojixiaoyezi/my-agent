@@ -76,6 +76,8 @@ def _affected_manifest():
 
 def test_startup_log_escalates_to_warning_for_affected_sqlite(monkeypatch, caplog):
     monkeypatch.setattr(manifest_module, "_static_manifest", _affected_manifest)
+    # GIL 开启会追加 python_gil_enabled 告警；本例只看 SQLite 告警，固定 GIL 关闭。
+    monkeypatch.setattr(manifest_module.sys, "_is_gil_enabled", lambda: False, raising=False)
     with caplog.at_level(logging.INFO, logger=gateway_process.__name__):
         gateway_process._record_runtime_manifest()
     record = next(record for record in caplog.records if hasattr(record, "runtime_manifest"))
@@ -87,6 +89,7 @@ def test_startup_log_escalates_to_warning_for_affected_sqlite(monkeypatch, caplo
 def test_startup_log_is_info_when_manifest_is_clean(monkeypatch, caplog, capsys):
     clean = {**_affected_manifest(), "warnings": []}
     monkeypatch.setattr(manifest_module, "_static_manifest", lambda: clean)
+    monkeypatch.setattr(manifest_module.sys, "_is_gil_enabled", lambda: False, raising=False)
     with caplog.at_level(logging.INFO, logger=gateway_process.__name__):
         gateway_process._record_runtime_manifest()
     record = next(record for record in caplog.records if hasattr(record, "runtime_manifest"))

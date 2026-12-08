@@ -129,11 +129,13 @@ def _static_manifest() -> dict:
     }
 
 
-# LLM: 返回独立副本，调用方改动不污染缓存；gil_enabled 每次现取。
+# LLM: 返回独立副本，调用方改动不污染缓存；gil_enabled 每次现取，GIL 开启（GIL 构建或扩展导入时重新打开）只追加告警码，不拒绝启动。
 # 函数用途: 返回当前进程的运行时清单（解释器构建、实际 GIL、SQLite 事实与告警码）。
 def runtime_manifest() -> dict:
     manifest = json.loads(json.dumps(_static_manifest()))
     manifest["python"]["gil_enabled"] = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+    if manifest["python"]["gil_enabled"]:
+        manifest["warnings"].append("python_gil_enabled")
     with _TRACEMALLOC_GUARD_LOCK:
         guard = _TRACEMALLOC_GUARD
     manifest["python"]["tracemalloc_guard"] = guard

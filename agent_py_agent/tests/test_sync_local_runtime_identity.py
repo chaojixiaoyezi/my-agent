@@ -82,7 +82,10 @@ elif args[:4] == ["-I", "-m", "pip", "install"]:
 else:
     assert args[0] == "-IB"
     sys.prefix = str(runtime)
-    sysconfig.get_path = lambda name: str({"data": runtime, "purelib": site}[name])
+    # 只替换候选的 data/purelib；其余路径（配置变量初始化要用 stdlib 等）仍走真实实现。
+    real_get_path = sysconfig.get_path
+    sysconfig.get_path = lambda name, *rest, **options: (
+        str({"data": runtime, "purelib": site}[name]) if name in ("data", "purelib") else real_get_path(name, *rest, **options))
     if args[1] == "-c":
         sys.argv = ["-c", *args[3:]]
         exec(args[2])
