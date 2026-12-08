@@ -295,11 +295,12 @@ def _run_adapter_foreground(agent, options: AdapterOptions, gpaths) -> int:
             {"requested_channel": options.channel, "channels": manager.runtime_channel_statuses()},
         )
         print(f"started adapters: {manager.list_adapters()}", file=sys.stderr)
-        _wait_for_adapter_shutdown(manager, gpaths, requested_channel=options.channel)
+        # 停止原因按实际来源记录：adapter stop 请求为 "user request"（监护不拉起），信号为 "signal"（监护按原节奏拉起）。
+        stop_reason = _wait_for_adapter_shutdown(manager, gpaths, requested_channel=options.channel)
     except BaseException as exc:
         _finish_adapter_process(manager, gpaths, "failed", {"reason": "unhandled_error", "error": _error_record(exc)})
         raise
-    _finish_adapter_process(manager, gpaths, "stopped", {"reason": "user request"})
+    _finish_adapter_process(manager, gpaths, "stopped", {"reason": stop_reason})
     print("adapter stopped", file=sys.stderr)
     return 0
 
@@ -352,20 +353,25 @@ def _stop_request_matches_current_process(stop_path: Path) -> bool:
 
 
 # LLM: 停止文件沿daemon写者同一gpaths定位并核对目标PID，短Event等待并finally清理；本循环异常优先，单独清理失败仍上抛；原心跳守卫和requested_channel不变。
+#   返回停止原因：清理前仍有面向本进程的停止请求即 "user request"（显式stop优先）；否则收到过SIGINT/SIGTERM即 "signal"；调用方自设事件仍为 "user request"。
 # 函数用途: 等待停止请求或信号后交调用方优雅收尾，不让短轮询增加原状态文件写入频率。
-def _wait_for_adapter_shutdown(manager: ChannelManager, gpaths, stop_event: threading.Event | None = None, *, requested_channel: str | None = None) -> None:
+def _wait_for_adapter_shutdown(manager: ChannelManager, gpaths, stop_event: threading.Event | None = None, *, requested_channel: str | None = None) -> str:
     stop_event = stop_event if stop_event is not None else threading.Event()
     stop_path = adapter_stop_path(gpaths.root)
     next_state_write = time.monotonic() + ADAPTER_STATE_WRITE_INTERVAL_SECONDS
+    signalled = False
 
-    # LLM: 信号仅设置原等待事件，实际manager停止及PID收尾仍归前台调用栈。
+    # LLM: 信号仅设置原等待事件并记下来源，实际manager停止及PID收尾仍归前台调用栈。
     # 函数用途: 让SIGINT和SIGTERM中断当前等待片。
     def _sig_handler(signum, frame):
+        nonlocal signalled
+        signalled = True
         stop_event.set()
 
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
     failed = False
+    reason = "user request"
     try:
         while not stop_event.is_set() and not _stop_request_matches_current_process(stop_path):
             timeout = min(ADAPTER_STOP_POLL_INTERVAL_SECONDS, max(0.0, next_state_write - time.monotonic()))
@@ -378,8 +384,10 @@ def _wait_for_adapter_shutdown(manager: ChannelManager, gpaths, stop_event: thre
                 extra["requested_channel"] = requested_channel
             _write_adapter_state_guarded(gpaths, "running", extra)
             next_state_write = time.monotonic() + ADAPTER_STATE_WRITE_INTERVAL_SECONDS
+        if signalled and not _stop_request_matches_current_process(stop_path):
+            reason = "signal"
     except KeyboardInterrupt:
-        pass
+        reason = "signal"
     except BaseException:
         failed = True
         raise
@@ -390,6 +398,7 @@ def _wait_for_adapter_shutdown(manager: ChannelManager, gpaths, stop_event: thre
             if not failed:
                 raise
             _adapter_logger.warning("adapter_stop_request_cleanup_failed error=%s", type(exc).__name__)
+    return reason
 
 
 # LLM: 状态文件是原子写（temp+replace）：写失败时旧内容保持完整，不会留下半截 JSON 让读者报"状态不可读"。

@@ -769,11 +769,14 @@ def _restart_budget_allows(supervisor, now: float) -> bool:
 
 
 # LLM: 监护只发布自身身份；初始启动也尊重原计划交接，不能在旧进程持锁时创建竞争Gateway。
+#   另一已验身份的监护在位时先等其退出再登记，等待中收到退出信号则直接返回，不登记、不碰Gateway。
 # 函数用途: 以维护锁和安全重启事实守住冷启动，再运行原监护与停止循环。
 def run_supervisor_loop(supervisor) -> int:
     supervisor._log_info("Gateway supervisor starting")
     supervisor._resolve_agent_and_paths()
     supervisor_pid_path = supervisor._paths.supervisor_pid
+    if not _wait_for_recorded_supervisor_exit(supervisor, supervisor_pid_path):
+        return 0
     _prepare_supervisor_run(supervisor, supervisor_pid_path)
     if read_maintenance_lock(supervisor._paths) is not None:
         supervisor._log_info("Supervisor paused: maintenance lock active")
@@ -784,6 +787,36 @@ def run_supervisor_loop(supervisor) -> int:
     _monitor_until_stopped(supervisor)
     _finish_supervisor_run(supervisor, supervisor_pid_path)
     return 0
+
+
+# LLM: 不加锁：只用原read_supervisor_process_report身份读口。记录指向另一已验身份的存活监护时不覆盖其记录、不碰Gateway，
+#   每3秒复查直到它退出；记录撤下后给原进程至多5秒写完终态。损坏/未验身份/已死/缺失记录照旧立即接管，绝不无限等。
+#   等待中SIGTERM/SIGINT只置原退出意图并返回False，调用方不得走会停Gateway的收尾。
+# 函数用途: 前台监护（systemd ExecStart路径）登记前等待已在位的另一监护退出；返回是否可以接管。
+def _wait_for_recorded_supervisor_exit(supervisor, supervisor_pid_path: Path) -> bool:
+    waiting_pid = None
+    while not supervisor._stop_requested:
+        report = read_supervisor_process_report(supervisor_pid_path)
+        value = report.payload or {}
+        if report.load_error is not None or value.get("alive") is not True or value.get("pid") == os.getpid():
+            if waiting_pid is None:
+                return True
+            wait_for_pid_exit(waiting_pid, 5.0)
+            if supervisor._stop_requested:
+                break
+            supervisor._log_info(f"原监护进程 pid={waiting_pid} 已退出，本进程接管监护。")
+            return True
+        if waiting_pid is None:
+            waiting_pid = value.get("pid")
+            signal.signal(signal.SIGTERM, supervisor._handle_signal)
+            signal.signal(signal.SIGINT, supervisor._handle_signal)
+            supervisor._log_warn(f"另一个监护进程仍在运行 pid={waiting_pid}；本进程等待其退出后再接管，不覆盖其PID记录、不触碰Gateway。")
+        for _ in range(3):
+            if supervisor._stop_requested:
+                break
+            time.sleep(1.0)
+    supervisor._log_info("等待接管期间收到退出信号；未登记PID、未触碰Gateway，直接退出。")
+    return False
 
 
 # LLM: PID/state属于supervisor角色；使用原真实process identity，绝不调用写Gateway状态的write_runtime_status。
@@ -861,7 +894,7 @@ def _run_health_check(supervisor, consecutive_failures: int) -> int:
     if healthy:
         _record_supervisor_fault(supervisor, "gateway_recovered", recovered=True)
         _reset_stable_restart_budget(supervisor, now)
-        if not adapter_healthy and read_adapter_state(supervisor._paths.root / "adapter_state.json").get("state") == "running":
+        if not adapter_healthy and _adapter_should_run(read_adapter_state(supervisor._paths.root / "adapter_state.json")):
             supervisor._restart_adapter()
         return 0
     _observe_supervisor_failure(supervisor, "gateway_health_unconfirmed")
@@ -897,14 +930,24 @@ def _reset_stable_restart_budget(supervisor, now: float) -> None:
         supervisor._log_info("Gateway已稳定健康运行满600秒，重置监护重启计数。")
 
 
-# LLM: 仅恢复明确running且PID已死/缺失的Adapter；未知PID读错误拒绝，单调时钟确保失败尝试也至少间隔30秒。
+# LLM: 只有显式adapter stop（reason="user request"）是停用意图；failed及信号等非用户原因的stopped与running同样应在线；
+#   缺原因或其它状态（starting等）保守不恢复。
+# 函数用途: 按adapter_state记录判断适配器是否应由监护自动拉起。
+def _adapter_should_run(state: dict) -> bool:
+    status, reason = state.get("state"), state.get("reason")
+    if status in ("running", "failed"):
+        return True
+    return status == "stopped" and isinstance(reason, str) and reason not in ("", "user request")
+
+
+# LLM: 仅恢复应在线（running/failed/非用户原因stopped）且PID已死/缺失的Adapter；未知PID读错误拒绝，单调时钟确保失败尝试也至少间隔30秒。
 # 函数用途: 用同一配置/home环境拉起原通道，不杀进程、不改用户停止意图。
 def restart_adapter(supervisor) -> bool:
     supervisor._resolve_agent_and_paths()
     if read_maintenance_lock(supervisor._paths) is not None:
         return False
     state = read_adapter_state(supervisor._paths.root / "adapter_state.json")
-    if state.get("state") != "running":
+    if not _adapter_should_run(state):
         return False
     report = get_running_pid_report(supervisor._paths.adapter_pid, cleanup_stale=False)
     if report.pid is not None or report.load_error is not None:
