@@ -501,7 +501,9 @@ def test_restart_control_requires_admin_and_schedules_for_this_gateway(tmp_path)
 
 # 执行中的副作用尚无退出证明时，超时仍打开准入并通知发起会话。
 def test_drain_timeout_cancels_restart_and_notifies_requester(tmp_path, monkeypatch):
-    agent = _agent(tmp_path, gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=1)
+    # 排空即取消是 graceful 合同；fast 到期强制交接见 test_decisive_gateway_stop_restart.py。
+    agent = _agent(tmp_path, gateway_restart_mode="graceful", gateway_restart_turn_wait_seconds=0,
+                   gateway_restart_drain_timeout_seconds=1)
     paths = gateway_paths(agent)
     paths.root.mkdir(parents=True, exist_ok=True)
     store = agent.conversation_store
@@ -781,7 +783,9 @@ def test_incident_background_slice_finishes_log_before_tool_drain(tmp_path, monk
 ])
 def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operation, force):
     paths = _paths(tmp_path)
-    config = SimpleNamespace(gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=.01)
+    # graceful 排空超时即取消；fast 计划重启到期强制交接见 test_decisive_gateway_stop_restart.py。
+    config = SimpleNamespace(gateway_restart_mode='graceful', gateway_restart_turn_wait_seconds=0,
+                             gateway_restart_drain_timeout_seconds=.01)
     if force is not None:
         config.gateway_restart_force_on_drain_timeout = force
     agent = SimpleNamespace(config=config)

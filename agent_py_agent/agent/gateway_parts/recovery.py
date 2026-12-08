@@ -818,9 +818,12 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
     phase = marker["phase"]
     cancelled = payload.get("cancel_requested") is True
     stop_reason = marker.get("reason")
+    # 宿主停机（gateway_shutdown，非用户停止）中断的同代模型等待与 prepared 同规则续跑：被丢弃的只是模型调用本身，
+    # 已启动的变更型工具、用户停止、重试/续跑上限仍按原规则 fail-closed 收口。
+    host_stopped = phase == "stop" and stop_reason == "gateway_shutdown"
     if (
         not cancelled
-        and phase == "prepared"
+        and (phase == "prepared" or host_stopped)
         and generation == "same_generation"
         and _model_wait_has_no_mutating_operations(request_path.stem, payload, context)
     ):
@@ -4395,7 +4398,10 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
         conversation_store = _recovery_conversation_store(context.agent, fresh, paths, leases)
     _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
-    requeued.pop("model_wait_closeout", None)
+    if requeued.pop("model_wait_closeout", None) is not None and requeued.get("status_phase") == "closing":
+        # 停机中断时写下的“正在关闭”展示随原等待检查点一并撤下，续跑请求不再显示关闭中。
+        requeued.pop("status_phase", None)
+        requeued.pop("status_message", None)
     if context.startup and not context.planned_restart:
         due = max(context.now + 10, _valid_provider_retry_time(fresh.get("not_before_at")))
         _, deadline_at = provider_retry_recovery_times(fresh)

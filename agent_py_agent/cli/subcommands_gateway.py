@@ -55,7 +55,7 @@ def add_daemon_subcommand(sub: argparse._SubParsersAction) -> None:
     daemon.set_defaults(func=deferred_cli_handler(".daemon", "cmd_daemon"))
 
 
-# LLM: 原Gateway启停选项保持不变，注册不触及进程。
+# LLM: 注册不触及进程；restart 默认先停后起，只有显式 --drain 才走安全重启，--force/--kill 保留为兼容参数。
 # 函数用途: 添加Gateway启动、停止、重启和日志命令。
 def _add_gateway_start_stop_subcommands(gateway_sub):
     gateway_start = gateway_sub.add_parser("start", help="启动后台 gateway")
@@ -67,9 +67,13 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
     )
     gateway_start.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_start"))
 
-    gateway_stop = gateway_sub.add_parser("stop", help="请求 gateway 停止")
-    gateway_stop.add_argument("--timeout", type=float, help="等待正常停止的秒数，默认使用配置")
-    gateway_stop.add_argument("--kill", action="store_true", help="超时后强制终止进程")
+    gateway_stop = gateway_sub.add_parser(
+        "stop", help="停止 gateway：立即中断在跑的回合并保存现场，超时自动强制结束；未做完的回合在下次启动时自动续跑",
+    )
+    gateway_stop.add_argument(
+        "--timeout", type=float, help="等待自行退出的秒数，默认使用配置 gateway_stop_timeout（5 秒），超时后自动强制结束",
+    )
+    gateway_stop.add_argument("--kill", action="store_true", help="兼容旧参数：现在默认就会在超时后强制结束，可省略")
     gateway_stop.add_argument("--reason", help="写入 stop request 的原因")
     gateway_stop.add_argument(
         "--stop-background",
@@ -89,19 +93,30 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
     gateway_stop.add_argument("--drain", action="store_true", help="沿安全重启原排空合同停止，用于离线更新；超时不强杀")
     gateway_stop.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_stop"))
 
-    gateway_restart = gateway_sub.add_parser("restart", help="安全重启 gateway：先排空在跑的回合和工具再换新进程")
+    gateway_restart = gateway_sub.add_parser(
+        "restart",
+        help="重启 gateway：默认立即先停后起（不等排空，超时强制结束旧进程），被打断的回合由新进程启动恢复自动续跑；"
+             "需要先排空再换进程时加 --drain",
+    )
     gateway_restart.add_argument(
         "--timeout",
         type=float,
-        help="--force 时等待正常停止的秒数，默认使用配置；未显式给 --ready-timeout 时也作为就绪等待预算",
+        help="停止旧进程时等待其自行退出的秒数，默认使用配置 gateway_stop_timeout（5 秒）；"
+             "未显式给 --ready-timeout 时也作为就绪等待预算",
     )
     gateway_restart.add_argument(
         "--ready-timeout",
         type=float,
-        help="--force 或 Gateway 未运行时等待新进程就绪的秒数，优先级高于 --timeout 与配置；冷启动慢时用它避免假失败",
+        help="先停后起时等待新进程就绪的秒数，优先级高于 --timeout 与配置；冷启动慢时用它避免假失败",
     )
     gateway_restart.add_argument(
-        "--force", action="store_true", help="跳过安全重启，立即先停后起（停止超时强制终止旧进程；在跑的回合会被切断）",
+        "--drain",
+        action="store_true",
+        help="改走安全重启：先排空在跑的回合和工具再换新进程，受冷却与防循环限制；排空按 gateway_restart_mode："
+             "graceful 排空超时取消本次重启，fast 最多等 gateway_restart_fast_timeout_seconds 后交接",
+    )
+    gateway_restart.add_argument(
+        "--force", action="store_true", help="兼容旧参数：与默认相同，立即先停后起；同时给出时优先于 --drain",
     )
     gateway_restart.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_restart"))
 

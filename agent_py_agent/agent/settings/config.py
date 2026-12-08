@@ -1875,7 +1875,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     )
     gateway_workspace: str = field(default="", metadata={"deployment": True})
     gateway_stop_timeout: int = field(
-        default=20,
+        default=5,
         metadata={
             "deployment": True,
             "bounds": (1, None),

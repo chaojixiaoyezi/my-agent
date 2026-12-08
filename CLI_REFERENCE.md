@@ -304,7 +304,7 @@ Probe 输出每次样本、时间、Python 峰值内存与列明文件的源码�
 | `my-agent gateway` | `--help`, `-h` |
 | `my-agent gateway start` | `--force`, `--help`, `--ready-timeout`, `-h` |
 | `my-agent gateway stop` | `--background-timeout`, `--drain`, `--help`, `--kill`, `--reason`, `--stop-background`, `--timeout`, `-h` |
-| `my-agent gateway restart` | `--force`, `--help`, `--ready-timeout`, `--timeout`, `-h` |
+| `my-agent gateway restart` | `--drain`, `--force`, `--help`, `--ready-timeout`, `--timeout`, `-h` |
 | `my-agent gateway logs` | `--help`, `--lines`, `-h` |
 | `my-agent gateway run` | `--after-pid`, `--help`, `--workspace-root`, `-h` |
 | `my-agent gateway status` | `--help`, `-h` |

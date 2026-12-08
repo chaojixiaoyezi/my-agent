@@ -42,7 +42,8 @@ def test_fast_parked_model_or_readonly_turn_does_not_wait_for_whole_turn():
     assert restart_gate.tool_gate_closed()
 
 
-def test_fast_unknown_write_never_inherits_legacy_force():
+# fast 计划重启到期带未退写入强制交接（见 test_decisive_gateway_stop_restart.py）；排空即取消的严格合同由 graceful 保留。
+def test_graceful_unknown_write_never_inherits_legacy_force():
     entered, release = threading.Event(), threading.Event()
     def write():
         with restart_gate.tool_execution_admission({"request_id": "original", "tool": "write"}):
@@ -52,7 +53,8 @@ def test_fast_unknown_write_never_inherits_legacy_force():
     worker.start()
     try:
         assert entered.wait(1)
-        result = drain(force_on_drain_timeout=True)
+        result = drain(force_on_drain_timeout=True, mode="graceful", active_turns=lambda: 0, turn_wait_seconds=0,
+                       drain_timeout_seconds=.03, handover_timeout_seconds=3)
         assert not result["ok"]
         assert result["side_effect_state"] == "unknown"
         assert result["error_code"] == "GATEWAY_RESTART_WRITES_UNSETTLED"

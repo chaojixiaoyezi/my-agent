@@ -610,9 +610,9 @@ model_speed_profile_path: ""
 scale_owner_snapshot_mode: full
 # Gateway运行目录；留空使用当前owner规范工作区，显式相对路径也按该工作区解析。
 gateway_workspace: ""
-# 停止后台服务时最多等它多久自己退出，超时就强制结束。
-# 任务都跑得比较久、希望停止时更温和，可以调大。
-gateway_stop_timeout: 20
+# 停止或重启后台服务时最多等它多久自己退出（秒），超时就强制结束；默认 5 秒。
+# 停止时会立即中断在跑的回合并保存现场，未做完的回合在 Gateway 下次启动时自动续跑，一般不需要调大。
+gateway_stop_timeout: 5
 
 # gateway 本地消息入口。
 # 这几个配置控制 `my-agent gateway ask/result` 这一层。

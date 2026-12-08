@@ -1,6 +1,7 @@
 # LLM: Gateway 安全重启的唯一状态源：重启请求文件、进程内排空阶段、排空完成标记与冷却/防循环记录都在这里。
 # 两段排空：先停领新请求、等处理中的回合结束（上限 turn_wait）；再关闭 restart_gate、等执行中的副作用工具归零（上限 drain_timeout，
-# 0 不限）。第二段超时默认取消；调用方可显式允许restart强制交接，标记保留未退工具数，不宣称已物理排空或强杀。
+# 0 不限）。第二段超时：graceful 默认取消（调用方可显式允许 restart 强制交接）；fast 计划重启到期即带未退工具数强制交接，
+# 由接班进程启动恢复续跑；stop_for_update 不走 fast。标记保留未退工具数，不宣称已物理排空或强杀。
 # 只认结构化字段（目标进程号、请求编号、requester身份），不读正文。
 # 进程外的接班启动由 cli/gateway_process 负责。改动时同步 test_gateway_restart_service.py 与 docs/design/GATEWAY_SAFE_RESTART.md。
 # 模块用途: 让代理、/restart 和终端都能安全地安排 Gateway 重启：先排空再换进程，重启后由新进程续跑并通知发起方。
@@ -447,7 +448,7 @@ def _remove_restart_request(paths: GatewayPaths, request: dict) -> None:
 
 # LLM: 在服务主线程同步运行；active_turns由调用方合计本进程前台准入与后台活跃片，不数
 # processing 目录，避免遗留文件拖满等待）。第一段期间派发与后台 tick 暂停，在跑的回合照常完成；第二段关闭工具关口。
-# 成功时保持exiting与关口关闭；停止优先复位，默认超时取消，显式强制则携带未退工具数交接，不强杀或声称物理归零。
+# 成功时保持exiting与关口关闭；停止优先复位，graceful 超时取消，fast 计划重启或显式强制则携带未退工具数交接，不强杀或声称物理归零。
 # 函数用途: 执行两段排空并返回结果；会改变进程内排空阶段与工具关口，并通过 on_progress 回报阶段。
 def run_restart_drain(
     request: dict[str, object],
@@ -513,14 +514,16 @@ def run_restart_drain(
     if stop_requested():
         reset_restart_drain_state()
         return finish({"ok": False, "reason": "stop_requested", "request_id": request_id})
-    if not drained and (handover_deadline is not None or fast or not force_on_drain_timeout):
+    # fast 计划重启到期仍有执行中工具时不取消：带未退工具事实强制交接，由接班进程启动恢复续跑；
+    # graceful 与 stop_for_update 保持原“排空超时即取消”的严格合同。
+    if not drained and not fast and (handover_deadline is not None or not force_on_drain_timeout):
         executing = executing_tool_count()
         blockers = executing_tool_snapshot(limit=None)
         reset_restart_drain_state()
         return finish({"ok": False, "reason": "drain_timeout", "executing": executing, "request_id": request_id,
                 **({"error_code": "GATEWAY_RESTART_WRITES_UNSETTLED", "side_effect_state": "unknown",
                     "executing_tools": blockers,
-                    "next_step": "核对原工具操作回执后重新安排重启；不要重放未确认写入"} if fast or handover_deadline is not None else {})}, blockers)
+                    "next_step": "核对原工具操作回执后重新安排重启；不要重放未确认写入"} if handover_deadline is not None else {})}, blockers)
     _set_phase("exiting", request_id)
     result = {"ok": True, "request_id": request_id, "active_turns_at_exit": turns}
     if fast:

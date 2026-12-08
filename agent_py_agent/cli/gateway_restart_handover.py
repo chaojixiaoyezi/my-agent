@@ -75,7 +75,8 @@ _STARTUP_WAIT_SECONDS = 120.0
 
 
 # LLM: 只在服务主循环里调用；有指向本进程的请求才排空。停止请求优先于重启：排空期间收到停止请求就撤销重启，
-# 交回主循环按停止处理。排空超时取消时给发起会话写一条取消通知。成功时返回带 restart 标记的结束报告，其余返回 None 继续服务。
+# 交回主循环按停止处理。graceful/stop_for_update 排空超时取消时给发起会话写一条取消通知；fast 计划重启到期仍有工具或后台未结
+# 则记 forced_after_drain_timeout 强制交接。成功时返回带 restart 标记的结束报告，其余返回 None 继续服务。
 # 函数用途: 汇总前后台回合后两段排空；按重启策略记录强制超时，停止请求优先并复位工具门。
 def drain_for_requested_restart(context: GatewayRunContext, process_identity: dict[str, object]) -> dict | None:
     paths = context.paths
@@ -94,6 +95,8 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         return None
     request = checked
     request_id = str(request.get("request_id") or "")
+    # 只有 fast 策略下的计划重启才允许到期强制交接；graceful 与 stop_for_update 保持严格排空即取消。
+    fast_restart = budgets["mode"] == "fast" and str(request.get("operation") or "restart") == "restart"
     background_shutdown = getattr(context, "background_shutdown", None)
     now = time.monotonic()
     hard_deadline = now + restart_request_remaining(request, timeout, now=time.time())
@@ -145,6 +148,11 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         if stop_requested():
             reset_restart_drain_state()
             result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
+        elif blockers and not resume_refs and fast_restart:
+            # fast 计划重启不因后台未结而取消：带未结事实强制交接，后台工作由接班进程的通用启动恢复接续。
+            refs = [*(result.get("unresolved_operation_refs") or []), *blockers]
+            receipt = receipt_with_blockers(receipt, refs)
+            result.update(forced_after_drain_timeout=True, unresolved_operation_refs=refs)
         elif blockers and not resume_refs:
             reset_restart_drain_state()
             result = {"ok": False, "reason": "background_unsettled", "request_id": request_id,
@@ -312,8 +320,8 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
     planned = marker.get("restart_receipt")
     receipt = receipt_with_blockers(planned, refs) if planned else {}
     receipt_fields = {"restart_receipt": receipt} if receipt else {}
-    forced = (marker.get("forced_after_drain_timeout") is True and marker.get("operation", "restart") == "restart"
-              and marker.get("restart_mode") != "fast")
+    # fast 计划重启到期强制交接与显式强制同样放行；stop_for_update 从不强制。接班须等旧进程真正退出后再启动恢复。
+    forced = marker.get("forced_after_drain_timeout") is True and marker.get("operation", "restart") == "restart"
     settled = not cleanup.get("alive_threads") and not effective_background
     clean = not refs and (cleanup.get("drain_complete") is True or (bool(continuation) and settled))
     proven_lanes = {row["lane"] for row in background_resume if row.get("resume") is True and not row.get("curator")
@@ -341,7 +349,7 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
     result = {**cleanup, "status": status, "handover_allowed": bool(allowed),
               "forced_after_drain_timeout": forced, "unresolved_operation_refs": refs,
               "continuation_refs": continuation,
-              **({"predecessor_exit_required": True} if model_continuations or safe_background else {})}
+              **({"predecessor_exit_required": True} if forced or model_continuations or safe_background else {})}
     identity = marker.get("old_process_identity")
     binding = ("request_id", "old_pid", "old_process_identity", "old_process_started_at")
 
