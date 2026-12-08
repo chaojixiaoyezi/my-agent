@@ -133,8 +133,11 @@ def execute_chat_control(
         from ...agent.gateway_parts.agents_control_service import execute_agents_direct
         return execute_agents_direct(execution.agent, command, execution.state.session_id, message_id)
     if command.kind in {"workflow", "script", "skill"}:
-        from ...agent.gateway_parts.asset_view_control import execute_asset_view_direct
-        return execute_asset_view_direct(execution.agent, command)
+        from ...agent.gateway_parts.asset_view_control import (
+            asset_view_usage,
+            execute_asset_view_direct,
+        )
+        return execute_asset_view_direct(execution.agent, command, usage_provider=asset_view_usage)
     return _execute_local_control(execution, command)
 
 

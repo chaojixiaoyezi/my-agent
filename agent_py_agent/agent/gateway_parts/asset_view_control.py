@@ -18,6 +18,11 @@ _SKILL_SOURCES = {'owner': '自建', 'learned': '学习', 'shared': '共享', 'b
 # 运行状态的中文展示；未知状态原样显示。
 _STATUS = {'success': '成功', 'succeeded': '成功', 'completed': '成功', 'failed': '失败', 'error': '失败',
            'cancelled': '已取消', 'canceled': '已取消', 'timeout': '超时', 'running': '运行中'}
+# 学习 skill 维护状态的中文展示；未知状态原样显示。
+_SKILL_STATES = {'trial': '试用', 'active': '启用', 'cooled': '冷却', 'archived': '归档', 'retired': '退役',
+                 'user_modified': '用户改过'}
+# 学习 skill 质量的中文展示；未知取值原样显示。
+_SKILL_QUALITY = {'trial': '试用', 'established': '已转正', 'unreliable': '不可靠'}
 
 
 # LLM: owner 只取认证 scope 解析的唯一 owner；飞书等非本机通道按 im 收口，其余按本机完整展示。
@@ -109,6 +114,34 @@ def _usage(provider, home, kind, asset_id, *, window_days=30):
     except Exception:  # 统计钩子来自领域外，任何失败都只降级为"-"
         return None
     return value if isinstance(value, dict) else None
+
+
+# LLM: 默认统计来源是 S3 的 asset_usage，这里只做字段换算：skill 用主动使用、不同任务数、学习生命周期和效果；
+#   脚本和工作流用运行次数、指纹命中和涉及的监控数。读失败由 _usage 降级为"-"。
+# 函数用途: 两个查看命令入口接线用的 usage_provider(owner_home, kind, asset_id, window_days)。
+def asset_view_usage(owner_home, kind, asset_id, window_days):
+    from ..assets.asset_usage import asset_usage
+
+    usage = asset_usage(owner_home, kind, asset_id, window_days=window_days)
+    result = {'window_days': usage.get('window_days', window_days)}
+    if kind != 'skill':
+        result.update(runs=usage.get('runs'), fingerprint_hits=usage.get('fingerprint_hits'),
+                      monitor_count=len(usage.get('by_monitor') or ()))
+        return result
+    result.update(active_uses=usage.get('active_uses'), task_count=usage.get('distinct_tasks'))
+    effect = (f"有帮助 {usage.get('helped', 0)} 次 · 有妨碍 {usage.get('hurt', 0)} 次 · "
+              f"自动携带 {usage.get('carried_injections', 0)} 次")
+    lifecycle = usage.get('lifecycle')
+    if isinstance(lifecycle, dict):
+        state, quality = str(lifecycle.get('state') or ''), str(lifecycle.get('quality') or '')
+        remaining = lifecycle.get('uses_to_establish')
+        label = _SKILL_STATES.get(state, state)
+        if type(remaining) is int and remaining > 0:
+            label += f'（还差 {remaining} 次转正）'
+        result['lifecycle'] = label
+        effect = f'{_SKILL_QUALITY.get(quality, quality)} · {effect}'
+    result['quality'] = effect
+    return result
 
 
 # LLM: 时区沿 agent 配置；缺失或非法时用 UTC，不猜系统时区。
@@ -418,7 +451,11 @@ def render_asset_detail(kind, row, *, surface='local', usage=None, zone=None, ma
                      f"{f'，基于 v{base}' if base else ''}）")
     if isinstance(usage, dict):
         window = usage.get('window_days') if type(usage.get('window_days')) is int else 30
-        lines.append(f"近 {window} 天：主动使用 {_count(usage, 'active_uses')} 次 · 涉及任务 {_count(usage, 'task_count')} 个")
+        if kind == 'skill':
+            lines.append(f"近 {window} 天：主动使用 {_count(usage, 'active_uses')} 次 · 涉及任务 {_count(usage, 'task_count')} 个")
+        else:
+            lines.append(f"近 {window} 天：运行 {_count(usage, 'runs')} 次（其中指纹命中 {_count(usage, 'fingerprint_hits')} 次）"
+                         f" · 涉及监控 {_count(usage, 'monitor_count')} 个")
         if isinstance(usage.get('quality'), str) and usage['quality']:
             lines.append(f"质量：{usage['quality']}")
     return '\n'.join(lines)

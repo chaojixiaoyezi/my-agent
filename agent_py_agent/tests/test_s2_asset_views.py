@@ -7,6 +7,7 @@ from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.asset_view_control import (
+    asset_view_usage,
     execute_asset_view_direct,
     render_asset_detail,
     render_asset_list,
@@ -107,8 +108,9 @@ def test_views_list_and_detail_on_both_surfaces(owners, surface):
     assert f'汇总（{p}sum） v1 运行0次 最近状态 未运行 被2处引用' in scripts.message
     script = _run(agent, scope, f'/script {p}sum')
     assert '描述：汇总脚本：输出 result' in script.message and f'工作流 巡检（{p}wf）' in script.message
+    assert '近 30 天：运行 0 次（其中指纹命中 0 次） · 涉及监控 0 个' in script.message
     skills = _run(agent, scope, '/skill')
-    assert f'{p}demo（{p}demo） v1.0.0 自建 主动使用 - 涉及任务 -' in skills.message
+    assert f'{p}demo（{p}demo） v1.0.0 自建 主动使用 0 涉及任务 0' in skills.message
     assert 'bdemo（bdemo） v1.0.0 内置' in skills.message
     skill = _run(agent, scope, f'/skill {p}demo')
     assert '描述：演示技能' in skill.message and '来自 SKILL.md' in skill.message
@@ -136,7 +138,7 @@ def test_other_owner_assets_are_invisible_and_skills_unchanged(owners):
 def test_direct_tui_matches_gateway_tui(owners):
     agent, scope, p, _ = owners['tui']
     for text in ('/workflow', f'/workflow {p}wf', '/script', '/skill', f'/skill {p}demo'):
-        direct = execute_asset_view_direct(agent, parse_conversation_control(text))
+        direct = execute_asset_view_direct(agent, parse_conversation_control(text), usage_provider=asset_view_usage)
         through = _run(agent, scope, text)
         assert direct.ok and through.ok
         assert direct.message.split('\n', 1)[1] == through.message.split('\n', 1)[1]
@@ -159,6 +161,38 @@ def test_render_im_limits_and_usage_hook():
     assert '共 4000 字' in detail and '作者 小叶' in detail and '生命周期：已固定' in detail
     assert '近 30 天：主动使用 7 次 · 涉及任务 3 个' in detail and '质量：好评 3' in detail
     assert '长' * 4000 in render_asset_detail('skill', item, surface='local')
+
+
+# LLM: 默认统计来源把 asset_usage 的字段换成视图字段：skill 取不同任务数、学习生命周期与效果，脚本取运行与指纹命中。
+# 函数用途: 验证 usage 适配器的字段换算与脚本详情的运行统计行。
+def test_usage_adapter_maps_asset_usage_shapes(monkeypatch):
+    from agent_py_agent.agent.assets import asset_usage as usage_module
+
+    replies = {
+        'skill': {'kind': 'skill', 'id': 'k1', 'window_days': 30, 'carried_injections': 25, 'active_uses': 5,
+                  'distinct_tasks': 2, 'helped': 3, 'hurt': 1,
+                  'lifecycle': {'state': 'trial', 'quality': 'trial', 'uses_to_establish': 2}},
+        'script': {'kind': 'script', 'id': 's1', 'window_days': 30, 'runs': 96, 'failures': 2, 'last_status': 'succeeded',
+                   'by_monitor': [{'monitor': {'kind': 'monitor', 'id': 'job_a'}, 'runs': 72},
+                                  {'monitor': {'kind': 'monitor', 'id': 'job_b'}, 'runs': 24}], 'fingerprint_hits': 90},
+    }
+    seen = []
+
+    def fake(owner_home, kind, asset_id, *, window_days=7, now=None):
+        seen.append((owner_home, kind, asset_id, window_days))
+        return replies[kind]
+
+    monkeypatch.setattr(usage_module, 'asset_usage', fake)
+    skill = asset_view_usage('/h', 'skill', 'k1', 30)
+    assert seen[-1] == ('/h', 'skill', 'k1', 30)
+    assert skill == {'window_days': 30, 'active_uses': 5, 'task_count': 2, 'lifecycle': '试用（还差 2 次转正）',
+                     'quality': '试用 · 有帮助 3 次 · 有妨碍 1 次 · 自动携带 25 次'}
+    script = asset_view_usage('/h', 'script', 's1', 30)
+    assert script == {'window_days': 30, 'runs': 96, 'fingerprint_hits': 90, 'monitor_count': 2}
+    row = {'kind': 'script', 'id': 's1', 'name': '汇总', 'version': '1', 'enabled': True, 'scope_layer': 'owner',
+           'used_by': [], 'refs': {}, 'runtime_summary': {'run_count': 6}, 'description': ''}
+    detail = render_asset_detail('script', row, usage=script)
+    assert '近 30 天：运行 96 次（其中指纹命中 90 次） · 涉及监控 2 个' in detail and '主动使用' not in detail
 
 
 # LLM: 运行摘要来自 SQLite 聚合（含非阻塞记录），列表与详情都显示；两个通道一致。
