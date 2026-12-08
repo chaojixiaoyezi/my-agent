@@ -19,7 +19,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: "3.14t"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -29,6 +29,9 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -e ".[dev]"
           python3 -m pip check
+
+      - name: Assert the GIL stays disabled
+        run: python3 -c 'import sys; assert not sys._is_gil_enabled(), "GIL is enabled"'
 
       - name: Check Python syntax
         run: python3 -m compileall -q agent_py_agent scripts
