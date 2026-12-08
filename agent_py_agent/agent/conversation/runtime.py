@@ -458,12 +458,14 @@ def _goal_runtime_context(
             state_error=state_error or "goal_state_load_error",
         )
     origin_task_id, origin_objective = _durable_goal_origin(goal, request.thread_id, task_id)
+    scheduled_run_id = ""
     if not origin_task_id:
         from ..scheduler.execution import execution_run
 
         scheduled = execution_run(agent, request)
         if scheduled is not None:
             origin_task_id, origin_objective = str(scheduled["run_id"]), str(scheduled["prompt"])
+            scheduled_run_id = origin_task_id
     from .execution_threads import lifecycle_session_task_origin
 
     session_origin = lifecycle_session_task_origin(store, request.thread_id, task_id, request.wake_signal,
@@ -485,6 +487,7 @@ def _goal_runtime_context(
     if not link_error and _is_active_turn_lifecycle_continuation(request, task_objective):
         task_objective = _background_request_objective(
             store, request, durable_task_id=origin_task_id, session_origin=session_origin, origin_resolved=True,
+            scheduled_run_id=scheduled_run_id,
         ) or task_objective
     if (
         goal is None
@@ -558,6 +561,8 @@ def _background_task_continuation_fields(
 # 分页游标仅用于读取；其他显式请求缺失仍须报损坏，不能因同轮存在持久任务就放过。
 # 函数用途: 按普通请求找回用户原话；核实过的持久任务沿原来源读取，不伪造聊天消息或吞掉历史损坏。
 # LLM: 委派输入另沿准确 SessionTask ref 解析，不从生命周期正文猜原接单身份。
+# LLM: scheduled_run_id 仅由调用方经 execution_run 核实同线程定时运行后传入原根号；该根号及其派生续接号
+#   都由调度器生成、没有聊天消息，按结构整体排除；其他编号（含别的定时运行）仍须在历史中找到，缺失照旧报损坏。
 def _background_request_objective(
     store: ConversationStore,
     request: BackgroundRunRequest,
@@ -565,6 +570,7 @@ def _background_request_objective(
     durable_task_id: str = "",
     session_origin: tuple[object, str] | None = None,
     origin_resolved: bool = False,
+    scheduled_run_id: str = "",
 ) -> str:
     from .execution_threads import delegated_session_task, lifecycle_session_task_origin
 
@@ -577,6 +583,10 @@ def _background_request_objective(
     pending = set(_background_active_turn_request_ids(request))
     if durable_task_id and durable_task_id == request.task_id:
         pending.discard(durable_task_id)
+    if scheduled_run_id:
+        from ..scheduler.effect_scope import _canonical_scheduled_root
+
+        pending = {item for item in pending if _canonical_scheduled_root(item) != scheduled_run_id}
     if session_origin is not None:
         pending.discard(session_origin[0].task_id)
     if not pending:

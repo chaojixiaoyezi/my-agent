@@ -1,4 +1,4 @@
-"""rel/20261208 F2 第 1 部分：定时续接派生编号还原原定时运行身份。
+"""rel/20261208 F2 第 1 部分：定时续接派生编号还原原定时运行身份，后台目标按结构排除本次调度请求号。
 
 全部走原 Agent/ConversationStore/SchedulerRepository/后台目标解析入口；模型 backend 为 echo，零网络、零模型调用。
 派生编号用原 task_promotion._terminal_successor_task_id 在真实 Store 上生成。
@@ -13,6 +13,7 @@ import pytest
 from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest, _goal_runtime_context
 from agent_py_agent.agent.conversation.task_promotion import _terminal_successor_task_id
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.scheduler.execution import execution_run, scheduled_local_delivery
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
@@ -81,6 +82,16 @@ def _request(case, task_id, *request_ids, thread_id=""):
                                 reason="subagent_runner_finished", wake_signal={"metadata": metadata})
 
 
+# LLM: 只计数原 MessageStore 分页读取，不改变返回值；(d) 用同一计数器做正向对照，证明计数器真实生效。
+# 函数用途: 统计后台目标解析翻聊天记录的页数。
+def _spy_pages(monkeypatch, case):
+    pages = []
+    original = type(case.store.messages).history_page_report
+    monkeypatch.setattr(type(case.store.messages), "history_page_report",
+                        lambda self, *args, **kwargs: pages.append(args) or original(self, *args, **kwargs))
+    return pages
+
+
 # (a) 派生编号、原根在同一线程：返回原根运行。
 @pytest.mark.parametrize("owner", list(_OWNERS))
 @pytest.mark.parametrize("mode", ["isolated", "followup"])
@@ -124,6 +135,46 @@ def test_multi_level_derived_id_stays_unrecognised(tmp_path, owner):
     nested = f"{derived}-continue-0badc0de"
     assert execution_run(case.agent, _request(case, nested, nested)) is None
     assert scheduled_local_delivery(case.agent, _request(case, nested, nested)) is False
+
+
+# (c) 生命周期唤醒的待解析编号只有本次定时运行的根号/派生号：目标按原定时来源解析，不翻聊天记录、不报数据损坏。
+@pytest.mark.parametrize("owner", list(_OWNERS))
+@pytest.mark.parametrize("mode", ["isolated", "followup"])
+@pytest.mark.parametrize("pending", ["root+derived", "derived", "root"])
+def test_lifecycle_wake_with_scheduler_request_ids_resolves_without_data_corruption(
+        tmp_path, monkeypatch, owner, mode, pending):
+    case = _case(tmp_path, owner, mode=mode)
+    derived = _bind_derived(case)
+    ids = {"root+derived": (case.root, derived), "derived": (derived,), "root": (case.root,)}[pending]
+    pages = _spy_pages(monkeypatch, case)
+    context = _goal_runtime_context(case.agent, case.store, _request(case, derived, *ids))
+    assert (context.task_objective, context.durable_task_id, context.durable_task_objective) == (
+        _PROMPT, case.root, _PROMPT)
+    assert pages == [], "调度器生成的请求号不应触发聊天记录分页"
+
+
+# (d) 真正的聊天请求号仍逐条核对：存在则取原话，缺失（含别的定时运行编号）照旧报数据损坏。
+@pytest.mark.parametrize("owner", list(_OWNERS))
+@pytest.mark.parametrize("mode", ["isolated", "followup"])
+@pytest.mark.parametrize("extra", ["chat-present", "chat-missing", "other-srun-missing"])
+def test_ordinary_request_ids_beside_scheduler_ids_are_still_checked(tmp_path, monkeypatch, owner, mode, extra):
+    case = _case(tmp_path, owner, mode=mode)
+    pages = _spy_pages(monkeypatch, case)
+    derived = _bind_derived(case)
+    other = "srun_0123456789abcdef0123456789abcdef"
+    if extra == "chat-present":
+        case.store.messages.append({"thread_id": case.thread_id, "role": "user", "content": "补充报告格式",
+                                    "metadata": {"conversation_request_id": "ordinary-request"}})
+    extra_id = other if extra == "other-srun-missing" else "ordinary-request"
+    request = _request(case, derived, derived, case.root, extra_id)
+    if extra != "chat-present":
+        with pytest.raises(DataCorruptionError, match="background request input is missing from its conversation"):
+            _goal_runtime_context(case.agent, case.store, request)
+        assert pages, "缺失的普通请求号必须真实翻过聊天记录"
+        return
+    context = _goal_runtime_context(case.agent, case.store, request)
+    assert context.task_objective == "补充报告格式" and context.durable_task_id == case.root
+    assert pages, "普通请求号必须从聊天记录取原话"
 
 
 # (g) 下游调用点对派生续接回合与原根回合同一结论：local/none 任务不外发。
