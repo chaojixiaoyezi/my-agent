@@ -105,10 +105,18 @@
 |---|---|---|
 | `description` | string，最多 4000 字 | 给人看的完整逻辑。存量资产没有描述时为空串 |
 | `description_revision` | int | 描述的版本号，每改一次加 1 |
-| `description_updated_at` | string | ISO 8601 时间，带时区，例如 `+08:00` |
-| `description_updated_by` | object | `{"kind": "user\|agent", "display": "显示名"}` |
+| `description_updated_at` | string | ISO 8601 时间，带时区，例如 `+08:00`；没有描述时为空串 |
+| `description_updated_by` | object \| null | `{"kind": "user\|agent", "display": "显示名"}`；没有描述时为 `null` |
 | `description_source` | string | `user`：用户写的；`agent`：agent 自动生成或维护；`none`：还没有描述 |
-| `description_history` | array | 只有 `assets.get` 返回，保存最近 20 条，每条为 `{"revision", "at", "by", "summary"}` |
+| `description_history` | array | 只有 `assets.get` 返回，保存最近 20 条（更早的自动丢弃），每条为 `{"revision", "at", "by", "summary"}`，`summary` 最多 200 字 |
+
+补充约定：
+- **只改描述不算改逻辑。** 只改描述时 `description_revision` 加 1，资产自身的版本号（工作流和固定脚本的 `revision`、监控的 `logic_version`）不变。提交和当前完全相同的文字不算改动，版本号都不变。
+- **描述写入时脱敏**，不会出现密钥或凭据的值。
+- **存储位置**（读代码时参考，都在 owner 空间目录下，格式由 `agent/assets/asset_description.py` 定义）：
+  - 监控：`data/scheduler/descriptions/<job_id>.json`；
+  - 工作流、固定脚本：`data/asset_descriptions/<workflow|script>/<id>.json`；
+  - skill：skill 目录里 `skill_meta.json` 的 `asset_description` 字段。
 
 ### 2.3 监控 `Monitor`
 
@@ -121,6 +129,7 @@
   "status": "active|paused|completed|deleted",
   "description": "每 20 分钟一轮：先读用户意见表……", "description_revision": 3, "description_source": "agent",
   "logic_version": 12,
+  "creation_basis": null,
   "rules": [
     {"id": "rule1", "name": "巡检", "enabled": true, "use_llm": true,
      "schedule": {"kind": "every", "every_seconds": 1200, "timezone": "Asia/Shanghai"},
@@ -136,9 +145,13 @@
 ```
 
 字段说明：
-- **`logic_version`：** 逻辑版本，只在逻辑改动时增加。监控内部还有一个记录版本号（运行很久的监控可能已经上千），它每跑一轮就会上涨，不对外展示。
+- **`logic_version`：** 逻辑版本，只增不减。算法：各条规则当前的定义代数之和（单任务监控就是它自己的定义代数），再加上已删除规则的个数。
+  - 会加 1 的改动：时间、提示词、是否用模型、执行目标、前后置检查等逻辑字段，以及暂停和恢复。
+  - 不会变的改动：每次运行、改名、改通知方式、只改描述、只改 `uses`。
+  - 监控内部还有一个记录版本号（运行很久的监控可能已经上千），它每跑一轮就会上涨，不对外展示。
+- **`creation_basis`：** 同一会话里刚建过监控、用户又明确要求"再建一条"时，新监控记下用户的原话（1–500 字）。正常新建时为 `null`。
 - **`schedule.kind`：** 取值为 `at`、`every`、`cron`。
-- **`uses`：** 规则级的 `rules[].uses` 是这条规则声明会用到的资产。没有规则时，用顶层的 `uses`，对应主提示词。
+- **`uses`：** 顶层 `uses` 是整个监控（主提示词）声明会用到的资产，`rules[].uses` 是某条规则声明的。每个列表最多 32 项，只认结构化 ID（R4）。
 - **`refs`：** 汇总监控引用到的所有资产，包括执行目标、`uses` 和前置检查用到的工具资产。
 
 ### 2.4 工作流 `Workflow`
@@ -180,43 +193,71 @@
  "used_by": {"workflows": ["round_flow"], "monitors": []}}
 ```
 
-`uses_to_establish` 表示还差几次有效使用才能转为 established，也就是页面上的"还差 N 次转正"。
+- `uses_to_establish` 表示还差几次有效使用才能转为 established，也就是页面上的"还差 N 次转正"。已经转正时为 0；这个 skill 不能转正时为 `null`。
+- `lifecycle` 只有学习来的 skill 才有，其他 skill 为 `null`。
+- `description_origin` 取值 `block`、`skill_md`、`none`。skill 没有单独写描述时，`description` 取 SKILL.md 里的 description，`description_origin` 为 `skill_md`。
+- 内置、共享、插件和工作区 skill 的描述只读，改它们返回 `ASSET_READ_ONLY`。只有 owner 自己的 skill（自建、学习来的）可以改描述。
 
 ### 2.7 使用统计 `Usage`
 
 skill：
 ```json
-{"carried_injections": 25, "active_uses": 5, "distinct_tasks": 1, "helped": 0, "hurt": 0,
+{"kind": "skill", "id": "judge_rules", "window_days": 7,
+ "carried_injections": 25, "active_uses": 5, "distinct_tasks": 1, "helped": 0, "hurt": 0,
  "lifecycle": {"state": "active", "quality": "trial", "uses_to_establish": 2},
  "last_active_use_at": "…", "by_version": [{"version": "3", "active_uses": 1}]}
 ```
 
 | 字段 | 含义 |
 |---|---|
-| `carried_injections` | 会话方法携带自动注入的次数，不算使用 |
-| `active_uses` | 模型主动读取或调用的次数 |
+| `carried_injections` | 会话方法携带自动注入的次数（事件 `host_injected`），不算使用 |
+| `active_uses` | 模型主动读取或调用的次数（事件 `manual_get`、`manual_search`、`executed`） |
 | `distinct_tasks` | 主动使用涉及的不同任务数。"高频"排行按这个排序 |
-| `helped` / `hurt` | 任务结束时按结果自动记录的效果 |
+| `helped` / `hurt` | 定时任务的一轮结束时自动记录的效果：这一轮主动用过这个 skill，结果 `done` 记 helped，`failed` 记 hurt。每个 skill 在每一轮最多记一次，第一次的结论为准。只携带没主动用、被取消、交互式对话都不记。只是统计，不影响 skill 的转正和降级 |
+| `lifecycle` | 同 §2.6，非学习来的 skill 为 `null` |
+| `by_version[].version` | 内容和当前版本或上一个稳定版本一致时是版本号（字符串），否则是内容的 sha256，取不到时为空串 |
 
 固定脚本和工作流：
 ```json
-{"runs": 96, "failures": 2, "last_status": "succeeded",
+{"kind": "script", "id": "run_round", "window_days": 7,
+ "runs": 96, "failures": 2, "last_status": "succeeded",
  "by_monitor": [{"monitor": {"kind": "monitor", "id": "job_0123456789…"}, "runs": 72}],
  "fingerprint_hits": 96}
 ```
 
-`fingerprint_hits` 是模型直接用 shell 跑、但指纹和这个固定脚本一致的次数，也计入运行次数。
+- `fingerprint_hits` 是模型直接用 shell 跑、但路径和内容哈希与这个固定脚本一致的次数。
+- `runs` = 通过脚本工具或工作流引擎正式运行的次数 + `fingerprint_hits`。
+- `last_status` 是最近一次正式运行的状态；最近一次是指纹命中时为 `succeeded` 或 `failed`。
+- `by_monitor` 只统计带监控 ID 的运行：指纹命中、监控直接以它为执行目标、监控运行中通过工具运行它。
 
 监控：
 ```json
-{"rounds": 72, "avg_seconds": 245, "avg_tool_calls": 26.0,
- "by_outcome": [{"key": "exit_10", "rounds": 58, "avg_seconds": 278, "avg_tool_calls": 29.2},
+{"job_id": "job_0123456789…", "window_days": 7,
+ "rounds": 72, "avg_seconds": 245, "avg_tool_calls": 26.0,
+ "coverage": {"rounds_extracted": 70, "rounds_pending": 2, "rounds_without_calls": 0},
+ "by_outcome": [{"key": "done", "rounds": 70, "avg_seconds": 250, "avg_tool_calls": 26.3},
+                {"key": "exit_10", "rounds": 58, "avg_seconds": 278, "avg_tool_calls": 29.2},
                 {"key": "exit_0", "rounds": 13, "avg_seconds": 97, "avg_tool_calls": 13.7}],
- "command_mix": {"fixed_script": 0.31, "adhoc_inline": 0.28, "template": 0.42},
+ "command_mix": {"fixed_script": 0.3125, "adhoc_inline": 0.2771, "template": 0.4104},
  "same_round_retries": 24}
 ```
 
-`command_mix.adhoc_inline` 是"临时代码占比"，作为监控的健康指标，越低越好。
+- **时间窗：** 一轮的结束时间落在 [现在 − `window_days` 天, 现在] 内就算在窗口里。
+- **`coverage`：** 运行记录分析完的轮数、还没分析的轮数、没有任何工具调用的轮数。
+- **`rounds`、`avg_seconds`：** 包括还没分析的轮。`avg_seconds` = 结束时间 − 开始时间，没有开始时间时用领取时间。
+- **`avg_tool_calls`、`command_mix`、`same_round_retries`：** 只统计已经分析的轮。
+- **`by_outcome`：** 两组分类会重叠。
+  - 每一轮按最终状态归入一个状态组：`done`、`failed`、`cancelled`、`unknown`；
+  - 每一轮最多再归入一个退出码组 `exit_<code>`，`<code>` 是这一轮第一次用 shell 跑固定路径脚本时记录的退出码（管道取整条命令的退出码）。没有这样的调用、没记录退出码、或还没分析的轮不进退出码组；
+  - 每项是 `{key, rounds, avg_seconds, avg_tool_calls}`，按 `rounds` 降序、再按 `key` 排序。
+- **`command_mix`：** shell 命令类调用（`run_command`、`terminal_session`）里各类命令的占比，保留 4 位小数。每次调用按主记录归类：`fixed_script` 是跑某个路径上的脚本文件，`adhoc_inline` 是 heredoc 形式的临时内联代码，`template` 是其余命令，读文档也算 `template`。`adhoc_inline` 就是"临时代码占比"，作为监控的健康指标，越低越好。
+- **`same_round_retries`：** 同一轮里同一个脚本（路径加内容哈希，不看参数）重复跑的次数之和，也就是每个脚本的（出现次数 − 1）求和。
+
+**通用：**
+- 所有时间都是本地时区的 ISO 8601。
+- `window_days` 不合法时返回 `INVALID_SCHEMA`。
+- **刷新频率：** 统计按 owner 定期刷新，最多滞后一个刷新间隔加一次刷新耗时。间隔是设置项 `asset_usage_refresh_seconds`，默认 900 秒（15 分钟）；设为 0 时只随每日维护刷新。升级后每个 owner 的第一次刷新要把已有记录分析一遍（实测几秒），之后每次只读新增部分。
+- 明细（每次调用、指纹）保留 31 天；轮次汇总、资产使用和 skill 事件保留 92 天。
 
 ### 2.8 流程图 `Flow`
 
@@ -388,14 +429,17 @@ skill：
 | 命令 | 输出 |
 |---|---|
 | `/schedule` | 不变：列出监控名、别名、状态、创建者、最近运行 |
-| `/schedule <ID或别名>` | 名字；描述（含描述版本、最近修改时间和修改人）；每条规则（时间、是否用模型、`uses`）；通知方式 |
-| `/workflow` | 每行一个工作流：`名字（ID） v版本 状态 被N个监控使用 最近运行` |
-| `/workflow <ID>` | 名字；描述；步骤摘要（顺序和分支）；引用了哪些脚本和 skill；被哪些监控引用；最近运行 |
-| `/script` | 每行一个固定脚本：`名字（ID） v版本 运行次数 最近状态 被N处引用` |
-| `/script <ID>` | 名字；描述；内容哈希；被谁引用；运行统计（含指纹命中）；最近失败 |
-| `/skill` | 每行一个 skill：`名字（ID） v版本 生命周期 主动使用 涉及任务数` |
-| `/skill <ID>` | 名字；描述；生命周期（含"还差 N 次转正"）；分项使用统计；被谁引用 |
+| `/schedule <ID或别名>` | 名字；描述（第几版、修改时间、修改人；没有时写"暂无描述"）；逻辑版本；创建依据（有时）；每条规则（时间、是否用模型、`uses`）；执行目标；前后置检查；通知方式 |
+| `/workflow` | 每行一个工作流：`名字（ID） v版本 启用/停用 被N个监控使用 最近运行 时间` |
+| `/workflow <ID>` | 名字；描述（描述版本、修改时间、作者、来源）；版本、状态、层；步骤（按顺序列出步骤名）；引用了哪些脚本和 skill；被谁使用（含监控）；运行摘要和最近错误；未发布草稿（有时）；近 30 天使用统计 |
+| `/script` | 每行一个固定脚本：`名字（ID） v版本 运行N次 最近状态 X 被N处引用` |
+| `/script <ID>` | 名字；描述；版本、状态、层；引用；被谁使用；运行摘要（共几次、最近一次、连续失败次数）和最近错误；近 30 天运行统计（含指纹命中） |
+| `/skill` | 每行一个 skill：`名字（ID） v版本 生命周期 主动使用 N 涉及任务 N` |
+| `/skill <ID>` | 名字；描述（没有单独描述时取 SKILL.md）；版本、生命周期（含"还差 N 次转正"）、来源；适用场景；引用；被谁使用；近 30 天主动使用、涉及任务和效果 |
 | `/skills` | 保持原有功能，负责学习、提案和维护 |
+
+- 四个查看命令都只读，只显示当前会话所属 owner 的资产。
+- 飞书上列表最多显示 50 行，超过时提示用 `/<kind> <ID>` 看单个详情；详情里的描述超过 1500 字时截断，并提示到 TUI 看全文。`/schedule <ID>` 的长描述不截断，由飞书出站按 8000 字分段发送。
 
 ---
 
@@ -408,6 +452,8 @@ skill：
 | `ASSET_NOT_FOUND` | 资产不存在，或者不在当前 owner 下 | 检查 kind 和 id |
 | `ASSET_KIND_INVALID` | `kind` 取值不合法 | 只能用四类资产之一 |
 | `ASSET_DESCRIPTION_STALE` | 改了逻辑，但没有同步更新描述（R2） | 带上新的 `description` 重新提交 |
+| `ASSET_DESCRIPTION_INVALID` | 描述为空、只有空白，或超过 4000 字 | 修正描述后重新提交 |
+| `ASSET_READ_ONLY` | 资产不能由当前 owner 修改，例如内置 skill 的描述 | 不要修改这个资产 |
 | `ASSET_REVISION_CONFLICT` | `expected_revision` 和当前版本不一致 | 重新读取后再提交 |
 | `ASSET_DEFINITION_INVALID` | 定义没通过校验，例如步骤的 mode 非法、坐标不是有限数值 | 按错误里给出的字段修正 |
 | `FLOW_ROOT_UNSUPPORTED` | `assets.flow` 的起点不是 monitor 或 workflow | 换一个起点 |
@@ -415,10 +461,21 @@ skill：
 | `CANDIDATE_ALREADY_SETTLED` | 候选已经固化或被拒绝 | 重新读取当前状态 |
 | `SCHEDULER_RECENT_MONITOR_EXISTS` | 新建监控时，同一会话最近已经建过一个监控（R1）。这个错误只返回给 agent 的工具，不会出现在页面接口里 | agent 改为给已有监控加规则，或者在 `new_monitor_basis` 里引用用户"再建一条"的原话 |
 
+agent 的监控工具在新建或修改成功时，还可能带上不阻断的提示 `warnings`，同样不出现在页面接口里：
+- `ASSET_REF_NOT_FOUND`：`uses` 里的资产在当前 owner 下找不到；
+- `DESCRIPTION_REF_MISSING`：描述里提到了某个资产，但 `uses` 里没有（R4）；
+- `ASSET_INDEX_UNAVAILABLE`：资产清单暂时读不到，没做上面两项检查。
+
+"同一会话最近"的时间窗是设置项 `scheduler_recent_monitor_window_seconds`，默认 21600 秒（6 小时），范围 0–86400；设为 0 时只拦同一轮对话里的第二次新建。
+
 ---
 
 ## 6. 兼容性
 
 - **新字段都是可选的。** 存量资产的 `description` 为空串，`description_source` 为 `none`。R3 回填完成后，这两个字段会自动补上。
 - **旧客户端不受影响。** 不认识的新字段直接忽略即可；旧的 `/plugin-host/query` 主题保持不变。
-- **可以回退。** 回退到 `155d6e71a` 时，旧版本会忽略新字段、不报错。实现时需要用线上数据副本实测。
+- **可以回退。** 回退到 `155d6e71a` 时，旧版本会忽略新字段和描述文件、不报错，已经验证过：
+  - 旧版本不显示描述；它做的逻辑改动不检查 R2，也不更新描述；
+  - 旧版本保存工作流、更新脚本、启停 skill 时，描述文件保留不动；
+  - 再升级回来后，描述照常显示；下一次逻辑改动会要求补描述。
+  - 实现时还要用线上数据副本实测（见最终验收记录）。
