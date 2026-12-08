@@ -1518,8 +1518,7 @@ class _SchedulerRunOperations:
             terminal = _terminal_run_payload(run, result, now=current)
             self._record_terminal_unlocked(store, run, terminal, now=current)
             self._write_store_unlocked(store, admission, history_records=[terminal])
-        from ..assets.usage_store import mark_round_closed
-        return mark_round_closed(getattr(self, "root", None), deepcopy(terminal))
+        return deepcopy(terminal)
 
     # LLM: 数字只来自同 run 的原模型账汇总，原 claim CAS 下存历史投影，不作为执行或授权依据。
     # 函数用途: 在投递冻结或终态前保存本次资产执行的实际模型调用数。

@@ -1,4 +1,4 @@
-"""S3 运行归属：正式调度仓库收尾标记、owner 留存维护补抽（local/main 与飞书 scoped owner）、幂等、查询合同。"""
+"""S3 运行归属：收尾零开销（finish_run 与基线相同）、owner 留存维护补抽（local/main 与飞书 scoped owner）、幂等、查询合同。"""
 from __future__ import annotations
 
 import json
@@ -51,11 +51,11 @@ def _iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
 
-def _write_calls(home, run_id, start, calls):
+def _write_calls(home, run_id, start, calls, first=0):
     index = home.owner_home_dir / "blobs" / "tool_outputs" / "index.jsonl"
     index.parent.mkdir(parents=True, exist_ok=True)
     with index.open("a", encoding="utf-8") as handle:
-        for position, (command, exit_code) in enumerate(calls):
+        for position, (command, exit_code) in enumerate(calls, first):
             handle.write(json.dumps({
                 "kind": "tool_call", "tool": "run_command", "call_id": f"{run_id}-c{position}", "task_id": run_id,
                 "run_id": f"arun-{run_id}", "parameters": {"command": command},
@@ -95,7 +95,7 @@ def test_owner_retention_sweeps_feishu_scoped_owner_and_local_main(tmp_path, mon
         jobs[name] = _job(repo)
         _round(repo, home, jobs[name], BASE, EXIT10, seconds=278)
         _round(repo, home, jobs[name], BASE + 1200, EXIT0, seconds=97)
-        # 首次维护前没有使用账表：收尾标记不创建数据库文件。
+        # 收尾不写使用账：首次维护前不存在数据库文件。
         assert not usage_store.usage_db_path(home.owner_home_dir).exists()
     for name, home in owners.items():
         result = owner_maintenance.run_owner_retention_if_due(home, now=BASE + 4000, include_global_indexes=False)
@@ -111,7 +111,7 @@ def test_owner_retention_sweeps_feishu_scoped_owner_and_local_main(tmp_path, mon
                                         "template": round(3 / 7, 4)}
 
 
-def test_closeout_marks_pending_once_tables_exist_and_reextraction_is_idempotent(tmp_path):
+def test_closeout_writes_nothing_history_catch_up_finds_round_and_reextraction_is_idempotent(tmp_path):
     home = _owners(tmp_path)["feishu"]
     repo = _repository(home)
     job_id = _job(repo)
@@ -119,11 +119,11 @@ def test_closeout_marks_pending_once_tables_exist_and_reextraction_is_idempotent
     first = usage_store.run_owner_usage_maintenance(home, now=BASE + 600)
     assert first["rounds"] == 1 and first["partial"] is False
     run_id = _round(repo, home, job_id, BASE + 1200, EXIT10, status="failed")
-    # 表已存在：收尾即登记 pending，轮次数与时长立刻可查，但调用数要等维护抽取。
-    assert _rows(home, "SELECT coverage,status FROM usage_rounds WHERE run_id=?", (run_id,)) == [("pending", "failed")]
-    pending = asset_usage.monitor_usage(home.owner_home_dir, job_id, now=BASE + 1400)
-    assert pending["rounds"] == 2 and pending["coverage"]["rounds_pending"] == 1
+    # 表已存在也不在收尾登记：finish_run 与基线逐字节相同，这一轮只由下一次维护按调度历史续读找到。
+    assert _rows(home, "SELECT count(*) FROM usage_rounds WHERE run_id=?", (run_id,)) == [(0,)]
+    assert asset_usage.monitor_usage(home.owner_home_dir, job_id, now=BASE + 1400)["rounds"] == 1
     usage_store.run_owner_usage_maintenance(home, now=BASE + 1800)
+    assert _rows(home, "SELECT coverage,status FROM usage_rounds WHERE run_id=?", (run_id,)) == [("complete", "failed")]
     counts = lambda: (_rows(home, "SELECT count(*) FROM usage_invocations")[0][0],  # noqa: E731
                       _rows(home, "SELECT sum(count) FROM run_asset_usage")[0][0],
                       _rows(home, "SELECT count(*) FROM usage_rounds")[0][0])

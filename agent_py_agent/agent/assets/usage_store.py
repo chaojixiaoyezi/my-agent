@@ -75,25 +75,6 @@ def usage_connection(owner_home):
         yield conn
 
 
-# LLM: 只读文件头判断表是否已建，避免收尾挂点在从未维护过的 owner 下创建数据库。
-# 函数用途: 判断本 owner 的使用账表是否已经存在。
-def usage_tables_ready(owner_home) -> bool:
-    import sqlite3
-    from contextlib import closing
-
-    from ..io.sqlite_pool import open_budgeted_sqlite
-
-    path = usage_db_path(owner_home)
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-            return False
-        with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
-            return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_rounds'").fetchone() is not None
-    except (OSError, sqlite3.Error):
-        return False
-
-
 # LLM: 终态记录里只取时间、状态和身份；没有开始时间或被跳过的占位不算一轮。
 # 函数用途: 把调度终态记录规整成一轮的基础事实，不可计入时返回 None。
 def round_facts(run) -> dict | None:
@@ -110,21 +91,6 @@ def round_facts(run) -> dict | None:
             "status": status, "started_at": started, "ended_at": ended, "seconds": round(ended - started, 3),
             "target": ({"kind": str(target.get("kind") or ""), "asset_id": str(target.get("asset_id") or "")}
                        if target else None)}
-
-
-# LLM: 收尾挂点：只在使用账表已存在时登记一条 pending 轮次（INSERT OR IGNORE，零正文、零抽取），
-#   任何异常都吞掉并原样返回终态，绝不改变或拖住调度收尾；漏登记由维护按调度历史补齐。
-# 函数用途: 在定时执行收尾时标记"这一轮待抽取"，返回传入的终态记录。
-def mark_round_closed(scheduler_root, terminal):
-    try:
-        facts = round_facts(terminal)
-        owner_home = Path(scheduler_root).parent.parent
-        if facts is not None and usage_tables_ready(owner_home):
-            with usage_connection(owner_home) as conn:
-                _insert_pending(conn, facts, now=time.time())
-    except Exception:  # noqa: BLE001 - 收尾的派生标记失败不能影响调度终态。
-        _LOGGER.debug("ASSET_USAGE_MARK_SKIPPED", exc_info=True)
-    return terminal
 
 
 # LLM: pending 行先给出轮次时长与状态，抽取完成后由同一主键整行覆盖；已抽取过的轮次不会被降回 pending。
