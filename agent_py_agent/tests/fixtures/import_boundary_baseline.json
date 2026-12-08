@@ -618,6 +618,7 @@
       "agent_py_agent.agent.gateway_model_observation",
       "agent_py_agent.agent.gateway_parts.admin_control_service",
       "agent_py_agent.agent.gateway_parts.agents_control_service",
+      "agent_py_agent.agent.gateway_parts.asset_view_control",
       "agent_py_agent.agent.gateway_parts.audit_service",
       "agent_py_agent.agent.gateway_parts.background_approval_view",
       "agent_py_agent.agent.gateway_parts.background_resource_report",
