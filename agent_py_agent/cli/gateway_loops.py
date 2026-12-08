@@ -6334,6 +6334,9 @@ class _GatewayOwnerMaintenanceController:
             # 使用账高频刷新：base 与有调度历史的 scoped owner 每个维护拍都经过这里，历史投影刚确认完整；启动保护期内不跑。
             #   按 owner 戳到期才真跑（默认 15 分钟、单次 5 s 预算），在同一后台提交门内、任何调度锁之外，故障内部隔离。
             refresh_owner_asset_usage(getattr(self, "_base_agent", None), home)
+            # 监控影子运行：紧跟使用账刷新取新结束的轮次并比较/切换；模型调用交守护工位，不占本维护通道。
+            from ..agent.scheduler.monitor_shadow import refresh_owner_monitor_shadows
+            refresh_owner_monitor_shadows(getattr(self, "_base_agent", None), home)
         return progress.progressed and progress.checkpoint.needs_catch_up(STORAGE_LANE_SLICE_BYTES)
 
     def _advance_base_scheduler_history(self) -> None:

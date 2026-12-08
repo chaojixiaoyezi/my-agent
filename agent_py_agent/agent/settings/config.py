@@ -952,6 +952,24 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "unit": "秒",
         },
     )
+    # 监控影子运行自动切换门槛：连续一致的生产轮次数，与下方连续时长同时达到才切换；影子开始时可逐个监控覆盖。
+    scheduler_shadow_min_rounds: int = field(
+        default=72,
+        kw_only=True,
+        metadata={
+            "bounds": (1, 10000),
+            "unit": "轮",
+        },
+    )
+    # 监控影子运行自动切换门槛：连续一致的轮次至少跨越的小时数；0 表示只看轮数。
+    scheduler_shadow_min_hours: int = field(
+        default=24,
+        kw_only=True,
+        metadata={
+            "bounds": (0, 720),
+            "unit": "小时",
+        },
+    )
     background_report_settled_sample_entries: int = field(
         default=DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
         metadata={

@@ -326,6 +326,54 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "或在用户明确要求另建时带 new_monitor_basis 原样引用用户原话后重试。",
         retryable=True,
     ),
+    # 监控影子运行（S6）：全部由 agent 自行修正或换策略，不需要用户确认。
+    error_entry(
+        "SCHEDULER_SHADOW_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "影子运行参数无效（候选版本、一致性规格或逐步策略）；按错误说明修正后重试 shadow_start。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "影子运行只支持已发布的工作流候选；先用 workflows 把逻辑做成工作流并 publish，再用返回的版本号 shadow_start。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "多规则监控暂不支持影子切换；只对单任务监控使用影子运行。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前平台没有可用的执行沙箱，不能使用 run 策略；把该步骤改为 replay 或 block 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_EXISTS", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该监控已有进行中的影子或仍在回退保留期的切换；先 shadow_status 查看，需要换候选时先 shadow_stop。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该监控没有影子运行记录；需要时先 shadow_start。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_NOT_ACTIVE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "影子运行已不在进行中，不需要停止；用 shadow_status 查看当前状态。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "没有可回退的影子切换（未切换、已回退或归档已过保留期）；如需改回请用 update 显式修改监控。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_ROLLBACK_REFUSED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "切换后监控已被修改，不能一步回退；先确认当前逻辑，再用 update 显式修改。",
+    ),
     error_entry(
         "SCHEDULER_QUEUE_EXPIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,

@@ -85,7 +85,9 @@ from .schedule import ScheduleValidationError, build_schedule, iso_from_timestam
 if TYPE_CHECKING:
     from ..core import SimpleAgent
 
-_ACTIONS = ("create", "list", "get", "update", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status")
+_ACTIONS = ("create", "list", "get", "update", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
+            "shadow_start", "shadow_status", "shadow_stop", "shadow_rollback")
+_SHADOW_ACTIONS = frozenset({"shadow_start", "shadow_status", "shadow_stop", "shadow_rollback"})
 _MUTATING_EXISTING_ACTIONS = frozenset({"update", "update_delivery", "pause", "resume", "delete", "takeover", "cancel", "recover"})
 
 
@@ -271,6 +273,72 @@ def _build_annotated_schedule_subschemas() -> dict[str, dict[str, object]]:
 
 # LLM: 公开单计划与每条规则只选择消息引用，原宿主解析canonical来源；发现元数据不路由/授权，完成只认repository回执。
 # 函数用途: 声明计划、认证投递目录与更新参数；新目标必须引用delivery_targets，不接受隐藏身份或任意地址。
+# LLM: 影子动作参数全部带说明（工具 schema 覆盖测试要求）；校验细节在 shadow_policy，schema 只给形状。
+# 函数用途: 返回 shadow_start 等影子动作的参数 schema。
+def _shadow_schema_properties() -> dict[str, object]:
+    path_list = {"type": "array", "maxItems": 8, "items": {"type": "string"},
+                 "description": "生产里这个脚本被调用时的路径（相对工作区或绝对路径，按后缀匹配），如 monitor/judge.py。"}
+    return {
+        "candidate": {"type": "object", "description": "shadow_start 必填：候选执行目标，只能是已 publish 的工作流版本。",
+            "properties": {
+                "kind": {"type": "string", "enum": ["workflow"], "description": "只支持 workflow；提示词候选会被拒绝。"},
+                "id": {"type": "string", "description": "工作流 ID。"},
+                "version": {"type": "integer", "minimum": 1, "description": "workflows publish 返回的整数版本号。"},
+                "inputs": {"type": "object", "description": "每轮影子与切换后正式运行传给工作流的固定输入。"},
+            },
+            "required": ["kind", "id", "version"], "additionalProperties": False},
+        "description_after_switch": {"type": "string", "maxLength": 4000,
+            "description": "shadow_start 必填：影子达标自动切换时写入的监控完整描述（R2，agent 维护，不需要用户确认）。"},
+        "parity": {"type": "object", "description": "shadow_start 必填：每轮比对哪些效果调用和事实，100% 一致才计入连续一致轮数。",
+            "properties": {
+                "effect_scripts": {"type": "array", "maxItems": 32,
+                    "description": "有外部效果的脚本（如写回、推送、记日志）；比较生产与影子各自的调用次数与规范化参数。",
+                    "items": {"type": "object", "description": "一个效果脚本。", "properties": {
+                        "label": {"type": "string", "description": "展示用短名，缺省用 script_id。"},
+                        "script_id": {"type": "string", "description": "工作流步骤引用的固定脚本 ID（影子侧身份）。"},
+                        "production_paths": path_list,
+                        "compare_args": {"type": "boolean", "description": "是否比较规范化参数，默认 true；false 只比较次数。"},
+                    }, "required": ["script_id"], "additionalProperties": False}},
+                "facts": {"type": "array", "maxItems": 32,
+                    "description": "可选的声明事实：生产侧取脚本退出码/次数/参数或对生产输出做正则，影子侧按键路径取步骤输出。",
+                    "items": {"type": "object", "description": "一条事实。", "properties": {
+                        "name": {"type": "string", "description": "事实名（字母数字._-）。"},
+                        "production": {"type": "object", "description": "生产侧取值。", "properties": {
+                            "script": {"type": "string", "description": "效果脚本 label、固定脚本 ID 或生产路径。"},
+                            "field": {"type": "string", "enum": ["exit_code", "count", "args", "stdout_regex"],
+                                      "description": "取退出码、调用次数、规范化参数，或对输出正文做一次正则 search。"},
+                            "regex": {"type": "string", "description": "field=stdout_regex 时的正则（最多 200 字）。"},
+                            "group": {"type": "integer", "minimum": 0, "description": "取第几个分组，0 是整个匹配。"},
+                            "occurrence": {"type": "string", "enum": ["first", "last"], "description": "取第一次还是最后一次调用。"},
+                        }, "required": ["script"], "additionalProperties": False},
+                        "shadow": {"type": "object", "description": "影子侧取值。", "properties": {
+                            "step_id": {"type": "string", "description": "候选工作流的步骤 ID。"},
+                            "path": {"type": "string", "description": "步骤输出的键路径（a.b.0，末段 $len 取长度），或 $exit_code/$status。"},
+                        }, "required": ["step_id"], "additionalProperties": False},
+                    }, "required": ["name", "production", "shadow"], "additionalProperties": False}},
+            },
+            "additionalProperties": False},
+        "step_policies": {"type": "object",
+            "description": "shadow_start 可选：按 step_id 指定脚本步骤在影子里的处理；未列出的非纯步骤一律 block（记录意图、给中性结果）。",
+            "additionalProperties": {"type": "object", "description": "一个步骤的策略。", "properties": {
+                "policy": {"type": "string", "enum": ["replay", "run", "block"],
+                           "description": "replay 复用本轮生产同一脚本同一参数调用的结果；run 在只能写临时目录的沙箱里真实运行（必须 read_only=true）；block 不执行。"},
+                "fallback": {"type": "string", "enum": ["block", "run"], "description": "replay 找不到同一调用时的退路，默认 block。"},
+                "read_only": {"type": "boolean", "description": "声明该步骤只读、无外部副作用；run 必须为 true。"},
+                "production_paths": path_list,
+                "accept_exit_codes": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "minItems": 1, "maxItems": 8,
+                    "description": "仅 replay：哪些生产退出码算本步成功（如包装脚本把 run_round.sh 的 10 转成 0 时给 [0, 10]），默认 [0]。"},
+            }, "required": ["policy"], "additionalProperties": False}},
+        "switch_policy": {"type": "object", "description": "shadow_start 可选：覆盖本监控的自动切换门槛（缺省用设置参数，一致率固定 100%）。",
+            "properties": {
+                "min_rounds": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "连续一致的生产轮次数。"},
+                "min_hours": {"type": "number", "minimum": 0, "maximum": 720, "description": "连续一致至少跨越的小时数。"},
+            },
+            "additionalProperties": False},
+    }
+
+
 def build_schedule_tool_model_spec() -> ToolModelSpec:
     subschemas = _build_annotated_schedule_subschemas()
     return ToolModelSpec(
@@ -291,6 +359,12 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
             "前后置检查、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
             "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
+            "影子运行（用户说把某监控改成工作流、先影子运行）：先用 scripts/workflows 建好固定脚本、判定 skill 和工作流并 publish 拿到版本号；"
+            "再 shadow_start 传 job_id、candidate{kind:workflow,id,version}、description_after_switch（切换后的完整描述）、"
+            "parity（effect_scripts 列出有外部效果的脚本及其生产路径，可加 facts）和 step_policies（只读取证脚本 run+read_only，"
+            "可复用本轮生产同一调用的用 replay，其余默认 block）。之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"
+            "连续一致达到门槛（默认 72 轮且 24 小时）自动切换执行目标和描述并通知用户，有差异继续影子并列出差异；"
+            "用户问进度用 shadow_status，要停用 shadow_stop，要撤回切换用 shadow_rollback；全程不需要用户确认。"
         ),
         input_schema={
             "type": "object",
@@ -298,7 +372,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "action": {
                 "type": "string",
                 "enum": list(_ACTIONS),
-                    "description": "create/list/get/update/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
+                    "description": "create/list/get/update/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status，"
+                                   "以及影子运行 shadow_start/shadow_status/shadow_stop/shadow_rollback。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
                 },
                 "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
                 "expected_version": {"type": "integer", "minimum": 1, "description": "更新现有任务时使用 get/list 返回的 version。"},
@@ -377,6 +452,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "until": {"type": "string", "description": "history 过滤结束时间（ISO-8601 字符串，ended_at <= until）。"},
                 "trigger": {"type": "string", "description": "history 过滤触发类型（如 due、manual、event、failure_investigation、failure_retry）。"},
                 "metadata_only": {"type": "boolean", "description": "list/get/history/status 只输出状态、时间和编号，排除名字、提示词、回复预览及原始错误正文。"},
+                **_shadow_schema_properties(),
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -403,6 +479,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 '{"action":"create","name":"资料更新","prompt":"汇总资料变化","description":"每 10 分钟先检查 source.txt 是否变化，变化时汇总差异，只记内部结果。","schedule_kind":"every","every_seconds":600,"precheck":{"tool_name":"read_file","arguments":{"path":"source.txt"}}}',
                 '{"action":"list"}',
                 '{"action":"pause","job_id":"job_...","expected_version":2}',
+                '{"action":"shadow_status","job_id":"job_..."}',
             ),
             # 又大又少用：开关 tool_default_deferral_enabled 打开时前台回合不发 Schema，目录索引留下面这句用途，用到时 tool_search 加载。
             default_deferred=True,
@@ -446,6 +523,10 @@ class ScheduleTool(BaseTool):
                         ("cancel", "dangerous"),
                         ("recover", "mutating"),
                         ("run_now", "dangerous"),
+                        ("shadow_start", "mutating"),
+                        ("shadow_status", "read_only"),
+                        ("shadow_stop", "mutating"),
+                        ("shadow_rollback", "mutating"),
                     ),
                 ),),
             ),
@@ -621,7 +702,7 @@ class ScheduleTool(BaseTool):
             return _error("job_id 必填", "TOOL_INVALID_ARGUMENTS")
         if action != "create" and not _visible_jobs(self.agent, [repository.get_job(job_id, include_deleted=action == 'delete')]):
             return _error("目标监控不属于当前发起人，已拒绝操作", "SCHEDULER_NOT_AUTHORIZED")
-        if action not in {'create', 'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
+        if action not in {'create', 'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover', 'shadow_status'}:
             from .control import authorize_job
             if self._host_authorizer is not None:
                 self._host_authorizer(repository.get_job(job_id), action)
@@ -630,6 +711,8 @@ class ScheduleTool(BaseTool):
                 authorize_job(repository, repository.get_job(job_id, include_deleted=action == 'delete'),
                     resolve_host_actor(self.agent, thread_id), home_root=getattr(getattr(self.agent, 'home_paths', None), 'root', None),
                     agent=self.agent, operation=action, host_foreground_interactive=self._foreground_admin())
+        if action in _SHADOW_ACTIONS:
+            return self._shadow(repository, action, job_id, params)
         if action == 'execution':
             from .control import inspect_monitor_execution
             thread_id, _task = _conversation_scope(self.agent)
@@ -699,6 +782,27 @@ class ScheduleTool(BaseTool):
         if targets is not None and outcome.ok:
             outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
+
+    # LLM: 已过原可见性与（写动作）原 update 同一授权；会改监控的 shadow_start（到点自动切换）与 shadow_rollback 另走与
+    #   update 相同的群监控能力门，权限规则不放宽。影子只登记/停止/回退，不即时运行，模型调用只在后台影子工位。
+    # 函数用途: 执行 shadow_start/shadow_status/shadow_stop/shadow_rollback 并返回影子状态视图。
+    def _shadow(self, repository, action: str, job_id: str, params: dict[str, object]) -> ToolHandlerOutcome:
+        from . import monitor_shadow
+        from .shadow_policy import ShadowInputError
+
+        try:
+            with _monitor_work_guard(self.agent, 'update' if action in {'shadow_start', 'shadow_rollback'} else action):
+                if action == "shadow_start":
+                    view = monitor_shadow.shadow_start(self.agent, repository, job_id, params)
+                elif action == "shadow_status":
+                    view = monitor_shadow.shadow_status(self.agent, repository, job_id)
+                elif action == "shadow_stop":
+                    view = monitor_shadow.shadow_stop(self.agent, repository, job_id)
+                else:
+                    view = monitor_shadow.shadow_rollback(self.agent, repository, job_id)
+        except ShadowInputError as exc:
+            return _error(str(exc), exc.code, exception_type=type(exc).__name__, next_action=_shadow_next_action(exc.code))
+        return _success(action, {"shadow": view})
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。
@@ -889,6 +993,17 @@ class ScheduleTool(BaseTool):
                 )
             patch["schedule"] = prepared.schedule or _schedule_from_params(self.agent, params, now=time.time())
         return patch
+
+
+# LLM: 只给出按错误码可执行的下一步，不复述参数正文。
+# 函数用途: 影子动作失败时告诉模型怎么改。
+def _shadow_next_action(code: str) -> str:
+    return {
+        "SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED": "先用 workflows 把逻辑做成工作流并 publish，再用返回的版本号 shadow_start。",
+        "SCHEDULER_SHADOW_EXISTS": "用 shadow_status 查看当前影子；要换候选先 shadow_stop，已切换的先决定是否 shadow_rollback。",
+        "SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE": "把该步骤策略改为 replay 或 block 后重试。",
+        "SCHEDULER_SHADOW_ROLLBACK_REFUSED": "用 get 查看当前逻辑与描述，确需恢复时用 update 显式修改并给出新描述。",
+    }.get(code, "按错误说明修正参数后重试；用 shadow_status 查看影子状态。")
 
 
 # LLM: 原 owner/creator 校验后才取群能力；查/停/取消/删除不申请新建许可，策略锁覆盖真正副作用。

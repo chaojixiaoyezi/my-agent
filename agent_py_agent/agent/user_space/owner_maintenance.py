@@ -114,6 +114,8 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
     _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
     _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
     refresh_owner_asset_usage(agent, home, now=now)
+    from ..scheduler.monitor_shadow import refresh_owner_monitor_shadows
+    refresh_owner_monitor_shadows(agent, home, now=now)
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
