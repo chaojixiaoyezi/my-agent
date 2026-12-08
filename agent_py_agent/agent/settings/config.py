@@ -942,6 +942,16 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "model_read_only": True,
         },
     )
+    # 一次需求一个监控（R1）：同一会话同一创建者在此秒数内已新建过监控时，调度工具 create 返回候选让模型改用 update，
+    #   或带用户要求另建的原话；0 表示只拦同一轮请求。
+    scheduler_recent_monitor_window_seconds: int = field(
+        default=21600,
+        kw_only=True,
+        metadata={
+            "bounds": (0, 86400),
+            "unit": "秒",
+        },
+    )
     background_report_settled_sample_entries: int = field(
         default=DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
         metadata={

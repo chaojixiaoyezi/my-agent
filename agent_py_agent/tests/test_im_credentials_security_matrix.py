@@ -288,7 +288,7 @@ def test_ready_monitor_ref_cannot_be_reassigned_by_forged_job_attributes(tmp_pat
     original_job = _scheduled_execution(agent)
     url = f'http://127.0.0.1:{sink.server_port}/monitor-security'
     reference = _credential(agent, url, job_id=original_job)
-    other_job = _scheduled_execution(agent)
+    other_job = _scheduled_execution(agent, basis='合成：再单独建一个监控')
     run = agent.scheduler_repository.reserve_manual_run(other_job)
     service = SchedulerService(agent.scheduler_repository, conversation_store=agent.conversation_store)
     service.enqueue_ready_runs(now=run['dispatch_after'] + 1)

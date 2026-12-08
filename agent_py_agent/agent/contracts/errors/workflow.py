@@ -300,6 +300,32 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPORT_BLOCKER,
         "当前请求没有可信会话绑定；不能猜测或新建目标会话。请从真实用户会话重新登记计划。",
     ),
+    # 资产描述（R2）与"一次需求一个监控"（R1）：描述由 agent 自己维护，补描述或改用 update 后重试，不需要用户确认。
+    error_entry(
+        "ASSET_DESCRIPTION_STALE", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "改了逻辑却没有同步给出描述；在同一次提交里带上修改后的完整 description 重试，描述由 agent 维护，不需要用户确认。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_DESCRIPTION_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "description 必须是非空文本且不超过 4000 字；修正后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_KIND_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "资产类型只能是 monitor、workflow、script 或 skill（uses 只接受 workflow、script、skill）；修正 kind 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_RECENT_MONITOR_EXISTS", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "同一会话近期已新建监控，本次未新建；按回执候选改用 update 给该监控加规则并更新描述，"
+        "或在用户明确要求另建时带 new_monitor_basis 原样引用用户原话后重试。",
+        retryable=True,
+    ),
     error_entry(
         "SCHEDULER_QUEUE_EXPIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,

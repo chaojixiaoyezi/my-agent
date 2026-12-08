@@ -68,7 +68,7 @@ def test_provider_precheck_schema_accepts_native_arguments_and_create_persists_t
     agent = _agent(tmp_path)
     tool = ScheduleTool(agent)
     surface = tool_model_spec_to_anthropic_tool(tool.model_spec)["input_schema"]
-    params = {"action": "create", "name": "资料更新", "prompt": "汇总变更",
+    params = {"action": "create", "description": "合成监控说明", "name": "资料更新", "prompt": "汇总变更",
               "schedule_kind": "every", "every_seconds": 600,
               "precheck": {"tool_name": "read_file", "arguments": {"path": "source.txt"}}}
     expected = dict(params["precheck"])
@@ -80,7 +80,8 @@ def test_provider_precheck_schema_accepts_native_arguments_and_create_persists_t
     job = _payload(result)["job"]
     assert job["precheck_enabled"] is True and job["precheck"] == expected
     assert agent.scheduler_repository.get_job(job["job_id"])["precheck"] == expected
-    cleared = {"action": "update", "job_id": job["job_id"], "expected_version": job["version"], "precheck": None}
+    cleared = {"action": "update", "job_id": job["job_id"], "expected_version": job["version"], "precheck": None,
+               "description": "合成：去掉前置检查后的说明"}
     assert validate_tool_input(cleared, surface).ok
     assert _payload(tool.execute(cleared))["job"]["precheck_enabled"] is False
 
@@ -90,7 +91,7 @@ def test_schedule_metadata_query_excludes_nested_content(tmp_path, monkeypatch, 
     agent = _agent(tmp_path)
     tool = ScheduleTool(agent)
     job = _payload(tool.execute({
-        "action": "create", "name": "private-name", "prompt": "private-prompt",
+        "action": "create", "description": "合成监控说明", "name": "private-name", "prompt": "private-prompt",
         "schedule_kind": "every", "every_seconds": 600,
     }))["job"]
     run = {
@@ -126,7 +127,7 @@ def test_schedule_metadata_query_sanitizes_failure_and_cannot_mutate(tmp_path, m
     assert failed.error_code == "SCHEDULER_UNAVAILABLE"
     assert "private-" not in failed.output
     assert _payload(failed)["error_code"] == "SCHEDULER_UNAVAILABLE"
-    refused = tool.execute({"action": "create", "metadata_only": True})
+    refused = tool.execute({"action": "create", "description": "合成监控说明", "metadata_only": True})
     assert not refused.ok
     assert refused.error_code == "TOOL_INVALID_ARGUMENTS"
     assert not agent.scheduler_repository.store_path.exists()
@@ -137,7 +138,7 @@ def test_schedule_tool_crud_uses_current_thread_and_hides_owner_paths(tmp_path) 
     tool = ScheduleTool(agent)
     created = tool.execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "日报",
             "prompt": "整理今天的工作并回复我",
             "schedule_kind": "every",
@@ -156,7 +157,7 @@ def test_schedule_tool_crud_uses_current_thread_and_hides_owner_paths(tmp_path) 
 
     repeated = tool.execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "日报",
             "prompt": "整理今天的工作并回复我",
             "schedule_kind": "every",
@@ -211,7 +212,7 @@ def test_relative_one_shot_is_structurally_resolved_to_absolute_time(
     )
     created = ScheduleTool(agent).execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "90 秒后提醒",
             "prompt": "提醒用户检查备份",
             "schedule_kind": "at",
@@ -230,7 +231,7 @@ def test_relative_one_shot_is_structurally_resolved_to_absolute_time(
         {"schedule_kind": "at", "at": 1_784_423_200},
     ):
         result = ScheduleTool(agent).execute(
-            {"action": "create", "name": "bad", "prompt": "bad", **bad}
+            {"action": "create", "description": "合成监控说明", "name": "bad", "prompt": "bad", **bad}
         )
         assert result.ok is False
         assert result.error_code == "SCHEDULER_INVALID_SCHEDULE"
@@ -239,7 +240,7 @@ def test_relative_one_shot_is_structurally_resolved_to_absolute_time(
 def test_schedule_create_refuses_to_guess_thread_or_skill(tmp_path) -> None:
     no_thread = ScheduleTool(_agent(tmp_path, with_thread=False)).execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "提醒",
             "prompt": "提醒我",
             "schedule_kind": "every",
@@ -251,7 +252,7 @@ def test_schedule_create_refuses_to_guess_thread_or_skill(tmp_path) -> None:
 
     missing_skill = ScheduleTool(_agent(tmp_path)).execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "提醒",
             "prompt": "提醒我",
             "schedule_kind": "every",
@@ -264,7 +265,7 @@ def test_schedule_create_refuses_to_guess_thread_or_skill(tmp_path) -> None:
 
     invalid_grace = ScheduleTool(_agent(tmp_path)).execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "提醒",
             "prompt": "提醒我",
             "schedule_kind": "every",
@@ -282,7 +283,7 @@ def test_schedule_mutations_require_version_and_run_now_is_durable(tmp_path) -> 
     job = _payload(
         tool.execute(
             {
-                "action": "create",
+                "action": "create", "description": "合成监控说明",
                 "name": "test",
                 "prompt": "test now",
                 "schedule_kind": "every",
@@ -337,7 +338,7 @@ def test_schedule_stale_version_is_not_started_instead_of_unknown(tmp_path) -> N
     created = _payload(
         tool.execute(
             {
-                "action": "create",
+                "action": "create", "description": "合成监控说明",
                 "name": "stale-version",
                 "prompt": "验证冲突",
                 "schedule_kind": "every",

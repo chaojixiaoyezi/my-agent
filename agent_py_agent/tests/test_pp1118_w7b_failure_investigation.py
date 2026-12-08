@@ -763,7 +763,7 @@ def test_schedule_tool_on_failure_postcheck_schema_and_projections(tmp_path) -> 
     _walk_properties(surface)
 
     create_params = {
-        "action": "create",
+        "action": "create", "description": "合成监控说明",
         "name": "schema-and-projection",
         "prompt": "check output",
         "schedule_kind": "every",

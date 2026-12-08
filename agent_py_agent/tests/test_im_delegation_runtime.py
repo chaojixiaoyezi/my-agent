@@ -301,7 +301,7 @@ def test_real_group_child_schedule_visibility_does_not_bypass_actor_grant(bind_t
         'members_complete': True, 'bot_is_member': True}
     adapter = SimpleNamespace(group_authority_snapshot=lambda _: dict(raw))
     agent.delivery_service = SimpleNamespace(registry=SimpleNamespace(adapter_for=lambda _: adapter))
-    args = {'action': 'create', 'name': '合成回归', 'prompt': '合成内部检查', 'schedule_kind': 'every', 'every_seconds': 600}
+    args = {'action': 'create', 'description': '合成监控说明', 'name': '合成回归', 'prompt': '合成内部检查', 'schedule_kind': 'every', 'every_seconds': 600}
     denied = ScheduleTool(agent).execute(args)
     assert not denied.ok and denied.error_code == 'GROUP_AUTHORIZATION_REQUIRED'
     assert agent.scheduler_repository.list_jobs()[0] == []

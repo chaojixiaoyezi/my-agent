@@ -3056,7 +3056,7 @@ def test_r2_provider_host_context_keeps_native_identity_and_guards(tmp_path, mon
             grant_synthetic_group_monitor_capability,
         )
         grant_synthetic_group_monitor_capability(agent, actor, members={"ou_a", "ou_b"})
-    created = ScheduleTool(agent).execute({"action": "create", "name": "Provider监控", "prompt": "整理本人的资料",
+    created = ScheduleTool(agent).execute({"action": "create", "description": "合成监控说明", "name": "Provider监控", "prompt": "整理本人的资料",
         "schedule_kind": "every", "every_seconds": 600})
     assert created.ok, created.output
     job = json.loads(created.output)["job"]

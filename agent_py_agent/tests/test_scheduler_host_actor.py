@@ -53,7 +53,7 @@ def group_case(tmp_path, *, actor_id="ou_a", background=True):
 
 
 def create(tool, *, key="one"):
-    result = tool.execute({"action": "create", "name": "合成监控", "prompt": "合成内部任务",
+    result = tool.execute({"action": "create", "description": "合成监控说明", "name": "合成监控", "prompt": "合成内部任务",
         "schedule_kind": "every", "every_seconds": 600, "__tool_call_id": key})
     assert result.ok, (result.error_code, result.output)
     return json.loads(result.output)["job"]
@@ -73,6 +73,7 @@ def test_group_creator_can_use_all_schedule_operations_after_create(tmp_path, ba
         args = {"action": action, "job_id": job["job_id"], "expected_version": current["version"]}
         if action == "update":
             args["prompt"] = "更新合成任务"
+            args["description"] = "合成：更新后的说明"
         result = tool.execute(args)
         assert result.ok, (action, result.error_code, result.output)
 
@@ -142,7 +143,7 @@ def test_private_admin_and_user_identity_do_not_borrow_another_actor(tmp_path, i
     actor = agent._current_run_params.host_channel_actor
     assert ScheduleTool(agent).execute({"action": "list"}).ok
     agent._current_run_params.host_channel_actor = replace(actor, actor_id="ou_other")
-    assert ScheduleTool(agent).execute({"action": "create", "name": "不可创建", "prompt": "合成",
+    assert ScheduleTool(agent).execute({"action": "create", "description": "合成监控说明", "name": "不可创建", "prompt": "合成",
         "schedule_kind": "every", "every_seconds": 600}).error_code == "CHANNEL_ACTOR_SCOPE_MISMATCH"
     assert source.owner_id == actor.owner_id
 
@@ -561,7 +562,7 @@ def test_local_new_request_can_create_monitor_before_task_root_promotion(tmp_pat
     agent = local_agent(tmp_path)
     assert agent.conversation_store.tasks.load("task-1") is None
     assert resolve_host_actor(agent, "thread-1") is None
-    result = ScheduleTool(agent).execute({"action": "create", "name": "本机监控", "prompt": "合成任务",
+    result = ScheduleTool(agent).execute({"action": "create", "description": "合成监控说明", "name": "本机监控", "prompt": "合成任务",
         "schedule_kind": "every", "every_seconds": 600})
     assert result.ok, (result.error_code, result.output)
     job = agent.scheduler_repository.get_job(json.loads(result.output)["job"]["job_id"])
