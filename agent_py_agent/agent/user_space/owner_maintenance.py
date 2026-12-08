@@ -755,6 +755,8 @@ def run_owner_retention_if_due(
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
             safe_to_delete=_retention_deletion_safe(retention),
             service=workflow_service, config=config)
+        from ..assets.usage_store import run_owner_usage_maintenance_isolated
+        effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
         return _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
 
 
