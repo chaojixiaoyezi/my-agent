@@ -115,6 +115,46 @@ def _run_user_systemctl(actions: list[list[str]]) -> tuple[bool, list[str]]:
     return True, errors
 
 
+# LLM: 与_run_user_systemctl同一Linux/systemctl门与15秒上限；只读查询本人user unit，无systemctl或查询异常返回空串，不改unit。
+# 函数用途: 返回一次systemctl --user只读查询的输出文本。
+def _user_systemctl_output(action: list[str]) -> str:
+    executable = shutil.which("systemctl") if sys.platform.startswith("linux") else None
+    if not executable:
+        return ""
+    try:
+        result = subprocess.run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (result.stdout or "").strip()
+
+
+# LLM: unit名只取本安装Gateway根下安装回执的unit_name（与安装器/治理工具同一回执），并过原unit名校验；
+#   无回执不猜默认名，避免控制同机其它安装的unit。查询输出落在给定状态集合内才返回unit名。
+# 函数用途: 返回本安装登记且处于指定systemd状态的supervisor用户unit名，否则None。
+def _registered_supervisor_unit(paths: GatewayPaths, query: str, states: tuple[str, ...]) -> str | None:
+    try:
+        record = json.loads(paths.supervisor_service.read_text(encoding="utf-8"))
+        unit = record.get("unit_name") if isinstance(record, dict) else None
+        _supervisor_unit_path(unit)
+    except (OSError, ValueError, TypeError):
+        return None
+    return unit if _user_systemctl_output([query, unit]) in states else None
+
+
+# LLM: 已启用的本安装unit交systemd启动（unit已在跑时systemctl start为空操作），失败如实返回2，不退回CLI后台另起一个。
+# 函数用途: 经systemctl --user start启动本安装supervisor unit并返回退出码；无已启用unit返回None由调用方走原CLI后台。
+def _start_supervisor_via_unit(paths: GatewayPaths) -> int | None:
+    unit = _registered_supervisor_unit(paths, "is-enabled", ("enabled", "enabled-runtime"))
+    if unit is None:
+        return None
+    _, errors = _run_user_systemctl([["start", unit]])
+    if errors:
+        print(f"supervisor 用户服务 {unit} 启动未完成：{'；'.join(errors)}", file=sys.stderr)
+        return 2
+    print(f"supervisor 已交由用户服务启动：systemctl --user start {unit}")
+    return 0
+
+
 # LLM: 只写本人user unit与规范回执，启动可禁用；失败记录返回调用方，不修改私有安装器或已有Gateway服务。
 # 函数用途: 原子安装稳定命令的OS看门狗，并按需启用。
 def install_supervisor_systemd_service(paths: GatewayPaths, *, config_path: str | Path, home_root: Path,
@@ -266,6 +306,7 @@ def _wait_for_supervisor_start(supervisor_pid_path: Path, process: subprocess.Po
 # LLM: 原配置/身份预核先行，确认可启动后才沿原可信配置解析的service路径文件系统锚点逐段私有准备；未知记录不建目录/重复spawn，不补身份。
 #   文件系统锚点仅作可信配置路径的no-follow创建起点，不认证owner；先拒上级跳转，防准备和原log打开不同链。
 #   原配置/owner路径裁决经轻上下文读取，管理进程不构造Agent或改变ready判据。
+#   本安装已启用supervisor用户unit时改由systemctl --user start启动，不另起CLI后台监护。
 # 函数用途: 为首次监护启动准备规范日志父目录，再创建进程并等待其独立身份回执；既有目录权限不改。
 def cmd_supervisor_start(args) -> int:
     agent, paths = _supervisor_cli_runtime(args)
@@ -273,6 +314,10 @@ def cmd_supervisor_start(args) -> int:
     if is_supervisor_running(paths):
         print("supervisor 已有运行记录或身份待核验；未重复启动，请用 gateway supervisor-status 核验。")
         return 0
+
+    unit_code = _start_supervisor_via_unit(paths)
+    if unit_code is not None:
+        return unit_code
 
     if ".." in paths.root.parts:
         raise ValueError("Gateway服务目录不能含上级跳转；请配置不含..的规范绝对服务目录。")
@@ -341,9 +386,19 @@ def cmd_supervisor_status(args) -> int:
 
 
 # LLM: 管理轻上下文固定同源配置及规范路径；原25秒缺省、显式非零预算和返回码不变，不创建业务Agent。
+#   本安装supervisor用户unit活动（含Restart=always重启等待）时先排队systemctl --user stop，Restart=always不再拉回；
+#   随后仍按原PID记录等待并停止记录中的监护（含unit旁的CLI监护）。
 # 函数用途: 停止所选监护者，默认留足子服务优雅退出时间，不改变停止目标或身份门。
 def cmd_supervisor_stop(args) -> int:
     agent, paths = _supervisor_cli_runtime(args)
+
+    unit = _registered_supervisor_unit(paths, "is-active", ("active", "reloading", "activating"))
+    if unit is not None:
+        _, errors = _run_user_systemctl([["stop", "--no-block", unit]])
+        if errors:
+            print(f"supervisor 用户服务 {unit} 停止未完成：{'；'.join(errors)}", file=sys.stderr)
+            return 2
+        print(f"已请求停止 supervisor 用户服务：systemctl --user stop {unit}")
 
     if stop_supervisor(paths, timeout=args.timeout or 25.0):
         print("supervisor 已停止")
@@ -354,6 +409,7 @@ def cmd_supervisor_stop(args) -> int:
 
 
 # LLM: 只解析一次轻上下文，将原paths和配置运输给ready reader；保留启动顺序及适配器副作用，不构造Agent或放宽健康门。
+#   本安装已启用supervisor用户unit时改由systemctl --user start启动监护，不另起CLI后台监护。
 # 函数用途: 沿原监护启动与Gateway就绪后再启动所选适配器，避免健康读取丢失实际拓扑配置。
 def cmd_start_all(args) -> int:
     agent, paths = _supervisor_cli_runtime(args)
@@ -363,9 +419,13 @@ def cmd_start_all(args) -> int:
     if is_supervisor_running(paths):
         print("supervisor 已有运行记录或身份待核验；未重复启动，请用 gateway supervisor-status 核验。")
     else:
-        cmd = _supervisor_daemon_cmd(args.config)
-        _spawn_daemon(cmd, paths.root / "supervisor.log")
-        print("supervisor 启动中...")
+        unit_code = _start_supervisor_via_unit(paths)
+        if unit_code:
+            return unit_code
+        if unit_code is None:
+            cmd = _supervisor_daemon_cmd(args.config)
+            _spawn_daemon(cmd, paths.root / "supervisor.log")
+            print("supervisor 启动中...")
 
     result = _wait_for_gateway_ready(paths, agent)
     if result is None:

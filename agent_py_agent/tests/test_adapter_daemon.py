@@ -204,11 +204,12 @@ def test_adapter_stop_budgets_and_outcomes(tmp_path, monkeypatch, outcomes, code
 @pytest.mark.parametrize("timeout_args,budget", [([], 25.0), (["--timeout", "0"], 25.0),
     (["--timeout", "10"], 10.0), (["--timeout", "30.5"], 30.5)])
 @pytest.mark.parametrize("stopped,code", [(True, 0), (False, 2)])
-def test_supervisor_stop_parser_to_handler_budget(monkeypatch, timeout_args, budget, stopped, code):
+def test_supervisor_stop_parser_to_handler_budget(monkeypatch, tmp_path, timeout_args, budget, stopped, code):
     parser = argparse.ArgumentParser()
     add_gateway_subcommands(parser.add_subparsers(dest="command"))
     args = parser.parse_args(["gateway", "supervisor", "stop", *timeout_args])
-    agent, paths = object(), object()
+    # 无本安装 unit 回执：stop 不经 systemctl，保持原 PID 记录停止路径。
+    agent, paths = object(), SimpleNamespace(supervisor_service=tmp_path / "supervisor_service.json")
     make_agent, gateway_paths, stop = Mock(return_value=agent), Mock(return_value=paths), Mock(return_value=stopped)
     monkeypatch.setattr(supervisor, "make_agent", make_agent)
     monkeypatch.setattr(supervisor, "gateway_paths", gateway_paths)
