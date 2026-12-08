@@ -1,97 +1,18 @@
-# LLM: 草稿沿用 revision_history 的 asset_draft.v1 草稿叶（不在 workflows/ 正式目录，调度和 run 都读不到）；
-#   本模块只做宽松校验、草稿读取和确定性补全建议，不调用模型、不执行脚本、不发布。
-# 模块用途: 页面画图生成工作流（F）的草稿保存与 complete_draft：为每个草稿步骤匹配已有固定脚本或 skill，
-#   补安全默认值，返回逐步前后差异和建议；应用补全仍由 agent 再做一次普通草稿保存。
+# LLM: 纯函数叶子模块（只依赖 W0 描述块纯函数与标准库，不导入存储，避免导入环）：草稿读写与宽松校验在工作流工具里，
+#   本模块只做确定性补全建议，不调用模型、不执行脚本、不写盘、不发布。
+# 模块用途: 页面画图生成工作流（F）的 complete_draft：为每个草稿步骤匹配已有固定脚本或 skill，补安全默认值，
+#   返回逐步前后差异和建议；应用补全仍由 agent 再做一次普通草稿保存。
 from __future__ import annotations
 
 import copy
-import json
 import re
-from dataclasses import fields
 
-from .asset_dependents import AssetActionError, model_metadata
 from .asset_description import description_block_of, description_view
-from .descriptor import AssetDescriptor, clean_json
-from .revision_history import blob_get, get_draft
-from .workflow_store import WORKFLOW_STEP_MODES, WorkflowDefinition, WorkflowStepSpec
 
 # 需要固定脚本引用的步骤模式。
 _SCRIPT_MODES = frozenset({'deterministic_script', 'hybrid', 'script', 'script_transform'})
 # 需要 skill 引用的步骤模式。
 _SKILL_MODES = frozenset({'llm_skill_analysis', 'hybrid'})
-# 描述符里草稿缺省时补空数组的键。
-_DESCRIPTOR_LIST_KEYS = ('access_targets', 'data_sources', 'credential_refs')
-
-
-# LLM: 沿工具原参数错误出口（ValueError -> TOOL_INVALID_ARGUMENTS），文本以机器码开头并带字段路径；不回显整段定义。
-# 函数用途: 构造草稿校验失败。
-def _invalid(path, reason):
-    return ValueError(f'ASSET_DEFINITION_INVALID: {path}: {reason}')
-
-
-# LLM: 宽松只指"可缺省"：步骤必须有 step_id/name/mode，其余缺省；给出的字段仍须过严格 codec，保证日后可发布。
-#   描述符缺的列表/对象键补空值、缺名用 workflow_id；模型 metadata 去掉宿主字段；步骤按原样保存，便于补全看出缺什么。
-# 函数用途: 把画布或 agent 给的草稿定义规范成可存的平铺 payload，并返回被剥离的宿主 metadata 键。
-def lenient_draft_payload(value, workflow_id, *, owner_id=''):
-    if not isinstance(value, dict):
-        raise _invalid('definition', '草稿定义必须是对象')
-    descriptor = value.get('descriptor', {})
-    if not isinstance(descriptor, dict):
-        raise _invalid('definition.descriptor', '描述符必须是对象')
-    descriptor = dict(descriptor)
-    for key, target in (('id', workflow_id), ('kind', 'workflow')):
-        if descriptor.get(key, target) != target:
-            raise _invalid(f'definition.descriptor.{key}', f'必须与当前目标一致：{target}')
-        descriptor[key] = target
-    for key in _DESCRIPTOR_LIST_KEYS:
-        descriptor.setdefault(key, [])
-    descriptor.setdefault('io_contract', {})
-    if not isinstance(descriptor.get('name'), str) or not descriptor['name'].strip():
-        descriptor['name'] = workflow_id
-    metadata, stripped = model_metadata(descriptor.get('metadata', {}))
-    descriptor['metadata'] = metadata
-    if descriptor.get('owner_id'):
-        stripped = [*stripped, 'descriptor.owner_id']
-    descriptor['owner_id'] = owner_id
-    steps = value.get('steps', [])
-    if not isinstance(steps, list):
-        raise _invalid('definition.steps', '步骤必须是数组')
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict):
-            raise _invalid(f'definition.steps[{index}]', '步骤必须是对象')
-        for key in ('step_id', 'name', 'mode'):
-            if not isinstance(step.get(key), str) or not step[key].strip():
-                raise _invalid(f'definition.steps[{index}].{key}', '草稿步骤至少要有 step_id、name、mode')
-        if step['mode'] not in WORKFLOW_STEP_MODES:
-            raise _invalid(f'definition.steps[{index}].mode', '未知步骤 mode')
-    extra = {key: value[key] for key in ('body_markdown', 'enabled', 'edges', 'schedule_ids', 'datasource_ids')
-             if key in value}
-    try:
-        payload = clean_json({**descriptor, 'steps': steps, **extra})
-        definition_from_flat(payload)
-    except (ValueError, TypeError, KeyError) as exc:
-        raise _invalid(getattr(exc, 'field', 'definition'), str(exc)[:300]) from None
-    return payload, stripped
-
-
-# LLM: 描述符字段与其它字段分开后走唯一严格 from_any；不保存工具展示字段。
-# 函数用途: 从平铺草稿 payload 恢复工作流定义值对象。
-def definition_from_flat(payload):
-    names = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
-    return WorkflowDefinition.from_any({'descriptor': {key: item for key, item in payload.items() if key in names},
-                                        **{key: item for key, item in payload.items() if key not in names}})
-
-
-# LLM: 草稿叶及其内容寻址 blob 必须都在；缺失返回结构化错误，不拿正式定义冒充草稿。
-# 函数用途: 读取当前 owner 一个工作流草稿的记录和平铺 payload。
-def read_draft(owner_home, workflow_id):
-    draft = get_draft(owner_home, 'workflow', workflow_id)
-    if draft is None:
-        raise AssetActionError('ASSET_DRAFT_NOT_FOUND', {'workflow_id': workflow_id})
-    raw = blob_get(owner_home, draft['payload_blob'])
-    if raw is None:
-        raise AssetActionError('ASSET_HISTORY_BLOB_MISSING', {'workflow_id': workflow_id})
-    return draft, json.loads(raw)
 
 
 # LLM: ASCII 词按字母数字切分，中文按单字连续串取二元组；只用于确定性排序，不做语义猜测。
@@ -164,11 +85,11 @@ def _inputs_skeleton(step, upstream, steps_by_id, outputs_by_script, workflow_in
     return mapping
 
 
-# LLM: 纯函数：只读传入的草稿和候选清单，不调用模型、不写盘；默认值取 WorkflowStepSpec 字段默认，发布时口径一致。
-#   返回的 definition 是补全默认值后的草稿，不自动采纳任何建议；采纳与否由 agent 决定后再做草稿保存。
+# LLM: 纯函数：只读传入的草稿和候选清单，不调用模型、不写盘；step_defaults 由调用方取 WorkflowStepSpec 字段默认
+#   （发布时口径一致），descriptor_keys 是描述符字段名集合。返回的 definition 是补全默认值后的草稿，不自动采纳建议。
 # 函数用途: 对一个草稿生成逐步建议、needs_new_asset 和前后差异。
-def complete_draft(workflow_id, draft, payload, *, scripts, skills):
-    defaults = {item.name: item.default for item in fields(WorkflowStepSpec) if item.name in ('timeout_seconds', 'on_error')}
+def complete_draft(workflow_id, draft, payload, *, scripts, skills, step_defaults, descriptor_keys):
+    defaults = dict(step_defaults)
     steps = [step for step in payload.get('steps', []) if isinstance(step, dict)]
     steps_by_id = {step['step_id']: step for step in steps}
     upstream = {step['step_id']: [] for step in steps}
@@ -216,12 +137,11 @@ def complete_draft(workflow_id, draft, payload, *, scripts, skills):
                         'changed_fields': changes, 'proposals': proposals, 'needs_new_asset': needs})
         completed.append(after)
     definition = {key: value for key, value in payload.items() if key != 'steps'}
-    names = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
     return {'workflow_id': workflow_id, 'published': False, 'base_version': draft.get('base_version'),
             'draft_updated_at': draft.get('updated_at'), 'steps': results,
             'definition': {'descriptor': {key: value for key, value in definition.items()
-                                          if key in names and key != 'owner_id'},
+                                          if key in descriptor_keys and key != 'owner_id'},
                            'steps': completed,
-                           **{key: value for key, value in definition.items() if key not in names}},
+                           **{key: value for key, value in definition.items() if key not in descriptor_keys}},
             'next_action': ('确定性建议，未发布、未保存。采纳后用 workflows(action="save", draft=true, definition=...) '
                             '保存草稿；需要新建的脚本或 skill 先建好再引用；发布用 publish 或不带 draft 的 save，并给出 description。')}

@@ -9,11 +9,8 @@ from agent_py_agent.agent.assets.asset_description import (
     DESCRIPTION_HISTORY_ENTRIES,
     AssetDescriptionError,
 )
-from agent_py_agent.agent.assets.asset_descriptions import (
-    set_asset_description,
-    skill_description_fields,
-    skill_roots,
-)
+from agent_py_agent.agent.assets.asset_descriptions import set_asset_description
+from agent_py_agent.agent.assets.description_scope import skill_description_fields, skill_roots
 from agent_py_agent.agent.assets.revision_history import list_versions
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.skill_adapter import (

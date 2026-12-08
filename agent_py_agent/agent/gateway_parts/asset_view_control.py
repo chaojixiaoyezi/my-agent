@@ -171,7 +171,7 @@ def collect_asset_view(owner_agent, kind, *, used_by=True):
 # LLM: 授权快照为准；快照服务缺失时按 owners 布局补共享/内置根，结果仍只读。
 # 函数用途: 列出当前 owner 可见的 skill 描述符。
 def _skills(owner_agent, home, workspace, list_owner_skill_descriptors):
-    from ..assets.asset_descriptions import skill_roots
+    from ..assets.description_scope import skill_roots
 
     service = getattr(owner_agent, 'skills_service', None)
     if service is not None and workspace is not None:
@@ -230,7 +230,7 @@ def _monitors_by_workflow(monitors):
 # 函数用途: 把一个原始描述符整理成视图行。
 def _row(home, kind, raw, metadata, used_by, monitors):
     from ..assets.asset_description import description_block_of, public_description_fields
-    from ..assets.asset_descriptions import skill_description_fields
+    from ..assets.description_scope import skill_description_fields
     from ..assets.revision_history import peek_latest_version
 
     row = {'kind': kind, 'id': raw['id'], 'name': raw.get('name') or raw['id'], 'enabled': raw.get('enabled', True),

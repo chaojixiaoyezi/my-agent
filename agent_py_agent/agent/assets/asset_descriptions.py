@@ -1,4 +1,5 @@
-# LLM: 描述块格式与 R2 判定沿 asset_description；本模块只负责三类资产的落点、锁内合并与写入口，不新增任何锁。
+# LLM: 描述块格式与 R2 判定沿 asset_description；作用域与锁内合并在叶子模块 description_scope（原存储直接导入它，
+#   不经本模块，避免导入环）；本模块只负责三类资产的描述写入口，不新增任何锁。
 # 模块用途: 工作流、固定脚本、skill 的描述读写：
 #   - 工作流、固定脚本：描述块在描述符 metadata["asset_description"]。原存储锁内由 merge_description 合并：
 #     入参自带的描述块一律忽略并沿用旧块；只有工具打开的 description_scope 或 set_asset_description 才写新块。
@@ -7,8 +8,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,73 +19,11 @@ from .asset_description import (
     description_block_of,
     description_view,
     public_description_fields,
-    require_description_for_logic_change,
 )
+from .description_scope import description_scope, requested_text, skill_roots
 
-_SCOPE = ContextVar('asset_description_scope', default=None)
 # 显式描述块可以写入的 skill 来源；其余来源（builtin/shared/plugin/workspace）只读。
 _WRITABLE_SKILL_SOURCES = frozenset({'owner', 'learned'})
-
-
-# LLM: 只认非空文本；文本合法性提前用纯函数校验，失败时尚未进入任何存储锁。
-# 函数用途: 规范调用方给的描述参数，缺省或空白返回 None。
-def _requested_text(description, *, by_kind, by_display=''):
-    if description is None or isinstance(description, str) and not description.strip():
-        return None
-    apply_description(None, description, by_kind=by_kind, by_display=by_display)
-    return description.strip()
-
-
-# LLM: 作用域只绑定同一 owner、同一 kind、同一资产，且只消费一次；嵌套保存其它资产不受影响。
-# 函数用途: 为一次受 R2 约束的保存打开描述作用域，供原存储在锁内合并描述块。
-@contextmanager
-def description_scope(owner_home, kind, asset_id, description=None, *, by_kind='agent', by_display='',
-                      change_summary=''):
-    state = {'key': (str(Path(owner_home).absolute()), kind, asset_id),
-             'text': _requested_text(description, by_kind=by_kind, by_display=by_display),
-             'by_kind': by_kind, 'by_display': by_display, 'change_summary': change_summary, 'consumed': False}
-    token = _SCOPE.set(state)
-    try:
-        yield state
-    finally:
-        _SCOPE.reset(token)
-
-
-# LLM: 调用方必须持有原存储锁；logic_changed 是惰性回调，只有本资产的作用域生效时才计算，其它写入口零额外成本。
-# 函数用途: 生成要落盘的 metadata：沿用旧描述块，或在作用域内按 R2 写入新描述块。
-def merge_description(owner_home, kind, asset_id, previous_metadata, metadata, *, created, logic_changed):
-    block = description_block_of(previous_metadata)
-    state = _SCOPE.get()
-    if (state is not None and not state['consumed']
-            and state['key'] == (str(Path(owner_home).absolute()), kind, asset_id)):
-        state['consumed'] = True
-        text = state['text']
-        if created or logic_changed():
-            require_description_for_logic_change(True, text)
-        if text is not None and text != description_view(block)['text']:
-            block = apply_description(block, text, by_kind=state['by_kind'], by_display=state['by_display'],
-                                      change_summary=state['change_summary'])
-    merged = {key: value for key, value in dict(metadata).items() if key != DESCRIPTION_KEY}
-    if block is not None:
-        merged[DESCRIPTION_KEY] = block
-    return merged
-
-
-# LLM: 逻辑身份沿执行引用；启停开关和 owner 归属不算逻辑，展示字段已由工作流执行引用排除。
-# 函数用途: 计算工作流定义字典（to_dict 形状）的逻辑身份。
-def workflow_logic_ref(value):
-    from .workflow_store import execution_definition_ref
-
-    descriptor = {**value['descriptor'], 'enabled': True, 'owner_id': ''}
-    return execution_definition_ref({**value, 'descriptor': descriptor, 'enabled': True})
-
-
-# LLM: 平铺脚本记录须含 code；启停开关和 owner 归属不算逻辑。
-# 函数用途: 计算固定脚本记录的逻辑身份。
-def script_logic_ref(record):
-    from .descriptor import execution_definition_ref
-
-    return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
 
 
 # LLM: CAS 只比较存储 revision；不一致不写任何字节。
@@ -103,7 +40,7 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
                           expected_revision=None) -> dict:
     if kind not in ('workflow', 'script', 'skill'):
         raise AssetDescriptionError('ASSET_KIND_INVALID', 'kind 只能是 workflow、script 或 skill')
-    text = _requested_text(text, by_kind=by_kind, by_display=by_display)
+    text = requested_text(text, by_kind=by_kind, by_display=by_display)
     if text is None:
         raise AssetDescriptionError('ASSET_DESCRIPTION_INVALID', '描述不能为空')
     options = {'by_kind': by_kind, 'by_display': by_display, 'change_summary': change_summary}
@@ -141,23 +78,6 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
             record = store._readback_after_commit(asset_id)
     return {'kind': 'script', 'id': asset_id, 'revision': record['revision'],
             **public_description_fields(description_block_of(record.get('metadata')))}
-
-
-# LLM: 显式块优先；没有显式块时用 SKILL.md 头部 description（即描述符 summary），版本 0、来源 agent，不写盘。
-# 函数用途: 生成 skill 的对外描述字段，额外给出 description_origin 供查看命令标注"来自 SKILL.md"。
-def skill_description_fields(descriptor, *, include_history=False) -> dict:
-    metadata = descriptor.get('metadata') if isinstance(descriptor, dict) else None
-    block = description_block_of(metadata)
-    if description_view(block)['text']:
-        return {**public_description_fields(block, include_history=include_history), 'description_origin': 'block'}
-    summary = descriptor.get('summary') if isinstance(descriptor, dict) else ''
-    summary = summary.strip() if isinstance(summary, str) else ''
-    fields = {'description': summary, 'description_revision': 0, 'description_updated_at': '',
-              'description_updated_by': None, 'description_source': 'agent' if summary else 'none',
-              'description_origin': 'skill_md' if summary else 'none'}
-    if include_history:
-        fields['description_history'] = []
-    return fields
 
 
 # LLM: 只在当前 owner 原生 skill 目录写侧文件；先按授权根找准确目录和来源，再在原资产根锁与侧文件锁内读改写。
@@ -210,17 +130,3 @@ def _set_skill_description(owner_home, skill_id, text, options, expected_revisio
             meta = _sidecar(directory)
     return {'kind': 'skill', 'id': descriptor['id'], 'revision': meta.get('revision', 0),
             **public_description_fields(meta.get(DESCRIPTION_KEY))}
-
-
-# LLM: 与 SkillService.base_roots 同序加入共享与内置根；home 根只按 owners/ 布局从 owner 根推出，纯路径计算，
-#   不读模型参数、不建目录；不在 owners/ 布局下（测试或旧单 owner home）时没有共享/内置根。
-# 函数用途: 给 skill 查看和描述写入返回额外的共享/内置发现根。
-def skill_roots(owner_home):
-    from ..common.home_paths import home_paths
-
-    home = Path(owner_home).absolute()
-    root = next((parent.parent for parent in home.parents if parent.name == 'owners'), None)
-    if root is None:
-        return ()
-    paths = home_paths(root)
-    return ((paths.shared_skills_dir, 'shared'), (paths.shared_builtin_dir, 'builtin'))

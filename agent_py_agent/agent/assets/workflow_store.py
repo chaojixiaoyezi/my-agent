@@ -107,6 +107,13 @@ def execution_definition_ref(value, *, kind=None):
     return _asset_execution_definition_ref(projected, kind=kind)
 
 
+# LLM: 逻辑身份沿执行引用（已排除步骤展示字段）；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
+# 函数用途: 计算工作流定义字典（to_dict 形状）的逻辑身份。
+def _logic_ref(value):
+    descriptor = {**value['descriptor'], 'enabled': True, 'owner_id': ''}
+    return execution_definition_ref({**value, 'descriptor': descriptor, 'enabled': True})
+
+
 def workflow_content_changed(definition, previous):
     """内容计时忽略启停门；执行指纹本身仍保留 enabled，继续约束冻结和恢复。"""
     content = replace(definition, enabled=previous.enabled,
@@ -396,11 +403,11 @@ class WorkflowStore(_AssetStore):
         else:
             metadata.pop('_run_summary_generation', None)
         # 描述块只由描述作用域写入；其它写入口一律沿用锁内旧块，R2 在锁内对照旧定义判定。
-        from .asset_descriptions import merge_description, workflow_logic_ref
+        from .description_scope import merge_description
         metadata = merge_description(
             self.owner_home, 'workflow', definition.descriptor.id,
             previous.descriptor.metadata if previous is not None else None, metadata, created=previous is None,
-            logic_changed=lambda: workflow_logic_ref(definition.to_dict()) != workflow_logic_ref(previous.to_dict()))
+            logic_changed=lambda: _logic_ref(definition.to_dict()) != _logic_ref(previous.to_dict()))
         definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
         definition = with_workflow_step_refs(definition)
         business = definition.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA)

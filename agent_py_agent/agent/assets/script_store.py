@@ -80,6 +80,12 @@ def _preserve_history(descriptor, old):
     return replace(descriptor, data_sources=sources, runtime_summary=summary, metadata=metadata)
 
 
+# LLM: 平铺脚本记录须含 code；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
+# 函数用途: 计算固定脚本记录的逻辑身份。
+def _logic_ref(record):
+    return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
+
+
 # LLM: 每个写操作共用根锁及原集合锁；workspace仅用于读取覆盖，写入必须显式指定，路径不从投影恢复。
 # 类用途: 在Owner空间管理固化脚本，供工具、工作流和Broker共用。
 class ScriptStore(_AssetStore):
@@ -170,11 +176,11 @@ class ScriptStore(_AssetStore):
             if old and old["entrypoint"].casefold() == entrypoint.casefold():
                 entrypoint = options["entrypoint"] = old["entrypoint"]
             # 描述块只由描述作用域写入；其它写入口一律沿用锁内旧块，R2 在锁内对照旧记录判定。
-            from .asset_descriptions import merge_description, script_logic_ref
+            from .description_scope import merge_description
             descriptor = replace(descriptor, metadata=merge_description(
                 self.owner_home, 'script', descriptor.id, old.get('metadata') if old else None, descriptor.metadata,
-                created=old is None, logic_changed=lambda: script_logic_ref(
-                    descriptor.to_dict() | options | {'code': code}) != script_logic_ref(old)))
+                created=old is None, logic_changed=lambda: _logic_ref(
+                    descriptor.to_dict() | options | {'code': code}) != _logic_ref(old)))
             files = {entrypoint: code}
             if old and old["entrypoint"] != entrypoint:
                 files[old["entrypoint"]] = None

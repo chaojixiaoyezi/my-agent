@@ -6,7 +6,6 @@ import json
 import pytest
 
 from agent_py_agent.agent.assets.revision_history import get_draft, list_versions
-from agent_py_agent.agent.assets.workflow_draft import lenient_draft_payload, read_draft
 from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
@@ -74,7 +73,7 @@ def test_lenient_draft_is_saved_but_not_published_or_runnable(owner_home):
     assert data['published'] is False and data['draft']['asset_id'] == 'daily'
     assert WorkflowStore(owner_home).get_workflow('daily') is None
     assert list_versions(owner_home, 'workflow', 'daily') == []
-    _, payload = read_draft(owner_home, 'daily')
+    _, payload = tool._read_draft('daily')
     assert [step.get('next_step_ids') for step in payload['steps']] == [['triage'], ['notify'], None]
     assert payload['steps'][0]['ui_position'] == {'x': 10, 'y': 20} and 'condition' in payload['steps'][1]
     run, run_data = _call(tool, {'action': 'run', 'workflow_id': 'daily'})
@@ -86,11 +85,11 @@ def test_lenient_draft_is_saved_but_not_published_or_runnable(owner_home):
     invalid, invalid_data = _call(tool, {'action': 'save', 'workflow_id': 'daily', 'definition': bad, 'draft': True})
     assert not invalid.ok and invalid.error_code == 'TOOL_INVALID_ARGUMENTS'
     assert 'steps' in json.dumps(invalid_data['issues'])
-    # 非工具调用方（插件、宿主）直接走宽松校验时同样拒绝，错误以机器码和字段路径开头。
+    # 绕过工具 JSON schema 直接走宽松校验时同样拒绝，错误以机器码和字段路径开头。
     blank = _canvas()
     blank['steps'][0]['name'] = '  '
     with pytest.raises(ValueError, match=r'^ASSET_DEFINITION_INVALID: definition\.steps\[0\]\.name'):
-        lenient_draft_payload(blank, 'daily')
+        tool._lenient_draft_payload(blank, 'daily')
 
 
 # LLM: 调度只经工具 Store 解析执行目标；草稿不在正式目录，固定版本目标必须失败。

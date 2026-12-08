@@ -16,7 +16,7 @@ from ..assets.asset_dependents import (
     require_revision,
 )
 from ..assets.asset_description import DESCRIPTION_KEY, AssetDescriptionError
-from ..assets.asset_descriptions import description_scope
+from ..assets.description_scope import description_scope
 from ..assets.descriptor import (
     REQUIRED_DEFINITION_KEYS,
     AssetDescriptor,
