@@ -9,7 +9,9 @@
   再经 S1/S2 原描述写入口落盘（by_kind='agent'）：定义 revision（监控为逻辑版本）与描述版本双 CAS，
   期间被改过就跳过；描述来源是 user 的绝不覆盖。
 不建线程、不建锁：在途登记用模块级字典 setdefault 判重（每个 owner 至多一个后台作业，全进程至多
-DESCRIPTION_BACKFILL_INFLIGHT_COUNT 个），到期戳只在本进程内存里（重启后第一拍重新扫描一次）。
+DESCRIPTION_BACKFILL_INFLIGHT_COUNT 个），到期戳只在本进程内存里。本进程第一次见到某个 owner 只登记到期戳、等一个间隔
+再检查（预热）：每轮对话后都会走维护入口的短命 CLI 进程和启动高峰不会发起后台模型调用（守护线程上的调用会随进程退出被杀掉，
+每次启动都重来一遍却永远写不成）；重启后同样先等一个间隔再扫描。
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ DESCRIPTION_BACKFILL_IDLE_SECONDS = 6 * 3600
 # 全进程同时在跑的回填后台作业数上限（每个作业串行处理一个 owner 的一批资产）。
 DESCRIPTION_BACKFILL_INFLIGHT_COUNT = 2
 # 本进程到期戳最多记住的 owner 数，超出时丢掉最早的。
-_DUE_MAX_OWNERS = 4096
+_DUE_MAX_OWNERS_COUNT = 4096
 _KIND_ORDER = {'monitor': 0, 'workflow': 1, 'script': 2, 'skill': 3}
 _SUMMARY = {'model': 'R3 回填：agent 按定义生成描述', 'fallback': 'R3 回填：模型不可用，按定义自动生成（模板）'}
 _PURPOSE_SUMMARY = {'backfill': 'R3 回填', 'promotion': '自动固化后重写描述', 'switch': '影子切换后重写描述',
@@ -71,7 +73,7 @@ def _owner_agent(agent, home: Path):
 def _remember(table: dict, key: str, value: float) -> None:
     table.pop(key, None)
     table[key] = value
-    while len(table) > _DUE_MAX_OWNERS:
+    while len(table) > _DUE_MAX_OWNERS_COUNT:
         table.pop(next(iter(table)), None)
 
 
@@ -100,7 +102,7 @@ def select_backfill_work(home: Path, *, limit: int, scan: bool) -> tuple[list[di
     return work, len(missing) > room
 
 
-# LLM: 维护车道入口，永不抛错、不调模型、不取任何调度或存储写锁；到期、开关、在途、容量任一不满足就直接返回。
+# LLM: 维护车道入口，永不抛错、不调模型、不取任何调度或存储写锁；预热、到期、开关、在途、容量任一不满足就直接返回。
 #   选好的一批交给 MODEL_CALL_POOL（submit 可注入，测试用），提交失败时撤销在途登记。
 # 函数用途: 按到期时间为一个 owner 选出待补描述的资产并交后台生成。
 def run_owner_description_backfill(agent, home, *, now: float | None = None, submit=None) -> dict:
@@ -109,7 +111,11 @@ def run_owner_description_backfill(agent, home, *, now: float | None = None, sub
     except TypeError:
         return {'executed': False, 'reason': 'invalid_home'}
     key, current = str(root), time.time() if now is None else now
-    if _NEXT_CHECK.get(key, 0.0) > current:
+    due = _NEXT_CHECK.get(key)
+    if due is None:
+        _remember(_NEXT_CHECK, key, current + DESCRIPTION_BACKFILL_INTERVAL_SECONDS)
+        return {'executed': False, 'reason': 'warming_up'}
+    if due > current:
         return {'executed': False, 'reason': 'not_due'}
     try:
         enabled, limit = backfill_settings(agent)

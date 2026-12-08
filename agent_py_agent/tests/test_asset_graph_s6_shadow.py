@@ -746,3 +746,63 @@ def test_shadow_progress_syncs_candidate_rewire_and_failures_stay_isolated(tmp_p
     monitor_shadow.shadow_stop(case.agent, case.repo, case.job_id, now=start + 120)
     assert rewire(mine) == {"status": "stopped", "parity": None, "rounds_compared": 0}
     assert rewire(other) == {"status": "not_started"}
+
+
+# LLM: 生产一轮的调用由用例给出（命令、退出码、标准输出），其余与 _production_round 相同（原调度账本、真实索引形状）。
+# 函数用途: 按给定调用模拟一轮生产，返回 (run_id, 结束时间)。
+def _round_with_calls(case, start, calls):
+    run = case.repo.reserve_manual_run(case.job_id, now=start - 2)
+    claim = case.repo.claim_run(run["run_id"], lease_seconds=900, now=start - 1)
+    case.repo.mark_run_running(run["run_id"], claim["claim_id"], now=start)
+    _write_calls(case, run["run_id"], start, calls)
+    case.repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=start + 97))
+    return run["run_id"], start + 97
+
+
+# LLM: 用户只说"改成工作流、先影子运行"时，模型只需给 job_id 和候选：一致性规格、逐步策略、切换后描述都有缺省。
+#   自动固化形状的候选直接调用工作区原脚本；生产输出不是 JSON 时回放过不了脚本输出合同，这一轮判差异（切换后这一步会失败），
+#   不能因为退路 block 给了中性输出就误判一致；输出合规的下一轮照常一致。两个渠道同一套断言。
+# 函数用途: 验证 shadow_start 最小参数的缺省值，以及回放输出不合合同的轮次判为差异。
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_minimal_shadow_start_defaults_and_unparseable_replay_diverges(tmp_path, channel):
+    case = _case(tmp_path, channel)
+    steps = (WorkflowStepSpec(step_id="scan", name="跑一轮", mode="deterministic_script", script_id="run_round"),
+             WorkflowStepSpec(step_id="log", name="记日志", mode="deterministic_script", script_id="append_round_log",
+                              inputs_map={"argv": ["done"]}))
+    WorkflowStore(case.owner_home, workspace_root=tmp_path / "ws").save_workflow(WorkflowDefinition(
+        AssetDescriptor(id="raw_flow", kind="workflow", name="原脚本工作流"), steps=steps))
+    version = latest_version(case.owner_home, "workflow", "raw_flow")["version"]
+    candidate = {"kind": "workflow", "id": "raw_flow", "version": version}
+    case.agent._current_run_params = SimpleNamespace(request_id="turn-s6-min", task_id="",
+                                                     task_attributes={"conversation_thread_id": case.thread_id})
+    if channel == "feishu":
+        from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+
+        case.agent._current_run_params.host_channel_actor = actor_from_scope(case.agent, SimpleNamespace(
+            channel="feishu", channel_conversation_id="oc_s6", channel_user_id="ou_s6_job50"), case.thread_id, "turn-s6-min")
+    tool = ScheduleTool(case.agent)
+    started = tool.execute({"action": "shadow_start", "job_id": case.job_id, "candidate": candidate})
+    assert started.ok, started.output
+    record = _record(case)
+    assert record["parity"] == {"effect_scripts": [
+        {"label": "scan", "script_id": "run_round", "production_paths": [], "compare_args": True},
+        {"label": "log", "script_id": "append_round_log", "production_paths": [], "compare_args": True}], "facts": []}
+    assert {step: policy["policy"] for step, policy in record["step_policies"].items()} == {"scan": "replay", "log": "replay"}
+    assert all(policy["fallback"] == "block" and policy["accept_exit_codes"] == [0]
+               for policy in record["step_policies"].values())
+    assert f"执行工作流 raw_flow v{version}" in record["description_after_switch"]
+    assert json.loads(tool.execute({"action": "shadow_stop", "job_id": case.job_id}).output)["shadow"]["status"] == "stopped"
+
+    monitor_shadow.shadow_start(case.agent, case.repo, case.job_id, {"candidate": candidate}, now=BASE)
+    log_call = ("bash append_round_log.sh done", 0, '{"logged": true}')
+    first, ended = _round_with_calls(case, BASE + 600, [("bash run_round.sh", 0, "本轮候选 0 条"), log_call])
+    _tick(case, ended + 60)
+    record = _record(case)
+    assert record["rounds"][-1]["run_id"] == first and record["status"] == "diverged", record["rounds"][-1]
+    assert record["last_divergence"]["diff"] == "scan：回放的生产输出不符合脚本输出合同（例如不是 JSON），切换后这一步会失败"
+    second, ended = _round_with_calls(case, BASE + 600 + ROUND_SECONDS, [("bash run_round.sh", 0, '{"candidates": 0}'), log_call])
+    _tick(case, ended + 60)
+    record = _record(case)
+    assert record["rounds"][-1]["run_id"] == second and record["rounds"][-1]["outcome"] == "matched", record["rounds"][-1]
+    assert record["status"] == "shadowing" and record["counters"]["consecutive_matched"] == 1
+    assert not list(tmp_path.rglob("ROUND_LOG"))

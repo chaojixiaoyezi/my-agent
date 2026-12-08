@@ -33,6 +33,8 @@ from .shadow_policy import (
     apply_round_outcome,
     check_effect_policies,
     compare_round,
+    default_parity,
+    default_step_policies,
     divergence_notice_due,
     effective_switch_policy,
     neutral_output,
@@ -243,12 +245,15 @@ def shadow_start(agent, repository, job_id: str, params: dict, *, now=None) -> d
     if job.get('rules'):
         raise ShadowInputError('SCHEDULER_SHADOW_UNSUPPORTED', '多规则监控暂不支持影子切换；请对单任务监控使用')
     candidate = normalize_candidate(params.get('candidate'))
-    description = normalize_description_after_switch(params.get('description_after_switch'))
-    parity = normalize_parity(params.get('parity'))
     switch_policy = normalize_switch_policy(params.get('switch_policy'))
     target, definition = _resolve_candidate(agent, candidate)
     steps = {spec['step_id']: (str(spec.get('mode') or ''), str(spec.get('script_id') or '')) for spec in definition['steps']}
-    policies = normalize_step_policies(params.get('step_policies'), steps)
+    # 只给 job_id 与候选也能开始：一致性规格、逐步策略、切换后描述缺省由候选工作流与监控推出（见 shadow_policy 缺省）。
+    explicit = params.get('description_after_switch')
+    description = normalize_description_after_switch(explicit if explicit is not None else _default_description(job, target))
+    parity = normalize_parity(params['parity'] if params.get('parity') is not None else default_parity(steps))
+    policies = normalize_step_policies(
+        params['step_policies'] if params.get('step_policies') is not None else default_step_policies(steps), steps)
     check_effect_policies(parity, policies, steps)
     if any(item['policy'] == 'run' or item['fallback'] == 'run' for item in policies.values()):
         _require_run_sandbox()
@@ -270,6 +275,16 @@ def shadow_start(agent, repository, job_id: str, params: dict, *, now=None) -> d
 
     record = _update_record(repository, job_id, mutate, now=current)
     return _view(agent, record, now=current)
+
+
+# LLM: 没给 description_after_switch 时用 W1 确定性描述（与回退缺旧描述时同一生成器），按切换后的执行目标描述监控。
+# 函数用途: 生成影子切换后的缺省监控描述。
+def _default_description(job: dict, target: dict) -> str:
+    from ..assets.description_generator import deterministic_description
+
+    return deterministic_description('monitor', {
+        'name': job.get('name', ''), 'alias': job.get('alias', ''),
+        'execution_target': {'kind': target.get('kind'), 'id': target.get('asset_id'), 'version': target.get('pinned_version')}})
 
 
 # LLM: 记录里显式给出的阈值优先，否则用当前设置参数。

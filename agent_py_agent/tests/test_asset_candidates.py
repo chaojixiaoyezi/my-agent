@@ -431,6 +431,8 @@ def test_repair_task_dedupes_wakes_monitor_thread_and_closes_after_fix(tmp_path,
     assert tasks[0]["wake"]["status"] == "sent" and tasks[0]["thread_id"] == thread_id
     signals = [signal for signal in store.wakes.pending(limit=50) if signal.reason == "asset_repair_required"]
     assert len(signals) == 1 and signals[0].dedupe_key == f"asset-repair:{tasks[0]['repair_id']}"
+    # 修复编号不是会话任务：唤醒不带 root_task_id，后台按会话而不是按任务恢复发起人身份。
+    assert not signals[0].root_task_id and signals[0].metadata["asset_repair"]["repair_id"] == tasks[0]["repair_id"]
     assert ac.scan_owner_repairs(home, now=time.time())["created"] == 0  # 已看过的运行不重读
 
     _save_script(owner, "collect", "import sys\nsys.exit(\n", "采集脚本：修复中（语法错误示例）。")

@@ -272,6 +272,26 @@ def normalize_step_policies(raw, steps: dict) -> dict:
     return result
 
 
+# LLM: shadow_start 没给 parity 时的缺省：候选工作流里每个带 script_id 的脚本步骤都当效果脚本（同一脚本只列一次），
+#   按 S3 归属的资产 ID 与生产调用对应、比较参数；没有脚本步骤时返回空规格，由 normalize_parity 照常拒绝。
+# 函数用途: 由候选工作流的步骤推出缺省一致性规格。
+def default_parity(steps: dict) -> dict:
+    effects, seen = [], set()
+    for step_id, (mode, script_id) in steps.items():
+        if mode in SCRIPT_MODES and script_id and script_id not in seen and len(effects) < SHADOW_PARITY_ITEMS_COUNT:
+            seen.add(script_id)
+            effects.append({'label': step_id[:64], 'script_id': script_id})
+    return {'effect_scripts': effects}
+
+
+# LLM: shadow_start 没给 step_policies 时的缺省：脚本步骤一律 replay（复用本轮生产同一调用，找不到就 block），
+#   退出码只认 0，与真实工作流运行时的判定相同；非脚本步骤不列，按原规则 block。
+# 函数用途: 由候选工作流的步骤推出缺省逐步策略。
+def default_step_policies(steps: dict) -> dict:
+    return {step_id: 'replay' for step_id, (mode, script_id) in steps.items()
+            if mode in SCRIPT_MODES and script_id}
+
+
 # LLM: None 表示沿用设置参数（scheduler_shadow_min_rounds / scheduler_shadow_min_hours，/settings 可调）；一致率要求固定 100%。
 # 函数用途: 规范化切换策略。
 def normalize_switch_policy(raw) -> dict:
@@ -497,6 +517,10 @@ def compare_round(parity: dict, production: list[dict], shadow: dict, body_of=No
                          + (f'；仅生产 {_counter_text(missing)}' if missing else '')
                          + (f'；仅影子 {_counter_text(extra)}' if extra else ''))
     steps = shadow.get('steps') if isinstance(shadow.get('steps'), dict) else {}
+    # 回放的生产输出过不了脚本输出合同（例如不是 JSON）：切换后真实运行同一脚本会在这一步失败，不能算一致。
+    for step_id, info in steps.items():
+        if isinstance(info, dict) and info.get('error') == 'REPLAY_OUTPUT_CONTRACT_MISMATCH':
+            lines.append(f'{step_id}：回放的生产输出不符合脚本输出合同（例如不是 JSON），切换后这一步会失败')
     values = shadow.get('fact_values') if isinstance(shadow.get('fact_values'), dict) else {}
     for fact in parity['facts']:
         left = production_fact_value(fact, production, parity['effect_scripts'], body_of)

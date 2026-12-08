@@ -288,8 +288,8 @@ def _shadow_schema_properties() -> dict[str, object]:
             },
             "required": ["kind", "id", "version"], "additionalProperties": False},
         "description_after_switch": {"type": "string", "maxLength": 4000,
-            "description": "shadow_start 必填：影子达标自动切换时写入的监控完整描述（R2，agent 维护，不需要用户确认）。"},
-        "parity": {"type": "object", "description": "shadow_start 必填：每轮比对哪些效果调用和事实，100% 一致才计入连续一致轮数。",
+            "description": "shadow_start 可选：影子达标自动切换时写入的监控完整描述（R2，agent 维护，不需要用户确认）；省略时按切换后的执行目标自动生成。"},
+        "parity": {"type": "object", "description": "shadow_start 可选：每轮比对哪些效果调用和事实，100% 一致才计入连续一致轮数；省略时把候选工作流里每个脚本步骤都当效果脚本比较调用次数和参数。",
             "properties": {
                 "effect_scripts": {"type": "array", "maxItems": 32,
                     "description": "有外部效果的脚本（如写回、推送、记日志）；比较生产与影子各自的调用次数与规范化参数。",
@@ -319,7 +319,7 @@ def _shadow_schema_properties() -> dict[str, object]:
             },
             "additionalProperties": False},
         "step_policies": {"type": "object",
-            "description": "shadow_start 可选：按 step_id 指定脚本步骤在影子里的处理；未列出的非纯步骤一律 block（记录意图、给中性结果）。",
+            "description": "shadow_start 可选：按 step_id 指定脚本步骤在影子里的处理；整个省略时脚本步骤一律 replay（找不到本轮生产同一调用就 block）；给了时未列出的非纯步骤一律 block（记录意图、给中性结果）。",
             "additionalProperties": {"type": "object", "description": "一个步骤的策略。", "properties": {
                 "policy": {"type": "string", "enum": ["replay", "run", "block"],
                            "description": "replay 复用本轮生产同一脚本同一参数调用的结果；run 在只能写临时目录的沙箱里真实运行（必须 read_only=true）；block 不执行。"},
@@ -359,10 +359,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
             "前后置检查、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
             "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
-            "影子运行（用户说把某监控改成工作流、先影子运行）：先用 scripts/workflows 建好固定脚本、判定 skill 和工作流并 publish 拿到版本号；"
-            "再 shadow_start 传 job_id、candidate{kind:workflow,id,version}、description_after_switch（切换后的完整描述）、"
-            "parity（effect_scripts 列出有外部效果的脚本及其生产路径，可加 facts）和 step_policies（只读取证脚本 run+read_only，"
-            "可复用本轮生产同一调用的用 replay，其余默认 block）。之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"
+            "影子运行（用户说把某监控改成工作流、先影子运行）：该监控已有自动固化的工作流草稿时直接用 workflows 补全并 publish 拿到版本号，"
+            "没有时先用 scripts/workflows 建好固定脚本和工作流并 publish；再 shadow_start 只需传 job_id 和 candidate{kind:workflow,id,version}，"
+            "parity、step_policies、description_after_switch 都可省略（缺省逐个比较工作流脚本步骤的调用与参数、脚本步骤复用本轮生产同一调用、"
+            "切换后描述自动生成）；需要更细时再给 parity（effect_scripts 与 facts）和 step_policies（只读取证脚本 run+read_only）。"
+            "之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"
             "连续一致达到门槛（默认 72 轮且 24 小时）自动切换执行目标和描述并通知用户，有差异继续影子并列出差异；"
             "用户问进度用 shadow_status，要停用 shadow_stop，要撤回切换用 shadow_rollback；全程不需要用户确认。"
         ),

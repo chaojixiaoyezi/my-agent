@@ -1692,10 +1692,10 @@
       "description": "同一 owner 两次回填检查的最短间隔（秒）；与使用账刷新默认间隔相同。"
     },
     {
-      "name": "_DUE_MAX_OWNERS",
+      "name": "_DUE_MAX_OWNERS_COUNT",
       "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
       "value": 4096,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
       "description": "本进程到期戳最多记住的 owner 数，超出时丢掉最早的。"
     },

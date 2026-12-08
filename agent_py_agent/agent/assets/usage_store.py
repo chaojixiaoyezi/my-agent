@@ -288,10 +288,10 @@ def _page_rows(owner_home, path, run_ids, deadline):
 
 # LLM: 修改时间早于本批下限的索引文件与整段更早的封存段直接跳过；不小于 track_bytes 的文件按扫描标记只读新追加的字节，
 #   小文件整读。读不到的文件记入 unreadable，不让一个坏文件挡住整批；同一调用在多份索引里出现时按调用身份去重。
-#   use_pages 时大文件先查既有偏移页；allow_full_scan=False 时需要整份扫描的大文件不读，本批全部轮次记入 deferred；
+#   use_pages 时大文件先查既有偏移页；需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则本批全部轮次记入 deferred；
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
-def collect_round_calls(owner_home, rounds, marks=None, *, use_pages=False, allow_full_scan=True, deadline=None,
+def collect_round_calls(owner_home, rounds, marks=None, *, use_pages=False, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024):
     from ..common.tool_output_paths import tool_output_index_paths_for_lookup
 
@@ -518,7 +518,7 @@ def _round_skill_events(conn, run_ids) -> dict[str, list[dict]]:
 #   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
 #   只保留/补登 pending，留给维护拍。use_pages / allow_full_scan / deadline 原样交给 collect_round_calls。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
-def extract_rounds(owner_home, rounds, *, now=None, use_pages=False, allow_full_scan=True, deadline=None) -> dict:
+def extract_rounds(owner_home, rounds, *, now=None, use_pages=False, allow_full_scan=False, deadline=None) -> dict:
     current = time.time() if now is None else float(now)
     rounds = [item for item in rounds if item is not None]
     if not rounds:
@@ -724,7 +724,7 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
             break
         batch = [{"run_id": row[0], "job_id": row[1], "rule_id": row[2], "status": row[3], "started_at": row[4],
                   "ended_at": row[5], "seconds": row[6], "target": _target_from_text(row[7])} for row in pending]
-        stats = extract_rounds(owner_home, batch, now=current)
+        stats = extract_rounds(owner_home, batch, now=current, allow_full_scan=True)
         result["rounds"] += stats["rounds"]
         result["calls"] += stats["calls"]
         if stats["unreadable"]:

@@ -38,6 +38,14 @@ def _fresh_state(monkeypatch):
         monkeypatch.setattr(backfill, name, {})
 
 
+# LLM: 本进程第一次见到 owner 只登记到期戳（预热，不选资产、不提交），一个间隔后才检查；用例先预热到 BASE。
+# 函数用途: 预热一个 owner 的回填到期戳并断言预热不提交任何作业。
+def _warm(agent, home, submit):
+    result = backfill.run_owner_description_backfill(
+        agent, home, now=BASE - backfill.DESCRIPTION_BACKFILL_INTERVAL_SECONDS, submit=submit)
+    assert result == {'executed': False, 'reason': 'warming_up'}
+
+
 # LLM: 两类真实 owner 布局：本机 main 与飞书作用域 owner；调度仓库 owner 身份与线上 store.json 同形。
 # 函数用途: 建立一个 owner 并返回 (根目录, 调度 owner 三元组)。
 def _owner(tmp_path, kind):
@@ -147,6 +155,8 @@ def test_main_owner_pass_selects_on_lane_and_writes_model_text_in_background(tmp
     job_id = _monitor(home, owner)
     prompts = _model(monkeypatch)
     submitted, submit = _jobs()
+    _warm(_agent(home), home, submit)
+    assert submitted == []
     result = backfill.run_owner_description_backfill(_agent(home), home, now=BASE, submit=submit)
     assert result == {'executed': True, 'selected': 5, 'model': True, 'scanned': True}
     assert prompts == [] and all(source == 'none' for source in _sources(home).values())
@@ -173,6 +183,7 @@ def test_feishu_owner_uses_template_and_model_failure_falls_back(tmp_path, monke
     job_id = _monitor(home, owner)
     prompts = _model(monkeypatch, fail=True)
     submitted, submit = _jobs()
+    _warm(_agent(main), home, submit)
     result = backfill.run_owner_description_backfill(_agent(main), home, now=BASE, submit=submit)
     assert result['model'] is False and result['selected'] == 4
     submitted[0]()
@@ -182,6 +193,7 @@ def test_feishu_owner_uses_template_and_model_failure_falls_back(tmp_path, monke
     assert '（这段说明由系统按定义自动生成。）' in block['text'] and '模板' in block['history'][-1]['summary']
     other, _ = _owner(tmp_path / 'other', 'main')
     _seed(other, workflows=1, scripts=0, skills=0)
+    _warm(_agent(other), other, submit)
     backfill.run_owner_description_backfill(_agent(other), other, now=BASE, submit=submit)
     submitted[1]()
     assert len(prompts) == 1
@@ -193,6 +205,7 @@ def test_cas_skip_never_replaces_user_text_and_skips_changed_assets(tmp_path, mo
     _seed(home, workflows=2, scripts=1, skills=0)
     _model(monkeypatch)
     submitted, submit = _jobs()
+    _warm(_agent(home), home, submit)
     assert backfill.run_owner_description_backfill(_agent(home), home, now=BASE, submit=submit)['selected'] == 3
     set_asset_description(home, 'workflow', 'flow_0', '用户写的描述', by_kind='user')
     current = WorkflowStore(home).get_workflow('flow_1')
@@ -220,6 +233,7 @@ def test_requests_rewrite_agent_text_drop_user_and_missing(tmp_path, monkeypatch
     queue.request_description(home, 'workflow', 'missing_flow')
     _model(monkeypatch)
     submitted, submit = _jobs()
+    _warm(_agent(home), home, submit)
     result = backfill.run_owner_description_backfill(_agent(home), home, now=BASE, submit=submit)
     assert result['selected'] == 1
     submitted[0]()
@@ -239,6 +253,7 @@ def test_per_pass_bound_disabled_switch_and_capacity(tmp_path, monkeypatch):
     settings = SimpleNamespace(asset_description_backfill_enabled=True, asset_description_backfill_max_assets=3)
     monkeypatch.setattr(runtime_config_reload, 'capability_config_for_agent', lambda agent: settings)
     submitted, submit = _jobs()
+    _warm(_agent(home), home, submit)
     assert backfill.run_owner_description_backfill(_agent(home), home, now=BASE, submit=submit)['selected'] == 3
     backfill._INFLIGHT.clear()
     settings.asset_description_backfill_enabled = False

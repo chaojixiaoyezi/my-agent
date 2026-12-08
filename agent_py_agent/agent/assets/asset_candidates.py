@@ -1403,6 +1403,8 @@ def _repair_thread(owner_home, task) -> str:
 
 
 # LLM: 复用调度/后台同一唤醒机制：在本 owner 会话库里对来源监控的会话发一条去重唤醒（dedupe_key=asset-repair:<编号>），
+#   与治理复核等系统通知同形：不带 root_task_id（修复编号不是会话任务，带上会让后台按任务恢复发起人身份而拒绝运行），
+#   修复编号只在 metadata.asset_repair 里；
 #   未知原因由后台主代理按结构化事件恢复。没有来源会话时不唤醒（任务保持 open，可从列表看到）；失败只记原因，
 #   维护拍最多再试 3 次。只写唤醒账，不运行模型。
 # 函数用途: 唤醒 owner 的 agent 处理一个修复任务，返回是否已发出唤醒。
@@ -1419,7 +1421,7 @@ def _wake_repair(paths, task, *, agent, now) -> bool:
         store = _owner_conversation_store(paths, agent)
         failure = task.get('failure') or {}
         signal = store.wakes.raise_signal({
-            'thread_id': thread_id, 'root_task_id': task['repair_id'], 'urgency': 'normal',
+            'thread_id': thread_id, 'urgency': 'normal',
             'reason': _REPAIR_WAKE_REASON, 'dedupe_key': f"asset-repair:{task['repair_id']}", 'now': now,
             'summary': f"{_KIND_LABELS.get(task['kind'], task['kind'])} {task['asset_id']} v{task['version']} 运行需要修复："
                        f"{failure.get('error_code') or '步骤失败'}",

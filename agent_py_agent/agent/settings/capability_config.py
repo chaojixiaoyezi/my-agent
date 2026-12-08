@@ -357,7 +357,8 @@ class CapabilityConfig:
         default=3, metadata={"capability_write_reason": '自动固化所需的最少不同轮次数（至少 2），纯次数'})
     # 存量资产描述回填（R3）：维护拍里给没有描述的监控、工作流、固定脚本、自建/学习来的 skill 补写 agent 描述。
     asset_description_backfill_enabled: bool = field(
-        default=True, metadata={"capability_write_reason": '存量资产描述回填开关，只补没有描述的资产且不覆盖用户写的描述'})
+        default=True, metadata={"live": True,
+                                "capability_write_reason": '存量资产描述回填开关，只补没有描述的资产且不覆盖用户写的描述'})
     # 每个 owner 每遍最多补写几个资产的描述；模型在后台生成，不占维护拍。
     asset_description_backfill_max_assets: int = field(
         default=5, metadata={"capability_write_reason": '每遍最多补写描述的资产数，纯数量上限'})

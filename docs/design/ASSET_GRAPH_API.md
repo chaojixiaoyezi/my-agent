@@ -552,7 +552,7 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
 ### 6.1 回填怎么跑
 
 - **范围：** 每个 owner（本机 main 和每个飞书 owner）里 `description_source` 为 `none` 的调度监控、owner 层工作流（不含隐藏的组合工作流）、owner 层固定脚本、owner 自建或学习来的 skill。内置、共享 skill 用 SKILL.md 自带描述，不补；有 SKILL.md 描述的 skill 也不补。
-- **时机：** Gateway 的 owner 维护拍（本机 main 每拍，飞书 owner 轮到时）和独立 CLI 维护入口，紧跟使用统计刷新之后、同一启动保护期规则。每个 owner 至多每 15 分钟检查一次；上次检查已经没有待补资产时，下一次全量检查在 6 小时后（重写请求仍每 15 分钟检查）。
+- **时机：** Gateway 的 owner 维护拍（本机 main 每拍，飞书 owner 轮到时）和独立 CLI 维护入口，紧跟使用统计刷新之后、同一启动保护期规则。进程启动后第一次见到某个 owner 只记下时间，15 分钟后才第一次检查（预热：每轮对话后都会走维护入口的短命 CLI 进程和启动高峰不会发起后台模型调用）；之后每个 owner 至多每 15 分钟检查一次；上次检查已经没有待补资产时，下一次全量检查在 6 小时后（重写请求仍每 15 分钟检查）。
 - **每遍：** 最多补 `asset_description_backfill_max_assets` 个（默认 5），先处理重写请求（按登记先后），再按种类（监控、工作流、脚本、skill）和 ID 顺序补 `none` 资产。维护拍上只做选择；生成和写入在进程级模型调用池的后台线程里进行，全进程同时最多 2 个 owner 在回填，每个 owner 最多 1 个。
 - **生成：** 本机 main（以及独立 CLI 自己的 owner）用 owner 自己的辅助模型写；飞书 owner 在 Gateway 里没有自己的 agent 可用，用按定义生成的模板写，不借用 main 的模型和用量账。模型失败或回复不合格时也用模板。改动摘要写明来源，例如"R3 回填：agent 按定义生成描述"或"R3 回填：模型不可用，按定义自动生成（模板）"。
 - **安全：** 写入前重读资产，定义版本（监控为逻辑版本）或描述版本变了就跳过；写入在原存储锁内再核一次描述版本，所以用户写的描述（`source = user`）绝不会被覆盖。重复执行幂等：已有描述的资产不再选中。
@@ -607,16 +607,17 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
 
 ### 8.2 怎么用（对话）
 
-在 TUI 或飞书里直接对 agent 说，例如"把 job50 改成工作流，先影子运行"。agent 会先把逻辑做成工作流并发布，再调用监控工具的影子动作：
+在 TUI 或飞书里直接对 agent 说，例如"把 job50 改成工作流，先影子运行"。agent 会先把逻辑做成工作流并发布（该监控已有自动固化的工作流草稿时，补全草稿再发布），再调用监控工具的影子动作：
 
 | 动作 | 参数 | 作用 |
 |---|---|---|
-| `shadow_start` | `job_id`、`candidate{kind: "workflow", id, version, inputs?}`、`description_after_switch`、`parity`、`step_policies`、`switch_policy?` | 开始影子运行；候选必须是已发布的工作流版本，只登记、不改监控本身 |
+| `shadow_start` | `job_id`、`candidate{kind: "workflow", id, version, inputs?}`、`description_after_switch?`、`parity?`、`step_policies?`、`switch_policy?` | 开始影子运行；候选必须是已发布的工作流版本，只登记、不改监控本身 |
 | `shadow_status` | `job_id` | 只读，返回状态、进度、最近几轮和下一步 |
 | `shadow_stop` | `job_id` | 停止进行中的影子运行，不改监控 |
 | `shadow_rollback` | `job_id` | 把自动切换一步回退到切换前的执行目标和描述 |
 
 - `parity` 声明怎么算"一致"：`effect_scripts[{label, script_id, production_paths, compare_args}]` 比较有副作用的脚本调用（生产里同样的调用、同样的参数），`facts[{name, production{script, field, regex, group, occurrence}, shadow{step_id, path}}]` 比较从生产输出和影子步骤里各取出的一个值。脚本按结构化资产 ID 对应，生产调用没有资产 ID 时按路径对应。
+- **最小调用：** 只给 `job_id` 和 `candidate` 就能开始，其余参数有缺省：`parity` 缺省把候选工作流里每个带 `script_id` 的脚本步骤都当效果脚本（同一脚本只列一次，`label` 用步骤 ID，比较调用次数和参数）；`step_policies` 缺省让所有脚本步骤 `replay`（找不到生产这一轮同一调用就 `block`，退出码只认 0）；`description_after_switch` 缺省按切换后的执行目标自动生成（`【执行】执行工作流 <id> v<版本>`）。生产脚本是包装过的、退出码另有含义或需要取事实时，再显式给出 `parity` 和 `step_policies`。
 - `step_policies` 按 `step_id` 规定影子里每个脚本步骤怎么跑：`replay` 复用生产这一轮同一脚本的真实输出（不重复产生副作用；生产里找不到对应调用时按 `fallback` 处理，`block` 或 `run`）、`run` 在严格沙箱里真的执行（必须声明 `read_only: true`，写到沙箱外会被拒绝；Linux 需要 bubblewrap，macOS 用 sandbox-exec）、`block` 不执行。没写策略的脚本步骤按 `block` 处理；其它有副作用的节点（agent 任务、通知、审批、工具、HTTP、子工作流）只能 `block`。纯条件节点照常算，模型分析节点真实调用模型（不能调用工具）。
 - 返回结果都带 `status`、`progress`、`rounds`、`next_action`；错误码见 §5。
 - 只支持单任务监控；多规则监控返回 `SCHEDULER_SHADOW_UNSUPPORTED`。
@@ -625,6 +626,7 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
 
 - **门槛：** 连续一致至少 `scheduler_shadow_min_rounds` 轮（默认 72，范围 1–10000）**并且**连续一致至少 `scheduler_shadow_min_hours` 小时（默认 24，范围 0–720）。两个设置项在 `agent_config.yaml`，`shadow_start` 的 `switch_policy` 可以对单个监控覆盖。
 - **不一致：** 任何一轮不一致，连续计数清零，状态变成 `diverged`，继续比对；之后再一致会回到 `shadowing`。不一致的通知（`monitor_shadow_diverged`）同一监控 24 小时内最多一次。
+- **回放输出不合合同也算不一致：** `replay` 复用的生产输出过不了该脚本的输出合同（例如固定脚本要求单行 JSON，而生产里的原脚本打印的是普通文本）时，这一步按退路 `block` 给中性输出，但这一轮记为不一致，差异写明"回放的生产输出不符合脚本输出合同（例如不是 JSON），切换后这一步会失败"。这样直接拿工作区原脚本自动固化成的工作流不会因为中性输出碰巧一致而被切换。
 - **跳过：** 生产这一轮没成功、使用统计还没覆盖到这一轮（最多等 2 小时）、影子执行忙或丢失、读不到生产输出时，这一轮记为跳过，不算一致也不算不一致。
 - **影子期间监控被改：** 不切换，状态变成 `diverged`，按新逻辑从零重新计数。
 - **切换：** 达标后把监控的执行目标改成固定版本的工作流（`execution_target: {kind: workflow, asset_id, pinned_version}`），描述换成 `description_after_switch`（进描述历史，R2），并在监控所在会话发通知（`monitor_shadow_switched`）。
