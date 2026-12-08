@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from ..assets.asset_description import DESCRIPTION_KEY
 from ..conversation.control_commands import ConversationControlResult
 
 # 三类只读查看命令的中文名。
@@ -56,7 +57,7 @@ def _execute(owner_agent, command, *, surface, label, usage_provider):
         return ConversationControlResult(kind, False, f'用法：/{kind} 或 /{kind} <ID>', error_code='ASSET_VIEW_USAGE')
     wanted = parts[0].removeprefix(f'{kind}:') if parts else ''
     try:
-        view = collect_asset_view(owner_agent)
+        view = collect_asset_view(owner_agent, kind, used_by=bool(wanted) or kind == 'script')
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return ConversationControlResult(
             kind, False, f'{label}\n{_LABELS[kind]}清单读取失败（{type(exc).__name__}），未做任何修改。',
@@ -109,10 +110,11 @@ def _notice(view):
     return f"\n（部分清单读取失败：{'、'.join(view['errors'])}）" if view['errors'] else ''
 
 
-# LLM: 每类清单各读一次；监控描述符与拓扑各建一次；运行摘要一条短连接批量读；版本号无锁读索引。
+# LLM: 只读本命令需要的清单：工作流列表加监控，skill 列表只读 skill，要"被谁使用"时才读全部四类并建一次拓扑
+#   （拓扑输入去掉描述块，免得反复净化长文本）；运行摘要一条短连接批量读；版本号无锁读索引。
 #   skill 取 owner agent 的授权快照（尊重来源开关与停用），没有快照服务时按 owners 布局补共享/内置根。
-# 函数用途: 收集三类资产的展示行，供列表与详情共用。
-def collect_asset_view(owner_agent):
+# 函数用途: 收集指定类资产的展示行，供列表与详情共用。
+def collect_asset_view(owner_agent, kind, *, used_by=True):
     from dataclasses import fields
 
     from ..assets.descriptor import AssetDescriptor
@@ -124,7 +126,9 @@ def collect_asset_view(owner_agent):
 
     home = Path(owner_agent.home_paths.owner_home_dir).absolute()
     workspace = getattr(owner_agent, 'effective_workspace_root', None)
-    errors, loaded = [], {}
+    needed = {'script', 'workflow', 'skill', 'monitor'} if used_by else {kind} | (
+        {'monitor'} if kind == 'workflow' else set())
+    errors, loaded = [], {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     loaders = {
         'script': lambda: ScriptStore(home, workspace_root=workspace).list_scripts(),
         'workflow': lambda: [item.descriptor.to_dict() | {'steps': [step.to_dict() for step in item.steps]}
@@ -132,35 +136,36 @@ def collect_asset_view(owner_agent):
         'skill': lambda: _skills(owner_agent, home, workspace, list_owner_skill_descriptors),
         'monitor': lambda: list_monitor_descriptors(home),
     }
-    for kind, load in loaders.items():
+    for name in sorted(needed):
         try:
-            loaded[kind] = load()
+            loaded[name] = loaders[name]()
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            loaded[kind] = []
-            errors.append(f'{kind}:{type(exc).__name__}')
-    _project_summaries(home, [*loaded['script'], *loaded['workflow']], errors)
-    known = {field.name for field in fields(AssetDescriptor)} | {'schema_version'}
-    graph = build_asset_topology([{key: value for key, value in row.items() if key in known}
-                                  for kind in ('script', 'workflow', 'skill', 'monitor') for row in loaded[kind]])
-    names = {node['key']: node for node in graph['nodes']}
-    incoming = {}
-    for edge in graph['edges']:
-        if edge['from'] != edge['to'] and edge['from'] in names and not names[edge['from']].get('missing'):
-            incoming.setdefault(edge['to'], set()).add(edge['from'])
+            errors.append(f'{name}:{type(exc).__name__}')
+    if kind in ('script', 'workflow'):
+        _project_summaries(home, loaded[kind], errors)
+    names, incoming = {}, {}
+    if used_by:
+        known = {field.name for field in fields(AssetDescriptor)} | {'schema_version'}
+        graph = build_asset_topology([
+            {key: value for key, value in row.items() if key in known and key != 'metadata'}
+            | {'metadata': {key: value for key, value in (row.get('metadata') or {}).items() if key != DESCRIPTION_KEY}}
+            for name in ('script', 'workflow', 'skill', 'monitor') for row in loaded[name]])
+        names = {node['key']: node for node in graph['nodes']}
+        for edge in graph['edges']:
+            if edge['from'] != edge['to'] and edge['from'] in names and not names[edge['from']].get('missing'):
+                incoming.setdefault(edge['to'], set()).add(edge['from'])
     monitors = _monitors_by_workflow(loaded['monitor'])
-    view = {'owner_home': home, 'errors': errors}
-    for kind in ('workflow', 'script', 'skill'):
-        rows = []
-        for raw in loaded[kind]:
-            metadata = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
-            if kind == 'workflow' and metadata.get('hidden') is True:
-                continue
-            key = f"{kind}:{raw['id']}"
-            used_by = [{'kind': names[source]['kind'], 'id': names[source]['id'], 'name': names[source]['name']}
-                       for source in sorted(incoming.get(key, ()))]
-            rows.append(_row(home, kind, raw, metadata, used_by, monitors.get(raw['id'], {})))
-        view[kind] = sorted(rows, key=lambda row: (row['name'].casefold(), row['id']))
-    return view
+    rows = []
+    for raw in loaded[kind]:
+        metadata = raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}
+        if kind == 'workflow' and metadata.get('hidden') is True:
+            continue
+        sources = sorted(incoming.get(f"{kind}:{raw['id']}", ()))
+        users = [{'kind': names[source]['kind'], 'id': names[source]['id'], 'name': names[source]['name']}
+                 for source in sources]
+        rows.append(_row(home, kind, raw, metadata, users, monitors.get(raw['id'], {})))
+    return {'owner_home': home, 'errors': errors,
+            kind: sorted(rows, key=lambda row: (row['name'].casefold(), row['id']))}
 
 
 # LLM: 授权快照为准；快照服务缺失时按 owners 布局补共享/内置根，结果仍只读。

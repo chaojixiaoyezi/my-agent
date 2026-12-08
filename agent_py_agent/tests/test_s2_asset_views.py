@@ -159,3 +159,19 @@ def test_render_im_limits_and_usage_hook():
     assert '共 4000 字' in detail and '作者 小叶' in detail and '生命周期：已固定' in detail
     assert '近 30 天：主动使用 7 次 · 涉及任务 3 个' in detail and '质量：好评 3' in detail
     assert '长' * 4000 in render_asset_detail('skill', item, surface='local')
+
+
+# LLM: 运行摘要来自 SQLite 聚合（含非阻塞记录），列表与详情都显示；两个通道一致。
+# 函数用途: 验证运行次数与最近状态。
+@pytest.mark.parametrize('surface', ['tui', 'feishu'])
+def test_views_show_run_summaries(owners, surface):
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    agent, scope, p, _ = owners[surface]
+    home = agent.home_paths.owner_home_dir
+    ScriptStore(home).record_run_summary(f'{p}sum', 'failed', 5, blocking=True, last_error='boom')
+    ScriptStore(home).record_run_summary(f'{p}sum', 'success', 5, blocking=False, run_id='second')
+    WorkflowStore(home).record_run_summary(f'{p}wf', 'success', 7, blocking=True)
+    assert f'汇总（{p}sum） v1 运行2次 最近状态 成功 被2处引用' in _run(agent, scope, '/script').message
+    assert '运行摘要：共 1 次 · 最近' in _run(agent, scope, f'/workflow {p}wf').message
+    assert '成功 · 连续失败 0 次' in _run(agent, scope, f'/workflow {p}wf').message
