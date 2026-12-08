@@ -42,6 +42,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
+    check_io_deadline,
     locked_json_path,
     write_json_file_atomic_unlocked,
     write_text_file_atomic_unlocked,
@@ -86,6 +87,8 @@ from .history_index import (
     SchedulerHistoryIndex,
     SchedulerHistorySourceChanged,
     deferred_history_projections,
+    history_source_anchor,
+    history_source_extends,
 )
 from .monitor_state import (
     adapt_definition_generations,
@@ -137,6 +140,8 @@ _LOGGER = logging.getLogger(__name__)
 _ASSET_LOCK_WAIT_SECONDS = 2.0
 # owner agent 构造时迁移旧监控别名取调度写锁（quota/资产根/账本）的总等待上限；超时延后交调度拍收敛，不拖住用户请求准入。
 _ALIAS_MIGRATION_LOCK_WAIT_SECONDS = 0.5
+# 调度拍内历史索引滞后时，在已证明前缀之后最多顺扫 1 MiB 未覆盖尾段（或证明后的纯追加增量）；超过仍报 PENDING。
+_TICK_HISTORY_TAIL_MAX_BYTES = 1024 * 1024
 
 
 # LLM: 60-TUI 实测预约在资产根 LOCK_EX 上排了 41 分钟，后台主循环整段冻结；整拍共用一个单调钟截止点，
@@ -178,11 +183,18 @@ def _history_read_error(exc):
 
 # LLM: 完整扫描后才能给负结果；可选谓词仅收紧本批匹配，不保存lifetime行或ID。
 #      start只由派生索引证明[0,start)已覆盖时传入，且必须是行首；负结果仍只对扫描区间成立。
+#      max_bytes/deadline 只由调度拍传入：[start,EOF)超上限、到期、读取中来源变化或读取失败一律报 PENDING，
+#      且只对含本批 run_id 原文的行做 JSON 解析；两者缺省时与原整段扫描逐字节同一行为。
 # 函数用途: 流式查询历史身份或合法终态，保留坏行诊断与读取失败关闭。
 def _history_membership_fallback(
     path: Path, requested: frozenset[str], *, allow_missing: bool,
     accept: Callable[[dict[str, Any]], bool] | None = None, start: int = 0,
+    max_bytes: int | None = None, deadline: float | None = None,
 ) -> frozenset[str]:
+    bounded = max_bytes is not None or deadline is not None
+    # 规范写者按 JSON 字符串原样写 run_id；两种 ensure_ascii 写法都作为预筛词，预筛只省解析不改变命中。
+    tokens = ({json.dumps(rid, ensure_ascii=ascii_only)[1:-1] for rid in requested for ascii_only in (False, True)}
+              if bounded else set())
     try:
         try:
             descriptor = open_readonly_file_beneath(path.parent, (path.name,))
@@ -195,8 +207,15 @@ def _history_membership_fallback(
         found: set[str] = set()
         with os.fdopen(descriptor, "r", encoding="utf-8", newline=None) as handle:
             before = _history_fd_stamp(os.fstat(handle.fileno()))
+            if max_bytes is not None and before[1] - start > max_bytes:
+                raise SchedulerHistoryIndexPending()
+            check_io_deadline(deadline)
             for line_no, line in enumerate(handle, start=1):
+                if bounded and not line_no % 64:
+                    check_io_deadline(deadline)
                 if not line.strip():
+                    continue
+                if bounded and not any(token in line for token in tokens):
                     continue
                 try:
                     row = json.loads(line)
@@ -227,6 +246,8 @@ def _history_membership_fallback(
             os.close(check)
         return frozenset(found)
     except (OSError, UnicodeError) as exc:
+        if bounded:
+            raise SchedulerHistoryIndexPending() from exc
         raise _history_read_error(exc) from exc
 
 # LLM: ``waiting_runs`` is called once per conversation tick (runtime.prepare_tick ->
@@ -2791,6 +2812,17 @@ class _SchedulerStoreSupport:
         if deadline is not None:
             if self._tick_history_is_new():
                 return frozenset()
+            if before is not None and not source_missing:
+                # 拍内索引滞后：已覆盖前缀走索引点查，只有界顺扫未覆盖尾段；尾段超上限、到期或来源变化仍报 PENDING。
+                covered = self._history_index.prefix_membership(requested, deadline=deadline)
+                if covered is not None and before[1] - covered[1] <= _TICK_HISTORY_TAIL_MAX_BYTES:
+                    found, start = covered
+                    if requested - found:
+                        found = found | _history_membership_fallback(
+                            self.history_path, requested - found, allow_missing=False, start=start,
+                            max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline)
+                    if found <= requested and _history_file_stamp(self.history_path) == before:
+                        return found
             raise SchedulerHistoryIndexPending()
         index = self._history_read_index
         if index is not None and len(requested) <= 4096:
@@ -2842,21 +2874,23 @@ class _SchedulerStoreSupport:
             self._history_source_seen = True
         return found
 
-    def _locate_history_terminals_unlocked(self, run_ids, matches, *, allow_missing, check_membership=False):
+    def _locate_history_terminals_unlocked(self, run_ids, matches, *, allow_missing, check_membership=False, since=None):
         deadline = _SCHEDULER_TICK_DEADLINE.get()
         if deadline is not None and self._tick_history_is_new():
             return {}
-        options = {} if deadline is None else {"deadline": deadline}
-        try:
-            terminals = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run, **options)
-        except BlockingIOError as exc:
-            raise _history_read_error(exc) from exc
-        if terminals is not None:
-            return terminals
-        if deadline is not None:
+        # since=(证明时来源代次, 来源锚点) 只由拍内派发复核传入：跳过索引，证明其后纯追加并只顺扫增量区间。
+        if since is None:
+            options = {} if deadline is None else {"deadline": deadline}
+            try:
+                terminals = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run, **options)
+            except BlockingIOError as exc:
+                raise _history_read_error(exc) from exc
+            if terminals is not None:
+                return terminals
+        elif deadline is None:
             raise SchedulerHistoryIndexPending()
         requested = frozenset(run_ids)
-        if check_membership:
+        if check_membership and since is None:
             requested = self._history_membership_unlocked(requested)
         if not requested:
             return {}
@@ -2869,11 +2903,35 @@ class _SchedulerStoreSupport:
             terminals[str(terminal["run_id"])] = terminal
             return True
 
-        _history_membership_fallback(self.history_path, requested, allow_missing=allow_missing, accept=accept)
+        if deadline is None:
+            _history_membership_fallback(self.history_path, requested, allow_missing=allow_missing, accept=accept)
+            return terminals
+        # 拍内：起点之前由已覆盖前缀(或原证明)负责，只有界顺扫[起点,EOF)；按文件顺序后到的尾段终态覆盖前缀终态。
+        before = _history_file_stamp(self.history_path)
+        if since is not None:
+            source, anchor = since
+            if (before is None or source is None or anchor is None or before[2:4] != source[2:4]
+                    or before[1] < source[1]
+                    or not history_source_extends(self.history_path, anchor, deadline=deadline)):
+                raise SchedulerHistoryIndexPending()
+            start = source[1]
+        else:
+            located = self._history_index.prefix_terminals(requested, matches, parser=self._parse_run, deadline=deadline)
+            if located is None:
+                raise SchedulerHistoryIndexPending()
+            terminals.update(located[0])
+            start = located[1]
+        if before is None or before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
+            raise SchedulerHistoryIndexPending()
+        _history_membership_fallback(self.history_path, requested, allow_missing=False, accept=accept, start=start,
+                                     max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline)
+        if _history_file_stamp(self.history_path) != before:
+            raise SchedulerHistoryIndexPending()
         return terminals
 
     # 只采纳同一运行、任务及已验证来源线程的终态回执。
-    def _history_terminal_runs(self, store, *, job_id: str = '', run_id: str = '', run_ids=None) -> dict[str, dict]:
+    def _history_terminal_runs(self, store, *, job_id: str = '', run_id: str = '', run_ids=None,
+                               since=None) -> dict[str, dict]:
         if run_id or run_ids is not None:
             candidates = (run_id,) if run_id else run_ids
             runs = {}
@@ -2898,7 +2956,8 @@ class _SchedulerStoreSupport:
                 'fallback_thread_id': terminal.get('thread_id'),
             }
 
-        return self._locate_history_terminals_unlocked(runs, matches, allow_missing=False, check_membership=True)
+        return self._locate_history_terminals_unlocked(runs, matches, allow_missing=False, check_membership=True,
+                                                       since=since)
 
     # LLM: 调用方持原写锁且已验证控制前提；不追加历史，复用原终态策略但不覆盖更晚的job结果。
     # 函数用途: 结算旧活动副本并返回准确运行编号，落盘仍由调用方原事务负责。
@@ -2922,15 +2981,25 @@ class _SchedulerStoreSupport:
         if expected_queued is None or _SCHEDULER_TICK_DEADLINE.get() is None:
             return None
         source = _history_file_stamp(self.history_path)
+        # 同一来源代次的首尾锚点：事务内来源若只是纯追加，据此只复核增量；绑定不上则沿原规则报 PENDING。
+        anchor = history_source_anchor(self.history_path) if source is not None else None
+        if anchor is not None and anchor["stamp"] != [source[3], source[2], source[1], source[0], source[4]]:
+            anchor = None
         terminals = self._history_terminal_runs({"runs": {run_id: expected_queued}}, run_id=run_id)
-        return source, terminals.get(run_id)
+        return source, terminals.get(run_id), anchor
 
     def _reconcile_dispatch_history_unlocked(self, store, run_id, proof):
         if proof is None:
             return bool(self._reconcile_history_runs_unlocked(store, run_id=run_id))
-        source, terminal = proof
+        source, terminal, anchor = proof
         if _history_file_stamp(self.history_path) != source:
-            raise SchedulerHistoryIndexPending()
+            # 证明后来源只是纯追加：只复核增量[原长度,新长度)内本运行的终态；改写/替换/截断/超上限仍报 PENDING。
+            appended = self._history_terminal_runs(store, run_id=run_id, since=(source, anchor)).get(run_id)
+            if appended is not None:
+                if terminal is None:
+                    # 本事务按"无终态"证明打开(准入未载续租时钟)：交下一拍按含该终态的新证明结算。
+                    raise SchedulerHistoryIndexPending()
+                terminal = appended
         if terminal is None:
             return False
         self._apply_history_terminal_unlocked(store, run_id, terminal)

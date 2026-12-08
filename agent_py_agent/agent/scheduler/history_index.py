@@ -171,6 +171,37 @@ def history_source_watermark(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+# LLM: 与索引进度同一快照格式(设备/inode/长度/时间戳 + 开头与末尾4KiB摘要)，只读、不取源锁、不写索引；
+#      只给调度拍准入证明记录证明时刻的来源，事务内据此复核"其后只是纯追加"。
+# 函数用途: 取得历史来源锚点；来源缺失、读取中变化或不可读时返回None。
+def history_source_anchor(path: Path) -> dict | None:
+    try:
+        snapshot = _snapshot(Path(path))
+    except OSError:
+        return None
+    return snapshot if snapshot["stamp"] else None
+
+
+# LLM: 与 _extends 同一证明：同设备同inode、只增不减、锚点长度处开头与末尾4KiB摘要逐字节一致；另要求锚点长度处
+#      恰为行尾，增量区间[锚点长度,EOF)才能按整行顺扫。只读、不取源锁；读取失败或到期一律视为不可证明。
+# 函数用途: 证明当前历史只是在锚点快照之后纯追加。
+def history_source_extends(path: Path, anchor, *, deadline=None) -> bool:
+    try:
+        check_io_deadline(deadline)
+        old = anchor["stamp"]
+        prefix = _snapshot(Path(path), prefix=old[2])
+        if not (len(old) == 5 and prefix["stamp"][:2] == old[:2] and prefix["stamp"][2] >= old[2]
+                and prefix["head"] == anchor["head"] and prefix["tail"] == anchor["tail"]):
+            return False
+        if not old[2]:
+            return True
+        with os.fdopen(_open_history_source(Path(path)), "rb") as handle:
+            handle.seek(old[2] - 1)
+            return handle.read(1) == b"\n"
+    except (OSError, KeyError, TypeError, IndexError):
+        return False
+
+
 # LLM: 索引只有查询和重放进度；原owner/schema解析器仍是行可信度裁决，所有连接均短借用并关闭。
 # 类用途: 按run_id点查及job/时间顺序分页，按有界批次重建旧JSONL。
 @dataclass(frozen=True)
@@ -740,11 +771,14 @@ class SchedulerHistoryIndex:
 
     # LLM: 索引未完成时只在本代投影等于或可证明为当前来源前缀时使用；命中逐行回读原文核验，
     #      未覆盖区[起点,EOF)由调用方顺扫补齐，结果与整文件扫描一致而读量随剩余回填量收敛。
+    #      deadline 只给调度拍：取源锁/SQLite 与逐行核验沿拍截止，到期返回None，与 membership() 同一取锁方式。
     # 函数用途: 返回已覆盖前缀内的已验证命中集合与未覆盖区起点；不可用时返回None。
-    def prefix_membership(self, run_ids: Iterable[str]) -> tuple[frozenset[str], int] | None:
+    def prefix_membership(self, run_ids: Iterable[str], *, deadline=None) -> tuple[frozenset[str], int] | None:
         try:
+            check_io_deadline(deadline)
             targets = tuple(rid for rid in dict.fromkeys(str(item or "") for item in run_ids) if rid)
-            with locked_json_path(self.source), closing(self._connect(read_only=True)) as conn:
+            options = _deadline_options(deadline)
+            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
@@ -753,8 +787,31 @@ class SchedulerHistoryIndex:
                         or not (self._matches(state, snapshot) or self._extends(state, snapshot))):
                     return None
                 start = state["cursor"] - len(bytes.fromhex(state.get("pending") or ""))
-                found = self._verified_members(conn, state, snapshot, targets) if targets else frozenset()
+                found = (self._verified_members(conn, state, snapshot, targets, deadline=deadline)
+                         if targets else frozenset())
                 return None if found is None or start < 0 else (found, start)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            return None
+
+    # LLM: 与 prefix_membership 同一前缀证明和排除条件(skipping/ROW_TOO_LARGE/UnicodeDecodeError)；已覆盖前缀内
+    #      按与 locate_terminals 相同的倒序逐行回读核验取每个运行最新的匹配终态。未覆盖区[起点,EOF)由调用方有界顺扫，
+    #      尾段终态比前缀更晚、覆盖前缀结果。只读，不建索引、不回填；任何读取失败或到期都返回None。
+    # 函数用途: 索引滞后时返回已覆盖前缀内已证明的终态与未覆盖区起点；前缀不可证明时返回None。
+    def prefix_terminals(self, run_ids, matches, *, parser, deadline=None):
+        try:
+            check_io_deadline(deadline)
+            options = _deadline_options(deadline)
+            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+                conn.execute("BEGIN")
+                snapshot = _snapshot(self.source)
+                state = self._state(conn)
+                if (not snapshot["stamp"] or not state.get("line_index") or state.get("skipping")
+                        or {"SCHEDULER_HISTORY_ROW_TOO_LARGE", "UnicodeDecodeError"}.intersection(state["errors"])
+                        or not (self._matches(state, snapshot) or self._extends(state, snapshot))):
+                    return None
+                start = state["cursor"] - len(bytes.fromhex(state.get("pending") or ""))
+                terminals = self._verified_terminals(conn, state, snapshot, run_ids, matches, parser, deadline)
+                return None if terminals is None or start < 0 else (terminals, start)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return None
 
@@ -798,34 +855,40 @@ class SchedulerHistoryIndex:
                     return None
                 if not snapshot["stamp"]:
                     return {}
-                size = snapshot["stamp"][2]
-                terminals = {}
-                descriptor = _open_history_source(self.source)
-                with os.fdopen(descriptor, "rb") as handle:
-                    for run_id in run_ids:
-                        check_io_deadline(deadline)
-                        rows = conn.execute(
-                            "SELECT position,line_length FROM history_line_versions "
-                            "WHERE generation=? AND run_id=? ORDER BY position DESC",
-                            (state["generation"], run_id),
-                        )
-                        for row in rows:
-                            check_io_deadline(deadline)
-                            raw = self._read_line(handle, row["position"], row["line_length"], size)
-                            if not isinstance(raw, dict) or str(raw.get("run_id") or "") != run_id:
-                                return None
-                            terminal, _error = parser(raw, terminal=True)
-                            if terminal is not None and matches(terminal):
-                                terminals[run_id] = terminal
-                                break
-                    _verify_exact_source(self.source, handle, snapshot)
-                return terminals
+                return self._verified_terminals(conn, state, snapshot, run_ids, matches, parser, deadline)
         except BlockingIOError:
             if deadline is not None and time.monotonic() >= deadline:
                 return None
             raise
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return None
+
+    # LLM: 每个运行按 position 倒序回读本代全部行版本，取第一条可解析且匹配的终态即最新匹配终态；任一行身份不一致
+    #      返回None，最后复核来源身份未变。供完整索引的 locate_terminals 与前缀证明的 prefix_terminals 共用。
+    # 函数用途: 在同一只读快照内定位每个运行最新的匹配终态。
+    def _verified_terminals(self, conn, state, snapshot, run_ids, matches, parser, deadline):
+        size = snapshot["stamp"][2]
+        terminals = {}
+        descriptor = _open_history_source(self.source)
+        with os.fdopen(descriptor, "rb") as handle:
+            for run_id in run_ids:
+                check_io_deadline(deadline)
+                rows = conn.execute(
+                    "SELECT position,line_length FROM history_line_versions "
+                    "WHERE generation=? AND run_id=? ORDER BY position DESC",
+                    (state["generation"], run_id),
+                )
+                for row in rows:
+                    check_io_deadline(deadline)
+                    raw = self._read_line(handle, row["position"], row["line_length"], size)
+                    if not isinstance(raw, dict) or str(raw.get("run_id") or "") != run_id:
+                        return None
+                    terminal, _error = parser(raw, terminal=True)
+                    if terminal is not None and matches(terminal):
+                        terminals[run_id] = terminal
+                        break
+            _verify_exact_source(self.source, handle, snapshot)
+        return terminals
 
     def terminal_run_proof(self, run_id, *, thread_id, cutoff, max_bytes=1048576, deadline=None, scan_budget=None):
         """点查仅作定位，按末字节位置重读原行；不创建索引、不回填、不用投影签发删除权。"""
