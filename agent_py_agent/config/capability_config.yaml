@@ -113,6 +113,9 @@ enable_capability_package_selection: false
 conversation_method_carry_enabled: true
 # 一个方法连续被带回这么多轮（每次压缩后带回算一轮）都没有被模型主动读取，就停止带回；主动读取后清零并恢复带回。0 表示从不停止。
 conversation_method_carry_stop_rounds: 20
+# 定时轮次的使用统计（工具调用、脚本/工作流/skill 使用）按 owner 多久刷新一次，单位秒；0 表示只随每日留存维护刷新。
+# - 由 Gateway 的 owner 维护拍（local/main 与飞书 owner 同一路径）和独立 CLI 维护入口触发，单次刷新最多 5 秒。
+asset_usage_refresh_seconds: 900
 # 选择请求的输入预算，包含用户需求、完整候选摘要和响应 schema；0 不设独立配额，仍受模型窗口限制。
 # 候选只受输入预算限制，不受推荐候选数上限限制；预算不足按现有推荐打分稳定排序，同分保留原序，不过滤零分包。
 # 后端原有结构化重试可能带来多次 HTTP；输出沿原模型配置，不保证固定一次 HTTP 或固定总 token。
