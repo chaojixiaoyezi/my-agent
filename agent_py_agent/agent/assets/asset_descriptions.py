@@ -168,7 +168,13 @@ def _set_skill_description(owner_home, skill_id, text, options, expected_revisio
     from ..common.nofollow_fs import write_text_atomic_beneath
     from . import asset_root_lock, next_asset_revision
     from .descriptor import clean_json
-    from .skill_adapter import _catalog_descriptor, _catalog_paths, _directory, _sidecar, get_owner_skill_descriptor
+    from .skill_adapter import (
+        _catalog_descriptor,
+        _catalog_paths,
+        _directory,
+        _sidecar,
+        get_owner_skill_descriptor,
+    )
 
     home = owner_home.absolute()
     try:

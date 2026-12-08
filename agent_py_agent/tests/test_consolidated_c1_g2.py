@@ -1173,7 +1173,7 @@ def _asset_debt_call(home, **params):
 
 def _save(home, definition, *, expected_revision=None):
     return _asset_debt_call(home, action='save', workflow_id=definition.descriptor.id,
-        definition=definition.to_dict(), expected_revision=expected_revision)
+        definition=definition.to_dict(), expected_revision=expected_revision, description='测试描述')
 
 
 def _script(home, identifier='demo', code='print(1)\n'):

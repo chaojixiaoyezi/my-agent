@@ -138,7 +138,7 @@ def call(tool, action, **params):
 # LLM: 真实脚本只输出对象；helper经register而非测试直接补资产文件。
 # 函数用途: 通过本片工具创建一个能运行的固化脚本。
 def register(tool, asset_id='collect', code='print(\'{"value": 1}\')', **options):
-    return call(tool, 'register', script_id=asset_id, descriptor=descriptor(asset_id), code=code, **options)
+    return call(tool, 'register', script_id=asset_id, descriptor=descriptor(asset_id), code=code, **options, description='测试描述')
 
 
 # LLM: 工作流与c4 WorkflowDefinition同形，所有引用由工具保存时重算。
@@ -162,7 +162,7 @@ def test_script_crud_and_summary(api, tmp_path):
     assert call(tool, 'get', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
     assert not tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass'}).ok
     assert not tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'absent', 'code': 'pass'}).ok
-    call(tool, 'update', script_id='collect', code='print(\'{"value": 2}\')')
+    call(tool, 'update', script_id='collect', code='print(\'{"value": 2}\')', description='测试描述')
     assert call(scripts(tmp_path / 'one'), 'get', script_id='collect')['code'].endswith('2}\')')
     assert call(scripts(tmp_path / 'two'), 'list')['scripts'] == []
     assert not scripts(tmp_path / 'two').execute({'action': 'get', 'script_id': 'collect'}).ok
@@ -225,7 +225,7 @@ def test_script_run_and_override(api, tmp_path):
     assert result['output_data'] == {'value': {'active_appnames': ['Z']}}
     assert result['exit_code'] == 0 and result['duration_ms'] >= 0 and not result['needs_repair']
     assert json.loads(path.read_text())['data_sources'] == before
-    call(tool, 'update', script_id='collect', code='import sys; sys.exit(9)')
+    call(tool, 'update', script_id='collect', code='import sys; sys.exit(9)', description='测试描述')
     failed = tool.execute({'action': 'run', 'script_id': 'collect'})
     data = json.loads(failed.output)
     assert not failed.ok and data['exit_code'] == 9 and data['needs_repair'] is True
@@ -238,7 +238,7 @@ def test_workflow_crud_refs_and_skills(api, tmp_path):
     tool = workflows(tmp_path)
     data = definition()
     data['descriptor']['refs'] = {'scripts': ['stale'], 'skills': ['stale']}
-    saved = call(tool, 'save', workflow_id='daily', definition=data)
+    saved = call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     assert saved['descriptor']['refs']['scripts'] == ['collect']
     assert saved['descriptor']['refs']['skills'] == ['skill-A']
     assert (tmp_path / 'workflows/daily/WORKFLOW.md').read_text() == '# 每日链路\n'
@@ -277,7 +277,7 @@ def test_workflow_run_inspect_and_resume(api, tmp_path, monkeypatch):
     monkeypatch.setattr(module.ScriptRunner, 'run_script', observe)
     register(scripts(tmp_path))
     tool = workflows(tmp_path, engine=module.WorkflowEngine(tmp_path))
-    call(tool, 'save', workflow_id='daily', definition=definition())
+    call(tool, 'save', workflow_id='daily', definition=definition(), description='测试描述')
     outcome = tool.execute({'action': 'run', 'workflow_id': 'daily', 'inputs': {'number': 2}})
     first = json.loads(outcome.output)
     assert not outcome.ok and first['status'] == 'failed'
@@ -403,7 +403,7 @@ def test_workflow_explicit_resume_from_step(api, tmp_path):
     register(api[0](tmp_path))
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'done': True})
     tool = api[1](tmp_path, engine=engine)
-    call(tool, 'save', workflow_id='daily', definition=definition())
+    call(tool, 'save', workflow_id='daily', definition=definition(), description='测试描述')
     first = call(tool, 'run', workflow_id='daily')
     resumed = call(tool, 'resume', workflow_run_id=first['workflow_run_id'], from_step_id='judge')
     assert resumed['resumed_from_step_id'] == 'judge' and resumed['steps'][0] == first['steps'][0]
@@ -536,7 +536,7 @@ def test_default_workflow_skill_analysis(api, tmp_path, mode, match):
     # 本例验证Skill解析与上下文，最终分析产物是decision；采集脚本自己的value合同保持不变。
     data['descriptor']['io_contract']['outputs'] = ['decision']
     tool = api[1](tmp_path)
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     refused = tool.execute({'action': 'run', 'workflow_id': 'daily', 'inputs': {'task': 'review'}})
     failed = json.loads(refused.output)
     assert not refused.ok and failed['status'] == 'failed'
@@ -603,7 +603,7 @@ def test_default_resolver_does_not_match_reference_keys(api, tmp_path):
     data['steps'] = [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_tags': ['scripts']}]
     data['descriptor']['io_contract']['outputs'] = ['done']
     tool = api[1](tmp_path, analysis_handler=lambda *args: {'done': True})
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     run = call(tool, 'run', workflow_id='daily')
     assert run['steps'][0]['resolved_skill_ids'] == []
     assert call(tool, 'preview', workflow_id='daily')['skill_summaries'] == []
@@ -617,12 +617,12 @@ def test_tool_patched_resume_and_workflow_summary(api, tmp_path):
     script = descriptor()
     script['data_sources'] = missing
     call(scripts(tmp_path), 'register', script_id='collect', descriptor=script,
-         code='raise AssertionError("preflight must prevent execution")')
+         code='raise AssertionError("preflight must prevent execution")', description='测试描述')
     tool = workflows(tmp_path)
     data = definition()
     data['descriptor']['data_sources'] = missing
     data['steps'] = data['steps'][:1]
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     paused = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
     assert paused['status'] == 'paused_for_resume'
     assert paused['steps'][0]['error_code'] == 'DATASOURCE_MISSING'
@@ -651,7 +651,7 @@ def test_executed_script_failure_requires_proof_before_patch_or_retry(api, tmp_p
     tool = workflows(tmp_path)
     data = definition()
     data['steps'] = data['steps'][:1]
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     paused = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
     assert paused['status'] == 'paused_for_resume'
     assert paused['steps'][0]['escalation_result']['script_execution']['exit_code'] == 4
@@ -676,7 +676,7 @@ def test_invoked_analysis_failure_remains_unknown_on_raw_resume(api, tmp_path):
     tool = api[1](tmp_path, engine=WorkflowEngine(tmp_path, analysis_handler=analyze))
     data = definition()
     data['steps'] = data['steps'][1:]
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     failed = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
     assert failed['steps'][0]['escalation_result']['effect_started'] is True
     outcome = tool.execute({'action': 'resume', 'workflow_run_id': failed['workflow_run_id']})
@@ -693,7 +693,7 @@ def test_default_analysis_loads_real_skill_summaries(api, tmp_path):
     tool, data = api[1](tmp_path), definition()
     data['steps'] = [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_tags': ['诊断']}]
     data['descriptor']['io_contract']['outputs'] = ['diagnosis']
-    call(tool, 'save', workflow_id='daily', definition=data)
+    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
     preview = call(tool, 'preview', workflow_id='daily')
     row, = preview['skill_summaries']
     assert (row['id'], row['name'], row['summary']) == ('audit-id', 'audit', '诊断步骤')
@@ -773,11 +773,11 @@ def test_workflow_inputs_condition_pause_and_workspace_skill_discovery(api, tmp_
     call(scripts, 'register', script_id='recommend', descriptor={
         'name': '推荐模型', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
         'io_contract': {'inputs': [], 'outputs': ['selected_model']}},
-        code='import json; print(json.dumps({"selected_model": "qwen-7b", "_pause_for_resume": True}))')
+        code='import json; print(json.dumps({"selected_model": "qwen-7b", "_pause_for_resume": True}))', description='测试描述')
     call(scripts, 'register', script_id='deploy', descriptor={
         'name': '部署模型', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
         'io_contract': {'inputs': ['model'], 'outputs': ['deployed']}},
-        code='import json, sys; d=json.load(sys.stdin); print(json.dumps({"deployed": d.get("model") or d.get("selected_model")}))')
+        code='import json, sys; d=json.load(sys.stdin); print(json.dumps({"deployed": d.get("model") or d.get("selected_model")}))', description='测试描述')
 
     wf_def = {
         'descriptor': {'name': '按需确认部署', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
@@ -791,7 +791,7 @@ def test_workflow_inputs_condition_pause_and_workspace_skill_discovery(api, tmp_
                                        'fallback': {'step_id': '$inputs', 'key': 'model'}}}},
         ],
     }
-    call(workflows, 'save', workflow_id='deploy_flow', definition=wf_def)
+    call(workflows, 'save', workflow_id='deploy_flow', definition=wf_def, description='测试描述')
 
     # 1) 未指定 model：在 ask_model 主动无错暂停（ok=True, status='paused_for_resume', needs_repair=False）
     paused_outcome = workflows.execute({'action': 'run', 'workflow_id': 'deploy_flow', 'inputs': {}})
@@ -1569,12 +1569,12 @@ def test_workflow_pause_emits_canonical_step_progress(api, tmp_path):
     scripts = scripts_cls(tmp_path)
     call(scripts, 'register', script_id='pause-checkpoint', descriptor={'name': '暂停核对',
          'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {'outputs': ['value']}},
-         code='import json; print(json.dumps({"value":42,"_pause_for_resume":True}))')
+         code='import json; print(json.dumps({"value":42,"_pause_for_resume":True}))', description='测试描述')
     events = []
     workflow = workflows_cls(tmp_path, engine=WorkflowEngine(tmp_path, step_observer=events.append))
     call(workflow, 'save', workflow_id='pause-progress', definition={'descriptor': {'name': '暂停步骤流',
         'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-        'steps': [{'step_id': 'pause', 'name': '暂停核对', 'mode': 'deterministic_script', 'script_id': 'pause-checkpoint'}]})
+        'steps': [{'step_id': 'pause', 'name': '暂停核对', 'mode': 'deterministic_script', 'script_id': 'pause-checkpoint'}]}, description='测试描述')
     result = call(workflow, 'run', workflow_id='pause-progress')
     assert result['status'] == 'paused_for_resume'
     assert [row['status'] for row in events] == ['pending', 'running', 'paused_for_resume']
