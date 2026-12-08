@@ -27,6 +27,7 @@ from ..assets.descriptor import AssetDescriptor, asset_descriptor_from_definitio
 from ..assets.revision_history import (
     blob_get,
     delete_draft,
+    draft_ids,
     get_draft,
     latest_version,
     list_versions,
@@ -563,6 +564,7 @@ class WorkflowsTool(BaseTool):
     READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
                          *WORKFLOW_READ_ACTIONS)
     model_spec = _spec('workflows', '管理Owner工作流、脚本/Skill引用、运行与断点续跑。步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
+        'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。',
         list(ACTIONS), {
@@ -1213,10 +1215,12 @@ class WorkflowsTool(BaseTool):
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()
         if action == 'list':
-            return {'workflows': _with_list_descriptions(self.owner_home, 'workflow', [
+            listed = {'workflows': _with_list_descriptions(self.owner_home, 'workflow', [
                 _plain(item) for item in store.list_workflows()
                 if item.descriptor.metadata.get('hidden') is not True
                 and workflow_list_matches(item, params, default_lifecycle='all')], lambda row: row['descriptor'])}
+            drafts = self._list_drafts(params)
+            return {**listed, 'drafts': drafts} if drafts else listed
         workflow_id = params['workflow_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'workflow', workflow_id, limit=params.get('limit', 20))}
@@ -1329,6 +1333,42 @@ class WorkflowsTool(BaseTool):
         keys = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
         return complete_draft(workflow_id, draft, payload, scripts=scripts, skills=skills, step_defaults=defaults,
                               descriptor_keys=keys)
+
+    # LLM: 只读草稿叶与内容寻址 blob（按更新时间取最近 50 个），不读正式目录、不发布；草稿没有生命周期与范围，带这两类过滤时
+    #   不列，query 与正式列表同一包含匹配。自动生成的草稿带来源监控，agent 由此知道哪个监控已经有工作流可用。
+    # 函数用途: 列出本 owner 的工作流草稿摘要。
+    def _list_drafts(self, params):
+        from ..assets.asset_candidates import workflow_source_monitors
+
+        if params.get('lifecycle', 'all') != 'all' or params.get('scope_mode', 'all') != 'all' or params.get('space_id'):
+            return []
+        records = []
+        for workflow_id in draft_ids(self.owner_home, 'workflow'):
+            try:
+                draft = get_draft(self.owner_home, 'workflow', workflow_id)
+            except (OSError, ValueError):
+                continue
+            if draft is not None:
+                records.append(draft)
+        records.sort(key=lambda draft: str(draft.get('updated_at') or ''), reverse=True)
+        query, rows = params.get('query', ''), []
+        for draft in records:
+            try:
+                raw = blob_get(self.owner_home, draft['payload_blob'])
+                payload = json.loads(raw) if raw is not None else {}
+            except (OSError, ValueError, KeyError):
+                payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            workflow_id, name = draft['asset_id'], str(payload.get('name') or draft['asset_id'])
+            if query and query not in name and query not in workflow_id:
+                continue
+            rows.append({'workflow_id': workflow_id, 'name': name, 'summary': str(payload.get('summary') or ''),
+                         'draft': True, 'base_version': draft.get('base_version'), 'updated_at': draft.get('updated_at')})
+            if len(rows) >= 50:
+                break
+        sources = workflow_source_monitors(self.owner_home) if rows else {}
+        return [row | ({'source_monitor': sources[row['workflow_id']]} if row['workflow_id'] in sources else {})
+                for row in rows]
 
     # LLM: 草稿叶及其内容寻址 blob 必须都在；缺失返回结构化错误，不拿正式定义冒充草稿。
     # 函数用途: 读取当前 owner 一个工作流草稿的记录和平铺 payload。

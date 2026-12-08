@@ -279,7 +279,7 @@ def _shadow_schema_properties() -> dict[str, object]:
     path_list = {"type": "array", "maxItems": 8, "items": {"type": "string"},
                  "description": "生产里这个脚本被调用时的路径（相对工作区或绝对路径，按后缀匹配），如 monitor/judge.py。"}
     return {
-        "candidate": {"type": "object", "description": "shadow_start 必填：候选执行目标，只能是已 publish 的工作流版本。",
+        "candidate": {"type": "object", "description": "shadow_start 可选：候选执行目标，只能是已 publish 的工作流版本；省略时用该监控自动生成的工作流（只有草稿时先自动发布）。",
             "properties": {
                 "kind": {"type": "string", "enum": ["workflow"], "description": "只支持 workflow；提示词候选会被拒绝。"},
                 "id": {"type": "string", "description": "工作流 ID。"},
@@ -359,8 +359,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
             "前后置检查、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
             "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
-            "影子运行（用户说把某监控改成工作流、先影子运行）：该监控已有自动固化的工作流草稿时直接用 workflows 补全并 publish 拿到版本号，"
-            "没有时先用 scripts/workflows 建好固定脚本和工作流并 publish；再 shadow_start 只需传 job_id 和 candidate{kind:workflow,id,version}，"
+            "影子运行（用户说把某监控改成工作流、先影子运行）：shadow_start 只传 job_id 即可，省略 candidate 时用该监控自动生成的工作流（草稿自动发布）；"
+            "该监控还没有自动生成的工作流时先用 scripts/workflows 建好并 publish，再传 candidate{kind:workflow,id,version}；"
             "parity、step_policies、description_after_switch 都可省略（缺省逐个比较工作流脚本步骤的调用与参数、脚本步骤复用本轮生产同一调用、"
             "切换后描述自动生成）；需要更细时再给 parity（effect_scripts 与 facts）和 step_policies（只读取证脚本 run+read_only）。"
             "之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"

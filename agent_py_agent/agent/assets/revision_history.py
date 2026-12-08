@@ -605,6 +605,22 @@ def get_draft(owner_home, kind, asset_id) -> dict | None:
     return draft
 
 
+# LLM: 只列草稿叶名（<资产ID>.json），不读内容；非法名跳过，目录不存在返回空。
+# 函数用途: 列出一类资产当前有草稿的资产 ID。
+def draft_ids(owner_home, kind) -> list[str]:
+    if kind not in _HISTORY_KINDS:
+        raise ValueError('invalid asset history kind')
+    found = []
+    for name in sorted(_names(owner_home, (*_HISTORY_PARTS, 'drafts', kind))):
+        if not name.endswith('.json'):
+            continue
+        try:
+            found.append(safe_asset_id(name[:-5]))
+        except ValueError:
+            continue
+    return found
+
+
 # LLM: 只删草稿叶，不删blob或正式版本，读取和删除共用资产锁。
 # 函数用途: 删除指定草稿并返回是否存在。
 def delete_draft(owner_home, kind, asset_id) -> bool:

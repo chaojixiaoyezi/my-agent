@@ -583,6 +583,7 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
   - 脚本（`.py/.sh/.bash`）：按内容原样登记成固定脚本，同内容的已有脚本直接复用；ID 取文件名，被占用时加内容哈希后缀；
   - skill（被反复读取的 `.md/.txt`）：登记成未启用的 skill（`enabled: false`），不进索引，不影响现有对话；
   - 工作流：同一监控至少 3 个已固化脚本、在门槛轮数里按同样顺序运行时，生成一个工作流**草稿**（不发布、不能被监控引用或运行）。切换监控到这个工作流要走影子运行（§8）。
+    agent 的 `workflows` 工具 `list` 会在 `drafts[]` 里列出未发布的草稿（`workflow_id`、`name`、`summary`、`draft: true`、`base_version`、`updated_at`，自动生成的另带 `source_monitor`，即来源监控的 `job_id`），所以 agent 知道哪个监控已经有可用的工作流；没有草稿时不返回 `drafts`，带 `lifecycle`/`scope_mode`/`space_id` 过滤时也不列草稿（草稿没有这两项），`query` 与正式列表同样匹配。草稿超过 14 天未发布会被清理。
 - **登记后：** 脚本和 skill 写入来源监控的 `uses`，并在监控描述里加一行"【自动固化的资产】…"（R2，改动进描述历史）；同时登记一次描述重写请求（§6.2），由回填用模型重写描述。
 - **源文件从哪里读：** 调用记录里的相对路径以那次调用的工作目录（`working_dir`）为基准，每次调用都记下这个目录。固化时依次在这些目录、来源监控会话的 cwd、owner 工作区、owner 根里找内容哈希一致的文件。除本机管理员（local/main）外，其它 owner（包括飞书用户）只从自己的 owner 根内读源文件：经链接、硬链接或绝对路径指向根外的文件一律不读，候选按 `SOURCE_UNAVAILABLE` 退避。
 - **失败：** 原因记在候选的 `blocked`，候选保持 `pending`，按 1 小时 × 尝试次数退避（最长 24 小时）后自动重试。被拒绝的（种类, 指纹）在任何监控下都不再提议。
@@ -608,17 +609,17 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
 
 ### 8.2 怎么用（对话）
 
-在 TUI 或飞书里直接对 agent 说，例如"把 job50 改成工作流，先影子运行"。agent 会先把逻辑做成工作流并发布（该监控已有自动固化的工作流草稿时，补全草稿再发布），再调用监控工具的影子动作：
+在 TUI 或飞书里直接对 agent 说，例如"把 job50 改成工作流，先影子运行"。该监控已有自动生成的工作流（§7.1）时，agent 只需传 `job_id` 调 `shadow_start`：宿主自己找到这个工作流，还只是草稿就按候选里登记的描述发布一次（与 `workflows publish` 同一路径：完整校验、描述、版本记录），再用发布出的版本开始；已经发布过的直接用最新版本，不再发布。没有自动生成的工作流时，agent 先把逻辑做成工作流并发布，再带 `candidate` 调用：
 
 | 动作 | 参数 | 作用 |
 |---|---|---|
-| `shadow_start` | `job_id`、`candidate{kind: "workflow", id, version, inputs?}`、`description_after_switch?`、`parity?`、`step_policies?`、`switch_policy?` | 开始影子运行；候选必须是已发布的工作流版本，只登记、不改监控本身 |
+| `shadow_start` | `job_id`、`candidate?{kind: "workflow", id, version, inputs?}`、`description_after_switch?`、`parity?`、`step_policies?`、`switch_policy?` | 开始影子运行；给出的候选必须是已发布的工作流版本，省略时用该监控自动生成的工作流（只有草稿时先自动发布；没有时返回 `SCHEDULER_SHADOW_INVALID`）；只登记、不改监控本身 |
 | `shadow_status` | `job_id` | 只读，返回状态、进度、最近几轮和下一步 |
 | `shadow_stop` | `job_id` | 停止进行中的影子运行，不改监控 |
 | `shadow_rollback` | `job_id` | 把自动切换一步回退到切换前的执行目标和描述 |
 
 - `parity` 声明怎么算"一致"：`effect_scripts[{label, script_id, production_paths, compare_args}]` 比较有副作用的脚本调用（生产里同样的调用、同样的参数），`facts[{name, production{script, field, regex, group, occurrence}, shadow{step_id, path}}]` 比较从生产输出和影子步骤里各取出的一个值。脚本按结构化资产 ID 对应，生产调用没有资产 ID 时按路径对应。
-- **最小调用：** 只给 `job_id` 和 `candidate` 就能开始，其余参数有缺省：`parity` 缺省把候选工作流里每个带 `script_id` 的脚本步骤都当效果脚本（同一脚本只列一次，`label` 用步骤 ID，比较调用次数和参数）；`step_policies` 缺省让所有脚本步骤 `replay`（找不到生产这一轮同一调用就 `block`，退出码只认 0）；`description_after_switch` 缺省按切换后的执行目标自动生成（`【执行】执行工作流 <id> v<版本>`）。生产脚本是包装过的、退出码另有含义或需要取事实时，再显式给出 `parity` 和 `step_policies`。
+- **最小调用：** 只给 `job_id`（该监控没有自动生成的工作流时再加 `candidate`）就能开始，其余参数有缺省：`parity` 缺省把候选工作流里每个带 `script_id` 的脚本步骤都当效果脚本（同一脚本只列一次，`label` 用步骤 ID，比较调用次数和参数）；`step_policies` 缺省让所有脚本步骤 `replay`（找不到生产这一轮同一调用就 `block`，退出码只认 0）；`description_after_switch` 缺省按切换后的执行目标自动生成（`【执行】执行工作流 <id> v<版本>`）。生产脚本是包装过的、退出码另有含义或需要取事实时，再显式给出 `parity` 和 `step_policies`。
 - `step_policies` 按 `step_id` 规定影子里每个脚本步骤怎么跑：`replay` 复用生产这一轮同一脚本的真实输出（不重复产生副作用；生产里找不到对应调用时按 `fallback` 处理，`block` 或 `run`）、`run` 在严格沙箱里真的执行（必须声明 `read_only: true`，写到沙箱外会被拒绝；Linux 需要 bubblewrap，macOS 用 sandbox-exec）、`block` 不执行。没写策略的脚本步骤按 `block` 处理；其它有副作用的节点（agent 任务、通知、审批、工具、HTTP、子工作流）只能 `block`。纯条件节点照常算，模型分析节点真实调用模型（不能调用工具）。
 - 返回结果都带 `status`、`progress`、`rounds`、`next_action`；错误码见 §5。
 - 支持单任务监控：旧单任务（没有 `rules`）和只有一条规则的监控。只有一条规则时，切换只改这条规则：`execution_target` 写成候选、`use_llm` 改为 `false`，规则编号、提示词、计划和下一次运行时间都不变；回退恢复这条规则原来的执行方式。两条及以上规则的监控返回 `SCHEDULER_SHADOW_UNSUPPORTED`（不要为此另建或拆分监控）；影子期间监控被加成多规则时，影子停止（`stopped`），不切换。

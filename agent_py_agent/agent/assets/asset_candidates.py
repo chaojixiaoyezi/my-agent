@@ -841,6 +841,46 @@ def list_candidates(owner_home, *, status='all', kind=None, source_monitor=None,
     return {'items': items, 'next_cursor': following}
 
 
+_SETTLED_WORKFLOWS = ("SELECT job_id,payload FROM asset_candidates WHERE kind='workflow' "
+                      "AND status IN ('auto_promoted','promoted')")
+
+
+# LLM: 只读；已固化的工作流候选（自动生成或用户批准）按工作流 ID 映射到来源监控，同一 ID 取最新候选；候选库不存在或读失败为空。
+# 函数用途: 返回 {工作流 ID: 来源监控 job_id}，供 workflows list 标出草稿来自哪个监控。
+def workflow_source_monitors(owner_home) -> dict[str, str]:
+    with _reader(owner_home) as conn:
+        if conn is None:
+            return {}
+        try:
+            rows = conn.execute(_SETTLED_WORKFLOWS + ' ORDER BY created_at, candidate_id').fetchall()
+        except sqlite3.Error:
+            return {}
+    found = {}
+    for job_id, raw in rows:
+        asset = json.loads(raw).get('promoted_asset') or {}
+        if job_id and isinstance(asset.get('id'), str) and asset['id']:
+            found[asset['id']] = job_id
+    return found
+
+
+# LLM: 只读；一个监控最新的已固化工作流候选，返回工作流 ID 与候选里登记的描述；没有返回 None。不发布、不改候选。
+# 函数用途: 查一个监控自动生成的工作流。
+def monitor_workflow(owner_home, job_id) -> dict | None:
+    with _reader(owner_home) as conn:
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(_SETTLED_WORKFLOWS + ' AND job_id=? ORDER BY created_at DESC, candidate_id DESC LIMIT 1',
+                               (str(job_id),)).fetchone()
+        except sqlite3.Error:
+            return None
+    payload = json.loads(row[1]) if row is not None else {}
+    asset = payload.get('promoted_asset') or {}
+    if asset.get('kind') != 'workflow' or not isinstance(asset.get('id'), str) or not asset['id']:
+        return None
+    return {'id': asset['id'], 'description': str((payload.get('proposal') or {}).get('description') or '')}
+
+
 # LLM: 用户主动要求：不看门槛立即固化（pending 与曾被拒绝的都可以，用户的最新明确要求优先）；已固化的报
 #   CANDIDATE_ALREADY_SETTLED 并带出已有资产。rewire=True 只对工作流返回"由 agent 启动影子运行"的提示，这里不启动。
 # 函数用途: 批准并立即固化一个候选（S4 assets.candidates.approve 与工具 promote 的底层）。

@@ -245,8 +245,10 @@ def shadow_start(agent, repository, job_id: str, params: dict, *, now=None) -> d
     if len(job.get('rules') or ()) > 1:
         raise ShadowInputError('SCHEDULER_SHADOW_UNSUPPORTED',
                                '多规则监控（两条及以上规则）暂不支持影子切换；单任务监控（含只有一条规则的监控）可以')
-    candidate = normalize_candidate(params.get('candidate'))
     switch_policy = normalize_switch_policy(params.get('switch_policy'))
+    raw_candidate = params.get('candidate')
+    candidate = normalize_candidate(raw_candidate if raw_candidate is not None
+                                    else monitor_workflow_candidate(agent.home_paths, job_id))
     target, definition = _resolve_candidate(agent, candidate)
     steps = {spec['step_id']: (str(spec.get('mode') or ''), str(spec.get('script_id') or '')) for spec in definition['steps']}
     # 只给 job_id 与候选也能开始：一致性规格、逐步策略、切换后描述缺省由候选工作流与监控推出（见 shadow_policy 缺省）。
@@ -278,6 +280,40 @@ def shadow_start(agent, repository, job_id: str, params: dict, *, now=None) -> d
     return _view(agent, record, now=current)
 
 
+# LLM: 没给 candidate 时用该监控自动生成的工作流：已有正式版本就用最新版本（不替别人发布正在改的草稿）；只有草稿时用候选里
+#   登记的描述走 workflows publish 原路径发布一次（完整校验、R2 描述、版本记录），再用发布出的版本号。都没有时返回可修正的错误。
+# 函数用途: 解析（必要时发布）监控自动生成的工作流，返回影子候选 {kind, id, version}。
+def monitor_workflow_candidate(home, job_id: str) -> dict:
+    from ..assets.asset_candidates import monitor_workflow
+    from ..assets.revision_history import get_draft, latest_version
+    from ..tooling.workflows_tool import WorkflowsTool
+
+    owner_home = Path(home.owner_home_dir)
+    found = monitor_workflow(owner_home, job_id)
+    if found is None:
+        raise ShadowInputError('SCHEDULER_SHADOW_INVALID',
+                               '该监控还没有自动生成的工作流（重复的脚本步骤还不够，或脚本还没全部固化）；'
+                               '先用 scripts/workflows 建好工作流并 publish，再带 candidate{kind:workflow,id,version} 重试')
+    workflow_id = found['id']
+    latest = latest_version(owner_home, 'workflow', workflow_id)
+    if latest is None:
+        if get_draft(owner_home, 'workflow', workflow_id) is None:
+            raise ShadowInputError('SCHEDULER_SHADOW_INVALID',
+                                   f'该监控自动生成的工作流 {workflow_id} 既没有发布过、草稿也已不在（草稿 14 天未发布会被清理）；'
+                                   '先用 workflows 重新建好并 publish，再带 candidate 重试')
+        outcome = WorkflowsTool(owner_home, owner_id=getattr(home, 'owner_id', '')).execute({
+            'action': 'publish', 'workflow_id': workflow_id,
+            'description': found['description'] or f'由监控 {job_id} 重复的固定脚本步骤自动生成的工作流。',
+            'summary_line': f'自动发布：监控 {job_id} 的影子候选'})
+        latest = latest_version(owner_home, 'workflow', workflow_id) if outcome.ok else None
+        if latest is None:
+            raise ShadowInputError('SCHEDULER_SHADOW_INVALID',
+                                   f'该监控自动生成的工作流 {workflow_id} 发布失败（{outcome.error_code or "未记录版本"}）；'
+                                   '用 workflows complete_draft 补全草稿并 publish，再带 candidate 重试')
+    return {'kind': 'workflow', 'id': workflow_id, 'version': latest['version']}
+
+
+# LLM: 没给 description_after_switch 时用 W1 确定性描述（与回退缺旧描述时同一生成器），按切换后的执行目标描述监控。
 # LLM: 没给 description_after_switch 时用 W1 确定性描述（与回退缺旧描述时同一生成器），按切换后的执行目标描述监控。
 # 函数用途: 生成影子切换后的缺省监控描述。
 def _default_description(job: dict, target: dict) -> str:

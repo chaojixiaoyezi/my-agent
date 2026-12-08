@@ -288,6 +288,37 @@ def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tm
         assert {row[0] for row in conn.execute("SELECT DISTINCT cwd FROM usage_invocations")} == {str(workspace)}
 
 
+# agent 能看到有哪些工作流：真实检测链生成的工作流草稿出现在 workflows list 的 drafts 里并标出来源监控；不给 ID 的影子
+#   入口（monitor_workflow_candidate）能把它原样发布成版本 1（S5 草稿可直接发布），再次解析不重复发布；两类 owner 同口径。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_auto_workflow_draft_is_listed_with_its_monitor_and_publishes_for_shadow(tmp_path, backfill, owner_kind):
+    from agent_py_agent.agent.assets.revision_history import latest_version
+    from agent_py_agent.agent.scheduler.monitor_shadow import monitor_workflow_candidate
+    from agent_py_agent.agent.scheduler.shadow_policy import ShadowInputError
+    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
+
+    built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
+    home, owner, job_id = built["home"], Path(built["home"].owner_home_dir), built["jobs"][0]
+    assert ac.refresh_owner_asset_candidates(None, home, now=NOW)["promoted"] == 6
+    flow_id = next(item for item in _items(home) if item["kind"] == "workflow")["promoted_asset"]["id"]
+    assert ac.workflow_source_monitors(owner) == {flow_id: job_id}
+    assert ac.monitor_workflow(owner, job_id)["id"] == flow_id and ac.monitor_workflow(owner, "job_none") is None
+    flows = WorkflowsTool(owner, owner_id=home.owner_id)
+    drafts = json.loads(flows.execute({"action": "list"}).output)["drafts"]
+    assert [(row["workflow_id"], row["source_monitor"], row["draft"]) for row in drafts] == [(flow_id, job_id, True)]
+    assert "drafts" not in json.loads(flows.execute({"action": "list", "query": "no-such-flow"}).output)
+
+    assert monitor_workflow_candidate(home, job_id) == {"kind": "workflow", "id": flow_id, "version": 1}
+    assert get_draft(owner, "workflow", flow_id) is None and latest_version(owner, "workflow", flow_id)["version"] == 1
+    assert monitor_workflow_candidate(home, job_id)["version"] == 1
+    assert latest_version(owner, "workflow", flow_id)["version"] == 1
+    listed = json.loads(flows.execute({"action": "list"}).output)
+    assert "drafts" not in listed and flow_id in {row["descriptor"]["id"] for row in listed["workflows"]}
+    with pytest.raises(ShadowInputError) as missing:
+        monitor_workflow_candidate(home, "job_none")
+    assert missing.value.code == "SCHEDULER_SHADOW_INVALID"
+
+
 # 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
 #   SOURCE_UNAVAILABLE，owner 根下任何文件都没有它的内容），本机管理员同样的调用照常固化（原行为）。
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
