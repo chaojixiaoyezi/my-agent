@@ -54,7 +54,7 @@ def _dispatch(tool, params, *, context=None):
     dispatch_kwargs = {'context': context} if (context is not None and wants_context) else {}
     with ctx:
         if params['action'] in ('list', 'get', 'preview', 'run', 'resume', 'inspect_run', 'check_sources',
-                                'versions', 'diff', 'impact', 'status'):
+                                'versions', 'diff', 'impact', 'status', 'complete_draft'):
             return tool._dispatch(params, **dispatch_kwargs)
         tool.owner_home.mkdir(parents=True, exist_ok=True)
         collection = tool.model_spec.name

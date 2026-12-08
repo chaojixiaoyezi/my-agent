@@ -237,7 +237,9 @@ def _typed_definition_spec(spec):
     schema['properties']['action']['description'] = (
         '工作流动作：不带点号的是宿主本地工作流动作（使用 workflow_id / workflow_run_id；'
         'list/get/inspect_run/preview/versions/diff/impact/status 为只读查询，'
-        'save/draft/publish/rollback/bind_skill/unbind_skill 维护定义与版本，run/resume/delete 执行、恢复或删除）；'
+        'save/draft/publish/rollback/bind_skill/unbind_skill 维护定义与版本，run/resume/delete 执行、恢复或删除；'
+        'save 带 draft=true 存宽松草稿（不发布、不能被监控引用或运行），complete_draft 只读生成草稿补全建议，'
+        'preview 带 draft=true 预览草稿）；'
         '带点号 workflows.*/workflow_runs.* 属于业务空间受控动作（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
         '未启用业务空间或操作个人工作流时请使用不带点号动作。'
     )
@@ -552,8 +554,10 @@ _WORKFLOW_BUSINESS_NEXT_ACTIONS = {
 
 class WorkflowsTool(BaseTool):
     ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'inspect_run', 'preview',
-               'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', *WORKFLOW_ACTION_FIELDS)
-    READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', *WORKFLOW_READ_ACTIONS)
+               'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', 'complete_draft',
+               *WORKFLOW_ACTION_FIELDS)
+    READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
+                         *WORKFLOW_READ_ACTIONS)
     model_spec = _spec('workflows', '管理Owner工作流、脚本/Skill引用、运行与断点续跑。步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。',
@@ -572,6 +576,9 @@ class WorkflowsTool(BaseTool):
                 'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
                                 '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'
                                 '不产生新逻辑版本。不要写进 metadata。')},
+            'draft': {'type': 'boolean',
+                'description': ('save 时为 true 存成草稿：步骤只需 step_id/name/mode，不发布、不能被监控引用、不会运行；'
+                                'preview 时为 true 预览已存草稿。')},
             'include_monitors': {'type': 'boolean',
                 'description': 'impact/status 查询时是否一并包含关联监控引用。'},
             'status_cursor': {'type': 'array', 'minItems': 2, 'maxItems': 2,
@@ -1184,6 +1191,10 @@ class WorkflowsTool(BaseTool):
     # 函数用途: 分派CRUD、绑定、运行、补丁恢复或快照检查。
     def _dispatch(self, params):
         action = params['action']
+        if params.get('draft') is True and action not in ('save', 'preview', 'complete_draft', 'draft'):
+            # 草稿不能被运行或改写正式版本；不能静默落到已发布版本上。
+            raise ValueError('ASSET_DRAFT_ACTION_UNSUPPORTED: draft=true 只用于 save 与 preview；'
+                             '补全用 complete_draft，运行或调试请先发布')
         if action == 'status':
             return self._status(params)
         if action == 'resume':
@@ -1214,6 +1225,8 @@ class WorkflowsTool(BaseTool):
             draft = save_draft(self.owner_home, 'workflow', workflow_id, payload=self._flat_definition(definition),
                 side_files={'WORKFLOW.md': definition.body_markdown or None}, base_version=latest['version'] if latest else None)
             return {'draft': draft, 'stripped_metadata_keys': stripped}
+        if action == 'complete_draft':
+            return self._complete_draft(workflow_id)
         if action == 'publish':
             draft = get_draft(self.owner_home, 'workflow', workflow_id)
             if draft is None:
@@ -1250,8 +1263,14 @@ class WorkflowsTool(BaseTool):
                 with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
                     return self._save_package_template(params['source_ref'], workflow_id,
                                                        params.get('expected_revision'))
+            if params.get('draft') is True:
+                return self._save_lenient_draft(params['definition'], workflow_id)
             with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
                 return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
+        if action == 'preview' and params.get('draft') is True:
+            from ..assets.workflow_draft import definition_from_flat, read_draft
+            return {**self._preview(definition_from_flat(read_draft(self.owner_home, workflow_id)[1]),
+                                    params.get('inputs', {})), 'draft': True}
         definition = store.get_workflow(workflow_id)
         if definition is None:
             raise ValueError('工作流不存在')
@@ -1272,6 +1291,31 @@ class WorkflowsTool(BaseTool):
             return _plain(self._authorized_execution_engine(definition=definition, business_binding=binding).run_workflow(_plain(definition), params.get('inputs', {}),
                           concurrency_policy=params.get('concurrency_policy', 'allow'), **options))
         raise ValueError('未知工作流action')
+
+    # LLM: 宽松草稿沿原草稿叶与内容寻址 blob，不写正式工作流目录，调度和 run 都读不到；owner 由宿主固定。
+    # 函数用途: 保存 save(draft=true) 的草稿，基准版本取当前最新发布版本。
+    def _save_lenient_draft(self, value, workflow_id):
+        from ..assets.workflow_draft import lenient_draft_payload
+
+        payload, stripped = lenient_draft_payload(value, workflow_id, owner_id=self.owner_id)
+        latest = latest_version(self.owner_home, 'workflow', workflow_id)
+        draft = save_draft(self.owner_home, 'workflow', workflow_id, payload=payload,
+            side_files={'WORKFLOW.md': payload.get('body_markdown') or None},
+            base_version=latest['version'] if latest else None)
+        return {'draft': draft, 'published': False, 'stripped_metadata_keys': stripped}
+
+    # LLM: 只读草稿与当前 owner 的脚本/skill 清单，确定性计算，不调用模型、不写盘、不发布。
+    # 函数用途: 为 complete_draft 收集候选并返回逐步建议与差异。
+    def _complete_draft(self, workflow_id):
+        from ..assets.asset_descriptions import skill_roots
+        from ..assets.script_store import ScriptStore
+        from ..assets.workflow_draft import complete_draft, read_draft
+
+        draft, payload = read_draft(self.owner_home, workflow_id)
+        options = self._skill_options()
+        scripts = ScriptStore(self.owner_home, workspace_root=options['workspace_root']).list_scripts()
+        skills = list_owner_skill_descriptors(self.owner_home, skill_roots(self.owner_home), **options)
+        return complete_draft(workflow_id, draft, payload, scripts=scripts, skills=skills)
 
     # LLM: 仅清理模型传入metadata；保留原定义codec、步骤refs和数据源绑定规则。
     # 函数用途: 规范工作流保存请求并记录剥离键。
