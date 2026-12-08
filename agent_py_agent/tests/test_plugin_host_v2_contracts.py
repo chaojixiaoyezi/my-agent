@@ -218,6 +218,15 @@ def business_action_cases():
         "business.policies.apply": ({"space_id": "space-test", "policy": {"workflow_ref": "workflow-test"},
                                      "expected_revision": 1}, "write"),
         "business.events.stream": ({"filter": {}, "request_id": "request-test"}, "stream"),
+        "assets.list": ({}, "read"),
+        "assets.get": ({"kind": "workflow", "id": "workflow-test"}, "read"),
+        "assets.topology": ({}, "read"),
+        "assets.flow": ({"root": {"kind": "workflow", "id": "workflow-test"}}, "read"),
+        "assets.usage": ({"kind": "script", "id": "script-test"}, "read"),
+        "assets.save": ({"kind": "workflow", "id": "workflow-test", "description": "说明"}, "write"),
+        "assets.candidates.list": ({}, "read"),
+        "assets.candidates.approve": ({"candidate_id": "candidate-test"}, "write"),
+        "assets.candidates.reject": ({"candidate_id": "candidate-test"}, "write"),
     }
 
 

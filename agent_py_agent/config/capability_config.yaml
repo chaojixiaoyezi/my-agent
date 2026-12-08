@@ -121,6 +121,12 @@ asset_usage_refresh_seconds: 900
 asset_promotion_window_days: 3
 # 同一脚本/文档/脚本序列在窗口内至少出现在这么多个不同轮次才自动固化，至少 2；被拒绝过的不再提议。
 asset_promotion_min_rounds: 3
+# 存量资产描述回填（R3）开关：维护时给还没有描述的监控、工作流、固定脚本、自建或学习来的 skill 补写一段描述，来源记 agent。
+# - 只补"没有描述"的资产和系统登记要重写的资产；用户写过的描述绝不覆盖；内置、共享 skill 用 SKILL.md 自带描述，不补。
+# - 本机 main 用 owner 自己的辅助模型在后台生成；飞书 owner 与模型失败时用按定义生成的模板，改动摘要里写明。
+asset_description_backfill_enabled: true
+# 每个 owner 每遍（默认 15 分钟一遍）最多补写几个资产的描述。
+asset_description_backfill_max_assets: 5
 # 选择请求的输入预算，包含用户需求、完整候选摘要和响应 schema；0 不设独立配额，仍受模型窗口限制。
 # 候选只受输入预算限制，不受推荐候选数上限限制；预算不足按现有推荐打分稳定排序，同分保留原序，不过滤零分包。
 # 后端原有结构化重试可能带来多次 HTTP；输出沿原模型配置，不保证固定一次 HTTP 或固定总 token。

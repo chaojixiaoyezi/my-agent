@@ -1,14 +1,18 @@
-# my-agent 资产接口文档（草案 v1）
+# my-agent 资产接口文档（v1）
 
 - 日期：2026-12-08
-- 基线：`155d6e71a`
-- 状态：**开发中**。分支 `feat/asset-graph-20261208` 实现时同步更新本文档；本文档与代码不一致时以代码为准，并修正本文档
+- 基线：`155d6e71a`；实现分支 `feat/asset-graph-20261208`（Wave 2 S4 起本文档与代码逐项一致）
+- 状态：**已实现**。本文档与代码不一致时以代码为准，并修正本文档。实现位置：
+  - 动作合同：`agent_py_agent/agent/plugin_host/action_specs_asset_graph.py`
+  - 动作处理：`agent_py_agent/agent/plugin_host/asset_graph_v2_handlers.py`
+  - 流程图：`agent_py_agent/agent/assets/asset_flow.py`
+  - 描述回填（R3）与描述重写队列：`agent_py_agent/agent/assets/description_backfill_pass.py`、`description_backfill.py`
 
 本文档定义监控、工作流、固定脚本、skill 四类资产对外开放的接口和命令，供页面接入。规则摘要：
 
 - **R1** 一次需求就是一个监控。在已有监控上加要求就改那个监控；用户明确说"再建一条"才新建；不按监控对象自动合并。
 - **R2** 改逻辑必须同时改描述，四类资产都适用。描述由 agent 自动维护，不需要用户审批，每次改动都进描述历史。
-- **R3** 存量资产由 agent 补写描述，直接生效，标记为 agent 生成。
+- **R3** 存量资产由 agent 补写描述，直接生效，标记为 agent 生成（见 §6）。
 - **R4** 资产之间的连线只认结构化 ID，不从描述文字里猜；描述提到但没引用的资产给出提示。
 - **R5** `/skills` 保持原功能，另加 `/skill` 查看资产。
 
@@ -22,7 +26,9 @@
   - Gateway 默认只监听本机，端口取配置里的 `http_port`。页面需要部署在同一台机器上，或者通过本机反向代理访问。
 - **请求头：**
   - `X-Plugin-Host-Token`：插件安装令牌，必填；
-  - `X-Plugin-User-Session`：用户会话令牌，可选。带上它，就以这个用户的身份读取他自己的空间。
+  - `X-Plugin-User-Session`：用户会话令牌，可选。带上它，就以这个用户的身份读写他自己的空间（飞书用户就是他的飞书 owner 空间）。会话无效返回 401 `USER_SESSION_INVALID`。
+  - 连接必须来自本机回环地址，且 `X-Plugin-Host-Token` 恰好一个，否则返回 401 `PLUGIN_TOKEN_INVALID`。
+  - 不能带 `Origin`、`Cookie`、`Authorization`、`X-User-Id`、`X-Channel`、`X-Owner-Id`、`Forwarded`，也不能带以 `X-My-Agent-`、`X-Forwarded-`、`X-Gateway-` 开头的头，否则返回 403 `CAPABILITY_DENIED`。
 
 ### 0.2 请求体
 
@@ -30,64 +36,78 @@
 {
   "schema": "plugin_host_call.v2",
   "action": "assets.get",
-  "payload": {"kind": "monitor", "id": "job_0123456789abcdef0123456789abcdef"},
-  "idempotency_key": "写操作必填；读操作不要带。格式为 16–128 位 [A-Za-z0-9_-]",
+  "payload": {"kind": "monitor", "id": "job05"},
+  "idempotency_key": "写操作必填；读操作不能带。格式为 16–128 位 [A-Za-z0-9_-]",
   "as_user": {"user_id": "可选。代某个本地用户访问时才带，见 §0.4"}
 }
 ```
 
 ### 0.3 返回体
 
-成功：
+成功（HTTP 200）：
 ```json
 {
   "schema": "plugin_host_result.v2",
   "ok": true,
   "data": {"...": "见各动作"},
   "meta": {"trace_id": "…", "action": "assets.get", "observed_at": "2026-12-08T10:00:00Z",
-           "effective_owner": {"...": "…"}, "provenance": "canonical", "warnings": []}
+           "effective_owner": {"provider": "local", "owner_kind": "main", "owner_id": "main"},
+           "provenance": "canonical", "warnings": []}
 }
 ```
 
 失败：
 ```json
-{"schema": "plugin_host_result.v2", "ok": false, "error": {"code": "ASSET_NOT_FOUND", "...": "…"}, "meta": {"...": "…"}}
+{"schema": "plugin_host_result.v2", "ok": false,
+ "error": {"code": "ASSET_NOT_FOUND", "message": "资产不存在，或不在当前 owner 下。", "retryable": false, "outcome": "not_started"},
+ "meta": {"trace_id": "…", "action": "assets.get", "observed_at": "…", "effective_owner": {"...": "…"},
+          "provenance": "canonical", "warnings": []}}
 ```
 
-`meta.provenance` 取值为 `canonical`（直接读权威记录）或 `projection`（读派生视图，可能略有滞后）。
-
-错误码见 §5。
+- `meta.effective_owner` 是这次调用实际读写的 owner（本机 main、本地用户或飞书用户）。鉴权没通过时，失败的 `meta` 只有 `trace_id`、`action`、`observed_at`。
+- `meta.provenance`：`canonical` 表示直接读权威记录；`projection` 表示读派生视图（使用统计，可能滞后一个刷新间隔）。只有 `assets.usage` 返回 `projection`。
+- `error.outcome`：`not_started` 表示没有写入。写动作遇到未知异常时返回 503 `OUTCOME_UNKNOWN`、`outcome` 为 `unknown`：写入可能已经生效，同一个 `idempotency_key` 之后会一直返回 `OUTCOME_UNKNOWN`，请先读当前状态，需要重做时换一个新的 key。
+- 错误码见 §5。
 
 ### 0.4 通用约定
 
-- **分页：** 列表类动作接受 `limit`（1–100，默认 50）和 `cursor`，返回 `next_cursor`，最后一页时为 `null`。游标是不透明字符串，15 分钟内有效，并且只能在"同一插件、同一 owner、同一动作、同一组过滤条件"下使用。过期后从第一页重新查询。
+- **分页：** `assets.list` 和 `assets.candidates.list` 接受 `limit`（1–100，默认 50）和 `cursor`，返回 `next_cursor`，最后一页为 `null`。
+  - 游标是不透明字符串（不超过 2048 字符），从第一页起 15 分钟内有效，续页不延长；只能在"同一插件安装、同一 owner、同一动作、同一组参数（包括 `limit`、`include`、`query` 等）"下使用。参数不同、过期或被篡改都返回 409 `CURSOR_EXPIRED`，从第一页重新查询。
+  - `assets.list` 的续页使用第一页时的列表快照（留在 Gateway 进程内，最多 16 份）：翻页期间新增、改名或删除的资产，要从第一页重新查询才能看到。快照丢失时（例如 Gateway 重启），续页按上一页最后一行的排序位置重新计算，已有的行不重复、不遗漏。
+  - 一页的 JSON 超过约 240 KB 时，会提前截页（`next_cursor` 照常给出）。
 - **权限：**
-  - 读类动作需要 `read` 和 `assets.read` 两项能力，写类动作需要 `write` 和 `assets.write`，和现有的 `assets.delivery.*` 一样。
-  - 默认只访问调用者自己的空间。要代某个本地用户访问，在请求体顶层带 `as_user`，并且插件需要有 `act_as_user` 能力（沿用现有规则）。
-  - payload 的任何一层都不能出现 `owner_id`、`user_id`、`owner_home`、`workspace_root`、`channel`、`credential_ref`、`admin` 等身份或权限字段，也不能有以 `__` 开头的键。宿主会直接拒绝，返回 `INVALID_SCHEMA`。
+  - 读类动作需要 `read` 和 `assets.read` 两项能力，写类动作需要 `write` 和 `assets.write`，和现有的 `assets.delivery.*` 一样。缺能力返回 403 `CAPABILITY_DENIED`。
+  - 默认只访问调用者自己的空间。要代某个本地用户访问，在请求体顶层带 `as_user`，插件需要 `act_as_user` 能力，且该用户在授权的 `target_user_ids` 里，否则返回 403 `TARGET_DENIED`。
+  - payload 的任何一层都不能出现 `owner_id`、`owner_home`、`target_owner_home`、`user_id`、`workspace_root`、`credential_ref`、`channel`、`admin`、`is_admin`、`access_mode`、`override_data_sources`、`host_request_owner`，也不能有以 `__` 开头的键，否则返回 400 `INVALID_SCHEMA`。payload 里出现动作没有定义的字段同样返回 `INVALID_SCHEMA`。
+  - 源码可见性：插件有 `write`、`execute` 或 `assets.source` 任一能力时，`assets.get` 返回脚本代码和 skill 正文；否则这两项为空串并带 `source_redacted: true`（与旧 Broker 规则相同）。
+- **写操作的幂等：** 写动作必须带 `idempotency_key`，读动作不能带（都返回 400 `INVALID_SCHEMA`）。同一个 key、同一份 payload 重放，返回第一次的结果；同一个 key 换了 payload 返回 409 `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`。被领域拒绝（4xx，`outcome` 为 `not_started`）的写不占用 key。
+- **限流：** 每个插件安装、每个 owner 每秒最多 10 次读、2 次写，超出返回 429 `RATE_LIMITED`（`retryable: true`）。
+- **大小：** 单次返回最多 256 KiB，超出返回 413 `PAYLOAD_TOO_LARGE`（常见于代码很大的脚本详情）。
 - **脱敏：** 所有返回都经过宿主统一脱敏，不会返回凭据和密钥的值。
-- **兼容：** 旧的 `/plugin-host/query` 下的 `assets_summary`、`topology` 两个主题保持不变。
-- **命名空间：** 新动作放在 v2 的 `assets.*` 下，和现有的 `assets.delivery.*` 并列。
+- **兼容：** 旧的 `/plugin-host/query` 下的 `assets_summary`、`topology` 两个主题和内部 Broker 的 `assets.list/get/topology` 保持不变。
+- **命名空间：** 新动作放在 v2 的 `assets.*` 下，和现有的 `assets.delivery.*`、`assets.workspace.*` 并列。`host.capabilities.get` 会列出它们的 `payload_schema` 和 `available`。
 
 ---
 
 ## 1. 动作一览
 
-| 动作 | 类型 | 状态 | 用途 |
+| 动作 | 类型 | 需要的能力 | 用途 |
 |---|---|---|---|
-| `assets.list` | 读 | 底层已有，新登记到 v2，并扩展字段 | 列出四类资产，可带描述和使用统计 |
-| `assets.get` | 读 | 同上 | 查看单个资产详情 |
-| `assets.topology` | 读 | 底层已有，新登记到 v2 | 资产依赖图 |
-| `assets.flow` | 读 | **新增** | 以一个监控或工作流为起点的完整流程图 |
-| `assets.usage` | 读 | **新增** | 使用统计：运行次数、调用构成、skill 分项 |
-| `assets.candidates.list` | 读 | **新增** | 待固化或已固化的候选 |
-| `assets.candidates.approve` | 写 | **新增** | 用户主动要求时立即固化。默认情况下候选会自动固化，不需要调用这个动作 |
-| `assets.candidates.reject` | 写 | **新增** | 不要固化这个候选，之后同一指纹不再提议 |
-| `assets.save` | 写 | 底层已有，新登记到 v2，并扩展 | 保存工作流、固定脚本、skill，包括工作流草稿 |
+| `assets.list` | 读 | `read` + `assets.read` | 列出四类资产，可带描述和使用统计简表，分页 |
+| `assets.get` | 读 | 同上 | 查看单个资产详情，可带描述历史和使用统计 |
+| `assets.topology` | 读 | 同上 | 资产依赖图（节点精简版） |
+| `assets.flow` | 读 | 同上 | 以一个监控或工作流为起点的完整流程图 |
+| `assets.usage` | 读 | 同上 | 使用统计：运行次数、调用构成、skill 分项 |
+| `assets.candidates.list` | 读 | 同上 | 自动发现的固化候选，分页 |
+| `assets.candidates.approve` | 写 | `write` + `assets.write` | 用户主动要求时立即固化。默认情况下候选会自动固化，不需要调用 |
+| `assets.candidates.reject` | 写 | 同上 | 不要固化这个候选，之后同一指纹不再提议 |
+| `assets.save` | 写 | 同上 | 保存工作流（含草稿）、固定脚本，或只改工作流、脚本、skill 的描述 |
 
 现有的 `assets.workspace.*`（工作区资产）、`assets.extract.from_turns.*`（从对话中提炼资产）和 `assets.delivery.*`（资产分发）保持不变。`assets.candidates.*` 是从监控运行中自动发现的候选，和 `assets.extract.from_turns.*` 互不影响。
 
-关于监控的修改：本版接口里，监控本身只读。修改监控仍然在对话里让 agent 改，也就是页面上现有的"让 Agent 修改"按钮。
+**监控在本接口只读。** 修改监控仍然在对话里让 agent 改（页面上现有的"让 Agent 修改"按钮）；`assets.save` 对监控返回 403 `ASSET_READ_ONLY`。
+
+**可见范围：** 四类资产的可见范围和旧 Broker 相同：当前 owner 的工作流、固定脚本（含全局层脚本与工作流）、owner 自己的 skill（`skills/`、`learned/`）、调度监控与监控绑定。
 
 ---
 
@@ -96,109 +116,96 @@
 ### 2.1 `AssetRef`：资产引用
 
 ```json
-{"kind": "monitor|workflow|script|skill", "id": "…", "version": "可选；不填表示当前版本"}
+{"kind": "monitor|workflow|script|skill", "id": "…"}
 ```
+
+流程图节点里的 `asset` 另带 `"version"`（字符串，取不到时为空串）。
 
 ### 2.2 描述字段（四类资产共用）
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `description` | string，最多 4000 字 | 给人看的完整逻辑。存量资产没有描述时为空串 |
-| `description_revision` | int | 描述的版本号，每改一次加 1 |
-| `description_updated_at` | string | ISO 8601 时间，带时区，例如 `+08:00`；没有描述时为空串 |
-| `description_updated_by` | object \| null | `{"kind": "user\|agent", "display": "显示名"}`；没有描述时为 `null` |
+| `description` | string | 给人看的完整逻辑，最多 4000 字。没有描述时为空串。`assets.list` 里只给前 200 字 |
+| `description_truncated` | bool | 只在 `assets.list` 里出现：描述超过 200 字被截断时为 true |
+| `description_revision` | int | 描述的版本号，每改一次加 1；没有描述时为 0 |
+| `description_updated_at` | string | ISO 8601 时间，带本机时区偏移，例如 `2026-12-08T10:00:00+08:00`；没有描述时为空串 |
+| `description_updated_by` | object \| null | `{"kind": "user\|agent", "display": "显示名"}`；没有描述时为 `null`。页面写入的显示名是"插件页面" |
 | `description_source` | string | `user`：用户写的；`agent`：agent 自动生成或维护；`none`：还没有描述 |
-| `description_history` | array | 只有 `assets.get` 返回，保存最近 20 条（更早的自动丢弃），每条为 `{"revision", "at", "by", "summary"}`，`summary` 最多 200 字 |
+| `description_history` | array | 只有 `assets.get` 且 `include` 含 `description_history` 时返回。最近 20 条，每条 `{"revision", "at", "by", "summary"}`，`summary` 最多 200 字 |
+| `description_origin` | string | 只有 skill 有：`block`（单独写过描述）、`skill_md`（取 SKILL.md 头部 description）、`none` |
 
 补充约定：
 - **只改描述不算改逻辑。** 只改描述时 `description_revision` 加 1，资产自身的版本号（工作流和固定脚本的 `revision`、监控的 `logic_version`）不变。提交和当前完全相同的文字不算改动，版本号都不变。
+- **skill 没有单独写描述时**，`description` 取 SKILL.md 头部的 description，`description_source` 为 `agent`、`description_revision` 为 0、`description_origin` 为 `skill_md`。
 - **描述写入时脱敏**，不会出现密钥或凭据的值。
-- **存储位置**（读代码时参考，都在 owner 空间目录下，格式由 `agent/assets/asset_description.py` 定义）：
-  - 监控：`data/scheduler/descriptions/<job_id>.json`；
-  - 工作流、固定脚本：`data/asset_descriptions/<workflow|script>/<id>.json`；
-  - skill：skill 目录里 `skill_meta.json` 的 `asset_description` 字段。
+- **存储位置**（都在 owner 空间目录下，格式由 `agent/assets/asset_description.py` 定义）：监控 `data/scheduler/descriptions/<job_id>.json`；工作流、固定脚本 `data/asset_descriptions/<workflow|script>/<id>.json`；skill 是 skill 目录里 `skill_meta.json` 的 `asset_description` 字段。
 
-### 2.3 监控 `Monitor`
+### 2.3 列表项（`assets.list` 的 `items[]`）
+
+```json
+{"kind": "monitor", "id": "job_0123456789abcdef0123456789abcdef", "alias": "job05", "name": "20 分钟巡检",
+ "version": "12", "status": "active", "summary": "每 20 分钟一轮……", "used_by_count": 0,
+ "description": "每 20 分钟一轮：先读用户意见表……", "description_truncated": true, "description_revision": 3,
+ "description_updated_at": "2026-12-08T10:00:00+08:00", "description_updated_by": {"kind": "agent", "display": "agent"},
+ "description_source": "agent",
+ "usage": {"window_days": 7, "rounds": 504, "failed_rounds": 3, "avg_seconds": 245}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `kind`、`id`、`name` | `name` 最多 120 字 |
+| `alias` | 只有监控有，例如 `job05`；没有别名时为空串 |
+| `version` | 字符串。监控是逻辑版本（见 §2.4）；工作流、固定脚本是最新发布版本号（没有发布记录时是定义里的版本，例如 `1.0.0`）；skill 是定义里的版本 |
+| `status` | 监控：`active`、`paused`（已删除的监控不出现）；其余：`enabled`、`disabled` |
+| `summary` | 一句话简介，最多 200 字 |
+| `used_by_count` | 有多少个其他资产（工作流、脚本、skill、监控）通过结构化引用用到它 |
+| 描述字段 | `include` 含 `description` 时才有，见 §2.2（不含历史） |
+| `usage` | `include` 含 `usage` 时才有，近 7 天简表：监控 `{window_days, rounds, failed_rounds, avg_seconds}`；工作流、脚本 `{window_days, runs, failures, last_status}`；skill `{window_days, active_uses, distinct_tasks, carried_injections}`。统计读不到时这一项不出现 |
+
+排序：先按种类（monitor、workflow、script、skill），再按名字（不区分大小写），再按 ID。
+
+### 2.4 详情（`assets.get` 的 `asset`）
+
+详情由旧 Broker 的资产详情（标准描述符字段 `id`、`kind`、`name`、`version`、`summary`、`refs`、`used_by`、`runtime_summary`、`metadata` 等，以及各类自己的字段）加上下面的字段组成。`metadata` 里不再重复描述块。
+
+**所有种类：** §2.2 的描述字段；`used_by_count`；`include` 含 `usage` 时加 `usage`（§2.7 的完整统计，近 7 天）。
+
+**监控**（调度监控）额外字段：
 
 ```json
 {
-  "kind": "monitor",
-  "id": "job_0123456789abcdef0123456789abcdef",
-  "alias": "job05",
-  "name": "示例：20 分钟巡检",
-  "status": "active|paused|completed|deleted",
-  "description": "每 20 分钟一轮：先读用户意见表……", "description_revision": 3, "description_source": "agent",
-  "logic_version": 12,
-  "creation_basis": null,
+  "kind": "monitor", "id": "job_0123456789abcdef0123456789abcdef", "alias": "job05", "name": "20 分钟巡检",
+  "status": "active", "logic_version": 12, "version": "12", "creation_basis": null,
+  "uses": [{"kind": "script", "id": "sum_bundle"}],
   "rules": [
     {"id": "rule1", "name": "巡检", "enabled": true, "use_llm": true,
-     "schedule": {"kind": "every", "every_seconds": 1200, "timezone": "Asia/Shanghai"},
-     "execution_target": {"kind": "workflow", "id": "round_flow"},
-     "uses": [{"kind": "skill", "id": "judge_rules"}],
-     "delivery": {"mode": "local"}}
+     "schedule": {"kind": "every", "every_seconds": 1200, "timezone": "Asia/Shanghai"}, "schedule_text": "每 20 分钟",
+     "execution_target": {"kind": "workflow", "id": "round_flow", "version": null},
+     "uses": [{"kind": "skill", "id": "judge_rules"}], "delivery": {"mode": "origin"}}
   ],
-  "uses": [],
-  "refs": {"workflows": ["round_flow"], "scripts": [], "skills": ["judge_rules"]},
-  "last_run": {"at": "…", "status": "succeeded", "duration_ms": 245000},
-  "usage_summary": {"rounds_7d": 504, "failures_7d": 3}
+  "refs": {"workflows": ["round_flow"], "scripts": ["sum_bundle"], "skills": ["judge_rules"]},
+  "used_by_count": 0
 }
 ```
 
-字段说明：
 - **`logic_version`：** 逻辑版本，只增不减。算法：各条规则当前的定义代数之和（单任务监控就是它自己的定义代数），再加上已删除规则的个数。
   - 会加 1 的改动：时间、提示词、是否用模型、执行目标、前后置检查等逻辑字段，以及暂停和恢复。
   - 不会变的改动：每次运行、改名、改通知方式、只改描述、只改 `uses`。
-  - 监控内部还有一个记录版本号（运行很久的监控可能已经上千），它每跑一轮就会上涨，不对外展示。
-- **`creation_basis`：** 同一会话里刚建过监控、用户又明确要求"再建一条"时，新监控记下用户的原话（1–500 字）。正常新建时为 `null`。
-- **`schedule.kind`：** 取值为 `at`、`every`、`cron`。
-- **`uses`：** 顶层 `uses` 是整个监控（主提示词）声明会用到的资产，`rules[].uses` 是某条规则声明的。每个列表最多 32 项，只认结构化 ID（R4）。
-- **`refs`：** 汇总监控引用到的所有资产，包括执行目标、`uses` 和前置检查用到的工具资产。
+  - 监控内部还有一个记录版本号，每跑一轮就会上涨，不对外展示。
+- **`creation_basis`：** 同一会话里刚建过监控、用户又明确要求"再建一条"时，记下用户的原话（1–500 字）；正常新建时为 `null`。
+- **`rules`：** 单任务监控只有一条 `id` 为空串的规则。`schedule` 只含 `kind`（`at`、`every`、`cron`）、`every_seconds`、`expression`、`at`、`timezone` 中存在的项；`delivery.mode` 是调度的通知方式（`origin`、`local`、`bound`、`multi`、`primary_only`、`dual_deliver`、`fallback_on_failure`、`severity_routed`），不通知时为 `none`。`execution_target` 为 `{"kind", "id", "version"}`，没有执行目标时为 `null`。
+- **`uses`：** 顶层是整个监控（主提示词）声明会用到的资产，`rules[].uses` 是某条规则声明的，每个列表最多 32 项，只认结构化 ID（R4）。
+- **`refs`：** 监控引用到的所有资产，包括执行目标、`uses`、规则工具与前置检查用到的工具资产。
+- 最近一次运行在 `metadata.last_run`（`{stage, status, duration_ms, result_summary, finished_at}`），累计情况在 `runtime_summary`。
 
-### 2.4 工作流 `Workflow`
-
-```json
-{
-  "kind": "workflow", "id": "round_flow", "name": "示例巡检流程", "version": "3", "draft": false,
-  "summary": "一句话简介", "description": "…", "description_revision": 2,
-  "steps": [
-    {"step_id": "run", "name": "跑一轮", "mode": "deterministic_script", "script_id": "run_round",
-     "next_step_ids": ["exit"], "ui_position": {"x": 120, "y": 80}, "description": "…",
-     "on_error": "escalate_to_agent", "retry_policy": {"max_attempts": 3, "retryable_codes": ["…"]}},
-    {"step_id": "exit", "name": "按退出码分支", "mode": "condition_branch",
-     "condition": {"op": "…"}, "next_step_ids": ["judge", "log"], "ui_position": {"x": 120, "y": 200}}
-  ],
-  "refs": {"scripts": ["run_round", "judge"], "skills": ["judge_rules"], "workflows": []},
-  "used_by": {"monitors": ["job_0123456789…"]}
-}
-```
-
-- 步骤字段沿用现有的 `WorkflowStepSpec`：`step_id`、`name`、`mode`、`script_id`、`skill_ids`、`skill_tags`、`condition`、`on_error`、`inputs_map`、`timeout_seconds`、`config`、`description`、`next_step_ids`、`depends_on`、`ui_position`、`foreach`、`retry_policy`、`tool_spec`、`subworkflow_ref`、`notification_spec`。
+**工作流**额外字段：`steps`（字段沿用 `WorkflowStepSpec`：`step_id`、`name`、`mode`、`script_id`、`skill_ids`、`skill_tags`、`condition`、`on_error`、`inputs_map`、`timeout_seconds`、`config`、`description`、`next_step_ids`、`depends_on`、`ui_position`、`foreach`、`retry_policy`、`tool_spec`、`subworkflow_ref`、`notification_spec`）、`edges`（画布连线 `{from_step_id, to_step_id, label}`）、`body_markdown`、`version`（最新发布版本号）、`draft`（有没有未发布的草稿，bool）。
 - `mode` 的取值：`deterministic_script`、`llm_skill_analysis`、`hybrid`、`http_request`、`script_transform`、`condition`、`tool_call`、`llm_prompt`、`subworkflow`、`condition_branch`、`approval_wait`、`notification`、`script`、`agent_task`。
 
-### 2.5 固定脚本 `Script`
+**固定脚本**额外字段：`code`（见 §0.4 源码可见性）、`entrypoint`、`interpreter`、`timeout_seconds`、`version`（最新发布版本号）、`script_name`、`device_name`、`log_source_name`、`source_bindings`、`source_check`。
 
-```json
-{"kind": "script", "id": "run_round", "name": "跑一轮", "version": "2", "summary": "…", "description": "…",
- "content_sha256": "02f4e4285d3d…", "data_sources": [], "credential_refs": [{"...": "只含引用，不含值"}],
- "used_by": {"workflows": ["round_flow"], "monitors": []},
- "runtime_summary": {"last_run_at": "…", "last_status": "succeeded", "run_count": 96, "consecutive_failures": 0}}
-```
+**skill** 额外字段：`body_markdown`（见 §0.4）、`description_origin`、`lifecycle`：学习来的 skill 为 `{"state": "trial|active|cooled|archived|disabled", "quality": "trial|established|unreliable", "uses_to_establish": 2}`，其他 skill 为 `null`。`uses_to_establish` 表示还差几次有效使用才能转为 established（页面上的"还差 N 次转正"）；已经转正时为 0，不能转正时为 `null`。
 
-### 2.6 Skill `Skill`
-
-```json
-{"kind": "skill", "id": "judge_rules", "name": "示例判定口径", "version": "4", "summary": "…", "description": "…",
- "lifecycle": {"state": "trial|active|cooled|archived|disabled", "quality": "trial|established|unreliable",
-               "uses_to_establish": 2},
- "used_by": {"workflows": ["round_flow"], "monitors": []}}
-```
-
-- `uses_to_establish` 表示还差几次有效使用才能转为 established，也就是页面上的"还差 N 次转正"。已经转正时为 0；这个 skill 不能转正时为 `null`。
-- `lifecycle` 只有学习来的 skill 才有，其他 skill 为 `null`。
-- `description_origin` 取值 `block`、`skill_md`、`none`。skill 没有单独写描述时，`description` 取 SKILL.md 里的 description，`description_origin` 为 `skill_md`。
-- 内置、共享、插件和工作区 skill 的描述只读，改它们返回 `ASSET_READ_ONLY`。只有 owner 自己的 skill（自建、学习来的）可以改描述。
-
-### 2.7 使用统计 `Usage`
+### 2.5 使用统计 `Usage`
 
 skill：
 ```json
@@ -214,7 +221,7 @@ skill：
 | `active_uses` | 模型主动读取或调用的次数（事件 `manual_get`、`manual_search`、`executed`） |
 | `distinct_tasks` | 主动使用涉及的不同任务数。"高频"排行按这个排序 |
 | `helped` / `hurt` | 定时任务的一轮结束时自动记录的效果：这一轮主动用过这个 skill，结果 `done` 记 helped，`failed` 记 hurt。每个 skill 在每一轮最多记一次，第一次的结论为准。只携带没主动用、被取消、交互式对话都不记。只是统计，不影响 skill 的转正和降级 |
-| `lifecycle` | 同 §2.6，非学习来的 skill 为 `null` |
+| `lifecycle` | 同 §2.4，非学习来的 skill 为 `null` |
 | `by_version[].version` | 内容和当前版本或上一个稳定版本一致时是版本号（字符串），否则是内容的 sha256，取不到时为空串 |
 
 固定脚本和工作流：
@@ -258,136 +265,169 @@ skill：
 - `window_days` 不合法时返回 `INVALID_SCHEMA`。
 - **刷新频率：** 统计按 owner 定期刷新，最多滞后一个刷新间隔加一次刷新耗时。间隔是设置项 `asset_usage_refresh_seconds`，默认 900 秒（15 分钟）；设为 0 时只随每日维护刷新。升级后每个 owner 的第一次刷新要把已有记录分析一遍（实测几秒），之后每次只读新增部分。
 - 明细（每次调用、指纹）保留 31 天；轮次汇总、资产使用和 skill 事件保留 92 天。
+- `assets.list` 的 `usage` 简表从这里取：监控的 `failed_rounds` 是 `by_outcome` 里 `failed` 组的轮数。
 
-### 2.8 流程图 `Flow`
+### 2.6 流程图 `Flow`
 
 ```json
 {
-  "root": "monitor:job_0123456789…",
-  "groups": [{"key": "workflow:round_flow@3", "kind": "workflow", "name": "…", "description": "…"}],
-  "nodes": [{"key": "step:round_flow/run", "type": "step", "mode": "deterministic_script",
-             "group": "workflow:round_flow@3", "label": "跑一轮", "description": "…",
-             "asset": {"kind": "script", "id": "run_round", "version": "2"}, "ui_position": {"x": 120, "y": 80}}],
-  "edges": [{"from": "cond:round_flow/exit", "to": "step:round_flow/judge", "kind": "branch", "label": "退出码 = 10"},
-            {"from": "step:round_flow/judge", "to": "script:judge@1", "kind": "uses", "source": "observed", "count": 69}],
-  "warnings": [{"code": "DESCRIPTION_REF_MISSING", "detail": "描述提到 ip_lookup，但引用里没有"}]
+  "root": "monitor:job_0123456789abcdef0123456789abcdef",
+  "root_group": "monitor:job_0123456789abcdef0123456789abcdef@12",
+  "groups": [{"key": "workflow:round_flow@3", "kind": "workflow", "id": "round_flow", "name": "巡检流程", "version": "3",
+              "description": "前 200 字", "description_truncated": false}],
+  "nodes": [{"key": "trigger:job_0123…/rule1", "type": "trigger", "group": "monitor:job_0123…@12", "label": "巡检 · 每 20 分钟",
+             "rule_id": "rule1", "use_llm": true},
+            {"key": "step:round_flow/run", "type": "step", "mode": "deterministic_script", "group": "workflow:round_flow@3",
+             "label": "跑一轮", "description": "…", "asset": {"kind": "script", "id": "run_round", "version": "2"},
+             "ui_position": {"x": 120, "y": 80}},
+            {"key": "script:run_round@2", "type": "asset", "group": "script:run_round@2", "label": "跑一轮",
+             "asset": {"kind": "script", "id": "run_round", "version": "2"}}],
+  "edges": [{"from": "trigger:job_0123…/rule1", "to": "step:round_flow/run", "kind": "next"},
+            {"from": "cond:round_flow/exit", "to": "step:round_flow/judge", "kind": "branch", "label": "run.exit_code = 10"},
+            {"from": "step:round_flow/run", "to": "script:run_round@2", "kind": "uses", "source": "declared"},
+            {"from": "trigger:job_0123…/rule1", "to": "script:run_round@2", "kind": "uses", "source": "observed",
+             "count": 69, "rounds": 69, "rule_id": "rule1"}],
+  "warnings": [{"code": "DESCRIPTION_REF_MISSING", "group": "monitor:job_0123…@12", "kind": "script", "id": "ip_lookup",
+                "detail": "描述提到 script:ip_lookup，但引用里没有"}],
+  "truncated": false
 }
 ```
 
-**`groups`：** 每个一等公民资产各占一组，`key` 的格式是 `kind:id@version`。页面可以按组着色，标出某一部分属于哪个资产。
+**`groups`：** 每个出现在图里的一等公民资产一组，`key` 格式为 `kind:id@version`（监控的 version 是逻辑版本，工作流、脚本是发布版本号）。页面可以按组着色。
 
-**`nodes[].type` 的取值：**
+**`nodes[].key` 的格式：**
 
-| 取值 | 含义 |
+| key | 含义 |
 |---|---|
-| `trigger` | 监控规则，也就是触发入口 |
-| `step` | 工作流步骤 |
-| `condition` | 条件分支 |
-| `notification` | 通知 |
-| `asset` | 被引用的固定脚本、skill 或子工作流 |
+| `trigger:<job_id>/<rule_id>`，单任务监控为 `trigger:<job_id>` | 监控规则（触发入口） |
+| `step:<workflow_id>/<step_id>` | 工作流步骤 |
+| `cond:<workflow_id>/<step_id>` | 条件分支步骤（mode 为 `condition` 或 `condition_branch`） |
+| `notify:<workflow_id>/<step_id>` | 通知步骤（mode 为 `notification`） |
+| `notify:<job_id>/<rule_id>`，单任务为 `notify:<job_id>` | 监控规则的通知（`delivery.mode` 不是 `none` 时） |
+| `kind:id@version` | 被引用的固定脚本、skill、未展开的子工作流（与组键相同）；找不到的资产为 `kind:id@` 并带 `missing: true` |
 
-**`edges[].kind` 的取值：**
+**`nodes[]` 字段：** `key`、`type`（`trigger`、`step`、`condition`、`notification`、`asset`）、`label`（最多 80 字），以及按类型出现的 `group`、`mode`、`description`（前 200 字）、`asset`（AssetRef + version）、`ui_position`、`rule_id`、`use_llm`、`delivery_mode`、`missing`。
 
-| 取值 | 含义 |
+**`edges[]` 字段：** `from`、`to`、`kind`，以及可选的 `label`、`source`、`count`、`rounds`、`rule_id`。
+
+| `kind` | 含义 |
 |---|---|
-| `next` | 顺序执行 |
-| `branch` | 条件分支，`label` 写条件 |
-| `uses` | 引用资产 |
-| `subworkflow` | 进入子工作流 |
+| `next` | 顺序执行：触发 → 执行目标工作流的入口步骤（工作流找不到时连到它的资产节点）、步骤 → 步骤（带画布标签时有 `label`）、触发 → 通知 |
+| `branch` | 从条件分支步骤出去的连线，`label` 是画布标签，没有时是目标步骤的条件（例如 `run.exit_code = 10`） |
+| `uses` | 引用资产，带 `source`。规则的执行目标是固定脚本时，触发节点用 `uses`（`declared`）边连到这个脚本 |
+| `subworkflow` | 进入子工作流（连到子工作流入口步骤；成环、超深、不展开或找不到时连到子工作流资产节点） |
+
+步骤之间的连线取步骤的 `next_step_ids`、画布连线 `edges` 和 `depends_on` 的并集；三者都没有时按步骤顺序串起来（与引擎默认顺序一致）。没有入边的步骤是入口。监控的执行目标工作流总会展开（`expand_subworkflows` 只管子工作流）。
 
 **`edges[].source`：** 只在 `uses` 边上出现。
-- `declared`：来自 `uses` 或 `script_id`、`skill_ids` 等声明，页面建议画虚线；
-- `observed`：来自最近运行的实际调用，带 `count`，页面建议画实线。
+- `declared`：来自监控和规则的 `uses`、执行目标、步骤的 `script_id`、`skill_ids` 等声明，页面建议画虚线；
+- `observed`：来自近 `observed_window_days` 天实际调用（S3 `observed_refs`），带 `count`（调用次数）、`rounds`（涉及轮数）、`rule_id`，页面建议画实线。只画已登记的脚本、工作流、skill（还没固化的指纹不进图，见候选）；边从调用所属规则的触发节点出发，找不到规则时从第一条规则出发；已经展开的工作流（执行目标或子工作流）本身就是图里的步骤，不再另画观察边，只参与下面两类提示。
 
 **`warnings[].code`：**
-- `DESCRIPTION_REF_MISSING`：描述里提到了某个资产，但引用里没有；
-- `DECLARED_NOT_OBSERVED`：声明了引用，但近期一次都没有调用；
-- `OBSERVED_NOT_DECLARED`：实际调用了，但没有声明。
+- `DESCRIPTION_REF_MISSING`：某组（监控或展开的工作流）的描述提到了某个资产，但这组的结构化引用里没有（R4）；
+- `DECLARED_NOT_OBSERVED`：监控级声明（规则执行目标、规则与监控的 `uses`、其他结构化引用）近期一次都没有调用（步骤内部的引用不在这里核对，引擎内的调用不按步骤记录）；
+- `OBSERVED_NOT_DECLARED`：近期实际调用了，但监控和展开的工作流里都没有声明，带 `count`、`rounds`；
+- `ASSET_REF_NOT_FOUND`：引用的资产在当前 owner 下找不到（节点带 `missing: true`）；
+- `SUBWORKFLOW_CYCLE`：子工作流成环，没有再展开；
+- `SUBWORKFLOW_DEPTH_LIMIT`：子工作流超过 5 层（根工作流为第 0 层），没有再展开；
+- `FLOW_TRUNCATED`：图超过上限被截断，带 `dropped_nodes`、`dropped_edges`。
 
-### 2.9 候选 `Candidate`
+**上限与顺序：** 最多 500 个节点、2000 条连线，整个结果按单次返回上限留余量（约 240 KB）裁剪；超出时按构建顺序保留前面的部分，`truncated` 为 true 并给出 `FLOW_TRUNCATED`。同一个工作流只展开一次。顺序只由资产定义决定，重复查询结果相同。
+
+### 2.7 候选 `Candidate`
+
+候选由自动固化服务（`agent/assets/asset_candidates.py`）提供，接口原样返回它的结构：
 
 ```json
 {"candidate_id": "cand_…", "kind": "script|workflow|skill", "status": "pending|auto_promoted|promoted|rejected",
  "source_monitor": {"kind": "monitor", "id": "job_0123456789…"},
  "evidence": {"fingerprint": "sha256:…", "path": "tmp/sum_bundle.py", "rounds": 6, "occurrences": 6,
               "window_days": 3, "sample_run_ids": ["…"]},
- "proposal": {"name": "汇总 bundle", "description": "…"},
+ "proposal": {"name": "汇总 bundle", "asset_id": "sum_bundle", "description": "…"},
  "promoted_asset": {"kind": "script", "id": "sum_bundle", "version": "1"},
  "rewire": {"status": "not_started|shadowing|switched|diverged", "parity": 1.0, "rounds_compared": 72},
- "created_at": "…"}
+ "uses": {"status": "declared|already|pending|skipped", "reason": "…"},
+ "blocked": {"code": "SOURCE_CHANGED", "message": "…", "at": "…", "attempts": 1, "retry_after": 1765160000.0},
+ "rejection": {"reason": "…", "actor": "…", "at": "…"},
+ "created_at": "…", "updated_at": "…"}
 ```
 
-`status` 的含义：
-- `auto_promoted`：达到门槛后自动固化；
-- `promoted`：用户主动要求固化；
-- `rewire`：表示来源监控改为引用这个新资产的进度，切换前需要先经过影子运行，`parity` 是比对一致率。
+- `status`：`auto_promoted` 达到门槛后自动固化；`promoted` 用户主动要求固化。
+- `source_monitor`：按路径直接固化、又找不到对应监控时为 `null`。
+- `evidence`：工作流候选另带 `sequence[{fingerprint, path, content_sha256, asset_id}]`（反复按同样顺序跑的那串脚本）。
+- `proposal.asset_id`：建议的资产 ID。
+- `promoted_asset.version`：有发布历史时是历史版本号，没有时是 `r<revision>`；工作流候选固化成草稿时为 `draft`（ID 已发布过时为 `published`）。还没固化时为 `null`。
+- `rewire`：来源监控改为引用这个新资产的进度，切换前要先经过影子运行，`parity` 是比对一致率。
+- `uses`：固化后在来源监控 `uses` 里声明这个资产的结果：`declared` 已声明、`already` 原本就有、`pending` 待声明、`skipped` 没声明（`reason` 例如 `MONITOR_NOT_FOUND`、`USES_FULL`、`DESCRIPTION_FULL`、`NO_SOURCE_MONITOR`）。没有时为 `null`。
+- `blocked`：自动固化被挡住的原因（错误码、说明、时间、已尝试次数、下次重试的 Unix 时间）；没有时为 `null`。
+- `rejection`：拒绝原因（已脱敏，最多 500 字）、操作者和时间；没拒绝时为 `null`。
 
 ---
 
 ## 3. 各动作详细说明
 
-### 3.1 `assets.list`
+### 3.1 `assets.list`（读）
 
 | payload 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `kind` | `monitor\|workflow\|script\|skill\|all` | `all` | 资产类型 |
-| `include` | array | `["description"]` | 可以加 `usage`，返回使用统计的简表 |
-| `query` | string | | 名字或描述中包含的文字 |
-| `status` | string | | 按状态过滤 |
-| `limit` / `cursor` | | | 分页，见 §0.4 |
+| `kind` | `monitor\|workflow\|script\|skill\|all` | `all` | 其他值返回 400 `ASSET_KIND_INVALID` |
+| `include` | array，取值 `description`、`usage`，不重复 | `["description"]` | 给 `[]` 时只返回基本字段 |
+| `query` | string，1–256 字 | | ID、名字、别名、简介或描述全文里包含这段文字（不区分大小写） |
+| `status` | string，1–32 字 | | 只返回 `status` 完全相同的项，取值见 §2.3 |
+| `limit` / `cursor` | | 50 | 分页，见 §0.4 |
 
-返回：`{"items": [...], "next_cursor": "…"}`。
+返回：`{"items": [列表项], "next_cursor": "…" | null}`，列表项见 §2.3。
 
-每一项包含：`kind`、`id`、`name`、`version`、`status`、`summary`、`used_by_count`；`include` 中有 `description` 时，加上 §2.2 的描述字段（不含 history）；`include` 中有 `usage` 时，加上 `usage` 简表。
-
-### 3.2 `assets.get`
+### 3.2 `assets.get`（读）
 
 | payload 字段 | 类型 | 说明 |
 |---|---|---|
-| `kind` | string | 必填 |
-| `id` | string | 必填，监控也可以填别名，比如 `job05` |
-| `include` | array | 可选，取值 `description_history`、`usage` |
+| `kind` | string | 必填，四类之一 |
+| `id` | string，1–128 字节 | 必填。监控也可以填别名，例如 `job05` |
+| `include` | array，取值 `description_history`、`usage` | 可选，默认 `[]` |
 
-返回：`{"asset": Monitor|Workflow|Script|Skill}`，结构见 §2.3–§2.6。
+返回：`{"asset": 详情}`，见 §2.4。找不到返回 404 `ASSET_NOT_FOUND`。
 
-### 3.3 `assets.topology`
+### 3.3 `assets.topology`（读）
 
-- payload：`{"root": "kind:id"}`，`root` 可选，不填返回整张依赖图。
-- 返回：依赖图的节点、边和环，沿用现有 `build_asset_topology` 的结果。
+- payload：`{"root": "kind:id"}`，`root` 可选（3–300 字），不填返回整张依赖图；监控可以用别名。
+- 返回：`{"nodes": [{"key", "kind", "id", "name", "version", "enabled", "missing", "in_cycle", "used_by_count"}], "edges": [{"from", "to", "relation"}], "cycles": [[key, ...]], "has_cycles": bool}`。
+  - 节点键是 `kind:id`，按键排序；`missing` 为 true 表示被引用但找不到。
+  - `relation`：监控指向工作流为 `triggers`，其余为 `uses_<kind>`（例如 `uses_script`）。
+  - `root` 给出时只含从它出发能到达的部分。
+- 错误：`root` 的 kind 不合法返回 `ASSET_KIND_INVALID`；不存在返回 `ASSET_NOT_FOUND`。
 
-### 3.4 `assets.flow`
+### 3.4 `assets.flow`（读）
 
 | payload 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `root` | AssetRef | 必填 | 起点，只能是 monitor 或 workflow |
+| `root` | `{"kind", "id"}` | 必填 | 起点，只能是 monitor（可以用别名）或 workflow |
 | `observed_window_days` | int，1–30 | 3 | 统计实际调用的时间窗 |
 | `expand_subworkflows` | bool | true | 是否展开子工作流 |
-| `include_observed` | bool | true | 是否返回 `observed` 类型的边 |
+| `include_observed` | bool | true | 为 false 时不画 `observed` 边，也不给 `DECLARED_NOT_OBSERVED`、`OBSERVED_NOT_DECLARED` |
 
-返回：`Flow`，见 §2.8。
+返回：`Flow`，见 §2.6。可能的错误：`ASSET_KIND_INVALID`、`FLOW_ROOT_UNSUPPORTED`（起点是 script 或 skill）、`ASSET_NOT_FOUND`。
 
-可能的错误：`ASSET_NOT_FOUND`、`FLOW_ROOT_UNSUPPORTED`。
-
-### 3.5 `assets.usage`
+### 3.5 `assets.usage`（读）
 
 | payload 字段 | 类型 | 默认值 |
 |---|---|---|
 | `kind` | string | 必填 |
-| `id` | string | 必填 |
+| `id` | string | 必填（监控可以用别名） |
 | `window_days` | int，1–90 | 7 |
 
-返回：`Usage`，按资产类型不同，结构见 §2.7。
+返回：`Usage`，按资产类型不同，结构见 §2.5；`meta.provenance` 为 `projection`。资产不存在返回 `ASSET_NOT_FOUND`，`window_days` 越界返回 `INVALID_SCHEMA`。
 
-### 3.6 `assets.candidates.list`
+### 3.6 `assets.candidates.list`（读）
 
 | payload 字段 | 类型 | 默认值 |
 |---|---|---|
 | `status` | `pending\|auto_promoted\|promoted\|rejected\|all` | `all` |
-| `kind` | string | |
-| `source_monitor` | AssetRef | |
-| `limit` / `cursor` | | |
+| `kind` | `script\|workflow\|skill` | 不过滤；其他值返回 `ASSET_KIND_INVALID` |
+| `source_monitor` | `{"kind": "monitor", "id"}` | 不过滤；kind 不是 monitor 返回 `ASSET_KIND_INVALID`；id 可以是别名 |
+| `limit` / `cursor` | | 50 |
 
-返回：`{"items": [Candidate], "next_cursor": "…"}`。
+返回：`{"items": [Candidate], "next_cursor": "…" | null}`。
 
 ### 3.7 `assets.candidates.approve`（写，必须带 `idempotency_key`）
 
@@ -395,32 +435,56 @@ skill：
 
 | payload 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `candidate_id` | string | 必填 | |
-| `name` | string | 用建议值 | 可以覆盖 |
-| `description` | string | 用建议值 | 可以覆盖 |
-| `rewire` | bool | false | 为 true 时，同时启动影子运行，比对通过后让来源监控改为引用这个资产 |
+| `candidate_id` | string，1–128 字节 | 必填 | |
+| `name` | string，1–120 字 | 用建议值 | 可以覆盖 |
+| `description` | string | 用建议值 | 可以覆盖，不能只有空白（`ASSET_DESCRIPTION_INVALID`） |
+| `rewire` | bool | false | 为 true 时表示希望来源监控改为引用这个资产；影子运行由 agent 启动，比对通过后才切换 |
 
-返回：`{"asset": AssetRef, "rewire": {"status": "not_started|shadowing"}}`。
+返回：`{"candidate_id", "status": "promoted", "asset": {"kind", "id", "version"}, "rewire": {"status": "not_started"}, "uses", "next_action"}`。
+- 操作者记为"用户（插件页面）"。`pending`、`rejected` 的候选都可以固化。
+- `rewire: true` 时 `next_action` 给出下一步说明：工作流是"草稿已就绪，补全发布后由 agent 对来源监控启动影子运行，比对一致后才切换"；脚本和 skill 已经在来源监控的 `uses` 里声明，不需要影子运行。本动作不会直接切换监控。
+- 错误：`CANDIDATE_NOT_FOUND`、`CANDIDATE_ALREADY_SETTLED`，以及 §5 列出的固化失败错误码。
 
 ### 3.8 `assets.candidates.reject`（写，必须带 `idempotency_key`）
 
-- payload：`{"candidate_id": "…", "reason": "可选"}`。
-- 返回：`{"candidate_id": "…", "status": "rejected"}`。之后同一指纹不再提议。
+- payload：`{"candidate_id": "…", "reason": "可选，最多 500 字"}`。
+- 返回：`{"candidate_id": "…", "status": "rejected"}`。之后同一种类、同一指纹在任何监控下都不再提议。
+- 只有 `pending` 的候选可以拒绝；已经拒绝的再拒绝一次原样返回；已经固化的返回 `CANDIDATE_ALREADY_SETTLED`。
 
 ### 3.9 `assets.save`（写，必须带 `idempotency_key`）
 
 | payload 字段 | 类型 | 说明 |
 |---|---|---|
-| `kind` | `workflow\|script\|skill` | 必填。监控不走这个动作，见 §1 |
-| `id` | string | 必填 |
-| `definition` | object | 资产定义。工作流的步骤字段见 §2.4 |
-| `description` | string | 逻辑有改动时必填（R2），否则返回 `ASSET_DESCRIPTION_STALE` |
-| `draft` | bool | 只对工作流有效。为 true 时存成草稿：不发布、不能被监控引用。页面画图生成工作流时用这个 |
-| `expected_revision` | int | 并发保护。和当前版本号不一致时返回 `ASSET_REVISION_CONFLICT` |
+| `kind` | `workflow\|script\|skill` | 必填。`monitor` 返回 403 `ASSET_READ_ONLY`，其他值返回 `ASSET_KIND_INVALID` |
+| `id` | string，1–128 字节 | 必填 |
+| `definition` | object | 资产定义，见下。skill 不接受（只能改描述） |
+| `description` | string | 新建、或逻辑有改动时必填（R2），否则返回 `ASSET_DESCRIPTION_STALE`；不能为空白、不超过 4000 字（`ASSET_DESCRIPTION_INVALID`） |
+| `draft` | bool，默认 false | 只对工作流有效。为 true 时存成草稿：不发布、不能被监控引用、调度读不到。页面画图生成工作流时用这个，之后由 agent 补全、预览并发布 |
+| `expected_revision` | int ≥ 0 | 并发保护。和当前定义版本号不一致时返回 409 `ASSET_REVISION_CONFLICT`。资产正被其他资产引用（例如被监控使用）时，修改定义必须带它，否则返回 409 `ASSET_REVISION_REQUIRED` |
 
-`definition` 里不能直接写凭据引用，宿主会拒绝 `credential_ref`（见 §0.4）。需要凭据的脚本或步骤，由 agent 在补全草稿时绑定（流程：页面画图存草稿 → agent 补全 → 预览 → 发布）。
+`definition` 和 `description` 至少给一个（都没有返回 `INVALID_SCHEMA`）：
 
-返回：`{"asset": AssetRef, "revision": 4, "description_revision": 3}`。
+- **只给 `description`**：只改描述（工作流、固定脚本、owner 自己的 skill），来源记 `user`、显示名"插件页面"；`expected_revision` 核对定义版本号。skill 的版本号是 `skill_meta.json` 的 `revision`，每写一次描述也加 1（skill 的 SKILL.md 和版本不变）。内置、共享、插件、工作区 skill 返回 `ASSET_READ_ONLY`。
+- **工作流 `definition`**：`{"descriptor": {"name", "summary", ...}, "steps": [步骤], "edges": [画布连线], "body_markdown", "enabled", "schedule_ids", "datasource_ids"}`，顶层其他键忽略。
+  - 描述符的 `id`、`kind` 可以不给，给了必须是本工作流和 `workflow`；没给的 `access_targets`、`data_sources`、`credential_refs` 补空数组、`io_contract` 补空对象，没给 `name` 时用 ID。
+  - `metadata` 里的宿主管理键会被剥离，并在返回的 `stripped_metadata_keys` 里列出。
+  - 每个步骤至少要有 `step_id`、`name` 和合法的 `mode`（见 §2.4）；其余字段走与 agent 工作流工具 `save` 相同的严格校验，不通过返回 `ASSET_DEFINITION_INVALID`。
+  - 存草稿（`draft: true`）时忽略 `description`，正式描述不变；发布草稿时由 agent 按 R2 补描述。
+- **固定脚本 `definition`**：只认 `descriptor`、`code`、`entrypoint`（默认 `main.py`）、`interpreter`（`python3`、`bash`、`sh`，默认 `python3`）、`timeout_seconds`（默认 120），有其他键返回 `ASSET_DEFINITION_INVALID`。
+  - 新建时必须有 `descriptor` 和 `code`。更新时 `definition` 里没给的项（例如只改 `code`）沿用当前值；给了 `descriptor` 就整份替换，缺省补齐规则同工作流。
+  - 与 agent 脚本工具 `register`/`update` 同一保存路径。
+- `definition` 的任何一层都不能写凭据引用（`credential_ref` 会被宿主拒绝，见 §0.4）。需要凭据的脚本或步骤，由 agent 在补全草稿时绑定（流程：页面画图存草稿 → agent 补全 → 预览 → 发布）。
+
+返回：
+
+```json
+{"asset": {"kind": "workflow", "id": "round_flow"}, "revision": 4, "description_revision": 3, "draft": false,
+ "stripped_metadata_keys": []}
+```
+
+- `revision`：保存后的定义版本号；存草稿时为 `null`（正式定义没变）。
+- `description_revision`：保存后的描述版本号（存草稿时是当前正式描述的版本号）。
+- `stripped_metadata_keys`：只改描述时没有这个字段。
 
 ---
 
@@ -443,39 +507,57 @@ skill：
 
 ---
 
-## 5. 错误码（新增）
+## 5. 错误码
 
-下表只列新增的错误码。现有的通用错误码（例如 `INVALID_SCHEMA`）含义不变。
+资产接口返回的领域错误码（`outcome` 都是 `not_started`，没有写入）：
 
-| code | 含义 | 调用方怎么处理 |
-|---|---|---|
-| `ASSET_NOT_FOUND` | 资产不存在，或者不在当前 owner 下 | 检查 kind 和 id |
-| `ASSET_KIND_INVALID` | `kind` 取值不合法 | 只能用四类资产之一 |
-| `ASSET_DESCRIPTION_STALE` | 改了逻辑，但没有同步更新描述（R2） | 带上新的 `description` 重新提交 |
-| `ASSET_DESCRIPTION_INVALID` | 描述为空、只有空白，或超过 4000 字 | 修正描述后重新提交 |
-| `ASSET_READ_ONLY` | 资产不能由当前 owner 修改，例如内置 skill 的描述 | 不要修改这个资产 |
-| `ASSET_REVISION_CONFLICT` | `expected_revision` 和当前版本不一致 | 重新读取后再提交 |
-| `ASSET_DEFINITION_INVALID` | 定义没通过校验，例如步骤的 mode 非法、坐标不是有限数值 | 按错误里给出的字段修正 |
-| `FLOW_ROOT_UNSUPPORTED` | `assets.flow` 的起点不是 monitor 或 workflow | 换一个起点 |
-| `CANDIDATE_NOT_FOUND` | 候选不存在 | |
-| `CANDIDATE_ALREADY_SETTLED` | 候选已经固化或被拒绝 | 重新读取当前状态 |
-| `SCHEDULER_RECENT_MONITOR_EXISTS` | 新建监控时，同一会话最近已经建过一个监控（R1）。这个错误只返回给 agent 的工具，不会出现在页面接口里 | agent 改为给已有监控加规则，或者在 `new_monitor_basis` 里引用用户"再建一条"的原话 |
+| code | HTTP | 含义 | 调用方怎么处理 |
+|---|---|---|---|
+| `ASSET_NOT_FOUND` | 404 | 资产不存在，或不在当前 owner 下 | 检查 kind 和 id |
+| `ASSET_KIND_INVALID` | 400 | `kind` 取值不合法（按动作要求） | 只能用该动作允许的资产类型 |
+| `FLOW_ROOT_UNSUPPORTED` | 400 | `assets.flow` 的起点不是 monitor 或 workflow | 换一个起点 |
+| `ASSET_DESCRIPTION_STALE` | 400 | 新建或改了逻辑，但没有同步提交描述（R2） | 带上新的 `description` 重新提交 |
+| `ASSET_DESCRIPTION_INVALID` | 400 | 描述为空、只有空白，或超过 4000 字 | 修正描述后重新提交 |
+| `ASSET_DEFINITION_INVALID` | 400 | 定义没通过校验，例如步骤 mode 非法、缺字段、skill 带了 definition、非工作流带 `draft: true` | 按 `message` 修正 |
+| `ASSET_READ_ONLY` | 403 | 资产不能经本接口修改：监控、内置/共享/插件/工作区 skill | 不要修改这个资产；监控请在对话里让 agent 改 |
+| `ASSET_REVISION_CONFLICT` | 409 | `expected_revision` 和当前版本不一致 | 重新读取后再提交 |
+| `ASSET_REVISION_REQUIRED` | 409 | 资产正被其他资产引用，修改定义时没带 `expected_revision` | 读取当前 `revision` 后带上重新提交 |
+| `CANDIDATE_NOT_FOUND` | 404 | 候选不存在 | |
+| `CANDIDATE_ALREADY_SETTLED` | 409 | 候选已经固化或被拒绝 | 重新读取当前状态 |
 
-agent 的监控工具在新建或修改成功时，还可能带上不阻断的提示 `warnings`，同样不出现在页面接口里：
+候选服务的其他错误码原样透传（`outcome` 为 `not_started`），HTTP 为 400：`CANDIDATE_PATH_INVALID`、`SOURCE_UNAVAILABLE`、`SOURCE_CHANGED`（源文件内容已经和候选记录时不同）、`SOURCE_NOT_TEXT`、`SOURCE_SECRET_PATH`、`SCRIPT_INTERPRETER_UNSUPPORTED`、`SCRIPTS_NOT_PROMOTED`（工作流候选序列里的脚本还没固化）、`ASSET_ID_UNAVAILABLE`（没有可用的资产 ID）。候选列表参数不合法时返回 `INVALID_SCHEMA`。
+
+宿主通用错误码（含义不变）：`INVALID_SCHEMA`（400，参数不合法、身份键、读带 key、写缺 key）、`CAPABILITY_DENIED`（403）、`TARGET_DENIED`（403，`as_user` 不被允许）、`USER_SESSION_INVALID`（401）、`CURSOR_EXPIRED`（409）、`IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`（409）、`RATE_LIMITED`（429）、`PAYLOAD_TOO_LARGE`（413）、`HOST_NOT_READY`（503，例如候选服务未安装）、`STORE_UNAVAILABLE`（503，读失败）、`OUTCOME_UNKNOWN`（503，写结果未知）。
+
+`SCHEDULER_RECENT_MONITOR_EXISTS` 只返回给 agent 的监控工具，不出现在本接口：新建监控时，同一会话最近已经建过一个监控（R1），agent 改为给已有监控加规则，或者在 `new_monitor_basis` 里引用用户"再建一条"的原话。"同一会话最近"的时间窗是设置项 `scheduler_recent_monitor_window_seconds`，默认 21600 秒（6 小时），范围 0–86400；设为 0 时只拦同一轮对话里的第二次新建。
+
+agent 的监控工具在新建或修改成功时，还可能带上不阻断的提示 `warnings`，同样不出现在本接口里：
 - `ASSET_REF_NOT_FOUND`：`uses` 里的资产在当前 owner 下找不到；
 - `DESCRIPTION_REF_MISSING`：描述里提到了某个资产，但 `uses` 里没有（R4）；
 - `ASSET_INDEX_UNAVAILABLE`：资产清单暂时读不到，没做上面两项检查。
 
-"同一会话最近"的时间窗是设置项 `scheduler_recent_monitor_window_seconds`，默认 21600 秒（6 小时），范围 0–86400；设为 0 时只拦同一轮对话里的第二次新建。
-
 ---
 
-## 6. 兼容性
+## 6. 存量描述回填（R3）与兼容性
 
-- **新字段都是可选的。** 存量资产的 `description` 为空串，`description_source` 为 `none`。R3 回填完成后，这两个字段会自动补上。
+### 6.1 回填怎么跑
+
+- **范围：** 每个 owner（本机 main 和每个飞书 owner）里 `description_source` 为 `none` 的调度监控、owner 层工作流（不含隐藏的组合工作流）、owner 层固定脚本、owner 自建或学习来的 skill。内置、共享 skill 用 SKILL.md 自带描述，不补；有 SKILL.md 描述的 skill 也不补。
+- **时机：** Gateway 的 owner 维护拍（本机 main 每拍，飞书 owner 轮到时）和独立 CLI 维护入口，紧跟使用统计刷新之后、同一启动保护期规则。每个 owner 至多每 15 分钟检查一次；上次检查已经没有待补资产时，下一次全量检查在 6 小时后（重写请求仍每 15 分钟检查）。
+- **每遍：** 最多补 `asset_description_backfill_max_assets` 个（默认 5），先处理重写请求（按登记先后），再按种类（监控、工作流、脚本、skill）和 ID 顺序补 `none` 资产。维护拍上只做选择；生成和写入在进程级模型调用池的后台线程里进行，全进程同时最多 2 个 owner 在回填，每个 owner 最多 1 个。
+- **生成：** 本机 main（以及独立 CLI 自己的 owner）用 owner 自己的辅助模型写；飞书 owner 在 Gateway 里没有自己的 agent 可用，用按定义生成的模板写，不借用 main 的模型和用量账。模型失败或回复不合格时也用模板。改动摘要写明来源，例如"R3 回填：agent 按定义生成描述"或"R3 回填：模型不可用，按定义自动生成（模板）"。
+- **安全：** 写入前重读资产，定义版本（监控为逻辑版本）或描述版本变了就跳过；写入在原存储锁内再核一次描述版本，所以用户写的描述（`source = user`）绝不会被覆盖。重复执行幂等：已有描述的资产不再选中。
+- **设置项：** `asset_description_backfill_enabled`（默认 true，关掉后不再补写）、`asset_description_backfill_max_assets`（默认 5）。
+
+### 6.2 描述重写请求
+
+自动固化（候选服务）等后台流程可以登记"这个资产的描述要由模型重写一遍"：`agent/assets/description_backfill.py` 的 `request_description(owner_home, kind, asset_id, *, purpose='promotion', reason='')`。请求存在 `data/asset_description_requests/<哈希>.json`（每个资产一个文件，同一资产重复登记只保留一份），每个 owner 最多 64 个，满了丢弃新请求；每个请求最多尝试 3 次，第 3 次仍没写成就作废。处理时同样不覆盖用户写的描述，资产已删除或描述来源是 user 时请求直接作废。
+
+### 6.3 兼容性
+
+- **新字段都是可选的。** 存量资产的 `description` 为空串，`description_source` 为 `none`；R3 回填后会自动补上。
 - **旧客户端不受影响。** 不认识的新字段直接忽略即可；旧的 `/plugin-host/query` 主题保持不变。
-- **可以回退。** 回退到 `155d6e71a` 时，旧版本会忽略新字段和描述文件、不报错，已经验证过：
-  - 旧版本不显示描述；它做的逻辑改动不检查 R2，也不更新描述；
-  - 旧版本保存工作流、更新脚本、启停 skill 时，描述文件保留不动；
-  - 再升级回来后，描述照常显示；下一次逻辑改动会要求补描述。
-  - 实现时还要用线上数据副本实测（见最终验收记录）。
+- **可以回退。** 回退到 `155d6e71a` 时，旧版本忽略新字段、描述文件和重写请求目录，不报错，已用线上数据副本验证（新 → 旧 → 新）：
+  - 旧版本能正常列出和读取四类资产，读取含新设置项的配置文件不报错；
+  - 旧版本不显示描述；它做的逻辑改动不检查 R2，也不更新描述；保存工作流时描述文件和重写请求原样保留；
+  - 再升级回来后，描述照常显示，留下的重写请求照常处理；下一次逻辑改动会要求补描述。

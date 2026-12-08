@@ -182,11 +182,15 @@
       "agent_py_agent.agent.assets",
       "agent_py_agent.agent.assets.asset_candidates",
       "agent_py_agent.agent.assets.asset_dependents",
+      "agent_py_agent.agent.assets.asset_descriptions",
+      "agent_py_agent.agent.assets.asset_graph_reads",
       "agent_py_agent.agent.assets.asset_metadata",
       "agent_py_agent.agent.assets.asset_usage",
       "agent_py_agent.agent.assets.datasource_store",
       "agent_py_agent.agent.assets.delivery_sanitizer",
       "agent_py_agent.agent.assets.delivery_service",
+      "agent_py_agent.agent.assets.description_backfill",
+      "agent_py_agent.agent.assets.description_backfill_pass",
       "agent_py_agent.agent.assets.description_generator",
       "agent_py_agent.agent.assets.descriptor",
       "agent_py_agent.agent.assets.monitor_adapter",
@@ -923,11 +927,13 @@
       "agent_py_agent.agent.plugin_events.tool_gate_review",
       "agent_py_agent.agent.plugin_files_environment",
       "agent_py_agent.agent.plugin_host.action_specs",
+      "agent_py_agent.agent.plugin_host.action_specs_asset_graph",
       "agent_py_agent.agent.plugin_host.action_specs_audit_bots",
       "agent_py_agent.agent.plugin_host.action_specs_substrate",
       "agent_py_agent.agent.plugin_host.action_specs_v2_ext",
       "agent_py_agent.agent.plugin_host.action_specs_v2_portal",
       "agent_py_agent.agent.plugin_host.artifacts",
+      "agent_py_agent.agent.plugin_host.asset_graph_v2_handlers",
       "agent_py_agent.agent.plugin_host.audit_bot_v2_handlers",
       "agent_py_agent.agent.plugin_host.authorization",
       "agent_py_agent.agent.plugin_host.business_action_specs",
@@ -2252,6 +2258,10 @@
     [
       "agent_py_agent.agent.plugin_environment_plan",
       "agent_py_agent.agent.plugin_installation"
+    ],
+    [
+      "agent_py_agent.agent.plugin_host.action_specs",
+      "agent_py_agent.agent.plugin_host.action_specs_asset_graph"
     ],
     [
       "agent_py_agent.agent.plugin_host.action_specs",

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2051,
+  "count": 2068,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1556,6 +1556,54 @@
       "description": "描述正文最多的字符数。"
     },
     {
+      "name": "FLOW_DESCRIPTION_PREVIEW_SIZE",
+      "file": "agent_py_agent/agent/assets/asset_flow.py",
+      "value": 200,
+      "unit": "个",
+      "category": "其它",
+      "description": "组与步骤说明在流程图里最多带的字符数，全文用 assets.get 读取。"
+    },
+    {
+      "name": "FLOW_LABEL_MAX_SIZE",
+      "file": "agent_py_agent/agent/assets/asset_flow.py",
+      "value": 80,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "节点标签、分支条件标签最多的字符数。"
+    },
+    {
+      "name": "FLOW_MAX_EDGES_COUNT",
+      "file": "agent_py_agent/agent/assets/asset_flow.py",
+      "value": 2000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "流程图连线数硬上限，超出截断并给出 FLOW_TRUNCATED 提示。"
+    },
+    {
+      "name": "FLOW_MAX_NODES_COUNT",
+      "file": "agent_py_agent/agent/assets/asset_flow.py",
+      "value": 500,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "流程图节点数硬上限，超出截断并给出 FLOW_TRUNCATED 提示。"
+    },
+    {
+      "name": "FLOW_SUBWORKFLOW_DEPTH_COUNT",
+      "file": "agent_py_agent/agent/assets/asset_flow.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "子工作流最多展开的层数（根工作流为第 0 层）。"
+    },
+    {
+      "name": "_STORE_MAX_BYTES",
+      "file": "agent_py_agent/agent/assets/asset_graph_reads.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "调度账本 store.json 读取的字节上限（x10 放大夹具约 350 KB）。"
+    },
+    {
       "name": "_GATE_WAIT_SECONDS",
       "file": "agent_py_agent/agent/assets/datasource_store.py",
       "value": 30.0,
@@ -1586,6 +1634,70 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单个接收方收件箱允许暂存的最大待处理投递包数量上限。"
+    },
+    {
+      "name": "DESCRIPTION_REQUEST_ATTEMPTS_COUNT",
+      "file": "agent_py_agent/agent/assets/description_backfill.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "一个请求最多尝试几次（模型失败、资产正在被改都算一次），之后丢弃。"
+    },
+    {
+      "name": "DESCRIPTION_REQUEST_MAX_FILES",
+      "file": "agent_py_agent/agent/assets/description_backfill.py",
+      "value": 64,
+      "unit": "个文件",
+      "category": "上限预算",
+      "description": "每个 owner 最多排队的描述重写请求数；满了以后新的请求直接丢弃。"
+    },
+    {
+      "name": "DESCRIPTION_REQUEST_REASON_MAX_SIZE",
+      "file": "agent_py_agent/agent/assets/description_backfill.py",
+      "value": 200,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "请求原因最多保留的字符数。"
+    },
+    {
+      "name": "_REQUEST_MAX_BYTES",
+      "file": "agent_py_agent/agent/assets/description_backfill.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单个请求文件读取的字节上限。"
+    },
+    {
+      "name": "DESCRIPTION_BACKFILL_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
+      "value": 21600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "上次全量扫描已经没有待补资产时，下一次全量扫描的间隔（秒）；请求队列仍按上面的间隔检查。"
+    },
+    {
+      "name": "DESCRIPTION_BACKFILL_INFLIGHT_COUNT",
+      "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "全进程同时在跑的回填后台作业数上限（每个作业串行处理一个 owner 的一批资产）。"
+    },
+    {
+      "name": "DESCRIPTION_BACKFILL_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
+      "value": 900,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一 owner 两次回填检查的最短间隔（秒）；与使用账刷新默认间隔相同。"
+    },
+    {
+      "name": "_DUE_MAX_OWNERS",
+      "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
+      "value": 4096,
+      "unit": "",
+      "category": "上限预算",
+      "description": "本进程到期戳最多记住的 owner 数，超出时丢掉最早的。"
     },
     {
       "name": "FALLBACK_EXCERPT_SIZE",
@@ -11146,6 +11258,30 @@
       "unit": "字节",
       "category": "其它",
       "description": "每个hash读取块的字节上限，不一次性装入整个大文件。"
+    },
+    {
+      "name": "_CURSOR_TTL_SECONDS",
+      "file": "agent_py_agent/agent/plugin_host/asset_graph_v2_handlers.py",
+      "value": 900,
+      "unit": "秒",
+      "category": "其它",
+      "description": "游标有效期（秒），与宿主 CursorCodec 一致；续页不延长。"
+    },
+    {
+      "name": "_LIST_SNAPSHOT_COUNT",
+      "file": "agent_py_agent/agent/plugin_host/asset_graph_v2_handlers.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "列表快照最多在本进程留几份（每份是一次翻页会话第一页算出的全部行），超出丢最早的。"
+    },
+    {
+      "name": "_LIST_TEXT_SIZE",
+      "file": "agent_py_agent/agent/plugin_host/asset_graph_v2_handlers.py",
+      "value": 200,
+      "unit": "个",
+      "category": "其它",
+      "description": "列表行里描述与简介最多带的字符数；全文用 assets.get。"
     },
     {
       "name": "BUSINESS_LIST_DEFAULT_ROWS",

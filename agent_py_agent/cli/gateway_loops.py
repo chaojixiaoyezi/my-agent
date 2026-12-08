@@ -6310,6 +6310,7 @@ class _GatewayOwnerMaintenanceController:
 
     def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:
         from ..agent.assets.asset_candidates import refresh_owner_asset_candidates
+        from ..agent.assets.description_backfill_pass import run_owner_description_backfill
         from ..agent.user_space.owner_maintenance import (
             advance_scheduler_history_slice,
             refresh_owner_asset_usage,
@@ -6337,6 +6338,7 @@ class _GatewayOwnerMaintenanceController:
             refresh_owner_asset_usage(getattr(self, "_base_agent", None), home)
             # 固化候选与修复任务（S5）：紧跟使用账刷新、同一间隔与到期戳语义，不调用模型，故障内部隔离。
             refresh_owner_asset_candidates(getattr(self, "_base_agent", None), home)
+            run_owner_description_backfill(getattr(self, "_base_agent", None), home)
         return progress.progressed and progress.checkpoint.needs_catch_up(STORAGE_LANE_SLICE_BYTES)
 
     def _advance_base_scheduler_history(self) -> None:
