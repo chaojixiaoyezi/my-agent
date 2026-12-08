@@ -113,10 +113,28 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
         return None
     _advance_cli_global_index_compaction(home, now=now, config=getattr(agent, "config", None))
     _advance_cli_storage_migration(home, now=now, config=getattr(agent, "config", None))
+    refresh_owner_asset_usage(agent, home, now=now)
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
         workflow_service=getattr(agent, 'business_workflow_scope_service', None), config=getattr(agent, "config", None))
+
+
+# LLM: 使用账高频刷新（Gateway owner 维护拍的调度历史片与独立 CLI 维护入口共用）：间隔取 capability 配置
+#   asset_usage_refresh_seconds（默认 900 秒，0 = 只靠每日留存维护），配置读不到按默认；到期戳与认领都在 usage_store 里
+#   （本 owner 使用账自己的状态表），不碰 maintenance.json、不进任何调度锁；任何故障只返回结构化结果，不抛异常。
+# 函数用途: 按配置间隔为一个 owner 刷新定时轮次使用统计。
+def refresh_owner_asset_usage(agent: object, home: MyAgentHomePaths, *, now: float | None = None) -> dict:
+    from ..assets.usage_store import refresh_owner_usage_if_due
+    from ..capability.runtime_config_reload import CapabilityConfig, capability_config_for_agent
+
+    interval = CapabilityConfig().asset_usage_refresh_seconds
+    if agent is not None:
+        try:
+            interval = getattr(capability_config_for_agent(agent), "asset_usage_refresh_seconds", interval)
+        except Exception:  # noqa: BLE001 - 配置读不到时沿默认间隔，不影响所在维护入口。
+            _logger.debug("ASSET_USAGE_REFRESH_CONFIG_UNAVAILABLE", exc_info=True)
+    return refresh_owner_usage_if_due(home, interval_seconds=interval, now=now)
 
 
 # LLM: 共享 global_index 的物理压缩是宿主级唯一通道：没有 Gateway 的 CLI 也要能把它推完，所以每次到点都在任何 owner 的
@@ -755,6 +773,8 @@ def run_owner_retention_if_due(
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
             safe_to_delete=_retention_deletion_safe(retention),
             service=workflow_service, config=config)
+        from ..assets.usage_store import run_owner_usage_maintenance_isolated
+        effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
         return _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
 
 

@@ -197,6 +197,7 @@
       "agent_py_agent.agent.assets.source_manifest",
       "agent_py_agent.agent.assets.topology",
       "agent_py_agent.agent.assets.turn_extractor",
+      "agent_py_agent.agent.assets.usage_store",
       "agent_py_agent.agent.assets.version_diff",
       "agent_py_agent.agent.assets.version_hook",
       "agent_py_agent.agent.assets.workflow_package_template",

@@ -343,6 +343,12 @@ class CapabilityConfig:
     )
     capability_candidate_limit: int = field(default=5, metadata={"capability_write_reason": '推荐/选包共用的候选数上限，纯数量'})
     capability_bundle_max_tokens: int = field(default=3000, metadata={"capability_write_reason": '装配入口的 token 预算（0 仍受模型窗口限制），纯数量'})
+    # 会话方法连续带回这么多轮仍未被主动读取就停止带回；主动读取后清零恢复，0 表示从不停止。
+    conversation_method_carry_stop_rounds: int = field(
+        default=20, metadata={"capability_write_reason": '连续带回却未被主动使用时停止带回的轮数（0 不停止），纯次数'})
+    # 定时轮次使用统计（工具调用、脚本/工作流/skill 使用）按 owner 多久刷新一次（秒）；0 表示只随每日留存维护刷新。
+    asset_usage_refresh_seconds: int = field(
+        default=900, metadata={"capability_write_reason": '定时轮次使用统计的刷新间隔秒数（0 只随每日维护刷新），纯间隔'})
     subagent_heartbeat_timeout: int = field(default=0, metadata={"capability_write_reason": '心跳停滞检查秒数（0 关闭），纯超时'})
     subagent_run_timeout: int = field(default=0, metadata={"capability_write_reason": '任务超时秒数（0 关闭），纯超时'})
     subagent_no_progress_attempt_limit: int = field(default=4, metadata={"capability_write_reason": '无进展熔断次数（0 关闭），纯次数'})

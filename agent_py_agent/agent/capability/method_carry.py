@@ -70,6 +70,10 @@ def _method_from(row: dict) -> dict | None:
                   "carried_generation": max(0, int(row.get("carried_generation") or 0))}
     except (TypeError, ValueError):
         return None
+    carried = row.get("carried_without_read")
+    if type(carried) is int and carried > 0:
+        # 连续带回而未被主动读取的次数；只在大于 0 时出现，旧版本读到会丢弃它（计数归零，行为回到一直带回）。
+        result["carried_without_read"] = carried
     if kind == "capability_package":
         result.update({key: str(row.get(key) or "") for key in ("package_id", "version", "content_sha256", "activation_id")})
         paths = row.get("resource_paths")
@@ -148,6 +152,7 @@ def _read_record(entry, old: dict | None, observation: tuple, path: str) -> dict
            "record_id": old["record_id"] if old else uuid4().hex,
            "first_used_at": old["first_used_at"] if old else now, "last_used_at": now,
            "read_generation": generation, "carried_generation": old["carried_generation"] if old else generation}
+    row.pop("carried_without_read", None)
     if package_id:
         paths = list(row.get("resource_paths", ()))
         if path and path != entry.entry_document:
@@ -381,6 +386,9 @@ def _prepare_method_carry(agent, params, budget_cap: int | None) -> None:
     scope = package_read_scope(agent, params)
     if scope is None:
         return
+    rows = _rows_still_carried(rows, scope.config)
+    if not rows:
+        return
     budget = _carry_budget(agent, scope.config, budget_cap)
     if budget <= 0:
         return
@@ -391,6 +399,16 @@ def _prepare_method_carry(agent, params, budget_cap: int | None) -> None:
     pieces = _prepare_method_pieces(request, rows)
     if pieces:
         _commit_method_carry(request, pieces)
+
+
+# LLM: 停止带回只看"连续带回而未被主动读取"的次数是否达到参数 N（conversation_method_carry_stop_rounds，默认 20，
+#   0 表示从不停止）；主动读取（record_method_read）会把计数清零并恢复带回。只过滤候选，不改账本、不删方法。
+# 函数用途: 去掉已连续带回 N 轮却从未被主动使用的方法。
+def _rows_still_carried(rows: list, config) -> list:
+    limit = getattr(config, "conversation_method_carry_stop_rounds", 20)
+    if type(limit) is not int or limit <= 0:
+        return rows
+    return [row for row in rows if int(row.get("carried_without_read") or 0) < limit]
 
 
 # LLM: 数字零按能力路由约定不设独立配额，但仍受真实模型窗口限制；不刷新 agent 的预算缓存。
@@ -620,7 +638,8 @@ def _commit_method_carry(request: _MethodCarryRequest, pieces: list) -> None:
             return thread
         delivered_for_usage.extend(selected)
         delivered = {row["stable_id"] for row, _text in selected}
-        rows = tuple(dict(row, carried_generation=max(row["carried_generation"], request.generation))
+        rows = tuple(dict(row, carried_generation=max(row["carried_generation"], request.generation),
+                          carried_without_read=int(row.get("carried_without_read") or 0) + 1)
                      if row["stable_id"] in delivered else row for row in latest)
         return replace(thread, conversation_methods=rows)
 
