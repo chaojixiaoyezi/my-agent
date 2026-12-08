@@ -184,6 +184,8 @@ def test_running_writer_prevents_handoff_even_with_legacy_force(context):
     try:
         assert writing.wait(1.)
         context.agent.config.gateway_restart_force_on_drain_timeout = True
+        # 排空即取消是 graceful 合同；fast 到期带未退写入强制交接见 test_decisive_gateway_stop_restart.py。
+        context.agent.config.gateway_restart_mode = "graceful"
         _request(context, "restart")
         assert handover.drain_for_requested_restart(context, context.process_identity) is None
         assert not restart_gate.tool_gate_closed()
@@ -278,6 +280,9 @@ def test_curator_handoff_requires_original_durable_lease(context, tmp_path, wron
         write_json_file_atomic(context.paths.state, {
             "pid": os.getpid(), "process_identity": identity, "started_at": 1.,
         })
+    else:
+        # 续点核不上时 graceful 取消重启；fast 会带未结后台事实强制交接（见 test_decisive_gateway_stop_restart.py）。
+        context.agent.config.gateway_restart_mode = "graceful"
     store = MemoryCuratorStateStore(tmp_path / "memory" / "curator" / "state.json")
     _state, lease = store.acquire(reason="interval", config_revision="test", lease_seconds=60)
     lease_id = lease["lease_id"]

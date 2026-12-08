@@ -2166,7 +2166,9 @@ def _handle_gateway_request_steps(
             cleanup_only = retirement_observation.pending_error is failure and failure is not None
             with _measure_gateway_stage(stage_timings, "resume_check_ms"):
                 skip_resume = uncertain or cleanup_only or history_preparation_pending
-                restart_marker = None if skip_resume else _host_shutdown_resume_marker(failure, request_path, context["request_id"])
+                restart_marker = None if skip_resume else (
+                    _host_shutdown_resume_marker(failure, request_path, context["request_id"])
+                    or _host_stop_drained_resume_marker(context, response, failure))
                 resume_marker = None if skip_resume else restart_marker if restart_marker is not None else _provider_transient_turn_resume_marker(
                     agent, context, response, chunk_writer, failure=failure
                 )
@@ -2311,6 +2313,26 @@ def _host_shutdown_resume_marker(failure: Exception | None, request_path: Path, 
         return None
     return {"schema_version": "gateway_restart_resume.v1", "error_code": admission.error_code,
             "reason_code": admission.closure.error_code}
+
+
+# LLM: I4 同一续跑规则也覆盖被宿主停机排空打断的回合：本请求续片已被宿主停机排空取消（续片结构化事实，见
+#   request_continuation.request_host_stop_drained），回合以中断收尾（InterruptedError，或工具轮把取消收成的 interrupted 结果），
+#   且用户未对它发停止（cancel_requested / tool_stop_fence）时，不写 interrupted 终态、原样留在 processing，由下一代 Gateway
+#   启动恢复按原安全核对（同代、未启动变更型工具、未知写入 fail-closed、续跑上限）重排。真正完成的结果照常收口。
+#   只读结构化事实，不读异常文本；读不到当前请求时按原规则收口。
+# 函数用途: 判断被宿主停机排空打断的回合要不要留给重启续跑；要就返回续跑标记，否则 None。
+def _host_stop_drained_resume_marker(context, response: dict, failure: Exception | None) -> dict | None:
+    from .request_continuation import request_host_stop_drained
+
+    interrupted = isinstance(failure, InterruptedError) or (failure is None and response.get("status") == "interrupted")
+    if not interrupted or not request_host_stop_drained():
+        return None
+    report = read_json_snapshot(context["request_path"], context="gateway.host_stop.resume")
+    current = report.payload
+    if report.load_error is not None or current.get("cancel_requested") is True or current.get("tool_stop_fence"):
+        return None
+    return {"schema_version": "gateway_restart_resume.v1", "error_code": "INTERRUPTED",
+            "reason_code": "gateway_shutdown"}
 
 
 # LLM: 委托给 compact_guard.is_compact_transient_provider_failure（若存在），否则检查异常链 up to depth 6。

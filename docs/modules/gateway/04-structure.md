@@ -3136,8 +3136,9 @@ owner 处置分两步：`/recover owner <处置>` 只读预览并生成 12 位�
 续跑边界：`request_execution._publish_gateway_turn_resumed` 在 `_handle_gateway_request` 创建 chunk writer 之后、执行本代之前，
 对带续跑标记的请求经 `write_turn_resumed` 写一次 `turn_resumed{cause}`；TUI `tui_runtime._close_resumed_turn_generation`
 据此收口上一执行代次的审批、思考、回复和未终态工具卡，续跑代次的工具卡与审批块号带 `:resume<代次>`。
-排空期间 `dispatch_pending_requests(hold_reason=...)` 只写等待事实不认领；终端 `gateway restart` 的默认入口是
-`gateway_restart_handover.safe_restart_from_cli`，`--force` 才走 `cmd_gateway_stop` + `cmd_gateway_start`。
+排空期间 `dispatch_pending_requests(hold_reason=...)` 只写等待事实不认领；终端 `gateway restart` 默认走
+`cmd_gateway_stop`（kill=True、stop_background=False）+ `cmd_gateway_start` 先停后起，被打断的回合由启动恢复续跑；
+显式 `--drain`（且未给 `--force`）才走 `gateway_restart_handover.safe_restart_from_cli`（2026-12-07 起）。
 
 模型输出、异常字符串、PID 年龄、目录内容和“看起来已完成”都不是恢复证据。恢复后新 generation 仍走普通
 `_bind_main_agent_authority`；旧操作不会被 RuntimeDB 重开，模型只从 carried records 获得已做事实。任何

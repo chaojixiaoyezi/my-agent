@@ -296,3 +296,16 @@ HTTP 容量来自本代监听器的观测。前任退出、接班租约和请求
 从 Gateway 运行命令入口起，用单调纳秒时钟记录互不重叠的启动阶段。配置阶段还包括未归入专门阶段的宿主装配。
 按需连接的 MCP 标为延后。私有临时端口验收对照阶段合计与实际就绪时长，并确认原请求已重新入队。
 收尾按引用结构建立身份集合，保留原收尾与续跑顺序，以及 16 KiB 写入和 1 MiB 兼容读取预算。
+
+## 2026-12-07 果断停止/重启与启动续跑（分支 `fix/decisive-gateway-stop-restart`）
+
+- 终端 `my-agent gateway restart` 默认改为先停后起：停止段带 `kill=True`、`stop_background=False`（托管后台进程照常保留），
+  等待 `gateway_stop_timeout`（默认由 20 秒降为 5 秒）后强制结束旧进程，再按 `--ready-timeout`／`--timeout` 等新进程就绪。
+  显式 `--drain`（且未给 `--force`）才走上文“第二批”的安全重启；`--force` 保留为兼容参数，与默认相同。
+- `my-agent gateway stop` 超时后默认强制结束，`--kill` 仅为兼容参数；`--drain` 仍沿离线更新的排空合同、超时不强杀。
+  普通停止收尾也立即中断在跑回合（`cancel_active`），收尾期限仍按 `gateway_stop_timeout` 计算。
+- fast 计划重启：工具或后台片到 `gateway_restart_fast_timeout_seconds` 仍未结清时不再取消，按 `forced_after_drain_timeout`
+  带未结引用强制交接，`predecessor_exit_required` 要求接班进程等旧进程退出后再恢复。graceful 与 `stop_for_update` 仍是排空超时即取消。
+- 续跑：被宿主停机排空打断的回合（续片被 `drain(cancel_active=True)` 取消，停在模型等待或工具上）与 I4 同一规则，不写 interrupted 终态、
+  原样留在 processing；模型等待检查点为 `stop`／`gateway_shutdown` 时，启动恢复与 `prepared` 同规则重排（同代、未启动变更型工具）。
+  用户停止、结果未确认的写入照旧按原规则收口，不重放；果断重启计入非计划续跑上限（3 次），计划交接不计入。

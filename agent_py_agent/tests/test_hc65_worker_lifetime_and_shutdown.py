@@ -221,7 +221,7 @@ def test_host_drain_observes_original_work_before_settling_model_ledger(
 
     def join(registered_request):
         assert registered_request is request and stop_event.is_set()
-        assert stop_event.cancel_active is (not natural_drain)
+        assert stop_event.cancel_active is True, "普通停止与计划交接都立即中断在跑回合"
         order.append("join")
         if unfinished:
             return ["request"]

@@ -1060,7 +1060,7 @@ def _start_gateway_http_stop(
 
 
 def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, object]:
-    """Drain original loops and owned execution slices without cancelling durable tasks."""
+    """Interrupt active turns, then drain loops and owned slices within the stop budget; durable work is resumed at startup."""
     background = getattr(request.context, "background_shutdown", None)
     stop_event = request.stop_event
     host_stop = stop_event if isinstance(stop_event, _GatewayHostStop) else None
@@ -1073,7 +1073,9 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             # 给停止请求投递、最终回执及进程退出各留轮询余量。
             host_stop.cleanup_deadline = time.monotonic() + timeout - 2 * min(_RESTART_POLL_SECONDS, reserve)
             host_stop.natural_drain_deadline = host_stop.cleanup_deadline - reserve
-        host_stop.begin(cancel_active=not natural_drain)
+        # 普通停止同样立即中断在跑回合，不再空等它们自然结束；收尾仍受上面的 gateway_stop_timeout 期限约束，
+        # 被宿主停机中断的回合留在 processing，由下一代 Gateway 启动恢复按原安全核对重排续跑。
+        host_stop.begin(cancel_active=True)
     else:
         stop_event.set()
     if background is not None:
@@ -2083,7 +2085,7 @@ def cmd_gateway_status(args) -> int:
 # LLM: 写停止请求前先经托管自停闸；目标只来自 pid 文件的运行中记录，--kill 与 restart 都不能绕过。
 #   托管后台进程不随 Gateway 退出而停止（生产部署依赖这一点），因此这里默认只列出本 gateway 登记且仍在运行
 #   的后台进程；只有显式 --stop-background 才走既有资源停止路径把它们一并停掉。
-# 函数用途: 请求正在运行的 Gateway 排水退出，超时后按 --kill 强制结束；按显式要求停止遗留后台资源。
+# 函数用途: 请求正在运行的 Gateway 中断在跑回合后退出，超时默认强制结束（--kill 仅为兼容参数）；按显式要求停止遗留后台资源。
 # LLM: 只有 argparse 的显式布尔 drain=True 才走原两阶段排空，缺字段或其它对象不能成为控制指令。
 # 函数用途: 显式 drain 先完成原两阶段排空再停止，遗留后台清理仍沿原入口。 修改需同步原控制、恢复或权限测试。
 # LLM: 轻上下文保留原owner/path/进程身份与显式后台停止合同，不构造业务Agent或改变自停防线。
@@ -2127,7 +2129,8 @@ def cmd_gateway_stop(args) -> int:
     if wait_for_pid_exit(pid, timeout):
         print(f"gateway stopped pid={pid}")
         return _report_background_processes(args, agent, background)
-    if args.kill and _force_kill_gateway(agent, paths, pid):
+    # 默认果断停止：超时即升级强制结束，不因省略 --kill 把 Gateway 留在运行态；--kill 仅作兼容参数保留。
+    if _force_kill_gateway(agent, paths, pid):
         return _report_background_processes(args, agent, background)
     print(f"gateway stop requested but still running pid={pid}", file=sys.stderr)
     return 2
@@ -2445,9 +2448,11 @@ def _force_kill_gateway(agent, paths: GatewayPaths, pid: int) -> bool:
 # 没给就用 --timeout（用户把 --timeout 理解成"整个重启最多等多久"），都没给才落配置默认值。
 # 禁止让 start 段永远只等内置 3 秒——那会把"仍在启动"误报成启动失败。
 # 函数用途: 重启 gateway，并把就绪等待预算透传给 start 段。
-# LLM: 默认走安全重启（gateway_restart_handover.safe_restart_from_cli），Gateway 未运行时才落到启动；
-#   --force 保持原来的先停后起（停止超时强制终止）。改动须同步 test_gateway_commands.py 与 test_gateway_safe_restart.py。
-# 函数用途: 终端重启 Gateway：默认先排空再换进程，--force 立即先停后起。
+# LLM: 默认果断先停后起：停止段带 kill=True、stop_background=False（保留托管后台进程），被中断的回合交给新进程
+#   启动恢复自动续跑；只有显式布尔 --drain 且未给 --force 才走安全重启（gateway_restart_handover.safe_restart_from_cli），
+#   Gateway 未运行时它返回 None 再落到启动。--force 保留为兼容参数，与默认相同。托管自停闸由 cmd_gateway_stop 把守。
+#   改动须同步 test_gateway_commands.py 与 test_gateway_safe_restart.py。
+# 函数用途: 终端重启 Gateway：默认立即先停后起，--drain 先排空再换进程。
 def cmd_gateway_restart(args) -> int:
     args._defer_mcp_connect = True
     from .common import frozen_gateway_arguments
@@ -2457,7 +2462,7 @@ def cmd_gateway_restart(args) -> int:
     paths = gateway_paths(agent)
     if _refuse_retired_gateway_replacement(paths):
         return 2
-    if not getattr(args, "force", False):
+    if getattr(args, "drain", False) is True and getattr(args, "force", False) is not True:
         safe_code = safe_restart_from_cli(agent, paths)
         if safe_code is not None:
             return safe_code

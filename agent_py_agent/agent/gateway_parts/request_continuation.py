@@ -49,6 +49,16 @@ _LEGACY_PREPARED_FIELDS = frozenset({
     "lease_owner", "model_call_id", "phase",
 })
 _STANDALONE_ATTEMPT_ID = re.compile(r"gateway-attempt-[0-9a-f]{32}")
+# 宿主停机排空（drain(cancel_active=True)）给本请求续片置位的结构化事实。业务片在续片自己的 Context 里读取，
+# 据此区分“宿主停机打断”与用户停止，不读异常文本；续片之外直接调用请求入口时恒为未置位。
+_HOST_STOP_DRAINED: contextvars.ContextVar[Event | None] = contextvars.ContextVar(
+    "gateway_request_host_stop_drained", default=None)
+
+
+def request_host_stop_drained() -> bool:
+    """当前请求续片是否已被宿主停机排空打断。"""
+    drained = _HOST_STOP_DRAINED.get()
+    return drained is not None and drained.is_set()
 
 
 def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
@@ -208,7 +218,7 @@ class _RequestContinuation:
     prepared: bool = False
     publication_reserved: bool = False
     recorded_failure: bool = False
-    shutdown_requested: bool = False
+    host_stop: Event = field(default_factory=Event)
     retry_at: float = 0.0
     timer: int | None = None
     running: str = ""
@@ -221,6 +231,14 @@ class _RequestContinuation:
     park_generation: int = 0
     notified_generation: int = 0
     wake_cleanup: object = None
+
+    def __post_init__(self) -> None:
+        # 业务片都经本续片 Context 推进，排空事实随之可见；Context 只持 Event，不反向引用续片。
+        self.context.run(_HOST_STOP_DRAINED.set, self.host_stop)
+
+    @property
+    def shutdown_requested(self) -> bool:
+        return self.host_stop.is_set()
 
     @property
     def key(self) -> tuple[str, str, int]:
@@ -512,7 +530,7 @@ class GatewayRequestContinuations:
             empty = not self._active
             continuations = tuple(self._active.values()) if cancel_active else ()
             for continuation in continuations:
-                continuation.shutdown_requested = True
+                continuation.host_stop.set()
             self._gate.notify()
         for continuation in continuations:
             continuation.interrupt.cancel()
