@@ -187,3 +187,31 @@ def test_downstream_local_delivery_policy_applies_to_derived_continuation_turn(t
     assert scheduled_local_delivery(case.agent, _request(case, derived, derived)) is True
     assert scheduled_local_delivery(case.agent, _request(case, derived, derived,
                                                          thread_id=case.other_thread_id)) is False
+
+
+# (h) 生命周期宿主事件：本次定时运行的根号/派生号是已核实的任务来源，不能列为"历史里有用户消息的请求"，
+#   原任务正文随事件附上；真正的聊天请求号仍照旧列出。
+@pytest.mark.parametrize("owner", list(_OWNERS))
+@pytest.mark.parametrize("pending", ["derived", "root+derived", "derived+chat"])
+def test_lifecycle_trigger_treats_scheduler_ids_as_task_origin(tmp_path, owner, pending):
+    import json
+
+    from agent_py_agent.agent.conversation.runtime import _background_model_inputs
+
+    case = _case(tmp_path, owner, mode="followup")
+    derived = _bind_derived(case)
+    ids = {"derived": (derived,), "root+derived": (case.root, derived),
+           "derived+chat": (derived, case.root, "ordinary-request")}[pending]
+    if pending == "derived+chat":
+        case.store.messages.append({"thread_id": case.thread_id, "role": "user", "content": "补充报告格式",
+                                    "metadata": {"conversation_request_id": "ordinary-request"}})
+    request = _request(case, derived, *ids)
+    context = _goal_runtime_context(case.agent, case.store, request)
+    assert context.durable_task_id == case.root
+    _prompt, _injection, trigger = _background_model_inputs(
+        request, task_objective=context.task_objective, wake_prompt="wake",
+        task_origin=(context.durable_task_id, context.durable_task_objective))
+    expected = ("ordinary-request",) if pending == "derived+chat" else ()
+    assert trigger.origin_request_ids == expected
+    assert trigger.origin_task_attached is True
+    assert json.loads(trigger.event_facts)["origin_task"] == _PROMPT

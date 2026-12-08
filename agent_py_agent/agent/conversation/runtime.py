@@ -1675,8 +1675,9 @@ def _invoke_background_main_agent_with_model(
 # Host decisions read the trigger/wake_signal fields, never this prose.
 # The third item is an agent_core.runtime.turn_trigger.TurnTrigger or None. task_origin is the Goal or scheduler run
 # source already validated by _goal_runtime_context: that id is task-origin, not a historical request, so it
-# never enters origin_request_ids and its objective travels as origin_task. With no request id at all the
-# resolved objective travels as origin_task as well.
+# never enters origin_request_ids and its objective travels as origin_task. Its scheduled continuation-derived
+# ids ({root}-continue-<8hex>[-visit-n]) have no chat message either and count as the same task origin.
+# With no request id at all the resolved objective travels as origin_task as well.
 # 函数用途: 选择后台模型的用户任务、追加唤醒说明和回合触发类型，子代理回报后本片记为宿主事件而不是新的用户请求。
 def _background_model_inputs(
     request: BackgroundRunRequest,
@@ -1696,10 +1697,15 @@ def _background_model_inputs(
     objective = str(task_objective or "").strip()
     if not _is_active_turn_lifecycle_continuation(request, objective):
         return str(wake_prompt or ""), [], _background_tool_preload_trigger(request)
+    from ..scheduler.effect_scope import _canonical_scheduled_root
+
     origin_task_id, origin_objective = task_origin
     wake_ids = _background_active_turn_request_ids(request)
-    history_ids = [item for item in wake_ids if item != origin_task_id]
-    origin_task = (origin_objective or objective) if origin_task_id and origin_task_id in wake_ids else ("" if history_ids else objective)
+    # 与 _background_request_objective 同一结构规则：任务来源本身及其定时续接派生号都没有聊天消息，按任务来源处理。
+    origin_ids = {item for item in wake_ids
+                  if origin_task_id and (item == origin_task_id or _canonical_scheduled_root(item) == origin_task_id)}
+    history_ids = [item for item in wake_ids if item not in origin_ids]
+    origin_task = (origin_objective or objective) if origin_ids else ("" if history_ids else objective)
     trigger = lifecycle_wake_turn_trigger(request.reason, request.wake_signal, history_ids, origin_task)
     return objective, ["[active-turn-continuation]\n" + str(wake_prompt or "").strip()], trigger
 
