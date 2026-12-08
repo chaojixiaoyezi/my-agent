@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from functools import partial
 
 from .delivery_policy import TARGET_DELIVERY_MODES
+from .effect_scope import _canonical_scheduled_root
 from .execution_policy import (
     freeze_fallback_actor,
     migrate_queued_execution_origin,
@@ -764,21 +765,28 @@ def _origin_bindings(service, run, origin, *, job=None):
 
 
 # LLM: 只读当前任务精确 run，不信 wake 里的模型配置或正文；run/线程不匹配必须报错，不扩大到其他任务。
+#   精确编号未命中时，定时续接派生编号（task_promotion 的 -continue-<8hex>[-visit-n]，多层派生不认）按原根同一规则
+#   再查一次；原根只在同一执行线程才认，跨线程照旧不是本线程的定时身份，返回 None 不报错。
 # 函数用途: 读取原活动运行；终态多目标只允许原wake冻结欠账定位策略，不恢复业务执行。
 def execution_run(agent, request) -> dict | None:
     repository = getattr(agent, "scheduler_repository", None)
     task_id = str(getattr(request, "task_id", "") or "")
     if repository is None or not task_id:
         return None
-    run = repository.get_active_run(task_id)
-    if run is None and task_id.startswith('srun_'):
-        candidate = repository.effect_run(task_id)
-        wake = getattr(request, 'wake_signal', None) or {}
-        cached = (wake.get('metadata') or {}).get('owner_delivery')
-        if candidate is not None and (candidate.get('event_source') is not None or cached
-                and (candidate.get('delivery') or {}).get('mode') in TARGET_DELIVERY_MODES):
-            run = candidate
+    for run_id in dict.fromkeys((task_id, _canonical_scheduled_root(task_id))):
+        run = repository.get_active_run(run_id)
+        if run is None and run_id.startswith('srun_'):
+            candidate = repository.effect_run(run_id)
+            wake = getattr(request, 'wake_signal', None) or {}
+            cached = (wake.get('metadata') or {}).get('owner_delivery')
+            if candidate is not None and (candidate.get('event_source') is not None or cached
+                    and (candidate.get('delivery') or {}).get('mode') in TARGET_DELIVERY_MODES):
+                run = candidate
+        if run is not None:
+            break
     if run is not None and str(run["thread_id"]) != request.thread_id:
+        if run_id != task_id:
+            return None
         raise ValueError("定时执行线程与任务不匹配")
     return run
 
