@@ -18,7 +18,12 @@ from .asset_description import (
     description_view,
     public_description_fields,
 )
-from .description_scope import requested_text, skill_roots, update_description_block
+from .description_scope import (
+    read_description_block,
+    requested_text,
+    skill_roots,
+    update_description_block,
+)
 
 # 显式描述块可以写入的 skill 来源；其余来源（builtin/shared/plugin/workspace）只读。
 _WRITABLE_SKILL_SOURCES = frozenset({'owner', 'learned'})
@@ -31,11 +36,21 @@ def _check_revision(current, expected_revision):
         raise AssetDescriptionError('ASSET_REVISION_CONFLICT', f'expected={expected_revision}, actual={current}')
 
 
+# LLM: 调用方已持原存储锁；没有描述时版本为 0。R3 回填靠它做到"锁内确认没人改过描述才写"。
+# 函数用途: 校验调用方给的 expected_description_revision。
+def _check_description_revision(block, expected_description_revision):
+    actual = description_view(block)['revision']
+    if expected_description_revision is not None and actual != expected_description_revision:
+        raise AssetDescriptionError('ASSET_REVISION_CONFLICT',
+                                    f'description expected={expected_description_revision}, actual={actual}')
+
+
 # LLM: Wave 2 回填和插件写入口共用；R2 不适用于只改描述。原存储锁内读定义、比对 CAS，只写描述旁路文件，
-#   不重写定义：存储 revision 与历史版本都不变，运行统计代次保持；正文相同不写。
+#   不重写定义：存储 revision 与历史版本都不变，运行统计代次保持；正文相同不写。expected_description_revision
+#   给出时在同一把锁内再核描述版本（没有描述为 0），供 R3 回填绝不覆盖用户刚写的描述。
 # 函数用途: 从代码写入工作流、固定脚本或 skill 的描述，返回对外描述字段与资产当前的存储 revision。
 def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_display='', change_summary='',
-                          expected_revision=None) -> dict:
+                          expected_revision=None, expected_description_revision=None) -> dict:
     if kind not in ('workflow', 'script', 'skill'):
         raise AssetDescriptionError('ASSET_KIND_INVALID', 'kind 只能是 workflow、script 或 skill')
     text = requested_text(text, by_kind=by_kind, by_display=by_display)
@@ -43,7 +58,8 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
         raise AssetDescriptionError('ASSET_DESCRIPTION_INVALID', '描述不能为空')
     options = {'by_kind': by_kind, 'by_display': by_display, 'change_summary': change_summary}
     if kind == 'skill':
-        return _set_skill_description(Path(owner_home), asset_id, text, options, expected_revision)
+        return _set_skill_description(Path(owner_home), asset_id, text, options, expected_revision,
+                                      expected_description_revision)
     safe_asset_id(asset_id)
     if kind == 'workflow':
         from .workflow_store import WorkflowStore
@@ -55,6 +71,8 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
                 raise AssetDescriptionError('ASSET_NOT_FOUND', f'当前 owner 没有工作流 {asset_id}')
             revision = current.descriptor.revision
             _check_revision(revision, expected_revision)
+            _check_description_revision(read_description_block(store.owner_home, 'workflow', asset_id),
+                                        expected_description_revision)
             block = update_description_block(store.owner_home, 'workflow', asset_id, text,
                                              owner_id=current.descriptor.owner_id, **options)
         return {'kind': 'workflow', 'id': asset_id, 'revision': revision, **public_description_fields(block)}
@@ -66,6 +84,8 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
         if record is None:
             raise AssetDescriptionError('ASSET_NOT_FOUND', f'当前 owner 没有固定脚本 {asset_id}')
         _check_revision(record['revision'], expected_revision)
+        _check_description_revision(read_description_block(store.owner_home, 'script', asset_id),
+                                    expected_description_revision)
         block = update_description_block(store.owner_home, 'script', asset_id, text,
                                          owner_id=record.get('owner_id', ''), **options)
     return {'kind': 'script', 'id': asset_id, 'revision': record['revision'], **public_description_fields(block)}
@@ -74,7 +94,7 @@ def set_asset_description(owner_home, kind, asset_id, text, *, by_kind, by_displ
 # LLM: 只在当前 owner 原生 skill 目录写侧文件；先按授权根找准确目录和来源，再在原资产根锁与侧文件锁内读改写。
 #   CAS 比对侧文件 revision（缺省 0），写入沿 next_asset_revision 递增；不改 SKILL.md 正文和内容 hash。
 # 函数用途: 写入或更新 skill 的显式描述块；内置、共享、插件、工作区 skill 拒绝写入。
-def _set_skill_description(owner_home, skill_id, text, options, expected_revision):
+def _set_skill_description(owner_home, skill_id, text, options, expected_revision, expected_description_revision=None):
     from ..common.json_io import locked_json_path
     from ..common.nofollow_fs import write_text_atomic_beneath
     from . import asset_root_lock, next_asset_revision
@@ -97,6 +117,7 @@ def _set_skill_description(owner_home, skill_id, text, options, expected_revisio
         current = meta.get('revision', 0)
         _check_revision(current, expected_revision)
         block = meta.get(DESCRIPTION_KEY) if isinstance(meta.get(DESCRIPTION_KEY), dict) else None
+        _check_description_revision(block, expected_description_revision)
         if description_view(block)['text'] != text:
             meta[DESCRIPTION_KEY] = apply_description(block, text, **options)
             meta['revision'] = next_asset_revision(meta)

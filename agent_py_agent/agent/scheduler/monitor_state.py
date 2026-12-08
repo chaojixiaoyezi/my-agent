@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ..assets.asset_description import (
+    AssetDescriptionError,
     apply_description,
     description_view,
     mentioned_but_unreferenced,
@@ -994,14 +995,20 @@ def _resolve_repository(owner_home_or_service):
 
 # LLM: 与工具同一存储、同一把原账本写锁；只写描述旁路文件，不改 job 记录、不推进 version 或逻辑版本；
 #   expected_version 给出时按原 CAS 核对 job 当前记录版本，已删除或不存在的监控报 SCHEDULER_NOT_FOUND。
+#   expected_description_revision 给出时在同一把锁内核对描述版本（没有描述为 0），不一致报 ASSET_REVISION_CONFLICT，
+#   供 R3 回填做到"锁内确认没人改过描述才写"，绝不覆盖用户刚写的描述。
 # 函数用途: Wave 2 合同：从代码写入或更新一个监控的描述（存量回填、影子切换），返回写入后的对外描述字段。
 def set_monitor_description(owner_home_or_service, job_id, text, *, by_kind, by_display='', change_summary='',
-                            expected_version=None) -> dict:
+                            expected_version=None, expected_description_revision=None) -> dict:
     repository = _resolve_repository(owner_home_or_service)
     with repository._owned_store_write() as admission:
         store = repository._load_store_unlocked(recover=False, include_clock=False)
         repository._require_mutable_job(store, str(job_id), expected_version)
         current = read_description_block(repository.root, str(job_id), owner=repository.owner)
+        actual = description_view(current)['revision']
+        if expected_description_revision is not None and actual != expected_description_revision:
+            raise AssetDescriptionError('ASSET_REVISION_CONFLICT',
+                                        f'description expected={expected_description_revision}, actual={actual}')
         block = apply_description(current, text, by_kind=by_kind, by_display=by_display, change_summary=change_summary)
         _write_description_block(repository, str(job_id), block, admission)
     return {'job_id': str(job_id), **public_description_fields(block, include_history=True)}
