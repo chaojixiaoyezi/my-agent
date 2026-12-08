@@ -99,7 +99,7 @@ def gate(tmp_path):
                   'io_contract': {}, 'metadata': {'test_scope': 'gate3'}}
     scripts = ScriptsTool(home)
     code = _source('v1')
-    _call(scripts, {'action': 'register', 'script_id': 'continuity',
+    _call(scripts, {'action': 'register', 'description': '测试描述', 'script_id': 'continuity',
                     'descriptor': descriptor, 'code': code})
     engine = WorkflowEngine(home, analysis_handler=_pause_analysis)
     workflows = WorkflowsTool(home, engine=engine)
@@ -124,7 +124,7 @@ def _save_flow(gate, workflow_id='continuity-flow', *, pause=False):
         'script_id': 'continuity', 'on_error': 'fail', 'inputs_map': {
             'value': {'step_id': '$inputs', 'key': 'value'},
             'identify': {'step_id': '$inputs', 'key': 'identify'}}})
-    return _call(gate.workflows, {'action': 'save', 'workflow_id': workflow_id,
+    return _call(gate.workflows, {'action': 'save', 'description': '测试描述', 'workflow_id': workflow_id,
         'definition': {'descriptor': {'name': workflow_id, 'access_targets': [],
             'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'steps': steps}})
 
@@ -281,7 +281,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
     # 6. 当前 workflow 也发布 v2 后，公开 version=1 入口仍执行旧流程和旧脚本。
     changed = gate.workflows._store().get_workflow('continuity-flow').to_dict()
     changed['body_markdown'] = 'Current v2 definition'
-    _call(gate.workflows, {'action': 'save', 'workflow_id': 'continuity-flow',
+    _call(gate.workflows, {'action': 'save', 'description': '测试描述', 'workflow_id': 'continuity-flow',
         'definition': changed, 'expected_revision': flow_v1['storage_revision']})
     assert latest_version(gate.home, 'workflow', 'continuity-flow')['version'] == 2
     assert latest_version(gate.home, 'workflow', 'continuity-flow')['pins']['scripts']['continuity']['code_sha256'] == sha2
@@ -296,7 +296,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
 
     # 7. G1 需要 CAS；G2 真正调用写工具但不动正式正文；G3 只剥离宿主字段。
     current = gate.store.get_script('continuity')
-    missing_revision = gate.scripts.execute({'action': 'update', 'script_id': 'continuity', 'code': code_v2})
+    missing_revision = gate.scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'continuity', 'code': code_v2})
     assert not missing_revision.ok
     denied = json.loads(missing_revision.output)
     assert gate.store.get_script('continuity')['revision'] == current['revision']
@@ -308,7 +308,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
     assert gate.store.get_script('continuity')['code'] == code_v2
     supplied = {**gate.descriptor, 'metadata': {**gate.descriptor['metadata'],
         'used_by': [{'kind': 'workflow', 'id': 'uncommitted-parent'}]}}
-    cleaned = _call(gate.scripts, {'action': 'update', 'script_id': 'continuity',
+    cleaned = _call(gate.scripts, {'action': 'update', 'description': '测试描述', 'script_id': 'continuity',
         'expected_revision': current['revision'], 'descriptor': supplied})
     assert cleaned['stripped_metadata_keys'] == ['used_by']
     assert 'used_by' not in gate.store.get_script('continuity')['metadata']
@@ -347,7 +347,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
 # 函数用途: 为跨模块依赖查询保留最小正反对照，不能用独立无监控单测掩盖集成错误。
 def test_gate3_g1_preserves_structured_rejection_with_monitor(gate):
     _save_flow(gate)
-    arguments = {'action': 'update', 'script_id': 'continuity', 'code': _source('candidate')}
+    arguments = {'action': 'update', 'description': '测试描述', 'script_id': 'continuity', 'code': _source('candidate')}
     before = gate.scripts.execute(arguments)
     control = json.loads(before.output)
     assert not before.ok and control.get('error_code') == 'ASSET_REVISION_REQUIRED', control

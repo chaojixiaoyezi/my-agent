@@ -287,7 +287,7 @@ def test_descriptor_subclass_projection_keeps_original_validation_and_whitelist(
 def test_script_diff_and_summary_are_bounded(tmp_path):
     tool = ScriptsTool(tmp_path)
     call(tool, script_params(code='\n'.join('print(1)' for n in range(600))))
-    call(tool, {'action': 'update', 'script_id': 'demo', 'code': '\n'.join('print(2)' for n in range(600)),
+    call(tool, {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': '\n'.join('print(2)' for n in range(600)),
                 'descriptor': {**script_params()['descriptor'], 'io_contract': {'outputs': ['value']}}})
     data = call(tool, {'action': 'diff', 'script_id': 'demo', 'from_version': 1})
     assert 'io_contract' in data['descriptor_changes']
@@ -338,7 +338,7 @@ def test_monitor_producer_roundtrips_through_workflow_get_and_impact(tmp_path, b
     call(scripts, script_params())
     call(scripts, {**script_params(), 'script_id': 'flow'})
     call(tool, workflow_params())
-    call(tool, {'action': 'save', 'workflow_id': 'unrelated', 'definition': {
+    call(tool, {'action': 'save', 'description': '测试描述', 'workflow_id': 'unrelated', 'definition': {
         'descriptor': {**workflow_params()['definition']['descriptor'], 'name': '无关工作流'},
         'steps': [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis'}]}})
     bindings = {'alias': 'FLOW-WATCH', 'upgrade_policy': 'follow_compatible'}
@@ -435,14 +435,14 @@ def test_dependent_script_requires_revision_and_preserves_cas(tmp_path):
     scripts, workflows = ScriptsTool(tmp_path), WorkflowsTool(tmp_path)
     call(scripts, script_params())
     call(workflows, workflow_params())
-    result = scripts.execute({'action': 'update', 'script_id': 'demo', 'code': 'print(2)\n'})
+    result = scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
     assert not result.ok
     data = json.loads(result.output)
     assert data['error_code'] == 'ASSET_REVISION_REQUIRED'
     assert data['current_revision'] == 1
     assert {'kind': 'workflow', 'id': 'flow'} in data['dependents']
-    call(scripts, {'action': 'update', 'script_id': 'demo', 'code': 'print(2)\n', 'expected_revision': 1})
-    stale = scripts.execute({'action': 'update', 'script_id': 'demo', 'code': 'print(3)\n', 'expected_revision': 1})
+    call(scripts, {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n', 'expected_revision': 1})
+    stale = scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n', 'expected_revision': 1})
     assert not stale.ok and json.loads(stale.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
     assert scripts._store().get_script('demo')['code'] == 'print(2)\n'
 
@@ -559,14 +559,14 @@ def test_hook_io_error_does_not_fail_commit_and_next_save_retries(tmp_path, monk
 
     monkeypatch.setattr(revision_history, 'record_version', fail_record)
     tool = ScriptsTool(tmp_path)
-    result = tool.execute({'action': 'register', 'script_id': 'demo', 'descriptor': {
+    result = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'demo', 'descriptor': {
         'name': 'demo', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'code': 'pass\n'})
     assert result.ok, result.output
     receipt = json.loads(result.output)
     assert receipt.get('version_recording', {}).get('recorded') is False, '钩子失败未通过上下文暴露给工具'
     assert ScriptStore(tmp_path).get_script('demo')['code'] == 'pass\n'
     monkeypatch.setattr(revision_history, 'record_version', original)
-    assert tool.execute({'action': 'update', 'script_id': 'demo', 'code': 'print(2)\n'}).ok
+    assert tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'}).ok
     assert latest_version(tmp_path, 'script', 'demo')['version'] >= 1
 
 

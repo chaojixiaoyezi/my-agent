@@ -337,7 +337,7 @@ def test_edit_cannot_erase_canonical_owner_and_real_completion_clock(tmp_path, e
         value['descriptor']['owner_id'] = 'forged-model-owner'
         value['body_markdown'] = '正常正文编辑'
         tool = WorkflowsTool(tmp_path, owner_id=actor.owner_id)
-        result = tool.execute({'action': 'save', 'workflow_id': 'completion-clock',
+        result = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'completion-clock',
                                'definition': value, 'expected_revision': original.descriptor.revision})
         assert result.ok, result.output
     else:
@@ -364,17 +364,17 @@ def test_shared_save_owner_conflict_is_prewrite_and_empty_legacy_is_not_claimed(
                                 expected_revision=before.descriptor.revision)
     assert api._get('completion-clock').to_dict() == before.to_dict()
     tool = WorkflowsTool(tmp_path / 'owned', owner_id='different-host-owner')
-    result = tool.execute({'action': 'save', 'workflow_id': 'completion-clock',
+    result = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'completion-clock',
                            'definition': definition(), 'expected_revision': before.descriptor.revision})
     assert not result.ok and api._get('completion-clock').to_dict() == before.to_dict()
     legacy = WorkflowStore(tmp_path / 'legacy')
     old = legacy.save_workflow(WorkflowDefinition(AssetDescriptor(id='old', kind='workflow', name='旧空凭据'), ()))
     tool = WorkflowsTool(tmp_path / 'legacy', owner_id=actor.owner_id)
-    result = tool.execute({'action': 'save', 'workflow_id': 'old',
+    result = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'old',
         'definition': definition('old'),
         'expected_revision': old.descriptor.revision})
     assert result.ok and legacy.get_workflow('old').descriptor.owner_id == ''
-    created = tool.execute({'action': 'save', 'workflow_id': 'new',
+    created = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'new',
         'definition': {**definition('new'), 'descriptor': {**definition('new')['descriptor'], 'owner_id': 'forged'}}})
     assert created.ok and legacy.get_workflow('new').descriptor.owner_id == actor.owner_id
 
@@ -384,11 +384,11 @@ def test_native_rollback_preserves_host_owner_from_original_record(tmp_path):
 
     tool = WorkflowsTool(tmp_path, owner_id='trusted-host-owner')
     value = definition('rollback-owner')
-    first = tool.execute({'action': 'save', 'workflow_id': 'rollback-owner', 'definition': value})
+    first = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'rollback-owner', 'definition': value})
     assert first.ok, first.output
     original = WorkflowStore(tmp_path).get_workflow('rollback-owner')
     value['body_markdown'] = '第二版正文'
-    second = tool.execute({'action': 'save', 'workflow_id': 'rollback-owner', 'definition': value,
+    second = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'rollback-owner', 'definition': value,
                            'expected_revision': original.descriptor.revision})
     assert second.ok, second.output
     current = WorkflowStore(tmp_path).get_workflow('rollback-owner')

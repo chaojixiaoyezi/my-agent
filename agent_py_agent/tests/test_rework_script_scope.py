@@ -115,7 +115,7 @@ def test_registered_workflow_script_step_writes_with_same_provider(case):
     definition = {'descriptor': AssetDescriptor('scope-flow', 'workflow', 'scope-flow').to_dict(),
                   'steps': [{'step_id': 'write', 'name': 'write', 'mode': 'deterministic_script',
                              'script_id': 'scope-check', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'workflow_id': 'scope-flow', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'scope-flow', 'definition': definition}).ok
     outcome = tool.execute({'action': 'run', 'workflow_id': 'scope-flow'})
     assert outcome.ok, outcome.output
     assert output.is_file(), outcome.output

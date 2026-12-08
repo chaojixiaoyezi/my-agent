@@ -107,6 +107,13 @@ def execution_definition_ref(value, *, kind=None):
     return _asset_execution_definition_ref(projected, kind=kind)
 
 
+# LLM: 逻辑身份沿执行引用（已排除步骤展示字段）；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
+# 函数用途: 计算工作流定义字典（to_dict 形状）的逻辑身份。
+def _logic_ref(value):
+    descriptor = {**value['descriptor'], 'enabled': True, 'owner_id': ''}
+    return execution_definition_ref({**value, 'descriptor': descriptor, 'enabled': True})
+
+
 def workflow_content_changed(definition, previous):
     """内容计时忽略启停门；执行指纹本身仍保留 enabled，继续约束冻结和恢复。"""
     content = replace(definition, enabled=previous.enabled,
@@ -395,6 +402,12 @@ class WorkflowStore(_AssetStore):
             metadata['_run_summary_generation'] = previous.descriptor.metadata['_run_summary_generation']
         else:
             metadata.pop('_run_summary_generation', None)
+        # 描述块不进 metadata，只由描述作用域写旁路文件；R2 在锁内对照旧定义判定，旁路文件在定义落盘前提交。
+        from .description_scope import merge_description
+        metadata, write_description = merge_description(
+            self.owner_home, 'workflow', definition.descriptor.id, metadata, created=previous is None,
+            logic_changed=lambda: _logic_ref(definition.to_dict()) != _logic_ref(previous.to_dict()),
+            owner_id=definition.descriptor.owner_id)
         definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
         definition = with_workflow_step_refs(definition)
         business = definition.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA)
@@ -416,6 +429,8 @@ class WorkflowStore(_AssetStore):
         payload.update({key: value for key, value in definition.to_dict().items()
                         if key in ('edges', 'schedule_ids', 'datasource_ids')})
         from ..workflows.reference_index import mark_pending, publish_committed
+        if write_description is not None:
+            write_description()
         mark_pending(self, definition.descriptor.id)
         self._write(payload, {"WORKFLOW.md": definition.body_markdown or None})
         saved = self._readback_after_commit(definition.descriptor.id)
@@ -567,6 +582,13 @@ class WorkflowStore(_AssetStore):
         mark_pending(self, workflow_id)
         deleted = super()._delete(workflow_id)
         publish_committed(self, workflow_id, None)
+        if deleted:
+            from .description_scope import remove_description_block
+            # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时 merge_description 会把残留当过期处理。
+            try:
+                remove_description_block(self.owner_home, 'workflow', workflow_id)
+            except (OSError, ValueError):
+                pass
         return deleted
 
     # LLM: 仅本Owner原根锁/集合锁内改变运行闸；两层enabled同步，不修改步骤、凭据或运行快照。

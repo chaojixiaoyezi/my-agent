@@ -128,7 +128,7 @@ def _analysis_step(step_id):
 def _save_flow(case, workflow_id, *steps):
     definition = {'descriptor': AssetDescriptor(workflow_id, 'workflow', workflow_id).to_dict(),
                   'steps': list(steps)}
-    saved = case.tool.execute({'action': 'save', 'workflow_id': workflow_id, 'definition': definition})
+    saved = case.tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': workflow_id, 'definition': definition})
     assert saved.ok, saved.output
 
 

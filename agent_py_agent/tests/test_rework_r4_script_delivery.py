@@ -434,7 +434,7 @@ def test_registered_workflow_script_step_uses_original_host_delivery(case):
     definition = {'descriptor': AssetDescriptor('weekly-flow', 'workflow', 'weekly-flow', io_contract=IOContract()).to_dict(),
                   'steps': [{'step_id': 'deliver', 'name': 'deliver', 'mode': 'deterministic_script',
                              'script_id': 'weekly', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
     _activate(case)
     first = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
     assert first.ok and json.loads(first.output)['status'] == 'succeeded', first.output
@@ -454,7 +454,7 @@ def test_registered_workflow_script_cannot_replace_frozen_delivery_identity(case
     definition = {'descriptor': AssetDescriptor('weekly-flow', 'workflow', 'weekly-flow', io_contract=IOContract()).to_dict(),
                   'steps': [{'step_id': 'deliver', 'name': 'deliver', 'mode': 'deterministic_script',
                              'script_id': 'weekly', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
     original = ScriptRunner._admit_delivery
 
     def substituted(self, intents, output, metadata, context, *, receipts=None):

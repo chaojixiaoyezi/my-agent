@@ -15,6 +15,17 @@ from ..assets.asset_dependents import (
     model_metadata,
     require_revision,
 )
+from ..assets.asset_description import (
+    DESCRIPTION_KEY,
+    AssetDescriptionError,
+    public_description_fields,
+)
+from ..assets.description_scope import (
+    description_list_fields,
+    description_scope,
+    read_description_block,
+    read_description_blocks,
+)
 from ..assets.descriptor import (
     REQUIRED_DEFINITION_KEYS,
     AssetDescriptor,
@@ -52,7 +63,7 @@ def _dispatch(tool, params, *, context=None):
     dispatch_kwargs = {'context': context} if (context is not None and wants_context) else {}
     with ctx:
         if params['action'] in ('list', 'get', 'preview', 'run', 'resume', 'inspect_run', 'check_sources',
-                                'versions', 'diff', 'impact', 'status'):
+                                'versions', 'diff', 'impact', 'status', 'complete_draft'):
             return tool._dispatch(params, **dispatch_kwargs)
         tool.owner_home.mkdir(parents=True, exist_ok=True)
         collection = tool.model_spec.name
@@ -335,6 +346,35 @@ def _outcome(name, data, ok=True, code='', *, effect_outcome='', failure_stage='
     return outcome
 
 
+# LLM: 只有 Owner 层记录有描述旁路文件；全局、项目层一律给空描述。列表只带前 200 字、描述版本与来源，不带历史；
+#   一次列目录后只读确有旁路文件的资产。
+# 函数用途: 给工具 list 的每一行补描述摘要字段（descriptor_of 取行里的描述符字典）。
+def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
+    owned = [descriptor_of(row)['id'] for row in rows if descriptor_of(row).get('scope_layer', 'owner') == 'owner']
+    blocks = read_description_blocks(owner_home, kind, owned)
+    return [row | description_list_fields(blocks.get(descriptor_of(row)['id'])
+                                          if descriptor_of(row).get('scope_layer', 'owner') == 'owner' else None)
+            for row in rows]
+
+
+# LLM: get 只在顶层带一次完整描述与历史（不在 metadata 里重复）；非 Owner 层记录给空描述。
+# 函数用途: 读取一个资产在 get 输出里的完整描述字段。
+def _get_description_fields(owner_home, kind, descriptor):
+    owned = descriptor.get('scope_layer', 'owner') == 'owner'
+    block = read_description_block(owner_home, kind, descriptor['id']) if owned else None
+    return public_description_fields(block, include_history=True)
+
+
+# LLM: R2 与描述格式错误都在写入前或锁内写入前拒绝，effect 固定 not_started；控制码用参数修正类，原码放回执。
+# 函数用途: 把描述错误转换为两工具统一的结构化拒绝。
+def _description_refusal(name, exc):
+    advice = ('这次修改动了逻辑：请在 description 参数里给出修改后的完整描述（不要写进 metadata）后重新提交。'
+              if exc.code == 'ASSET_DESCRIPTION_STALE' else '按错误说明修正 description 后重新提交。')
+    return _outcome(name, {'error_code': exc.code, 'error': str(exc), 'effect_outcome': 'not_started',
+                           'next_action': advice}, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started',
+                    next_action=advice, reported_error_code=exc.code)
+
+
 def _extract_post_commit_target(name: str, error: Exception, params: dict | None) -> tuple[str, str, str]:
     id_key = 'script_id' if name == 'scripts' else 'workflow_id'
     target_id = ''
@@ -571,6 +611,10 @@ class ScriptsTool(BaseTool):
                 'description': 'versions 返回的最大历史版本条数（1 至 50，默认 20）。'},
             'draft_id': {'type': 'string', 'minLength': 1, 'maxLength': 128,
                 'description': 'promote_draft 要提升为正式脚本的草稿 ID。'},
+            'description': {'type': 'string', 'maxLength': 4000,
+                'description': ('脚本给人看的完整逻辑描述（最多 4000 字）。register 必填；update 改了代码、入口、解释器、'
+                                '数据源或凭据引用等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只传 description 的 '
+                                'update 只改描述，不产生新逻辑版本。不要写进 metadata。')},
             'script_id': {'type': 'string',
                 'description': '脚本资产唯一稳定 ID（除 list/promote_draft 外必填）。'},
             'code': {'type': 'string',
@@ -705,6 +749,8 @@ class ScriptsTool(BaseTool):
             return _post_commit_failure('scripts', exc, params=params)
         except AssetActionError as exc:
             return _outcome('scripts', _with_launch_id(params, exc.data, exc), False, exc.code, effect_outcome='not_started')
+        except AssetDescriptionError as exc:
+            return _description_refusal('scripts', exc)
         except (CredentialInputError, SandboxUnavailable) as exc:
             cred_ref = str(params.get('credential_ref') or '')
             space = getattr(exc, 'diagnostic', {}) if isinstance(exc, CredentialInputError) else {}
@@ -792,7 +838,8 @@ class ScriptsTool(BaseTool):
     def _dispatch(self, params, *, context=None):
         action, store = params['action'], self._store()
         if action == 'list':
-            return {'scripts': _plain(store.list_scripts())}
+            return {'scripts': _with_list_descriptions(self.owner_home, 'script', _plain(store.list_scripts()),
+                                                       lambda row: row)}
         if action == 'promote_draft':
             return self._promote_draft(params)
         script_id = params['script_id']
@@ -808,10 +855,13 @@ class ScriptsTool(BaseTool):
         if action != 'register' and old is None:
             raise ValueError('脚本不存在')
         if action in ('register', 'update'):
-            return self._save(params, old)
+            # R2：新建或改了逻辑必须同时给 description；只改描述不受限，均在原 Store 锁内判定。
+            with description_scope(self.owner_home, 'script', script_id, params.get('description')):
+                return self._save(params, old)
         if action == 'get':
-            return _plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
-                                                  workspace_root=self._workspace_root())
+            return (_plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
+                                                   workspace_root=self._workspace_root())
+                    | _get_description_fields(self.owner_home, 'script', old))
         if action == 'check_sources':
             from ..workflows.datasource_runtime import project_script_asset_fields
             return project_script_asset_fields(self.owner_home, old, workspace_root=self._workspace_root(), refresh_timestamp=True)
@@ -922,6 +972,9 @@ class ScriptsTool(BaseTool):
         prior = _raw(old) if old else {}
         names = {item.name for item in fields(AssetDescriptor)}
         defaults = {key: value for key, value in prior.items() if key in names}
+        if isinstance(defaults.get('metadata'), dict):
+            # 沿用旧值时描述块由 Store 锁内保留，不算模型提交后被剥离的键。
+            defaults['metadata'] = {key: value for key, value in defaults['metadata'].items() if key != DESCRIPTION_KEY}
         descriptor = asset_descriptor_from_definition(params.get('descriptor', defaults), params['script_id'], 'script')
         metadata, stripped = model_metadata(descriptor.metadata)
         descriptor = replace(descriptor, metadata=metadata)

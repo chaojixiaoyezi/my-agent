@@ -118,7 +118,8 @@ def test_trigger_matchers_limits_and_types():
 # 函数用途: 验证精确宿主键集与隔离拷贝。
 def test_strip_host_metadata_contract_and_copy():
     expected = ('used_by', 'known_pitfalls', 'version', 'versions', 'version_info',
-                'draft', 'evolution', 'hidden', 'composition', 'query_health', 'runtime_summary')
+                'draft', 'evolution', 'hidden', 'composition', 'query_health', 'runtime_summary',
+                'asset_description')
     assert expected == metadata.HOST_MANAGED_METADATA_KEYS
     value = dict.fromkeys(expected, True) | {'source_system': 'local', 'custom': {'version': 2}}
     original = deepcopy(value)

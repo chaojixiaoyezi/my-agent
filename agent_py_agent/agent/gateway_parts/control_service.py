@@ -580,6 +580,10 @@ def _dispatch_gateway_conversation_control(
         from .schedule_control import execute_schedule_control
 
         return execute_schedule_control(agent, command, scope)
+    if command.kind in {"workflow", "script", "skill"}:
+        from .asset_view_control import execute_asset_view_control
+
+        return execute_asset_view_control(agent, command, scope)
     if command.kind == "delegate":
         from .delegation_control import execute_delegation_control
 
