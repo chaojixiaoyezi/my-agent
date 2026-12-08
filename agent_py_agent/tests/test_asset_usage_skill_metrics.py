@@ -83,13 +83,23 @@ def _fold(store, skill):
     return updated.maintenance
 
 
-def test_minor_edit_keeps_promotion_counts_and_logic_edit_resets(tmp_path):
+def _final_counts(monkeypatch):
+    # 旧版本最终计数来自精确回执聚合：按 activation_id 返回登记的终值，未登记返回 None（读不到聚合）。
+    finals = {}
+    monkeypatch.setattr(maintenance, "read_usage_aggregate",
+                        lambda _runtime, *, incarnation_id, activation_id, content_sha256: finals.get(activation_id))
+    return finals
+
+
+def test_minor_edit_keeps_promotion_counts_and_logic_edit_resets(tmp_path, monkeypatch):
     store = _store(ensure_my_agent_home(tmp_path / "home"))
+    finals = _final_counts(monkeypatch)
     v1 = "---\nname: rpt\ndescription: 初版\n---\n# 步骤\n读取并汇总\n"
     trial = {"state": "trial", "quality": "trial", "incarnation_id": "inc", "activation_id": "a1",
              "uses_since_hurt": 2, "hurt_count": 0}
     maint = _fold(store, _skill(store, "rpt", v1, trial))
-    assert maint["quality"] == "trial" and maintenance.uses_to_establish(maint) == 1
+    assert maint["minor_edit_basis"]["activation_id"] == "a1" and maintenance.uses_to_establish(maint) == 1
+    finals["a1"] = {"uses_since_hurt": 2, "hurt_count": 0, "strike_epoch": 0}
     # 只改描述与空白的新版本：发布照旧把计数清零，但小改动携带让转正计数延续。
     reset = {**maint, "activation_id": "a2", "uses_since_hurt": 0, "hurt_count": 0}
     v2 = "---\nname: rpt\ndescription: 更清楚的描述\n---\n\n# 步骤\n读取并汇总   \n"
@@ -98,23 +108,42 @@ def test_minor_edit_keeps_promotion_counts_and_logic_edit_resets(tmp_path):
     maint = _fold(store, _skill(store, "rpt", v2, {**maint, "uses_since_hurt": 1}))
     assert maint["quality"] == "established" and maint["state"] == "active"
     # 改逻辑：携带清空，按原规则从头计。
+    finals["a2"] = {"uses_since_hurt": 1, "hurt_count": 0, "strike_epoch": 0}
     logic = {**maint, "quality": "trial", "state": "trial", "activation_id": "a3", "uses_since_hurt": 1}
     maint = _fold(store, _skill(store, "rpt", v2.replace("汇总", "汇总并外发"), logic))
     assert "minor_edit_carry" not in maint and maintenance.uses_to_establish(maint) == 2
 
 
-def test_hurt_after_minor_edit_drops_carried_uses_but_keeps_carried_hurt(tmp_path):
+def test_carry_uses_exact_final_counts_and_a_hurt_only_makes_it_stricter(tmp_path, monkeypatch):
     store = _store(ensure_my_agent_home(tmp_path / "home"))
+    finals = _final_counts(monkeypatch)
     v1 = "---\nname: k\ndescription: a\n---\nbody\n"
     maint = _fold(store, _skill(store, "k", v1, {"state": "trial", "quality": "trial", "incarnation_id": "i",
-                                                 "activation_id": "a", "uses_since_hurt": 2, "hurt_count": 1}))
+                                                 "activation_id": "a", "uses_since_hurt": 2, "hurt_count": 0}))
+    # basis 记下后旧版本又挨了一次负反馈（未经折叠）：携带取精确终值，而不是注册表里过时的 uses=2。
+    finals["a"] = {"uses_since_hurt": 1, "hurt_count": 1, "strike_epoch": 1}
     v2 = "---\nname: k\ndescription: b\n---\nbody\n"
-    maint = _fold(store, _skill(store, "k", v2, {**maint, "activation_id": "b", "uses_since_hurt": 0, "hurt_count": 0}))
-    assert maint["minor_edit_carry"] == {"uses": 2, "hurt": 1}
-    assert maintenance.uses_to_establish(maint) == 2  # 3 + 1(携带的负反馈) - 2(携带的使用)
-    maint = _fold(store, _skill(store, "k", v2, {**maint, "hurt_count": 1, "strike_epoch": 1, "uses_since_hurt": 0}))
-    assert maint["minor_edit_carry"] == {"uses": 0, "hurt": 1}
-    assert maintenance.uses_to_establish(maint) == 5  # 更严：3 + 2 - 0
+    fresh = {**maint, "activation_id": "b", "uses_since_hurt": 0, "hurt_count": 0, "strike_epoch": 0}
+    maint = _fold(store, _skill(store, "k", v2, fresh))
+    assert maint["minor_edit_carry"] == {"uses": 1, "hurt": 1}
+    assert maintenance.uses_to_establish(maint) == 3  # 3 + 1(携带负反馈) - 1(携带使用)
+    # 新版本自己出现负反馈：携带的使用数作废、负反馈数保留，只会更严。
+    struck = {**maint, "hurt_count": 1, "strike_epoch": 1, "uses_since_hurt": 0}
+    assert maintenance.uses_to_establish(struck) == 5  # 3 + 2 - 0
+    # 读不到旧版本聚合时不携带（保守）。
+    v3 = "---\nname: k\ndescription: c\n---\nbody\n"
+    maint = _fold(store, _skill(store, "k", v3, {**maint, "activation_id": "c"}))
+    assert "minor_edit_carry" not in maint and maint["minor_edit_basis"]["activation_id"] == "c"
+
+
+def test_unchanged_fold_never_writes_only_for_the_basis(tmp_path, monkeypatch):
+    store = _store(ensure_my_agent_home(tmp_path / "home"))
+    _final_counts(monkeypatch)
+    skill = _skill(store, "q", "---\nname: q\n---\nbody\n", {"state": "trial", "quality": "trial", "baseline_at": 1.0,
+                                                            "incarnation_id": "i", "activation_id": "a"})
+    registry = replace(store.load_registry(), skills={"q": skill})
+    _registry, updated, outcome = maintenance._fold_skill_usage(store, registry, skill, None, ts=time.time())
+    assert (outcome, updated) == ("unchanged", skill)
 
 
 @dataclass(frozen=True)

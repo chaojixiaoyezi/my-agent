@@ -1001,7 +1001,7 @@ def _fold_skill_usage(
             return fresh, updated, "retired"
         return fresh, fresh.skills.get(current.name, updated), "changed"
 
-    _track_minor_edit(store, current, maint, cur_sha)
+    _track_minor_edit(store, current, maint, cur_sha, changing=updated is not current)
     if maint != updated.maintenance:
         updated = replace(current, maintenance=maint)
     hurt_now, uses_now = _effective_strike_counts(maint)
@@ -1060,38 +1060,59 @@ def _current_skill_text(store: SkillLearningStore, current: LearnedSkill) -> str
     return text
 
 
-# LLM: 版本 sha 变化时才读一次正文算指纹：与上一版指纹相同（小改动）就把上一版的有效计数（含携带部分）
-#   及负反馈数一起带到新版本，等同于这次编辑没有发生；不同则清空携带。新版本出现负反馈后携带的使用次数作废，
-#   携带的负反馈数保留，只会更严不会放松。basis 每次折叠都刷新为当前有效计数，供下一次小改动继承。
-# 函数用途: 维护小改动携带计数，使只改描述/格式/空白的新版本不清零转正计数。
-def _track_minor_edit(store: SkillLearningStore, current: LearnedSkill, maint: dict, cur_sha: str) -> None:
-    if not cur_sha:
-        return
+# LLM: basis 记当前版本身份（sha、小改动指纹、incarnation/activation、该版本自己的携带），只在本次折叠本来就要写回时
+#   顺带记录，不为它单独写注册表。版本 sha 变化后（发布/回退后首次折叠）读一次新正文：指纹与 basis 相同（小改动）时，
+#   旧版本最终计数取自 basis 身份对应的精确回执聚合（与折叠同源，不用可能过时的快照），连同旧版本自己的携带记入
+#   minor_edit_carry；指纹不同或聚合读不到就清空携带（只会更严）。版本变化时必定刷新 basis，避免下次跨版本误用旧身份。
+# 函数用途: 维护小改动携带，使只改描述/格式/空白的新版本不清零转正计数。
+def _track_minor_edit(store: SkillLearningStore, current: LearnedSkill, maint: dict, cur_sha: str, *,
+                      changing: bool) -> None:
     basis = maint.get("minor_edit_basis") if isinstance(maint.get("minor_edit_basis"), dict) else None
-    if basis is None or basis.get("sha256") != cur_sha:
-        text = _current_skill_text(store, current)
-        if text is None:
-            return
-        fingerprint = skill_minor_fingerprint(text)
-        if basis is not None and basis.get("fingerprint") == fingerprint:
-            maint["minor_edit_carry"] = {"uses": max(0, int(basis.get("uses") or 0)),
-                                         "hurt": max(0, int(basis.get("hurt") or 0))}
-        else:
-            maint.pop("minor_edit_carry", None)
-        basis = {"sha256": cur_sha, "fingerprint": fingerprint}
-    carry = maint.get("minor_edit_carry")
-    if isinstance(carry, dict) and (int(maint.get("hurt_count") or 0) > 0 or int(maint.get("strike_epoch") or 0) > 0):
-        maint["minor_edit_carry"] = carry = {"uses": 0, "hurt": max(0, int(carry.get("hurt") or 0))}
-    hurt, uses = _effective_strike_counts(maint)
-    maint["minor_edit_basis"] = {**basis, "uses": uses, "hurt": hurt}
+    if not cur_sha or (basis is not None and basis.get("sha256") == cur_sha) or (basis is None and not changing):
+        return
+    text = _current_skill_text(store, current)
+    if text is None:
+        return
+    fingerprint = skill_minor_fingerprint(text)
+    carry = (_previous_version_counts(store, basis)
+             if basis is not None and basis.get("fingerprint") == fingerprint else None)
+    if carry is not None and (carry["uses"] or carry["hurt"]):
+        maint["minor_edit_carry"] = carry
+    else:
+        maint.pop("minor_edit_carry", None)
+    maint["minor_edit_basis"] = {"sha256": cur_sha, "fingerprint": fingerprint,
+                                 "incarnation_id": str(maint.get("incarnation_id") or ""),
+                                 "activation_id": str(maint.get("activation_id") or ""),
+                                 "carry": dict(maint.get("minor_edit_carry") or {})}
 
 
-# LLM: 原规则输入 = 当前版本计数 + 小改动携带；没有携带时与旧口径完全一致。
+# LLM: 旧版本自己的携带按同一有效口径叠加（旧版本出现过负反馈/击数时其携带的使用数作废）；运行库或聚合缺失返回 None。
+# 函数用途: 计算上一版本应携带到新版本的 {uses, hurt}。
+def _previous_version_counts(store: SkillLearningStore, basis: dict) -> dict | None:
+    aggregate = read_usage_aggregate(
+        store._runtime_repository(),
+        incarnation_id=str(basis.get("incarnation_id") or ""),
+        activation_id=str(basis.get("activation_id") or ""),
+        content_sha256=str(basis.get("sha256") or ""),
+    )
+    if not isinstance(aggregate, dict):
+        return None
+    hurt, uses = _effective_strike_counts({
+        "hurt_count": aggregate.get("hurt_count"), "strike_epoch": aggregate.get("strike_epoch"),
+        "uses_since_hurt": aggregate.get("uses_since_hurt"), "minor_edit_carry": basis.get("carry"),
+    })
+    return {"uses": uses, "hurt": hurt}
+
+
+# LLM: 原规则输入 = 当前版本计数 + 小改动携带；当前版本一旦有负反馈或击数，携带的使用数不再计入，携带的负反馈数保留，
+#   只会更严。没有携带时与旧口径完全一致。
 # 函数用途: 返回(有效负反馈数, 有效自上次负反馈以来的使用数)。
 def _effective_strike_counts(maint: dict) -> tuple[int, int]:
     carry = maint.get("minor_edit_carry") if isinstance(maint.get("minor_edit_carry"), dict) else {}
-    hurt = max(0, int(maint.get("hurt_count") or 0)) + max(0, int(carry.get("hurt") or 0))
-    uses = max(0, int(maint.get("uses_since_hurt") or 0)) + max(0, int(carry.get("uses") or 0))
+    own_hurt = max(0, int(maint.get("hurt_count") or 0))
+    struck = own_hurt > 0 or int(maint.get("strike_epoch") or 0) > 0
+    hurt = own_hurt + max(0, int(carry.get("hurt") or 0))
+    uses = max(0, int(maint.get("uses_since_hurt") or 0)) + (0 if struck else max(0, int(carry.get("uses") or 0)))
     return hurt, uses
 
 
