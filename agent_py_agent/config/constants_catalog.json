@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2044,
+  "count": 2046,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1586,6 +1586,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单个接收方收件箱允许暂存的最大待处理投递包数量上限。"
+    },
+    {
+      "name": "FALLBACK_EXCERPT_SIZE",
+      "file": "agent_py_agent/agent/assets/description_generator.py",
+      "value": 300,
+      "unit": "个",
+      "category": "其它",
+      "description": "兜底描述里摘录提示词或正文开头的字符数。"
+    },
+    {
+      "name": "SNAPSHOT_TEXT_MAX_SIZE",
+      "file": "agent_py_agent/agent/assets/description_generator.py",
+      "value": 6000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "快照里单个长文本字段（提示词、代码、正文）最多带给模型的字符数。"
     },
     {
       "name": "_ASSET_AUXILIARY_PASS_INTERVAL_SECONDS",
