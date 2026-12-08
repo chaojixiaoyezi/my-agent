@@ -1001,6 +1001,7 @@ class ScheduleTool(BaseTool):
 def _shadow_next_action(code: str) -> str:
     return {
         "SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED": "先用 workflows 把逻辑做成工作流并 publish，再用返回的版本号 shadow_start。",
+        "SCHEDULER_SHADOW_UNSUPPORTED": "不要为此另建或拆分监控（一次需求一个监控）；如实告诉用户多规则监控暂不能影子切换。",
         "SCHEDULER_SHADOW_EXISTS": "用 shadow_status 查看当前影子；要换候选先 shadow_stop，已切换的先决定是否 shadow_rollback。",
         "SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE": "把该步骤策略改为 replay 或 block 后重试。",
         "SCHEDULER_SHADOW_ROLLBACK_REFUSED": "用 get 查看当前逻辑与描述，确需恢复时用 update 显式修改并给出新描述。",

@@ -534,7 +534,7 @@ skill：
 
 `SCHEDULER_RECENT_MONITOR_EXISTS` 只返回给 agent 的监控工具，不出现在本接口：新建监控时，同一会话最近已经建过一个监控（R1），agent 改为给已有监控加规则，或者在 `new_monitor_basis` 里引用用户"再建一条"的原话。"同一会话最近"的时间窗是设置项 `scheduler_recent_monitor_window_seconds`，默认 21600 秒（6 小时），范围 0–86400；设为 0 时只拦同一轮对话里的第二次新建。
 
-影子运行（§8）的错误码也只返回给 agent 的监控工具，不出现在本接口：`SCHEDULER_SHADOW_INVALID`（参数不合法，修正后重试）、`SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED`（候选不是已发布的工作流版本）、`SCHEDULER_SHADOW_UNSUPPORTED`（多规则监控暂不支持）、`SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE`（没有执行沙箱，不能用 `run` 策略）、`SCHEDULER_SHADOW_EXISTS`（已有进行中的影子或仍在回退保留期的切换）、`SCHEDULER_SHADOW_NOT_FOUND`（没有影子记录）、`SCHEDULER_SHADOW_NOT_ACTIVE`（影子已不在进行中）、`SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE`（没有可回退的切换或归档已过期）、`SCHEDULER_SHADOW_ROLLBACK_REFUSED`（切换后监控又被改过，不能一步回退）。
+影子运行（§8）的错误码也只返回给 agent 的监控工具，不出现在本接口：`SCHEDULER_SHADOW_INVALID`（参数不合法，修正后重试）、`SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED`（候选不是已发布的工作流版本）、`SCHEDULER_SHADOW_UNSUPPORTED`（两条及以上规则的监控暂不支持）、`SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE`（没有执行沙箱，不能用 `run` 策略）、`SCHEDULER_SHADOW_EXISTS`（已有进行中的影子或仍在回退保留期的切换）、`SCHEDULER_SHADOW_NOT_FOUND`（没有影子记录）、`SCHEDULER_SHADOW_NOT_ACTIVE`（影子已不在进行中）、`SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE`（没有可回退的切换或归档已过期）、`SCHEDULER_SHADOW_ROLLBACK_REFUSED`（切换后监控又被改过，不能一步回退）。
 
 流程图（`assets.flow`）的 `warnings` 里可能出现：`ASSET_REF_NOT_FOUND`、`DESCRIPTION_REF_MISSING`、`DECLARED_NOT_OBSERVED`（声明了但近期运行没观察到）、`OBSERVED_NOT_DECLARED`（运行里观察到了但没声明）、`SUBWORKFLOW_CYCLE`、`SUBWORKFLOW_DEPTH_LIMIT`、`FLOW_TRUNCATED`。这些只是提示，不影响返回结果。
 
@@ -620,7 +620,7 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
 - **最小调用：** 只给 `job_id` 和 `candidate` 就能开始，其余参数有缺省：`parity` 缺省把候选工作流里每个带 `script_id` 的脚本步骤都当效果脚本（同一脚本只列一次，`label` 用步骤 ID，比较调用次数和参数）；`step_policies` 缺省让所有脚本步骤 `replay`（找不到生产这一轮同一调用就 `block`，退出码只认 0）；`description_after_switch` 缺省按切换后的执行目标自动生成（`【执行】执行工作流 <id> v<版本>`）。生产脚本是包装过的、退出码另有含义或需要取事实时，再显式给出 `parity` 和 `step_policies`。
 - `step_policies` 按 `step_id` 规定影子里每个脚本步骤怎么跑：`replay` 复用生产这一轮同一脚本的真实输出（不重复产生副作用；生产里找不到对应调用时按 `fallback` 处理，`block` 或 `run`）、`run` 在严格沙箱里真的执行（必须声明 `read_only: true`，写到沙箱外会被拒绝；Linux 需要 bubblewrap，macOS 用 sandbox-exec）、`block` 不执行。没写策略的脚本步骤按 `block` 处理；其它有副作用的节点（agent 任务、通知、审批、工具、HTTP、子工作流）只能 `block`。纯条件节点照常算，模型分析节点真实调用模型（不能调用工具）。
 - 返回结果都带 `status`、`progress`、`rounds`、`next_action`；错误码见 §5。
-- 只支持单任务监控；多规则监控返回 `SCHEDULER_SHADOW_UNSUPPORTED`。
+- 支持单任务监控：旧单任务（没有 `rules`）和只有一条规则的监控。只有一条规则时，切换只改这条规则：`execution_target` 写成候选、`use_llm` 改为 `false`，规则编号、提示词、计划和下一次运行时间都不变；回退恢复这条规则原来的执行方式。两条及以上规则的监控返回 `SCHEDULER_SHADOW_UNSUPPORTED`（不要为此另建或拆分监控）；影子期间监控被加成多规则时，影子停止（`stopped`），不切换。
 
 ### 8.3 什么时候切换
 

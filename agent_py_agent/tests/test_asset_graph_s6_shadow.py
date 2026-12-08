@@ -806,3 +806,96 @@ def test_minimal_shadow_start_defaults_and_unparseable_replay_diverges(tmp_path,
     assert record["rounds"][-1]["run_id"] == second and record["rounds"][-1]["outcome"] == "matched", record["rounds"][-1]
     assert record["status"] == "shadowing" and record["counters"]["consecutive_matched"] == 1
     assert not list(tmp_path.rglob("ROUND_LOG"))
+
+
+# LLM: 规则型监控与旧单任务同在一个账本里；只有一条规则的监控在 API 口径里也是"单任务"。
+# 函数用途: 在用例会话上建一个规则型监控（给定规则编号），写入切换前描述，并把用例的监控换成它。
+def _rule_monitor(case, channel, rule_ids):
+    rules = [{"id": rule_id, "name": f"巡检 {rule_id}", "use_llm": True,
+              "prompt": "按 ROUND_PROCEDURE.md 跑一轮：run_round.sh、判定、写回真行、记日志",
+              "schedule": {"kind": "every", "every_seconds": ROUND_SECONDS, "anchor_at": BASE - 600, "timezone": "UTC"}}
+             for rule_id in rule_ids]
+    job, _ = case.repo.create_job(SchedulerJobCreateRequest(
+        name="job50 规则版", prompt="", schedule={}, thread_id=case.thread_id, rules=rules, now=BASE - 600,
+        creator={"channel": "feishu", "actor_id": "ou_s6_job50"} if channel == "feishu" else {"local": True},
+        source_request_id=f"s6-rules-{len(rule_ids)}"))
+    set_monitor_description(case.owner_home, job["job_id"], BEFORE, by_kind="agent", change_summary="建监控")
+    case.job_id = job["job_id"]
+    return case.repo.get_job(job["job_id"])
+
+
+# LLM: 只有一条规则的监控（飞书 E2E 里模型自己建出的形状）照常影子运行：切换只改这条规则的执行方式（execution_target=候选、
+#   use_llm=false、不带 tool），规则编号、提示词、计划与下一次运行时间不动；之后预约的运行带着工作流目标；回退恢复这条规则
+#   原来的提示词执行。两个渠道同一套断言。
+# 函数用途: 验证单规则监控的影子切换、运行目标与一步回退。
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_single_rule_monitor_shadow_switches_and_rolls_back_the_rule(tmp_path, channel):
+    case = _case(tmp_path, channel, switch_policy={"min_rounds": 2, "min_hours": 0})
+    before = _rule_monitor(case, channel, ["round"])
+    assert _start(case)["status"] == "shadowing"
+    start = BASE + 600
+    _, ended = _production_round(case, start, 1)
+    _tick(case, ended + 60)
+    _, ended = _production_round(case, start + ROUND_SECONDS, 1)
+    pre_switch = case.repo.get_job(case.job_id)["rules"][0]
+    _tick(case, ended + 60)
+    record = _record(case)
+    assert record["status"] == "switched" and record["counters"]["consecutive_matched"] == 2, record.get("reason")
+    job = case.repo.get_job(case.job_id)
+    rule = job["rules"][0]
+    assert rule["execution_target"]["asset_id"] == "job50_flow" and rule["execution_target"]["pinned_version"] == case.version
+    assert rule["use_llm"] is False and rule["tool"] is None and job.get("execution_target") is None
+    assert {key: rule[key] for key in ("id", "prompt", "schedule", "enabled")} == {
+        key: before["rules"][0][key] for key in ("id", "prompt", "schedule", "enabled")}
+    assert rule["next_run_at"] == pre_switch["next_run_at"]
+    assert monitor_logic_version(job) == record["switch"]["logic_version_after"]
+    assert record["archive"]["job"]["rules"][0]["use_llm"] is True
+    view = _description(case)
+    assert view["text"] == AFTER and view["history"][-1]["summary"] == "影子运行达标后自动切换"
+    # 切换后预约的运行按这条规则的工作流目标执行。
+    assert case.repo.reserve_manual_run(case.job_id, now=ended + 600)["execution_target"]["asset_id"] == "job50_flow"
+    rolled = monitor_shadow.shadow_rollback(case.agent, case.repo, case.job_id, now=ended + 7200)
+    assert rolled["status"] == "rolled_back"
+    rule = case.repo.get_job(case.job_id)["rules"][0]
+    assert rule["execution_target"] is None and rule["use_llm"] is True and rule["tool"] is None
+    assert rule["prompt"] == before["rules"][0]["prompt"]
+    view = _description(case)
+    assert view["text"] == BEFORE and view["history"][-1]["summary"] == "回退到切换前"
+
+
+# LLM: 两条及以上规则仍不支持：工具返回 SCHEDULER_SHADOW_UNSUPPORTED，下一步提示不要为此另建或拆分监控（R1）；
+#   单规则监控影子期间被加了第二条规则时停止影子（不切换），监控本身不动。两个渠道同一套断言。
+# 函数用途: 验证多规则监控的拒绝与影子期间改成多规则时停止。
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_multi_rule_monitor_refused_and_added_rule_stops_shadow(tmp_path, channel):
+    case = _case(tmp_path, channel)
+    _rule_monitor(case, channel, ["morning", "evening"])
+    case.agent._current_run_params = SimpleNamespace(request_id="turn-s6-rules", task_id="",
+                                                     task_attributes={"conversation_thread_id": case.thread_id})
+    if channel == "feishu":
+        from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+
+        case.agent._current_run_params.host_channel_actor = actor_from_scope(case.agent, SimpleNamespace(
+            channel="feishu", channel_conversation_id="oc_s6", channel_user_id="ou_s6_job50"), case.thread_id, "turn-s6-rules")
+    refused = ScheduleTool(case.agent).execute({"action": "shadow_start", "job_id": case.job_id,
+                                                "candidate": case.params["candidate"]})
+    assert not refused.ok and "SCHEDULER_SHADOW_UNSUPPORTED" in refused.output and "不要为此另建" in refused.output
+    assert _record(case) is None
+    job = _rule_monitor(case, channel, ["round"])
+    assert _start(case)["status"] == "shadowing"
+    rules = [{key: value for key, value in job["rules"][0].items() if key in (
+        "id", "name", "use_llm", "prompt", "schedule")}, {"id": "report", "name": "日报", "use_llm": True, "prompt": "汇报",
+        "schedule": {"kind": "every", "every_seconds": 86400, "anchor_at": BASE, "timezone": "UTC"}}]
+    case.repo.update_job(case.job_id, patch={"rules": rules}, expected_version=job["version"],
+                         asset_change=MonitorAssetChange(description=BEFORE + "另加日报。", require_description=True,
+                                                         by_kind="agent", change_summary="加日报规则"))
+    # 加规则后的第一轮（多规则的手动运行要给准确规则编号）结束，下一拍影子停止。
+    run = case.repo.reserve_manual_run(case.job_id, rule_id="round", now=BASE + 598)
+    claim = case.repo.claim_run(run["run_id"], lease_seconds=900, now=BASE + 599)
+    case.repo.mark_run_running(run["run_id"], claim["claim_id"], now=BASE + 600)
+    _write_calls(case, run["run_id"], BASE + 600, [("bash run_round.sh", 0, '{"candidates": 0}')])
+    case.repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=BASE + 697))
+    assert _tick(case, BASE + 757)["shadows"][case.job_id] == "stopped"
+    record = _record(case)
+    assert record["status"] == "stopped" and record["reason"] == "监控已改成多规则，影子切换不支持多规则"
+    assert all(rule["execution_target"] is None for rule in case.repo.get_job(case.job_id)["rules"])

@@ -242,8 +242,9 @@ def shadow_start(agent, repository, job_id: str, params: dict, *, now=None) -> d
 
     current = _now(now)
     job = repository.get_job(job_id)
-    if job.get('rules'):
-        raise ShadowInputError('SCHEDULER_SHADOW_UNSUPPORTED', '多规则监控暂不支持影子切换；请对单任务监控使用')
+    if len(job.get('rules') or ()) > 1:
+        raise ShadowInputError('SCHEDULER_SHADOW_UNSUPPORTED',
+                               '多规则监控（两条及以上规则）暂不支持影子切换；单任务监控（含只有一条规则的监控）可以')
     candidate = normalize_candidate(params.get('candidate'))
     switch_policy = normalize_switch_policy(params.get('switch_policy'))
     target, definition = _resolve_candidate(agent, candidate)
@@ -285,6 +286,29 @@ def _default_description(job: dict, target: dict) -> str:
     return deterministic_description('monitor', {
         'name': job.get('name', ''), 'alias': job.get('alias', ''),
         'execution_target': {'kind': target.get('kind'), 'id': target.get('asset_id'), 'version': target.get('pinned_version')}})
+
+
+# LLM: 单任务监控有两种存法：旧单任务（没有 rules，执行目标在监控顶层）与只有一条规则的监控（执行目标在这条规则里；
+#   提示词执行是 use_llm=true，工作流执行要求 use_llm=false 且不带 tool）。只有一条规则时整条规则定义（去掉运行字段）
+#   带回原 update_job，只改 execution_target/use_llm/tool 三项；规则编号、计划与启用不变，下一次运行时间和运行计数原样保留。
+# 函数用途: 生成把执行方式写成 action（含 execution_target，规则监控另含 use_llm/tool）的监控补丁。
+def _target_patch(job: dict, action: dict) -> dict:
+    from .monitor_state import _RUNTIME_FIELDS
+
+    rules = job.get('rules')
+    if not rules:
+        return {'execution_target': deepcopy(action.get('execution_target'))}
+    rule = {key: deepcopy(value) for key, value in rules[0].items() if key not in _RUNTIME_FIELDS}
+    rule.update({key: deepcopy(action.get(key)) for key in ('execution_target', 'use_llm', 'tool')})
+    return {'rules': [rule]}
+
+
+# LLM: 与 _target_patch 同一口径：只有一条规则时读这条规则的执行目标，旧单任务读监控顶层。
+# 函数用途: 取单任务监控当前的执行目标（没有时返回空字典）。
+def _current_target(job: dict) -> dict:
+    holder = (job.get('rules') or [job])[0]
+    target = holder.get('execution_target')
+    return target if isinstance(target, dict) else {}
 
 
 # LLM: 记录里显式给出的阈值优先，否则用当前设置参数。
@@ -350,7 +374,8 @@ def shadow_rollback(agent, repository, job_id: str, *, now=None) -> dict:
                                '切换后监控已被修改过，不能直接回退到切换前；请先确认当前逻辑，再用 update 显式修改')
     change = MonitorAssetChange(description=_archived_description(archive, job), require_description=True, by_kind='agent',
                                 change_summary='回退到切换前')
-    patch = {'execution_target': deepcopy((archive.get('job') or {}).get('execution_target'))}
+    archived = archive.get('job') or {}
+    patch = _target_patch(job, (archived.get('rules') or [archived])[0])
     updated = _update_job_fresh(repository, job_id, patch, change, job, expected_logic)
     if updated is None:
         raise ShadowInputError('SCHEDULER_SHADOW_ROLLBACK_REFUSED', '回退时监控刚被修改，已放弃回退；请重新查看后再决定')
@@ -378,6 +403,8 @@ def _archived_description(archive: dict, job: dict) -> str:
     from ..assets.description_generator import deterministic_description
 
     definition = archive.get('job') or {}
+    # 只有一条规则的监控，提示词与执行目标在这条规则里。
+    definition = (definition.get('rules') or [definition])[0]
     return deterministic_description('monitor', {'name': job.get('name', ''), 'prompt': definition.get('prompt', ''),
                                                  'execution_target': definition.get('execution_target')})
 
@@ -463,6 +490,12 @@ def _advance_shadow(agent, repository, home, job_id: str, *, now: float, submit)
     except SchedulerNotFoundError:
         _update_record(repository, job_id, lambda rec: {
             **rec, 'status': 'stopped', 'reason': '监控已删除', 'active': None, 'compare_queue': []}
+            if rec is not None and rec['status'] in ACTIVE_STATUSES else None, now=now)
+        return 'stopped'
+    if len(job.get('rules') or ()) > 1:
+        # 影子期间加了规则：候选只代替原来那一条任务，不能代表多规则监控，停止而不是切换。
+        _update_record(repository, job_id, lambda rec: {
+            **rec, 'status': 'stopped', 'reason': '监控已改成多规则，影子切换不支持多规则', 'active': None, 'compare_queue': []}
             if rec is not None and rec['status'] in ACTIVE_STATUSES else None, now=now)
         return 'stopped'
     if record.get('switch_pending'):
@@ -784,7 +817,8 @@ def _perform_switch(agent, repository, job_id: str, record: dict, *, now: float)
     change = MonitorAssetChange(description=record['description_after_switch'], require_description=True, by_kind='agent',
                                 change_summary='影子运行达标后自动切换')
     target = deepcopy(record['candidate']['execution_target'])
-    updated = _update_job_fresh(repository, job_id, {'execution_target': target}, change, job, baseline)
+    patch = _target_patch(job, {'execution_target': target, 'use_llm': False, 'tool': None})
+    updated = _update_job_fresh(repository, job_id, patch, change, job, baseline)
     if updated is None:
         _update_record(repository, job_id, lambda rec: rec and {**rec, 'switch_pending': None}, now=now)
         _restart_after_edit(repository, job_id, monitor_logic_version(repository.get_job(job_id)), now=now)
@@ -828,7 +862,7 @@ def _finalize_switch(repository, job_id: str, updated: dict, pending: dict, *, n
 # LLM: 上一拍写了 switch_pending 但没记完：监控执行目标已是候选就补记 switched（含通知），否则清掉 pending 继续比对。
 # 函数用途: 收尾中断的自动切换。
 def _finish_pending_switch(agent, repository, job_id: str, job: dict, record: dict, *, now: float) -> str:
-    target = job.get('execution_target') if isinstance(job.get('execution_target'), dict) else {}
+    target = _current_target(job)
     candidate = record['candidate']['execution_target']
     if (target.get('asset_id'), target.get('pinned_version')) == (candidate.get('asset_id'), candidate.get('pinned_version')):
         return _finalize_switch(repository, job_id, job, record['switch_pending'], now=now)
