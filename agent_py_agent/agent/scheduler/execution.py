@@ -28,6 +28,38 @@ def close_unstarted_task(service, run: dict, *, now: float) -> None:
     if error is None and link is not None and link.thread_id == run["thread_id"] and link.status == "active":
         service.conversation_store.tasks.update_status({"task_id": link.task_id, "status": "cancelled",
                                                         "expected_status": "active", "now": now})
+        close_scheduled_successor_links(service.conversation_store, run_id=link.task_id, thread_id=link.thread_id,
+                                        status="cancelled", now=now)
+
+
+# LLM: 只从线程活动索引（有界）选同根、同线程的定时续接派生链接；原根本身、其它根、跨线程、多层派生和非 srun_ 身份都不动。
+#   逐条沿原 CAS（expected_status=active）写入与原根相同的状态；单条读写失败只记告警并继续，绝不影响原根收口。
+# 函数用途: 定时运行收口时一并关闭它派生出的、仍为 active 的续接任务链接，返回实际关闭的条数。
+def close_scheduled_successor_links(store, *, run_id, thread_id, status, now=None) -> int:
+    import logging
+
+    from .effect_scope import _canonical_scheduled_root
+
+    run_id, thread_id = str(run_id or ''), str(thread_id or '')
+    try:
+        links, _errors = store.tasks.active_report(thread_id)
+    except Exception as exc:  # noqa: BLE001 - 活动索引读不出时保持原样，交给迟到唤醒判定与既有对账
+        logging.getLogger(__name__).warning('scheduled successor links unreadable: run_id=%s error=%s',
+                                            run_id, type(exc).__name__)
+        return 0
+    closed = 0
+    for link in links:
+        task_id = str(getattr(link, 'task_id', '') or '')
+        if task_id == run_id or link.thread_id != thread_id or _canonical_scheduled_root(task_id) != run_id:
+            continue
+        try:
+            if store.tasks.update_status({'task_id': task_id, 'status': status,
+                                          'expected_status': 'active', 'now': now}) is not None:
+                closed += 1
+        except Exception as exc:  # noqa: BLE001 - 派生链接收口失败不反噬原根收口
+            logging.getLogger(__name__).warning('scheduled successor link close failed: run_id=%s task_id=%s error=%s',
+                                                run_id, task_id, type(exc).__name__)
+    return closed
 
 
 # LLM: 原claim/车道不变；已冻结需处理义务只通知、不重业务，预检与NO沿同一工具执行器，首次拒绝转原零工具表达。
@@ -343,6 +375,8 @@ def _close_skipped_target_claim(service, claim, signal, *, response, error_code)
         'expected_status': 'active',
         'now': now,
     })
+    close_scheduled_successor_links(service.conversation_store, run_id=claim.run_id,
+                                    thread_id=claim.run.get('thread_id'), status='cancelled', now=now)
     service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
 
 
@@ -525,6 +559,8 @@ def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, o
     now = time.time()
     service.conversation_store.tasks.update_status({'task_id': claim.run_id, 'status': 'completed' if ok else 'abandoned',
         'expected_status': 'active', 'now': now})
+    close_scheduled_successor_links(service.conversation_store, run_id=claim.run_id, thread_id=claim.run.get('thread_id'),
+                                    status='completed' if ok else 'abandoned', now=now)
     try:
         commit = _commit_target_result(agent, service, claim, kwargs, output)
     except Exception as error:
