@@ -494,6 +494,10 @@ def close_failed_run_task(
     except Exception:  # noqa: BLE001 - 任务权威读写失败不结算，交给后续对账
         logger.warning("failed scheduled task could not be closed", extra={"run_id": run_id}, exc_info=True)
         return False
+    from .execution import close_scheduled_successor_links
+
+    # 派生续接链接只随原根改为 failed；它们的 TaskRun 留给既有对账按原口径收口，这里不为派生号另开收口锁。
+    close_scheduled_successor_links(store, run_id=run_id, thread_id=link.thread_id, status="failed", now=now)
     from ..conversation.task_run_closeout import settle_terminal_task_run
 
     settle_terminal_task_run(runtime_db, store, task_id=run_id)
@@ -502,6 +506,7 @@ def close_failed_run_task(
 
 def _block_task(service: SchedulerService, run: dict[str, object], code: str, *, now: float | None) -> bool:
     from ..conversation.host_notices import host_notice, queue_host_notice
+    from .execution import close_scheduled_successor_links
 
     run_id = str(run["run_id"])
     store = service.conversation_store
@@ -513,6 +518,7 @@ def _block_task(service: SchedulerService, run: dict[str, object], code: str, *,
         return False
     if blocked is None:
         return False
+    close_scheduled_successor_links(store, run_id=run_id, thread_id=str(run["thread_id"]), status="blocked", now=now)
     job = str(run.get("job_id") or "")
     queue_host_notice(store, str(run["thread_id"]),
                       host_notice(f"scheduler:{job}", code, _SCHEDULER_NOTICE_TEXT[code].format(job=job)))

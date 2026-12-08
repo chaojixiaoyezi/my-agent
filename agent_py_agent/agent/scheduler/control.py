@@ -138,6 +138,7 @@ def cancel_scheduled_task(agent, repository, run):
         close_main_task_authority,
         freeze_task_resources,
     )
+    from .execution import close_scheduled_successor_links
 
     task_id, thread_id = str(run['run_id']), str(run['thread_id'])
     store = agent.conversation_store
@@ -169,6 +170,7 @@ def cancel_scheduled_task(agent, repository, run):
                 main_signaled = interrupt_by_name(conversation_request_interrupt_name(task_id))
                 if link.status == 'active':
                     store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': 'active'})
+                    close_scheduled_successor_links(store, run_id=task_id, thread_id=thread_id, status='cancelled')
                 cancel_task_inputs(agent, task_id)
                 resources = freeze_task_resources(agent, resource_scope, task_id)
                 unmanaged_pty = None
