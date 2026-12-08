@@ -374,6 +374,129 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPORT_BLOCKER,
         "切换后监控已被修改，不能一步回退；先确认当前逻辑，再用 update 显式修改。",
     ),
+    # 资产视图、资产图接口、自动固化与修复任务（Wave 1/2）：都由 agent 自行修正或换做法，不需要用户确认。
+    error_entry(
+        "ASSET_VIEW_USAGE", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "用法：/workflow、/script、/skill 不带参数列出清单，带一个 ID 查看详情；修正后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_VIEW_UNAVAILABLE", "resource",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "资产清单暂时读取失败，未做任何修改；稍后重试，持续失败时检查对应资产文件。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_READ_ONLY", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个资产不能通过插件接口修改（监控在接口里只读）；改为在对话里让 agent 修改，改逻辑时同步更新描述。",
+    ),
+    error_entry(
+        "ASSET_DEFINITION_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "资产定义没通过校验；按错误说明修正工作流或脚本定义后重新保存。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_REF_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "引用的资产当前不在本空间；声明已保存，资产建好后连线自动生效；ID 写错时修正 uses。",
+    ),
+    error_entry(
+        "DESCRIPTION_REF_MISSING", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "描述提到了某个资产，但结构化引用里没有它；需要连线时把它加进 uses，否则改写描述。",
+    ),
+    error_entry(
+        "DECLARED_NOT_OBSERVED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "监控声明使用了这个资产，但近期运行里没有观察到调用；核对声明是否过时，必要时更新 uses 与描述。",
+    ),
+    error_entry(
+        "OBSERVED_NOT_DECLARED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "运行里观察到调用了这个资产，但监控没有声明；由 agent 把它补进 uses 并同步描述。",
+    ),
+    error_entry(
+        "FLOW_ROOT_UNSUPPORTED", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "流程图起点只能是 monitor 或 workflow；修正 root 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "FLOW_TRUNCATED", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "流程图超过节点或连线上限，只返回了前面的部分；改从更小的起点（单个工作流或监控）查询。",
+    ),
+    error_entry(
+        "SUBWORKFLOW_CYCLE", "contract",
+        RecoveryAction.CHANGE_STRATEGY,
+        "子工作流互相引用形成环，流程图对同一工作流只展开一次；修正子工作流引用。",
+    ),
+    error_entry(
+        "SUBWORKFLOW_DEPTH_LIMIT", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "子工作流嵌套超过展开层数上限，更深的层级没有画出；从更深的子工作流单独查询。",
+    ),
+    error_entry(
+        "CANDIDATE_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "固化候选不存在；先列出候选核对编号。",
+    ),
+    error_entry(
+        "CANDIDATE_ALREADY_SETTLED", "state",
+        RecoveryAction.REUSE_PREVIOUS_RESULT,
+        "候选已经固化或已被拒绝；直接使用返回的已有资产，不要重复批准或拒绝。",
+    ),
+    error_entry(
+        "CANDIDATE_PATH_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "只能固化当前工作区内存在的 .py/.sh/.bash 脚本或 .md/.txt 文档；改用工作区内的路径后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCRIPT_INTERPRETER_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "只支持把 .py/.sh/.bash 文件固化成脚本；其它类型的文件不能固化成脚本。",
+    ),
+    error_entry(
+        "SCRIPTS_NOT_PROMOTED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工作流候选里的脚本还没有固化；先固化序列中的脚本，再固化工作流。",
+    ),
+    error_entry(
+        "ASSET_ID_UNAVAILABLE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "找不到可用的资产 ID（同名 ID 都已被占用）；换一个 name 再固化，或拒绝该候选。",
+    ),
+    error_entry(
+        "SOURCE_SECRET_PATH", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "疑似凭据文件不能登记成资产；不要固化含凭据的文件。",
+    ),
+    error_entry(
+        "SOURCE_UNAVAILABLE", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "来源文件或来源数据暂时不可读；确认文件仍在原位置后稍后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "PROMOTION_FAILED", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "自动固化时发生意外错误；候选保持待处理，维护拍会按退避时间自动重试，持续失败时查看候选的 blocked 原因。",
+        retryable=True,
+    ),
+    error_entry(
+        "REPAIR_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "修复任务不存在；先列出修复任务核对编号。",
+    ),
+    error_entry(
+        "REPAIR_FIX_NOT_PUBLISHED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个资产还没有发布修复后的新版本；先修好并 publish，再关闭修复任务。",
+    ),
     error_entry(
         "SCHEDULER_QUEUE_EXPIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,

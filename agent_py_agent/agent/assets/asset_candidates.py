@@ -45,6 +45,7 @@ CREATE INDEX IF NOT EXISTS asset_repairs_status_time ON asset_repairs(status, cr
 _STATUSES = frozenset({'pending', 'auto_promoted', 'promoted', 'rejected'})
 _KINDS = frozenset({'script', 'skill', 'workflow'})
 _PROMOTED = frozenset({'auto_promoted', 'promoted'})
+_REWIRE_STATUSES = frozenset({'shadowing', 'diverged', 'switched', 'stopped', 'rolled_back'})
 _SCRIPT_INTERPRETERS = {'.py': ('python3', 'main.py'), '.sh': ('bash', 'main.sh'), '.bash': ('bash', 'main.sh')}
 _DOC_SUFFIXES = ('.md', '.txt')
 _SECRET_PATH = re.compile(r"(?i)(secret|credential|password|passwd|token|\.env\b|private[_-]?key|id_rsa|\.pem\b)")
@@ -848,6 +849,35 @@ def reject_candidate(owner_home, candidate_id, *, reason='', actor) -> dict:
         raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'候选状态已被其它操作改变：{candidate_id}',
                                   detail={'status': current[4] if current else ''})
     return {'candidate_id': row[0], 'status': 'rejected'}
+
+
+# LLM: S6 影子运行的状态或已比对轮数变化时调用：只改同一来源监控下、已固化成该工作流的候选的 payload.rewire
+#   （json_set 只动这一个键，不覆盖 uses 等其它字段；进度没变不写）。先只读查找，没有对应候选（例如用户手写的工作流、
+#   库或表还不存在）时不打开写连接、不建库；尽力而为，任何失败只记日志并返回 0，不影响影子运行本身。
+# 函数用途: 把一个监控影子运行的进度写进对应工作流候选的 rewire，返回改动的候选数。
+def set_candidate_rewire(owner_home, *, job_id, workflow_id, status, compared=0, matched=0, now=None) -> int:
+    if status not in _REWIRE_STATUSES or not isinstance(job_id, str) or not isinstance(workflow_id, str) \
+            or not job_id or not workflow_id:
+        return 0
+    compared, matched = max(0, int(compared or 0)), max(0, int(matched or 0))
+    rewire = {'status': status, 'parity': round(matched / compared, 4) if compared else None, 'rounds_compared': compared}
+    match = ("kind='workflow' AND job_id=? AND status IN ('auto_promoted','promoted') "
+             "AND json_extract(payload,'$.promoted_asset.id')=?")
+    try:
+        with _reader(owner_home) as conn:
+            if conn is None or conn.execute('SELECT 1 FROM asset_candidates WHERE ' + match + ' LIMIT 1',
+                                            (job_id, workflow_id)).fetchone() is None:
+                return 0
+        with _writer(owner_home) as conn:
+            return conn.execute(
+                "UPDATE asset_candidates SET payload=json_set(payload,'$.rewire',json(?)),updated_at=? WHERE " + match
+                + " AND (json_extract(payload,'$.rewire.status') IS NOT ? "
+                "OR json_extract(payload,'$.rewire.rounds_compared') IS NOT ?)",
+                (json.dumps(rewire, allow_nan=False), time.time() if now is None else float(now), job_id, workflow_id,
+                 status, compared)).rowcount
+    except Exception as exc:  # noqa: BLE001 - 影子记录已写入，进度回写失败不能让影子运行的调用方误以为失败。
+        _LOGGER.warning('asset candidate rewire update skipped for %s: %s', job_id, type(exc).__name__)
+        return 0
 
 
 # LLM: 用户说"把 X 固定下来"：路径必须在当前工作区/owner 下且是 .py/.sh/.bash（脚本）或 .md/.txt（skill）；先按内容 sha 找

@@ -685,3 +685,64 @@ def test_shadow_actions_reuse_update_capability_gate(tmp_path, monkeypatch):
                    {"action": "shadow_rollback", "job_id": case.job_id}):
         tool.execute(params)
     assert seen == ["update", "shadow_status", "shadow_stop", "update"]
+
+
+# LLM: 影子进度回写到"同一来源监控、同一工作流"的固化候选（S5 rewire）：开始、每比对一轮、不一致、切换、回退、停止都同步；
+#   别的监控下同名工作流的候选不动；没有候选库时不建库；回写失败不影响影子运行本身（记录照常写入、调用方照常拿到结果）。
+# 函数用途: 验证影子运行与固化候选 rewire 的联动和故障隔离。
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_shadow_progress_syncs_candidate_rewire_and_failures_stay_isolated(tmp_path, channel, monkeypatch):
+    from agent_py_agent.agent.assets import asset_candidates
+    from agent_py_agent.agent.assets.usage_store import usage_db_path
+
+    case = _case(tmp_path, channel, switch_policy={"min_rounds": 3, "min_hours": 0})
+    db = usage_db_path(case.owner_home)
+    _start(case)
+    monitor_shadow.shadow_stop(case.agent, case.repo, case.job_id, now=BASE + 60)
+    assert not db.exists()
+
+    def seed(job_id, fingerprint):
+        payload = {"evidence": {"fingerprint": "sha256:" + fingerprint, "sequence": []},
+                   "proposal": {"asset_id": "job50_flow"},
+                   "promoted_asset": {"kind": "workflow", "id": "job50_flow", "version": "published"},
+                   "rewire": {"status": "not_started"}, "uses": None, "blocked": None}
+        candidate_id = asset_candidates.candidate_id_of("workflow", job_id, fingerprint)
+        with asset_candidates._writer(case.owner_home) as conn:
+            conn.execute("INSERT INTO asset_candidates VALUES(?,?,?,?,?,?,?,?)",
+                         (candidate_id, "workflow", job_id, fingerprint, "auto_promoted", BASE, BASE, json.dumps(payload)))
+        return candidate_id
+
+    mine, other = seed(case.job_id, "f" * 64), seed("job_other_monitor", "e" * 64)
+
+    def rewire(candidate_id):
+        rows = asset_candidates.list_candidates(case.owner_home, kind="workflow")["items"]
+        return next(row["rewire"] for row in rows if row["candidate_id"] == candidate_id)
+
+    _start(case, now=BASE + 120)
+    assert rewire(mine) == {"status": "shadowing", "parity": None, "rounds_compared": 0}
+    start = BASE + 600
+    for candidates, push_flag in ((2, ""), (1, " --force")):
+        _, ended = _production_round(case, start, candidates, push_flag=push_flag)
+        _tick(case, ended + 60)
+        start += ROUND_SECONDS
+    assert rewire(mine) == {"status": "diverged", "parity": 0.5, "rounds_compared": 2}
+    for candidates in (1, 2, 1):
+        _, ended = _production_round(case, start, candidates)
+        _tick(case, ended + 60)
+        start += ROUND_SECONDS
+    assert _record(case)["status"] == "switched"
+    assert rewire(mine) == {"status": "switched", "parity": 0.8, "rounds_compared": 5}
+    monitor_shadow.shadow_rollback(case.agent, case.repo, case.job_id, now=start)
+    assert rewire(mine)["status"] == "rolled_back" and rewire(other) == {"status": "not_started"}
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(asset_candidates, "_writer", broken)
+    restarted = _start(case, now=start + 60)
+    assert restarted["status"] == "shadowing" and _record(case)["status"] == "shadowing"
+    assert rewire(mine)["status"] == "rolled_back"
+    monkeypatch.undo()
+    monitor_shadow.shadow_stop(case.agent, case.repo, case.job_id, now=start + 120)
+    assert rewire(mine) == {"status": "stopped", "parity": None, "rounds_compared": 0}
+    assert rewire(other) == {"status": "not_started"}

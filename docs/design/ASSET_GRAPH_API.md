@@ -7,6 +7,8 @@
   - 动作处理：`agent_py_agent/agent/plugin_host/asset_graph_v2_handlers.py`
   - 流程图：`agent_py_agent/agent/assets/asset_flow.py`
   - 描述回填（R3）与描述重写队列：`agent_py_agent/agent/assets/description_backfill_pass.py`、`description_backfill.py`
+  - 自动固化候选与修复任务：`agent_py_agent/agent/assets/asset_candidates.py`（§7）
+  - 监控影子运行：`agent_py_agent/agent/scheduler/monitor_shadow.py`、`shadow_policy.py`（§8）
 
 本文档定义监控、工作流、固定脚本、skill 四类资产对外开放的接口和命令，供页面接入。规则摘要：
 
@@ -345,7 +347,7 @@ skill：
               "window_days": 3, "sample_run_ids": ["…"]},
  "proposal": {"name": "汇总 bundle", "asset_id": "sum_bundle", "description": "…"},
  "promoted_asset": {"kind": "script", "id": "sum_bundle", "version": "1"},
- "rewire": {"status": "not_started|shadowing|switched|diverged", "parity": 1.0, "rounds_compared": 72},
+ "rewire": {"status": "not_started|shadowing|diverged|switched|stopped|rolled_back", "parity": 1.0, "rounds_compared": 72},
  "uses": {"status": "declared|already|pending|skipped", "reason": "…"},
  "blocked": {"code": "SOURCE_CHANGED", "message": "…", "at": "…", "attempts": 1, "retry_after": 1765160000.0},
  "rejection": {"reason": "…", "actor": "…", "at": "…"},
@@ -357,7 +359,7 @@ skill：
 - `evidence`：工作流候选另带 `sequence[{fingerprint, path, content_sha256, asset_id}]`（反复按同样顺序跑的那串脚本）。
 - `proposal.asset_id`：建议的资产 ID。
 - `promoted_asset.version`：有发布历史时是历史版本号，没有时是 `r<revision>`；工作流候选固化成草稿时为 `draft`（ID 已发布过时为 `published`）。还没固化时为 `null`。
-- `rewire`：来源监控改为引用这个新资产的进度，切换前要先经过影子运行，`parity` 是比对一致率。
+- `rewire`：来源监控改为引用这个新资产的进度（只有工作流候选会变化），切换前要先经过影子运行（§8）。`status`：`not_started` 还没开始影子运行；`shadowing` 影子运行中、最近一轮一致；`diverged` 最近一轮不一致或影子期间监控被改过（继续比对，不切换）；`switched` 已自动切换到这个工作流；`stopped` 影子运行已停止；`rolled_back` 切换后又回退了。`parity` 是累计一致轮数 / 累计比对轮数（还没比对时为 `null`），`rounds_compared` 是累计比对轮数。来源监控对这个工作流的影子运行每变一次状态、每比对完一轮，这里同步更新一次；只有影子运行的监控就是候选的来源监控、影子候选就是这个工作流时才会更新。
 - `uses`：固化后在来源监控 `uses` 里声明这个资产的结果：`declared` 已声明、`already` 原本就有、`pending` 待声明、`skipped` 没声明（`reason` 例如 `MONITOR_NOT_FOUND`、`USES_FULL`、`DESCRIPTION_FULL`、`NO_SOURCE_MONITOR`）。没有时为 `null`。
 - `blocked`：自动固化被挡住的原因（错误码、说明、时间、已尝试次数、下次重试的 Unix 时间）；没有时为 `null`。
 - `rejection`：拒绝原因（已脱敏，最多 500 字）、操作者和时间；没拒绝时为 `null`。
@@ -493,7 +495,8 @@ skill：
 | 命令 | 输出 |
 |---|---|
 | `/schedule` | 不变：列出监控名、别名、状态、创建者、最近运行 |
-| `/schedule <ID或别名>` | 名字；描述（第几版、修改时间、修改人；没有时写"暂无描述"）；逻辑版本；创建依据（有时）；每条规则（时间、是否用模型、`uses`）；执行目标；前后置检查；通知方式 |
+| `/schedule <ID或别名>` | 名字；描述（第几版、修改时间、修改人；没有时写"暂无描述"）；逻辑版本；创建依据（有时）；每条规则（时间、是否用模型、`uses`）；执行目标；前后置检查；通知方式；有影子运行时多一行影子状态（候选工作流和版本、状态、进度） |
+| `/schedule shadow <ID或别名>` | 影子运行详情：状态、候选工作流和版本、进度（连续一致轮数/小时数、累计比较/一致/跳过轮数）、最近 10 轮的比对结果、最近一次不一致的差异摘要；没有影子运行时如实说明 |
 | `/workflow` | 每行一个工作流：`名字（ID） v版本 启用/停用 被N个监控使用 最近运行 时间` |
 | `/workflow <ID>` | 名字；描述（描述版本、修改时间、作者、来源）；版本、状态、层；步骤（按顺序列出步骤名）；引用了哪些脚本和 skill；被谁使用（含监控）；运行摘要和最近错误；未发布草稿（有时）；近 30 天使用统计 |
 | `/script` | 每行一个固定脚本：`名字（ID） v版本 运行N次 最近状态 X 被N处引用` |
@@ -531,6 +534,12 @@ skill：
 
 `SCHEDULER_RECENT_MONITOR_EXISTS` 只返回给 agent 的监控工具，不出现在本接口：新建监控时，同一会话最近已经建过一个监控（R1），agent 改为给已有监控加规则，或者在 `new_monitor_basis` 里引用用户"再建一条"的原话。"同一会话最近"的时间窗是设置项 `scheduler_recent_monitor_window_seconds`，默认 21600 秒（6 小时），范围 0–86400；设为 0 时只拦同一轮对话里的第二次新建。
 
+影子运行（§8）的错误码也只返回给 agent 的监控工具，不出现在本接口：`SCHEDULER_SHADOW_INVALID`（参数不合法，修正后重试）、`SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED`（候选不是已发布的工作流版本）、`SCHEDULER_SHADOW_UNSUPPORTED`（多规则监控暂不支持）、`SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE`（没有执行沙箱，不能用 `run` 策略）、`SCHEDULER_SHADOW_EXISTS`（已有进行中的影子或仍在回退保留期的切换）、`SCHEDULER_SHADOW_NOT_FOUND`（没有影子记录）、`SCHEDULER_SHADOW_NOT_ACTIVE`（影子已不在进行中）、`SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE`（没有可回退的切换或归档已过期）、`SCHEDULER_SHADOW_ROLLBACK_REFUSED`（切换后监控又被改过，不能一步回退）。
+
+流程图（`assets.flow`）的 `warnings` 里可能出现：`ASSET_REF_NOT_FOUND`、`DESCRIPTION_REF_MISSING`、`DECLARED_NOT_OBSERVED`（声明了但近期运行没观察到）、`OBSERVED_NOT_DECLARED`（运行里观察到了但没声明）、`SUBWORKFLOW_CYCLE`、`SUBWORKFLOW_DEPTH_LIMIT`、`FLOW_TRUNCATED`。这些只是提示，不影响返回结果。
+
+查看命令（§4）失败时的错误码：`ASSET_VIEW_USAGE`（参数多于一个）、`ASSET_VIEW_UNAVAILABLE`（清单读取失败，未做任何修改）。
+
 agent 的监控工具在新建或修改成功时，还可能带上不阻断的提示 `warnings`，同样不出现在本接口里：
 - `ASSET_REF_NOT_FOUND`：`uses` 里的资产在当前 owner 下找不到；
 - `DESCRIPTION_REF_MISSING`：描述里提到了某个资产，但 `uses` 里没有（R4）；
@@ -561,3 +570,77 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
   - 旧版本能正常列出和读取四类资产，读取含新设置项的配置文件不报错；
   - 旧版本不显示描述；它做的逻辑改动不检查 R2，也不更新描述；保存工作流时描述文件和重写请求原样保留；
   - 再升级回来后，描述照常显示，留下的重写请求照常处理；下一次逻辑改动会要求补描述。
+
+---
+
+## 7. 自动固化与修复任务
+
+### 7.1 什么会被固化
+
+- **来源：** 只看监控运行里结构化的调用记录（脚本路径 + 内容哈希、读过的文档），不调用模型、不改监控提示词和运行路径。一次性的 heredoc 和模板命令不算。
+- **门槛：** 同一个监控在最近 `asset_promotion_window_days` 天（默认 3）里，至少 `asset_promotion_min_rounds` 轮（默认 3）用到同一内容，就生成候选并自动固化；用户直接说"把 X 固定下来"时立即固化，不看门槛。两个设置项都在 `capability_config.yaml`。
+- **种类：**
+  - 脚本（`.py/.sh/.bash`）：按内容原样登记成固定脚本，同内容的已有脚本直接复用；ID 取文件名，被占用时加内容哈希后缀；
+  - skill（被反复读取的 `.md/.txt`）：登记成未启用的 skill（`enabled: false`），不进索引，不影响现有对话；
+  - 工作流：同一监控至少 3 个已固化脚本、在门槛轮数里按同样顺序运行时，生成一个工作流**草稿**（不发布、不能被监控引用或运行）。切换监控到这个工作流要走影子运行（§8）。
+- **登记后：** 脚本和 skill 写入来源监控的 `uses`，并在监控描述里加一行"【自动固化的资产】…"（R2，改动进描述历史）；同时登记一次描述重写请求（§6.2），由回填用模型重写描述。
+- **失败：** 原因记在候选的 `blocked`，候选保持 `pending`，按 1 小时 × 尝试次数退避（最长 24 小时）后自动重试。被拒绝的（种类, 指纹）在任何监控下都不再提议。
+- **时机：** 和使用统计刷新同一个维护拍、同一间隔（`asset_usage_refresh_seconds`，默认 900 秒），每拍最多 2 秒、最多固化 16 个。
+- **对话里的用法：** agent 的 `scripts` 工具有 `promote`（按 `path` 或 `candidate_id` 立即固化）和 `reject_candidate`（带 `reason`）两个动作；页面用 §3.6–3.8 的 `assets.candidates.*`。
+
+### 7.2 修复任务
+
+- **来源：** 工作流运行失败（或暂停待恢复）时运行记录里标了 `needs_repair` 的步骤，以及执行目标是固定脚本的监控失败轮。回看 2 天，每拍最多 64 个运行。
+- **去重：** 同一资产同一版本只开一个修复任务，再次失败只累加次数、刷新最近一次失败（运行 ID、步骤、错误码、脱敏后的错误）。
+- **唤醒：** 开出任务后唤醒对应监控所在的会话（原因 `asset_repair_required`），由 agent 自己修，不需要用户确认。
+- **关闭：** 只有发布了新版本、并通过不执行任何副作用的校验（工作流解码 + 预览，脚本静态检查）后才关闭；校验不过时任务保持打开并记下原因。维护拍会自动检查并关闭。
+- **服务函数：** `list_repairs(owner_home, *, status='open', limit=50)`、`close_repair(owner_home, repair_id, *, actor='agent', now=None)`（错误码 `REPAIR_NOT_FOUND`、`REPAIR_FIX_NOT_PUBLISHED`）。本接口暂不开放修复任务的动作。
+- **存储：** 候选、维护状态和修复任务都在 owner 已有的 `data/asset_run_summary.sqlite3` 里（表 `asset_candidates`、`asset_candidate_state`、`asset_repairs`）。回退到旧版本时旧版本忽略这些表。
+
+---
+
+## 8. 监控影子运行
+
+### 8.1 是什么
+
+把一个监控换成工作流之前，先让工作流"影子运行"：生产照常按原逻辑跑，每轮结束后用同样的输入在影子里跑一遍工作流，比较两边的结果。连续一致达到门槛后自动切换，并发通知；不一致就继续比对、不切换。全程不需要用户确认（R2），用户随时可以问状态、停止或回退。
+
+### 8.2 怎么用（对话）
+
+在 TUI 或飞书里直接对 agent 说，例如"把 job50 改成工作流，先影子运行"。agent 会先把逻辑做成工作流并发布，再调用监控工具的影子动作：
+
+| 动作 | 参数 | 作用 |
+|---|---|---|
+| `shadow_start` | `job_id`、`candidate{kind: "workflow", id, version, inputs?}`、`description_after_switch`、`parity`、`step_policies`、`switch_policy?` | 开始影子运行；候选必须是已发布的工作流版本，只登记、不改监控本身 |
+| `shadow_status` | `job_id` | 只读，返回状态、进度、最近几轮和下一步 |
+| `shadow_stop` | `job_id` | 停止进行中的影子运行，不改监控 |
+| `shadow_rollback` | `job_id` | 把自动切换一步回退到切换前的执行目标和描述 |
+
+- `parity` 声明怎么算"一致"：`effect_scripts[{label, script_id, production_paths, compare_args}]` 比较有副作用的脚本调用（生产里同样的调用、同样的参数），`facts[{name, production{script, field, regex, group, occurrence}, shadow{step_id, path}}]` 比较从生产输出和影子步骤里各取出的一个值。脚本按结构化资产 ID 对应，生产调用没有资产 ID 时按路径对应。
+- `step_policies` 按 `step_id` 规定影子里每个脚本步骤怎么跑：`replay` 复用生产这一轮同一脚本的真实输出（不重复产生副作用；生产里找不到对应调用时按 `fallback` 处理，`block` 或 `run`）、`run` 在严格沙箱里真的执行（必须声明 `read_only: true`，写到沙箱外会被拒绝；Linux 需要 bubblewrap，macOS 用 sandbox-exec）、`block` 不执行。没写策略的脚本步骤按 `block` 处理；其它有副作用的节点（agent 任务、通知、审批、工具、HTTP、子工作流）只能 `block`。纯条件节点照常算，模型分析节点真实调用模型（不能调用工具）。
+- 返回结果都带 `status`、`progress`、`rounds`、`next_action`；错误码见 §5。
+- 只支持单任务监控；多规则监控返回 `SCHEDULER_SHADOW_UNSUPPORTED`。
+
+### 8.3 什么时候切换
+
+- **门槛：** 连续一致至少 `scheduler_shadow_min_rounds` 轮（默认 72，范围 1–10000）**并且**连续一致至少 `scheduler_shadow_min_hours` 小时（默认 24，范围 0–720）。两个设置项在 `agent_config.yaml`，`shadow_start` 的 `switch_policy` 可以对单个监控覆盖。
+- **不一致：** 任何一轮不一致，连续计数清零，状态变成 `diverged`，继续比对；之后再一致会回到 `shadowing`。不一致的通知（`monitor_shadow_diverged`）同一监控 24 小时内最多一次。
+- **跳过：** 生产这一轮没成功、使用统计还没覆盖到这一轮（最多等 2 小时）、影子执行忙或丢失、读不到生产输出时，这一轮记为跳过，不算一致也不算不一致。
+- **影子期间监控被改：** 不切换，状态变成 `diverged`，按新逻辑从零重新计数。
+- **切换：** 达标后把监控的执行目标改成固定版本的工作流（`execution_target: {kind: workflow, asset_id, pinned_version}`），描述换成 `description_after_switch`（进描述历史，R2），并在监控所在会话发通知（`monitor_shadow_switched`）。
+
+### 8.4 回退
+
+- 切换后 30 天内，只要监控没被再改过，`shadow_rollback` 一步恢复切换前的执行目标和描述（描述历史摘要"回退到切换前"）。
+- 切换后监控又被改过时返回 `SCHEDULER_SHADOW_ROLLBACK_REFUSED`，需要用 `update` 显式修改；超过 30 天返回 `SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE`。
+
+### 8.5 查看
+
+- 命令：`/schedule <ID或别名>` 里的影子状态行、`/schedule shadow <ID或别名>`（§4），飞书和 TUI 输出一致。
+- 页面：对应工作流候选的 `rewire`（§2.7）。
+
+### 8.6 存储与兼容性
+
+- 每个监控一个记录 `data/scheduler/shadows/<job_id>.json`（`scheduler_monitor_shadow.v1`），在原调度账本写锁内读改写，不新增锁；最多保留 200 轮比对日志，72 轮时约 33 KB。
+- 切换只通过原有的监控修改入口写 `execution_target` 和描述，不改运行记录、运行历史和使用统计。
+- 回退到 `155d6e71a`：旧版本忽略影子记录，照常读写和运行（含已切换的工作流执行目标）；再升级回来后影子记录照常读取，可以继续切换或回退。已用线上数据副本在本机 main 和飞书 owner 上验证（新 → 旧 → 新 → 旧 → 新）。

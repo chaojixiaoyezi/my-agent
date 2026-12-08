@@ -136,7 +136,26 @@ def _update_record(repository, job_id: str, mutate, *, now: float) -> dict | Non
         parts = _record_parts(job_id)
         admission.check([OwnerQuotaChange(repository.root.joinpath(*parts), len(text.encode('utf-8')))])
         write_text_atomic_beneath(repository.root, parts, text)
-        return updated
+    _note_candidate_rewire(repository, current, updated, now=now)
+    return updated
+
+
+# LLM: 状态或已比对轮数变化时，在账本写锁之外把进度回写到来源监控的工作流候选（S5 rewire）；两边不嵌套持锁，
+#   S5 侧没有对应候选时只做一次只读查询；尽力而为，失败不影响影子本身。账本不在 owner 的 data/scheduler 下时不回写。
+# 函数用途: 同步影子进度到固化候选。
+def _note_candidate_rewire(repository, before, after: dict, *, now: float) -> None:
+    counters = after.get('counters') or {}
+    if before is not None and before.get('status') == after.get('status') \
+            and (before.get('counters') or {}).get('compared') == counters.get('compared'):
+        return
+    root = Path(repository.root)
+    if root.parts[-2:] != ('data', 'scheduler'):
+        return
+    from ..assets.asset_candidates import set_candidate_rewire
+
+    set_candidate_rewire(root.parent.parent, job_id=after.get('job_id'),
+                         workflow_id=(after.get('candidate') or {}).get('id'), status=after.get('status'),
+                         compared=counters.get('compared') or 0, matched=counters.get('matched') or 0, now=now)
 
 
 # LLM: 阈值走参数中心（/settings 可调）；缺失或非法值回到规范默认。
