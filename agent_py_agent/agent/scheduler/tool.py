@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ..assets.asset_description import AssetDescriptionError, apply_description, description_view
 from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..tooling.models import (
     BaseTool,
@@ -50,12 +51,31 @@ from .execution_policy import (
     resolve_execution_target,
     validate_execution_for_agent,
 )
+from .monitor_state import (
+    USES_KINDS,
+    MonitorAssetChange,
+    MonitorAssetInputError,
+    RecentMonitorGuard,
+    declared_rule_uses,
+    monitor_create_precheck,
+    monitor_detail_fields,
+    monitor_list_fields,
+    monitor_logic_version,
+    monitor_reference_warnings,
+    normalize_creation_basis,
+    normalize_uses,
+    read_description_block,
+    read_description_blocks,
+    recent_monitor_rows,
+    set_monitor_description,
+)
 from .policy import normalize_policy
 from .postcheck import POSTCHECK_SCHEMA, normalize_postcheck
 from .repository import (
     SchedulerConflictError,
     SchedulerJobCreateRequest,
     SchedulerNotFoundError,
+    SchedulerRecentMonitorExists,
     SchedulerRepositoryError,
     SchedulerStateError,
 )
@@ -98,6 +118,15 @@ def _annotate_execution_target_schema(node: dict[str, object]) -> dict[str, obje
         input_ref = props.get("input_ref")
         _annotate_props(input_ref, {"inputs": "传给目标脚本或工作流运行时的 JSON 入参字典。"})
     return node
+
+
+# LLM: 只声明 {kind,id} 形状和上限；资产是否存在由工具写后给出提示，不在 schema 里校验。
+# 函数用途: 生成顶层与规则级 uses 共用的输入 schema。
+def _uses_schema(description: str) -> dict[str, object]:
+    return {"type": "array", "maxItems": 32, "description": description,
+            "items": {"type": "object", "additionalProperties": False, "required": ["kind", "id"], "properties": {
+                "kind": {"type": "string", "enum": list(USES_KINDS), "description": "被引用资产类型：workflow、script 或 skill。"},
+                "id": {"type": "string", "description": "被引用资产的稳定资产 ID（list 或资产查看命令给出的 ID）。"}}}}
 
 
 def _annotate_delivery_schema(node: dict[str, object], *, policy_alias: bool = False) -> dict[str, object]:
@@ -180,6 +209,7 @@ def _build_annotated_schedule_subschemas() -> dict[str, dict[str, object]]:
         )
         rprops = rule_item.get("properties")
         if isinstance(rprops, dict):
+            rprops["uses"] = _uses_schema("该条规则声明会用到的工作流、固定脚本或 skill（结构化 ID，算逻辑字段）。")
             _annotate_props(
                 rprops.get("condition"),
                 {
@@ -257,6 +287,10 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "可显式设置独立上下文、固定模型、重叠与失败策略；需要变化检查时在 precheck 对象填写 tool_name 和 arguments。"
             "用户要求提醒、告警或定时报表时，明确设置 delivery.mode=origin；纯巡检设置 local，正常内部总结不逐轮发消息。"
             "只有出现事项才通知时，使用 delivery={mode:origin,reply_policy:explicit}，运行内按结构化通知意图决定外发。"
+            "一次需求就是一个监控：同一需求有多个时间要求时做成同一监控的多条 rules；用户说“在 JOBnn 上加 X”就 update 那个监控并同步更新 description；"
+            "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
+            "前后置检查、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
+            "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
         ),
         input_schema={
             "type": "object",
@@ -269,6 +303,12 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
                 "expected_version": {"type": "integer", "minimum": 1, "description": "更新现有任务时使用 get/list 返回的 version。"},
                 "name": {"type": "string", "description": "create 必填的简短名称；update 可选。"},
+                "description": {"type": "string", "maxLength": 4000,
+                    "description": "监控的完整描述（给人看的逻辑说明：做什么、何时、怎么判断、通知谁，最多 4000 字）。create 必填；"
+                                   "update 改动逻辑时必填（R2），只改描述也可单独提交；改名称或通知不需要。"},
+                "uses": _uses_schema("监控级（单任务即主提示词）声明会用到的工作流、固定脚本或 skill；不提供保持原值，传空数组清空。"),
+                "new_monitor_basis": {"type": "string", "maxLength": 500,
+                    "description": "仅在 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 且用户明确要求另建一个监控时填写：原样引用用户要求另建的原话（1～500 字）。"},
                 "prompt": {"type": "string", "description": "到点后执行的完整用户要求，执行与通知身份由宿主固定。"},
                 "credential_targets": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1},
                     "description": "可选：本监控依赖的系统URL或别名；每次运行从本空间凭据池解析，换卡/轮换无需改任务。"},
@@ -358,9 +398,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             ),
             keywords=("提醒", "定时", "schedule", "cron", "每天", "每周", "稍后", "周期任务", "监控", "消息订阅", "机器人消息"),
             examples=(
-                '{"action":"create","name":"稍后提醒","prompt":"提醒用户检查备份","schedule_kind":"at","after_seconds":90,"delivery":{"mode":"origin"}}',
-                '{"action":"create","name":"周报提醒","prompt":"整理本周项目进展并发给我","schedule_kind":"cron","cron":"0 18 * * 5","timezone":"Asia/Shanghai","delivery":{"mode":"origin"}}',
-                '{"action":"create","name":"资料更新","prompt":"汇总资料变化","schedule_kind":"every","every_seconds":600,"precheck":{"tool_name":"read_file","arguments":{"path":"source.txt"}}}',
+                '{"action":"create","name":"稍后提醒","prompt":"提醒用户检查备份","description":"90 秒后提醒用户检查备份，只提醒一次。","schedule_kind":"at","after_seconds":90,"delivery":{"mode":"origin"}}',
+                '{"action":"create","name":"周报提醒","prompt":"整理本周项目进展并发给我","description":"每周五 18 点整理本周项目进展并发回原会话。","schedule_kind":"cron","cron":"0 18 * * 5","timezone":"Asia/Shanghai","delivery":{"mode":"origin"}}',
+                '{"action":"create","name":"资料更新","prompt":"汇总资料变化","description":"每 10 分钟先检查 source.txt 是否变化，变化时汇总差异，只记内部结果。","schedule_kind":"every","every_seconds":600,"precheck":{"tool_name":"read_file","arguments":{"path":"source.txt"}}}',
                 '{"action":"list"}',
                 '{"action":"pause","job_id":"job_...","expected_version":2}',
             ),
@@ -448,6 +488,13 @@ class ScheduleTool(BaseTool):
             return _error("当前 owner 的 scheduler 未装配", "TOOL_UNAVAILABLE", metadata_only=metadata_only)
         try:
             return self._execute(repository, action, params)
+        except SchedulerRecentMonitorExists as exc:
+            return _recent_monitor_error(exc)
+        except AssetDescriptionError as exc:
+            return _error(str(exc), exc.code, metadata_only=metadata_only, exception_type=type(exc).__name__,
+                          next_action=_description_next_action())
+        except MonitorAssetInputError as exc:
+            return _error(str(exc), exc.code, metadata_only=metadata_only, exception_type=type(exc).__name__)
         except EventSourceInputError as exc:
             outcome = _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
             if exc.error_code.startswith('FEISHU_'):
@@ -550,16 +597,18 @@ class ScheduleTool(BaseTool):
             jobs, errors = repository.list_jobs()
             jobs = _visible_jobs(self.agent, jobs)
             active_runs, run_errors = repository.active_runs_by_job()
+            blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs[:_limit(params)]],
+                                             owner=repository.owner)
             return _success(
                 action,
                 {
                     "jobs": [
-                        _job_projection(
+                        _with_monitor_list_fields(_job_projection(
                             job,
                             include_prompt=False,
                             metadata_only=metadata_only,
                             active_run=active_runs.get(str(job["job_id"])),
-                        )
+                        ), job, blocks.get(str(job["job_id"])), metadata_only=metadata_only)
                         for job in jobs[:_limit(params)]
                     ],
                     "total": len(jobs),
@@ -592,12 +641,12 @@ class ScheduleTool(BaseTool):
             return _success(
                 action,
                 {
-                    "job": _job_projection(
+                    "job": _with_monitor_detail(repository, job, _job_projection(
                         job,
                         include_prompt=True,
                         metadata_only=metadata_only,
                         active_run=active_runs.get(str(job["job_id"])),
-                    ),
+                    ), include_history=True, metadata_only=metadata_only),
                     "load_error_codes": run_errors,
                 },
             )
@@ -628,29 +677,32 @@ class ScheduleTool(BaseTool):
             if coverage:
                 payload["coverage"] = coverage
             return _success(action, payload)
+        asset_input = None
+        if action in {"create", "update"}:
+            asset_input, params = _monitor_asset_input(action, params)
         targets = params.get("credential_targets") if action in {"create", "update"} else None
         if targets is not None:
             targets = _credential_targets(targets)
             if isinstance(targets, ToolHandlerOutcome):
                 return targets
             params = {key: value for key, value in params.items() if key != "credential_targets"}
-            if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS):
+            if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS) and not asset_input["present"]:
                 job = repository.get_job(job_id)
                 return _with_credential_targets(self.agent, _success(action, {"job": _job_projection(job, include_prompt=True)}),
                                                 job_id, targets)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
-                outcome = self._create(repository, params, prepared)
+                outcome = self._create(repository, params, prepared, asset_input)
             else:
-                outcome = self._mutate_existing(repository, action, params, prepared)
+                outcome = self._mutate_existing(repository, action, params, prepared, asset_input)
         if targets is not None and outcome.ok:
             outcome = _with_credential_targets(self.agent, outcome, job_id or json.loads(outcome.output)["job"]["job_id"], targets)
         return _with_creator_display(self.agent, outcome)
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。
-    def _mutate_existing(self, repository, action, params, prepared):
+    def _mutate_existing(self, repository, action, params, prepared, asset_input=None):
         job_id = str(params.get('job_id') or '').strip()
         if action == "run_now":
             run = repository.reserve_manual_run(job_id, rule_id=str(params.get("rule_id") or ""))
@@ -668,7 +720,8 @@ class ScheduleTool(BaseTool):
             patch = self._update_patch(params, prepared)
             if isinstance(patch, ToolHandlerOutcome):
                 return patch
-            if not patch:
+            change = _update_asset_change(asset_input) if action == "update" else None
+            if not patch and not (change is not None and (change.description or change.uses is not None)):
                 return _error("update 至少需要一个可修改字段", "TOOL_INVALID_ARGUMENTS")
             if "delivery" in patch and "rules" not in patch and (action == "update_delivery"
                     or "delivery_policy" in params or "notify_mode" in params):
@@ -677,11 +730,20 @@ class ScheduleTool(BaseTool):
                 if current.get("rules"):
                     patch["rules"] = [{key: value for key, value in rule.items()
                         if key not in _RUNTIME_FIELDS and key != "delivery"} for rule in current["rules"]]
-            job = repository.update_job(
-                job_id,
-                patch=patch,
-                expected_version=expected_version,
-            )
+            if not patch and change.uses is None:
+                set_monitor_description(repository, job_id, change.description, by_kind="agent",
+                                        change_summary="仅更新描述", expected_version=expected_version)
+                job = repository.get_job(job_id)
+            else:
+                job = repository.update_job(
+                    job_id,
+                    patch=patch,
+                    expected_version=expected_version,
+                    asset_change=change,
+                )
+            if change is not None:
+                return _monitor_write_success(self.agent, repository, action, job, change.description,
+                                              warn=asset_input["present"])
         return _success(action, {"job": _job_projection(job, include_prompt=True)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
@@ -703,7 +765,8 @@ class ScheduleTool(BaseTool):
 
     # LLM: 锁外事件证明与锁内群授权仍守原门；job source沿原ExecutionOrigin/typed actor规范，工作任务编号仅作原执行审计。
     # 函数用途: 保存原聊天来源与后台位置，认证目标在创建线程前验证；非法策略不留下空后台线程。
-    def _create(self, repository, params: dict[str, object], prepared) -> ToolHandlerOutcome:
+    def _create(self, repository, params: dict[str, object], prepared, asset_input) -> ToolHandlerOutcome:
+        description = asset_input["description"]
         name = str(params.get("name") or "").strip()
         prompt = str(params.get("prompt") or "").strip()
         rules = prepared.rules
@@ -740,6 +803,17 @@ class ScheduleTool(BaseTool):
         source_thread_id = schedule_source_thread_id(self.agent, thread_id)
         creator = _creator_identity(self.agent, thread_id)
         source_request_id = _source_request_id(self.agent, params)
+        guard = RecentMonitorGuard(_recent_monitor_window_seconds(self.agent), _turn_id(self.agent))
+        # 请求号重放（含升级前发出的同一工具调用）照旧返回原监控，不受描述必填与 R1 守卫影响；守卫命中在建立后台
+        # 执行线程之前拒绝，仓库写锁内仍按同一规则复核。
+        replayed, candidates = monitor_create_precheck(
+            repository, source_request_id=source_request_id, source_thread_id=source_thread_id, creator=creator,
+            guard=guard, now=current, check_recent=not asset_input["creation_basis"])
+        if not replayed and not (isinstance(description, str) and description.strip()):
+            raise AssetDescriptionError("ASSET_DESCRIPTION_STALE",
+                                        "create 必须同时提供 description：给人看的完整逻辑说明（做什么、何时、怎么判断、通知谁），最多 4000 字")
+        if candidates:
+            raise SchedulerRecentMonitorExists(recent_monitor_rows(repository, candidates))
         business_context = capture_business_context(self.agent)
         thread_id = schedule_execution_thread(self.agent, thread_id, source_request_id)
         job, deduped = repository.create_job(
@@ -763,12 +837,15 @@ class ScheduleTool(BaseTool):
                 rules=rules,
                 creator=creator,
                 execution_target=target,
+                asset_change=MonitorAssetChange(description=description, uses=asset_input["uses"],
+                                                rule_uses=asset_input["rule_uses"],
+                                                creation_basis=asset_input["creation_basis"], recent_guard=guard),
             )
         )
-        return _success(
-            "create",
-            {"job": _job_projection(job, include_prompt=True), "deduplicated": deduped},
-        )
+        outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped)
+        payload = json.loads(outcome.output)
+        payload["deduplicated"] = deduped
+        return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
 
     # LLM: 只更新显式字段，事件来源使用同次锁外网络预检；已预留run保持原冻结策略，写入仍持原群权限锁。
     # 函数用途: 将公开policy别名转换成唯一delivery字段，并在原CAS前验证目标，保留null关闭预检的含义。
@@ -957,6 +1034,112 @@ def _source_request_id(agent: object, params: dict[str, object]) -> str:
     request_id = str(getattr(current, "request_id", "") or "").strip()
     call_id = str(params.get("__tool_call_id") or "").strip()
     return ":".join(item for item in (request_id, call_id) if item)
+
+
+# LLM: 本轮请求号只取宿主运行参数，与 _source_request_id 同源，不读模型参数。
+# 函数用途: 取得当前轮次编号，供 R1 守卫判断"同一轮"。
+def _turn_id(agent: object) -> str:
+    return str(getattr(getattr(agent, "_current_run_params", None), "request_id", "") or "").strip()
+
+
+# LLM: 窗口走参数中心（/settings 可调）；缺失或非法值回到规范默认，0 表示只拦同一轮。
+# 函数用途: 读取 R1 守卫的时间窗秒数。
+def _recent_monitor_window_seconds(agent: object) -> int:
+    from ..settings.defaults import config_value_or_default, default_config_int
+
+    value = config_value_or_default(getattr(agent, "config", None), "scheduler_recent_monitor_window_seconds")
+    if isinstance(value, bool) or type(value) is not int or value < 0:
+        return default_config_int("scheduler_recent_monitor_window_seconds", minimum=0)
+    return value
+
+
+# LLM: 只把 description/uses/new_monitor_basis 与规则内 uses 从参数拆出，规则其余字段原样交原校验；形状和长度错误在任何写入前拒绝。
+# 函数用途: 拆分并规范化一次 create/update 的监控资产输入，返回(资产输入, 去掉这些键后的参数)。
+def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
+    cleaned = {key: value for key, value in params.items() if key not in {"description", "uses", "new_monitor_basis"}}
+    description = params.get("description")
+    if description is not None:
+        # 只校验类型、非空与 4000 字上限，结果不落盘；真正写入在原仓库写锁内。
+        apply_description(None, description, by_kind="agent")
+    if action != "create" and params.get("new_monitor_basis") is not None:
+        raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS", "new_monitor_basis 只用于 create")
+    rule_uses = None
+    if isinstance(params.get("rules"), list):
+        rules, rule_uses = [], {}
+        for rule in params["rules"]:
+            if isinstance(rule, dict) and "uses" in rule:
+                key = str(rule.get("id") or "")
+                rule_uses[key] = normalize_uses(rule["uses"], field_name=f"rules[{key}].uses")
+                rule = {name: value for name, value in rule.items() if name != "uses"}
+            rules.append(rule)
+        cleaned["rules"] = rules
+    asset_input = {"description": description, "uses": normalize_uses(params["uses"]) if "uses" in params else None,
+                   "rule_uses": rule_uses, "creation_basis": normalize_creation_basis(params.get("new_monitor_basis")),
+                   "present": description is not None or "uses" in params or bool(rule_uses)}
+    return asset_input, cleaned
+
+
+# LLM: 工具 update 一律开启 R2；描述为空视为未提供，由仓库写锁内按改前改后的逻辑投影裁决。
+# 函数用途: 把 update 的资产输入转成仓库写事务使用的变更值。
+def _update_asset_change(asset_input: dict[str, object] | None) -> MonitorAssetChange:
+    asset_input = asset_input or {}
+    return MonitorAssetChange(description=asset_input.get("description"), require_description=True,
+                              uses=asset_input.get("uses"), rule_uses=asset_input.get("rule_uses"))
+
+
+# LLM: R2 拒绝没有副作用；提示只说明补描述，不要求用户确认。
+# 函数用途: 返回 ASSET_DESCRIPTION_STALE/INVALID 的下一步说明。
+def _description_next_action() -> str:
+    return ("在同一次 create/update 里带上修改后的完整 description（做什么、何时、怎么判断、通知谁，最多 4000 字）后重试；"
+            "描述由 agent 维护，不需要用户确认；只改名称或通知不需要 description。")
+
+
+# LLM: 写入前拒绝，effect_outcome=not_started；候选与两种做法同时放进回执正文和结构化信封。
+# 函数用途: 生成 SCHEDULER_RECENT_MONITOR_EXISTS 工具回执。
+def _recent_monitor_error(exc: SchedulerRecentMonitorExists) -> ToolHandlerOutcome:
+    candidates = exc.details["recent_monitors"]
+    outcome = _error(str(exc), exc.error_code, next_action=str(exc.details["next_action"]))
+    body = {**json.loads(outcome.output), "error_code": exc.error_code, "recent_monitors": candidates}
+    return replace(outcome, output=json.dumps(body, ensure_ascii=False),
+                   result_envelope={**outcome.result_envelope, "recent_monitors": candidates})
+
+
+# LLM: 描述版本是数字，纯元数据模式也给；预览正文只在普通模式给。
+# 函数用途: 给 list 的单行投影补描述预览、描述版本和逻辑版本。
+def _with_monitor_list_fields(projection: dict[str, object], job: dict[str, object], block, *,
+                              metadata_only: bool) -> dict[str, object]:
+    fields = monitor_list_fields(job, block)
+    if metadata_only:
+        fields.pop("description")
+    projection.update(fields)
+    return projection
+
+
+# LLM: 只读一个描述旁路文件；规则级 uses 放进各规则投影，纯元数据模式只补逻辑版本和描述版本两个数字。
+# 函数用途: 给 get/create/update 的监控投影补描述、逻辑版本、uses 与新建依据。
+def _with_monitor_detail(repository, job: dict[str, object], projection: dict[str, object], *, include_history: bool,
+                         metadata_only: bool = False) -> dict[str, object]:
+    block = read_description_block(repository.root, str(job["job_id"]), owner=repository.owner)
+    if metadata_only:
+        projection.update(logic_version=monitor_logic_version(job), description_revision=description_view(block)["revision"])
+        return projection
+    projection.update(monitor_detail_fields(job, block, include_history=include_history))
+    rule_uses = declared_rule_uses(job)
+    for rule in projection.get("rules") or ():
+        rule["uses"] = rule_uses.get(str(rule.get("id") or ""), [])
+    return projection
+
+
+# LLM: 提示只在本次确实写了描述或 uses 时计算，资产目录每次调用只读一次；提示不阻断、不回滚已提交的写入。
+# 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
+def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool) -> ToolHandlerOutcome:
+    projection = _with_monitor_detail(repository, job, _job_projection(job, include_prompt=True), include_history=False)
+    payload: dict[str, object] = {"job": projection}
+    if warn:
+        warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
+        if warnings:
+            payload["warnings"] = warnings
+    return _success(action, payload)
 
 
 # LLM: 白名单投影原 job 与 active run；metadata_only 不读取 name/prompt/skill_refs，不从正文推导状态。

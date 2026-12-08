@@ -164,7 +164,7 @@ def test_future_member_creates_monitor_with_original_creator_identity(tmp_path):
     agent._current_run_params.host_channel_actor = replace(actor, actor_id="ou_new")
     result = ScheduleTool(agent).execute(
         {
-            "action": "create",
+            "action": "create", "description": "合成监控说明",
             "name": "合成监控",
             "prompt": "合成任务",
             "schedule_kind": "every",

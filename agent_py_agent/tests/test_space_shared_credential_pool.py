@@ -446,7 +446,7 @@ def _create_job(space, targets):
 
         actor = agent._current_run_params.host_channel_actor
         grant_synthetic_group_monitor_capability(agent, actor, members=set(_MEMBERS))
-    result = ScheduleTool(agent).execute({'action': 'create', 'name': '合成日志监控', 'prompt': '检查日志系统',
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成日志监控', 'prompt': '检查日志系统',
         'schedule_kind': 'every', 'every_seconds': 600, 'credential_targets': targets,
         '__tool_call_id': uuid.uuid4().hex})
     assert result.ok, result.output

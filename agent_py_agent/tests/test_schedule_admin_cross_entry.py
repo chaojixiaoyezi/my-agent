@@ -91,6 +91,7 @@ def test_tool_foreground_cross_entry_all_modes_and_nested_actions(tmp_path, mode
         params = {'action': action, 'job_id': job['job_id'], 'expected_version': current['version']}
         if action == 'update':
             params['prompt'] = '合成更新'
+            params['description'] = '合成：更新后的说明'
         result = tool.execute(params)
         assert result.ok, (mode, entry, action, result.output)
         if action != 'delete':

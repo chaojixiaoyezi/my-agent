@@ -85,7 +85,8 @@ def test_scheduler_fields_override_stale_binding(tmp_path, schedule, expression)
     assert descriptor['schedule_spec']['enabled'] is False and descriptor['schedule_spec']['next_run_at'] == 2000
     assert descriptor['runtime_summary'] == {'last_run_at': '1970-01-01T00:16:40Z',
         'last_status': 'failed', 'last_duration_ms': 42, 'run_count': 5, 'consecutive_failures': 2, 'last_error': ''}
-    assert descriptor['owner_id'] == 'local/main' and descriptor['version'] == '3'
+    # 描述符 version 是逻辑版本（definition_generation，旧记录缺字段按 1），不是随运行上涨的记录 version。
+    assert descriptor['owner_id'] == 'local/main' and descriptor['version'] == '1'
     assert descriptor['metadata']['asset_refs']['skills'] == ['analyse'] and json.dumps(job) == before
 
 

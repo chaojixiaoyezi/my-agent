@@ -40,7 +40,7 @@ def _job(agent, actor, name):
 
         grant_synthetic_group_monitor_capability(agent, agent._current_run_params.host_channel_actor,
             members={'ou_one', 'ou_two', actor})
-    result=ScheduleTool(agent).execute({'action':'create','name':name,'prompt':'合成检查','schedule_kind':'every','every_seconds':600})
+    result=ScheduleTool(agent).execute({'action':'create', 'description':'合成监控说明','name':name,'prompt':'合成检查','schedule_kind':'every','every_seconds':600})
     assert result.ok,result.content if hasattr(result,'content') else result
     return agent.scheduler_repository.list_jobs()[0][-1]
 

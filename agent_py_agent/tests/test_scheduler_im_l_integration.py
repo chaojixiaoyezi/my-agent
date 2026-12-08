@@ -42,7 +42,7 @@ def im_case(tmp_path, *, execution=None, delivery=None, group=False, background=
         )
 
         grant_synthetic_group_monitor_capability(agent, agent._current_run_params.host_channel_actor, members={"ou_a"})
-    outcome = ScheduleTool(agent).execute({"action": "create", "name": "合成提醒", "prompt": "整理自己的合成资料",
+    outcome = ScheduleTool(agent).execute({"action": "create", "description": "合成监控说明", "name": "合成提醒", "prompt": "整理自己的合成资料",
         "schedule_kind": "every", "every_seconds": 600, "execution": execution or {"mode": "followup"},
         **({"delivery": delivery} if delivery is not None else {})})
     assert outcome.ok, outcome.output
@@ -165,7 +165,7 @@ def test_invalid_complete_policy_does_not_create_another_im_execution_thread(tmp
     case = im_case(tmp_path)
     original = {path.name for path in case.store.storage.threads_dir.glob("*.json")}
     case.agent._current_run_params = SimpleNamespace(request_id="invalid-plan", task_attributes={"conversation_thread_id": case.thread.thread_id})
-    outcome = ScheduleTool(case.agent).execute({"action": "create", "name": "不应登记", "prompt": "合成需求",
+    outcome = ScheduleTool(case.agent).execute({"action": "create", "description": "合成监控说明", "name": "不应登记", "prompt": "合成需求",
         "schedule_kind": "every", "every_seconds": 600, **extra})
     assert not outcome.ok
     assert {path.name for path in case.store.storage.threads_dir.glob("*.json")} == original

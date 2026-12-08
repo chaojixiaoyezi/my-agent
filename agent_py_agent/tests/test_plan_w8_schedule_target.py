@@ -54,7 +54,7 @@ def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local
             thread.thread_id, 'schedule-target')
     tool = ScheduleTool(agent)
     with patch('agent_py_agent.agent.scheduler.tool.time.time', return_value=900):
-        result = tool.execute({"action": "create", "name": "资产定时", "schedule_kind": "every", "every_seconds": 600,
+        result = tool.execute({"action": "create", "description": "合成监控说明", "name": "资产定时", "schedule_kind": "every", "every_seconds": 600,
             "anchor_at": 1000, "timezone": "UTC", "execution_target": {"kind": kind, "asset_id": "scheduled_" + kind,
             "input_ref": {"inputs": {"value": 7}}}, "delivery": delivery or {"mode": "none"}})
     assert result.ok, result.output
@@ -169,7 +169,7 @@ def test_run_freezes_target_and_delivery_when_job_updated(tmp_path):
     current = repo.get_job(case.job["job_id"])
     changed = case.tool.execute({"action": "update", "job_id": current["job_id"], "expected_version": current["version"],
         "execution_target": {"kind": "workflow", "asset_id": "scheduled_workflow", "input_ref": {"inputs": {"value": 8}}},
-        "delivery": {"mode": "local"}})
+        "delivery": {"mode": "local"}, "description": "合成：改用固定工作流 value=8"})
     assert changed.ok, changed.output
     frozen = repo.get_active_run(run["run_id"])
     assert frozen["execution_target"] == case.job["execution_target"]
@@ -232,7 +232,8 @@ def test_analysis_workflow_records_actual_native_model_calls(tmp_path):
         WorkflowStepSpec(step_id="two", name="再次分析", mode="llm_skill_analysis"),)))
     current = case.agent.scheduler_repository.get_job(case.job["job_id"])
     rebound = case.tool.execute({"action": "update", "job_id": current["job_id"], "expected_version": current["version"],
-        "execution_target": {"kind": "workflow", "asset_id": "scheduled_workflow", "input_ref": {"inputs": {"value": 7}}}})
+        "execution_target": {"kind": "workflow", "asset_id": "scheduled_workflow", "input_ref": {"inputs": {"value": 7}}},
+        "description": "合成：改用固定工作流 value=7"})
     assert rebound.ok, rebound.output
     calls = []
 

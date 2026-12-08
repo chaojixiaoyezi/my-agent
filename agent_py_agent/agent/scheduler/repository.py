@@ -311,6 +311,22 @@ class SchedulerStateError(SchedulerRepositoryError):
     """The owner scheduler ledger cannot be read safely."""
 
 
+# LLM: R1 守卫在原账本写锁内、写入前抛出，effect_outcome=not_started；候选只含编号、名称、描述首行和创建时间。
+# 类用途: 拒绝同一会话近期重复新建监控，并把候选和两种处理方式交给模型。
+class SchedulerRecentMonitorExists(SchedulerStateError):
+    # LLM: 候选列表由调用方按创建时间倒序截断，消息固定以错误码开头；下一步只说明两种合规做法，不替用户做选择。
+    # 函数用途: 生成带候选与下一步说明的守卫错误。
+    def __init__(self, candidates: list[dict]):
+        names = "、".join(f"{row['alias']}（{row['name']}）" for row in candidates[:3])
+        super().__init__(
+            f'SCHEDULER_RECENT_MONITOR_EXISTS: 同一会话最近已新建监控 {names}；按"一次需求就是一个监控"本次未新建。',
+            error_code="SCHEDULER_RECENT_MONITOR_EXISTS",
+            details={"effect_outcome": "not_started", "recent_monitors": candidates, "next_action": (
+                "二选一：(a) 用 update 把这次要求加成上面某个监控的一条规则（rules），并同时给出更新后的完整 description；"
+                "(b) 只有用户明确要求另建一个监控时，才重新 create，并在 new_monitor_basis 里原样引用用户要求另建的原话（1～500 字）。")},
+        )
+
+
 class SchedulerStoreBusyError(SchedulerStateError, RecoverableRuntimeError):
     """资产事务锁暂忙，调度账本尚未读取，可以稍后重试。"""
 
@@ -475,6 +491,8 @@ class SchedulerJobCreateRequest:
     execution_target: object = field(default=None, kw_only=True)
     business_context: object = field(default=None, kw_only=True, metadata={"host_only": True})
     postcheck: object = field(default=None, kw_only=True)
+    # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
+    asset_change: object = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "thread_id", str(self.thread_id or "").strip())
@@ -543,6 +561,9 @@ class _SchedulerJobOperations:
                 ):
                     self._sync_due_index_unlocked(store)
                     return deepcopy(job), True
+            if request.asset_change is not None:
+                from .monitor_state import admit_new_monitor
+                normalized = admit_new_monitor(self, store, normalized, request.asset_change, admission, now=current)
             from .monitor_state import next_alias
             normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
             store["jobs"][str(normalized["job_id"])] = normalized
@@ -578,6 +599,7 @@ class _SchedulerJobOperations:
         patch: dict[str, object],
         expected_version: int | None,
         now: float | None = None,
+        asset_change: object = None,
     ) -> dict[str, object]:
         current = _now(now)
         guard = (self._target_admission(self.get_job(job_id))
@@ -594,6 +616,9 @@ class _SchedulerJobOperations:
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
             validate_event_job(updated)
             updated = cancel_retired_event_runs(store, updated, now=current)
+            if asset_change is not None:
+                from .monitor_state import apply_monitor_asset_change
+                updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current)
             store["jobs"][job_id] = updated
             from .monitor_state import disabled_rule_ids
             disabled=disabled_rule_ids(job,updated)
