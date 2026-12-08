@@ -168,7 +168,8 @@ def _call_from_index_row(row, wanted):
         "call_id": str(row.get("scoped_call_id") or row.get("call_id") or ""),
         "tool": str(row.get("tool") or "").rsplit(".", 1)[-1],
         "command": command if isinstance(command, str) else "",
-        "cwd": str(params.get("cwd") or params.get("workdir") or ""),
+        # run_command 记录的是宿主绑定的 working_dir（registry.effective_cwd，绝对路径）；cwd/workdir 只是少数旧行。
+        "cwd": str(params.get("cwd") or params.get("workdir") or params.get("working_dir") or ""),
         "exit_code": exit_code if type(exit_code) is int and -2**31 <= exit_code < 2**31 else None,
         "at": _timestamp(row.get("created_at")),
         # 只留归属要用的几个短字段，不把写文件正文等大参数带进整批内存。
@@ -395,13 +396,20 @@ def registered_script_hashes(owner_home) -> dict[str, str]:
     try:
         from .script_store import ScriptStore
 
-        records = ScriptStore(Path(owner_home)).list_scripts()
+        store = ScriptStore(Path(owner_home))
+        records = store.list_scripts()
     except Exception:  # noqa: BLE001 - 登记表读不到只影响归属，不影响指纹本身。
         _LOGGER.debug("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE", exc_info=True)
         return {}
     mapping = {}
     for record in records:
         code, asset_id = record.get("code"), record.get("id") or record.get("asset_id")
+        if not isinstance(code, str) and isinstance(asset_id, str) and asset_id:
+            # list_scripts 只返回元数据投影（不含正文）；正文按 ID 单独读，读不到只影响这一条的归属。
+            try:
+                code = (store.get_script(asset_id) or {}).get("code")
+            except Exception:  # noqa: BLE001 - 单条读失败不影响其它脚本的归属。
+                code = None
         if isinstance(code, str) and isinstance(asset_id, str) and asset_id:
             mapping.setdefault(hashlib.sha256(code.encode("utf-8")).hexdigest(), asset_id)
     return mapping
