@@ -479,12 +479,20 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     assert [process.exit_code for process in run.completed] == [3]
     assert all(not scratch.exists() for _, scratch, _ in run.markers)
     assert case.store.tasks.load(run.signal.root_task_id).status == 'abandoned'
-    assert len(case.channels.attempts) == delivery_before + 1
-    context, envelope, receipt = case.channels.attempts[-1]
-    assert context.task_id == run.signal.root_task_id
+    # PA（7a352801a + 01f1a9234）：未声明副作用的脚本启动后非零退出按"结果未确认"收口；本轮结果照常发往来源路由，
+    #   另发且只发一条带 /schedule settle 的未确认提醒（未确认提醒不并入本轮结果）。
+    attempts = case.channels.attempts[delivery_before:]
+    assert len(attempts) == 2
+    rounds = [item for item in attempts if item[0].task_id == run.signal.root_task_id]
+    assert len(rounds) == 1
+    _context, envelope, receipt = rounds[0]
     assert receipt.delivery_status == 'sent'
     assert 'SCRIPT' in envelope.content
-    assert history[0]['error_code']
+    assert history[0]['error_code'] == 'TOOL_OPERATION_OUTCOME_UNKNOWN'
+    notices = [item for item in attempts if item not in rounds]
+    assert notices[0][0].idempotency_key.startswith(f"monitor-attention:{run.job['job_id']}:")
+    assert notices[0][2].delivery_status == 'sent'
+    assert '结果未确认' in notices[0][1].content and '/schedule settle' in notices[0][1].content
     _assert_case_fd_unchanged(case, fd_before)
 
 
