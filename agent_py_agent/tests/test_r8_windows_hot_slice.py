@@ -23,8 +23,8 @@ def hot_source(tmp_path_factory):
     return path
 
 
-def _budget():
-    return RetentionScanBudget(4, 4096, time.monotonic() + .025)
+def _budget(seconds=.025):
+    return RetentionScanBudget(4, 4096, time.monotonic() + seconds)
 
 
 def _inject_after_row(monkeypatch, attribute, replacement):
@@ -114,7 +114,9 @@ def test_write_after_path_snapshot_is_still_seen_by_final_native_probe(hot_sourc
         return captured
 
     _inject_after_row(monkeypatch, 'file_identity_snapshot', rewrite_after_snapshot)
-    result = slices.read_after_slice(path, '', 1, _budget())
+    # 注入的改写本身要读写整个文件；慢速 CI 机器上 25ms 时限会先到，切片按预算停下（partial、无 reason），
+    # 末次核验根本没跑。此处只验证源变化识别，时限放宽到 5s，条数/字节预算不变。
+    result = slices.read_after_slice(path, '', 1, _budget(seconds=5))
     assert result.partial and result.reason == 'source_changed'
     assert not result.rows and result.continuation is None
 
