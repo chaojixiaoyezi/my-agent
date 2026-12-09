@@ -1378,11 +1378,17 @@ def send_attention_notices(agent, job) -> dict[str, str]:
     service = getattr(agent, 'delivery_service', None)
     if not pending or service is None:
         return {}
-    thread = agent.conversation_store.threads.load(str(job.get('thread_id') or ''))
+    threads = agent.conversation_store.threads
+    thread = threads.load(str(job.get('thread_id') or ''))
     if thread is None:
         return {item['notice_id']: 'no_route' for item in pending}
+    home = getattr(agent, 'home_paths', None)
+    # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
     channel, target = resolve_background_route(BackgroundRouteDependencies(
-        load_thread=lambda _key: thread, owner_paths=lambda: (), owner_identity=lambda: ('', '')), thread.thread_id)
+        load_thread=threads.load,
+        owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
+        owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
+                                str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
     results = {}
     for item in pending:
         context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
