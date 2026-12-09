@@ -148,6 +148,25 @@ def test_observation_index_concurrent_reads_finish_while_file_lock_held(tmp_path
         _retire_parked(index.path)
 
 
+# LLM: 自由线程下 16 个读者真并行，同时 try-lock 安装槽时总有人失败；已安装的 inode 不能因此被当成"安装进行中"
+#   退回持文件锁的写路径（CI 3.14t 上两条并发读用例因此卡在文件锁上 10 秒超时）。这里确定性地占住槽来复现。
+# 函数用途: 已安装投影的只读快路不依赖安装槽，槽被别的读者占着时仍借出只读连接。
+def test_installed_projection_read_does_not_need_the_schema_slot(tmp_path):
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.create()
+    event = store.observations.append({"thread_id": thread.thread_id, "requires_main_agent": True})
+    index = store.observations._index
+    try:
+        assert [row.observation_id for row in index.pending(20)] == [event.observation_id]
+        with observation_module._schema_slot(index.path, True, None) as acquired:
+            assert acquired
+            with index._read_connection(blocking=False) as conn:
+                assert conn is not None
+            assert [row.observation_id for row in index.pending(20)] == [event.observation_id]
+    finally:
+        _retire_parked(index.path)
+
+
 def test_observation_index_deleted_db_rebuilds_and_multithread_rw_concurrency(tmp_path):
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.create()
