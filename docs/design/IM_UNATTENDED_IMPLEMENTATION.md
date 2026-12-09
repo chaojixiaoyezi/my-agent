@@ -82,7 +82,9 @@ Gateway API），随 Gateway 停止并登记进沙箱端口表。监听端口与
 兑换路径；发送者必须就是原授权人。回执固定：成功同浏览器回执；他人地址 `FEISHU_OAUTH_PASTE_ACTOR_MISMATCH`；
 已过期/已被新卡替换/签名不符 `FEISHU_OAUTH_PASTE_STATE_STALE`（提示重新点最新授权卡）；不完整
 `FEISHU_OAUTH_PASTE_INVALID`。私聊正文只要含回调路径加查询串就截下（主机可为 IPv6 方括号形式）；缺 `http(s)://`
-等认不出完整地址时也截下并回复 `FEISHU_OAUTH_PASTE_INVALID`，不交给模型。群聊永不用于本人授权。授权卡第三行提示这一兜底。
+等认不出完整地址时也截下并回复 `FEISHU_OAUTH_PASTE_INVALID`，不交给模型。群聊永不用于本人授权：群里贴出的同类地址
+（无论是否 @机器人）在群观察记录、会话与派发之前截下，不调用 Gateway、授权码不被使用，只回复原消息“请撤回并改在与机器人的
+私聊里发送”；同一地址随后私聊发送仍可完成授权。授权卡第三行提示这一兜底。
 
 默认申请清单加入 `search:message`、`search:docs:read`、`im:chat.members:read`、`drive:drive:readonly`、
 `wiki:wiki:readonly`、`docx:document:readonly`、`sheets:spreadsheet:readonly`、`bitable:app:readonly` 及通讯录

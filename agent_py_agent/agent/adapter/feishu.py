@@ -1065,6 +1065,14 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
         observed_at = message.get("create_time") or (header.get("create_time") if isinstance(header, dict) else None)
         if not _remember_feishu_actor_name(adapter, sender_id.get("open_id"), feishu_actor_display_name(sender), observed_at):
             return FeishuEventDisposition("retryable", _FEISHU_IDENTITY_NAME_WRITE_BUSY, "not_started")
+    if message.get('chat_type') == 'group':
+        # 群里贴出的本人授权回调地址带一次性授权码：在群观察记录、会话与派发之前截下，不兑换，只提示改到私聊发送。
+        from .feishu_oauth_paste import group_paste_disposition
+
+        refused = group_paste_disposition(feishu_to_incoming(payload, bot_open_id=bot), lambda text: _reply_group_oauth_paste(
+            adapter, str(message['message_id']), text))
+        if refused is not None:
+            return refused
     if message.get('chat_type') == 'group' and adapter.group_require_bot_mention:
         decision = bot_mention_decision(message, bot)
         facts.update(mention_gate='matched' if decision.allowed else 'unmatched' if decision.verified else 'unverified',
@@ -1105,6 +1113,11 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
 def _reply_oauth_paste(adapter: Any, user_id: str, text: str) -> bool:
     token = adapter._get_tenant_access_token()
     return bool(token) and bool(_send_feishu_rendered(user_id, text, token))
+
+
+def _reply_group_oauth_paste(adapter: Any, message_id: str, text: str) -> bool:
+    token = adapter._get_tenant_access_token()
+    return bool(token) and bool(_reply_feishu_rendered(message_id, text, token))
 
 
 # LLM: 密码卡发送失败只能影响 onboarding/解锁提示，不得抛异常破坏 adapter 消息循环。

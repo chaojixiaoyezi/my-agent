@@ -188,6 +188,9 @@ def intranet(tmp_path, monkeypatch):
     _install_exchange(env)
     monkeypatch.setattr(feishu_adapter, '_send_feishu_rendered',
                         lambda user_id, text, token, *args, **kwargs: env.replies.append((user_id, text)) or {'ok': True})
+    # 群聊提示是对原消息的回复：记录被回复的消息编号。
+    monkeypatch.setattr(feishu_adapter, '_reply_feishu_rendered',
+                        lambda reply_to, text, token, *args, **kwargs: env.replies.append((reply_to, text)) or {'ok': True})
     try:
         yield env
     finally:
@@ -370,13 +373,14 @@ def _adapter(env, *, port=None):
     return adapter
 
 
-def _event(actor, text, *, chat_type='p2p'):
+def _event(actor, text, *, chat_type='p2p', mention=True):
+    mentioned = chat_type == 'group' and mention
     message = {'message_id': 'om_' + uuid.uuid4().hex, 'message_type': 'text', 'chat_type': chat_type,
                'chat_id': 'oc_p2p_' + actor if chat_type == 'p2p' else 'oc_group_synthetic',
-               'content': json.dumps({'text': text if chat_type == 'p2p' else '@_user_1 ' + text})}
-    if chat_type == 'group':
+               'content': json.dumps({'text': '@_user_1 ' + text if mentioned else text})}
+    if mentioned:
         message['mentions'] = [{'key': '@_user_1', 'id': {'open_id': 'ou_bot'}, 'name': 'bot'}]
-    return {'header': {'event_type': 'im.message.receive_v1'},
+    return {'header': {'event_type': 'im.message.receive_v1', 'tenant_key': 'synthetic-tenant', 'app_id': ''},
             'event': {'message': message, 'sender': {'sender_id': {'open_id': actor}, 'sender_type': 'user'}}}
 
 
@@ -500,15 +504,41 @@ def test_pasted_callback_recognizes_ipv6_hosts_and_stops_at_surrounding_punctuat
     assert callback_urls('/feishu/oauth/callback 是什么') == []
 
 
-def test_group_chat_paste_is_never_used_for_authorization(intranet):
+GROUP_REFUSED = ('授权地址只能在与机器人的私聊里发送，这条群消息没有处理，授权码也没有使用。'
+                 '请撤回这条群消息，再把同一地址私聊发给机器人（或在私聊里重新点授权卡）。')
+
+
+# LLM: 群里贴出的地址带一次性授权码：不进模型、会话或群观察记录，也不兑换；同一地址随后在私聊发送仍然有效。
+# 函数用途: 覆盖 @机器人 与未 @（本会进群观察）两条群消息入口，以及飞书普通用户与管理员（local/main）。
+@pytest.mark.parametrize('case', ['user_a', 'main_p2p'])
+@pytest.mark.parametrize('mention', [True, False])
+def test_group_chat_paste_is_intercepted_without_using_the_code(intranet, caplog, case, mention):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger='agent_py_agent')
     _started(intranet)
-    pending = _pending(intranet, 'user_a')
+    pending = _pending(intranet, case)
+    native = feishu_agent_panel._call_gateway_api
     intranet.monkeypatch.setattr(feishu_agent_panel, '_call_gateway_api',
                                  lambda *args, **kwargs: pytest.fail('群聊不能兑换本人授权'))
     adapter = _adapter(intranet)
-    result = adapter._handle_feishu_event(_event(pending.actor, pending.url, chat_type='group'))
-    assert result.status == 'accepted' and len(intranet.seen) == 1 and intranet.replies == []
+    adapter.group_require_bot_mention = True
+    observed = []
+    adapter._observation_callback = lambda observation: observed.append(observation) or True
+    event = _event(pending.actor, f'授权后打不开，地址是 {pending.url}', chat_type='group', mention=mention)
+    result = adapter._handle_feishu_event(event)
+    assert (result.status, result.reason_code) == ('accepted', 'FEISHU_OAUTH_PASTE_GROUP_REFUSED')
+    assert intranet.seen == [] and observed == []
+    assert intranet.replies == [(event['event']['message']['message_id'], GROUP_REFUSED)]
     assert _status(pending) == 'pending' and intranet.exchanges == 0
+    _assert_code_contained(intranet, pending.code, caplog)
+    # 普通群消息照旧：@机器人 的派发，未 @ 的进群观察。
+    adapter._handle_feishu_event(_event(pending.actor, '普通群消息', chat_type='group', mention=mention))
+    assert (len(intranet.seen), len(observed)) == ((1, 0) if mention else (0, 1))
+    # 授权码没被使用：同一地址改在私聊发送即可完成授权。
+    intranet.monkeypatch.setattr(feishu_agent_panel, '_call_gateway_api', native)
+    result = adapter._handle_feishu_event(_event(pending.actor, pending.url))
+    assert result.status == 'accepted' and intranet.replies[-1] == (pending.actor, SAVED)
+    assert _status(pending) == 'ready' and intranet.exchanges == 1
 
 
 def test_gateway_unreachable_replies_and_retries_only_when_reply_failed(intranet, caplog):
