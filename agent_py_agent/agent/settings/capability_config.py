@@ -26,9 +26,14 @@ _CAPABILITY_CONFIG_CACHE_MAX_SIZE = 64
 
 _BUNDLED_CAPABILITY_CONFIG_PATH = (Path(__file__).resolve().parents[2] / 'config' / 'capability_config.yaml').resolve()
 
+# 本人授权默认申请的用户身份 scope：会话/历史、消息与云文档搜索、群成员名单、云文档只读和通讯录姓名。
+# 清单变化会让已保存授权显示 configuration_changed，用户须重新点授权卡；部署者可用 feishu_oauth_scopes 收窄。
 DEFAULT_FEISHU_OAUTH_SCOPES = (
     'offline_access', 'im:chat:read', 'im:chat:readonly', 'im:message:readonly',
     'im:message.p2p_msg:get_as_user', 'im:message.group_msg:get_as_user',
+    'search:message', 'search:docs:read', 'im:chat.members:read', 'drive:drive:readonly',
+    'wiki:wiki:readonly', 'docx:document:readonly', 'sheets:spreadsheet:readonly', 'bitable:app:readonly',
+    'contact:contact.base:readonly', 'contact:user.base:readonly',
 )
 
 # LLM: 包准备默认关闭，方法沿用默认开；凭据期限不改变owner/任务授权；默认与YAML须保持同源。

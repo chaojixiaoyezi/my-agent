@@ -450,6 +450,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'FEISHU_CLOUD_SERVICE_UNAVAILABLE',
     )),
     error_entry('FEISHU_CLOUD_REDIRECT_REFUSED', 'permission', RecoveryAction.REPORT_BLOCKER, '带宿主认证的请求拒绝重定向；不得将 token 发往另一个地址，请管理员检查原官方入口。'),
+    # 本人身份只读（identity=user）。
+    error_entry('FEISHU_USER_RESOURCE_FORBIDDEN', 'permission', RecoveryAction.REQUEST_USER_INPUT,
+                '飞书按本人权限拒绝读取：请资源所有者把文档分享给本人或把本人加入能访问的群/知识空间；多维表格高级权限需加入有阅读权限的角色。不改用机器人或其它 owner 身份绕过。'),
+    error_entry('FEISHU_USER_SCOPE_REQUIRED', 'configuration', RecoveryAction.REQUEST_USER_INPUT,
+                '本人授权缺少该接口的 scope：管理员在开发者后台开通并发布后，用户用 feishu_auth(action="authorize") 重新授权；不向助手发送密钥或 token。'),
+    error_entry('FEISHU_CLOUD_CONTENT_TOO_LARGE', 'validation', RecoveryAction.CHANGE_STRATEGY,
+                '文档超出飞书纯文本接口上限；改用 document_read 按 page_token 分页读取文档块，不要原样重试。'),
     *(error_entry(code, 'permission', RecoveryAction.CHANGE_STRATEGY, '仅订阅当前群准确原消息证明的其他机器人；核对原引用、接收应用与来源类型。缺平台权限请部署者检查，不改用昵称、正文或其它 owner 绕过。')
       for code in (
         'FEISHU_PROVIDER_AUTH_UNAVAILABLE',

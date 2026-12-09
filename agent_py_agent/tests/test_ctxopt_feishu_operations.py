@@ -14,7 +14,8 @@ def test_single_cloud_operation_authority():
         'sheet_append': ('sheet', True), 'sheet_update': ('sheet', True),
         'sheet_add': ('sheet', True), 'sheet_rename': ('sheet', True),
         'document_read': ('docx', False), 'document_append': ('docx', True),
-        'wiki_resolve': ('wiki', False)}
+        'wiki_resolve': ('wiki', False), 'docs_search': ('docs', False), 'document_text': ('docx', False),
+        'bitable_tables': ('bitable', False), 'bitable_search': ('bitable', False)}
     assert tool.CLOUD_OPERATIONS is operations
     reads = frozenset(key for key, operation in operations.items() if not operation.write)
     assert authorization.READ_ACTIONS == tool.READ_ACTIONS == reads

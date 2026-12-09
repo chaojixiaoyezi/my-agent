@@ -29,8 +29,16 @@ CLOUD_OPERATIONS = {op.action: op for op in (
     CloudOperation('document_read', 'docx', False),
     CloudOperation('document_append', 'docx', True),
     CloudOperation('wiki_resolve', 'wiki', False),
+    # 以下只读动作只开放本人身份（identity=user），可见性由飞书平台按本人权限裁决。
+    CloudOperation('docs_search', 'docs', False),
+    CloudOperation('document_text', 'docx', False),
+    CloudOperation('bitable_tables', 'bitable', False),
+    CloudOperation('bitable_search', 'bitable', False),
 )}
 READ_ACTIONS = frozenset(op.action for op in CLOUD_OPERATIONS.values() if not op.write)
+USER_ONLY_ACTIONS = frozenset({'docs_search', 'document_text', 'bitable_tables', 'bitable_search'})
+# D5：本人 token 只读交给飞书平台裁决（分享、群、部门、知识空间、链接分享都由平台计算），宿主不另做协作者证明。
+PLATFORM_READ_AUTHORIZATION = {'source': 'feishu_user_token', 'permission': 'platform_enforced_read'}
 WRITE_ACTIONS = frozenset(op.action for op in CLOUD_OPERATIONS.values() if op.write)
 FEISHU_CLOUD_OPERATIONS = {op.action: ('write' if op.write else 'read') for op in CLOUD_OPERATIONS.values()}
 
@@ -67,10 +75,14 @@ def resolve_cloud_resource(adapter, resource_type: str, token: str, action: str)
 
 
 # LLM: 坏的 owner 策略先失败关闭；显式许可始终是准确 owner/资源/操作，自助模式只接受实时本人或群权限，不回落管理员。
+#   本人身份只读（D5）直接交平台裁决；写入无论身份都保持下方原资源门。
 # 函数用途: 为本次调用取得许可来源；不会给用户写入或扩展资源授权。
-def authorize_cloud_resource(agent, adapter, resource: CloudResource, action: str, *, collaborator_enabled: bool) -> dict:
+def authorize_cloud_resource(agent, adapter, resource: CloudResource, action: str, *, collaborator_enabled: bool,
+                             identity: str = 'bot') -> dict:
     if action not in CLOUD_OPERATIONS:
         raise ValueError('action 无效。')
+    if identity == 'user' and action in READ_ACTIONS:
+        return dict(PLATFORM_READ_AUTHORIZATION)
     home = agent.home_paths
     mapped_action = _read_action(resource.resource_type) if action == 'wiki_resolve' else action
     if action == 'wiki_resolve' and resource_operation_allowed(home, 'feishu', 'wiki', resource.source_token, action):
