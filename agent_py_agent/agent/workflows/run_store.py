@@ -1700,6 +1700,10 @@ def _awaiting_decision(facts) -> bool:
     return _unsettled_effect(facts) or (isinstance(settlement, dict) and settlement.get('decision') == 'closed_unknown')
 
 
+# 引擎 _pause_failed_run(interrupted=True) 记录的打断类型：停止/取消/进程退出，不是主动等人工输入的暂停。
+_INTERRUPTED_PAUSE_TYPES = frozenset({'InterruptedError', 'ToolCancelled', 'KeyboardInterrupt', 'SystemExit'})
+
+
 # 只关"出错后升级而暂停"或"终态仍留未确认效果"的运行；有意暂停（_pause_for_resume 等人工输入、待审）、
 #   进程组未回收、仍有外部义务或部分完成的运行不关。
 # 函数用途: 判断旧运行能否被下一次运行关闭。
@@ -1710,8 +1714,12 @@ def closable_for_next_occurrence(record) -> bool:
         return False
     paused = [step for step in record.steps if step.status == 'paused_for_resume']
     if record.status == 'paused_for_resume':
-        # 执行异常收口的暂停（breakpoint WORKFLOW_EXECUTION_FAILED）步骤上没有错误码，也算出错暂停。
-        crashed = (record.breakpoint or {}).get('error_code') == 'WORKFLOW_EXECUTION_FAILED'
+        # 执行异常收口的暂停（breakpoint WORKFLOW_EXECUTION_FAILED）步骤上没有错误码，也算出错暂停；被停止、取消或
+        #   网关退出打断的暂停（WORKFLOW_PAUSED 且带打断类型）同样不是有意等人，留着会让此后每轮都被跳过。
+        breakpoint = record.breakpoint or {}
+        crashed = (breakpoint.get('error_code') == 'WORKFLOW_EXECUTION_FAILED'
+                   or breakpoint.get('error_code') == 'WORKFLOW_PAUSED'
+                   and breakpoint.get('error_type') in _INTERRUPTED_PAUSE_TYPES)
         if not paused or any((not step.error_code and not crashed)
                              or isinstance(step.escalation_result.get('pending_review'), dict) for step in paused):
             return False

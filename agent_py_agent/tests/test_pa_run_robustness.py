@@ -266,3 +266,26 @@ def test_runner_crash_never_blocks_and_execution_error_pauses_are_closable(owner
     assert closed.status == 'failed' and facts['effect_settlement']['decision'] == 'closed_unknown'
     intentional = replace_run_record(crashed, dict(breakpoint={'error_code': 'WORKFLOW_PAUSE_REQUESTED'}))
     assert not closable_for_next_occurrence(intentional)
+
+
+# LLM: 停止、取消或网关退出打断的运行（WORKFLOW_PAUSED 带打断类型）不是有意等人：下一轮关闭它（保留记录、不重做）并照常运行；
+#   有意暂停仍由 test_intentional_pause_still_blocks_the_next_occurrence 守住。
+# 函数用途: 核对被打断的旧运行不会让此后每一轮都被跳过。
+@pytest.mark.parametrize('interrupt', ['interrupted', 'cancelled'])
+def test_interrupted_run_is_closed_by_the_next_occurrence_without_redo(owner_home, interrupt):
+    from agent_py_agent.agent.common.cancellation import ToolCancelled
+
+    error = InterruptedError('workflow interrupted') if interrupt == 'interrupted' else ToolCancelled('stop requested')
+    engine = _engine(owner_home, [error, _result(ok=True)])
+    with pytest.raises(type(error)) as caught:
+        engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    first = caught.value.record
+    assert first.status == 'paused_for_resume' and first.breakpoint['error_code'] == 'WORKFLOW_PAUSED'
+    assert first.breakpoint['error_type'] == type(error).__name__
+    second = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert getattr(second, 'status', None) == 'succeeded', second
+    closed = engine.store.load_run(first.workflow_run_id)
+    assert closed.status == 'failed' and isinstance(closed.steps[0].escalation_result.get('closure'), dict)
+    assert engine.runner._results == []  # 只跑了被打断的一次和新一轮的一次，没有重做
+    with pytest.raises(ValueError, match='WORKFLOW_RUN_CLOSED_BY_NEWER_RUN'):
+        engine.resume_workflow_run(first.workflow_run_id)
