@@ -164,6 +164,14 @@ def test_save_paths_r2_draft_cas_and_idempotent_replay(host):
                                       "definition": {"descriptor": {"name": "新脚本"}, "code": "print('ok')\n"}},
                 key="save_script_00000001")["data"]
     assert script["revision"] == 1 and script["description_revision"] == 1
+    # 页面保存是宿主登记（PA 只要求 agent 保存声明 effects，definition 也不收 effects）：新建记 undeclared，改逻辑沿用原声明。
+    assert ScriptStore(host.main).get_script("new_script")["metadata"]["effects"] == "undeclared"
+    ScriptStore(host.main).save_script(AssetDescriptor("declared_script", "script", "已声明", metadata={"effects": "read_only"}),
+                                       "print('ok')\n")
+    edited = ok(host, "assets.save", {"kind": "script", "id": "declared_script", "description": "改成打印 changed。",
+                                      "definition": {"code": "print('changed')\n"}, "expected_revision": 1},
+                key="save_script_00000003")["data"]
+    assert edited["revision"] == 2 and ScriptStore(host.main).get_script("declared_script")["metadata"]["effects"] == "read_only"
     assert ok(host, "assets.save", {"kind": "skill", "id": "skill_0", "description": "先查再判。"},
               key="save_skill_000000001")["data"]["description_revision"] == 1
     assert error(host, "assets.save", {"kind": "monitor", "id": "job_x", "description": "x"},
@@ -195,6 +203,11 @@ def test_feishu_scoped_owner_as_user_and_main_are_isolated(host):
     saved = ok(host, "assets.save", {"kind": "script", "id": "bob_script", "description": "飞书用户写的。"},
                key="feishu_save_0000001", session="bob-session")["data"]
     assert saved["description_revision"] == 1
+    created = ok(host, "assets.save", {"kind": "script", "id": "bob_new", "description": "飞书用户在页面新建。",
+                                       "definition": {"descriptor": {"name": "新脚本"}, "code": "print('ok')\n"}},
+                 key="feishu_save_0000002", session="bob-session")["data"]
+    assert created["revision"] == 1 and ScriptStore(host.feishu).get_script("bob_new")["metadata"]["effects"] == "undeclared"
+    assert ScriptStore(host.main).get_script("bob_new") is None
     assert error(host, "assets.get", {"kind": "script", "id": "x"}, as_user="bob")[1] == "TARGET_DENIED"
 
 

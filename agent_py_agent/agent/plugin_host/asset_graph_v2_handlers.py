@@ -706,7 +706,8 @@ def _save_script(request, payload, definition, description) -> DomainResult:
     old = ScriptStore(request.home).get_script(script_id)
     if old is None and not {'descriptor', 'code'} <= set(definition):
         raise _error('ASSET_DEFINITION_INVALID', '新建脚本需要 descriptor 和 code。')
-    params = {**dict(definition), 'script_id': script_id}
+    # 页面保存是宿主登记（definition 不收 effects）：新建记 undeclared、更新沿用原声明，不按模型保存要求补声明。
+    params = {**dict(definition), 'script_id': script_id, '_host_registration': True}
     if isinstance(params.get('descriptor'), dict):
         # 与工作流宽松规范同一组缺省：缺的列表/对象键补空值，其余字段仍过原严格 codec。
         params['descriptor'] = {'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {},

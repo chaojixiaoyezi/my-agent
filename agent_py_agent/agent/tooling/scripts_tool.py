@@ -1073,7 +1073,9 @@ class ScriptsTool(BaseTool):
             value = restored or previous
             return replace(descriptor, metadata={**metadata, SCRIPT_EFFECTS_KEY: value} if value else metadata)
         changed = not prior or _logic_ref(descriptor.to_dict() | options | {'code': code}) != _logic_ref(prior)
-        declared = validate_effects_declaration(params.get('effects'), required=changed)
+        # 宿主页面保存（插件 assets.save）没有 effects 字段，按宿主登记处理：新建由 Store 记 undeclared，更新沿用原声明。
+        required = changed and params.get('_host_registration') is not True
+        declared = validate_effects_declaration(params.get('effects'), required=required)
         value = declared or previous
         return replace(descriptor, metadata={**metadata, SCRIPT_EFFECTS_KEY: value} if value else metadata)
 
