@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2092,
+  "count": 2093,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12162,6 +12162,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "查询和显式恢复等原资产根锁时共用有界等待。"
+    },
+    {
+      "name": "_DELIVERY_FINAL_LIMIT",
+      "file": "agent_py_agent/agent/scheduler/repository.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。"
     },
     {
       "name": "_MANUAL_DISPATCH_DELAY_SECONDS",
