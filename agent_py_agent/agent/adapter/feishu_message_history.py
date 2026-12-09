@@ -45,33 +45,47 @@ class ChannelMessageHistoryError(ValueError):
         "FEISHU_PROVIDER_AUTH_UNAVAILABLE", "FEISHU_PROVIDER_UNAVAILABLE", "FEISHU_PROVIDER_RESPONSE_INVALID",
         "FEISHU_PROVIDER_SCOPE_REQUIRED", "FEISHU_PROVIDER_HTTP_REJECTED", "FEISHU_PROVIDER_READ_REJECTED",
         "FEISHU_PROVIDER_TRANSPORT_UNAVAILABLE", "FEISHU_BOT_GROUP_MEMBERSHIP_REQUIRED",
-        "FEISHU_GROUP_OWNER_UNVERIFIED", "FEISHU_GROUP_TENANT_UNVERIFIED", "FEISHU_GROUP_MEMBERS_INCOMPLETE"})
+        "FEISHU_GROUP_OWNER_UNVERIFIED", "FEISHU_GROUP_TENANT_UNVERIFIED", "FEISHU_GROUP_MEMBERS_INCOMPLETE",
+        "FEISHU_USER_NOT_IN_CHAT", "FEISHU_CLI_BACKEND_DISABLED", "FEISHU_CLI_UNAVAILABLE", "FEISHU_TARGET_OUT_OF_APP_RANGE",
+        "FEISHU_APP_USER_IDENTITY_UNSUPPORTED", "FEISHU_CHAT_TYPE_UNSUPPORTED", "PERSONAL_IDENTITY_UNAVAILABLE",
+        "CHANNEL_MESSAGES_PERMISSION_DENIED", "CHANNEL_MESSAGES_RATE_LIMITED"})
 
     # LLM: code 来自本模块或原 provider 的净化结果，不能把自由异常正文带到输出。
-    # 函数用途: 保存安全错误码。
-    def __init__(self, code):
+    #   details 只放本模块生成的字段名、期望形状和供应商整数码，不放平台正文、身份或模型原值。
+    # 函数用途: 保存安全错误码与可公开的结构化细节。
+    def __init__(self, code, details=None):
         self.error_code = code if code in self.CODES else "CHANNEL_MESSAGES_UNAVAILABLE"
+        self.details = dict(details) if isinstance(details, dict) else {}
         super().__init__(self.error_code)
+
+
+# 函数用途: 构造字段级参数错误，指出字段和期望形状，不回显模型原值。
+def invalid_argument(field, expected):
+    return ChannelMessageHistoryError("TOOL_INVALID_ARGUMENTS", {"invalid_field": field, "expected": expected})
+
+
+# 函数用途: 校验一个 Unix 秒时间参数；数字字符串沿原合同接受，bool 不作为整数。
+def unix_seconds(field, value):
+    if type(value) is str and value.isascii() and value.isdigit() and len(value) <= 12:
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 253402300799:
+        raise invalid_argument(field, "Unix 秒整数（0 至 253402300799），例如 1765209600")
+    return value
 
 
 # LLM: 只校验数据形状，不做网络、配置写入或凭据发现；bool 不作为整数。
 # 函数用途: 为直接调用和工具参数门共用严格查询校验。
 def validate_history_query(*, start_time, end_time, sender_ids=(), cursor='', limit=50):
-    bounds = []
-    for value in (start_time, end_time):
-        if type(value) is str and value.isascii() and value.isdigit() and len(value) <= 12:
-            value = int(value)
-        if type(value) is not int or not 0 <= value <= 253402300799:
-            raise ChannelMessageHistoryError("TOOL_INVALID_ARGUMENTS")
-        bounds.append(value)
-    start, end = bounds
+    start, end = unix_seconds("start_time", start_time), unix_seconds("end_time", end_time)
     if not 0 < end - start <= HistoryLimits.MAX_WINDOW_SECONDS:
-        raise ChannelMessageHistoryError("TOOL_INVALID_ARGUMENTS")
-    if (type(limit) is not int or not 1 <= limit <= HistoryLimits.MAX_MESSAGES
-            or not isinstance(sender_ids, (list, tuple)) or len(sender_ids) > HistoryLimits.MAX_SENDER_IDS
-            or any(not _identifier(value) for value in sender_ids)
-            or type(cursor) is not str or len(cursor) > HistoryLimits.MAX_CURSOR_CHARS):
-        raise ChannelMessageHistoryError("TOOL_INVALID_ARGUMENTS")
+        raise invalid_argument("end_time", f"大于 start_time，且与 start_time 相差不超过 {HistoryLimits.MAX_WINDOW_SECONDS} 秒（7 天）")
+    if type(limit) is not int or not 1 <= limit <= HistoryLimits.MAX_MESSAGES:
+        raise invalid_argument("limit", f"1 至 {HistoryLimits.MAX_MESSAGES} 的整数")
+    if (not isinstance(sender_ids, (list, tuple)) or len(sender_ids) > HistoryLimits.MAX_SENDER_IDS
+            or any(not _identifier(value) for value in sender_ids)):
+        raise invalid_argument("sender_ids", f"最多 {HistoryLimits.MAX_SENDER_IDS} 个精确 open_id 字符串组成的数组")
+    if type(cursor) is not str or len(cursor) > HistoryLimits.MAX_CURSOR_CHARS:
+        raise invalid_argument("cursor", "同一查询上次返回的 next_cursor 原样字符串")
     return start, end, tuple(sorted(set(sender_ids))), cursor, limit
 
 
@@ -143,7 +157,8 @@ def _decode_cursor(cursor, binding):
             raise ValueError("invalid history cursor")
         return token
     except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error, RecursionError) as exc:
-        raise ChannelMessageHistoryError("TOOL_INVALID_ARGUMENTS") from exc
+        raise invalid_argument("cursor", "同一身份、同一 action 和同一查询条件上次返回的 next_cursor；"
+                               "条件变了就不传 cursor 重新开始") from exc
 
 
 # LLM: 只解析受限正文，不抓附件、图片或话题子树；不支持的正文明确标注不完整，不能据此宣称读到全部内容。
