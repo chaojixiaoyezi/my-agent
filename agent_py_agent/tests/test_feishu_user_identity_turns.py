@@ -1,0 +1,185 @@
+"""本人身份读取经真实 Gateway 新回合：channel_messages(selector="user") 的 search、list_chats、list。
+
+新回合在首个模型采样前没有持久任务，本人 token 需要任务审批范围；工具在本人身份调用处把本轮晋升为任务。
+晋升只留下一条随回合结束的任务记录和宿主运行归档，/status、im_task_status、任务列表与飞书回复都与普通回合一致。
+owner 矩阵：飞书普通用户私聊、local/main 的 TUI 与管理员飞书私聊；假飞书沿用消息搜索的 5 倍规模租户。
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.backends import ModelResponse
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.delivery import ChannelCapabilities
+from agent_py_agent.agent.gateway_parts import (
+    GatewayAskParams,
+    _process_gateway_requests,
+    gateway_paths,
+    submit_gateway_ask,
+)
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
+from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests import test_feishu_user_message_search as search_world
+from agent_py_agent.tests.support.ci_authenticated_gateway import (
+    authenticated_headers,
+    authenticated_middleware,
+)
+from agent_py_agent.tests.test_background_main_agent_runtime import _native_probe
+
+feishu = search_world.feishu
+RARE, BASE_SECONDS = search_world.RARE, search_world.BASE_SECONDS
+# kind -> (渠道用户, 会话)；local/main 的 TUI 走本机渠道默认身份。
+CONVERSATIONS = {'user_a': ('ou_user_a', 'oc_private_user_a'), 'p2p_main': ('ou_admin', 'oc_private_admin'),
+                 'tui_main': ('', 'tui-personal-search')}
+
+
+def _gateway(world):
+    base = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(world.tmp_path / 'home'), prompt_files=[],
+        enable_plugins=False, feishu_app_id='synthetic-app', feishu_app_secret='Synthetic-App-Secret'),
+        world.tmp_path / 'gateway-host')
+    base.config.feishu_session_lock_enabled = False
+    return base
+
+
+def _ask(kind, prompt):
+    user, conversation = CONVERSATIONS[kind]
+    if kind == 'tui_main':
+        return GatewayAskParams(prompt=prompt, save=True, chat_session_id=conversation)
+    return GatewayAskParams(prompt=prompt, save=True, chat_session_id=conversation, channel='feishu',
+                            channel_user_id=user, canonical_user_id=user, channel_chat_type='p2p',
+                            channel_chat_id=conversation)
+
+
+# 函数用途: 跑一个真实 Gateway 回合（队列、owner 路由、工具发现与执行循环），返回模型看到的各工具结果。
+def _turn(base, kind, calls):
+    paths = gateway_paths(base)
+    _request_id, request_path, response_path = submit_gateway_ask(paths, params=_ask(kind, f'{RARE} 是谁说的？'))
+    owner = _resolve_request_agent(base, json.loads(request_path.read_text()))
+    owner.config.feishu_session_lock_enabled = False
+    owner.channel_registry.register_adapter('feishu', SimpleNamespace(
+        app_id='synthetic-app', app_secret='Synthetic-App-Secret', send_control_card=lambda *args, **kwargs: {},
+        _get_tenant_access_token=lambda: 'Synthetic-Tenant-Token'),
+        capabilities=ChannelCapabilities(control_cards=True, proactive=True))
+    script = [('find', 'tool_search', {'query': 'channel_messages'})]
+    script += [(f'call-{index}', 'channel_messages', arguments) for index, arguments in enumerate(calls)]
+    seen = {}
+
+    class Backend:
+        name = 'personal-identity-turn-test'
+        probe_tool_capability = _native_probe
+
+        def generate(self, prompt, on_chunk=None, **kwargs):
+            if script:
+                call_id, name, arguments = script.pop(0)
+                return ModelResponse(text='', backend=self.name,
+                                     tool_use_blocks=[{'id': call_id, 'name': name, 'input': arguments}])
+            seen['messages'] = json.dumps(kwargs.get('messages') or [], ensure_ascii=False, default=str)
+            return ModelResponse(text='已查到。', backend=self.name)
+
+    owner.backend = Backend()
+    assert _process_gateway_requests(base, paths) == 1
+    response = json.loads(response_path.read_text())
+    assert response['ok'], (response.get('error_code'), response.get('error'))
+    observed = json.loads(seen['messages'])
+    results = {block['tool_use_id']: block['content'] for message in observed for block in message['content']
+               if isinstance(block, dict) and str(block.get('tool_use_id', '')).startswith('call-')}
+    return owner, response, [results[f'call-{index}'] for index in range(len(calls))]
+
+
+def _succeeded(text):
+    head = text.partition('\n')[0]
+    assert 'tool=channel_messages' in head and 'status=succeeded' in head, text[:600]
+    return text
+
+
+# 函数用途: 经真实 /control 取 /status，返回原文与结构化任务状态。
+def _status(base, kind):
+    root = Path(base.home_paths.root)
+    server = GatewayHTTPServer(0, gateway_paths(base), params=GatewayHTTPServerParams(
+        agent=base, auth_middleware=authenticated_middleware(root)))
+    server.start()
+    try:
+        user, conversation = CONVERSATIONS[kind]
+        headers = {'Content-Type': 'application/json', 'X-User-Id': user or 'local-agent',
+                   'X-Channel': 'chat' if kind == 'tui_main' else 'feishu', 'X-Conversation-Id': conversation,
+                   **authenticated_headers(root)}
+        connection = http.client.HTTPConnection('127.0.0.1', server.server.server_address[1], timeout=30)
+        try:
+            connection.request('POST', '/control', json.dumps({'command': '/status', 'conversation_id': conversation}),
+                               headers)
+            response = connection.getresponse()
+            body = json.loads(response.read())
+        finally:
+            connection.close()
+        assert response.status == 200 and body['ok'], body
+        return body
+    finally:
+        server.stop()
+
+
+def _visible(status):
+    """用户能看到的部分：/status 原文（数字归一，用量随回合变化）与任务/后台/待输入状态。"""
+    task = status['task_status']
+    keys = ('state', 'task', 'queued_count', 'durable_work', 'im_task_status', 'subagent_total', 'background_roots')
+    return re.sub(r'\d[\d,.]*', '#', status['message']), {key: task.get(key) for key in keys}
+
+
+def _thread_links(owner, conversation):
+    store = owner.conversation_store
+    threads = [thread for thread in store.threads.list()
+               if any(binding.channel_conversation_id == conversation for binding in thread.channel_bindings)]
+    assert len(threads) == 1, [thread.thread_id for thread in threads]
+    return store.tasks.list(threads[0].thread_id)
+
+
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+@pytest.mark.parametrize('action', ['search', 'list_chats', 'list'])
+def test_fresh_gateway_turn_reads_with_the_users_own_identity(feishu, kind, action):
+    owner = search_world._owner(feishu, kind)
+    tag = search_world.TAGS[owner.actor]
+    arguments = {'search': {'action': 'search', 'selector': 'user', 'query': RARE},
+                 'list_chats': {'action': 'list_chats', 'selector': 'user'},
+                 'list': {'action': 'list', 'selector': 'user', 'chat_id': f'oc_{tag}_g02',
+                          'start_time': BASE_SECONDS, 'end_time': BASE_SECONDS + 86400}}[action]
+    feishu.requests.clear()
+    _agent, _response, (text,) = _turn(_gateway(feishu), kind, [arguments])
+    _succeeded(text)
+    # 结果可能外置，模型只见预览；预览开头即含命中或会话，供应商请求全部以本人身份发出。
+    expected = {'search': (RARE, '/search/v2/message'), 'list_chats': (f'oc_{tag}_', '/im/v1/chats'),
+                'list': (f'oc_{tag}_g02', '/im/v1/messages')}[action]
+    assert expected[0] in text
+    assert feishu.business(expected[1]) and {row.actor for row in feishu.business()} == {owner.actor}
+    assert owner.token not in text and 'Synthetic-App-Secret' not in text
+
+
+# LLM: 用户会做几百次搜索；晋升的任务必须对用户不可见，只留下随回合结束的记录，不能在列表或状态里堆积。
+# 函数用途: 同一会话连续多轮本人身份搜索后，用户可见的 /status 与后台状态和普通回合完全一致。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_promoted_reads_leave_nothing_visible_and_close_with_each_turn(feishu, kind):
+    search_world._owner(feishu, kind)
+    base = _gateway(feishu)
+    owner, plain, _ = _turn(base, kind, [])
+    baseline = _visible(_status(base, kind))
+    conversation = CONVERSATIONS[kind][1]
+    assert _thread_links(owner, conversation) == []
+    turns = 4
+    for _ in range(turns):
+        owner, response, (text, again) = _turn(base, kind, [
+            {'action': 'status', 'selector': 'user'}, {'action': 'search', 'selector': 'user', 'query': RARE}])
+        _succeeded(text), _succeeded(again)
+        assert response['channel_delivery']['content'] == plain['channel_delivery']['content'] == '已查到。'
+    assert _visible(_status(base, kind)) == baseline
+    links = _thread_links(owner, conversation)
+    # 每轮一条（一轮内多次调用只晋升一次），回合结束即完成，不留下活动任务。
+    assert len(links) == turns and {link.status for link in links} == {'completed'}
+    assert owner.local_store.task_registry.query_tasks(limit=100) == []

@@ -22,6 +22,7 @@ from .models import (
     ToolInputPolicy,
     ToolModelHints,
     ToolModelSpec,
+    ToolParameterCondition,
     ToolRuntimePolicy,
     TrustedParameterBinding,
 )
@@ -356,6 +357,7 @@ class ChannelMessagesTool(BaseTool):
     model_spec = _model_spec()
     runtime_policy = ToolRuntimePolicy(effect_resolver=EffectResolverPolicy("read_only"),
         timeout_policy=TimeoutPolicy(seconds=35),
+        promotes_task_when=(ToolParameterCondition('selector', 'equals', 'user'),),
         input_policy=ToolInputPolicy(internal_parameters=("__network_access_mode",), trusted_parameter_bindings=(
             ("__network_access_mode", TrustedParameterBinding(source_refs=("write_boundary.network_access_mode",),
                                                               authority="host_authoritative")),)))

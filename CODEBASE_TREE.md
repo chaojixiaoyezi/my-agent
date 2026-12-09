@@ -1986,6 +1986,7 @@ agent_py_agent/
 |-- agent_py_agent/tests/test_feishu_oauth.py # 本人授权回调、撤销与身份负例
 |-- agent_py_agent/tests/test_feishu_oauth_intranet.py # 内网回调规则、仅回调监听与私聊粘贴回调地址
 |-- agent_py_agent/tests/test_feishu_user_docs.py # 本人云文档只读的owner矩阵、平台错误映射与10×规模
+|-- agent_py_agent/tests/test_feishu_user_identity_turns.py # 本人身份读取经真实Gateway新回合晋升任务且对用户不可见
 |-- agent_py_agent/tests/test_feishu_user_history.py # 本人历史真实HTTP往返、分页绑定和撤权负例
 |-- agent_py_agent/tests/test_r10_feishu_progress_default.py # 默认过程卡、显式关闭和安装迁移
 |-- agent_py_agent/tests/test_r9_feishu_user_event_sources.py # 指定群成员订阅、入站预筛和宿主租约

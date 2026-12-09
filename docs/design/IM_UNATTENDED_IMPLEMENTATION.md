@@ -95,6 +95,10 @@ Gateway API），随 Gateway 停止并登记进沙箱端口表。监听端口与
 `FEISHU_USER_RESOURCE_FORBIDDEN`；1770033 → `FEISHU_CLOUD_CONTENT_TOO_LARGE`；1061045 与 HTTP 429 →
 `FEISHU_CLOUD_RATE_LIMITED`。`identity="user"` 的调用会先把当前回合绑定为任务（与 `feishu_auth authorize` 同一晋升
 机制），本人 token 只发给有准确任务与执行权的回合；此前普通 Gateway 回合里的本人读取会因没有任务而报授权不可用。
+`channel_messages` 的 `selector="user"`（search、list_chats、list、status）同样在本人身份调用处晋升。晋升对用户不可见：
+一轮最多晋升一次，回合结束任务即完成；/status、im_task_status、`my-agent task list` 与飞书回复都和普通回合一致，
+只在宿主留下一条已完成的任务记录和 owner `runs/<日期>/` 下一份约 5 KB 的运行归档（与执行过命令或写文件的回合相同；
+`my-agent background-main-agent status` 的任务计数会随之增加）。
 `docs_search` 结果超过宿主 4000 字预览时，另给不超过 10000 字的模型视图（命中顺序、`url`、`resource_id`、摘录与
 coverage），完整 JSON 仍归档。
 
