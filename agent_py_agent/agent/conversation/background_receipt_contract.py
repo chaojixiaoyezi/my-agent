@@ -22,15 +22,6 @@ def scheduled_explicit_public_receipt(agent: object, request: object) -> bool:
     return delivery['mode'] == 'origin' and delivery.get('reply_policy', 'always') == 'explicit'
 
 
-# LLM: 零模型的定时结果（直接执行目标、工具规则）没有模型声明的通知意图；explicit 下由宿主按结构化执行结果给出：
-#   成功轮次没有对外事项（internal_only，内部成功），失败轮次必须告知（publish）。只读结构化成败，不看正文。
-# 函数用途: 给零模型定时结果补宿主公开意图；非 origin+explicit 返回 None，原 always/local/none 行为不变。
-def scheduled_direct_public_receipt(agent: object, request: object, *, succeeded: bool) -> dict | None:
-    if not scheduled_explicit_public_receipt(agent, request):
-        return None
-    return {'schema': RESULT_SCHEMA, 'notification_intent': 'internal_only' if succeeded else 'publish'}
-
-
 # LLM: 预先移除同名可携带旧字段，只有当前冻结explicit+origin能够装配；关开关不能悄悄退回原始final外发。
 # 函数用途: 在后台真实执行前准备完成合同，保留现有其它交付要求。
 def configure_background_public_receipt(agent: object, request: object, params: object) -> None:

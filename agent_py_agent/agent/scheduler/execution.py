@@ -645,6 +645,20 @@ def scheduled_target_failure(agent, request):
     return outcome if outcome is not None and outcome['status'] == 'failed' else None
 
 
+# LLM: 零模型的定时结果（直接执行目标、工具规则）没有模型声明的通知意图；origin+explicit 下由宿主按结构化成败给出：
+#   成功轮次没有对外事项（internal_only，内部成功），失败轮次必须告知（publish）。只读本 run 冻结策略与成败，不看正文。
+# 函数用途: 给零模型定时结果补宿主公开意图；非 origin+explicit 返回 None，原 always/local/none 行为不变。
+def scheduled_direct_public_receipt(agent, request, *, succeeded: bool) -> dict | None:
+    from ..contracts.background_public_receipt import RESULT_SCHEMA
+    from .delivery_policy import normalize_delivery
+
+    run = execution_run(agent, request)
+    delivery = normalize_delivery(run.get('delivery')) if run is not None else {}
+    if delivery.get('mode') != 'origin' or delivery.get('reply_policy', 'always') != 'explicit':
+        return None
+    return {'schema': RESULT_SCHEMA, 'notification_intent': 'internal_only' if succeeded else 'publish'}
+
+
 # LLM: 仅装配原sender依赖；与redeliver_cached_wake共用上下文/幂等键函数，权限、冻结及canonical仍由原链裁决。
 # 函数用途: 将一次固定资产结果交给原后台投递入口，避免初发硬编码run键而重投变成wake键。
 def _commit_target_result(agent, service, claim, kwargs, output):
@@ -654,7 +668,6 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         record_background_response,
     )
     from ..conversation.background_im_progress import background_delivery_context
-    from ..conversation.background_receipt_contract import scheduled_direct_public_receipt
     from ..conversation.runtime import _run_request
 
     request = _run_request(kwargs)
