@@ -1642,11 +1642,21 @@ class ScriptRunner:
             checked.append((intent, tuple(attachments)))
         receipts = receipts if receipts is not None else []
         for intent, attachments in checked:
-            receipt = self.delivery_handler(run_id=context['run_id'], task_id=context.get('task_id', ''),
-                request_key=intent['request_key'], message=intent['message'], attachments=attachments)
+            try:
+                receipt = self.delivery_handler(run_id=context['run_id'], task_id=context.get('task_id', ''),
+                    request_key=intent['request_key'], message=intent['message'], attachments=attachments)
+            except ValueError:
+                # 宿主入口带错误码的明确拒绝发生在持久受理前；此前已受理的条目由调用方按 receipts 判定。
+                raise
+            except BaseException as exc:
+                # 受理途中的其它异常（I/O、取消等）说明不了这一条是否已受理。
+                _stamp_attribute(exc, 'delivery_admission_unverified', True)
+                raise
             if (not isinstance(receipt, dict) or not receipt.get('operation_ref')
                     or receipt.get('status') not in ('accepted', 'sent', 'unknown', 'partial', 'failed')):
-                raise ValueError('宿主投递入口未返回原操作回执')
+                invalid = ValueError('宿主投递入口未返回原操作回执')
+                _stamp_attribute(invalid, 'delivery_admission_unverified', True)
+                raise invalid
             receipts.append(payload(receipt))
         return tuple(receipts)
 
@@ -1943,6 +1953,7 @@ class ScriptRunner:
         capture['admission_owner'] = foreground_admission_owner_key(self.owner_scope_root or self.owner_home)
         delivery_receipts = []
         batch, envelope_parsed, output_dir, output_artifacts = None, False, '', ()
+        delivery_unverified = False
         cancelled: ToolCancelled | None = None
         teardown: list[dict] = []
         try:
@@ -1990,6 +2001,7 @@ class ScriptRunner:
             # 取消必须继续上抛（调用方据此停止），但先按同一份回执装配记下阶段、清理与回收事实；
             #   _execute 的 finally 已回收进程组，_prepare 退出已关 FD 并清 scratch。
             cancelled = exc
+            delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True
             cleanup = capture.get('cleanup_error', cleanup)
             exit_code = capture.get('exit_code', exit_code)
             error = 'CANCELLED'
@@ -2009,6 +2021,7 @@ class ScriptRunner:
             ) and any(tok in str(exc) for tok in ('凭据', '不属于', '身份无法核验', '无权', '已过期', '已撤销', '未就绪')):
                 _stamp_launch_id(exc, launch_id)
                 raise
+            delivery_unverified = getattr(exc, 'delivery_admission_unverified', False) is True
             cleanup = capture.get('cleanup_error', cleanup)
             exit_code = capture.get('exit_code', exit_code)
             error = capture.get('error_code') or ('SCRIPT_CLEANUP_ERROR' if cleanup else 'SCRIPT_CONFIGURATION_ERROR')
@@ -2058,10 +2071,12 @@ class ScriptRunner:
                 delivery_receipts = list(turn_red.redact_value(delivery_receipts))
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
+        #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
         effects = script_effects(metadata)
         failure_outcome, effect_basis = classify_started_failure(
             error_code=error, exit_code=exit_code, cleanup_failed=bool(cleanup),
             network_access=capture.get('network_access'), has_sources=bool(sources), effects=effects,
+            delivery_unverified=bool(delivery_receipts) or delivery_unverified,
         ) if capture.get('started') and error else ('', '')
         context = {'script_id': script_id, 'error_code': error, 'exit_code': exit_code,
                    'stderr_preview': stderr[:PREVIEW_CHARS], 'stdout_tail': stdout[:PREVIEW_CHARS],

@@ -189,7 +189,7 @@ def test_script_kind_defaults_but_explicit_conflict_is_structured(tmp_path):
 
 # LLM: 使用原产物注册器与内容校验，受理端口仅为显式注入的测试探针。
 # 函数用途: 准备绑定原run且声明合法输出引用的信封脚本。
-def _delivery_runner(tmp_path, *, intents, handler):
+def _delivery_runner(tmp_path, *, intents, handler, effects=None):
     from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
     from agent_py_agent.agent.assets.descriptor import IOContract
 
@@ -199,7 +199,8 @@ def _delivery_runner(tmp_path, *, intents, handler):
     report.write_text('verified artifact')
     register_artifact(ArtifactRegistration(workspace, report, artifact_id='report-1', run_id='run-1', status='ready'))
     envelope = {'protocol_version': 'script-output.v1', 'result': {'report': 'report-1'}, 'delivery_intents': intents}
-    ScriptStore(home).save_script(AssetDescriptor('sample', 'script', 'sample', io_contract=IOContract(outputs=('report',))),
+    ScriptStore(home).save_script(AssetDescriptor('sample', 'script', 'sample', io_contract=IOContract(outputs=('report',)),
+                                                  metadata={'effects': effects} if effects else {}),
         f'print({json.dumps(envelope)!r})')
     return ScriptRunner(home, use_sandbox=False, workspace_root=workspace, work_context={'run_id': 'run-1'}, delivery_handler=handler)
 
@@ -243,3 +244,23 @@ def test_later_delivery_admission_failure_preserves_confirmed_original_operation
     assert not result.ok and len(calls) == 2
     assert result.delivery_receipts == ({'operation_ref': 'original-operation-1', 'status': 'accepted'},)
     assert result.effect_outcome == 'unknown'
+    assert result.escalation_context['effect_basis'] == 'delivery_unverified'
+
+
+# LLM: effects=read_only 只管脚本进程自己；宿主受理投递途中出错时消息可能已发出，不能判成可自动重放的确定失败。
+#   宿主入口带错误码的明确拒绝发生在持久受理前，仍按原声明判确定失败。
+# 函数用途: 验证首条受理途中的异常判 unknown/delivery_unverified，首条明确拒绝仍是 declared_read_only 的 failed。
+@pytest.mark.parametrize('error', ['io', 'refused'])
+def test_first_delivery_admission_error_is_never_a_replay_safe_failure(tmp_path, error):
+    # LLM: 受理入口第一次调用就出错；refused 是宿主入口在持久受理前的带码拒绝。
+    # 函数用途: 按参数抛出受理途中 I/O 错误或明确拒绝。
+    def admit(**kwargs):
+        if error == 'io':
+            raise OSError('admission journal unavailable')
+        raise ValueError('CHANNEL_ADAPTER_UNAVAILABLE: 当前运行没有可用的宿主投递目标')
+
+    intents = [{'request_key': 'first', 'message': 'first', 'output_refs': ['report-1']}]
+    result = _delivery_runner(tmp_path, intents=intents, handler=admit, effects='read_only').run_script('sample')
+    assert not result.ok and result.delivery_receipts == ()
+    expected = ('unknown', 'delivery_unverified') if error == 'io' else ('failed', 'declared_read_only')
+    assert (result.effect_outcome, result.escalation_context['effect_basis']) == expected

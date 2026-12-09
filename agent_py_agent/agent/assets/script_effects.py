@@ -52,13 +52,16 @@ def validate_effects_declaration(value, *, required: bool) -> str | None:
     return value
 
 
-# 依据只读已执行的结构化事实：清理是否核实、沙箱实际出站、数据源、退出码与声明；不看输出正文。
+# 依据只读已执行的结构化事实：清理是否核实、宿主投递是否已开始受理、沙箱实际出站、数据源、退出码与声明；不看输出正文。
 # 函数用途: 裁决已启动却失败的一次脚本执行，返回 (effect_outcome, effect_basis)。
 def classify_started_failure(*, error_code: str, exit_code, cleanup_failed: bool, network_access,
-                             has_sources: bool, effects: str) -> tuple[str, str]:
+                             has_sources: bool, effects: str, delivery_unverified: bool = False) -> tuple[str, str]:
     if cleanup_failed:
         # 进程组未确认回收，子进程可能仍在运行。
         return 'unknown', 'process_cleanup_unverified'
+    if delivery_unverified:
+        # 宿主已受理过本次的投递意向，或受理途中出错：消息可能已发出，脚本自己的沙箱与声明管不到这一步。
+        return 'unknown', 'delivery_unverified'
     if network_access is False and not has_sources:
         return 'failed', 'sandbox_no_network'
     if effects == 'read_only':
