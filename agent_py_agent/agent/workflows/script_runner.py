@@ -30,6 +30,7 @@ from ..assets.descriptor import (
     output_contract_fields,
 )
 from ..assets.revision_history import AssetHistoryError, materialize_script
+from ..assets.script_effects import classify_started_failure, script_effects
 from ..assets.script_store import ScriptStore
 from ..attempt.egress_broker import SandboxEgressPlan, plan_sandbox_egress
 from ..attempt.sandbox import (
@@ -84,7 +85,6 @@ from .run_artifacts import (
     current_run_out_target,
     read_run_out_manifest,
 )
-from ..assets.script_effects import classify_started_failure, script_effects
 
 # 原生工作流脚本标准输出与错误流保留的最大字节数。
 MAX_OUTPUT_BYTES = 1024 * 1024

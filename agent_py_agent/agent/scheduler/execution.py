@@ -591,7 +591,7 @@ def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, o
     if not frozen:
         service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
     settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None), service.conversation_store, task_id=claim.run_id)
-    from .monitor_attention import flush_attention
+    from ..conversation.background_delivery import flush_attention
     flush_attention(agent, str(claim.run.get('job_id') or ''))
 
 

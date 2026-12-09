@@ -445,8 +445,7 @@ class _WorkflowRunLifecycle:
     #   关闭在持有者自己的运行锁内完成（不持准入锁、不新增锁），随后核对原准入证明释放名额。
     # 函数用途: 下一次运行需要同一工作流时，关闭因出错暂停或留有未确认效果的旧运行；关闭成功返回 True。
     def _close_failed_holder_for_next_run(self, result, superseding_run_id):
-        from .run_closure import close_for_next_occurrence
-        from .run_store import _RunBusy
+        from .run_store import _RunBusy, close_for_next_occurrence
 
         if not (isinstance(result, dict) and result.get('status') == 'skipped'
                 and result.get('error_code') == 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING'
@@ -471,8 +470,7 @@ class _WorkflowRunLifecycle:
     # 裁决在原运行锁内按修订号 CAS 写入；仍在执行的运行拒绝。redo 只关闭原运行并返回待重做信息，新运行由调用方按原输入另起。
     # 函数用途: 对结果未确认/因出错暂停的运行记录一次显式裁决并释放其准入证明，返回裁决回执。
     def settle_workflow_run(self, workflow_run_id, decision, *, expected_revision=None, actor=None, reason=''):
-        from .run_closure import SETTLE_DECISIONS, prior_settlement, settle_run_record
-        from .run_store import _RunBusy
+        from .run_store import SETTLE_DECISIONS, _RunBusy, prior_settlement, settle_run_record
 
         if decision not in SETTLE_DECISIONS:
             raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
@@ -808,7 +806,7 @@ class _WorkflowRunLifecycle:
             definition = self.store.load_workflow_snapshot(workflow_run_id)
             if not operation_key and expected_revision is not None and expected_revision != record.revision:
                 raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
-            from .run_closure import closed_by_newer_run
+            from .run_store import closed_by_newer_run
             if closed_by_newer_run(record):
                 # 已被后续运行关闭（或已裁决）的运行不能就地续跑，避免与更新的运行并发；重做走 settle_run redo。
                 raise ValueError('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN')

@@ -175,8 +175,8 @@ def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypa
 def test_slash_settle_records_the_decision_on_the_run_and_the_monitor(owner_home):
     from types import SimpleNamespace
 
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
     from agent_py_agent.agent.gateway_parts.schedule_diagnostics import schedule_arguments
-    from agent_py_agent.agent.scheduler.monitor_attention import settle_monitor_occurrence
 
     engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined') for _ in range(2)])
     runs = [engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
@@ -244,8 +244,12 @@ def test_model_step_failure_is_definite_unless_an_effectful_step_ran(owner_home,
 def test_runner_crash_never_blocks_and_execution_error_pauses_are_closable(owner_home):
     from dataclasses import replace
 
-    from agent_py_agent.agent.workflows.run_closure import close_for_next_occurrence, closable_for_next_occurrence
-    from agent_py_agent.agent.workflows.run_store import execution_receipt, replace_run_record
+    from agent_py_agent.agent.workflows.run_store import (
+        closable_for_next_occurrence,
+        close_for_next_occurrence,
+        execution_receipt,
+        replace_run_record,
+    )
 
     engine = _engine(owner_home, [RuntimeError('runner crashed'), _result(ok=True)])
     first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')

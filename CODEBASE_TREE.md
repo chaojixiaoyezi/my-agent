@@ -1484,8 +1484,7 @@ agent_py_agent/
 |   |-- __init__.py # 工作流执行引擎、脚本运行器与断点存储导出
 |   |-- engine.py # 双模态工作流引擎、失败上抛 Agent 与断点续跑
 |   |-- models.py # 步骤运行回执与工作流运行快照数据模型
-|   |-- run_store.py # 工作流运行快照与步骤产物持久化
-|   |-- run_closure.py # 出错暂停/结果未确认运行被下一轮关闭（不重做）与显式裁决 settle_run
+|   |-- run_store.py # 工作流运行快照与步骤产物持久化；出错暂停/未确认运行被下一轮关闭（不重做）与显式裁决
 |   `-- script_runner.py # 受控子进程脚本执行器与凭据环境清洗
 |-- agent_py_agent/agent/observability/
 |   |-- __init__.py # 工具耗时遥测账本与任务调用检查器导出

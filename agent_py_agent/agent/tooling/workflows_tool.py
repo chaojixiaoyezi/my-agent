@@ -1372,7 +1372,7 @@ class WorkflowsTool(BaseTool):
     # 函数用途: 执行 settle_run，拒绝时给出字段、允许值与下一步。
     def _settle_run(self, params, *, foreground_user=None, channel=''):
         from ..workflows.business_scope import WorkflowPolicyRefusal
-        from ..workflows.run_closure import SETTLE_DECISIONS
+        from ..workflows.run_store import SETTLE_DECISIONS
 
         run_id = params.get('workflow_run_id')
         decision = params.get('decision')

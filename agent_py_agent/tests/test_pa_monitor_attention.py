@@ -16,7 +16,6 @@ from agent_py_agent.agent.scheduler.monitor_attention import (
     normalize_notice_policy,
     record_notice_results,
 )
-from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 
 _OWNERS = {'tui': {'provider': 'local', 'kind': 'main', 'id': 'local/main'},
            'feishu': {'provider': 'feishu', 'kind': 'user', 'id': 'feishu/ou_pa_user'}}
@@ -83,7 +82,7 @@ def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exem
     configured = {**job, 'notice_policy': {'same_cause_pause_after': 2}}
     paused = apply_attention(apply_attention(configured, _failed('srun_1'), now=1.0), _failed('srun_2'), now=2.0)
     assert paused['status'] == 'paused' and paused['paused_reason'] == 'same_cause_failures'
-    with pytest.raises(ScheduleValidationError, match='notice_policy'):
+    with pytest.raises(ValueError, match='notice_policy'):
         normalize_notice_policy({'pause_after': 1})
 
 
@@ -109,8 +108,8 @@ def test_frozen_delivery_settles_the_round_and_keeps_the_wake_for_redelivery(job
     monkeypatch.setattr(scheduler_execution, 'close_scheduled_successor_links', lambda *a, **k: None)
     monkeypatch.setattr(scheduler_execution, '_commit_target_result',
                         lambda *a: SimpleNamespace(outbox_frozen=True, delivery_status='failed'))
+    import agent_py_agent.agent.conversation.background_delivery as attention
     import agent_py_agent.agent.conversation.task_run_closeout as closeout
-    import agent_py_agent.agent.scheduler.monitor_attention as attention
     monkeypatch.setattr(closeout, 'settle_terminal_task_run', lambda *a, **k: None)
     monkeypatch.setattr(attention, 'flush_attention', lambda agent, job_id: calls.setdefault('flushed', job_id))
     claim = SimpleNamespace(run_id='srun_9', run={'thread_id': 'thr_1', 'job_id': job['job_id']})

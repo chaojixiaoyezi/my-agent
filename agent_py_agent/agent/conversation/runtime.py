@@ -5172,7 +5172,7 @@ class _BackgroundSchedulerWakeMixin:
             now=now,
         )
         if claim is not None:
-            from ..scheduler.monitor_attention import flush_attention
+            from .background_delivery import flush_attention
 
             # 本轮若产生了需处理事项（失败/未确认/恢复），在事务外发出合并后的提醒；失败只留在 /status。
             flush_attention(self.runtime.agent, str((getattr(claim, 'run', None) or {}).get('job_id') or ''))
