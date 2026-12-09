@@ -1762,8 +1762,10 @@ def _wake_repair(paths, task, *, agent, now) -> bool:
                        f"{failure.get('error_code') or '步骤失败'}",
             'metadata': {'asset_repair': {key: task.get(key) for key in ('repair_id', 'kind', 'asset_id', 'version')}
                          | {'failure': failure},
-                         'next_action': ('只读核查失败上下文后修复该资产并发布新版本（R2：逻辑改动须同时更新描述）；'
-                                         '发布后系统会在不执行副作用的前提下复核并关闭任务，不要重跑原业务副作用。')}})
+                         'next_action': ('只读核查失败上下文。用到该资产的监控都开了 allow_self_repair 时，直接修复并发布新版本'
+                                         '（R2：逻辑改动须同时更新描述），发布后系统会在不执行副作用的前提下复核并关闭任务；'
+                                         '否则不要改它：把诊断和修改方案（改哪里、为什么、改后效果）写进本轮结果告诉用户，等用户同意。'
+                                         '不要另建绕过用的新资产，不要重跑原业务副作用。')}})
         wake.update(status='sent', wake_signal_id=str(getattr(signal, 'wake_signal_id', '') or ''), at=_iso(now))
         woken = True
     except Exception as exc:  # noqa: BLE001 - 唤醒失败只记录，任务保持 open，下拍有限重试。

@@ -660,7 +660,8 @@ def register_self_map(agent):
             runner_options = functools.partial(_script_runtime_options, agent)
             im_notifier = functools.partial(_agent_im_notifier, agent)
             agent.tools.register(ScriptsTool(owner_home, workspace_root_provider=ws_provider, im_notifier=im_notifier,
-                                             runner_options_provider=runner_options))
+                                             runner_options_provider=runner_options,
+                                             run_params_provider=lambda: getattr(agent, '_current_run_params', None)))
             agent.tools.register(DatasourcesTool(owner_home, workspace_root_provider=ws_provider))
             agent.tools.register(WorkflowsTool(owner_home, owner_id=agent.home_paths.owner_id,
                 package_resource_resolver=agent.tools._construction_params.file_source_resolver,
