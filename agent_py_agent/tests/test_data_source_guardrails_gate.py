@@ -400,10 +400,17 @@ def _run_batches(gate, *, downstream=False):
 def test_foreach_gates_each_batch_without_losing_healthy_results(gate_home):
     gate = _make_gate(gate_home)
     run = _run_batches(gate)
-    assert run.status == 'succeeded'
+    # 3634b5de3（PB）：foreach 有批失败或被阻断就要报告，不能静默成功——步骤与运行记为失败
+    #   （WORKFLOW_BATCH_PARTIAL_FAILURE，点名失败批与原因）；其余健康批照常分析并保留聚合结果。
+    assert run.status == 'failed' and run.needs_repair and run.failed_step_id == 'batch'
     assert [call['inputs']['batch'] for call in gate.seen] == [[0, 1], [4, 5]]
     assert run.final_output == {'values': [0, 1, 4, 5]}
     step = run.steps[0]
+    assert step.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+    partial = step.escalation_result['partial_failure']
+    assert (partial['failed_batch_count'], partial['failed_item_count'], partial['item_count']) == (1, 2, 6)
+    assert [(row['batch_index'], row['error_code']) for row in partial['failed_batches']] == [
+        (1, 'ANALYSIS_BLOCKED_NO_DATA')]
     assert step.batches_summary == {
         'total': 3, 'completed': 2, 'failed': 0, 'blocked': 1, 'skipped': 0}
     assert [row['status'] for row in step.batches] == ['succeeded', 'blocked', 'succeeded']
@@ -437,7 +444,10 @@ def test_query_failed_receipt_cannot_produce_an_evolution_candidate(gate_home, b
     gate = _make_gate(gate_home)
     run = _run_batches(gate) if batched else _run(gate, _report([
         _source('events-a', 'transient_error', 0), _source('events-b', 'transient_error', 0)]))
-    assert run.status == ('succeeded' if batched else 'failed')
+    # 3634b5de3（PB）：部分批失败不再整体成功，运行记为失败；query_failed 证据照旧挡住演进候选。
+    assert run.status == 'failed'
+    if batched:
+        assert run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
     state = {}
     AssetMutationLedger().observe(
         state, 'workflows', {'action': 'run', 'workflow_id': run.workflow_id}, run.to_dict(),
