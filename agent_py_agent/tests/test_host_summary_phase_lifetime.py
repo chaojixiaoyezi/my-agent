@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import json
 import linecache
+import threading
 import tracemalloc
 
 import pytest
@@ -45,17 +46,34 @@ def _seed_history(store, thread_id: str) -> list[str]:
     return ids
 
 
+# 函数用途: 列出 Thread 引导帧（启动后、进入 run 之前）的源码行，供驻留统计扣除解释器线程簿记。
+def _thread_bootstrap_lines() -> frozenset[tuple[str, int]]:
+    codes = [threading.Thread._bootstrap.__code__, threading.Thread._bootstrap_inner.__code__,
+             threading.Thread._set_ident.__code__]
+    return frozenset((code.co_filename, line) for code in codes
+                     for _start, _end, line in code.co_lines() if line is not None)
+
+
+_THREAD_BOOTSTRAP_LINES = _thread_bootstrap_lines()
+
+
 # LLM: 解释器自己的字符串驻留表（sys.intern）在测量窗口内扩容时会一次性分配数 MB，与被测链路是否驻留旧历史无关；
 #   是否恰好在窗口内扩容取决于同一进程此前导入与运行过的测试（2026-09-27 全仓分片里技能扫描的 pathlib 驻留路径片段
 #   触发了一次 3.84MB 的扩容）。只扣除“由调用 sys.intern 的那一行分配”的记录，其余一律照算。
 #   同一扩容也会由窗口内首次导入的模块装载代码触发（单文件运行时 Gateway 链懒导入 multiprocess_active_input，
 #   dataclass 生成方法的那行 exec 同样分配 3.84MB），所以只再扣除 importlib 装载帧与 dataclasses 生成方法的 exec 行；
 #   单帧即可判定，不加深 tracemalloc 栈（加深会让三宿主用例慢到超时），请求期分配一律照算。
+#   自由线程 CPython（3.14t）给每个新线程分配一张按进程内堆类型总数定长的本线程引用计数表，在 Thread 引导帧
+#   （_bootstrap_inner → _set_ident）首次触碰堆类型时一次分配：单文件约 0.5 MiB/线程，CI 整套慢测进程约 2 MiB/线程。
+#   进程级单例线程（mcp-borrow-release、runtime-deadline 等）恰在本窗口懒启动时这块簿记会被算进来，与旧历史无关，
+#   所以只再扣除 Thread 自身引导帧上的分配；线程实际运行（run 及其调用）的分配照算。
 # 函数用途: 统计摘要入口仍驻留、且属于被测链路的内存字节数。
 def _run_owned_bytes(snapshot: tracemalloc.Snapshot) -> int:
     total = 0
     for trace in snapshot.traces:
         frame = trace.traceback[-1]
+        if (frame.filename, frame.lineno) in _THREAD_BOOTSTRAP_LINES:
+            continue
         if "sys.intern(" in linecache.getline(frame.filename, frame.lineno):
             continue
         if frame.filename.startswith("<frozen importlib.") or (
