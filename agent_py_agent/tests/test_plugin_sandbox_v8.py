@@ -677,10 +677,10 @@ def test_linux_python_prefix_symlink_alias_runs_and_reads_package(tmp_path, monk
     alias = home / "python-prefix-alias"
     alias.symlink_to(real_prefix, target_is_directory=True)
     interpreter = alias / "bin" / "python"
-    package_dir = (
-        real_prefix / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages" / "b7fix_probe"
-    )
+    # 自由线程解释器的 venv 目录是 lib/python3.14t；按 venv 方案求 site-packages，不手拼版本目录。
+    package_dir = Path(sysconfig.get_path(
+        "purelib", scheme="venv", vars={"base": str(real_prefix), "platbase": str(real_prefix)},
+    )) / "b7fix_probe"
     package_dir.mkdir(parents=True)
     (package_dir / "__init__.py").write_text("VALUE = 'ALIAS_PACKAGE'\n", encoding="utf-8")
     assert interpreter.is_file()
