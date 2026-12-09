@@ -5272,6 +5272,15 @@ def _delivery_only_execution(scheduler, signal, *, now: float) -> _WakeExecution
     if execution is None:
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeExecution(terminal=True)
+    report = execution.report
+    run_id = str(refreshed.metadata.get('scheduler_run_id') or '')
+    if report is not None and report.wake_handled and run_id and run_id == refreshed.root_task_id:
+        # 本轮历史曾记为"待重投"；重投结束后补记最终投递状态（尽力而为，失败只记日志，不影响唤醒收口）。
+        try:
+            scheduler.scheduler_service.repository.record_terminal_delivery(
+                run_id, delivery_status=report.delivery_status, delivery_reason=report.delivery_reason)
+        except Exception as exc:  # noqa: BLE001
+            _HEARTBEAT_LOGGER.warning('SCHEDULED_DELIVERY_HISTORY_DEFERRED run=%s error_type=%s', run_id, type(exc).__name__)
     return execution
 
 

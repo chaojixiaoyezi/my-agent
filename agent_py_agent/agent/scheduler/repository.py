@@ -130,6 +130,8 @@ _MANUAL_DISPATCH_DELAY_SECONDS = 2.0
 _CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
+# 每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。
+_DELIVERY_FINAL_LIMIT = 32
 # 调度仓库状态缓存定期复核磁盘的最小间隔时间。
 _STORE_PAYLOAD_CACHE_RECHECK_SECONDS = 60.0
 
@@ -701,6 +703,28 @@ class _SchedulerJobOperations:
             updated['cancel_pending_run_ids'] = list(dict.fromkeys(updated['cancel_pending_run_ids']))
             self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
         return deepcopy(updated)
+
+    # P1-1：本轮已按执行结果收口、投递记为 pending 时，同一唤醒重投完成后把最终投递状态记到原 job 的有界映射
+    #   （终态历史每个 run 只有一行，不改写）；history() 读出时按它补上最终状态。只接受本 owner 仍为 pending 的终态。
+    # 函数用途: 记录已结束运行的最终投递状态，返回是否写入。
+    def record_terminal_delivery(self, run_id, *, delivery_status, delivery_reason):
+        with self._mutation_scope() as (store, admission):
+            if not run_id or run_id in store["runs"]:
+                return False
+
+            def pending(terminal):
+                return terminal.get("delivery_status") == "pending"
+
+            terminal = self._locate_history_terminals_unlocked((run_id,), pending, allow_missing=True).get(run_id)
+            job = store["jobs"].get(terminal.get("job_id")) if terminal is not None else None
+            if terminal is None or terminal.get("owner") != self.owner or not isinstance(job, dict):
+                return False
+            final = {key: value for key, value in (job.get("delivery_final") or {}).items() if key != run_id}
+            final[run_id] = {"delivery_status": str(delivery_status), "delivery_reason": str(delivery_reason),
+                             "at": time.time()}
+            store["jobs"][terminal["job_id"]] = {**job, "delivery_final": dict(list(final.items())[-_DELIVERY_FINAL_LIMIT:])}
+            self._write_store_unlocked(store, admission, source_changed_job_ids=(terminal["job_id"],))
+        return True
 
     # LLM: 只记录准确 run 已请求取消后的资源清理确认；终态仍归执行者或 waiting 对账，不能用该字段替代 claim 死亡事实。
     # 函数用途: 在原 run 保存清理是否确认，Gateway 重启后能继续原取消意图。
@@ -1677,7 +1701,18 @@ class _SchedulerRunOperations:
             if until is not None and ended_value > float(until):
                 continue
             selected.append(run)
-        return deepcopy(selected[:page_limit]), sorted(set(errors))
+        selected = selected[:page_limit]
+        pending_jobs = {str(run["job_id"]) for run in selected if run.get("delivery_status") == "pending"}
+        finals = {}
+        for pending_job in pending_jobs:  # 待重投的轮次按原 job 上记下的最终投递状态显示
+            try:
+                finals.update(self.get_job(pending_job, include_deleted=True).get("delivery_final") or {})
+            except (SchedulerNotFoundError, SchedulerStateError):
+                continue
+        selected = [{**run, **{key: finals[run["run_id"]][key] for key in ("delivery_status", "delivery_reason")}}
+                    if run.get("delivery_status") == "pending" and isinstance(finals.get(run["run_id"]), dict) else run
+                    for run in selected]
+        return deepcopy(selected), sorted(set(errors))
 
     # LLM: 显式维护入口保持原契约：每次恰好一批有界回填(≤256行/256KiB)，完整后才退役旧派生遗留；
     #      构造、恢复与读路径都不做；失败保留持久游标及不完整诊断，不妨碍其他原job判断。

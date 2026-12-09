@@ -142,14 +142,22 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
     notices = [item for item in attention.get('notices', []) if isinstance(item, dict)]
+    # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
+    delivered = str(run.get('delivery_status') or '') in ('sent', 'pending')
+
+    def tell(event, cause_key, text):
+        if delivered and event in ('first_failure', 'blocked', 'recovered'):
+            attention['last_sent'] = {'event': event, 'cause_key': cause_key, 'at': now, 'via': 'round_result'}
+        else:
+            notices.append(_notice(event, cause_key, text, now))
+
     if status == 'done':
         if episode and policy['notify_on_recovery']:
-            notices.append(_notice('recovered', episode.get('cause_key', ''),
-                f"监控「{monitor_name(job)}」已恢复正常（此前同一原因失败 {episode.get('count', 0)} 次，自 {clock_text(episode.get('since', now))} 起）。", now))
+            tell('recovered', episode.get('cause_key', ''),
+                 f"监控「{monitor_name(job)}」已恢复正常（此前同一原因失败 {episode.get('count', 0)} 次，自 {clock_text(episode.get('since', now))} 起）。")
         attention.pop('episode', None)
     else:
-        if is_partial_result(run):
-            return job
+        partial = is_partial_result(run)
         cause = failure_cause_key(run)
         if episode.get('cause_key') == cause:
             episode = {**episode, 'count': int(episode.get('count') or 0) + 1, 'last_at': now}
@@ -157,7 +165,7 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
             episode = {'cause_key': cause, 'count': 1, 'since': now, 'last_at': now,
                        'error_code': str(run.get('error_code') or '')}
         attention['episode'] = episode
-        uncertain = run_is_uncertain(run)
+        uncertain = run_is_uncertain(run) and not partial
         facts = _response_facts(run)
         if uncertain:
             items = [item for item in attention.get('uncertain', []) if isinstance(item, dict)]
@@ -174,13 +182,14 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                 notices.append(_notice('uncertain', cause, _uncertain_text(job, item, facts), now))
             elif not uncertain and policy['notify_on_failure']:
                 blocked = cause.startswith('prior_run_unsettled:')
-                notices.append(_notice('blocked' if blocked else 'first_failure', cause, (
+                tell('blocked' if blocked else 'first_failure', cause, (
                     f"监控「{monitor_name(job)}」本轮被跳过：工作流的上一次运行 {cause.partition(':')[2]} 还在等人工输入或审核，"
                     "处理前每一轮都会被跳过（同一原因不再重复提醒）。" if blocked else
                     f"监控「{monitor_name(job)}」执行失败（{run.get('error_code') or '未知原因'}）："
-                    f"{str(run.get('error_message') or '')[:160]}。后续轮次照常执行，同一原因再失败不重复提醒，连续 3 次起自动拉长间隔。"), now))
-        _apply_backoff(updated, run, policy, episode['count'], now)
-        pause_after = policy['same_cause_pause_after']
+                    f"{str(run.get('error_message') or '')[:160]}。后续轮次照常执行，同一原因再失败不重复提醒，连续 3 次起自动拉长间隔。"))
+        if not partial:  # 部分失败是业务结果：照常提醒一次，但不退避、不暂停
+            _apply_backoff(updated, run, policy, episode['count'], now)
+        pause_after = 0 if partial else policy['same_cause_pause_after']
         if pause_after and episode['count'] >= pause_after and updated.get('status') == 'active':
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -74,11 +75,18 @@ def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exem
                       target_outcome={'reason_code': 'prior_run_unsettled', 'running_run_id': 'wf_hold'})
     job2 = apply_attention(job, blocked, now=1000.0)
     assert [item['event'] for item in job2['attention']['notices']] == ['blocked']
-    partial = _failed('srun_2', 'WORKFLOW_BATCH_PARTIAL_FAILURE')
-    assert apply_attention(job2, partial, now=1100.0) is job2
+    partial = job2
+    for index in range(4):  # 部分失败：提醒一次，不退避、不暂停、不记为未确认
+        partial = apply_attention(partial, _failed(f'srun_p{index}', 'WORKFLOW_BATCH_PARTIAL_FAILURE'), now=1100.0 + index)
+    assert [item['event'] for item in partial['attention']['notices']] == ['blocked', 'first_failure']
+    assert partial['attention']['episode']['count'] == 4 and not partial.get('backoff_until')
+    assert not partial['attention'].get('uncertain') and partial['status'] == 'active'
     wrapped = _failed('srun_3', 'TOOL_OPERATION_OUTCOME_UNKNOWN', target_outcome={'response': json.dumps(
         {'error_code': 'TOOL_OPERATION_OUTCOME_UNKNOWN', 'reported_error_code': 'WORKFLOW_BATCH_PARTIAL_FAILURE'})})
-    assert apply_attention(job2, wrapped, now=1200.0) is job2  # 宿主账本包成未确认时仍按部分失败豁免
+    assert not apply_attention(job2, wrapped, now=1200.0)['attention'].get('uncertain')  # 宿主账本包装后仍按部分失败
+    # 本轮结果已发往来源路由：失败由结果本身告知，不另发提醒，只记账。
+    folded = apply_attention(job, _failed('srun_9', delivery_status='sent'), now=1300.0)
+    assert folded['attention']['notices'] == [] and folded['attention']['last_sent']['via'] == 'round_result'
     configured = {**job, 'notice_policy': {'same_cause_pause_after': 2}}
     paused = apply_attention(apply_attention(configured, _failed('srun_1'), now=1.0), _failed('srun_2'), now=2.0)
     assert paused['status'] == 'paused' and paused['paused_reason'] == 'same_cause_failures'
@@ -130,3 +138,66 @@ def test_delivery_only_wake_never_executes_without_a_frozen_payload(monkeypatch)
     execution = conversation_runtime._delivery_only_execution(
         scheduler, SimpleNamespace(wake_signal_id='wake_1', to_dict=lambda: {'wake_signal_id': 'wake_1'}), now=1.0)
     assert execution.terminal and handled == ['wake_1']
+
+
+_PARTIAL_OWNERS = {'tui': ('local', 'main', 'main', 'local'), 'feishu': ('feishu', 'user', 'ou_pa_user', 'feishu')}
+
+
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_partial_foreach_round_notifies_once_and_the_next_round_runs(tmp_path, monkeypatch, owner):
+    from pathlib import Path
+
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.workflows import WorkflowEngine
+    from agent_py_agent.tests.test_foreach_partial_failure_signal import HOST_SCRIPT
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'workflow', origin_channel=channel,
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'}, script_code=HOST_SCRIPT)
+    assert (case.agent.home_paths.owner_provider, case.agent.home_paths.owner_kind) == (provider, kind)
+    case.workflows.save_workflow(WorkflowDefinition(
+        AssetDescriptor(id='scheduled_workflow', kind='workflow', name='合成工作流'),
+        steps=(WorkflowStepSpec(step_id='one', name='巡检', mode='deterministic_script', script_id='scheduled_script',
+                                foreach={'from': 'inputs.hosts', 'batch_size': 1, 'on_batch_error': 'continue',
+                                         'as': 'hosts', 'item_id_key': 'host'}),)))
+    repo = case.agent.scheduler_repository
+    current = repo.get_job(case.job['job_id'])
+    hosts = [{'host': name} for name in ('web1', 'down-db', 'web2')]
+    rebound = case.tool.execute({'action': 'update', 'job_id': current['job_id'], 'expected_version': current['version'],
+        'execution_target': {'kind': 'workflow', 'asset_id': 'scheduled_workflow', 'input_ref': {'inputs': {'hosts': hosts}}},
+        'description': '合成：逐台巡检主机'})
+    assert rebound.ok, rebound.output
+    # 失败后宿主另排的资产修复唤醒（asset_repair_required）走 LLM 路径；测试后端声明原生工具能力，让它照常跑完。
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+    monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
+        self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
+    case.agent.delivery_service.status = 'sent'
+    attempts = case.agent.delivery_service.attempts
+    rows, results = [], []
+    for due in (1000, 1600):  # 每 600 秒一轮
+        case.agent.scheduler_service.enqueue_ready_runs(now=due)
+        case.scheduler.tick(now=due + 1)
+        rows.append(repo.history()[0][0])
+        results.append(sum('down-db' in item[1].content for item in attempts))
+    first, second = rows
+    for row in rows:
+        assert row['status'] == 'failed' and 'WORKFLOW_BATCH_PARTIAL_FAILURE' in str(row['response']), row
+        assert 'prior_run_unsettled' not in str(row['response'])  # 第二轮真正执行，没被第一轮的运行占住
+    assert first['run_id'] != second['run_id'] and results == [1, 2]  # 每轮一条结果（列出失败项）即本轮提醒
+    assert not any(item[1].content.startswith('监控「') for item in attempts)  # 没有另发的需处理提醒
+    job = repo.get_job(case.job['job_id'])
+    assert job['attention']['episode']['count'] == 2 and job['attention']['notices'] == []
+    assert job['attention']['last_sent']['via'] == 'round_result'
+    assert not job.get('backoff_until') and not job['attention'].get('uncertain')
+    history, _errors = repo.history()
+    assert len(history) == 2 and {row['trigger'] for row in history} == {'due'}  # 没有自动重做的第三次
+    store = WorkflowEngine(Path(case.agent.home_paths.owner_home_dir)).store
+    ids = [re.search(r'"workflow_run_id": ?"([^"]+)"', str(row['response'])).group(1) for row in rows]  # 回执有界截断
+    assert ids[0] != ids[1] and store.load_run(ids[0]).status == 'failed'

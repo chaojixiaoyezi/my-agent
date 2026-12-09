@@ -197,6 +197,9 @@ def test_scheduled_delivery_retry_uses_frozen_reply_without_second_model_turn(
     assert errors == [] and len(history) == 1
     assert history[0]["run_id"] == task_id and history[0]["status"] == "done"
     assert history[0]["response"] == frozen["content"]
+    # 重投完成后该轮历史补记最终投递状态（不再停在 pending）。
+    assert history[0]["delivery_status"] == "sent"
+    assert history[0]["delivery_reason"] == "cached_owner_delivery_retry"
     assert history[0]["claim_id"] == ""
     final_rows = [row for row in case.store.messages.recent(case.thread.thread_id, limit=0) if row.content]
     assert len(final_rows) == 1 and final_rows[0].content == frozen["content"]
