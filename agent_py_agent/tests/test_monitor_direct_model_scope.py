@@ -10,11 +10,18 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec, WorkflowStore
+from agent_py_agent.agent.assets.workflow_store import (
+    WorkflowDefinition,
+    WorkflowStepSpec,
+    WorkflowStore,
+)
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import BaseBackend, UnconfiguredBackend
 from agent_py_agent.agent.backends.errors import ModelNotConfiguredError
-from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler
+from agent_py_agent.agent.conversation import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+)
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.tool import ScheduleTool

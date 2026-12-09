@@ -574,7 +574,12 @@ def normalize_uses(raw, *, field_name: str = 'uses') -> list[dict]:
     result, seen = [], set()
     for item in raw:
         if not isinstance(item, dict) or set(item) - {'kind', 'id'}:
-            raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS', f'{field_name} 的每一项只能包含 kind 和 id')
+            extra = sorted(map(str, set(item) - {'kind', 'id'})) if isinstance(item, dict) else []
+            raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS', (
+                f'{field_name} 的每一项只能包含 kind 和 id'
+                + (f'，收到多余字段 {"、".join(extra)}（type 改写成 kind，workflow_id/script_id/ref 改写成 id；uses 不带版本）'
+                   if extra else f'，收到 {type(item).__name__}')
+                + '；例: [{"kind": "workflow", "id": "<工作流ID>"}]'))
         kind = item.get('kind')
         if kind not in USES_KINDS:
             raise MonitorAssetInputError('ASSET_KIND_INVALID', f'{field_name} 的 kind 只能是 workflow、script 或 skill')

@@ -1477,7 +1477,10 @@ class _WorkflowRunLifecycle:
         index = next((i for i, step in enumerate(record.steps) if step.step_id == record.current_step_id), max(len(record.steps) - 1, 0))
         step = record.steps[index] if record.steps else StepExecutionRecord('', '工作流输出', '', 'failed', 0, record.ended_at, 0, False)
         if error:
-            step = replace(step, needs_repair=True, error_code='WORKFLOW_OUTPUT_CONTRACT_VIOLATION', error_message=error)
+            from .script_runner import output_contract_error_message
+            step = replace(step, needs_repair=True, error_code='WORKFLOW_OUTPUT_CONTRACT_VIOLATION',
+                           error_message=output_contract_error_message(
+                               error, merged_outputs, contract, subject='工作流输出（各步骤输出合并后）') or error)
         breakpoint = self._breakpoint(step, index)
         if partial is not None:
             breakpoint['partial_failure'] = payload(partial.escalation_result['partial_failure'])
@@ -2472,7 +2475,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.output_snapshot, record.error_code = payload(result.output_data), result.error_code
         record.output_dir = getattr(result, 'output_dir', '')
         record.output_artifacts = tuple(payload(getattr(result, 'output_artifacts', ())))
-        record.error_message = result.stderr_preview if not result.ok else ''
+        # 合同类错误（如缺输出键）没有 stderr；用 runner 给出的"缺什么、有什么、怎么改"，不留空。
+        record.error_message = (result.escalation_context.get('error_message') or result.stderr_preview) if not result.ok else ''
         record.status = 'succeeded' if result.ok else 'failed'
         record.needs_repair = not result.ok
         if isinstance(result.source_check, dict) and isinstance(result.source_check.get('query_health'), dict):

@@ -532,6 +532,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     if isinstance(parsed, dict):
         raw_message = (
             parsed.get('error_message')
+            or (parsed.get('escalation_context') or {}).get('error_message')
             or parsed.get('stderr_preview')
             or parsed.get('error')
             or parsed.get('message')
@@ -653,9 +654,8 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         record_background_response,
     )
     from ..conversation.background_im_progress import background_delivery_context
-    from ..conversation.runtime import _run_request
-
     from ..conversation.background_receipt_contract import scheduled_direct_public_receipt
+    from ..conversation.runtime import _run_request
 
     request = _run_request(kwargs)
     thread = service.conversation_store.threads.require(claim.run['thread_id'])

@@ -151,10 +151,10 @@ def _commit_tool_result(agent,service,claim,kwargs,output, *, frozen_retry=None)
         BackgroundDeliveryDependencies,
         record_background_response,
     )
+    from ..conversation.background_receipt_contract import scheduled_direct_public_receipt
     from ..conversation.runtime import _run_request
     from ..delivery import DeliveryContext
     from .execution import resolve_delivery, scheduled_local_delivery
-    from ..conversation.background_receipt_contract import scheduled_direct_public_receipt
     request=_run_request(kwargs)
     # 只在业务成功后提交：explicit 下成功轮次没有对外事项，按内部成功收口而不是"投递失败"。
     receipt=scheduled_direct_public_receipt(agent,request,succeeded=True)
