@@ -6,6 +6,7 @@ import errno
 import io
 import json
 import re
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,6 +50,9 @@ from agent_py_agent.tests.test_fc2_credential_shell_boundary import _submit_cust
 _WAIT_SECONDS = 10
 _HEARTBEAT_THREAD = 'host-command-heartbeat'
 _LAUNCH_ID = re.compile(r'[0-9a-f]{32}')
+# 7a9188039/56e080f10 起 macOS 的启动范围只能证明宿主侧回收、不能证明完整进程树，回执如实给 process_tree_reaped=False
+# （test_fc2_credential_shell_boundary 同样按平台断言）；其余平台仍要求整树已回收。
+_TREE_PROVEN = sys.platform != 'darwin'
 
 
 # ---------------------------------------------------------------- L21 ----
@@ -303,7 +307,7 @@ def test_post_start_receipts_share_launch_identity_and_retry_mints_a_new_one(tmp
         assert _LAUNCH_ID.fullmatch(envelope['launch_id'])
         reclaim = envelope['credential_execution']
         assert reclaim['launch_id'] == envelope['launch_id']
-        assert (reclaim['process_tree_reaped'], reclaim['scratch_cleaned'], reclaim['fd_closed']) == (True, True, True)
+        assert (reclaim['process_tree_reaped'], reclaim['scratch_cleaned'], reclaim['fd_closed']) == (_TREE_PROVEN, True, True)
     first_id, second_id = (outcome.result_envelope['launch_id'] for outcome in attempts)
     assert first_id != second_id
     assert first_id not in attempts[1].output
@@ -390,7 +394,7 @@ def test_cancelled_run_keeps_phase_cleanup_receipt_and_launch_identity(tmp_path,
     reclaim = envelope['credential_execution']
     assert reclaim['launch_id'] == envelope['launch_id'] and reclaim['effect_outcome'] == expected_effect
     # 启动前没有进程树可回收，临时目录和凭据描述符仍需清理。
-    expect_reaped = moment == 'after_spawn'
+    expect_reaped = moment == 'after_spawn' and _TREE_PROVEN
     assert reclaim['process_tree_reaped'] is expect_reaped
     assert reclaim['cleanup_confirmed'] is expect_reaped
     assert (reclaim['scratch_cleaned'], reclaim['fd_closed']) == (True, True)
@@ -449,7 +453,7 @@ def test_cancellation_survives_manifest_unlink_error_during_teardown(tmp_path, m
     assert 'cleanup_error' not in envelope['escalation_context']
     reclaim = envelope['credential_execution']
     assert reclaim['launch_id'] == envelope['launch_id'] and reclaim['effect_outcome'] == 'unknown'
-    assert (reclaim['process_tree_reaped'], reclaim['scratch_cleaned'], reclaim['fd_closed']) == (True, True, True)
+    assert (reclaim['process_tree_reaped'], reclaim['scratch_cleaned'], reclaim['fd_closed']) == (_TREE_PROVEN, True, True)
 
 
 # LLM: runner 结果经其 JSON codec 往返（如跨进程或旧记录读回）不能丢 launch_id；旧记录缺字段读成空串，不猜值。
