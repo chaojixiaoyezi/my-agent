@@ -382,7 +382,11 @@ def get_owner_skill_descriptor(owner_home, skill_id, extra_roots=(), *,
         requested=skill_id, include_body=include_body
     ):
         return descriptor
-    raise FileNotFoundError('Owner技能不存在')
+    # 只说本 owner 的标准可写根与核对入口，不列其它根、不扫描磁盘；下一轮工具调用或下一次运行重建快照后可见。
+    raise FileNotFoundError(
+        f'Owner技能不存在: {skill_id}。普通 Skill 写到 {Path(owner_home) / "workspace" / ".agents" / "skills"}'
+        '/<skill_id>/SKILL.md（或本轮 cwd 下的 .agents/skills/<skill_id>/SKILL.md）后，下一轮工具调用或下一次运行即可找到；'
+        '先用 skill_search 列出已有 Skill 核对 id')
 
 
 # LLM: 仅当前Owner原生skills目录可修改，builtin/shared/workspace不借裸ID扩权；正文与授权快照不重写。

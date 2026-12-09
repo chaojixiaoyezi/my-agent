@@ -47,13 +47,16 @@ def requested_text(description, *, by_kind, by_display=''):
 
 
 # LLM: 作用域只绑定同一 owner、同一 kind、同一资产，且只消费一次；嵌套保存其它资产不受影响。
+#   approval_error 是工具在锁外算好的 P1-4 拒绝（未批准时非 None）：锁内只在"已有资产且逻辑确实变了"时抛出，
+#   只改描述或新建不受影响；锁内不读调度账本、不新增锁。
 # 函数用途: 为一次受 R2 约束的保存打开描述作用域，供原存储在锁内合并描述块。
 @contextmanager
 def description_scope(owner_home, kind, asset_id, description=None, *, by_kind='agent', by_display='',
-                      change_summary=''):
+                      change_summary='', approval_error=None):
     state = {'key': (str(Path(owner_home).absolute()), kind, asset_id),
              'text': requested_text(description, by_kind=by_kind, by_display=by_display),
-             'by_kind': by_kind, 'by_display': by_display, 'change_summary': change_summary, 'consumed': False}
+             'by_kind': by_kind, 'by_display': by_display, 'change_summary': change_summary, 'consumed': False,
+             'approval_error': approval_error}
     token = _SCOPE.set(state)
     try:
         yield state
@@ -143,6 +146,8 @@ def merge_description(owner_home, kind, asset_id, metadata, *, created, logic_ch
     state['consumed'] = True
     text = state['text']
     if created or logic_changed():
+        if not created and state.get('approval_error') is not None:
+            raise state['approval_error']
         require_description_for_logic_change(True, text, created=created)
     previous = None if created else read_description_block(owner_home, kind, asset_id)
     if text is None or (not created and text == description_view(previous)['text']):

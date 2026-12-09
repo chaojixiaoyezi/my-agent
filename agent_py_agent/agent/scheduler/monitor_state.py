@@ -560,6 +560,8 @@ class MonitorAssetChange:
     rule_uses: dict | None = None
     creation_basis: str = ''
     recent_guard: RecentMonitorGuard | None = field(default=None)
+    # P1-4 监控级"允许自修"：None 表示本次不改；只由工具在核实用户本轮原话后传入，存为 job 顶层小字段（旧版本原样写回）。
+    allow_self_repair: bool | None = None
 
 
 # LLM: 只做形状校验和去重，不读资产目录；kind 不在三类内报 ASSET_KIND_INVALID，id 必须是安全资产 ID，顺序保持首次出现。
@@ -766,6 +768,11 @@ def apply_monitor_asset_change(repository, before: dict, after: dict, change: Mo
             result['uses'] = [dict(item) for item in change.uses]
         else:
             result.pop('uses', None)
+    if change.allow_self_repair is not None:
+        if change.allow_self_repair:
+            result['allow_self_repair'] = True
+        else:
+            result.pop('allow_self_repair', None)
     rules = result.get('rules')
     if isinstance(rules, list):
         identifiers = [str(rule.get('id') or '') for rule in rules if isinstance(rule, dict)]
@@ -866,6 +873,8 @@ def admit_new_monitor(repository, store: dict, job: dict, change: MonitorAssetCh
         result['rule_uses'] = rule_uses
     if change.creation_basis:
         result['creation_basis'] = change.creation_basis
+    if change.allow_self_repair:
+        result['allow_self_repair'] = True
     if isinstance(change.description, str) and change.description.strip():
         block = apply_description(None, change.description, by_kind=change.by_kind, by_display=change.by_display,
                                   now=now, change_summary=_change_summary(change, [], first=True))
@@ -897,7 +906,8 @@ def description_first_line(block) -> str:
 def monitor_detail_fields(job: dict, block, *, include_history: bool) -> dict:
     fields = public_description_fields(block, include_history=include_history)
     fields.update(logic_version=monitor_logic_version(job), uses=declared_uses(job),
-                  creation_basis=str(job.get('creation_basis') or ''))
+                  creation_basis=str(job.get('creation_basis') or ''),
+                  allow_self_repair=job.get('allow_self_repair') is True)
     return fields
 
 

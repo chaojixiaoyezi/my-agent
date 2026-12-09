@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2088,
+  "count": 2089,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1522,6 +1522,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "读者在写者闸门上礼让的最长秒数：超过就不再等、直接去取根共享锁，避免跨根读写互等成环；调用链截止点更早时以截止点为准。"
+    },
+    {
+      "name": "CHANGE_BASIS_MAX_SIZE",
+      "file": "agent_py_agent/agent/assets/asset_dependents.py",
+      "value": 500,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "change_basis（用户同意这次修改的原话）最多的字符数，与 new_monitor_basis 同一上限。"
     },
     {
       "name": "DESCRIPTION_CHANGE_SUMMARY_MAX_SIZE",

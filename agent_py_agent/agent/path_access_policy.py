@@ -935,10 +935,26 @@ def _host_write_block(resolved: Path, agent_home_root: Path) -> PathAccessDecisi
     if state is not None:
         return PathAccessDecision(
             False, "PATH_HOST_STATE_WRITE_BLOCKED",
-            "宿主运行状态（runtime.db 等权威账本、Owner级 skills/ 目录、能力包核验记录）只由宿主写，模型工具不能改；"
-            "项目/工作区普通 Skill 请写到 <workspace>/.agents/skills/<skill_id>/SKILL.md，固化脚本与工作流请用 scripts / workflows 工具"
+            "宿主运行状态（runtime.db 等权威账本、Owner级 skills/ 与家目录根 .agents/skills/、能力包核验记录）只由宿主写，模型工具不能改；"
+            f"{_ordinary_skill_hint(target, agent_home_root)}，固化脚本与工作流请用 scripts / workflows 工具"
             f"（勿对普通 Skill/工作流调 package_build），任务与运行状态经对应宿主工具改变，读取不受影响: target={resolved}", str(state))
     return None
+
+
+# LLM: <owner_home>/workspace/.agents/skills 对模型可写，且是每个 Skill 快照的标准根（skill_catalog_roots），工作流 skill_ids
+#   和 skill_search 都找得到；cwd 就是 Owner 家目录时 <cwd>/.agents/skills 归宿主，不能再泛泛地让模型写 <workspace>/.agents/skills。
+# 函数用途: 拒写提示里给出普通 Skill 的确切可写位置；目标在 Owner 级 Skill 目录下时沿用原 skill 目录名。
+def _ordinary_skill_hint(target: Path, agent_home_root: Path) -> str:
+    home = owner_home_containing(target, agent_home_root)
+    if home is None:
+        return "项目/工作区普通 Skill 请写到项目 cwd 下的 .agents/skills/<skill_id>/SKILL.md"
+    skills = home / "workspace" / ".agents" / "skills"
+    parts = _relative_folded(target, home) or ()
+    for prefix in (("skills",), (".agents", "skills")):
+        if parts[:len(prefix)] == prefix and len(parts) > len(prefix):
+            skill_id = target.parts[len(target.parts) - len(parts) + len(prefix)]
+            return f"这个普通 Skill 请改写到 {skills / skill_id / 'SKILL.md'}（可写，工作流 skill_ids 与 skill_search 都能找到）"
+    return f"普通 Skill 请写到 {skills}/<skill_id>/SKILL.md（可写，工作流 skill_ids 与 skill_search 都能找到）"
 
 
 # LLM: 汇总owner目录下受宿主保护的全部状态目录与文件相对路径片段，供路径门与沙箱规则同源消费。

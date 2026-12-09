@@ -307,6 +307,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "改了逻辑却没有同步给出描述；在同一次提交里带上修改后的完整 description 重试，描述由 agent 维护，不需要用户确认。",
         retryable=True,
     ),
+    # P1-4（12-09 用户决定）：已有固定脚本/工作流的逻辑改动、删除、回滚、改 skill 绑定默认要用户批准；监控开了
+    #   allow_self_repair 时可自修。无人值守轮次只能把诊断和方案告诉用户。
+    error_entry(
+        "ASSET_CHANGE_APPROVAL_REQUIRED", "permission",
+        RecoveryAction.REQUEST_APPROVAL,
+        "改已有固定脚本/工作流（或改监控的 allow_self_repair）需要用户批准，本次未写入；用户本轮消息已同意时把那句原话"
+        "逐字放进 change_basis 重试，否则把诊断和修改方案告诉用户、等用户同意；无人值守轮次不要另建绕过用的资产。",
+    ),
     error_entry(
         "ASSET_DESCRIPTION_INVALID", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,

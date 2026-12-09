@@ -12,6 +12,7 @@ from ..assets import AssetPostCommitReadbackError, valid_skill_reference
 from ..assets.asset_dependents import (
     AssetActionError,
     asset_projection,
+    change_approval_error,
     model_metadata,
     require_revision,
 )
@@ -607,7 +608,10 @@ def _typed_descriptor_spec(spec):
 # 类用途: 为Agent提供脚本目录、管理、源评估和受控运行工具。
 class ScriptsTool(BaseTool):
     model_spec = _spec('scripts', '管理Owner固化脚本、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
-        '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。',
+        '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。'
+        '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮同意的话）；无人值守轮次里不要改，'
+        '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
+        '自己为测试或排查新建的固化脚本用完删掉，不要删除用户的脚本。',
         ['list', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
          'versions', 'diff', 'rollback', 'promote_draft', 'promote', 'reject_candidate'], {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
@@ -638,6 +642,10 @@ class ScriptsTool(BaseTool):
                 'description': 'reject_candidate 可选：拒绝原因（不要写入密钥等敏感值）。'},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
+            'change_basis': {'type': 'string', 'maxLength': 500,
+                'description': ('改已有固定脚本的逻辑（代码、入口、解释器、数据源、凭据引用）或 delete/rollback 时必填：用户本轮消息里'
+                                '同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，先把诊断和修改方案告诉用户；'
+                                '用到该脚本的监控都开了 allow_self_repair 时可不填。只改 description、新建 register 不需要。')},
             'entrypoint': {'type': 'string',
                 'description': '可选脚本入口标识（默认使用标准脚本主入口）。'},
             'interpreter': {'type': 'string',
@@ -670,13 +678,22 @@ class ScriptsTool(BaseTool):
     # LLM: Store/runner和项目范围只由宿主注入；动态provider每次读取，模型参数不授予路径权限。
     # 函数用途: 固定Owner并保存显式领域依赖。
     def __init__(self, owner_home: Path, *, store=None, runner=None, workspace_root=None,
-                 workspace_root_provider=None, im_notifier=None, runner_options_provider=None):
+                 workspace_root_provider=None, im_notifier=None, runner_options_provider=None, run_params_provider=None):
         self.owner_home = Path(owner_home).absolute()
         _owner(self.owner_home, store)
         _owner(self.owner_home, runner)
         self.store, self.runner, self.im_notifier = store, runner, im_notifier
         self.workspace_root, self.workspace_root_provider = workspace_root, workspace_root_provider
         self.runner_options_provider = runner_options_provider
+        self.run_params_provider = run_params_provider
+
+    # LLM: P1-4 只管模型经 agent 注册的工具（有 run_params_provider）；宿主/页面构造的实例代表用户或宿主本身，不设此门。
+    # 函数用途: 返回本次改动的批准拒绝（None 为放行），在任何存储锁之外计算。
+    def _change_approval(self, params, action):
+        if not callable(self.run_params_provider):
+            return None
+        return change_approval_error(self.owner_home, 'script', params['script_id'], basis=params.get('change_basis'),
+                                     params=self.run_params_provider(), action=action)
 
     # LLM: 只使用宿主提供的项目；无显式项目时兼容已绑定runner范围，不从脚本元数据恢复权限。
     # 函数用途: 获取当前操作使用的项目根。
@@ -869,6 +886,8 @@ class ScriptsTool(BaseTool):
         if action == 'diff':
             return diff_versions(self.owner_home, 'script', script_id, params['from_version'], params.get('to_version'))
         if action == 'rollback':
+            if (refusal := self._change_approval(params, '回滚')) is not None:
+                raise refusal
             return self._rollback(params)
         old = store.get_script(script_id)
         if action == 'register' and old is not None:
@@ -877,7 +896,8 @@ class ScriptsTool(BaseTool):
             raise ValueError('脚本不存在')
         if action in ('register', 'update'):
             # R2：新建或改了逻辑必须同时给 description；只改描述不受限，均在原 Store 锁内判定。
-            with description_scope(self.owner_home, 'script', script_id, params.get('description')):
+            refusal = self._change_approval(params, '逻辑修改') if old is not None else None
+            with description_scope(self.owner_home, 'script', script_id, params.get('description'), approval_error=refusal):
                 return self._save(params, old)
         if action == 'get':
             return (_plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
@@ -887,6 +907,8 @@ class ScriptsTool(BaseTool):
             from ..workflows.datasource_runtime import project_script_asset_fields
             return project_script_asset_fields(self.owner_home, old, workspace_root=self._workspace_root(), refresh_timestamp=True)
         if action == 'delete':
+            if (refusal := self._change_approval(params, '删除')) is not None:
+                raise refusal
             return {'deleted': store.delete_script(script_id)}
         if action in ('update_sources', 'record_candidate'):
             return self._sources(params, old)
