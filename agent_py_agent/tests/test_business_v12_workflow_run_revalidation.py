@@ -491,8 +491,15 @@ def test_policy_resume_behind_a_claim_holder_refuses_revoked_run_without_any_wri
         assert writes == [] and after_resume == before
         assert (store.load_run(waiting).status, store.load_run(waiting).revision) == ('paused_for_resume', revision)
         assert 'concurrency_claim' not in store._read(waiting, 'run.json')
-        assert (fresh_status, fresh['data']['state']) == (200, 'blocked'), fresh
-        assert store.load_run(fresh_id).status == 'skipped'
+        # 17aef6f78：被打断（InterruptedError）的暂停持有者不再挡后续轮次——新运行把它关闭（保留记录、不重做、
+        #   记下接替的运行）后真实执行；续跑不关闭持有者，上面仍按 skip_if_running 未开始。
+        assert (fresh_status, fresh['data']['state']) == (200, 'completed'), fresh
+        assert store.load_run(fresh_id).status == 'succeeded'
+        closed = store.load_run(holder)
+        assert (closed.status, [step.status for step in closed.steps]) == ('failed', ['succeeded', 'failed'])
+        assert closed.steps[1].escalation_result['closure']['superseding_run_id'] == fresh_id
+        assert closed.steps[1].escalation_result['effect_settlement']['decision'] == 'closed_unknown'
+        assert store._read(holder, 'run.json')['concurrency_claim']['phase'] == 'released'
     entered, release = threading.Event(), threading.Event()
     promoted_workers = set()
     if policy == 'queue':

@@ -940,25 +940,35 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     assert _concurrency_settled(paused) is False
     assert pre_engine.store._read('run-prebody-paused', 'run.json')['concurrency_claim']['phase'] == 'retained'
 
-    blocked_pre = pre_engine.run_workflow(
-        pre_def,
-        workflow_run_id='run-prebody-blocked',
-        concurrency_policy='skip_if_running',
-    )
-    assert isinstance(blocked_pre, dict)
-    assert blocked_pre['status'] == 'skipped'
-    assert blocked_pre['running_run_id'] == 'run-prebody-paused'
+    # 17aef6f78：被打断（ToolCancelled）的暂停不再挡下一次运行——下一次运行关闭它（保留记录、未确认步骤记
+    #   closed_unknown、不重做）后自己执行；这里它又在工具体前被打断，成为新的持有者。
+    with pytest.raises(ToolCancelled):
+        pre_engine.run_workflow(
+            pre_def,
+            workflow_run_id='run-prebody-next',
+            concurrency_policy='skip_if_running',
+        )
+    closed_pre = pre_engine.store.load_run('run-prebody-paused')
+    assert (closed_pre.status, closed_pre.steps[0].status) == ('failed', 'failed')
+    assert closed_pre.steps[0].escalation_result['closure']['superseding_run_id'] == 'run-prebody-next'
+    assert closed_pre.steps[0].escalation_result['effect_settlement']['decision'] == 'closed_unknown'
+    assert pre_engine.store._read('run-prebody-paused', 'run.json')['concurrency_claim']['phase'] == 'released'
+    paused = pre_engine.store.load_run('run-prebody-next')
+    assert paused.status == 'paused_for_resume'
+    assert pre_engine.store._read('run-prebody-next', 'run.json')['concurrency_claim']['phase'] == 'retained'
+    assert prebody_calls == []
 
+    # 显式取消的运行不在关闭之列：缺执行结果时取消可结束运行，未知副作用仍保留原并发占位，后续运行照旧跳过。
     outstanding = pre_engine.cancel_workflow_run(
-        'run-prebody-paused',
+        'run-prebody-next',
         expected_revision=paused.revision,
-        operation_key='cancel-prebody-paused',
+        operation_key='cancel-prebody-next',
     )
     assert outstanding == []
-    cancelled_pre = pre_engine.store.load_run('run-prebody-paused')
+    cancelled_pre = pre_engine.store.load_run('run-prebody-next')
     assert cancelled_pre.status == 'cancelled'
     assert _concurrency_settled(cancelled_pre) is False
-    assert pre_engine.store._read('run-prebody-paused', 'run.json')['concurrency_claim']['phase'] == 'retained'
+    assert pre_engine.store._read('run-prebody-next', 'run.json')['concurrency_claim']['phase'] == 'retained'
 
     prebody_mode['pause'] = False
     following_pre = pre_engine.run_workflow(
@@ -967,7 +977,7 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
         concurrency_policy='skip_if_running',
     )
     assert following_pre['status'] == 'skipped'
-    assert following_pre['running_run_id'] == 'run-prebody-paused'
+    assert following_pre['running_run_id'] == 'run-prebody-next'
     assert prebody_calls == []
 
     # (b) 同步非 agent_task 步骤显式报 unknown，取消状态不能替代实际执行结果。
@@ -1128,7 +1138,7 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     assert _concurrency_settled(unsettled_agent_cancelled) is False
 
 
-@pytest.mark.parametrize('phase', ['retained', 'executing', 'success'])
+@pytest.mark.parametrize('phase', ['retained', 'intentional', 'executing', 'success'])
 def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_confirmation(tmp_path, phase):
     import contextvars
 
@@ -1160,6 +1170,12 @@ def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_conf
             entered.set()
             assert release.wait(timeout=10.0)
             return {'done': True}
+        if phase == 'intentional':
+            # 有意暂停（等人工输入）不在下一轮关闭之列：17aef6f78 后仍保留并发占位、挡住后续轮次。
+            return {'_pause_for_resume': True}
+        if len(calls) > 1:
+            # 只有最早那次运行被打断（例如网关退出）；之后各轮的分析正常完成。
+            return {'done': True}
         raise ToolCancelled('simulated interrupted step')
 
     engine = WorkflowEngine(home, workspace_root=tmp_path, analysis_handler=_analyze)
@@ -1186,6 +1202,17 @@ def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_conf
                 workflow_run_id=prior_run_id,
                 concurrency_policy='skip_if_running',
             )
+        # 定时轮次走 agent 自己的 workflows 工具；给它同一个分析回调（引擎尚未创建，创建时带上）。
+        tool = agent.tools.tools['workflows']
+        assert getattr(tool, '_lazy_engine', None) is None
+        tool.analysis_handler = _analyze
+    elif phase == 'intentional':
+        paused = engine.run_workflow(
+            asset.to_dict(),
+            workflow_run_id=prior_run_id,
+            concurrency_policy='skip_if_running',
+        )
+        assert paused.status == 'paused_for_resume'
 
     job = agent.scheduler_repository.create_job(
         SchedulerJobCreateRequest(
@@ -1225,7 +1252,7 @@ def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_conf
     )[0]
 
     try:
-        ticks = 3 if phase == 'retained' else 1
+        ticks = 3 if phase in ('retained', 'intentional') else 1
         for tick in range(ticks):
             signal, claim, kwargs = _claim_due_rule(agent, store, now=1000 + 600 * tick)
             execute_scheduled_tool(agent, agent.scheduler_service, claim, signal, kwargs)
@@ -1242,7 +1269,7 @@ def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_conf
             assert store.wakes.pending_one(signal.wake_signal_id) is None
             assert runtime_statuses == ['done']
 
-            if phase == 'retained':
+            if phase == 'intentional':
                 assert row['status'] == 'failed'
                 assert row.get('error_code') == 'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE'
                 assert rule['consecutive_failures'] == tick + 1
@@ -1273,13 +1300,23 @@ def test_raw_scheduled_workflows_run_classifies_holder_phases_without_false_conf
                 assert parsed.get('workflow_id') == 'wf_raw_control_phase'
                 assert parsed.get('status') == 'succeeded'
                 assert task.status == 'completed'
+                if phase == 'retained' and tick == 0:
+                    # 17aef6f78：被打断的旧运行不再让此后每轮都失败——第一轮把它关闭（保留记录、未确认步骤记
+                    #   closed_unknown、不重做），本轮照常执行。
+                    closed = engine.store.load_run(prior_run_id)
+                    assert (closed.status, closed.steps[0].status) == ('failed', 'failed')
+                    closure = closed.steps[0].escalation_result['closure']
+                    assert closure['superseding_run_id'] == parsed['workflow_run_id'] != prior_run_id
+                    assert closed.steps[0].escalation_result['effect_settlement']['decision'] == 'closed_unknown'
     finally:
         release.set()
         if worker is not None:
             worker.join(timeout=10.0)
             assert not worker.is_alive()
 
-    if phase in ('retained', 'executing'):
+    if phase == 'retained':
+        assert calls == ['once'] * 4  # 被打断的一次加三轮各一次，没有重做旧运行
+    elif phase in ('intentional', 'executing'):
         assert calls == ['once']
     else:
         assert calls == []
