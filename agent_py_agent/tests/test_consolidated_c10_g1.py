@@ -189,8 +189,8 @@ def test_single_history_io_failure_retains_committed_preimage(tmp_path, monkeypa
     target = history.get_version(tmp_path, 'script', 'demo', 1)
     code = b'print("B")\n'
     faults = fail_blob_once(monkeypatch, code)
-    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'description': '测试描述', 'script_id': 'demo',
-        'code': code.decode(), 'expected_revision': 1})
+    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述',
+        'script_id': 'demo', 'code': code.decode(), 'expected_revision': 1})
     assert data['version_recording']['recorded'] is False
     assert ScriptStore(tmp_path).get_script('demo')['code'] == code.decode()
     assert len(faults) == 1
