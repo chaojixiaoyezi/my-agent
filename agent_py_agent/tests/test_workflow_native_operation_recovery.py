@@ -230,7 +230,17 @@ def test_unknown_native_write_still_holds_claim_when_later_tool_is_forbidden(hos
     assert stored.steps[0].escalation_result['effect_started'] is True
     host._current_run_params.allowed_tools.remove('native_counter')
     following = tool.execute({'action': 'run', 'workflow_id': 'unknown-claim', 'concurrency_policy': 'skip_if_running'})
-    assert following.result_envelope['status'] == 'skipped'
+    # PA 11c7403b3（设计 §2.1，手动运行同样适用）：下一次运行关闭留有未确认效果的旧运行（closed_unknown、不重做）后照常准入；
+    #   本例新运行自己的步骤因工具已被禁用而失败，原写入不会再执行。
+    assert following.result_envelope['status'] == 'failed'
+    assert [(step['step_id'], step['status'], step['error_code']) for step in following.result_envelope['steps']] \
+        == [('write', 'failed', 'TOOL_NOT_ALLOWED')]
+    closed = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(first.result_envelope['workflow_run_id'])
+    facts = closed.steps[0].escalation_result
+    assert closed.status == 'failed'
+    assert facts['closure']['superseding_run_id'] == following.result_envelope['workflow_run_id']
+    assert facts['effect_settlement']['decision'] == 'closed_unknown'
+    assert facts['effect_settlement']['original_effect_outcome'] == 'unknown'
     assert len(calls) == 1 and target.read_text() == 'once'
 
 
