@@ -187,9 +187,12 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                     "处理前每一轮都会被跳过（同一原因不再重复提醒）。" if blocked else
                     f"监控「{monitor_name(job)}」执行失败（{run.get('error_code') or '未知原因'}）："
                     f"{str(run.get('error_message') or '')[:160]}。后续轮次照常执行，同一原因再失败不重复提醒，连续 3 次起自动拉长间隔。"))
-        if not partial:  # 部分失败是业务结果：照常提醒一次，但不退避、不暂停
+        # 部分失败是业务结果；额度用完按额度结算约定「job 周期不动、不自动暂停（节奏交给供应侧的车道暂停）」
+        #   （runtime._finish_quota_scheduler_run）：两者都照常提醒一次，但不退避、不暂停，额度恢复后的下一个到期照常执行。
+        escalate = not (partial or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')
+        if escalate:
             _apply_backoff(updated, run, policy, episode['count'], now)
-        pause_after = 0 if partial else policy['same_cause_pause_after']
+        pause_after = policy['same_cause_pause_after'] if escalate else 0
         if pause_after and episode['count'] >= pause_after and updated.get('status') == 'active':
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"

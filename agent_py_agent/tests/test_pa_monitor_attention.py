@@ -94,6 +94,19 @@ def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exem
         normalize_notice_policy({'pause_after': 1})
 
 
+# 函数用途: 额度用完（runtime._finish_quota_scheduler_run 的结算码）按原约定周期不动、不自动暂停：只计同因次数、提醒一次。
+def test_provider_quota_rounds_notify_once_without_same_cause_backoff_or_pause(job):
+    quota = {**job, 'notice_policy': {'same_cause_pause_after': 2}}
+    for index in range(4):
+        quota = apply_attention(quota, _failed(f'srun_q{index}', 'PROVIDER_QUOTA_EXHAUSTED'), now=1000.0 + 120 * index)
+    assert [item['event'] for item in quota['attention']['notices']] == ['first_failure']
+    assert quota['attention']['episode']['count'] == 4 and quota['attention']['episode']['cause_key']
+    assert not quota.get('backoff_until') and quota['status'] == 'active'
+    # 换成同因的普通失败照常从第 3 次起退避、按设置暂停。
+    other = apply_attention(apply_attention(quota, _failed('srun_x1'), now=2000.0), _failed('srun_x2'), now=2120.0)
+    assert other['status'] == 'paused' and other['paused_reason'] == 'same_cause_failures'
+
+
 def test_notice_results_are_recorded_and_bounded(job):
     job = apply_attention(job, _failed('srun_1'), now=1.0)
     notice_id = job['attention']['notices'][0]['notice_id']
