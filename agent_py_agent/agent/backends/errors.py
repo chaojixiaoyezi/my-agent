@@ -42,8 +42,9 @@ class ModelNotConfiguredError(ProviderConfigurationError):
 
     # LLM: CLI、Gateway 和后台共用同一异常身份；可选档案诊断只含编号与结构化原因，不带端点、密钥或输入正文。
     # 函数用途: 给未配置模型的调用返回明确、可操作的错误。
-    def __init__(self, *, profile_id: str = "", profile_reason: str = "") -> None:
-        ProviderConfigurationError.__init__(self, "尚未配置模型，请先通过 /model 新增并选择模型；系统不会自动使用其它模型。")
+    def __init__(self, *, profile_id: str = "", profile_reason: str = "", message: str = "") -> None:
+        # 调用方知道更准确的缺失原因（如定时任务固定的档案已删除）时给出原因与改法；默认文案不变。
+        ProviderConfigurationError.__init__(self, message or "尚未配置模型，请先通过 /model 新增并选择模型；系统不会自动使用其它模型。")
         self.profile_id = profile_id
         self.profile_reason = profile_reason
 
