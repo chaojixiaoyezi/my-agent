@@ -655,6 +655,8 @@ def _commit_target_result(agent, service, claim, kwargs, output):
     from ..conversation.background_im_progress import background_delivery_context
     from ..conversation.runtime import _run_request
 
+    from ..conversation.background_receipt_contract import scheduled_direct_public_receipt
+
     request = _run_request(kwargs)
     thread = service.conversation_store.threads.require(claim.run['thread_id'])
     owner_thread, channel, target = resolve_delivery(agent, thread, request, '', '')
@@ -663,8 +665,12 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         idempotency_key=background_delivery_idempotency_key(request))
     dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, agent.delivery_service,
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
-    commit = record_background_response(dependencies, request, context, output, deliver=True,
-        delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
+    # 成败只读本 run 已保存的目标执行事实；读不到按失败处理，宁可通知也不静默。
+    outcome = target_outcome_for_run(service.repository.get_active_run(claim.run_id) or claim.run)
+    receipt = scheduled_direct_public_receipt(agent, request, succeeded=outcome is not None and outcome['status'] == 'succeeded')
+    internal_only = receipt is not None and receipt['notification_intent'] == 'internal_only'
+    commit = record_background_response(dependencies, request, context, '' if internal_only else output, deliver=True,
+        public_receipt=receipt, delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
     _queue_completed_delivery(agent, claim.run, getattr(request, 'wake_signal', None), commit)
     return commit
 
