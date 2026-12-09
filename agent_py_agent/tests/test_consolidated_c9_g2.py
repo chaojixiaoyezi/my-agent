@@ -1544,8 +1544,13 @@ def test_archive_missing_leaf_reports_safe_exact_phase(tmp_path, monkeypatch, ph
     facts = step.escalation_result['execution_error']
     assert facts['archive_phase'] == phase and facts['path_role'] == path_role
     assert {'exception_type': 'FileNotFoundError', 'errno': 2} in facts['cause_chain']
-    expected = 'not_started' if phase == 'run_out_prepare' else 'unknown'
-    assert step.escalation_result['effect_outcome'] == expected
+    # PA（7a352801a）：进程正常退出（exit 0）后的归档故障是确定失败，依据 process_completed（效果若有已经发生、
+    #   不自动重放），仍不能说成未启动；准备 run_out 时失败则进程未启动。
+    if phase == 'run_out_prepare':
+        assert step.escalation_result['effect_outcome'] == 'not_started'
+    else:
+        assert step.escalation_result['effect_outcome'] == 'failed'
+        assert step.escalation_result['script_execution']['effect_basis'] == 'process_completed'
     assert 'customer' not in json.dumps(record.to_dict()) and 'token-secret' not in json.dumps(record.to_dict())
 
 
