@@ -11,7 +11,9 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # 25 次 3.14 绿跑作业耗时中位 231s、p90 272s，已贴着旧的 5 分钟上限；改 3.14t 后首跑没有 pip 缓存，
+    # 安装从约 21s 涨到 87s 被取消，取消又跳过缓存保存，之后每次都会冷装。留足冷缓存余量。
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v7

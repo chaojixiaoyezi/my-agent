@@ -351,8 +351,13 @@ class ObservationIndex:
                 yield None
                 return
             key = (str(self.path), *identity[:2]) if identity else None
-            with _schema_slot(self.path, blocking, deadline) as acquired:
-                installed = acquired and _schema_installed(key)
+            # 安装槽只防"同路径安装进行中"；本 inode 已登记安装完成时直接读登记表，不去 try-lock 槽。自由线程下
+            # 并发读者彼此 try-lock 失败会被误判成安装中，退回持文件锁的写路径，正好被持锁写者挡住。
+            installed = key is not None and _schema_installed(key)
+            acquired = True
+            if not installed:
+                with _schema_slot(self.path, blocking, deadline) as acquired:
+                    installed = acquired and _schema_installed(key)
             if not acquired or not identity or not identity[2] or (not installed and confirm_schema is None):
                 yield None
                 return

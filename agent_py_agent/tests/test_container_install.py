@@ -21,9 +21,15 @@ def test_host_install_selects_supported_abi_and_preserves_existing_venv(tmp_path
     free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED")
     layout = "3.14t" if free_threaded else "3.14"
     (commands / f"python{layout}").symlink_to(sys.executable)
-    old_python = commands / "python3"
-    old_python.write_text("#!/bin/sh\nprintf '3.12\\n'\n")
-    old_python.chmod(0o755)
+    # 安装器按 python3.14 → python3.14t → python3 取第一个 ≥3.14 的解释器；PATH 仍含 /usr/bin，
+    # 宿主自带的 python3.14（如 ubuntu 26.04 runner）会抢在 3.14t 之前被选中。把排在测试解释器前面和
+    # 后面的候选名都遮成旧版本，只让本测试提供的解释器满足条件。
+    for name in ("python3.14", "python3"):
+        if name == f"python{layout}":
+            continue
+        old_python = commands / name
+        old_python.write_text("#!/bin/sh\nprintf '3.12\\n'\n")
+        old_python.chmod(0o755)
     legacy = tmp_path / ".venv"
     (legacy / "bin").mkdir(parents=True)
     (legacy / "keep").write_text("legacy install")
