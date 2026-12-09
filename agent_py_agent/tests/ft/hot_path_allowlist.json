@@ -192,6 +192,10 @@
       "count": 1,
       "reason": "cold-path: start the parked reactor once per listener (S5-4)"
     },
+    "agent/gateway_parts/http_service.py::GatewayHTTPServer._start_oauth_callback_listener::thread_ctor": {
+      "count": 1,
+      "reason": "cold-path: start the optional Feishu OAuth callback-only listener once at gateway startup"
+    },
     "agent/gateway_parts/http_service.py::GatewayHTTPServer.start::thread_ctor": {
       "count": 1,
       "reason": "cold-path: create one accept thread at listener startup"
