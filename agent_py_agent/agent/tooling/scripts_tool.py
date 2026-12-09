@@ -255,6 +255,8 @@ def _validate(tool, params):
                         effect_outcome='not_started', next_action='将 limit 调整到 1 至 50 之间后再查询。')
     if action in ('resume', 'inspect_run'):
         required = ['workflow_run_id']
+    if action == 'settle_run':
+        required = ['workflow_run_id', 'decision']
     if action == 'register':
         required += ['descriptor', 'code']
     if action in ('save', 'draft'):

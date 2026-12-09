@@ -1,0 +1,169 @@
+"""PA：脚本失败如实分类、effects 声明、结果未确认运行不卡后续轮次、显式收口（飞书普通用户与 local/main 双路径）。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent_py_agent.agent.assets.script_effects import classify_started_failure
+from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
+from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+from agent_py_agent.agent.workflows.models import ScriptExecutionResult
+
+_OWNERS = ['owners/local/main', 'owners/providers/feishu/users/ou_pa_user']
+
+
+@pytest.fixture(params=_OWNERS, ids=['tui', 'feishu'])
+def owner_home(request, tmp_path):
+    home = tmp_path / request.param
+    home.mkdir(parents=True)
+    return home
+
+
+@pytest.mark.parametrize(('facts', 'expected'), [
+    (dict(error_code='SCRIPT_EXIT_NONZERO', exit_code=1, cleanup_failed=False, network_access=False, has_sources=False,
+          effects='undeclared'), ('failed', 'sandbox_no_network')),
+    (dict(error_code='SCRIPT_TIMEOUT', exit_code=-9, cleanup_failed=False, network_access=False, has_sources=False,
+          effects='external'), ('failed', 'sandbox_no_network')),
+    (dict(error_code='SCRIPT_MISSING_OUTPUT_KEYS', exit_code=0, cleanup_failed=False, network_access=True,
+          has_sources=False, effects='external'), ('failed', 'process_completed')),
+    (dict(error_code='SCRIPT_EXIT_NONZERO', exit_code=2, cleanup_failed=False, network_access=True, has_sources=False,
+          effects='read_only'), ('failed', 'declared_read_only')),
+    (dict(error_code='SCRIPT_TIMEOUT', exit_code=None, cleanup_failed=False, network_access=True, has_sources=True,
+          effects='idempotent'), ('failed', 'declared_idempotent')),
+    (dict(error_code='SCRIPT_EXIT_NONZERO', exit_code=1, cleanup_failed=False, network_access=True, has_sources=False,
+          effects='undeclared'), ('unknown', 'undetermined')),
+    (dict(error_code='SCRIPT_TIMEOUT', exit_code=-9, cleanup_failed=False, network_access=False, has_sources=True,
+          effects='external'), ('unknown', 'undetermined')),
+    (dict(error_code='SCRIPT_EXIT_NONZERO', exit_code=1, cleanup_failed=True, network_access=False, has_sources=False,
+          effects='read_only'), ('unknown', 'process_cleanup_unverified')),
+])
+def test_started_failure_classification_follows_enforcement_and_declarations(facts, expected):
+    assert classify_started_failure(**facts) == expected
+
+
+def _register(tool, **extra):
+    return tool.execute({'action': 'register', 'script_id': 'probe', 'code': 'print("{}")\n', 'description': '探针',
+                         'descriptor': {'name': '探针', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
+                                        'io_contract': {'inputs': [], 'outputs': []}}, **extra})
+
+
+def test_agent_saves_must_declare_effects_and_host_registrations_are_undeclared(owner_home):
+    tool = ScriptsTool(owner_home)
+    refused = _register(tool)
+    body = json.loads(refused.output)
+    assert not refused.ok and body['error_code'] == 'SCRIPT_EFFECTS_REQUIRED' and body['field'] == 'effects'
+    assert set(body['allowed_values']) == {'read_only', 'idempotent', 'external'}
+    assert body['effect_outcome'] == 'not_started' and not (owner_home / 'scripts' / 'probe').exists()
+    invalid = _register(tool, effects='undeclared')
+    assert not invalid.ok and '$.effects' in invalid.output
+    assert _register(tool, effects='read_only').ok
+    store = ScriptStore(owner_home)
+    assert store.get_script('probe')['metadata']['effects'] == 'read_only'
+    code_edit = tool.execute({'action': 'update', 'script_id': 'probe', 'code': 'print("{}")\n# v2\n',
+                              'description': '探针 v2'})
+    assert json.loads(code_edit.output)['error_code'] == 'SCRIPT_EFFECTS_REQUIRED'
+    declare_only = tool.execute({'action': 'update', 'script_id': 'probe', 'effects': 'external'})
+    assert declare_only.ok, declare_only.output
+    assert store.get_script('probe')['metadata']['effects'] == 'external'
+    host = AssetDescriptor.from_dict({'id': 'host_made', 'kind': 'script', 'name': '宿主登记', 'access_targets': [],
+                                      'data_sources': [], 'credential_refs': [], 'io_contract': {}})
+    store.save_script(host, 'print("{}")\n')
+    assert store.get_script('host_made')['metadata']['effects'] == 'undeclared'
+
+
+class _ScriptedRunner(ScriptRunner):
+    """按顺序回放预设结果；只替换进程执行，不改引擎的分类、暂停与准入逻辑。"""
+
+    def __init__(self, owner_home, results):
+        super().__init__(owner_home)
+        self._results = list(results)
+
+    def run_script(self, script_id, inputs=None, **_options):
+        return self._results.pop(0)
+
+
+def _result(*, ok, outcome='', basis='', output=None):
+    context = {} if ok else {'error_code': 'SCRIPT_TIMEOUT', 'effect_basis': basis, 'script_effects': 'undeclared'}
+    result = ScriptExecutionResult('collect', ok, 0 if ok else None, 1.0, 0.0, 1.0, output or ({'value': 1} if ok else {}),
+                                   '', '' if ok else 'timeout', '' if ok else 'SCRIPT_TIMEOUT', not ok, context)
+    result.effect_outcome = 'confirmed' if ok else outcome
+    return result
+
+
+def _engine(home, results):
+    folder = home / 'scripts' / 'collect'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'script.json').write_text(json.dumps({
+        'id': 'collect', 'kind': 'script', 'name': 'collect', 'owner_id': '', 'data_sources': [], 'access_targets': [],
+        'io_contract': {'outputs': ['value']}, 'entrypoint': 'main.py', 'interpreter': 'python3', 'timeout_seconds': 5}))
+    (folder / 'main.py').write_text('print("{}")\n')
+    engine = WorkflowEngine(home)
+    engine.runner = _ScriptedRunner(home, results)
+    return engine
+
+
+_WORKFLOW = {'descriptor': {'id': 'sync', 'kind': 'workflow', 'name': 'sync', 'owner_id': ''},
+             'steps': [{'step_id': 'collect', 'name': 'collect', 'mode': 'deterministic_script', 'script_id': 'collect'}]}
+
+
+def test_next_occurrence_closes_unknown_holder_and_runs_without_redo(owner_home):
+    engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined'), _result(ok=True)])
+    first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert first.status == 'paused_for_resume'
+    assert first.steps[0].escalation_result['effect_outcome'] == 'unknown'
+    second = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert getattr(second, 'status', None) == 'succeeded', second
+    closed = engine.store.load_run(first.workflow_run_id)
+    facts = closed.steps[0].escalation_result
+    assert closed.status == 'failed' and facts['closure']['outcome'] == 'unknown_not_redone'
+    assert facts['effect_settlement']['decision'] == 'closed_unknown'
+    assert facts['effect_settlement']['original_effect_outcome'] == 'unknown'
+    with pytest.raises(ValueError, match='WORKFLOW_RUN_CLOSED_BY_NEWER_RUN'):
+        engine.resume_workflow_run(first.workflow_run_id)
+
+
+def test_intentional_pause_still_blocks_the_next_occurrence(owner_home):
+    engine = _engine(owner_home, [_result(ok=True, output={'value': 1, '_pause_for_resume': True})])
+    first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert first.status == 'paused_for_resume'
+    second = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert second['status'] == 'skipped' and second['holder_phase'] == 'retained'
+    assert engine.store.load_run(first.workflow_run_id).status == 'paused_for_resume'
+
+
+def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypatch):
+    engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined'), _result(ok=True)])
+    first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    tool = WorkflowsTool(owner_home)
+    monkeypatch.setattr(tool, '_engine', lambda: engine)
+    original_dispatch = tool._dispatch
+    runs = []
+
+    def dispatch(params):
+        # 只把 redo 的新运行接到本测试引擎（工作流未入库）；其余动作走原分派。
+        if params.get('action') != 'run':
+            return original_dispatch(params)
+        runs.append(params)
+        record = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), params['inputs'],
+                                     concurrency_policy=params['concurrency_policy'])
+        return {'workflow_run_id': record.workflow_run_id, 'status': record.status}
+
+    monkeypatch.setattr(tool, '_dispatch', dispatch)
+    denied = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,
+                                      'decision': 'redo'}).output)
+    assert denied['error_code'] == 'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED'
+    assert denied['details']['allowed_decisions'] and denied['details']['next_action']
+    receipt = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True)
+    assert receipt['decision'] == 'redo' and receipt['redo']['workflow_run_id']
+    settled = engine.store.load_run(first.workflow_run_id).steps[0].escalation_result['effect_settlement']
+    assert settled['actor_kind'] == 'user' and settled['redo_run_id'] == receipt['redo']['workflow_run_id']
+    again = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True)
+    assert again['replayed'] is True and again['redo']['workflow_run_id'] == receipt['redo']['workflow_run_id']
+    assert len(runs) == 1 and runs[0]['concurrency_policy'] == 'skip_if_running'
+    other = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,
+                                     'decision': 'confirm_done'}).output)
+    assert other['error_code'] == 'WORKFLOW_RUN_NOT_UNSETTLED'

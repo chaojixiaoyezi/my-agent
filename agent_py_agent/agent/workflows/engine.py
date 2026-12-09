@@ -415,6 +415,11 @@ class _WorkflowRunLifecycle:
         result = dispatch(self.owner_home, 'workflow', descriptor['id'], record.workflow_run_id,
                           concurrency_policy, execute_frozen, queue_limit=queue_limit, _lifecycle=self.store,
                           initial_run=True, initial_nonce=initial_nonce)
+        if self._close_failed_holder_for_next_run(result, record.workflow_run_id):
+            # 旧运行因出错暂停或留有未确认效果：本次是新的一轮，不是重做；关闭旧运行后只重试一次准入。
+            result = dispatch(self.owner_home, 'workflow', descriptor['id'], record.workflow_run_id,
+                              concurrency_policy, execute_frozen, queue_limit=queue_limit, _lifecycle=self.store,
+                              initial_run=True, initial_nonce=initial_nonce)
         if isinstance(result, dict):
             result = {**result, 'workflow_run_id': record.workflow_run_id}
             # queued回执不修改运行；load_run沿原普通IO锁等待worker，而非竞争非阻塞执行锁。
@@ -435,6 +440,77 @@ class _WorkflowRunLifecycle:
                 raise WorkflowExecutionError(record, exc) from exc
             return self._policy_receipt(result, record)
         return result
+
+    # 只在准入回执说明持有者已退出执行（retained）时尝试；持有者仍在执行、有意暂停或不可关闭时保持原跳过。
+    #   关闭在持有者自己的运行锁内完成（不持准入锁、不新增锁），随后核对原准入证明释放名额。
+    # 函数用途: 下一次运行需要同一工作流时，关闭因出错暂停或留有未确认效果的旧运行；关闭成功返回 True。
+    def _close_failed_holder_for_next_run(self, result, superseding_run_id):
+        from .run_closure import close_for_next_occurrence
+        from .run_store import _RunBusy
+
+        if not (isinstance(result, dict) and result.get('status') == 'skipped'
+                and result.get('error_code') == 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING'
+                and result.get('holder_phase') == 'retained' and result.get('running_run_id')):
+            return False
+        holder_id = str(result['running_run_id'])
+        try:
+            with self.store.execution_lock(holder_id):
+                holder = self.store.load_run(holder_id)
+                if self.owner_id and holder.owner_id != self.owner_id:
+                    return False
+                closed = close_for_next_occurrence(holder, superseding_run_id, now=time.time())
+                if closed is None:
+                    return False
+                self.store.save_run(closed)
+        except (_RunBusy, FileNotFoundError):
+            return False
+        logging.getLogger(__name__).info('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN closed=%s superseding=%s', holder_id, superseding_run_id)
+        _reconcile_workflow_claim(self.owner_home, holder.workflow_id, holder_id)
+        return True
+
+    # 裁决在原运行锁内按修订号 CAS 写入；仍在执行的运行拒绝。redo 只关闭原运行并返回待重做信息，新运行由调用方按原输入另起。
+    # 函数用途: 对结果未确认/因出错暂停的运行记录一次显式裁决并释放其准入证明，返回裁决回执。
+    def settle_workflow_run(self, workflow_run_id, decision, *, expected_revision=None, actor=None, reason=''):
+        from .run_closure import SETTLE_DECISIONS, prior_settlement, settle_run_record
+        from .run_store import _RunBusy
+
+        if decision not in SETTLE_DECISIONS:
+            raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
+        actor = dict(actor or {})
+        if decision == 'redo' and actor.get('foreground_user') is not True:
+            raise PermissionError('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED')
+        try:
+            with self.store.execution_lock(workflow_run_id):
+                record = self.store.load_run(workflow_run_id)
+                if self.owner_id and record.owner_id != self.owner_id:
+                    raise PermissionError('WORKFLOW_OWNER_MISMATCH')
+                if record.status in ('queued', 'running', 'waiting_for_agent', 'cancelling'):
+                    raise RuntimeError('WORKFLOW_SETTLE_RUN_EXECUTING')
+                if expected_revision is not None and expected_revision != record.revision:
+                    raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
+                settled, step_ids = settle_run_record(record, decision, actor=actor, now=time.time(), reason=reason)
+                if settled is None:
+                    prior = prior_settlement(record)
+                    if prior is not None and prior.get('decision') == decision:
+                        return {'workflow_run_id': workflow_run_id, 'workflow_id': record.workflow_id, 'replayed': True,
+                                'decision': decision, 'settlement': prior, 'inputs': record.inputs}
+                    raise ValueError('WORKFLOW_RUN_NOT_UNSETTLED')
+                self.store.save_run(settled)
+        except _RunBusy:
+            raise RuntimeError('WORKFLOW_SETTLE_RUN_EXECUTING') from None
+        _reconcile_workflow_claim(self.owner_home, settled.workflow_id, workflow_run_id)
+        return {'workflow_run_id': workflow_run_id, 'workflow_id': settled.workflow_id, 'replayed': False,
+                'decision': decision, 'settled_step_ids': step_ids, 'status': settled.status, 'inputs': settled.inputs}
+
+    # 函数用途: 把 redo 新运行编号回填到原运行的裁决记录，供重复 redo 回放而不再起新运行。
+    def record_redo_run(self, workflow_run_id, redo_run_id):
+        with self.store.execution_lock(workflow_run_id):
+            record = self.store.load_run(workflow_run_id)
+            steps = tuple(replace(step, escalation_result={**step.escalation_result, 'effect_settlement': {
+                **step.escalation_result['effect_settlement'], 'redo_run_id': redo_run_id}})
+                if (step.escalation_result.get('effect_settlement') or {}).get('decision') == 'redo' else step
+                for step in record.steps)
+            self.store.save_run(replace_run_record(record, dict(steps=steps)))
 
     def _can_restore_local_initial_run(self, record):
         from ..user_space.managed_owner_generation import current_managed_owner_generation
@@ -732,6 +808,10 @@ class _WorkflowRunLifecycle:
             definition = self.store.load_workflow_snapshot(workflow_run_id)
             if not operation_key and expected_revision is not None and expected_revision != record.revision:
                 raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
+            from .run_closure import closed_by_newer_run
+            if closed_by_newer_run(record):
+                # 已被后续运行关闭（或已裁决）的运行不能就地续跑，避免与更新的运行并发；重做走 settle_run redo。
+                raise ValueError('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN')
             self._require_workflow_enabled(definition)
             if operation_key:
                 self._authorize_run(record, 'preflight')
