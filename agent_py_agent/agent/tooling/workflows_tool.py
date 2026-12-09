@@ -206,8 +206,11 @@ _WORKFLOW_STEP_NESTED_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'concurrency': '批次并发数，与 max_parallel 同时填写时必须相同。',
         'as': '当前元素或批次注入步骤输入的键名。',
         'max_batch_tokens': '单批估算最大 Token 预算上限。',
-        'on_batch_error': '单批执行失败时的处理策略。',
-        'mode': '集合分批执行模式。',
+        'on_batch_error': ('单批失败时的策略。fail_fast（默认）：停止派发并让步骤失败；continue / collect_errors：记下失败批的原因，'
+                           '其余批与后续步骤继续，结束时步骤报 WORKFLOW_BATCH_PARTIAL_FAILURE 并列出失败项，运行状态为 failed（不算成功）。'),
+        'on_item_error': '与 on_batch_error 同取值；只写它时也决定批失败策略。',
+        'mode': '集合分批执行模式：map 按批列出输出，aggregate 合并各批输出。',
+        'item_id_key': '每项里作为标识的键名（如 host）；部分失败时按它列出失败项。',
     },
     'retry_policy': {
         'max_attempts': '最大尝试总次数。',
@@ -325,6 +328,12 @@ def _typed_definition_spec(spec):
     from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 
     definitions['WorkflowStepDefinition'][MISPLACED_FIELD_HINTS_KEY] = dict(_STEP_MISPLACED_FIELD_HINTS)
+    from ..workflows.batching import foreach_input_schema
+
+    # foreach 形状只认引擎同源定义，避免工具拒收引擎接受的 on_item_error/collect_errors/item_id_key。
+    foreach_node = _resolve_local_def(definitions, step_fields['foreach'])
+    foreach_node.clear()
+    foreach_node.update(foreach_input_schema())
     for nested_key, nested_map in _WORKFLOW_STEP_NESTED_DESCRIPTIONS.items():
         nested_prop = step_fields.get(nested_key)
         target_node = _resolve_local_def(definitions, nested_prop)

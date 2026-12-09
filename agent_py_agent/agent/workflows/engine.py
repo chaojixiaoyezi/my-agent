@@ -1462,6 +1462,16 @@ class _WorkflowRunLifecycle:
             record = replace_run_record(record, dict(status='failed', needs_repair=True,
                 current_step_id=record.steps[-1].step_id if record.steps else '',
                 failed_step_id=record.steps[-1].step_id if record.steps else ''))
+        partial = next((step for step in record.steps if record.status == 'succeeded'
+                        and step.status in ('succeeded', 'escalated_recovered')
+                        and isinstance(step.escalation_result.get('partial_failure'), dict)), None)
+        if partial is not None:
+            # foreach 按 continue 跑完全部批和后续步骤，但有失败项：该步骤收口为失败、运行不能报成功（监控据此按失败通知）；
+            #   resume 从它续跑时逐批账本只重跑失败批。
+            steps = tuple(replace(step, status='failed', needs_repair=True) if step is partial else step for step in record.steps)
+            record = replace_run_record(record, dict(status='failed', needs_repair=True, steps=steps,
+                completed_steps=sum(step.status in SUCCESS for step in steps),
+                current_step_id=partial.step_id, failed_step_id=partial.step_id))
         if record.status not in ('failed', 'paused_for_resume'):
             return replace_run_record(record, dict(breakpoint=None))
         index = next((i for i, step in enumerate(record.steps) if step.step_id == record.current_step_id), max(len(record.steps) - 1, 0))
@@ -1469,6 +1479,8 @@ class _WorkflowRunLifecycle:
         if error:
             step = replace(step, needs_repair=True, error_code='WORKFLOW_OUTPUT_CONTRACT_VIOLATION', error_message=error)
         breakpoint = self._breakpoint(step, index)
+        if partial is not None:
+            breakpoint['partial_failure'] = payload(partial.escalation_result['partial_failure'])
         if error:
             breakpoint['output_contract_validation'] = {
                 'contract_version': version, 'validation_error': error,
@@ -2313,6 +2325,16 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             record.status = 'failed' if record.needs_repair else 'succeeded'
             record.error_code = 'WORKFLOW_BATCH_FAILED' if record.needs_repair else ''
             record.error_message = '批处理未完成，见逐批账本' if record.needs_repair else ''
+            from .batching import batch_partial_failure
+            partial = batch_partial_failure(record.batches, plan) if failed else None
+            if partial is None:
+                record.escalation_result.pop('partial_failure', None)
+            elif record.needs_repair:
+                record.error_message = '批处理未完成：' + partial['summary']
+            else:
+                # continue/collect_errors 只让其余批和后续步骤继续；失败项必须明确报告，运行收尾时不算成功。
+                record.error_code, record.error_message = 'WORKFLOW_BATCH_PARTIAL_FAILURE', partial['summary']
+                record.escalation_result['partial_failure'] = partial
 
         if getattr(run, '_defer_foreach', False):
             raise BatchContinuation(dispatcher, finish, bind_persistence)

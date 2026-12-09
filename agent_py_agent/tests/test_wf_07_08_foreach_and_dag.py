@@ -96,7 +96,7 @@ def test_foreach_validate_formal_schema():
     assert cfg_err3['on_item_error'] == 'collect_errors'
 
     # 8. 非法属性被严格拦截
-    with pytest.raises(ForeachInvalid, match='foreach必须是合法配置对象'):
+    with pytest.raises(ForeachInvalid, match='foreach 不支持字段'):
         batching.validate_foreach({'from': 'inputs.rows', 'unsupported_key': True})
 
 
@@ -175,8 +175,9 @@ def test_foreach_execution_with_concurrency_alias_and_collect_errors(tmp_path):
     ])
 
     run = engine.run_workflow(flow, {'items': [0, 1, 2, 3, 4, 5]})
-    # continue / collect_errors 模式下整步成功，跳过失败批
-    assert run.status == 'succeeded'
+    # continue / collect_errors：其余批照常执行，失败批明确报告，运行不算成功
+    assert run.status == 'failed' and run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+    assert run.steps[0].escalation_result['partial_failure']['failed_item_count'] == 2
     assert len(executed_batches) == 3
     assert run.final_output == {'processed': [0, 1, 4, 5]}
     assert run.steps[0].batches_summary['completed'] == 2
