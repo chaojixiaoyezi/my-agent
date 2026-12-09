@@ -2,8 +2,7 @@
 # 模块用途: 分离后台内部执行结果与公开通知，允许无公开内容的成功运行，并复用原零工具表达修复。
 from __future__ import annotations
 
-import json
-
+from ...common import hot_json
 from ...common.fast_dataclass import fast_replace
 from ...common.structured_output import first_json_object_span, parse_structured_envelope
 from ...contracts.background_public_receipt import CONTRACT_KEY, RESULT_SCHEMA
@@ -54,7 +53,7 @@ def _validate_background_result(value):
         return None, 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     internal = value['internal_result']
     if isinstance(internal, (dict, list)) and internal:
-        value = {**value, 'internal_result': json.dumps(internal, ensure_ascii=False, separators=(',', ':'))}
+        value = {**value, 'internal_result': hot_json.dumps(internal, ensure_ascii=False, compact=True)}
     if any(not isinstance(value[key], str) for key in _RESULT_KEYS):
         return None, 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     if value['schema'] != RESULT_SCHEMA or not value['internal_result'].strip():
