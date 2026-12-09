@@ -166,7 +166,7 @@ def test_save_guide_is_in_the_description_and_its_examples_save_as_written(tmp_p
                  "不要写 schema_version、id、kind、description", "步骤里没有 prompt、command、inputs、outputs、io_contract 字段",
                  'mode="llm_prompt"，要它做什么写在该步骤的 description', '"step_id":"$inputs","key":"day"'):
         assert text in spec.description
-    job = tmp_path / "ws" / "job"
+    job = agent.tools.tools["workflows"].owner_home / "workspace" / "job"
     job.mkdir(parents=True)
     guide_example = _with_dir(json.loads(spec.description.split("完整例子：", 1)[1]), job)
     listed_example = _with_dir(json.loads(next(item for item in spec.hints.examples if '"action":"save"' in item)), job)
@@ -177,6 +177,15 @@ def test_save_guide_is_in_the_description_and_its_examples_save_as_written(tmp_p
     store = agent.tools.tools["workflows"]._store()
     assert [step.step_id for step in store.get_workflow("order_check").steps] == ["run", "judge"]
     assert [step.step_id for step in store.get_workflow("daily_check").steps] == ["run"]
+    # 照抄例子存下的工作流也要跑得起来：步骤叫 run 时步骤文件是 steps/run.json，不能被当成运行记录（E2E 里曾因此
+    # AttributeError 变成结果未知、永远跑不了）。
+    (job / "check.py").write_text('print("{\\"new\\": []}")\n', encoding="utf-8")
+    result = execute_approved_registry_test_call(agent.tools, "workflows", {"action": "run", "workflow_id": "daily_check"},
+                                                 run_id="guide-run", call_id="run-listed", register_with=agent)
+    assert result.ok, result.output
+    run = json.loads(result.output)
+    assert run["status"] == "succeeded"
+    assert [(step["step_id"], step["status"]) for step in run["steps"]] == [("run", "succeeded")]
 
 
 # 写错位置时说清该写到哪：步骤根上的提示词/输入输出/命令由参数校验拦下，definition 根上的输入输出和描述符字段、

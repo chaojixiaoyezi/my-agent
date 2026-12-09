@@ -366,12 +366,14 @@ def _unstarted_or_settled(record):
 # 函数用途: 将结构化记录以0600原子写入账本。
 def _write_json(root, parts, value):
     raw = json.dumps(redact_bearer_values(payload(value)), ensure_ascii=False, indent=2, allow_nan=False)
-    if parts[-1] == 'run.json' and value.get('status') == 'succeeded':
+    # 只认 data/workflow_runs/<id>/run.json；step_id 为 run 的步骤文件 steps/run.json 不是运行记录。
+    run_record = len(parts) == 4 and parts[:2] == ('data', 'workflow_runs') and parts[-1] == 'run.json'
+    if run_record and value.get('status') == 'succeeded':
         # 序列化和步骤写入也可能耗时；在真实终态写入口再核同一停止事实。
         raise_if_cancelled()
         if is_interrupted():
             raise InterruptedError('workflow interrupted')
-    if len(parts) == 4 and parts[:2] == ('data', 'workflow_runs') and parts[-1] == 'run.json':
+    if run_record:
         from .run_list_index import commit_run
         commit_run(root, value, lambda: write_text_atomic_beneath(root, parts, raw + '\n'))
     else:
