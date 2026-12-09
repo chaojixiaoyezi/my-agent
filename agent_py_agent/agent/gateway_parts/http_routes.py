@@ -62,6 +62,7 @@ GATEWAY_HTTP_ROUTES = {
         GatewayHTTPRoute("/control", "_handle_control", "credential"),
         GatewayHTTPRoute("/client/memory", "_handle_client_memory", "credential"),
         GatewayHTTPRoute("/client/private-interaction", "handle_private_interaction", "credential", ".private_interaction_service"),
+        GatewayHTTPRoute("/client/feishu-oauth-paste", "handle_feishu_oauth_paste", "credential", ".feishu_oauth_service"),
         GatewayHTTPRoute("/client/models", "handle_client_models", "credential", ".model_profile_service"),
         GatewayHTTPRoute("/client/plugins", "handle_client_plugins", "credential", ".plugin_command_service"),
         GatewayHTTPRoute("/plugin-host/query", "handle_plugin_host_query", "plugin_token", "..plugin_host_api"),

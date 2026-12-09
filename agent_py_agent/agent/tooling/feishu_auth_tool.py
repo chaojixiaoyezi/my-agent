@@ -41,7 +41,7 @@ def _available_auth_entry_advice(agent, guidance: dict, *, group_owner: bool = F
         url_hint = f"（开发者后台权限页：{url}）" if url else ""
         return (
             'feishu_auth(action="permissions")',
-            f'宿主尚未完成本人 OAuth 应用凭据或 HTTPS 回调配置（未发起请求）：当前仅可调用只读 feishu_auth(action="permissions") 查看所需权限与配置说明{url_hint}，'
+            f'宿主尚未完成本人 OAuth 应用凭据或回调地址配置（未发起请求）：当前仅可调用只读 feishu_auth(action="permissions") 查看所需权限与配置说明{url_hint}，'
             '请先由部署者配置 feishu_app_id/feishu_app_secret 与 /feishu/oauth/callback 后再发起 authorize。',
         )
     if guidance.get("oauth_status") == "current_personal_identity_required":
@@ -185,6 +185,11 @@ class FeishuAuthTool(BaseTool):
                 return ToolAvailability.unavailable("群资源使用应用身份；本人授权在私人助手会话进行。")
             oauth_configuration(self.agent)
             _application_credentials(self.agent)
+        except FeishuOAuthError as exc:
+            # 回调地址/开关/申请清单的具体问题与接受的形式要原样给出，部署者才知道改哪一项。
+            if exc.reason_code == "OAUTH_CONFIGURATION_UNAVAILABLE":
+                return ToolAvailability.unavailable(str(exc))
+            return ToolAvailability.unavailable("本人飞书授权尚未配置，请部署者登记回调和应用用户权限。")
         except (OSError, ValueError, TypeError):
             return ToolAvailability.unavailable("本人飞书授权尚未配置，请部署者登记回调和应用用户权限。")
         return ToolAvailability.ready()

@@ -42,7 +42,7 @@ feishu_oauth_scopes:
   - offline_access
 ```
 
-本人OAuth须部署者配置准确 HTTPS `/feishu/oauth/callback` 并在飞书开放平台登记，发布对应用户权限及 scope。空回调明确未配置，不能伪称已可本人登录；应用身份的现有群文档操作不依赖个人回调。浏览器公开回调先验原交互MAC，再验owner/actor、期限及任务；授权代码和token不进入日志或模型。
+本人OAuth须部署者配置准确的 `/feishu/oauth/callback` 回调（公网用 https；内网见下节）并在飞书开放平台登记，发布对应用户权限及 scope。空回调明确未配置，不能伪称已可本人登录；应用身份的现有群文档操作不依赖个人回调。浏览器公开回调先验原交互MAC，再验owner/actor、期限及任务；授权代码和token不进入日志或模型。
 
 开发验收沿合同→真工具/假模型→隔离后台/IM回调→少量真实环境；Go包装测试使用合成运输执行真实官方命令。合成接口证明本仓库主链，不能替代真实租户权限、首次私人发卡、移动端表单或OAuth后台登记，也不证明几十万用户吞吐。更广安全专项仍暂停，本文只记录本期批准的正常执行和权限接缝修复。
 
@@ -64,16 +64,64 @@ feishu_oauth_scopes:
 `im:message.group_msg.include_bot:read`；精确消息读取和群成员核验仍各守原平台权限。
 接收事件需在同应用事件配置订阅 `im.message.receive_v1`，不能只申请接口权限而漏掉事件配置。
 
+## 内网本人授权与本人云文档只读（2026-12-09）
+
+回调地址规则（`redirect_uri_problem` 单一实现）：路径必须正好是 `/feishu/oauth/callback`，不带查询、片段或账号密码；
+https 不限主机；http 只接受回环（127.0.0.0/8、::1、localhost）或内网 IP 字面量（10.0.0.0/8、172.16.0.0/12、
+192.168.0.0/16、fc00::/7），域名一律要求 https，避免授权码明文出内网。不合格时 `feishu_auth authorize` 的拒绝原样
+给出具体问题与接受的形式，不发卡。
+
+`feishu_oauth_callback_listen`（部署键，默认空=关闭）填 `IPv4:端口` 或 `[IPv6]:端口` 时，Gateway 启动同时开一个
+只服务 `GET /feishu/oauth/callback` 的监听（复用原回调处理器；其它路径与方法一律 404，不经此端口暴露任何
+Gateway API），随 Gateway 停止并登记进沙箱端口表。监听端口与回调地址端口不一致、回调地址不合格、与 Gateway
+同端口或格式不对时，在任何 bind 之前拒绝启动（`OAUTH_CALLBACK_LISTENER_INVALID`，消息给出改法）。部署配置
+本身读不到时不开监听，只记警告。
+
+浏览器打不开内网回调页时，用户可把地址栏完整地址私聊发给机器人：适配器在会话锁、暂存与派发之前截下
+（不进模型、会话、暂存或日志），经 `/client/feishu-oauth-paste`（适配器凭据 + 私聊 + 已认证发送者）走同一验签与
+兑换路径；发送者必须就是原授权人。回执固定：成功同浏览器回执；他人地址 `FEISHU_OAUTH_PASTE_ACTOR_MISMATCH`；
+已过期/已被新卡替换/签名不符 `FEISHU_OAUTH_PASTE_STATE_STALE`（提示重新点最新授权卡）；不完整
+`FEISHU_OAUTH_PASTE_INVALID`。私聊正文只要含回调路径加查询串就截下（主机可为 IPv6 方括号形式）；缺 `http(s)://`
+等认不出完整地址时也截下并回复 `FEISHU_OAUTH_PASTE_INVALID`，不交给模型。群聊永不用于本人授权：群里贴出的同类地址
+（无论是否 @机器人）在群观察记录、会话与派发之前截下，不调用 Gateway、授权码不被使用，只回复原消息“请撤回并改在与机器人的
+私聊里发送”；同一地址随后私聊发送仍可完成授权。授权卡第三行提示这一兜底。
+
+默认申请清单加入 `search:message`、`search:docs:read`、`im:chat.members:read`、`drive:drive:readonly`、
+`wiki:wiki:readonly`、`docx:document:readonly`、`sheets:spreadsheet:readonly`、`bitable:app:readonly` 及通讯录
+`contact:contact.base:readonly`、`contact:user.base:readonly`；清单变化让已保存授权显示 `configuration_changed`，
+用户须重新点授权卡后新能力才可用。各本人能力所需 scope 只登记在 `settings/capability_config.py` 的
+`FEISHU_USER_SCOPES` 一张表：默认清单（`offline_access` + 表内全部 scope）、`feishu_auth status` 的
+`required_scopes`/`missing_requested_scopes`、消息查询与云文档读取的权限事实和报错都由它生成。
+`drive:drive.metadata:readonly` 是可选 scope（`FEISHU_USER_OPTIONAL_SCOPES`），默认不申请——管理员未开通的 scope
+会让一键授权失败；未申请时云文档搜索不发元数据请求，链接按类型拼出并在 coverage.notes 说明，结果仍算完整。
+安装器迁移 `feishu-oauth-default-scopes-v2` 把安装配置里恰好等于某个旧版默认（`["offline_access"]`、旧 5 项、
+旧 6 项；v1 迁移曾把模板清单写进配置）的 `feishu_oauth_scopes` 改成一行注释（写明旧值），此后跟随版本默认；
+定制清单与空列表不动。回退到上一版时该版按自己的默认（即原 6 项）运行，它的 v1 迁移见到键不存在不做改动。
+
+本人身份（`identity="user"`）的只读动作由飞书平台按本人可见性判权，授权事实记为
+`{"source": "feishu_user_token", "permission": "platform_enforced_read"}`，不再要求宿主协作者核验；写入仍走原资源授权。
+平台拒绝映射为带改法的错误：99991679/99991672 → `FEISHU_USER_SCOPE_REQUIRED`；HTTP 403、131006、1254302 →
+`FEISHU_USER_RESOURCE_FORBIDDEN`；1770033 → `FEISHU_CLOUD_CONTENT_TOO_LARGE`；1061045 与 HTTP 429 →
+`FEISHU_CLOUD_RATE_LIMITED`。`identity="user"` 的调用会先把当前回合绑定为任务（与 `feishu_auth authorize` 同一晋升
+机制），本人 token 只发给有准确任务与执行权的回合；此前普通 Gateway 回合里的本人读取会因没有任务而报授权不可用。
+`channel_messages` 的 `selector="user"`（search、list_chats、list、status）同样在本人身份调用处晋升。晋升对用户不可见：
+一轮最多晋升一次，回合结束任务即完成；/status、im_task_status、`my-agent task list` 与飞书回复都和普通回合一致，
+只在宿主留下一条已完成的任务记录和 owner `runs/<日期>/` 下一份约 5 KB 的运行归档（与执行过命令或写文件的回合相同；
+`my-agent background-main-agent status` 的任务计数会随之增加）。
+`docs_search` 结果超过宿主 4000 字预览时，另给不超过 10000 字的模型视图（命中顺序、`url`、`resource_id`、摘录与
+coverage），完整 JSON 仍归档。
+
 ## 当前云工具覆盖
 
 | 能力 | 当前公开动作或边界 |
 |---|---|
 | 已有电子表格 | `sheet_meta`、`sheet_read`、`sheet_append`、`sheet_update`、`sheet_add`、`sheet_rename` |
-| 已有文档 | `document_read`、`document_append` |
+| 已有文档 | `document_read`、`document_append`；本人只读 `document_text`（docx 纯文本，字符上限与续读位置） |
+| 本人云文档检索 | `docs_search`（仅 `identity="user"`；每条带 `url`；`with_excerpts` 读前 N≤5 篇给关键词摘录与位置，失败与超时进 coverage） |
 | Wiki准确节点定位 | `wiki_resolve`，定位结果不自行授予底层对象权限 |
 | 样式、行列及文档块修改 | 尚无公开动作；后续可沿同资源编辑权限扩展，但仍需对应参数、验证和未知写入恢复合同 |
 | 新建文档或整个工作簿 | 尚未实现；须先定义目标文件夹/根目录创建权、对象归属与原操作恢复，已有文档 edit 不能代表容器 create |
-| 多维表 | 尚未实现公开动作；表、字段、记录及应用创建分别需要准确资源与归属合同 |
+| 多维表 | 本人只读 `bitable_tables`、`bitable_search`（游标绑定 owner/应用/本人/查询；高级权限可能返回空）；写入与创建尚未实现，表、字段、记录及应用创建分别需要准确资源与归属合同 |
 | 导入、导出 | 尚未实现；导入涉及上传和创建，导出涉及异步任务、下载与产物登记 |
 
 功能缺失由工具 Schema 和上述覆盖事实表达，不能通过向用户索取应用密钥、把共享凭据写到

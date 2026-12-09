@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
 
+from ..settings.capability_config import FEISHU_USER_SCOPES
 from .feishu_message_history import (
     ChannelMessageHistoryError,
     HistoryLimits,
@@ -140,7 +141,7 @@ class UserHistoryIdentity:
 # LLM: 名字只在本次调用的内存里，不落盘、不跨调用；成员表优先，本人通讯录兜底；失败只写覆盖说明，不影响消息结果。
 # 类用途: 把发送者 open_id 解析成名字，供 list/search 共用；read 为本人身份的只读请求函数。
 class UserNameResolver:
-    CONTACT_SCOPES = ('contact:contact.base:readonly', 'contact:user.base:readonly')
+    CONTACT_SCOPES = FEISHU_USER_SCOPES['resolve_user_names']
 
     def __init__(self, read, *, deadline):
         self._read = read

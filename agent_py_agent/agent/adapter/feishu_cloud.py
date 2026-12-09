@@ -57,7 +57,7 @@ def _clean_response(value, secrets):
 # 函数用途: 避免非秘密的资源编号和游标被误删，保持 wiki 定位、所有者核验及分页可用。
 def _public_identifiers(value):
     names = {'obj_token': 'resource_id', 'doc_token': 'resource_id', 'obj_type': 'resource_type',
-             'page_token': 'next_cursor', 'spreadsheet_token': 'resource_id'}
+             'page_token': 'next_cursor', 'spreadsheet_token': 'resource_id', 'docs_token': 'resource_id'}
     if isinstance(value, dict):
         projected = {}
         for key, item in value.items():
@@ -191,3 +191,70 @@ def _provider_rejection_known(provider_code: int | None, path: str) -> bool:
         return True
     route = path.split('?', 1)[0]
     return route.startswith('/sheets/v2/spreadsheets/') and (route.endswith('/values') or route.endswith('/values_append') or '/values/' in route)
+
+
+# LLM: 仅供本人身份只读动作（D5 平台裁决）使用；按官方数值码和 HTTP 状态给出可执行修法，不解析供应商 msg，
+#   写入路径和应用身份路径继续用上面的共享分类，不改变它们的错误码或未知写入判断。
+# 类用途: 携带本人只读失败的修法与所需 scope，供工具返回 next_action，不含 token、URL 或供应商正文。
+class FeishuUserReadError(FeishuCloudError):
+    def __init__(self, code: str, message: str, *, next_action: str, http_status: int = 0,
+                 provider_code: int | None = None, reason: str = '', required_scopes: tuple[str, ...] = ()):
+        super().__init__(code, message, http_status=http_status, provider_code=provider_code,
+                         reason=reason, request_stage='provider_response')
+        self.next_action = next_action
+        self.required_scopes = tuple(required_scopes)
+
+    def public_facts(self) -> dict:
+        facts = super().public_facts()
+        if self.required_scopes:
+            facts['required_scopes'] = list(self.required_scopes)
+        return facts
+
+
+# LLM: 只按数值码/HTTP 状态重分类本人只读失败；读请求没有副作用，限流与未知结果都可直接稍后重试，不提示读回核对。
+# 函数用途: 把 403/131006/1254302/1770033/1061045/99991679/99991672 等平台拒绝映射成明确错误码与修法；未覆盖的原样返回。
+def user_read_error(error: FeishuCloudError, *, scopes: tuple[str, ...]) -> FeishuCloudError:
+    code, status = error.provider_code, error.http_status
+    shown = '、'.join(scopes)
+    reauthorize = '调用 feishu_auth(action="authorize") 并点击新的授权卡'
+    facts = {'http_status': status, 'provider_code': code}
+    if code == 99991679:
+        return FeishuUserReadError('FEISHU_USER_SCOPE_REQUIRED', f'你的本人授权里没有该接口所需的权限（{shown}）。',
+            next_action=f'请用户{reauthorize}；若重新授权后仍报此错，请管理员在飞书开发者后台为应用开通 {shown} 并发布版本。',
+            reason='user_scope_required', required_scopes=scopes, **facts)
+    if code == 99991672:
+        return FeishuUserReadError('FEISHU_USER_SCOPE_REQUIRED', f'飞书应用未开通该接口所需的权限（{shown}）。',
+            next_action=f'请管理员在飞书开发者后台「权限管理」开通 {shown} 并发布应用版本，随后用户{reauthorize}。',
+            reason='application_scope_required', required_scopes=scopes, **facts)
+    if code == 131006:
+        return FeishuUserReadError('FEISHU_USER_RESOURCE_FORBIDDEN', '你没有这个知识库节点的阅读权限（131006）。',
+            next_action='请知识空间管理员或文档作者为你开通阅读权限后重试；不要改用机器人身份绕过。',
+            reason='wiki_permission_denied', **facts)
+    if code == 1254302:
+        return FeishuUserReadError('FEISHU_USER_RESOURCE_FORBIDDEN', '这个多维表格开启了高级权限，你的角色无权访问这些数据（1254302）。',
+            next_action='请多维表格管理员在「高级权限」里把你加入有阅读权限的角色后重试。',
+            reason='bitable_role_required', **facts)
+    if code == 1770033:
+        return FeishuUserReadError('FEISHU_CLOUD_CONTENT_TOO_LARGE', '文档内容超出飞书纯文本接口上限（1770033），无法一次读取。',
+            next_action='改用 feishu_cloud(action="document_read", identity="user") 按 page_token 分页读取文档块。',
+            reason='content_too_large', **facts)
+    if code == 1061045 or status == 429 or error.code == 'FEISHU_CLOUD_RATE_LIMITED':
+        return FeishuUserReadError('FEISHU_CLOUD_RATE_LIMITED', '飞书接口繁忙或触发频率限制。',
+            next_action='这是只读请求，没有写入副作用；稍等几秒后用同样参数重试即可。',
+            reason='rate_limited', **facts)
+    if error.code == 'FEISHU_CLOUD_AUTH_INVALID':
+        return FeishuUserReadError('FEISHU_USER_AUTH_REQUIRED', '本人飞书授权已失效或过期。',
+            next_action=f'请用户{reauthorize}，完成后重试原请求。', reason='user_token_invalid', **facts)
+    if status == 403 or error.code in {'FEISHU_CLOUD_RESOURCE_FORBIDDEN', 'FEISHU_CLOUD_API_DENIED'}:
+        return FeishuUserReadError('FEISHU_USER_RESOURCE_FORBIDDEN', '飞书拒绝以你的身份读取这份资源：你本人在飞书里没有查看权限。',
+            next_action='请资源所有者把文档分享给你，或把你加入能访问它的群/知识空间后重试；不要改用机器人身份绕过。',
+            reason='user_permission_required', **facts)
+    if error.code == 'FEISHU_CLOUD_RESOURCE_NOT_FOUND':
+        return FeishuUserReadError('FEISHU_CLOUD_RESOURCE_NOT_FOUND', '飞书资源不存在、已删除，或编号与动作类型不符。',
+            next_action='核对 resource_token（可用 docs_search 结果里的 items[].resource_id）；知识库页面的节点编号请加 resource_type="wiki"。',
+            reason='resource_not_found', **facts)
+    if error.code == 'FEISHU_CLOUD_RESPONSE_UNKNOWN':
+        return FeishuUserReadError('FEISHU_CLOUD_RESPONSE_UNKNOWN', '飞书未返回可验证结果（可能网络中断或响应过大）。',
+            next_action='这是只读请求，可稍后重试；若反复出现，请缩小范围（更小的 page_size 或 max_chars）。',
+            reason=error.reason or 'response_unknown', **facts)
+    return error

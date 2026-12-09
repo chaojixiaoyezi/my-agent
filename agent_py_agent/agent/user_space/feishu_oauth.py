@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import secrets
@@ -60,8 +61,85 @@ class FeishuOAuthError(RuntimeError, ValueError):
         self.delivery = dict(delivery or {})
 
 
+OAUTH_CALLBACK_PATH = "/feishu/oauth/callback"
+# 内网 http 回调只接受这些 IP 字面量网段；域名一律要求 https，明文授权码不能经公网或外部 DNS。
+_PLAIN_HTTP_CALLBACK_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+_REDIRECT_URI_FORMS = ("https://<域名或IP>[:端口]/feishu/oauth/callback，或 http://<回环或内网IP>[:端口]/feishu/oauth/callback"
+                       "（回环 127.0.0.0/8、::1、localhost；内网 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、fc00::/7）")
+
+
+# LLM: 只认结构化 URL 事实；http 仅限回环/内网 IP 字面量，避免明文授权码离开内网；不解析 DNS、不联网。
+# 函数用途: 返回回调地址不合格的具体原因，合格时返回空串，供授权配置与回调监听共用同一条规则。
+def redirect_uri_problem(uri: object) -> str:
+    if not isinstance(uri, str) or not uri:
+        return "feishu_oauth_redirect_uri 未配置"
+    try:
+        parts = urlsplit(uri)
+        if parts.port == 0:
+            return "feishu_oauth_redirect_uri 端口无效"
+    except ValueError:
+        return "feishu_oauth_redirect_uri 不是有效 URL"
+    if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password:
+        return "feishu_oauth_redirect_uri 需为 https 或内网 http 地址，且不含账号密码"
+    if parts.path != OAUTH_CALLBACK_PATH or parts.query or parts.fragment:
+        return f"feishu_oauth_redirect_uri 路径必须正好是 {OAUTH_CALLBACK_PATH}，且不带查询参数或片段"
+    if parts.scheme == "http" and not _plain_http_callback_host(parts.hostname):
+        return "http 回调只允许回环或内网 IP 字面量，域名或公网地址需改用 https"
+    return ""
+
+
+def _plain_http_callback_host(host: str) -> bool:
+    if host.casefold() == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in _PLAIN_HTTP_CALLBACK_NETWORKS if network.version == address.version)
+
+
+# LLM: 只读部署配置；监听只能服务已登记回调，端口/路径不一致说明浏览器跳不到这里，必须在 Gateway 启动前拒绝。
+# 函数用途: 解析 feishu_oauth_callback_listen，返回 (host, port)；未配置返回 None，不合格抛带修法的结构化错误。
+def oauth_callback_listener(config) -> tuple[str, int] | None:
+    value = config.feishu_oauth_callback_listen
+    if value == "":
+        return None
+    forms = "IPv4:端口（如 0.0.0.0:18990）或 [IPv6]:端口（如 [::]:18990）"
+    if not isinstance(value, str):
+        raise FeishuOAuthError(f"feishu_oauth_callback_listen 需为字符串，格式为 {forms}；不需要独立回调监听时留空。",
+                               phase="authorize", reason_code="OAUTH_CALLBACK_LISTENER_INVALID")
+    host, _separator, port_text = value.rpartition(":")
+    bracketed = host.startswith("[") and host.endswith("]")
+    host = host[1:-1] if bracketed else host
+    try:
+        address = ipaddress.ip_address(host)
+        # IPv6 必须带方括号，否则 "::1:18990" 这类写法无法区分地址与端口。
+        port = int(port_text) if port_text.isascii() and port_text.isdigit() and bracketed == (address.version == 6) else 0
+    except ValueError:
+        port = 0
+    if not 0 < port < 65536:
+        raise FeishuOAuthError(f"feishu_oauth_callback_listen={value!r} 格式无效；请填写 {forms}，或留空关闭独立回调监听。",
+                               phase="authorize", reason_code="OAUTH_CALLBACK_LISTENER_INVALID")
+    uri = config.feishu_oauth_redirect_uri
+    problem = redirect_uri_problem(uri)
+    if problem:
+        raise FeishuOAuthError(f"已配置 feishu_oauth_callback_listen，但{problem}；回调地址须为 {_REDIRECT_URI_FORMS}，"
+                               "端口与监听一致。", phase="authorize", reason_code="OAUTH_CALLBACK_LISTENER_INVALID")
+    parts = urlsplit(uri)
+    redirect_port = parts.port or (443 if parts.scheme == "https" else 80)
+    if redirect_port != port:
+        shown_host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        suggestion = f"{parts.scheme}://{shown_host}:{port}{OAUTH_CALLBACK_PATH}"
+        raise FeishuOAuthError(
+            f"feishu_oauth_redirect_uri 的端口 {redirect_port} 与 feishu_oauth_callback_listen 的端口 {port} 不一致，"
+            f"浏览器授权后到不了这个监听；请把回调改为 {suggestion}（并在飞书开发者后台登记同一地址），或改监听端口。",
+            phase="authorize", reason_code="OAUTH_CALLBACK_LISTENER_INVALID")
+    return host, port
+
+
 # LLM: 只读宿主 deployment 配置，普通 owner 不能扩大 OAuth 范围；未知配置拒绝，不用用户局部 YAML 替代。
-# 函数用途: 校验准确 HTTPS 回调、开放开关和部署者声明的 scope。
+# 函数用途: 校验准确回调（https，或回环/内网 IP 的 http）、开放开关和部署者声明的 scope。
 def oauth_configuration(agent):
     config = deployment_capability_config(agent.home_paths)
     if not config.feishu_user_oauth_enabled:
@@ -69,10 +147,12 @@ def oauth_configuration(agent):
     uri = config.feishu_oauth_redirect_uri
     if not isinstance(uri, str):
         raise FeishuOAuthError("本人授权回调配置无效。", phase="authorize", reason_code="OAUTH_CONFIGURATION_UNAVAILABLE")
-    parts = urlsplit(uri)
-    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
-            or parts.path != "/feishu/oauth/callback" or parts.query or parts.fragment):
-        raise FeishuOAuthError("本人飞书授权回调尚未配置，请部署者登记准确 HTTPS 回调。", phase="authorize", reason_code="OAUTH_CONFIGURATION_UNAVAILABLE")
+    if uri == "":
+        raise FeishuOAuthError(f"本人飞书授权回调尚未配置，请部署者登记准确回调：{_REDIRECT_URI_FORMS}。",
+                               phase="authorize", reason_code="OAUTH_CONFIGURATION_UNAVAILABLE")
+    if problem := redirect_uri_problem(uri):
+        raise FeishuOAuthError(f"本人飞书授权回调无效：{problem}。接受的形式：{_REDIRECT_URI_FORMS}。",
+                               phase="authorize", reason_code="OAUTH_CONFIGURATION_UNAVAILABLE")
     scopes = config.feishu_oauth_scopes
     if (not isinstance(scopes, list) or any(not isinstance(value, str) or not value
             or any(character.isspace() for character in value) for value in scopes)):
@@ -310,7 +390,10 @@ def _deliver_oauth_card(agent, scope, row, challenge):
                          {"tag": "action", "actions": [{"tag": "button", "type": "primary", "url": link,
                             "text": {"tag": "plain_text", "content": "授权我的飞书账号"}},
                             {"tag":"button","type":"default","text":{"tag":"plain_text","content":"取消"},
-                             "value":{"kind":"my_agent_feishu_oauth","reference":row['state'],"decision":"cancel"}}]}]}
+                             "value":{"kind":"my_agent_feishu_oauth","reference":row['state'],"decision":"cancel"}}]},
+                         # 内网回调浏览器可能打不开；地址栏里的回调地址私聊发回机器人同样能完成授权。
+                         {"tag": "div", "text": {"tag": "plain_text", "content":
+                             "如点授权后页面打不开，请复制浏览器地址栏的完整地址，私聊发给本机器人即可完成授权。"}}]}
     delivery = {"stage": "delivery", "input_id": row["input_id"]}
     try:
         receipt = agent.delivery_service.deliver_control_card(DeliveryContext(channel="feishu", target=row["actor_id"],
@@ -356,14 +439,15 @@ def complete_oauth(agent, payload, state, code):
     dependency = read_json_object_report(input_dependency_path(agent, input_id), context="oauth.input").payload
     with _credential_mutation(agent, path) as admission:
         row = read_json_object_report(path, context="oauth.callback").payload
+        # 这三类说明回调属于已被替换、结束或到期的授权卡；原因码供粘贴回执提示重新点卡，不改变原拒绝。
         if not row or row.get("state") != state or row.get("input_id") != input_id:
-            raise FeishuOAuthError("本人授权引用已变化。", phase="token_exchange")
+            raise FeishuOAuthError("本人授权引用已变化。", phase="token_exchange", reason_code="OAUTH_STATE_STALE")
         replay = row.get("status") == "ready"
         if not replay and (row.get("status") != "pending" or time.time() >= row["expires_at"]):
-            raise FeishuOAuthError("本人授权已结束或到期。", phase="token_exchange")
+            raise FeishuOAuthError("本人授权已结束或到期。", phase="token_exchange", reason_code="OAUTH_STATE_STALE")
         if not replay:
             if not dependency or dependency.get("status") != "pending" or not input_dependency_current(agent, dependency):
-                raise FeishuOAuthError("原授权输入或任务已结束。", phase="token_exchange")
+                raise FeishuOAuthError("原授权输入或任务已结束。", phase="token_exchange", reason_code="OAUTH_STATE_STALE")
             _save_credential_row(admission, path, {**row, "status": "exchanging"})
     try:
         _assert_configuration(agent, row)
