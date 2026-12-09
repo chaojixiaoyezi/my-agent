@@ -33,7 +33,9 @@ def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, o
 
 @pytest.mark.parametrize("origin_channel", ["local", "feishu"])
 def test_failed_direct_round_with_explicit_policy_notifies(tmp_path, origin_channel):
-    case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT), script_code=FAILING_SCRIPT)
+    # 脚本只读（只写 stderr）：按 effects 声明，失败是确定失败；未声明的脚本失败会另有一条"结果未确认"裁决提醒。
+    case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT), script_code=FAILING_SCRIPT,
+                      script_effects="read_only")
     row = _round(case)
     assert row["status"] == "failed", row
     # 失败必须对外：不能再被显式回执合同挡成 failed 而一条消息都没有。

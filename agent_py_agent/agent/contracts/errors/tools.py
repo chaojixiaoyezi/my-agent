@@ -395,6 +395,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "先前操作可能已产生副作用但终态缺失；先核对外部事实，禁止自动重复执行。",
     ),
     error_entry(
+        "TOOL_OPERATION_OUTCOME_UNKNOWN_READ_ONLY", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "本轮已有结果未确认的操作，只允许只读核查，这次调用未执行；整理已核实的事实如实汇报，并请用户选择收口方式。",
+    ),
+    error_entry(
         "TOOL_OPERATION_CANCELLED_NOT_STARTED", "tool",
         RecoveryAction.CONTINUE,
         "操作从未启动(not_started, G.5 CANCELLED)，无副作用；任务层面可继续/重发。",

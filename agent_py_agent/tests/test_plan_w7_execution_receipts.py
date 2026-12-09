@@ -50,7 +50,7 @@ def test_outputs_shape_is_rejected_by_constructor_and_tool_save(tmp_path, output
         IOContract(outputs=outputs)
     descriptor = _descriptor().to_dict()
     descriptor['io_contract'] = {'outputs': outputs}
-    result = ScriptsTool(tmp_path).execute({'action': 'register', 'description': '测试描述', 'script_id': 'sample',
+    result = ScriptsTool(tmp_path).execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample',
         'descriptor': descriptor, 'code': 'print("{}")'})
     assert not result.ok and result.effect_outcome == 'not_started'
     assert not (tmp_path / 'scripts/sample/script.json').exists()

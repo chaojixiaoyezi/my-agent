@@ -254,7 +254,7 @@ def _credential_scripts(tmp_path):
                        runner=ScriptRunner(owner_home, workspace_root=agent.tools.workspace_root,
                                            read_scope_mode='exact', owner_scope_root=owner_home,
                                            agent_home_root=agent.home_paths.root))
-    registered = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'launch_probe', 'code': _NONZERO_WITH_CHILD,
+    registered = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'launch_probe', 'code': _NONZERO_WITH_CHILD,
                                'descriptor': {'name': '启动身份探针', 'access_targets': [], 'data_sources': [],
                                               'credential_refs': [], 'io_contract': {'inputs': [], 'outputs': ['ok']}}})
     assert registered.ok, registered.output

@@ -5029,6 +5029,8 @@ class _WakeClaimState:
     claim: object | None = None
     heartbeat: object | None = None
     stop: bool = False
+    # 本轮已按执行结果收口、只剩冻结外发待重投：不领取、不执行，只走重投。
+    delivery_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -5083,6 +5085,8 @@ class _BackgroundSchedulerWakeMixin:
                     delivery_status="suppressed", task_status="active",
                     runtime_status="unfinished", runtime_reason=USER_INPUT_YIELD_REASON,
                 ))
+            elif claim_state.delivery_only:
+                execution = _delivery_only_execution(self, signal, now=now)
             else:
                 execution = _execute_wake_signal(
                     self,
@@ -5167,6 +5171,11 @@ class _BackgroundSchedulerWakeMixin:
             claim=claim,
             now=now,
         )
+        if claim is not None:
+            from .background_delivery import flush_attention
+
+            # 本轮若产生了需处理事项（失败/未确认/恢复），在事务外发出合并后的提醒；失败只留在 /status。
+            flush_attention(self.runtime.agent, str((getattr(claim, 'run', None) or {}).get('job_id') or ''))
         return _complete_wake_report(
             self,
             signal,
@@ -5226,6 +5235,8 @@ def _claim_scheduler_wake(
         now=now if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time(),
     )
     if result.status == "stale":
+        if _scheduled_delivery_pending(scheduler, signal):
+            return _WakeClaimState(delivery_only=True)
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeClaimState(stop=True)
     if result.status != "claimed" or result.claim is None:
@@ -5236,6 +5247,41 @@ def _claim_scheduler_wake(
     )
     heartbeat.start()
     return _WakeClaimState(claim=result.claim, heartbeat=heartbeat)
+
+
+# 只有"本轮已终态、同一 wake 仍冻结着待外发结果、监控未删除"才走单独重投；其余 stale 照旧结案。
+# 函数用途: 判断定时唤醒是否只剩冻结外发待重投。
+def _scheduled_delivery_pending(scheduler, signal) -> bool:
+    pending = scheduler.store.wakes.pending_one(signal.wake_signal_id)
+    if pending is None or cached_owner_delivery(pending) is None:
+        return False
+    metadata = signal.metadata if isinstance(signal.metadata, dict) else {}
+    job_id = str(metadata.get('scheduler_job_id') or '')
+    try:
+        job = scheduler.scheduler_service.repository.get_job(job_id, include_deleted=True) if job_id else None
+    except (OSError, ValueError, KeyError, LookupError):
+        return False
+    return isinstance(job, dict) and job.get('status') != 'deleted'
+
+
+# 硬门：没有冻结载荷就结案，绝不落到模型或业务工具执行路径。
+# 函数用途: 只重投已冻结的本轮结果，不领取调度、不执行任何业务。
+def _delivery_only_execution(scheduler, signal, *, now: float) -> _WakeExecution:
+    refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
+    execution = _redeliver_frozen_wake(scheduler, refreshed, now=now) if refreshed is not None else None
+    if execution is None:
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        return _WakeExecution(terminal=True)
+    report = execution.report
+    run_id = str(refreshed.metadata.get('scheduler_run_id') or '')
+    if report is not None and report.wake_handled and run_id and run_id == refreshed.root_task_id:
+        # 本轮历史曾记为"待重投"；重投结束后补记最终投递状态（尽力而为，失败只记日志，不影响唤醒收口）。
+        try:
+            scheduler.scheduler_service.repository.record_terminal_delivery(
+                run_id, delivery_status=report.delivery_status, delivery_reason=report.delivery_reason)
+        except Exception as exc:  # noqa: BLE001
+            _HEARTBEAT_LOGGER.warning('SCHEDULED_DELIVERY_HISTORY_DEFERRED run=%s error_type=%s', run_id, type(exc).__name__)
+    return execution
 
 
 def _refresh_wake_before_execution(
@@ -5576,8 +5622,18 @@ def _finish_scheduler_wake_claim(
         scheduler.scheduler_service.release(claim, now=time.time())
         return None
     if not report.wake_handled:
-        scheduler.scheduler_service.release(claim, now=time.time())
         scheduler._wake_retry_after[signal.wake_signal_id] = now + 30.0
+        pending = scheduler.store.wakes.pending_one(signal.wake_signal_id)
+        from ..scheduler.service import scheduler_terminal_status_for_task
+        terminal = scheduler_terminal_status_for_task(str(report.task_status or '').strip().lower())
+        if terminal is not None and pending is not None and cached_owner_delivery(pending) is not None:
+            # P1-1：执行已结束、只是外发未成功：本轮按执行结果收口（结果待投递），由同一 wake 单独重投；
+            #   报告原样交回，按冻结重投计次，不记成"执行了却没报告"。
+            scheduler.scheduler_service.finish(
+                claim, status=terminal, response=report.response, delivery_status='pending',
+                delivery_reason=f'result_pending_delivery:{report.delivery_status or "unknown"}', now=time.time())
+            return report
+        scheduler.scheduler_service.release(claim, now=time.time())
         return None
     if report.reason == _QUOTA_NOTICE_REPORT_REASON:
         return _finish_quota_scheduler_run(scheduler, report, claim)

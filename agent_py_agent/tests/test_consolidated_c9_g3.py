@@ -287,7 +287,7 @@ def test_descriptor_subclass_projection_keeps_original_validation_and_whitelist(
 def test_script_diff_and_summary_are_bounded(tmp_path):
     tool = ScriptsTool(tmp_path)
     call(tool, script_params(code='\n'.join('print(1)' for n in range(600))))
-    call(tool, {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': '\n'.join('print(2)' for n in range(600)),
+    call(tool, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': '\n'.join('print(2)' for n in range(600)),
                 'descriptor': {**script_params()['descriptor'], 'io_contract': {'outputs': ['value']}}})
     data = call(tool, {'action': 'diff', 'script_id': 'demo', 'from_version': 1})
     assert 'io_contract' in data['descriptor_changes']
@@ -435,14 +435,14 @@ def test_dependent_script_requires_revision_and_preserves_cas(tmp_path):
     scripts, workflows = ScriptsTool(tmp_path), WorkflowsTool(tmp_path)
     call(scripts, script_params())
     call(workflows, workflow_params())
-    result = scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
+    result = scripts.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
     assert not result.ok
     data = json.loads(result.output)
     assert data['error_code'] == 'ASSET_REVISION_REQUIRED'
     assert data['current_revision'] == 1
     assert {'kind': 'workflow', 'id': 'flow'} in data['dependents']
-    call(scripts, {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n', 'expected_revision': 1})
-    stale = scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n', 'expected_revision': 1})
+    call(scripts, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n', 'expected_revision': 1})
+    stale = scripts.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n', 'expected_revision': 1})
     assert not stale.ok and json.loads(stale.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
     assert scripts._store().get_script('demo')['code'] == 'print(2)\n'
 
@@ -559,14 +559,14 @@ def test_hook_io_error_does_not_fail_commit_and_next_save_retries(tmp_path, monk
 
     monkeypatch.setattr(revision_history, 'record_version', fail_record)
     tool = ScriptsTool(tmp_path)
-    result = tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'demo', 'descriptor': {
+    result = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'descriptor': {
         'name': 'demo', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'code': 'pass\n'})
     assert result.ok, result.output
     receipt = json.loads(result.output)
     assert receipt.get('version_recording', {}).get('recorded') is False, '钩子失败未通过上下文暴露给工具'
     assert ScriptStore(tmp_path).get_script('demo')['code'] == 'pass\n'
     monkeypatch.setattr(revision_history, 'record_version', original)
-    assert tool.execute({'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'}).ok
+    assert tool.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'}).ok
     assert latest_version(tmp_path, 'script', 'demo')['version'] >= 1
 
 
@@ -848,7 +848,12 @@ def test_hybrid_foreach_gates_only_blocked_batch(tmp_path, monkeypatch):
     run = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills:
         seen.append(context.step_inputs['batch'][0]) or {'values': context.step_inputs['batch']}).run_workflow(
             value, {'rows': list(range(6))})
-    assert run.status == 'succeeded' and seen == [0, 4]
+    # 取数失败被拦下的批不算成功（3634b5de3：foreach 部分失败要报告，不能静默成功）；其余批照常分析并保留结果。
+    assert run.status == 'failed' and run.needs_repair and seen == [0, 4]
+    assert run.steps[0].status == 'failed' and run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+    partial = run.steps[0].escalation_result['partial_failure']
+    assert (partial['failed_batch_count'], partial['failed_item_count'], partial['item_count']) == (1, 2, 6)
+    assert [row['batch_index'] for row in partial['failed_batches']] == [1]
     assert run.steps[0].batches_summary == {'total': 3, 'completed': 2, 'failed': 0, 'blocked': 1, 'skipped': 0}
     assert run.steps[0].batches[1]['analysis_blocked'] is True
     assert run.final_output == {'values': [0, 1, 4, 5]}

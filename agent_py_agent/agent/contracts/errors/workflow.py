@@ -301,6 +301,52 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前请求没有可信会话绑定；不能猜测或新建目标会话。请从真实用户会话重新登记计划。",
     ),
     # 资产描述（R2）与"一次需求一个监控"（R1）：描述由 agent 自己维护，补描述或改用 update 后重试，不需要用户确认。
+    # 脚本副作用声明：新建或改逻辑时必须声明 effects；宿主登记为 undeclared（按 external 对待）。
+    error_entry(
+        "SCRIPT_EFFECTS_REQUIRED", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "新建或修改脚本逻辑时缺少 effects 声明；本次未写入。在最外层 effects 里填 read_only（除自身输出外什么都不改）、"
+        "idempotent（重复执行结果相同）或 external（可能产生不能安全重复的外部效果）后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCRIPT_EFFECTS_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "effects 只能是 read_only、idempotent 或 external；本次未写入，改成允许值后重试。",
+        retryable=True,
+    ),
+    # 结果未确认运行的显式收口（settle_run / schedule settle / /schedule settle）。
+    error_entry(
+        "WORKFLOW_SETTLE_DECISION_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "decision 只能是 confirm_done（效果已发生）、confirm_not_done（未发生或接受不确定）或 redo（另起新运行重做一次）；改正后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "WORKFLOW_SETTLE_DECISION_NOT_PERMITTED", "permission",
+        RecoveryAction.REQUEST_APPROVAL,
+        "redo 会再次执行可能有外部效果的步骤，只接受用户本人在前台对话或 /schedule settle 命令里发起；请把选项告诉用户，由用户决定。",
+    ),
+    error_entry(
+        "WORKFLOW_RUN_NOT_UNSETTLED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该运行没有待用户裁决的未确认结果（已结清或从未未确认）；用 inspect_run 查看原运行，不需要再收口。",
+    ),
+    error_entry(
+        "WORKFLOW_SETTLE_RUN_EXECUTING", "resource",
+        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        "原运行仍在执行，不能收口；等它结束（或用原取消入口停止）后再收口。",
+    ),
+    error_entry(
+        "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该运行已因后续轮次需要同一工作流而关闭（结果未确认、未重做），不能再续跑；需要重做请用 settle_run decision=redo 或 /schedule settle。",
+    ),
+    error_entry(
+        "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个监控没有待裁决的未确认轮次；用 schedule get 查看 attention，或直接用 workflows settle_run 指定原运行。",
+    ),
     error_entry(
         "ASSET_DESCRIPTION_STALE", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,

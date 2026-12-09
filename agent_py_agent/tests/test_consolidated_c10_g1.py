@@ -189,14 +189,14 @@ def test_single_history_io_failure_retains_committed_preimage(tmp_path, monkeypa
     target = history.get_version(tmp_path, 'script', 'demo', 1)
     code = b'print("B")\n'
     faults = fail_blob_once(monkeypatch, code)
-    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'description': '测试描述', 'script_id': 'demo',
-        'code': code.decode(), 'expected_revision': 1})
+    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述',
+        'script_id': 'demo', 'code': code.decode(), 'expected_revision': 1})
     assert data['version_recording']['recorded'] is False
     assert ScriptStore(tmp_path).get_script('demo')['code'] == code.decode()
     assert len(faults) == 1
     fresh = ScriptsTool(tmp_path)
     if operation == 'save':
-        _asset_history_call(fresh, {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print("C")\n', 'expected_revision': 2})
+        _asset_history_call(fresh, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print("C")\n', 'expected_revision': 2})
     else:
         _asset_history_call(fresh, {'action': 'delete', 'script_id': 'demo'})
     assert len(faults) == 1
@@ -410,11 +410,11 @@ def test_ack_error_retains_proof_and_retry_does_not_duplicate_version(tmp_path, 
         return original(home, kind, asset_id)
 
     monkeypatch.setattr(history, 'acknowledge_publication', ack)
-    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
+    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
     assert data['version_recording']['recorded'] is False and faults == ['demo']
     assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 2
     assert history.pending_publication(tmp_path, 'script', 'demo')['phase'] == 'committed'
-    _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n'})
+    _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n'})
     assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [3, 2, 1]
     assert history.pending_publication(tmp_path, 'script', 'demo') is None
 
@@ -642,7 +642,7 @@ def _observe(case, book, arguments, result, call_id):
 
 
 def _register(case, code=_SOURCE, *, inputs=(), book=None):
-    args = {'action': 'register', 'description': '测试描述', 'script_id': 'sample', 'code': code,
+    args = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample', 'code': code,
             'descriptor': {'name': '身份检查', 'access_targets': [], 'credential_refs': [],
                 'data_sources': [{'source_id': 'local-source', 'system': 'custom',
                                   'query_scope': {'access': 'read'}}],

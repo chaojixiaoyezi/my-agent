@@ -670,8 +670,69 @@ _MONITOR_REVIEW_NOTE = (
     '工作流对得上，对不上就 schedule update 一起改。')
 
 
+# 这些轮次来源都不是用户本人当场发起。
+_BACKGROUND_TURN_SOURCES = frozenset({'background', 'background_main_agent', 'scheduler', 'scheduler_tool', 'system',
+                                      'plugin', 'subagent'})
+_SETTLE_DECISION_MEANINGS = {
+    'confirm_done': '效果已经发生（例如消息已发出），只记录事实，不再执行。',
+    'confirm_not_done': '效果没有发生，或接受"不确定"，只记录事实，不再执行。',
+    'redo': '按原输入另起一次新运行重做（只接受用户本人前台对话或 /schedule settle 命令）。',
+}
+_SETTLE_NEXT_ACTIONS = {
+    'WORKFLOW_SETTLE_DECISION_INVALID': 'decision 填 confirm_done、confirm_not_done 或 redo 之一后重试。',
+    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复或用 /schedule settle <监控> redo 发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
+    'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
+    'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
+    'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
+    'WORKFLOW_OWNER_MISMATCH': '只能收口本人名下的运行；请在原 owner 的会话里操作。',
+}
+
+
+# 不会产生外部效果的步骤模式：纯分析/条件/无脚本的变换；模型步骤在调用模型前失败（如 MODEL_NOT_CONFIGURED）也属此类。
+_NO_EFFECT_STEP_MODES = frozenset({'llm_skill_analysis', 'llm_prompt', 'condition', 'condition_branch'})
+_SCRIPT_STEP_MODES = frozenset({'deterministic_script', 'script', 'script_transform'})
+
+
+# 运行确定失败（非暂停、无未确认步骤）且此前执行过的步骤都不产生外部效果（分析类、声明 read_only/idempotent 的脚本、
+#   断网沙箱）时，整次运行是确定失败；否则不给效果结论，交由宿主操作账本按"结果未确认"处理（防重做不变）。
+# 函数用途: 给失败运行的工具结果补 effect_outcome='failed'；不能确定时返回空串。
+def definite_run_failure_effect(owner_home, run: dict) -> str:
+    from ..assets.script_effects import script_effects
+    from ..assets.script_store import ScriptStore
+
+    steps = run.get('steps') if isinstance(run.get('steps'), list) else None
+    if run.get('status') != 'failed' or not steps or run.get('effect_outcome') in ('unknown', 'partial'):
+        return ''
+    store = None
+    for step in steps:
+        facts = step.get('escalation_result') if isinstance(step, dict) and isinstance(step.get('escalation_result'), dict) else {}
+        if (facts.get('effect_outcome') in ('unknown', 'partial') or facts.get('effect_state') in ('reserved', 'unknown')
+                or facts.get('cleanup_error') or facts.get('outstanding_refs') or isinstance(facts.get('pending_review'), dict)):
+            return ''
+        if not (facts.get('effect_started') or facts.get('effect_outcome') == 'confirmed'):
+            continue
+        mode = str(step.get('mode') or '')
+        if mode in _NO_EFFECT_STEP_MODES or (mode == 'script_transform' and not step.get('script_id')):
+            continue
+        execution = facts.get('script_execution') if isinstance(facts.get('script_execution'), dict) else {}
+        if mode in _SCRIPT_STEP_MODES and execution.get('effect_basis') in ('sandbox_no_network', 'declared_read_only',
+                                                                          'declared_idempotent'):
+            continue
+        script_id = str(step.get('script_id') or facts.get('script_id') or '')
+        if mode in _SCRIPT_STEP_MODES and script_id:
+            store = store or ScriptStore(owner_home)
+            try:
+                record = store.get_script(script_id)
+            except Exception:
+                return ''
+            if record and script_effects(record) in ('read_only', 'idempotent'):
+                continue
+        return ''
+    return 'failed'
+
+
 class WorkflowsTool(BaseTool):
-    ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'inspect_run', 'preview',
+    ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'settle_run', 'inspect_run', 'preview',
                'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', 'complete_draft',
                *WORKFLOW_ACTION_FIELDS)
     READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
@@ -766,12 +827,17 @@ class WorkflowsTool(BaseTool):
                 'script_id(可选), skill_ids(可选列表), condition(可选:{"step_id":"前步ID或$inputs","key":"字段","equals":值}), '
                 'inputs_map(可选:{"入参":{"step_id":"前步ID或$inputs","key":"字段"}}), on_error(escalate_to_agent|fail|skip)}]}')},
             'patched_step_output': {'type': 'object', 'description': '断点续跑时注入并经脚本IO契约校验的步骤输出（用于人工确认或故障修复）'},
+            'decision': {'type': 'string', 'enum': ['confirm_done', 'confirm_not_done', 'redo'],
+                'description': ('settle_run 必填：对结果未确认（或因出错暂停、已被后续轮次关闭）的运行做裁决。confirm_done=效果已发生；'
+                                'confirm_not_done=未发生或接受不确定；redo=按原输入另起一次新运行（只接受用户本人前台发起）。'
+                                '裁决不会就地续跑原运行。')},
+            'reason': {'type': 'string', 'maxLength': 500, 'description': 'settle_run 可选：裁决理由，写入审计记录（不要写密钥）。'},
             'resolution_origin': {'type': 'string', 'enum': ['user', 'agent', 'system'],
                 'description': '断点恢复或人工修复裁决来源标识（user、agent 或 system）。'},
             'updated_data_sources': {'type': ['object', 'array'], 'description': '断点续跑时更新的数据源配置'},
             'inputs': {'type': 'object', 'description': '工作流运行输入参数字典（可在step的condition或inputs_map中用step_id="$inputs"引用）'}})
     model_spec = _schema_save_source(_typed_definition_spec(model_spec))
-    runtime_policy = _policy('workflows', READ_ONLY_ACTIONS, ('run', 'resume', 'delete', 'workflows.run',
+    runtime_policy = _policy('workflows', READ_ONLY_ACTIONS, ('run', 'resume', 'settle_run', 'delete', 'workflows.run',
         'workflow_runs.resume', 'workflow_runs.cancel', 'workflows.recycle', 'workflows.cleanup.run'))
 
     # LLM: Owner与项目/快照/模型提供者仅由可信宿主注入，模型实参不能替换；无分析器不注入假实现。
@@ -1154,8 +1220,12 @@ class WorkflowsTool(BaseTool):
                     'requires_new_user_message': True, 'read_only': True, 'tool': 'workflows',
                     'parameters': {'action': 'inspect_run', 'workflow_run_id': original_run_id},
                     'resume_permitted': False,
-                    'instruction': '本轮已因未知副作用停止。请另发一条消息，仅只读查询此原运行；'
-                                   '使用parameters中的完整参数，不要resume、重跑或更换幂等键。'}
+                    'settle_options': dict(_SETTLE_DECISION_MEANINGS),
+                    'instruction': ('这一步结果未确认，系统不会自动重做，后续轮次照常执行。本轮只能做只读核查（例如用 parameters '
+                                    '里的 inspect_run）并如实汇报；请用户在三个选项里决定：confirm_done（已发生）、confirm_not_done'
+                                    f'（未发生或接受不确定）、redo（重做）。用户决定后调用 workflows(action="settle_run", '
+                                    f'workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
+                                    '不要 resume、重跑或更换幂等键。')}
                 if not prior_next:
                     prior_next = data['recovery_query']['instruction']
             outcome = _outcome('workflows', data, False,
@@ -1203,7 +1273,9 @@ class WorkflowsTool(BaseTool):
                     code, data, next_action = self._build_failure_outcome_fields(
                         params['action'], data, business=business
                     )
-            return _outcome('workflows', data, ok, code, next_action=next_action)
+            effect = definite_run_failure_effect(self.owner_home, data) if not ok and code != 'WORKFLOW_PAUSED' else ''
+            return _outcome('workflows', data, ok, code, next_action=next_action,
+                            **({'effect_outcome': effect} if effect else {}))
         except WorkflowTemplateError as exc:
             return _outcome('workflows', exc.details, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
         except AssetPostCommitReadbackError as exc:
@@ -1319,6 +1391,53 @@ class WorkflowsTool(BaseTool):
             enriched['next_action'] = next_action
         return code, {**data, **enriched}, next_action
 
+    # 只读当前宿主轮次事实：用户消息直接触发、非后台/调度/子代理轮次才算用户本人前台；模型参数不能声明自己是用户。
+    # 函数用途: 判断本次调用是否来自用户本人前台对话（redo 只接受这种来源或 /schedule settle 命令）。
+    def _foreground_user_turn(self):
+        params = self.run_params_provider() if callable(self.run_params_provider) else None
+        return bool(params is not None and getattr(params, 'turn_trigger', None) is None
+                    and getattr(params, 'source', '') not in _BACKGROUND_TURN_SOURCES)
+
+    # 裁决与 redo 分两步：先在原运行锁内记录裁决并释放准入，再按原输入另起新运行（skip_if_running，不就地续跑）。
+    # 函数用途: 执行 settle_run，拒绝时给出字段、允许值与下一步。
+    def _settle_run(self, params, *, foreground_user=None, channel=''):
+        from ..workflows.business_scope import WorkflowPolicyRefusal
+        from ..workflows.run_store import SETTLE_DECISIONS
+
+        run_id = params.get('workflow_run_id')
+        decision = params.get('decision')
+        foreground = self._foreground_user_turn() if foreground_user is None else foreground_user
+        actor = {'actor_kind': 'user' if foreground else 'agent', 'channel': channel or ('conversation' if foreground else 'background'),
+                 'resolution_origin': params.get('resolution_origin') or ('user' if foreground else 'agent'),
+                 'foreground_user': foreground}
+        engine = self._engine()
+        try:
+            if decision not in SETTLE_DECISIONS:
+                raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
+            receipt = engine.settle_workflow_run(run_id, decision, expected_revision=params.get('expected_revision'),
+                                                 actor=actor, reason=str(params.get('reason') or ''))
+        except (ValueError, PermissionError, RuntimeError) as exc:
+            code = str(exc)
+            if code not in _SETTLE_NEXT_ACTIONS:
+                raise
+            raise WorkflowPolicyRefusal(code, details={
+                'workflow_run_id': run_id, 'effect_outcome': 'not_started', 'field': 'decision',
+                'allowed_decisions': dict(_SETTLE_DECISION_MEANINGS), 'next_action': _SETTLE_NEXT_ACTIONS[code]}) from None
+        if decision == 'redo':
+            prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
+            if prior:
+                receipt['redo'] = {'workflow_run_id': prior, 'replayed': True}
+            else:
+                started = self._dispatch({'action': 'run', 'workflow_id': receipt['workflow_id'],
+                                          'inputs': receipt.get('inputs') or {}, 'concurrency_policy': 'skip_if_running'})
+                redo_id = str(started.get('workflow_run_id') or '') if isinstance(started, dict) else ''
+                if redo_id:
+                    engine.record_redo_run(run_id, redo_id)
+                receipt['redo'] = {'workflow_run_id': redo_id,
+                                   'status': started.get('status') if isinstance(started, dict) else ''}
+        receipt.pop('inputs', None)
+        return receipt
+
     # LLM: 恢复默认拒绝依赖漂移；宿主组合在恢复上下文及写回前拒绝，普通保存CAS仍由原Store核验。
     # 函数用途: 分派CRUD、绑定、运行、补丁恢复或快照检查。
     def _dispatch(self, params):
@@ -1337,6 +1456,8 @@ class WorkflowsTool(BaseTool):
             return _plain(self._authorized_execution_engine(record=record).resume_workflow_run(params['workflow_run_id'], params.get('from_step_id'),
                 patched_step_output=params.get('patched_step_output'), updated_data_sources=params.get('updated_data_sources'),
                 resolution_origin=params.get('resolution_origin'), **options))
+        if action == 'settle_run':
+            return self._settle_run(params)
         if action == 'inspect_run':
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()

@@ -579,22 +579,23 @@ def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, o
         service.repository.record_rule_result(claim.run_id, claim.claim_id,
             current.get('structured_result'), target_outcome=outcome)
         raise
-    if commit is not None and commit.outbox_frozen:
-        # TaskLink已终结；只保留同一冻结通知待重投，不重新执行原资产。
-        # 与原后台交付一致回到 queued；真实冻结 wake 保留，下一片先重投，不再进入业务工具。
-        service.release(claim, now=now)
-        return
+    # P1-1：执行已结束就按执行结果收口本轮；外发失败只留同一冻结通知由唤醒单独有界重投，不占住本轮、不挡后续轮次。
+    frozen = commit is not None and commit.outbox_frozen
     from .service import scheduler_terminal_status_for_task
     current_status = service.conversation_store.tasks.load(claim.run_id).status
     terminal_status = scheduler_terminal_status_for_task(current_status) or ('done' if ok else 'failed')
     if terminal_status == 'cancelled':
         code, error_message = 'SCHEDULED_TASK_CANCELLED', 'scheduled task cancelled before delivery'
     service.finish(claim, status=terminal_status, response=output,
-        delivery_status=commit.delivery_status if commit is not None else 'suppressed',
-        delivery_reason='execution_target_result', error_code=code,
+        delivery_status='pending' if frozen else (commit.delivery_status if commit is not None else 'suppressed'),
+        delivery_reason=(f'result_pending_delivery:{commit.delivery_status or "unknown"}' if frozen
+                         else 'execution_target_result'), error_code=code,
         error_message=error_message, model_call_count=count, now=now)
-    service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+    if not frozen:
+        service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
     settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None), service.conversation_store, task_id=claim.run_id)
+    from ..conversation.background_delivery import flush_attention
+    flush_attention(agent, str(claim.run.get('job_id') or ''))
 
 
 def scheduled_target_outcome(agent, request):

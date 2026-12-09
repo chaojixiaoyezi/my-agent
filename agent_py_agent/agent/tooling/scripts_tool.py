@@ -35,6 +35,7 @@ from ..assets.descriptor import (
     clean_json,
 )
 from ..assets.revision_history import get_version, list_versions, materialize_script
+from ..assets.script_effects import ScriptEffectsError, effects_guidance
 from ..assets.script_store import ScriptStore
 from ..assets.version_diff import diff_versions, load_snapshot
 from ..assets.version_hook import version_operation
@@ -255,6 +256,8 @@ def _validate(tool, params):
                         effect_outcome='not_started', next_action='将 limit 调整到 1 至 50 之间后再查询。')
     if action in ('resume', 'inspect_run'):
         required = ['workflow_run_id']
+    if action == 'settle_run':
+        required = ['workflow_run_id', 'decision']
     if action == 'register':
         required += ['descriptor', 'code']
     if action in ('save', 'draft'):
@@ -383,6 +386,18 @@ def _description_refusal(name, exc):
     return _outcome(name, {'error_code': exc.code, 'error': str(exc), 'effect_outcome': 'not_started',
                            'next_action': advice}, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started',
                     next_action=advice, reported_error_code=exc.code)
+
+
+# 函数用途: 把 effects 缺失/非法转成结构化拒绝：写入前拒绝，回执列出字段、允许值与各自含义。
+def _effects_refusal(name, exc):
+    from ..assets.script_effects import SCRIPT_EFFECTS_MEANINGS
+
+    advice = ('在这次调用最外层的 effects 参数里声明脚本副作用（read_only/idempotent/external），'
+              '只有脚本除自身输出外什么都不改时才用 read_only；本次未写入，改好后重新提交。')
+    return _outcome(name, {'error_code': exc.code, 'error': str(exc), 'effect_outcome': 'not_started',
+                           'field': 'effects', 'allowed_values': dict(SCRIPT_EFFECTS_MEANINGS), 'next_action': advice},
+                    False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started', next_action=advice,
+                    reported_error_code=exc.code)
 
 
 def _extract_post_commit_target(name: str, error: Exception, params: dict | None) -> tuple[str, str, str]:
@@ -640,6 +655,9 @@ class ScriptsTool(BaseTool):
                 'description': 'promote 可选：固化后资产的展示名，缺省用文件名。'},
             'reason': {'type': 'string', 'maxLength': 500,
                 'description': 'reject_candidate 可选：拒绝原因（不要写入密钥等敏感值）。'},
+            'effects': {'type': 'string', 'enum': ['read_only', 'idempotent', 'external'],
+                'description': ('register 必填；update 改了代码、入口、解释器、数据源或访问目标等逻辑时必填，否则返回 '
+                                'SCRIPT_EFFECTS_REQUIRED；也可单独传它补声明。' + effects_guidance())},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
             'change_basis': {'type': 'string', 'maxLength': 500,
@@ -787,6 +805,8 @@ class ScriptsTool(BaseTool):
             return _outcome('scripts', _with_launch_id(params, exc.data, exc), False, exc.code, effect_outcome='not_started')
         except AssetDescriptionError as exc:
             return _description_refusal('scripts', exc)
+        except ScriptEffectsError as exc:
+            return _effects_refusal('scripts', exc)
         except (CredentialInputError, SandboxUnavailable) as exc:
             cred_ref = str(params.get('credential_ref') or '')
             space = getattr(exc, 'diagnostic', {}) if isinstance(exc, CredentialInputError) else {}
@@ -1021,6 +1041,7 @@ class ScriptsTool(BaseTool):
         descriptor = asset_descriptor_from_definition(params.get('descriptor', defaults), params['script_id'], 'script')
         metadata, stripped = model_metadata(descriptor.metadata)
         descriptor = replace(descriptor, metadata=metadata)
+        descriptor = self._declared_effects(params, prior, descriptor)
         if old is not None:
             require_revision(self.owner_home, 'script', params['script_id'], old.get('revision', 0),
                              params.get('expected_revision'), workspace_root=self._workspace_root())
@@ -1035,6 +1056,27 @@ class ScriptsTool(BaseTool):
             options['expected_revision'] = params['expected_revision']
         return _plain(self._store().save_script(descriptor, code, **options)) | {'stripped_metadata_keys': stripped}
 
+    # 副作用声明只走最外层 effects 参数（metadata.effects 由宿主维护）；新建或改了逻辑时必须声明，不替模型补默认值。
+    # 函数用途: 校验并写入 effects，沿用旧声明；缺失时按 SCRIPT_EFFECTS_REQUIRED 拒绝（写入前，effect not_started）。
+    def _declared_effects(self, params, prior, descriptor):
+        from ..assets.script_effects import SCRIPT_EFFECTS_KEY, validate_effects_declaration
+        from ..assets.script_store import _logic_ref
+
+        previous = (prior.get('metadata') or {}).get(SCRIPT_EFFECTS_KEY) if isinstance(prior.get('metadata'), dict) else None
+        options = {key: params.get(key, prior.get(key, value)) for key, value in
+                   (('entrypoint', 'main.py'), ('interpreter', 'python3'), ('timeout_seconds', 120))}
+        code = params.get('code', prior.get('code'))
+        metadata = {key: item for key, item in descriptor.metadata.items() if key != SCRIPT_EFFECTS_KEY}
+        if params.get('_restored_from_history') is True:
+            # 回滚恢复宿主历史快照：沿用该版本当时的声明，没有就保留当前声明，不要求模型重新声明。
+            restored = (params.get('descriptor') or {}).get('metadata', {}).get(SCRIPT_EFFECTS_KEY)
+            value = restored or previous
+            return replace(descriptor, metadata={**metadata, SCRIPT_EFFECTS_KEY: value} if value else metadata)
+        changed = not prior or _logic_ref(descriptor.to_dict() | options | {'code': code}) != _logic_ref(prior)
+        declared = validate_effects_declaration(params.get('effects'), required=changed)
+        value = declared or previous
+        return replace(descriptor, metadata={**metadata, SCRIPT_EFFECTS_KEY: value} if value else metadata)
+
     # LLM: 旧快照经W1完整校验并落入临时目录，仍调用原Store保存，不修改旧版本。
     # 函数用途: 将历史脚本恢复为一个新的正式版本。
     def _rollback(self, params):
@@ -1048,7 +1090,7 @@ class ScriptsTool(BaseTool):
             code = read_bytes_beneath(root, (payload['entrypoint'],)).decode('utf-8')
             names = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
             descriptor = {key: value for key, value in payload.items() if key in names}
-            request = {**params, 'action': 'update', 'descriptor': descriptor, 'code': code,
+            request = {**params, 'action': 'update', '_restored_from_history': True, 'descriptor': descriptor, 'code': code,
                        **{key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds')}}
             return self._save(request, self._store().get_script(script_id))
 

@@ -1475,6 +1475,7 @@ agent_py_agent/
 |   |-- __init__.py # 四类一等公民资产描述符、存储与拓扑导出
 |   |-- descriptor.py # 统一标准提取键 AssetDescriptor 与候选数据源评估校验
 |   |-- monitor_adapter.py # Monitor 计划与绑定向统一 AssetDescriptor 适配
+|   |-- script_effects.py # 脚本副作用声明 effects 词表与启动后失败的效果裁决（确定失败/结果未确认）
 |   |-- script_store.py # Owner 固化脚本原子存储与数据源/候选评估热更新
 |   |-- skill_adapter.py # Owner Skill frontmatter 向统一 AssetDescriptor 适配
 |   |-- topology.py # Monitor/Workflow/Script/Skill 自由组合拓扑图与环路检测
@@ -1483,7 +1484,7 @@ agent_py_agent/
 |   |-- __init__.py # 工作流执行引擎、脚本运行器与断点存储导出
 |   |-- engine.py # 双模态工作流引擎、失败上抛 Agent 与断点续跑
 |   |-- models.py # 步骤运行回执与工作流运行快照数据模型
-|   |-- run_store.py # 工作流运行快照与步骤产物持久化
+|   |-- run_store.py # 工作流运行快照与步骤产物持久化；出错暂停/未确认运行被下一轮关闭（不重做）与显式裁决
 |   `-- script_runner.py # 受控子进程脚本执行器与凭据环境清洗
 |-- agent_py_agent/agent/observability/
 |   |-- __init__.py # 工具耗时遥测账本与任务调用检查器导出
@@ -2295,6 +2296,7 @@ agent_py_agent/
 |   |-- scheduler/
 |   |   |-- alert_topic_anchor_migration.py # 旧告警锚点账本有界迁入逐事件记录，未完成不得视为不存在
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
+|   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   |   `-- pinned_targets.py # 调度器历史目标解析，不以草稿或当前定义替代固定版本
 |   `-- workflows/

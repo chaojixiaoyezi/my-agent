@@ -40,7 +40,7 @@ def _sample_descriptor(asset_id: str, kind: str) -> dict[str, object]:
 def _register_script(scripts_tool: ScriptsTool, script_id: str, code: str) -> None:
     outcome = scripts_tool.execute(
         {
-            "action": "register", "description": "测试描述",
+            "action": "register", "effects": "external", "description": "测试描述",
             "script_id": script_id,
             "descriptor": _sample_descriptor(script_id, "script"),
             "code": code,

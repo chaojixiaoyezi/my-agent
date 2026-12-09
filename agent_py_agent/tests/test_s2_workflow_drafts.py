@@ -55,7 +55,7 @@ def _candidates(home):
     tool = ScriptsTool(home)
     for script_id, name, text, outputs in (('fetch_alerts', '拉取告警', '从告警平台拉取最新告警列表', ['alerts']),
                                            ('send_report', '发送日报', '把日报发到邮件', [])):
-        result = tool.execute({'action': 'register', 'script_id': script_id, 'code': 'print(1)\n',
+        result = tool.execute({'action': 'register', 'effects': 'external', 'script_id': script_id, 'code': 'print(1)\n',
                                'description': text,
                                'descriptor': {'name': name, 'access_targets': [], 'data_sources': [],
                                               'credential_refs': [], 'io_contract': {'inputs': [], 'outputs': outputs}}})

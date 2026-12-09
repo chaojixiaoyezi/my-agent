@@ -77,7 +77,7 @@ def _workflow(timeout=None, step_name='跑脚本'):
 # 函数用途: 准备脚本 sum。
 def _register_script(home):
     tool = ScriptsTool(home)
-    return tool, _ok(tool, {'action': 'register', 'script_id': 'sum', 'code': 'print(1)\n',
+    return tool, _ok(tool, {'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
                             'descriptor': _DESCRIPTOR, 'description': '汇总脚本：输出 result'})
 
 
@@ -85,7 +85,7 @@ def _register_script(home):
 # 函数用途: 验证固定脚本的 R2。
 def test_script_r2_create_logic_change_and_description_only(owner_home):
     tool = ScriptsTool(owner_home)
-    _assert_stale(tool.execute({'action': 'register', 'script_id': 'sum', 'code': 'print(1)\n',
+    _assert_stale(tool.execute({'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
                                 'descriptor': _DESCRIPTOR}))
     assert ScriptStore(owner_home).get_script('sum') is None
     _, created = _register_script(owner_home)
@@ -93,7 +93,7 @@ def test_script_r2_create_logic_change_and_description_only(owner_home):
     block = read_description_block(owner_home, 'script', 'sum')
     assert block['text'] == '汇总脚本：输出 result' and block['revision'] == 1
     assert block['updated_by']['kind'] == 'agent' and block['source'] == 'agent'
-    _assert_stale(tool.execute({'action': 'update', 'script_id': 'sum', 'code': 'print(2)\n'}))
+    _assert_stale(tool.execute({'action': 'update', 'effects': 'external', 'script_id': 'sum', 'code': 'print(2)\n'}))
     assert ScriptStore(owner_home).get_script('sum')['code'] == 'print(1)\n'
     # 不动逻辑的保存（只改名字）不要求描述，原描述块原样保留。
     renamed = _ok(tool, {'action': 'update', 'script_id': 'sum', 'descriptor': {**_DESCRIPTOR, 'name': '汇总2'}})
@@ -102,7 +102,7 @@ def test_script_r2_create_logic_change_and_description_only(owner_home):
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 2
     assert only['revision'] == renamed['revision'] + 1
     assert [row['version'] for row in list_versions(owner_home, 'script', 'sum')] == [2, 1]
-    logic = _ok(tool, {'action': 'update', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
+    logic = _ok(tool, {'action': 'update', 'effects': 'external', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 3
     assert 'asset_description' not in logic['metadata']
     assert [row['version'] for row in list_versions(owner_home, 'script', 'sum')] == [3, 2, 1]
@@ -144,7 +144,7 @@ def test_workflow_r2_and_run_stats_survive_description_only(owner_home):
 def test_metadata_spoof_is_stripped_and_reported(owner_home):
     forged = {'asset_description': {'text': '伪造', 'revision': 99, 'history': []}}
     tool = ScriptsTool(owner_home)
-    data = _ok(tool, {'action': 'register', 'script_id': 'sum', 'code': 'print(1)\n',
+    data = _ok(tool, {'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
                       'descriptor': {**_DESCRIPTOR, 'metadata': forged}, 'description': '真实描述'})
     assert data['stripped_metadata_keys'] == ['asset_description']
     assert 'asset_description' not in data['metadata']

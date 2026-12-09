@@ -61,7 +61,7 @@ def test_post_commit_tool_outcome_is_unknown(tmp_path, monkeypatch, kind):
     store = ScriptStore(tmp_path) if kind == "script" else WorkflowStore(tmp_path)
     tool = ScriptsTool(tmp_path, store=store) if kind == "script" else WorkflowsTool(tmp_path, store=store)
     get, state = break_post_commit_readback(monkeypatch, store)
-    params = ({"action": "register", "description": "测试描述", "script_id": "demo", "descriptor": descriptor(), "code": 'print("{}")'}
+    params = ({"action": "register", "effects": "external", "description": "测试描述", "script_id": "demo", "descriptor": descriptor(), "code": 'print("{}")'}
               if kind == "script" else {"action": "save", "description": "测试描述", "workflow_id": "demo", "definition": definition().to_dict()})
     result = tool.execute(params)
     assert state["committed"]

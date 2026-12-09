@@ -91,7 +91,7 @@ def _run_registered_script(agent: SimpleAgent, script_id: str, interpreter: str)
     tool = agent.tools.tools["scripts"]
     code = "print('{}')" if interpreter == "python3" else "printf '{}\\n'"
     registered = tool.execute({
-        "action": "register", "description": "测试描述", "script_id": script_id, "code": code, "interpreter": interpreter,
+        "action": "register", "effects": "external", "description": "测试描述", "script_id": script_id, "code": code, "interpreter": interpreter,
         "descriptor": {"name": script_id, "access_targets": [], "data_sources": [],
                        "credential_refs": [], "io_contract": {"inputs": [], "outputs": []}},
     })
@@ -157,7 +157,7 @@ def test_workflow_script_step_launches_with_config_path_masked(tmp_path, monkeyp
     try:
         scripts = agent.tools.tools["scripts"]
         registered = scripts.execute({
-            "action": "register", "description": "测试描述", "script_id": "mask-step", "code": "print('{}')", "interpreter": "python3",
+            "action": "register", "effects": "external", "description": "测试描述", "script_id": "mask-step", "code": "print('{}')", "interpreter": "python3",
             "descriptor": {"name": "mask-step", "access_targets": [], "data_sources": [],
                            "credential_refs": [], "io_contract": {"inputs": [], "outputs": []}},
         })
