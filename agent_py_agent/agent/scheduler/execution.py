@@ -843,6 +843,10 @@ def execution_run(agent, request) -> dict | None:
             if candidate is not None and (candidate.get('event_source') is not None or cached
                     and (candidate.get('delivery') or {}).get('mode') in TARGET_DELIVERY_MODES):
                 run = candidate
+            elif cached:
+                # P1-1：本轮已收口、投递仍 pending 时，同一唤醒重投冻结结果仍按原运行的来源线程与绑定核对，
+                #   不退回执行线程或按渠道猜新会话。
+                run = repository.pending_delivery_terminal(run_id)
         if run is not None:
             break
     if run is not None and str(run["thread_id"]) != request.thread_id:
