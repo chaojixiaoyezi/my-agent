@@ -164,7 +164,8 @@ def test_save_guide_is_in_the_description_and_its_examples_save_as_written(tmp_p
     for text in ("保存工作流怎么填", "descriptor 必须写 name、access_targets、data_sources、credential_refs、io_contract",
                  "只跑本机命令、读本机文件时这三项都写 []", 'access_targets 每项 {"target_id","type","endpoint"}',
                  "不要写 schema_version、id、kind、description", "步骤里没有 prompt、command、inputs、outputs、io_contract 字段",
-                 'mode="llm_prompt"，要它做什么写在该步骤的 description', '"step_id":"$inputs","key":"day"'):
+                 'mode="llm_prompt"，要它做什么写在该步骤的 description', '"step_id":"$inputs","key":"day"',
+                 "下游 inputs_map 要取的键、io_contract.outputs 声明的键，都在它的 description 里写明"):
         assert text in spec.description
     job = agent.tools.tools["workflows"].owner_home / "workspace" / "job"
     job.mkdir(parents=True)

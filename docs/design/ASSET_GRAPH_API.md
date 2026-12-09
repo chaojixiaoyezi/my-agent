@@ -741,3 +741,15 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
   - 新建漏写 `description`：直接说新建必须在最外层 `description` 参数写完整描述，不再说"这次修改动了逻辑"；改已有工作流的逻辑而漏写时原文不变。错误码仍是 `ASSET_DESCRIPTION_STALE`。
 - **`tool_search` 读 schema 时指针猜错**：说清能走到哪一层、这一层实际有哪些键（最多 24 个），不回显不存在的那一段；原来只回"不指向当前授权的公开 schema，从根重读"。
 - **兼容性**：放行与拒绝规则、错误码都没变；只改说明文字、工具说明和 schema 的描述与指路表。E2E 里 205 条真实保存调用在新旧代码上原样重放（本机 main 和飞书 owner），放行与否和错误码逐条一致。
+- **E2E（deepseek-v4.1-flash，每组 48 个会话，本机与飞书各半）**：三组最后都存上（48/48）。第一次就存上：说明加补充 44/48、只有说明 15/48、只有清晰报错 9/48；最多错 1 / 1 / 3 次；第一次存上前的工具调用 1.9 / 3.2 / 17.7 次，其中翻 schema 0.5 / 0.9 / 11.3 次。只有说明的那组里，模型把本机工作目录当成字符串写进 `access_targets`，所以说明里补上了这三项什么时候写 `[]`、每项写成什么样的对象。
+
+## 14. 模型步骤返回哪些键：宿主算出来告诉执行模型，对不上时说清楚
+
+模型步骤（`llm_prompt`、`llm_skill_analysis`、`hybrid` 的分析段）返回一个 JSON 对象，键名原来全由执行这一步的模型临场决定。下游 `inputs_map`/`condition` 引用的键、`io_contract.outputs` 声明的键要是和它起的名字对不上，运行就失败，而且时好时坏：同一个工作流一次返回 `message` 成功，下一次返回 `reminder` 就缺声明输出。deepseek E2E 里存上的工作流第一次运行约 1/4 失败，大多是这个原因；报错只有 `'text'` 或 "step X succeeded with WORKFLOW_FAILED"。
+
+- **运行时转告必须返回的键**：引擎按定义为每个模型步骤算出 `required_output_keys`：下游 `inputs_map`（含 `fallback`）和 `condition` 引用这一步的键；最后一个模型步骤再加上声明输出里前面步骤还没产出的键。分析器把它写进指令（"返回的 JSON 对象必须包含 required_output_keys 列出的每个键"）和发给模型的材料。没有要求时，指令和材料与原来一样。宿主不改模型的返回，也不补值；还是对不上时按下面的报错处理。
+- **保存说明**：模型步骤返回的键要写在它的 `description` 里（例如"返回键 conclusion：一句结论"）。说明里的完整例子也这样写。
+- **报错说清楚**：
+  - `inputs_map` 引用不到上游的键：报哪一步的哪个 `inputs_map`、引用了谁的什么键、上游这次实际输出了哪些键（最多 12 个，只报键名不报值），以及怎么改。错误码仍是 `STEP_EXECUTION_ERROR`，异常仍是 `KeyError`（子类）。
+  - 各步都跑完、汇总输出缺声明的键：失败回执说缺哪些声明输出（为 null 的单列）、最后一步实际返回了哪些键、怎么修定义。下一步提示改为先用 save 修定义再 run；只想补本次结果时，用 `resume` 带上 `from_step_id` 和含缺少键的 `patched_step_output`。不带 `from_step_id` 会被拒（"没有可注入修复输出的目标步骤"）。顶层错误码仍是 `WORKFLOW_FAILED`，回执里的 `step_error_code` 如实写 `WORKFLOW_OUTPUT_CONTRACT_VIOLATION`。
+- **步骤名叫 `run` 的工作流原来永远跑不起来**：运行记录写盘时把 `steps/run.json` 当成了 `run.json` 本身，`create_run` 抛 `AttributeError`，结果被判为未知并禁止重放。现在只认 `data/workflow_runs/<id>/run.json`。说明里的两个例子都用了步骤名 `run`，测试会把例子存下后真跑一次。

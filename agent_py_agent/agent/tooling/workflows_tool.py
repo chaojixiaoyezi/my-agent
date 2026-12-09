@@ -257,14 +257,16 @@ _SAVE_GUIDE = (
     '每个步骤写 step_id、name、mode，步骤里没有 prompt、command、inputs、outputs、io_contract 字段：'
     '跑命令用 mode="tool_call"，"tool_spec":{"tool_name":"run_command","arguments":{"command":"python3 check.py",'
     '"working_dir":"<目录>"},"ok_exit_codes":[0,10]}，输出有 return_code、stdout、stderr；'
-    '让模型判断或总结用 mode="llm_prompt"，要它做什么写在该步骤的 description；'
+    '让模型判断或总结用 mode="llm_prompt"，要它做什么写在该步骤的 description；它返回一个 JSON 对象，键名由它自己起：'
+    '下游 inputs_map 要取的键、io_contract.outputs 声明的键，都在它的 description 里写明（如"返回键 conclusion：一句结论"），'
+    '运行时宿主也会要求它返回这些键；'
     '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
     '"day":{"step_id":"$inputs","key":"day"}}。'
     '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
     '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
     '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
     '"run_command","arguments":{"command":"python3 check.py","working_dir":"<目录>"},"ok_exit_codes":[0,10]}},'
-    '{"step_id":"judge","name":"判断","mode":"llm_prompt","description":"读 run 的输出，判断有没有新订单，写一句结论",'
+    '{"step_id":"judge","name":"判断","mode":"llm_prompt","description":"读 run 的输出，判断有没有新订单，返回键 conclusion：一句结论",'
     '"inputs_map":{"result":{"step_id":"run","key":"stdout"}}}]}}'
 )
 
@@ -480,6 +482,28 @@ def _extract_step_detail(
     return f'step {failed_step_id} {step_status} with {step_error_code}'
 
 
+# LLM: 各步都成功、只是汇总输出缺了声明的键时，失败信息在断点的 output_contract_validation 里，步骤本身没有错误。
+# 函数用途: 说清缺哪些声明输出、最后一步实际返回了哪些键、该怎么改；不是输出合同失败时返回 None。
+def _output_contract_failure(public_run, failed_step, failed_step_id):
+    nested = public_run.get('run') if isinstance(public_run.get('run'), dict) else {}
+    breakpoint = next((value for value in (public_run.get('breakpoint'), nested.get('breakpoint')) if isinstance(value, dict)), {})
+    validation = breakpoint.get('output_contract_validation')
+    if not isinstance(validation, dict):
+        return None
+    missing = [str(key)[:60] for key in validation.get('missing_keys') or ()][:12]
+    nulls = [str(key)[:60] for key in validation.get('null_keys') or ()][:12]
+    if not missing and not nulls:
+        error = str(validation.get('validation_error') or '').strip()
+        return ('WORKFLOW_OUTPUT_CONTRACT_VIOLATION', f'工作流输出不满足 io_contract：{error[:160]}') if error else None
+    output = (failed_step or {}).get('output_snapshot')
+    returned = ', '.join(str(key)[:40] for key in list(output)[:12]) if isinstance(output, dict) and output else '（空）'
+    lacking = '、'.join(missing) if missing else ''
+    nulled = f'（为 null：{"、".join(nulls)}）' if nulls else ''
+    return ('WORKFLOW_OUTPUT_CONTRACT_VIOLATION',
+            f'各步都跑完了，但工作流输出缺少 io_contract.outputs 声明的 {lacking}{nulled}；最后一步 {failed_step_id} 返回的键是: '
+            f'{returned}。改法：在产出它的模型步骤 description 里写明要返回这些键，或把 io_contract.outputs 改成实际返回的键。')
+
+
 # LLM: 把非成功工作流运行提炼为带首失败步骤、副作用边界和可执行下一步的结构化回执，禁止笼统报错或诱导原样重试。
 # 函数用途: 提取失败工作流首个异常步骤、脱敏单行摘要、副作用状态及恢复引导文本。
 def _summarize_failed_workflow_run(
@@ -529,6 +553,9 @@ def _summarize_failed_workflow_run(
     ).strip() or 'WORKFLOW_FAILED'
 
     raw_detail = _extract_step_detail(failed_step, public_run, failed_step_id, step_error_code, status)
+    contract = _output_contract_failure(public_run, failed_step, failed_step_id)
+    if contract is not None:
+        step_error_code, raw_detail = contract
     cleaned_detail = ' '.join(redact_sensitive_text(str(raw_detail)).split())
     if not cleaned_detail:
         cleaned_detail = f'step {failed_step_id} failed with {step_error_code}'
@@ -576,6 +603,13 @@ def _summarize_failed_workflow_run(
             if run_id
             else '请只读检查运行状态，不要直接 resume 或原样重试 run。'
         )
+    elif contract is not None and run_id:
+        next_action = (
+            '不要原样重试 run：定义不改，每次运行都会缺这些输出。先用 save 修定义，再 run；只补本次结果时用 '
+            f"workflows(action='resume', workflow_run_id='{run_id}', from_step_id='{failed_step_id}', "
+            'patched_step_output={含缺少的键的完整输出})。'
+        )
+        next_hint = next_action
     elif run_id:
         next_action = (
             f"不要直接原样重试 run；请先调用 workflows(action='inspect_run', workflow_run_id='{run_id}') "

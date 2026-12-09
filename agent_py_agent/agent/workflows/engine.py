@@ -111,6 +111,58 @@ class QueuedWorkflowDeferred(ValueError):
         super().__init__(reason)
 
 
+class StepInputReferenceMissing(KeyError):
+    """inputs_map 引用的上游输出不存在；仍是 KeyError，只是消息直接说清哪一步、哪个键、上游实际有哪些键。"""
+
+    def __str__(self):
+        return str(self.args[0]) if self.args else ''
+
+
+_ANALYSIS_MODES = ('llm_prompt', 'llm_skill_analysis', 'hybrid')
+
+
+def _keys_referenced(value, step_id, found):
+    if isinstance(value, dict):
+        if value.get('step_id') == step_id and isinstance(value.get('key'), str) and value['key']:
+            found.append(value['key'])
+        for item in value.values():
+            _keys_referenced(item, step_id, found)
+    elif isinstance(value, list):
+        for item in value:
+            _keys_referenced(item, step_id, found)
+
+
+# LLM: 模型步骤的返回键由模型临场决定；这里只按定义算出必须有的键交给分析器转告，不改模型的输出。
+# 函数用途: 下游 inputs_map/condition 引用本步骤的键，加上最后一个模型步骤要补的声明输出（前面已产出的除外）。
+def analysis_required_output_keys(definition, spec, prior_outputs):
+    step_id = spec.get('step_id')
+    steps = [step for step in (definition or {}).get('steps') or () if isinstance(step, dict)]
+    keys = []
+    for other in steps:
+        if other.get('step_id') != step_id:
+            _keys_referenced(other.get('inputs_map'), step_id, keys)
+            _keys_referenced(other.get('condition'), step_id, keys)
+    analysis_steps = [step.get('step_id') for step in steps if step.get('mode') in _ANALYSIS_MODES]
+    if analysis_steps and analysis_steps[-1] == step_id:
+        produced = {key for output in (prior_outputs or {}).values() if isinstance(output, dict) for key in output}
+        declared = (((definition or {}).get('descriptor') or {}).get('io_contract') or {}).get('outputs') or ()
+        keys.extend(key for key in declared if isinstance(key, str) and key and key not in produced)
+    return tuple(dict.fromkeys(keys))[:64]
+
+
+def _missing_reference(step_id, name, reference, outputs):
+    source, key = reference.get('step_id'), reference.get('key')
+    if source not in outputs:
+        return StepInputReferenceMissing(
+            f'步骤 {step_id} 的 inputs_map.{name} 引用的步骤 {source} 还没有输出（没运行、被跳过或 step_id 写错）；'
+            f'检查 step_id，并确认它在本步骤之前运行。')
+    upstream = outputs[source]
+    available = ', '.join(str(item)[:40] for item in list(upstream)[:12]) if isinstance(upstream, dict) and upstream else '（空）'
+    return StepInputReferenceMissing(
+        f'步骤 {step_id} 的 inputs_map.{name} 引用了步骤 {source} 输出里的 "{str(key)[:60]}"，但它这次只输出了: {available}。'
+        f'改法：key 改成其中之一；{source} 是模型步骤时，在它的 description 里写明要返回 "{str(key)[:60]}"。save 后重新 run。')
+
+
 def _requires_queue_proof(queue):
     return isinstance(queue, dict) and any(field in queue for field in ('host_proof', 'nonce', 'submitter'))
 
@@ -2025,7 +2077,12 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                     and reference.get('step_id') == '$inputs' and 'key' in reference
                     and reference['key'] not in run.inputs and 'fallback' not in reference):
                 raise KeyError(f"分析输入缺失: {reference['key']}")
-            record.input_snapshot[key] = output_value(reference, outputs, run.inputs) if isinstance(reference, dict) and 'step_id' in reference else payload(reference)
+            try:
+                record.input_snapshot[key] = output_value(reference, outputs, run.inputs) if isinstance(reference, dict) and 'step_id' in reference else payload(reference)
+            except KeyError as error:
+                if not isinstance(reference, dict) or reference.get('step_id') == '$inputs':
+                    raise
+                raise _missing_reference(record.step_id, key, reference, outputs) from error
         if run.ephemeral_debug and spec.get('condition'):
             condition = spec['condition']
             if not isinstance(condition, dict) or ('equals' not in condition and 'op' not in condition):
@@ -2077,7 +2134,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if record.status not in ('succeeded', 'escalated_recovered') or record.mode in ('deterministic_script', 'script'):
                 return
             outputs = {**outputs, record.step_id: payload(record.output_snapshot)}
-        context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition))
+        context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition),
+                                  required_output_keys=analysis_required_output_keys(definition, spec, outputs))
         if apply_analysis_gate(record, spec, run.steps):
             return
         self._analysis_step(record, spec, context, run=run)
@@ -2476,7 +2534,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                 if item.get('enabled', True) is False:
                     raise AssetDisabledError('skill', str(item.get('id', '')))
             context = AnalysisContext(context.prior_outputs, context.run_inputs, context.step_inputs, details, context.data_sources,
-                                      run_params=isolation_params(spec, record))
+                                      run_params=isolation_params(spec, record),
+                                      required_output_keys=getattr(context, 'required_output_keys', ()))
         except (LookupError, FileNotFoundError, ValueError) as exc:
             record.status, record.needs_repair = 'failed', True
             record.error_code, record.error_message = getattr(exc, 'error_code', 'SKILL_NOT_FOUND'), str(exc)
