@@ -68,12 +68,13 @@ def clean_json(value):
 class AssetDescriptorValidationError(ValueError):
     """资产纯值校验错误；只报告字段与结构，不回显输入正文。"""
 
-    def __init__(self, path, expected, actual_type, example):
+    def __init__(self, path, expected, actual_type, example, *, message=None):
         self.field = path
         self.expected = expected
         self.actual_type = actual_type
         self.example = example
-        ValueError.__init__(self, f'ASSET_DESCRIPTOR_INVALID: {path} 期望 {expected}，实际 {actual_type}；'
+        ValueError.__init__(self, f'ASSET_DESCRIPTOR_INVALID: {message}' if message else
+                            f'ASSET_DESCRIPTOR_INVALID: {path} 期望 {expected}，实际 {actual_type}；'
                             f'示例 {example}；此校验不写入资产，请修正此字段后重新调用')
 
 
@@ -158,6 +159,8 @@ class _Record:
     __slots__ = ()
     # 报错路径的前缀：工作流定义本身是 definition 层（WorkflowDefinition 覆盖），其余值对象沿用 descriptor。
     _FIELD_PATH = 'descriptor'
+    # {这一层常被写错的字段名: 该写到哪}；只读，子类按层覆盖。
+    _FIELD_MOVES = {}
 
     # LLM: dataclass生成构造器调用本钩子；冻结实例只在初始化时归一字段。
     # 函数用途: 校验并复制类型，拒绝负计数、空标识符和未知种类/评估决定。
@@ -205,15 +208,19 @@ class _Record:
         if not isinstance(payload, dict):
             raise AssetDescriptorValidationError(cls._FIELD_PATH, "object", type(payload).__name__, "{}")
         values = clean_json(payload)
-        if cls is AssetDescriptor and values.pop("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
-            raise ValueError("不支持的资产协议版本")
+        if cls is AssetDescriptor and (version := values.pop("schema_version", SCHEMA_VERSION)) != SCHEMA_VERSION:
+            raise ValueError(f'{cls._FIELD_PATH}.schema_version 只能是 "{SCHEMA_VERSION}"（资产协议标识，不是内容版本号），'
+                             f'也可以不写；收到的是{_json_kind(version)}；此校验不写入资产，请修正后重新调用')
         declared = {item.name: item for item in fields(cls)}
         unknown = values.keys() - declared.keys()
         if unknown:
             name = next(iter(unknown))
             name = name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', name) else '<unknown>'
+            allowed = ', '.join(list(declared)[:16])
+            hint = cls._FIELD_MOVES.get(name) or '删掉它，或按工具说明写到正确的位置'
             raise AssetDescriptorValidationError(cls._FIELD_PATH + '.' + name, 'declared field', 'unknown field',
-                '允许字段: ' + ', '.join(list(declared)[:16]))
+                '允许字段: ' + allowed, message=f'{cls._FIELD_PATH}.{name} 不是这一层能写的字段；这一层能写: {allowed}；'
+                f'{hint}；此校验不写入资产，请修正后重新调用')
         for name, item in declared.items():
             if name not in values and item.default is MISSING and item.default_factory is MISSING:
                 raise AssetDescriptorValidationError(cls._FIELD_PATH + '.' + name,
@@ -416,6 +423,8 @@ class RuntimeSummary(_Record):
 # 类用途: 统一描述名称、来源层、版本、访问源、凭据引用、IO、依赖与运行摘要。
 @dataclass(frozen=True)
 class AssetDescriptor(_Record):
+    _FIELD_MOVES = dict.fromkeys(('inputs', 'outputs', 'input', 'output'),
+                                 '输入输出写在 descriptor.io_contract 里（inputs、outputs 都是字段名数组）')
     id: str
     kind: str
     name: str

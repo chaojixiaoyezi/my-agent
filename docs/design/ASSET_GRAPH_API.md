@@ -727,3 +727,17 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
   - 没有草稿就 `publish`：结果多一个 `error` 说明"不带 `draft=true` 的 save 已经直接生效，不需要再 publish"。
 - **验证：** E2E 里全部 94 种被拒写法在新旧代码上原样重放（本机 main 和飞书 owner），错误码完全一致、没有一条被放行；带明确改法的说明从 8 条变成 94 条，两种身份的文字逐字相同。线上数据副本和 10 倍副本上，已存的工作流和脚本新旧代码读出一致，被拒调用不改动已存数据。
 - **兼容性：** 错误码和放行规则都没变，只改了说明文字和 `details` 里新增的形状字段；`ASSET_DRAFT_NOT_FOUND` 的结果多了 `workflow_id` 和 `error`。
+
+## 13. 填之前讲清怎么填，填错时说清该写到哪
+
+发给模型的工具定义是压缩版：只有工具说明和顶层参数的类型，嵌套字段的说明（descriptor 必填项、"没有就写 []"、示例、`run_command` 写法）要用 `tool_search` 的 `schema_request` 一页约 3KB 地翻 27.6KB 的原始 JSON 才看得到。deepseek-v4.1-flash 的 E2E（96 个会话，本机与飞书各半）里，第一次存成功之前平均调用 18 次工具，其中约 11 次在翻 schema、约 2.5 次猜错字段路径；猜的正是 schema 里没写的东西：模型步骤的提示词写哪（`prompt`、`instruction`）、步骤输出写哪（`io_contract`、`output_schema`）、工作流的输入输出写哪（`definition.inputs`/`outputs`）、命令写哪（`command`）。工具自带的保存示例缺顶层 `description`，照抄新建会被拒。被拒的会话最后都存上了，但多数第二次被拒不是没看懂提示，而是第一次就埋着的另一处错（例如先报 descriptor 漏字段，修好后才报缺顶层 `description`），这只能靠填之前讲清楚。
+
+- **工具说明里的"保存工作流怎么填"**（压缩展示也原样带着，追加在原说明之后，目录摘要不变）：顶层传 `action`、`workflow_id`、`description`（新建或改了逻辑时必填）、`definition`；descriptor 五项都显式写，没有内容写 `[]`/`{}`；不写 `schema_version`、`id`、`kind`、`description`；工作流的输入输出写在 `descriptor.io_contract`；步骤必有 `step_id`、`name`、`mode`，没有 `prompt`、`command`、`inputs`、`outputs`、`io_contract`；跑命令用 `tool_call` + `tool_spec`（`run_command`、`ok_exit_codes`）；模型步骤用 `llm_prompt`，要它做什么写在步骤 `description`（运行时整个步骤连同 `inputs_map` 取到的值一起交给模型）；`inputs_map` 引用上游输出和 `$inputs`；附一个完整的两步例子。`hints.examples` 的保存例子补上 `description` 和一个步骤。两个例子由测试保证照抄就能存上（本机与飞书 owner）。压缩定义从约 2.7K 字符变为约 4.2K 字符，只出现在加载了 `workflows` 的请求里。
+- **字段说明**：`schema_version` 写明可以不写、写的话只能是 `"asset_descriptor.v1"`；步骤 `description` 写明模型步骤的要求写在这里；`io_contract.inputs`/`outputs` 带例子。
+- **写错位置时说清该写到哪**：
+  - 步骤根上写了提示词、输入输出或命令（`prompt`、`instruction`、`io_contract`、`inputs`、`outputs`、`output_schema`、`command`、`working_dir` 等）：参数校验在"当前层允许字段"后面直接说该写到哪。Schema 用 `x-misplaced-field-hints` 声明（只能挂在封闭对象上、只列未声明的字段名，注册时校验），结构化详情多一个 `moved_hint`。
+  - definition 根上写了 `inputs`/`outputs`/`io_contract`、`name` 等描述符字段、`schema_version`、`id` 或 `workflow_id`：处理器回"不是这一层能写的字段；这一层能写 …；该写到哪"，不再是"期望 declared field，实际 unknown field"。descriptor 层的 `inputs`/`outputs` 同理。
+  - `schema_version` 写错：说明只能是 `"asset_descriptor.v1"`、也可以不写、收到的是什么类型（不回显原值），不再只回"不支持的资产协议版本"。
+  - 新建漏写 `description`：直接说新建必须在最外层 `description` 参数写完整描述，不再说"这次修改动了逻辑"；改已有工作流的逻辑而漏写时原文不变。错误码仍是 `ASSET_DESCRIPTION_STALE`。
+- **`tool_search` 读 schema 时指针猜错**：说清能走到哪一层、这一层实际有哪些键（最多 24 个），不回显不存在的那一段；原来只回"不指向当前授权的公开 schema，从根重读"。
+- **兼容性**：放行与拒绝规则、错误码都没变；只改说明文字、工具说明和 schema 的描述与指路表。E2E 里 205 条真实保存调用在新旧代码上原样重放（本机 main 和飞书 owner），放行与否和错误码逐条一致。

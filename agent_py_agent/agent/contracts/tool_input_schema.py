@@ -29,6 +29,8 @@ _NUMBER_TEXT_RE = re.compile(
 )
 _NO_COERCION = object()
 EXCLUSIVE_ARGUMENT_GROUPS_KEY = "x-exclusive-argument-groups"
+# 封闭对象上的 {常被写错的字段名: 应写到哪里}；文字属于 Schema，不来自调用参数。
+MISPLACED_FIELD_HINTS_KEY = "x-misplaced-field-hints"
 
 
 # LLM: issue 只保存结构化路径和约束事实；展示文案由上层 gate 根据这些字段生成。
@@ -556,7 +558,8 @@ def _validate_object(
         if not isinstance(child_schema, dict):
             if additional is False:
                 issues.append(ToolInputIssue("additionalProperties", child_path, False, _json_type(child),
-                    _unknown_property_details(key, properties, root_schema, path)))
+                    _unknown_property_details(key, properties, root_schema, path,
+                                              schema.get(MISPLACED_FIELD_HINTS_KEY))))
             child_schema = additional
         if isinstance(child_schema, dict):
             _validate_node(
@@ -570,9 +573,13 @@ def _validate_object(
     _length_issue(len(value), schema, path, issues, "minProperties", "maxProperties", "object")
 
 
-def _unknown_property_details(key, properties, root_schema, path):
-    """只给有界完整搜索中唯一的已声明后代路径；歧义或超额时不猜。"""
+def _unknown_property_details(key, properties, root_schema, path, hints=None):
+    """只给有界完整搜索中唯一的已声明后代路径；歧义或超额时不猜。Schema 声明了该字段名该写到哪时直接给出。"""
     details = {'allowed_fields': list(islice(properties, 16))}
+    hint = hints.get(key) if isinstance(hints, dict) else None
+    if isinstance(hint, str) and hint.strip():
+        details['moved_hint'] = hint.strip()[:400]
+        return details
     pending, matches, budget = [(properties, path, 0)], [], 128
     while pending:
         children, parent, depth = pending.pop()
@@ -854,6 +861,7 @@ def _child_path(parent: str, key: str) -> str:
 
 __all__ = [
     "EXCLUSIVE_ARGUMENT_GROUPS_KEY",
+    "MISPLACED_FIELD_HINTS_KEY",
     "ToolInputCoercion",
     "ToolInputIssue",
     "ToolInputNormalization",

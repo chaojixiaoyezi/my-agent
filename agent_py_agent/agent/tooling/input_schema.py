@@ -13,6 +13,7 @@ from typing import Any
 
 from ..contracts.tool_input_schema import (
     EXCLUSIVE_ARGUMENT_GROUPS_KEY,
+    MISPLACED_FIELD_HINTS_KEY,
     ToolInputCoercion,
     ToolInputIssue,
     ToolInputNormalization,
@@ -204,6 +205,7 @@ def _validate_schema_node(schema: Any, *, path: str, depth: int) -> None:
         raise ValueError(f"{path}.type has unknown JSON types: {', '.join(invalid_types)}")
     _validate_constraint_shapes(schema, path)
     _validate_exclusive_argument_groups(schema, path)
+    _validate_misplaced_field_hints(schema, path)
     _validate_schema_mapping(schema.get("properties"), f"{path}.properties", depth)
     _validate_schema_mapping(schema.get("$defs"), f"{path}.$defs", depth)
     _validate_schema_mapping(schema.get("definitions"), f"{path}.definitions", depth)
@@ -233,6 +235,24 @@ def _validate_schema_node(schema: Any, *, path: str, depth: int) -> None:
         or not all(isinstance(item, str) and item for item in required)
     ):
         raise ValueError(f"{path}.required must contain non-empty field names")
+
+
+# LLM: 指路表只挂在封闭对象上、只列未声明的字段名（已声明字段不会被判为未声明，列了就是写错）；文字有界。
+# 函数用途: 校验字段指路表是 {未声明字段名: 非空短文字}。
+def _validate_misplaced_field_hints(schema: dict[str, Any], path: str) -> None:
+    hints = schema.get(MISPLACED_FIELD_HINTS_KEY)
+    if hints is None:
+        return
+    key_path = f"{path}.{MISPLACED_FIELD_HINTS_KEY}"
+    if not isinstance(hints, dict) or not hints or schema.get("additionalProperties") is not False:
+        raise ValueError(f"{key_path} must be a non-empty object on a closed object")
+    properties = schema.get("properties")
+    declared = set(properties) if isinstance(properties, dict) else set()
+    for name, text in hints.items():
+        if not isinstance(name, str) or not name or name in declared:
+            raise ValueError(f"{key_path} must name undeclared fields only")
+        if not isinstance(text, str) or not text.strip() or len(text) > 400:
+            raise ValueError(f"{key_path}.{name} must be non-empty text of at most 400 characters")
 
 
 # LLM: 自定义互斥声明必须在快照构造时绑定到同层公开 properties；运行期只消费已验证结构，不能容忍拼错字段后形成假保护。

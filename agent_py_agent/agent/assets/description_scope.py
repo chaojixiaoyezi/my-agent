@@ -143,7 +143,7 @@ def merge_description(owner_home, kind, asset_id, metadata, *, created, logic_ch
     state['consumed'] = True
     text = state['text']
     if created or logic_changed():
-        require_description_for_logic_change(True, text)
+        require_description_for_logic_change(True, text, created=created)
     previous = None if created else read_description_block(owner_home, kind, asset_id)
     if text is None or (not created and text == description_view(previous)['text']):
         return merged, None

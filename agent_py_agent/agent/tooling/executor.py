@@ -2077,6 +2077,9 @@ def _render_unknown_property_issue(path, raw):
         names = [name[:128] for name in names[:16] if isinstance(name, str)]
         if names:
             message += '；当前层允许字段: ' + ', '.join(names)
+    hint = raw.get('moved_hint')
+    if isinstance(hint, str) and hint:
+        return message + '；' + hint[:400]
     examples = {'boolean': 'true', 'integer': '0', 'number': '0', 'string': '"示例"',
                 'object': '{}', 'array': '[]', 'null': 'null'}
     target, expected = raw.get('suggested_path'), raw.get('expected_type')

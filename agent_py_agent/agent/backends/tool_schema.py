@@ -12,7 +12,7 @@ from collections import deque
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
-from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
+from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY, MISPLACED_FIELD_HINTS_KEY
 
 if TYPE_CHECKING:
     from ..tooling.models import ToolModelSpec
@@ -29,7 +29,7 @@ def _schema_key_order(value: Any) -> Any:
         return tuple(
             (key, _schema_key_order(child))
             for key, child in value.items()
-            if key != EXCLUSIVE_ARGUMENT_GROUPS_KEY
+            if key not in (EXCLUSIVE_ARGUMENT_GROUPS_KEY, MISPLACED_FIELD_HINTS_KEY)
         )
     if isinstance(value, list):
         return tuple(_schema_key_order(item) for item in value)
@@ -128,9 +128,10 @@ def _prune_unreachable_defs(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# LLM: 用显式栈遍历整棵 schema 以支持嵌套对象声明；仅移除当前宿主拥有的互斥扩展，其它 x-* annotation 保持原行为。
+# LLM: 用显式栈遍历整棵 schema 以支持嵌套对象声明；仅移除宿主自己用的互斥参数组与字段指路表（只供校验报错），
+#   其它 x-* annotation 保持原行为。
 #   只改 provider 副本（调用方已深拷贝），canonical schema 与其 hash 不受影响。
-# 函数用途: 从 provider 副本中删除所有层级的运行时专用互斥参数组声明。
+# 函数用途: 从 provider 副本中删除所有层级的运行时专用互斥参数组声明与字段指路表。
 def _strip_host_schema_extensions(value: Any) -> None:
     pending = [value]
     while pending:
@@ -142,6 +143,7 @@ def _strip_host_schema_extensions(value: Any) -> None:
 def _stripped_schema_children(value: Any) -> list[Any]:
     if isinstance(value, dict):
         value.pop(EXCLUSIVE_ARGUMENT_GROUPS_KEY, None)
+        value.pop(MISPLACED_FIELD_HINTS_KEY, None)
         return list(value.values())
     return list(value) if isinstance(value, list) else []
 

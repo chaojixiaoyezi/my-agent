@@ -176,7 +176,8 @@ _WORKFLOW_EDGE_DESCRIPTIONS: dict[str, str] = {
 _WORKFLOW_STEP_DESCRIPTIONS: dict[str, str] = {
     'step_id': '工作流内唯一步骤标识。',
     'name': '步骤显示名称。',
-    'description': '步骤用途与执行要求说明。',
+    'description': ('步骤用途与执行要求说明；mode=llm_prompt 等模型步骤要模型做的事就写在这里'
+                    '（运行时整个步骤定义连同 inputs_map 取到的值一起交给模型）。'),
     'profile': 'agent_task 步骤的执行配置名称，与步骤配置内的 profile 同时填写时须一致。',
     'script_id': '脚本模式绑定的固化脚本资产 ID。',
     'skill_ids': '分析或混合模式精确绑定的 Skill 稳定引用数组。',
@@ -226,6 +227,43 @@ _WORKFLOW_STEP_NESTED_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'template': '通知消息模板标识或格式说明。',
     },
 }
+
+# 模型最常写到步骤根上的字段（取自 deepseek/MiniMax E2E 被拒与猜错的 schema 路径）：被拒时直接说该写到哪。
+_STEP_PROMPT_HINT = ('模型步骤要做的事写在这个步骤的 description 里（mode 用 llm_prompt；运行时整个步骤定义连同 '
+                     'inputs_map 取到的值一起交给模型），步骤没有这个字段')
+_STEP_IO_HINT = ('工作流的输入输出写在 definition.descriptor.io_contract（inputs、outputs 都是字段名数组），步骤里不写；'
+                 '步骤要用上游输出或工作流输入时写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
+                 '"day":{"step_id":"$inputs","key":"day"}}')
+_STEP_COMMAND_HINT = ('跑命令用 mode=tool_call，命令、目录和正常退出码写进 tool_spec：{"tool_name":"run_command",'
+                      '"arguments":{"command":"…","working_dir":"…"},"ok_exit_codes":[0]}')
+_STEP_MISPLACED_FIELD_HINTS: dict[str, str] = {
+    **dict.fromkeys(('prompt', 'prompt_template', 'instruction', 'instructions', 'system_prompt', 'user_prompt',
+                     'agent_prompt', 'llm_prompt'), _STEP_PROMPT_HINT),
+    **dict.fromkeys(('io_contract', 'inputs', 'outputs', 'input', 'output', 'output_schema', 'output_fields',
+                     'output_key'), _STEP_IO_HINT),
+    **dict.fromkeys(('command', 'cmd', 'working_dir', 'working_directory', 'cwd', 'args', 'arguments', 'tool_name',
+                     'ok_exit_codes'), _STEP_COMMAND_HINT),
+}
+# 压缩展示只给模型工具说明和顶层字段类型，嵌套字段说明要翻页才能看到；保存要填的东西必须写在说明里。
+_SAVE_GUIDE = (
+    '保存工作流怎么填（字段都要自己写全，宿主不替你补默认值）：顶层传 action="save"、workflow_id、'
+    'description（给人看的完整逻辑描述；新建或改了步骤、输入输出时必填）和 definition（JSON 对象，不要写成字符串）。'
+    'definition={"descriptor":{…},"steps":[…]}；descriptor 必须写 name、access_targets、data_sources、credential_refs、'
+    'io_contract，没有内容就写 [] 或 {}；不要写 schema_version、id、kind、description。'
+    '工作流的输入输出写在 descriptor.io_contract，如 {"inputs":["day"],"outputs":["summary"]}。'
+    '每个步骤写 step_id、name、mode，步骤里没有 prompt、command、inputs、outputs、io_contract 字段：'
+    '跑命令用 mode="tool_call"，"tool_spec":{"tool_name":"run_command","arguments":{"command":"python3 check.py",'
+    '"working_dir":"<目录>"},"ok_exit_codes":[0,10]}，输出有 return_code、stdout、stderr；'
+    '让模型判断或总结用 mode="llm_prompt"，要它做什么写在该步骤的 description；'
+    '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
+    '"day":{"step_id":"$inputs","key":"day"}}。'
+    '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
+    '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
+    '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
+    '"run_command","arguments":{"command":"python3 check.py","working_dir":"<目录>"},"ok_exit_codes":[0,10]}},'
+    '{"step_id":"judge","name":"判断","mode":"llm_prompt","description":"读 run 的输出，判断有没有新订单，写一句结论",'
+    '"inputs_map":{"result":{"step_id":"run","key":"stdout"}}}]}}'
+)
 
 
 def _resolve_local_def(definitions: dict, node: object) -> dict | None:
@@ -279,6 +317,9 @@ def _typed_definition_spec(spec):
             _annotate_schema_properties(edge_item, _WORKFLOW_EDGE_DESCRIPTIONS)
     _annotate_schema_properties(definitions['WorkflowStepDefinition'], _WORKFLOW_STEP_DESCRIPTIONS)
     step_fields = definitions['WorkflowStepDefinition']['properties']
+    from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
+
+    definitions['WorkflowStepDefinition'][MISPLACED_FIELD_HINTS_KEY] = dict(_STEP_MISPLACED_FIELD_HINTS)
     for nested_key, nested_map in _WORKFLOW_STEP_NESTED_DESCRIPTIONS.items():
         nested_prop = step_fields.get(nested_key)
         target_node = _resolve_local_def(definitions, nested_prop)
@@ -337,7 +378,10 @@ def _typed_definition_spec(spec):
         examples=(
             '{"action":"list"}',
             '{"action":"inspect_run","workflow_run_id":"run_001"}',
-            '{"action":"save","workflow_id":"daily_check","definition":{"descriptor":{"name":"日常巡检","access_targets":[],"data_sources":[],"credential_refs":[],"io_contract":{}},"steps":[]}}',
+            '{"action":"save","workflow_id":"daily_check","description":"每天在原目录运行 check.py 巡检",'
+            '"definition":{"descriptor":{"name":"日常巡检","access_targets":[],"data_sources":[],"credential_refs":[],'
+            '"io_contract":{}},"steps":[{"step_id":"run","name":"运行巡检","mode":"tool_call","tool_spec":{"tool_name":'
+            '"run_command","arguments":{"command":"python3 check.py","working_dir":"<目录>"}}}]}}',
         ),
     )
     return replace(spec, input_schema=schema, hints=hints, schema_hash='')
@@ -585,7 +629,8 @@ class WorkflowsTool(BaseTool):
     model_spec = _spec('workflows', '管理Owner工作流、脚本/Skill引用、运行与断点续跑。步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
         'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
-        '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。',
+        '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
+        + _SAVE_GUIDE,
         list(ACTIONS), {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（更新、发布、回滚或业务写动作传精确整数版本防覆盖）。'},

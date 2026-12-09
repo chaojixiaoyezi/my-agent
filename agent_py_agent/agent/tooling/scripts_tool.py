@@ -28,6 +28,7 @@ from ..assets.description_scope import (
 )
 from ..assets.descriptor import (
     REQUIRED_DEFINITION_KEYS,
+    SCHEMA_VERSION,
     AssetDescriptor,
     asset_descriptor_from_definition,
     clean_json,
@@ -375,7 +376,8 @@ def _get_description_fields(owner_home, kind, descriptor):
 # LLM: R2 与描述格式错误都在写入前或锁内写入前拒绝，effect 固定 not_started；控制码用参数修正类，原码放回执。
 # 函数用途: 把描述错误转换为两工具统一的结构化拒绝。
 def _description_refusal(name, exc):
-    advice = ('这次修改动了逻辑：请在 description 参数里给出修改后的完整描述（不要写进 metadata）后重新提交。'
+    advice = ('在这次调用最外层的 description 参数里写给人看的完整逻辑描述（新建时必填；改了逻辑时写修改后的完整描述），'
+              '不要写进 definition 或 metadata；本次未写入，改好后重新提交。'
               if exc.code == 'ASSET_DESCRIPTION_STALE' else '按错误说明修正 description 后重新提交。')
     return _outcome(name, {'error_code': exc.code, 'error': str(exc), 'effect_outcome': 'not_started',
                            'next_action': advice}, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started',
@@ -475,8 +477,8 @@ _SHARED_ASSET_DEF_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'evaluated_candidates': '已评估的候选数据源记录列表。',
     },
     'IOContract': {
-        'inputs': '声明的输入字段名数组或输入规格描述。',
-        'outputs': '声明的必选输出 JSON 字段名非空字符串数组。',
+        'inputs': '声明的输入字段名数组或输入规格描述，如 ["day"]。',
+        'outputs': '声明的必选输出 JSON 字段名非空字符串数组，如 ["summary"]。',
         'nullable_outputs': '允许值为 null 的输出字段名数组。',
         'output_types': '输出字段名到 JSON 类型说明的映射字典。',
     },
@@ -518,7 +520,7 @@ _DESCRIPTOR_FIELD_DESCRIPTIONS: dict[str, str] = {
     'tags': '资产分类与检索标签字符串数组。',
     'metadata': '开放扩展 JSON 元数据对象（保存结构化扩展键值）。',
     'enabled': '资产是否处于启用状态。',
-    'schema_version': '资产描述符结构协议版本号。',
+    'schema_version': f'资产协议标识，可以不写；写的话只能是 "{SCHEMA_VERSION}"（不是内容版本号）。',
 }
 
 

@@ -180,12 +180,14 @@ def _canonical(value) -> str:
         return repr(value)
 
 
-# LLM: R2：逻辑有改动而调用方没给描述时拒绝；只改描述、或者逻辑没变，都放行。
+# LLM: R2：逻辑有改动而调用方没给描述时拒绝；只改描述、或者逻辑没变，都放行。新建同码，但不说成"修改"。
 # 函数用途: 执行"改逻辑必须同时给出描述"的校验。
-def require_description_for_logic_change(changed: bool, description) -> None:
+def require_description_for_logic_change(changed: bool, description, *, created: bool = False) -> None:
     if changed and not (isinstance(description, str) and description.strip()):
-        raise AssetDescriptionError('ASSET_DESCRIPTION_STALE',
-                                    '这次修改动了逻辑，请同时在 description 里给出修改后的完整描述')
+        raise AssetDescriptionError('ASSET_DESCRIPTION_STALE', (
+            '新建时必须给出 description：在这次调用最外层的 description 参数（和 definition 同级）里'
+            '写给人看的完整逻辑描述，不要写进 definition 或 metadata') if created else
+            '这次修改动了逻辑，请同时在 description 里给出修改后的完整描述')
 
 
 # LLM: R4 提示用：只做大小写不敏感的子串匹配，短于 3 个字符的名字或 ID 不参与，避免误报。

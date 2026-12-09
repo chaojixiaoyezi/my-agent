@@ -257,6 +257,16 @@ class WorkflowStepSpec(_Record):
 @dataclass(frozen=True)
 class WorkflowDefinition(_Record):
     _FIELD_PATH = 'definition'
+    # 模型常把描述符字段和输入输出写到 definition 根上（E2E 被拒样本）。
+    _FIELD_MOVES = {
+        **dict.fromkeys(('inputs', 'outputs', 'io_contract', 'input', 'output', 'output_map'),
+                        '工作流的输入输出写在 definition.descriptor.io_contract 里（inputs、outputs 都是字段名数组）'),
+        **dict.fromkeys(('name', 'summary', 'tags', 'access_targets', 'data_sources', 'credential_refs', 'version'),
+                        '这个字段属于 definition.descriptor，写到 descriptor 里'),
+        'schema_version': 'schema_version 不用写；要写只能写在 definition.descriptor 里',
+        'id': 'id 不用写，工作流 ID 用这次调用最外层的 workflow_id',
+        'workflow_id': 'workflow_id 是这次调用最外层的参数（和 definition 同级），不写在 definition 里',
+    }
     descriptor: AssetDescriptor
     steps: tuple[WorkflowStepSpec, ...]
     body_markdown: str = ""
