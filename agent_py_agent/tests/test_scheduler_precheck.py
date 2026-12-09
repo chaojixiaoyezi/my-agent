@@ -101,6 +101,31 @@ def test_failed_precheck_and_mutating_tool_do_not_run_model_or_save_checkpoint(t
     assert case.backend.prompts == [] and case.tool.calls == 1
 
 
+# LLM: 生产监控为规则形，预检与检查点是规则级字段；P1-1 先收口后，送达时补提交的检查点必须写回这条规则。
+# 函数用途: 验证规则形监控投递失败期间不提交观察，重投送达后只提交到原规则且不重跑模型。
+def test_rule_monitor_commits_precheck_only_after_frozen_result_delivered(tmp_path):
+    precheck = {"tool_name": "test_version", "arguments": {}, "json_pointer": "/version"}
+    case = execution_case(tmp_path, rules=[{
+        "id": "r1", "name": "核验", "use_llm": True, "prompt": "核验合成资料", "precheck": precheck,
+        "schedule": {"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"}}])
+    case.tool = VersionTool()
+    case.agent.tools.register(case.tool)
+    case.channels.status = "rejected"
+    repo = case.agent.scheduler_repository
+    case.scheduler.tick(now=1000)
+    [rule] = repo.get_job(case.job["job_id"])["rules"]
+    assert "precheck_checkpoint" not in rule
+    rows, _ = repo.history()
+    assert [(row["status"], row["delivery_status"]) for row in rows] == [("done", "pending")]
+    case.channels.status = "sent"
+    case.scheduler.tick(now=delivery_retry_at(case))
+    [rule] = repo.get_job(case.job["job_id"])["rules"]
+    assert rule["precheck_checkpoint"]["run_id"] == case.signal.root_task_id
+    assert rule["precheck_checkpoint"]["fingerprint"] == rows[0]["precheck_observation"]["fingerprint"]
+    assert case.tool.calls == len(case.backend.prompts) == 1 and len(case.channels.attempts) == 2
+    assert repo.history()[0][0]["delivery_status"] == "sent"
+
+
 @pytest.mark.parametrize("attempt_elapsed", [0.0, 2.0])
 # LLM: 使用原预检、冻结和检查点路径；只控制尝试记账时钟，覆盖慢首轮和重投边界。
 # 函数用途: 证明到期前不重投，确认送达后才提交原观察且不重跑模型。

@@ -17,7 +17,7 @@ from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
 # LLM: 显式隔离 home，不依赖 pytest 环境夹具；cwd 可与 Gateway 根不同，替身只负责模型文本与外发。
 # 函数用途: 创建独立定时执行夹具，覆盖真实会话目录、预检和冻结重投。
-def execution_case(tmp_path, *, precheck=None, policy=None, cwd=None, execution=None):
+def execution_case(tmp_path, *, precheck=None, policy=None, cwd=None, execution=None, rules=None):
     agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), enable_tools=False,
         memory_path="memory.jsonl", orphan_supervision_interval_seconds=0), tmp_path)
     backend = _Backend()
@@ -29,7 +29,7 @@ def execution_case(tmp_path, *, precheck=None, policy=None, cwd=None, execution=
     job = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
         name="独立合成检查", prompt="核验合成资料", thread_id=thread.thread_id,
         schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"},
-        execution=execution or {"mode": "isolated"}, precheck=precheck, policy=policy, now=900,
+        execution=execution or {"mode": "isolated"}, precheck=precheck, policy=policy, rules=rules, now=900,
     ))[0]
     agent.scheduler_service.enqueue_ready_runs(now=1000)
     signal = store.wakes.pending()[0]

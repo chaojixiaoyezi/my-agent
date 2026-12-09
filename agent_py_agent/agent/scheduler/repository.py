@@ -719,9 +719,12 @@ class _SchedulerJobOperations:
             job = store["jobs"].get(terminal.get("job_id")) if terminal is not None else None
             if terminal is None or terminal.get("owner") != self.owner or not isinstance(job, dict):
                 return False
+            now = time.time()
             final = {key: value for key, value in (job.get("delivery_final") or {}).items() if key != run_id}
             final[run_id] = {"delivery_status": str(delivery_status), "delivery_reason": str(delivery_reason),
-                             "at": time.time()}
+                             "at": now}
+            if str(delivery_status) in {"sent", "local_only"}:
+                job = _commit_delivered_precheck(job, terminal, now=now)
             store["jobs"][terminal["job_id"]] = {**job, "delivery_final": dict(list(final.items())[-_DELIVERY_FINAL_MAX_ENTRIES:])}
             self._write_store_unlocked(store, admission, source_changed_job_ids=(terminal["job_id"],))
         return True
@@ -4767,8 +4770,10 @@ def _job_after_run(
                 str(job.get("rule_id") or ""): {"scheduled_for": slot, "released_at": now,
                                                 "definition_generation": definition_generation(job)}}
     observation = run.get("precheck_observation") or {}
+    # P1-1 先收口、投递仍 pending 的轮次不在这里提交观察：送达后由 record_terminal_delivery 补提交，
+    #   保持"预检观察在结果送达前一直保留"，投递始终失败时下一轮仍能看到变化。
     if (run.get("status") == "done" and observation.get("status") == "changed"
-            and run.get("precheck") == job.get("precheck")):
+            and run.get("precheck") == job.get("precheck") and run.get("delivery_status") != "pending"):
         updated["precheck_checkpoint"] = {
             "fingerprint": observation["fingerprint"], "run_id": run["run_id"], "confirmed_at": now,
         }
@@ -4786,6 +4791,32 @@ def _job_after_run(
             }
         )
     return updated
+
+
+# LLM: P1-1 让投递未完成的轮次先收口，_job_after_run 不提交此时的预检观察；同一唤醒重投送达后在原写事务里补提交。
+#   预检定义已改、运行已不匹配当前定义（含规则）或已有更晚的检查点时不提交，宁可下一轮再看一次变化。
+# 函数用途: 送达后把本轮预检观察提交为检查点，返回更新后的 job（不满足条件时原样返回）。
+def _commit_delivered_precheck(job, run, *, now: float):
+    observation = run.get("precheck_observation") or {}
+    if run.get("status") != "done" or observation.get("status") != "changed":
+        return job
+    view = job
+    if job.get("rules") is not None:
+        from .monitor_state import _view, merge_rule_view
+
+        rules = [rule for rule in job["rules"] if rule["id"] == run.get("rule_id")]
+        if not rules:
+            return job
+        view = _view(job, rules[0])
+        view.pop("rules", None)
+    current = view.get("precheck_checkpoint") or {}
+    if (not run_matches_definition(view, run) or run.get("precheck") != view.get("precheck")
+            or float(current.get("confirmed_at") or 0.0) > float(run.get("ended_at") or 0.0)):
+        return job
+    view = {**view, "precheck_checkpoint": {
+        "fingerprint": observation["fingerprint"], "run_id": run["run_id"], "confirmed_at": now,
+    }}
+    return merge_rule_view(job, view) if job.get("rules") is not None else view
 
 
 # LLM: Claimed and waiting completion paths share this bounded terminal payload. Lifecycle
