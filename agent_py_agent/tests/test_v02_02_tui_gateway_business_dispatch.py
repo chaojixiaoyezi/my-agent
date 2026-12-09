@@ -3,7 +3,8 @@
 缺陷：`_submit_input_area` 在 slash/business 分派之前先把任何合法 typed control 写进
 durable control outbox。解析器把 `/space`、`/team` 判为合法控制（operation=business），
 于是参数被丢成裸 `/space` / `/team` 发给 Gateway `/control`，落到无分支的 idle 兜底
-（`当前没有运行中的内容，无需停止。`）。`/workflow` 不是 typed control，所以是正对照。
+（`当前没有运行中的内容，无需停止。`）。`/workflow` 自 1f65ce598 起是只读资产视图 typed control（进控制 outbox、
+原样 `/workflow list` 发 Gateway），作为对照。
 
 本模块只验证行为合同，不读取 git 历史、不连外网；业务请求只到 in-process loopback Gateway。
 A：`_tui_submit_control_operation` 合同（unit）。
@@ -104,13 +105,14 @@ def test_unchanged_controls_still_enter_the_outbox(raw: str, kind: str) -> None:
     assert [row.command_kind for row in reconciler.rows] == [kind]
 
 
-def test_workflow_still_falls_through_to_the_business_adapter() -> None:
+# 函数用途: 1f65ce598 把 /workflow 做成只读资产视图控制命令：进控制 outbox，原样重发给 Gateway，不再走业务适配器。
+def test_workflow_is_a_read_only_view_control_in_the_outbox() -> None:
     runtime = TuiRuntime("v0202-workflow-control")
     reconciler = _CaptureReconciler()
     params = _control_params(runtime, running=False, reconciler=reconciler)
 
-    assert tui_actions._tui_submit_control_operation(params, "/workflow list") is False
-    assert reconciler.rows == []
+    assert tui_actions._tui_submit_control_operation(params, "/workflow list") is True
+    assert [(row.command_kind, row.command_text) for row in reconciler.rows] == [("workflow", "/workflow list")]
 
 
 # ---------------------------------------------------------------------------
@@ -313,11 +315,11 @@ def test_enter_replays_the_pty_probe_sequence(
         "spaces.list",
         "sessions.space.get",
         "sessions.space.set",
-        "workflows.list",
         "background_agents.list",
     ]
     assert all(item["path"] == "/client/business" for item in business_only_wire)
-    assert reconciler.rows == []
+    # /workflow list 是只读视图控制命令（1f65ce598），进控制 outbox；/space、/team 仍只走业务适配器。
+    assert [(row.command_kind, row.command_text) for row in reconciler.rows] == [("workflow", "/workflow list")]
     assert IDLE_STOP_TEXT not in "\n".join(output)
 
 
