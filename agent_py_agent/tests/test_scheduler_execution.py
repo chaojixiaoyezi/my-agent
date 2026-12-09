@@ -17,9 +17,12 @@ from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
 # LLM: 显式隔离 home，不依赖 pytest 环境夹具；cwd 可与 Gateway 根不同，替身只负责模型文本与外发。
 # 函数用途: 创建独立定时执行夹具，覆盖真实会话目录、预检和冻结重投。
-def execution_case(tmp_path, *, precheck=None, policy=None, cwd=None, execution=None, rules=None):
+def execution_case(tmp_path, *, precheck=None, policy=None, cwd=None, execution=None, rules=None, feishu_owner=False):
+    # feishu_owner=True 时同一夹具跑在飞书普通用户的 owner 根下（与 local/main 同一路径，验证两类 owner 行为一致）。
+    owner = ({"my_agent_owner_provider": "feishu", "my_agent_owner_kind": "user", "my_agent_owner_id": "ou_exec_case"}
+             if feishu_owner else {})
     agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home"), enable_tools=False,
-        memory_path="memory.jsonl", orphan_supervision_interval_seconds=0), tmp_path)
+        memory_path="memory.jsonl", orphan_supervision_interval_seconds=0, **owner), tmp_path)
     backend = _Backend()
     agent.backend = backend
     store = agent.conversation_store

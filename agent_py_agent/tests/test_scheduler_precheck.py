@@ -103,11 +103,13 @@ def test_failed_precheck_and_mutating_tool_do_not_run_model_or_save_checkpoint(t
 
 # LLM: 生产监控为规则形，预检与检查点是规则级字段；P1-1 先收口后，送达时补提交的检查点必须写回这条规则。
 # 函数用途: 验证规则形监控投递失败期间不提交观察，重投送达后只提交到原规则且不重跑模型。
-def test_rule_monitor_commits_precheck_only_after_frozen_result_delivered(tmp_path):
+@pytest.mark.parametrize("feishu_owner", [False, True], ids=["tui", "feishu"])
+def test_rule_monitor_commits_precheck_only_after_frozen_result_delivered(tmp_path, feishu_owner):
     precheck = {"tool_name": "test_version", "arguments": {}, "json_pointer": "/version"}
-    case = execution_case(tmp_path, rules=[{
+    case = execution_case(tmp_path, feishu_owner=feishu_owner, rules=[{
         "id": "r1", "name": "核验", "use_llm": True, "prompt": "核验合成资料", "precheck": precheck,
         "schedule": {"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"}}])
+    assert ("ou_exec_case" in str(case.agent.home_paths.owner_home_dir)) is feishu_owner
     case.tool = VersionTool()
     case.agent.tools.register(case.tool)
     case.channels.status = "rejected"
