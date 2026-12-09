@@ -726,6 +726,27 @@ class _SchedulerJobOperations:
             self._write_store_unlocked(store, admission, source_changed_job_ids=(terminal["job_id"],))
         return True
 
+    # P1-1：本轮已收口、投递记为 pending 且尚未补记最终状态的终态行（同一唤醒的重投还在路上）。只读历史与 job 快照，
+    #   不进调度写事务；读不到、读失败或已补记时返回 None，调用方按"没有可核对的运行"处理。
+    # 函数用途: 返回本 owner 一条仍待重投的终态运行副本。
+    def pending_delivery_terminal(self, run_id):
+        run_id = str(run_id or '')
+        if not run_id:
+            return None
+
+        def pending(terminal):
+            return terminal.get('delivery_status') == 'pending'
+
+        try:
+            terminal = self._locate_history_terminals_unlocked((run_id,), pending, allow_missing=True).get(run_id)
+            job = self.get_job(str(terminal['job_id']), include_deleted=True) if terminal is not None else None
+        except (OSError, SchedulerRepositoryError):
+            return None
+        if (terminal is None or terminal.get('owner') != self.owner or not isinstance(job, dict)
+                or run_id in (job.get('delivery_final') or {})):
+            return None
+        return deepcopy(terminal)
+
     # LLM: 只记录准确 run 已请求取消后的资源清理确认；终态仍归执行者或 waiting 对账，不能用该字段替代 claim 死亡事实。
     # 函数用途: 在原 run 保存清理是否确认，Gateway 重启后能继续原取消意图。
     def record_cancel_cleanup(self, run_id, *, confirmed, proof=None):

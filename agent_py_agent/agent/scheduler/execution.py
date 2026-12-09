@@ -608,6 +608,9 @@ def scheduled_target_outcome(agent, request):
         return None
     repository = getattr(agent, 'scheduler_repository', None)
     run = repository.get_active_run(run_id) if repository is not None else None
+    if run is None and repository is not None:
+        # P1-1：投递失败不再占住本轮——run 已按执行结果收口、投递记为 pending；同一唤醒重投时仍凭原终态行核对。
+        run = repository.pending_delivery_terminal(run_id)
     if not isinstance(run, dict) or not run.get('execution_target'):
         return None
     thread_id = str(getattr(request, 'thread_id', '') or '')

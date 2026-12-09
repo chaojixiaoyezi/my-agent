@@ -18,6 +18,24 @@ def _no_repair_scan(monkeypatch):
                         lambda home, **_kwargs: {'scanned': 0, 'created': 0, 'woken': 0, 'closed': 0})
 
 
+# LLM: PA（01f1a9234）起监控提醒另走 monitor-attention:<job>:<notice> 键发到来源会话，与本轮冻结结果投递
+#   （background-wake:<wake>）互不替代；本文件的次数断言只数本轮结果投递，提醒单独核对。
+# 函数用途: 把渠道尝试拆成本轮结果投递与监控提醒两组。
+def _split_attempts(channel):
+    results = [row for row in channel.attempts if row[0].idempotency_key.startswith('background-wake:')]
+    notices = [row for row in channel.attempts if row[0].idempotency_key.startswith('monitor-attention:')]
+    assert len(results) + len(notices) == len(channel.attempts)
+    return results, notices
+
+
+# LLM: 本文件的失败脚本在测试沙箱里结果未确认（TOOL_OPERATION_OUTCOME_UNKNOWN）；PA 为此另发一条待裁决提醒
+#   （即使 delivery.mode=none 也发到来源会话），同一提醒键、未送达时留待重试，点名本轮运行并给出 /schedule settle。
+# 函数用途: 核对监控提醒恰是本轮的一条未确认提醒。
+def _assert_uncertain_notice(notices, run_id):
+    assert notices and len({row[0].idempotency_key for row in notices}) == 1
+    assert all(run_id in row[1].content and '/schedule settle' in row[1].content for row in notices)
+
+
 @pytest.mark.parametrize('kind', ['script', 'workflow'])
 def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monkeypatch, kind):
     case = asset_case(tmp_path, kind, origin_channel='feishu', delivery={'mode': 'origin'},
@@ -33,21 +51,28 @@ def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monke
     case.agent.scheduler_service.enqueue_ready_runs(now=1000)
     run = case.agent.scheduler_repository.queued_runs(now=1000)[0]
     case.scheduler.tick(now=1001)
-    assert len(channel.attempts) == 1
-    active = case.agent.scheduler_repository.get_active_run(run['run_id'])
-    assert active and active['target_outcome']['status'] == 'failed'
-    code = active['target_outcome']['error_code']
-    assert code and not code.startswith('SCHEDULED_TASK_')
+    attempts, notices = _split_attempts(channel)
+    assert len(attempts) == 1
+    _assert_uncertain_notice(notices, run['run_id'])
+    # P1-1（01f1a9234）：投递失败不再占住本轮——run 已按执行结果收口，历史先记 pending，同一唤醒保留冻结结果待重投。
+    assert case.agent.scheduler_repository.get_active_run(run['run_id']) is None
+    rows, errors = case.agent.scheduler_repository.history()
+    assert not errors and [(row['run_id'], row['delivery_status']) for row in rows] == [(run['run_id'], 'pending')]
+    outcome = rows[0]['target_outcome']
+    assert outcome['status'] == 'failed'
+    code = outcome['error_code']
+    assert code and not code.startswith('SCHEDULED_TASK_') and rows[0]['error_code'] == code
     pending = next(x for x in case.agent.conversation_store.wakes.pending() if x.root_task_id == run['run_id'])
     assert cached_owner_delivery(pending) is not None
-    original = channel.attempts[0][0].idempotency_key
+    original = attempts[0][0].idempotency_key
     channel.status = 'sent'
     case.scheduler.tick(now=1040)
     rows, errors = case.agent.scheduler_repository.history()
     assert not errors and len(rows) == 1, rows
     assert rows[0]['status'] == 'failed' and rows[0]['error_code'] == code
     assert rows[0]['delivery_status'] == 'sent'
-    assert len(channel.attempts) == 2 and channel.attempts[1][0].idempotency_key == original
+    attempts, _notices = _split_attempts(channel)
+    assert len(attempts) == 2 and attempts[1][0].idempotency_key == original
     assert case.agent.backend.prompts == []
     assert len(calls) == 1
     assert 'synthetic-target-failure' in json.dumps(rows[0]['structured_result'])
@@ -61,17 +86,20 @@ def test_failed_target_no_delivery_or_cancelled_retry_does_not_send(tmp_path, de
     run = case.agent.scheduler_repository.queued_runs(now=1000)[0]
     case.scheduler.tick(now=1001)
     channel = case.scheduler.runtime.channels
+    attempts, notices = _split_attempts(channel)
+    _assert_uncertain_notice(notices, run['run_id'])
     if delivery_mode == 'none':
-        assert channel.attempts == []
+        assert attempts == []
         rows, _ = case.agent.scheduler_repository.history()
         assert rows[0]['status'] == 'failed'
     else:
-        assert len(channel.attempts) == 1
+        assert len(attempts) == 1
         case.agent.conversation_store.tasks.update_status({'task_id': run['run_id'], 'status': 'cancelled',
             'expected_status': 'abandoned', 'now': 1002})
         channel.status = 'sent'
         case.scheduler.tick(now=1040)
-        assert len(channel.attempts) == 1
+        attempts, _notices = _split_attempts(channel)
+        assert len(attempts) == 1
 
 
 def test_failed_target_initial_delivery_success_still_records_failed_execution(tmp_path):
@@ -84,7 +112,9 @@ def test_failed_target_initial_delivery_success_still_records_failed_execution(t
     assert not errors and len(rows) == 1
     assert rows[0]['status'] == 'failed' and rows[0]['delivery_status'] == 'sent'
     assert rows[0]['error_code'] == rows[0]['target_outcome']['error_code']
-    assert len(case.scheduler.runtime.channels.attempts) == 1
+    attempts, notices = _split_attempts(case.scheduler.runtime.channels)
+    assert len(attempts) == 1
+    _assert_uncertain_notice(notices, rows[0]['run_id'])
 
 
 @pytest.mark.parametrize('failure', [False, True])
@@ -125,7 +155,12 @@ def test_saved_target_result_before_freeze_recovers_without_execution(tmp_path, 
     assert not errors and len(rows) == 1, (case.agent.scheduler_repository.get_active_run(run_id), case.agent.conversation_store.wakes.pending(), attempts)
     assert rows[0]['status'] == ('cancelled' if cancelled else 'failed' if failure else 'done'), rows[0]
     assert rows[0]['delivery_status'] == ('suppressed' if cancelled else 'sent')
-    assert len(calls) == 1 and len(case.scheduler.runtime.channels.attempts) == (0 if cancelled else 1)
+    attempts, notices = _split_attempts(case.scheduler.runtime.channels)
+    assert len(calls) == 1 and len(attempts) == (0 if cancelled else 1)
+    if failure and not cancelled:
+        _assert_uncertain_notice(notices, run_id)
+    else:
+        assert notices == []
 
 
 @pytest.mark.parametrize('output', ['plain tool rejection', ''])
