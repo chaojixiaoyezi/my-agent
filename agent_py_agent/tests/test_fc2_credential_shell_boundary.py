@@ -79,19 +79,22 @@ from agent_py_agent.tests.golden.replayer import _shell_python
 from agent_py_agent.tests.test_im_progress_draft import Adapter
 
 
-def _open_fd_count() -> int:
+# LLM: 进程级 FD 计数会被同批次前序用例留下、恰在本窗口内到期释放的资源抵消（Linux CI 全量分片里窗口内少了 99 个，
+#   计数差为负），也会让"关一个旧的、漏一个新的"互相抵消。按 (fd, dev, inode) 身份比较，只看窗口后新出现的描述符。
+# 函数用途: 返回当前进程打开的描述符身份集合；列目录自身的临时 FD 在 fstat 时已关闭，自然不计。
+def _open_fd_identities() -> set[tuple[int, int, int]]:
     try:
-        return len(os.listdir("/dev/fd"))
+        names = [int(name) for name in os.listdir("/dev/fd")]
     except OSError:
-        return sum(1 for fd in range(256) if _fd_alive(fd))
-
-
-def _fd_alive(fd: int) -> bool:
-    try:
-        os.fstat(fd)
-        return True
-    except OSError:
-        return False
+        names = list(range(256))
+    identities = set()
+    for fd in names:
+        try:
+            stat = os.fstat(fd)
+        except OSError:
+            continue
+        identities.add((fd, stat.st_dev, stat.st_ino))
+    return identities
 
 
 def _child_pids_of_self() -> set[int]:
@@ -267,7 +270,7 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
         assert ready.done.wait(timeout=5)
     broker = default_egress_broker()
     broker.reap_idle_routes()
-    fd_before = _open_fd_count()
+    fd_before = _open_fd_identities()
     children_before = _child_pids_of_self()
 
     outcome = _run_formal_tool(
@@ -280,7 +283,7 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
     )
     # 活租约、在途隧道和受保护的路由会继续占用 FD，仍会触发下面的严格断言。
     broker.reap_idle_routes()
-    fd_after = _open_fd_count()
+    fd_after = _open_fd_identities()
     children_after = _child_pids_of_self()
     tmpdir_after = set(os.listdir(tmpdir_path))
     ws_after = set(os.listdir(ws_dir))
@@ -305,7 +308,7 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
     assert telemetry["fd_closed"] is True
     assert telemetry["scratch_cleaned"] is True
     assert telemetry["process_tree_reaped"] is True
-    assert fd_after - fd_before == 0
+    assert fd_after - fd_before == set()
     assert children_after - children_before == set()
     assert tmpdir_after == tmpdir_before
     assert ws_after == ws_before
