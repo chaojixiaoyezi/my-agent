@@ -78,7 +78,11 @@ def test_default_pin_uses_real_scoped_search_and_by_name_call(tmp_path, monkeypa
     if inline:
         assert _tool_bytes(first) == _tool_bytes(second) == _tool_bytes(final)
         assert discovered["callable_by_name"] == ["schedule"]
-        assert discovered["tools"][0]["input_schema"]
+        # eba622516（S6 影子运行动作）起 schedule 的 compact 行超过同一回执的页上限，按设计改给只读详情入口指针，
+        #   不内联 input_schema；按名调用不受影响（见下方 handler_executed）。
+        row = discovered["tools"][0]
+        assert set(row) == {"name", "description", "schema_hash", "schema_request"}
+        assert row["name"] == "schedule" and row["schema_request"] == {"name": "schedule", "pointer": ""}
     else:
         assert "schedule" in _tool_names(second)
         assert discovered["loaded_for_next_model_call"] == ["schedule"]
