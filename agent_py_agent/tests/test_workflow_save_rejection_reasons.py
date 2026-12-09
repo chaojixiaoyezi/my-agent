@@ -162,6 +162,7 @@ def test_save_guide_is_in_the_description_and_its_examples_save_as_written(tmp_p
     agent = _agent(tmp_path, monkeypatch, identity)
     spec = _workflows_spec(agent)
     for text in ("保存工作流怎么填", "descriptor 必须写 name、access_targets、data_sources、credential_refs、io_contract",
+                 "只跑本机命令、读本机文件时这三项都写 []", 'access_targets 每项 {"target_id","type","endpoint"}',
                  "不要写 schema_version、id、kind、description", "步骤里没有 prompt、command、inputs、outputs、io_contract 字段",
                  'mode="llm_prompt"，要它做什么写在该步骤的 description', '"step_id":"$inputs","key":"day"'):
         assert text in spec.description
