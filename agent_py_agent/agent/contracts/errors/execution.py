@@ -3178,7 +3178,19 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="OAUTH_CONFIGURATION_UNAVAILABLE",
         category="configuration",
         action=RecoveryAction.REPORT_BLOCKER,
-        hint="宿主本人OAuth开关、HTTPS回调、授权范围或应用凭据未有效配置，未发起授权；由部署者修正宿主配置，不让用户发送应用密钥或改用局部配置。",
+        hint="宿主本人OAuth开关、回调地址（https，或回环/内网IP的http）、授权范围或应用凭据未有效配置，未发起授权；由部署者修正宿主配置，不让用户发送应用密钥或改用局部配置。",
+    ),
+    _error_entry(
+        code="OAUTH_CALLBACK_LISTENER_INVALID",
+        category="configuration",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="feishu_oauth_callback_listen 格式无效，或与 feishu_oauth_redirect_uri 的端口/路径不一致、与 Gateway 同端口，Gateway 拒绝启动；由部署者按错误里的改法修正两项配置（并在飞书开发者后台登记同一回调），或留空关闭独立回调监听。",
+    ),
+    _error_entry(
+        code="OAUTH_STATE_STALE",
+        category="state",
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint="这次授权回调属于已过期、已被新授权卡替换或已结束的授权请求，未兑换；请用户点最新授权卡重新授权，不重放旧地址。",
     ),
     _error_entry(
         code="OAUTH_PENDING_REQUEST_EXISTS",

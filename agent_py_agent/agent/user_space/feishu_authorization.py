@@ -130,7 +130,9 @@ def authorization_guidance(agent):
         feishu_oauth._application_credentials(agent)
     except (OSError, ValueError, TypeError):
         result['required_action'] = 'configure_application_oauth'
-        result['setup_instructions'] = '部署者配置应用凭据与准确的 HTTPS OAuth 回调，并在开发者后台登记回调；随后发起本人授权。'
+        result['setup_instructions'] = ('部署者配置应用凭据与准确的 OAuth 回调（公网用 HTTPS；内网可用 http://<本机内网IP>:<端口>'
+                                        '/feishu/oauth/callback 并设置 feishu_oauth_callback_listen 为同一端口），'
+                                        '在开发者后台登记同一回调；随后发起本人授权。')
         result['capabilities'] = features
         return _status_first(result)
     result['configuration_status'] = 'configured'

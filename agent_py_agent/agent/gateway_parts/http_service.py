@@ -545,6 +545,29 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         handle_admin_summary(self, _server_instance)
 
 
+# LLM: 独立监听只服务浏览器授权回调这一条 GET；其它方法与路径一律 404，不经宿主凭据门，也不暴露任何 Gateway API。
+# 类用途: feishu_oauth_callback_listen 监听器的请求处理器，复用原回调处理器与有界连接管理。
+class FeishuOAuthCallbackOnlyHandler(GatewayHTTPHandler):
+    def _dispatch_gateway_route(self, method: str) -> None:
+        from ..user_space.feishu_oauth import OAUTH_CALLBACK_PATH
+
+        if method == "GET" and self.path.split("?", 1)[0] == OAUTH_CALLBACK_PATH:
+            # 与主端口路由表同一惰性模块加载，回调处理器不进入本模块的静态导入环。
+            _route_module(".feishu_oauth_service").handle_feishu_oauth_callback(self, getattr(self.server, "gateway", None))
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def _not_found(self) -> None:
+        self._dispatch_route(self.command)
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_found
+
+
+# 类用途: IPv6 字面量监听地址的有界 HTTP 服务器（其余行为同父类）。
+class _IPv6BoundedHTTPServer(GatewayBoundedHTTPServer):
+    address_family = socket.AF_INET6
+
+
 # LLM: 受管宿主凭据不可用时拒绝启动的结构化错误；reason_code 是机器合同（G1 原因码，含 LOCAL_CLIENT_CREDENTIAL_NO_DATA_ROOT），
 #   消息不含路径、内容或凭据，调用方（gateway_process 启动链）据此给出可诊断的失败。
 # 类用途: 表示本机凭据不可用，让宿主在恢复任务、绑定端口前拒绝启动。
@@ -652,6 +675,8 @@ class GatewayHTTPServer:
         if self.request_event_hub is not None:
             bind_hub(paths, self.request_event_hub)
         self.plugin_channel_pool = None
+        self.oauth_callback_server: GatewayBoundedHTTPServer | None = None
+        self._oauth_callback_thread: threading.Thread | None = None
         from ..plugin_host.http_transport import HostTransport
         from ..plugin_host.gateway_composition import build_gateway_host_composition
 
@@ -662,6 +687,7 @@ class GatewayHTTPServer:
     def start(self) -> None:
         self._prepare_authentication()
         validate_gateway_auth_listener(self.bind_host, auth_enabled=self.auth_middleware is not None)
+        oauth_callback_address = self._oauth_callback_address()
         self._prepare_local_credential()
         global _server_instance
         _server_instance = self
@@ -713,11 +739,69 @@ class GatewayHTTPServer:
 
         register_gateway_bound_port(bound_port)
         try:
+            if oauth_callback_address is not None:
+                self._start_oauth_callback_listener(oauth_callback_address)
             self.status_publisher.start()
         except Exception:
-            # 若状态采集线程未能启动，原 stop 负责关闭已绑定的监听器和其他宿主资源。
+            # 若回调监听或状态采集线程未能启动，原 stop 负责关闭已绑定的监听器和其他宿主资源。
             self.stop()
             raise
+
+    # LLM: 只读共享部署配置；格式不对、与登记回调的端口/路径不一致或与 Gateway 同端口时，在任何 bind 之前拒绝启动。
+    #   部署配置本身读不到时不开放这个对外监听（失败关闭），记一条警告；其余功能照旧由各自入口失败关闭。
+    # 函数用途: 取得 feishu_oauth_callback_listen 的监听地址，未配置返回 None。
+    def _oauth_callback_address(self) -> tuple[str, int] | None:
+        home = getattr(self.agent, "home_paths", None)
+        if home is None:
+            return None
+        from ..user_space import feishu_oauth
+
+        # 与授权卡生成回调地址读同一份部署配置，监听与登记的回调不会各读各的。
+        try:
+            config = feishu_oauth.deployment_capability_config(home)
+        except (OSError, ValueError, TypeError) as exc:
+            _LOGGER.warning("部署能力配置不可读，未启动本人授权回调监听 error_type=%s", type(exc).__name__)
+            return None
+        address = feishu_oauth.oauth_callback_listener(config)
+        if address is not None and address[1] == self.port:
+            raise feishu_oauth.FeishuOAuthError(
+                f"feishu_oauth_callback_listen 的端口 {address[1]} 与 Gateway 端口相同；请为授权回调另选一个空闲端口，"
+                "并同步修改 feishu_oauth_redirect_uri 与飞书开发者后台登记的回调。",
+                phase="authorize", reason_code="OAUTH_CALLBACK_LISTENER_INVALID",
+            )
+        return address
+
+    # 函数用途: 绑定仅回调监听并登记端口，使模型命令沙箱同样不能经回环访问它。
+    def _start_oauth_callback_listener(self, address: tuple[str, int]) -> None:
+        server_class = _IPv6BoundedHTTPServer if ":" in address[0] else GatewayBoundedHTTPServer
+        listener = server_class(address, FeishuOAuthCallbackOnlyHandler)
+        listener.server_version = "MyAgentOAuthCallback/1.0"
+        listener.gateway = self
+        thread = threading.Thread(target=listener.serve_forever, daemon=True, name="feishu-oauth-callback")
+        try:
+            thread.start()
+        except BaseException:
+            # serve_forever 没跑起来时 shutdown() 会永久等待，只能直接关闭套接字。
+            listener.server_close()
+            raise
+        self.oauth_callback_server, self._oauth_callback_thread = listener, thread
+        from ..attempt.sandbox import register_gateway_bound_port
+
+        register_gateway_bound_port(listener.server_address[1])
+
+    # 函数用途: 停止仅回调监听并注销端口；未启动时无操作。
+    def _stop_oauth_callback_listener(self, timeout: float) -> None:
+        listener, self.oauth_callback_server = getattr(self, "oauth_callback_server", None), None
+        thread, self._oauth_callback_thread = getattr(self, "_oauth_callback_thread", None), None
+        if listener is None:
+            return
+        from ..attempt.sandbox import unregister_gateway_bound_port
+
+        unregister_gateway_bound_port(listener.server_address[1])
+        listener.shutdown()
+        listener.server_close()
+        if thread is not None:
+            thread.join(timeout=timeout)
 
     # 函数用途: 在原监听/凭据准备前保护受管认证，避免authTrue但调用者漏传middleware时静默开放。
     def _prepare_authentication(self) -> None:
@@ -793,6 +877,7 @@ class GatewayHTTPServer:
         from .plugin_panels_http import close_plugin_channel
 
         from .request_event_hub import unbind_hub
+        self._stop_oauth_callback_listener(timeout)
         bindings = getattr(self, "admin_binding_publication", None)
         if bindings is not None:
             bindings.close()

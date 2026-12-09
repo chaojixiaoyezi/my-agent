@@ -15,8 +15,12 @@ target_scope_policy_enabled: false
 feishu_cli_backend_enabled: true
 # 本人身份的飞书资源需用户单独授权。共享文档/群资源继续使用应用身份，无需逐人登录。
 feishu_user_oauth_enabled: true
-# 部署者在飞书应用登记的准确回调 URI（HTTPS，路径 /feishu/oauth/callback）；空值表示本人授权尚未配置。
+# 部署者在飞书应用登记的准确回调 URI，路径固定 /feishu/oauth/callback；空值表示本人授权尚未配置。
+# 公网用 https；内网部署可用 http，但主机必须是回环（127.x、::1、localhost）或内网 IP 字面量（10/8、172.16/12、192.168/16、fc00::/7）。
 feishu_oauth_redirect_uri: ""
+# 只服务 OAuth 回调的独立监听地址，格式 "IP:端口"（如 "0.0.0.0:18990"）；空值不开启。
+# 开启后该端口只响应 GET /feishu/oauth/callback，其余路径一律 404；回调地址的端口和路径必须与它一致，否则 Gateway 拒绝启动。
+feishu_oauth_callback_listen: ""
 # 本人授权申请的用户 scopes；默认含本人会话发现、单聊/群历史、消息与云文档搜索、群成员名单、云文档只读、通讯录姓名与自动刷新。
 # 仍须应用后台申请发布且本人点击OAuth；定制列表是宿主上界，模型不能自选扩权。清单变化后已有授权须重新点授权卡。
 feishu_oauth_scopes: ["offline_access", "im:chat:read", "im:chat:readonly", "im:message:readonly", "im:message.p2p_msg:get_as_user", "im:message.group_msg:get_as_user", "search:message", "search:docs:read", "im:chat.members:read", "drive:drive:readonly", "wiki:wiki:readonly", "docx:document:readonly", "sheets:spreadsheet:readonly", "bitable:app:readonly", "contact:contact.base:readonly", "contact:user.base:readonly"]

@@ -1079,6 +1079,14 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
         return FeishuEventDisposition('ignored', 'FEISHU_MESSAGE_EMPTY')
     if not msg.user_id or not msg.conversation_id:
         return FeishuEventDisposition('ignored', 'FEISHU_EVENT_INVALID')
+    # 私聊粘贴的授权回调地址带一次性授权码，必须在会话锁暂存与派发之前截下。
+    from .feishu_agent_panel import _call_gateway_api
+    from .feishu_oauth_paste import oauth_paste_disposition
+
+    pasted = oauth_paste_disposition(adapter, msg, lambda text: _reply_oauth_paste(adapter, msg.user_id, text),
+                                     _call_gateway_api)
+    if pasted is not None:
+        return pasted
     lock_result = _session_message_lock_disposition(adapter, msg)
     if lock_result is not None:
         return lock_result
@@ -1092,6 +1100,11 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
     if adapter._dispatch(msg) is False:
         return FeishuEventDisposition('retryable', 'FEISHU_INGRESS_UNAVAILABLE')
     return FeishuEventDisposition('accepted')
+
+
+def _reply_oauth_paste(adapter: Any, user_id: str, text: str) -> bool:
+    token = adapter._get_tenant_access_token()
+    return bool(token) and bool(_send_feishu_rendered(user_id, text, token))
 
 
 # LLM: 密码卡发送失败只能影响 onboarding/解锁提示，不得抛异常破坏 adapter 消息循环。

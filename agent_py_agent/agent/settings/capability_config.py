@@ -133,6 +133,15 @@ class CapabilityConfig:
             "boundary_reason": 'OAuth准确回调地址，模型不能修改认证去向',
         },
     )
+    # 内网部署可另开只服务 OAuth 回调的监听（如 "0.0.0.0:18990"）；空值不开，回调仍走 Gateway 主端口。
+    feishu_oauth_callback_listen: str = field(
+        default="",
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "boundary_reason": '决定对外暴露的OAuth回调监听地址；模型不能开放端口或改认证去向',
+        },
+    )
     feishu_oauth_scopes: list[str] = field(
         default_factory=lambda: list(DEFAULT_FEISHU_OAUTH_SCOPES),
         metadata={
