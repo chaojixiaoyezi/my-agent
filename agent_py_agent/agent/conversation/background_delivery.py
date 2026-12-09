@@ -1362,3 +1362,58 @@ def _prepare_credential_safe_background_inputs(
         True,
         diagnostics,
     )
+
+
+# 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
+# 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
+def send_attention_notices(agent, job) -> dict[str, str]:
+    from .background_routing import (
+        BackgroundRouteDependencies,
+        resolve_background_route,
+    )
+    from .channels import DeliveryContext, ReplyEnvelope
+
+    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
+    pending = [item for item in attention.get('notices', []) if isinstance(item, dict) and item.get('status') == 'pending']
+    service = getattr(agent, 'delivery_service', None)
+    if not pending or service is None:
+        return {}
+    threads = agent.conversation_store.threads
+    thread = threads.load(str(job.get('thread_id') or ''))
+    if thread is None:
+        return {item['notice_id']: 'no_route' for item in pending}
+    home = getattr(agent, 'home_paths', None)
+    # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
+    channel, target = resolve_background_route(BackgroundRouteDependencies(
+        load_thread=threads.load,
+        owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
+        owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
+                                str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
+    results = {}
+    for item in pending:
+        context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
+                                  mode='proactive', idempotency_key=f"monitor-attention:{job['job_id']}:{item['notice_id']}")
+        try:
+            receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
+            results[item['notice_id']] = str(getattr(receipt, 'delivery_status', '') or 'failed')
+        except (OSError, RuntimeError, ValueError) as exc:
+            results[item['notice_id']] = f'failed:{type(exc).__name__}'
+    return results
+
+
+# 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
+def flush_attention(agent, job_id: str) -> None:
+    import logging
+
+    from ..scheduler.monitor_attention import record_notice_results
+
+    repository = getattr(agent, 'scheduler_repository', None)
+    if repository is None or not job_id:
+        return
+    try:
+        job = repository.get_job(job_id, include_deleted=True)
+        results = send_attention_notices(agent, job)
+        if results:
+            repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
+    except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口
+        logging.getLogger(__name__).warning('MONITOR_ATTENTION_NOTICE_DEFERRED job=%s error_type=%s', job_id, type(exc).__name__)

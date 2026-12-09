@@ -154,15 +154,18 @@ def test_scheduled_delivery_retry_uses_frozen_reply_without_second_model_turn(
     assert case.scheduler.tick(now=1_000) == []
     assert len(case.backend.prompts) == len(case.channels.attempts) == 1
     assert case.store.tasks.load(task_id).status == "completed"
-    queued = repository.get_active_run(task_id)
-    assert queued["status"] == "queued" and queued["claim_id"] == ""
+    # P1-1：执行已结束就按执行结果收口本轮（投递待重投），不再占住本轮；冻结信封仍由同一唤醒单独重投。
+    assert repository.get_active_run(task_id) is None
+    finished, errors = repository.history()
+    assert errors == [] and len(finished) == 1 and finished[0]["status"] == "done"
+    assert finished[0]["delivery_status"] == "pending"
+    assert finished[0]["delivery_reason"].startswith("result_pending_delivery:")
     pending = case.store.wakes.pending_one(case.signal.wake_signal_id)
     assert pending is not None
     frozen = pending.metadata["owner_delivery"]
     assert frozen["schema_version"] == "wake-owner-delivery.v2"
     assert (frozen["task_id"], frozen["reason"]) == (task_id, "scheduled_job_due")
     assert frozen["content"] == "已按计划完成。" and frozen["external_sent"] is False
-    assert repository.history()[0] == []
 
     # 持久退避从尝试结束起算；不能假定首次 tick 开始后 31 秒一定已到重投时刻。
     state, error = case.store.wakes.attempts.state_report(case.signal.wake_signal_id)
@@ -194,6 +197,7 @@ def test_scheduled_delivery_retry_uses_frozen_reply_without_second_model_turn(
     assert errors == [] and len(history) == 1
     assert history[0]["run_id"] == task_id and history[0]["status"] == "done"
     assert history[0]["response"] == frozen["content"]
+    # 重投完成后该轮历史补记最终投递状态（不再停在 pending）。
     assert history[0]["delivery_status"] == "sent"
     assert history[0]["delivery_reason"] == "cached_owner_delivery_retry"
     assert history[0]["claim_id"] == ""

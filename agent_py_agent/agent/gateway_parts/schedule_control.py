@@ -74,6 +74,8 @@ def snapshot_monitor_counts(home):
 
 
 def _monitor_count_facts(jobs, errors, runs, run_errors, orphan_count):
+    from ..scheduler.monitor_attention import monitor_attention_facts
+
     runs_known = not run_errors
     return {
         'total': len(jobs), 'active': sum(job['status'] == 'active' for job in jobs),
@@ -84,6 +86,7 @@ def _monitor_count_facts(jobs, errors, runs, run_errors, orphan_count):
         'queued_rules': sum(run['status'] in {'queued', 'claimed'} for run in runs) if runs_known else None,
         'waiting_rules': sum(run['status'] == 'waiting' for run in runs) if runs_known else None,
         'load_error_codes': sorted(set(errors + run_errors)),
+        'attention': monitor_attention_facts(jobs),
     }
 
 
@@ -122,6 +125,11 @@ def execute_schedule_control(agent, command, scope):
                           host_foreground_interactive=_foreground_admin_scope(owner_agent, scope))
         if operation not in {'get', 'history'}:
             stage = 'control'
+        if operation == 'settle':
+            facts = settle_monitor_occurrence(_control_agent(agent, repo), repo, job, parts[2],
+                                              int(parts[3]) if len(parts) == 4 else None,
+                                              channel=str(getattr(scope, 'channel', '') or 'slash_command'))
+            return _result(facts['ok'], facts['text'], facts, **({} if facts['ok'] else {'code': facts['error_code']}))
         if operation in {'delete', 'takeover', 'execution', 'cancel', 'recover'}:
             from ..scheduler.control import (
                 cancel_monitor,
@@ -428,3 +436,63 @@ def _space_label(scope):
     if owner.owner_kind == 'group':
         return f'监控空间：当前群（{owner.provider}:{owner.owner_id}）'
     return '监控空间：本人私人助手'
+
+
+# 用户可读的裁决词与 workflows settle_run 的 decision 一一对应。
+SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 'redo'}
+
+
+# 斜杠命令来自用户本人（TUI/飞书），redo 视为用户前台发起；多个待裁决轮次必须带序号，不替用户挑选。
+# 函数用途: 处理 /schedule settle：对监控的一个未确认轮次记录裁决，工作流运行经 workflows settle_run 收口。
+def settle_monitor_occurrence(agent, repository, job, word: str, number: int | None, *, channel: str = '') -> dict:
+    from copy import deepcopy
+    from pathlib import Path
+
+    from ..scheduler.monitor_attention import clock_text, monitor_name, monitor_ref
+    from ..tooling.workflows_tool import WorkflowsTool
+    from ..workflows.business_scope import WorkflowPolicyRefusal
+
+    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
+    open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
+    if not open_items:
+        return {'ok': False, 'error_code': 'SCHEDULE_NO_UNSETTLED_OCCURRENCE',
+                'text': '这个监控没有待裁决的未确认轮次；用 /schedule history 查看最近执行。'}
+    listing = '；'.join(f"{index}. {clock_text(item['at'])} 运行 {item.get('workflow_run_id') or item.get('scheduler_run_id')}"
+                       for index, item in enumerate(open_items, 1))
+    if number is None and len(open_items) > 1 or number is not None and not 1 <= number <= len(open_items):
+        return {'ok': False, 'error_code': 'SCHEDULER_ARGUMENTS_INVALID',
+                'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请带序号，例如 /schedule settle {monitor_ref(job)} {word} 1。"}
+    item = open_items[(number or 1) - 1]
+    decision = SETTLE_WORDS[word]
+    redo, already = None, False
+    if item.get('workflow_run_id'):
+        home = agent.home_paths
+        tool = WorkflowsTool(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
+        try:
+            receipt = tool._settle_run({'workflow_run_id': item['workflow_run_id'], 'decision': decision},
+                                       foreground_user=True, channel=channel or 'slash_command')
+            redo = receipt.get('redo')
+        except WorkflowPolicyRefusal as exc:
+            if exc.code != 'WORKFLOW_RUN_NOT_UNSETTLED':
+                return {'ok': False, 'error_code': exc.code, 'text': str((exc.details or {}).get('next_action') or exc.code)}
+            already = True
+    elif decision == 'redo':
+        return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
+                'text': f"这一轮不是工作流运行，不能按原输入重做；需要再跑一轮请用 /schedule run {monitor_ref(job)}。"}
+    run_id = item.get('scheduler_run_id')
+
+    def mark(current):
+        changed = deepcopy(current.get('attention') or {})
+        changed['uncertain'] = [{**entry, 'decision': 'settled_elsewhere' if already else decision, 'decided_at': time.time(), 'decided_via': channel or 'slash_command'}
+                                if isinstance(entry, dict) and entry.get('scheduler_run_id') == run_id and entry.get('decision') is None
+                                else entry for entry in changed.get('uncertain', [])]
+        return {**current, 'attention': changed}
+
+    repository.update_job_attention(job['job_id'], mark)
+    words = {'confirm_done': '已记录为"已发生"', 'confirm_not_done': '已记录为"未发生/接受不确定"', 'redo': '已按原输入另起一次新运行'}
+    text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮：{words[decision]}。"
+    if already:
+        text = f"监控「{monitor_name(job)}」{clock_text(item['at'])} 那一轮已经裁决过，本次未改动、未重做；已从待处理列表移除。"
+    if redo:
+        text += f"新运行 {redo.get('workflow_run_id') or '未启动'}（{redo.get('status') or '已受理'}）。"
+    return {'ok': True, 'decision': decision, 'workflow_run_id': item.get('workflow_run_id', ''), 'redo': redo, 'text': text}

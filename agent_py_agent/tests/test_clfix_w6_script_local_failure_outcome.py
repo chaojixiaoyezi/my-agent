@@ -43,7 +43,8 @@ def _workflow(**step_options):
 @pytest.mark.parametrize(("code", "options", "expected"), [
     ("import sys; sys.exit(1)", {}, "failed"),
     ("import sys; sys.exit(1)", {"access_targets": []}, "unknown"),
-    ("import time; time.sleep(5)", {"timeout_seconds": 0.2}, "unknown"),
+    # 网络被沙箱实际拒绝且无数据源时，超时被杀也不可能有外部效果：确定失败（effect_basis=sandbox_no_network）。
+    ("import time; time.sleep(5)", {"timeout_seconds": 0.2}, "failed"),
     ('print(\'{"value": 1}\')', {}, "confirmed"),
 ])
 def test_runner_outcome_for_observed_exits(tmp_path, code, options, expected):

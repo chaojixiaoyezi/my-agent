@@ -390,10 +390,10 @@ def test_scripts_tool_effective_resource_scopes_narrowing():
     assert tool.effective_resource_scopes({"action": "get", "script_id": "calc"}, None, Path("/tmp")) == ()
 
     # Definition mutations lock per-script identity
-    assert tool.effective_resource_scopes({"action": "register", "script_id": "calc"}, None, Path("/tmp")) == ("script:calc",)
+    assert tool.effective_resource_scopes({"action": "register", "effects": "external", "script_id": "calc"}, None, Path("/tmp")) == ("script:calc",)
     assert tool.effective_resource_scopes({"action": "update", "script_id": "script:calc"}, None, Path("/tmp")) == ("script:calc",)
     assert tool.effective_resource_scopes({"action": "delete", "script_id": "calc"}, None, Path("/tmp")) == ("script:calc",)
-    assert tool.effective_resource_scopes({"action": "register", "descriptor": {"name": "New"}}, None, Path("/tmp")) == ("script:create",)
+    assert tool.effective_resource_scopes({"action": "register", "effects": "external", "descriptor": {"name": "New"}}, None, Path("/tmp")) == ("script:create",)
 
 
 def test_concurrent_run_flow_a_allows_saving_flow_b(tmp_path: Path):

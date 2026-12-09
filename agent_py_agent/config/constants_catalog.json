@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2089,
+  "count": 2093,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12060,6 +12060,30 @@
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
     },
     {
+      "name": "NOTICE_ATTEMPTS_LIMIT",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 5,
+      "unit": "",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "PENDING_NOTICES_LIMIT",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 8,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每个监控最多排队的待发提醒；发送最多尝试的次数（之后只在 /status 显示）。"
+    },
+    {
+      "name": "UNCERTAIN_ITEMS_LIMIT",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 16,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每个监控最多保留的未裁决\"结果未确认\"轮次；更早的只计数，完整记录仍在 history。"
+    },
+    {
       "name": "SHADOW_CURSOR_MARGIN_SECONDS",
       "file": "agent_py_agent/agent/scheduler/monitor_shadow.py",
       "value": 600,
@@ -12138,6 +12162,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "查询和显式恢复等原资产根锁时共用有界等待。"
+    },
+    {
+      "name": "_DELIVERY_FINAL_LIMIT",
+      "file": "agent_py_agent/agent/scheduler/repository.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。"
     },
     {
       "name": "_MANUAL_DISPATCH_DELAY_SECONDS",

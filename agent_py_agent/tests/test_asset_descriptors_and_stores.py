@@ -1072,7 +1072,7 @@ def test_descriptor_diagnostic_reaches_actual_asset_tool_result(tmp_path, kind):
     home = tmp_path / kind
     if kind == 'script':
         tool = ScriptsTool(home)
-        params = {'action': 'register', 'description': '测试描述', 'script_id': 'test', 'descriptor': descriptor, 'code': 'print("{}")'}
+        params = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'test', 'descriptor': descriptor, 'code': 'print("{}")'}
     else:
         tool = WorkflowsTool(home)
         params = {'action': 'save', 'description': '测试描述', 'workflow_id': 'test',

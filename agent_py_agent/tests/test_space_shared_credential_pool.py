@@ -524,7 +524,7 @@ def test_registered_script_resolves_alias_every_run_and_follows_rotation(tmp_pat
     space = _space(tmp_path, kind)
     first = _secret(kind, 'script-1')
     ref1 = _submit(space, LOG_PORTAL, secret=first, alias=LOG_ALIAS)
-    registered = _tool(space, 'scripts', {'action': 'register', 'description': '测试描述', 'script_id': 'log_check', 'code': _SCRIPT,
+    registered = _tool(space, 'scripts', {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'log_check', 'code': _SCRIPT,
         'descriptor': {'name': '日志巡检', 'access_targets': [], 'data_sources': [],
                        'credential_refs': [{'credential_ref': ref1, 'alias': LOG_ALIAS}],
                        'io_contract': {'inputs': [], 'outputs': ['digest', 'ref']}}})

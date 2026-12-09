@@ -40,7 +40,7 @@ def _agent(tmp_path, group=''):
 # 函数用途: 为一个 owner 准备脚本、两个工作流（一个无描述）、一个自建 skill、一个监控。
 def _seed(agent, prefix):
     home = agent.home_paths.owner_home_dir
-    script = ScriptsTool(home).execute({'action': 'register', 'script_id': f'{prefix}sum', 'code': 'print(1)\n',
+    script = ScriptsTool(home).execute({'action': 'register', 'effects': 'external', 'script_id': f'{prefix}sum', 'code': 'print(1)\n',
                                         'descriptor': _DESCRIPTOR, 'description': '汇总脚本：输出 result'})
     assert script.ok, script.output
     definition = {'descriptor': {'name': '巡检', 'access_targets': [], 'data_sources': [], 'credential_refs': [],

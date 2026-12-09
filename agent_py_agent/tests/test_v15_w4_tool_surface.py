@@ -12,7 +12,7 @@ from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 # LLM: 仅构造临时测试资产，不读取当前用户资产。
 # 函数用途: 提供满足标准Key的脚本参数。
 def script_params(*, metadata=None, code='print(1)\n'):
-    return {'action': 'register', 'description': '测试描述', 'script_id': 'demo', 'code': code, 'descriptor': {
+    return {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': code, 'descriptor': {
         'name': 'demo', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
         'io_contract': {}, 'metadata': metadata or {}}}
 
@@ -92,7 +92,7 @@ def test_rollback_appends_version_and_lists_history(tmp_path, kind):
     tool = ScriptsTool(tmp_path) if kind == 'script' else WorkflowsTool(tmp_path)
     first = script_params() if kind == 'script' else workflow_params()
     call(tool, first)
-    changed = {**first, 'action': 'update', 'description': '测试描述', 'code': 'print(2)\n'} if kind == 'script' else workflow_params()
+    changed = {**first, 'action': 'update', 'effects': 'external', 'description': '测试描述', 'code': 'print(2)\n'} if kind == 'script' else workflow_params()
     if kind == 'workflow':
         changed['definition']['body_markdown'] = '第二版'
     call(tool, changed)

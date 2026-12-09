@@ -31,14 +31,16 @@ from agent_py_agent.tests.test_schedule_control import _agent
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
 
-def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local", delivery=None, script_code=None):
+def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local", delivery=None, script_code=None,
+               script_effects=None):
     agent = _agent(tmp_path)
     # 旧用例观察未错峰的精确周期身份；抖动单独由v15的真实派发测试验证。
     agent.scheduler_service.monitor_jitter_window_seconds = 0
     agent.backend = _Backend()
     home = agent.home_paths.owner_home_dir
     scripts = ScriptStore(home, workspace_root=tmp_path)
-    scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
+    scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本",
+                                        metadata={"effects": script_effects} if script_effects else {}),
         script_code or 'import json,sys\nx=json.load(sys.stdin)\nprint(json.dumps({"ok":True,"value":x.get("value")}))')
     workflows = WorkflowStore(home, workspace_root=tmp_path)
     workflows.save_workflow(WorkflowDefinition(AssetDescriptor(id="scheduled_workflow", kind="workflow", name="合成工作流"),

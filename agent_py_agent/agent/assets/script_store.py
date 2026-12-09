@@ -169,10 +169,17 @@ class ScriptStore(_AssetStore):
             next_asset_revision(old, expected_revision)
             if old:
                 descriptor = _preserve_history(descriptor, _record_descriptor(old))
+                previous_effects = (old.get('metadata') or {}).get('effects') if isinstance(old.get('metadata'), dict) else None
+                if previous_effects and 'effects' not in descriptor.metadata:
+                    # 宿主更新不带声明时沿用原声明，不因此丢失或产生新版本。
+                    descriptor = replace(descriptor, metadata={**descriptor.metadata, 'effects': previous_effects})
             else:
                 # 生命周期只在持根锁的新建时生成；同ID删除后重建不能复用旧摘要或调用方身份。
                 descriptor = replace(descriptor, metadata={**descriptor.metadata,
                     '_run_summary_generation': uuid.uuid4().hex})
+                if 'effects' not in descriptor.metadata:
+                    # 宿主登记（候选固化、草稿提升、资产图采纳）不替模型猜副作用，显式记 undeclared（按 external 对待）。
+                    descriptor = replace(descriptor, metadata={**descriptor.metadata, 'effects': 'undeclared'})
             if old and old["entrypoint"].casefold() == entrypoint.casefold():
                 entrypoint = options["entrypoint"] = old["entrypoint"]
             # 描述块不进 metadata，只由描述作用域写旁路文件（写在目标根，Owner 层才有作用域）；R2 在锁内对照旧记录判定。
