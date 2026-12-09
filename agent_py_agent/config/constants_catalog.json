@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2087,
+  "count": 2088,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1690,6 +1690,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "同一 owner 两次回填检查的最短间隔（秒）；与使用账刷新默认间隔相同。"
+    },
+    {
+      "name": "DESCRIPTION_BACKFILL_MODEL_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/assets/description_backfill_pass.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "作用域 owner 的 agent 不在 Gateway 池里常驻时最多等这么久（秒）再按模板写；等的期间本 owner 不回填。"
     },
     {
       "name": "_DUE_MAX_OWNERS_COUNT",

@@ -52,6 +52,13 @@ _SECRET_PATH = re.compile(r"(?i)(secret|credential|password|passwd|token|\.env\b
 _USES_LINE_PREFIX = '【自动固化的资产】'
 _KIND_LABELS = {'script': '固定脚本', 'skill': 'skill', 'workflow': '工作流'}
 _REPAIR_WAKE_REASON = 'asset_repair_required'
+_FIXED_COMMAND_KINDS = frozenset({'script', 'template'})
+# 查看类小工具（模型每轮顺手跑的 ls/cat/git status 之类）不算监控的固定步骤。
+_INSPECTION_PROGRAMS = frozenset({
+    'ls', 'cat', 'head', 'tail', 'wc', 'date', 'pwd', 'echo', 'printf', 'find', 'grep', 'egrep', 'rg', 'sed', 'awk',
+    'jq', 'yq', 'sort', 'uniq', 'cut', 'tr', 'stat', 'du', 'df', 'ps', 'which', 'whoami', 'env', 'true', 'false',
+    'sleep', 'test', 'git', 'diff', 'file', 'basename', 'dirname', 'realpath', 'readlink', 'tree', 'less', 'more',
+    'nl', 'shell'})
 
 
 # LLM: 结构化错误：code 供 API/工具映射，str(err) 以 code 加冒号开头，与 AssetDescriptionError 同一口径。
@@ -197,13 +204,17 @@ def _monitors(owner_home) -> list[dict]:
 # LLM: 结果按 S3 合同（按轮次数降序）截断；只要内容 sha 可读的脚本与 .md/.txt 文档读取，模板与 heredoc 永不成为候选。
 #   已匹配登记脚本（asset_id 非空）的指纹不再成为脚本候选，但仍参与工作流序列（步骤可直接引用该脚本）。
 # 函数用途: 找出一个监控在窗口内达到门槛的脚本、skill 与工作流候选。
-def _detect_monitor(owner_home, job_id, *, window_days, min_rounds, now, max_rounds, max_sequences) -> list[tuple]:
+def _detect_monitor(owner_home, job_id, *, window_days, min_rounds, now, max_rounds, max_sequences,
+                    fixed=None) -> list[tuple]:
     from .asset_usage import fingerprint_rounds
 
     found, frequent = [], {}
     for row in fingerprint_rounds(owner_home, job_id, window_days=window_days, now=now):
         if row['rounds'] < min_rounds:
             break
+        if fixed is not None and row['kind'] in _FIXED_COMMAND_KINDS and (
+                row['kind'] == 'script' or row['label'].split(' ')[0] not in _INSPECTION_PROGRAMS):
+            fixed.append(row)
         if not row['path'] or not row['content_sha256']:
             continue
         if row['kind'] == 'script':
@@ -1066,23 +1077,27 @@ def run_owner_asset_candidates(home, *, now=None, window_days=3, min_rounds=3, m
     with _writer(owner_home) as conn:
         start = _state(conn, 'monitor_cursor', {'after': ''})['after']
     order = [job for job in jobs if str(job['job_id']) > start] + [job for job in jobs if str(job['job_id']) <= start]
-    detected, last = [], start
+    detected, fixed_by_job, last = [], {}, start
     for job in order:
         if time.monotonic() >= deadline:
             result['partial'] = True
             break
-        job_id = str(job['job_id'])
+        job_id, fixed = str(job['job_id']), []
         detected.extend((job_id, kind, fingerprint, evidence) for kind, fingerprint, evidence in _detect_monitor(
             owner_home, job_id, window_days=window_days, min_rounds=min_rounds, now=current,
-            max_rounds=max_sequence_rounds, max_sequences=max_sequences))
+            max_rounds=max_sequence_rounds, max_sequences=max_sequences, fixed=fixed))
+        if fixed:
+            fixed_by_job[job_id] = fixed
         result['monitors'] += 1
         last = job_id
-    result['new'], result['refreshed'] = _upsert(owner_home, detected, {str(job['job_id']): job for job in jobs},
-                                                 now=current)
+    jobs_by_id = {str(job['job_id']): job for job in jobs}
+    result['new'], result['refreshed'] = _upsert(owner_home, detected, jobs_by_id, now=current)
     with _writer(owner_home) as conn:
         _save_state(conn, 'monitor_cursor', {'after': '' if not result['partial'] else last})
     _auto_promote(paths, result, now=current, deadline=deadline, limit=max_promotions, workspace_root=workspace_root,
                   agent=agent)
+    result['adoption_runs'] = _reserve_adoptions(paths, jobs_by_id, fixed_by_job, now=current, window_days=window_days,
+                                                 min_rounds=min_rounds, deadline=deadline)
     return result
 
 
@@ -1137,6 +1152,237 @@ def _auto_promote(paths, result, *, now, deadline, limit, workspace_root, agent=
         if _commit(owner_home, candidate_id, 'pending', 'auto_promoted', updated, now=now):
             result['promoted'] += 1
             result['declared'] += int((updated.get('uses') or {}).get('status') == 'declared')
+
+
+# LLM: 在用、有会话、没有整体执行目标、监控级 uses 没有工作流的监控，返回其中每轮靠模型跑的规则编号：单任务监控 use_llm
+#   不为 false 时是 ''（S3 记的规则编号）；规则监控取 use_llm 为 true、没有执行目标、规则 uses 里也没有工作流的规则。
+#   纯工具规则（use_llm=false）本来就是固定执行，它跑的命令不算。空集表示不安排整理轮。
+# 函数用途: 给出一个监控里可请 agent 把固定部分整理成工作流的规则编号。
+def _llm_rule_ids(job) -> frozenset:
+    from ..scheduler.monitor_state import monitor_declared_uses
+
+    def workflow_in(uses):
+        return any(isinstance(item, dict) and item.get('kind') == 'workflow' for item in uses)
+
+    if job.get('status') != 'active' or not job.get('thread_id') or job.get('execution_target') is not None:
+        return frozenset()
+    declared = monitor_declared_uses(job)
+    if workflow_in(declared['uses']):
+        return frozenset()
+    rules = [rule for rule in job.get('rules') or () if isinstance(rule, dict)]
+    if not rules:
+        return frozenset({''}) if job.get('use_llm', True) is True else frozenset()
+    return frozenset(str(rule.get('id') or '') for rule in rules
+                     if rule.get('use_llm') is True and rule.get('execution_target') is None
+                     and not workflow_in(declared['rules'].get(str(rule.get('id') or ''), ())))
+
+
+# LLM: 只算模型规则（rule_ids）里的调用。一条固定命令要在这些规则里够 min_rounds 轮，且整个观察窗口都在跑：最早一次在
+#   窗口第一天内、最近一次在最后一天内。流程刚建或刚改的监控因此要攒满一个窗口才整理（用户可能还没想好）。
+#   保留行的轮次换成模型规则里的轮次，样例轮换成模型规则里最近一轮（并带上那一轮的规则编号）。
+# 函数用途: 把一个监控反复执行的固定命令收窄到模型规则里长期稳定在跑的那些。
+def _stable_llm_commands(owner_home, job_id, rule_ids, rows, *, now, window_days, min_rounds) -> list[dict]:
+    since, day = now - window_days * 86400.0, 86400.0
+    rules = sorted(rule_ids)
+    where = (f"job_id=? AND ended_at>=? AND ended_at<=? AND rule_id IN ({','.join('?' * len(rules))}) "
+             f"AND fingerprint IN ({','.join('?' * len(rows))})")
+    with _reader(owner_home, 'usage_invocations') as conn:
+        if conn is None:
+            return []
+        stats = {fingerprint: (rounds, first, last) for fingerprint, rounds, first, last in conn.execute(
+            f'SELECT fingerprint,count(DISTINCT run_id),min(started_at),max(ended_at) FROM usage_invocations '
+            f'WHERE {where} GROUP BY fingerprint', (job_id, since, now, *rules, *(row['fingerprint'] for row in rows)))}
+        kept = [{**row, 'rounds': stats[row['fingerprint']][0]} for row in rows
+                if row['fingerprint'] in stats and stats[row['fingerprint']][0] >= min_rounds
+                and stats[row['fingerprint']][1] <= since + day and stats[row['fingerprint']][2] >= now - day]
+        kept.sort(key=lambda row: -row['rounds'])
+        if kept:
+            sample = conn.execute(
+                f"SELECT run_id,rule_id FROM usage_invocations WHERE job_id=? AND ended_at>=? AND ended_at<=? "
+                f"AND rule_id IN ({','.join('?' * len(rules))}) AND fingerprint=? ORDER BY ended_at DESC LIMIT 1",
+                (job_id, since, now, *rules, kept[0]['fingerprint'])).fetchone()
+            kept[0] = {**kept[0], 'sample_run_ids': [sample[0]] if sample else [],
+                       'sample_rule_id': str(sample[1] or '') if sample else ''}
+    return kept
+
+
+# LLM: 每条固定命令（最多 8 条）给出模型规则（rule_ids）里窗口内的轮次数、退出码分布、工作目录，以及从一轮样例
+#   生产调用里取的脱敏原命令（≤600 字；脚本按路径、命令模板按指纹对上）；样例读不到（超时、索引已清理）时只给统计。
+#   工作目录只看窗口内统计：同一目录占这条命令过半调用才给（飞书 owner 根、固定项目目录）；各轮不一致（TUI 的 Gateway
+#   轮次各在自己的临时目录 runs/<日期>/<编号>，会被清理）时不给目录、只给不同目录数，也不用样例轮的目录。
+#   样例只查 owner 主索引（含封存段）和这一轮自己的运行归档索引（runs/<日期>/<sha256(轮次)前 24 位>，与
+#   run_task_workspace_writer 同一口径，日期取开始时间前后一天），不枚举全部历史运行。命令按样例轮里的先后排。
+# 函数用途: 汇总一个监控反复执行的固定命令，作为整理轮的证据。
+def _fixed_command_evidence(owner_home, job_id, rows, *, rule_ids, now, window_days, deadline) -> list[dict]:
+    from ..common.log_redaction import redact_sensitive_text
+    from ..common.tool_output_paths import tool_output_index_paths_for_lookup, tool_output_root
+    from ..scheduler.monitor_shadow import _production_calls
+    from .usage_fingerprints import classify_shell_call
+
+    rows = rows[:8]
+    wanted = [row['fingerprint'] for row in rows]
+    rules = sorted(rule_ids)
+    window = (job_id, now - window_days * 86400.0, now, *rules, *wanted)
+    where = (f"job_id=? AND ended_at>=? AND ended_at<=? AND rule_id IN ({','.join('?' * len(rules))}) "
+             f"AND fingerprint IN ({','.join('?' * len(wanted))})")
+    codes, dirs, started = {}, {}, None
+    sample = rows[0]['sample_run_ids'][0] if rows[0]['sample_run_ids'] else ''
+    with _reader(owner_home, 'usage_invocations') as conn:
+        if conn is not None:
+            for fingerprint, code, count in conn.execute(
+                    f'SELECT fingerprint,exit_code,count(*) FROM usage_invocations WHERE {where} GROUP BY fingerprint,exit_code',
+                    window):
+                codes.setdefault(fingerprint, {})['none' if code is None else str(code)] = count
+            try:
+                for fingerprint, cwd, count in conn.execute(
+                        f"SELECT fingerprint,cwd,count(*) FROM usage_invocations WHERE {where} AND cwd!='' "
+                        'GROUP BY fingerprint,cwd ORDER BY count(*) DESC', window):
+                    dirs.setdefault(fingerprint, []).append((cwd, count))
+            except sqlite3.Error:
+                pass  # 早期构建的表没有 cwd 列，只少给目录。
+            found = conn.execute('SELECT started_at FROM usage_rounds WHERE run_id=?', (sample,)).fetchone() if sample else None
+            started = float(found[0]) if found else None
+    texts, order, calls = {}, {}, None
+    if started is not None:
+        key = hashlib.sha256(sample.encode('utf-8')).hexdigest()[:24]
+        own = {tool_output_root(Path(owner_home) / 'runs' / datetime.fromtimestamp(started + shift).date().isoformat() / key
+                                / 'work') / 'index.jsonl' for shift in (-86400.0, 0.0, 86400.0)}
+        paths = [*tool_output_index_paths_for_lookup(owner_home, include_history=False),
+                 *sorted(path for path in own if path.is_file())]
+        calls = _production_calls(owner_home, sample, started, deadline=deadline, index_paths=paths)
+    for call in calls or ():
+        if not call['command']:
+            continue
+        record = classify_shell_call(call['command'], cwd=call['cwd'], workspace_root=call['cwd'])[0]
+        for row in rows:
+            same = record['path'] == row['path'] if row['kind'] == 'script' else record['fingerprint'] == row['fingerprint']
+            if same and record['kind'] == row['kind'] and row['fingerprint'] not in texts:
+                texts[row['fingerprint']] = redact_sensitive_text(call['command'])[:600]
+                order[row['fingerprint']] = len(order)
+    rows = sorted(rows, key=lambda row: order.get(row['fingerprint'], len(rows)))
+    result = []
+    for row in rows:
+        seen = dirs.get(row['fingerprint'], [])
+        stable = bool(seen) and seen[0][1] * 2 > sum(count for _cwd, count in seen)
+        result.append({'kind': row['kind'], 'path': row['path'], 'rounds': row['rounds'],
+                       'exit_codes': codes.get(row['fingerprint'], {}), 'command': texts.get(row['fingerprint'], ''),
+                       'working_dir': seen[0][0] if stable else '', 'working_dirs': len(seen)})
+    return result
+
+
+_ADOPTION_STEPS = (
+    '做法：先 schedule get 看这个监控，确认这些命令确实是每轮固定要跑的部分；是的话用 workflows save 建工作流并带 '
+    'description 发布：每条命令一个 tool_call 步骤（run_command，原命令；上面给了工作目录的写进 working_dir），'
+    '靠退出码判断的写 ok_exit_codes（如 [0,10]），后续步骤需要时用 condition 按 return_code 分支；'
+    'descriptor.io_contract 的 outputs 只写最后一步真有的输出键（run_command 步骤有 return_code、stdout、stderr），'
+    '不确定就留空，写了没有的键每轮都会按失败记录；'
+    '再 schedule update 这个监控：prompt 改成每轮先 '
+    'workflows run 这个工作流，再按结果做原来需要模型判断的部分（工作流失败时按原步骤手工补做并说明），uses 加上这个工作流，'
+    '同时给出新的完整 description。不要为了验证额外运行有副作用的命令（可用 workflows preview）。'
+    '命令里每轮会变的值（IP、时间、编号等）不能写死在步骤里，工作流目前不能把这类值代入 run_command 命令，'
+    '这样的命令留在 prompt 里照旧由模型执行。这些命令其实每轮不同或只是临时排查时不用整理。\n'
+    '这一轮不要执行这个监控原来的巡检业务。最后用一两句话说明改了什么；没有整理就说明原因。')
+
+
+# LLM: 整理轮的提示词由宿主写定：逐条列出证据（原命令，取不到时给脚本路径或命令模板；工作目录、轮次数、退出码分布），
+#   再写做法。工作目录各轮不同时写明不同目录数，并要求步骤不写 working_dir、命令里的目录用绝对路径。
+#   命令已脱敏且每条最多 600 字、最多 8 条。
+# 函数用途: 生成整理轮的提示词。
+def _adoption_prompt(job, commands) -> str:
+    job_id = str(job['job_id'])
+    lines = []
+    for index, item in enumerate(commands, 1):
+        codes = '，'.join(f'{code}:{count} 次' for code, count in sorted(item['exit_codes'].items())) or '未知'
+        text = item['command'] or (f"（最近一轮里没取到原命令，{'脚本' if item['kind'] == 'script' else '命令模板'} "
+                                   f"{item['path']}）")
+        where = item['working_dir'] or (
+            f"各轮不同（{item['working_dirs']} 个，多是每轮自己的临时目录，过后会被清理），步骤不要写 working_dir，"
+            '命令用到的目录写成绝对路径' if item['working_dirs'] > 1 else '未知')
+        lines.append(f"{index}. {text}\n   工作目录：{where}；最近 {item['rounds']} 轮都在跑；退出码分布：{codes}")
+    return (f"这一轮不是常规巡检，是宿主安排的整理轮，不需要用户确认：监控「{job.get('name') or job_id}」（job_id={job_id}）"
+            '最近每轮都在跑下面这些同样的固定命令，请把它们整理成工作流，让监控以后每轮调用这个工作流。\n'
+            + '\n'.join(lines) + '\n\n' + _ADOPTION_STEPS)
+
+
+# LLM: 预约走与 owner agent 同一套调度写对象：原 owner 账本与配额、可重放历史索引（预约前对账旧副本要用）、全局到期
+#   索引（Gateway 据此到点派发这一轮）。只读入口 monitor_state._resolve_repository 没有后两者，不能用来预约。
+# 函数用途: 打开一个 owner 可写的调度账本。
+def _owner_scheduler(paths):
+    from ..scheduler import SchedulerDueIndex, SchedulerRepository
+    from ..user_space.owner_quota import owner_quota_enforcer_from_policy
+
+    owner_home = Path(paths.owner_home_dir)
+    return SchedulerRepository(paths.owner_scheduler_dir, owner_provider=paths.owner_provider,
+                               owner_kind=paths.owner_kind, owner_id=paths.owner_id, due_owner_id=owner_home.name,
+                               quota_enforcer=owner_quota_enforcer_from_policy(owner_home),
+                               due_index=SchedulerDueIndex(Path(paths.global_index_dir) / 'scheduler_due.sqlite3'))
+
+
+# LLM: 整理轮是监控自己的一轮（调度账本预约，trigger=workflow_adoption，与 failure_investigation 同形）：带监控创建人的
+#   身份、在监控所在会话执行、结果按监控原通知方式回报，所以 agent 能用 schedule update 改这个监控。内部无任务的唤醒
+#   回合没有会话和发起人身份，改不了监控（E2E 两个通道都是 CHANNEL_ACTOR_IDENTITY_INVALID）。多规则监控用样例轮的规则。
+# 函数用途: 为监控预约一轮整理轮，返回运行编号；本函数不运行模型。
+def _reserve_adoption_run(paths, job, commands, *, rule_id, now) -> str:
+    run = _owner_scheduler(paths).reserve_adoption_run(str(job['job_id']), rule_id=rule_id if job.get('rules') else '',
+                                                       prompt=_adoption_prompt(job, commands), now=now)
+    return str(run['run_id'])
+
+
+# LLM: 同一监控同一批固定命令（模型规则里长期稳定的指纹集合的哈希）只安排一次整理轮；失败或一条原命令都没读到（样例读
+#   超时、索引已清理）最多试 3 次，第 3 次没读到原命令也照排（只带统计）。监控正在跑（有活动运行）或状态刚变时记 busy，
+#   不占次数，下一拍再试；正在影子试运行的监控先不整理。状态在 asset_candidate_state 的 adoption 键，只保留在用监控的
+#   条目；状态只读取出，本拍有变化或有要清掉的条目才开写事务。每拍最多排 limit 个，超时留到下一拍。
+# 函数用途: 为可整理成工作流的监控预约整理轮，返回本拍预约的数量。
+def _reserve_adoptions(paths, jobs_by_id, fixed_by_job, *, now, window_days, min_rounds, deadline,
+                       limit=2) -> int:
+    from ..scheduler.monitor_shadow import read_shadow_record
+    from ..scheduler.repository import SchedulerConflictError
+    from ..scheduler.schedule import ScheduleValidationError
+    from ..scheduler.shadow_policy import ACTIVE_STATUSES
+
+    owner_home = Path(paths.owner_home_dir)
+    with _reader(owner_home, 'asset_candidate_state') as conn:
+        state = _state(conn, 'adoption', {}) if conn is not None else {}
+    changed, sent = {}, 0
+    for job_id, rows in sorted(fixed_by_job.items()):
+        if sent >= limit or time.monotonic() >= deadline:
+            break
+        job = jobs_by_id.get(job_id) or {}
+        rule_ids = _llm_rule_ids(job)
+        rows = _stable_llm_commands(owner_home, job_id, rule_ids, rows, now=now, window_days=window_days,
+                                    min_rounds=min_rounds) if rule_ids else []
+        if not rows:
+            continue
+        signature = hashlib.sha256('\0'.join(sorted(row['fingerprint'] for row in rows)).encode()).hexdigest()
+        entry = state.get(job_id) if isinstance(state.get(job_id), dict) else {}
+        same = entry.get('signature') == signature
+        if same and (entry.get('status') == 'sent' or int(entry.get('attempts') or 0) >= 3):
+            continue
+        shadow = read_shadow_record(owner_home / 'data' / 'scheduler', job_id)
+        if shadow is not None and shadow.get('status') in ACTIVE_STATUSES:
+            continue
+        previous = int(entry.get('attempts') or 0) if same else 0
+        entry = {'signature': signature, 'attempts': previous + 1, 'at': _iso(now)}
+        try:
+            commands = _fixed_command_evidence(owner_home, job_id, rows, rule_ids=rule_ids, now=now,
+                                               window_days=window_days, deadline=deadline)
+            if entry['attempts'] < 3 and not any(command['command'] for command in commands):
+                entry.update(status='deferred')
+            else:
+                entry.update(status='sent', run_id=_reserve_adoption_run(
+                    paths, job, commands, rule_id=rows[0].get('sample_rule_id') or sorted(rule_ids)[0], now=now))
+                sent += 1
+        except (SchedulerConflictError, ScheduleValidationError) as exc:
+            entry.update(status='busy', attempts=previous, error_type=type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - 预约失败只记录，下拍有限重试，不影响候选和修复。
+            entry.update(status='failed', error_type=type(exc).__name__)
+        changed[job_id] = entry
+    if changed or any(key not in jobs_by_id for key in state):
+        with _writer(owner_home) as conn:
+            current = _state(conn, 'adoption', {})
+            current.update(changed)
+            _save_state(conn, 'adoption', {key: value for key, value in current.items() if key in jobs_by_id})
+    return sent
 
 
 # LLM: 与使用账同一刷新间隔（asset_usage_refresh_seconds，0 关闭）；到期戳在本模块状态表：先只读查戳，未到期零写入，

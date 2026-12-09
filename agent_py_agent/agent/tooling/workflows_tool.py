@@ -278,6 +278,13 @@ def _typed_definition_spec(spec):
         target_node = _resolve_local_def(definitions, nested_prop)
         if target_node is not None:
             _annotate_schema_properties(target_node, nested_map)
+    _resolve_local_def(definitions, step_fields['tool_spec'])['properties']['ok_exit_codes'] = {
+        'type': 'array', 'items': {'type': 'integer', 'minimum': 0, 'maximum': 255}, 'minItems': 1, 'maxItems': 16,
+        'description': ('只用于 run_command：按成功记录的命令退出码（0 总是成功）。固定命令在原目录跑：'
+                        '{"tool_name":"run_command","arguments":{"command":"python3 -m checker --round",'
+                        '"working_dir":"<原目录>"},"ok_exit_codes":[0,10]}；步骤输出带 return_code、stdout、stderr'
+                        '（过长时保留头尾），io_contract.outputs 只写这些真有的键；后续步骤用 condition '
+                        '{"op":"eq","ref":{"step_id":"该步骤","key":"return_code"},"value":10} 分支。')}
     definitions['WorkflowStepDefinition']['properties']['condition']['description'] = (
         '结构化条件优先：{"op":"gte","ref":{"step_id":"$inputs","key":"count"},"value":2}；'
         '支持eq/neq/gt/gte/lt/lte/in/not_in/exists/not_exists/regex，数值须传JSON数值。'

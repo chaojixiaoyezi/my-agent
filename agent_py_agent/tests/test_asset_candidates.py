@@ -115,10 +115,11 @@ def _round_calls(monitor, day, position):
 #   SchedulerRepository 产生，工具索引行与生产同形（parameters.working_dir 为绝对路径，没有 cwd 键），再经 S3 抽取。
 #   工作区与生产同形：TUI 在 owner 根外的项目目录（会话 cwd），飞书在自己的 owner 工作区（scoped owner 只读 owner 根内
 #   的源文件）；gateway_shape 同 E2E 实测的 Gateway 形状——会话不记 cwd，轮次在 owner 根下的任务目录 tasks/fixture 里跑；
-#   calls 可替换每轮调用。
+#   calls 可替换每轮调用；给 rules 时建规则监控，calls 返回 {规则编号: 调用}，同一轮各规则依次各跑一次；policy 原样建进监控；
+#   round_cwd(home, workspace, run_id, begin) 可给每轮调用记下的 working_dir（默认都是 workspace）。
 # 函数用途: 构建 job50 形状夹具，返回 {'jobs', 'threads', 'store', 'workspace', 'rounds'}。
 def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, register=False, gateway_shape=False,
-           calls=None):
+           calls=None, rules=None, policy=None, round_cwd=None):
     home = _owner(tmp_path / "home", owner_kind)
     workspace = (Path(home.owner_home_dir) / "tasks" / "fixture" if gateway_shape
                  else tmp_path / "project" if owner_kind == "local" else Path(home.owner_workspace_dir))
@@ -134,7 +135,8 @@ def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, reg
     for monitor in range(monitors):
         store, thread_id = _thread(home, None if gateway_shape else workspace)
         job, _ = repo.create_job(SchedulerJobCreateRequest(
-            name=f"job50_{monitor}", prompt="巡检", thread_id=thread_id, source_request_id=f"req-job50-{monitor}",
+            name=f"job50_{monitor}", prompt="" if rules else "巡检", thread_id=thread_id,
+            source_request_id=f"req-job50-{monitor}", rules=rules, policy=policy,
             schedule={"kind": "every", "every_seconds": 1200, "anchor_at": start - 7 * 86400, "timezone": "UTC"},
             now=start - 7 * 86400))
         jobs.append(job["job_id"])
@@ -142,25 +144,29 @@ def _build(tmp_path, owner_kind, *, monitors=1, per_day=72, days=3, now=NOW, reg
     index = Path(home.owner_home_dir) / "blobs" / "tool_outputs" / "index.jsonl"
     index.parent.mkdir(parents=True, exist_ok=True)
     rounds = 0
-    plan = [(start - 4 * 3600 - 86400 + position * 1200, [("python3 tmp/old_probe.py", 0)], monitor)
+    old = [("python3 tmp/old_probe.py", 0)]
+    plan = [(start - 4 * 3600 - 86400 + position * 1200, {rules[0]["id"]: old} if rules else old, monitor)
             for monitor in range(monitors) for position in range(5)]
     plan += [(start + day * 86400 + position * 1200 + monitor * 3, round_calls(monitor, day, position), monitor)
              for day in range(days) for position in range(per_day) for monitor in range(monitors)]
     with index.open("a", encoding="utf-8") as handle:
-        for begin, calls, monitor in plan:
-            run = repo.reserve_manual_run(jobs[monitor], now=begin - 2)
-            claim = repo.claim_run(run["run_id"], lease_seconds=900, now=begin - 1)
-            repo.mark_run_running(run["run_id"], claim["claim_id"], now=begin)
-            for number, (command, code) in enumerate(calls):
-                handle.write(json.dumps({
-                    "kind": "tool_call", "tool": "run_command", "call_id": f"{run['run_id']}-c{number}",
-                    "scoped_call_id": f"scope:{run['run_id']}-c{number}", "task_id": run["run_id"],
-                    "run_id": f"arun-{run['run_id']}",
-                    "parameters": {"command": command, "working_dir": str(workspace), "timeout": 120},
-                    "tool_process": {"exit_code": code}, "created_at": _iso(begin + 2 * (number + 1))}) + "\n")
-            handle.flush()
-            repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=begin + 97.0))
-            rounds += 1
+        for first, produced, monitor in plan:
+            for offset, (rule_id, calls) in enumerate(produced.items() if isinstance(produced, dict) else [("", produced)]):
+                begin = first + offset * 100
+                run = repo.reserve_manual_run(jobs[monitor], rule_id=rule_id, now=begin - 2)
+                claim = repo.claim_run(run["run_id"], lease_seconds=900, now=begin - 1)
+                repo.mark_run_running(run["run_id"], claim["claim_id"], now=begin)
+                cwd = workspace if round_cwd is None else round_cwd(home, workspace, run["run_id"], begin)
+                for number, (command, code) in enumerate(calls):
+                    handle.write(json.dumps({
+                        "kind": "tool_call", "tool": "run_command", "call_id": f"{run['run_id']}-c{number}",
+                        "scoped_call_id": f"scope:{run['run_id']}-c{number}", "task_id": run["run_id"],
+                        "run_id": f"arun-{run['run_id']}",
+                        "parameters": {"command": command, "working_dir": str(cwd), "timeout": 120},
+                        "tool_process": {"exit_code": code}, "created_at": _iso(begin + 2 * (number + 1))}) + "\n")
+                handle.flush()
+                repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=begin + 97.0))
+                rounds += 1
     for _pass in range(80):
         if not usage_store.run_owner_usage_maintenance(home, now=now).get("partial"):
             break
@@ -612,3 +618,298 @@ def test_gateway_and_cli_maintenance_hooks_call_the_candidate_pass(tmp_path, mon
     agent = SimpleNamespace(home_paths=local, root=tmp_path, capability_config_path=str(tmp_path / "missing.yaml"))
     owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=NOW)
     assert order == [("usage", local_id), ("candidates", local_id)]
+
+
+# 预约的整理轮（调度账本里监控自己的活动运行，trigger=workflow_adoption），以及生成提示词时用的证据。
+def _adoption_runs(home):
+    active, errors = _repository(home).active_runs_by_job()
+    assert not errors
+    return [run for run in active.values() if run["trigger"] == "workflow_adoption"]
+
+
+@pytest.fixture
+def evidence(monkeypatch):
+    seen = []
+    real = ac._adoption_prompt
+
+    def capture(job, commands):
+        seen.append(commands)
+        return real(job, commands)
+
+    monkeypatch.setattr(ac, "_adoption_prompt", capture)
+    return seen
+
+
+# 整理轮（agent 自动把监控整理成工作流）：job50 形状（3 天 ×72 轮，脚本 + 同轮重试 + 内联代码 + 查看类模板），
+#   给监控预约一轮整理轮（在监控所在会话、用监控自己的身份跑），证据按样例轮的先后列出固定脚本、原命令、原目录和
+#   退出码分布，写进这一轮的提示词；查看类小工具与早已不跑的脚本（tools/registered.py 只在第一天跑过）不进证据；
+#   同一批命令不再安排。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_monitor_repeating_fixed_scripts_gets_an_adoption_round(tmp_path, backfill, evidence, owner_kind):
+    built = _build(tmp_path, owner_kind, gateway_shape=True)
+    home, job_id = built["home"], built["jobs"][0]
+    result = ac.run_owner_asset_candidates(home, now=NOW)
+    assert result["adoption_runs"] == 1
+    [run] = _adoption_runs(home)
+    assert (run["job_id"], run["thread_id"], run["status"], run["use_llm"]) == (job_id, built["threads"][0], "queued", True)
+    assert run["tool"] is None and run["execution_target"] is None and run["precheck"] is None
+    assert run["creator"] == _repository(home).get_job(job_id)["creator"]
+    [commands] = evidence
+    assert {item["kind"] for item in commands} == {"script"} and [item["path"] for item in commands] == SEQUENCE
+    expected = Counter(str(code) for day in range(3) for position in range(72)
+                       for command, code in _round_calls(0, day, position) if command.endswith("run_round.sh"))
+    first = commands[0]
+    assert first["command"] == "cd monitor && bash run_round.sh" and first["working_dir"] == str(built["workspace"])
+    assert first["exit_codes"] == dict(expected) and first["rounds"] == 216
+    assert commands[1]["command"] == "python3 monitor/judge.py --round 71"
+    prompt = run["prompt"]
+    assert f"job_id={job_id}" in prompt and "workflows save" in prompt and "ok_exit_codes" in prompt
+    assert "schedule update" in prompt and "不能写死" in prompt and "不要执行这个监控原来的巡检业务" in prompt
+    positions = [prompt.index(item["command"]) for item in commands]
+    assert positions == sorted(positions) and f"工作目录：{built['workspace']}；最近 216 轮都在跑" in prompt
+    assert ac.run_owner_asset_candidates(home, now=NOW + 60)["adoption_runs"] == 0
+    assert len(_adoption_runs(home)) == 1
+
+
+# 模块命令（命令模板）：证据带原命令；样例轮里没有的固定命令（隔轮才跑）只给统计，提示词里给命令模板。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_monitor_repeating_a_module_command_adopts_with_the_original_command(tmp_path, backfill, evidence, owner_kind):
+    def calls(monitor, day, position):
+        every_other = [("cd job && python3 -m collector --all", 0)] if position % 2 == 0 else []
+        return [(f"cd job && python3 -m checker --round {day * 72 + position}", 10 if position % 4 else 0),
+                *every_other, ("ls -la job/state", 0), ("git status --short", 0), ("date +%s", 0)]
+
+    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
+    [run] = _adoption_runs(built["home"])
+    [[command, collector]] = evidence
+    assert command["kind"] == "template" and command["command"] == "cd job && python3 -m checker --round 215"
+    assert command["exit_codes"] == {"0": 54, "10": 162} and command["working_dir"] == str(built["workspace"])
+    assert (collector["command"], collector["rounds"], collector["exit_codes"]) == ("", 108, {"0": 108})
+    assert collector["working_dir"] == str(built["workspace"])
+    assert "1. cd job && python3 -m checker --round 215" in run["prompt"] and "退出码分布：0:54 次，10:162 次" in run["prompt"]
+    assert f"2. （最近一轮里没取到原命令，命令模板 {collector['path']}）" in run["prompt"]
+
+
+# 真实数据 pycron 形状：固定命令只在纯工具规则里跑（模型规则只看日志）不整理；模型规则自己跑同一条命令时才整理，
+#   证据只算模型规则的轮次，整理轮用这条模型规则，来源是监控所在会话。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_fixed_commands_of_tool_rules_do_not_adopt(tmp_path, backfill, evidence, owner_kind):
+    command = "cd pycron && python3 -m pytest -q > pycron/last.log 2>&1; echo PYTEST_EXIT=$?"
+    every = {"kind": "every", "every_seconds": 3600, "anchor_at": NOW - 10 * 86400, "timezone": "UTC"}
+    rules = [{"id": "tests", "name": "跑测试", "enabled": True, "use_llm": False, "schedule": every,
+              "tool": {"name": "run_command", "arguments": {"command": command}}},
+             {"id": "notify", "name": "失败通知", "enabled": True, "use_llm": True, "schedule": every,
+              "prompt": "读 pycron/last.log，失败就通知。"}]
+    llm_runs_it = {"on": False}
+
+    def calls(monitor, day, position):
+        notify = [(command, 0)] if llm_runs_it["on"] else [("tail -3 pycron/last.log", 0)]
+        return {"tests": [(command, 0)], "notify": notify}
+
+    built = _build(tmp_path / "tool", owner_kind, gateway_shape=True, calls=calls, rules=rules, per_day=24)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 0
+    assert _adoption_runs(built["home"]) == [] and evidence == []
+    llm_runs_it["on"] = True
+    built = _build(tmp_path / "llm", owner_kind, gateway_shape=True, calls=calls, rules=rules, per_day=24)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
+    [run] = _adoption_runs(built["home"])
+    [[item]] = evidence
+    # 整理轮沿这条规则原来的执行方式（这里是独立线程），来源仍是监控所在会话。
+    assert (run["origin_thread_id"], run["rule_id"], item["command"]) == (built["threads"][0], "notify", command)
+    assert item["rounds"] == 72 and item["exit_codes"] == {"0": 72}
+
+
+# "长期"：同一批固定命令要整个观察窗口都在跑。只在最后一天才开始跑（刚建或刚改流程）的不整理；早就不跑的也不整理。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_young_or_stopped_procedures_do_not_adopt(tmp_path, backfill, evidence, owner_kind):
+    def calls(monitor, day, position):
+        young = [("cd job && python3 -m checker --new", 0)] if day == 2 else []
+        stopped = [("cd job && python3 -m checker --old", 0)] if day == 0 else []
+        return [*young, *stopped, ("date +%s", 0)]
+
+    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 0
+    assert _adoption_runs(built["home"]) == []
+    # 同一份数据，窗口改成 1 天（用户可配）时最后一天的新流程已攒满窗口。
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW + 60, window_days=1)["adoption_runs"] == 1
+    assert len(_adoption_runs(built["home"])) == 1
+    assert [[item["command"] for item in commands] for commands in evidence] == [["cd job && python3 -m checker --new"]]
+
+
+# 样例轮的原命令读不到（索引超时或已清理）时先不排，下一拍再试；第 3 次仍读不到就只带统计照排。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_adoption_round_waits_for_the_command_text_then_uses_statistics(tmp_path, backfill, evidence, owner_kind,
+                                                                        monkeypatch):
+    from agent_py_agent.agent.scheduler import monitor_shadow
+
+    def calls(monitor, day, position):
+        return [(f"cd job && python3 -m checker --round {day * 72 + position}", 0), ("date +%s", 0)]
+
+    built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
+    monkeypatch.setattr(monitor_shadow, "_production_calls", lambda *args, **kwargs: None)
+    states = []
+    for offset in (0, 60, 120):
+        states.append((ac.run_owner_asset_candidates(built["home"], now=NOW + offset)["adoption_runs"],
+                       len(_adoption_runs(built["home"]))))
+    assert states == [(0, 0), (0, 0), (1, 1)]
+    [[item]] = evidence
+    assert item["command"] == "" and item["rounds"] == 216 and item["working_dir"] == str(built["workspace"])
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW + 180)["adoption_runs"] == 0
+
+
+# E2E 实测的 TUI Gateway 形状：每轮在自己的临时目录（owner 根下 runs/<日期>/<轮次摘要>，会被清理）里跑，命令 cd 到绝对
+#   路径。各轮目录不同时证据不给目录（也不用样例轮的目录），提示词写明各轮不同、步骤不写 working_dir；同一目录占多数、
+#   只有个别轮在别处时照给这个目录。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_adoption_evidence_drops_a_working_dir_that_changes_every_round(tmp_path, backfill, evidence, owner_kind):
+    job = tmp_path / "orders" / "job"
+
+    def calls(monitor, day, position):
+        return [(f"cd {job} && python3 -m checker --round {day * 72 + position}", 0), ("date +%s", 0)]
+
+    def own_dir(home, workspace, run_id, begin):
+        return (Path(home.owner_home_dir) / "runs" / datetime.fromtimestamp(begin).date().isoformat()
+                / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24])
+
+    built = _build(tmp_path / "per_round", owner_kind, gateway_shape=True, calls=calls, round_cwd=own_dir)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
+    [run] = _adoption_runs(built["home"])
+    [[item]] = evidence
+    assert item["command"] == f"cd {job} && python3 -m checker --round 215"
+    assert (item["working_dir"], item["working_dirs"], item["rounds"]) == ("", 216, 216)
+    assert str(Path(built["home"].owner_home_dir) / "runs") not in run["prompt"]
+    assert "工作目录：各轮不同（216 个，多是每轮自己的临时目录，过后会被清理），步骤不要写 working_dir" in run["prompt"]
+    rounds = iter(range(1000))
+
+    def mostly_fixed(home, workspace, run_id, begin):
+        return own_dir(home, workspace, run_id, begin) if next(rounds) % 5 == 0 else workspace
+
+    built = _build(tmp_path / "mostly_fixed", owner_kind, gateway_shape=True, calls=calls, round_cwd=mostly_fixed)
+    assert ac.run_owner_asset_candidates(built["home"], now=NOW)["adoption_runs"] == 1
+    [run] = _adoption_runs(built["home"])
+    [item] = evidence[-1]
+    assert item["working_dir"] == str(built["workspace"]) and item["working_dirs"] > 1
+    assert f"工作目录：{built['workspace']}；最近 216 轮都在跑" in run["prompt"]
+
+
+# 整理轮不是业务轮：监控正在跑时不预约（busy，不占次数），跑完下一拍再排；整理轮成功不清零、失败不累加监控的连续
+#   失败，也不派生失败调查（监控配了 on_failure 调查门槛也一样）。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_adoption_round_waits_for_the_running_monitor_and_is_not_a_business_round(tmp_path, backfill, owner_kind):
+    built = _build(tmp_path, owner_kind, gateway_shape=True, policy={"on_failure": {"investigate": True, "after_failures": 2}})
+    home, job_id, repo = built["home"], built["jobs"][0], built["repo"]
+
+    def finish(run, status, at):
+        claim = repo.claim_run(run["run_id"], lease_seconds=900, now=at)
+        repo.mark_run_running(run["run_id"], claim["claim_id"], now=at + 1)
+        repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status=status, error_code="X" * (status == "failed"),
+                                                                              now=at + 2))
+
+    def adoption_state():
+        with ac._reader(Path(home.owner_home_dir), "asset_candidate_state") as conn:
+            return ac._state(conn, "adoption", {})[job_id]
+
+    business = repo.reserve_manual_run(job_id, now=NOW - 10)
+    assert ac.run_owner_asset_candidates(home, now=NOW)["adoption_runs"] == 0
+    assert (adoption_state()["status"], adoption_state()["attempts"]) == ("busy", 0), adoption_state()
+    finish(business, "failed", NOW + 1)  # 业务轮失败一次：连续失败 1，未到调查门槛
+    before = repo.get_job(job_id)
+    assert before["consecutive_failures"] == 1 and before["failure_streak"]["count"] == 1
+    assert ac.run_owner_asset_candidates(home, now=NOW + 60)["adoption_runs"] == 1
+    assert (adoption_state()["status"], adoption_state()["attempts"]) == ("sent", 1)
+    [adoption] = _adoption_runs(home)
+    finish(adoption, "done", NOW + 61)
+    adoption = repo.reserve_adoption_run(job_id, prompt="合成整理轮", now=NOW + 120)
+    finish(adoption, "failed", NOW + 121)
+    after = repo.get_job(job_id)
+    assert after["consecutive_failures"] == 1 and after["failure_streak"] == before["failure_streak"]
+    assert after["backoff_until"] == before["backoff_until"] and after["status"] == "active"
+    assert repo.active_runs_by_job()[0] == {}  # 没有派生失败调查
+    history, errors = repo.history()
+    assert not errors and [row["trigger"] for row in history[:2]] == ["workflow_adoption", "workflow_adoption"]
+
+
+# 身份：整理轮是监控自己的一轮，后台参数带监控创建人（TUI 本机创建者 / 飞书原发起人），agent 在这一轮里能 schedule update
+#   这个监控；内部无任务的唤醒回合没有会话和发起人，同一操作被拒（E2E 两个通道实测都是 CHANNEL_ACTOR_IDENTITY_INVALID）。
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_adoption_round_can_update_its_own_monitor_with_the_creator_identity(tmp_path, owner_kind):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+    from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+    from agent_py_agent.agent.conversation.runtime import (
+        BackgroundRunRequest,
+        _run_params,
+        wake_signal_payload,
+    )
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.settings import AgentConfig
+
+    config = AgentConfig(my_agent_home=str(tmp_path / "home"), enable_tools=False, orphan_supervision_interval_seconds=0)
+    if owner_kind == "feishu":
+        config = replace(config, my_agent_owner_provider="feishu", my_agent_owner_kind="user", my_agent_owner_id="ou_adopt")
+    agent = SimpleAgent(config, tmp_path)
+    agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(im_scheduled_tasks_background=True))
+    store, home = agent.conversation_store, agent.home_paths
+    if owner_kind == "feishu":
+        source = store.threads.get_or_create({"canonical_user_id": "ou_adopt", "channel": "feishu", "channel_user_id": "ou_adopt",
+            "channel_conversation_id": "oc_adopt", "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir),
+            "cwd": str(tmp_path), "now": 900})
+        actor = actor_from_scope(agent, SimpleNamespace(channel="feishu", channel_user_id="ou_adopt",
+                                                        channel_conversation_id="oc_adopt"), source.thread_id, "create-monitor")
+    else:
+        source = store.threads.create(cwd=str(tmp_path), workspace_root=str(tmp_path), owner_id=home.owner_id,
+                                      owner_home=str(home.owner_home_dir))
+        actor = None
+    agent._current_run_params = SimpleNamespace(request_id="create-monitor", host_channel_actor=actor,
+                                                task_attributes={"conversation_thread_id": source.thread_id})
+    created = ScheduleTool(agent).execute({"action": "create", "description": "每 10 分钟跑一次订单检查。", "name": "订单检查",
+        "prompt": "在 job 目录运行 python3 -m checker，退出码 10 表示有新订单，汇报新订单。", "schedule_kind": "every",
+        "every_seconds": 600})
+    assert created.ok, created.output
+    job = agent.scheduler_repository.list_jobs()[0][0]
+    now = float(job["created_at"]) + 1
+    commands = [{"kind": "template", "path": "cd job && python3 -m checker", "rounds": 216, "exit_codes": {"0": 54, "10": 162},
+                 "command": "cd job && python3 -m checker", "working_dir": str(tmp_path / "job")}]
+    run_id = ac._reserve_adoption_run(home, job, commands, rule_id="", now=now)
+    agent.scheduler_service.enqueue_ready_runs(now=now + 1)
+    [signal] = [wake for wake in store.wakes.pending() if wake.root_task_id == run_id]
+    assert signal.thread_id == job["thread_id"]
+    update = {"action": "update", "job_id": job["job_id"], "description": "每轮先跑工作流 order_check，再按结果汇报。",
+              "prompt": "每轮先 workflows run order_check，再按 return_code 汇报新订单。"}
+    agent._current_run_params = _run_params(signal.thread_id, BackgroundRunRequest(thread_id=signal.thread_id,
+        reason="monitor_workflow_adoption"), agent=agent, thread=store.threads.require(signal.thread_id))
+    refused = ScheduleTool(agent).execute({**update, "expected_version": job["version"]})
+    assert not refused.ok and refused.error_code == "CHANNEL_ACTOR_IDENTITY_INVALID"
+    claim = agent.scheduler_service.claim_wake(signal, now=now + 1).claim
+    agent._current_run_params = _run_params(signal.thread_id, BackgroundRunRequest(thread_id=signal.thread_id,
+        task_id=claim.run_id, reason=signal.reason, wake_signal=wake_signal_payload(signal)), agent=agent,
+        thread=store.threads.require(signal.thread_id))
+    assert (agent._current_run_params.host_channel_actor is None) == (owner_kind == "local")
+    tool = ScheduleTool(agent)
+    current = json.loads(tool.execute({"action": "get", "job_id": job["job_id"]}).output)["job"]
+    updated = tool.execute({**update, "expected_version": current["version"]})
+    assert updated.ok, updated.output
+    assert agent.scheduler_repository.get_job(job["job_id"])["prompt"] == update["prompt"]
+    repository = agent.scheduler_repository
+    repository.mark_run_running(claim.run_id, claim.claim_id, now=now + 2)
+    repository.finish_run(claim.run_id, claim.claim_id, SchedulerRunFinish(status="done", now=now + 3))
+    final = repository.get_job(job["job_id"])
+    assert final["status"] == "active" and final["prompt"] == update["prompt"] and final["consecutive_failures"] == 0
+
+
+def test_monitors_already_fixed_or_not_running_are_not_woken():
+    base = {"job_id": "job_a", "status": "active", "thread_id": "thread-a"}
+    assert ac._llm_rule_ids(base) == {""} and ac._llm_rule_ids({**base, "use_llm": True}) == {""}
+    assert not ac._llm_rule_ids({**base, "use_llm": False, "tool": {"name": "run_command"}})  # 纯工具任务本来就是固定执行
+    assert not ac._llm_rule_ids({**base, "execution_target": {"kind": "workflow", "asset_id": "flow"}})
+    assert not ac._llm_rule_ids({**base, "uses": [{"kind": "workflow", "id": "flow"}]})
+    assert not ac._llm_rule_ids({**base, "status": "paused"}) and not ac._llm_rule_ids({**base, "thread_id": ""})
+    rules = [{"id": "r1", "use_llm": False, "tool": {"name": "run_command"}}, {"id": "r2", "use_llm": True},
+             {"id": "r3", "use_llm": True}]
+    assert ac._llm_rule_ids({**base, "rules": rules}) == {"r2", "r3"}
+    assert ac._llm_rule_ids({**base, "rules": rules, "rule_uses": {"r2": [{"kind": "workflow", "id": "flow"}]}}) == {"r3"}
+    assert ac._llm_rule_ids({**base, "rules": [*rules[:2], {**rules[2], "execution_target": {"kind": "workflow"}}]}) == {"r2"}
+    assert not ac._llm_rule_ids({**base, "rules": rules[:1]})

@@ -34,7 +34,7 @@ BASE = 1_800_000_000.0
 
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):
-    for name in ('_NEXT_CHECK', '_NEXT_SCAN', '_INFLIGHT'):
+    for name in ('_NEXT_CHECK', '_NEXT_SCAN', '_INFLIGHT', '_NO_MODEL_SINCE'):
         monkeypatch.setattr(backfill, name, {})
 
 
@@ -176,7 +176,9 @@ def test_main_owner_pass_selects_on_lane_and_writes_model_text_in_background(tmp
     assert idle == {'executed': False, 'reason': 'idle', 'scanned': False}
 
 
-def test_feishu_owner_uses_template_and_model_failure_falls_back(tmp_path, monkeypatch):
+# 飞书作用域 owner：Gateway 传入的是本机 main 的 agent，不能借它的模型和账；池里没有该 owner 常驻的 agent 时先不回填，
+#   等满 DESCRIPTION_BACKFILL_MODEL_WAIT_SECONDS 才按模板写；模型调用失败同样回落模板。
+def test_feishu_owner_waits_for_its_own_agent_then_uses_template_and_model_failure_falls_back(tmp_path, monkeypatch):
     main, _ = _owner(tmp_path, 'main')
     home, owner = _owner(tmp_path, 'feishu')
     _seed(home, workflows=1, scripts=1, skills=1)
@@ -184,7 +186,11 @@ def test_feishu_owner_uses_template_and_model_failure_falls_back(tmp_path, monke
     prompts = _model(monkeypatch, fail=True)
     submitted, submit = _jobs()
     _warm(_agent(main), home, submit)
-    result = backfill.run_owner_description_backfill(_agent(main), home, now=BASE, submit=submit)
+    deferred = backfill.run_owner_description_backfill(_agent(main), home, now=BASE, submit=submit)
+    assert deferred == {'executed': False, 'reason': 'model_deferred'} and submitted == []
+    assert all(source == 'none' for source in _sources(home).values())
+    late = BASE + backfill.DESCRIPTION_BACKFILL_MODEL_WAIT_SECONDS
+    result = backfill.run_owner_description_backfill(_agent(main), home, now=late, submit=submit)
     assert result['model'] is False and result['selected'] == 4
     submitted[0]()
     assert prompts == []
@@ -198,6 +204,67 @@ def test_feishu_owner_uses_template_and_model_failure_falls_back(tmp_path, monke
     submitted[1]()
     assert len(prompts) == 1
     assert '模板' in read_description_block(other, 'workflow', 'flow_0')['history'][-1]['summary']
+
+
+# 飞书作用域 owner 自己的 agent 在 Gateway owner 池里常驻时，用它（不是本机 main 的 agent）写模型描述。
+def test_feishu_owner_uses_its_resident_pool_agent_for_model_text(tmp_path, monkeypatch):
+    main, _ = _owner(tmp_path, 'main')
+    home, owner = _owner(tmp_path, 'feishu')
+    _seed(home, workflows=1, scripts=0, skills=0)
+    prompts = _model(monkeypatch)
+    submitted, submit = _jobs()
+    resident = _agent(home)
+    base = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=main),
+                           _owner_pool=SimpleNamespace(active_agents=lambda: [_agent(main / 'x'), resident]))
+    _warm(base, home, submit)
+    result = backfill.run_owner_description_backfill(base, home, now=BASE, submit=submit)
+    assert result['model'] is True and result['selected'] == 1
+    submitted[0]()
+    assert len(prompts) == 1
+    block = read_description_block(home, 'workflow', 'flow_0')
+    assert block['text'].startswith('【用途】按定义完成巡检') and 'agent' in block['history'][-1]['summary']
+
+
+# 后台作业在本线程上下文里绑定 owner 当前选中的模型档案（后台只给 workspace-write：inherited=True），生成完解除；
+#   档案解析不了时不绑，照常调用（模型失败回落模板）。
+def test_background_job_binds_the_owner_selected_model_around_generation(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.conversation import auxiliary_model_call
+    from agent_py_agent.agent.settings import model_profiles, model_scope
+
+    home, _ = _owner(tmp_path, 'main')
+    _seed(home, workflows=1, scripts=0, skills=0)
+    agent, bound, seen = _agent(home), [], []
+    monkeypatch.setattr(model_profiles, 'selected_model_config', lambda owner_agent, profile_id=None: ('selected', owner_agent))
+    monkeypatch.setattr(model_scope, 'prepare_model_dependencies',
+                        lambda owner_agent, config, inherited=False: ('dependencies', config, inherited))
+
+    @contextmanager
+    def scope(owner_agent, dependencies):
+        bound.append(dependencies)
+        yield
+        bound.append('released')
+
+    def fake(request):
+        seen.append(list(bound))
+        return SimpleNamespace(text='【用途】按定义完成巡检。', truncated=False, tool_use_blocks=None, runtime_status='ok')
+
+    monkeypatch.setattr(model_scope, 'model_dependencies_scope', scope)
+    monkeypatch.setattr(auxiliary_model_call, 'generate_auxiliary_model_response', fake)
+    submitted, submit = _jobs()
+    _warm(agent, home, submit)
+    assert backfill.run_owner_description_backfill(agent, home, now=BASE, submit=submit)['model'] is True
+    submitted[0]()
+    assert seen == [[('dependencies', ('selected', agent), True)]] and bound[-1] == 'released'
+    monkeypatch.setattr(model_profiles, 'selected_model_config', lambda *args, **kwargs: (_ for _ in ()).throw(
+        model_profiles.ModelProfileError('未选模型', reason='profile_not_found')))
+    other, _ = _owner(tmp_path / 'other', 'main')
+    _seed(other, workflows=1, scripts=0, skills=0)
+    _warm(_agent(other), other, submit)
+    backfill.run_owner_description_backfill(_agent(other), other, now=BASE, submit=submit)
+    submitted[1]()
+    assert len(seen) == 2 and seen[1] == [('dependencies', ('selected', agent), True), 'released']
 
 
 def test_cas_skip_never_replaces_user_text_and_skips_changed_assets(tmp_path, monkeypatch):

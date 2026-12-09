@@ -302,6 +302,9 @@ def execute_tool_step(
         not_started()
         return
     try:
+        from ..assets.workflow_store import run_command_ok_exit_codes
+
+        ok_exit_codes = run_command_ok_exit_codes(tool_spec)
         tool_name, resolved_arguments = resolve_tool_arguments(engine, step, run, spec, outputs)
     except (ValueError, KeyError, TypeError) as exc:
         step.status, step.error_code = 'failed', 'WORKFLOW_TOOL_SPEC_INVALID'
@@ -593,6 +596,12 @@ def execute_tool_step(
             operation_id = str(raw_result.get("operation_id") or "")
             effect_outcome = str(raw_result.get("effect_outcome") or "succeeded")
 
+    return_code = _command_return_code(tool_name, raw_result)
+    if not is_success and err_code == "COMMAND_FAILED" and return_code in ok_exit_codes:
+        # 命令按约定的退出码结束（如监控用 10 表示有变化）：步骤按成功记录，退出码留给后续条件和模型。
+        is_success, effect_outcome = True, "succeeded"
+        parsed_result = {**parsed_result, "ok": True, "status": "succeeded", "error_code": "", "error_message": ""}
+
     if not is_success:
         not_started(raw_result)
 
@@ -607,6 +616,9 @@ def execute_tool_step(
     )
     if is_success:
         output_payload = payload(parsed_result if isinstance(parsed_result, dict) else {"result": parsed_result})
+        if return_code is not None:
+            output_payload["return_code"] = return_code
+            output_payload.update(_command_streams(raw_result))
         step.status = "succeeded"
         step.output_snapshot = output_payload
         summary = redact_bearer_values(output_payload)
@@ -658,6 +670,35 @@ def execute_tool_step(
         if recovery_hint:
             receipt["recovery_hint"] = recovery_hint
         step.escalation_result["tool_receipt"] = receipt
+
+
+# 函数用途: 读出 run_command 已退出进程的退出码（原工具回执 metadata.handler_details.process）；其它工具或未退出返回 None。
+def _command_return_code(tool_name: str, raw_result: Any) -> int | None:
+    if tool_name != "run_command" or not isinstance(raw_result, dict):
+        return None
+    metadata = raw_result.get("metadata")
+    details = metadata.get("handler_details") if isinstance(metadata, dict) else None
+    process = details.get("process") if isinstance(details, dict) else None
+    if not isinstance(process, dict) or process.get("status") != "exited":
+        return None
+    code = process.get("return_code")
+    return code if type(code) is int else None
+
+
+# LLM: 智能体常在 io_contract 里声明 stdout（E2E 两个通道都出现过，运行按 WORKFLOW_OUTPUT_CONTRACT_VIOLATION 失败），
+#   后续条件和参数映射也只能取顶层键。取自原回执的展示块（已脱敏的采集全文），按模型正文的默认上限保留头尾，
+#   运行记录里不再多存一份全文。
+# 函数用途: 读出 run_command 已退出进程的标准输出和标准错误；回执里没有时返回空字典。
+def _command_streams(raw_result: dict) -> dict[str, str]:
+    from ..tooling.shell import _DEFAULT_MAX_OUTPUT_CHARS, _bounded_output
+
+    metadata = raw_result.get("metadata")
+    details = metadata.get("handler_details") if isinstance(metadata, dict) else None
+    display = details.get("display") if isinstance(details, dict) else None
+    if not isinstance(display, dict):
+        return {}
+    return {key: _bounded_output(display[key], _DEFAULT_MAX_OUTPUT_CHARS)[0]
+            for key in ("stdout", "stderr") if isinstance(display.get(key), str)}
 
 
 def _extract_outcome_error_info(raw_result: Any, err_code: str) -> tuple[str, str, str, str]:

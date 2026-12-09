@@ -910,16 +910,17 @@ def _finish_pending_switch(agent, repository, job_id: str, job: dict, record: di
 
 # LLM: 只扫描本轮 srun 的索引行（1 MiB 以上的索引先查既有偏移页，不可用时从 S3 扫描标记续读，没有可用标记才在预算内
 #   整读；超时返回 None，调用方把本轮记跳过），按调用身份合并 tool_call/tool_output 两类行，保留命令、工作目录、时间、
-#   输出摘要与输出路径。
+#   输出摘要与输出路径。index_paths 给出时只查这些索引（调用方已知本轮所在的索引文件），否则查 owner 全部索引。
 # 函数用途: 取一轮生产里的 shell 工具调用及其输出引用。
-def _production_calls(owner_home, run_id: str, started_at: float, *, deadline: float) -> list[dict] | None:
+def _production_calls(owner_home, run_id: str, started_at: float, *, deadline: float,
+                      index_paths=None) -> list[dict] | None:
     from ..assets import usage_store as usage
     from ..common.tool_output_paths import tool_output_index_paths_for_lookup
 
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     wanted, ids, floor = frozenset({run_id.encode()}), frozenset({run_id}), float(started_at) - 300.0
     calls, marks = {}, None
-    for path in tool_output_index_paths_for_lookup(Path(owner_home)):
+    for path in tool_output_index_paths_for_lookup(Path(owner_home), index_paths=index_paths):
         if usage._sealed_before(path.name, floor):
             continue
         try:

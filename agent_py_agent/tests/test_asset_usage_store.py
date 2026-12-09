@@ -173,8 +173,9 @@ def test_fingerprint_hits_runner_mirror_and_query_shapes(tmp_path, monkeypatch):
     assert all(set(item) == {"kind", "id", "fingerprint", "label", "rule_id", "count", "rounds"} for item in refs)
     rounds = asset_usage.fingerprint_rounds(home.owner_home_dir, job_id, now=BASE + 600)
     assert set(rounds[0]) == {"fingerprint", "kind", "path", "content_sha256", "asset_id", "rounds", "occurrences",
-                              "sample_run_ids", "first_seen", "last_seen"}
+                              "sample_run_ids", "first_seen", "last_seen", "label"}
     assert rounds[0]["asset_id"] == "run_round" and rounds[0]["sample_run_ids"] == [run_id]
+    assert rounds[0]["label"] == "run_round.sh"
     steps = asset_usage.round_invocations(home.owner_home_dir, run_id)
     assert set(steps[0]) == {"kind", "fingerprint", "path", "content_sha256", "args", "exit_code", "started_at", "asset_id"}
     assert [step["asset_id"] for step in steps] == ["run_round", "run_round"]

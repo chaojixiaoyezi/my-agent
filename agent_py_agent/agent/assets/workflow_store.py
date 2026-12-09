@@ -41,6 +41,20 @@ WORKFLOW_ON_ERROR_POLICIES = ("escalate_to_agent", "fail", "skip")
 BUSINESS_WORKFLOW_METADATA = 'business_workflow'
 
 
+# LLM: 只用于 run_command 的 tool_call 步骤；没写时只认 0，与原工具成败一致；0 总是成功。
+# 函数用途: 校验并返回按成功记录的命令退出码（1–16 个 0–255 的整数），供保存校验和步骤执行共用。
+def run_command_ok_exit_codes(tool_spec) -> frozenset[int]:
+    if not isinstance(tool_spec, Mapping) or 'ok_exit_codes' not in tool_spec:
+        return frozenset({0})
+    if str(tool_spec.get('tool_name') or '').strip() != 'run_command':
+        raise ValueError('tool_spec.ok_exit_codes 只用于 run_command')
+    codes = tool_spec['ok_exit_codes']
+    if (not isinstance(codes, (list, tuple)) or not 1 <= len(codes) <= 16
+            or any(type(code) is not int or not 0 <= code <= 255 for code in codes)):
+        raise ValueError('tool_spec.ok_exit_codes 必须是 1–16 个 0–255 的整数')
+    return frozenset({0, *codes})
+
+
 # LLM: 纯验证错误复用原宿主信封；not_started只表示本次拒绝，不否定旧运行的既有任务责任。
 # 类用途: 为不支持的异步批处理提供稳定错误码和安全步骤定位。
 class WorkflowForeachAgentTaskUnsupported(HostAPIError):
@@ -199,6 +213,7 @@ class WorkflowStepSpec(_Record):
                     raise ValueError("retry_policy.retryable_codes 必须是字符串序列")
         if self.tool_spec is not None and not isinstance(self.tool_spec, dict):
             raise ValueError("tool_spec 必须是字典")
+        run_command_ok_exit_codes(self.tool_spec)
         if self.notification_spec is not None and not isinstance(self.notification_spec, dict):
             raise ValueError("notification_spec 必须是字典")
         super().__post_init__()

@@ -251,7 +251,7 @@ def fingerprint_rounds(owner_home, job_id, *, window_days=3, now=None, limit=500
             return []
         rows = conn.execute(
             "SELECT fingerprint,kind,max(path),max(content_sha256),max(asset_id),count(DISTINCT run_id),count(*),"
-            "min(started_at),max(started_at) FROM usage_invocations WHERE job_id=? AND ended_at>=? AND ended_at<=? "
+            "min(started_at),max(started_at),max(label) FROM usage_invocations WHERE job_id=? AND ended_at>=? AND ended_at<=? "
             "GROUP BY fingerprint,kind ORDER BY count(DISTINCT run_id) DESC, count(*) DESC, fingerprint LIMIT ?",
             (job_id, since, current, int(limit))).fetchall()
         samples: dict[str, list[str]] = {}
@@ -264,8 +264,8 @@ def fingerprint_rounds(owner_home, job_id, *, window_days=3, now=None, limit=500
                 bucket.append(run_id)
     return [{"fingerprint": fingerprint, "kind": kind, "path": path, "content_sha256": sha, "asset_id": asset_id or None,
              "rounds": rounds, "occurrences": occurrences, "sample_run_ids": samples.get(fingerprint, []),
-             "first_seen": _iso(first), "last_seen": _iso(last)}
-            for fingerprint, kind, path, sha, asset_id, rounds, occurrences, first, last in rows]
+             "first_seen": _iso(first), "last_seen": _iso(last), "label": label or ""}
+            for fingerprint, kind, path, sha, asset_id, rounds, occurrences, first, last, label in rows]
 
 
 # LLM: 单轮调用按原发生顺序返回（主记录与同一调用里的附加脚本记录都在内）；是 Wave 2 影子运行对比的输入。

@@ -99,7 +99,7 @@ from .monitor_state import (
     sync_definition_generations,
 )
 from .notification_binding import normalize_notification_binding
-from .policy import apply_run_policy, normalize_policy
+from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
 from .postcheck import normalize_postcheck
 from .run_preparation import SchedulerRunPreparation
 from .schedule import (
@@ -939,6 +939,37 @@ class _SchedulerReservationOperations:
                 dispatch_after=current + _MANUAL_DISPATCH_DELAY_SECONDS,
                 now=current,
             )
+            store["runs"][str(run["run_id"])] = run
+            self._write_store_unlocked(store, admission)
+        return deepcopy(run)
+
+    # LLM: 与 failure_investigation 同形的宿主安排轮：原监控的线程、创建人身份与通知不变，提示词换成整理说明，不跑
+    #   预检/后检/执行目标；只给在用的监控预约，监控有任何活动运行时拒绝（调用方下一拍再试），不排第二轮。
+    # 函数用途: 为监控预约一轮"把固定命令整理成工作流"的模型轮，返回预约的运行记录。
+    def reserve_adoption_run(self, job_id: str, *, rule_id: str = "", prompt: str,
+                             now: float | None = None) -> dict[str, object]:
+        current = _now(now)
+        candidate = self._require_job(
+            self._store_snapshot(readonly=True, asset_lock=False, include_clock=False), job_id,
+        )
+        if candidate["status"] != "active":
+            raise SchedulerConflictError("监控不在运行，未安排整理轮")
+        with self._target_admission(candidate), self._mutation_scope(asset_lock=False) as (store, admission):
+            job = self._require_job(store, job_id)
+            if job["status"] != "active" or scheduler_job_thread_ids(job) != scheduler_job_thread_ids(candidate):
+                raise SchedulerConflictError("监控状态或目标线程已变化，未安排整理轮")
+            self._reconcile_history_runs_unlocked(store, job_id=job_id)
+            if self._job_has_active_run(store, job_id):
+                raise SchedulerConflictError("scheduler job already has an active run")
+            if job.get("rules"):
+                from .monitor_state import manual_rule
+                job = manual_rule(job, rule_id, current)
+            run = _reserved_run(job, trigger=ADOPTION_TRIGGER, scheduled_for=current, dispatch_after=current,
+                                now=current)
+            run.update(use_llm=True, tool=None, execution_target=None, execution_definition_ref=None,
+                       precheck=None, postcheck=None, prompt=str(prompt))
+            run.pop("event_source", None)
+            run.pop("event_batch", None)
             store["runs"][str(run["run_id"])] = run
             self._write_store_unlocked(store, admission)
         return deepcopy(run)
@@ -4816,6 +4847,8 @@ def _apply_failure_streak_and_followups(
     status = str(terminal.get("status") or "")
     run_id = str(terminal.get("run_id") or "")
     existing_streak = updated.get("failure_streak")
+    if trigger == ADOPTION_TRIGGER:
+        return updated  # 整理轮不是业务轮：不清零、不累加连续失败，也不预约调查或重试。
     if trigger == "failure_investigation":
         if isinstance(existing_streak, dict) and existing_streak.get("investigation_run_id") == run_id:
             updated["failure_streak"] = {**existing_streak, "investigation_status": status}
