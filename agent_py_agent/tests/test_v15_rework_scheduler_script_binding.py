@@ -533,10 +533,12 @@ def test_scheduler_notification_retry_never_reexecutes_script(case, monkeypatch,
     assert store.tasks.load(signal.root_task_id).status == 'completed'
     pending = store.wakes.pending_one(signal.wake_signal_id)
     assert pending.metadata['owner_delivery']['external_sent'] is False
-    queued = repo.get_active_run(signal.root_task_id)
-    assert queued['status'] == 'queued' and queued['claim_id'] == ''
-    assert queued['structured_result']['output_data'] == {'version': 1}
-    assert repo.history(job_id=job['job_id'])[0] == []
+    # P1-1（01f1a9234）：投递失败不再占住本轮——run 按执行结果收口为 done、历史投递记 pending，
+    #   同一唤醒只重投冻结结果（同一幂等键、不再执行脚本）。
+    assert repo.get_active_run(signal.root_task_id) is None
+    rows, errors = repo.history(job_id=job['job_id'])
+    assert not errors and [(row['status'], row['delivery_status']) for row in rows] == [('done', 'pending')]
+    assert rows[0]['structured_result']['output_data'] == {'version': 1}
     retry_state, error = store.wakes.attempts.state_report(signal.wake_signal_id)
     assert error is None
     retry_at = retry_state.next_attempt_at
@@ -550,15 +552,19 @@ def test_scheduler_notification_retry_never_reexecutes_script(case, monkeypatch,
         current = repo.get_job(job['job_id'])
         cancelled = cancel_monitor(case.agent, repo, job['job_id'], current['version'])
         assert cancelled['cancellation_status'] == 'stopped', cancelled
+        # P1-1：这一轮在取消前已收口为 done，取消只停后续轮次，不改写已结束的一轮；监控未删除时
+        #   （_scheduled_delivery_pending）冻结结果仍由原唤醒按原幂等键送达一次，脚本不重跑、终态不变。
         rows, errors = repo.history(job_id=job['job_id'])
-        assert not errors and len(rows) == 1 and rows[0]['status'] == 'cancelled', rows
+        assert not errors and [(row['status'], row['delivery_status']) for row in rows] == [('done', 'pending')], rows
         assert repo.get_active_run(signal.root_task_id) is None
         channels.status = 'sent'
-        assert scheduler.tick(now=retry_at) == []
-        assert len(case.calls) == len(case.processes) == len(channels.attempts) == 1
+        scheduler.tick(now=retry_at)
+        assert len(case.calls) == len(case.processes) == 1 and len(channels.attempts) == 2
+        assert channels.attempts[0][0].idempotency_key == channels.attempts[1][0].idempotency_key
         assert store.tasks.load(signal.root_task_id).status == 'completed'
         assert repo.release_run_claim(signal.root_task_id, 'obsolete-claim', now=retry_at + 1) is False
-        assert repo.history(job_id=job['job_id'])[0] == rows
+        rows, errors = repo.history(job_id=job['job_id'])
+        assert not errors and [(row['status'], row['delivery_status']) for row in rows] == [('done', 'sent')], rows
         assert store.wakes.pending_one(signal.wake_signal_id) is None
         return
     channels.status = 'sent'
@@ -573,6 +579,7 @@ def test_scheduler_notification_retry_never_reexecutes_script(case, monkeypatch,
     assert store.wakes.pending_one(signal.wake_signal_id) is None
     rows, errors = repo.history(job_id=job['job_id'])
     assert not errors and len(rows) == 1 and rows[0]['status'] == 'done', rows
+    assert rows[0]['delivery_status'] == 'sent'
     assert rows[0]['model_call_count'] == 0
 
 
