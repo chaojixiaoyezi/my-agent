@@ -75,8 +75,11 @@ def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exem
                       target_outcome={'reason_code': 'prior_run_unsettled', 'running_run_id': 'wf_hold'})
     job2 = apply_attention(job, blocked, now=1000.0)
     assert [item['event'] for item in job2['attention']['notices']] == ['blocked']
-    partial = _failed('srun_2', partial_result=True)
+    partial = _failed('srun_2', 'WORKFLOW_BATCH_PARTIAL_FAILURE')
     assert apply_attention(job2, partial, now=1100.0) is job2
+    wrapped = _failed('srun_3', 'TOOL_OPERATION_OUTCOME_UNKNOWN', target_outcome={'response': json.dumps(
+        {'error_code': 'TOOL_OPERATION_OUTCOME_UNKNOWN', 'reported_error_code': 'WORKFLOW_BATCH_PARTIAL_FAILURE'})})
+    assert apply_attention(job2, wrapped, now=1200.0) is job2  # 宿主账本包成未确认时仍按部分失败豁免
     configured = {**job, 'notice_policy': {'same_cause_pause_after': 2}}
     paused = apply_attention(apply_attention(configured, _failed('srun_1'), now=1.0), _failed('srun_2'), now=2.0)
     assert paused['status'] == 'paused' and paused['paused_reason'] == 'same_cause_failures'

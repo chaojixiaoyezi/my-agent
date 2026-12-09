@@ -83,7 +83,10 @@ class _ScriptedRunner(ScriptRunner):
         self._results = list(results)
 
     def run_script(self, script_id, inputs=None, **_options):
-        return self._results.pop(0)
+        item = self._results.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 def _result(*, ok, outcome='', basis='', output=None):
@@ -201,3 +204,61 @@ def test_slash_settle_records_the_decision_on_the_run_and_the_monitor(owner_home
     assert rest['ok'] and engine.store.load_run(runs[1].workflow_run_id).status == 'failed'
     none_left = settle_monitor_occurrence(agent, repo, state['job'], 'redo', None)
     assert none_left['error_code'] == 'SCHEDULE_NO_UNSETTLED_OCCURRENCE'
+
+
+class _ModelNotConfigured(RuntimeError):
+    error_code = 'MODEL_NOT_CONFIGURED'
+
+
+def _no_model(*_args, **_kwargs):
+    raise _ModelNotConfigured('没有可用模型')
+
+
+@pytest.mark.parametrize('effects', [None, 'read_only', 'external'])
+def test_model_step_failure_is_definite_unless_an_effectful_step_ran(owner_home, effects):
+    from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+    from agent_py_agent.agent.tooling.tool_operation_coordinator import (
+        TOOL_OPERATION_UNKNOWN,
+        _operation_status_for_result,
+    )
+    from agent_py_agent.agent.tooling.workflows_tool import definite_run_failure_effect
+    from agent_py_agent.agent.workflows.run_store import payload
+
+    engine = _engine(owner_home, [_result(ok=True)])
+    engine.analysis_handler = _no_model
+    steps = [{'step_id': 'judge', 'name': 'judge', 'mode': 'llm_prompt'}]
+    if effects:
+        script_file = owner_home / 'scripts' / 'collect' / 'script.json'
+        script_file.write_text(json.dumps({**json.loads(script_file.read_text()), 'metadata': {'effects': effects}}))
+        steps.insert(0, {'step_id': 'collect', 'name': 'collect', 'mode': 'deterministic_script', 'script_id': 'collect'})
+    record = engine.run_workflow(json.loads(json.dumps({**_WORKFLOW, 'steps': steps})), {},
+                                 concurrency_policy='skip_if_running')
+    assert record.status == 'failed' and record.steps[-1].error_code == 'MODEL_NOT_CONFIGURED'
+    effect = definite_run_failure_effect(owner_home, payload(record))
+    assert effect == ('' if effects == 'external' else 'failed')
+    result = ToolHandlerOutcome('workflows', False, '{}', error_code='WORKFLOW_FAILED', effect_outcome=effect)
+    result.handler_executed = True
+    assert (_operation_status_for_result(result) == TOOL_OPERATION_UNKNOWN) is (effects == 'external')
+
+
+def test_runner_crash_never_blocks_and_execution_error_pauses_are_closable(owner_home):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.workflows.run_closure import close_for_next_occurrence, closable_for_next_occurrence
+    from agent_py_agent.agent.workflows.run_store import execution_receipt, replace_run_record
+
+    engine = _engine(owner_home, [RuntimeError('runner crashed'), _result(ok=True)])
+    first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    second = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert first.status == 'failed' and getattr(second, 'status', None) == 'succeeded', second
+    # 引擎内部异常收口（_pause_failed_run）：步骤无错误码、breakpoint 为 WORKFLOW_EXECUTION_FAILED、运行级回执未确认。
+    crashed = replace_run_record(first, dict(status='paused_for_resume', breakpoint={'error_code': 'WORKFLOW_EXECUTION_FAILED'},
+                                             steps=tuple(replace(step, status='paused_for_resume', error_code='')
+                                                         for step in first.steps)))
+    execution_receipt(crashed, effect_outcome='unknown')
+    assert closable_for_next_occurrence(crashed)
+    closed = close_for_next_occurrence(crashed, 'wf_next', now=1.0)
+    facts = closed.steps[0].escalation_result
+    assert closed.status == 'failed' and facts['effect_settlement']['decision'] == 'closed_unknown'
+    intentional = replace_run_record(crashed, dict(breakpoint={'error_code': 'WORKFLOW_PAUSE_REQUESTED'}))
+    assert not closable_for_next_occurrence(intentional)

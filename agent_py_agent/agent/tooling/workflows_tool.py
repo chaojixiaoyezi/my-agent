@@ -675,6 +675,49 @@ _SETTLE_NEXT_ACTIONS = {
 }
 
 
+# 不会产生外部效果的步骤模式：纯分析/条件/无脚本的变换；模型步骤在调用模型前失败（如 MODEL_NOT_CONFIGURED）也属此类。
+_NO_EFFECT_STEP_MODES = frozenset({'llm_skill_analysis', 'llm_prompt', 'condition', 'condition_branch'})
+_SCRIPT_STEP_MODES = frozenset({'deterministic_script', 'script', 'script_transform'})
+
+
+# 运行确定失败（非暂停、无未确认步骤）且此前执行过的步骤都不产生外部效果（分析类、声明 read_only/idempotent 的脚本、
+#   断网沙箱）时，整次运行是确定失败；否则不给效果结论，交由宿主操作账本按"结果未确认"处理（防重做不变）。
+# 函数用途: 给失败运行的工具结果补 effect_outcome='failed'；不能确定时返回空串。
+def definite_run_failure_effect(owner_home, run: dict) -> str:
+    from ..assets.script_effects import script_effects
+    from ..assets.script_store import ScriptStore
+
+    steps = run.get('steps') if isinstance(run.get('steps'), list) else None
+    if run.get('status') != 'failed' or not steps or run.get('effect_outcome') in ('unknown', 'partial'):
+        return ''
+    store = None
+    for step in steps:
+        facts = step.get('escalation_result') if isinstance(step, dict) and isinstance(step.get('escalation_result'), dict) else {}
+        if (facts.get('effect_outcome') in ('unknown', 'partial') or facts.get('effect_state') in ('reserved', 'unknown')
+                or facts.get('cleanup_error') or facts.get('outstanding_refs') or isinstance(facts.get('pending_review'), dict)):
+            return ''
+        if not (facts.get('effect_started') or facts.get('effect_outcome') == 'confirmed'):
+            continue
+        mode = str(step.get('mode') or '')
+        if mode in _NO_EFFECT_STEP_MODES or (mode == 'script_transform' and not step.get('script_id')):
+            continue
+        execution = facts.get('script_execution') if isinstance(facts.get('script_execution'), dict) else {}
+        if mode in _SCRIPT_STEP_MODES and execution.get('effect_basis') in ('sandbox_no_network', 'declared_read_only',
+                                                                          'declared_idempotent'):
+            continue
+        script_id = str(step.get('script_id') or facts.get('script_id') or '')
+        if mode in _SCRIPT_STEP_MODES and script_id:
+            store = store or ScriptStore(owner_home)
+            try:
+                record = store.get_script(script_id)
+            except Exception:
+                return ''
+            if record and script_effects(record) in ('read_only', 'idempotent'):
+                continue
+        return ''
+    return 'failed'
+
+
 class WorkflowsTool(BaseTool):
     ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'settle_run', 'inspect_run', 'preview',
                'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', 'complete_draft',
@@ -1200,7 +1243,9 @@ class WorkflowsTool(BaseTool):
                     code, data, next_action = self._build_failure_outcome_fields(
                         params['action'], data, business=business
                     )
-            return _outcome('workflows', data, ok, code, next_action=next_action)
+            effect = definite_run_failure_effect(self.owner_home, data) if not ok and code != 'WORKFLOW_PAUSED' else ''
+            return _outcome('workflows', data, ok, code, next_action=next_action,
+                            **({'effect_outcome': effect} if effect else {}))
         except WorkflowTemplateError as exc:
             return _outcome('workflows', exc.details, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
         except AssetPostCommitReadbackError as exc:

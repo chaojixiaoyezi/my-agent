@@ -18,7 +18,8 @@ UNCERTAIN_ITEMS_LIMIT = 16
 PENDING_NOTICES_LIMIT = 8
 NOTICE_ATTEMPTS_LIMIT = 5
 # 业务部分成功（foreach 部分条目失败）的结构化标记；集成时接 PB 的准确字段名。
-PARTIAL_RESULT_FLAG = 'partial_result'
+# foreach 部分失败（PB：运行 failed，失败项单列）是业务结果，不计入同因退避，也不记为未确认轮次。
+PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
 
 
@@ -51,7 +52,9 @@ def _effective_policy(job) -> dict:
 # 函数用途: 业务部分成功不计入失败退避（PB 把 foreach 部分失败标成显式状态后在集成时接入同一标记）。
 def is_partial_result(run) -> bool:
     outcome = run.get('target_outcome') if isinstance(run.get('target_outcome'), dict) else {}
-    return run.get(PARTIAL_RESULT_FLAG) is True or outcome.get(PARTIAL_RESULT_FLAG) is True
+    facts = _response_facts(run)
+    return PARTIAL_RESULT_CODE in (run.get('error_code'), outcome.get('error_code'), facts.get('error_code'),
+                                   facts.get('reported_error_code'))
 
 
 def _outcome(run) -> dict:

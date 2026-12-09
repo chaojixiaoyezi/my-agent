@@ -13,7 +13,9 @@ _SETTLED_EFFECT = {'confirm_done': 'confirmed', 'confirm_not_done': 'failed', 'r
 
 
 def _unsettled_effect(facts) -> bool:
-    return facts.get('effect_outcome') == 'unknown' or facts.get('effect_state') in ('unknown', 'reserved')
+    # 已启动却没有效果结论（如执行器异常）同样是未确认：原准入一直占着，后续轮次不能被它卡住。
+    return (facts.get('effect_outcome') == 'unknown' or facts.get('effect_state') in ('unknown', 'reserved')
+            or bool(facts.get('effect_started')) and facts.get('effect_outcome') not in ('confirmed', 'failed', 'not_started'))
 
 
 def _awaiting_decision(facts) -> bool:
@@ -33,8 +35,10 @@ def closable_for_next_occurrence(record) -> bool:
         return False
     paused = [step for step in record.steps if step.status == 'paused_for_resume']
     if record.status == 'paused_for_resume':
-        if not paused or any(not step.error_code or isinstance(step.escalation_result.get('pending_review'), dict)
-                             for step in paused):
+        # 执行异常收口的暂停（breakpoint WORKFLOW_EXECUTION_FAILED）步骤上没有错误码，也算出错暂停。
+        crashed = (record.breakpoint or {}).get('error_code') == 'WORKFLOW_EXECUTION_FAILED'
+        if not paused or any((not step.error_code and not crashed)
+                             or isinstance(step.escalation_result.get('pending_review'), dict) for step in paused):
             return False
     elif not any(_unsettled_effect(step.escalation_result) for step in record.steps):
         return False
@@ -63,9 +67,11 @@ def close_for_next_occurrence(record, superseding_run_id: str, *, now: float):
     if not closable_for_next_occurrence(record):
         return None
     steps = []
+    run_unknown = getattr(record, 'effect_outcome', '') == 'unknown'
     for step in record.steps:
         facts = dict(step.escalation_result)
-        unknown = _unsettled_effect(facts)
+        # 运行级回执为未确认（执行异常时）而步骤上没有效果事实：把当时暂停的步骤记为待裁决。
+        unknown = _unsettled_effect(facts) or (run_unknown and step.status == 'paused_for_resume')
         if step.status == 'paused_for_resume' or unknown:
             facts['closure'] = {'reason': 'superseded_by_next_occurrence', 'superseding_run_id': superseding_run_id,
                                 'at': now, 'by': 'system',
