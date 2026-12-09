@@ -848,7 +848,12 @@ def test_hybrid_foreach_gates_only_blocked_batch(tmp_path, monkeypatch):
     run = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills:
         seen.append(context.step_inputs['batch'][0]) or {'values': context.step_inputs['batch']}).run_workflow(
             value, {'rows': list(range(6))})
-    assert run.status == 'succeeded' and seen == [0, 4]
+    # 取数失败被拦下的批不算成功（3634b5de3：foreach 部分失败要报告，不能静默成功）；其余批照常分析并保留结果。
+    assert run.status == 'failed' and run.needs_repair and seen == [0, 4]
+    assert run.steps[0].status == 'failed' and run.steps[0].error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+    partial = run.steps[0].escalation_result['partial_failure']
+    assert (partial['failed_batch_count'], partial['failed_item_count'], partial['item_count']) == (1, 2, 6)
+    assert [row['batch_index'] for row in partial['failed_batches']] == [1]
     assert run.steps[0].batches_summary == {'total': 3, 'completed': 2, 'failed': 0, 'blocked': 1, 'skipped': 0}
     assert run.steps[0].batches[1]['analysis_blocked'] is True
     assert run.final_output == {'values': [0, 1, 4, 5]}

@@ -558,7 +558,8 @@ def test_tool_producer_runs_after_primary_and_only_committed_receipts(world, mon
     store = SimpleNamespace(threads=SimpleNamespace(require=lambda _key: thread),
         tasks=SimpleNamespace(load=lambda _key: SimpleNamespace(status='completed')))
     world.agent.delivery_service = SimpleNamespace()
-    service = SimpleNamespace(conversation_store=store)
+    # 真实调度服务带 repository；本 run 没有已保存的目标执行事实时按 claim.run 判定（8342a741e 起读取）。
+    service = SimpleNamespace(conversation_store=store, repository=SimpleNamespace(get_active_run=lambda _run_id: None))
     claim = SimpleNamespace(run=run, run_id='run')
     commit = BackgroundDeliveryCommit('not-parsed', status, kind != 'none',
         message_id='message' if kind != 'none' else '', commit_kind=kind, outbox_frozen=frozen)
