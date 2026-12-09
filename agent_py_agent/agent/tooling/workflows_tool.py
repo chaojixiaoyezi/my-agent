@@ -1221,10 +1221,10 @@ class WorkflowsTool(BaseTool):
                     'parameters': {'action': 'inspect_run', 'workflow_run_id': original_run_id},
                     'resume_permitted': False,
                     'settle_options': dict(_SETTLE_DECISION_MEANINGS),
-                    'instruction': ('这一步结果未确认，系统不会自动重做，后续轮次照常执行。本轮只能做只读核查（例如用 parameters '
-                                    '里的 inspect_run）并如实汇报；请用户在三个选项里决定：confirm_done（已发生）、confirm_not_done'
-                                    f'（未发生或接受不确定）、redo（重做）。用户决定后调用 workflows(action="settle_run", '
-                                    f'workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
+                    # 与 requires_new_user_message 一致：本轮到此为止，只读核查要等用户另发消息；裁决选项见 settle_options。
+                    'instruction': ('本轮已因未知副作用停止，系统不会自动重做，后续轮次照常执行。请另发一条消息，仅用 parameters '
+                                    '里的完整参数只读查询此原运行；由用户在 settle_options 里选定后调用 workflows(action='
+                                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
                                     '不要 resume、重跑或更换幂等键。')}
                 if not prior_next:
                     prior_next = data['recovery_query']['instruction']
