@@ -649,6 +649,9 @@ class ScriptsTool(BaseTool):
                 'description': 'promote 可选：固化后资产的展示名，缺省用文件名。'},
             'reason': {'type': 'string', 'maxLength': 500,
                 'description': 'reject_candidate 可选：拒绝原因（不要写入密钥等敏感值）。'},
+            'effects': {'type': 'string', 'enum': ['read_only', 'idempotent', 'external'],
+                'description': ('register 必填；update 改了代码、入口、解释器、数据源或访问目标等逻辑时必填，否则返回 '
+                                'SCRIPT_EFFECTS_REQUIRED；也可单独传它补声明。' + effects_guidance())},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
             'entrypoint': {'type': 'string',
