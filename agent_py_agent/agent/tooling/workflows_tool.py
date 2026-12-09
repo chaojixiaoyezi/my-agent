@@ -810,6 +810,11 @@ class WorkflowsTool(BaseTool):
                 'script_id(可选), skill_ids(可选列表), condition(可选:{"step_id":"前步ID或$inputs","key":"字段","equals":值}), '
                 'inputs_map(可选:{"入参":{"step_id":"前步ID或$inputs","key":"字段"}}), on_error(escalate_to_agent|fail|skip)}]}')},
             'patched_step_output': {'type': 'object', 'description': '断点续跑时注入并经脚本IO契约校验的步骤输出（用于人工确认或故障修复）'},
+            'decision': {'type': 'string', 'enum': ['confirm_done', 'confirm_not_done', 'redo'],
+                'description': ('settle_run 必填：对结果未确认（或因出错暂停、已被后续轮次关闭）的运行做裁决。confirm_done=效果已发生；'
+                                'confirm_not_done=未发生或接受不确定；redo=按原输入另起一次新运行（只接受用户本人前台发起）。'
+                                '裁决不会就地续跑原运行。')},
+            'reason': {'type': 'string', 'maxLength': 500, 'description': 'settle_run 可选：裁决理由，写入审计记录（不要写密钥）。'},
             'resolution_origin': {'type': 'string', 'enum': ['user', 'agent', 'system'],
                 'description': '断点恢复或人工修复裁决来源标识（user、agent 或 system）。'},
             'updated_data_sources': {'type': ['object', 'array'], 'description': '断点续跑时更新的数据源配置'},
