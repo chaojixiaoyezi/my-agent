@@ -43,6 +43,7 @@ def _uncertain(run_id):
 def test_same_cause_failures_notify_once_then_back_off_from_the_third(job):
     first = apply_attention(job, _failed('srun_1'), now=1000.0)
     assert [item['event'] for item in first['attention']['notices']] == ['first_failure']
+    assert '连续 3 次起自动拉长间隔' in first['attention']['notices'][0]['text']
     second = apply_attention(first, _failed('srun_2'), now=1120.0)
     assert len(second['attention']['notices']) == 1 and second['attention']['episode']['count'] == 2
     assert not second.get('backoff_until')
@@ -100,6 +101,7 @@ def test_provider_quota_rounds_notify_once_without_same_cause_backoff_or_pause(j
     for index in range(4):
         quota = apply_attention(quota, _failed(f'srun_q{index}', 'PROVIDER_QUOTA_EXHAUSTED'), now=1000.0 + 120 * index)
     assert [item['event'] for item in quota['attention']['notices']] == ['first_failure']
+    assert '拉长间隔' not in quota['attention']['notices'][0]['text']  # 不退避就不承诺拉长间隔
     assert quota['attention']['episode']['count'] == 4 and quota['attention']['episode']['cause_key']
     assert not quota.get('backoff_until') and quota['status'] == 'active'
     # 换成同因的普通失败照常从第 3 次起退避、按设置暂停。
