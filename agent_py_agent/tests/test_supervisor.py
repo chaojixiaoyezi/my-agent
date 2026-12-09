@@ -530,8 +530,9 @@ def test_incident_windows_without_sigusr1_or_faulthandler_register(incident_gate
     wait = MagicMock(side_effect=[False, False, True])
     monkeypatch.setattr(sv, "_wait_gateway_exit", wait)
     assert sv.stop_gateway(case.supervisor)
+    # 配置未给值时第一次等待取 AgentConfig.gateway_stop_timeout；543357244 把默认值从 20 秒降到 5 秒。
     assert [call.args[1:] for call in wait.call_args_list] == [
-        (12345, case.identity, 20.0), (12345, case.identity, 5), (12345, case.identity, 5)]
+        (12345, case.identity, 5), (12345, case.identity, 5), (12345, case.identity, 5)]
     assert case.events.index(("TERM", 12345)) < case.events.index((signal.SIGTERM, 12345))
     assert not case.paths.pid.exists() and not case.paths.stop_request.exists()
 
