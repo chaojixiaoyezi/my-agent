@@ -222,8 +222,8 @@ class _Coverage:
         self.reasons: list[dict] = []
         self.notes: list[str] = []
 
-    def reason(self, code: str, message: str, **facts) -> None:
-        self.reasons.append({'reason': code, 'message': message, **facts})
+    def reason(self, code: str, message: str, facts: dict | None = None) -> None:
+        self.reasons.append({'reason': code, 'message': message, **(facts or {})})
 
     def public(self) -> dict:
         return {'complete': not self.reasons, 'reasons': self.reasons, 'notes': self.notes}
@@ -372,7 +372,7 @@ def _docs_search(session: _ReadSession, params: dict, coverage: _Coverage) -> di
                       'url': _constructed_url(kind, token), 'url_source': 'constructed',
                       'owner_id': owner if _exact_id(owner) else '', 'owner_name': '', 'updated_at': None})
     if skipped:
-        coverage.reason('search_entity_invalid', f'{skipped} 个命中缺少编号或类型，已略过。', count=skipped)
+        coverage.reason('search_entity_invalid', f'{skipped} 个命中缺少编号或类型，已略过。', {'count': skipped})
     _attach_metadata(session, items, coverage)
     _attach_owner_names(session, items, coverage)
     if params.get('with_excerpts'):
@@ -407,9 +407,9 @@ def _attach_metadata(session: _ReadSession, items: list[dict], coverage: _Covera
     except FeishuCloudError as exc:
         if exc.code == 'FEISHU_USER_SCOPE_REQUIRED':
             coverage.reason('metadata_scope_missing', '读取真实链接与更新时间需要 drive:drive.metadata:readonly；' + fallback,
-                            required_scopes=list(_SCOPES['meta']))
+                            {'required_scopes': list(_SCOPES['meta'])})
         else:
-            coverage.reason('metadata_unavailable', '文档元数据暂时读不到；' + fallback, **_failure_text(exc))
+            coverage.reason('metadata_unavailable', '文档元数据暂时读不到；' + fallback, _failure_text(exc))
         return
     by_token = {meta['resource_id']: meta for meta in metas if _exact_id(meta.get('resource_id'))}
     missing = 0
@@ -428,7 +428,7 @@ def _attach_metadata(session: _ReadSession, items: list[dict], coverage: _Covera
         if not row['title'] and isinstance(meta.get('title'), str):
             row['title'] = meta['title']
     if missing:
-        coverage.reason('metadata_partial', f'{missing} 个命中没有取到元数据（无权限或类型不符）；' + fallback, count=missing)
+        coverage.reason('metadata_partial', f'{missing} 个命中没有取到元数据（无权限或类型不符）；' + fallback, {'count': missing})
 
 
 # LLM: 姓名只按本人 token 现查、只存在于本次结果；缺通讯录权限时整批留空并给一条说明，不改用机器人身份绕过。
@@ -437,26 +437,26 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
     owners = list(dict.fromkeys(row['owner_id'] for row in items if row['owner_id'].startswith('ou_')))
     other_ids = sum(1 for row in items if row['owner_id'] and not row['owner_id'].startswith('ou_'))
     if other_ids:
-        coverage.reason('owner_id_not_open_id', f'{other_ids} 个命中的所有者编号不是 open_id，无法查姓名，已留空。', count=other_ids)
+        coverage.reason('owner_id_not_open_id', f'{other_ids} 个命中的所有者编号不是 open_id，无法查姓名，已留空。', {'count': other_ids})
     names, failed = {}, 0
     for index, owner in enumerate(owners):
         if index >= _LIMITS.NAME_LOOKUPS_MAX:
             rest = len(owners) - index
-            coverage.reason('owner_names_truncated', f'本次只查询前 {_LIMITS.NAME_LOOKUPS_MAX} 位所有者的姓名，其余 {rest} 位留空。', count=rest)
+            coverage.reason('owner_names_truncated', f'本次只查询前 {_LIMITS.NAME_LOOKUPS_MAX} 位所有者的姓名，其余 {rest} 位留空。', {'count': rest})
             break
         try:
             data = session.call('GET', '/contact/v3/users/' + quote(owner, safe='') + '?user_id_type=open_id',
                                 scopes=_SCOPES['contact'])
         except _BudgetExhausted:
             rest = len(owners) - index
-            coverage.reason('owner_names_budget_exhausted', f'时间或请求预算已用完，其余 {rest} 位所有者姓名留空。', count=rest)
+            coverage.reason('owner_names_budget_exhausted', f'时间或请求预算已用完，其余 {rest} 位所有者姓名留空。', {'count': rest})
             break
         except FeishuCloudError as exc:
             if exc.code == 'FEISHU_USER_SCOPE_REQUIRED':
                 coverage.reason('owner_names_scope_missing',
                     '所有者姓名需要通讯录权限 contact:contact.base:readonly、contact:user.base:readonly；'
                     '管理员在开发者后台开通并发布后，用户重新授权（feishu_auth action=authorize）即可显示，本次姓名留空。',
-                    required_scopes=list(_SCOPES['contact']))
+                    {'required_scopes': list(_SCOPES['contact'])})
                 break
             failed += 1
             continue
@@ -469,7 +469,7 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
     for row in items:
         row['owner_name'] = names.get(row['owner_id'], '')
     if failed:
-        coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。', count=failed)
+        coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。', {'count': failed})
 
 
 def _search_terms(key: str) -> list[str]:
@@ -527,19 +527,19 @@ def _attach_excerpts(session: _ReadSession, items: list[dict], key: str, coverag
             else:
                 row['excerpt_status'] = 'unsupported_type'
                 coverage.reason('excerpt_unsupported_type', f'「{row["title"] or row["resource_id"]}」是 {row["type"]}，'
-                                '暂不取摘录；表格可用 sheet_meta + sheet_read 读取。', resource_id=row['resource_id'])
+                                '暂不取摘录；表格可用 sheet_meta + sheet_read 读取。', {'resource_id': row['resource_id']})
                 continue
         except _BudgetExhausted:
             for rest in items[index:]:
                 rest.setdefault('excerpts', [])
                 rest['excerpt_status'] = 'skipped_budget'
             coverage.reason('excerpt_budget_exhausted', f'时间或请求预算已用完，还有 {len(items) - index} 个命中没有读取摘录。',
-                            count=len(items) - index)
+                            {'count': len(items) - index})
             return
         except FeishuCloudError as exc:
             row['excerpt_status'] = 'read_failed'
             coverage.reason('excerpt_read_failed', f'「{row["title"] or row["resource_id"]}」正文读取失败：{exc}',
-                            resource_id=row['resource_id'], **_failure_text(exc))
+                            {'resource_id': row['resource_id'], **_failure_text(exc)})
             continue
         row['excerpt_status'] = 'matched' if found else 'no_match'
         if not found:
@@ -591,7 +591,7 @@ def _bitable_excerpts(session: _ReadSession, row: dict, terms: list[str], budget
     if len(tables) > _LIMITS.EXCERPT_TABLES_PER_HIT:
         coverage.reason('excerpt_tables_truncated', f'「{row["title"] or row["resource_id"]}」有 {len(tables)} 张数据表，'
                         f'只在前 {_LIMITS.EXCERPT_TABLES_PER_HIT} 张里找摘录；其余可用 bitable_search 逐表查询。',
-                        resource_id=row['resource_id'])
+                        {'resource_id': row['resource_id']})
     found = False
     for table in tables[:_LIMITS.EXCERPT_TABLES_PER_HIT]:
         table_id = table['table_id']
@@ -663,7 +663,7 @@ def _document_text(session: _ReadSession, params: dict, coverage: _Coverage) -> 
     end = offset + len(chunk)
     if end < len(text):
         coverage.reason('text_truncated', f'正文共 {len(text)} 字符，本次返回第 {offset}–{end} 字符；继续读取请传 char_offset={end}。',
-                        next_char_offset=end)
+                        {'next_char_offset': end})
     return {'resource_id': token, 'url': _constructed_url('wiki' if params.get('resource_type') == 'wiki' else 'docx',
                                                           params['resource_token']),
             'url_source': 'constructed', 'text': chunk, 'char_offset': offset, 'returned_chars': len(chunk),
