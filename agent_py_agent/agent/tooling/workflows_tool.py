@@ -693,6 +693,17 @@ _NO_EFFECT_STEP_MODES = frozenset({'llm_skill_analysis', 'llm_prompt', 'conditio
 _SCRIPT_STEP_MODES = frozenset({'deterministic_script', 'script', 'script_transform'})
 
 
+# 结果未确认的暂停运行没有顶层失败说明；异常通常写在错误信息末尾，只取首个出错步骤的错误码与末尾一段。
+# 函数用途: 给结果未确认的工作流回执生成一行原错误说明；没有出错步骤时返回空串。
+def _unknown_step_error_tail(steps) -> str:
+    for step in steps if isinstance(steps, list) else ():
+        if isinstance(step, dict) and step.get('error_code') and isinstance(step.get('error_message'), str):
+            text = ' '.join(step['error_message'].split())
+            if text:
+                return f"{step.get('step_id') or ''} {step['error_code']}: {text[-400:]}".strip()
+    return ''
+
+
 # 运行确定失败（非暂停、无未确认步骤）且此前执行过的步骤都不产生外部效果（分析类、声明 read_only/idempotent 的脚本、
 #   断网沙箱）时，整次运行是确定失败；否则不给效果结论，交由宿主操作账本按"结果未确认"处理（防重做不变）。
 # 函数用途: 给失败运行的工具结果补 effect_outcome='failed'；不能确定时返回空串。
@@ -1214,6 +1225,9 @@ class WorkflowsTool(BaseTool):
             prior_next = outcome.next_action
             data = {**data, 'effect_outcome': 'unknown',
                 'reported_error_code': reported_code}
+            if not (data.get('error') or data.get('error_message')) and (detail := _unknown_step_error_tail(steps)):
+                # 有界回执预览先保留顶层错误字段；没有它时原错误会随 recovery_query 变长被挤出预览。
+                data['error_message'] = detail
             original_run_id = data.get('workflow_run_id')
             if isinstance(original_run_id, str) and original_run_id:
                 data['recovery_query'] = {
