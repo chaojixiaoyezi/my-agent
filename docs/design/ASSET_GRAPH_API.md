@@ -703,3 +703,27 @@ agent 的监控工具在新建或修改成功时，还可能带上不阻断的�
   - 线上数据副本（本机 main 2 个监控，飞书 owner 30 个）：每次保存多约 5–20 / 25–90 ms。
   - 10 倍监控（20 / 300 个）：多约 20–50 / 230–400 ms；改成轻量投影前，300 个监控时约 2–2.6 秒。
 - **兼容性：** 只多了结果字段，不改存储；旧版本没有这两个字段。
+
+---
+
+## 12. 保存被拒时说清原因，不替模型补值
+
+`workflows save` 缺字段、类型不对时，宿主不补默认值，也不替模型改写：照样拒绝，但拒绝里要说清是哪个字段、收到的是什么形状、该怎么写，让模型自己改。原来只回"期望 array, 实际 string"或"工具参数不合法"，MiniMax 在 E2E 里常对同一个错连撞多次（4 轮共 94 种不同的被拒写法；`workflow_output_contract_version` 写成字符串 `"2"`，在一次整理轮里被同一个错拒了 13 次，最多连续 6 次）。草稿（`draft=true`）仍按原样宽松补空值，没变。
+
+- **参数校验（进处理器之前，所有工具共用）：** 只按结构化事实生成说明，不回显参数值。
+  - 必填的数组/对象漏填："必填缺失，期望 array；没有内容也要显式写 []"。只在空数组/空对象本身合规时这样提示；有 `minItems`、必填子字段或分支的字段改为列出"对象里至少要有 …"。
+  - 写成空字符串、空对象当数组等："收到的是空字符串，没有内容就写 []（JSON 值本身，不加引号）"。
+  - 整段写成字符串的 JSON："收到的是写成字符串的 JSON，要直接传 JSON 值本身，不要整体加引号"，解析不了时再加一句。
+  - 数组外包了一层对象："要写成 JSON 数组 [...]，不要再用对象包一层"。
+  - 枚举不对：列出可选值（schema 声明的常量），不再只回"enum 校验失败"。
+  - 顶层必填参数漏填（例如只在 `definition.descriptor.id` 写了 ID、没写 `workflow_id`）："这是调用最外层的参数，不能只写在嵌套对象里"。
+  - 结构化事实写在 `action_decision.evidence.issues[].details`：`empty_value`（`"[]"`/`"{}"`）、`required_fields`、`actual_empty`（`string`/`object`/`array`）、`actual_json_text`（`valid`/`invalid`；超过解析上限时为 `unchecked`，不断言能否解析）。都只描述形状，不含原值。
+- **工作流处理器里的校验：**
+  - `workflow_output_contract_version`：点明"收到的是带引号的字符串，要写成不带引号的数字 2 或 1"。
+  - `io_contract.outputs` / `nullable_outputs` / `output_types`：说清是哪个字段、收到的形状和例子，例如"每项直接写字段名，不要写成对象"。
+  - `evaluated_candidates[].decision`：列出 `active`、`ignored`、`pending`。
+  - 说明放进 `definition` 或 `definition.descriptor`：提示改用调用顶层的 `description` 参数。
+  - 定义层的未知字段或缺字段报 `definition.<字段>`，不再误报成 `descriptor.<字段>`。
+  - 没有草稿就 `publish`：结果多一个 `error` 说明"不带 `draft=true` 的 save 已经直接生效，不需要再 publish"。
+- **验证：** E2E 里全部 94 种被拒写法在新旧代码上原样重放（本机 main 和飞书 owner），错误码完全一致、没有一条被放行；带明确改法的说明从 8 条变成 94 条，两种身份的文字逐字相同。线上数据副本和 10 倍副本上，已存的工作流和脚本新旧代码读出一致，被拒调用不改动已存数据。
+- **兼容性：** 错误码和放行规则都没变，只改了说明文字和 `details` 里新增的形状字段；`ASSET_DRAFT_NOT_FOUND` 的结果多了 `workflow_id` 和 `error`。

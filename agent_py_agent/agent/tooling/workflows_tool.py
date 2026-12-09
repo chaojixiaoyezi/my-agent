@@ -89,6 +89,12 @@ def _host_managed_composition(metadata):
 # 函数用途: 规范工具保存请求，不另维护模式或错误策略副本。
 def _definition(value, workflow_id):
     value = _plain(value)
+    descriptor = value.get('descriptor') if isinstance(value, dict) else None
+    if isinstance(value, dict) and ('description' in value or isinstance(descriptor, dict) and 'description' in descriptor):
+        # 模型常把工作流说明写进 definition 或 descriptor；说清它该放哪，不替它挪。
+        where = 'definition.description' if 'description' in value else 'definition.descriptor.description'
+        raise ValueError(f'ASSET_DESCRIPTOR_INVALID: {where} 不是工作流定义的字段。工作流说明用这次调用'
+                         '顶层的 description 参数传（和 workflow_id 同级），并从 definition 里删掉；未产生写入')
     value['descriptor'] = _plain(asset_descriptor_from_definition(value['descriptor'], workflow_id, 'workflow'))
     return with_workflow_step_refs(WorkflowDefinition.from_any(value))
 
@@ -1252,7 +1258,9 @@ class WorkflowsTool(BaseTool):
         if action == 'publish':
             draft = get_draft(self.owner_home, 'workflow', workflow_id)
             if draft is None:
-                raise AssetActionError('ASSET_DRAFT_NOT_FOUND')
+                raise AssetActionError('ASSET_DRAFT_NOT_FOUND', {'workflow_id': workflow_id, 'error': (
+                    '这个工作流没有草稿可发布。不带 draft=true 的 save 是正式保存，保存成功就已生效，不需要再 publish；'
+                    '只有 save draft=true 存下的草稿才用 publish 发布。用 workflows get 看当前版本。')})
             raw = blob_get(self.owner_home, draft['payload_blob'])
             if raw is None:
                 raise AssetActionError('ASSET_HISTORY_BLOB_MISSING')

@@ -256,6 +256,7 @@ class WorkflowStepSpec(_Record):
 # 类用途: 组合工作流描述符、步骤序列与可选Markdown说明。
 @dataclass(frozen=True)
 class WorkflowDefinition(_Record):
+    _FIELD_PATH = 'definition'
     descriptor: AssetDescriptor
     steps: tuple[WorkflowStepSpec, ...]
     body_markdown: str = ""

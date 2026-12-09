@@ -1970,13 +1970,28 @@ def _render_validation_issue(item: dict[str, object]) -> str:
     facts = details if isinstance(details, dict) else {}
     expected_type = facts.get('expected_type')
     array_hint = '；请传 JSON 空数组 []' if facts.get('requires_empty_array') is True else ''
+    # 宿主不替模型补空值：必填的数组/对象没有内容也要显式写出，空字符串要改成真正的空数组/空对象。
+    empty = facts.get('empty_value') if facts.get('empty_value') in ('[]', '{}') and not array_hint else ''
+    fields = facts.get('required_fields')
+    fields_hint = ('；对象里至少要有 ' + '、'.join(name[:64] for name in fields[:6])
+                   if isinstance(fields, list) and fields and all(isinstance(name, str) for name in fields) else '')
     if keyword == "required":
         typed = f'，期望 {expected_type}' if expected_type in ('array', 'object', 'string', 'number', 'integer', 'boolean', 'null') else ''
-        return f"{path}: 必填缺失{typed}{array_hint}"
+        # 模型常把顶层参数只写进嵌套对象（如把 workflow_id 只写成 definition.descriptor.id）。
+        nested = path[2:]
+        top = ('；这是调用最外层的参数，不能只写在嵌套对象里'
+               if path.startswith('$.') and nested and not any(mark in nested for mark in '.[') else '')
+        return f"{path}: 必填缺失{typed}{array_hint}" + (f'；没有内容也要显式写 {empty}' if empty else fields_hint) + top
     if keyword == "additionalProperties":
         return _render_unknown_property_issue(path, item.get("details"))
     if keyword == "type":
-        return f"{path}: 期望 {item.get('expected')}, 实际 {item.get('actual_type') or '?'}{array_hint}"
+        return (f"{path}: 期望 {item.get('expected')}, 实际 {item.get('actual_type') or '?'}{array_hint}"
+                + _type_shape_hint(item, facts, empty, fields_hint))
+    if keyword == 'enum':
+        values = item.get('expected')
+        if (isinstance(values, list) and 0 < len(values) <= 12
+                and all(value is None or isinstance(value, (str, int, float, bool)) for value in values)):
+            return f"{path}: 只能是 {'、'.join(json.dumps(value, ensure_ascii=False)[:64] for value in values)} 之一"
     if keyword in ('minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'):
         rendered = _render_length_boundary_issue(path, keyword, item.get('expected'), facts)
         if rendered:
@@ -1992,6 +2007,25 @@ def _render_validation_issue(item: dict[str, object]) -> str:
     if keyword == "exclusiveArguments":
         return _render_exclusive_argument_issue(path, item.get("details"))
     return f"{path}: {keyword} 校验失败"
+
+
+_EMPTY_SHAPE_LABELS = {'string': '空字符串', 'object': '空对象 {}', 'array': '空数组 []'}
+
+
+# LLM: 只读校验器给出的形状事实（空值、写成字符串的 JSON 及能否解析、对象包数组），不看原值。
+# 函数用途: 类型不符时说明收到的是什么形状、该怎么写，让模型自己改，而不是宿主替它补值。
+def _type_shape_hint(item: dict[str, object], facts: dict, empty: str, fields_hint: str) -> str:
+    kind = facts.get('actual_empty')
+    if kind in _EMPTY_SHAPE_LABELS:
+        return (f'；收到的是{_EMPTY_SHAPE_LABELS[kind]}'
+                + (f'，没有内容就写 {empty}（JSON 值本身，不加引号）' if empty else fields_hint))
+    text = facts.get('actual_json_text')
+    if text in ('valid', 'invalid', 'unchecked'):
+        return ('；收到的是写成字符串的 JSON，要直接传 JSON 值本身，不要整体加引号'
+                + ('，而且这段 JSON 解析不了（括号或引号不配对，或结尾多了内容）' if text == 'invalid' else ''))
+    if item.get('expected') == 'array' and item.get('actual_type') == 'object':
+        return '；要写成 JSON 数组 [...]，不要再用对象包一层'
+    return fields_hint
 
 
 
