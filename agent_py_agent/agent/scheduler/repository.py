@@ -1611,6 +1611,21 @@ class _SchedulerRunOperations:
                 store["jobs"][job_id] = _apply_failure_streak_and_followups(
                     store, updated_job, terminal, now=now, matched_definition=matched
                 )
+            # 同一终态事务里更新需处理事项、同因计数与退避（P0-3）；提醒正文在事务外发送。
+            from .monitor_attention import apply_attention
+            store["jobs"][job_id] = apply_attention(store["jobs"][job_id], terminal, now=now)
+
+    # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
+    # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
+    def update_job_attention(self, job_id, update):
+        with self._mutation_scope() as (store, admission):
+            job, error = self._parse_job(store["jobs"].get(job_id))
+            if job is None:
+                raise SchedulerNotFoundError(error or job_id)
+            changed = update(job)
+            store["jobs"][job_id] = {**job, 'attention': changed.get('attention'), 'version': int(job['version']) + 1}
+            self._write_store_unlocked(store, admission)
+            return store["jobs"][job_id]
 
     @property
     def last_history_coverage(self) -> str:

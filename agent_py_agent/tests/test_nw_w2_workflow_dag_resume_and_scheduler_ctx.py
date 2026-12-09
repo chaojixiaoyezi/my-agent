@@ -1010,15 +1010,6 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     assert _concurrency_settled(first_failed) is False
     assert sync_engine.store._read('run-sync-failed', 'run.json')['concurrency_claim']['phase'] == 'retained'
 
-    blocked_sync = sync_engine.run_workflow(
-        sync_def,
-        workflow_run_id='run-sync-blocked',
-        concurrency_policy='skip_if_running',
-    )
-    assert isinstance(blocked_sync, dict)
-    assert blocked_sync['status'] == 'skipped'
-    assert blocked_sync['running_run_id'] == 'run-sync-failed'
-
     assert (
         sync_engine.cancel_workflow_run(
             'run-sync-failed',
@@ -1031,6 +1022,17 @@ def test_cancelled_non_agent_runs_release_concurrency_claim_while_preserving_ret
     assert cancelled_sync.status == 'cancelled'
     assert _concurrency_settled(cancelled_sync) is False
     assert sync_engine.store._read('run-sync-failed', 'run.json')['concurrency_claim']['phase'] == 'retained'
+
+    # PA（2026-12-09 产品决定）：未取消的 failed/未确认运行会被下一次运行关闭（不再挡后续轮次）；
+    #   已显式取消但效果仍未结清的运行不在关闭范围内，照旧保留占位、挡住新运行。
+    blocked_sync = sync_engine.run_workflow(
+        sync_def,
+        workflow_run_id='run-sync-blocked',
+        concurrency_policy='skip_if_running',
+    )
+    assert isinstance(blocked_sync, dict)
+    assert blocked_sync['status'] == 'skipped'
+    assert blocked_sync['running_run_id'] == 'run-sync-failed'
 
     sync_mode['fail_unknown'] = False
     following_sync = sync_engine.run_workflow(

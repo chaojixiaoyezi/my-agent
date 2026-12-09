@@ -169,6 +169,10 @@ class ScriptStore(_AssetStore):
             next_asset_revision(old, expected_revision)
             if old:
                 descriptor = _preserve_history(descriptor, _record_descriptor(old))
+                previous_effects = (old.get('metadata') or {}).get('effects') if isinstance(old.get('metadata'), dict) else None
+                if previous_effects and 'effects' not in descriptor.metadata:
+                    # 宿主更新不带声明时沿用原声明，不因此丢失或产生新版本。
+                    descriptor = replace(descriptor, metadata={**descriptor.metadata, 'effects': previous_effects})
             else:
                 # 生命周期只在持根锁的新建时生成；同ID删除后重建不能复用旧摘要或调用方身份。
                 descriptor = replace(descriptor, metadata={**descriptor.metadata,

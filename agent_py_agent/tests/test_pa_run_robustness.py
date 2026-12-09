@@ -5,9 +5,9 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_effects import classify_started_failure
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
@@ -167,3 +167,37 @@ def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypa
     other = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,
                                      'decision': 'confirm_done'}).output)
     assert other['error_code'] == 'WORKFLOW_RUN_NOT_UNSETTLED'
+
+
+def test_slash_settle_records_the_decision_on_the_run_and_the_monitor(owner_home):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.schedule_diagnostics import schedule_arguments
+    from agent_py_agent.agent.scheduler.monitor_attention import settle_monitor_occurrence
+
+    engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined') for _ in range(2)])
+    runs = [engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+            for _ in range(2)]
+    assert [run.status for run in runs] == ['paused_for_resume', 'paused_for_resume']
+    state = {'job': {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'attention': {'uncertain': [
+        {'scheduler_run_id': f'srun_{index}', 'workflow_run_id': run.workflow_run_id, 'at': 1000.0 + index,
+         'decision': None} for index, run in enumerate(runs)]}}}
+
+    def update(job_id, change):
+        state['job'] = change(state['job'])
+        return state['job']
+
+    repo = SimpleNamespace(update_job_attention=update)
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=str(owner_home), owner_id=''))
+    assert schedule_arguments('settle job01 not_done 2')[2][2:] == ['not_done', '2']
+    ambiguous = settle_monitor_occurrence(agent, repo, state['job'], 'done', None)
+    assert not ambiguous['ok'] and '请带序号' in ambiguous['text']
+    done = settle_monitor_occurrence(agent, repo, state['job'], 'done', 1)
+    assert done['ok'] and done['decision'] == 'confirm_done', done
+    settled = engine.store.load_run(runs[0].workflow_run_id).steps[0].escalation_result['effect_settlement']
+    assert settled['decision'] == 'confirm_done' and settled['actor_kind'] == 'user'
+    assert [item['decision'] for item in state['job']['attention']['uncertain']] == ['confirm_done', None]
+    rest = settle_monitor_occurrence(agent, repo, state['job'], 'not_done', None)
+    assert rest['ok'] and engine.store.load_run(runs[1].workflow_run_id).status == 'failed'
+    none_left = settle_monitor_occurrence(agent, repo, state['job'], 'redo', None)
+    assert none_left['error_code'] == 'SCHEDULE_NO_UNSETTLED_OCCURRENCE'

@@ -74,6 +74,8 @@ def snapshot_monitor_counts(home):
 
 
 def _monitor_count_facts(jobs, errors, runs, run_errors, orphan_count):
+    from ..scheduler.monitor_attention import monitor_attention_facts
+
     runs_known = not run_errors
     return {
         'total': len(jobs), 'active': sum(job['status'] == 'active' for job in jobs),
@@ -84,6 +86,7 @@ def _monitor_count_facts(jobs, errors, runs, run_errors, orphan_count):
         'queued_rules': sum(run['status'] in {'queued', 'claimed'} for run in runs) if runs_known else None,
         'waiting_rules': sum(run['status'] == 'waiting' for run in runs) if runs_known else None,
         'load_error_codes': sorted(set(errors + run_errors)),
+        'attention': monitor_attention_facts(jobs),
     }
 
 
@@ -122,6 +125,12 @@ def execute_schedule_control(agent, command, scope):
                           host_foreground_interactive=_foreground_admin_scope(owner_agent, scope))
         if operation not in {'get', 'history'}:
             stage = 'control'
+        if operation == 'settle':
+            from ..scheduler.monitor_attention import settle_monitor_occurrence
+            facts = settle_monitor_occurrence(_control_agent(agent, repo), repo, job, parts[2],
+                                              int(parts[3]) if len(parts) == 4 else None,
+                                              channel=str(getattr(scope, 'channel', '') or 'slash_command'))
+            return _result(facts['ok'], facts['text'], facts, **({} if facts['ok'] else {'code': facts['error_code']}))
         if operation in {'delete', 'takeover', 'execution', 'cancel', 'recover'}:
             from ..scheduler.control import (
                 cancel_monitor,

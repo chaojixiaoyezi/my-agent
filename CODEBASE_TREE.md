@@ -1485,6 +1485,7 @@ agent_py_agent/
 |   |-- engine.py # 双模态工作流引擎、失败上抛 Agent 与断点续跑
 |   |-- models.py # 步骤运行回执与工作流运行快照数据模型
 |   |-- run_store.py # 工作流运行快照与步骤产物持久化
+|   |-- run_closure.py # 出错暂停/结果未确认运行被下一轮关闭（不重做）与显式裁决 settle_run
 |   `-- script_runner.py # 受控子进程脚本执行器与凭据环境清洗
 |-- agent_py_agent/agent/observability/
 |   |-- __init__.py # 工具耗时遥测账本与任务调用检查器导出
@@ -2291,6 +2292,7 @@ agent_py_agent/
 |   |-- scheduler/
 |   |   |-- alert_topic_anchor_migration.py # 旧告警锚点账本有界迁入逐事件记录，未完成不得视为不存在
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
+|   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
 |   |   |-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   |   `-- pinned_targets.py # 调度器历史目标解析，不以草稿或当前定义替代固定版本
 |   `-- workflows/

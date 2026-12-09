@@ -1,0 +1,130 @@
+"""PA：监控需处理事项（未确认轮次、同因合并提醒、同因退避、恢复提醒）与 P1-1 外发失败不占住本轮（飞书普通用户与 local/main）。"""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.conversation import runtime as conversation_runtime
+from agent_py_agent.agent.conversation.control_commands import _monitor_status_text
+from agent_py_agent.agent.scheduler import execution as scheduler_execution
+from agent_py_agent.agent.scheduler.monitor_attention import (
+    NOTICE_ATTEMPTS_LIMIT,
+    apply_attention,
+    monitor_attention_facts,
+    normalize_notice_policy,
+    record_notice_results,
+)
+from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
+
+_OWNERS = {'tui': {'provider': 'local', 'kind': 'main', 'id': 'local/main'},
+           'feishu': {'provider': 'feishu', 'kind': 'user', 'id': 'feishu/ou_pa_user'}}
+
+
+@pytest.fixture(params=sorted(_OWNERS))
+def job(request):
+    return {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
+            'owner': _OWNERS[request.param], 'thread_id': 'thr_1',
+            'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0}}
+
+
+def _failed(run_id, code='SCRIPT_EXIT_NONZERO', **extra):
+    return {'run_id': run_id, 'status': 'failed', 'trigger': 'due', 'error_code': code, 'error_message': 'exit 1', **extra}
+
+
+def _uncertain(run_id):
+    response = json.dumps({'workflow_run_id': f'wf_{run_id}', 'failed_step_id': 'collect', 'script_id': 'sync',
+                           'script_effects': 'undeclared'})
+    return _failed(run_id, 'WORKFLOW_RECONCILIATION_REQUIRED',
+                   target_outcome={'effect_outcome': 'unknown', 'response': response})
+
+
+def test_same_cause_failures_notify_once_then_back_off_from_the_third(job):
+    first = apply_attention(job, _failed('srun_1'), now=1000.0)
+    assert [item['event'] for item in first['attention']['notices']] == ['first_failure']
+    second = apply_attention(first, _failed('srun_2'), now=1120.0)
+    assert len(second['attention']['notices']) == 1 and second['attention']['episode']['count'] == 2
+    assert not second.get('backoff_until')
+    third = apply_attention(second, _failed('srun_3'), now=1240.0)
+    assert third['backoff_until'] == 1240.0 + 240  # 间隔 120 秒翻倍
+    fifth = apply_attention(apply_attention(third, _failed('srun_4'), now=1500.0), _failed('srun_5'), now=2000.0)
+    assert fifth['backoff_until'] == 2000.0 + 960 and fifth['status'] == 'active'  # 默认不自动暂停
+    capped = apply_attention(apply_attention(fifth, _failed('srun_6'), now=3000.0), _failed('srun_7'), now=4000.0)
+    assert capped['backoff_until'] == 4000.0 + 1800
+
+
+def test_uncertain_rounds_are_kept_for_a_decision_and_never_pause(job):
+    job = apply_attention(job, _uncertain('srun_1'), now=1000.0)
+    job = apply_attention(job, _uncertain('srun_2'), now=1120.0)
+    attention = job['attention']
+    assert [item['event'] for item in attention['notices']] == ['uncertain']
+    assert 'redo' in attention['notices'][0]['text'] and 'effects' in attention['notices'][0]['text']
+    assert [item['workflow_run_id'] for item in attention['uncertain']] == ['wf_srun_1', 'wf_srun_2']
+    assert job['status'] == 'active'
+    recovered = apply_attention(job, {'run_id': 'srun_3', 'status': 'done', 'trigger': 'due'}, now=1240.0)
+    assert recovered['attention']['notices'][-1]['event'] == 'recovered'
+    assert 'episode' not in recovered['attention'] and len(recovered['attention']['uncertain']) == 2
+    line = _monitor_status_text({'total': 1, 'active': 1, 'paused': 0, 'running_rules': 0, 'queued_rules': 0,
+                                 'waiting_rules': 0, 'attention': monitor_attention_facts([recovered])})
+    assert '监控需处理' in line and '/schedule settle job01' in line
+
+
+def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exempt(job):
+    blocked = _failed('srun_1', 'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE',
+                      target_outcome={'reason_code': 'prior_run_unsettled', 'running_run_id': 'wf_hold'})
+    job2 = apply_attention(job, blocked, now=1000.0)
+    assert [item['event'] for item in job2['attention']['notices']] == ['blocked']
+    partial = _failed('srun_2', partial_result=True)
+    assert apply_attention(job2, partial, now=1100.0) is job2
+    configured = {**job, 'notice_policy': {'same_cause_pause_after': 2}}
+    paused = apply_attention(apply_attention(configured, _failed('srun_1'), now=1.0), _failed('srun_2'), now=2.0)
+    assert paused['status'] == 'paused' and paused['paused_reason'] == 'same_cause_failures'
+    with pytest.raises(ScheduleValidationError, match='notice_policy'):
+        normalize_notice_policy({'pause_after': 1})
+
+
+def test_notice_results_are_recorded_and_bounded(job):
+    job = apply_attention(job, _failed('srun_1'), now=1.0)
+    notice_id = job['attention']['notices'][0]['notice_id']
+    for _ in range(NOTICE_ATTEMPTS_LIMIT):
+        job = record_notice_results(job, {notice_id: 'failed'}, now=2.0)
+    assert job['attention']['notices'][0]['status'] == 'undelivered'
+    sent = record_notice_results(job, {notice_id: 'sent'}, now=3.0)
+    assert sent['attention']['notices'] == [] and sent['attention']['last_sent']['event'] == 'first_failure'
+    assert _monitor_status_text({'total': 1, 'active': 1, 'paused': 0, 'running_rules': 0, 'queued_rules': 0,
+                                 'waiting_rules': 0, 'attention': []}).count('\n') == 0
+
+
+def test_frozen_delivery_settles_the_round_and_keeps_the_wake_for_redelivery(job, monkeypatch):
+    calls = {}
+    tasks = SimpleNamespace(update_status=lambda payload: None, load=lambda _run_id: SimpleNamespace(status='completed'))
+    wakes = SimpleNamespace(mark_handled=lambda wake_id, now: calls.setdefault('handled', wake_id))
+    service = SimpleNamespace(conversation_store=SimpleNamespace(tasks=tasks, wakes=wakes),
+                              finish=lambda claim, **kw: calls.setdefault('finish', kw),
+                              release=lambda claim, now: calls.setdefault('release', True))
+    monkeypatch.setattr(scheduler_execution, 'close_scheduled_successor_links', lambda *a, **k: None)
+    monkeypatch.setattr(scheduler_execution, '_commit_target_result',
+                        lambda *a: SimpleNamespace(outbox_frozen=True, delivery_status='failed'))
+    import agent_py_agent.agent.conversation.task_run_closeout as closeout
+    import agent_py_agent.agent.scheduler.monitor_attention as attention
+    monkeypatch.setattr(closeout, 'settle_terminal_task_run', lambda *a, **k: None)
+    monkeypatch.setattr(attention, 'flush_attention', lambda agent, job_id: calls.setdefault('flushed', job_id))
+    claim = SimpleNamespace(run_id='srun_9', run={'thread_id': 'thr_1', 'job_id': job['job_id']})
+    scheduler_execution._finish_target_execution(SimpleNamespace(), service, claim, SimpleNamespace(wake_signal_id='wake_9'),
+                                                 {}, '{"ok": true}', ok=True, code='', count=0)
+    assert calls['finish']['status'] == 'done' and calls['finish']['delivery_status'] == 'pending'
+    assert calls['finish']['delivery_reason'] == 'result_pending_delivery:failed'
+    assert 'release' not in calls and 'handled' not in calls and calls['flushed'] == job['job_id']
+
+
+def test_delivery_only_wake_never_executes_without_a_frozen_payload(monkeypatch):
+    handled = []
+    store = SimpleNamespace(wakes=SimpleNamespace(pending_one=lambda wake_id: None,
+                                                  mark_handled=lambda wake_id, now: handled.append(wake_id)))
+    scheduler = SimpleNamespace(store=store)
+    monkeypatch.setattr(conversation_runtime, '_execute_wake_signal',
+                        lambda *a, **k: pytest.fail('delivery-only path must not execute'))
+    execution = conversation_runtime._delivery_only_execution(
+        scheduler, SimpleNamespace(wake_signal_id='wake_1', to_dict=lambda: {'wake_signal_id': 'wake_1'}), now=1.0)
+    assert execution.terminal and handled == ['wake_1']

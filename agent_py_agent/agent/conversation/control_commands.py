@@ -1139,5 +1139,25 @@ def _monitor_status_text(facts):
     known = facts.get('run_counts_known', True)
     counts = [facts.get(key, 0) if known else '未知'
         for key in ('running_rules', 'queued_rules', 'waiting_rules')]
-    return (f"监控：{facts['total']} 个（开启 {facts['active']}，停止 {facts['paused']}，已结束 {facts.get('completed',0)}）；"
+    text = (f"监控：{facts['total']} 个（开启 {facts['active']}，停止 {facts['paused']}，已结束 {facts.get('completed',0)}）；"
         f"规则：执行 {counts[0]}，排队 {counts[1]}，等待 {counts[2]}；/schedule 查看")
+    attention = [item for item in facts.get('attention') or () if isinstance(item, dict)]
+    return text + ('\n' + _monitor_attention_text(attention) if attention else '')
+
+
+# 有需处理事项时才多一行；IM 投递不可用时这里是兜底提醒，写清卡在哪、从何时起、怎么处理。
+def _monitor_attention_text(items):
+    import time as _time
+
+    parts = []
+    for item in items[:3]:
+        if item.get('uncertain_open'):
+            since = _time.strftime('%m-%d %H:%M', _time.localtime(item['oldest_uncertain_at']))
+            parts.append(f"「{item['name']}」{item['uncertain_open']} 轮结果未确认（最早 {since}，未自动重做）"
+                         f"→ /schedule settle {item['job_ref']} done|not_done|redo")
+        elif item.get('failure_count'):
+            since = _time.strftime('%m-%d %H:%M', _time.localtime(item['since']))
+            state = '已暂停' if item.get('paused') else '仍在运行'
+            parts.append(f"「{item['name']}」自 {since} 同一原因失败 {item['failure_count']} 次（{state}）→ /schedule history {item['job_ref']}")
+    more = f"；另有 {len(items) - 3} 个" if len(items) > 3 else ''
+    return '监控需处理：' + '；'.join(parts) + more

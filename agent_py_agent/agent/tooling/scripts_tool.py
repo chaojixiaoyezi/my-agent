@@ -1037,8 +1037,8 @@ class ScriptsTool(BaseTool):
     # 副作用声明只走最外层 effects 参数（metadata.effects 由宿主维护）；新建或改了逻辑时必须声明，不替模型补默认值。
     # 函数用途: 校验并写入 effects，沿用旧声明；缺失时按 SCRIPT_EFFECTS_REQUIRED 拒绝（写入前，effect not_started）。
     def _declared_effects(self, params, prior, descriptor):
-        from ..assets.script_store import _logic_ref
         from ..assets.script_effects import SCRIPT_EFFECTS_KEY, validate_effects_declaration
+        from ..assets.script_store import _logic_ref
 
         previous = (prior.get('metadata') or {}).get(SCRIPT_EFFECTS_KEY) if isinstance(prior.get('metadata'), dict) else None
         options = {key: params.get(key, prior.get(key, value)) for key, value in
