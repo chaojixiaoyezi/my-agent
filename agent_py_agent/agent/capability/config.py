@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from ..settings.capability_config import (
     DEFAULT_FEISHU_OAUTH_SCOPES,
+    FEISHU_USER_OPTIONAL_SCOPES,
+    FEISHU_USER_SCOPES,
     CapabilityConfig,
     load_capability_config,
     load_capability_config_report,
@@ -10,6 +12,8 @@ from ..settings.capability_config import (
 
 __all__ = [
     "DEFAULT_FEISHU_OAUTH_SCOPES",
+    "FEISHU_USER_OPTIONAL_SCOPES",
+    "FEISHU_USER_SCOPES",
     "CapabilityConfig",
     "load_capability_config",
     "load_capability_config_report",

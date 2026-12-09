@@ -10,6 +10,7 @@ from ..capability.runtime_config_reload import (
     capability_config_for_agent,
     deployment_capability_config,
 )
+from ..settings.capability_config import FEISHU_USER_SCOPES
 from ..user_space.feishu_cloud_authorization import (
     CLOUD_OPERATIONS,
     PLATFORM_READ_AUTHORIZATION,
@@ -53,8 +54,9 @@ from .models import (
 
 _TYPES = {op.action: op.resource_type for op in CLOUD_OPERATIONS.values()}
 # 本人身份读旧动作时平台按这些 scope 裁决；缺权限报错时据此告诉用户/管理员开通哪一项。
-_USER_READ_SCOPES = {'sheet_meta': ('sheets:spreadsheet:readonly',), 'sheet_read': ('sheets:spreadsheet:readonly',),
-                     'document_read': ('docx:document:readonly',), 'wiki_resolve': ('wiki:wiki:readonly',)}
+_USER_READ_SCOPES = {'sheet_meta': FEISHU_USER_SCOPES['read_own_sheets'], 'sheet_read': FEISHU_USER_SCOPES['read_own_sheets'],
+                     'document_read': FEISHU_USER_SCOPES['read_own_docx_text'],
+                     'wiki_resolve': FEISHU_USER_SCOPES['resolve_own_wiki_nodes']}
 
 
 # LLM: schema 与 API 计划共用准确动作；数据只作为供应商载荷，不能成为 owner、凭据、URL 或授权配置。
@@ -292,9 +294,10 @@ class FeishuCloudTool(BaseTool):
                     return _failure('FEISHU_USER_AUTH_REQUIRED', '本人身份需要已配置的受控CLI后端。')
                 from functools import partial
 
-                from ..user_space.feishu_oauth import user_access_token
+                from ..user_space.feishu_oauth import oauth_configuration, user_access_token
                 try:
                     user_token = user_access_token(self.agent)
+                    requested_scopes = frozenset(oauth_configuration(self.agent)[1])
                     cloud_request = partial(cloud_request, user_token=user_token)
                 except (OSError, ValueError, TypeError) as exc:
                     return _user_token_failure(self.agent, exc)
@@ -319,7 +322,8 @@ class FeishuCloudTool(BaseTool):
                 actor = oauth_actor(self.agent, scope)
                 adapter = UserCloudIdentity(adapter.app_id, adapter.app_secret, user_token, actor)
             if params['action'] in USER_ONLY_ACTIONS:
-                payload = run_user_read(adapter, cloud_request, params, owner_id=str(self.agent.home_paths.owner_id))
+                payload = run_user_read(adapter, cloud_request, params, owner_id=str(self.agent.home_paths.owner_id),
+                                        requested_scopes=requested_scopes)
                 payload['resource_authorization'] = dict(PLATFORM_READ_AUTHORIZATION)
                 envelope = ({'tool_output_policy': {'live_prompt_output': docs_search_live_view(payload)}}
                             if params['action'] == 'docs_search' else {})

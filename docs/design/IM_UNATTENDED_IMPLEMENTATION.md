@@ -87,7 +87,11 @@ Gateway API），随 Gateway 停止并登记进沙箱端口表。监听端口与
 默认申请清单加入 `search:message`、`search:docs:read`、`im:chat.members:read`、`drive:drive:readonly`、
 `wiki:wiki:readonly`、`docx:document:readonly`、`sheets:spreadsheet:readonly`、`bitable:app:readonly` 及通讯录
 `contact:contact.base:readonly`、`contact:user.base:readonly`；清单变化让已保存授权显示 `configuration_changed`，
-用户须重新点授权卡后新能力才可用。
+用户须重新点授权卡后新能力才可用。各本人能力所需 scope 只登记在 `settings/capability_config.py` 的
+`FEISHU_USER_SCOPES` 一张表：默认清单（`offline_access` + 表内全部 scope）、`feishu_auth status` 的
+`required_scopes`/`missing_requested_scopes`、消息查询与云文档读取的权限事实和报错都由它生成。
+`drive:drive.metadata:readonly` 是可选 scope（`FEISHU_USER_OPTIONAL_SCOPES`），默认不申请——管理员未开通的 scope
+会让一键授权失败；未申请时云文档搜索不发元数据请求，链接按类型拼出并在 coverage.notes 说明，结果仍算完整。
 
 本人身份（`identity="user"`）的只读动作由飞书平台按本人可见性判权，授权事实记为
 `{"source": "feishu_user_token", "permission": "platform_enforced_read"}`，不再要求宿主协作者核验；写入仍走原资源授权。

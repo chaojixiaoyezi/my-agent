@@ -23,7 +23,9 @@ feishu_oauth_redirect_uri: ""
 feishu_oauth_callback_listen: ""
 # 本人授权申请的用户 scopes；默认含本人会话发现、单聊/群历史、消息与云文档搜索、群成员名单、云文档只读、通讯录姓名与自动刷新。
 # 仍须应用后台申请发布且本人点击OAuth；定制列表是宿主上界，模型不能自选扩权。清单变化后已有授权须重新点授权卡。
-feishu_oauth_scopes: ["offline_access", "im:chat:read", "im:chat:readonly", "im:message:readonly", "im:message.p2p_msg:get_as_user", "im:message.group_msg:get_as_user", "search:message", "search:docs:read", "im:chat.members:read", "drive:drive:readonly", "wiki:wiki:readonly", "docx:document:readonly", "sheets:spreadsheet:readonly", "bitable:app:readonly", "contact:contact.base:readonly", "contact:user.base:readonly"]
+# - 默认值由代码里的本人能力 scope 表生成；不写这一项即跟随版本默认。可选加入 drive:drive.metadata:readonly
+#   （云文档搜索结果带真实链接与更新时间），须先在开发者后台开通，否则一键授权会失败。
+feishu_oauth_scopes: ["offline_access", "im:chat:read", "im:chat:readonly", "im:message:readonly", "im:message.p2p_msg:get_as_user", "im:message.group_msg:get_as_user", "search:message", "im:chat.members:read", "search:docs:read", "drive:drive:readonly", "wiki:wiki:readonly", "docx:document:readonly", "sheets:spreadsheet:readonly", "bitable:app:readonly", "contact:contact.base:readonly", "contact:user.base:readonly"]
 # 后台主/子代理的具体工具审批通过原发起人的私人 IM 卡片收取；不让父代理代替用户批准。
 # 仍核对原调用、主 claim/子 attempt、接收者和实际卡片身份；关闭后沿原 TUI/Web 审批方式。
 im_tool_approvals_enabled: true

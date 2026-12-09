@@ -18,7 +18,11 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.gateway_parts.feishu_oauth_service import oauth_callback_payload
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.settings.capability_config import DEFAULT_FEISHU_OAUTH_SCOPES
+from agent_py_agent.agent.settings.capability_config import (
+    DEFAULT_FEISHU_OAUTH_SCOPES,
+    FEISHU_USER_OPTIONAL_SCOPES,
+    FEISHU_USER_SCOPES,
+)
 from agent_py_agent.agent.tooling.feishu_cloud_reads import DocsReadLimits
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.agent.user_space.admin_channel_identity import (
@@ -36,6 +40,8 @@ KEYWORD = '星河计划'
 OLD_SCOPES = ['offline_access', 'im:chat:read', 'im:chat:readonly', 'im:message:readonly',
               'im:message.p2p_msg:get_as_user', 'im:message.group_msg:get_as_user']
 _URL_PATH = {'docx': 'docx', 'doc': 'docs', 'sheet': 'sheets', 'bitable': 'base', 'slides': 'slides'}
+META_SCOPE = FEISHU_USER_OPTIONAL_SCOPES['read_own_docs_metadata'][0]
+CONSTRUCTED_NOTE = '链接已按类型与编号拼成 https://www.feishu.cn/<类型>/<编号>（登录后跳到企业域名），更新时间留空。'
 
 # 私有 CLI 替身：与随包 CLI 相同的协议——先用本人 token 核对 open_id，再发一次请求；拒绝重复查询键。
 _CLI = '''import json,sys,urllib.error,urllib.request
@@ -325,21 +331,43 @@ def test_user_read_action_table_matches_authorization_contract():
     assert set(feishu_cloud_reads._FIELDS) == USER_ONLY_ACTIONS and USER_ONLY_ACTIONS <= READ_ACTIONS
 
 
+# 函数用途: 部署者把可选的文档元数据 scope 加进申请清单（须后台已开通），返回同一清单供授权使用。
+def _opt_in_metadata(env):
+    scopes = [*DEFAULT_FEISHU_OAUTH_SCOPES, META_SCOPE]
+    env.config.feishu_oauth_scopes = list(scopes)
+    return scopes
+
+
 @pytest.mark.parametrize('case', ['main_tui', 'main_p2p', 'user_a', 'user_b'])
 def test_docs_search_owner_matrix_reads_with_each_owners_own_token(feishu, case):
     agent, actor = _owner(feishu, case)
     data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
     assert data['resource_authorization'] == {'source': 'feishu_user_token', 'permission': 'platform_enforced_read'}
     assert len(data['items']) == 8 and data['has_more'] is False and data['next_offset'] is None
-    assert all(item['url'].startswith('https://synthetic.feishu.cn/') and item['url_source'] == 'metadata'
-               for item in data['items'])
-    assert all(item['owner_name'].startswith('所有者') and item['updated_at'] == 1765200000 for item in data['items'])
-    assert data['coverage'] == {'complete': True, 'reasons': [], 'notes': []}
+    # 默认不申请元数据 scope：不发注定失败的元数据请求，链接按类型拼出，结果仍算完整。
+    assert all(item['url'].startswith('https://www.feishu.cn/') and item['url_source'] == 'constructed'
+               and item['updated_at'] is None for item in data['items'])
+    assert all(item['owner_name'].startswith('所有者') for item in data['items'])
+    assert data['coverage'] == {'complete': True, 'reasons': [], 'notes': [CONSTRUCTED_NOTE]}
+    assert not [call for call in _business(feishu) if call['path'].startswith('/drive/v1/metas')]
     calls = _business(feishu)
     assert {call['actor'] for call in calls} == {actor}
     # 本人只读不查协作者，也不借应用身份。
     assert not any('/permissions/' in call['path'] for call in calls)
-    assert data['request_count'] == len(calls) == 1 + 1 + 6
+    assert data['request_count'] == len(calls) == 1 + 6
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+def test_docs_metadata_scope_is_opt_in_and_then_gives_real_links(feishu, case):
+    scopes = _opt_in_metadata(feishu)
+    agent, actor = _owner(feishu, case, scopes)
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    assert all(item['url'].startswith('https://synthetic.feishu.cn/') and item['url_source'] == 'metadata'
+               for item in data['items'])
+    assert all(item['updated_at'] == 1765200000 for item in data['items'])
+    assert data['coverage'] == {'complete': True, 'reasons': [], 'notes': []}
+    assert data['request_count'] == len(_business(feishu)) == 1 + 1 + 6
+    assert {call['actor'] for call in _business(feishu)} == {actor}
 
 
 def test_group_owner_and_ambiguous_admin_are_rejected_before_any_request(feishu):
@@ -484,7 +512,7 @@ def test_platform_rejections_map_to_clear_codes_with_fixes(feishu, route, status
     details = _failed(_call(agent, params), expected)
     assert details['reason'] == reason and details['next_action'] and details['provider_code'] == code
     if expected == 'FEISHU_USER_SCOPE_REQUIRED':
-        assert details['required_scopes'] == ['search:docs:read']
+        assert details['required_scopes'] == list(FEISHU_USER_SCOPES['search_own_docs'])
         assert 'feishu_auth(action="authorize")' in details['next_action']
 
 
@@ -521,7 +549,8 @@ def test_excerpts_cite_url_location_and_record_context(feishu):
 
 
 def test_scope_gaps_keep_every_hit_with_url_and_one_note_each(feishu):
-    agent, _actor = _owner(feishu, 'user_a')
+    # 部署者申请了可选元数据 scope，但应用/本人实际没有：才记为不完整原因。
+    agent, _actor = _owner(feishu, 'user_a', _opt_in_metadata(feishu))
     feishu.server.errors[('POST', '/drive/v1/metas/batch_query')] = (400, 99991679)
     feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 99991679)
     feishu.server.errors[('GET', '/docx/v1/documents/docxtok003')] = (403, None)
@@ -532,7 +561,7 @@ def test_scope_gaps_keep_every_hit_with_url_and_one_note_each(feishu):
                                                            'https://www.feishu.cn/docx/docxtok001']
     assert all(item['url_source'] == 'constructed' for item in data['items'])
     reasons = {row['reason']: row for row in data['coverage']['reasons']}
-    assert reasons['metadata_scope_missing']['required_scopes'] == ['drive:drive.metadata:readonly']
+    assert reasons['metadata_scope_missing']['required_scopes'] == [META_SCOPE]
     assert reasons['owner_names_scope_missing']['required_scopes'] == ['contact:contact.base:readonly', 'contact:user.base:readonly']
     assert [row['reason'] for row in data['coverage']['reasons']].count('owner_names_scope_missing') == 1
     failed = reasons['excerpt_read_failed']
@@ -544,7 +573,7 @@ def test_scope_gaps_keep_every_hit_with_url_and_one_note_each(feishu):
 
 
 def test_budget_exhaustion_returns_partial_results_with_reasons(feishu, monkeypatch):
-    agent, _actor = _owner(feishu, 'user_a')
+    agent, _actor = _owner(feishu, 'user_a', _opt_in_metadata(feishu))
     monkeypatch.setattr(DocsReadLimits, 'MAX_REQUESTS', 4)
     data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD,
                              'with_excerpts': True, 'excerpt_hits': 3}))
@@ -713,6 +742,37 @@ def test_ready_authorization_outside_active_task_does_not_ask_to_reauthorize(fei
                       'FEISHU_USER_AUTH_REQUIRED')
     assert details['oauth_status'] == 'ready' and '授权有效' in details['error']
     assert '不需要重新授权' in details['next_action'] and feishu.server.calls == []
+
+
+# LLM: 默认申请清单、授权状态（feishu_auth status）、消息查询与云文档读取的权限事实只有一张本人能力 scope 表；
+#   任何一处另写 scope 都会让 /status 说的缺项与真正申请的清单不一致。
+# 函数用途: 核对默认清单由表生成，状态与 configuration_changed 按同一清单判断，两类 owner 一致。
+@pytest.mark.parametrize('case', ['user_a', 'main_tui', 'main_p2p'])
+def test_one_scope_table_drives_default_list_status_and_permission_facts(feishu, case):
+    from agent_py_agent.agent.tooling.channel_messages_tool import ChannelMessagesTool
+
+    union = tuple(dict.fromkeys(scope for scopes in FEISHU_USER_SCOPES.values() for scope in scopes))
+    assert ('offline_access', *union) == DEFAULT_FEISHU_OAUTH_SCOPES
+    assert META_SCOPE not in DEFAULT_FEISHU_OAUTH_SCOPES
+    assert feishu.config.feishu_oauth_scopes == list(DEFAULT_FEISHU_OAUTH_SCOPES)
+    agent, _actor = _owner(feishu, case)
+    guidance = authorization_guidance(agent)
+    assert (guidance['oauth_status'], guidance['required_action'], guidance['missing_requested_scopes']) == (
+        'ready', 'none', [])
+    assert guidance['required_scopes'] == sorted(union)
+    assert {name: tuple(guidance['capabilities'][name]['required_scopes']) for name in FEISHU_USER_SCOPES} == FEISHU_USER_SCOPES
+    optional = guidance['optional_capabilities']['read_own_docs_metadata']
+    assert optional['required_scopes'] == [META_SCOPE] and optional['default_requested'] is False
+    facts = json.loads(ChannelMessagesTool(agent).execute({'action': 'status', 'selector': 'user'}).output)
+    for section in (facts, facts['chat_discovery'], facts['message_search']):
+        assert section['identity'] == 'user' and set(section['required_scopes']) <= set(DEFAULT_FEISHU_OAUTH_SCOPES)
+    assert facts['message_search']['name_fallback_scopes'] == list(FEISHU_USER_SCOPES['resolve_user_names'])
+    # 部署配置仍钉着旧 6 项：状态按同一张表报出缺的申请项，已保存授权按配置变化处理。
+    feishu.config.feishu_oauth_scopes = list(OLD_SCOPES)
+    pinned = authorization_guidance(agent)
+    assert pinned['missing_requested_scopes'] == sorted(set(union) - set(OLD_SCOPES))
+    assert (pinned['oauth_status'], pinned['required_action']) == ('configuration_changed', 'configure_requested_scopes')
+    assert feishu.server.calls == []
 
 
 @pytest.mark.parametrize('case', ['user_a', 'main_tui'])

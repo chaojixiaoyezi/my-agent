@@ -11,6 +11,7 @@ import time
 from urllib.parse import quote, urlencode
 
 from ..adapter.feishu_cloud import FeishuCloudError, FeishuUserReadError, user_read_error
+from ..settings.capability_config import FEISHU_USER_OPTIONAL_SCOPES, FEISHU_USER_SCOPES
 
 
 class DocsReadLimits:
@@ -59,13 +60,14 @@ _FIELDS = {
     'bitable_search': frozenset({'resource_token', 'resource_type', 'table_id', 'keyword', 'search_fields',
                                  'view_id', 'page_size', 'page_token'}),
 }
+# 各接口所需 scope 取自统一的本人能力表（与默认申请清单、授权指引同源）。
 _SCOPES = {
-    'search': ('search:docs:read',),
-    'docx': ('docx:document:readonly',),
-    'bitable': ('bitable:app:readonly',),
-    'wiki': ('wiki:wiki:readonly',),
-    'meta': ('drive:drive.metadata:readonly',),
-    'contact': ('contact:contact.base:readonly', 'contact:user.base:readonly'),
+    'search': FEISHU_USER_SCOPES['search_own_docs'],
+    'docx': FEISHU_USER_SCOPES['read_own_docx_text'],
+    'bitable': FEISHU_USER_SCOPES['read_own_bitable'],
+    'wiki': FEISHU_USER_SCOPES['resolve_own_wiki_nodes'],
+    'meta': FEISHU_USER_OPTIONAL_SCOPES['read_own_docs_metadata'],
+    'contact': FEISHU_USER_SCOPES['resolve_user_names'],
 }
 # 搜索接口不返回链接；没有元数据权限时按类型拼出通用入口，登录后由飞书跳到企业域名。
 _URL_PATHS = {'docx': 'docx', 'doc': 'docs', 'sheet': 'sheets', 'bitable': 'base', 'mindnote': 'mindnotes',
@@ -192,9 +194,11 @@ def _validate_resource(params: dict, expected: str) -> None:
 # LLM: 预算只约束可选补充；首个主请求总能发出。每次调用都走同一本人身份请求函数并按本人只读口径重分类错误。
 # 类用途: 记录本次调用的请求数与截止时间，统一发出只读请求。
 class _ReadSession:
-    def __init__(self, adapter, request):
+    def __init__(self, adapter, request, requested_scopes=frozenset()):
         self.adapter = adapter
         self.request = request
+        # 本人授权申请过的 scope（等于部署配置，授权记录已核对一致）；没申请的可选 scope 不发注定失败的请求。
+        self.requested_scopes = frozenset(requested_scopes)
         self.deadline = time.monotonic() + _LIMITS.CALL_BUDGET_SECONDS
         self.requests = 0
 
@@ -297,11 +301,11 @@ def _resolve(session: _ReadSession, params: dict, expected: str) -> str:
 
 # LLM: 入口只接已通过 validate_user_read_params 的参数和宿主构造的本人身份请求函数；结果只含本次调用的数据。
 # 函数用途: 执行一个本人只读动作，返回可直接序列化的结果（含 coverage 与 request_count）。
-def run_user_read(adapter, request, params: dict, *, owner_id: str) -> dict:
+def run_user_read(adapter, request, params: dict, *, owner_id: str, requested_scopes=frozenset()) -> dict:
     if params['action'] not in _FIELDS:
         raise ValueError('不是本人只读动作。')
     validate_user_read_params(params)
-    session = _ReadSession(adapter, request)
+    session = _ReadSession(adapter, request, requested_scopes)
     coverage = _Coverage()
     authority = ('user', owner_id, str(getattr(adapter, 'app_id', '') or ''), str(getattr(adapter, 'actor_id', '') or ''))
     try:
@@ -383,13 +387,17 @@ def _docs_search(session: _ReadSession, params: dict, coverage: _Coverage) -> di
             'items': items, 'has_more': has_more, 'total': total if type(total) is int else None, 'next_offset': next_offset}
 
 
-# LLM: 元数据接口需要 drive:drive.metadata:readonly，缺权限时保留拼出的通用链接并说明，不因补充失败丢掉命中。
+# LLM: 元数据接口需要可选的 drive:drive.metadata:readonly，默认不申请：没申请就不发请求，拼出的通用链接照常可用，
+#   只记说明、不算结果不完整；部署者申请了却被拒才记不完整原因。补充失败不丢命中。
 # 函数用途: 一次批量补齐真实链接、更新时间和缺失标题。
 def _attach_metadata(session: _ReadSession, items: list[dict], coverage: _Coverage) -> None:
     if not items:
         return
-    body = {'request_docs': [{'doc_token': row['resource_id'], 'doc_type': row['type']} for row in items], 'with_url': True}
     fallback = '链接已按类型与编号拼成 https://www.feishu.cn/<类型>/<编号>（登录后跳到企业域名），更新时间留空。'
+    if not set(_SCOPES['meta']) <= session.requested_scopes:
+        coverage.notes.append(fallback)
+        return
+    body = {'request_docs': [{'doc_token': row['resource_id'], 'doc_type': row['type']} for row in items], 'with_url': True}
     try:
         data = session.call('POST', '/drive/v1/metas/batch_query?user_id_type=open_id', body, scopes=_SCOPES['meta'])
         metas = _items(data, '文档元数据', 'metas')

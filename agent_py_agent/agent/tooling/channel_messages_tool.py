@@ -13,6 +13,7 @@ from ..adapter.feishu_message_history import (
     validate_history_query,
 )
 from ..adapter.feishu_user_history import SearchLimits
+from ..settings.capability_config import FEISHU_USER_SCOPES
 from .models import (
     BaseTool,
     EffectResolverPolicy,
@@ -148,7 +149,12 @@ _MESSAGE_LIST_DOC = 'https://open.feishu.cn/document/server-docs/im-v1/message/l
 _CHAT_LIST_DOC = 'https://github.com/larksuite/cli/blob/v1.0.98/skills/lark-im/references/lark-im-chat-list.md'
 _MESSAGE_SEARCH_DOC = 'https://open.feishu.cn/document/server-docs/search-v2/suite-search/create'
 _CHAT_MEMBERS_DOC = 'https://open.feishu.cn/document/server-docs/group/chat-member/get'
-_READ_AS_USER_SCOPES = ('im:message:readonly', 'im:message.p2p_msg:get_as_user', 'im:message.group_msg:get_as_user')
+# 本人身份所需 scope 只从统一的本人能力表取（与默认申请清单、授权指引同源）。
+def _user_scopes(*features):
+    return tuple(dict.fromkeys(scope for name in features for scope in FEISHU_USER_SCOPES[name]))
+
+
+_READ_AS_USER = ('read_own_private_history', 'read_own_group_history')
 
 
 def _permission_facts(agent, selector, action):
@@ -157,17 +163,17 @@ def _permission_facts(agent, selector, action):
     if selector != 'user':
         scopes = ('im:message:readonly', 'im:message.group_msg')
     elif action == 'list_chats':
-        scopes = ('im:chat:read',)
+        scopes = _user_scopes('list_own_chats')
     elif action == 'search':
-        scopes = ('search:message', *_READ_AS_USER_SCOPES, 'im:chat:readonly', 'im:chat.members:read')
+        scopes = _user_scopes('search_own_messages', *_READ_AS_USER, 'verify_own_group_membership', 'list_own_chat_members')
         docs = (_MESSAGE_SEARCH_DOC, _MESSAGE_LIST_DOC, _CHAT_MEMBERS_DOC)
     else:
-        scopes = ('im:chat:readonly', *_READ_AS_USER_SCOPES, 'im:chat.members:read')
+        scopes = _user_scopes('verify_own_group_membership', *_READ_AS_USER, 'list_own_chat_members')
     facts = permission_requirements(agent, required_scopes=scopes, identity='user' if selector == 'user' else 'bot',
         official_api_docs=docs)
     if selector == 'user' and action in {'list', 'search'}:
         # 名字优先取会话成员表；成员表查不到的人才用本人通讯录兜底，缺这两个权限只会少名字。
-        facts['name_fallback_scopes'] = ['contact:contact.base:readonly', 'contact:user.base:readonly']
+        facts['name_fallback_scopes'] = list(FEISHU_USER_SCOPES['resolve_user_names'])
     return facts
 
 

@@ -14,6 +14,16 @@ SHEETS_READ_DOC = 'https://open.feishu.cn/document/server-docs/docs/sheets-v3/da
 BITABLE_SEARCH_DOC = 'https://open.feishu.cn/document/docs/bitable-v1/app-table-record/search'
 WIKI_NODE_DOC = 'https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node'
 CONTACT_USER_DOC = 'https://open.feishu.cn/document/server-docs/contact-v3/user/get'
+# 本人能力的官方文档；所需 scope 只从 FEISHU_USER_SCOPES 取，这里不另写。
+_USER_FEATURE_DOCS = {
+    'list_own_chats': (CHAT_LIST_DOC,), 'verify_own_group_membership': (
+        'https://open.feishu.cn/document/server-docs/group/chat/get',),
+    'read_own_private_history': (MESSAGE_HISTORY_DOC,), 'read_own_group_history': (MESSAGE_HISTORY_DOC,),
+    'search_own_messages': (MESSAGE_SEARCH_DOC,), 'list_own_chat_members': (CHAT_MEMBERS_DOC,),
+    'search_own_docs': (DOCS_SEARCH_DOC,), 'resolve_own_wiki_nodes': (WIKI_NODE_DOC,),
+    'read_own_docx_text': (DOCX_RAW_CONTENT_DOC,), 'read_own_sheets': (SHEETS_READ_DOC,),
+    'read_own_bitable': (BITABLE_SEARCH_DOC,), 'resolve_user_names': (CONTACT_USER_DOC,),
+}
 
 def permission_requirements(agent, *, required_scopes=(), identity='user',
                             required_events=(), official_api_docs=()):
@@ -57,37 +67,13 @@ def authorization_guidance(agent):
         capability_config_for_agent,
         deployment_capability_config,
     )
+    from ..settings.capability_config import FEISHU_USER_OPTIONAL_SCOPES, FEISHU_USER_SCOPES
     from . import feishu_oauth
 
-    features = {
-        'list_own_chats': permission_requirements(agent,
-            required_scopes=['im:chat:read'], official_api_docs=[CHAT_LIST_DOC]),
-        'read_own_private_history': permission_requirements(agent,
-            required_scopes=['im:message:readonly', 'im:message.p2p_msg:get_as_user'],
-            official_api_docs=[MESSAGE_HISTORY_DOC]),
-        'read_own_group_history': permission_requirements(agent,
-            required_scopes=['im:message:readonly', 'im:message.group_msg:get_as_user'],
-            official_api_docs=[MESSAGE_HISTORY_DOC]),
-        'verify_own_group_membership': permission_requirements(agent,
-            required_scopes=['im:chat:readonly'],
-            official_api_docs=['https://open.feishu.cn/document/server-docs/group/chat/get']),
-        'search_own_messages': permission_requirements(agent,
-            required_scopes=['search:message'], official_api_docs=[MESSAGE_SEARCH_DOC]),
-        'list_own_chat_members': permission_requirements(agent,
-            required_scopes=['im:chat.members:read'], official_api_docs=[CHAT_MEMBERS_DOC]),
-        'search_own_docs': permission_requirements(agent,
-            required_scopes=['search:docs:read', 'drive:drive:readonly'], official_api_docs=[DOCS_SEARCH_DOC]),
-        'read_own_docx_text': permission_requirements(agent,
-            required_scopes=['docx:document:readonly'], official_api_docs=[DOCX_RAW_CONTENT_DOC]),
-        'read_own_sheets': permission_requirements(agent,
-            required_scopes=['sheets:spreadsheet:readonly'], official_api_docs=[SHEETS_READ_DOC]),
-        'read_own_bitable': permission_requirements(agent,
-            required_scopes=['bitable:app:readonly'], official_api_docs=[BITABLE_SEARCH_DOC]),
-        'resolve_own_wiki_nodes': permission_requirements(agent,
-            required_scopes=['wiki:wiki:readonly'], official_api_docs=[WIKI_NODE_DOC]),
-        'resolve_user_names': permission_requirements(agent,
-            required_scopes=['contact:contact.base:readonly', 'contact:user.base:readonly'],
-            official_api_docs=[CONTACT_USER_DOC]),
+    features = {name: permission_requirements(agent, required_scopes=scopes,
+                                               official_api_docs=_USER_FEATURE_DOCS.get(name, ()))
+                for name, scopes in FEISHU_USER_SCOPES.items()}
+    features.update({
         'receive_group_messages': permission_requirements(agent, identity='bot',
             required_scopes=['im:message:readonly', 'im:message.group_msg',
                              'im:chat:readonly'],
@@ -100,10 +86,14 @@ def authorization_guidance(agent):
         'edit_spreadsheet': permission_requirements(agent, identity='bot',
             required_scopes=['sheets:spreadsheet'],
             official_api_docs=['https://open.feishu.cn/document/server-docs/docs/sheets-v3/overview']),
-    }
+    })
     required = sorted({scope for feature in features.values() if feature['identity'] == 'user'
                        for scope in feature['required_scopes']})
     result = permission_requirements(agent, required_scopes=required)
+    # 可选 scope 不计入 required/missing，只列出用途与开通前提。
+    result['optional_capabilities'] = {name: {**permission_requirements(
+        agent, required_scopes=scopes, official_api_docs=_USER_FEATURE_DOCS.get(name, ())), 'default_requested': False}
+        for name, scopes in FEISHU_USER_OPTIONAL_SCOPES.items()}
     result['oauth_status'] = 'not_configured'
     result['configuration_status'] = 'not_configured'
     result['missing_requested_scopes'] = []
@@ -124,6 +114,8 @@ def authorization_guidance(agent):
         '首次本人授权需要用户点击登录卡；完成后沿宿主原授权自动刷新。',
         '申请清单变化后已保存授权显示 configuration_changed，用户须重新点授权卡；新增的消息/云文档/通讯录能力在重新授权前不可用。',
         '云文档读取只返回本人在飞书里本来就能看到的内容；高级权限的多维表格可能返回空数据。',
+        '可选的 drive:drive.metadata:readonly 默认不申请（管理员未开通会让一键授权失败）；部署者在后台开通并加入'
+        ' feishu_oauth_scopes 后，云文档搜索结果才带真实链接与更新时间，否则链接按类型拼出。',
     ]
     try:
         _uri, scopes = feishu_oauth.oauth_configuration(agent)

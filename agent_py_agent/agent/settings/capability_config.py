@@ -26,15 +26,30 @@ _CAPABILITY_CONFIG_CACHE_MAX_SIZE = 64
 
 _BUNDLED_CAPABILITY_CONFIG_PATH = (Path(__file__).resolve().parents[2] / 'config' / 'capability_config.yaml').resolve()
 
-# 本人授权默认申请的用户身份 scope：会话/历史、消息与云文档搜索、群成员名单、云文档只读和通讯录姓名。
-# 清单变化会让已保存授权显示 configuration_changed，用户须重新点授权卡；部署者可用 feishu_oauth_scopes 收窄。
-DEFAULT_FEISHU_OAUTH_SCOPES = (
-    'offline_access', 'im:chat:read', 'im:chat:readonly', 'im:message:readonly',
-    'im:message.p2p_msg:get_as_user', 'im:message.group_msg:get_as_user',
-    'search:message', 'search:docs:read', 'im:chat.members:read', 'drive:drive:readonly',
-    'wiki:wiki:readonly', 'docx:document:readonly', 'sheets:spreadsheet:readonly', 'bitable:app:readonly',
-    'contact:contact.base:readonly', 'contact:user.base:readonly',
-)
+# 本人身份（user_access_token）各能力需要的飞书用户 scope，唯一来源：默认申请清单、授权指引、消息/云文档读取的
+#   权限事实与报错都从这张表取，不在别处另写。新增本人能力只改这里，再同步模板 YAML 与部署说明。
+FEISHU_USER_SCOPES = {
+    'list_own_chats': ('im:chat:read',),
+    'verify_own_group_membership': ('im:chat:readonly',),
+    'read_own_private_history': ('im:message:readonly', 'im:message.p2p_msg:get_as_user'),
+    'read_own_group_history': ('im:message:readonly', 'im:message.group_msg:get_as_user'),
+    'search_own_messages': ('search:message',),
+    'list_own_chat_members': ('im:chat.members:read',),
+    'search_own_docs': ('search:docs:read', 'drive:drive:readonly'),
+    'resolve_own_wiki_nodes': ('wiki:wiki:readonly',),
+    'read_own_docx_text': ('docx:document:readonly',),
+    'read_own_sheets': ('sheets:spreadsheet:readonly',),
+    'read_own_bitable': ('bitable:app:readonly',),
+    'resolve_user_names': ('contact:contact.base:readonly', 'contact:user.base:readonly'),
+}
+# 默认不申请的增强 scope：管理员未开通的 scope 会让一键授权失败，只有部署者把它写进 feishu_oauth_scopes 才使用。
+FEISHU_USER_OPTIONAL_SCOPES = {
+    'read_own_docs_metadata': ('drive:drive.metadata:readonly',),
+}
+# 默认申请清单 = offline_access（自动刷新）+ 上表全部 scope（按表内顺序去重）。清单变化会让已保存授权显示
+#   configuration_changed，用户须重新点授权卡；部署者可用 feishu_oauth_scopes 收窄或加入可选 scope。
+DEFAULT_FEISHU_OAUTH_SCOPES = tuple(dict.fromkeys(
+    ('offline_access', *(scope for scopes in FEISHU_USER_SCOPES.values() for scope in scopes))))
 
 # LLM: 包准备默认关闭，方法沿用默认开；凭据期限不改变owner/任务授权；默认与YAML须保持同源。
 # 类用途: 定义子代理能力和包上下文设置；推荐只展示摘要，选包会消耗模型用量并记录原任务，数值配额为零仍受模型窗口限制。
