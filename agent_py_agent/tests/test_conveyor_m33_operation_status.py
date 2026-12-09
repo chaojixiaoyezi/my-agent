@@ -32,6 +32,7 @@ from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.gateway_parts.feishu_oauth_service import oauth_callback_payload
 from agent_py_agent.agent.gateway_parts.turn_recovery_control import execute_turn_recovery_control
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db import recovery_guard
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.operation_index_maintenance import install_operation_index
 from agent_py_agent.agent.runtime_db.operation_reconciliation_authority import (
@@ -330,6 +331,9 @@ def test_c128_operation_status(ledger, monkeypatch):
     monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_DB_COUNT", workers)
     monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_PROCESS_COUNT", 2 * workers)
     monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 2 * workers)
+    # 放开池上限后 128 个写者直接排在 SQLite 忙等里（默认每库只放 24 个）；自由线程下真并行，个别结算排队
+    # 超过默认 5 秒结算预算（本机放宽后实测最长 7.3–7.8 秒），会按设计降级为 unknown。同样为本场景预留结算预算。
+    monkeypatch.setattr(recovery_guard, "SETTLE_ADMISSION_RETRY_BUDGET_SECONDS", 30.0)
     with _worker_fds():
         fds = sqlite_pool.connection_budget_snapshot()["fds"]
         if fds["headroom"] is not None:
