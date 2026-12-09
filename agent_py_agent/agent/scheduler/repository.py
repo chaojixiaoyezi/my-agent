@@ -131,7 +131,7 @@ _CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。
-_DELIVERY_FINAL_LIMIT = 32
+_DELIVERY_FINAL_MAX_ENTRIES = 32
 # 调度仓库状态缓存定期复核磁盘的最小间隔时间。
 _STORE_PAYLOAD_CACHE_RECHECK_SECONDS = 60.0
 
@@ -722,7 +722,7 @@ class _SchedulerJobOperations:
             final = {key: value for key, value in (job.get("delivery_final") or {}).items() if key != run_id}
             final[run_id] = {"delivery_status": str(delivery_status), "delivery_reason": str(delivery_reason),
                              "at": time.time()}
-            store["jobs"][terminal["job_id"]] = {**job, "delivery_final": dict(list(final.items())[-_DELIVERY_FINAL_LIMIT:])}
+            store["jobs"][terminal["job_id"]] = {**job, "delivery_final": dict(list(final.items())[-_DELIVERY_FINAL_MAX_ENTRIES:])}
             self._write_store_unlocked(store, admission, source_changed_job_ids=(terminal["job_id"],))
         return True
 

@@ -338,6 +338,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原运行仍在执行，不能收口；等它结束（或用原取消入口停止）后再收口。",
     ),
     error_entry(
+        "WORKFLOW_BATCH_PARTIAL_FAILURE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "foreach 按 continue/collect_errors 跑完但有批失败：运行记为失败，不算成功；成功项结果在步骤输出里，失败项见 escalation_result.partial_failure。把失败项和原因告诉用户；修好原因后用 workflows inspect_run 核对，再 resume 只重跑失败批。",
+    ),
+    error_entry(
         "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN", "state",
         RecoveryAction.CHANGE_STRATEGY,
         "该运行已因后续轮次需要同一工作流而关闭（结果未确认、未重做），不能再续跑；需要重做请用 settle_run decision=redo 或 /schedule settle。",

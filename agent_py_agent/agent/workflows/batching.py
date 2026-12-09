@@ -69,7 +69,10 @@ _FOREACH_EXAMPLE = '{"from": "inputs.hosts", "batch_size": 10, "on_batch_error":
 # LLM: 与 validate_foreach 同源；只描述形状，不放宽引擎校验（范围上限等仍以引擎为准）。
 # 函数用途: 生成 workflows 工具 schema 里 foreach 对象的 JSON Schema，避免工具拒收引擎接受的字段。
 def foreach_input_schema():
-    return {'type': 'object', 'properties': {
+    return {'type': 'object',
+            'description': ('对集合分批执行本步骤：from 指向输入集合（如 inputs.hosts），batch_size 每批条数；单批失败的处理见 '
+                            'on_batch_error（默认 fail_fast），部分失败时运行记为失败并列出失败项。例: ' + _FOREACH_EXAMPLE),
+            'properties': {
         'from': {'type': 'string', 'minLength': 3, 'maxLength': 512},
         'batch_size': {'type': 'integer', 'minimum': 1, 'maximum': 500},
         'max_parallel': {'type': 'integer', 'minimum': 1},

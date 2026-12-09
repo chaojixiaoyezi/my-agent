@@ -11,7 +11,7 @@ from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.control_commands import _monitor_status_text
 from agent_py_agent.agent.scheduler import execution as scheduler_execution
 from agent_py_agent.agent.scheduler.monitor_attention import (
-    NOTICE_ATTEMPTS_LIMIT,
+    NOTICE_ATTEMPTS_MAX_COUNT,
     apply_attention,
     monitor_attention_facts,
     normalize_notice_policy,
@@ -97,7 +97,7 @@ def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exem
 def test_notice_results_are_recorded_and_bounded(job):
     job = apply_attention(job, _failed('srun_1'), now=1.0)
     notice_id = job['attention']['notices'][0]['notice_id']
-    for _ in range(NOTICE_ATTEMPTS_LIMIT):
+    for _ in range(NOTICE_ATTEMPTS_MAX_COUNT):
         job = record_notice_results(job, {notice_id: 'failed'}, now=2.0)
     assert job['attention']['notices'][0]['status'] == 'undelivered'
     sent = record_notice_results(job, {notice_id: 'sent'}, now=3.0)

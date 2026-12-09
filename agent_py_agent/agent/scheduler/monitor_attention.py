@@ -16,11 +16,11 @@ NOTICE_POLICY_DEFAULTS = {'notify_on_failure': True, 'notify_on_uncertain': True
                           'same_cause_backoff_after': 3, 'same_cause_backoff_cap_seconds': 1800,
                           'same_cause_pause_after': 0}
 # 每个监控最多保留的未裁决"结果未确认"轮次；更早的只计数，完整记录仍在 history。
-UNCERTAIN_ITEMS_LIMIT = 16
-# 每个监控最多排队的待发提醒；发送最多尝试的次数（之后只在 /status 显示）。
-PENDING_NOTICES_LIMIT = 8
-NOTICE_ATTEMPTS_LIMIT = 5
-# 业务部分成功（foreach 部分条目失败）的结构化标记；集成时接 PB 的准确字段名。
+UNCERTAIN_MAX_ENTRIES = 16
+# 每个监控最多排队的待发提醒条数。
+PENDING_NOTICES_MAX_COUNT = 8
+# 一条提醒最多尝试发送的次数；之后只在 /status 显示。
+NOTICE_ATTEMPTS_MAX_COUNT = 5
 # foreach 部分失败（PB：运行 failed，失败项单列）是业务结果，不计入同因退避，也不记为未确认轮次。
 PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
@@ -173,9 +173,9 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                     'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause, 'at': now,
                     'script_effects': str(facts.get('script_effects') or ''), 'decision': None}
             items.append(item)
-            if len(items) > UNCERTAIN_ITEMS_LIMIT:
-                attention['uncertain_overflow'] = int(attention.get('uncertain_overflow') or 0) + len(items) - UNCERTAIN_ITEMS_LIMIT
-                items = items[-UNCERTAIN_ITEMS_LIMIT:]
+            if len(items) > UNCERTAIN_MAX_ENTRIES:
+                attention['uncertain_overflow'] = int(attention.get('uncertain_overflow') or 0) + len(items) - UNCERTAIN_MAX_ENTRIES
+                items = items[-UNCERTAIN_MAX_ENTRIES:]
             attention['uncertain'] = items
         if episode['count'] == 1:
             if uncertain and policy['notify_on_uncertain']:
@@ -194,7 +194,7 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"
                                    f"恢复：/schedule resume {monitor_ref(job)}", now))
-    attention['notices'] = notices[-PENDING_NOTICES_LIMIT:]
+    attention['notices'] = notices[-PENDING_NOTICES_MAX_COUNT:]
     attention['updated_at'] = now
     updated['attention'] = attention
     return updated
@@ -250,7 +250,7 @@ def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> 
         else:
             attempts = int(item.get('attempts') or 0) + 1
             kept.append({**item, 'attempts': attempts, 'last_status': status,
-                         'status': 'undelivered' if attempts >= NOTICE_ATTEMPTS_LIMIT else 'pending'})
+                         'status': 'undelivered' if attempts >= NOTICE_ATTEMPTS_MAX_COUNT else 'pending'})
     attention['notices'] = kept
     if sent:
         attention['last_sent'] = sent[-1]
