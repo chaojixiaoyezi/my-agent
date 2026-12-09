@@ -107,7 +107,7 @@ def test_final_contract_failure_summary_uses_breakpoint_not_successful_step(tmp_
     store.save_workflow(_workflow(_analysis(), contract=IOContract(outputs=('value',), output_types={'value': 'integer'})))
     run = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 'wrong'}).run_workflow('flow')
     assert run.status == 'failed' and run.steps[0].status == 'succeeded'
-    assert run.breakpoint['error_message'] == 'SCRIPT_OUTPUT_TYPE_MISMATCH'
+    assert run.breakpoint['error_message'].startswith('SCRIPT_OUTPUT_TYPE_MISMATCH:') and '改法' in run.breakpoint['error_message']
     assert 'SCRIPT_OUTPUT_TYPE_MISMATCH' in store.get_workflow('flow').descriptor.runtime_summary.last_error
 
 

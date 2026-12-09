@@ -60,14 +60,69 @@ _FOREACH_ALLOWED_KEYS = frozenset({
     'from', 'batch_size', 'max_parallel', 'concurrency', 'as',
     'max_batch_tokens', 'on_batch_error', 'on_item_error', 'mode', 'item_id_key',
 })
+# foreach 失败策略与聚合模式的唯一取值表；workflows 工具 schema 由 foreach_input_schema() 从这里生成。
+FOREACH_ERROR_POLICIES = ('fail_fast', 'continue', 'collect_errors')
+FOREACH_MODES = ('map', 'aggregate')
+_FOREACH_EXAMPLE = '{"from": "inputs.hosts", "batch_size": 10, "on_batch_error": "continue"}'
+
+
+# LLM: 与 validate_foreach 同源；只描述形状，不放宽引擎校验（范围上限等仍以引擎为准）。
+# 函数用途: 生成 workflows 工具 schema 里 foreach 对象的 JSON Schema，避免工具拒收引擎接受的字段。
+def foreach_input_schema():
+    return {'type': 'object', 'properties': {
+        'from': {'type': 'string', 'minLength': 3, 'maxLength': 512},
+        'batch_size': {'type': 'integer', 'minimum': 1, 'maximum': 500},
+        'max_parallel': {'type': 'integer', 'minimum': 1},
+        'concurrency': {'type': 'integer', 'minimum': 1},
+        'as': {'type': 'string', 'minLength': 1, 'maxLength': 64},
+        'max_batch_tokens': {'type': ['integer', 'null'], 'minimum': 1},
+        'on_batch_error': {'type': 'string', 'enum': list(FOREACH_ERROR_POLICIES)},
+        'on_item_error': {'type': 'string', 'enum': list(FOREACH_ERROR_POLICIES)},
+        'mode': {'type': 'string', 'enum': list(FOREACH_MODES)},
+        'item_id_key': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 128},
+    }, 'required': ['from'], 'additionalProperties': False}
+
+
+def _choice_error(field, value, choices):
+    return ForeachInvalid(f'foreach.{field} 只能是 {"、".join(choices)} 之一，收到 {value!r}；例: {_FOREACH_EXAMPLE}')
+
+
+# LLM: 只读逐批账本与批计划，不重算业务；失败批的原因原样截断展示，不按正文判断成败。
+# 函数用途: 汇总 foreach 失败的批与项（批号、项标识、错误码、原因），让步骤和运行明确报告部分失败。
+def batch_partial_failure(rows, plan=()):
+    failed = [row for row in rows if row.get('status') in ('failed', 'blocked')]
+    if not failed:
+        return None
+    total = sum(int(row.get('item_count') or 0) for row in rows)
+    failed_items = sum(int(row.get('item_count') or 0) for row in failed)
+    details = []
+    for row in failed[:50]:
+        index = row.get('index')
+        ids = list(plan[index].get('item_ids', ()))[:20] if isinstance(index, int) and 0 <= index < len(plan) else []
+        details.append({'batch_index': index, 'input_range': row.get('input_range'), 'item_count': row.get('item_count'),
+                        'item_ids': ids, 'error_code': str(row.get('error_code') or ''),
+                        'error_message': str(row.get('error_message') or '')[:300]})
+    reasons = '；'.join(
+        f"批#{item['batch_index']}（{'、'.join(map(str, item['item_ids'][:5])) or '输入区间 %s' % (item['input_range'],)}）"
+        f"{item['error_code'] or 'FAILED'}: {item['error_message'][:120]}" for item in details[:5])
+    summary = (f'foreach 共 {total} 项，其中 {failed_items} 项（{len(failed)} 批）失败，没有算作成功：{reasons}'
+               + ('…' if len(failed) > 5 else '')
+               + '。成功项的结果在本步骤输出里，失败项明细见 escalation_result.partial_failure；'
+               '修好失败原因后用 workflows inspect_run 核对，再 resume 从本步骤续跑。')
+    return {'item_count': total, 'failed_item_count': failed_items, 'failed_batch_count': len(failed),
+            'failed_batches': details, 'omitted_failed_batch_count': max(0, len(failed) - len(details)),
+            'summary': summary}
 
 
 # LLM: 配置校验不执行步骤、不访问磁盘；支持WF-07公有形式foreach声明。
 # 函数用途: 校验foreach声明。
 def validate_foreach(value, *, max_parallel_limit: int | None = None):
     limit = resolved_max_parallel() if max_parallel_limit is None else max_parallel_limit
-    if not isinstance(value, dict) or set(value) - _FOREACH_ALLOWED_KEYS:
-        raise ForeachInvalid('foreach必须是合法配置对象')
+    if not isinstance(value, dict):
+        raise ForeachInvalid(f'foreach 必须是 JSON 对象，收到 {type(value).__name__}；例: {_FOREACH_EXAMPLE}')
+    if unknown := sorted(set(value) - _FOREACH_ALLOWED_KEYS):
+        raise ForeachInvalid(f'foreach 不支持字段 {"、".join(map(str, unknown))}；'
+                             f'可用字段: {"、".join(sorted(_FOREACH_ALLOWED_KEYS))}；例: {_FOREACH_EXAMPLE}')
     path = value.get('from')
     parts = path.split('.') if isinstance(path, str) else []
     if len(parts) < 2 or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', parts[0]) or not all(parts):
@@ -103,13 +158,13 @@ def validate_foreach(value, *, max_parallel_limit: int | None = None):
         raise ForeachInvalid('max_batch_tokens必须是正整数或null')
 
     on_item_error = value.get('on_item_error')
-    if on_item_error is not None and on_item_error not in ('fail_fast', 'continue', 'collect_errors'):
-        raise ForeachInvalid('未知项错误策略')
+    if on_item_error is not None and on_item_error not in FOREACH_ERROR_POLICIES:
+        raise _choice_error('on_item_error', on_item_error, FOREACH_ERROR_POLICIES)
 
     on_batch_error = value.get('on_batch_error')
     if on_batch_error is not None:
-        if on_batch_error not in ('fail_fast', 'continue', 'collect_errors'):
-            raise ForeachInvalid('未知批错误策略或聚合模式')
+        if on_batch_error not in FOREACH_ERROR_POLICIES:
+            raise _choice_error('on_batch_error', on_batch_error, FOREACH_ERROR_POLICIES)
         normalized_batch_error = 'continue' if on_batch_error in ('continue', 'collect_errors') else 'fail_fast'
     elif on_item_error is not None:
         normalized_batch_error = 'continue' if on_item_error in ('continue', 'collect_errors') else 'fail_fast'
@@ -119,8 +174,8 @@ def validate_foreach(value, *, max_parallel_limit: int | None = None):
     normalized_item_error = on_item_error or ('collect_errors' if normalized_batch_error == 'continue' else 'fail_fast')
 
     mode = value.get('mode', 'map')
-    if mode not in ('map', 'aggregate'):
-        raise ForeachInvalid('未知批错误策略或聚合模式')
+    if mode not in FOREACH_MODES:
+        raise _choice_error('mode', mode, FOREACH_MODES)
 
     item_id_key = value.get('item_id_key')
     if item_id_key is not None:

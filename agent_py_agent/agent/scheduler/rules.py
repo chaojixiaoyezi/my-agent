@@ -52,7 +52,13 @@ def _normalize_rule(raw: object) -> dict:
         raise ScheduleValidationError("enabled/use_llm 必须是布尔值")
     prompt = raw.get("prompt", "")
     if not isinstance(prompt, str) or len(prompt) > 32000 or (use_llm and not prompt.strip()):
-        raise ScheduleValidationError("LLM 规则需要非空 prompt，最多 32000 字符")
+        direct = raw.get('tool') is not None or raw.get('execution_target') is not None
+        raise ScheduleValidationError(
+            f"LLM 规则需要非空 prompt，最多 32000 字符：规则 {identifier} 是 use_llm=true，要在 rules[].prompt 写本规则让模型做的事；"
+            "有 rules 时顶层 prompt 不会下发给各规则。"
+            + ("这条规则带了 tool/execution_target，若要直接运行而不经模型，改成 use_llm=false 且不写 prompt。" if direct else
+               '例: {"id":"check","name":"每3分钟检查","use_llm":true,"prompt":"运行工作流 X 并汇报结果",'
+               '"schedule":{"kind":"every","every_seconds":180}}'))
     target = normalize_execution_target(raw.get('execution_target'), require_reference=False)
     if target is not None and (use_llm or raw.get('tool') is not None):
         raise ScheduleValidationError('execution_target 使用 use_llm=false，不能同时指定 tool')

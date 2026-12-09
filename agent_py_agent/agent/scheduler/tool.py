@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ..assets.asset_description import AssetDescriptionError, apply_description, description_view
+from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..tooling.models import (
     BaseTool,
@@ -126,7 +127,16 @@ def _annotate_execution_target_schema(node: dict[str, object]) -> dict[str, obje
 # 函数用途: 生成顶层与规则级 uses 共用的输入 schema。
 def _uses_schema(description: str) -> dict[str, object]:
     return {"type": "array", "maxItems": 32, "description": description,
-            "items": {"type": "object", "additionalProperties": False, "required": ["kind", "id"], "properties": {
+            "items": {"type": "object", "additionalProperties": False, "required": ["kind", "id"],
+                      # 模型常写错的键：被拒时直接说该怎么写（每项只有 kind 和 id）。
+                      MISPLACED_FIELD_HINTS_KEY: {
+                          **dict.fromkeys(("type", "asset_type"), '改写成 "kind"（workflow、script 或 skill），例: {"kind":"workflow","id":"<ID>"}'),
+                          **dict.fromkeys(("workflow_id", "script_id", "skill_id", "asset_id", "ref", "name"),
+                                          '改写成 "id"，例: {"kind":"workflow","id":"<ID>"}'),
+                          **dict.fromkeys(("version", "pinned_version"),
+                                          "uses 只声明引用，不带版本；要固定版本请在 execution_target 写 pinned_version（整数）"),
+                      },
+                      "properties": {
                 "kind": {"type": "string", "enum": list(USES_KINDS), "description": "被引用资产类型：workflow、script 或 skill。"},
                 "id": {"type": "string", "description": "被引用资产的稳定资产 ID（list 或资产查看命令给出的 ID）。"}}}}
 
@@ -613,7 +623,11 @@ class ScheduleTool(BaseTool):
                 repository.owner, actor=getattr(current, 'host_channel_actor', None)))
             return outcome
         except SchedulerConflictError as exc:
-            return _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__)
+            outcome = _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__,
+                             next_action=getattr(exc, "next_action", ""))
+            if getattr(exc, "current_version", None) is not None:
+                outcome.result_envelope["current_version"] = exc.current_version
+            return outcome
         except OwnerQuotaExceeded as exc:
             return _error(str(exc), "OWNER_DISK_QUOTA_EXCEEDED", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except OwnerQuotaUnavailable as exc:
