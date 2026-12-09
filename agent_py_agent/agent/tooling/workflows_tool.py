@@ -16,6 +16,7 @@ from ..assets import AssetPostCommitReadbackError
 from ..assets.asset_dependents import (
     AssetActionError,
     bound_monitors,
+    change_approval_error,
     dependents,
     model_metadata,
     require_revision,
@@ -206,8 +207,11 @@ _WORKFLOW_STEP_NESTED_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'concurrency': '批次并发数，与 max_parallel 同时填写时必须相同。',
         'as': '当前元素或批次注入步骤输入的键名。',
         'max_batch_tokens': '单批估算最大 Token 预算上限。',
-        'on_batch_error': '单批执行失败时的处理策略。',
-        'mode': '集合分批执行模式。',
+        'on_batch_error': ('单批失败时的策略。fail_fast（默认）：停止派发并让步骤失败；continue / collect_errors：记下失败批的原因，'
+                           '其余批与后续步骤继续，结束时步骤报 WORKFLOW_BATCH_PARTIAL_FAILURE 并列出失败项，运行状态为 failed（不算成功）。'),
+        'on_item_error': '与 on_batch_error 同取值；只写它时也决定批失败策略。',
+        'mode': '集合分批执行模式：map 按批列出输出，aggregate 合并各批输出。',
+        'item_id_key': '每项里作为标识的键名（如 host）；部分失败时按它列出失败项。',
     },
     'retry_policy': {
         'max_attempts': '最大尝试总次数。',
@@ -262,6 +266,9 @@ _SAVE_GUIDE = (
     '运行时宿主也会要求它返回这些键；'
     '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
     '"day":{"step_id":"$inputs","key":"day"}}。'
+    '改已有工作流（save/publish 改逻辑、delete、rollback、bind_skill、unbind_skill）默认要用户批准：带 change_basis 逐字引用'
+    '用户本轮同意的话；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
+    'allow_self_repair 时才可自修。自己为测试或排查新建的工作流用完删掉；不要删除或改绑用户的工作流。'
     '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
     '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
     '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
@@ -325,6 +332,12 @@ def _typed_definition_spec(spec):
     from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 
     definitions['WorkflowStepDefinition'][MISPLACED_FIELD_HINTS_KEY] = dict(_STEP_MISPLACED_FIELD_HINTS)
+    from ..workflows.batching import foreach_input_schema
+
+    # foreach 形状只认引擎同源定义，避免工具拒收引擎接受的 on_item_error/collect_errors/item_id_key。
+    foreach_node = _resolve_local_def(definitions, step_fields['foreach'])
+    foreach_node.clear()
+    foreach_node.update(foreach_input_schema())
     for nested_key, nested_map in _WORKFLOW_STEP_NESTED_DESCRIPTIONS.items():
         nested_prop = step_fields.get(nested_key)
         target_node = _resolve_local_def(definitions, nested_prop)
@@ -740,6 +753,10 @@ class WorkflowsTool(BaseTool):
                 'description': 'diff 对比的目标整数版本号或 rollback 要恢复到的历史版本号（>= 1）。'},
             'summary_line': {'type': 'string', 'maxLength': 120,
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
+            'change_basis': {'type': 'string', 'maxLength': 500,
+                'description': ('改已有工作流的逻辑（save/publish 改步骤、输入输出、引用、凭据）或 delete/rollback/bind_skill/'
+                                'unbind_skill 时必填：用户本轮消息里同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，'
+                                '先把诊断和修改方案告诉用户；用到该工作流的监控都开了 allow_self_repair 时可不填。只改描述、新建不需要。')},
             'description': {'type': 'string', 'maxLength': 4000,
                 'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
                                 '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'
@@ -886,6 +903,14 @@ class WorkflowsTool(BaseTool):
         if self.execution_scope_provider is not None:
             engine.execution_scope = self.execution_scope_provider(params)
         return engine
+
+    # LLM: P1-4 只管模型经 agent 注册的工具（有 run_params_provider）；宿主/页面构造的实例代表用户或宿主本身，不设此门。
+    # 函数用途: 返回本次改动的批准拒绝（None 为放行），在任何存储锁之外计算。
+    def _change_approval(self, params, workflow_id, action):
+        if not callable(self.run_params_provider):
+            return None
+        return change_approval_error(self.owner_home, 'workflow', workflow_id, basis=params.get('change_basis'),
+                                     params=self.run_params_provider(), action=action)
 
     # LLM: None表示无快照，空受限快照仍原样传递；项目只来自宿主且每次读取，不缓存其它Owner权限。
     # 函数用途: 取得可信宿主当前的技能发现范围。
@@ -1469,7 +1494,8 @@ class WorkflowsTool(BaseTool):
                 raise AssetActionError('ASSET_HISTORY_BLOB_MISSING')
             definition = self._from_flat(json.loads(raw))
             # 发布=完整校验+R2：逻辑相对已发布版本（或新建）有变化时必须同时给出 description。
-            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description'),
+                                   approval_error=self._change_approval(params, workflow_id, '逻辑修改')):
                 data = self._save_definition(definition.to_dict(), workflow_id, params.get('expected_revision'))
             recording = (_VERSION_OPERATION.get() or {}).get('recording', {})
             if recording.get('recorded') is not True:
@@ -1478,6 +1504,8 @@ class WorkflowsTool(BaseTool):
             return {**data, 'publish_complete': True}
         if action == 'rollback':
             from ..assets.version_hook import restoring_snapshot
+            if (refusal := self._change_approval(params, workflow_id, '回滚')) is not None:
+                raise refusal
             record, payload, _, _ = load_snapshot(self.owner_home, 'workflow', workflow_id, params['to_version'])
             selected = self._from_flat(payload).descriptor.metadata
             # 历史身份已命中时直接拒绝，不必读取当前资产或进入其存储恢复流程。
@@ -1498,7 +1526,8 @@ class WorkflowsTool(BaseTool):
                                                        params.get('expected_revision'))
             if params.get('draft') is True:
                 return self._save_lenient_draft(params['definition'], workflow_id)
-            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description'),
+                                   approval_error=self._change_approval(params, workflow_id, '逻辑修改')):
                 return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
         if action == 'preview' and params.get('draft') is True:
             return {**self._preview(self._from_flat(self._read_draft(workflow_id)[1]), params.get('inputs', {})),
@@ -1509,6 +1538,10 @@ class WorkflowsTool(BaseTool):
         if action == 'get':
             return (_plain(definition) | workflow_projection(self.owner_home, definition, **self._skill_options())
                     | _get_description_fields(self.owner_home, 'workflow', definition.descriptor.to_dict()))
+        if action in ('delete', 'bind_skill', 'unbind_skill'):
+            label = '删除' if action == 'delete' else 'skill 绑定修改'
+            if (refusal := self._change_approval(params, workflow_id, label)) is not None:
+                raise refusal
         if action == 'delete':
             return {'deleted': store.delete_workflow(workflow_id)}
         if action in ('bind_skill', 'unbind_skill'):

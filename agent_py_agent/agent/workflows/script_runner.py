@@ -1264,6 +1264,30 @@ def _output_contract_fields(contract):
     return output_contract_fields(contract)
 
 
+# LLM: 只读已解析的输出和冻结合同；不改判错误码，只把"缺哪些键、实际有哪些键、怎么改"说清楚。
+# 函数用途: 为输出合同错误生成可直接照做的说明（脚本步骤、直接运行脚本与工作流收尾共用）。
+def output_contract_error_message(code, output, contract, *, subject='脚本 stdout 最后打印的 JSON 对象', stdout=''):
+    expected, nullable, output_types = _output_contract_fields(contract)
+    output = output if isinstance(output, dict) else {}
+    produced = '、'.join(str(key)[:40] for key in list(output)[:12]) or '（空）'
+    if code == 'SCRIPT_MISSING_OUTPUT_KEYS':
+        missing = '、'.join([str(key)[:40] for key in expected if key not in output][:12])
+        return (f'{code}: {subject}缺少 io_contract.outputs 声明的键 {missing}；实际产出的键: {produced}。'
+                '改法：让它输出这些键，或把 io_contract.outputs 改成实际产出的键。')
+    if code == 'SCRIPT_NULL_OUTPUT_VALUE':
+        nulls = '、'.join([str(key)[:40] for key in expected if key in output and output[key] is None and key not in nullable][:12])
+        return (f'{code}: {subject}里的 {nulls} 为 null，但 io_contract 没有声明可空；实际产出的键: {produced}。'
+                '改法：输出实际值，或把这些键加入 io_contract.nullable_outputs。')
+    if code == 'SCRIPT_OUTPUT_TYPE_MISMATCH':
+        wrong = '；'.join(f'{key} 期望 {name}、实际 {type(output[key]).__name__}' for key, name in output_types.items()
+                         if key in output and output[key] is not None and type(output[key]) not in _JSON_OUTPUT_TYPES[name])
+        return f'{code}: {subject}的键类型与 io_contract.output_types 不符：{wrong[:400]}。改法：按声明类型输出，或修改 output_types。'
+    if code == 'SCRIPT_INVALID_JSON':
+        return (f'{code}: {subject}不是一个合法 JSON 对象（stdout 只能有最后一行 json.dumps({{...}})，不能混入其它文字）；'
+                f'stdout 开头: {stdout[:80]!r}')
+    return ''
+
+
 # LLM: 正常与恢复输出共用严格校验；bool不是数字，显式nullable只豁免null值。
 # 函数用途: 解析标准输出并核对字段存在性、非空和可选类型。
 def parse_script_output(stdout, contract):
@@ -2045,6 +2069,8 @@ class ScriptRunner:
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
             context['cleanup_error'] = cleanup
+        if contract_message := output_contract_error_message(error, output, metadata.get('io_contract', {}), stdout=stdout):
+            context['error_message'] = contract_message
         if execution_error:
             context['execution_error'] = execution_error
         if teardown:

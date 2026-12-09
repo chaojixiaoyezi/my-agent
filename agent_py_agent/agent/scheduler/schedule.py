@@ -454,7 +454,8 @@ def _integer(value: object, *, field: str) -> int:
     try:
         parsed = int(value)
     except (TypeError, ValueError) as exc:
-        raise ScheduleValidationError(f"{field} must be an integer") from exc
+        raise ScheduleValidationError(f"{field} must be an integer：{field} 要写成 JSON 整数（不加引号），"
+                                      f"收到 {type(value).__name__} {str(value)[:40]!r}；例: \"{field}\": 180") from exc
     if isinstance(value, float) and value != parsed:
         raise ScheduleValidationError(f"{field} must be an integer")
     return parsed
@@ -464,7 +465,9 @@ def _finite_float(value: object, *, field: str) -> float:
     try:
         parsed = float(value)
     except (TypeError, ValueError) as exc:
-        raise ScheduleValidationError(f"{field} must be a number") from exc
+        received = f"缺少 {field}" if value is None else f"收到 {type(value).__name__} {str(value)[:40]!r}"
+        raise ScheduleValidationError(f"{field} must be a number：{field} 要写成 JSON 数字（不加引号），{received}；"
+                                      f"例: \"{field}\": 1796833400（anchor_at 是 Unix 秒的周期起点）") from exc
     if parsed != parsed or parsed in {float("inf"), float("-inf")}:
         raise ScheduleValidationError(f"{field} must be finite")
     return parsed

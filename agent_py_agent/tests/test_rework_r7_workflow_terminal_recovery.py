@@ -393,7 +393,7 @@ def test_terminal_recovery_still_enforces_frozen_output_contract(terminal, monke
     # 各步骤成功不能代替冻结工作流输出合同。
     assert receipt['state'] == 'failed' and done.status == 'failed' and done.needs_repair is True
     assert done.breakpoint['error_code'] == 'WORKFLOW_OUTPUT_CONTRACT_VIOLATION'
-    assert done.breakpoint['error_message'] == 'SCRIPT_OUTPUT_TYPE_MISMATCH'
+    assert done.breakpoint['error_message'].startswith('SCRIPT_OUTPUT_TYPE_MISMATCH:') and '改法' in done.breakpoint['error_message']
     assert done.steps == paused.steps and counters(f) == marks
 
 

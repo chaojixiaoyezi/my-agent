@@ -140,3 +140,108 @@ def workflow_projection(owner_home, definition, *, workspace_root=None, skill_sn
         result['draft'].update({key: draft.get(key) for key in ('updated_at', 'base_version')})
     result['monitors'] = bound_monitors(owner_home, asset_id)
     return result
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# P1-4（用户 12-09 决定）：已有固定脚本/工作流的逻辑改动、删除、回滚、改 skill 绑定默认要用户批准；监控级"允许自修"
+#   (job 顶层 allow_self_repair=true) 覆盖到的资产可由 agent 自己修。描述同步、新建资产、临时脚本提升不受此门限制。
+#   批准只认两种事实：本轮是用户消息轮且 change_basis 逐字出现在用户本轮消息里；或用到该资产的每个监控都开了自修。
+#   宿主无法判断语义，前台轮里引用是否真表示同意由模型按工具说明负责；无人值守轮（监控、后台、修复唤醒）没有用户消息，
+#   一律过不了第一条，这是硬保证。判定只读资产目录与调度账本，在任何存储锁之外算好，再交给写路径。
+# ---------------------------------------------------------------------------------------------------------------------
+
+# 没有用户本轮消息的运行来源：这些运行里的 root_user_prompt 是监控提示词或宿主事件，不能当作用户批准。
+UNATTENDED_RUN_SOURCES = frozenset({'background', 'background_main_agent', 'scheduler', 'scheduler_tool',
+                                    'scheduler_precheck', 'system', 'plugin', 'subagent'})
+# change_basis（用户同意这次修改的原话）最多的字符数，与 new_monitor_basis 同一上限。
+CHANGE_BASIS_MAX_SIZE = 500
+_KIND_LABELS = {'script': '固定脚本', 'workflow': '工作流'}
+
+
+# LLM: 只认宿主冻结的运行参数：唤醒触发、调度/后台/系统/插件/子代理来源、任务内或控制面作用域都没有用户在场。
+# 函数用途: 判断本轮是不是无人值守运行。
+def unattended_run(params) -> bool:
+    return (getattr(params, 'turn_trigger', None) is not None
+            or str(getattr(params, 'source', '') or '') in UNATTENDED_RUN_SOURCES
+            or str(getattr(params, 'context_scope', '') or 'default') not in {'default', 'conversation'})
+
+
+# LLM: 用户触发的普通轮才返回用户原话；无人值守运行或没有绑定运行时返回空串。
+# 函数用途: 取本轮用户消息原文，不是用户消息轮时返回空串。
+def user_turn_message(params) -> str:
+    if params is None or unattended_run(params):
+        return ''
+    return str(getattr(params, 'root_user_prompt', '') or '')
+
+
+# LLM: 空白差异不算改写（模型常把换行压成空格）；其余必须逐字一致。
+# 函数用途: 判断 basis 是否逐字出现在用户本轮消息里。
+def basis_in_message(basis: str, message: str) -> bool:
+    squash = ' '.join(str(basis).split())
+    return bool(squash) and squash in ' '.join(str(message).split())
+
+
+# LLM: 沿结构化拓扑反向边走到监控，脚本经工作流间接被监控使用也算；只读一次清单，不扫历史。
+# 函数用途: 返回会受这次改动影响的监控 ID（升序）。
+def monitors_affected(owner_home, kind, asset_id) -> list[str]:
+    graph = build_asset_topology(inventory(owner_home))
+    nodes = {node['key']: node for node in graph['nodes']}
+    reverse: dict[str, set] = {}
+    for edge in graph['edges']:
+        reverse.setdefault(edge['to'], set()).add(edge['from'])
+    seen, pending, monitors = set(), [f'{kind}:{asset_id}'], set()
+    while pending:
+        for source in reverse.get(pending.pop(), ()):
+            node = nodes.get(source)
+            if source in seen or node is None or node.get('missing'):
+                continue
+            seen.add(source)
+            if node['kind'] == 'monitor':
+                monitors.add(node['id'])
+            elif node['kind'] in ('workflow', 'script'):
+                pending.append(source)
+    return sorted(monitors)
+
+
+# LLM: 用户批准优先；否则只在至少一个监控用到它、且这些监控全部开了 allow_self_repair 时放行。拒绝时说清楚缺什么、
+#   该怎么做（前台：带 change_basis；无人值守：把方案告诉用户、或请用户对这些监控打开自修），不写入任何东西。
+# 函数用途: 返回 None 表示放行，否则返回要抛出的 AssetActionError（ASSET_CHANGE_APPROVAL_REQUIRED 或参数错误）。
+def change_approval_error(owner_home, kind, asset_id, *, basis, params, action):
+    if params is None:
+        # 没有绑定运行：宿主自身的内部调用（生产里模型的工具调用都在已绑定的运行里），不是模型的决定。
+        return None
+    unattended = unattended_run(params)
+    message = user_turn_message(params)
+    if basis is not None:
+        if not isinstance(basis, str) or not basis.strip() or len(basis.strip()) > CHANGE_BASIS_MAX_SIZE:
+            return AssetActionError('TOOL_INVALID_ARGUMENTS', {
+                'field': 'change_basis', 'expected': f'1～{CHANGE_BASIS_MAX_SIZE} 字的字符串',
+                'error': 'change_basis 必须是用户本轮消息里同意这次修改的原话（逐字摘录）'})
+        if message and basis_in_message(basis, message):
+            return None
+    from .monitor_adapter import _jobs
+
+    monitors = monitors_affected(owner_home, kind, asset_id)
+    jobs = {str(row.get('job_id')): row for row in _jobs(owner_home) if isinstance(row, dict)}
+    allowed = [job_id for job_id in monitors if jobs.get(job_id, {}).get('allow_self_repair') is True]
+    if monitors and len(allowed) == len(monitors):
+        return None
+    label = _KIND_LABELS.get(kind, kind)
+    missing = [job_id for job_id in monitors if job_id not in allowed]
+    self_repair = (f"如果用户希望这些监控以后出错时自己修，请用户本人同意后对监控 {', '.join(missing)} 打开 allow_self_repair"
+                   "（schedule update，带 change_basis 引用用户同意的原话）。" if monitors else
+                   '这个资产没有被监控使用，只能在用户同意后修改。')
+    if unattended:
+        error = f'这是无人值守轮次（监控轮次、后台任务或修复唤醒），默认不能对已有{label} {asset_id} 做{action}，未写入。'
+        next_action = ('把诊断和修改方案（改哪里、为什么、改后效果）写进本轮结果告诉用户，等用户在会话里同意后再改；'
+                       '不要另建绕过用的新资产，也不要删除、改绑用户的资产或给用户的监控加探针规则。' + self_repair)
+    elif basis is None:
+        error = f'对已有{label} {asset_id} 做{action}默认需要用户批准；本次调用没带 change_basis，未写入。'
+        next_action = ('用户本轮消息已明确要求或同意这次修改时，把那句话原样放进 change_basis（1～500 字，逐字摘自用户本轮消息）'
+                       '后重试；用户只让你排查原因时，先把诊断和修改方案告诉用户，等用户同意。' + self_repair)
+    else:
+        error = 'change_basis 不是用户本轮消息里的原话（需逐字摘录，空白不计），未写入。'
+        next_action = '从用户本轮消息里逐字摘出同意这次修改的那句话放进 change_basis 后重试；用户没有同意就先问用户。'
+    return AssetActionError('ASSET_CHANGE_APPROVAL_REQUIRED', {
+        'kind': kind, 'asset_id': asset_id, 'action': action, 'monitors': monitors,
+        'monitors_without_self_repair': missing, 'unattended': unattended, 'error': error, 'next_action': next_action})

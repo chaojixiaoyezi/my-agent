@@ -645,8 +645,10 @@ def test_workflow_change_lists_monitors_to_review(tmp_path, monkeypatch, identit
         assert result.ok, result.output
         return json.loads(result.output)
 
+    # 回滚已有工作流要用户批准（P1-4）：本轮是用户消息轮，rollback 带 change_basis 逐字引用用户原话。
     params = RunParams(run_id="review-run", request_id="review-request", attempt_id="review-attempt",
-                       allowed_tools=["workflows"], save=False)
+                       allowed_tools=["workflows"], save=False, source="gateway",
+                       root_user_prompt="改好以后把 round_flow 回滚到第 2 版")
     with host_turn_scope(agent, "", params, reason="workflow_test", tool_rounds=1) as turn:
         first = call(action="save", workflow_id="round_flow", definition=flow("取日志 1-2 分析"), description="取日志 1-2 做分析")
         job = _repository_job(agent, "日志巡检", description="每 30 分钟跑 round_flow",
@@ -660,7 +662,7 @@ def test_workflow_change_lists_monitors_to_review(tmp_path, monkeypatch, identit
         drafted = call(action="save", workflow_id="round_flow", draft=True, definition=flow("取日志 1-4 分析"))
         published = call(action="publish", workflow_id="round_flow", description="取日志 1-4 做分析",
                          expected_revision=changed["descriptor"]["revision"])
-        rolled = call(action="rollback", workflow_id="round_flow", to_version=2,
+        rolled = call(action="rollback", workflow_id="round_flow", to_version=2, change_basis="把 round_flow 回滚到第 2 版",
                       expected_revision=published["descriptor"]["revision"])
         turn.runtime_status = "ok"
     for data in (changed, published, rolled):

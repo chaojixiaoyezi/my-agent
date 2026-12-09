@@ -1,5 +1,5 @@
-# 模块用途: 显式公开回执(delivery origin + reply_policy=explicit)下的零模型工具规则没有结构化回执，
-#   原合同判为未投递；运行历史须带已登记的 BACKGROUND_RECEIPT_CONTRACT_INVALID，而不是空错误码。只用 tmp 隔离 home。
+# 模块用途: 显式公开回执(delivery origin + reply_policy=explicit)下的零模型工具规则：宿主按结构化成败补通知意图，
+#   成功轮次没有对外事项，按内部成功收口（suppressed），不再记"投递失败"。只用 tmp 隔离 home。
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -41,18 +41,18 @@ def _succeed_tool(monkeypatch):
     monkeypatch.setattr(tool_work.time, 'time', lambda: 1070)
 
 
-@pytest.mark.parametrize(('delivery', 'expected_code'), [
-    ({'mode': 'origin', 'reply_policy': 'explicit'}, 'BACKGROUND_RECEIPT_CONTRACT_INVALID'),
-    ({'mode': 'none'}, ''),
+@pytest.mark.parametrize(('delivery', 'expected_delivery'), [
+    ({'mode': 'origin', 'reply_policy': 'explicit'}, 'suppressed'),
+    ({'mode': 'none'}, 'local_only'),
 ])
-def test_tool_rule_receipt_failure_keeps_registered_code(tmp_path, monkeypatch, delivery, expected_code):
+def test_clean_tool_rule_round_is_internal_success_not_failed_delivery(tmp_path, monkeypatch, delivery, expected_delivery):
     from agent_py_agent.agent.scheduler.tool_work import execute_scheduled_tool
 
     case = _tool_rule_case(tmp_path, delivery)
     _succeed_tool(monkeypatch)
     execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs)
     row = next(row for row in case.agent.scheduler_repository.history()[0] if row['run_id'] == case.claim.run_id)
-    # 业务工具已成功：运行仍为done，失败只属于投递，且不重跑工具或调用模型。
-    assert row['status'] == 'done' and row['error_code'] == expected_code, row
-    assert (row['delivery_status'] == 'failed') is bool(expected_code)
+    # 业务工具已成功且没有对外事项：运行done、无错误码、投递不是failed，也不调用模型。
+    assert row['status'] == 'done' and row['error_code'] == '', row
+    assert row['delivery_status'] == expected_delivery, row
     assert not case.backend.prompts

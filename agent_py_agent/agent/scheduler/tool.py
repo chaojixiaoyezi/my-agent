@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ..assets.asset_description import AssetDescriptionError, apply_description, description_view
+from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
 from ..conversation.host_actor import HostActorError, resolve_host_actor
 from ..tooling.models import (
     BaseTool,
@@ -126,7 +127,16 @@ def _annotate_execution_target_schema(node: dict[str, object]) -> dict[str, obje
 # 函数用途: 生成顶层与规则级 uses 共用的输入 schema。
 def _uses_schema(description: str) -> dict[str, object]:
     return {"type": "array", "maxItems": 32, "description": description,
-            "items": {"type": "object", "additionalProperties": False, "required": ["kind", "id"], "properties": {
+            "items": {"type": "object", "additionalProperties": False, "required": ["kind", "id"],
+                      # 模型常写错的键：被拒时直接说该怎么写（每项只有 kind 和 id）。
+                      MISPLACED_FIELD_HINTS_KEY: {
+                          **dict.fromkeys(("type", "asset_type"), '改写成 "kind"（workflow、script 或 skill），例: {"kind":"workflow","id":"<ID>"}'),
+                          **dict.fromkeys(("workflow_id", "script_id", "skill_id", "asset_id", "ref", "name"),
+                                          '改写成 "id"，例: {"kind":"workflow","id":"<ID>"}'),
+                          **dict.fromkeys(("version", "pinned_version"),
+                                          "uses 只声明引用，不带版本；要固定版本请在 execution_target 写 pinned_version（整数）"),
+                      },
+                      "properties": {
                 "kind": {"type": "string", "enum": list(USES_KINDS), "description": "被引用资产类型：workflow、script 或 skill。"},
                 "id": {"type": "string", "description": "被引用资产的稳定资产 ID（list 或资产查看命令给出的 ID）。"}}}}
 
@@ -370,6 +380,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"
             "连续一致达到门槛（默认 72 轮且 24 小时）自动切换执行目标和描述并通知用户，有差异继续影子并列出差异；"
             "用户问进度用 shadow_status，要停用 shadow_stop，要撤回切换用 shadow_rollback；全程不需要用户确认。"
+            "allow_self_repair（允许自修，默认关）只能由用户本人决定：用户要求开/关时带 change_basis 逐字引用用户原话；"
+            "监控轮次、后台任务这类无人值守轮次里不要擅自给用户的监控加探针规则、改绑执行目标或删除监控，确需调整时在本轮结果里告诉用户。"
         ),
         input_schema={
             "type": "object",
@@ -389,6 +401,12 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "uses": _uses_schema("监控级（单任务即主提示词）声明会用到的工作流、固定脚本或 skill；不提供保持原值，传空数组清空。"),
                 "new_monitor_basis": {"type": "string", "maxLength": 500,
                     "description": "仅在 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 且用户明确要求另建一个监控时填写：原样引用用户要求另建的原话（1～500 字）。"},
+                "allow_self_repair": {"type": "boolean",
+                    "description": ("允许自修开关（默认关）：开着时，这个监控用到的固定脚本/工作流出错后 agent 可以自己改逻辑并发布；关着时只能"
+                                    "把诊断和修改方案告诉用户、等用户同意。只能由用户本人决定：create/update 设这个字段时必须同时带 "
+                                    "change_basis，逐字引用用户本轮消息里要求开/关的原话。")},
+                "change_basis": {"type": "string", "maxLength": 500,
+                    "description": "只配合 allow_self_repair：用户本轮消息里要求开或关自修的原话（逐字摘录，1～500 字）。"},
                 "prompt": {"type": "string", "description": "到点后执行的完整用户要求，执行与通知身份由宿主固定。"},
                 "credential_targets": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1},
                     "description": "可选：本监控依赖的系统URL或别名；每次运行从本空间凭据池解析，换卡/轮换无需改任务。"},
@@ -613,7 +631,11 @@ class ScheduleTool(BaseTool):
                 repository.owner, actor=getattr(current, 'host_channel_actor', None)))
             return outcome
         except SchedulerConflictError as exc:
-            return _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__)
+            outcome = _error(str(exc), "SCHEDULER_CONFLICT", metadata_only=metadata_only, exception_type=type(exc).__name__,
+                             next_action=getattr(exc, "next_action", ""))
+            if getattr(exc, "current_version", None) is not None:
+                outcome.result_envelope["current_version"] = exc.current_version
+            return outcome
         except OwnerQuotaExceeded as exc:
             return _error(str(exc), "OWNER_DISK_QUOTA_EXCEEDED", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except OwnerQuotaUnavailable as exc:
@@ -768,6 +790,10 @@ class ScheduleTool(BaseTool):
         asset_input = None
         if action in {"create", "update"}:
             asset_input, params = _monitor_asset_input(action, params)
+            if asset_input["allow_self_repair"] is not None:
+                refusal = _self_repair_refusal(self.agent, asset_input["change_basis"])
+                if refusal is not None:
+                    return refusal
         targets = params.get("credential_targets") if action in {"create", "update"} else None
         if targets is not None:
             targets = _credential_targets(targets)
@@ -830,7 +856,8 @@ class ScheduleTool(BaseTool):
             if isinstance(patch, ToolHandlerOutcome):
                 return patch
             change = _update_asset_change(asset_input) if action == "update" else None
-            if not patch and not (change is not None and (change.description or change.uses is not None)):
+            if not patch and not (change is not None and (change.description or change.uses is not None
+                                                          or change.allow_self_repair is not None)):
                 return _error("update 至少需要一个可修改字段", "TOOL_INVALID_ARGUMENTS")
             if "delivery" in patch and "rules" not in patch and (action == "update_delivery"
                     or "delivery_policy" in params or "notify_mode" in params):
@@ -839,7 +866,7 @@ class ScheduleTool(BaseTool):
                 if current.get("rules"):
                     patch["rules"] = [{key: value for key, value in rule.items()
                         if key not in _RUNTIME_FIELDS and key != "delivery"} for rule in current["rules"]]
-            if not patch and change.uses is None:
+            if not patch and change.uses is None and change.allow_self_repair is None:
                 set_monitor_description(repository, job_id, change.description, by_kind="agent",
                                         change_summary="仅更新描述", expected_version=expected_version)
                 job = repository.get_job(job_id)
@@ -948,7 +975,8 @@ class ScheduleTool(BaseTool):
                 execution_target=target,
                 asset_change=MonitorAssetChange(description=description, uses=asset_input["uses"],
                                                 rule_uses=asset_input["rule_uses"],
-                                                creation_basis=asset_input["creation_basis"], recent_guard=guard),
+                                                creation_basis=asset_input["creation_basis"], recent_guard=guard,
+                                                allow_self_repair=asset_input["allow_self_repair"]),
             )
         )
         outcome = _monitor_write_success(self.agent, repository, "create", job, description, warn=not deduped)
@@ -1177,7 +1205,14 @@ def _recent_monitor_window_seconds(agent: object) -> int:
 # LLM: 只把 description/uses/new_monitor_basis 与规则内 uses 从参数拆出，规则其余字段原样交原校验；形状和长度错误在任何写入前拒绝。
 # 函数用途: 拆分并规范化一次 create/update 的监控资产输入，返回(资产输入, 去掉这些键后的参数)。
 def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
-    cleaned = {key: value for key, value in params.items() if key not in {"description", "uses", "new_monitor_basis"}}
+    cleaned = {key: value for key, value in params.items()
+               if key not in {"description", "uses", "new_monitor_basis", "allow_self_repair", "change_basis"}}
+    allow_self_repair = params.get("allow_self_repair")
+    if allow_self_repair is not None and type(allow_self_repair) is not bool:
+        raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS", "allow_self_repair 必须是 true 或 false")
+    if params.get("change_basis") is not None and allow_self_repair is None:
+        raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS",
+                                     "change_basis 只配合 allow_self_repair 使用；改固定脚本/工作流的批准原话请传给 scripts/workflows")
     description = params.get("description")
     if description is not None:
         # 只校验类型、非空与 4000 字上限，结果不落盘；真正写入在原仓库写锁内。
@@ -1196,7 +1231,8 @@ def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[s
         cleaned["rules"] = rules
     asset_input = {"description": description, "uses": normalize_uses(params["uses"]) if "uses" in params else None,
                    "rule_uses": rule_uses, "creation_basis": normalize_creation_basis(params.get("new_monitor_basis")),
-                   "present": description is not None or "uses" in params or bool(rule_uses)}
+                   "allow_self_repair": allow_self_repair, "change_basis": params.get("change_basis"),
+                   "present": description is not None or "uses" in params or bool(rule_uses) or allow_self_repair is not None}
     return asset_input, cleaned
 
 
@@ -1205,7 +1241,34 @@ def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[s
 def _update_asset_change(asset_input: dict[str, object] | None) -> MonitorAssetChange:
     asset_input = asset_input or {}
     return MonitorAssetChange(description=asset_input.get("description"), require_description=True,
-                              uses=asset_input.get("uses"), rule_uses=asset_input.get("rule_uses"))
+                              uses=asset_input.get("uses"), rule_uses=asset_input.get("rule_uses"),
+                              allow_self_repair=asset_input.get("allow_self_repair"))
+
+
+# LLM: 开关只能由用户本人决定：必须是用户消息轮，且 change_basis 逐字出现在用户本轮消息里；无人值守轮一律拒绝。
+# 函数用途: 核对 allow_self_repair 的批准原话，放行返回 None，否则返回拒绝结果（未写入）。
+def _self_repair_refusal(agent, basis) -> ToolHandlerOutcome | None:
+    from ..assets.asset_dependents import (
+        CHANGE_BASIS_MAX_SIZE,
+        basis_in_message,
+        unattended_run,
+        user_turn_message,
+    )
+
+    params = getattr(agent, "_current_run_params", None)
+    message = user_turn_message(params)
+    if (message and isinstance(basis, str) and 0 < len(basis.strip()) <= CHANGE_BASIS_MAX_SIZE
+            and basis_in_message(basis, message)):
+        return None
+    if params is None or unattended_run(params):
+        reason = "这是无人值守轮次（监控轮次、后台任务或修复唤醒），不能改 allow_self_repair，未写入。"
+    elif basis is None:
+        reason = "改 allow_self_repair 必须同时带 change_basis，未写入。"
+    else:
+        reason = "change_basis 不是用户本轮消息里的原话（需逐字摘录，空白不计，1～500 字），未写入。"
+    return _error(reason, "ASSET_CHANGE_APPROVAL_REQUIRED",
+                  next_action="allow_self_repair 只能由用户本人决定：用户在本轮消息里明确要求开或关时，把那句话逐字放进 "
+                              "change_basis 后重试；否则先问用户。")
 
 
 # LLM: R2 拒绝没有副作用；提示只说明补描述，不要求用户确认。

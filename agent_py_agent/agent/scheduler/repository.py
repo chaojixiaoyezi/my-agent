@@ -2793,9 +2793,15 @@ class _SchedulerStoreSupport:
         if job["status"] == "deleted":
             raise SchedulerNotFoundError(f"scheduler job not found: {job_id}")
         if expected_version is not None and int(job["version"]) != int(expected_version):
-            raise SchedulerConflictError(
-                f"scheduler job version changed: expected {expected_version}, current {job['version']}"
+            # 并发保护不放宽；版本也会随每轮运行推进，所以把当前版本和重试方法一并返回。
+            error = SchedulerConflictError(
+                f"scheduler job version changed: expected {expected_version}, current {job['version']}；"
+                "版本号除了定义修改，也会随每轮运行（排程推进、记录上轮结果）自动增加"
             )
+            error.current_version = int(job["version"])
+            error.next_action = (f"先用 schedule get 核对该任务定义没有被别人改动，再把 expected_version 改成 {job['version']} "
+                                 "原样重试同一请求；若定义已变，按最新定义合并修改后再提交。")
+            raise error
         return job
 
     def _require_run(self, store: dict[str, Any], run_id: str) -> dict[str, object]:

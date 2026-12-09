@@ -267,14 +267,19 @@ class SkillsService:
         self._generation += 1
 
     # 根签名按校验窗口复用；已检测到的目录或资源变化仍须重建，包和策略每次核对。
+    # LLM: primary_workspace_root 是宿主让模型写普通 Skill 的主工作区（会话执行目录或工具工作区）；运行任务目录与它不同时，
+    #   两处的 .agents/.agent skills 都要进快照，否则工作流 skill_ids 找不到模型按提示写好的 Skill。
     # 函数用途: 创建或复用当前 owner 的逐轮快照，并单独报告能力包发现错误。
     def snapshot_for(
         self,
         workspace_root: str | Path | None = None,
         *,
         force_reload: bool = False,
+        primary_workspace_root: str | Path | None = None,
     ) -> SkillSnapshot:
         workspace = Path(workspace_root or self.workspace_root).expanduser().resolve(strict=False)
+        primary = (Path(primary_workspace_root).expanduser().resolve(strict=False)
+                   if primary_workspace_root else None)
         policy = self.policy_provider()
         if not policy.skills_enabled:
             # 总闸关闭：空快照（来源名单是细粒度控制，总闸是 effective flag——对称 memory_policy）
@@ -311,7 +316,7 @@ class SkillsService:
             self._learning_state = learning_state
             self._learning_policy = policy_pair
             self._learning_selection = selection_digest
-        roots = self._skill_roots(workspace, policy)
+        roots = self._skill_roots(workspace, policy, primary)
         manifest, discovery_errors, signature, content, generation = self._manifest_for(roots, force_reload=force_reload)
         packages, package_errors = self._packages()
         discovery_errors.extend(package_errors)
@@ -552,10 +557,15 @@ class SkillsService:
             return (), [SkillLoadError("", "CAPABILITY_PACKAGE_DISCOVERY_FAILED", type(exc).__name__, "capability_package")]
 
     # LLM: 本地根和资产共用声明，共享/内置路径来自可信home_paths，extra不能覆盖标准根。
-    # 函数用途: 返回当前工作区、默认工作区、Owner、共享与内置的去重根。
-    def base_roots(self, workspace_root: Path) -> tuple[SkillRoot, ...]:
+    #   主工作区根只补同一 workspace 来源的 .agents/.agent skills 两个目录，排在标准根之后，同名时运行任务目录优先。
+    # 函数用途: 返回当前工作区、默认工作区、Owner、共享、内置与主工作区的去重根。
+    def base_roots(self, workspace_root: Path, primary_workspace_root: Path | None = None) -> tuple[SkillRoot, ...]:
+        primary = () if primary_workspace_root is None else (
+            (Path(primary_workspace_root) / ".agents/skills", "workspace"),
+            (Path(primary_workspace_root) / ".agent/skills", "workspace"))
         extras = ((Path(self.home_paths.shared_skills_dir), "shared"),
                   (Path(self.home_paths.shared_builtin_dir), "builtin"),
+                  *primary,
                   *((path, "workspace") for path in self._extra_roots))
         return _dedupe_roots([SkillRoot(path, source) for path, source in skill_catalog_roots(
             self.home_paths.owner_home_dir, workspace_root, extras)])
@@ -566,9 +576,11 @@ class SkillsService:
         self,
         workspace_root: Path,
         policy: EffectiveOwnerPolicy,
+        primary_workspace_root: Path | None = None,
     ) -> tuple[SkillRoot, ...]:
         enabled = set(policy.enabled_skill_sources)
-        roots = [root for root in self.base_roots(workspace_root) if not enabled or root.source in enabled]
+        roots = [root for root in self.base_roots(workspace_root, primary_workspace_root)
+                 if not enabled or root.source in enabled]
         # 插件 Skill 由插件启用这一显式操作授权，不受旧的来源名单限制（已有 owner 的名单不含 plugin），
         # 但排在最后、优先级最低，不能覆盖同名的工作区/用户/内置 Skill；总闸关闭时上面已返回空快照
         if self.plugin_roots is not None:
