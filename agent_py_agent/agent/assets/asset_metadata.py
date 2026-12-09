@@ -15,6 +15,8 @@ INDICATOR_TYPES: tuple[str, ...] = (
 HOST_MANAGED_METADATA_KEYS: tuple[str, ...] = (
     'used_by', 'known_pitfalls', 'version', 'versions', 'version_info', 'draft',
     'evolution', 'hidden', 'composition', 'query_health', 'runtime_summary',
+    # 描述块只由描述写入口维护；模型 metadata 不能直接写，历史指纹也不因描述变化而出新版本。
+    'asset_description',
 )
 
 

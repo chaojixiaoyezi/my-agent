@@ -305,7 +305,7 @@ def test_tool_save_aggregates_real_script_bindings_and_schedule_listing(tmp_path
     )
     tool = WorkflowsTool(tmp_path, schedule_ids_provider=lambda identifier: ("job-one", "job-one"))
     outcome = tool.execute(
-        {"action": "save", "workflow_id": "golden", "definition": definition.to_dict()}
+        {"action": "save", "description": "测试描述", "workflow_id": "golden", "definition": definition.to_dict()}
     )
     assert outcome.ok
     saved = WorkflowStore(tmp_path).get_workflow("golden")
@@ -379,7 +379,7 @@ def test_tool_save_reads_canonical_scheduler_job_id_and_excludes_deleted(tmp_pat
     tool = WorkflowsTool(home)
     definition = case.workflows.get_workflow("scheduled_workflow").to_dict()
     saved = tool.execute(
-        {"action": "save", "workflow_id": "scheduled_workflow", "definition": definition,
+        {"action": "save", "description": "测试描述", "workflow_id": "scheduled_workflow", "definition": definition,
          "expected_revision": definition["descriptor"]["revision"]}
     )
     assert saved.ok, saved.output
@@ -391,7 +391,7 @@ def test_tool_save_reads_canonical_scheduler_job_id_and_excludes_deleted(tmp_pat
     )
     assert deleted.ok, deleted.output
     saved = tool.execute(
-        {"action": "save", "workflow_id": "scheduled_workflow", "definition": definition}
+        {"action": "save", "description": "测试描述", "workflow_id": "scheduled_workflow", "definition": definition}
     )
     assert saved.ok, saved.output
     assert WorkflowStore(home).get_workflow("scheduled_workflow").schedule_ids == ()

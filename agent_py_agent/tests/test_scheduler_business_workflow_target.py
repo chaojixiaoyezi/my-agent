@@ -24,7 +24,8 @@ def test_api_business_workflow_scheduled_target_keeps_scope_and_current_authorit
     assert created.ok, created.output
     case.agent._current_run_params.request_id = 'business-schedule-target'
     with patch('agent_py_agent.agent.scheduler.tool.time.time', return_value=900):
-        scheduled = ScheduleTool(case.agent).execute({'action': 'create', 'name': '业务固定版本',
+        scheduled = ScheduleTool(case.agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '业务固定版本',
+            'new_monitor_basis': '合成：另建一个业务固定版本监控',
             'schedule_kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC',
             'execution': {'mode': execution_mode},
             'execution_target': {'kind': 'workflow', 'asset_id': 'business_scheduled',

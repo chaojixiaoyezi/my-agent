@@ -50,10 +50,12 @@ def fixture_agent(tmp_path, channel="feishu", *, identity=None):
     return agent, source
 
 
-def create_plan(agent, call_id):
+def create_plan(agent, call_id, *, basis=""):
     result = ScheduleTool(agent).execute({
-        "action": "create", "name": "读取资料", "prompt": "整理资料后发给我", "schedule_kind": "every",
+        "action": "create", "description": "合成监控说明", "name": "读取资料", "prompt": "整理资料后发给我", "schedule_kind": "every",
         "every_seconds": 600, "__tool_call_id": call_id,
+        # 同一会话再建第二个监控须引用用户要求另建的原话（R1 守卫）。
+        **({"new_monitor_basis": basis} if basis else {}),
     })
     assert result.ok, result.output
     return json.loads(result.output)["job"]
@@ -61,7 +63,7 @@ def create_plan(agent, call_id):
 
 def test_im_plans_isolate_each_other_and_do_not_replace_chat_binding(tmp_path):
     agent, source = fixture_agent(tmp_path)
-    first, second = create_plan(agent, "a"), create_plan(agent, "b")
+    first, second = create_plan(agent, "a"), create_plan(agent, "b", basis="合成：再单独建一个计划")
     jobs, _ = agent.scheduler_repository.list_jobs()
     assert {job["source_thread_id"] for job in jobs} == {source.thread_id}
     assert len({job["thread_id"] for job in jobs}) == 2

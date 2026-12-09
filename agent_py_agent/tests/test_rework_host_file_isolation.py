@@ -127,7 +127,7 @@ def test_registered_script_launcher_masks_configured_file_sources_last(
     })
     code = "print('{}')" if interpreter == "python3" else "printf '{}\\n'"
     registered = tool.execute({
-        "action": "register", "script_id": "isolation", "code": code,
+        "action": "register", "description": "测试描述", "script_id": "isolation", "code": code,
         "interpreter": interpreter,
         "descriptor": {"name": "isolation", "access_targets": [], "data_sources": [],
                        "credential_refs": [], "io_contract": {"inputs": [], "outputs": []}},

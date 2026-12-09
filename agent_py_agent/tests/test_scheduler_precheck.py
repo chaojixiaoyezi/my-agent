@@ -18,6 +18,16 @@ from agent_py_agent.agent.tooling.models import (
 from agent_py_agent.tests.test_scheduler_execution import execution_case
 
 
+# LLM: 本文件用可控时钟跨过多个维护间隔并断言模型调用次数；R3 存量描述回填过了预热间隔会在后台给没有描述的监控
+#   调用替身模型（回填另有 test_asset_description_backfill），这里关掉回填，只验证本文件的调度语义。
+# 函数用途: 在本文件内关闭 R3 存量描述回填。
+@pytest.fixture(autouse=True)
+def _no_description_backfill(monkeypatch):
+    from agent_py_agent.agent.assets import description_backfill_pass
+
+    monkeypatch.setattr(description_backfill_pass, "backfill_settings", lambda agent: (False, 0))
+
+
 # LLM: 声明与执行均进入真实 Registry/Executor；只替换观察内容，不替换调度、权限或检查点。
 # 类用途: 提供可控变化与失败的合成只读数据源。
 class VersionTool(BaseTool):

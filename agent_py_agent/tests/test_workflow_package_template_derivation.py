@@ -54,7 +54,7 @@ def installed(root, value, identity=None):
 
 
 def save(world, target='derived-check', **params):
-    return world.tool.execute({'action': 'save', 'workflow_id': target, 'source_ref': world.ref, **params})
+    return world.tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': target, 'source_ref': world.ref, **params})
 
 
 def test_actual_package_derives_to_independent_owner_without_changing_package(tmp_path):
@@ -130,12 +130,12 @@ def test_source_cannot_be_forged_cleared_or_changed_by_edit_or_rollback(tmp_path
     forged = deepcopy(original)
     forged['descriptor']['id'] = 'forged'
     forged['descriptor']['metadata'] = {'derived_from': source}
-    denied = world.tool.execute({'action': 'save', 'workflow_id': 'forged', 'definition': forged})
+    denied = world.tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'forged', 'definition': forged})
     assert not denied.ok and json.loads(denied.output).get('error_code') == 'WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY', denied.output
     ordinary = deepcopy(original)
     ordinary['descriptor']['metadata'] = {}
     ordinary['descriptor']['name'] = '普通编辑'
-    edited = world.tool.execute({'action': 'save', 'workflow_id': 'derived-check', 'definition': ordinary,
+    edited = world.tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'derived-check', 'definition': ordinary,
         'expected_revision': original['descriptor']['revision']})
     assert edited.ok, edited.output
     assert json.loads(edited.output)['descriptor']['metadata']['derived_from'] == source

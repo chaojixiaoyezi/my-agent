@@ -27,6 +27,16 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
 
+
+# LLM: 本文件用可控时钟跨过多个维护间隔并断言模型调用次数；R3 存量描述回填过了预热间隔会在后台给没有描述的监控
+#   调用替身模型（回填另有 test_asset_description_backfill），这里关掉回填，只验证本文件的调度语义。
+# 函数用途: 在本文件内关闭 R3 存量描述回填。
+@pytest.fixture(autouse=True)
+def _no_description_backfill(monkeypatch):
+    from agent_py_agent.agent.assets import description_backfill_pass
+
+    monkeypatch.setattr(description_backfill_pass, "backfill_settings", lambda agent: (False, 0))
+
 T0 = 1_800_000_000.0
 PERIOD_SECONDS = 300
 # 真实错误体的脱敏版（09-29 生产日志里的结构化事件）：只有每周额度窗口，不命中硬额度错误码表。

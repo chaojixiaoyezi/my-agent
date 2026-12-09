@@ -38,7 +38,7 @@ def frozen_job(native):
         task_attributes={'conversation_thread_id': task.target_thread_id}, save=False)
     with host_turn_scope(agent, '', params, reason='scheduler_context_test', tool_rounds=1):
         with patch('agent_py_agent.agent.scheduler.tool.time.time', return_value=900):
-            result = ScheduleTool(agent).execute({'action': 'create', 'name': '冻结业务来源',
+            result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '冻结业务来源',
                 'prompt': '不从此正文取得空间或版本权限', 'schedule_kind': 'every', 'every_seconds': 600,
                 'anchor_at': 1000, 'timezone': 'UTC', 'delivery': {'mode': 'none'},
                 'execution': {'mode': 'followup'}})

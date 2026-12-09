@@ -29,6 +29,8 @@ _NUMBER_TEXT_RE = re.compile(
 )
 _NO_COERCION = object()
 EXCLUSIVE_ARGUMENT_GROUPS_KEY = "x-exclusive-argument-groups"
+# 封闭对象上的 {常被写错的字段名: 应写到哪里}；文字属于 Schema，不来自调用参数。
+MISPLACED_FIELD_HINTS_KEY = "x-misplaced-field-hints"
 
 
 # LLM: issue 只保存结构化路径和约束事实；展示文案由上层 gate 根据这些字段生成。
@@ -361,13 +363,17 @@ def _validate_node(
         return
     expected_types = _schema_types(resolved)
     if expected_types and not _value_matches_types(value, expected_types):
+        details = _field_type_details(resolved)
+        shape = _actual_shape_facts(value, expected_types)
+        if shape:
+            details = {**(details or {}), **shape}
         issues.append(
             ToolInputIssue(
                 "type",
                 path,
                 list(expected_types) if len(expected_types) > 1 else expected_types[0],
                 _json_type(value),
-                _field_type_details(resolved),
+                details,
             )
         )
         return
@@ -471,7 +477,35 @@ def _field_type_details(schema):
         details['expected_type'] = 'object<string,string>'
     if types[0] == 'array' and schema.get('maxItems') == 0:
         details['requires_empty_array'] = True
+    # 空数组/空对象本身合规时记下写法，渲染时告诉模型"没有内容也要显式写"；有下限、必填子字段或分支的不提示。
+    if not any(key in schema for key in ('oneOf', 'anyOf', 'allOf')):
+        if types[0] == 'array' and not schema.get('minItems'):
+            details['empty_value'] = '[]'
+        elif types[0] == 'object' and not schema.get('required') and not schema.get('minProperties'):
+            details['empty_value'] = '{}'
+    required = schema.get('required')
+    if types[0] == 'object' and isinstance(required, list) and required and all(isinstance(name, str) for name in required):
+        details['required_fields'] = [name[:64] for name in required[:6]]
     return details
+
+
+# LLM: 只描述收到值的形状（空值、写成字符串的 JSON 及能否解析），绝不记录原值；渲染时据此说明该怎么写。
+# 函数用途: 为类型不符的参数补充可操作的形状事实。
+def _actual_shape_facts(value, expected_types):
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {'actual_empty': 'string'}
+        containers = {'array': list, 'object': dict}
+        if text[:1] in '[{' and any(kind in containers for kind in expected_types):
+            if len(text) > _MAX_CONTAINER_COERCION_CHARS:
+                return {'actual_json_text': 'unchecked'}  # 超过解析上限不解析，也就不断言它能否解析
+            parsed = _json_container(text, (list, dict), _NO_COERCION)
+            return {'actual_json_text': 'invalid' if parsed is _NO_COERCION else 'valid'}
+        return {}
+    if isinstance(value, (dict, list)) and not value:
+        return {'actual_empty': 'object' if isinstance(value, dict) else 'array'}
+    return {}
 
 
 # LLM: 分支探测使用独立有界问题列表，不能把未选分支的错误泄露到主结果。
@@ -524,7 +558,8 @@ def _validate_object(
         if not isinstance(child_schema, dict):
             if additional is False:
                 issues.append(ToolInputIssue("additionalProperties", child_path, False, _json_type(child),
-                    _unknown_property_details(key, properties, root_schema, path)))
+                    _unknown_property_details(key, properties, root_schema, path,
+                                              schema.get(MISPLACED_FIELD_HINTS_KEY))))
             child_schema = additional
         if isinstance(child_schema, dict):
             _validate_node(
@@ -538,9 +573,13 @@ def _validate_object(
     _length_issue(len(value), schema, path, issues, "minProperties", "maxProperties", "object")
 
 
-def _unknown_property_details(key, properties, root_schema, path):
-    """只给有界完整搜索中唯一的已声明后代路径；歧义或超额时不猜。"""
+def _unknown_property_details(key, properties, root_schema, path, hints=None):
+    """只给有界完整搜索中唯一的已声明后代路径；歧义或超额时不猜。Schema 声明了该字段名该写到哪时直接给出。"""
     details = {'allowed_fields': list(islice(properties, 16))}
+    hint = hints.get(key) if isinstance(hints, dict) else None
+    if isinstance(hint, str) and hint.strip():
+        details['moved_hint'] = hint.strip()[:400]
+        return details
     pending, matches, budget = [(properties, path, 0)], [], 128
     while pending:
         children, parent, depth = pending.pop()
@@ -822,6 +861,7 @@ def _child_path(parent: str, key: str) -> str:
 
 __all__ = [
     "EXCLUSIVE_ARGUMENT_GROUPS_KEY",
+    "MISPLACED_FIELD_HINTS_KEY",
     "ToolInputCoercion",
     "ToolInputIssue",
     "ToolInputNormalization",

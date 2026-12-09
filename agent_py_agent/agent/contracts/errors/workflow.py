@@ -300,6 +300,211 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPORT_BLOCKER,
         "当前请求没有可信会话绑定；不能猜测或新建目标会话。请从真实用户会话重新登记计划。",
     ),
+    # 资产描述（R2）与"一次需求一个监控"（R1）：描述由 agent 自己维护，补描述或改用 update 后重试，不需要用户确认。
+    error_entry(
+        "ASSET_DESCRIPTION_STALE", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "改了逻辑却没有同步给出描述；在同一次提交里带上修改后的完整 description 重试，描述由 agent 维护，不需要用户确认。",
+        retryable=True,
+    ),
+    # P1-4（12-09 用户决定）：已有固定脚本/工作流的逻辑改动、删除、回滚、改 skill 绑定默认要用户批准；监控开了
+    #   allow_self_repair 时可自修。无人值守轮次只能把诊断和方案告诉用户。
+    error_entry(
+        "ASSET_CHANGE_APPROVAL_REQUIRED", "permission",
+        RecoveryAction.REQUEST_APPROVAL,
+        "改已有固定脚本/工作流（或改监控的 allow_self_repair）需要用户批准，本次未写入；用户本轮消息已同意时把那句原话"
+        "逐字放进 change_basis 重试，否则把诊断和修改方案告诉用户、等用户同意；无人值守轮次不要另建绕过用的资产。",
+    ),
+    error_entry(
+        "ASSET_DESCRIPTION_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "description 必须是非空文本且不超过 4000 字；修正后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_KIND_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "资产类型只能是 monitor、workflow、script 或 skill（uses 只接受 workflow、script、skill）；修正 kind 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_RECENT_MONITOR_EXISTS", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "同一会话近期已新建监控，本次未新建；按回执候选改用 update 给该监控加规则并更新描述，"
+        "或在用户明确要求另建时带 new_monitor_basis 原样引用用户原话后重试。",
+        retryable=True,
+    ),
+    # 监控影子运行（S6）：全部由 agent 自行修正或换策略，不需要用户确认。
+    error_entry(
+        "SCHEDULER_SHADOW_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "影子运行参数无效（候选版本、一致性规格或逐步策略）；按错误说明修正后重试 shadow_start。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_CANDIDATE_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "影子运行只支持已发布的工作流候选；先用 workflows 把逻辑做成工作流并 publish，再用返回的版本号 shadow_start。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "多规则监控暂不支持影子切换；只对单任务监控使用影子运行。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_SANDBOX_UNAVAILABLE", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前平台没有可用的执行沙箱，不能使用 run 策略；把该步骤改为 replay 或 block 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_EXISTS", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该监控已有进行中的影子或仍在回退保留期的切换；先 shadow_status 查看，需要换候选时先 shadow_stop。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该监控没有影子运行记录；需要时先 shadow_start。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_NOT_ACTIVE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "影子运行已不在进行中，不需要停止；用 shadow_status 查看当前状态。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_ROLLBACK_UNAVAILABLE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "没有可回退的影子切换（未切换、已回退或归档已过保留期）；如需改回请用 update 显式修改监控。",
+    ),
+    error_entry(
+        "SCHEDULER_SHADOW_ROLLBACK_REFUSED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "切换后监控已被修改，不能一步回退；先确认当前逻辑，再用 update 显式修改。",
+    ),
+    # 资产视图、资产图接口、自动固化与修复任务（Wave 1/2）：都由 agent 自行修正或换做法，不需要用户确认。
+    error_entry(
+        "ASSET_VIEW_USAGE", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "用法：/workflow、/script、/skill 不带参数列出清单，带一个 ID 查看详情；修正后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_VIEW_UNAVAILABLE", "resource",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "资产清单暂时读取失败，未做任何修改；稍后重试，持续失败时检查对应资产文件。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_READ_ONLY", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个资产不能通过插件接口修改（监控在接口里只读）；改为在对话里让 agent 修改，改逻辑时同步更新描述。",
+    ),
+    error_entry(
+        "ASSET_DEFINITION_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "资产定义没通过校验；按错误说明修正工作流或脚本定义后重新保存。",
+        retryable=True,
+    ),
+    error_entry(
+        "ASSET_REF_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "引用的资产当前不在本空间；声明已保存，资产建好后连线自动生效；ID 写错时修正 uses。",
+    ),
+    error_entry(
+        "DESCRIPTION_REF_MISSING", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "描述提到了某个资产，但结构化引用里没有它；需要连线时把它加进 uses，否则改写描述。",
+    ),
+    error_entry(
+        "DECLARED_NOT_OBSERVED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "监控声明使用了这个资产，但近期运行里没有观察到调用；核对声明是否过时，必要时更新 uses 与描述。",
+    ),
+    error_entry(
+        "OBSERVED_NOT_DECLARED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "运行里观察到调用了这个资产，但监控没有声明；由 agent 把它补进 uses 并同步描述。",
+    ),
+    error_entry(
+        "FLOW_ROOT_UNSUPPORTED", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "流程图起点只能是 monitor 或 workflow；修正 root 后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "FLOW_TRUNCATED", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "流程图超过节点或连线上限，只返回了前面的部分；改从更小的起点（单个工作流或监控）查询。",
+    ),
+    error_entry(
+        "SUBWORKFLOW_CYCLE", "contract",
+        RecoveryAction.CHANGE_STRATEGY,
+        "子工作流互相引用形成环，流程图对同一工作流只展开一次；修正子工作流引用。",
+    ),
+    error_entry(
+        "SUBWORKFLOW_DEPTH_LIMIT", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "子工作流嵌套超过展开层数上限，更深的层级没有画出；从更深的子工作流单独查询。",
+    ),
+    error_entry(
+        "CANDIDATE_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "固化候选不存在；先列出候选核对编号。",
+    ),
+    error_entry(
+        "CANDIDATE_ALREADY_SETTLED", "state",
+        RecoveryAction.REUSE_PREVIOUS_RESULT,
+        "候选已经固化或已被拒绝；直接使用返回的已有资产，不要重复批准或拒绝。",
+    ),
+    error_entry(
+        "CANDIDATE_PATH_INVALID", "tool",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "只能固化当前工作区内存在的 .py/.sh/.bash 脚本或 .md/.txt 文档；改用工作区内的路径后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "SCRIPT_INTERPRETER_UNSUPPORTED", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "只支持把 .py/.sh/.bash 文件固化成脚本；其它类型的文件不能固化成脚本。",
+    ),
+    error_entry(
+        "SCRIPTS_NOT_PROMOTED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "工作流候选里的脚本还没有固化；先固化序列中的脚本，再固化工作流。",
+    ),
+    error_entry(
+        "ASSET_ID_UNAVAILABLE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "找不到可用的资产 ID（同名 ID 都已被占用）；换一个 name 再固化，或拒绝该候选。",
+    ),
+    error_entry(
+        "SOURCE_SECRET_PATH", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "疑似凭据文件不能登记成资产；不要固化含凭据的文件。",
+    ),
+    error_entry(
+        "SOURCE_UNAVAILABLE", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "来源文件或来源数据暂时不可读；确认文件仍在原位置后稍后重试。",
+        retryable=True,
+    ),
+    error_entry(
+        "PROMOTION_FAILED", "state",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "自动固化时发生意外错误；候选保持待处理，维护拍会按退避时间自动重试，持续失败时查看候选的 blocked 原因。",
+        retryable=True,
+    ),
+    error_entry(
+        "REPAIR_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "修复任务不存在；先列出修复任务核对编号。",
+    ),
+    error_entry(
+        "REPAIR_FIX_NOT_PUBLISHED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个资产还没有发布修复后的新版本；先修好并 publish，再关闭修复任务。",
+    ),
     error_entry(
         "SCHEDULER_QUEUE_EXPIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,

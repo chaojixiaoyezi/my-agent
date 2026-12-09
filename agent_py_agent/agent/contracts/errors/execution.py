@@ -441,8 +441,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             (
                 "PATH_HOST_STATE_WRITE_BLOCKED",
                 (
-                    "目标是宿主运行状态（runtime.db、Owner级 skills/ 目录、能力包核验记录等），只由宿主写；"
-                    "项目/工作区普通 Skill 请直接写到 <workspace>/.agents/skills/<skill_id>/SKILL.md（或经 skill_summarize 生成自学习候选）；"
+                    "目标是宿主运行状态（runtime.db、Owner级 skills/ 与家目录根 .agents/skills/、能力包核验记录等），只由宿主写；"
+                    "普通 Skill 请写到拒写信息给出的 <owner_home>/workspace/.agents/skills/<skill_id>/SKILL.md"
+                    "（cwd 是 Owner 家目录时 <cwd>/.agents/skills 归宿主、不能写；或经 skill_summarize 生成自学习候选）；"
                     "固化脚本与工作流请直接调用 scripts / workflows 工具（切勿对普通 Skill/工作流调用 package_build）；不要换别的工具或命令去写宿主目录。"
                 ),
             ),

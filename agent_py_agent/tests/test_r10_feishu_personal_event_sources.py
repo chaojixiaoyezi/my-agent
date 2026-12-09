@@ -240,7 +240,7 @@ def test_personal_tool_creation_uses_real_active_context_oauth_and_exact_message
     claim = store.claims.acquire({'thread_id': thread.thread_id, 'task_id': 'source-task', 'reason': 'thread_goal_continue'})
     params = _bind_background_authority(SimpleNamespace(agent=agent, store=store, thread=thread, claim=claim, task_id='source-task'))
     params.host_channel_actor = actor
-    outcome = ScheduleTool(agent).execute({'action': 'create', 'name': '私人助手监控原群', 'prompt': '合成条件',
+    outcome = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '私人助手监控原群', 'prompt': '合成条件',
         'schedule_kind': 'event_source', 'event_source': {'source_message_ids': ['om_source']}})
     assert outcome.ok, outcome.output
     import json

@@ -12,11 +12,24 @@ from ..assets import AssetPostCommitReadbackError, valid_skill_reference
 from ..assets.asset_dependents import (
     AssetActionError,
     asset_projection,
+    change_approval_error,
     model_metadata,
     require_revision,
 )
+from ..assets.asset_description import (
+    DESCRIPTION_KEY,
+    AssetDescriptionError,
+    public_description_fields,
+)
+from ..assets.description_scope import (
+    description_list_fields,
+    description_scope,
+    read_description_block,
+    read_description_blocks,
+)
 from ..assets.descriptor import (
     REQUIRED_DEFINITION_KEYS,
+    SCHEMA_VERSION,
     AssetDescriptor,
     asset_descriptor_from_definition,
     clean_json,
@@ -52,7 +65,8 @@ def _dispatch(tool, params, *, context=None):
     dispatch_kwargs = {'context': context} if (context is not None and wants_context) else {}
     with ctx:
         if params['action'] in ('list', 'get', 'preview', 'run', 'resume', 'inspect_run', 'check_sources',
-                                'versions', 'diff', 'impact', 'status'):
+                                'versions', 'diff', 'impact', 'status', 'complete_draft', 'promote',
+                                'reject_candidate'):
             return tool._dispatch(params, **dispatch_kwargs)
         tool.owner_home.mkdir(parents=True, exist_ok=True)
         collection = tool.model_spec.name
@@ -223,9 +237,15 @@ def _validate(tool, params):
             effect_outcome='not_started',
             next_action='descriptor.kind 省略或固定填 "script"；工作流定义请改用 workflows 工具。')
     key = 'script_id' if name == 'scripts' else 'workflow_id'
-    required = [] if action in ('list', 'status', 'promote_draft') else [key]
+    required = [] if action in ('list', 'status', 'promote_draft', 'promote', 'reject_candidate') else [key]
     if action == 'promote_draft':
         required = ['draft_id']
+    if action == 'reject_candidate':
+        required = ['candidate_id']
+    if action == 'promote' and not (params.get('candidate_id') or params.get('path')):
+        return _outcome(name, {'error': 'promote 需要 candidate_id 或 path 之一', 'required': ['candidate_id|path']},
+                        False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started',
+                        next_action='传入固化候选编号 candidate_id，或工作区内要固定下来的文件 path。')
     if action in ('rollback',):
         required += ['to_version', 'expected_revision']
     if action == 'diff':
@@ -335,6 +355,36 @@ def _outcome(name, data, ok=True, code='', *, effect_outcome='', failure_stage='
     return outcome
 
 
+# LLM: 只有 Owner 层记录有描述旁路文件；全局、项目层一律给空描述。列表只带前 200 字、描述版本与来源，不带历史；
+#   一次列目录后只读确有旁路文件的资产。
+# 函数用途: 给工具 list 的每一行补描述摘要字段（descriptor_of 取行里的描述符字典）。
+def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
+    owned = [descriptor_of(row)['id'] for row in rows if descriptor_of(row).get('scope_layer', 'owner') == 'owner']
+    blocks = read_description_blocks(owner_home, kind, owned)
+    return [row | description_list_fields(blocks.get(descriptor_of(row)['id'])
+                                          if descriptor_of(row).get('scope_layer', 'owner') == 'owner' else None)
+            for row in rows]
+
+
+# LLM: get 只在顶层带一次完整描述与历史（不在 metadata 里重复）；非 Owner 层记录给空描述。
+# 函数用途: 读取一个资产在 get 输出里的完整描述字段。
+def _get_description_fields(owner_home, kind, descriptor):
+    owned = descriptor.get('scope_layer', 'owner') == 'owner'
+    block = read_description_block(owner_home, kind, descriptor['id']) if owned else None
+    return public_description_fields(block, include_history=True)
+
+
+# LLM: R2 与描述格式错误都在写入前或锁内写入前拒绝，effect 固定 not_started；控制码用参数修正类，原码放回执。
+# 函数用途: 把描述错误转换为两工具统一的结构化拒绝。
+def _description_refusal(name, exc):
+    advice = ('在这次调用最外层的 description 参数里写给人看的完整逻辑描述（新建时必填；改了逻辑时写修改后的完整描述），'
+              '不要写进 definition 或 metadata；本次未写入，改好后重新提交。'
+              if exc.code == 'ASSET_DESCRIPTION_STALE' else '按错误说明修正 description 后重新提交。')
+    return _outcome(name, {'error_code': exc.code, 'error': str(exc), 'effect_outcome': 'not_started',
+                           'next_action': advice}, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started',
+                    next_action=advice, reported_error_code=exc.code)
+
+
 def _extract_post_commit_target(name: str, error: Exception, params: dict | None) -> tuple[str, str, str]:
     id_key = 'script_id' if name == 'scripts' else 'workflow_id'
     target_id = ''
@@ -428,8 +478,8 @@ _SHARED_ASSET_DEF_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'evaluated_candidates': '已评估的候选数据源记录列表。',
     },
     'IOContract': {
-        'inputs': '声明的输入字段名数组或输入规格描述。',
-        'outputs': '声明的必选输出 JSON 字段名非空字符串数组。',
+        'inputs': '声明的输入字段名数组或输入规格描述，如 ["day"]。',
+        'outputs': '声明的必选输出 JSON 字段名非空字符串数组，如 ["summary"]。',
         'nullable_outputs': '允许值为 null 的输出字段名数组。',
         'output_types': '输出字段名到 JSON 类型说明的映射字典。',
     },
@@ -471,7 +521,7 @@ _DESCRIPTOR_FIELD_DESCRIPTIONS: dict[str, str] = {
     'tags': '资产分类与检索标签字符串数组。',
     'metadata': '开放扩展 JSON 元数据对象（保存结构化扩展键值）。',
     'enabled': '资产是否处于启用状态。',
-    'schema_version': '资产描述符结构协议版本号。',
+    'schema_version': f'资产协议标识，可以不写；写的话只能是 "{SCHEMA_VERSION}"（不是内容版本号）。',
 }
 
 
@@ -510,7 +560,9 @@ def _typed_descriptor_spec(spec):
     schema = deepcopy(spec.input_schema)
     schema['properties']['action']['description'] = (
         '脚本动作：list/get/check_sources/versions/diff 只读查询；'
-        'register 新建固化脚本，update/update_sources/record_candidate/rollback/promote_draft 更新或回滚，run 受控单次运行，delete 删除。'
+        'register 新建固化脚本，update/update_sources/record_candidate/rollback/promote_draft 更新或回滚，run 受控单次运行，delete 删除；'
+        'promote 按工作区文件路径或固化候选编号立即固化（.py/.sh 成固定脚本，.md/.txt 成默认不注入的 skill，脚本序列候选成工作流草稿），'
+        'reject_candidate 拒绝一个固化候选（之后不再提议）。'
     )
     public = _model_projection(standalone_schema({'$ref': '#/$defs/AssetDescriptor'}))
     definitions = public.pop('$defs')
@@ -556,9 +608,12 @@ def _typed_descriptor_spec(spec):
 # 类用途: 为Agent提供脚本目录、管理、源评估和受控运行工具。
 class ScriptsTool(BaseTool):
     model_spec = _spec('scripts', '管理Owner固化脚本、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
-        '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。',
+        '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。'
+        '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮同意的话）；无人值守轮次里不要改，'
+        '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
+        '自己为测试或排查新建的固化脚本用完删掉，不要删除用户的脚本。',
         ['list', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
-         'versions', 'diff', 'rollback', 'promote_draft'], {
+         'versions', 'diff', 'rollback', 'promote_draft', 'promote', 'reject_candidate'], {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（update/rollback 等写动作传入当前精确整数版本防并发覆盖）。'},
             'version': {'type': ['integer', 'null'], 'minimum': 1,
@@ -571,10 +626,26 @@ class ScriptsTool(BaseTool):
                 'description': 'versions 返回的最大历史版本条数（1 至 50，默认 20）。'},
             'draft_id': {'type': 'string', 'minLength': 1, 'maxLength': 128,
                 'description': 'promote_draft 要提升为正式脚本的草稿 ID。'},
+            'description': {'type': 'string', 'maxLength': 4000,
+                'description': ('脚本给人看的完整逻辑描述（最多 4000 字）。register 必填；update 改了代码、入口、解释器、'
+                                '数据源或凭据引用等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只传 description 的 '
+                                'update 只改描述，不产生新逻辑版本；promote 可选，覆盖自动生成的描述。不要写进 metadata。')},
             'script_id': {'type': 'string',
-                'description': '脚本资产唯一稳定 ID（除 list/promote_draft 外必填）。'},
+                'description': '脚本资产唯一稳定 ID（除 list/promote_draft/promote/reject_candidate 外必填）。'},
+            'candidate_id': {'type': 'string', 'minLength': 1, 'maxLength': 64,
+                'description': 'promote/reject_candidate 的固化候选编号（cand_ 开头，来自资产候选列表）；与源评估 candidate 无关。'},
+            'path': {'type': 'string', 'minLength': 1, 'maxLength': 1024,
+                'description': 'promote 按路径固化时，工作区内的文件路径（相对当前项目或绝对路径），如 tmp/sum_bundle.py。'},
+            'name': {'type': 'string', 'minLength': 1, 'maxLength': 128,
+                'description': 'promote 可选：固化后资产的展示名，缺省用文件名。'},
+            'reason': {'type': 'string', 'maxLength': 500,
+                'description': 'reject_candidate 可选：拒绝原因（不要写入密钥等敏感值）。'},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
+            'change_basis': {'type': 'string', 'maxLength': 500,
+                'description': ('改已有固定脚本的逻辑（代码、入口、解释器、数据源、凭据引用）或 delete/rollback 时必填：用户本轮消息里'
+                                '同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，先把诊断和修改方案告诉用户；'
+                                '用到该脚本的监控都开了 allow_self_repair 时可不填。只改 description、新建 register 不需要。')},
             'entrypoint': {'type': 'string',
                 'description': '可选脚本入口标识（默认使用标准脚本主入口）。'},
             'interpreter': {'type': 'string',
@@ -607,13 +678,22 @@ class ScriptsTool(BaseTool):
     # LLM: Store/runner和项目范围只由宿主注入；动态provider每次读取，模型参数不授予路径权限。
     # 函数用途: 固定Owner并保存显式领域依赖。
     def __init__(self, owner_home: Path, *, store=None, runner=None, workspace_root=None,
-                 workspace_root_provider=None, im_notifier=None, runner_options_provider=None):
+                 workspace_root_provider=None, im_notifier=None, runner_options_provider=None, run_params_provider=None):
         self.owner_home = Path(owner_home).absolute()
         _owner(self.owner_home, store)
         _owner(self.owner_home, runner)
         self.store, self.runner, self.im_notifier = store, runner, im_notifier
         self.workspace_root, self.workspace_root_provider = workspace_root, workspace_root_provider
         self.runner_options_provider = runner_options_provider
+        self.run_params_provider = run_params_provider
+
+    # LLM: P1-4 只管模型经 agent 注册的工具（有 run_params_provider）；宿主/页面构造的实例代表用户或宿主本身，不设此门。
+    # 函数用途: 返回本次改动的批准拒绝（None 为放行），在任何存储锁之外计算。
+    def _change_approval(self, params, action):
+        if not callable(self.run_params_provider):
+            return None
+        return change_approval_error(self.owner_home, 'script', params['script_id'], basis=params.get('change_basis'),
+                                     params=self.run_params_provider(), action=action)
 
     # LLM: 只使用宿主提供的项目；无显式项目时兼容已绑定runner范围，不从脚本元数据恢复权限。
     # 函数用途: 获取当前操作使用的项目根。
@@ -705,6 +785,8 @@ class ScriptsTool(BaseTool):
             return _post_commit_failure('scripts', exc, params=params)
         except AssetActionError as exc:
             return _outcome('scripts', _with_launch_id(params, exc.data, exc), False, exc.code, effect_outcome='not_started')
+        except AssetDescriptionError as exc:
+            return _description_refusal('scripts', exc)
         except (CredentialInputError, SandboxUnavailable) as exc:
             cred_ref = str(params.get('credential_ref') or '')
             space = getattr(exc, 'diagnostic', {}) if isinstance(exc, CredentialInputError) else {}
@@ -792,15 +874,20 @@ class ScriptsTool(BaseTool):
     def _dispatch(self, params, *, context=None):
         action, store = params['action'], self._store()
         if action == 'list':
-            return {'scripts': _plain(store.list_scripts())}
+            return {'scripts': _with_list_descriptions(self.owner_home, 'script', _plain(store.list_scripts()),
+                                                       lambda row: row)}
         if action == 'promote_draft':
             return self._promote_draft(params)
+        if action in ('promote', 'reject_candidate'):
+            return self._candidate_action(params)
         script_id = params['script_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'script', script_id, limit=params.get('limit', 20))}
         if action == 'diff':
             return diff_versions(self.owner_home, 'script', script_id, params['from_version'], params.get('to_version'))
         if action == 'rollback':
+            if (refusal := self._change_approval(params, '回滚')) is not None:
+                raise refusal
             return self._rollback(params)
         old = store.get_script(script_id)
         if action == 'register' and old is not None:
@@ -808,14 +895,20 @@ class ScriptsTool(BaseTool):
         if action != 'register' and old is None:
             raise ValueError('脚本不存在')
         if action in ('register', 'update'):
-            return self._save(params, old)
+            # R2：新建或改了逻辑必须同时给 description；只改描述不受限，均在原 Store 锁内判定。
+            refusal = self._change_approval(params, '逻辑修改') if old is not None else None
+            with description_scope(self.owner_home, 'script', script_id, params.get('description'), approval_error=refusal):
+                return self._save(params, old)
         if action == 'get':
-            return _plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
-                                                  workspace_root=self._workspace_root())
+            return (_plain(old) | asset_projection(self.owner_home, 'script', script_id, old.get('metadata', {}),
+                                                   workspace_root=self._workspace_root())
+                    | _get_description_fields(self.owner_home, 'script', old))
         if action == 'check_sources':
             from ..workflows.datasource_runtime import project_script_asset_fields
             return project_script_asset_fields(self.owner_home, old, workspace_root=self._workspace_root(), refresh_timestamp=True)
         if action == 'delete':
+            if (refusal := self._change_approval(params, '删除')) is not None:
+                raise refusal
             return {'deleted': store.delete_script(script_id)}
         if action in ('update_sources', 'record_candidate'):
             return self._sources(params, old)
@@ -922,6 +1015,9 @@ class ScriptsTool(BaseTool):
         prior = _raw(old) if old else {}
         names = {item.name for item in fields(AssetDescriptor)}
         defaults = {key: value for key, value in prior.items() if key in names}
+        if isinstance(defaults.get('metadata'), dict):
+            # 沿用旧值时描述块由 Store 锁内保留，不算模型提交后被剥离的键。
+            defaults['metadata'] = {key: value for key, value in defaults['metadata'].items() if key != DESCRIPTION_KEY}
         descriptor = asset_descriptor_from_definition(params.get('descriptor', defaults), params['script_id'], 'script')
         metadata, stripped = model_metadata(descriptor.metadata)
         descriptor = replace(descriptor, metadata=metadata)
@@ -955,6 +1051,35 @@ class ScriptsTool(BaseTool):
             request = {**params, 'action': 'update', 'descriptor': descriptor, 'code': code,
                        **{key: payload[key] for key in ('entrypoint', 'interpreter', 'timeout_seconds')}}
             return self._save(request, self._store().get_script(script_id))
+
+    # LLM: 用户点名固化（按候选编号或工作区路径）与拒绝候选，都走 assets/asset_candidates 的同一服务函数（与维护拍自动
+    #   固化、S4 接口同一路径）；领域失败码映射到已登记的公开错误码，原码放 reported_error_code；失败都在写入前，或只是
+    #   幂等复用已登记的同内容资产。
+    # 函数用途: 执行 promote / reject_candidate 动作。
+    def _candidate_action(self, params):
+        from ..assets.asset_candidates import (
+            AssetCandidateError,
+            approve_candidate,
+            promote_path,
+            reject_candidate,
+        )
+
+        public = {'CANDIDATE_NOT_FOUND': 'RESOURCE_NOT_FOUND', 'SOURCE_CHANGED': 'SOURCE_CHANGED',
+                  'SOURCE_UNAVAILABLE': 'SOURCE_MISSING', 'SCRIPTS_NOT_PROMOTED': 'ASSET_DEPENDENCY_MISSING',
+                  'CANDIDATE_PATH_INVALID': 'TOOL_INVALID_ARGUMENTS', 'SOURCE_SECRET_PATH': 'TOOL_INVALID_ARGUMENTS',
+                  'SOURCE_NOT_TEXT': 'TOOL_INVALID_ARGUMENTS', 'SCRIPT_INTERPRETER_UNSUPPORTED': 'TOOL_INVALID_ARGUMENTS'}
+        try:
+            if params['action'] == 'reject_candidate':
+                return reject_candidate(self.owner_home, params['candidate_id'], reason=params.get('reason') or '',
+                                        actor='agent')
+            options = {'name': params.get('name') or None, 'description': params.get('description') or None,
+                       'actor': 'agent', 'workspace_root': self._workspace_root()}
+            if params.get('candidate_id'):
+                return approve_candidate(self.owner_home, params['candidate_id'], **options)
+            return promote_path(self.owner_home, params['path'], **options)
+        except AssetCandidateError as exc:
+            raise AssetActionError(public.get(exc.code, 'STATE_CONFLICT'),
+                                   {'reported_error_code': exc.code, 'error': str(exc), **exc.detail}) from None
 
     # LLM: 提炼读取沿原API；不存在独立mark接口时不改提炼原件，摘要保留准确来源。
     # 函数用途: 将一份提炼候选经正式Store保存为脚本。

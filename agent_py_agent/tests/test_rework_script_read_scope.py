@@ -165,7 +165,7 @@ def test_registered_workflow_step_applies_the_same_owner_boundary(case):
     definition = {'descriptor': AssetDescriptor('read-flow', 'workflow', 'read-flow').to_dict(),
                   'steps': [{'step_id': 'probe', 'name': 'probe', 'mode': 'deterministic_script',
                              'script_id': 'read-scope', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'workflow_id': 'read-flow', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'read-flow', 'definition': definition}).ok
     outcome = tool.execute({'action': 'run', 'workflow_id': 'read-flow'})
     assert outcome.ok, outcome.output
     assert json.loads(report.read_text()) == {'own': True, 'shared': True, 'foreign': False}

@@ -37,6 +37,9 @@ ControlKind = Literal[
     "delegate",
     "route",
     "schedule",
+    "workflow",
+    "script",
+    "skill",
     "sessions",
     "status",
     "context",
@@ -266,7 +269,7 @@ def parse_conversation_command(
         title = str(trailing or "").strip()
         return ConversationControlCommand("new", value=title, valid=len(title) <= 200 and "\n" not in title,
                                           usage="用法：/new [新会话标题（不超过200字）]")
-    if name in {"help", "delegate", "schedule", "memory", "agents", "group", "sessions"}:
+    if name in {"help", "delegate", "schedule", "memory", "agents", "group", "sessions", "workflow", "script", "skill"}:
         return _catalog_front_command(name, trailing)
     if name == "status":
         return _argumentless_command("status", trailing, "/status")
@@ -1044,7 +1047,7 @@ def _catalog_front_command(name, trailing):
         value = str(trailing or "status").strip()
         return ConversationControlCommand("delegate", value=value, valid=value in {"enable", "disable", "status"},
                                           usage="用法：/delegate enable、disable 或 status（IM，当天有效）。")
-    if name in {"schedule", "group"}:
+    if name in {"schedule", "group", "workflow", "script", "skill"}:
         return ConversationControlCommand(name, value=str(trailing or "").strip())
     if name in {"memory", "agents"}:
         return _personal_storage_command(name, trailing)

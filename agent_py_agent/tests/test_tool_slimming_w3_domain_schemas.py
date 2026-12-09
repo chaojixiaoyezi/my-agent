@@ -315,7 +315,7 @@ def test_post_commit_readback_never_repeats_write(
         tool = ScriptsTool(owner_home, store=store)
         tool_name = "scripts"
         params = {
-            "action": "register",
+            "action": "register", "description": "测试描述",
             "script_id": "demo_asset",
             "code": 'print("{}")\n',
             "descriptor": {
@@ -344,7 +344,7 @@ def test_post_commit_readback_never_repeats_write(
                 "steps": [{"step_id": "s1", "name": "步骤一", "mode": "llm_skill_analysis", "skill_ids": []}],
             }
         )
-        params = {"action": "save", "workflow_id": "demo_asset", "definition": wf_def.to_dict()}
+        params = {"action": "save", "description": "测试描述", "workflow_id": "demo_asset", "definition": wf_def.to_dict()}
 
     raw_write = store._write
     raw_get = store._get

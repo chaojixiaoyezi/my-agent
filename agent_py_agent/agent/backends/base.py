@@ -345,6 +345,26 @@ class UnconfiguredBackend(BaseBackend):
     ) -> ModelResponse:
         raise self.error
 
+    # 结构化/JSON 入口若沿基类实现，会先因不支持请求级选项抛 TypeError，把"模型未配置"掩盖成程序错误。
+    def generate_structured(
+        self,
+        prompt: str,
+        *,
+        response_schema: dict[str, Any],
+        messages: list[dict[str, Any]] | None = None,
+        request_options: ProviderRequestOptions | None = None,
+    ) -> ModelResponse:
+        raise self.error
+
+    def generate_json(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int | None = None,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> ModelResponse:
+        raise self.error
+
 
 # LLM: 此本地测试实现不代表真实模型或工具验收；工厂只有显式 echo 配置才能选用。
 # 类用途: 提供无网络的确定性回复，供已有开发与合同测试使用。

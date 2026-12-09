@@ -889,6 +889,42 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前身份与历史选择范围不匹配；回到原飞书会话，使用该身份获准的 selector 和 chat_id。",
     ),
     error_entry(
+        "CHANNEL_MESSAGES_PERMISSION_DENIED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "飞书拒绝访问该会话消息；用 channel_messages(action=status) 核对权限，确认本人或机器人仍在会话中，不要原样重复请求。",
+    ),
+    error_entry(
+        "CHANNEL_MESSAGES_RATE_LIMITED", "network",
+        RecoveryAction.RETRY_AFTER_BACKOFF,
+        "飞书消息接口触发频控，本次读取未完成；稍候再用返回的 next_cursor 续读，或缩小时间窗口、降低 limit，不要连续重放。",
+        retryable=True,
+    ),
+    error_entry(
+        "FEISHU_USER_NOT_IN_CHAT", "permission",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "你不在这个会话里；请换用 list_chats 返回的 chat_id，已退群的会话需重新入群后才能读取。",
+    ),
+    error_entry(
+        "FEISHU_CLI_BACKEND_DISABLED", "configuration",
+        RecoveryAction.REPORT_BLOCKER,
+        "本人身份读取需要部署者打开 feishu_cli_backend_enabled；不要改用机器人身份或他人授权绕过。",
+    ),
+    error_entry(
+        "FEISHU_TARGET_OUT_OF_APP_RANGE", "configuration",
+        RecoveryAction.REPORT_BLOCKER,
+        "会话对方不在应用可用范围内或已离职；请管理员在开发者后台把对方加入可用范围并发布新版本。",
+    ),
+    error_entry(
+        "FEISHU_APP_USER_IDENTITY_UNSUPPORTED", "configuration",
+        RecoveryAction.REPORT_BLOCKER,
+        "应用开启了对外共享或关联组织，飞书不支持以本人身份读取消息；请管理员关闭后发布新版本。",
+    ),
+    error_entry(
+        "FEISHU_CHAT_TYPE_UNSUPPORTED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该会话类型不支持读取消息（如保密模式、禁止复制）；换一个会话或请群主关闭限制，不要重复请求同一会话。",
+    ),
+    error_entry(
         "FEISHU_CLOUD_RESPONSE_INVALID", "contract",
         RecoveryAction.MANUAL_REVIEW,
         "飞书云接口响应不符合当前协议；核对原接口回执及目标对象状态，确认前勿重复提交可能已执行的写操作。",

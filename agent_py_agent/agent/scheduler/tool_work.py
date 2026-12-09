@@ -153,15 +153,23 @@ def _commit_tool_result(agent,service,claim,kwargs,output, *, frozen_retry=None)
     )
     from ..conversation.runtime import _run_request
     from ..delivery import DeliveryContext
-    from .execution import resolve_delivery, scheduled_local_delivery
+    from .execution import (
+        resolve_delivery,
+        scheduled_direct_public_receipt,
+        scheduled_local_delivery,
+    )
     request=_run_request(kwargs)
+    # 只在业务成功后提交：explicit 下成功轮次没有对外事项，按内部成功收口而不是"投递失败"。
+    receipt=scheduled_direct_public_receipt(agent,request,succeeded=True)
+    if receipt is not None and frozen_retry is None:
+        output=''
     thread=service.conversation_store.threads.require(claim.run['thread_id'])
     target_thread,channel,target=resolve_delivery(agent,thread,request,'','')
     context=DeliveryContext(channel=channel,target=target,thread_id=target_thread.thread_id,task_id=claim.run_id,
         mode='proactive',idempotency_key='scheduler-run:'+claim.run_id)
     dependencies=BackgroundDeliveryDependencies(agent,service.conversation_store,agent.delivery_service,
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
-    return record_background_response(dependencies,request,context,output,deliver=True,
+    return record_background_response(dependencies,request,context,output,deliver=True,public_receipt=receipt,
         delivery_reason='tool_rule_result',local_transcript_only=scheduled_local_delivery(agent,request),
         frozen_retry=frozen_retry,
         delivery_artifacts=frozen_retry.delivery_artifacts if frozen_retry is not None else (),

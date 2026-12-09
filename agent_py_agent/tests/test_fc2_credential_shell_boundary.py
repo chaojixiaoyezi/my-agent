@@ -1030,7 +1030,7 @@ def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp
 
     reg = scripts_tool.execute(
         {
-            "action": "register",
+            "action": "register", "description": "测试描述",
             "script_id": "cred_reader",
             "code": (
                 "import hashlib, json, os, sys\n"

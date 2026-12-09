@@ -1481,6 +1481,13 @@ gateway_conversation_status_wait_seconds: 2.0
 # 单飞定时任务逾期方式，backlog 沿用既有积压行为，skip 跳过重叠实例，coalesce 合并逾期实例。
 # 按部署配置启用，启动时加载。
 scheduler_interval_overlap_policy: backlog
+# 一次需求一个监控：同一会话同一创建者在这么多秒内已经新建过监控时，再新建会先返回已有监控让 agent 改成加规则，
+# 用户明确要求另建时 agent 需引用用户原话；0 表示只拦同一轮请求里的重复新建，范围 0～86400；立即生效。
+scheduler_recent_monitor_window_seconds: 21600
+# 监控影子运行：连续这么多轮与生产结果一致（并满足下面的连续时长）才自动切换到候选工作流，范围 1～10000；立即生效。
+scheduler_shadow_min_rounds: 72
+# 监控影子运行：连续一致的轮次至少跨越这么多小时才自动切换，0 表示只看轮数，范围 0～720；立即生效。
+scheduler_shadow_min_hours: 24
 # 留存扫描和记忆整理读取会话历史时，每片最多处理的条目数，至少 1；重启加载。
 # 同时限制 Gateway 后台唤醒对账应用段每拍最多处理的候选任务数（游标跨拍续扫，每拍至少处理 1 个）。
 retention_scan_slice_entries: 128

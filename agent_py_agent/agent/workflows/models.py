@@ -95,13 +95,16 @@ class DeliveryIntent:
 class AnalysisContext(dict[str, Any]):
     # LLM: dict中不插入skill_details等保留元字段，保持旧outputs相等合同。
     # 函数用途: 复制前步、原始和映射输入、Skill正文及数据源。
-    def __init__(self, prior_outputs=None, run_inputs=None, step_inputs=None, skill_details=None, data_sources=None, *, run_params=None):
+    def __init__(self, prior_outputs=None, run_inputs=None, step_inputs=None, skill_details=None, data_sources=None, *, run_params=None,
+                 required_output_keys=()):
         self.prior_outputs = payload({} if prior_outputs is None else prior_outputs)
         self.run_inputs = payload({} if run_inputs is None else run_inputs)
         self.step_inputs = payload({} if step_inputs is None else step_inputs)
         self.skill_details = payload([] if skill_details is None else skill_details)
         self.data_sources = payload({} if data_sources is None else data_sources)
         self.run_params = payload({} if run_params is None else run_params)
+        # 本模型步骤必须返回的键：下游引用的键与声明输出里还没人产出的键（引擎按定义算出，分析器转告模型）。
+        self.required_output_keys = tuple(key for key in required_output_keys or () if isinstance(key, str) and key)
         super().__init__(payload(self.prior_outputs))
         for values in (self.step_inputs, self.run_inputs):
             for key, value in values.items():

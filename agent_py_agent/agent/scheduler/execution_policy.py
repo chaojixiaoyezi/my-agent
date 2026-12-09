@@ -157,8 +157,12 @@ def normalize_execution_target(value, *, require_reference=True):
 
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) - {'kind', 'asset_id', 'execution_definition_ref', 'input_ref', 'pinned_version'}:
-        raise ScheduleValidationError('execution_target 字段无效')
+    allowed = {'kind', 'asset_id', 'execution_definition_ref', 'input_ref', 'pinned_version'}
+    if not isinstance(value, dict) or set(value) - allowed:
+        extra = sorted(map(str, set(value) - allowed)) if isinstance(value, dict) else []
+        raise ScheduleValidationError(
+            f'execution_target 字段无效{"：不支持 " + "、".join(extra) if extra else "：必须是 JSON 对象"}；'
+            '例: {"kind":"workflow","asset_id":"<工作流ID>","input_ref":{"inputs":{}}}，要固定已发布版本再加 "pinned_version": <整数>')
     kind, identifier = value.get('kind'), value.get('asset_id')
     if kind not in {'workflow', 'script'} or not isinstance(identifier, str):
         raise ScheduleValidationError('execution_target 需要 workflow/script 与准确 asset_id')
@@ -171,7 +175,10 @@ def normalize_execution_target(value, *, require_reference=True):
                 or not isinstance(reference.get('definition_sha256'), str)
                 or len(reference['definition_sha256']) != 64
                 or any(c not in '0123456789abcdef' for c in reference['definition_sha256'])):
-            raise ScheduleValidationError('execution_definition_ref 必须是宿主固定的原资产定义引用')
+            raise ScheduleValidationError(
+                'execution_definition_ref 必须是宿主固定的原资产定义引用：它由宿主在保存时生成，不要自己填写或从 get 结果复制；'
+                '去掉该字段，只写 execution_target={"kind":"workflow","asset_id":"<ID>","input_ref":{"inputs":{...}}}，'
+                '要固定已发布版本时加 "pinned_version": <整数版本号>')
     elif require_reference and 'pinned_version' not in value:
         raise ScheduleValidationError('execution_target 缺少固定 execution_definition_ref')
     inputs = value.get('input_ref', {'inputs': {}})

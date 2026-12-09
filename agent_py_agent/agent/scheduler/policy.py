@@ -7,6 +7,8 @@ from .schedule import ScheduleValidationError
 POLICY_DEFAULTS = {"misfire": "skip", "queue_timeout_seconds": 0,
                    "failure_pause_after": 0, "failure_backoff_seconds": 0,
                    "on_failure": None}
+# 宿主安排的"整理成工作流"轮（资产维护通道预约）：与 failure_investigation 一样不是业务轮，不计失败、不动退避。
+ADOPTION_TRIGGER = "workflow_adoption"
 
 
 def _normalize_on_failure(value: object) -> dict | None:
@@ -76,7 +78,7 @@ def queue_expired(run: dict, now: float) -> bool:
 # LLM: 失败退避只延后未来新 run，不重放失败或 unknown 执行；只有明确 done 重置连续失败数，跳过不等于业务成功。
 # 函数用途: 把同次终态写入转成计数、退避或暂停事实，保留手动暂停/删除状态。
 def apply_run_policy(job: dict, run: dict, *, now: float) -> dict:
-    if run.get("trigger") == "failure_investigation":
+    if run.get("trigger") in ("failure_investigation", ADOPTION_TRIGGER):
         return dict(job)
     updated = dict(job)
     status = run.get("status")

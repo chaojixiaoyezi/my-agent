@@ -115,7 +115,22 @@ def test_batch_error_policy_and_resume_completed_prefix(tmp_path, policy, first_
         assert resumed.status == 'succeeded' and calls == [0, 2, 2, 4]
         assert resumed.final_output == {'values': list(range(6))}
     else:
-        assert run.status == 'succeeded' and run.final_output == {'values': [0, 1, 4, 5]}
+        # continue 跑完其余批，但失败项必须明确报告：步骤带部分失败码与明细，运行不算成功。
+        assert run.status == 'failed' and run.final_output == {'values': [0, 1, 4, 5]}
+        step = run.steps[0]
+        assert step.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+        assert 'simulated batch failure' in step.error_message
+        partial = step.escalation_result['partial_failure']
+        assert (partial['item_count'], partial['failed_item_count'], partial['failed_batch_count']) == (6, 2, 1)
+        assert partial['failed_batches'][0]['input_range'] == [2, 4]
+        assert run.failed_step_id == step.step_id and run.breakpoint['partial_failure']['failed_batch_count'] == 1
+        assert run.effect_outcome != 'confirmed'
+        failing[0] = False
+        resumed = engine.resume_workflow_run(run.workflow_run_id)
+        # 续跑只重跑失败批，已成功批不再调用分析器。
+        assert resumed.status == 'succeeded' and calls == [0, 2, 4, 2]
+        assert resumed.final_output == {'values': list(range(6))}
+        assert resumed.steps[0].error_code == '' and 'partial_failure' not in resumed.steps[0].escalation_result
 
 
 # LLM: 异常来自真实账本写入口，外部模型不重复成功批。

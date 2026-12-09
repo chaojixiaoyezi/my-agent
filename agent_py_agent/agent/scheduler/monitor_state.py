@@ -2,12 +2,29 @@
 # 模块用途: 将同一监控的独立规则展开为原运行快照并合回唯一账本，避免长规则阻塞其它规则。
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import MappingProxyType
 
+from ..assets.asset_description import (
+    AssetDescriptionError,
+    apply_description,
+    description_view,
+    mentioned_but_unreferenced,
+    public_description_fields,
+    require_description_for_logic_change,
+)
+from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    list_names_beneath,
+    read_bytes_beneath,
+    write_text_atomic_beneath,
+)
 from .rules import normalize_rules
-from .schedule import ScheduleValidationError
+from .schedule import ScheduleValidationError, iso_from_timestamp
 
 _RUNTIME_FIELDS = frozenset({'next_run_at', 'last_run_at', 'last_run_status', 'last_error_code',
     'run_count', 'consecutive_failures', 'backoff_until', 'precheck_checkpoint', 'result',
@@ -474,3 +491,554 @@ def record_run_start(repository,store,run,now):
     if not run.get('started_at'):
         identifier=str(run['job_id'])
         store['jobs'][identifier]=record_start(repository._require_job(store,identifier),run,now)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# LLM: 以下为监控资产部分。监控描述块按 W0 格式存在调度根下"每个监控一个"旁路文件里，只在描述变化时写，不进入每轮
+#   重写的 store.json；uses/rule_uses/creation_basis 是 job 顶层小字段，旧版本解析 job 时不校验未知顶层字段并原样写回；
+#   规则字典里不放新键，因为旧版本按规则字段白名单拒绝整条 job。写入一律在调用方已持有的原调度账本写锁内完成，不新增锁。
+#   放在本模块而不是新模块：调度包与 assets 包同在运行期导入环内，新模块会被导入边界检查判为加入既有环。
+# 用途: 为调度工具、仓库、/schedule 视图和资产适配器提供监控描述（R2）、逻辑版本、声明引用 uses 与"一次需求一个监控"守卫（R1）。
+
+
+# LLM: assets 包与调度包同在运行期导入环内，只在调用时延迟导入，monitor_state 模块层不新增对它的依赖。
+# 函数用途: 校验并返回安全资产 ID（委托 assets.safe_asset_id）。
+def _safe_asset_id(value):
+    from ..assets import safe_asset_id
+
+    return safe_asset_id(value)
+
+
+
+# 描述旁路文件所在的调度根子目录名。
+DESCRIPTION_DIR_NAME = 'descriptions'
+_SIDECAR_SCHEMA = 'scheduler_monitor_description.v1'
+USES_KINDS: tuple[str, ...] = ('workflow', 'script', 'skill')
+# 一组 uses（顶层或单条规则）最多的条目数。
+_USES_MAX_COUNT = 32
+# creation_basis（用户要求另建监控的原话）最多的字符数。
+_CREATION_BASIS_MAX_SIZE = 500
+# list 动作与描述符摘要里描述预览最多的字符数。
+_DESCRIPTION_PREVIEW_SIZE = 200
+# 单个描述旁路文件的读取上限：4000 字正文加 20 条历史远低于此值，超限按无描述处理。
+_DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
+# SCHEDULER_RECENT_MONITOR_EXISTS 回执里最多列出的候选监控数。
+_RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
+# R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
+_LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'skill_refs')
+_RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
+
+
+# LLM: 错误码放在消息开头并带冒号，工具按 code 返回结构化失败；只用于写前校验，不代表任何副作用。
+# 类用途: 携带 uses / new_monitor_basis 等输入的稳定错误码。
+class MonitorAssetInputError(ValueError):
+    # LLM: code 只取本模块固定的错误码，消息给模型和人看。
+    # 函数用途: 保存错误码并生成"错误码: 说明"格式的消息。
+    def __init__(self, code: str, message: str):
+        super().__init__(f'{code}: {message}')
+        self.code = code
+
+
+# LLM: 守卫只看请求自带的本轮请求号与时间窗，不从名称或正文猜"同一需求"；窗口为 0 时只拦同一轮。
+# 类用途: 描述一次 create 的 R1 守卫参数。
+@dataclass(frozen=True)
+class RecentMonitorGuard:
+    window_seconds: int
+    turn_id: str = ''
+
+
+# LLM: None 表示该项本次不改；uses/rule_uses 已经过 normalize_uses 规范化；require_description 只由工具 update 打开（R2）。
+# 类用途: 把一次工具调用里的描述、声明引用、新建依据和 R1 守卫作为一个值交给原仓库写事务。
+@dataclass(frozen=True)
+class MonitorAssetChange:
+    description: str | None = None
+    by_kind: str = 'agent'
+    by_display: str = ''
+    change_summary: str = ''
+    require_description: bool = False
+    uses: list | None = None
+    rule_uses: dict | None = None
+    creation_basis: str = ''
+    recent_guard: RecentMonitorGuard | None = field(default=None)
+    # P1-4 监控级"允许自修"：None 表示本次不改；只由工具在核实用户本轮原话后传入，存为 job 顶层小字段（旧版本原样写回）。
+    allow_self_repair: bool | None = None
+
+
+# LLM: 只做形状校验和去重，不读资产目录；kind 不在三类内报 ASSET_KIND_INVALID，id 必须是安全资产 ID，顺序保持首次出现。
+# 函数用途: 规范化工具输入里的一组声明引用 [{kind, id}]。
+def normalize_uses(raw, *, field_name: str = 'uses') -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS', f'{field_name} 必须是 [{{"kind": ..., "id": ...}}] 数组')
+    if len(raw) > _USES_MAX_COUNT:
+        raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS', f'{field_name} 最多 {_USES_MAX_COUNT} 项')
+    result, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict) or set(item) - {'kind', 'id'}:
+            extra = sorted(map(str, set(item) - {'kind', 'id'})) if isinstance(item, dict) else []
+            raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS', (
+                f'{field_name} 的每一项只能包含 kind 和 id'
+                + (f'，收到多余字段 {"、".join(extra)}（type 改写成 kind，workflow_id/script_id/ref 改写成 id；uses 不带版本）'
+                   if extra else f'，收到 {type(item).__name__}')
+                + '；例: [{"kind": "workflow", "id": "<工作流ID>"}]'))
+        kind = item.get('kind')
+        if kind not in USES_KINDS:
+            raise MonitorAssetInputError('ASSET_KIND_INVALID', f'{field_name} 的 kind 只能是 workflow、script 或 skill')
+        try:
+            identifier = _safe_asset_id(item.get('id'))
+        except ValueError:
+            raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS',
+                                         f'{field_name} 的 id 必须是 1～128 位安全资产 ID（字母数字开头，可含 _ . -）') from None
+        if (kind, identifier) not in seen:
+            seen.add((kind, identifier))
+            result.append({'kind': kind, 'id': identifier})
+    return result
+
+
+# LLM: 读路径不抛错：旧版本或手改账本里的坏条目逐条丢弃，只保留合法 kind/id，最多取上限条。
+# 函数用途: 把已落盘的一组 uses 归一成只读列表。
+def _stored_uses(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    result, seen = [], set()
+    for item in raw[:_USES_MAX_COUNT]:
+        if not isinstance(item, dict) or item.get('kind') not in USES_KINDS:
+            continue
+        try:
+            identifier = _safe_asset_id(item.get('id'))
+        except ValueError:
+            continue
+        if (item['kind'], identifier) not in seen:
+            seen.add((item['kind'], identifier))
+            result.append({'kind': item['kind'], 'id': identifier})
+    return result
+
+
+# LLM: 只读 job 顶层 uses；没有或损坏时返回空列表。
+# 函数用途: 读取监控级（单任务即主提示词）声明的 uses。
+def declared_uses(job) -> list[dict]:
+    return _stored_uses(job.get('uses')) if isinstance(job, dict) else []
+
+
+# LLM: 按当前规则编号过滤顶层 rule_uses 映射，已删除规则（含回退后旧版本删掉的规则）的残留不返回。
+# 函数用途: 读取每条规则声明的 uses。
+def declared_rule_uses(job) -> dict[str, list[dict]]:
+    if not isinstance(job, dict):
+        return {}
+    rules, stored = job.get('rules'), job.get('rule_uses')
+    if not isinstance(rules, list) or not isinstance(stored, dict):
+        return {}
+    result = {}
+    for rule in rules:
+        identifier = str(rule.get('id') or '') if isinstance(rule, dict) else ''
+        uses = _stored_uses(stored.get(identifier)) if identifier else []
+        if uses:
+            result[identifier] = uses
+    return result
+
+
+# LLM: Wave 2 与视图共用的只读入口；规则级 uses 只通过本函数或工具 get 读取，不在规则字典内落盘。
+# 函数用途: 返回 {'uses': 监控级声明, 'rules': {rule_id: 规则级声明}}。
+def monitor_declared_uses(job) -> dict:
+    return {'uses': declared_uses(job), 'rules': declared_rule_uses(job)}
+
+
+# LLM: 名称、通知和运行字段不算逻辑；规则按原 _RUNTIME_FIELDS 剔除运行投影，uses 读规范化后的值。
+# 函数用途: 生成 R2 比较用的监控逻辑投影。
+def monitor_logic_projection(job) -> dict:
+
+    job = job if isinstance(job, dict) else {}
+    projection = {key: job.get(key) for key in _LOGIC_JOB_KEYS}
+    projection['uses'] = declared_uses(job)
+    rules = job.get('rules')
+    projection['rules'] = ([{key: value for key, value in rule.items()
+                             if key not in _RUNTIME_FIELDS and key not in _RULE_NON_LOGIC_KEYS}
+                            for rule in rules if isinstance(rule, dict)] if isinstance(rules, list) else None)
+    projection['rule_uses'] = declared_rule_uses(job)
+    return projection
+
+
+# LLM: 按 JSON 类型逐键比较（布尔与数字不同、1 与 1.0 相同、对象键序无关），只返回有差异的键名。
+# 函数用途: 列出一次修改动到的逻辑字段，供 R2 校验与描述历史摘要使用。
+def logic_changed_keys(before, after) -> list[str]:
+
+    old, new = monitor_logic_projection(before), monitor_logic_projection(after)
+    return [key for key in old if not same_definition_value(old[key], new[key])]
+
+
+# LLM: 单任务取原 definition_generation，复合监控取各规则定义代次（事件规则读原 event_source_state）之和，两者都再加
+#   已删规则墓碑，删规则、复合转回单任务都只增不减；不计单任务迁入 rule1 时留下的空键墓碑（rule1 已承接同一身份，计入
+#   会重复）。新建 n 条规则的复合监控从 vn 起。运行、改名、改描述、改 uses 都不改变它；损坏的代次按 1 读，读路径不抛错。
+# 函数用途: 计算对外展示的监控逻辑版本，替代随运行上涨的记录 version。
+def monitor_logic_version(job) -> int:
+
+    if not isinstance(job, dict):
+        return 1
+    rules = job.get('rules')
+    try:
+        if isinstance(rules, list) and rules:
+            states = job.get('event_source_state')
+            total = sum(definition_generation({**rule, 'event_source_state': states}) for rule in rules)
+        else:
+            total = definition_generation(job)
+        tombstones = job.get('definition_generation_tombstones')
+        if isinstance(tombstones, dict):
+            total += sum(value for key, value in tombstones.items() if key and type(value) is int and value > 0)
+        return total
+    except (ScheduleValidationError, TypeError, ValueError, AttributeError, KeyError):
+        return 1
+
+
+# LLM: job_id 只接受原仓库生成的 job_ 前缀安全 ID，旁路文件名与 job_id 一一对应，不拼接任意路径。
+# 函数用途: 返回描述旁路文件相对调度根的路径片段。
+def _sidecar_parts(job_id) -> tuple[str, str]:
+    identifier = _safe_asset_id(job_id)
+    if not identifier.startswith('job_'):
+        raise ValueError('监控编号必须以 job_ 开头')
+    return DESCRIPTION_DIR_NAME, identifier + '.json'
+
+
+# LLM: nofollow 有界读（prefix 给出时从 owner 根逐段核验 data/scheduler）；缺失、损坏、超限、job 或 owner 不符都按
+#   "无描述"返回 None，读路径不因描述坏掉而失败。
+# 函数用途: 读取一个监控的描述块（W0 格式，未归一化）。
+def read_description_block(root, job_id, *, owner=None, prefix: tuple[str, ...] = ()) -> dict | None:
+    try:
+        raw = read_bytes_beneath(Path(root), (*prefix, *_sidecar_parts(job_id)), max_bytes=_DESCRIPTION_SIDECAR_MAX_BYTES)
+    except (OSError, ValueError, ManagedFileReadLimitExceeded):
+        return None
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    if (not isinstance(payload, dict) or payload.get('schema_version') != _SIDECAR_SCHEMA
+            or payload.get('job_id') != job_id or (owner is not None and payload.get('owner') != owner)):
+        return None
+    block = payload.get('description')
+    return dict(block) if isinstance(block, dict) else None
+
+
+# LLM: 先列一次目录，只读确有旁路文件的监控；目录缺失或不可读时整体按无描述处理。
+# 函数用途: 批量读取一组监控的描述块，返回 {job_id: block}。
+def read_description_blocks(root, job_ids, *, owner=None) -> dict[str, dict]:
+    try:
+        names = frozenset(list_names_beneath(Path(root), (DESCRIPTION_DIR_NAME,)))
+    except (OSError, ValueError):
+        return {}
+    result = {}
+    for job_id in job_ids:
+        if isinstance(job_id, str) and job_id + '.json' in names:
+            block = read_description_block(root, job_id, owner=owner)
+            if block is not None:
+                result[job_id] = block
+    return result
+
+
+# LLM: 只在调用方已持原调度账本写锁（_owned_store_write：配额→资产根→store.json）时调用；按原配额准入核算后原子替换，不建锁文件。
+# 函数用途: 写入一个监控的描述旁路文件。
+def _write_description_block(repository, job_id: str, block: dict, admission) -> None:
+    from ..user_space.owner_quota import OwnerQuotaChange
+
+    parts = _sidecar_parts(job_id)
+    text = json.dumps({'schema_version': _SIDECAR_SCHEMA, 'job_id': job_id, 'owner': dict(repository.owner),
+                       'description': block}, ensure_ascii=False, sort_keys=True) + '\n'
+    admission.check([OwnerQuotaChange(repository.root.joinpath(*parts), len(text.encode('utf-8')))])
+    write_text_atomic_beneath(repository.root, parts, text)
+
+
+# LLM: 只拼接改动键名，不复制正文；没有逻辑改动时标明仅改描述，历史由 W0 截断到上限。
+# 函数用途: 为描述历史生成改动摘要。
+def _change_summary(change: MonitorAssetChange, changed: list[str], *, first: bool) -> str:
+    if change.change_summary:
+        return change.change_summary
+    if first:
+        return '首次写入描述'
+    return ('更新描述；逻辑改动：' + '、'.join(changed)) if changed else '仅更新描述'
+
+
+# LLM: 在原仓库写锁内、store 落盘前调用：先合入 uses，再按 R2 比较改前改后的逻辑投影；需要描述却没给时在任何写入前拒绝；
+#   描述旁路文件先于 store 写入，后续失败最多出现"描述比逻辑新"，不会出现"逻辑改了描述却没改"。
+# 函数用途: 把一次更新里的 uses 与描述合入待写 job，返回新 job。
+def apply_monitor_asset_change(repository, before: dict, after: dict, change: MonitorAssetChange, admission, *, now: float) -> dict:
+    result = dict(after)
+    if change.uses is not None:
+        if change.uses:
+            result['uses'] = [dict(item) for item in change.uses]
+        else:
+            result.pop('uses', None)
+    if change.allow_self_repair is not None:
+        if change.allow_self_repair:
+            result['allow_self_repair'] = True
+        else:
+            result.pop('allow_self_repair', None)
+    rules = result.get('rules')
+    if isinstance(rules, list):
+        identifiers = [str(rule.get('id') or '') for rule in rules if isinstance(rule, dict)]
+        stored = before.get('rule_uses') if isinstance(before.get('rule_uses'), dict) else {}
+        merged = {key: _stored_uses(stored.get(key)) for key in identifiers}
+        for key, uses in (change.rule_uses or {}).items():
+            if key in merged:
+                merged[key] = [dict(item) for item in uses]
+        merged = {key: uses for key, uses in merged.items() if uses}
+        if merged:
+            result['rule_uses'] = merged
+        else:
+            result.pop('rule_uses', None)
+    else:
+        result.pop('rule_uses', None)
+    changed = logic_changed_keys(before, result)
+    if change.require_description:
+        require_description_for_logic_change(bool(changed), change.description)
+    if isinstance(change.description, str) and change.description.strip():
+        job_id = str(result['job_id'])
+        current = read_description_block(repository.root, job_id, owner=repository.owner)
+        block = apply_description(current, change.description, by_kind=change.by_kind, by_display=change.by_display,
+                                  now=now, change_summary=_change_summary(change, changed,
+                                                                          first=description_view(current)['revision'] == 0))
+        _write_description_block(repository, job_id, block, admission)
+    return result
+
+
+# LLM: 只认请求带来的来源会话、创建者与本轮请求号；已删除监控不算；同一轮按 source_request_id 的请求号前缀判断。
+# 函数用途: 找出同一会话、同一创建者在同一轮或时间窗内新建的监控（按创建时间倒序）。
+def recent_monitor_candidates(jobs, *, source_thread_id: str, creator, guard: RecentMonitorGuard, now: float) -> list[dict]:
+    if not source_thread_id or guard is None:
+        return []
+    matches = []
+    for job in jobs:
+        # 写锁内是可变 dict，锁外预检是只读快照的 MappingProxyType；用具体类型判断，不走 ABC isinstance。
+        if type(job) not in (dict, MappingProxyType) or job.get('status') == 'deleted':
+            continue
+        if str(job.get('source_thread_id') or job.get('thread_id') or '') != source_thread_id:
+            continue
+        if (job.get('creator') or None) != (creator or None):
+            continue
+        created = job.get('created_at')
+        created = float(created) if type(created) in (int, float) else 0.0
+        request_id = str(job.get('source_request_id') or '')
+        same_turn = bool(guard.turn_id) and ':' in request_id and request_id.rpartition(':')[0] == guard.turn_id
+        if same_turn or (guard.window_seconds > 0 and 0 <= now - created <= guard.window_seconds):
+            matches.append(job)
+    matches.sort(key=lambda row: (-float(row.get('created_at') or 0), str(row.get('job_id'))))
+    return matches[:_RECENT_MONITOR_CANDIDATES_MAX_COUNT]
+
+
+# LLM: create 写锁外只读预检：用按 stat 缓存的只读快照扫一遍原始 job（不逐条校验、不深拷贝，也不走 list_jobs 全量解析）；
+#   请求号重放优先返回；守卫命中只用于在建立后台执行线程前提前拒绝，权威判定仍在 create 写锁内由 admit_new_monitor 复核。
+# 函数用途: 返回 (是否请求号重放, 近期同会话同创建者的监控候选)。
+def monitor_create_precheck(repository, *, source_request_id: str, source_thread_id: str, creator, guard: RecentMonitorGuard,
+                            now: float, check_recent: bool = True) -> tuple[bool, list]:
+    store = repository._store_snapshot(readonly=True, include_clock=False)
+    rows = [row for row in store['jobs'].values() if type(row) in (dict, MappingProxyType)]
+    if source_request_id and any(row.get('source_request_id') == source_request_id for row in rows):
+        return True, []
+    if not check_recent:
+        return False, []
+    return False, recent_monitor_candidates(rows, source_thread_id=source_thread_id, creator=creator, guard=guard, now=now)
+
+
+# LLM: 候选描述只取首行预览，读不到描述时明确写"暂无描述"，不回显提示词正文。
+# 函数用途: 把守卫命中的监控转成回执行。
+def recent_monitor_rows(repository, jobs: list[dict]) -> list[dict]:
+    blocks = read_description_blocks(repository.root, [job.get('job_id') for job in jobs], owner=repository.owner)
+    return [{'job_id': job.get('job_id'), 'alias': job.get('alias') or job.get('job_id'), 'name': str(job.get('name') or ''),
+             'description_first_line': description_first_line(blocks.get(job.get('job_id'))) or '暂无描述',
+             'created_at': iso_from_timestamp(job.get('created_at'))} for job in jobs]
+
+
+# LLM: 在原仓库 create 写锁内、请求号去重之后调用（重放仍返回原 job）；守卫命中且没有 new_monitor_basis 时写入前拒绝；
+#   描述旁路文件先于 store 写入，失败时最多留下一个没有 job 的孤立描述文件，不会出现没有描述的新监控。
+# 函数用途: 执行 R1 守卫并把描述、uses、creation_basis 合入新 job。
+def admit_new_monitor(repository, store: dict, job: dict, change: MonitorAssetChange | None, admission, *, now: float) -> dict:
+    if change is None:
+        return job
+    if change.recent_guard is not None and not change.creation_basis:
+        candidates = recent_monitor_candidates(
+            [raw for raw in store.get('jobs', {}).values() if isinstance(raw, dict)],
+            source_thread_id=str(job.get('source_thread_id') or job.get('thread_id') or ''),
+            creator=job.get('creator'), guard=change.recent_guard, now=now)
+        if candidates:
+            from .repository import SchedulerRecentMonitorExists
+
+            raise SchedulerRecentMonitorExists(recent_monitor_rows(repository, candidates))
+    result = dict(job)
+    if change.uses:
+        result['uses'] = [dict(item) for item in change.uses]
+    identifiers = [str(rule.get('id') or '') for rule in result.get('rules') or () if isinstance(rule, dict)]
+    rule_uses = {key: [dict(item) for item in uses] for key, uses in (change.rule_uses or {}).items()
+                 if key in identifiers and uses}
+    if rule_uses:
+        result['rule_uses'] = rule_uses
+    if change.creation_basis:
+        result['creation_basis'] = change.creation_basis
+    if change.allow_self_repair:
+        result['allow_self_repair'] = True
+    if isinstance(change.description, str) and change.description.strip():
+        block = apply_description(None, change.description, by_kind=change.by_kind, by_display=change.by_display,
+                                  now=now, change_summary=_change_summary(change, [], first=True))
+        _write_description_block(repository, str(result['job_id']), block, admission)
+    return result
+
+
+# LLM: 用户原话只去首尾空白，不改写内容；长度 1～500 字，宿主无法证明"原样"，由模型按工具说明负责。
+# 函数用途: 校验 new_monitor_basis。
+def normalize_creation_basis(raw) -> str:
+    if raw is None:
+        return ''
+    if not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > _CREATION_BASIS_MAX_SIZE:
+        raise MonitorAssetInputError('TOOL_INVALID_ARGUMENTS',
+                                     f'new_monitor_basis 必须是用户要求另建监控的原话，1～{_CREATION_BASIS_MAX_SIZE} 字')
+    return raw.strip()
+
+
+# LLM: 只取第一条非空行并截断到预览上限；没有描述返回空串。
+# 函数用途: 生成描述首行，供候选、列表与描述符摘要使用。
+def description_first_line(block) -> str:
+    text = description_view(block)['text']
+    line = next((row.strip() for row in text.splitlines() if row.strip()), '')
+    return line[:_DESCRIPTION_PREVIEW_SIZE]
+
+
+# LLM: 只读；include_history 只给 get 详情用；没有描述时按 W0 返回空正文、source=none；规则级 uses 由调用方放进各规则。
+# 函数用途: 生成工具 get/create/update 回执里的监控描述、逻辑版本、监控级 uses 与新建依据字段。
+def monitor_detail_fields(job: dict, block, *, include_history: bool) -> dict:
+    fields = public_description_fields(block, include_history=include_history)
+    fields.update(logic_version=monitor_logic_version(job), uses=declared_uses(job),
+                  creation_basis=str(job.get('creation_basis') or ''),
+                  allow_self_repair=job.get('allow_self_repair') is True)
+    return fields
+
+
+# LLM: 每次调用只读一次资产目录：工作流/固定脚本取本 owner 已提交目录，skill 取本轮能力快照；没有 owner 根返回 None
+#   （不做存在性和 R4 提示），目录读失败返回 'unavailable'，调用方只提示一次，不阻断写入。
+# 函数用途: 列出本 owner 可被监控引用的资产 (kind, id, name)。
+def owner_asset_index(agent):
+    from ..assets import skill_asset_id
+    from ..assets.workspace_assets import WorkspaceAssetOverlay
+
+    home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
+    if home is None:
+        return None
+    rows = []
+    try:
+        overlay = WorkspaceAssetOverlay(owner_home=home)
+        for kind in ('workflow', 'script'):
+            rows.extend((kind, str(row.get('id') or ''), str(row.get('name') or '')) for row in overlay.list_assets(kind))
+    except (OSError, ValueError, LookupError, RuntimeError):
+        return 'unavailable'
+    try:
+        entries = agent.current_skill_snapshot().enabled_entries()
+    except (AttributeError, OSError, ValueError, LookupError, RuntimeError, TypeError):
+        entries = ()
+    for entry in entries:
+        stable_id = str(getattr(entry, 'stable_id', '') or '')
+        try:
+            identifier = skill_asset_id(stable_id.partition(':')[2] if ':' in stable_id else stable_id)
+        except ValueError:
+            continue
+        rows.append(('skill', identifier, str(getattr(entry, 'name', '') or '')))
+    return rows
+
+
+# LLM: 声明的 uses 不存在只提示不报错（资产可能稍后才建）；R4 只做 W0 子串提示，连线仍只认结构化 ID；
+#   引用集合 = 声明 uses + 原适配器从执行目标、skill_refs、规则工具/预检推导的引用。
+# 函数用途: 生成 create/update 回执里的非阻断 warnings。
+def monitor_reference_warnings(agent, job: dict, description_text: str) -> list[dict]:
+    from ..assets.monitor_adapter import monitor_asset_refs
+
+    declared = monitor_declared_uses(job)
+    uses = [*declared['uses'], *(item for rows in declared['rules'].values() for item in rows)]
+    index = owner_asset_index(agent)
+    if index is None:
+        return []
+    if index == 'unavailable':
+        return [{'code': 'ASSET_INDEX_UNAVAILABLE', 'detail': '资产目录暂时无法读取，本次未核对 uses 是否存在、也未做描述引用提示。'}]
+    known = {(kind, identifier) for kind, identifier, _name in index}
+    warnings, seen = [], set()
+    for item in uses:
+        key = (item['kind'], item['id'])
+        if key not in known and key not in seen:
+            seen.add(key)
+            warnings.append({'code': 'ASSET_REF_NOT_FOUND', 'kind': item['kind'], 'id': item['id'],
+                             'detail': f"{item['kind']}:{item['id']} 当前不在本空间资产里；已保存声明，资产建好后连线自动生效。"})
+    refs = monitor_asset_refs(job)
+    referenced = [(kind[:-1], identifier) for kind in ('workflows', 'scripts', 'skills') for identifier in refs.get(kind, [])]
+    for item in mentioned_but_unreferenced(description_text, index, referenced):
+        warnings.append({'code': 'DESCRIPTION_REF_MISSING', 'kind': item['kind'], 'id': item['id'],
+                         'detail': f"描述提到 {item['kind']}:{item['id']}，但 uses 和执行目标里都没有引用它；需要连线请加进 uses。"})
+    return warnings
+
+
+# LLM: list 只带描述前 200 字预览、描述版本与逻辑版本，不带历史。
+# 函数用途: 生成工具 list 每一行的描述摘要字段。
+def monitor_list_fields(job: dict, block) -> dict:
+    view = description_view(block)
+    return {'description': view['text'][:_DESCRIPTION_PREVIEW_SIZE], 'description_revision': view['revision'],
+            'logic_version': monitor_logic_version(job)}
+
+
+# LLM: 只接受原仓库、带 scheduler_repository 的 Agent、带 repository 的调度服务，或规范 owner 根路径；路径入口读 store 自带
+#   owner 身份构造只读初始化的仓库（不建历史索引、不碰全局到期索引），配额沿 owner 策略。
+# 函数用途: 把 Wave 2 合同的 owner_home_or_service 参数解析成原调度仓库。
+def _resolve_repository(owner_home_or_service):
+    from .repository import SchedulerNotFoundError, SchedulerRepository
+
+    if isinstance(owner_home_or_service, SchedulerRepository):
+        return owner_home_or_service
+    for name in ('scheduler_repository', 'repository'):
+        candidate = getattr(owner_home_or_service, name, None)
+        if isinstance(candidate, SchedulerRepository):
+            return candidate
+    if not isinstance(owner_home_or_service, (str, Path)):
+        raise TypeError('owner_home_or_service 必须是 owner 根路径、SchedulerRepository、Agent 或 SchedulerService')
+    home = Path(owner_home_or_service).absolute()
+    try:
+        raw = read_bytes_beneath(home, ('data', 'scheduler', 'store.json'))
+    except (OSError, ValueError) as exc:
+        raise SchedulerNotFoundError('owner scheduler store is unavailable') from exc
+    owner = (json.loads(raw) if raw else {}).get('owner')
+    if not isinstance(owner, dict) or not all(isinstance(owner.get(key), str) and owner[key] for key in ('provider', 'kind', 'id')):
+        raise SchedulerNotFoundError('owner scheduler store is unavailable')
+    from ..user_space.owner_quota import owner_quota_enforcer_from_policy
+
+    return SchedulerRepository(home / 'data' / 'scheduler', owner_provider=owner['provider'], owner_kind=owner['kind'],
+                               owner_id=owner['id'], quota_enforcer=owner_quota_enforcer_from_policy(home),
+                               initialize_storage=False)
+
+
+# LLM: 与工具同一存储、同一把原账本写锁；只写描述旁路文件，不改 job 记录、不推进 version 或逻辑版本；
+#   expected_version 给出时按原 CAS 核对 job 当前记录版本，已删除或不存在的监控报 SCHEDULER_NOT_FOUND。
+#   expected_description_revision 给出时在同一把锁内核对描述版本（没有描述为 0），不一致报 ASSET_REVISION_CONFLICT，
+#   供 R3 回填做到"锁内确认没人改过描述才写"，绝不覆盖用户刚写的描述。
+# 函数用途: Wave 2 合同：从代码写入或更新一个监控的描述（存量回填、影子切换），返回写入后的对外描述字段。
+def set_monitor_description(owner_home_or_service, job_id, text, *, by_kind, by_display='', change_summary='',
+                            expected_version=None, expected_description_revision=None) -> dict:
+    repository = _resolve_repository(owner_home_or_service)
+    with repository._owned_store_write() as admission:
+        store = repository._load_store_unlocked(recover=False, include_clock=False)
+        repository._require_mutable_job(store, str(job_id), expected_version)
+        current = read_description_block(repository.root, str(job_id), owner=repository.owner)
+        actual = description_view(current)['revision']
+        if expected_description_revision is not None and actual != expected_description_revision:
+            raise AssetDescriptionError('ASSET_REVISION_CONFLICT',
+                                        f'description expected={expected_description_revision}, actual={actual}')
+        block = apply_description(current, text, by_kind=by_kind, by_display=by_display, change_summary=change_summary)
+        _write_description_block(repository, str(job_id), block, admission)
+    return {'job_id': str(job_id), **public_description_fields(block, include_history=True)}
+
+
+# LLM: 只读、不取锁；路径入口不核对 owner（旁路文件自带 job_id 校验），仓库入口额外核对 owner。
+# 函数用途: Wave 2 合同：读取一个监控的描述块（W0 格式），没有描述返回 None。
+def monitor_description_block(owner_home_or_service, job_id) -> dict | None:
+    from .repository import SchedulerRepository
+
+    repository = owner_home_or_service if isinstance(owner_home_or_service, SchedulerRepository) else next(
+        (candidate for name in ('scheduler_repository', 'repository')
+         if isinstance(candidate := getattr(owner_home_or_service, name, None), SchedulerRepository)), None)
+    if repository is not None:
+        return read_description_block(repository.root, str(job_id), owner=repository.owner)
+    if not isinstance(owner_home_or_service, (str, Path)):
+        raise TypeError('owner_home_or_service 必须是 owner 根路径、SchedulerRepository、Agent 或 SchedulerService')
+    return read_description_block(Path(owner_home_or_service).absolute(), str(job_id), prefix=('data', 'scheduler'))

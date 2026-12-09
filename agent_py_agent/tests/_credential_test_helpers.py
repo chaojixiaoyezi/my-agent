@@ -96,7 +96,7 @@ def _credential(agent, url, *, job_id=''):
     assert _SECRET not in path.read_text()
     return reference
 
-def _scheduled_execution(agent):
+def _scheduled_execution(agent, *, basis=''):
     if agent.home_paths.owner_kind == "group":
         from agent_py_agent.tests.test_group_authorization import (
             grant_synthetic_group_monitor_capability,
@@ -105,8 +105,10 @@ def _scheduled_execution(agent):
         actor = agent._current_run_params.host_channel_actor
         grant_synthetic_group_monitor_capability(agent, actor, members={actor.actor_id})
     tool = ScheduleTool(agent)
-    result = tool.execute({'action': 'create', 'name': '合成凭据监控', 'prompt': '检查合成 API',
-        'schedule_kind': 'every', 'every_seconds': 600, '__tool_call_id': uuid.uuid4().hex})
+    result = tool.execute({'action': 'create', 'description': '合成监控说明', 'name': '合成凭据监控', 'prompt': '检查合成 API',
+        'schedule_kind': 'every', 'every_seconds': 600, '__tool_call_id': uuid.uuid4().hex,
+        # 同一会话再建第二个监控须引用用户要求另建的原话（R1 守卫）。
+        **({'new_monitor_basis': basis} if basis else {})})
     assert result.ok, result.output
     job_id = json.loads(result.output)['job']['job_id']
     return job_id

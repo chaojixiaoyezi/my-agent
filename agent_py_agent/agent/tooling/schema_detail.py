@@ -240,6 +240,34 @@ def _detail_error(code: str, reason: str, next_action: str = "省略 cursor，�
                               error_code=code, effect_outcome="not_started", next_action=next_action)
 
 
+# LLM: 只回显已验证存在的前缀和公开 schema 自己的键名，不回显不存在的那一段；键名有界。
+# 函数用途: 指针走不通时说清停在哪一层、这一层实际有哪些键，让模型按真实结构重选，而不是继续猜字段名。
+def _pointer_miss(root: _SchemaNode, parts: tuple[str, ...]) -> ToolHandlerOutcome:
+    node, reached = root, 0
+    for part in parts:
+        children = node.children
+        if isinstance(children, dict) and part in children:
+            node = children[part]
+        elif isinstance(children, tuple) and _ARRAY_INDEX.fullmatch(part) and int(part) < len(children):
+            node = children[int(part)]
+        else:
+            break
+        reached += 1
+    prefix = "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts[:reached])
+    children = node.children
+    if isinstance(children, dict) and children:
+        names = [name[:64] for name in list(children)[:24]]
+        level = "这一层的键: " + ", ".join(names) + ("…" if len(children) > 24 else "")
+    elif isinstance(children, tuple) and children:
+        level = f"这一层是数组，下标 0 到 {len(children) - 1}"
+    else:
+        level = "这一层是取值，没有下级"
+    where = f'"{prefix[:512]}"' if prefix else "根"
+    return _detail_error("TOOL_INVALID_ARGUMENTS", f"schema_request.pointer 只能走到 {where}，下一段在公开 schema 里不存在；{level}。",
+                         '从这一层的键里选一个接在 pointer 后面（对象的字段在 "properties" 下，数组元素在 "items" 下），'
+                         '按 RFC 6901 转义；这里没有的字段就是工具不接受的字段。')
+
+
 def read_schema_detail(snapshot: ToolRuntimeSnapshot, request: object, *, page_bytes: int) -> ToolHandlerOutcome:
     """按当前调用的授权读取公开 schema；游标不得复用已撤销或变化的快照。"""
     if not isinstance(request, dict) or request.keys() - {"name", "pointer", "cursor"}:
@@ -287,9 +315,11 @@ def read_schema_detail(snapshot: ToolRuntimeSnapshot, request: object, *, page_b
             return _detail_error("INVALID_CURSOR", "schema_request.cursor 无效，或其目标 name/pointer 不匹配。")
     try:
         node = source.root.select(_pointer_parts(pointer))
-    except (KeyError, ValueError):
+    except ValueError:
         return _detail_error("TOOL_INVALID_ARGUMENTS", "schema_request.pointer 不指向当前授权的公开 schema。",
                              '以空指针读取根，复制公开字段后按 RFC 6901 转义。')
+    except KeyError:
+        return _pointer_miss(source.root, _pointer_parts(pointer))
     total = node.end - node.start
     if offset >= total or source.data[node.start + offset] & 0xC0 == 0x80:
         return _detail_error("INVALID_CURSOR", "schema_request.cursor 不在有效的 UTF-8 字符边界。")

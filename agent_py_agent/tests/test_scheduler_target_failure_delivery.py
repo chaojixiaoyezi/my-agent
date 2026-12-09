@@ -7,6 +7,17 @@ from agent_py_agent.agent.conversation.background_delivery import cached_owner_d
 from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
 
 
+# LLM: 工作流目标失败时 S5 修复扫描会给来源监控会话发 asset_repair_required 唤醒，由后台主代理修复（见 test_asset_candidates）；
+#   本文件只验证原失败投递与重试，替身模型不具备工具能力，所以这里让修复扫描不产生任务，避免修复回合混入投递断言。
+# 函数用途: 在本文件内停用 S5 修复扫描。
+@pytest.fixture(autouse=True)
+def _no_repair_scan(monkeypatch):
+    from agent_py_agent.agent.assets import asset_candidates
+
+    monkeypatch.setattr(asset_candidates, 'scan_owner_repairs',
+                        lambda home, **_kwargs: {'scanned': 0, 'created': 0, 'woken': 0, 'closed': 0})
+
+
 @pytest.mark.parametrize('kind', ['script', 'workflow'])
 def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monkeypatch, kind):
     case = asset_case(tmp_path, kind, origin_channel='feishu', delivery={'mode': 'origin'},

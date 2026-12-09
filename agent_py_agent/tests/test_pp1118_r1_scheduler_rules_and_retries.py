@@ -442,7 +442,7 @@ def test_p1_07_composite_monitor_rule_postcheck_and_independent_rule_streaks(tmp
 
     # 2. 通过公开 ScheduleTool 创建包含两项独立规则的复合监控（r_probe 纯工具 + r_report 带 postcheck 与 on_failure）。
     create_params = {
-        "action": "create",
+        "action": "create", "description": "合成监控说明",
         "name": "composite-monitor",
         "rules": [
             {

@@ -16,15 +16,19 @@ from ..assets import AssetPostCommitReadbackError
 from ..assets.asset_dependents import (
     AssetActionError,
     bound_monitors,
+    change_approval_error,
     dependents,
     model_metadata,
     require_revision,
     workflow_projection,
 )
-from ..assets.descriptor import AssetDescriptor, asset_descriptor_from_definition
+from ..assets.asset_description import AssetDescriptionError
+from ..assets.description_scope import description_scope
+from ..assets.descriptor import AssetDescriptor, asset_descriptor_from_definition, clean_json
 from ..assets.revision_history import (
     blob_get,
     delete_draft,
+    draft_ids,
     get_draft,
     latest_version,
     list_versions,
@@ -39,7 +43,9 @@ from ..assets.workflow_package_template import (
     issue_package_workflow_source,
 )
 from ..assets.workflow_store import (
+    WORKFLOW_STEP_MODES,
     WorkflowDefinition,
+    WorkflowStepSpec,
     WorkflowStore,
     validate_definition_eligibility,
     with_workflow_step_refs,
@@ -60,13 +66,16 @@ from .models import BaseTool
 from .scripts_tool import (
     _annotate_schema_properties,
     _annotate_shared_asset_defs,
+    _description_refusal,
     _dispatch,
+    _get_description_fields,
     _outcome,
     _owner,
     _plain,
     _policy,
     _post_commit_failure,
     _validate,
+    _with_list_descriptions,
 )
 from .tool_spec import _spec
 
@@ -81,6 +90,12 @@ def _host_managed_composition(metadata):
 # 函数用途: 规范工具保存请求，不另维护模式或错误策略副本。
 def _definition(value, workflow_id):
     value = _plain(value)
+    descriptor = value.get('descriptor') if isinstance(value, dict) else None
+    if isinstance(value, dict) and ('description' in value or isinstance(descriptor, dict) and 'description' in descriptor):
+        # 模型常把工作流说明写进 definition 或 descriptor；说清它该放哪，不替它挪。
+        where = 'definition.description' if 'description' in value else 'definition.descriptor.description'
+        raise ValueError(f'ASSET_DESCRIPTOR_INVALID: {where} 不是工作流定义的字段。工作流说明用这次调用'
+                         '顶层的 description 参数传（和 workflow_id 同级），并从 definition 里删掉；未产生写入')
     value['descriptor'] = _plain(asset_descriptor_from_definition(value['descriptor'], workflow_id, 'workflow'))
     return with_workflow_step_refs(WorkflowDefinition.from_any(value))
 
@@ -162,7 +177,8 @@ _WORKFLOW_EDGE_DESCRIPTIONS: dict[str, str] = {
 _WORKFLOW_STEP_DESCRIPTIONS: dict[str, str] = {
     'step_id': '工作流内唯一步骤标识。',
     'name': '步骤显示名称。',
-    'description': '步骤用途与执行要求说明。',
+    'description': ('步骤用途与执行要求说明；mode=llm_prompt 等模型步骤要模型做的事就写在这里'
+                    '（运行时整个步骤定义连同 inputs_map 取到的值一起交给模型）。'),
     'profile': 'agent_task 步骤的执行配置名称，与步骤配置内的 profile 同时填写时须一致。',
     'script_id': '脚本模式绑定的固化脚本资产 ID。',
     'skill_ids': '分析或混合模式精确绑定的 Skill 稳定引用数组。',
@@ -191,8 +207,11 @@ _WORKFLOW_STEP_NESTED_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'concurrency': '批次并发数，与 max_parallel 同时填写时必须相同。',
         'as': '当前元素或批次注入步骤输入的键名。',
         'max_batch_tokens': '单批估算最大 Token 预算上限。',
-        'on_batch_error': '单批执行失败时的处理策略。',
-        'mode': '集合分批执行模式。',
+        'on_batch_error': ('单批失败时的策略。fail_fast（默认）：停止派发并让步骤失败；continue / collect_errors：记下失败批的原因，'
+                           '其余批与后续步骤继续，结束时步骤报 WORKFLOW_BATCH_PARTIAL_FAILURE 并列出失败项，运行状态为 failed（不算成功）。'),
+        'on_item_error': '与 on_batch_error 同取值；只写它时也决定批失败策略。',
+        'mode': '集合分批执行模式：map 按批列出输出，aggregate 合并各批输出。',
+        'item_id_key': '每项里作为标识的键名（如 host）；部分失败时按它列出失败项。',
     },
     'retry_policy': {
         'max_attempts': '最大尝试总次数。',
@@ -212,6 +231,51 @@ _WORKFLOW_STEP_NESTED_DESCRIPTIONS: dict[str, dict[str, str]] = {
         'template': '通知消息模板标识或格式说明。',
     },
 }
+
+# 模型最常写到步骤根上的字段（取自 deepseek/MiniMax E2E 被拒与猜错的 schema 路径）：被拒时直接说该写到哪。
+_STEP_PROMPT_HINT = ('模型步骤要做的事写在这个步骤的 description 里（mode 用 llm_prompt；运行时整个步骤定义连同 '
+                     'inputs_map 取到的值一起交给模型），步骤没有这个字段')
+_STEP_IO_HINT = ('工作流的输入输出写在 definition.descriptor.io_contract（inputs、outputs 都是字段名数组），步骤里不写；'
+                 '步骤要用上游输出或工作流输入时写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
+                 '"day":{"step_id":"$inputs","key":"day"}}')
+_STEP_COMMAND_HINT = ('跑命令用 mode=tool_call，命令、目录和正常退出码写进 tool_spec：{"tool_name":"run_command",'
+                      '"arguments":{"command":"…","working_dir":"…"},"ok_exit_codes":[0]}')
+_STEP_MISPLACED_FIELD_HINTS: dict[str, str] = {
+    **dict.fromkeys(('prompt', 'prompt_template', 'instruction', 'instructions', 'system_prompt', 'user_prompt',
+                     'agent_prompt', 'llm_prompt'), _STEP_PROMPT_HINT),
+    **dict.fromkeys(('io_contract', 'inputs', 'outputs', 'input', 'output', 'output_schema', 'output_fields',
+                     'output_key'), _STEP_IO_HINT),
+    **dict.fromkeys(('command', 'cmd', 'working_dir', 'working_directory', 'cwd', 'args', 'arguments', 'tool_name',
+                     'ok_exit_codes'), _STEP_COMMAND_HINT),
+}
+# 压缩展示只给模型工具说明和顶层字段类型，嵌套字段说明要翻页才能看到；保存要填的东西必须写在说明里。
+_SAVE_GUIDE = (
+    '保存工作流怎么填（字段都要自己写全，宿主不替你补默认值）：顶层传 action="save"、workflow_id、'
+    'description（给人看的完整逻辑描述；新建或改了步骤、输入输出时必填）和 definition（JSON 对象，不要写成字符串）。'
+    'definition={"descriptor":{…},"steps":[…]}；descriptor 必须写 name、access_targets、data_sources、credential_refs、'
+    'io_contract，没有内容就写 [] 或 {}。access_targets 是要访问的网络目标、data_sources 是要查询的数据源、'
+    'credential_refs 是用到的凭据，只跑本机命令、读本机文件时这三项都写 []；要写时每项是对象不是字符串：'
+    'access_targets 每项 {"target_id","type","endpoint"}，data_sources 每项 {"source_id","system","query_scope"}，'
+    'credential_refs 每项 {"credential_ref"}。不要写 schema_version、id、kind、description。'
+    '工作流的输入输出写在 descriptor.io_contract，如 {"inputs":["day"],"outputs":["summary"]}。'
+    '每个步骤写 step_id、name、mode，步骤里没有 prompt、command、inputs、outputs、io_contract 字段：'
+    '跑命令用 mode="tool_call"，"tool_spec":{"tool_name":"run_command","arguments":{"command":"python3 check.py",'
+    '"working_dir":"<目录>"},"ok_exit_codes":[0,10]}，输出有 return_code、stdout、stderr；'
+    '让模型判断或总结用 mode="llm_prompt"，要它做什么写在该步骤的 description；它返回一个 JSON 对象，键名由它自己起：'
+    '下游 inputs_map 要取的键、io_contract.outputs 声明的键，都在它的 description 里写明（如"返回键 conclusion：一句结论"），'
+    '运行时宿主也会要求它返回这些键；'
+    '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
+    '"day":{"step_id":"$inputs","key":"day"}}。'
+    '改已有工作流（save/publish 改逻辑、delete、rollback、bind_skill、unbind_skill）默认要用户批准：带 change_basis 逐字引用'
+    '用户本轮同意的话；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
+    'allow_self_repair 时才可自修。自己为测试或排查新建的工作流用完删掉；不要删除或改绑用户的工作流。'
+    '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
+    '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
+    '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
+    '"run_command","arguments":{"command":"python3 check.py","working_dir":"<目录>"},"ok_exit_codes":[0,10]}},'
+    '{"step_id":"judge","name":"判断","mode":"llm_prompt","description":"读 run 的输出，判断有没有新订单，返回键 conclusion：一句结论",'
+    '"inputs_map":{"result":{"step_id":"run","key":"stdout"}}}]}}'
+)
 
 
 def _resolve_local_def(definitions: dict, node: object) -> dict | None:
@@ -234,7 +298,9 @@ def _typed_definition_spec(spec):
     schema['properties']['action']['description'] = (
         '工作流动作：不带点号的是宿主本地工作流动作（使用 workflow_id / workflow_run_id；'
         'list/get/inspect_run/preview/versions/diff/impact/status 为只读查询，'
-        'save/draft/publish/rollback/bind_skill/unbind_skill 维护定义与版本，run/resume/delete 执行、恢复或删除）；'
+        'save/draft/publish/rollback/bind_skill/unbind_skill 维护定义与版本，run/resume/delete 执行、恢复或删除；'
+        'save 带 draft=true 存宽松草稿（不发布、不能被监控引用或运行），complete_draft 只读生成草稿补全建议，'
+        'preview 带 draft=true 预览草稿）；'
         '带点号 workflows.*/workflow_runs.* 属于业务空间受控动作（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
         '未启用业务空间或操作个人工作流时请使用不带点号动作。'
     )
@@ -263,11 +329,27 @@ def _typed_definition_spec(spec):
             _annotate_schema_properties(edge_item, _WORKFLOW_EDGE_DESCRIPTIONS)
     _annotate_schema_properties(definitions['WorkflowStepDefinition'], _WORKFLOW_STEP_DESCRIPTIONS)
     step_fields = definitions['WorkflowStepDefinition']['properties']
+    from ..contracts.tool_input_schema import MISPLACED_FIELD_HINTS_KEY
+
+    definitions['WorkflowStepDefinition'][MISPLACED_FIELD_HINTS_KEY] = dict(_STEP_MISPLACED_FIELD_HINTS)
+    from ..workflows.batching import foreach_input_schema
+
+    # foreach 形状只认引擎同源定义，避免工具拒收引擎接受的 on_item_error/collect_errors/item_id_key。
+    foreach_node = _resolve_local_def(definitions, step_fields['foreach'])
+    foreach_node.clear()
+    foreach_node.update(foreach_input_schema())
     for nested_key, nested_map in _WORKFLOW_STEP_NESTED_DESCRIPTIONS.items():
         nested_prop = step_fields.get(nested_key)
         target_node = _resolve_local_def(definitions, nested_prop)
         if target_node is not None:
             _annotate_schema_properties(target_node, nested_map)
+    _resolve_local_def(definitions, step_fields['tool_spec'])['properties']['ok_exit_codes'] = {
+        'type': 'array', 'items': {'type': 'integer', 'minimum': 0, 'maximum': 255}, 'minItems': 1, 'maxItems': 16,
+        'description': ('只用于 run_command：按成功记录的命令退出码（0 总是成功）。固定命令在原目录跑：'
+                        '{"tool_name":"run_command","arguments":{"command":"python3 -m checker --round",'
+                        '"working_dir":"<原目录>"},"ok_exit_codes":[0,10]}；步骤输出带 return_code、stdout、stderr'
+                        '（过长时保留头尾），io_contract.outputs 只写这些真有的键；后续步骤用 condition '
+                        '{"op":"eq","ref":{"step_id":"该步骤","key":"return_code"},"value":10} 分支。')}
     definitions['WorkflowStepDefinition']['properties']['condition']['description'] = (
         '结构化条件优先：{"op":"gte","ref":{"step_id":"$inputs","key":"count"},"value":2}；'
         '支持eq/neq/gt/gte/lt/lte/in/not_in/exists/not_exists/regex，数值须传JSON数值。'
@@ -314,7 +396,10 @@ def _typed_definition_spec(spec):
         examples=(
             '{"action":"list"}',
             '{"action":"inspect_run","workflow_run_id":"run_001"}',
-            '{"action":"save","workflow_id":"daily_check","definition":{"descriptor":{"name":"日常巡检","access_targets":[],"data_sources":[],"credential_refs":[],"io_contract":{}},"steps":[]}}',
+            '{"action":"save","workflow_id":"daily_check","description":"每天在原目录运行 check.py 巡检",'
+            '"definition":{"descriptor":{"name":"日常巡检","access_targets":[],"data_sources":[],"credential_refs":[],'
+            '"io_contract":{}},"steps":[{"step_id":"run","name":"运行巡检","mode":"tool_call","tool_spec":{"tool_name":'
+            '"run_command","arguments":{"command":"python3 check.py","working_dir":"<目录>"}}}]}}',
         ),
     )
     return replace(spec, input_schema=schema, hints=hints, schema_hash='')
@@ -410,6 +495,28 @@ def _extract_step_detail(
     return f'step {failed_step_id} {step_status} with {step_error_code}'
 
 
+# LLM: 各步都成功、只是汇总输出缺了声明的键时，失败信息在断点的 output_contract_validation 里，步骤本身没有错误。
+# 函数用途: 说清缺哪些声明输出、最后一步实际返回了哪些键、该怎么改；不是输出合同失败时返回 None。
+def _output_contract_failure(public_run, failed_step, failed_step_id):
+    nested = public_run.get('run') if isinstance(public_run.get('run'), dict) else {}
+    breakpoint = next((value for value in (public_run.get('breakpoint'), nested.get('breakpoint')) if isinstance(value, dict)), {})
+    validation = breakpoint.get('output_contract_validation')
+    if not isinstance(validation, dict):
+        return None
+    missing = [str(key)[:60] for key in validation.get('missing_keys') or ()][:12]
+    nulls = [str(key)[:60] for key in validation.get('null_keys') or ()][:12]
+    if not missing and not nulls:
+        error = str(validation.get('validation_error') or '').strip()
+        return ('WORKFLOW_OUTPUT_CONTRACT_VIOLATION', f'工作流输出不满足 io_contract：{error[:160]}') if error else None
+    output = (failed_step or {}).get('output_snapshot')
+    returned = ', '.join(str(key)[:40] for key in list(output)[:12]) if isinstance(output, dict) and output else '（空）'
+    lacking = '、'.join(missing) if missing else ''
+    nulled = f'（为 null：{"、".join(nulls)}）' if nulls else ''
+    return ('WORKFLOW_OUTPUT_CONTRACT_VIOLATION',
+            f'各步都跑完了，但工作流输出缺少 io_contract.outputs 声明的 {lacking}{nulled}；最后一步 {failed_step_id} 返回的键是: '
+            f'{returned}。改法：在产出它的模型步骤 description 里写明要返回这些键，或把 io_contract.outputs 改成实际返回的键。')
+
+
 # LLM: 把非成功工作流运行提炼为带首失败步骤、副作用边界和可执行下一步的结构化回执，禁止笼统报错或诱导原样重试。
 # 函数用途: 提取失败工作流首个异常步骤、脱敏单行摘要、副作用状态及恢复引导文本。
 def _summarize_failed_workflow_run(
@@ -459,6 +566,9 @@ def _summarize_failed_workflow_run(
     ).strip() or 'WORKFLOW_FAILED'
 
     raw_detail = _extract_step_detail(failed_step, public_run, failed_step_id, step_error_code, status)
+    contract = _output_contract_failure(public_run, failed_step, failed_step_id)
+    if contract is not None:
+        step_error_code, raw_detail = contract
     cleaned_detail = ' '.join(redact_sensitive_text(str(raw_detail)).split())
     if not cleaned_detail:
         cleaned_detail = f'step {failed_step_id} failed with {step_error_code}'
@@ -506,6 +616,13 @@ def _summarize_failed_workflow_run(
             if run_id
             else '请只读检查运行状态，不要直接 resume 或原样重试 run。'
         )
+    elif contract is not None and run_id:
+        next_action = (
+            '不要原样重试 run：定义不改，每次运行都会缺这些输出。先用 save 修定义，再 run；只补本次结果时用 '
+            f"workflows(action='resume', workflow_run_id='{run_id}', from_step_id='{failed_step_id}', "
+            'patched_step_output={含缺少的键的完整输出})。'
+        )
+        next_hint = next_action
     elif run_id:
         next_action = (
             f"不要直接原样重试 run；请先调用 workflows(action='inspect_run', workflow_run_id='{run_id}') "
@@ -546,14 +663,24 @@ _WORKFLOW_BUSINESS_NEXT_ACTIONS = {
     'workflow_runs.resume': '当前未接入业务空间宿主；请改用 workflows(action="resume", workflow_run_id=...) 恢复自有工作流运行。',
 }
 
+# 工作流改了而监控的 prompt/描述还写着旧做法，监控就会照旧说明办事；save/publish/rollback 改动已有工作流时随结果提醒。
+_MONITOR_REVIEW_NOTE = (
+    '这些监控用到了这个工作流。没有 pinned_version 的监控下一轮起就跑刚保存的这一版；有 pinned_version 的继续跑固定的那一版，'
+    'upgrade_policy 为 follow_compatible 的会在新版兼容时自动跟上。请逐个 schedule get，核对它的 prompt 和描述是否还和这一版'
+    '工作流对得上，对不上就 schedule update 一起改。')
+
 
 class WorkflowsTool(BaseTool):
     ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'inspect_run', 'preview',
-               'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', *WORKFLOW_ACTION_FIELDS)
-    READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', *WORKFLOW_READ_ACTIONS)
+               'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', 'complete_draft',
+               *WORKFLOW_ACTION_FIELDS)
+    READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
+                         *WORKFLOW_READ_ACTIONS)
     model_spec = _spec('workflows', '管理Owner工作流、脚本/Skill引用、运行与断点续跑。步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
+        'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
-        '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。',
+        '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
+        + _SAVE_GUIDE,
         list(ACTIONS), {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（更新、发布、回滚或业务写动作传精确整数版本防覆盖）。'},
@@ -565,6 +692,17 @@ class WorkflowsTool(BaseTool):
                 'description': 'diff 对比的目标整数版本号或 rollback 要恢复到的历史版本号（>= 1）。'},
             'summary_line': {'type': 'string', 'maxLength': 120,
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
+            'change_basis': {'type': 'string', 'maxLength': 500,
+                'description': ('改已有工作流的逻辑（save/publish 改步骤、输入输出、引用、凭据）或 delete/rollback/bind_skill/'
+                                'unbind_skill 时必填：用户本轮消息里同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，'
+                                '先把诊断和修改方案告诉用户；用到该工作流的监控都开了 allow_self_repair 时可不填。只改描述、新建不需要。')},
+            'description': {'type': 'string', 'maxLength': 4000,
+                'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
+                                '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'
+                                '不产生新逻辑版本。不要写进 metadata。')},
+            'draft': {'type': 'boolean',
+                'description': ('save 时为 true 存成草稿：步骤只需 step_id/name/mode，不发布、不能被监控引用、不会运行；'
+                                'preview 时为 true 预览已存草稿。')},
             'include_monitors': {'type': 'boolean',
                 'description': 'impact/status 查询时是否一并包含关联监控引用。'},
             'status_cursor': {'type': 'array', 'minItems': 2, 'maxItems': 2,
@@ -699,6 +837,14 @@ class WorkflowsTool(BaseTool):
         if self.execution_scope_provider is not None:
             engine.execution_scope = self.execution_scope_provider(params)
         return engine
+
+    # LLM: P1-4 只管模型经 agent 注册的工具（有 run_params_provider）；宿主/页面构造的实例代表用户或宿主本身，不设此门。
+    # 函数用途: 返回本次改动的批准拒绝（None 为放行），在任何存储锁之外计算。
+    def _change_approval(self, params, workflow_id, action):
+        if not callable(self.run_params_provider):
+            return None
+        return change_approval_error(self.owner_home, 'workflow', workflow_id, basis=params.get('change_basis'),
+                                     params=self.run_params_provider(), action=action)
 
     # LLM: None表示无快照，空受限快照仍原样传递；项目只来自宿主且每次读取，不缓存其它Owner权限。
     # 函数用途: 取得可信宿主当前的技能发现范围。
@@ -1064,6 +1210,8 @@ class WorkflowsTool(BaseTool):
             return _post_commit_failure('workflows', exc, params=params)
         except AssetActionError as exc:
             return _outcome('workflows', exc.data, False, exc.code, effect_outcome='not_started')
+        except AssetDescriptionError as exc:
+            return _description_refusal('workflows', exc)
         except WorkflowExecutionError as exc:
             outcome = _outcome('workflows', exc.receipt, False, 'WORKFLOW_EXECUTION_FAILED',
                             effect_outcome=exc.receipt['effect_outcome'], failure_stage=(
@@ -1175,6 +1323,10 @@ class WorkflowsTool(BaseTool):
     # 函数用途: 分派CRUD、绑定、运行、补丁恢复或快照检查。
     def _dispatch(self, params):
         action = params['action']
+        if params.get('draft') is True and action not in ('save', 'preview', 'complete_draft', 'draft'):
+            # 草稿不能被运行或改写正式版本；不能静默落到已发布版本上。
+            raise ValueError('ASSET_DRAFT_ACTION_UNSUPPORTED: draft=true 只用于 save 与 preview；'
+                             '补全用 complete_draft，运行或调试请先发布')
         if action == 'status':
             return self._status(params)
         if action == 'resume':
@@ -1189,9 +1341,12 @@ class WorkflowsTool(BaseTool):
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()
         if action == 'list':
-            return {'workflows': [_plain(item) for item in store.list_workflows()
-                                  if item.descriptor.metadata.get('hidden') is not True
-                                  and workflow_list_matches(item, params, default_lifecycle='all')]}
+            listed = {'workflows': _with_list_descriptions(self.owner_home, 'workflow', [
+                _plain(item) for item in store.list_workflows()
+                if item.descriptor.metadata.get('hidden') is not True
+                and workflow_list_matches(item, params, default_lifecycle='all')], lambda row: row['descriptor'])}
+            drafts = self._list_drafts(params)
+            return {**listed, 'drafts': drafts} if drafts else listed
         workflow_id = params['workflow_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'workflow', workflow_id, limit=params.get('limit', 20))}
@@ -1205,15 +1360,22 @@ class WorkflowsTool(BaseTool):
             draft = save_draft(self.owner_home, 'workflow', workflow_id, payload=self._flat_definition(definition),
                 side_files={'WORKFLOW.md': definition.body_markdown or None}, base_version=latest['version'] if latest else None)
             return {'draft': draft, 'stripped_metadata_keys': stripped}
+        if action == 'complete_draft':
+            return self._complete_draft(workflow_id)
         if action == 'publish':
             draft = get_draft(self.owner_home, 'workflow', workflow_id)
             if draft is None:
-                raise AssetActionError('ASSET_DRAFT_NOT_FOUND')
+                raise AssetActionError('ASSET_DRAFT_NOT_FOUND', {'workflow_id': workflow_id, 'error': (
+                    '这个工作流没有草稿可发布。不带 draft=true 的 save 是正式保存，保存成功就已生效，不需要再 publish；'
+                    '只有 save draft=true 存下的草稿才用 publish 发布。用 workflows get 看当前版本。')})
             raw = blob_get(self.owner_home, draft['payload_blob'])
             if raw is None:
                 raise AssetActionError('ASSET_HISTORY_BLOB_MISSING')
             definition = self._from_flat(json.loads(raw))
-            data = self._save_definition(definition.to_dict(), workflow_id, params.get('expected_revision'))
+            # 发布=完整校验+R2：逻辑相对已发布版本（或新建）有变化时必须同时给出 description。
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description'),
+                                   approval_error=self._change_approval(params, workflow_id, '逻辑修改')):
+                data = self._save_definition(definition.to_dict(), workflow_id, params.get('expected_revision'))
             recording = (_VERSION_OPERATION.get() or {}).get('recording', {})
             if recording.get('recorded') is not True:
                 return {**data, 'publish_complete': False, 'committed': True, 'effect_outcome': 'unknown'}
@@ -1221,6 +1383,8 @@ class WorkflowsTool(BaseTool):
             return {**data, 'publish_complete': True}
         if action == 'rollback':
             from ..assets.version_hook import restoring_snapshot
+            if (refusal := self._change_approval(params, workflow_id, '回滚')) is not None:
+                raise refusal
             record, payload, _, _ = load_snapshot(self.owner_home, 'workflow', workflow_id, params['to_version'])
             selected = self._from_flat(payload).descriptor.metadata
             # 历史身份已命中时直接拒绝，不必读取当前资产或进入其存储恢复流程。
@@ -1235,13 +1399,28 @@ class WorkflowsTool(BaseTool):
                 return self._save_definition(self._from_flat(payload).to_dict(), workflow_id, params['expected_revision'])
         if action == 'save':
             if 'source_ref' in params:
-                return self._save_package_template(params['source_ref'], workflow_id, params.get('expected_revision'))
-            return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
+                # 从包模板派生同样是创建，描述必填。
+                with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description')):
+                    return self._save_package_template(params['source_ref'], workflow_id,
+                                                       params.get('expected_revision'))
+            if params.get('draft') is True:
+                return self._save_lenient_draft(params['definition'], workflow_id)
+            with description_scope(self.owner_home, 'workflow', workflow_id, params.get('description'),
+                                   approval_error=self._change_approval(params, workflow_id, '逻辑修改')):
+                return self._save_definition(params['definition'], workflow_id, params.get('expected_revision'))
+        if action == 'preview' and params.get('draft') is True:
+            return {**self._preview(self._from_flat(self._read_draft(workflow_id)[1]), params.get('inputs', {})),
+                    'draft': True}
         definition = store.get_workflow(workflow_id)
         if definition is None:
             raise ValueError('工作流不存在')
         if action == 'get':
-            return _plain(definition) | workflow_projection(self.owner_home, definition, **self._skill_options())
+            return (_plain(definition) | workflow_projection(self.owner_home, definition, **self._skill_options())
+                    | _get_description_fields(self.owner_home, 'workflow', definition.descriptor.to_dict()))
+        if action in ('delete', 'bind_skill', 'unbind_skill'):
+            label = '删除' if action == 'delete' else 'skill 绑定修改'
+            if (refusal := self._change_approval(params, workflow_id, label)) is not None:
+                raise refusal
         if action == 'delete':
             return {'deleted': store.delete_workflow(workflow_id)}
         if action in ('bind_skill', 'unbind_skill'):
@@ -1257,6 +1436,130 @@ class WorkflowsTool(BaseTool):
             return _plain(self._authorized_execution_engine(definition=definition, business_binding=binding).run_workflow(_plain(definition), params.get('inputs', {}),
                           concurrency_policy=params.get('concurrency_policy', 'allow'), **options))
         raise ValueError('未知工作流action')
+
+    # LLM: 宽松草稿沿原草稿叶与内容寻址 blob，不写正式工作流目录，调度和 run 都读不到；owner 由宿主固定。
+    # 函数用途: 保存 save(draft=true) 的草稿，基准版本取当前最新发布版本。
+    def _save_lenient_draft(self, value, workflow_id):
+        payload, stripped = self._lenient_draft_payload(value, workflow_id)
+        latest = latest_version(self.owner_home, 'workflow', workflow_id)
+        draft = save_draft(self.owner_home, 'workflow', workflow_id, payload=payload,
+            side_files={'WORKFLOW.md': payload.get('body_markdown') or None},
+            base_version=latest['version'] if latest else None)
+        return {'draft': draft, 'published': False, 'stripped_metadata_keys': stripped}
+
+    # LLM: 只读草稿与当前 owner 的脚本/skill 清单，确定性计算，不调用模型、不写盘、不发布。
+    # 函数用途: 为 complete_draft 收集候选并返回逐步建议与差异。
+    def _complete_draft(self, workflow_id):
+        from ..assets.asset_description import DESCRIPTION_KEY
+        from ..assets.description_scope import read_description_blocks, skill_roots
+        from ..assets.script_store import ScriptStore
+        from ..assets.workflow_draft import complete_draft
+
+        draft, payload = self._read_draft(workflow_id)
+        options = self._skill_options()
+        scripts = ScriptStore(self.owner_home, workspace_root=options['workspace_root']).list_scripts()
+        # 脚本描述在旁路文件：只为匹配打分临时放回行内 metadata，建议输出不带描述正文。
+        blocks = read_description_blocks(self.owner_home, 'script', [row['id'] for row in scripts
+                                                                     if row.get('scope_layer', 'owner') == 'owner'])
+        scripts = [{**row, 'metadata': {**(row.get('metadata') or {}), DESCRIPTION_KEY: blocks[row['id']]}}
+                   if row['id'] in blocks and row.get('scope_layer', 'owner') == 'owner' else row for row in scripts]
+        skills = list_owner_skill_descriptors(self.owner_home, skill_roots(self.owner_home), **options)
+        defaults = {item.name: item.default for item in fields(WorkflowStepSpec)
+                    if item.name in ('timeout_seconds', 'on_error')}
+        keys = {item.name for item in fields(AssetDescriptor)} | {'schema_version'}
+        return complete_draft(workflow_id, draft, payload, scripts=scripts, skills=skills, step_defaults=defaults,
+                              descriptor_keys=keys)
+
+    # LLM: 只读草稿叶与内容寻址 blob（按更新时间取最近 50 个），不读正式目录、不发布；草稿没有生命周期与范围，带这两类过滤时
+    #   不列，query 与正式列表同一包含匹配。自动生成的草稿带来源监控，agent 由此知道哪个监控已经有工作流可用。
+    # 函数用途: 列出本 owner 的工作流草稿摘要。
+    def _list_drafts(self, params):
+        from ..assets.asset_candidates import workflow_source_monitors
+
+        if params.get('lifecycle', 'all') != 'all' or params.get('scope_mode', 'all') != 'all' or params.get('space_id'):
+            return []
+        records = []
+        for workflow_id in draft_ids(self.owner_home, 'workflow'):
+            try:
+                draft = get_draft(self.owner_home, 'workflow', workflow_id)
+            except (OSError, ValueError):
+                continue
+            if draft is not None:
+                records.append(draft)
+        records.sort(key=lambda draft: str(draft.get('updated_at') or ''), reverse=True)
+        query, rows = params.get('query', ''), []
+        for draft in records:
+            try:
+                raw = blob_get(self.owner_home, draft['payload_blob'])
+                payload = json.loads(raw) if raw is not None else {}
+            except (OSError, ValueError, KeyError):
+                payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            workflow_id, name = draft['asset_id'], str(payload.get('name') or draft['asset_id'])
+            if query and query not in name and query not in workflow_id:
+                continue
+            rows.append({'workflow_id': workflow_id, 'name': name, 'summary': str(payload.get('summary') or ''),
+                         'draft': True, 'base_version': draft.get('base_version'), 'updated_at': draft.get('updated_at')})
+            if len(rows) >= 50:
+                break
+        sources = workflow_source_monitors(self.owner_home) if rows else {}
+        return [row | ({'source_monitor': sources[row['workflow_id']]} if row['workflow_id'] in sources else {})
+                for row in rows]
+
+    # LLM: 草稿叶及其内容寻址 blob 必须都在；缺失返回结构化错误，不拿正式定义冒充草稿。
+    # 函数用途: 读取当前 owner 一个工作流草稿的记录和平铺 payload。
+    def _read_draft(self, workflow_id):
+        draft = get_draft(self.owner_home, 'workflow', workflow_id)
+        if draft is None:
+            raise AssetActionError('ASSET_DRAFT_NOT_FOUND', {'workflow_id': workflow_id})
+        raw = blob_get(self.owner_home, draft['payload_blob'])
+        if raw is None:
+            raise AssetActionError('ASSET_HISTORY_BLOB_MISSING', {'workflow_id': workflow_id})
+        return draft, json.loads(raw)
+
+    # LLM: 宽松只指"可缺省"：步骤必须有 step_id/name/mode，其余缺省；给出的字段仍过同一严格 codec，保证日后可发布。
+    #   描述符缺的列表/对象键补空值、缺名用 workflow_id；模型 metadata 去掉宿主字段；owner 由宿主固定；
+    #   错误沿工具参数错误出口（ValueError），文本以 ASSET_DEFINITION_INVALID 和字段路径开头。
+    # 函数用途: 把画布或 agent 给的草稿定义规范成可存的平铺 payload，并返回被剥离的宿主 metadata 键。
+    def _lenient_draft_payload(self, value, workflow_id):
+        def invalid(path, reason):
+            return ValueError(f'ASSET_DEFINITION_INVALID: {path}: {reason}')
+
+        if not isinstance(value, dict) or not isinstance(value.get('descriptor', {}), dict):
+            raise invalid('definition', '草稿定义和描述符必须是对象')
+        descriptor = dict(value.get('descriptor', {}))
+        for key, target in (('id', workflow_id), ('kind', 'workflow')):
+            if descriptor.get(key, target) != target:
+                raise invalid(f'definition.descriptor.{key}', f'必须与当前目标一致：{target}')
+            descriptor[key] = target
+        for key in ('access_targets', 'data_sources', 'credential_refs'):
+            descriptor.setdefault(key, [])
+        descriptor.setdefault('io_contract', {})
+        if not isinstance(descriptor.get('name'), str) or not descriptor['name'].strip():
+            descriptor['name'] = workflow_id
+        descriptor['metadata'], stripped = model_metadata(descriptor.get('metadata', {}))
+        if descriptor.get('owner_id'):
+            stripped = [*stripped, 'descriptor.owner_id']
+        descriptor['owner_id'] = self.owner_id
+        steps = value.get('steps', [])
+        if not isinstance(steps, list):
+            raise invalid('definition.steps', '步骤必须是数组')
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise invalid(f'definition.steps[{index}]', '步骤必须是对象')
+            for key in ('step_id', 'name', 'mode'):
+                if not isinstance(step.get(key), str) or not step[key].strip():
+                    raise invalid(f'definition.steps[{index}].{key}', '草稿步骤至少要有 step_id、name、mode')
+            if step['mode'] not in WORKFLOW_STEP_MODES:
+                raise invalid(f'definition.steps[{index}].mode', '未知步骤 mode')
+        extra = {key: value[key] for key in ('body_markdown', 'enabled', 'edges', 'schedule_ids', 'datasource_ids')
+                 if key in value}
+        try:
+            payload = clean_json({**descriptor, 'steps': steps, **extra})
+            self._from_flat(payload)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise invalid(getattr(exc, 'field', 'definition'), str(exc)[:300]) from None
+        return payload, stripped
 
     # LLM: 仅清理模型传入metadata；保留原定义codec、步骤refs和数据源绑定规则。
     # 函数用途: 规范工作流保存请求并记录剥离键。
@@ -1278,6 +1581,7 @@ class WorkflowsTool(BaseTool):
             owner_id=self.owner_id)), stripped
 
     # LLM: G1只预检是否显式提供CAS，具体revision匹配仍在原Store的同一锁内判断。
+    #   改动已有工作流时在写入前列出用到它的监控（与impact同一口径），随结果提醒核对；列不出来就不写，不在提交后报错。
     # 函数用途: 统一save、publish和rollback的正式保存路径。
     def _save_definition(self, value, workflow_id, expected_revision):
         store = self._store()
@@ -1286,8 +1590,12 @@ class WorkflowsTool(BaseTool):
             require_revision(self.owner_home, 'workflow', workflow_id, previous.descriptor.revision,
                              expected_revision, **self._skill_options())
         definition, stripped = self._clean_definition(value, workflow_id)
+        monitors = bound_monitors(self.owner_home, workflow_id) if previous is not None else []
         saved = store.save_workflow(self._topology_refs(definition), expected_revision=expected_revision)
-        return _plain(saved) | {'stripped_metadata_keys': stripped}
+        result = _plain(saved) | {'stripped_metadata_keys': stripped}
+        if monitors:
+            result |= {'monitors_to_review': monitors, 'monitor_review_note': _MONITOR_REVIEW_NOTE}
+        return result
 
     def _save_package_template(self, source_ref, workflow_id, expected_revision):
         store = self._store()

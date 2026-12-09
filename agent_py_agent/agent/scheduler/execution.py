@@ -93,13 +93,15 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
         check_background_admission()
         if claim.run.get('execution_target') is not None:
             try:
-                return execute_scheduled_target(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
+                with scheduled_direct_model_scope(agent, service, claim, request):
+                    return execute_scheduled_target(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
             except BaseException:
                 _release_interrupted_target(agent, claim)
                 raise
         if not claim.run.get("use_llm", True):
             from .tool_work import execute_scheduled_tool
-            return execute_scheduled_tool(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
+            with scheduled_direct_model_scope(agent, service, claim, request):
+                return execute_scheduled_tool(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
         work_kwargs = _inject_failure_investigation_context(kwargs, claim.run)
         admission = admit_prechecked_work(agent, service, claim, signal, run_kwargs=work_kwargs, now=now, notify=dependencies.run_once)
         if admission is True:
@@ -530,6 +532,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     if isinstance(parsed, dict):
         raw_message = (
             parsed.get('error_message')
+            or (parsed.get('escalation_context') or {}).get('error_message')
             or parsed.get('stderr_preview')
             or parsed.get('error')
             or parsed.get('message')
@@ -642,6 +645,20 @@ def scheduled_target_failure(agent, request):
     return outcome if outcome is not None and outcome['status'] == 'failed' else None
 
 
+# LLM: 零模型的定时结果（直接执行目标、工具规则）没有模型声明的通知意图；origin+explicit 下由宿主按结构化成败给出：
+#   成功轮次没有对外事项（internal_only，内部成功），失败轮次必须告知（publish）。只读本 run 冻结策略与成败，不看正文。
+# 函数用途: 给零模型定时结果补宿主公开意图；非 origin+explicit 返回 None，原 always/local/none 行为不变。
+def scheduled_direct_public_receipt(agent, request, *, succeeded: bool) -> dict | None:
+    from ..contracts.background_public_receipt import RESULT_SCHEMA
+    from .delivery_policy import normalize_delivery
+
+    run = execution_run(agent, request)
+    delivery = normalize_delivery(run.get('delivery')) if run is not None else {}
+    if delivery.get('mode') != 'origin' or delivery.get('reply_policy', 'always') != 'explicit':
+        return None
+    return {'schema': RESULT_SCHEMA, 'notification_intent': 'internal_only' if succeeded else 'publish'}
+
+
 # LLM: 仅装配原sender依赖；与redeliver_cached_wake共用上下文/幂等键函数，权限、冻结及canonical仍由原链裁决。
 # 函数用途: 将一次固定资产结果交给原后台投递入口，避免初发硬编码run键而重投变成wake键。
 def _commit_target_result(agent, service, claim, kwargs, output):
@@ -661,8 +678,12 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         idempotency_key=background_delivery_idempotency_key(request))
     dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, agent.delivery_service,
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
-    commit = record_background_response(dependencies, request, context, output, deliver=True,
-        delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
+    # 成败只读本 run 已保存的目标执行事实；读不到按失败处理，宁可通知也不静默。
+    outcome = target_outcome_for_run(service.repository.get_active_run(claim.run_id) or claim.run)
+    receipt = scheduled_direct_public_receipt(agent, request, succeeded=outcome is not None and outcome['status'] == 'succeeded')
+    internal_only = receipt is not None and receipt['notification_intent'] == 'internal_only'
+    commit = record_background_response(dependencies, request, context, '' if internal_only else output, deliver=True,
+        public_receipt=receipt, delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
     _queue_completed_delivery(agent, claim.run, getattr(request, 'wake_signal', None), commit)
     return commit
 
@@ -871,6 +892,32 @@ def scheduled_model_scope(agent, thread, request):
                             selection_thread_id=origin_id, selection_source="scheduler_inherit",
                             scheduler_run_id=str(run["run_id"]))
     with model_dependencies_scope(agent, replace(dependencies, selection=selection), thread_id=thread.thread_id, active=True):
+        yield
+
+
+# LLM: 直接执行（use_llm=false）里的工作流模型步骤与 LLM 轮次用同一调度模型来源；来源解析失败时只让模型调用
+#   带原因失败（MODEL_NOT_CONFIGURED），不改用部署默认模型，也不拦截不调用模型的脚本步骤。
+# 函数用途: 为定时直接执行绑定 owner 的调度模型依赖，作用域随 monitor worker 的上下文副本一起生效。
+@contextmanager
+def scheduled_direct_model_scope(agent, service, claim, request):
+    from ..backends.base import UnconfiguredBackend
+    from ..backends.errors import ModelNotConfiguredError, ProviderConfigurationError
+    from ..settings.model_scope import ModelScopeDependencies, model_dependencies_scope
+
+    with ExitStack() as stack:
+        try:
+            thread = service.conversation_store.threads.require(claim.run['thread_id'])
+            stack.enter_context(scheduled_model_scope(agent, thread, request))
+        except (ValueError, KeyError, ProviderConfigurationError) as exc:
+            policy = claim.run.get('execution') if isinstance(claim.run.get('execution'), dict) else {}
+            profile_id = str(policy.get('profile_id') or '')
+            reason = str(getattr(exc, 'reason', '') or getattr(exc, 'profile_reason', '') or type(exc).__name__)
+            error = ModelNotConfiguredError(profile_id=profile_id, profile_reason=reason, message=(
+                f'定时任务 {claim.run.get("job_id", "")} 的模型来源不可用（{reason}：{str(exc)[:160]}），'
+                '本轮模型步骤未调用任何模型。请用 /model 确认模型可用，或用 schedule update 修改该任务的 '
+                'execution.profile_id / 来源会话后再运行；不调用模型的步骤不受影响。'))
+            stack.enter_context(model_dependencies_scope(
+                agent, ModelScopeDependencies(agent, (('backend', UnconfiguredBackend(error)),))))
         yield
 
 

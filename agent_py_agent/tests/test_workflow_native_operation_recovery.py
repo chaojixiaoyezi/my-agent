@@ -94,7 +94,7 @@ def test_plain_native_run_persists_host_owner_and_exact_write_binding(host):  # 
     target = host.effective_workspace_root / 'native-owned.txt'
     definition = flow('plain-owned', [{'step_id': 'write', 'name': 'write', 'mode': 'tool_call',
         'tool_spec': {'tool_name': 'write_file', 'arguments': {'path': str(target), 'content': 'once'}}}])
-    assert tool.execute({'action': 'save', 'workflow_id': 'plain-owned', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'plain-owned', 'definition': definition}).ok
     outcome = tool.execute({'action': 'run', 'workflow_id': 'plain-owned'})
     assert outcome.ok, outcome.output
     run = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(outcome.result_envelope['workflow_run_id'])
@@ -169,7 +169,7 @@ def test_permission_refusal_does_not_leave_claim_but_live_callback_still_exclude
     target.write_text('once-readable')
     definition = flow('claim-permission', [{'step_id': 'read', 'name': 'read', 'mode': 'tool_call',
         'on_error': 'fail', 'tool_spec': {'tool_name': 'read_file', 'arguments': {'path': str(target)}}}])
-    assert tool.execute({'action': 'save', 'workflow_id': 'claim-permission', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'claim-permission', 'definition': definition}).ok
     host._current_run_params.allowed_tools.remove('read_file')
     entered, release = Event(), Event()
     original = self_map_bootstrap._WorkflowToolDispatcher.execute_scoped
@@ -222,7 +222,7 @@ def test_unknown_native_write_still_holds_claim_when_later_tool_is_forbidden(hos
     tool = host.tools.tools['workflows']
     definition = flow('unknown-claim', [{'step_id': 'write', 'name': 'unknown write', 'mode': 'tool_call',
         'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}])
-    assert tool.execute({'action': 'save', 'workflow_id': 'unknown-claim', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'unknown-claim', 'definition': definition}).ok
     first = tool.execute({'action': 'run', 'workflow_id': 'unknown-claim', 'concurrency_policy': 'skip_if_running'})
     assert not first.ok
     stored = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(first.result_envelope['workflow_run_id'])
@@ -344,7 +344,7 @@ def test_business_item_requires_host_business_scope_before_handler(host):  # noq
         'on_error': 'fail', 'config': {'business_effect': {'item_key': 'item-7', 'configuration_key': 'v1'}},
         'tool_spec': {'tool_name': 'write_file', 'arguments': {'path': str(target), 'content': 'forbidden'}}}])
     tool = host.tools.tools['workflows']
-    assert tool.execute({'action': 'save', 'workflow_id': 'scope-required-item', 'definition': definition}).ok
+    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'scope-required-item', 'definition': definition}).ok
     tool.execute({'action': 'run', 'workflow_id': 'scope-required-item'})
     [run] = WorkflowRunStore(host.home_paths.owner_home_dir).list_runs(limit=10)
     step = run.steps[0]

@@ -40,7 +40,7 @@ def local_case(tmp_path):
         'channel_user_id': 'local', 'canonical_user_id': 'local', 'owner_id': agent.home_paths.owner_id,
         'owner_home': str(agent.home_paths.owner_home_dir)})
     agent._current_run_params = RunParams(request_id='local-create', task_attributes={'conversation_thread_id': source.thread_id})
-    result = ScheduleTool(agent).execute({'action': 'create', 'name': '本机监控', 'prompt': '合成',
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '本机监控', 'prompt': '合成',
         'schedule_kind': 'every', 'every_seconds': 600})
     assert result.ok, result.output
     job = agent.scheduler_repository.get_job(json.loads(result.output)['job']['job_id'])

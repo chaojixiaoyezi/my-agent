@@ -111,6 +111,58 @@ class QueuedWorkflowDeferred(ValueError):
         super().__init__(reason)
 
 
+class StepInputReferenceMissing(KeyError):
+    """inputs_map 引用的上游输出不存在；仍是 KeyError，只是消息直接说清哪一步、哪个键、上游实际有哪些键。"""
+
+    def __str__(self):
+        return str(self.args[0]) if self.args else ''
+
+
+_ANALYSIS_MODES = ('llm_prompt', 'llm_skill_analysis', 'hybrid')
+
+
+def _keys_referenced(value, step_id, found):
+    if isinstance(value, dict):
+        if value.get('step_id') == step_id and isinstance(value.get('key'), str) and value['key']:
+            found.append(value['key'])
+        for item in value.values():
+            _keys_referenced(item, step_id, found)
+    elif isinstance(value, list):
+        for item in value:
+            _keys_referenced(item, step_id, found)
+
+
+# LLM: 模型步骤的返回键由模型临场决定；这里只按定义算出必须有的键交给分析器转告，不改模型的输出。
+# 函数用途: 下游 inputs_map/condition 引用本步骤的键，加上最后一个模型步骤要补的声明输出（前面已产出的除外）。
+def analysis_required_output_keys(definition, spec, prior_outputs):
+    step_id = spec.get('step_id')
+    steps = [step for step in (definition or {}).get('steps') or () if isinstance(step, dict)]
+    keys = []
+    for other in steps:
+        if other.get('step_id') != step_id:
+            _keys_referenced(other.get('inputs_map'), step_id, keys)
+            _keys_referenced(other.get('condition'), step_id, keys)
+    analysis_steps = [step.get('step_id') for step in steps if step.get('mode') in _ANALYSIS_MODES]
+    if analysis_steps and analysis_steps[-1] == step_id:
+        produced = {key for output in (prior_outputs or {}).values() if isinstance(output, dict) for key in output}
+        declared = (((definition or {}).get('descriptor') or {}).get('io_contract') or {}).get('outputs') or ()
+        keys.extend(key for key in declared if isinstance(key, str) and key and key not in produced)
+    return tuple(dict.fromkeys(keys))[:64]
+
+
+def _missing_reference(step_id, name, reference, outputs):
+    source, key = reference.get('step_id'), reference.get('key')
+    if source not in outputs:
+        return StepInputReferenceMissing(
+            f'步骤 {step_id} 的 inputs_map.{name} 引用的步骤 {source} 还没有输出（没运行、被跳过或 step_id 写错）；'
+            f'检查 step_id，并确认它在本步骤之前运行。')
+    upstream = outputs[source]
+    available = ', '.join(str(item)[:40] for item in list(upstream)[:12]) if isinstance(upstream, dict) and upstream else '（空）'
+    return StepInputReferenceMissing(
+        f'步骤 {step_id} 的 inputs_map.{name} 引用了步骤 {source} 输出里的 "{str(key)[:60]}"，但它这次只输出了: {available}。'
+        f'改法：key 改成其中之一；{source} 是模型步骤时，在它的 description 里写明要返回 "{str(key)[:60]}"。save 后重新 run。')
+
+
 def _requires_queue_proof(queue):
     return isinstance(queue, dict) and any(field in queue for field in ('host_proof', 'nonce', 'submitter'))
 
@@ -1410,13 +1462,28 @@ class _WorkflowRunLifecycle:
             record = replace_run_record(record, dict(status='failed', needs_repair=True,
                 current_step_id=record.steps[-1].step_id if record.steps else '',
                 failed_step_id=record.steps[-1].step_id if record.steps else ''))
+        partial = next((step for step in record.steps if record.status == 'succeeded'
+                        and step.status in ('succeeded', 'escalated_recovered')
+                        and isinstance(step.escalation_result.get('partial_failure'), dict)), None)
+        if partial is not None:
+            # foreach 按 continue 跑完全部批和后续步骤，但有失败项：该步骤收口为失败、运行不能报成功（监控据此按失败通知）；
+            #   resume 从它续跑时逐批账本只重跑失败批。
+            steps = tuple(replace(step, status='failed', needs_repair=True) if step is partial else step for step in record.steps)
+            record = replace_run_record(record, dict(status='failed', needs_repair=True, steps=steps,
+                completed_steps=sum(step.status in SUCCESS for step in steps),
+                current_step_id=partial.step_id, failed_step_id=partial.step_id))
         if record.status not in ('failed', 'paused_for_resume'):
             return replace_run_record(record, dict(breakpoint=None))
         index = next((i for i, step in enumerate(record.steps) if step.step_id == record.current_step_id), max(len(record.steps) - 1, 0))
         step = record.steps[index] if record.steps else StepExecutionRecord('', '工作流输出', '', 'failed', 0, record.ended_at, 0, False)
         if error:
-            step = replace(step, needs_repair=True, error_code='WORKFLOW_OUTPUT_CONTRACT_VIOLATION', error_message=error)
+            from .script_runner import output_contract_error_message
+            step = replace(step, needs_repair=True, error_code='WORKFLOW_OUTPUT_CONTRACT_VIOLATION',
+                           error_message=output_contract_error_message(
+                               error, merged_outputs, contract, subject='工作流输出（各步骤输出合并后）') or error)
         breakpoint = self._breakpoint(step, index)
+        if partial is not None:
+            breakpoint['partial_failure'] = payload(partial.escalation_result['partial_failure'])
         if error:
             breakpoint['output_contract_validation'] = {
                 'contract_version': version, 'validation_error': error,
@@ -2025,7 +2092,12 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                     and reference.get('step_id') == '$inputs' and 'key' in reference
                     and reference['key'] not in run.inputs and 'fallback' not in reference):
                 raise KeyError(f"分析输入缺失: {reference['key']}")
-            record.input_snapshot[key] = output_value(reference, outputs, run.inputs) if isinstance(reference, dict) and 'step_id' in reference else payload(reference)
+            try:
+                record.input_snapshot[key] = output_value(reference, outputs, run.inputs) if isinstance(reference, dict) and 'step_id' in reference else payload(reference)
+            except KeyError as error:
+                if not isinstance(reference, dict) or reference.get('step_id') == '$inputs':
+                    raise
+                raise _missing_reference(record.step_id, key, reference, outputs) from error
         if run.ephemeral_debug and spec.get('condition'):
             condition = spec['condition']
             if not isinstance(condition, dict) or ('equals' not in condition and 'op' not in condition):
@@ -2077,7 +2149,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             if record.status not in ('succeeded', 'escalated_recovered') or record.mode in ('deterministic_script', 'script'):
                 return
             outputs = {**outputs, record.step_id: payload(record.output_snapshot)}
-        context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition))
+        context = AnalysisContext(outputs, run.inputs, record.input_snapshot, data_sources=self._sources(definition),
+                                  required_output_keys=analysis_required_output_keys(definition, spec, outputs))
         if apply_analysis_gate(record, spec, run.steps):
             return
         self._analysis_step(record, spec, context, run=run)
@@ -2255,6 +2328,16 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             record.status = 'failed' if record.needs_repair else 'succeeded'
             record.error_code = 'WORKFLOW_BATCH_FAILED' if record.needs_repair else ''
             record.error_message = '批处理未完成，见逐批账本' if record.needs_repair else ''
+            from .batching import batch_partial_failure
+            partial = batch_partial_failure(record.batches, plan) if failed else None
+            if partial is None:
+                record.escalation_result.pop('partial_failure', None)
+            elif record.needs_repair:
+                record.error_message = '批处理未完成：' + partial['summary']
+            else:
+                # continue/collect_errors 只让其余批和后续步骤继续；失败项必须明确报告，运行收尾时不算成功。
+                record.error_code, record.error_message = 'WORKFLOW_BATCH_PARTIAL_FAILURE', partial['summary']
+                record.escalation_result['partial_failure'] = partial
 
         if getattr(run, '_defer_foreach', False):
             raise BatchContinuation(dispatcher, finish, bind_persistence)
@@ -2392,7 +2475,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.output_snapshot, record.error_code = payload(result.output_data), result.error_code
         record.output_dir = getattr(result, 'output_dir', '')
         record.output_artifacts = tuple(payload(getattr(result, 'output_artifacts', ())))
-        record.error_message = result.stderr_preview if not result.ok else ''
+        # 合同类错误（如缺输出键）没有 stderr；用 runner 给出的"缺什么、有什么、怎么改"，不留空。
+        record.error_message = (result.escalation_context.get('error_message') or result.stderr_preview) if not result.ok else ''
         record.status = 'succeeded' if result.ok else 'failed'
         record.needs_repair = not result.ok
         if isinstance(result.source_check, dict) and isinstance(result.source_check.get('query_health'), dict):
@@ -2476,7 +2560,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                 if item.get('enabled', True) is False:
                     raise AssetDisabledError('skill', str(item.get('id', '')))
             context = AnalysisContext(context.prior_outputs, context.run_inputs, context.step_inputs, details, context.data_sources,
-                                      run_params=isolation_params(spec, record))
+                                      run_params=isolation_params(spec, record),
+                                      required_output_keys=getattr(context, 'required_output_keys', ()))
         except (LookupError, FileNotFoundError, ValueError) as exc:
             record.status, record.needs_repair = 'failed', True
             record.error_code, record.error_message = getattr(exc, 'error_code', 'SKILL_NOT_FOUND'), str(exc)

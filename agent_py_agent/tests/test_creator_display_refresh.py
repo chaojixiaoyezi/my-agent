@@ -219,6 +219,7 @@ def test_successful_create_and_mutations_return_same_creator_display(tmp_path, m
         params = {'action': action, 'job_id': job['job_id'], 'expected_version': current['version']}
         if action == 'update':
             params['prompt'] = '更新合成正文'
+            params['description'] = '合成：更新后的说明'
         outcome = tool.execute(params)
         assert outcome.ok, (action, outcome.error_code)
         result = json.loads(outcome.output)['job']

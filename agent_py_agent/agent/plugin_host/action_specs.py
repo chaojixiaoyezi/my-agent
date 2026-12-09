@@ -211,14 +211,18 @@ def _read_specs() -> list[ActionSpec]:
 # 函数用途: 将通用底座和原扩展组合为唯一Host动作合同。
 @lru_cache(maxsize=1)
 def action_specs():
+    from .action_specs_asset_graph import ASSET_GRAPH_ACTIONS, asset_graph_action_specs
     from .action_specs_audit_bots import audit_bot_specs
     from .action_specs_substrate import substrate_action_specs
     from .action_specs_v2_ext import v2_action_specs
     from .action_specs_v2_portal import portal_v2_action_specs
     from .business_action_specs import business_host_action_specs
+    graph = asset_graph_action_specs()
+    if {row.name for row in graph} != ASSET_GRAPH_ACTIONS:
+        raise ValueError("资产图动作目录不一致")
     rows = (_conversation_specs() + _user_specs() + _execution_specs() + _interaction_specs()
             + _task_goal_specs() + _read_specs() + v2_action_specs() + audit_bot_specs() + portal_v2_action_specs()
-            + substrate_action_specs() + business_host_action_specs())
+            + substrate_action_specs() + business_host_action_specs() + graph)
     if len({row.name for row in rows}) != len(rows):
         raise ValueError("宿主动作重名")
     return MappingProxyType({row.name: row for row in rows})

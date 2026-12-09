@@ -41,7 +41,7 @@ def test_group_deployment_flags_have_real_defaults_and_reject_unknown_values(tmp
 def test_group_tool_create_requires_real_grant_before_any_execution_thread(tmp_path):
     agent, source, actor, raw, _calls = _case(tmp_path)
     tool = ScheduleTool(agent)
-    params = {'action': 'create', 'name': 'synthetic', 'prompt': '合成巡检', 'schedule_kind': 'every', 'every_seconds': 600}
+    params = {'action': 'create', 'description': '合成监控说明', 'name': 'synthetic', 'prompt': '合成巡检', 'schedule_kind': 'every', 'every_seconds': 600}
     before = [thread.thread_id for thread in agent.conversation_store.threads.list()]
     denied = tool.execute(params)
     assert not denied.ok and denied.error_code == 'GROUP_AUTHORIZATION_REQUIRED'
@@ -122,7 +122,7 @@ def test_source_network_preflight_does_not_hold_policy_lock_and_revoke_wins_fina
             'sender_id': 'other-bot', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
     monkeypatch.setattr(sources, 'resolve_group_message_source', resolve)
     before = [row.thread_id for row in agent.conversation_store.threads.list()]
-    result = ScheduleTool(agent).execute({'action': 'create', 'name': 'synthetic subscription', 'prompt': '合成判断',
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': 'synthetic subscription', 'prompt': '合成判断',
         'schedule_kind': 'event_source', 'event_source': {'source_message_ids': ['om_source']}})
     assert not result.ok and result.error_code == 'GROUP_AUTHORIZATION_REQUIRED'
     assert agent.scheduler_repository.list_jobs()[0] == []
@@ -139,7 +139,7 @@ def test_event_model_schema_exposes_references_for_top_level_and_each_rule():
     assert 'source_message_refs' in top and 'source_message_refs' in nested
     assert 'source' not in nested
     assert not {'app_id', 'tenant_key', 'sender_ids', 'proofs'} & set(top)
-    base = {'action': 'create', 'rules': [{'id': 'one', 'name': '事件规则', 'use_llm': True,
+    base = {'action': 'create', 'description': '合成监控说明', 'rules': [{'id': 'one', 'name': '事件规则', 'use_llm': True,
         'prompt': '分析资料', 'schedule': {'kind': 'event_source'}}]}
     assert not validate_tool_input(base, build_schedule_tool_model_spec().input_schema).ok
     base['rules'][0]['schedule']['source_message_refs'] = ['opaque']
@@ -201,7 +201,7 @@ def test_topic_subscription_proof_background_route_and_provider_use_exact_base_g
             'sender_id': 'cli_other_bot', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
 
     monkeypatch.setattr(sources, 'resolve_group_message_source', get_source)
-    result = ScheduleTool(agent).execute({'action': 'create', 'name': '合成订阅', 'prompt': '合成一行',
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成订阅', 'prompt': '合成一行',
         'schedule_kind': 'event_source', 'event_source': {'source_message_refs': [reference]}, 'delivery': {'mode': 'origin'}})
     assert result.ok, result.output
     job = agent.scheduler_repository.get_job(json.loads(result.output)['job']['job_id'])
@@ -319,7 +319,7 @@ def test_fake_model_tool_calls_replay_quoted_refs_into_original_scheduler(tmp_pa
         return {'app_id': scope['app_id'], 'chat_id': chat, 'source_message_id': message,
             'sender_id': 'other-bot', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
     monkeypatch.setattr(sources, 'resolve_group_message_source', resolve)
-    model_call = {'action': 'create', 'name': '合成消息研判', 'delivery': {'mode': 'origin'},
+    model_call = {'action': 'create', 'description': '合成监控说明', 'name': '合成消息研判', 'delivery': {'mode': 'origin'},
         'rules': [{'id': f'rule_{i}', 'name': f'规则{i}', 'use_llm': True, 'prompt': '依原需求分析外部资料',
             'schedule': {'kind': 'event_source', 'source_message_refs': [reference], 'min_interval_seconds': 60}}
             for i in range(count)]}

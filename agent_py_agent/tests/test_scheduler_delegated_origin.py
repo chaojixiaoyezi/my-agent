@@ -42,7 +42,7 @@ def delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch, *, owner_kind=
             created = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=child.id,
                 child_specs=[HierarchyChildSpec(goal='合成孙工作', allowed_tools=['schedule'])], apply=True, requested_by=child.id))
             select_child(bind_test_subagent_run, agent, agent.subagents.load(created.created_run_ids[0]))
-    args = {'action': 'create', 'name': '合成来源合同', 'prompt': '合成工作',
+    args = {'action': 'create', 'description': '合成监控说明', 'name': '合成来源合同', 'prompt': '合成工作',
         'schedule_kind': 'every', 'every_seconds': 600, 'execution': {'mode': mode}}
     if event:
         from agent_py_agent.agent.scheduler import event_source_tool as sources
@@ -167,7 +167,7 @@ def test_new_plan_bad_host_or_origin_rejected_without_scheduler_write(bind_test_
         store.threads.update_atomic(work.thread_id, lambda row: replace(row,
             metadata={**row.metadata, 'host_execution_origin.v1': ref}))
     before = case.agent.scheduler_repository.store_path.read_bytes()
-    result = ScheduleTool(case.agent).execute({'action': 'create', 'name': '不得建', 'prompt': '合成',
+    result = ScheduleTool(case.agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '不得建', 'prompt': '合成',
         'schedule_kind': 'every', 'every_seconds': 600})
     assert not result.ok
     assert case.agent.scheduler_repository.store_path.read_bytes() == before

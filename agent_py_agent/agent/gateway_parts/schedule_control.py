@@ -108,6 +108,12 @@ def execute_schedule_control(agent, command, scope):
             history, failures = repo.history(job_id=job['job_id'], limit=3)
             text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or '未知'}" for run in history)
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
+        if operation == 'shadow':
+            stage = 'shadow'
+            from ..scheduler.monitor_shadow import shadow_rounds_text
+            text = shadow_rounds_text(agent, repo, job['job_id'])
+            return _result(True, _space_label(scope) + f"\n监控名（{job.get('alias', job['job_id'])}）影子运行：\n" + text,
+                           {'job_id': job['job_id']})
         if operation not in {'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from ..scheduler.control import authorize_job
             owner_agent = _control_agent(agent, repo)
@@ -159,6 +165,9 @@ def execute_schedule_control(agent, command, scope):
         with _new_monitor_work_guard(agent, repo, scope, operation):
             job = {**_apply_monitor_control(repo, job, operation, parts), 'creator_display': creator_display}
         text = f"监控名（{job.get('alias',job['job_id'])}）：{job['name']}  run次数:{job.get('run_count','未知')}  status:{_state(job)}  创建者:{job.get('creator_display', '身份待核验')}"
+        if operation == 'get':
+            detail, facts = _monitor_detail(agent, repo, job)
+            return _result(True, _space_label(scope)+'\n'+text+'\n'+detail, {'job_id':job['job_id'],'version':job['version'], **facts})
         rules = job.get('rules') or [{'id':'rule1','name':job['name'],'use_llm':True,'enabled':True}]
         text += '\n' + '\n'.join(f"{r['id']}：{r['name'][:80]}（{'LLM' if r['use_llm'] else 'NO'}）{' stop' if not r['enabled'] else ''}" for r in rules)
         text += f"\n通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）"
@@ -192,6 +201,109 @@ def _query_notice(errors):
 # 函数用途: 将监控生命周期投影成用户约定的两种计划状态。
 def _state(job):
     return 'running' if job['status']=='active' else 'stop'
+
+
+# LLM: 详情只读原 job 与它的描述旁路文件；顺序固定：描述、逻辑版本、新建依据、规则（时间/是否用模型/uses）、执行目标、
+#   前后置检查、通知。飞书与 TUI 共用同一段文本，长描述由飞书出站按 8000 字分片，不在这里截断正文。
+# 函数用途: 生成 /schedule <ID> 详情正文（首行之后的部分）及结构化事实。
+def _monitor_detail(agent, repository, job):
+    from ..assets.asset_description import description_view
+    from ..scheduler.monitor_state import (
+        declared_rule_uses,
+        declared_uses,
+        monitor_logic_version,
+        read_description_block,
+    )
+
+    view = description_view(read_description_block(repository.root, job['job_id'], owner=repository.owner))
+    lines = []
+    if view['revision']:
+        by = (view['updated_by'] or {}).get('display') or view['source']
+        lines.append(f"描述（第{view['revision']}版，{_time(view['updated_at'], agent)}，{by}）：")
+        lines.append(view['text'])
+    else:
+        lines.append('描述：暂无描述')
+    logic_version = monitor_logic_version(job)
+    lines.append(f'逻辑版本：v{logic_version}')
+    if job.get('creation_basis'):
+        lines.append(f"创建依据：{job['creation_basis']}")
+    composite = bool(job.get('rules'))
+    rules = job.get('rules') or [{**job, 'id': 'rule1', 'use_llm': True, 'enabled': True}]
+    rule_uses = declared_rule_uses(job) if composite else {'rule1': declared_uses(job)}
+    for rule in rules:
+        uses = rule_uses.get(rule['id']) or []
+        lines.append(f"{rule['id']}：{rule['name'][:80]}（{'LLM' if rule['use_llm'] else 'NO'}）{' stop' if not rule['enabled'] else ''}"
+                     f"  时间：{_schedule_text(rule.get('schedule') or {}, agent)}"
+                     f"  引用：{'、'.join(item['kind'] + ':' + item['id'] for item in uses) or '无'}")
+    if composite and declared_uses(job):
+        lines.append('监控级引用：' + '、'.join(item['kind'] + ':' + item['id'] for item in declared_uses(job)))
+    lines.append('执行目标：' + _per_rule(rules, composite, lambda row: _target_text(row.get('execution_target')), '无（由模型按提示词执行）'))
+    lines.append('前置检查：' + _per_rule(rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
+                 + '；后置检查：' + _per_rule(rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
+    lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
+    from ..scheduler.monitor_shadow import shadow_status_line
+    shadow = shadow_status_line(agent, repository, job['job_id'])
+    if shadow:
+        lines.append(shadow)
+    return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
+
+
+# LLM: 单任务直接给值；复合监控按规则编号逐条列出，全部为空时给统一缺省文案。
+# 函数用途: 把每条规则的一项设置拼成一行摘要。
+def _per_rule(rules, composite, render, empty):
+    values = [(rule['id'], render(rule)) for rule in rules]
+    if not any(text for _identifier, text in values):
+        return empty
+    if not composite:
+        return values[0][1]
+    return '；'.join(f"{identifier}→{text or '无'}" for identifier, text in values)
+
+
+# LLM: 只读结构化 kind/asset_id/pinned_version，不解析脚本内容。
+# 函数用途: 把执行目标转成"kind:id（固定 vN）"。
+def _target_text(target):
+    if not isinstance(target, dict) or not target.get('asset_id'):
+        return ''
+    pin = target.get('pinned_version')
+    return f"{target.get('kind')}:{target['asset_id']}" + (f'（固定 v{pin}）' if type(pin) is int else '')
+
+
+# LLM: 只显示工具名，不回显参数正文（参数可能含路径或查询条件）。
+# 函数用途: 生成前置检查摘要。
+def _precheck_text(precheck):
+    return str(precheck.get('tool_name') or '已启用') if isinstance(precheck, dict) else ''
+
+
+# LLM: 只统计产物规则条数，不回显路径。
+# 函数用途: 生成后置检查摘要。
+def _postcheck_text(postcheck):
+    if not isinstance(postcheck, dict):
+        return ''
+    count = len(postcheck.get('artifacts') or [])
+    return f'{count} 项产物检查' if count else '已启用'
+
+
+# LLM: 只按原 schedule 结构展示，不重新计算下次时间；at 按部署时区显示，事件订阅不展开来源身份。
+# 函数用途: 把计划转成人能读的时间说明。
+def _schedule_text(schedule, agent):
+    kind = schedule.get('kind')
+    if kind == 'every':
+        seconds = int(schedule.get('every_seconds') or 0)
+        for unit, size in (('天', 86400), ('小时', 3600), ('分钟', 60)):
+            if seconds >= size and seconds % size == 0:
+                return f'每 {seconds // size} {unit}'
+        return f'每 {seconds} 秒'
+    if kind == 'cron':
+        return f"cron {schedule.get('expression')}（{schedule.get('timezone') or 'UTC'}）"
+    if kind == 'at':
+        from ..scheduler.schedule import parse_instant
+        try:
+            return '一次 ' + _time(parse_instant(schedule.get('at')).timestamp(), agent)
+        except (ScheduleValidationError, ValueError, TypeError):
+            return '一次'
+    if kind == 'event_source':
+        return '群消息订阅'
+    return '未知'
 
 
 # LLM: 统计只读当前认证owner唯一仓库；空job仍校验run，孤儿不计作正常零，不跨owner扫描或变更任何状态。

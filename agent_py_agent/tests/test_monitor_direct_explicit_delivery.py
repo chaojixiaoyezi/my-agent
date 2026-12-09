@@ -1,0 +1,44 @@
+"""直接执行目标（use_llm=false）在 delivery={mode:origin, reply_policy:explicit} 下：干净轮次是内部成功（不是
+delivery_status=failed），失败轮次真的通知原会话。TUI（local 来源）与飞书来源会话各跑一遍。"""
+from __future__ import annotations
+
+import pytest
+
+from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
+
+EXPLICIT = {"mode": "origin", "reply_policy": "explicit"}
+FAILING_SCRIPT = 'import sys\nsys.stderr.write("upstream host down\\n")\nsys.exit(3)'
+
+
+def _round(case):
+    case.agent.delivery_service.status = "sent"
+    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+    case.scheduler.tick(now=1001)
+    case.scheduler.tick(now=1002)
+    history, errors = case.agent.scheduler_repository.history()
+    assert errors == [] and len(history) == 1, history
+    return history[0]
+
+
+@pytest.mark.parametrize("origin_channel", ["local", "feishu"])
+@pytest.mark.parametrize("kind", ["script", "workflow"])
+def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, origin_channel, kind):
+    case = asset_case(tmp_path, kind, origin_channel=origin_channel, delivery=dict(EXPLICIT))
+    row = _round(case)
+    assert row["status"] == "done", row
+    assert row["delivery_status"] == "suppressed", row
+    assert row["error_code"] == ""
+    assert case.agent.delivery_service.attempts == []
+
+
+@pytest.mark.parametrize("origin_channel", ["local", "feishu"])
+def test_failed_direct_round_with_explicit_policy_notifies(tmp_path, origin_channel):
+    case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT), script_code=FAILING_SCRIPT)
+    row = _round(case)
+    assert row["status"] == "failed", row
+    # 失败必须对外：不能再被显式回执合同挡成 failed 而一条消息都没有。
+    assert row["delivery_status"] != "failed", row
+    attempts = case.agent.delivery_service.attempts
+    assert row["delivery_status"] == "sent" and len(attempts) == 1, row
+    assert attempts[0][0].channel == origin_channel
+    assert "upstream host down" in attempts[0][1].content

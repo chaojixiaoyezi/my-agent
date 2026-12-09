@@ -1,0 +1,211 @@
+"""S2：/workflow、/script、/skill 只读查看在 TUI（经 Gateway 与直连）和飞书群 owner 上的一致性。"""
+from __future__ import annotations
+
+import pytest
+
+from agent_py_agent.agent.assets.workflow_store import WorkflowStore
+from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.asset_view_control import (
+    asset_view_usage,
+    execute_asset_view_direct,
+    render_asset_detail,
+    render_asset_list,
+)
+from agent_py_agent.agent.gateway_parts.control_service import (
+    GatewayControlScope,
+    execute_gateway_conversation_control,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+_DESCRIPTOR = {'name': '汇总', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
+               'io_contract': {'inputs': [], 'outputs': ['result']}}
+
+
+# LLM: 真实 SimpleAgent（echo 后端，不调模型）；TUI 用本机主 owner，飞书用群 owner，共用同一 home 根。
+# 函数用途: 构造指定 owner 的 agent。
+def _agent(tmp_path, group=''):
+    return SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home'),
+                                   my_agent_owner_provider='feishu' if group else 'local',
+                                   my_agent_owner_kind='group' if group else 'main',
+                                   my_agent_owner_id=group or 'main', enable_plugins=False), tmp_path)
+
+
+# LLM: 资产全部经真实工具/Store 写入当前 owner 根；prefix 区分两个 owner 的资产 ID。
+# 函数用途: 为一个 owner 准备脚本、两个工作流（一个无描述）、一个自建 skill、一个监控。
+def _seed(agent, prefix):
+    home = agent.home_paths.owner_home_dir
+    script = ScriptsTool(home).execute({'action': 'register', 'script_id': f'{prefix}sum', 'code': 'print(1)\n',
+                                        'descriptor': _DESCRIPTOR, 'description': '汇总脚本：输出 result'})
+    assert script.ok, script.output
+    definition = {'descriptor': {'name': '巡检', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
+                                 'io_contract': {}},
+                  'steps': [{'step_id': 'a', 'name': '跑脚本', 'mode': 'deterministic_script',
+                             'script_id': f'{prefix}sum'}]}
+    saved = WorkflowsTool(home).execute({'action': 'save', 'workflow_id': f'{prefix}wf', 'definition': definition,
+                                         'description': '巡检流程：每天汇总一次'})
+    assert saved.ok, saved.output
+    plain = {**definition, 'descriptor': {**definition['descriptor'], 'id': f'{prefix}plain', 'kind': 'workflow',
+                                          'name': '旧流程'}}
+    WorkflowStore(home).save_workflow(plain)
+    skill = home / 'skills' / f'{prefix}demo'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text(f'---\nname: {prefix}demo\ndescription: 演示技能\n---\n正文\n')
+    job = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name='巡检监控', prompt='synthetic', thread_id='source',
+        schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'},
+        creator={'channel': 'feishu', 'actor_id': 'ou_a'}, now=1000,
+        execution_target={'kind': 'workflow', 'asset_id': f'{prefix}wf', 'pinned_version': 1}))[0]
+    return job['job_id']
+
+
+# LLM: 两个 owner 同一 home 根：本机主 owner 走 TUI 通道，飞书群 owner 走 feishu 通道。
+# 函数用途: 返回 (agent, scope, prefix) 两组参数。
+@pytest.fixture
+def owners(tmp_path):
+    main, group = _agent(tmp_path), _agent(tmp_path, group='oc_s2')
+    builtin = tmp_path / 'home' / 'shared' / 'builtin' / 'bdemo'
+    builtin.mkdir(parents=True)
+    (builtin / 'SKILL.md').write_text('---\nname: bdemo\ndescription: 内置演示\n---\n正文\n')
+    monitors = {'tui': _seed(main, 'm'), 'feishu': _seed(group, 'g')}
+    return {
+        'tui': (main, GatewayControlScope('local-agent', 'tui', 'c1', resolved_owner=OwnerIdentity.local_main()),
+                'm', monitors['tui']),
+        'feishu': (group, GatewayControlScope('ou_a', 'feishu', 'oc_s2',
+                                              resolved_owner=OwnerIdentity.provider_group('feishu', 'oc_s2')),
+                   'g', monitors['feishu']),
+    }
+
+
+# LLM: 经完整 Gateway 控制入口（含命令目录鉴权与 owner 解析）执行。
+# 函数用途: 执行一条查看命令。
+def _run(agent, scope, text):
+    return execute_gateway_conversation_control(agent, gateway_paths(agent), parse_conversation_control(text), scope)
+
+
+# LLM: 列表、详情、无描述、缺失 ID 在两个通道逐项一致，只有空间标签不同。
+# 函数用途: 验证三类查看命令的列表与详情。
+@pytest.mark.parametrize('surface', ['tui', 'feishu'])
+def test_views_list_and_detail_on_both_surfaces(owners, surface):
+    agent, scope, p, monitor = owners[surface]
+    listing = _run(agent, scope, '/workflow')
+    assert listing.ok and listing.details == {'total': 2, 'load_error_codes': []}
+    assert f'巡检（{p}wf） v1 启用 被1个监控使用 最近运行 未运行' in listing.message
+    assert f'旧流程（{p}plain） v1 启用 被0个监控使用 最近运行 未运行' in listing.message
+    detail = _run(agent, scope, f'/workflow {p}wf')
+    assert detail.ok
+    assert '描述：巡检流程：每天汇总一次' in detail.message
+    assert '描述版本 r1' in detail.message and '作者 agent' in detail.message and '来源 agent' in detail.message
+    assert f'监控 巡检监控（{monitor}）' in detail.message and '运行摘要：共 0 次' in detail.message
+    assert f'引用：脚本 {p}sum' in detail.message
+    assert '描述：暂无描述' in _run(agent, scope, f'/workflow workflow:{p}plain').message
+    scripts = _run(agent, scope, '/script')
+    assert f'汇总（{p}sum） v1 运行0次 最近状态 未运行 被2处引用' in scripts.message
+    script = _run(agent, scope, f'/script {p}sum')
+    assert '描述：汇总脚本：输出 result' in script.message and f'工作流 巡检（{p}wf）' in script.message
+    assert '近 30 天：运行 0 次（其中指纹命中 0 次） · 涉及监控 0 个' in script.message
+    skills = _run(agent, scope, '/skill')
+    assert f'{p}demo（{p}demo） v1.0.0 自建 主动使用 0 涉及任务 0' in skills.message
+    assert 'bdemo（bdemo） v1.0.0 内置' in skills.message
+    skill = _run(agent, scope, f'/skill {p}demo')
+    assert '描述：演示技能' in skill.message and '来自 SKILL.md' in skill.message
+    missing = _run(agent, scope, '/workflow absent')
+    assert not missing.ok and missing.error_code == 'ASSET_NOT_FOUND'
+    usage = _run(agent, scope, '/script a b')
+    assert not usage.ok and usage.error_code == 'ASSET_VIEW_USAGE'
+
+
+# LLM: 两个 owner 互相看不到对方的资产；/skills 仍走原学习候选命令。
+# 函数用途: 验证 owner 隔离与 /skills 不变。
+def test_other_owner_assets_are_invisible_and_skills_unchanged(owners):
+    main, tui_scope, _, _ = owners['tui']
+    group, feishu_scope, _, _ = owners['feishu']
+    assert _run(group, feishu_scope, '/workflow mwf').error_code == 'ASSET_NOT_FOUND'
+    assert _run(main, tui_scope, '/script gsum').error_code == 'ASSET_NOT_FOUND'
+    assert 'gwf' not in _run(main, tui_scope, '/workflow').message
+    assert 'mdemo' not in _run(group, feishu_scope, '/skill').message
+    assert parse_conversation_control('/skills').kind == 'skills'
+    assert parse_conversation_control('/skill').kind == 'skill'
+
+
+# LLM: TUI 直连（不经 Gateway）与经 Gateway 的 TUI 输出同一正文。
+# 函数用途: 验证直连入口一致。
+def test_direct_tui_matches_gateway_tui(owners):
+    agent, scope, p, _ = owners['tui']
+    for text in ('/workflow', f'/workflow {p}wf', '/script', '/skill', f'/skill {p}demo'):
+        direct = execute_asset_view_direct(agent, parse_conversation_control(text), usage_provider=asset_view_usage)
+        through = _run(agent, scope, text)
+        assert direct.ok and through.ok
+        assert direct.message.split('\n', 1)[1] == through.message.split('\n', 1)[1]
+
+
+# LLM: 渲染是纯函数：飞书列表最多 50 行并提示详情命令，超长描述截断；usage 钩子给出时显示统计。
+# 函数用途: 验证飞书长度收口与 usage 渲染。
+def test_render_im_limits_and_usage_hook():
+    rows = [{'kind': 'skill', 'id': f's{index:03d}', 'name': f'技能{index}', 'version': '1.0.0', 'enabled': True,
+             'source': 'learned', 'used_by': [], 'refs': {}, 'runtime_summary': {}} for index in range(60)]
+    im = render_asset_list('skill', rows, surface='im', usage={'s000': {'active_uses': 7, 'task_count': 3}})
+    assert im.count('\n') == 51 and '另有 10 个未显示' in im
+    assert '技能0（s000） v1.0.0 学习 主动使用 7 涉及任务 3' in im
+    assert render_asset_list('skill', rows, surface='local').count('\n') == 61
+    item = {**rows[0], 'description': '长' * 4000, 'description_revision': 2, 'description_updated_at': '',
+            'description_updated_by': {'kind': 'user', 'display': '小叶'}, 'description_source': 'user',
+            'description_origin': 'block', 'when_to_use': ''}
+    detail = render_asset_detail('skill', item, surface='im', usage={'active_uses': 7, 'task_count': 3,
+                                                                     'lifecycle': '已固定', 'quality': '好评 3'})
+    assert '共 4000 字' in detail and '作者 小叶' in detail and '生命周期：已固定' in detail
+    assert '近 30 天：主动使用 7 次 · 涉及任务 3 个' in detail and '质量：好评 3' in detail
+    assert '长' * 4000 in render_asset_detail('skill', item, surface='local')
+
+
+# LLM: 默认统计来源把 asset_usage 的字段换成视图字段：skill 取不同任务数、学习生命周期与效果，脚本取运行与指纹命中。
+# 函数用途: 验证 usage 适配器的字段换算与脚本详情的运行统计行。
+def test_usage_adapter_maps_asset_usage_shapes(monkeypatch):
+    from agent_py_agent.agent.assets import asset_usage as usage_module
+
+    replies = {
+        'skill': {'kind': 'skill', 'id': 'k1', 'window_days': 30, 'carried_injections': 25, 'active_uses': 5,
+                  'distinct_tasks': 2, 'helped': 3, 'hurt': 1,
+                  'lifecycle': {'state': 'trial', 'quality': 'trial', 'uses_to_establish': 2}},
+        'script': {'kind': 'script', 'id': 's1', 'window_days': 30, 'runs': 96, 'failures': 2, 'last_status': 'succeeded',
+                   'by_monitor': [{'monitor': {'kind': 'monitor', 'id': 'job_a'}, 'runs': 72},
+                                  {'monitor': {'kind': 'monitor', 'id': 'job_b'}, 'runs': 24}], 'fingerprint_hits': 90},
+    }
+    seen = []
+
+    def fake(owner_home, kind, asset_id, *, window_days=7, now=None):
+        seen.append((owner_home, kind, asset_id, window_days))
+        return replies[kind]
+
+    monkeypatch.setattr(usage_module, 'asset_usage', fake)
+    skill = asset_view_usage('/h', 'skill', 'k1', 30)
+    assert seen[-1] == ('/h', 'skill', 'k1', 30)
+    assert skill == {'window_days': 30, 'active_uses': 5, 'task_count': 2, 'lifecycle': '试用（还差 2 次转正）',
+                     'quality': '试用 · 有帮助 3 次 · 有妨碍 1 次 · 自动携带 25 次'}
+    script = asset_view_usage('/h', 'script', 's1', 30)
+    assert script == {'window_days': 30, 'runs': 96, 'fingerprint_hits': 90, 'monitor_count': 2}
+    row = {'kind': 'script', 'id': 's1', 'name': '汇总', 'version': '1', 'enabled': True, 'scope_layer': 'owner',
+           'used_by': [], 'refs': {}, 'runtime_summary': {'run_count': 6}, 'description': ''}
+    detail = render_asset_detail('script', row, usage=script)
+    assert '近 30 天：运行 96 次（其中指纹命中 90 次） · 涉及监控 2 个' in detail and '主动使用' not in detail
+
+
+# LLM: 运行摘要来自 SQLite 聚合（含非阻塞记录），列表与详情都显示；两个通道一致。
+# 函数用途: 验证运行次数与最近状态。
+@pytest.mark.parametrize('surface', ['tui', 'feishu'])
+def test_views_show_run_summaries(owners, surface):
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    agent, scope, p, _ = owners[surface]
+    home = agent.home_paths.owner_home_dir
+    ScriptStore(home).record_run_summary(f'{p}sum', 'failed', 5, blocking=True, last_error='boom')
+    ScriptStore(home).record_run_summary(f'{p}sum', 'success', 5, blocking=False, run_id='second')
+    WorkflowStore(home).record_run_summary(f'{p}wf', 'success', 7, blocking=True)
+    assert f'汇总（{p}sum） v1 运行2次 最近状态 成功 被2处引用' in _run(agent, scope, '/script').message
+    assert '运行摘要：共 1 次 · 最近' in _run(agent, scope, f'/workflow {p}wf').message
+    assert '成功 · 连续失败 0 次' in _run(agent, scope, f'/workflow {p}wf').message

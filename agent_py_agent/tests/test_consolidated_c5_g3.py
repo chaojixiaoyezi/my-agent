@@ -779,7 +779,7 @@ def test_schedule_tool_creates_verified_user_source_under_original_group_grant(t
         return {'items': [{'message_id': 'om_exact', 'chat_id': raw['chat_id'], 'sender': {
             'sender_type': 'user', 'id_type': 'open_id', 'id': actor.actor_id, 'tenant_key': raw['tenant_key']}}]}
     monkeypatch.setattr(facts, '_read', read)
-    outcome = ScheduleTool(agent).execute({'action': 'create', 'name': '指定成员', 'prompt': '合成条件',
+    outcome = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '指定成员', 'prompt': '合成条件',
         'schedule_kind': 'event_source', 'event_source': {'source_message_ids': ['om_exact']}})
     assert outcome.ok, outcome.output
     job = agent.scheduler_repository.list_jobs()[0][0]

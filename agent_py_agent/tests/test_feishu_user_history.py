@@ -40,11 +40,19 @@ def authorized(ctx, monkeypatch, tmp_path):
     ctx.chat_mode = 'p2p'
     ctx.user_in_chat = ctx.bot_in_chat = True
     ctx.authority_calls = []
+    ctx.name_calls = []
+    ctx.members = [{'member_id_type': 'open_id', 'member_id': 'ou_a', 'name': '成员甲'}]
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
             if parsed.path == '/authen/v1/user_info':
                 data = {'open_id': 'ou_synthetic'}
+            elif parsed.path.startswith('/im/v1/chats/') and parsed.path.endswith('/members'):
+                ctx.name_calls.append(parsed.path)
+                data = {'items': ctx.members, 'has_more': False}
+            elif parsed.path.startswith('/contact/v3/users/'):
+                ctx.name_calls.append(parsed.path)
+                data = {'user': {'name': '通讯录' + parsed.path.rsplit('/', 1)[-1]}}
             elif parsed.path.startswith('/im/v1/chats/'):
                 bearer = self.headers.get('Authorization')
                 ctx.authority_calls.append((parsed.path, bearer))
@@ -151,7 +159,8 @@ def test_other_owner_actor_or_revocation_never_reaches_history_http(authorized, 
         row['actor_id' if fault == 'actor' else 'status'] = 'ou_other' if fault == 'actor' else 'revoked'
         write_json_file_atomic(oauth.oauth_path(ctx.agent, 'ou_synthetic'), row)
     result = ChannelMessagesTool(ctx.agent).execute({'action': 'list_chats', 'selector': 'user'})
-    assert not result.ok and result.error_code in {'FEISHU_USER_AUTH_REQUIRED', 'CHANNEL_MESSAGES_SCOPE_UNVERIFIED'}
+    assert not result.ok
+    assert result.error_code == ('CHANNEL_MESSAGES_SCOPE_UNVERIFIED' if fault == 'group_owner' else 'FEISHU_USER_AUTH_REQUIRED')
     assert ctx.history_calls == []
 
 
@@ -286,10 +295,11 @@ def test_remaining_history_budget_reaches_process_timeout_and_cleanup(authorized
 
 @pytest.mark.parametrize('mode,user_member,bot_member,allowed', [
     ('group', True, True, True), ('topic', True, True, True),
-    ('group', False, True, False), ('group', True, False, False),
+    ('group', False, True, False), ('group', True, False, True),
     ('p2p', False, False, True),
 ])
-def test_user_history_requires_both_group_members_but_not_p2p(authorized, mode, user_member, bot_member, allowed):
+def test_user_history_requires_user_membership_but_never_the_bot(authorized, mode, user_member, bot_member, allowed):
+    """D3：本人身份读群只核本人在群，不预查本应用机器人（无机器人群、外部群机器人查不到都可读）。"""
     ctx = authorized
     ctx.chat_mode, ctx.user_in_chat, ctx.bot_in_chat = mode, user_member, bot_member
     ctx.history_replies.append({'items': [message(chat='oc_ab')], 'has_more': False, 'page_token': ''})
@@ -300,39 +310,77 @@ def test_user_history_requires_both_group_members_but_not_p2p(authorized, mode, 
         assert len(ctx.history_calls) == 1 and ctx.history_calls[0][2] == 'Bearer Synthetic-Access-Token'
         assert json.loads(result.output)['items'][0]['message_id'] == 'om_1'
     else:
+        assert result.error_code == 'FEISHU_USER_NOT_IN_CHAT'
+        assert json.loads(result.output)['next_action']
         assert not ctx.history_calls and 'om_1' not in result.output
     membership = [row for row in ctx.authority_calls if row[0].endswith('/members/is_in_chat')]
+    assert all(row[1] != 'Bearer Synthetic-Bot-Token' for row in ctx.authority_calls)
     if mode == 'p2p':
         assert not membership
     elif allowed:
-        assert [row[1] for row in membership] == ['Bearer Synthetic-Access-Token', 'Bearer Synthetic-Bot-Token'] * 2
+        assert [row[1] for row in membership] == ['Bearer Synthetic-Access-Token'] * 2
 
 
 @pytest.mark.parametrize('member', ['user', 'bot'])
-def test_group_member_leaving_between_pages_discards_buffer(authorized, member):
+def test_group_member_leaving_between_pages(authorized, member):
     ctx = authorized
     ctx.chat_mode = 'group'
-    ctx.history_replies.append({'items': [message(chat='oc_ab')], 'has_more': True, 'page_token': 'later'})
+    ctx.history_replies.extend([{'items': [message(chat='oc_ab')], 'has_more': True, 'page_token': 'later'},
+                                {'items': [message(2, chat='oc_ab')], 'has_more': False, 'page_token': ''}])
     def leave():
         setattr(ctx, member + '_in_chat', False)
     ctx.history_hook = leave
     result = ChannelMessagesTool(ctx.agent).execute({'action': 'list', 'selector': 'user', 'chat_id': 'oc_ab',
         'start_time': 100, 'end_time': 200})
-    assert not result.ok and len(ctx.history_calls) == 1
-    assert 'om_1' not in result.output and 'channel_messages' not in (result.result_envelope or {})
+    if member == 'user':
+        # 本人中途退群：丢弃已缓冲页，不发第二页。
+        assert not result.ok and result.error_code == 'FEISHU_USER_NOT_IN_CHAT' and len(ctx.history_calls) == 1
+        assert 'om_1' not in result.output and 'channel_messages' not in (result.result_envelope or {})
+    else:
+        # 机器人离群与本人身份读取无关（D3）。
+        assert result.ok and len(ctx.history_calls) == 2
+        assert [item['message_id'] for item in json.loads(result.output)['items']] == ['om_1', 'om_2']
 
 
-def test_unknown_chat_mode_and_wrong_bot_application_never_read_history(authorized, monkeypatch):
+def test_unknown_chat_mode_rejected_and_bot_application_never_consulted(authorized, monkeypatch):
     from agent_py_agent.agent.adapter import feishu_provider_facts
     ctx = authorized
     tool = ChannelMessagesTool(ctx.agent)
     query = {'action': 'list', 'selector': 'user', 'chat_id': 'oc_ab', 'start_time': 100, 'end_time': 200}
     ctx.chat_mode = 'unverified'
-    assert not tool.execute(query).ok and not ctx.history_calls
+    unknown = tool.execute(query)
+    assert not unknown.ok and unknown.error_code == 'FEISHU_PROVIDER_RESPONSE_INVALID' and not ctx.history_calls
     ctx.chat_mode = 'group'
-    monkeypatch.setattr(feishu_provider_facts, '_provider', lambda agent: (
-        SimpleNamespace(app_id='other-synthetic-app'), 'Synthetic-Bot-Token'))
+    def no_bot(agent):
+        raise AssertionError('user identity reads must not consult the bot credential')
+    monkeypatch.setattr(feishu_provider_facts, '_provider', no_bot)
+    ctx.history_replies.append({'items': [message(chat='oc_ab')], 'has_more': False, 'page_token': ''})
     result = tool.execute(query)
-    assert not result.ok and result.error_code == 'FEISHU_PROVIDER_AUTH_UNAVAILABLE'
-    assert not ctx.history_calls
+    assert result.ok, result.output
+    assert len(ctx.history_calls) == 1
     assert all(token != 'Bearer Synthetic-Bot-Token' for _, token in ctx.authority_calls)
+
+
+@pytest.mark.parametrize('mode', ['', None])
+def test_chat_without_mode_means_user_not_in_chat(authorized, mode):
+    """飞书文档：调用者不在会话里时，会话信息不含 chat_mode。"""
+    ctx = authorized
+    ctx.chat_mode = mode
+    result = ChannelMessagesTool(ctx.agent).execute({'action': 'list', 'selector': 'user', 'chat_id': 'oc_ab',
+        'start_time': 100, 'end_time': 200})
+    assert not result.ok and result.error_code == 'FEISHU_USER_NOT_IN_CHAT'
+    assert not ctx.history_calls
+
+
+def test_list_results_carry_sender_names_from_chat_members(authorized):
+    ctx = authorized
+    ctx.chat_mode = 'group'
+    ctx.history_replies.append({'items': [message(chat='oc_ab'), message(2, sender='ou_b', chat='oc_ab')],
+                                'has_more': False, 'page_token': ''})
+    result = ChannelMessagesTool(ctx.agent).execute({'action': 'list', 'selector': 'user', 'chat_id': 'oc_ab',
+        'start_time': 100, 'end_time': 200})
+    assert result.ok, result.output
+    data = json.loads(result.output)
+    assert [item['sender_name'] for item in data['items']] == ['成员甲', '通讯录ou_b']
+    assert data['coverage']['sender_names'] == {'status': 'complete', 'unresolved_count': 0, 'reasons': [], 'notes': []}
+    assert ctx.name_calls == ['/im/v1/chats/oc_ab/members', '/contact/v3/users/ou_b']

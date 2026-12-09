@@ -142,6 +142,21 @@ def _monitor_badge(home, identifier, job):
     return _monitor_dict(home, identifier, binding or {}, job or {}, describe_version=_pinned_badge_version)
 
 
+# LLM: 依赖反查只用绑定字段与refs：同一盘点和ID校验、同一refs与绑定元数据，按徽章口径投影；不读最近运行（完整描述符
+#   每个监控都重读整份store.json并查历史索引）、描述旁路和版本索引，300个监控时快近10倍。
+# 函数用途: 列出本Owner监控的轻量描述，供“哪些监控用到某个工作流”这类反查。
+def list_monitor_refs(owner_home):
+    home = Path(owner_home).absolute()
+    jobs, identifiers = _monitor_inventory(home)
+    rows = []
+    for identifier in identifiers:
+        job = jobs.get(identifier)
+        if job is not None and job.get('job_id') != identifier:
+            raise ValueError('Scheduler Job与监控ID不匹配')
+        rows.append(_monitor_badge(home, identifier, job))
+    return rows
+
+
 def list_monitor_badges(owner_home, *, allow_stale=False):
     """监控提示消费已核验摘要，不读取版本索引或当前资产内容；allow_stale 只给提示词展示面沿用最后提交行。"""
     from .workspace_assets import committed_monitor_badges
@@ -172,7 +187,11 @@ def get_monitor_descriptor(owner_home, monitor_id, scheduler_job=None, *, for_up
         active = _latest_run(store.get('runs'), identifier)
         archived = _archived_run(home, store.get('owner', {}), identifier)
         job['_last_run'] = _latest_run({'active': active, 'archived': archived}, identifier)
-    return _monitor_dict(home, identifier, binding or {}, job)
+    from ..scheduler.monitor_state import read_description_block
+
+    # 描述旁路文件只在完整描述符这里读；提示词展示面的监控徽章按运行刷新，不读描述文件。
+    block = read_description_block(home, identifier, prefix=('data', 'scheduler')) if identifier.startswith('job_') else None
+    return _monitor_dict(home, identifier, binding or {}, job, description_block=block)
 
 
 # LLM: 时间只转换结构化epoch，缺失保None；不把当前时间或文案当成最后运行证据。
@@ -221,15 +240,34 @@ def _describe_monitor_version(home, target, pin):
     return projection
 
 
-def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_monitor_version):
-    schedule = _schedule(job, binding)
-    refs = dict(binding.get('refs', {}))
+# LLM: 只读结构化字段：执行目标、规则工具/预检、skill_refs 与声明 uses；不解释 prompt 或描述正文，不执行动作。
+# 函数用途: 汇总一个监控引用到的资产 {workflows, scripts, skills}，供描述符拓扑与调度工具 R4 提示共用。
+def monitor_asset_refs(job, base=None):
+    from ..scheduler.monitor_state import monitor_declared_uses
+
+    refs = dict(base or {})
     for kind, identifiers in _scheduler_tool_asset_ids(job).items():
         refs[kind] = list(dict.fromkeys([*refs.get(kind, []), *identifiers]))
     refs['skills'] = list(dict.fromkeys([*refs.get('skills', []), *_scheduler_skill_ids(job.get('skill_refs', []))]))
     for kind, asset_id in _target_refs(job):
         key = kind + 's'
         refs[key] = list(dict.fromkeys([*refs.get(key, []), asset_id]))
+    declared = monitor_declared_uses(job)
+    for item in (*declared['uses'], *(entry for rows in declared['rules'].values() for entry in rows)):
+        key = item['kind'] + 's'
+        refs[key] = list(dict.fromkeys([*refs.get(key, []), item['id']]))
+    return refs
+
+
+def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_monitor_version, description_block=None):
+    from ..scheduler.monitor_state import (
+        description_first_line,
+        monitor_declared_uses,
+        monitor_logic_version,
+    )
+
+    schedule = _schedule(job, binding)
+    refs = monitor_asset_refs(job, binding.get('refs', {}))
     metadata = binding.get('metadata')
     metadata = metadata if isinstance(metadata, dict) else {}
     metadata = {**metadata, 'alias': _alias(metadata.get('alias') or job.get('name') or identifier),
@@ -240,11 +278,24 @@ def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_
     pin = metadata.get('pinned_version')
     if isinstance(target, dict) and type(pin) is int and pin > 0:
         metadata['version_projection'] = describe_version(home, target, pin)
+    # 描述块只作投影：调度监控取旁路文件，绑定型监控沿用绑定 metadata 里已有的描述块；没有就不加键。
+    if description_block is not None:
+        metadata['asset_description'] = dict(description_block)
+    block = metadata.get('asset_description') if isinstance(metadata.get('asset_description'), dict) else None
+    scheduled = 'version' in job
+    if scheduled:
+        metadata['logic_version'] = monitor_logic_version(job)
+    declared = monitor_declared_uses(job)
+    if declared['uses'] or declared['rules']:
+        metadata['declared_uses'] = declared
+    if job.get('creation_basis'):
+        metadata['creation_basis'] = str(job['creation_basis'])
     runtime = {'last_run_at': _run_time(job.get('last_run_at')), 'last_status': job.get('last_run_status', ''),
                'last_duration_ms': job.get('last_duration_ms'), 'run_count': job.get('run_count', 0),
                'consecutive_failures': job.get('consecutive_failures', 0), 'last_error': job.get('last_error') or ''}
     descriptor = AssetDescriptor(id=identifier, kind='monitor', name=binding.get('name') or job.get('name') or identifier,
-        summary=binding.get('summary') or job.get('prompt', ''), version=str(job.get('version', binding.get('version', '1.0.0'))),
+        summary=description_first_line(block) or binding.get('summary') or job.get('prompt', ''),
+        version=str(metadata['logic_version']) if scheduled else str(binding.get('version', '1.0.0')),
         owner_id=job.get('owner', {}).get('id', home.name), refs=refs, runtime_summary=runtime, revision=binding.get('revision', 0),
         metadata={**metadata, 'schedule_spec': schedule, 'scheduler_skill_refs': job.get('skill_refs', [])}, **{key: binding.get(key, ()) for key in
             ('access_targets', 'data_sources', 'credential_refs')}).to_dict()

@@ -446,7 +446,7 @@ def _create_job(space, targets):
 
         actor = agent._current_run_params.host_channel_actor
         grant_synthetic_group_monitor_capability(agent, actor, members=set(_MEMBERS))
-    result = ScheduleTool(agent).execute({'action': 'create', 'name': '合成日志监控', 'prompt': '检查日志系统',
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成日志监控', 'prompt': '检查日志系统',
         'schedule_kind': 'every', 'every_seconds': 600, 'credential_targets': targets,
         '__tool_call_id': uuid.uuid4().hex})
     assert result.ok, result.output
@@ -524,7 +524,7 @@ def test_registered_script_resolves_alias_every_run_and_follows_rotation(tmp_pat
     space = _space(tmp_path, kind)
     first = _secret(kind, 'script-1')
     ref1 = _submit(space, LOG_PORTAL, secret=first, alias=LOG_ALIAS)
-    registered = _tool(space, 'scripts', {'action': 'register', 'script_id': 'log_check', 'code': _SCRIPT,
+    registered = _tool(space, 'scripts', {'action': 'register', 'description': '测试描述', 'script_id': 'log_check', 'code': _SCRIPT,
         'descriptor': {'name': '日志巡检', 'access_targets': [], 'data_sources': [],
                        'credential_refs': [{'credential_ref': ref1, 'alias': LOG_ALIAS}],
                        'io_contract': {'inputs': [], 'outputs': ['digest', 'ref']}}})

@@ -115,6 +115,22 @@ enable_capability_package_selection: false
 # - 主会话最多记 5 个方法；包保留最近 8 份已读资料路径，目录标注在用；压缩后按原授权带回入口和重读参数，含引用行和中途压缩后的补带。
 # - 不增加模型调用，不执行资源或扩大权限；关闭时不记账、不带回，目录保持原字节。改完马上生效，预算仍缓存。
 conversation_method_carry_enabled: true
+# 一个方法连续被带回这么多轮（每次压缩后带回算一轮）都没有被模型主动读取，就停止带回；主动读取后清零并恢复带回。0 表示从不停止。
+conversation_method_carry_stop_rounds: 20
+# 定时轮次的使用统计（工具调用、脚本/工作流/skill 使用）按 owner 多久刷新一次，单位秒；0 表示只随每日留存维护刷新。
+# - 由 Gateway 的 owner 维护拍（local/main 与飞书 owner 同一路径）和独立 CLI 维护入口触发，单次刷新最多 5 秒。
+asset_usage_refresh_seconds: 900
+# 监控重复操作自动固化（脚本 → 固定脚本、反复读取的文档 → 不注入的 skill、固定脚本序列 → 工作流草稿）回看的天数窗口，1–90。
+# - 与使用统计同一刷新间隔，在 owner 维护拍里检测；只登记资产与监控 uses，不改任何运行行为，不调用模型。
+asset_promotion_window_days: 3
+# 同一脚本/文档/脚本序列在窗口内至少出现在这么多个不同轮次才自动固化，至少 2；被拒绝过的不再提议。
+asset_promotion_min_rounds: 3
+# 存量资产描述回填（R3）开关：维护时给还没有描述的监控、工作流、固定脚本、自建或学习来的 skill 补写一段描述，来源记 agent。
+# - 只补"没有描述"的资产和系统登记要重写的资产；用户写过的描述绝不覆盖；内置、共享 skill 用 SKILL.md 自带描述，不补。
+# - 本机 main 用 owner 自己的辅助模型在后台生成；飞书 owner 与模型失败时用按定义生成的模板，改动摘要里写明。
+asset_description_backfill_enabled: true
+# 每个 owner 每遍（默认 15 分钟一遍）最多补写几个资产的描述。
+asset_description_backfill_max_assets: 5
 # 选择请求的输入预算，包含用户需求、完整候选摘要和响应 schema；0 不设独立配额，仍受模型窗口限制。
 # 候选只受输入预算限制，不受推荐候选数上限限制；预算不足按现有推荐打分稳定排序，同分保留原序，不过滤零分包。
 # 后端原有结构化重试可能带来多次 HTTP；输出沿原模型配置，不保证固定一次 HTTP 或固定总 token。

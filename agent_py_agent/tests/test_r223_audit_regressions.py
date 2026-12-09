@@ -238,8 +238,10 @@ def test_idle_status_uses_owner_model_choice_without_changing_active_request(mon
 def test_schedule_list_honors_limit(tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler import tool as schedules
     monkeypatch.setattr(schedules, "_job_projection", lambda job, **kwargs: job)
+    # 列表会读监控描述旁路文件（S1），替身仓库需要给出 root 与 owner；目录不存在时就是没有描述。
     repository = SimpleNamespace(list_jobs=lambda: ([{"job_id": str(i)} for i in range(6)], []),
-                                 active_runs_by_job=lambda: ({}, []))
+                                 active_runs_by_job=lambda: ({}, []), root=tmp_path / "scheduler",
+                                 owner={"provider": "local", "kind": "main", "id": "local/main"})
     from agent_py_agent.agent.user_space.home_layout import home_paths
 
     tool = schedules.ScheduleTool(SimpleNamespace(home_paths=home_paths(tmp_path / "home"), _current_run_params=None))

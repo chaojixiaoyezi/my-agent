@@ -41,6 +41,20 @@ WORKFLOW_ON_ERROR_POLICIES = ("escalate_to_agent", "fail", "skip")
 BUSINESS_WORKFLOW_METADATA = 'business_workflow'
 
 
+# LLM: 只用于 run_command 的 tool_call 步骤；没写时只认 0，与原工具成败一致；0 总是成功。
+# 函数用途: 校验并返回按成功记录的命令退出码（1–16 个 0–255 的整数），供保存校验和步骤执行共用。
+def run_command_ok_exit_codes(tool_spec) -> frozenset[int]:
+    if not isinstance(tool_spec, Mapping) or 'ok_exit_codes' not in tool_spec:
+        return frozenset({0})
+    if str(tool_spec.get('tool_name') or '').strip() != 'run_command':
+        raise ValueError('tool_spec.ok_exit_codes 只用于 run_command')
+    codes = tool_spec['ok_exit_codes']
+    if (not isinstance(codes, (list, tuple)) or not 1 <= len(codes) <= 16
+            or any(type(code) is not int or not 0 <= code <= 255 for code in codes)):
+        raise ValueError('tool_spec.ok_exit_codes 必须是 1–16 个 0–255 的整数')
+    return frozenset({0, *codes})
+
+
 # LLM: 纯验证错误复用原宿主信封；not_started只表示本次拒绝，不否定旧运行的既有任务责任。
 # 类用途: 为不支持的异步批处理提供稳定错误码和安全步骤定位。
 class WorkflowForeachAgentTaskUnsupported(HostAPIError):
@@ -105,6 +119,13 @@ def execution_definition_ref(value, *, kind=None):
                           if key not in ('description', 'ui_position', 'next_step_ids')}
                          for step in value.get('steps', ())]
     return _asset_execution_definition_ref(projected, kind=kind)
+
+
+# LLM: 逻辑身份沿执行引用（已排除步骤展示字段）；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
+# 函数用途: 计算工作流定义字典（to_dict 形状）的逻辑身份。
+def _logic_ref(value):
+    descriptor = {**value['descriptor'], 'enabled': True, 'owner_id': ''}
+    return execution_definition_ref({**value, 'descriptor': descriptor, 'enabled': True})
 
 
 def workflow_content_changed(definition, previous):
@@ -192,6 +213,7 @@ class WorkflowStepSpec(_Record):
                     raise ValueError("retry_policy.retryable_codes 必须是字符串序列")
         if self.tool_spec is not None and not isinstance(self.tool_spec, dict):
             raise ValueError("tool_spec 必须是字典")
+        run_command_ok_exit_codes(self.tool_spec)
         if self.notification_spec is not None and not isinstance(self.notification_spec, dict):
             raise ValueError("notification_spec 必须是字典")
         super().__post_init__()
@@ -234,6 +256,17 @@ class WorkflowStepSpec(_Record):
 # 类用途: 组合工作流描述符、步骤序列与可选Markdown说明。
 @dataclass(frozen=True)
 class WorkflowDefinition(_Record):
+    _FIELD_PATH = 'definition'
+    # 模型常把描述符字段和输入输出写到 definition 根上（E2E 被拒样本）。
+    _FIELD_MOVES = {
+        **dict.fromkeys(('inputs', 'outputs', 'io_contract', 'input', 'output', 'output_map'),
+                        '工作流的输入输出写在 definition.descriptor.io_contract 里（inputs、outputs 都是字段名数组）'),
+        **dict.fromkeys(('name', 'summary', 'tags', 'access_targets', 'data_sources', 'credential_refs', 'version'),
+                        '这个字段属于 definition.descriptor，写到 descriptor 里'),
+        'schema_version': 'schema_version 不用写；要写只能写在 definition.descriptor 里',
+        'id': 'id 不用写，工作流 ID 用这次调用最外层的 workflow_id',
+        'workflow_id': 'workflow_id 是这次调用最外层的参数（和 definition 同级），不写在 definition 里',
+    }
     descriptor: AssetDescriptor
     steps: tuple[WorkflowStepSpec, ...]
     body_markdown: str = ""
@@ -395,6 +428,12 @@ class WorkflowStore(_AssetStore):
             metadata['_run_summary_generation'] = previous.descriptor.metadata['_run_summary_generation']
         else:
             metadata.pop('_run_summary_generation', None)
+        # 描述块不进 metadata，只由描述作用域写旁路文件；R2 在锁内对照旧定义判定，旁路文件在定义落盘前提交。
+        from .description_scope import merge_description
+        metadata, write_description = merge_description(
+            self.owner_home, 'workflow', definition.descriptor.id, metadata, created=previous is None,
+            logic_changed=lambda: _logic_ref(definition.to_dict()) != _logic_ref(previous.to_dict()),
+            owner_id=definition.descriptor.owner_id)
         definition = replace(definition, descriptor=replace(definition.descriptor, metadata=metadata))
         definition = with_workflow_step_refs(definition)
         business = definition.descriptor.metadata.get(BUSINESS_WORKFLOW_METADATA)
@@ -416,6 +455,8 @@ class WorkflowStore(_AssetStore):
         payload.update({key: value for key, value in definition.to_dict().items()
                         if key in ('edges', 'schedule_ids', 'datasource_ids')})
         from ..workflows.reference_index import mark_pending, publish_committed
+        if write_description is not None:
+            write_description()
         mark_pending(self, definition.descriptor.id)
         self._write(payload, {"WORKFLOW.md": definition.body_markdown or None})
         saved = self._readback_after_commit(definition.descriptor.id)
@@ -567,6 +608,13 @@ class WorkflowStore(_AssetStore):
         mark_pending(self, workflow_id)
         deleted = super()._delete(workflow_id)
         publish_committed(self, workflow_id, None)
+        if deleted:
+            from .description_scope import remove_description_block
+            # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时 merge_description 会把残留当过期处理。
+            try:
+                remove_description_block(self.owner_home, 'workflow', workflow_id)
+            except (OSError, ValueError):
+                pass
         return deleted
 
     # LLM: 仅本Owner原根锁/集合锁内改变运行闸；两层enabled同步，不修改步骤、凭据或运行快照。

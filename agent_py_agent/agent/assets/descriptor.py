@@ -68,12 +68,13 @@ def clean_json(value):
 class AssetDescriptorValidationError(ValueError):
     """资产纯值校验错误；只报告字段与结构，不回显输入正文。"""
 
-    def __init__(self, path, expected, actual_type, example):
+    def __init__(self, path, expected, actual_type, example, *, message=None):
         self.field = path
         self.expected = expected
         self.actual_type = actual_type
         self.example = example
-        ValueError.__init__(self, f'ASSET_DESCRIPTOR_INVALID: {path} 期望 {expected}，实际 {actual_type}；'
+        ValueError.__init__(self, f'ASSET_DESCRIPTOR_INVALID: {message}' if message else
+                            f'ASSET_DESCRIPTOR_INVALID: {path} 期望 {expected}，实际 {actual_type}；'
                             f'示例 {example}；此校验不写入资产，请修正此字段后重新调用')
 
 
@@ -156,6 +157,10 @@ def _record_field_readers(record_fields):
 # 类用途: 给所有资产值对象提供严格序列化和恢复，避免各存储自行宽松解析。
 class _Record:
     __slots__ = ()
+    # 报错路径的前缀：工作流定义本身是 definition 层（WorkflowDefinition 覆盖），其余值对象沿用 descriptor。
+    _FIELD_PATH = 'descriptor'
+    # {这一层常被写错的字段名: 该写到哪}；只读，子类按层覆盖。
+    _FIELD_MOVES = {}
 
     # LLM: dataclass生成构造器调用本钩子；冻结实例只在初始化时归一字段。
     # 函数用途: 校验并复制类型，拒绝负计数、空标识符和未知种类/评估决定。
@@ -180,7 +185,7 @@ class _Record:
             if isinstance(self, AssetDescriptor) and self.kind not in ASSET_KINDS:
                 raise ValueError("未知资产kind")
             if isinstance(self, EvaluatedCandidate) and self.decision not in {"active", "ignored", "pending"}:
-                raise ValueError("未知候选评估decision")
+                raise ValueError("descriptor.data_sources[].evaluated_candidates[].decision 只能是 active、ignored 或 pending")
         if isinstance(self, AssetRefs):
             for name, read in readers:
                 for value in (() if name == 'skill_dir' else read(self)):
@@ -201,20 +206,24 @@ class _Record:
     @classmethod
     def from_dict(cls, payload):
         if not isinstance(payload, dict):
-            raise AssetDescriptorValidationError("descriptor", "object", type(payload).__name__, "{}")
+            raise AssetDescriptorValidationError(cls._FIELD_PATH, "object", type(payload).__name__, "{}")
         values = clean_json(payload)
-        if cls is AssetDescriptor and values.pop("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
-            raise ValueError("不支持的资产协议版本")
+        if cls is AssetDescriptor and (version := values.pop("schema_version", SCHEMA_VERSION)) != SCHEMA_VERSION:
+            raise ValueError(f'{cls._FIELD_PATH}.schema_version 只能是 "{SCHEMA_VERSION}"（资产协议标识，不是内容版本号），'
+                             f'也可以不写；收到的是{_json_kind(version)}；此校验不写入资产，请修正后重新调用')
         declared = {item.name: item for item in fields(cls)}
         unknown = values.keys() - declared.keys()
         if unknown:
             name = next(iter(unknown))
             name = name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', name) else '<unknown>'
-            raise AssetDescriptorValidationError('descriptor.' + name, 'declared field', 'unknown field',
-                '允许字段: ' + ', '.join(list(declared)[:16]))
+            allowed = ', '.join(list(declared)[:16])
+            hint = cls._FIELD_MOVES.get(name) or '删掉它，或按工具说明写到正确的位置'
+            raise AssetDescriptorValidationError(cls._FIELD_PATH + '.' + name, 'declared field', 'unknown field',
+                '允许字段: ' + allowed, message=f'{cls._FIELD_PATH}.{name} 不是这一层能写的字段；这一层能写: {allowed}；'
+                f'{hint}；此校验不写入资产，请修正后重新调用')
         for name, item in declared.items():
             if name not in values and item.default is MISSING and item.default_factory is MISSING:
-                raise AssetDescriptorValidationError('descriptor.' + name,
+                raise AssetDescriptorValidationError(cls._FIELD_PATH + '.' + name,
                     _annotation_description(get_type_hints(cls)[name]), 'missing', '按字段类型补齐必填值')
         return cls(**values)
 
@@ -316,20 +325,34 @@ class IOContract(_Record):
 # 函数用途: 规范必选/可空输出及JSON类型，任何不支持的形状都在执行之前拒绝。
 def output_contract_fields(contract):
     if not isinstance(contract, dict):
-        raise ValueError('输出合同必须为对象')
+        raise ValueError(f'io_contract 须为对象，例如 {{"outputs": ["stdout"]}}，没有就写 {{}}；收到的是{_json_kind(contract)}')
     expected = contract.get('outputs', contract.get('expected_output_keys', ()))
     if 'expected_output_keys' in contract and 'outputs' in contract and contract['expected_output_keys'] != contract['outputs']:
         raise ValueError('输出合同声明冲突')
     nullable = contract.get('nullable_outputs', ())
     types = contract.get('output_types', {})
-    for values in (expected, nullable):
+    # 拒绝时说清是哪个字段、收到了什么形状、该怎么写；只描述形状，不回显值。
+    outputs_name = 'outputs' if 'outputs' in contract or 'expected_output_keys' not in contract else 'expected_output_keys'
+    for name, values in ((outputs_name, expected), ('nullable_outputs', nullable)):
         if not isinstance(values, (list, tuple)) or not all(isinstance(key, str) and key.strip() for key in values):
-            raise ValueError('输出字段必须为非空字符串列表')
+            got = (f'收到的是{_json_kind(values)}' if not isinstance(values, (list, tuple)) else
+                   '数组里有不是字符串的项（每项直接写字段名，不要写成对象）'
+                   if any(not isinstance(key, str) for key in values) else '数组里有空字符串')
+            raise ValueError(f'io_contract.{name} 须为输出字段名组成的数组，例如 ["stdout", "return_code"]，没有就写 []；{got}')
     supported = {'string', 'integer', 'number', 'boolean', 'object', 'array', 'null'}
     if not isinstance(types, dict) or any(not isinstance(key, str) or not key.strip()
             or not isinstance(value, str) or value not in supported for key, value in types.items()):
-        raise ValueError('输出类型必须为字段名到JSON类型名的对象')
+        raise ValueError('io_contract.output_types 须为对象：键是输出字段名，值是 string/integer/number/boolean/object/array/null '
+                         f'之一，例如 {{"return_code": "integer"}}，没有就写 {{}}；收到的是{_json_kind(types)}')
     return expected, nullable, types
+
+
+# 函数用途: 拒绝说明里用 JSON 类型名描述收到的值的形状（空字符串单独点明），不回显值本身。
+def _json_kind(value):
+    if isinstance(value, str) and not value.strip():
+        return '空字符串'
+    return {dict: '对象', list: '数组', tuple: '数组', str: '字符串', bool: '布尔值', int: '整数', float: '数字',
+            type(None): 'null'}.get(type(value), type(value).__name__)
 
 
 WORKFLOW_OUTPUT_CONTRACT_VERSION_KEY = 'workflow_output_contract_version'
@@ -339,8 +362,11 @@ def workflow_output_contract_version(metadata):
     """缺省仅表示历史v1；读取/冻结不升级，正式登记边界负责写入新版本。"""
     version = metadata.get(WORKFLOW_OUTPUT_CONTRACT_VERSION_KEY, 1)
     if type(version) is not int or version not in (1, 2):
+        # 模型常写成带引号的 "2"：点明收到的形状和正确写法，不替它改。
+        got = ('带引号的字符串，要写成不带引号的数字 2 或 1' if isinstance(version, str)
+               else '整数但不是 1 或 2' if type(version) is int else _json_kind(version))
         raise ValueError('WORKFLOW_OUTPUT_CONTRACT_VERSION_INVALID: '
-            'descriptor.metadata.workflow_output_contract_version须为整数1或2；'
+            f'descriptor.metadata.workflow_output_contract_version须为整数1或2，收到的是{got}；'
             '未产生写入，请修正该字段或省略后重新登记')
     return version
 
@@ -397,6 +423,8 @@ class RuntimeSummary(_Record):
 # 类用途: 统一描述名称、来源层、版本、访问源、凭据引用、IO、依赖与运行摘要。
 @dataclass(frozen=True)
 class AssetDescriptor(_Record):
+    _FIELD_MOVES = dict.fromkeys(('inputs', 'outputs', 'input', 'output'),
+                                 '输入输出写在 descriptor.io_contract 里（inputs、outputs 都是字段名数组）')
     id: str
     kind: str
     name: str

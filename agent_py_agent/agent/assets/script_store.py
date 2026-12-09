@@ -80,6 +80,12 @@ def _preserve_history(descriptor, old):
     return replace(descriptor, data_sources=sources, runtime_summary=summary, metadata=metadata)
 
 
+# LLM: 平铺脚本记录须含 code；启停开关和 owner 归属不算逻辑，供描述 R2 判定。
+# 函数用途: 计算固定脚本记录的逻辑身份。
+def _logic_ref(record):
+    return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
+
+
 # LLM: 每个写操作共用根锁及原集合锁；workspace仅用于读取覆盖，写入必须显式指定，路径不从投影恢复。
 # 类用途: 在Owner空间管理固化脚本，供工具、工作流和Broker共用。
 class ScriptStore(_AssetStore):
@@ -169,9 +175,18 @@ class ScriptStore(_AssetStore):
                     '_run_summary_generation': uuid.uuid4().hex})
             if old and old["entrypoint"].casefold() == entrypoint.casefold():
                 entrypoint = options["entrypoint"] = old["entrypoint"]
+            # 描述块不进 metadata，只由描述作用域写旁路文件（写在目标根，Owner 层才有作用域）；R2 在锁内对照旧记录判定。
+            from .description_scope import merge_description
+            metadata, write_description = merge_description(
+                target.owner_home, 'script', descriptor.id, descriptor.metadata, created=old is None,
+                logic_changed=lambda: _logic_ref(descriptor.to_dict() | options | {'code': code}) != _logic_ref(old),
+                owner_id=descriptor.owner_id)
+            descriptor = replace(descriptor, metadata=metadata)
             files = {entrypoint: code}
             if old and old["entrypoint"] != entrypoint:
                 files[old["entrypoint"]] = None
+            if write_description is not None:
+                write_description()
             target._write(descriptor.to_dict() | options, files)
             return target._readback_after_commit(descriptor.id)
 
@@ -213,7 +228,15 @@ class ScriptStore(_AssetStore):
         with self._locked():
             if self._get(script_id) is None:
                 return False
-            return self._delete(script_id)
+            deleted = self._delete(script_id)
+            if deleted:
+                from .description_scope import remove_description_block
+                # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时会把残留当过期处理。
+                try:
+                    remove_description_block(self.owner_home, 'script', script_id)
+                except (OSError, ValueError):
+                    pass
+            return deleted
 
     # LLM: 沿本Owner原锁和元数据事务更新运行闸，不读取其他Owner或执行代码，保留代码、声明及历史。
     # 函数用途: 开启或停用已有固化脚本并返回持久化描述符。
