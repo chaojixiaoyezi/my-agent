@@ -84,6 +84,7 @@ from .run_artifacts import (
     current_run_out_target,
     read_run_out_manifest,
 )
+from ..assets.script_effects import classify_started_failure, script_effects
 
 # 原生工作流脚本标准输出与错误流保留的最大字节数。
 MAX_OUTPUT_BYTES = 1024 * 1024
@@ -2032,6 +2033,12 @@ class ScriptRunner:
                 sources = turn_red.redact_value(sources)
                 delivery_receipts = list(turn_red.redact_value(delivery_receipts))
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
+        # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
+        effects = script_effects(metadata)
+        failure_outcome, effect_basis = classify_started_failure(
+            error_code=error, exit_code=exit_code, cleanup_failed=bool(cleanup),
+            network_access=capture.get('network_access'), has_sources=bool(sources), effects=effects,
+        ) if capture.get('started') and error else ('', '')
         context = {'script_id': script_id, 'error_code': error, 'exit_code': exit_code,
                    'stderr_preview': stderr[:PREVIEW_CHARS], 'stdout_tail': stdout[:PREVIEW_CHARS],
                    'stderr_tail': stderr[:PREVIEW_CHARS], 'input_payload': inputs, 'data_sources': sources, 'inputs': inputs,
@@ -2042,15 +2049,13 @@ class ScriptRunner:
             context['execution_error'] = execution_error
         if teardown:
             context['teardown_errors'] = teardown
+        if effect_basis:
+            context.update(effect_basis=effect_basis, script_effects=effects)
         result = ScriptExecutionResult(script_id, not error, exit_code, elapsed, started_at, ended_at,
                                        output, stdout[:PREVIEW_CHARS], stderr[:PREVIEW_CHARS], error,
                                        bool(error), redact_sensitive_value(context) if error else {})
         result.phase = capture['phase'] if error else 'terminal'
-        # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生。
-        # D-11：未开网络、无数据源的沙箱本地脚本自行以非零码退出且进程组清理无误时，与 shell 命令非零退出同口径记确定失败。
-        local_failure = (error == 'SCRIPT_EXIT_NONZERO' and capture.get('network_access') is False and not sources
-                         and type(exit_code) is int and exit_code > 0 and not cleanup)
-        result.effect_outcome = ('failed' if local_failure else 'unknown') if capture.get('started') and error else (
+        result.effect_outcome = failure_outcome if capture.get('started') and error else (
             'confirmed' if not error else 'not_started')
         result.execution_definition_ref = capture.get('definition_ref', '')
         result.output_dir, result.output_artifacts = output_dir, output_artifacts

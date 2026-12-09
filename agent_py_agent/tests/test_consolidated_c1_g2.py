@@ -1582,7 +1582,7 @@ def _workflow(identifier, body):
 def _fixture(home, *, ordinary_history=False):
     scripts, tool, store = ScriptsTool(home), WorkflowsTool(home), WorkflowStore(home)
     for identifier in ('s1', 's2'):
-        _composition_rollback_call(scripts, {'action': 'register', 'description': '测试描述', 'script_id': identifier, 'code': 'print(1)\n',
+        _composition_rollback_call(scripts, {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': identifier, 'code': 'print(1)\n',
                        'descriptor': {'name': identifier, 'access_targets': [], 'data_sources': [],
                                       'credential_refs': [], 'io_contract': {}}})
     _composition_rollback_call(tool, _workflow('wf-base', 'base v1'))
@@ -1594,7 +1594,7 @@ def _fixture(home, *, ordinary_history=False):
     binding = save_monitor_binding(home, 'm1', workflow_ids=['wf-base'], appended_steps=tail)
     assert binding['metadata']['composition']['base_version'] == 1
     for identifier in ('s1', 's2'):
-        _composition_rollback_call(scripts, {'action': 'update', 'description': '测试描述', 'script_id': identifier, 'code': 'print(2)\n',
+        _composition_rollback_call(scripts, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': identifier, 'code': 'print(2)\n',
                        'expected_revision': 1})
     _composition_rollback_call(tool, {**_workflow('wf-base', 'base v2'), 'expected_revision': 1})
     second = save_monitor_composition(home, 'm1', 'wf-base', 2, tail)

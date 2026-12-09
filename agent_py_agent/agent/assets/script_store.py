@@ -173,6 +173,9 @@ class ScriptStore(_AssetStore):
                 # 生命周期只在持根锁的新建时生成；同ID删除后重建不能复用旧摘要或调用方身份。
                 descriptor = replace(descriptor, metadata={**descriptor.metadata,
                     '_run_summary_generation': uuid.uuid4().hex})
+                if 'effects' not in descriptor.metadata:
+                    # 宿主登记（候选固化、草稿提升、资产图采纳）不替模型猜副作用，显式记 undeclared（按 external 对待）。
+                    descriptor = replace(descriptor, metadata={**descriptor.metadata, 'effects': 'undeclared'})
             if old and old["entrypoint"].casefold() == entrypoint.casefold():
                 entrypoint = options["entrypoint"] = old["entrypoint"]
             # 描述块不进 metadata，只由描述作用域写旁路文件（写在目标根，Owner 层才有作用域）；R2 在锁内对照旧记录判定。

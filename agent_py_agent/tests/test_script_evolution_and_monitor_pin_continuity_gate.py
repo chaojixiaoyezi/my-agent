@@ -99,7 +99,7 @@ def gate(tmp_path):
                   'io_contract': {}, 'metadata': {'test_scope': 'gate3'}}
     scripts = ScriptsTool(home)
     code = _source('v1')
-    _call(scripts, {'action': 'register', 'description': '测试描述', 'script_id': 'continuity',
+    _call(scripts, {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'continuity',
                     'descriptor': descriptor, 'code': code})
     engine = WorkflowEngine(home, analysis_handler=_pause_analysis)
     workflows = WorkflowsTool(home, engine=engine)
@@ -296,7 +296,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
 
     # 7. G1 需要 CAS；G2 真正调用写工具但不动正式正文；G3 只剥离宿主字段。
     current = gate.store.get_script('continuity')
-    missing_revision = gate.scripts.execute({'action': 'update', 'description': '测试描述', 'script_id': 'continuity', 'code': code_v2})
+    missing_revision = gate.scripts.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'continuity', 'code': code_v2})
     assert not missing_revision.ok
     denied = json.loads(missing_revision.output)
     assert gate.store.get_script('continuity')['revision'] == current['revision']
@@ -347,7 +347,7 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
 # 函数用途: 为跨模块依赖查询保留最小正反对照，不能用独立无监控单测掩盖集成错误。
 def test_gate3_g1_preserves_structured_rejection_with_monitor(gate):
     _save_flow(gate)
-    arguments = {'action': 'update', 'description': '测试描述', 'script_id': 'continuity', 'code': _source('candidate')}
+    arguments = {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'continuity', 'code': _source('candidate')}
     before = gate.scripts.execute(arguments)
     control = json.loads(before.output)
     assert not before.ok and control.get('error_code') == 'ASSET_REVISION_REQUIRED', control

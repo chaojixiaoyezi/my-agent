@@ -315,7 +315,7 @@ def test_post_commit_readback_never_repeats_write(
         tool = ScriptsTool(owner_home, store=store)
         tool_name = "scripts"
         params = {
-            "action": "register", "description": "测试描述",
+            "action": "register", "effects": "external", "description": "测试描述",
             "script_id": "demo_asset",
             "code": 'print("{}")\n',
             "descriptor": {

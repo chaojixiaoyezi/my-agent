@@ -31,11 +31,11 @@ def test_f06_script_tool_requires_and_honors_revision(tmp_path):
 
     tool = ScriptsTool(tmp_path/'owner')
     descriptor = {'name':'CAS','access_targets':[],'data_sources':[],'credential_refs':[],'io_contract':{}}
-    assert tool.execute({'action':'register', 'description': '测试描述','script_id':'cas','descriptor':descriptor,'code':'print("{}")'}).ok
+    assert tool.execute({'action':'register', 'effects':'external', 'description': '测试描述','script_id':'cas','descriptor':descriptor,'code':'print("{}")'}).ok
     current = json.loads(tool.execute({'action':'get','script_id':'cas'}).output)
     revision = current['revision']
-    assert tool.execute({'action':'update', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")\n# new revision'}).ok
-    stale = tool.execute({'action':'update', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")'})
+    assert tool.execute({'action':'update', 'effects':'external', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")\n# new revision'}).ok
+    stale = tool.execute({'action':'update', 'effects':'external', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")'})
     assert not stale.ok
 
 
@@ -304,7 +304,7 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
         'credential_refs': [],
         'io_contract': {},
     }
-    assert scripts_tool.execute({'action': 'register', 'description': '测试描述', 'script_id': 'miss', 'descriptor': descriptor, 'code': 'print("{}")'}).ok
+    assert scripts_tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'miss', 'descriptor': descriptor, 'code': 'print("{}")'}).ok
     run_active = scripts_tool.execute({'action': 'run', 'script_id': 'miss'})
     assert not run_active.ok and len(sent_messages) == 1
     state['mode'] = 'no_channel'

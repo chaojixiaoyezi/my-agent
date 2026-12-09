@@ -2439,9 +2439,18 @@ class WorkflowEngine(_WorkflowRunLifecycle):
             record.escalation_result.update(effect_started=True, effect_outcome='failed')
         else:
             record.escalation_result['effect_outcome'] = 'unknown'
+        failure_context = result.escalation_context if isinstance(result.escalation_context, dict) else {}
+        effect_basis = str(failure_context.get('effect_basis') or '') if not result.ok else ''
+        declared = str(failure_context.get('script_effects') or '')
+        if record.escalation_result['effect_outcome'] == 'unknown' and declared in ('read_only', 'idempotent'):
+            # 声明可重复的脚本只会因进程组清理未核实而 unknown；按声明自动结清，原事实留在 effect_settlement。
+            record.escalation_result.update(effect_started=True, effect_outcome='failed', effect_settlement={
+                'decision': 'auto_settled', 'by': 'system', 'basis': f'declared_{declared}', 'at': time.time(),
+                'original_effect_outcome': 'unknown', 'effect_basis': effect_basis})
         record.escalation_result['script_execution'] = {
             'phase': phase, 'runner_effect_outcome': outcome, 'exit_code': result.exit_code,
-            'business_effect_outcome': record.escalation_result['effect_outcome']}
+            'business_effect_outcome': record.escalation_result['effect_outcome'],
+            **({'effect_basis': effect_basis, 'script_effects': declared} if effect_basis else {})}
         if observation := getattr(result, 'process_cleanup_observation', None):
             record.escalation_result['script_execution']['process_cleanup_observation'] = payload(observation)
         if not record_summary:
@@ -2471,7 +2480,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                           ('condition_branch', 'dry_run', 'side_effects_blocked') if key in record.escalation_result}
         identity = {key: value for key, value in record.escalation_result.items()
                     if key in ('attempt_id', 'review_refs', 'effect_started', 'effect_state', 'effect_outcome',
-                               'script_execution', 'retry', 'retry_history', 'query_health')}
+                               'script_execution', 'retry', 'retry_history', 'query_health', 'effect_settlement')}
         record.escalation_result = {**redact_sensitive_value(payload(result.escalation_context or {})), **identity}
         if not record_summary:
             record.escalation_result.update(debug_logs=debug_logs, **debug_metadata)

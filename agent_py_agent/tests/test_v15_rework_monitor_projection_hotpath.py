@@ -142,7 +142,7 @@ def test_unrelated_asset_tools_with_logical_skill_monitor(tmp_path, name):
     scripts, workflows = ScriptsTool(home), WorkflowsTool(home)
     for tool, arguments in (
         (scripts, {"action": "get", "script_id": "unrelated"}),
-        (scripts, {"action": "update", "description": "测试描述", "script_id": "unrelated", "code": "print(2)\n"}),
+        (scripts, {"action": "update", "effects": "external", "description": "测试描述", "script_id": "unrelated", "code": "print(2)\n"}),
         (workflows, {"action": "get", "workflow_id": "unrelated"}),
     ):
         result = tool.execute(arguments)
