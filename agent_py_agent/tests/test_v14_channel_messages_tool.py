@@ -69,7 +69,7 @@ def test_enabled_real_registry_deferred_spec_and_handler_fake_http(tmp_path, mon
     assert tool.availability().available
     hints = tool.model_spec.hints
     assert hints.category == "capability" and hints.default_deferred
-    assert hints.deferred_summary == "读取当前群或本人OAuth可见的私聊/群历史，列会话和查询授权要求" and len(hints.deferred_summary) <= 60
+    assert hints.deferred_summary == "读取当前群或本人OAuth可见的私聊/群历史，按关键词搜消息找人，列会话和查询授权要求" and len(hints.deferred_summary) <= 60
     assert tool.model_spec.input_schema["properties"]["selector"]["enum"] == ["current_group", "user"]
     assert tool.model_spec.input_schema["additionalProperties"] is False
     assert tool.runtime_policy.effect_resolver == EffectResolverPolicy("read_only")
