@@ -285,6 +285,7 @@ class FeishuCloudTool(BaseTool):
                 return _failure('NETWORK_DISABLED', '当前用户或父代理未开放工具网络权限。')
             deployment = deployment_capability_config(self.agent.home_paths)
             user_token = ''
+            requested_scopes = frozenset()
             cloud_request = request_cloud_api
             if deployment.feishu_cli_backend_enabled:
                 from ..adapter.feishu_cli import request_cli_cloud_api
@@ -294,10 +295,11 @@ class FeishuCloudTool(BaseTool):
                     return _failure('FEISHU_USER_AUTH_REQUIRED', '本人身份需要已配置的受控CLI后端。')
                 from functools import partial
 
-                from ..user_space.feishu_oauth import oauth_configuration, user_access_token
+                from ..user_space.feishu_oauth import user_access_token
                 try:
                     user_token = user_access_token(self.agent)
-                    requested_scopes = frozenset(oauth_configuration(self.agent)[1])
+                    # 已保存授权的申请清单与部署配置一致（否则上一步报 configuration_changed），按配置判断可选 scope。
+                    requested_scopes = frozenset(deployment.feishu_oauth_scopes)
                     cloud_request = partial(cloud_request, user_token=user_token)
                 except (OSError, ValueError, TypeError) as exc:
                     return _user_token_failure(self.agent, exc)

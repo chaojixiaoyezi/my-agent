@@ -23,6 +23,7 @@ from agent_py_agent.agent.settings.capability_config import (
     FEISHU_USER_OPTIONAL_SCOPES,
     FEISHU_USER_SCOPES,
 )
+from agent_py_agent.agent.tooling import feishu_cloud_tool
 from agent_py_agent.agent.tooling.feishu_cloud_reads import DocsReadLimits
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.agent.user_space.admin_channel_identity import (
@@ -225,6 +226,8 @@ def feishu(tmp_path, monkeypatch):
     monkeypatch.setattr(feishu_cli.subprocess, 'Popen', popen)
     config = CapabilityConfig(feishu_oauth_redirect_uri='https://callback.example.invalid/feishu/oauth/callback')
     monkeypatch.setattr(oauth, 'deployment_capability_config', lambda home: config)
+    # 工具按同一份部署配置判断可选 scope 是否已申请（生产中两处读的是同一个文件）。
+    monkeypatch.setattr(feishu_cloud_tool, 'deployment_capability_config', lambda home: config)
     try:
         yield SimpleNamespace(server=server, root=tmp_path, monkeypatch=monkeypatch, config=config)
     finally:
