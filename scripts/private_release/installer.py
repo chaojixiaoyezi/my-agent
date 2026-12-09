@@ -577,8 +577,24 @@ def _progress_default_text(original: str):
     return updated, None if old is None else old == 'true', True
 
 
+# 历次随包默认的 feishu_oauth_scopes（按发布顺序）。安装配置里恰好是其中之一，说明它是旧模板或旧版迁移
+#   （v1 把 ["offline_access"] 换成当时的模板清单）写进去的未定制值，而不是部署者的选择。
+_PREVIOUS_FEISHU_OAUTH_DEFAULTS = (
+    ['offline_access'],
+    ['offline_access', 'im:chat:read', 'im:message:readonly', 'im:message.p2p_msg:get_as_user',
+     'im:message.group_msg:get_as_user'],
+    ['offline_access', 'im:chat:read', 'im:chat:readonly', 'im:message:readonly', 'im:message.p2p_msg:get_as_user',
+     'im:message.group_msg:get_as_user'],
+)
+_FEISHU_OAUTH_UNPIN_MIGRATION = 'feishu-oauth-default-scopes-v2'
+
+
 def migrate_feishu_oauth_defaults(prefix: Path, release: Path, package: Path) -> None:
-    """仅替换旧模板的准确scope列表；不改授权/token，定制列表与空列表原样保留。"""
+    """旧版默认 scope 清单改为不写，跟随当前版本默认；定制或空列表原样保留，不改授权/token。
+
+    旧做法（v1）把模板清单写进安装配置，之后每次升级的新默认都被这份旧清单钉住。现在只删掉恰好等于某个旧版
+    默认的那一项：本版按自己的默认申请，回退到上一版时它也按自己的默认（即原先写入的那份旧清单）运行。
+    """
     from agent_py_agent.agent.settings.config_io import _strip_yaml_comment, parse_simple_yaml_text
 
     def parse_config(text):
@@ -600,19 +616,15 @@ def migrate_feishu_oauth_defaults(prefix: Path, release: Path, package: Path) ->
         return result
 
     config = prefix / 'data/config/capability_config.yaml'
-    template = package / 'config/capability_config.yaml'
-    if not config.exists() or not template.exists():
-        return
-    defaults = parse_config(template.read_text(encoding='utf-8')).get('feishu_oauth_scopes')
-    if not isinstance(defaults, list) or defaults == ['offline_access']:
+    if not config.exists():
         return
 
     def transform(original):
         parsed = parse_config(original)
         old = parsed.get('feishu_oauth_scopes')
-        if old != ['offline_access']:
+        if old not in _PREVIOUS_FEISHU_OAUTH_DEFAULTS:
             return original, old, old
-        # 与正式配置读取共用标准库语法；只改准确旧默认，保持其它行逐字不动。
+        # 与正式配置读取共用标准库语法；只动这一项，其它行逐字不动。
         lines = original.splitlines(keepends=True)
         matches = [index for index, line in enumerate(lines)
                    if re.match(r'^feishu_oauth_scopes[ \t]*:', line)]
@@ -621,8 +633,7 @@ def migrate_feishu_oauth_defaults(prefix: Path, release: Path, package: Path) ->
         index = matches[0]
         raw = lines[index]
         code = _strip_yaml_comment(raw).rstrip()
-        colon = code.index(':') + 1
-        if not code[colon:].strip():
+        if not code[code.index(':') + 1:].strip():
             items = []
             for cursor in range(index + 1, len(lines)):
                 item_code = _strip_yaml_comment(lines[cursor]).rstrip()
@@ -631,22 +642,22 @@ def migrate_feishu_oauth_defaults(prefix: Path, release: Path, package: Path) ->
                 if not item_code.lstrip().startswith('- '):
                     break
                 items.append((cursor, item_code))
-            if len(items) != 1:
+            if len(items) != len(old):
                 raise ValueError('飞书授权scope列表不能独立迁移')
-            cursor, item_code = items[0]
-            # 原列表项退为注释/空行；保留其行尾注释和相邻字段注释。
-            suffix = lines[cursor][len(item_code):]
-            lines[cursor] = suffix.lstrip(' \t')
-        lines[index] = raw[:colon] + ' ' + json.dumps(defaults, ensure_ascii=False) + raw[len(code):]
+            for cursor, item_code in items:
+                # 原列表项退为注释/空行；保留其行尾注释和相邻字段注释。
+                lines[cursor] = lines[cursor][len(item_code):].lstrip(' \t')
+        # 原键行改为注释，写明旧值，便于部署者需要时原样写回定制清单。
+        lines[index] = ('# 升级时移除旧版默认 feishu_oauth_scopes: ' + json.dumps(old, ensure_ascii=False)
+                        + '（现跟随版本默认）' + raw[len(code):])
         updated = ''.join(lines)
         validated = parse_config(updated)
-        if (validated.get('feishu_oauth_scopes') != defaults
-                or {key: value for key, value in validated.items() if key != 'feishu_oauth_scopes'}
-                != {key: value for key, value in parsed.items() if key != 'feishu_oauth_scopes'}):
+        if ('feishu_oauth_scopes' in validated
+                or validated != {key: value for key, value in parsed.items() if key != 'feishu_oauth_scopes'}):
             raise ValueError('飞书授权scope迁移改变了其它配置，未写入')
-        return updated, old, defaults
+        return updated, old, None
 
-    _migrate_config_once(prefix, release, config, 'feishu-oauth-default-scopes-v1', transform)
+    _migrate_config_once(prefix, release, config, _FEISHU_OAUTH_UNPIN_MIGRATION, transform)
 
 
 def migrate_feishu_history_default(prefix: Path, release: Path, package: Path) -> None:

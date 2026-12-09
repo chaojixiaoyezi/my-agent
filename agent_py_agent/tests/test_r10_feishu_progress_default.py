@@ -77,18 +77,53 @@ def test_installer_progress_resume_after_config_committed(tmp_path, monkeypatch)
     assert json.loads((prefix / installer.MARKER).read_text())['config_migrations']['feishu-progress-default-v1']['phase'] == 'completed'
 
 
-@pytest.mark.parametrize('value,changed', [(' ["offline_access"]', True), ('\n  - offline_access', True), (' []', False), (' ["custom"]', False)])
+# 历次随包默认（v1 迁移按当时模板写进安装配置的就是这些值）。
+OLD_DEFAULT_5 = ['offline_access', 'im:chat:read', 'im:message:readonly', 'im:message.p2p_msg:get_as_user',
+                 'im:message.group_msg:get_as_user']
+OLD_DEFAULT_6 = ['offline_access', 'im:chat:read', 'im:chat:readonly', 'im:message:readonly',
+                 'im:message.p2p_msg:get_as_user', 'im:message.group_msg:get_as_user']
+
+
+def _package(tmp_path):
+    from agent_py_agent.agent.settings.capability_config import DEFAULT_FEISHU_OAUTH_SCOPES
+
+    package = tmp_path / 'package'
+    (package / 'config').mkdir(parents=True)
+    (package / 'config/capability_config.yaml').write_text(
+        'feishu_oauth_scopes: ' + json.dumps(list(DEFAULT_FEISHU_OAUTH_SCOPES)) + '\nfeishu_chat_history_enabled: true\n')
+    return package
+
+
+# LLM: 只有恰好等于某个旧版默认的清单才是旧模板/旧迁移钉住的值；定制（含改顺序、加减项、显式写当前默认）与空列表不动。
+# 函数用途: 核对旧默认被移除后跟随当前版本默认，且每个安装只迁移一次。
+@pytest.mark.parametrize('value,changed', [
+    (' ["offline_access"]', True), ('\n  - offline_access', True), (' ' + json.dumps(OLD_DEFAULT_5), True),
+    (' ' + json.dumps(OLD_DEFAULT_6), True), ('\n  - ' + '\n  - '.join(OLD_DEFAULT_6), True),
+    (' [' + ', '.join(OLD_DEFAULT_6) + ']', True), (' []', False), (' ["custom"]', False),
+    (' ' + json.dumps(OLD_DEFAULT_6[::-1]), False), (' ' + json.dumps([*OLD_DEFAULT_6, 'search:message']), False),
+    (' ' + json.dumps(OLD_DEFAULT_6[:-1]), False)])
 def test_oauth_only_exact_old_default_once(tmp_path, value, changed):
+    from agent_py_agent.agent.settings.capability_config import (
+        DEFAULT_FEISHU_OAUTH_SCOPES,
+        load_capability_config,
+    )
+    from agent_py_agent.agent.settings.config_io import parse_simple_yaml_text
+
     prefix, _ = _installation(tmp_path)
     config = prefix / 'data/config/capability_config.yaml'
     original = 'other: keep\nfeishu_oauth_scopes:' + value + '\n'
     config.write_text(original)
-    package = tmp_path / 'package'
-    (package / 'config').mkdir(parents=True)
-    (package / 'config/capability_config.yaml').write_text('feishu_oauth_scopes: ["offline_access", "im:chat:read"]\n')
+    package = _package(tmp_path)
     installer.migrate_feishu_oauth_defaults(prefix, tmp_path / 'v1', package)
-    assert ('im:chat:read' in config.read_text()) is changed
+    assert ('feishu_oauth_scopes' in parse_simple_yaml_text(config.read_text())) is not changed
     assert 'other: keep\n' in config.read_text()
+    if changed:
+        assert load_capability_config(config).feishu_oauth_scopes == list(DEFAULT_FEISHU_OAUTH_SCOPES)
+        assert config.read_text().count('# 升级时移除旧版默认 feishu_oauth_scopes') == 1
+    else:
+        assert config.read_text() == original
+    record = json.loads((prefix / installer.MARKER).read_text())['config_migrations']['feishu-oauth-default-scopes-v2']
+    assert record['phase'] == 'completed' and (record['new_value'] is None) is changed
     config.write_text(original)
     installer.migrate_feishu_oauth_defaults(prefix, tmp_path / 'v2', package)
     assert config.read_text() == original
@@ -152,6 +187,7 @@ def test_off_batch_never_creates_tool_card_and_persists_gate(tmp_path, monkeypat
     'feishu_oauth_scopes:\n- offline_access # scope item\n',
     'feishu_oauth_scopes: # scope heading\n  - offline_access # scope item\n',
     'feishu_oauth_scopes: [offline_access] # scope item\n',
+    'feishu_oauth_scopes: # scope heading\n' + ''.join(f'  - {scope} # scope item\n' for scope in OLD_DEFAULT_6),
 ])
 def test_oauth_scope_node_preserves_neighbor_history_and_comments(tmp_path, field):
     yaml = pytest.importorskip("yaml")
@@ -159,20 +195,18 @@ def test_oauth_scope_node_preserves_neighbor_history_and_comments(tmp_path, fiel
     config = prefix / 'data/config/capability_config.yaml'
     original = 'before: {keep: [1, true]}\n' + field + '# neighbor comment\nfeishu_chat_history_enabled: false # history\nafter: keep\n'
     config.write_text(original)
-    package = tmp_path / 'package'
-    (package / 'config').mkdir(parents=True)
-    defaults = ['offline_access', 'im:chat:read']
-    (package / 'config/capability_config.yaml').write_text('feishu_chat_history_enabled: true\nfeishu_oauth_scopes: ' + json.dumps(defaults) + '\n')
+    package = _package(tmp_path)
     installer.migrate_feishu_oauth_defaults(prefix, tmp_path / 'v1', package)
     migrated = config.read_text()
-    assert yaml.safe_load(migrated) == {**yaml.safe_load(original), 'feishu_oauth_scopes': defaults}
+    others = {key: value for key, value in yaml.safe_load(original).items() if key != 'feishu_oauth_scopes'}
+    assert yaml.safe_load(migrated) == others
     assert '# scope item' in migrated and '# neighbor comment' in migrated and '# history' in migrated
     if '# scope heading' in original:
         assert '# scope heading' in migrated
     installer.migrate_feishu_history_default(prefix, tmp_path / 'v1', package)
-    assert yaml.safe_load(config.read_text()) == {**yaml.safe_load(original), 'feishu_oauth_scopes': defaults, 'feishu_chat_history_enabled': True}
+    assert yaml.safe_load(config.read_text()) == {**others, 'feishu_chat_history_enabled': True}
     facts = json.loads((prefix / installer.MARKER).read_text())['config_migrations']
-    assert facts['feishu-oauth-default-scopes-v1']['phase'] == facts['feishu-chat-history-default-v1']['phase'] == 'completed'
+    assert facts['feishu-oauth-default-scopes-v2']['phase'] == facts['feishu-chat-history-default-v1']['phase'] == 'completed'
 
 
 @pytest.mark.parametrize('failure_stage', ['config', 'completed'])
@@ -186,9 +220,7 @@ def test_oauth_scope_prepared_retry_keeps_other_migrations(tmp_path, monkeypatch
     config = prefix / 'data/config/capability_config.yaml'
     original = 'feishu_oauth_scopes:\n- offline_access\nfeishu_chat_history_enabled: false\n'
     config.write_text(original)
-    package = tmp_path / 'package'
-    (package / 'config').mkdir(parents=True)
-    (package / 'config/capability_config.yaml').write_text('feishu_oauth_scopes: [offline_access, "im:chat:read"]\n')
+    package = _package(tmp_path)
     native = installer._atomic_write_config
     def interrupted(path, content):
         if ((failure_stage == 'config' and path == config)
@@ -199,13 +231,13 @@ def test_oauth_scope_prepared_retry_keeps_other_migrations(tmp_path, monkeypatch
     with pytest.raises(OSError):
         installer.migrate_feishu_oauth_defaults(prefix, tmp_path / 'v1', package)
     facts = json.loads(marker.read_text())['config_migrations']
-    assert facts['earlier'] == preserved and facts['feishu-oauth-default-scopes-v1']['phase'] == 'prepared'
+    assert facts['earlier'] == preserved and facts['feishu-oauth-default-scopes-v2']['phase'] == 'prepared'
     assert yaml.safe_load(config.read_text())['feishu_chat_history_enabled'] is False
     monkeypatch.setattr(installer, '_atomic_write_config', native)
     installer.migrate_feishu_oauth_defaults(prefix, tmp_path / 'v1', package)
-    assert yaml.safe_load(config.read_text()) == {'feishu_oauth_scopes': ['offline_access', 'im:chat:read'], 'feishu_chat_history_enabled': False}
+    assert yaml.safe_load(config.read_text()) == {'feishu_chat_history_enabled': False}
     facts = json.loads(marker.read_text())['config_migrations']
-    assert facts['earlier'] == preserved and facts['feishu-oauth-default-scopes-v1']['phase'] == 'completed'
+    assert facts['earlier'] == preserved and facts['feishu-oauth-default-scopes-v2']['phase'] == 'completed'
 
 
 def test_installer_scope_migration_subprocess_without_pyyaml(tmp_path):
@@ -217,9 +249,7 @@ def test_installer_scope_migration_subprocess_without_pyyaml(tmp_path):
     prefix, _ = _installation(tmp_path)
     config = prefix / 'data/config/capability_config.yaml'
     config.write_text('feishu_oauth_scopes:\n- offline_access # preserve\nfeishu_chat_history_enabled: false\n')
-    package = tmp_path / 'package'
-    (package / 'config').mkdir(parents=True)
-    (package / 'config/capability_config.yaml').write_text('feishu_oauth_scopes: ["offline_access", "im:chat:read"]\nfeishu_chat_history_enabled: true\n')
+    package = _package(tmp_path)
     script = '''
 import builtins, sys
 native = builtins.__import__
@@ -235,7 +265,7 @@ installer.migrate_feishu_oauth_defaults(prefix, Path('candidate'), package)
 installer.migrate_feishu_history_default(prefix, Path('candidate'), package)
 from agent_py_agent.agent.settings.config_io import parse_simple_yaml_text
 value = parse_simple_yaml_text((prefix / 'data/config/capability_config.yaml').read_text())
-assert value == {'feishu_oauth_scopes': ['offline_access', 'im:chat:read'], 'feishu_chat_history_enabled': True}
+assert value == {'feishu_chat_history_enabled': True}
 assert 'yaml' not in sys.modules
 '''
     result = subprocess.run([sys.executable, '-c', script, str(prefix), str(package)],

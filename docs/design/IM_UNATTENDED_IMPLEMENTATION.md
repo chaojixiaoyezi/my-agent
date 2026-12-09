@@ -94,6 +94,9 @@ Gateway API），随 Gateway 停止并登记进沙箱端口表。监听端口与
 `required_scopes`/`missing_requested_scopes`、消息查询与云文档读取的权限事实和报错都由它生成。
 `drive:drive.metadata:readonly` 是可选 scope（`FEISHU_USER_OPTIONAL_SCOPES`），默认不申请——管理员未开通的 scope
 会让一键授权失败；未申请时云文档搜索不发元数据请求，链接按类型拼出并在 coverage.notes 说明，结果仍算完整。
+安装器迁移 `feishu-oauth-default-scopes-v2` 把安装配置里恰好等于某个旧版默认（`["offline_access"]`、旧 5 项、
+旧 6 项；v1 迁移曾把模板清单写进配置）的 `feishu_oauth_scopes` 改成一行注释（写明旧值），此后跟随版本默认；
+定制清单与空列表不动。回退到上一版时该版按自己的默认（即原 6 项）运行，它的 v1 迁移见到键不存在不做改动。
 
 本人身份（`identity="user"`）的只读动作由飞书平台按本人可见性判权，授权事实记为
 `{"source": "feishu_user_token", "permission": "platform_enforced_read"}`，不再要求宿主协作者核验；写入仍走原资源授权。
