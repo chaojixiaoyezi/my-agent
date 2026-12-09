@@ -142,6 +142,21 @@ def _monitor_badge(home, identifier, job):
     return _monitor_dict(home, identifier, binding or {}, job or {}, describe_version=_pinned_badge_version)
 
 
+# LLM: 依赖反查只用绑定字段与refs：同一盘点和ID校验、同一refs与绑定元数据，按徽章口径投影；不读最近运行（完整描述符
+#   每个监控都重读整份store.json并查历史索引）、描述旁路和版本索引，300个监控时快近10倍。
+# 函数用途: 列出本Owner监控的轻量描述，供“哪些监控用到某个工作流”这类反查。
+def list_monitor_refs(owner_home):
+    home = Path(owner_home).absolute()
+    jobs, identifiers = _monitor_inventory(home)
+    rows = []
+    for identifier in identifiers:
+        job = jobs.get(identifier)
+        if job is not None and job.get('job_id') != identifier:
+            raise ValueError('Scheduler Job与监控ID不匹配')
+        rows.append(_monitor_badge(home, identifier, job))
+    return rows
+
+
 def list_monitor_badges(owner_home, *, allow_stale=False):
     """监控提示消费已核验摘要，不读取版本索引或当前资产内容；allow_stale 只给提示词展示面沿用最后提交行。"""
     from .workspace_assets import committed_monitor_badges

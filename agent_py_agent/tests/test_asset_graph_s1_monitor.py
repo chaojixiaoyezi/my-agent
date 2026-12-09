@@ -615,3 +615,59 @@ def test_scale_200_monitors_full_descriptions_no_store_amplification(tmp_path, m
     result, payload = _call(agent, action="list", limit=200)
     assert result.ok and len(payload["jobs"]) == 200 and all(row["description_revision"] == 21 for row in payload["jobs"])
     assert all(len(row["description"]) == 200 for row in payload["jobs"])
+
+
+# ---------------------------------------------------------------- 工作流改了：结果里列出用到它的监控（本机 main 与飞书 owner）
+
+
+# 工作流里改了做法，监控的 prompt/描述若还写着旧做法，监控就照旧说明办事；改动已有工作流时提醒逐个核对。
+@pytest.mark.parametrize("identity", [("local", "main", "main"), ("feishu", "user", "ou_review")])
+def test_workflow_change_lists_monitors_to_review(tmp_path, monkeypatch, identity):
+    from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
+    from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
+    provider, kind, owner = identity
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), enable_plugins=False,
+                                    enable_tools=True, my_agent_owner_provider=provider, my_agent_owner_kind=kind,
+                                    my_agent_owner_id=owner), tmp_path / "ws")
+    tool = agent.tools.tools["workflows"]
+
+    def flow(text):
+        return {"descriptor": {"id": "round_flow", "kind": "workflow", "name": "round_flow", "access_targets": [],
+                               "data_sources": [], "credential_refs": [], "io_contract": {}},
+                "steps": [{"step_id": "judge", "name": text, "mode": "llm_skill_analysis"}]}
+
+    def call(**params):
+        result = tool.execute(params)
+        assert result.ok, result.output
+        return json.loads(result.output)
+
+    params = RunParams(run_id="review-run", request_id="review-request", attempt_id="review-attempt",
+                       allowed_tools=["workflows"], save=False)
+    with host_turn_scope(agent, "", params, reason="workflow_test", tool_rounds=1) as turn:
+        first = call(action="save", workflow_id="round_flow", definition=flow("取日志 1-2 分析"), description="取日志 1-2 做分析")
+        job = _repository_job(agent, "日志巡检", description="每 30 分钟跑 round_flow",
+                              uses=[{"kind": "workflow", "id": "round_flow"}])
+        _repository_job(agent, "别的巡检", description="跑别的工作流", uses=[{"kind": "workflow", "id": "other_flow"}])
+        save_monitor_binding(agent.home_paths.owner_home_dir, "pinned_watch", workflow_ids=["round_flow"],
+                             upgrade_policy="pinned")
+        # 有监控依赖后保存要带 expected_revision（原有的 G1）；不带时的拒绝里列了依赖方，带上以后保存成功也要提醒。
+        changed = call(action="save", workflow_id="round_flow", definition=flow("取日志 1-3 分析"),
+                       description="取日志 1-3 做分析", expected_revision=first["descriptor"]["revision"])
+        drafted = call(action="save", workflow_id="round_flow", draft=True, definition=flow("取日志 1-4 分析"))
+        published = call(action="publish", workflow_id="round_flow", description="取日志 1-4 做分析",
+                         expected_revision=changed["descriptor"]["revision"])
+        rolled = call(action="rollback", workflow_id="round_flow", to_version=2,
+                      expected_revision=published["descriptor"]["revision"])
+        turn.runtime_status = "ok"
+    for data in (changed, published, rolled):
+        rows = {row["monitor_id"]: row for row in data["monitors_to_review"]}
+        assert set(rows) == {job["job_id"], "pinned_watch"}, data["monitors_to_review"]
+        assert "pinned_version" not in rows[job["job_id"]]
+        assert (rows["pinned_watch"]["pinned_version"], rows["pinned_watch"]["upgrade_policy"]) == (1, "pinned")
+        assert "schedule get" in data["monitor_review_note"] and "schedule update" in data["monitor_review_note"]
+    # 新建工作流和只存草稿都不改监控正在跑的版本，不提醒。
+    assert "monitors_to_review" not in first and "monitors_to_review" not in drafted

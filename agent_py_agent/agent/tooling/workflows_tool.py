@@ -563,6 +563,12 @@ _WORKFLOW_BUSINESS_NEXT_ACTIONS = {
     'workflow_runs.resume': '当前未接入业务空间宿主；请改用 workflows(action="resume", workflow_run_id=...) 恢复自有工作流运行。',
 }
 
+# 工作流改了而监控的 prompt/描述还写着旧做法，监控就会照旧说明办事；save/publish/rollback 改动已有工作流时随结果提醒。
+_MONITOR_REVIEW_NOTE = (
+    '这些监控用到了这个工作流。没有 pinned_version 的监控下一轮起就跑刚保存的这一版；有 pinned_version 的继续跑固定的那一版，'
+    'upgrade_policy 为 follow_compatible 的会在新版兼容时自动跟上。请逐个 schedule get，核对它的 prompt 和描述是否还和这一版'
+    '工作流对得上，对不上就 schedule update 一起改。')
+
 
 class WorkflowsTool(BaseTool):
     ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'inspect_run', 'preview',
@@ -1452,6 +1458,7 @@ class WorkflowsTool(BaseTool):
             owner_id=self.owner_id)), stripped
 
     # LLM: G1只预检是否显式提供CAS，具体revision匹配仍在原Store的同一锁内判断。
+    #   改动已有工作流时在写入前列出用到它的监控（与impact同一口径），随结果提醒核对；列不出来就不写，不在提交后报错。
     # 函数用途: 统一save、publish和rollback的正式保存路径。
     def _save_definition(self, value, workflow_id, expected_revision):
         store = self._store()
@@ -1460,8 +1467,12 @@ class WorkflowsTool(BaseTool):
             require_revision(self.owner_home, 'workflow', workflow_id, previous.descriptor.revision,
                              expected_revision, **self._skill_options())
         definition, stripped = self._clean_definition(value, workflow_id)
+        monitors = bound_monitors(self.owner_home, workflow_id) if previous is not None else []
         saved = store.save_workflow(self._topology_refs(definition), expected_revision=expected_revision)
-        return _plain(saved) | {'stripped_metadata_keys': stripped}
+        result = _plain(saved) | {'stripped_metadata_keys': stripped}
+        if monitors:
+            result |= {'monitors_to_review': monitors, 'monitor_review_note': _MONITOR_REVIEW_NOTE}
+        return result
 
     def _save_package_template(self, source_ref, workflow_id, expected_revision):
         store = self._store()

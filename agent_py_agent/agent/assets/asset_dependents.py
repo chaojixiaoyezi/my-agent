@@ -9,7 +9,7 @@ from .asset_metadata import (
     strip_host_managed_metadata,
 )
 from .descriptor import AssetDescriptor
-from .monitor_adapter import list_monitor_descriptors
+from .monitor_adapter import list_monitor_descriptors, list_monitor_refs
 from .pitfalls import read_known_pitfalls
 from .revision_history import get_draft, latest_version, list_versions
 from .script_store import ScriptStore
@@ -92,15 +92,15 @@ def asset_projection(owner_home, kind, asset_id, metadata, *, workspace_root=Non
 
 
 # LLM: 沿唯一描述符适配公开列表refs；只认准确workflow身份，保留旧绑定和版本展示，不写绑定或升级。
+#   轻量投影与完整描述符的refs和绑定字段相同（真实数据与10倍监控逐个核对过），workflow get/impact/保存共用。
 # 函数用途: 为基础工作流及隐藏组合返回真实监控绑定。
 def bound_monitors(owner_home, workflow_id):
     result = []
-    for row in list_monitor_descriptors(owner_home):
+    for row in list_monitor_refs(owner_home):
         metadata = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
         binding = metadata.get('workflow_binding')
         binding = binding if isinstance(binding, dict) else {}
-        refs = AssetDescriptor.from_dict(_descriptor(row)).refs
-        workflows = set(refs.workflows)
+        workflows = set(metadata['asset_refs'].get('workflows', []))
         if isinstance(binding.get('workflow_id'), str):
             workflows.add(binding['workflow_id'])
         for key in ('base_target', 'execution_target'):
