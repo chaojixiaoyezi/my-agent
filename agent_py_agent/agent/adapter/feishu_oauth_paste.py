@@ -13,19 +13,24 @@ from .protocol import FeishuEventDisposition
 
 logger = logging.getLogger(__name__)
 
-# 只要出现 回调路径+查询串 就截下（可能带授权码）；地址必须完整才会提交给 Gateway。
-_CALLBACK_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+/feishu/oauth/callback\?[^\s<>\"'()\[\]]+", re.IGNORECASE)
+# 只要出现 回调路径+查询串 就截下（可能带授权码）；地址必须完整才会提交给 Gateway。主机部分允许 IPv6 方括号；
+#   查询串只取 ASCII 地址字符（code/state 都是 ASCII），遇到中文或全角标点即止，末尾英文标点不算地址。
+_MARKER = "/feishu/oauth/callback?"
+_CALLBACK_URL = re.compile(r"https?://[^\s<>\"'()/]+/feishu/oauth/callback\?[A-Za-z0-9\-._~%!$&*+,;=:@/?#]+",
+                           re.IGNORECASE)
+_TRAILING_PUNCTUATION = ".,;:!?"
 _GATEWAY_REPLY_CODES = frozenset({"FEISHU_OAUTH_PASTE_INVALID", "FEISHU_OAUTH_PASTE_STATE_STALE",
                                   "FEISHU_OAUTH_PASTE_ACTOR_MISMATCH", "FEISHU_USER_AUTH_REQUIRED"})
 _UNAVAILABLE_TEXT = "本机暂时无法处理授权地址，请稍后把同一地址再发一次；若已过去好几分钟，请重新点授权卡后再发新的地址。"
+_INCOMPLETE_TEXT = "授权地址不完整：请复制浏览器地址栏里的完整地址（以 http:// 或 https:// 开头，包含 code= 和 state=）后单独发送。"
 _MULTIPLE_TEXT = "一条消息里只能有一条授权地址；请只发送最近一次授权后浏览器地址栏里的完整地址。"
 
 
 # 函数用途: 返回正文中不重复的回调地址；没有则为空列表。
 def callback_urls(text: object) -> list[str]:
-    if not isinstance(text, str) or "/feishu/oauth/callback?" not in text.casefold():
+    if not isinstance(text, str) or _MARKER not in text.casefold():
         return []
-    return list(dict.fromkeys(_CALLBACK_URL.findall(text)))
+    return list(dict.fromkeys(url.rstrip(_TRAILING_PUNCTUATION) for url in _CALLBACK_URL.findall(text)))
 
 
 # LLM: 群聊永不处理；Gateway 已明确答复（成功或拒绝）即受理本事件，回复发送失败只记日志，避免重投后重复兑换。
@@ -37,11 +42,15 @@ def oauth_paste_disposition(adapter: Any, msg: Any, reply: Callable[[str], bool]
     metadata = getattr(msg, "metadata", None) or {}
     if metadata.get("feishu_chat_type") != "p2p":
         return None
-    urls = callback_urls(getattr(msg, "content", ""))
-    if not urls:
+    content = getattr(msg, "content", "")
+    if not isinstance(content, str) or _MARKER not in content.casefold():
         return None
+    # 出现回调路径就可能带授权码：认不出完整地址也截下并提示，不交给模型。
+    urls = callback_urls(content)
     status, payload, error_code = 0, None, ""
-    if len(urls) != 1:
+    if not urls:
+        text, error_code = _INCOMPLETE_TEXT, "FEISHU_OAUTH_PASTE_INVALID"
+    elif len(urls) != 1:
         text, error_code = _MULTIPLE_TEXT, "FEISHU_OAUTH_PASTE_INVALID"
     else:
         status, payload = call_gateway(adapter, "/client/feishu-oauth-paste", {"callback_url": urls[0]},

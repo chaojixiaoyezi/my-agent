@@ -476,6 +476,7 @@ def _latest_pending(env, agent, actor, input_id):
     ('http://127.0.0.1:1/feishu/oauth/callback?code=a&state=b&code=c', '授权地址不完整'),
     ('http://10.0.0.1/feishu/oauth/callback?code=a&state=b http://10.0.0.2/feishu/oauth/callback?code=c&state=d',
      '一条消息里只能有一条授权地址'),
+    ('10.0.0.1:18990/feishu/oauth/callback?code=a&state=b', '以 http:// 或 https:// 开头'),
 ])
 def test_malformed_paste_gets_clear_reply_and_never_dispatches(intranet, caplog, text, needle):
     caplog.set_level(logging.DEBUG)
@@ -486,6 +487,17 @@ def test_malformed_paste_gets_clear_reply_and_never_dispatches(intranet, caplog,
     assert result.status == 'accepted' and intranet.seen == [] and intranet.exchanges == 0
     assert len(intranet.replies) == 1 and needle in intranet.replies[0][1]
     assert 'code=a' not in caplog.text
+
+
+def test_pasted_callback_recognizes_ipv6_hosts_and_stops_at_surrounding_punctuation():
+    from agent_py_agent.agent.adapter.feishu_oauth_paste import callback_urls
+
+    url = 'http://[fd12:3456::1]:18990/feishu/oauth/callback?code=Synthetic&state=ir1.e30.sig'
+    assert callback_urls(f'授权后打不开：{url}，帮我处理') == [url]
+    assert callback_urls(f'地址（{url}）') == [url]
+    assert callback_urls(f'see {url}, thanks.') == [url]
+    assert callback_urls(f'{url}.') == [url]
+    assert callback_urls('/feishu/oauth/callback 是什么') == []
 
 
 def test_group_chat_paste_is_never_used_for_authorization(intranet):
