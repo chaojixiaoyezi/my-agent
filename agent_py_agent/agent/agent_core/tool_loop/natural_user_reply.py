@@ -378,8 +378,8 @@ def _reply_guidance(phase: dict[str, object]) -> str:
         return (
             "[background-result-envelope-repair]\n"
             + hot_json.dumps(facts, ensure_ascii=False, sort_keys=True)
-            + "\n只输出一个完整 JSON 对象，包含 expected_fields 中的全部字段。"
-            "schema 固定为 background-result.v1。用已核实的 tool_result_facts 写非空 internal_result。"
+            + "\n只输出一个完整 JSON 对象，包含 expected_fields 中的全部字段，四个字段的值都是字符串，前后不加任何说明文字。"
+            "schema 固定为 background-result.v1。用已核实的 tool_result_facts 写非空 internal_result（一段文字，不要写成对象或数组）。"
             "notification_intent 使用 publish 或 internal_only。前者在 public_reply 写公开内容，"
             "后者的 public_reply 必须为空。存在待交付附件或回复义务时使用 publish，"
             "有回复义务时 public_reply 须包含正文。"

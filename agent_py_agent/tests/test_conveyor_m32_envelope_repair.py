@@ -253,3 +253,33 @@ def test_structured_background_receipt_precedes_mixed_text(origin):
 def test_structured_envelope_never_extracts_arbitrary_braces(text):
     payload, error = parse_structured_envelope(text, expected_fields=("schema",))
     assert payload is None and error
+
+
+# LLM: 实验室 walk-fail-3（MiniMax，TUI 与飞书 owner 同一回执路径）：首答"说明文字+JSON"进入唯一一次修复，修复答复把
+#   internal_result 写成对象，原先整轮记 BACKGROUND_RECEIPT_CONTRACT_INVALID、用户收不到本轮结果。内部总结不公开，
+#   非空对象/数组按原样序列化成文本即可收口；公开正文、通知意图和空总结的校验不放宽。
+# 函数用途: 守住结构化 internal_result 的修复收口，以及修复提示明确四字段都是字符串。
+def test_background_repair_accepts_structured_internal_result_and_says_fields_are_strings():
+    params = _params()
+    response, _ = _response(params, "本轮已完成：\n```json\n" + _body(public="初始响应") + "\n```")
+    assert receipt.prepare_background_public_receipt(params, response)[0] == "repair"
+    prompt = natural_user_reply_model_params(params).user_prompt
+    assert "四个字段的值都是字符串" in prompt and "不要写成对象或数组" in prompt
+    structured = {"task": "oncall_alert", "workflow_status": "succeeded", "ok": True}
+    repair_text = json.dumps({"schema": receipt.RESULT_SCHEMA, "internal_result": structured,
+                              "notification_intent": "publish", "public_reply": "值班告警已发出。"}, ensure_ascii=False)
+    repair, _ = _response(params, repair_text, purpose="background_receipt_repair", call_id="call-2")
+
+    verdict, final = _natural_user_reply_step(None, params, repair)
+
+    assert verdict == "finish" and final.text == "值班告警已发出。" and final.runtime_status != "failed"
+    assert json.loads(final.internal_response) == structured
+    assert final.public_receipt["notification_intent"] == "publish"
+
+
+@pytest.mark.parametrize("internal", [{}, [], 0, None])
+def test_background_receipt_still_rejects_empty_or_scalar_internal_result(internal):
+    payload = {"schema": receipt.RESULT_SCHEMA, "internal_result": internal,
+               "notification_intent": "internal_only", "public_reply": ""}
+    value, error = receipt.parse_background_result(json.dumps(payload))
+    assert value is None and error == "BACKGROUND_RECEIPT_CONTRACT_INVALID"
