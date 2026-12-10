@@ -520,6 +520,8 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if age < older_than_seconds:
         return {**item, 'reason_code': 'OLDER_THAN_FILTER'}
     active = repository.get_active_run(run_id)
+    if active is not None and not owner_restart and _watchdog_owns_active_stop(active):
+        return {**item, 'reason_code': 'SCHEDULER_WATCHDOG_STOP_IN_PROGRESS'}
     if active is not None and (not (active.get('status') == 'waiting' or owner_restart and owner_stopped_round(active))
                                or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
         return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}

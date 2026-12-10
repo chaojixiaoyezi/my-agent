@@ -938,6 +938,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
     error_entry(
+        'SCHEDULER_WATCHDOG_STOP_IN_PROGRESS', 'state',
+        RecoveryAction.REPORT_BLOCKER,
+        '调度器正在停止这一轮。此次结清未执行，请等本轮结束后再查清理状态。',
+    ),
+    error_entry(
         'SCHEDULER_EVENT_KEY_INVALID', 'validation',
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
