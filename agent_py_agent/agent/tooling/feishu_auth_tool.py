@@ -41,10 +41,15 @@ def _available_auth_entry_advice(agent, guidance: dict, *, group_owner: bool = F
         url_hint = f"（开发者后台权限页：{url}）" if url else ""
         return (
             'feishu_auth(action="permissions")',
-            f'宿主尚未完成本人 OAuth 应用凭据或回调地址配置（未发起请求）：当前仅可调用只读 feishu_auth(action="permissions") 查看所需权限与配置说明{url_hint}，'
-            '请先由部署者配置 feishu_app_id/feishu_app_secret 与 /feishu/oauth/callback 后再发起 authorize。',
+            f'宿主尚未完成本人 OAuth 部署配置（未发起请求），按顺序完成：{guidance.get("setup_instructions") or ""}'
+            f'所需权限清单可调用只读 feishu_auth(action="permissions") 查看{url_hint}。',
         )
     if guidance.get("oauth_status") == "current_personal_identity_required":
+        if guidance.get("required_action") == "bind_admin_identity":
+            return (
+                'feishu_auth(action="permissions")',
+                f'当前会话没有可用的本人飞书身份（未发起请求），按顺序完成：{guidance.get("setup_instructions") or ""}',
+            )
         return (
             'feishu_auth(action="permissions")',
             '当前会话缺少可用的本人飞书通道身份绑定（未发起请求）：可调用只读 feishu_auth(action="permissions") 查看应用权限要求，'
