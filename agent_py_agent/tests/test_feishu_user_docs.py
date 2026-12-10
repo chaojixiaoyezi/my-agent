@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 import time
@@ -797,3 +798,41 @@ def test_scope_change_requires_reauthorization_with_clear_next_step(feishu, case
         assert scope in guidance['capabilities'][feature]['required_scopes']
     assert set(guidance['required_scopes']) <= set(DEFAULT_FEISHU_OAUTH_SCOPES)
     assert feishu.server.calls == []
+
+
+# 所有者姓名（12-09 现场）：56 命中返回 20、2 位所有者（其一是本人），两次通讯录查询都失败且原因无从得知。
+_READS_LOG = 'agent_py_agent.agent.tooling.feishu_cloud_reads'
+COLLEAGUES = [f'ou_owner_{index:03d}' for index in range(20)]
+
+
+# 函数用途: 按所有者轮转生成命中；同事在合成通讯录里有名字，本人没有（本人不应再被查询）。不读摘录，多维表格不带记录。
+def _owner_corpus(feishu, owners, total=56):
+    corpus = _corpus(total, 1, records=0)
+    for index, doc in enumerate(corpus['docs']):
+        doc['owner_id'] = owners[index % len(owners)]
+    corpus['names'] = {owner: f'同事{index}' for index, owner in enumerate(COLLEAGUES)}
+    feishu.server.corpus = corpus
+
+
+def _owner_warnings(caplog):
+    return [record.getMessage() for record in caplog.records if record.name == _READS_LOG]
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+@pytest.mark.parametrize(('status', 'code'), [(400, 41050), (400, 40004), (400, 41012), (429, 99991400)])
+def test_owner_lookup_failures_keep_provider_codes_and_log_once(feishu, caplog, case, status, code):
+    # 通讯录范围拒绝（41050/40004）、离职或不存在（41012 代表其余数值码）、限流（429/99991400）：数值码按次数保留。
+    agent, _actor = _owner(feishu, case)
+    _owner_corpus(feishu, COLLEAGUES[:2])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (status, code)
+    caplog.set_level(logging.WARNING, logger=_READS_LOG)
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    assert len(data['items']) == 20 and data['total'] == 56 and all(item['owner_name'] == '' for item in data['items'])
+    reasons = {row['reason']: row for row in data['coverage']['reasons']}
+    assert reasons['owner_names_partial']['count'] == 2
+    assert reasons['owner_names_partial']['provider_codes'] == {str(code): 2}
+    # 每次搜索一条 WARNING，只有数值码与次数：没有所有者编号、姓名或 token。
+    warnings = _owner_warnings(caplog)
+    assert warnings == [f'docs_search owner names unresolved: failed=2 provider_codes={{"{code}": 2}}']
+    assert 'ou_' not in warnings[0] and '同事' not in warnings[0]
+    assert not any(secret in warnings[0] for secret in TOKENS.values())

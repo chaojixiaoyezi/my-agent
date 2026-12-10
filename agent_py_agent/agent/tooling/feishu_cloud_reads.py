@@ -6,12 +6,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import time
 from urllib.parse import quote, urlencode
 
 from ..adapter.feishu_cloud import FeishuCloudError, FeishuUserReadError, user_read_error
 from ..settings.capability_config import FEISHU_USER_OPTIONAL_SCOPES, FEISHU_USER_SCOPES
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class DocsReadLimits:
@@ -438,7 +441,7 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
     other_ids = sum(1 for row in items if row['owner_id'] and not row['owner_id'].startswith('ou_'))
     if other_ids:
         coverage.reason('owner_id_not_open_id', f'{other_ids} 个命中的所有者编号不是 open_id，无法查姓名，已留空。', {'count': other_ids})
-    names, failed = {}, 0
+    names, failed, codes = {}, 0, {}
     for index, owner in enumerate(owners):
         if index >= _LIMITS.NAME_LOOKUPS_MAX:
             rest = len(owners) - index
@@ -459,6 +462,9 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
                     {'required_scopes': list(_SCOPES['contact'])})
                 break
             failed += 1
+            # 只留飞书数值错误码及次数（不含编号、姓名、正文）：范围拒绝、离职、限流靠它区分；无码的失败只计入 count。
+            if type(exc.provider_code) is int:
+                codes[str(exc.provider_code)] = codes.get(str(exc.provider_code), 0) + 1
             continue
         user = data.get('user')
         name = user.get('name') if isinstance(user, dict) else None
@@ -469,7 +475,10 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
     for row in items:
         row['owner_name'] = names.get(row['owner_id'], '')
     if failed:
-        coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。', {'count': failed})
+        coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。',
+                        {'count': failed, 'provider_codes': codes})
+        _LOGGER.warning('docs_search owner names unresolved: failed=%d provider_codes=%s',
+                        failed, json.dumps(codes, sort_keys=True))
 
 
 def _search_terms(key: str) -> list[str]:
