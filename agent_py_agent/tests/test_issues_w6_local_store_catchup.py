@@ -87,6 +87,9 @@ def test_incremental_vacuum_reclaims_the_requested_page_budget(tmp_path, scoped)
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
+# 12_200 条逐条经公开 record_event 真实提交的种子占用时的大头（本机负载 42 时种子墙钟 48 秒、CPU 13 秒，199 个追平片约 10 秒）；
+# 32ad4913b 与当前树单跑 CPU 同为约 17–18 秒，没有回归。CI 并发分片里墙钟超过统一 60 秒上限，故只为本用例放宽上限，不缩小数据。
+@pytest.mark.timeout(180)
 def test_catchup_real_public_events_and_jsonl_converge(tmp_path, monkeypatch):
     assert callable(getattr(maintenance, "maintain_local_events_lane", None))
     monkeypatch.setattr(maintenance, "STEADY_STATE_EVENTS_KEEP_LAST", 200)
