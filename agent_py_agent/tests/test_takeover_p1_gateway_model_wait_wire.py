@@ -585,9 +585,22 @@ def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_
             "command": "/stop", "conversation_id": "wire-a",
             "metadata": {"message_id": "wire-stop-requeued", "expected_turn_id": turn},
         })
-        assert code in (200, 202) and stop.get("ok") is not False, stop
+        assert code in (200, 202), stop
+        pending_operation = None
+        if stop.get("ok") is False:
+            assert code == 202 and stop.get("control_state") == "stop_convergence_pending", stop
+            pending_operation = stop.get("operation_id")
+            assert isinstance(pending_operation, str) and pending_operation, stop
         result = client.wait_result("wire-a", turn)
         assert result["status"] in {"cancelled", "interrupted"}, result
+        if pending_operation:
+            def stop_converged():
+                status, observed = client.control_status("wire-a", pending_operation)
+                assert status == 200 and observed.get("operation_id") == pending_operation, observed
+                assert observed.get("control_state") in {"stop_convergence_pending", "completed"}, observed
+                return observed if observed.get("control_state") == "completed" else None
+
+            _until(stop_converged, f"后台停止回执收敛 {pending_operation}")
         fake.release_endpoint("transient_requeue_cancelled")
         assert fake.finished.wait(_WAIT_SECONDS)
         fake.allow_followup.set()
