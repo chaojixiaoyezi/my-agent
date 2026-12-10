@@ -136,3 +136,44 @@ def test_unknown_effect_cannot_become_retryable_when_contract_lookup_fails(monke
     assert unknown_outcome_runtime_reason(
         ("write", "COMMAND_FAILED", "not_started", False),
     ) == "REPEATED_TOOL_FAILURE"
+
+
+# LLM: 真实 Agent（echo）与 native 工具协议参数走真实收口装配（build_tool_loop_prompt → 共享预算 Compact 停止闸）；
+#   只替换"本批工具"这一步：用户 /stop 落在命令执行期间，取消令牌置位并留下对应收口标记。模型运输不允许被调用。
+# 函数用途: 复现 live P-2：停止后的收口不再请求模型、不再抛 InterruptedError，按循环入口同一停止回执结束，收口事实原样保留。
+@pytest.mark.parametrize(("halt_field", "halt_value"), [
+    ("unknown_outcome_halt", ("run_command", "TOOL_CANCELLED", "unknown", True, "mutating")),
+    ("repeated_failure_halt", ("run_command", "COMMAND_FAILED")),
+    ("no_action_gate_halt", True),
+])
+def test_user_stop_during_tool_round_ends_as_user_stop_without_closeout_request(
+    monkeypatch, tmp_path, halt_field, halt_value,
+):
+    from agent_py_agent.agent.common.cancellation import CancellationToken
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests.test_runtime_guidance import _tool_loop_params
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", enable_tools=False), tmp_path / "work")
+    token = CancellationToken()
+    params = _tool_loop_params(cancellation_token=token)
+
+    # 函数用途: 本批工具执行期间用户停止：令牌置位，工具层照原合同登记收口标记，本批没有最终回复。
+    def stopped_round(_agent, request):
+        token.cancel("user_stop")
+        object.__setattr__(request.params, halt_field, halt_value)
+        return request.tool_rounds, None
+
+    def no_model_request(_request):
+        raise AssertionError("用户停止后不得再为收口请求模型")
+
+    monkeypatch.setattr(service, "_run_tool_round", stopped_round)
+    monkeypatch.setattr(service, "generate_model_response", no_model_request)
+    action = SimpleNamespace(response=ModelResponse("", "echo"), calls=[])
+    prompt, response, rounds = service._tool_step_or_limit(
+        agent, service._ToolStepRequest(params, 2, action, "上一轮出站请求"),
+    )
+    assert (response.runtime_status, response.runtime_reason, response.runtime_source) == (
+        "cancelled", "user_stop", "conversation_control")
+    assert (prompt, rounds, response.text) == ("上一轮出站请求", 3, "")
+    assert getattr(params, halt_field) == halt_value
