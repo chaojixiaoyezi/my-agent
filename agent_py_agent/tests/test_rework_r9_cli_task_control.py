@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,19 @@ def _cli(tmp_path, command, run_id: str) -> int:
     return command(_args(tmp_path, task_id=run_id))
 
 
+# LLM: control_task 返回前只以非阻塞方式发表派生投影；同一次提交安排的后台重放正占着该 run 的锁时，由重放稍后发表
+#   （见 subagents.task_control.control_task）。读投影的断言先按配置 owner 的真实投影有界等待收敛，再核对读到的内容。
+# 函数用途: 有界等待配置 owner 的 TaskRegistry 投影收敛到期望状态，返回最后读到的状态。
+def _projected_status(tmp_path, run_id: str, expected: str, *, timeout: float = 30.0) -> str | None:
+    registry = task_commands._task_store(_args(tmp_path)).task_registry
+    deadline = time.monotonic() + timeout
+    while True:
+        status = (registry.lookup_task(run_id) or {}).get("status")
+        if status == expected or time.monotonic() >= deadline:
+            return status
+        time.sleep(0.01)
+
+
 def test_cli_pause_closes_original_authority_and_projects_paused(tmp_path, capsys):
     agent, child, attempt = _seed(tmp_path)
     lease, session = _owning_runner(agent, child.id, attempt)
@@ -95,7 +109,7 @@ def test_cli_pause_closes_original_authority_and_projects_paused(tmp_path, capsy
         assert task.attributes["runner_session"]["status"] == "running"
         assert agent.conversation_store.tasks.load_report(child.id)[0].status == "interrupted"
         # TaskRegistry 只随 canonical 投影刷新，CLI 读取实际配置 owner 的同一投影库。
-        assert task_commands._task_store(_args(tmp_path)).task_registry.lookup_task(child.id)["status"] == "PAUSED"
+        assert _projected_status(tmp_path, child.id, "PAUSED") == "PAUSED"
         ledger = Path(task.agent_run_lessons_jsonl) if task.agent_run_lessons_jsonl else None
         assert ledger is None or not ledger.exists() or "cancelled" not in ledger.read_text(encoding="utf-8")
         # 已暂停再暂停：幂等，不换代。
@@ -205,6 +219,7 @@ def test_cli_show_and_list_read_configured_owner_projection(tmp_path, capsys):
     try:
         assert _cli(tmp_path, task_commands.cmd_task_pause, child.id) == 0
         capsys.readouterr()
+        assert _projected_status(tmp_path, child.id, "PAUSED") == "PAUSED"
         assert task_commands.cmd_task_show(_args(tmp_path, task_id=child.id)) == 0
         assert "PAUSED" in capsys.readouterr().out
         assert task_commands.cmd_task_list(_args(tmp_path, user_id=None, status="PAUSED", limit=10)) == 0

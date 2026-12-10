@@ -438,6 +438,20 @@ def test_legacy_tree_without_ledger_is_preserved_and_counted(compact_case):
     assert result["skipped"]["untracked_trees"] == 1
 
 
+# LLM: 证据迁移切片按 max_ms 预算有界推进；负载下一片可能在扫描前就用完预算（packed=0、complete=False），
+#   由保存的游标在下一片继续。断言按同一时刻的切片序列推进到 complete 后的累计计数核对，不改预算。
+# 函数用途: 在同一时刻反复执行证据迁移切片直到报告完成，返回各片 packed/unlinked 的累计值。
+def _evidence_slices_until_complete(root, *, now, timeout=30.0):
+    totals = {'packed': 0, 'unlinked': 0}
+    deadline = time.monotonic() + timeout
+    while True:
+        result = compact_legacy_compact_evidence_slice(root, now=now)
+        totals = {key: value + result[key] for key, value in totals.items()}
+        if result['complete']:
+            return totals
+        assert time.monotonic() < deadline, (totals, result)
+
+
 def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_missing(compact_case):
     from agent_py_agent.agent.conversation.compact_reachability import (
         maintain_compact_reachability_lane,
@@ -466,10 +480,10 @@ def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_miss
     assert not before_migration['complete'] and before_migration['deleted_items'] == 0
     assert target.exists() and (root / "conversations/retired-legacy.jsonl.lock").exists()
     # 先由封段迁移核验并保留旧原件，冷静期到期后才可完成退休回收。
-    first = compact_legacy_compact_evidence_slice(root, now=now)
+    first = _evidence_slices_until_complete(root, now=now)
     assert first['packed'] == 1 and first['unlinked'] == 0 and target.is_file()
     later = now + 7 * 86400
-    second = compact_legacy_compact_evidence_slice(root, now=later)
+    second = _evidence_slices_until_complete(root, now=later)
     assert second['unlinked'] == 1 and not target.exists()
     assert retired_segment_path(root, "retired-legacy") is not None
     for _ in range(20):

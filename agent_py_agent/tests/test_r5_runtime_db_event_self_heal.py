@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -22,6 +23,17 @@ from agent_py_agent.tests.test_plan_w4_storage_errors import (
     run_tool,
     storage_error,
 )
+
+
+# LLM: 退避睡眠的记录只替换执行器模块看到的 time.sleep；全局 time.sleep 不动，同进程别的线程（前序测试留下的
+#   后台线程等）的睡眠不会混进记录，执行器用到的其它 time 属性照旧转给 time 模块。
+# 类用途: 执行器模块的 time 替身，sleep 由测试记录，其余属性转给 time 模块。
+class _ExecutorTime:
+    def __init__(self, sleep):
+        self.sleep = sleep
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 class _ProbeTool(BaseTool):
@@ -100,7 +112,7 @@ def test_handler_runs_once_after_extended_authority_backoff(tmp_path, monkeypatc
         return original(authority)
 
     monkeypatch.setattr(store, "require_authority", require)
-    monkeypatch.setattr(executor.time, "sleep", delays.append)
+    monkeypatch.setattr(executor, "time", _ExecutorTime(delays.append))
     tool = CountingTool()
     result = run_tool(tmp_path, store, tool, attempt=attempt)
     assert result.ok and result.handler_executed and tool.calls == 1
@@ -127,7 +139,7 @@ def test_exhausted_or_nonbusy_authority_keeps_storage_error_and_blocks_handler(
             calls.append(authority)
             raise error
 
-    monkeypatch.setattr(executor.time, "sleep", delays.append)
+    monkeypatch.setattr(executor, "time", _ExecutorTime(delays.append))
     tool = CountingTool()
     result = run_tool(tmp_path, BrokenStore(), tool)
     assert not result.ok and not result.handler_executed and tool.calls == 0

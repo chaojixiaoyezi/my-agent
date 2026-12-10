@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
@@ -10,6 +10,7 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStepSpec,
     WorkflowStore,
 )
+from agent_py_agent.agent.workflows import dag_scheduler
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 
 
@@ -178,7 +179,26 @@ def test_parent_cancel_preserves_busy_child_then_consumes_terminal_record(workfl
     assert engine.store.load_run(child.workflow_run_id).status == 'succeeded'
 
 
-def test_dag_resumes_each_original_child_before_dispatching_dependent(workflow_chain):
+# LLM: 首个波次的两个子工作流步骤并行执行；先结束的一个停在 waiting_for_agent 后，协调线程只给在途同伴
+#   batching._WORKFLOW_DRAIN_GRACE_SECONDS（0.5 秒）排空宽限，超时的同伴按 paused_for_resume 保留，运行状态随之改变。
+#   CI 负载下同伴可能慢过宽限，所以两个步骤各自做完真实工作后先在栅栏会合再交回结果；宽限与调度都不改。
+# 函数用途: 让首个波次里指定的并行步骤做完各自工作后一起交回结果，返回用于解除会合的开关。
+def _settle_wave_together(monkeypatch, step_ids):
+    worker, rendezvous, armed = dag_scheduler._run_step_worker, Barrier(len(step_ids)), Event()
+    armed.set()
+
+    def settle(engine, step, *args, **kwargs):
+        try:
+            return worker(engine, step, *args, **kwargs)
+        finally:
+            if armed.is_set() and step.step_id in step_ids:
+                rendezvous.wait(timeout=30)
+
+    monkeypatch.setattr(dag_scheduler, '_run_step_worker', settle)
+    return armed
+
+
+def test_dag_resumes_each_original_child_before_dispatching_dependent(workflow_chain, monkeypatch):
     engine, tasks, prior_parent, _ = workflow_chain
     ScriptStore(engine.owner_home).save_script(
         AssetDescriptor(id='join-script', name='join', kind='script', owner_id='alice'),
@@ -186,7 +206,9 @@ def test_dag_resumes_each_original_child_before_dispatching_dependent(workflow_c
     )
     _save_workflow(engine, 'dag-parent', _delegate('left'), _delegate('right'), WorkflowStepSpec(
         'join', 'join', 'deterministic_script', script_id='join-script', depends_on=('left', 'right')))
+    first_wave = _settle_wave_together(monkeypatch, ('left', 'right'))
     parent = engine.run_workflow('dag-parent')
+    first_wave.clear()
     assert parent.status == 'waiting_for_agent'
     left, right, join = parent.steps
     assert join.status == 'pending'
