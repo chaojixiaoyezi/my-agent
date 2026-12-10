@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
 from .notification_binding import SCHEMA, bound_notification_thread
-from .repository import SchedulerCancelCleanupProof, SchedulerConflictError
+from .repository import SchedulerCancelCleanupProof, SchedulerConflictError, owner_stopped_round
 
 _CANCEL_CONFIRMATION_SINK = ContextVar("scheduler_cancel_confirmation_sink", default=None)
 
@@ -82,14 +82,13 @@ def reserve_requested_run(agent, repository, job_id, *, rule_id=''):
         lane = error.details['active_rule_id']
         pending = repository.get_job(job_id).get('cancel_pending_run_ids') or ()
         candidates = [row for key in pending if (row := repository.get_active_run(key)) and row['job_id'] == job_id
-                      and (not lane or row.get('rule_id') == lane) and row['status'] == 'waiting'
-                      and row.get('cancel_reason') == 'job_cancelled']
+                      and (not lane or row.get('rule_id') == lane) and owner_stopped_round(row)]
         if len(candidates) != 1:
             raise
         run = candidates[0]
         now = time.time()
         facts = _stale_cancellation_item(agent, repository, agent.scheduler_service, run,
-                                         current=now, older_than_seconds=0, apply=False)
+                                         current=now, older_than_seconds=0, apply=False, owner_restart=True)
         if not facts['eligible']:
             raise SchedulerConflictError(f"原轮停止尚未确认（{facts['reason_code']}），请检查当前运行后再要求重跑。",
                 details={'effect_outcome': 'not_started', 'reason_code': facts['reason_code']}) from error

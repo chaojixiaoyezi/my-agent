@@ -302,7 +302,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
         else:
             notices.append(_notice(event, cause_key, text, now))
 
-    stall = run.get('cancel_initiated_by') == 'system'
+    owner_restarted = (run.get('cancel_cleanup_settlement') or {}).get('source') == 'owner_requested_new_round'
+    stall = run.get('cancel_initiated_by') == 'system' and not owner_restarted
     healed = dict(attention.get('self_heal') or {})
     prior_stall = bool(healed.get('consecutive'))
     if stall:
@@ -344,6 +345,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
                     'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause,
                     'at': float(run.get('started_at') or now),
                     'script_effects': str(facts.get('script_effects') or ''), 'decision': None}
+            if owner_restarted:
+                item.update(decision='redo', decided_at=now)
             items.append(item)
             items, undecided_dropped = _trim_uncertain_entries(items, UNCERTAIN_MAX_ENTRIES)
             if undecided_dropped:
@@ -352,7 +355,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
             attention['uncertain'] = items
         if stall:
             ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
-            if uncertain and policy['notify_on_uncertain']:
+            if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 text = stall_decision_text([], [ref])
                 pending = next((n for n in notices if n['event'] == 'stall_uncertain' and n['status'] == 'pending'
                                 and not n['attempts'] and n['notice_id'] not in frozen_notice_ids), None)
@@ -364,7 +367,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
             elif not uncertain and healed['consecutive'] == ESCALATION_COUNT and policy['notify_on_failure']:
                 notices.append(_notice('stall_escalation', cause, stall_decision_text([ref], []), now))
         elif episode['count'] == 1:
-            if uncertain and policy['notify_on_uncertain']:
+            if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
                     job, item, facts, run, overflow=overflow), now))
             elif not uncertain and policy['notify_on_failure']:
@@ -376,7 +379,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
                     "后续轮次照常执行，同一原因再失败不重复提醒（次数见 /status）"
                     + ("，连续 3 次起自动拉长间隔" if escalate else "")
                     + f"。查看详情：/schedule history {monitor_ref(job)}；暂停：/schedule pause {monitor_ref(job)}。"))
-        elif uncertain and undecided_dropped and previous_overflow == 0 and policy['notify_on_uncertain']:
+        elif uncertain and not owner_restarted and undecided_dropped and previous_overflow == 0 and policy['notify_on_uncertain']:
             notices.append(_notice('uncertain', cause, _uncertain_text(
                 job, item, facts, run, overflow=overflow), now))
         if escalate:

@@ -366,7 +366,7 @@ def settle_stale_cancellations(agent, repository, *, older_than_seconds, apply, 
             for run in repository.pending_cancellation_runs() if run.get('cancel_cleanup_confirmed') is not True]
 
 
-def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply):
+def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply, owner_restart=False):
     import math
     import sqlite3
     from collections import Counter
@@ -374,7 +374,11 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from ..subagents.cancellation import admin_stop_settlement_facts
     from .active_run_closeout import _task_execution_claim_live_or_unknown
-    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerCancelCleanupProof
+    from .repository import (
+        _CANCEL_CLEANUP_IDENTITY,
+        SchedulerCancelCleanupProof,
+        owner_stopped_round,
+    )
     from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
@@ -386,7 +390,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if age < older_than_seconds:
         return {**item, 'reason_code': 'OLDER_THAN_FILTER'}
     active = repository.get_active_run(run_id)
-    if active is not None and (active.get('status') != 'waiting'
+    if active is not None and (not (active.get('status') == 'waiting' or owner_restart and owner_stopped_round(active))
                                or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
         return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}
     link, error = agent.conversation_store.tasks.load_report(run_id)

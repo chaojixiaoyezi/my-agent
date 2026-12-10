@@ -994,8 +994,7 @@ class _SchedulerReservationOperations:
                 expected, receipt = stopped
                 active = self._require_run(store, expected['run_id'])
                 if (active != expected or active['job_id'] != job_id or lane and active.get('rule_id') != lane
-                        or active['status'] != 'waiting' or active.get('cancel_reason') != 'job_cancelled'
-                        or not active.get('cancel_requested_at')):
+                        or not owner_stopped_round(active)):
                     raise SchedulerConflictError("原轮已变化，请查看当前运行后再决定是否重跑。")
                 from .monitor_attention import CANCEL_UNCONFIRMED_CODE
                 closed = {**active, 'cancel_cleanup_confirmed': True, 'cancel_cleanup_settlement': receipt}
@@ -1721,12 +1720,14 @@ class _SchedulerRunOperations:
             # 同一终态事务里更新需处理事项、同因计数与退避（P0-3）；提醒正文在事务外发送。
             from .monitor_attention import apply_attention
             updated = watchdog.remember_duration(store["jobs"][job_id], terminal)
-            if terminal.get('cancel_initiated_by') == 'system':
+            automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
+                              (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
+            if automatic_stop:
                 updated = register_stall(store, updated, terminal, now)
             store["jobs"][job_id] = apply_attention(updated, terminal, now=now,
                 frozen_notice_ids=(store.get('health_dispatch') or {}).get('members', {}).get(job_id, ()))
             update_attention_due(store, store["jobs"][job_id], now)
-            if terminal.get('cancel_initiated_by') == 'system':
+            if automatic_stop:
                 from .monitor_state import register_shared_decisions
                 register_shared_decisions(store, now)
 
@@ -4040,6 +4041,12 @@ class SchedulerCancelCleanupProof:
 
     run: dict
     active: bool
+
+
+def owner_stopped_round(run):
+    return (run.get('status') in ('waiting', 'running') and bool(run.get('cancel_requested_at'))
+            and (run.get('cancel_reason') == 'job_cancelled' or
+                 run.get('cancel_initiated_by') == 'system' and bool((run.get('watchdog') or {}).get('manual_cancelled_at'))))
 
 
 def _cancellation_keys(job_id, key, row, runs):
