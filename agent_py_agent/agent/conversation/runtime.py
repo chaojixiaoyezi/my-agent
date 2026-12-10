@@ -1927,6 +1927,8 @@ def _background_task_link_status(
     store: ConversationStore | None = None,
 ) -> str:
     """Read the durable root-task state without inferring cancellation from model text."""
+    from .task_promotion import conversation_task_lineage_status
+
     task_id = str(request.task_id or "").strip()
     selected_store = store or getattr(agent, "conversation_store", None)
     if not task_id or selected_store is None:
@@ -1937,7 +1939,8 @@ def _background_task_link_status(
         return ""
     if error is not None or link is None:
         return ""
-    return str(getattr(link, "status", "") or "").strip().lower()
+    # 已结束回合被换代续作（含本唤醒自己的工作工具）时按继任链的当前代次判断，不当作被新请求取代。
+    return conversation_task_lineage_status(selected_store, link)
 
 
 def _internal_subagent_continuation(request: BackgroundRunRequest) -> bool:
