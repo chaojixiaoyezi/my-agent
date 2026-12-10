@@ -253,9 +253,18 @@ def round_runtime_facts(agent, run, children):
 
 
 def _wakes(agent, run, children):
-    from .store_wake_publication import root_wake_pending
+    from ..runtime_errors import DataCorruptionError
+    from ..user_space.home_indexes import is_sqlite_busy
+    from .store_wake_publication import WakeIndexRepairRequired, root_wake_pending
     roots = (run['run_id'], *(child.id for child in children))
-    return root_wake_pending(agent.conversation_store.storage, roots, run.get('wake_signal_id') or '', EVIDENCE_LIMIT_COUNT)
+    try:
+        return root_wake_pending(agent.conversation_store.storage, roots, run.get('wake_signal_id') or '', EVIDENCE_LIMIT_COUNT)
+    except sqlite3.DatabaseError as exc:
+        if is_sqlite_busy(exc):
+            raise
+        raise WakeIndexRepairRequired('round wake index unreadable') from exc
+    except (DataCorruptionError, OSError) as exc:
+        raise WakeIndexRepairRequired('round wake evidence unavailable') from exc
 
 
 def round_process_facts(agent, run, children):

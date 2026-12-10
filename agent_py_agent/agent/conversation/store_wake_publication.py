@@ -205,10 +205,6 @@ def initialize_task_responsibility_index(storage: ConversationStorage) -> None:
 #   只有稳定坏账按索引代次节流，临时失败与取消释放在途标记，错误交给原调用边界裁决。
 # 函数用途: 供可写初始化与task门懒修复共用，建立或升级派生定位库，不改任何canonical唤醒或发布记录。
 def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> None:
-    import tempfile
-
-    from ..io.sqlite_pool import open_budgeted_sqlite
-
     with (_publication_guard(storage.root, blocking=blocking),
           _task_index_guard(storage, exclusive=True, blocking=blocking)):
         coverage = _task_index_coverage(storage, blocking=blocking)
@@ -219,8 +215,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
             with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as conn, conn:
                 conn.execute('BEGIN IMMEDIATE')
                 _create_root_locators(conn)
-                conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
-                conn.execute("INSERT INTO root_upgrade VALUES(0,'','')")
+                _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
             return
         sources = (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir)
@@ -239,23 +234,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
                     continue
             legacy = False
         if coverage is None and not legacy:
-            descriptor, name = tempfile.mkstemp(prefix=".task-responsibility-", suffix=".sqlite3", dir=storage.wake_queue_dir)
-            os.close(descriptor)
-            temporary = Path(name)
-            try:
-                # S3 复审 D-P2-3：非阻塞初始化持着排他门，不在容量准入上等。
-                with closing(open_budgeted_sqlite(temporary, timeout=5.0 if blocking else 0)) as connection, connection:
-                    _create_task_index(connection, "complete")
-                os.replace(temporary, storage.wake_task_index_path)
-            except BaseException:
-                temporary.unlink(missing_ok=True)
-                raise
-            if os.name == "posix":
-                descriptor = os.open(storage.wake_queue_dir, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+            _install_empty_task_index(storage, complete=True, blocking=blocking)
             return
         root = str(storage.root.resolve())
         generation = _task_index_generation(storage)
@@ -333,34 +312,102 @@ def _index_signal(conn, signal, receipt_required):
                      ((key, signal.wake_signal_id, signal.thread_id, signal.dedupe_key) for key in roots))
 
 
-def advance_root_wake_index(storage, limit):
-    """在维护工位迁移一个有界页；每一页随原发布门提交，跨重启复用目录位置。"""
+class WakeIndexRepairRequired(DataCorruptionError):
+    pass
+
+
+def _root_index_state(storage):
+    try:
+        with closing(_task_index_connection(storage, blocking=False)) as conn:
+            metadata = dict(conn.execute('SELECT key,value FROM metadata'))
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                                "AND name IN ('root_locators','locators','root_upgrade')")}
+    except FileNotFoundError:
+        return 'rebuild'
+    except sqlite3.DatabaseError as exc:
+        if is_sqlite_busy(exc):
+            raise
+        return 'rebuild'
+    if metadata == {'schema': 'wake-task-locators.v1', 'coverage': 'complete'} and 'locators' in tables:
+        return 'legacy'
+    if metadata.get('schema') == 'wake-task-locators.v2' and {'root_locators', 'locators'} <= tables:
+        if 'root_upgrade' in tables:
+            return 'paging'
+        if metadata.get('coverage') == 'complete':
+            return 'complete'
+    return 'rebuild'
+
+
+def _start_root_cursor(conn):
+    conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
+    conn.execute("INSERT INTO root_upgrade VALUES(0,'','')")
+
+
+def _install_empty_task_index(storage, *, complete, blocking):
+    import tempfile
+
+    from ..io.sqlite_pool import open_budgeted_sqlite
+
+    descriptor, name = tempfile.mkstemp(prefix=".task-responsibility-", suffix=".sqlite3", dir=storage.wake_queue_dir)
+    os.close(descriptor)
+    temporary = Path(name)
+    try:
+        with closing(open_budgeted_sqlite(temporary, timeout=5.0 if blocking else 0)) as conn, conn:
+            _create_task_index(conn, 'complete' if complete else 'unknown')
+            if not complete:
+                _start_root_cursor(conn)
+        os.replace(temporary, storage.wake_task_index_path)
+        if os.name == 'posix':
+            descriptor = os.open(storage.wake_queue_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def advance_root_wake_index(storage, limit, *, rebuild=False):
+    """维护工位每次只推进一个目录页，完整覆盖随最后一页提交。"""
+    if not rebuild and _root_index_state(storage) == 'complete':
+        return True
+    directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
+    with _publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False):
+        state = _root_index_state(storage)
+        if state == 'complete' and not rebuild:
+            return True
+        if state in ('rebuild', 'complete'):
+            _install_empty_task_index(storage, complete=False, blocking=False)
+        with closing(_task_index_connection(storage, writable=True, blocking=False)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if state == 'legacy':
+                _create_root_locators(conn)
+                _start_root_cursor(conn)
+                conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
+            return _advance_root_page(storage, conn, directories, limit)
+
+
+def _advance_root_page(storage, conn, directories, limit):
     from ..io.bounded_directory import directory_generation, directory_page
 
-    with closing(_task_index_connection(storage, blocking=False)) as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
-            return True
-    directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
-    with (_publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False),
-          closing(_task_index_connection(storage, writable=True, blocking=False)) as conn, conn):
-        conn.execute('BEGIN IMMEDIATE')
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
-            return True
-        part, cookie, generation = conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone()
-        directory = directories[part]
-        stamp = str(directory_generation(directory))
-        names, following, done = directory_page(directory, cookie if generation == stamp else '', limit=limit)
-        for name in names:
-            if name.endswith('.json'):
-                item = _projection_source(storage, directory / name, receipt=part == 2)
-                if item is not None:
-                    _index_signal(conn, *item)
-        if done and part == len(directories) - 1:
-            conn.execute('DROP TABLE root_upgrade')
-            return True
-        conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?',
-                     (part + int(done), '' if done else following, '' if done else stamp))
-        return False
+    part, cookie, generation = conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone()
+    directory = directories[part]
+    current = directory_generation(directory)
+    stamp = str(current)
+    names, following, done = (directory_page(directory, cookie if generation == stamp else '', limit=limit)
+                              if current is not None else ((), '', True))
+    for name in names:
+        if name.endswith('.json'):
+            item = _projection_source(storage, directory / name, receipt=part == 2)
+            if item is not None:
+                _index_signal(conn, *item)
+    if done and part == len(directories) - 1:
+        conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
+        conn.execute('DROP TABLE root_upgrade')
+        return True
+    conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?',
+                 (part + int(done), '' if done else following, '' if done else stamp))
+    return False
 
 
 def root_wake_pending(storage, roots, ignore_id, limit):
@@ -369,22 +416,22 @@ def root_wake_pending(storage, roots, ignore_id, limit):
         conn.execute('BEGIN')
         if dict(conn.execute('SELECT key,value FROM metadata')) != {
                 'schema': 'wake-task-locators.v2', 'coverage': 'complete'}:
-            raise DataCorruptionError('wake root coverage incomplete')
+            raise WakeIndexRepairRequired('wake root coverage incomplete')
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
-            raise DataCorruptionError('wake root migration incomplete')
+            raise WakeIndexRepairRequired('wake root migration incomplete')
         for root in roots:
             rows = conn.execute('SELECT wake_id,thread_id,dedupe_key FROM root_locators '
                                 'WHERE root=? AND wake_id<>? LIMIT ?', (root, ignore_id, limit + 1))
             for index, (wake_id, thread_id, key) in enumerate(rows):
                 if index == limit:
-                    raise DataCorruptionError('wake root locator page incomplete')
+                    raise WakeIndexRepairRequired('wake root locator page incomplete')
                 signal = _read_existing_identity(storage, wake_id)
                 if signal is None and key:
                     record = _read_record(storage.wake_dedupe_path(thread_id, key))
                     if record and record.get('phase') == 'prepared':
                         _, signal = _frozen_pair(record, thread_id, key)
                 if signal is None or (signal.wake_signal_id, signal.thread_id) != (wake_id, thread_id):
-                    raise DataCorruptionError('wake root locator needs repair')
+                    raise WakeIndexRepairRequired('wake root locator needs repair')
                 if signal.status == 'pending':
                     return True
     return False

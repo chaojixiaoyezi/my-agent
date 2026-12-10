@@ -2023,6 +2023,11 @@ class _SchedulerWaitingRunOperations:
             if current is None or any(expected.get(k) != current.get(k) for k in fields):
                 return None
             updated = {**current, 'watchdog': watch}
+            if watch.get('wake_decision') and not (current.get('watchdog') or {}).get('wake_decision'):
+                from .monitor_attention import queue_wake_read_decision
+                job = queue_wake_read_decision(store['jobs'][current['job_id']], current, watch['wake_decision'])
+                store['jobs'][current['job_id']] = job
+                update_attention_due(store, job, watch['wake_decision'])
             if cancel_at is not None:
                 if current.get('cancel_requested_at'):
                     return None

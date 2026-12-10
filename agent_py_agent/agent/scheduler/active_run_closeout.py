@@ -632,9 +632,13 @@ class RoundSupervision:
 
     def _work(self, keys, now):
         repo = self.agent.scheduler_repository
-        from ..conversation.store_wake_publication import advance_root_wake_index
+        from ..conversation.store_wake_publication import (
+            WakeIndexRepairRequired,
+            advance_root_wake_index,
+        )
         # 同页先核实到期的执行身份，再决定是否放行补跑或聚合通知。
         changed = False
+        wake_index_ready = None
         for kind, key in keys:
             try:
                 if kind == 'batch':
@@ -644,8 +648,20 @@ class RoundSupervision:
                 else:
                     run = repo.get_active_run(key, include_clock=False)
                     if run and run.get('status') in ('running', 'waiting'):
-                        if not advance_root_wake_index(self.agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT):
-                            return
+                        if not run.get('cancel_requested_at'):
+                            try:
+                                if wake_index_ready is None:
+                                    wake_index_ready = advance_root_wake_index(self.agent.conversation_store.storage,
+                                                                               watchdog.EVIDENCE_LIMIT_COUNT)
+                            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                                changed |= bool(self._defer_wake(run, now, exc))
+                                continue
+                            if not wake_index_ready:
+                                watch = run.get('watchdog') or {}
+                                if watch.get('state') != 'unknown':
+                                    repo.update_round_check(run, watchdog.defer_read(watch, now,
+                                                           WakeIndexRepairRequired('wake recovery in progress')))
+                                continue
                         changed |= bool(self._check(run, now))
             except (SchedulerNotFoundError, SchedulerConflictError):
                 continue
@@ -656,6 +672,15 @@ class RoundSupervision:
                 _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED kind=%s reason=%s', kind, type(exc).__name__)
 
         return changed
+
+    def _defer_wake(self, run, now, error):
+        watch = run.get('watchdog') or {}
+        next_watch = watchdog.defer_read(watch, now, error)
+        failures = min(watchdog.ESCALATION_COUNT, int(watch.get('wake_read_failures', 0)) + 1)
+        next_watch['wake_read_failures'] = failures
+        if failures == watchdog.ESCALATION_COUNT:
+            next_watch.update(state='awaiting_decision', wake_decision=watch.get('wake_decision') or now)
+        return self.agent.scheduler_repository.update_round_check(run, next_watch)
 
     def _flush(self, now):
         from ..conversation.background_delivery import flush_attention
@@ -713,6 +738,11 @@ class RoundSupervision:
         next_watch = {**watch, 'check_at': now + watchdog.STALL_WINDOW_SECONDS}
         next_watch.pop('reason_code', None)
         next_watch.pop('deferred_check_at', None)
+        next_watch.pop('wake_read_failures', None)
+        from ..conversation.store_wake_publication import (
+            WakeIndexRepairRequired,
+            advance_root_wake_index,
+        )
         try:
             from ..conversation.task_resources import decision, round_claim_guard
             facts = self.observe(run)
@@ -743,6 +773,12 @@ class RoundSupervision:
                 store.tasks.update_status({'task_id': task_id, 'status': 'cancelled',
                                            'expected_status': 'active', 'now': now})
             return self._finish(marked, now)
+        except WakeIndexRepairRequired as exc:
+            try:
+                advance_root_wake_index(agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT, rebuild=True)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as repair_error:
+                return self._defer_wake(run, now, repair_error)
+            return self._defer_wake(run, now, exc)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             # 读不全只推迟到下一窗口。保存旧观察游标，不能从异常推断零副作用。
             _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)

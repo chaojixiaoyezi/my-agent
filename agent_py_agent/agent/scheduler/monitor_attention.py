@@ -170,6 +170,16 @@ NOTICE_RETRY_SECONDS = 60
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain'})
 
 
+def queue_wake_read_decision(job, run, now):
+    if job.get('status') == 'deleted' or not _effective_policy(job)['notify_on_failure']:
+        return job
+    attention = dict(job.get('attention') or {})
+    notice = _notice('wake_read_unavailable', 'wake_evidence_unavailable',
+        f"监控「{monitor_name(job)}」第 {run['run_id']} 轮多次无法读取唤醒记录，尚未确认这轮是否仍在工作。"
+        "系统会继续检查。你也可以回复「暂停监控」或「停掉重跑」。", now)
+    return {**job, 'attention': {**attention, 'notices': [*attention.get('notices', ()), notice]}}
+
+
 def queue_shared_decision(job, now):
     attention = dict(job.get('attention') or {})
     if ((attention.get('episode') or {}).get('error_code') != STALL_CODE
