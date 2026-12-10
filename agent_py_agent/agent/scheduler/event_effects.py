@@ -85,19 +85,31 @@ class SchedulerEventEffectOperations:
         run = self.get_active_run(run_id)
         if run is not None:
             return run
-        rows, errors = self._history_index.read(run_id=run_id)
+        options = {"classify_read_failure": True} if require_readable else {}
+        rows, errors = self._history_index.read(run_id=run_id, **options)
         if not rows:
             if require_readable and errors:
-                from .repository import SchedulerHistoryIndexPending
+                from .repository import (
+                    SchedulerHistoryIndexPending,
+                    SchedulerHistoryIndexUnreadable,
+                )
 
                 try:
                     self.history_path.lstat()
                 except FileNotFoundError:
                     # 没有历史源时不需要索引即可证明没有归档运行。
                     return None
-                raise SchedulerHistoryIndexPending()
+                except OSError as exc:
+                    raise SchedulerHistoryIndexPending() from exc
+                if {"SCHEDULER_HISTORY_INDEX_INCOMPLETE", "SCHEDULER_HISTORY_INDEX_PENDING"}.intersection(errors):
+                    raise SchedulerHistoryIndexPending()
+                raise SchedulerHistoryIndexUnreadable(errors)
             return None
-        terminal, _error = self._parse_run(deepcopy(rows[0]), terminal=True)
+        terminal, error = self._parse_run(deepcopy(rows[0]), terminal=True)
+        if require_readable and error:
+            from .repository import SchedulerHistoryIndexUnreadable
+
+            raise SchedulerHistoryIndexUnreadable([error])
         return terminal
 
     # LLM: begin成功是副作用已经准入的线性化点；控制先提交则拒绝，begin先提交则原取消只报告在途待清理。

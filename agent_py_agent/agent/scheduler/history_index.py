@@ -689,7 +689,8 @@ class SchedulerHistoryIndex:
 
     # LLM: 仅校验有界锚点，不同步回填；不完整索引只返回已覆盖结果并披露原因，版本不符不返回旧投影。
     # 函数用途: 在同一SQLite读快照中取当前页或准确run。
-    def read(self, *, job_id="", limit=50, run_id=None, statuses=(), since=None, until=None, trigger="", deadline=None):
+    def read(self, *, job_id="", limit=50, run_id=None, statuses=(), since=None, until=None, trigger="", deadline=None,
+             classify_read_failure=False):
         try:
             options = _deadline_options(deadline)
             with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
@@ -747,7 +748,15 @@ class SchedulerHistoryIndex:
                     _verify_exact_source(self.source, handle, snapshot)
                 return filtered, sorted(set(errors))
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-            return [], ["SCHEDULER_HISTORY_READ_FAILED", type(exc).__name__]
+            errors = ["SCHEDULER_HISTORY_READ_FAILED", type(exc).__name__]
+            if classify_read_failure:
+                code = getattr(exc, "sqlite_errorcode", None)
+                busy = type(code) is int and (code & 0xFF) in {
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CANTOPEN,
+                }
+                if isinstance(exc, OSError) or busy:
+                    errors.append("SCHEDULER_HISTORY_INDEX_PENDING")
+            return [], errors
 
     def membership(self, run_ids: Iterable[str], *, deadline=None) -> tuple[frozenset[str], bool]:
         """在同一只读快照内按分片核对 run_id 归属；仅当索引完整且未滞后时返回权威结果。"""

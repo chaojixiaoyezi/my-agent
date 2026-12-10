@@ -388,6 +388,18 @@ class SchedulerHistoryIndexPending(SchedulerStateError):
         )
 
 
+class SchedulerHistoryIndexUnreadable(SchedulerStateError):
+    """当前运行的历史归属无法从持久坏行或索引错误确认。"""
+
+    def __init__(self, errors):
+        super().__init__(
+            "调度历史记录不可读取，无法确认原运行的提醒来源。",
+            error_code="SCHEDULER_HISTORY_READ_FAILED",
+            details={"effect_outcome": "not_started", "history_errors": list(errors),
+                     "next_action": "保留历史原件，沿现有唤醒尝试上限复核或结案。"},
+        )
+
+
 _SCHEDULER_TICK_DEADLINE = ContextVar("scheduler_tick_deadline", default=None)
 
 

@@ -122,11 +122,13 @@ class WakeAttemptTracker:
     #   与供应退避按失败时刻起算同一做法，跳过阶段用同一个时间基准比较，长尝试结束后的退避也从结束时刻算。
     #   turn_id 是这一片的精确回合号（接线层按将要执行的唤醒信封算，与 _run_params 同源），begin 时写进每条成员的 in_flight。
     # 函数用途: 绑定调度器、这次一起执行的唤醒批次、时间基准与回合号，不读写文件。
-    def __init__(self, scheduler: Any, members: tuple[WakeSignal, ...], now: float, turn_id: str = "") -> None:
+    def __init__(self, scheduler: Any, members: tuple[WakeSignal, ...], now: float, turn_id: str = "",
+                 *, log_failures: bool = True) -> None:
         self._scheduler = scheduler
         self.members = tuple(members)
         self._now = float(now)
         self.turn_id = str(turn_id or "")
+        self._log_failures = log_failures
         self._started = time.monotonic()
         self.path = WAKE_ATTEMPT_PATH_CLAIMED
         self.claim_status = WAKE_CLAIM_FINISHED
@@ -251,7 +253,7 @@ class WakeAttemptTracker:
         except DataCorruptionError:
             quarantine_wake(self._scheduler, member, ledger_corrupt_decision(), now=now)
             return
-        if verdict.kind == WAKE_VERDICT_FAILURE:
+        if verdict.kind == WAKE_VERDICT_FAILURE and self._log_failures:
             _log("wake_attempt_failed", member, {
                 "reason_code": verdict.reason_code, "same_cause_count": outcome.state.same_cause_count,
                 "limit": WAKE_POISON_SAME_CAUSE_LIMIT_COUNT, "next_attempt_at": outcome.state.next_attempt_at})
@@ -267,9 +269,9 @@ class WakeAttemptTracker:
 # 函数用途: 为一批唤醒的一次执行开启尝试记账。
 @contextmanager
 def track_wake_attempt(
-    scheduler: Any, members: tuple[WakeSignal, ...], now: float, *, turn_id: str = "",
+    scheduler: Any, members: tuple[WakeSignal, ...], now: float, *, turn_id: str = "", log_failures: bool = True,
 ) -> Iterator[WakeAttemptTracker]:
-    tracker = WakeAttemptTracker(scheduler, members, now, turn_id)
+    tracker = WakeAttemptTracker(scheduler, members, now, turn_id, log_failures=log_failures)
     trackers = _trackers(scheduler)
     thread_id = members[0].thread_id if members else ""
     trackers[thread_id] = tracker

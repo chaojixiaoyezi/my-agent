@@ -3443,7 +3443,7 @@ def _consume_pending_wake_signals(
         if wake_limit > 0 and len(attempted) >= wake_limit:
             break
         if _is_scheduler_attention_wake(signal):
-            if not _wake_waits_this_tick(scheduler, signal, current):
+            if not (_wake_waits_this_tick(scheduler, signal, current) or wake_attempt_deferred(scheduler, signal, current)):
                 attempted.add(signal.wake_signal_id)
                 _consume_scheduler_attention_wake(scheduler, signal, current=current, handled=handled)
             continue
@@ -3469,6 +3469,7 @@ def _consume_pending_wake_signals(
 def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
     from ..common.cancellation import ToolCancelled
     from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
+    from ..scheduler.repository import SchedulerHistoryIndexPending, SchedulerHistoryIndexUnreadable
     from .background_delivery import flush_attention
 
     wake_id = signal.wake_signal_id
@@ -3490,7 +3491,16 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
             if not job_id or flush_attention(scheduler.runtime.agent, job_id, expected_thread_id=target_thread_id):
                 scheduler._mark_signal(signal, current, handled)
                 scheduler._wake_retry_after.pop(wake_id, None)
+                attempts = scheduler.store.wakes.attempts
+                if attempts.has_ledger(wake_id):
+                    attempts.discard(wake_id)
                 return
+    except (SchedulerHistoryIndexPending, SchedulerHistoryIndexUnreadable) as exc:
+        # 只复核持久来源，不开启模型回合。终态结案统一由原尝试账记录一次。
+        scheduler._wake_retry_after[wake_id] = retry_at
+        with track_wake_attempt(scheduler, (signal,), current, log_failures=False) as attempt:
+            attempt.note_error(exc, quota=False)
+        return
     except ToolCancelled:
         raise
     except Exception as exc:  # noqa: BLE001 - 单条提醒的持久化异常不能阻断同线程其他工作。
@@ -4332,7 +4342,7 @@ def _gateway_due_progress_page(scheduler, *, current, deadline):
 # 函数用途: 判断一条待处理唤醒这一拍是否还不能排后台车道。
 def _wake_waits_this_tick(scheduler: BackgroundMainAgentScheduler, signal: WakeSignal, current: float) -> bool:
     if _is_scheduler_attention_wake(signal):
-        return current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0)
+        return current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0) or wake_attempt_waiting(scheduler, signal, current)
     from .input_dependencies import task_has_waiting_input
     return (
         (signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id))
