@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 
 from ..capability.runtime_config_reload import capability_config_for_agent
 from ..common.json_io import locked_json_path, read_json_object_report, write_json_file_atomic
@@ -53,11 +53,29 @@ def approval_recipient(agent, scope) -> tuple[str, str]:
         if (active.owner_id != actor.owner_id or active.source_thread_id != actor.source_thread_id
                 or active.binding() != actor.binding()):
             raise HostActorError("CHANNEL_ACTOR_IDENTITY_CONFLICT")
+    return _thread_recipient(agent, thread_id or scope.thread_id, actor)
+
+
+# LLM: 只读本人身份查询（授权状态/撤销）不晋升任务；主回合尚无 TaskLink 时以本轮宿主已认证会话为源，与晋升冻结到任务的
+#   发起人同源（task_promotion._promotion_bind_options）。只携带宿主线程编号，不是审批或执行授权，子代理不适用。
+# 类用途: 标记尚未晋升为任务的当前主回合。
+@dataclass(frozen=True)
+class CurrentTurnScope:
+    thread_id: str
+
+
+# 函数用途: 解析尚未晋升的当前主回合的私人发起人；收尾与 approval_recipient 共用，缺身份时同口径拒绝。
+def current_turn_recipient(agent, scope: CurrentTurnScope) -> tuple[str, str]:
+    return _thread_recipient(agent, scope.thread_id, resolve_host_actor(agent, scope.thread_id))
+
+
+# 函数用途: 由原会话与已核验发起人得到私人接收者：飞书发起人原样返回，否则按会话绑定或本机唯一飞书管理员。
+def _thread_recipient(agent, thread_id: str, actor) -> tuple[str, str]:
     if actor is not None:
         if actor.channel != "feishu":
             raise ValueError("审批来源没有可用的私人通道")
         return actor.channel, actor.actor_id
-    thread = store.threads.require(thread_id or scope.thread_id)
+    thread = agent.conversation_store.threads.require(thread_id)
     home = getattr(agent, "home_paths", None)
     owner = (OwnerIdentity(home.owner_provider, home.owner_kind, home.owner_id)
              if home is not None else owner_identity_from_config(agent.config))

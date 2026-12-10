@@ -61,7 +61,7 @@ def _ask(kind, prompt):
 
 
 # 函数用途: 跑一个真实 Gateway 回合（队列、owner 路由、工具发现与执行循环），返回模型看到的各工具结果。
-def _turn(base, kind, calls):
+def _turn(base, kind, calls, tool='channel_messages'):
     paths = gateway_paths(base)
     _request_id, request_path, response_path = submit_gateway_ask(paths, params=_ask(kind, f'{RARE} 是谁说的？'))
     owner = _resolve_request_agent(base, json.loads(request_path.read_text()))
@@ -70,8 +70,8 @@ def _turn(base, kind, calls):
         app_id='synthetic-app', app_secret='Synthetic-App-Secret', send_control_card=lambda *args, **kwargs: {},
         _get_tenant_access_token=lambda: 'Synthetic-Tenant-Token'),
         capabilities=ChannelCapabilities(control_cards=True, proactive=True))
-    script = [('find', 'tool_search', {'query': 'channel_messages'})]
-    script += [(f'call-{index}', 'channel_messages', arguments) for index, arguments in enumerate(calls)]
+    script = [('find', 'tool_search', {'query': tool})]
+    script += [(f'call-{index}', tool, arguments) for index, arguments in enumerate(calls)]
     seen = {}
 
     class Backend:
@@ -90,6 +90,7 @@ def _turn(base, kind, calls):
     assert _process_gateway_requests(base, paths) == 1
     response = json.loads(response_path.read_text())
     assert response['ok'], (response.get('error_code'), response.get('error'))
+    assert 'messages' in seen, ('回合在最终模型调用前结束', response.get('runtime_status'), response.get('turn_end_reason'))
     observed = json.loads(seen['messages'])
     results = {block['tool_use_id']: block['content'] for message in observed for block in message['content']
                if isinstance(block, dict) and str(block.get('tool_use_id', '')).startswith('call-')}
@@ -183,3 +184,48 @@ def test_promoted_reads_leave_nothing_visible_and_close_with_each_turn(feishu, k
     # 每轮一条（一轮内多次调用只晋升一次），回合结束即完成，不留下活动任务。
     assert len(links) == turns and {link.status for link in links} == {'completed'}
     assert owner.local_store.task_registry.query_tasks(limit=100) == []
+
+
+
+# LLM: status 不晋升任务；新回合尚无持久任务时 local/main（TUI、管理员飞书私聊）也要按本人身份读到原授权行，与飞书用户一致。
+# 函数用途: 新 Gateway 回合里查询本人授权，三种本人 owner 都看到 ready，且查询不留下任务。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_auth_status_sees_the_ready_row(feishu, kind):
+    search_world._owner(feishu, kind)
+    owner, _response, (status,) = _turn(_gateway(feishu), kind, [{'action': 'status'}], tool='feishu_auth')
+    head = status.partition('\n')[0]
+    assert 'tool=feishu_auth' in head and 'status=succeeded' in head, status[:1200]
+    # 完整状态较长会外置；模型可见预览以授权状态开头（_STATUS_FIRST）。
+    assert '{"oauth_status": "ready"' in status, status[:1200]
+    assert _thread_links(owner, CONVERSATIONS[kind][1]) == []
+
+
+# LLM: revoke 与 status 同一身份路径，也不晋升任务；新回合撤销必须作用于本人原授权行，之后的查询看到 revoked。
+# 函数用途: 新 Gateway 回合里撤销再查询，三种本人 owner 结果一致，回合正常结束且不留下任务。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_auth_revoke_clears_the_ready_row(feishu, kind):
+    search_world._owner(feishu, kind)
+    owner, response, (revoke, after) = _turn(
+        _gateway(feishu), kind, [{'action': 'revoke'}, {'action': 'status'}], tool='feishu_auth')
+    for text in (revoke, after):
+        head = text.partition('\n')[0]
+        assert 'tool=feishu_auth' in head and 'status=succeeded' in head, text[:1200]
+    assert '"status": "revoked"' in revoke and '"identity": "current_user"' in revoke, revoke[:1200]
+    assert '{"oauth_status": "revoked"' in after, after[:1200]
+    assert response['channel_delivery']['content'] == '已查到。'
+    assert _thread_links(owner, CONVERSATIONS[kind][1]) == []
+
+
+# LLM: 授权行损坏时核对失败不是身份缺失：新回合三种本人 owner 都如实报 status_unavailable 与原因码，不冒充 current_personal_identity_required。
+# 函数用途: 经真实 Gateway 回合锁定状态指引不掩盖核对故障。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_auth_status_reports_a_damaged_row_truthfully(feishu, kind):
+    owner = search_world._owner(feishu, kind)
+    path = search_world.oauth.oauth_path_for_home(owner.agent.home_paths.owner_home_dir, owner.actor)
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'ready_expires_at': 'soon'}))
+    _agent, _response, (status,) = _turn(_gateway(feishu), kind, [{'action': 'status'}], tool='feishu_auth')
+    head = status.partition('\n')[0]
+    assert 'tool=feishu_auth' in head and 'status=succeeded' in head, status[:1200]
+    assert '{"oauth_status": "status_unavailable"' in status, status[:1200]
+    assert '"status_error": {"reason_code": "OAUTH_STATUS_UNAVAILABLE", "exception_type": "ValueError"}' in status, status[:1200]
+    assert 'current_personal_identity_required' not in status
