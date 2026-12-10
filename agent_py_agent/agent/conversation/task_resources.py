@@ -356,13 +356,11 @@ def observe_round(agent, run, scope):
     wait |= workflow_wait
     cursor.extend(workflow_cursor)
     effects |= target_effects_possible(run) or run.get('delivery_status') in ('sent', 'pending')
-    stream = ()
+    from .background_transcript import peek_background_transcript_stamp
+    stream = peek_background_transcript_stamp(agent, run['thread_id'], task_id=run['run_id'])
+    if stream is None:
+        raise PartialEvidence('transcript_busy')
     if run.get('origin_thread_id') != run['thread_id']:
-        from .background_transcript import peek_background_transcript_stamp
-        stamp = peek_background_transcript_stamp(agent, run['thread_id'])
-        if stamp is None:
-            raise PartialEvidence('transcript_busy')
-        stream = tuple(stamp)
         message = _stamp(store.storage.message_path(run['thread_id']))
         cursor.extend(message)
         last = max(last, message[2] / 1e9)
