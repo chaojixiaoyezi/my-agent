@@ -457,6 +457,7 @@ class _WorkflowRunLifecycle:
                 holder = self.store.load_run(holder_id)
                 if self.owner_id and holder.owner_id != self.owner_id:
                     return False
+                holder = self._interrupt_orphaned_run(holder)
                 closed = close_for_next_occurrence(holder, superseding_run_id, now=time.time())
                 if closed is None:
                     return False
@@ -466,6 +467,18 @@ class _WorkflowRunLifecycle:
         logging.getLogger(__name__).info('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN closed=%s superseding=%s', holder_id, superseding_run_id)
         _reconcile_workflow_claim(self.owner_home, holder.workflow_id, holder_id)
         return True
+
+    # LLM: 调用方已持原运行执行锁（活执行体总持有它）；再核准入证明里的执行进程 pid+出生身份确证已退出才改写，活进程或身份未知保持原样。
+    #   改写成与 _pause_failed_run(interrupted=True) 同形的被打断暂停后重新读取，预约中的效果按"被打断"裁决（不推断成功或未发生）。
+    # 函数用途: 把执行进程已退出（网关崩溃、kill -9、断电）而永远停在 running 的孤儿运行收口为被打断的暂停，返回最新记录。
+    def _interrupt_orphaned_run(self, record):
+        from .run_store import interrupted_orphan_record
+
+        if record.status != 'running' or not self.store.holder_process_exited(record.workflow_run_id):
+            return record
+        self.store.save_run(interrupted_orphan_record(record, now=time.time()))
+        logging.getLogger(__name__).warning('WORKFLOW_RUN_ORPHAN_INTERRUPTED run=%s', record.workflow_run_id)
+        return self.store.load_run(record.workflow_run_id)
 
     # 裁决在原运行锁内按修订号 CAS 写入；仍在执行的运行拒绝。redo 只关闭原运行并返回待重做信息，新运行由调用方按原输入另起。
     # 函数用途: 对结果未确认/因出错暂停的运行记录一次显式裁决并释放其准入证明，返回裁决回执。
@@ -482,6 +495,7 @@ class _WorkflowRunLifecycle:
                 record = self.store.load_run(workflow_run_id)
                 if self.owner_id and record.owner_id != self.owner_id:
                     raise PermissionError('WORKFLOW_OWNER_MISMATCH')
+                record = self._interrupt_orphaned_run(record)
                 if record.status in ('queued', 'running', 'waiting_for_agent', 'cancelling'):
                     raise RuntimeError('WORKFLOW_SETTLE_RUN_EXECUTING')
                 if expected_revision is not None and expected_revision != record.revision:
