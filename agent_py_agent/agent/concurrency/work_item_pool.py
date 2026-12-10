@@ -10,7 +10,7 @@ prepare 只建句柄（任何线程都还拿不到它），start 才交给线程
 失败（已取消，或同一项的另一执行者已认领）就只做卫生步骤。interrupt 只在 RUNNING 时给执行线程立旗，开始前等同
 cancel_if_not_started，结束后无操作，所以迟到的中断不会落到同一线程的下一项上。队列移除只是槽位卫生，
 “未开始”的证明只来自 CANCELLED 状态。每个工作项前后都清当前线程中断旗、运行登记的线程局部复位；fn 在调用方
-给的 contextvars.Context 里运行（等同原先 Thread(context=…) 的效果）。
+给的 contextvars.Context 的执行线程副本里运行（变量值与原先 Thread(context=…) 相同，见 _run_item）。
 """
 
 from __future__ import annotations
@@ -88,6 +88,10 @@ def _invoke(fn: Callable[[], object], on_start: Callable[[], None] | None) -> No
 # LLM: 池线程与一次性溢出线程都执行这一函数。RELEASED → RUNNING 在句柄锁内比较交换，谁先认领谁运行；已取消或已被
 #   另一执行者认领时只做前置卫生就返回，所以同一项不会运行两次。结束时先在句柄锁内转 DONE（此后 interrupt 不再
 #   立旗）并清 ident，再清旗与复位，最后才置结算事件：done()/join 返回时线程状态已经干净。
+#   fn 在本线程新建的 context 副本里运行（值相同，O(1)）：3.14t 偏置引用计数下，fn 内 ContextVar.set/reset 新建的
+#   HAMT 节点归本线程所有；若留在调用方的 context 里，最后一次释放发生在调用方线程，这次减计数会排进本线程的合并
+#   队列，本线程空闲阻塞时不处理（直到下一项或一次 GC），整份请求上下文就被空闲池线程钉住。副本由本线程在结算前
+#   自己释放，调用方的 context 只引用调用方线程的节点。
 # 函数用途: 运行一个已交付的工作项并完成前后卫生步骤。
 def _run_item(handle: WorkItemHandle) -> None:
     set_interrupt(False)
@@ -100,6 +104,7 @@ def _run_item(handle: WorkItemHandle) -> None:
         fn, context, on_start = handle._fn, handle._context, handle._on_start
         handle._fn = handle._context = handle._on_start = None
     try:
+        context = context.copy()
         context.run(_invoke, fn, on_start)
     finally:
         with handle._lock:

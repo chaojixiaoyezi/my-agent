@@ -531,7 +531,7 @@ def test_exact_lookup_waits_for_same_update_lock():
 
 def test_completed_guard_does_not_retain_inherited_request_context(tmp_path):
     code = r'''
-import contextvars,weakref
+import contextvars,gc,weakref
 from types import SimpleNamespace
 from agent_py_agent.agent.agent_core import tool_model_generation as generation
 from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
@@ -539,9 +539,10 @@ from agent_py_agent.agent.contracts.model_call_ledger import ModelCallLedger,Mod
 class Payload:
     def __init__(self):self.body=bytearray(512*1024)
 current=contextvars.ContextVar('synthetic-request-history')
-shutdown=BackgroundShutdown();ledger=ModelCallLedger();references=[];items=[];seen=[]
+shutdown=BackgroundShutdown();ledger=ModelCallLedger();references=[];items=[];seen=[];submitted=[]
 pool=generation.MODEL_CALL_POOL
 def prepare(fn,/,**kwargs):
+    submitted.append((kwargs['context'],gc.get_referents(kwargs['context'])))
     items.append(pool.prepare(fn,**kwargs))
     return items[-1]
 def backend(*args):
@@ -561,7 +562,11 @@ for i in range(3):
             assert items[-1].join(3)
             ledger.finished(ModelCallFinishParams(str(i)))
     finally:current.reset(token)
-    del payload,token,state
+    # 3.14t 偏置引用计数：池线程在提交方 Context 里 set/reset 变量时新建的 HAMT 归池线程所有；提交方释放该 Context
+    # 若恰落在池线程停泊之前，这次释放排进池线程的合并队列，空闲线程不醒就钉住整份请求上下文（负载下约 1/4 偶发）。
+    context,roots=submitted.pop()
+    assert all(a is b for a,b in zip(gc.get_referents(context),roots,strict=True)), '工作项不得把执行线程的上下文状态留在提交方的 Context 里'
+    del context,roots,payload,token,state
 assert seen==[512*1024]*3, '原显式Context仍必须传递业务身份和请求字段'
 assert not shutdown.slices, '自然退出的原观察应可核收'
 assert all(reference() is None for reference in references), 'a settled work item and its reused pool thread must not pin a second implicit request Context'

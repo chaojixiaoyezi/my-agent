@@ -336,7 +336,8 @@ def test_item_hygiene_resets_locals_interrupt_flag_and_context():
     assert ident_a == ident_b
     assert (flagged_a, var_a) == (True, "dirty")
     assert (flagged_b, var_b, local_b) == (False, "unset", None)
-    assert caller_context[_VAR] == "dirty"
+    # 工作项在执行线程自己的副本里运行：写入不回落到调用方的 Context（回落的节点归池线程，3.14t 下会被空闲池线程钉住）。
+    assert _VAR not in caller_context
     # 空闲期间被打上的陈旧旗（例如迟到的按 ident 中断）也必须在下一项开始前清掉。
     _wait_parked(pool)
     set_interrupt(True, ident_a)
