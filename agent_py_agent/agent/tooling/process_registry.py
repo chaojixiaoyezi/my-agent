@@ -1916,6 +1916,50 @@ def _owned_group_has_live_members(group: int, deadline: float) -> bool | None:
     return False if time.monotonic() < deadline else None
 
 
+def observe_owned_process_tree(root_pid: int, root_birth: str, previous: dict, *, deadline: float,
+                               max_descendants: int) -> tuple[dict | None, bool]:
+    """用独立组长的已核身份记录后代，或核对原组和冻结成员是否均已退出。"""
+    if root_pid <= 1 or not root_birth:
+        return None, False
+    try:
+        if _process_instance_terminated(root_pid, root_birth):
+            if previous.get("complete") is not True:
+                return None, False
+            groups = {root_pid}
+            descendants = previous["descendants"]
+            if not isinstance(descendants, list) or len(descendants) > max_descendants:
+                return None, False
+            for pid, birth, group in descendants:
+                if (time.monotonic() >= deadline or type(pid) is not int or pid <= 1
+                        or type(group) is not int or group <= 1 or not isinstance(birth, str) or not birth
+                        or not _process_instance_terminated(pid, birth)):
+                    return None, False
+                groups.add(group)
+            return None, all(_owned_group_has_live_members(group, deadline) is False for group in groups)
+        if (time.monotonic() >= deadline or not _same_process(root_pid, root_birth)
+                or os.getpgid(root_pid) != root_pid or root_pid == os.getpgrp()):
+            return None, False
+        # 记录可能另建进程组的前台命令，避免父 PID 被回收后只看到空宿主组。
+        snapshot, complete = _fresh_process_tree_snapshot(root_pid)
+        complete = complete and _birth_token_matches(root_pid, root_birth, snapshot.get(root_pid, ""))
+        descendants = []
+        for pid, birth in snapshot.items():
+            if pid == root_pid:
+                continue
+            if (len(descendants) >= max_descendants or time.monotonic() >= deadline
+                    or not birth or not _same_process(pid, birth)):
+                complete = False
+                break
+            group = os.getpgid(pid)
+            if group != root_pid and group not in snapshot:
+                complete = False
+            descendants.append([pid, birth, group])
+        complete = complete and _same_process(root_pid, root_birth)
+        return {"complete": complete, "descendants": descendants}, False
+    except (KeyError, OSError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return None, False
+
+
 def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) -> tuple[bool, bool]:
     """在组长尚未回收时处置同组孤儿，返回 (完整证明, 观察到活后代)。"""
     group = process.pid

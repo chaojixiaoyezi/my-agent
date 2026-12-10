@@ -26,6 +26,8 @@
 
 回执区分 `cancel_requested` 与 `stopped`。解析器排除坏 run 不代表不存在执行；原账本读取不完整时保持 cancel_requested，保留结构化错误码，不能猜 PID/task 或用空列表宣称当前已停止。主/子执行中断已请求、PTY 异步回收、资源未知或原 claim 仍存活时保持取消请求。waiting 只有资源确认且原执行 claim 不再存活时才沿原收口写 cancelled；running 由原执行者收口或死亡证明恢复，不能提前宣称退出。Gateway 重启按原 job/run/history 重试持久取消，不复活被删计划，不重新执行业务。
 
+已归档的结果未确认轮次在原作业的 `cancel_cleanup_checks` 保留同代进程树观察及重试次数。独占 runner 未写退出回执时，清除墓碑须确认原宿主、已记录的后代、原进程组及该轮受管资源均已退出。连续未确认达到 16 次后结束自动重试，保留原历史、墓碑和资源证据。管理员可在对话通过 `settle_stale_attempts` 确认该清理结果仍未知。跨 owner 确认只接受一个明确的 owner 和已限次结案的轮次，继续使用原管理员前台、显式授权和审批门。
+
 ## 通知接管
 
 `notification_binding` 是原 job 的带版本元数据，包含原 owner、已认证当前私人 source_thread_id、原三字段 origin binding、管理员绑定的 bound_at 代次及控制 request_id；旧版本保存在同一 job 审计字段。工具参数没有任意 recipient，也不能直接写该元数据。

@@ -38,7 +38,7 @@ ATTENTION_DELIVERY_WAKE_FIELD = 'scheduler_attention_delivery'
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
                         STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，'),
                         CANCEL_UNCONFIRMED_CODE: ('', '已停止，但执行进程或工具是否已退出一直无法确认；系统已自动结清这一轮，'
-                                                      '后台继续清理残留进程，')}
+                                                      '后台会限次核验残留进程，仍无法确认时可在对话中由管理员结清清理记录，')}
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
 
 

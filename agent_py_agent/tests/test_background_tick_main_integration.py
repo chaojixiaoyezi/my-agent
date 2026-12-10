@@ -168,7 +168,7 @@ def test_hot_projection_keeps_rule_due_time_creator_delivery_and_cancellation(tm
 def test_empty_due_projection_does_not_skip_cancel_recovery_or_event_reservation():
     calls = []
     repo = SimpleNamespace(
-        pending_cancellation_runs=lambda: [{"run_id": "cancel-me"}],
+        pending_cancellation_runs=lambda *, include_review: [{"run_id": "cancel-me"}] if not include_review else [],
         recover_interrupted_executions=lambda **kwargs: calls.append(("recovery", kwargs["now"])),
         reserve_due_runs=lambda **kwargs: calls.append(("due", kwargs["cheap_checks"])),
         reserve_event_runs=lambda **kwargs: calls.append(("event", kwargs["now"])),

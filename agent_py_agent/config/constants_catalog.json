@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2098,
+  "count": 2099,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12170,6 +12170,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "一组 uses（顶层或单条规则）最多的条目数。"
+    },
+    {
+      "name": "ARCHIVED_CANCEL_RETRY_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/scheduler/repository.py",
+      "value": 16,
+      "unit": "个",
+      "category": "重试",
+      "description": "归档后有限复核仍未确认，转聊天内管理员结清；执行结果与清理证据继续保留。"
     },
     {
       "name": "_ALIAS_MIGRATION_LOCK_WAIT_SECONDS",

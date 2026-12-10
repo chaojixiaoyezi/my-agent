@@ -787,8 +787,7 @@ class _SchedulerJobOperations:
                         (run_id,), matches, allow_missing=False,
                     ):
                         return
-                    store["jobs"][job_id] = {**store["jobs"][job_id],
-                        "cancel_pending_run_ids": [key for key in job["cancel_pending_run_ids"] if key != run_id]}
+                    store["jobs"][job_id] = _clear_cancel_cleanup(store["jobs"][job_id], run_id)
                     self._write_store_unlocked(store, admission)
                     return
             if run is not None and run.get("cancel_requested_at"):
@@ -797,11 +796,58 @@ class _SchedulerJobOperations:
                 for identifier, job in self._cancellation_job_rows(store):
                     pending = job.get("cancel_pending_run_ids", ())
                     if run_id in pending:
-                        store["jobs"][identifier] = {**store["jobs"][identifier],
-                            "cancel_pending_run_ids": [key for key in pending if key != run_id]}
+                        store["jobs"][identifier] = _clear_cancel_cleanup(store["jobs"][identifier], run_id)
             else:
                 return
             self._write_store_unlocked(store, admission)
+
+    def record_cancel_cleanup_check(self, run, *, trees=None, retry=False):
+        """记录同一取消墓碑的树观察和有限重试。结清未知结果时仍保留墓碑。"""
+        run_id, job_id = run["run_id"], run["job_id"]
+        source = self._tick_store_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
+        with self._mutation_scope(source=source) as (store, admission):
+            job, _error = self._parse_job(store["jobs"].get(job_id))
+            active, _error = self._parse_run(store["runs"].get(run_id))
+            if (run["owner"] != self.owner or job is None or run_id not in job.get("cancel_pending_run_ids", ())
+                    or (active is not None and any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY))
+                    or (retry and (active is not None or run["status"] != "unknown"))):
+                return {}
+            checks = job.get("cancel_cleanup_checks", {})
+            before = dict(cancel_cleanup_check(job, run_id))
+            if retry and before.get("outcome") == "unknown":
+                return {}
+            check = dict(before)
+            if trees:
+                check["runner_trees"] = _merge_cancel_runner_trees(check.get("runner_trees", {}), trees)
+            if retry:
+                attempts = int(check.get("attempts", 0)) + 1
+                check["attempts"] = attempts
+                if attempts >= ARCHIVED_CANCEL_RETRY_LIMIT_COUNT:
+                    check.update(outcome="unknown", outcome_at=time.time())
+            if check != before:
+                store["jobs"][job_id] = {**store["jobs"][job_id],
+                                         "cancel_cleanup_checks": {**checks, run_id: check}}
+                self._write_store_unlocked(store, admission)
+            return deepcopy(check)
+
+    def acknowledge_archived_cancel_cleanup(self, run_id, *, older_than_seconds=0, job_id=None):
+        """只确认已限次结案的原清理责任，保留归档轮次、进程观察和墓碑。"""
+        now = time.time()
+        with self._mutation_scope() as (store, admission):
+            if run_id in store["runs"]:
+                return {}
+            for identifier, job in self._cancellation_job_rows(store, job_ids=(job_id,) if job_id else None):
+                check = cancel_cleanup_check(job, run_id)
+                if (run_id not in job.get("cancel_pending_run_ids", ()) or check.get("outcome") != "unknown"
+                        or check.get("admin_acknowledged_at") or now - check["outcome_at"] < older_than_seconds):
+                    continue
+                checks = {**job["cancel_cleanup_checks"], run_id: {**check, "admin_acknowledged_at": now}}
+                store["jobs"][identifier] = {**store["jobs"][identifier], "cancel_cleanup_checks": checks}
+                self._write_store_unlocked(store, admission)
+                return {"run_id": run_id, "job_id": identifier, "settled": True,
+                        "settlement": {"cleanup_outcome": "unknown", "stop_retry_attempts": check["attempts"],
+                                       "settled_at": now, "admin_authorized": True}}
+            return {}
 
     # LLM: 仅管理员显式结清入口（runtime-stale-attempts --settle）调用；CAS 复核同一取消事实身份且仍为未确认的 waiting，
     #   结构化回执随原 run 进入终态历史。不改 claim、任务终态或其它 run；身份变化返回 False 留待重新预览。
@@ -820,12 +866,13 @@ class _SchedulerJobOperations:
 
     # LLM: 取消范围由原job tombstone与准确ID决定；逐id点查终态，不解析整个历史，归属仍逐次校验。
     # 函数用途: 为冷启动及重复删除取回尚待取消的准确执行，包含已归档的排队运行。
-    def pending_cancellation_runs(self):
+    def pending_cancellation_runs(self, *, include_review=True):
         store = self._store_snapshot(readonly=True, include_clock=False)
         runs, _errors = self._valid_runs(store)
         result = [run for run in runs if run.get('cancel_requested_at')]
         pending = {key for _identifier, job in self._cancellation_job_rows(store)
-            for key in job.get('cancel_pending_run_ids', ())}
+            for key in job.get('cancel_pending_run_ids', ())
+            if include_review or cancel_cleanup_check(job, key).get("outcome") != "unknown"}
         if pending:
             active_ids = {row['run_id'] for row in result}
             for run_id in sorted(pending - active_ids):
@@ -862,6 +909,8 @@ class _SchedulerJobOperations:
                 continue
             parsed = next(self._cancellation_job_rows(store, job_ids=(job_id,)), None)
             if parsed is None or run_id not in parsed[1].get("cancel_pending_run_ids", ()):
+                continue
+            if cancel_cleanup_check(parsed[1], run_id).get("outcome") == "unknown":
                 continue
             if run is not None and run.get("cancel_requested_at"):
                 # 同一候选页中的原运行键负责活跃取消。
@@ -1657,7 +1706,7 @@ class _SchedulerRunOperations:
             run_id = run["run_id"]
             if run.get("cancel_cleanup_confirmed") is True or terminal.get("cancel_cleanup_confirmed") is True:
                 if run_id in pending:
-                    job = {**job, "cancel_pending_run_ids": [key for key in pending if key != run_id]}
+                    job = _clear_cancel_cleanup(job, run_id)
             elif (terminal.get("cancel_cleanup_confirmed") is False
                   and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
                 job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
@@ -3872,6 +3921,42 @@ _CANCEL_CLEANUP_IDENTITY = (
     "cancel_requested_at", "cancel_reason",
 )
 
+# 归档后有限复核仍未确认，转聊天内管理员结清；执行结果与清理证据继续保留。
+ARCHIVED_CANCEL_RETRY_LIMIT_COUNT = 16
+
+
+def cancel_cleanup_check(job, run_id):
+    checks = job.get("cancel_cleanup_checks")
+    check = checks.get(run_id) if isinstance(checks, dict) else None
+    return check if isinstance(check, dict) else {}
+
+
+def _merge_cancel_runner_trees(previous, observed):
+    trees = dict(previous)
+    for run_id, tree in observed.items():
+        old = trees.get(run_id)
+        if old is None:
+            trees[run_id] = tree
+            continue
+        if old["identity"] != tree["identity"]:
+            trees[run_id] = {**old, "complete": False}
+            continue
+        descendants = list(dict.fromkeys(tuple(row) for row in (*old["descendants"], *tree["descendants"])))
+        trees[run_id] = {**tree, "descendants": [list(row) for row in descendants[:STORAGE_LANE_SLICE_ENTRIES]],
+                         "complete": (old["complete"] is True and tree["complete"] is True
+                                      and len(descendants) <= STORAGE_LANE_SLICE_ENTRIES)}
+    return trees
+
+
+def _clear_cancel_cleanup(job, run_id):
+    updated = {**job, "cancel_pending_run_ids": [key for key in job["cancel_pending_run_ids"] if key != run_id]}
+    checks = {key: value for key, value in job.get("cancel_cleanup_checks", {}).items() if key != run_id}
+    if checks:
+        updated["cancel_cleanup_checks"] = checks
+    else:
+        updated.pop("cancel_cleanup_checks", None)
+    return updated
+
 
 @dataclass(frozen=True)
 class SchedulerCancelCleanupProof:
@@ -3892,7 +3977,8 @@ def _cancellation_keys(job_id, key, row, runs):
         if isinstance(pending, (list, tuple)):
             for run_id in dict.fromkeys(item for item in pending if isinstance(item, str)):
                 run = runs.get(run_id)
-                if not isinstance(run, Mapping) or not run.get("cancel_requested_at"):
+                if (cancel_cleanup_check(row, run_id).get("outcome") != "unknown"
+                        and (not isinstance(run, Mapping) or not run.get("cancel_requested_at"))):
                     yield run_id, job_id
 
 
@@ -5297,6 +5383,18 @@ def parse_scheduler_job(raw, owner):
         if (not isinstance(pending, list) or any(not isinstance(key, str) or not key.startswith('srun_') for key in pending)
                 or len(pending) != len(set(pending))):
             raise ValueError('cancel pending IDs')
+        checks = raw.get("cancel_cleanup_checks", {})
+        if not isinstance(checks, dict) or set(checks) - set(pending):
+            raise ValueError("cancel cleanup checks")
+        for check in checks.values():
+            if not isinstance(check, dict) or not isinstance(check.get("runner_trees", {}), dict):
+                raise ValueError("cancel cleanup check")
+            attempts, outcome = check.get("attempts", 0), check.get("outcome")
+            if type(attempts) is not int or not 0 <= attempts <= ARCHIVED_CANCEL_RETRY_LIMIT_COUNT:
+                raise ValueError("cancel cleanup attempts")
+            if outcome is not None and (outcome != "unknown" or attempts != ARCHIVED_CANCEL_RETRY_LIMIT_COUNT
+                    or type(check.get("outcome_at")) not in (int, float) or not math.isfinite(check["outcome_at"])):
+                raise ValueError("cancel cleanup outcome")
         if int(raw.get("version") or 0) < 1:
             raise ValueError("job version")
         from .event_source_lifecycle import validate_event_job

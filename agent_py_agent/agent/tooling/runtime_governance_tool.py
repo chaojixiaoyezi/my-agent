@@ -345,12 +345,14 @@ class RuntimeGovernanceTool(BaseTool):
                         '写动作须管理员与 admin_authorized=true：set_maintenance_lock、clear_maintenance_lock、'
                         'terminate_orphan、configure_watchdog_service，以及须本机管理员前台的 reconcile_apply、'
                         'quarantined_wakes_dismiss、quarantined_wakes_replay、settle_stale_attempts（结清本 owner 长期未确认的'
-                        '悬挂运行、资源锁与卡在等待的定时取消，结清的轮次记为结果未确认、不重做；先把要结清的内容告诉管理员并取得同意）。'
+                        '悬挂运行、资源锁与定时取消；跨 owner 只接受一条已限次结案的清理记录，须同时提供 owner_id 与 run_ids。'
+                        '结清的轮次记为结果未确认、不重做；先把要结清的内容告诉管理员并取得同意）。'
                     ),
                 },
                 'cursor': {'type': 'string', 'maxLength': 8192, 'description': '上一页 next_cursor；首次使用空字符串，绑定当前 owner 与过滤。'},
                 'limit': {'type': 'integer', 'minimum': 1, 'description': '对账或唤醒预览的分页条目数；不传使用 retention_scan_slice_entries。'},
-                'run_ids': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}, 'description': '可选准确子代理编号；不接受其他 owner 或路径。'},
+                'run_ids': {'type': 'array', 'items': {'type': 'string', 'minLength': 1},
+                            'description': '对账预览的准确子代理编号，或跨 owner 确认时的一条准确调度轮次编号。'},
                 'older_than_days': {
                     'type': 'number', 'minimum': 0, 'default': 1.0,
                     'description': '本 owner 的 settle_stale_attempts，或未传 limit、cursor、run_ids 的 reconcile_apply，'
@@ -569,9 +571,7 @@ class RuntimeGovernanceTool(BaseTool):
                 effect=effect,
             )
 
-    # LLM: 与宿主 runtime-stale-attempts --settle 同一结清（conversation.runtime_reconciliation.settle_runtime_stale_attempts），
-    #   只作用于本 owner；身份双门（管理员 + admin_authorized=true）之外还须本机管理员前台（本机 TUI 或当前绑定的管理员飞书私聊），
-    #   并沿 dangerous 审批（已核验的前台全权限主代理免逐次审批）。其它 owner 的卡住轮次由调度在停止重试退避到上限后自行结清。
+    # 本 owner 沿原完整结清流程。跨 owner 只确认指定归档记录，沿原管理员前台身份、显式授权及 dangerous 审批。
     # 函数用途: 管理员在对话里确认后结清本 owner 长期未确认的悬挂运行、资源锁与定时取消欠账，返回逐条结果。
     def _settle_stale_attempts(self, params):
         from ..conversation.runtime_reconciliation import settle_runtime_stale_attempts
@@ -581,13 +581,12 @@ class RuntimeGovernanceTool(BaseTool):
             return _reply({'error': '缺少当前 owner 宿主上下文；请从管理员前台重试。', 'effect_outcome': 'not_started'},
                           'RECONCILIATION_CONTEXT_REQUIRED')
         own = str(getattr(getattr(self.agent, 'home_paths', None), 'owner_id', '') or '')
-        if params.get('owner_id', own) != own:
-            raise ValueError('settle_stale_attempts 只结清当前 owner；其它 owner 卡住的定时轮次会在停止重试退避到上限后由调度自动结清，'
-                             '可先用 reconcile_preview 加 owner_id 查看。')
         if not is_foreground_admin_interactive(self.agent):
             return _reply({'error': '当前调用没有本机管理员前台受理证明；请从本机前台或当前绑定管理员私聊发起。',
                            'effect_outcome': 'not_started'}, 'ADMIN_CONTROL_DENIED')
-        filters = {'run_ids', 'limit', 'cursor', 'wake_signal_ids'}.intersection(params)
+        cross = params.get('owner_id', own) != own
+        unsupported = {'limit', 'cursor', 'wake_signal_ids'} if cross else {'run_ids', 'limit', 'cursor', 'wake_signal_ids'}
+        filters = unsupported.intersection(params)
         if filters:
             raise ValueError(f'settle_stale_attempts 不支持 {", ".join(sorted(filters))}。'
                              '如需按 run_ids 查看，请用 reconcile_preview；如需结清当前 owner，请移除这些参数并确认年龄范围。')
@@ -597,12 +596,34 @@ class RuntimeGovernanceTool(BaseTool):
         days = params.get('older_than_days', 1.0)
         if not 0 <= days <= sys.float_info.max / 86400.0:
             raise ValueError('older_than_days 必须是可转换为有限秒数的非负数。')
+        if cross:
+            run_ids = params.get('run_ids', ())
+            if len(run_ids) != 1 or not run_ids[0].startswith('srun_') or len(run_ids[0]) == len('srun_'):
+                raise ValueError('跨 owner 结清须在 run_ids 中提供一条已限次结案的准确调度轮次编号。')
+            return self._acknowledge_owner_scheduler_cleanup(params['owner_id'], run_ids[0], days=days)
         report = settle_runtime_stale_attempts(self.agent, days=days)
         report.pop('remaining', None)
         refresh = report['gateway_state_refresh']
         if refresh['status'] == 'failed':
             return _reply({**report, 'errors': [refresh]}, 'RECONCILIATION_PARTIAL', effect='unknown')
         return _reply(report)
+
+    def _acknowledge_owner_scheduler_cleanup(self, owner_id, run_id, *, days):
+        from ..scheduler.repository import SchedulerRepository
+        from ..user_space.owner_quota import owner_quota_enforcer_from_policy
+
+        home = _owner_view(self.agent, owner_id, writable=False).home_paths
+        root = home.owner_scheduler_dir
+        store_path = root / 'store.json'
+        if root.resolve() != root or store_path.is_symlink() or not store_path.is_file():
+            raise ValueError('目标 owner 的原调度账本不可用；请核对 owner_id。')
+        repository = SchedulerRepository(root, owner_provider=home.owner_provider, owner_kind=home.owner_kind,
+            owner_id=home.owner_id, initialize_storage=False,
+            quota_enforcer=owner_quota_enforcer_from_policy(home.owner_home_dir, quota_path=home.owner_quota_json))
+        result = repository.acknowledge_archived_cancel_cleanup(run_id, older_than_seconds=days * 86400)
+        if not result:
+            raise ValueError('未找到符合年龄条件且尚未确认的清理结案记录；请核对 owner_id、轮次编号及年龄范围。')
+        return _reply({'owner_id': owner_id, 'scheduler_cancellations': [result]}, effect='succeeded')
 
     # LLM: PID/state/heartbeat任何记录中的角色PID都排除；控制时损坏记录拒绝，不把未读到角色当作孤儿。
     # 函数用途: 构造当前受保护的进程编号集合。

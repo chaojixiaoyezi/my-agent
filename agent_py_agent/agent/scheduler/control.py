@@ -2,13 +2,14 @@
 # 模块用途: 为监控删除和未来通知接管提供统一控制与准确取消回执，不建立第二份状态账本。
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
 from .notification_binding import SCHEMA, bound_notification_thread
-from .repository import SchedulerCancelCleanupProof, SchedulerConflictError
+from .repository import SchedulerCancelCleanupProof, SchedulerConflictError, cancel_cleanup_check
 
 _CANCEL_CONFIRMATION_SINK = ContextVar("scheduler_cancel_confirmation_sink", default=None)
 
@@ -132,6 +133,35 @@ def _process_stop_confirmed(report):
             and (report.get('pty') or {}).get('status') in {None, 'not_selected'})
 
 
+def _observe_round_runner_trees(repository, run, stops):
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
+    from ..tooling.process_registry import observe_owned_process_tree
+
+    runners = [stop.runner for stop in stops if (stop.runner.report.get("status") == "cooperative_requested"
+               and stop.runner.cleanup_unconfirmed and stop.runner.attempt_id and stop.runner.session_id)]
+    if not runners:
+        return set()
+    job = repository.get_job(run['job_id'], include_deleted=True)
+    saved = cancel_cleanup_check(job, run['run_id']).get('runner_trees', {})
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    observed, exited = {}, set()
+    for runner in runners:
+        identity = [runner.pid, runner.birth_token, runner.attempt_id, runner.session_id]
+        saved_tree = saved.get(runner.run_id, {})
+        previous = saved_tree if saved_tree.get("identity") == identity else {}
+        tree, confirmed = observe_owned_process_tree(runner.pid, runner.birth_token, previous,
+                                                     deadline=deadline, max_descendants=STORAGE_LANE_SLICE_ENTRIES)
+        if tree is not None:
+            tree["identity"] = identity
+            if tree != previous:
+                observed[runner.run_id] = tree
+        if confirmed:
+            exited.add(runner.run_id)
+    if observed:
+        repository.record_cancel_cleanup_check(run, trees=observed)
+    return exited
+
+
 # LLM: 先 CG 再 Goal/task guard（MP-00），内层 CG 重入；锁内关闭原 RuntimeDB 权限和输入、固定整树资源，claim 留给原执行者收口。
 # 函数用途: 请求停止准确定时主根及孩子，并报告已确认与仍待收口的区别。
 def cancel_scheduled_task(agent, repository, run):
@@ -143,10 +173,12 @@ def cancel_scheduled_task(agent, repository, run):
         close_main_task_authority,
         freeze_task_resources,
     )
+    from .active_run_closeout import _task_execution_claim_live_or_unknown
     from .execution import close_scheduled_successor_links
 
     task_id, thread_id = str(run['run_id']), str(run['thread_id'])
     store = agent.conversation_store
+    service = getattr(agent, 'scheduler_service', None)
     facts = {'run_id': task_id, 'task_id': task_id, 'thread_id': thread_id, 'status': 'cancel_requested'}
     try:
         if run.get('owner') != repository.owner:
@@ -167,13 +199,17 @@ def cancel_scheduled_task(agent, repository, run):
                     return {**facts, "cleanup_confirmation_pending": True}
                 repository.record_cancel_cleanup(task_id, confirmed=True)
                 return {**facts, 'status': 'stopped'}
-            if error or link is None or link.thread_id != thread_id:
+            archived_link_missing = link is None and not error and current is None and run['status'] == 'unknown'
+            if (error or (link is None and not archived_link_missing) or (link is not None and link.thread_id != thread_id)):
                 return {**facts, 'error_code': 'SCHEDULER_TASK_UNAVAILABLE'}
+            if archived_link_missing and (service is None or _task_execution_claim_live_or_unknown(
+                    service, run, task_missing=True)):
+                return {**facts, 'error_code': 'SCHEDULER_CLAIM_LIVE_OR_UNKNOWN'}
             with agent.subagents.creation_guard():
                 resource_scope = close_main_task_authority(agent.subagents.runtime_db,
                     owner_home=agent.home_paths.owner_home_dir, task_id=task_id, thread_id=thread_id)
                 main_signaled = interrupt_by_name(conversation_request_interrupt_name(task_id))
-                if link.status == 'active':
+                if link is not None and link.status == 'active':
                     store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': 'active'})
                     close_scheduled_successor_links(store, run_id=task_id, thread_id=thread_id, status='cancelled')
                 cancel_task_inputs(agent, task_id)
@@ -183,37 +219,45 @@ def cancel_scheduled_task(agent, repository, run):
                     from ..tooling.pty_sessions import reclaim_pty_sessions
                     unmanaged_pty = reclaim_pty_sessions(agent.home_paths.owner_home_dir,
                         thread_id=thread_id, root_task_id=task_id)
+        try:
+            exited_trees = _observe_round_runner_trees(repository, current or run, resources.children.stops)
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+            # 观察和记账失败不能跳过已经冻结的原资源停止。
+            exited_trees = set()
+            facts['runner_tree_observation_error'] = type(exc).__name__
         facts['resources'] = cleanup_task_resources(resources)
         cleanup = facts['resources']
         main = cleanup['main']
         children = cleanup['children']
         facts['unmanaged_pty'] = unmanaged_pty
         child_reports = children.get('cancelled', ())
+        failures = children.get('failed', ())
+        outstanding = [failure for failure in failures if not (
+            failure.get('error_code') == 'RUNNER_TOOL_EXIT_UNCONFIRMED' and failure.get('run_id') in exited_trees)]
         # 旧 runner 缺结束回执可另行核对；任一后台资源、PTY 或仍在执行的线程均须先收口。
         processes_confirmed = (not resources.unconfirmed and not main_signaled and _process_stop_confirmed(main)
             and (unmanaged_pty or {}).get('status') in {None, 'not_selected'}
             and all(child.get('thread_interrupt') != 'attempt_signaled'
                 and _process_stop_confirmed(child.get('resources') or {}) for child in child_reports)
             and all(failure.get('error_code') in {'RUNNER_EXIT_UNCONFIRMED', 'RUNNER_WORKER_EXIT_UNCONFIRMED'}
-                for failure in children.get('failed', ())))
-        confirmed = (processes_confirmed and children.get('ok') is True
+                for failure in outstanding))
+        confirmed = (processes_confirmed and (children.get('ok') is True or (bool(failures) and not outstanding))
             and all((child.get('pid_report') or {}).get('status') in {'no_pid', 'exited', 'instance_replaced'}
                 for child in child_reports))
-        service = getattr(agent, 'scheduler_service', None)
-        execution_pending = True
-        if service is not None:
-            from .active_run_closeout import _task_execution_claim_live_or_unknown
-            execution_pending = _task_execution_claim_live_or_unknown(service, run)
+        execution_pending = service is None or _task_execution_claim_live_or_unknown(
+            service, run, task_missing=archived_link_missing)
         cleanup_confirmed = confirmed and (current is not None or not execution_pending)
         if cleanup_confirmed and _defer_cancel_confirmation(current or run, active=current is not None):
             return {**facts, "cleanup_confirmation_pending": True}
         if _CANCEL_CONFIRMATION_SINK.get() is not None:
             return {**facts, 'round_processes_confirmed': processes_confirmed}
-        repository.record_cancel_cleanup(task_id, confirmed=cleanup_confirmed)
+        proof = SchedulerCancelCleanupProof(run, active=False) if current is None and cleanup_confirmed else None
+        repository.record_cancel_cleanup(task_id, confirmed=cleanup_confirmed, proof=proof)
         if service is not None:
             service.reconcile_waiting_run(task_id)
         if repository.get_active_run(task_id) is None and confirmed and not execution_pending:
-            repository.record_cancel_cleanup(task_id, confirmed=True)
+            if current is not None:
+                repository.record_cancel_cleanup(task_id, confirmed=True)
             facts['status'] = 'stopped'
         return facts
     except (OSError, RuntimeError, ValueError, KeyError, AttributeError) as exc:

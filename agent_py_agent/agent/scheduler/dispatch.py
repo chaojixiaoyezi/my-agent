@@ -351,9 +351,11 @@ def _retry_cancellations(service, *, page=None, retries=None):
         return
     repo = service.repository
     if page is None:
-        for run in repo.pending_cancellation_runs():
+        for run in repo.pending_cancellation_runs(include_review=False):
             if run.get("cancel_cleanup_confirmed") is not True:
                 service.cancellation_handler(run)
+                if run.get("status") == "unknown":
+                    _record_archived_cancel_retry(repo, run)
         return
     if page.after is not None and page.after.draft is not None:
         if page.expired():
@@ -416,9 +418,12 @@ def _retry_cancellations(service, *, page=None, retries=None):
                 retries.move_to_end(run_id)
         # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
-        if not receipts and saturated and settle is not None and run.get("status") in {"waiting", "unknown"}:
+        archived = run.get("status") == "unknown"
+        processes_confirmed = isinstance(facts, dict) and facts.get('round_processes_confirmed') is True
+        if (not receipts and (saturated or (archived and processes_confirmed))
+                and settle is not None and run.get("status") in {"waiting", "unknown"}):
             outcome = settle(run, attempts=attempts, held=held,
-                processes_confirmed=isinstance(facts, dict) and facts.get('round_processes_confirmed') is True)
+                             processes_confirmed=processes_confirmed)
             if cleanup := outcome.get("cleanup_proof"):
                 receipts.append(cleanup)
             if outcome.get("settled"):
@@ -429,11 +434,23 @@ def _retry_cancellations(service, *, page=None, retries=None):
                 return
             if outcome.get("held"):
                 retries[run_id] = replace(retries[run_id], held=True)
+        if archived and not receipts:
+            _record_archived_cancel_retry(repo, run)
         if receipts:
             retries.pop(run_id)
             page.after.draft = receipts[0]
             page.resume_phase = True
             return
+
+
+def _record_archived_cancel_retry(repo, run):
+    check = repo.record_cancel_cleanup_check(run, retry=True)
+    if check.get('outcome') == 'unknown':
+        _LOGGER.warning(
+            'SCHEDULER_ROUND_CLEANUP_REVIEW run_id=%s job_id=%s attempts=%d '
+            'effect_outcome=unknown next_action=admin_chat_settle_stale_attempts',
+            run['run_id'], run['job_id'], check['attempts'],
+        )
 
 
 # LLM: 管理员显式运维入口（runtime-stale-attempts / runtime_governance settle_stale_attempts）调用；调度退避到上限后的自行结清
@@ -457,7 +474,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from ..subagents.cancellation import admin_stop_settlement_facts
     from .active_run_closeout import _task_execution_claim_live_or_unknown
-    from .repository import _CANCEL_CLEANUP_IDENTITY
+    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerNotFoundError, cancel_cleanup_check
     from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
@@ -503,6 +520,23 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
                'runner_exit_counts': dict(Counter(row['runner_exit'] for row in facts)),
                'unknown_runner_run_ids': unknown[:STORAGE_LANE_SLICE_ENTRIES]}
     item.update(eligible=True, reason_code='CANCEL_CLEANUP_SETTLEABLE', settlement=receipt)
+    if active is None and run.get('status') == 'unknown':
+        try:
+            job = repository.get_job(run['job_id'], include_deleted=True)
+        except SchedulerNotFoundError:
+            return {**item, 'eligible': False, 'reason_code': 'SOURCE_CHANGED'}
+        check = cancel_cleanup_check(job, run_id)
+        if check.get('outcome') == 'unknown':
+            receipt.update(cleanup_outcome='unknown', stop_retry_attempts=check['attempts'])
+            if check.get('admin_acknowledged_at'):
+                return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
+            item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
+            if apply:
+                acknowledged = repository.acknowledge_archived_cancel_cleanup(run_id, job_id=run['job_id'])
+                if not acknowledged:
+                    return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
+                receipt.update(acknowledged['settlement'])
+                return {**item, 'settled': True}
     if not apply:
         return item
     if active is not None:
