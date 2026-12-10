@@ -81,12 +81,21 @@ def _cached_history_report(path: Path, *, context: str) -> JsonlObjectsReadRepor
 class SchedulerEventEffectOperations:
     # LLM: 活动run仍优先；终态只按准确id查投影，缺失/未覆盖不全扫，owner/schema沿原解析器校验。
     # 函数用途: 为副作用边界有界读取准确run，不复制或解析全部历史。
-    def effect_run(self, run_id):
+    def effect_run(self, run_id, *, require_readable=False):
         run = self.get_active_run(run_id)
         if run is not None:
             return run
-        rows, _errors = self._history_index.read(run_id=run_id)
+        rows, errors = self._history_index.read(run_id=run_id)
         if not rows:
+            if require_readable and errors:
+                from .repository import SchedulerHistoryIndexPending
+
+                try:
+                    self.history_path.lstat()
+                except FileNotFoundError:
+                    # 没有历史源时不需要索引即可证明没有归档运行。
+                    return None
+                raise SchedulerHistoryIndexPending()
             return None
         terminal, _error = self._parse_run(deepcopy(rows[0]), terminal=True)
         return terminal

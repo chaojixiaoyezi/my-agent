@@ -3479,7 +3479,7 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
             job_id = signal.metadata.get('scheduler_job_id')
             if job_id is None:
                 # 升级前仍待消费的提醒按原轮次身份核对；新提醒由 job 的待发记录驱动。
-                run = repo.effect_run(signal.root_task_id)
+                run = repo.effect_run(signal.root_task_id, require_readable=True)
                 verified = (run is not None and run['thread_id'] == signal.thread_id
                             and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
                 job_id = run['job_id'] if verified else ''

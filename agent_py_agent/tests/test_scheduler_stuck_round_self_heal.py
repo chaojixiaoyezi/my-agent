@@ -554,7 +554,8 @@ def test_attention_wake_repository_error_defers_without_aborting_siblings(tmp_pa
     current = time.time()
     calls = []
 
-    def read(run_id):
+    def read(run_id, *, require_readable=False):
+        assert require_readable
         calls.append(run_id)
         if run_id == signal.root_task_id:
             raise SchedulerStoreBusyError("synthetic store contention")
