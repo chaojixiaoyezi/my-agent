@@ -217,7 +217,16 @@ def _assert_network(agent, scope=None, *, invocation_mode=None):
             raise FeishuOAuthError("当前子代理网络权限不可用。", phase="authorize", reason_code="NETWORK_DISABLED")
 
 
-# LLM: 群不能拥有共享个人身份；普通 owner 只认自身准确 ID，本机管理员还要保持原私人绑定。
+def is_feishu_user_open_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("ou_")
+        and len(value) > 3
+        and not any(ch.isspace() for ch in value)
+    )
+
+
+# LLM: 群不能拥有共享个人身份；普通 owner 只认自身准确 ID，本机管理员还要保持原私人绑定且接收人必须为 ou_ 用户 open_id。
 # 函数用途: 确定当前用户本人飞书账号，不从显示名、参数或群成员猜身份。
 def oauth_actor(agent, scope=None):
     owner = owner_identity_from_config(agent.config)
@@ -235,6 +244,13 @@ def oauth_actor(agent, scope=None):
         bound = False
     if not bound:
         raise FeishuOAuthError("当前管理员本人绑定已失效。", phase="authorize", reason_code="PERSONAL_IDENTITY_UNAVAILABLE")
+    if not is_feishu_user_open_id(actor):
+        raise FeishuOAuthError(
+            "已绑定的管理员飞书身份不是有效的用户 open_id（须以 ou_ 开头），未发送登录卡；"
+            "请管理员在与机器人的飞书私聊中发送 /admin <管理员密码> 重新登录。",
+            phase="authorize",
+            reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
+        )
     return actor
 
 
@@ -244,7 +260,7 @@ def _assert_actor(agent, actor):
     owner = owner_identity_from_config(agent.config)
     valid = (owner.provider == "feishu" and owner.owner_kind == "user" and actor == owner.owner_id)
     if owner.provider == "local" and owner.owner_kind == "main":
-        valid = find_admin_channel_identity(agent.home_paths.root, "feishu", actor) is not None
+        valid = is_feishu_user_open_id(actor) and find_admin_channel_identity(agent.home_paths.root, "feishu", actor) is not None
     if not valid:
         raise ValueError("本人授权身份已失效。")
 

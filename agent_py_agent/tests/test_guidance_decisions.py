@@ -52,6 +52,7 @@ from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.agent.user_space.admin_channel_identity import (
     admin_channel_identities_path,
     bind_admin_channel_identity,
+    remove_admin_channel_identity,
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests._credential_test_helpers import _active
@@ -567,6 +568,58 @@ def test_ordinary_permissions_omit_deployment_keys_while_admins_keep_detail(tmp_
         assert "管理员已关闭" in availability["飞书消息历史读取"]
         assert "已关闭" in availability["飞书云文档与多维表格读取"]
         assert availability["用户消息订阅触发"] == "已开启"
+
+
+@pytest.mark.parametrize("bad_recipient", ["oc_synthetic_group", "on_synthetic_union", "ou_"])
+def test_oauth_rejects_non_user_open_id_as_admin_recipient(tmp_path, monkeypatch, bad_recipient):
+    from agent_py_agent.agent.user_space.admin_password import set_admin_password
+
+    agent, sent = _prepare_caller(tmp_path, "tui_admin")
+    remove_admin_channel_identity(agent.home_paths.root, "feishu", SYNTH_ADMIN)
+    bind_admin_channel_identity(agent.home_paths.root, "feishu", bad_recipient)
+    monkeypatch.setattr(
+        oauth,
+        "deployment_capability_config",
+        lambda _: CapabilityConfig(
+            feishu_oauth_redirect_uri="https://callback.example.invalid/feishu/oauth/callback",
+        ),
+    )
+
+    result = FeishuAuthTool(agent).execute({"action": "authorize"})
+    assert not result.ok and not sent
+    assert result.effect_outcome == "not_started"
+    assert "/admin" in result.output and "私聊" in result.output
+    assert "/admin" in (result.next_action or "") and "私聊" in (result.next_action or "")
+
+    via_executor = execute_registry_test_call(
+        agent.tools, "feishu_auth", {"action": "authorize"},
+        allowed_tools=["feishu_auth"], run_id=str(agent._current_run_params.run_id), register_with=agent,
+    )
+    assert not via_executor.ok and via_executor.effect_outcome == "not_started" and not sent
+    rendered = render_tool_result_for_live_prompt(via_executor, {})
+    assert "/admin" in rendered and "私聊" in rendered
+    assert not oauth.oauth_path(agent, bad_recipient).exists()
+
+    status = json.loads(FeishuAuthTool(agent).execute({"action": "status"}).output)
+    assert status["required_action"] == "bind_admin_identity"
+    assert "/admin" in status["setup_instructions"] and "私聊" in status["setup_instructions"]
+
+    # Following the error's instruction (/admin login in a Feishu private chat) replaces the bad row cleanly.
+    secret = "Correct-Horse-42"
+    set_admin_password(agent.home_paths.root, secret)
+    relogin = execute_gateway_conversation_control(
+        agent,
+        gateway_paths(agent),
+        parse_conversation_control(f"/admin {secret}", reject_unknown_slash=True),
+        GatewayControlScope(
+            SYNTH_ADMIN, "feishu", "oc_admin_p2p",
+            metadata={"message_id": "om-rebind", "channel_chat_type": "p2p"},
+        ),
+    )
+    assert relogin.ok
+    ok_auth = FeishuAuthTool(agent).execute({"action": "authorize"})
+    assert ok_auth.ok and len(sent) == 1 and sent[0][0] == SYNTH_ADMIN
+
 
 
 

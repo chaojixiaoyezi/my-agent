@@ -249,6 +249,16 @@ def bind_admin_channel_identity(
                 raise
             _archive_corrupt_identities_file(home_root, identity.bound_at)
             existing = []
+        else:
+            if replace_corrupt and identity.channel == "feishu" and any(
+                item.channel == "feishu" and not (item.user_id.startswith("ou_") and len(item.user_id) > 3)
+                for item in existing
+            ):
+                _archive_corrupt_identities_file(home_root, identity.bound_at)
+                existing = [
+                    item for item in existing
+                    if item.channel != "feishu" or (item.user_id.startswith("ou_") and len(item.user_id) > 3)
+                ]
         others = [item for item in existing if item.key != identity.key]
         _write_identities(home_root, [*others, identity])
     return identity

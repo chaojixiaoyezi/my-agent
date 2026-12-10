@@ -72,6 +72,8 @@ _ADMIN_BINDING_STEPS = {
                 '然后在与机器人的飞书私聊里发送 /admin <管理员密码>，恰好绑定一个飞书账号',
     'unreadable': '管理员绑定记录已损坏或无法读取：请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，'
                   '验证通过后系统会将损坏记录移存保留并替换为新的绑定记录',
+    'invalid_recipient': '本机绑定的管理员飞书身份不是有效的用户 open_id（须以 ou_ 开头）：'
+                         '请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，系统会将损坏记录移存保留并替换为本人飞书账号',
 }
 
 
@@ -147,13 +149,17 @@ def _admin_binding(agent):
     if getattr(home, 'owner_kind', '') != 'main' or getattr(home, 'owner_provider', '') != 'local':
         return ''
     from ..capability.channel_message_target import resolve_message_target
+    from .feishu_oauth import is_feishu_user_open_id
     try:
         host = SimpleNamespace(home_paths=home, config=getattr(agent, 'config', None))
-        error = resolve_message_target(host, 'feishu')[3]
+        _channel, target, _owner_root, error = resolve_message_target(host, 'feishu')
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         _LOGGER.warning('feishu admin binding unreadable: owner=%s error_type=%s',
                         getattr(home, 'owner_id', ''), type(exc).__name__)
         return 'unreadable'
+    if not error and not is_feishu_user_open_id(target):
+        _LOGGER.warning('feishu admin binding recipient invalid: owner=%s', getattr(home, 'owner_id', ''))
+        return 'invalid_recipient'
     state = {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
              'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
     if state == 'unreadable':
