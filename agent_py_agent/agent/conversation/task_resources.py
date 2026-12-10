@@ -11,6 +11,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.run_cancellation import (
     RuntimeCancellationConflict,
@@ -244,8 +245,8 @@ def round_runtime_facts(agent, run, children):
         unknown = any(child.id not in seen for child in children)
     effects |= unknown and run.get('effect_policy') != 'read_only'
     local = agent.local_store
-    with closing(sqlite3.connect(local.db_path.as_uri() + '?mode=ro', uri=True,
-                                 timeout=max(0., deadline - time.monotonic()))) as conn:
+    with closing(open_budgeted_sqlite(local.db_path, local.db_path.as_uri() + '?mode=ro', uri=True,
+                                      timeout=max(0., deadline - time.monotonic()))) as conn:
         conn.execute('BEGIN')
         business_runs = dict.fromkeys((run['run_id'], *(child.id for child in children), *sorted(i for i in seen if i)))
         for key in _bounded(business_runs):

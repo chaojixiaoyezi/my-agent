@@ -556,6 +556,9 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
                if Path(path).is_relative_to(paths.root))
     _retire_idle_gateway_fixture_path(admission_path)
     _retire_idle_gateway_fixture_path(recovery_path)
+    # 就绪索引在重启接管与下一轮派发时按时机打开，归还后同样是池里的空闲连接。
+    from agent_py_agent.agent.gateway_parts.request_ready_schema import ready_index_database
+    _retire_idle_gateway_fixture_path(ready_index_database(paths.inbox))
     # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)
