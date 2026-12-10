@@ -286,8 +286,8 @@ pending 和 handled 两种状态。所以尝试账不能写进信封。
    - C3 调度侧：跳过阶段先 `has_ledger` 再 `preflight`（死进程的在途尝试在这里补记；尝试账读不出按 `attempt:ledger_corrupt`
      结案、坏账保留），`next_attempt_at` 未到就跳过；就绪扫描用只读的同一判据，两边不会一个放行一个跳过。
      批次里有成员带尝试账时逐条执行（`isolate_wake_batch`）。
-   - 旧定时提醒按运行 ID 复核历史来源。索引忙或回填未完成按 `SCHEDULER_HISTORY_INDEX_PENDING` 退避，持久坏行按
-     `SCHEDULER_HISTORY_READ_FAILED` 计数。两种失败均沿用持久尝试账和上限，结案只记录一次原因，正常复核后清账。
+   - 旧定时提醒按运行 ID 复核历史来源。索引忙或回填未完成按 `SCHEDULER_HISTORY_INDEX_PENDING` 退避，记录不计数尝试。
+     持久坏行按 `SCHEDULER_HISTORY_READ_FAILED` 计入五次失败上限。结案只记录一次原因，正常复核后清账。
    - C3 在途记录持久化这一片的精确回合号（`WakeAttemptStart.turn_id`，与 `_run_params` 注入补充消息时同源：定时 run、派活、
      会话消息唤醒），`inflight_attempts()` 的条目也带上。进程中途死亡时 C6 在 preflight 里按它收尾那一片认领的补充消息
      （`reject_pending(turn_id, reject_reserved=True)`），见 DESIGN_LEDGER 会话消息方案 A 条目。

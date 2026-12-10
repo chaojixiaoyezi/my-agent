@@ -242,9 +242,12 @@ def _scheduler_effect_readonly(repository, run_id):
     """复用 effect_run 的解析/选择，不调用原 history.read 的建锁路径。"""
     from copy import copy
 
+    from ..scheduler.history_index import SchedulerHistoryIndex
     from ..scheduler.history_index import _snapshot as history_snapshot
 
-    index = repository._history_index
+    index = repository._history_index or SchedulerHistoryIndex(
+        repository.history_path, repository.owner, repository._parse_run, read_only=True,
+    )
     errors = []
     reader = copy(repository)
     reader._history_index = _SchedulerEffectReadonlyReadOnlyHistory(
@@ -433,7 +436,7 @@ def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
     return 'parent_turn_ended'
 
 
-def _capability_loader(agent, budget):
+def _canonical_subagent_loader(agent, budget):
     """在原 owner 下限量读取 locator/canonical，再复用原模型 normalizer。"""
     import os
 
@@ -477,6 +480,55 @@ def _capability_loader(agent, budget):
     return load
 
 
+def _scoped_scheduler_children(agent, run_id):
+    from ..subagents.services.persistence.run_index import (
+        SubagentRunIndexUnavailable,
+        request_scope_task_matches,
+        request_selection,
+    )
+    from ..subagents.services.persistence.service import SubAgentPersistenceService
+
+    persistence = SubAgentPersistenceService(agent.subagents, read_only=True)
+    identity = persistence._run_index_identity()
+    selection = request_selection(agent, run_id)
+    child_ids = persistence.run_index.request_ids(*selection)
+    load = _canonical_subagent_loader(agent, None)
+    children = []
+    for child_id in child_ids:
+        try:
+            child = load(child_id)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise SubagentRunIndexUnavailable('定时轮次子代理原记录不可读') from exc
+        if child.id != child_id or child.owner != agent.home_paths.owner_id or not request_scope_task_matches(child, *selection):
+            raise SubagentRunIndexUnavailable('定时轮次子代理归属已变更')
+        children.append(child)
+    persistence._require_run_index_identity(identity)
+    return children
+
+
+def settle_scoped_scheduler_cancellation(agent, repository, run_id, *, older_than_seconds):
+    """仅从目标 owner 的既有存储取证，并沿原定时结清事务确认准确轮次。"""
+    from functools import partial
+
+    from ..scheduler.dispatch import acknowledge_scheduler_cancellation
+    from ..user_space.runtime_paths import runtime_paths_for_agent
+
+    run = _scheduler_effect_readonly(repository, run_id)
+    if run is None or run.get('cancel_cleanup_confirmed') is True:
+        raise ValueError('未找到待确认的归档清理记录；请核对 owner_id 和轮次编号。')
+    # 作用域 owner 的原路径与冷会话库相同，使用目标 home 和未绑定路径的配置。
+    home = agent.home_paths.owner_home_dir
+    workspace = runtime_paths_for_agent(None, home, agent.home_paths)['subagent_workspace']
+    database = agent.subagents.runtime_db.db_path
+    if any(path.resolve() != path for path in (workspace, database, agent.conversation_store.storage.root)):
+        raise ValueError('目标 owner 的运行账或会话路径不是原规范路径；请核对 owner_id。')
+    agent.subagents.workspace = workspace
+    agent.subagents.home_paths = agent.home_paths
+    agent.subagents.runtime_db = _readonly_repository(database)
+    agent.subagent_runs_for_request = partial(_scoped_scheduler_children, agent)
+    return acknowledge_scheduler_cancellation(agent, repository, run, older_than_seconds=older_than_seconds)
+
+
 def reconcile_capability_page(agent, *, apply=False, after='', limit=100, run_ids=(), commit_transition=None, budget=None, older_than_seconds=None):
     """一页 canonical 申请，冻结准确申请集合，在原创建锁内重核全部父级证明。"""
     from ..subagents.capability_request_expiry import (
@@ -490,7 +542,7 @@ def reconcile_capability_page(agent, *, apply=False, after='', limit=100, run_id
     if subagents is None:
         return {'items': [], 'next_after': '', 'errors': [{'reason_code': 'AUTHORITY_MISSING'}]}
     items, errors = [], []
-    load_run = _capability_loader(agent, budget)
+    load_run = _canonical_subagent_loader(agent, budget)
     if run_ids:
         ids = sorted(set(run_ids))
         ids = [rid for rid in ids if rid > after]

@@ -3241,3 +3241,16 @@ def request_selection(agent: object, request_id: str):
         scope_ids.add(str(getattr(current, "task_id", "") or "").strip())
     scope_ids.discard("")
     return scope_ids, key, _active_audit_run_epoch(agent, key)
+
+
+def request_scope_task_matches(task, scope_ids, request_key, epoch):
+    """对索引候选核对原任务谱系与执行纪元。"""
+    attrs = task.attributes if isinstance(task.attributes, dict) else {}
+    lineage = {str(value or "").strip() for value in
+               (task.id, task.root_id, task.parent_id, attrs.get("conversation_task_id"))}
+    try:
+        canonical_epoch = max(0, int(attrs.get("audit_run_epoch") or 0))
+    except (TypeError, ValueError):
+        canonical_epoch = None
+    return (bool(lineage & scope_ids or request_key and str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip() == request_key)
+            and (epoch is None or epoch == canonical_epoch))

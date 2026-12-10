@@ -13,6 +13,7 @@ from ..assets import AssetLockBusy
 from ..common.cancellation import ToolCancelled
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
+    _TERMINAL_RUN_STATUSES,
     SchedulerCancelCleanupProof,
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
@@ -361,7 +362,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
         for run in repo.pending_cancellation_runs(include_review=False):
             if run.get("cancel_cleanup_confirmed") is not True:
                 service.cancellation_handler(run)
-                if run.get("status") == "unknown":
+                if run.get("status") in _TERMINAL_RUN_STATUSES:
                     _record_archived_cancel_retry(repo, run)
         return
     if page.after is not None and page.after.draft is not None:
@@ -428,10 +429,10 @@ def _retry_cancellations(service, *, page=None, retries=None):
                 retries.move_to_end(run_id)
         # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
-        archived = run.get("status") == "unknown"
+        archived = run.get("status") in _TERMINAL_RUN_STATUSES
         processes_confirmed = isinstance(facts, dict) and facts.get('round_processes_confirmed') is True
         if (not receipts and (saturated or (archived and processes_confirmed))
-                and settle is not None and run.get("status") in {"waiting", "unknown"}):
+                and settle is not None and (archived or run.get("status") == "waiting")):
             outcome = settle(run, attempts=attempts, held=held,
                              processes_confirmed=processes_confirmed)
             if cleanup := outcome.get("cleanup_proof"):
@@ -476,7 +477,13 @@ def settle_stale_cancellations(agent, repository, *, older_than_seconds, apply, 
             for run in repository.pending_cancellation_runs() if run.get('cancel_cleanup_confirmed') is not True]
 
 
-def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply):
+def acknowledge_scheduler_cancellation(agent, repository, run, *, older_than_seconds):
+    """跨 owner 入口只允许确认一条已限次结案的归档取消记录。"""
+    return _stale_cancellation_item(agent, repository, agent, run, current=time.time(),
+                                    older_than_seconds=older_than_seconds, apply=True, archived_only=True)
+
+
+def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply, archived_only=False):
     import math
     import sqlite3
     from collections import Counter
@@ -499,6 +506,17 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if active is not None and (active.get('status') != 'waiting'
                                or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
         return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}
+    review = None
+    if active is None and run.get('status') in _TERMINAL_RUN_STATUSES:
+        try:
+            job = repository.get_job(run['job_id'], include_deleted=True)
+        except SchedulerNotFoundError:
+            return {**item, 'reason_code': 'SOURCE_CHANGED'}
+        check = cancel_cleanup_check(job, run_id)
+        if run_id in job.get('cancel_pending_run_ids', ()) and check.get('outcome') == 'unknown':
+            review = check
+    if archived_only and review is None:
+        return {**item, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING'}
     link, error = agent.conversation_store.tasks.load_report(run_id)
     if error:
         return {**item, 'reason_code': 'SCHEDULED_TASK_UNREADABLE'}
@@ -530,23 +548,17 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
                'runner_exit_counts': dict(Counter(row['runner_exit'] for row in facts)),
                'unknown_runner_run_ids': unknown[:STORAGE_LANE_SLICE_ENTRIES]}
     item.update(eligible=True, reason_code='CANCEL_CLEANUP_SETTLEABLE', settlement=receipt)
-    if active is None and run.get('status') == 'unknown':
-        try:
-            job = repository.get_job(run['job_id'], include_deleted=True)
-        except SchedulerNotFoundError:
-            return {**item, 'eligible': False, 'reason_code': 'SOURCE_CHANGED'}
-        check = cancel_cleanup_check(job, run_id)
-        if check.get('outcome') == 'unknown':
-            receipt.update(cleanup_outcome='unknown', stop_retry_attempts=check['attempts'])
-            if check.get('admin_acknowledged_at'):
-                return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
-            item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
-            if apply:
-                acknowledged = repository.acknowledge_archived_cancel_cleanup(run_id, job_id=run['job_id'])
-                if not acknowledged:
-                    return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
-                receipt.update(acknowledged['settlement'])
-                return {**item, 'settled': True}
+    if review is not None:
+        receipt.update(cleanup_outcome='unknown', stop_retry_attempts=review['attempts'])
+        if review.get('admin_acknowledged_at'):
+            return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
+        item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
+        if apply:
+            acknowledged = repository.acknowledge_archived_cancel_cleanup(run_id, job_id=run['job_id'], expected_check=review)
+            if not acknowledged:
+                return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
+            receipt.update(acknowledged)
+            return {**item, 'settled': True}
     if not apply:
         return item
     if active is not None:
@@ -556,13 +568,9 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
         remaining = repository.get_active_run(run_id)
         # 墓碑在终态写入时随已确认取消一并撤下；缺任务记录的已删计划需等待对账再次确认后收口。
         return {**item, 'settled': True, 'status': str((remaining or {}).get('status') or 'terminal')}
-    if run.get('status') == 'unknown':
-        # 管理入口没有当前停止回执；原调度重试确认整轮资源后再清除墓碑。
-        return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING',
-                'next_action': 'scheduler_retries_pending_resources'}
-    repository.record_cancel_cleanup(run_id, confirmed=True, proof=SchedulerCancelCleanupProof(run, active=False))
-    settled = all(row['run_id'] != run_id for row in repository.pending_cancellation_runs())
-    return {**item, 'settled': settled, **({} if settled else {'reason_code': 'SOURCE_CHANGED'})}
+    # 管理入口没有当前停止回执；原调度重试确认整轮资源后再清除墓碑。
+    return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING',
+            'next_action': 'scheduler_retries_pending_resources'}
 
 
 # LLM: 只由调度停止重试在退避到上限、本次重试仍未确认清理时调用（_retry_cancellations，TUI 与飞书 owner 同一路径），
@@ -583,7 +591,7 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, p
     if item['eligible'] and not processes_confirmed:
         item = {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING'}
     active = repository.get_active_run(run_id)
-    if active is None and run.get('status') == 'unknown' and item['eligible']:
+    if active is None and run.get('status') in _TERMINAL_RUN_STATUSES and item['eligible']:
         return {**item, 'cleanup_proof': SchedulerCancelCleanupProof(run, active=False)}
     if (active is None or active.get('status') != 'waiting' or not active.get('cancel_requested_at')
             or active.get('cancel_cleanup_confirmed') is True or item['reason_code'] == 'SCHEDULER_RUN_NOT_WAITING'):

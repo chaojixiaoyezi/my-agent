@@ -196,7 +196,9 @@ def test_legacy_attention_wake_defers_when_history_index_read_is_busy(tmp_path, 
         assert store.wakes.pending_one(legacy.wake_signal_id) is not None
         assert worker._wake_retry_after[legacy.wake_signal_id] > current
         retry, error = store.wakes.attempts.state_report(legacy.wake_signal_id)
-        assert error is None and retry.reason_code == "error:SCHEDULER_HISTORY_INDEX_PENDING"
+        assert error is None and retry.total_count == 0
+        assert retry.uncounted_count == 1
+        assert retry.uncounted_reason_code == "error:SCHEDULER_HISTORY_INDEX_PENDING"
         assert _notices(agent, job) == []
     assert worker.tick_thread(legacy.thread_id, now=current + 60) == []
     assert store.wakes.pending_one(legacy.wake_signal_id) is None

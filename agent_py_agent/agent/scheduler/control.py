@@ -9,7 +9,12 @@ from contextvars import ContextVar
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
 from .notification_binding import SCHEMA, bound_notification_thread
-from .repository import SchedulerCancelCleanupProof, SchedulerConflictError, cancel_cleanup_check
+from .repository import (
+    _TERMINAL_RUN_STATUSES,
+    SchedulerCancelCleanupProof,
+    SchedulerConflictError,
+    cancel_cleanup_check,
+)
 
 _CANCEL_CONFIRMATION_SINK = ContextVar("scheduler_cancel_confirmation_sink", default=None)
 
@@ -199,7 +204,8 @@ def cancel_scheduled_task(agent, repository, run):
                     return {**facts, "cleanup_confirmation_pending": True}
                 repository.record_cancel_cleanup(task_id, confirmed=True)
                 return {**facts, 'status': 'stopped'}
-            archived_link_missing = link is None and not error and current is None and run['status'] == 'unknown'
+            archived_link_missing = (link is None and not error and current is None
+                                     and run['status'] in _TERMINAL_RUN_STATUSES)
             if (error or (link is None and not archived_link_missing) or (link is not None and link.thread_id != thread_id)):
                 return {**facts, 'error_code': 'SCHEDULER_TASK_UNAVAILABLE'}
             if archived_link_missing and (service is None or _task_execution_claim_live_or_unknown(

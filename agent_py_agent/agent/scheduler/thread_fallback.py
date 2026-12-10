@@ -80,6 +80,8 @@ def attention_delivery_thread(repository, store, job):
     def load(thread_id):
         thread, error = store.threads.load_report(thread_id)
         if error and error.get('error_type') != 'FileNotFoundError':
+            if error.get('category') == 'io':
+                raise BlockingIOError('定时提醒会话暂时无法读取')
             raise DataCorruptionError('定时提醒会话不可读取')
         return thread
 
