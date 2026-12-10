@@ -474,3 +474,44 @@ def test_uncertain_workflow_round_names_its_run_and_settle_reaches_it(tmp_path, 
     settled = store.load_run(item['workflow_run_id']).steps[0].escalation_result['effect_settlement']
     assert settled['decision'] == 'redo' and settled['redo_run_id'] == redo['redo']['workflow_run_id']
     assert repo.get_job(case.job['job_id'])['attention']['uncertain'][0]['decision'] == 'redo'
+
+
+# LLM: l4 真机（12-09 21:2x）：退避跳过的轮次在 /schedule history 里显示“skipped 投递:未知”；跳过的轮次没有投递，须如实写“未投递”。
+# 函数用途: 守住两个渠道历史里跳过轮次的投递标签（其余轮次沿原投递状态）。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_history_labels_skipped_rounds_as_not_delivered(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, script_code='import sys\nsys.exit(1)\n',
+                         script_effects='external', delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    repo = case.agent.scheduler_repository
+    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+    case.scheduler.tick(now=1001)
+    original = type(repo).history
+
+    def with_skipped(self, *args, **kwargs):
+        history, failures = original(self, *args, **kwargs)
+        skipped = {**history[0], 'run_id': 'srun_skipped_backoff', 'status': 'skipped', 'delivery_status': None,
+                   'scheduled_for': 1600, 'started_at': None}
+        return [skipped, *history], failures
+
+    monkeypatch.setattr(type(repo), 'history', with_skipped)
+    scope = (GatewayControlScope('main', 'local', '', resolved_owner=OwnerIdentity.local_main()) if owner == 'tui'
+             else GatewayControlScope('synthetic', 'feishu', 'oc_synthetic', metadata={'channel_chat_type': 'p2p'},
+                                      resolved_owner=OwnerIdentity.provider_user('feishu', owner_id)))
+    result = execute_schedule_control(case.agent, parse_conversation_control(f"/schedule history {case.job['job_id']}"), scope)
+    assert result.ok, (result.error_code, result.message)
+    lines = result.message.splitlines()[2:]
+    assert '  skipped  投递:未投递（本轮跳过）' in lines[0] and '未知' not in lines[0], lines
+    assert '投递:未投递' not in lines[1], lines
