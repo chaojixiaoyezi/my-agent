@@ -339,15 +339,21 @@ def round_workflow_head(agent, run, workflow_ids=()):
     expected_workflow = (action.get('arguments') or {}).get('workflow_id') if action.get('name') == 'workflows' else None
     independent = set(workflow_ids)
     before, newest = epoch, ''
+    heads = {}
     if epoch > EVIDENCE_LIMIT_COUNT:
-        stamp = list(_stamp(workflows.run_dir(round_workflow_run_id(run['run_id'], epoch)).parent))
+        current = round_workflow_run_id(run['run_id'], epoch)
+        stamp = list(_stamp(workflows.run_dir(current).parent))
         identity = [epoch, sorted(workflow_ids), stamp]
         saved = (run.get('watchdog') or {}).get('workflow_pin_scan') or {}
         if saved.get('identity') == identity:
             before, newest = saved['before'], saved['newest']
             independent = set(saved['independent'])
+            # 领取代次的目录可能早于运行头创建，目录内发布不会更新父目录时间。
+            head = read(current)
+            if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
+                newest = current
+                heads[current] = head
     low = max(0, before - EVIDENCE_LIMIT_COUNT)
-    heads = {}
     for candidate in range(before, low, -1):
         key = round_workflow_run_id(run['run_id'], candidate)
         if not newest:
