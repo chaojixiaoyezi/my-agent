@@ -155,15 +155,17 @@ class ConversationRunClaimHeartbeat:
         with self._gate:
             if self._queued is not None:
                 return
-            if self._pending is not None:
-                self._pending.cancel()
-                self._pending = None
             if self.stop_event.is_set():
+                if self._pending is not None:
+                    self._pending.cancel()
+                    self._pending = None
                 self._done.set()
                 return
             if self._lease_deadline is None:
                 self._lease_deadline = _monotonic_now() + self.lease_seconds
             self._done.clear()
+            # 续约后重排程由 _schedule 取消旧等待并一次换上新等待；is_alive() 不持 _gate，
+            # 中间不能出现 _pending=None 的空窗，否则存活的心跳会被读成已退出。
             self._schedule(self.interval_seconds)
 
     def _schedule(self, delay: float) -> None:

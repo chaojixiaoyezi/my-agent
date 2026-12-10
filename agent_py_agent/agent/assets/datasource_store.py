@@ -493,15 +493,31 @@ def _verify_windows_sqlite_leaf(path, descriptor, expected):
         os.close(check)
 
 
+# 类用途: 连接窗口前后目录 ctime 变了而每层 (dev, ino) 都没变；本次连接已关闭且未执行 SQL，可重新取证打开。
+class _SQLiteDirectoryChurn(PermissionError):
+    pass
+
+
 def open_sqlite(spec, *, read_only=False):
     """按只读或读写 URI 打开，复核连接前后的路径身份。"""
-    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     if spec.database_path == ':memory:':
         return sqlite3.connect(':memory:')
     path = Path(spec.database_path)
     if not path.is_absolute() or not path.name or '..' in path.parts:
         raise ValueError('DATASOURCE_UNSAFE_DATABASE_PATH')
     uri = path.as_uri() + ('?mode=ro' if read_only or spec.read_only else '?mode=rw')
+    # 祖先目录里无关条目的增删（共享 $TMPDIR、家目录、同 owner 其他写入）也推进其 ctime，与同 inode 的 ABA 换回
+    #   无法区分：每次整窗重新取证，只交出前后证据一致的一次打开；连续三次仍变化则照旧按路径被替换拒绝。
+    for retry_on_churn in (True, True, False):
+        try:
+            return _open_sqlite_verified(path, uri)
+        except _SQLiteDirectoryChurn:
+            if not retry_on_churn:
+                raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED') from None
+
+
+def _open_sqlite_verified(path, uri):
+    from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     windows = os.name == 'nt'
     if windows:
         descriptor = _open_windows_sqlite_descriptor(path)
@@ -516,15 +532,26 @@ def open_sqlite(spec, *, read_only=False):
             if not windows:
                 parent = os.fstat(descriptor)
                 if (parent.st_dev, parent.st_ino, parent.st_ctime_ns) != parents[0]:
+                    if (parent.st_dev, parent.st_ino) == parents[0][:2]:
+                        raise _SQLiteDirectoryChurn('DATASOURCE_SQLITE_PATH_REPLACED')
                     raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
             conn = handoff.enter_context(close_sqlite_on_error(open_budgeted_sqlite(path, uri, uri=True, timeout=5)))
             try:
-                if _sqlite_directory_state(path) != parents:
+                after = _sqlite_directory_state(path)
+                leaf = None if windows else _sqlite_posix_leaf_state(descriptor, path.name)
+                if after != parents:
+                    # 只有 POSIX 每层目录与库叶身份都未变时才算目录 ctime 抖动；库叶换了 inode 仍立即拒绝。
+                    #   Windows 路径快照含库叶本身、ctime 来源也不同，保持原单窗拒绝。
+                    if (not windows and [state[:2] for state in after] == [state[:2] for state in parents]
+                            and leaf[:2] == expected[:2]):
+                        raise _SQLiteDirectoryChurn('DATASOURCE_SQLITE_PATH_REPLACED')
                     raise ValueError('ancestor changed during connect')
                 if windows:
                     _verify_windows_sqlite_leaf(path, descriptor, expected)
-                elif _sqlite_posix_leaf_state(descriptor, path.name) != expected:
+                elif leaf != expected:
                     raise ValueError('database changed during connect')
+            except _SQLiteDirectoryChurn:
+                raise
             except (OSError, ValueError):
                 raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED') from None
         except BaseException:
