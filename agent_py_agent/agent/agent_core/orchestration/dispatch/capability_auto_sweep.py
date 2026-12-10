@@ -48,6 +48,13 @@ from .start_receipt import auto_start_accepted
 
 _LOGGER = logging.getLogger(__name__)
 _SUPERVISION_TLS = threading.local()
+# The same unreadable rows come back on every supervision sweep (about once a minute). Each (scope, run_id)
+#   gets a WARNING the first time it is seen in this process and again at most once per interval; repeats go to DEBUG.
+# 同一不可读行再次以 WARNING 报告的最短间隔（仅影响日志，不影响读取与隔离）
+SUPERVISION_UNREADABLE_REWARN_SECONDS = 3600.0
+# 进程内告警去重记录的条目上限；满了清空，最多多报一次
+_SUPERVISION_UNREADABLE_MEMO_ENTRIES = 4096
+_SUPERVISION_UNREADABLE_WARNED: dict[tuple[str, str], float] = {}
 _PENDING_DEFERRAL_LOCK = threading.Lock()
 _PENDING_DEFERRAL_STATE: dict[str, Any] = {
     "total_events": 0,
@@ -146,12 +153,37 @@ def _record_supervision_canonical_errors(
         for err in errors
         if isinstance(err, dict) and str(err.get("run_id") or "").strip()
     ]
-    _LOGGER.warning(
-        "supervision %s isolated %d unreadable canonical row(s): %s",
-        scope,
-        len(errors),
-        ",".join(run_ids),
-    )
+    now = time.monotonic()
+    due = [run_id for run_id in run_ids if _unreadable_warning_due(scope, run_id, now)]
+    if due or len(run_ids) < len(errors):
+        _LOGGER.warning(
+            "supervision %s isolated %d unreadable canonical row(s): %s",
+            scope,
+            len(errors),
+            ",".join(due),
+        )
+    else:
+        _LOGGER.debug(
+            "supervision %s isolated %d unreadable canonical row(s) again (already reported): %s",
+            scope,
+            len(errors),
+            ",".join(run_ids),
+        )
+
+
+# LLM: memo for the log only, held in memory and never persisted. It does not change which rows are read or skipped:
+#   every sweep still reads and isolates each row afresh, so a row that becomes readable is picked up again at once.
+#   A race between threads can at most log one extra WARNING. At the size cap the memo is cleared, which re-reports once.
+# 函数用途: 判断某个不可读行此刻是否应以 WARNING 报告（首次出现或距上次报告已满间隔）。
+def _unreadable_warning_due(scope: str, run_id: str, now: float) -> bool:
+    key = (scope, run_id)
+    last = _SUPERVISION_UNREADABLE_WARNED.get(key)
+    if last is not None and now - last < SUPERVISION_UNREADABLE_REWARN_SECONDS:
+        return False
+    if last is None and len(_SUPERVISION_UNREADABLE_WARNED) >= _SUPERVISION_UNREADABLE_MEMO_ENTRIES:
+        _SUPERVISION_UNREADABLE_WARNED.clear()
+    _SUPERVISION_UNREADABLE_WARNED[key] = now
+    return True
 
 
 def _sanitize_error_token(value: object) -> str:
