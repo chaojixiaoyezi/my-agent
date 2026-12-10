@@ -13,7 +13,10 @@ from agent_py_agent.agent.common.cancellation import (
     bind_cancellation_token,
 )
 from agent_py_agent.agent.user_space.owner_resolver import resolve_owner_home
-from agent_py_agent.tests.plugin_environment_fixtures import environment_operation
+from agent_py_agent.tests.plugin_environment_fixtures import (
+    delay_first_host_startup,
+    environment_operation,
+)
 from agent_py_agent.tests.plugin_wheel_fixtures import make_wheel, package_wheels
 
 
@@ -161,3 +164,22 @@ def test_real_handoff_then_operation_revocation_stops_exact_child(tmp_path, monk
     record = module.ProcessSessionStore(hosted.store_root).load(hosted.record["session_id"]).record
     assert record["status"] == "killed" and record["stop_requested"]
     assert _process_instance_terminated(record["child_pid"], record["child_pid_birth_token"])
+
+
+# 回归（HC 20261209）：CI 高负载下宿主冷启动超过旧的固定 3 秒启动上限，交接前被放弃、回执不确认就成了
+#   process_exit_unknown，插件启用随之被封成 UNKNOWN。屏障用原 Store 锁把宿主发布 running 拖过 3 秒；
+#   只要仍在准备期限内，就必须照常交接并拿到原命令的结果。
+def test_host_startup_slower_than_three_seconds_within_deadline_is_still_handed_off(tmp_path, monkeypatch):
+    operation = environment_operation(resolve_owner_home(tmp_path), package_wheels(make_wheel()))
+    barrier = delay_first_host_startup(monkeypatch, hold_seconds=3.5)
+    try:
+        output = module.run_environment_process(
+            (sys.executable, "-I", "-c", "print('prepared')"), cwd=tmp_path,
+            environment=module.preparation_environment(tmp_path), deadline=module.time.monotonic() + 45,
+            operation=operation, stage="probe", capture=True,
+        )
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"], "屏障须落在宿主发布 running 之前"
+    assert output.strip() == b"prepared"

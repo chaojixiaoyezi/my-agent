@@ -605,12 +605,15 @@ def test_environment_launcher_keeps_authority_deadline_capture_and_scopes(tmp_pa
     if not injected:
         monkeypatch.setattr(plugin_environment_process, "start_background_process", launcher)
     monkeypatch.setattr(plugin_environment_process, "_wait_for_preparation", lambda *args: {"status": "exited", "exit_code": 0})
+    started = time.monotonic()
     output = plugin_environment_process.run_environment_process(("host-program", "probe"), cwd=tmp_path,
         environment={"FIXTURE": "value"}, deadline=deadline, operation=operation, stage="probe", capture=True,
         **({"launcher": launcher} if injected else {}))
+    finished = time.monotonic()
     assert output == b"probe-result" and len(launcher.calls) == 1
     launched, timeout = launcher.calls[0]
-    assert launched.deadline_monotonic == deadline and timeout == 3.0
+    # 宿主启动等待与准备共用同一期限，不另设固定 3 秒：交给启动器的窗口就是调用时刻剩余的准备时间。
+    assert launched.deadline_monotonic == deadline and deadline - finished <= timeout <= deadline - started
     assert launched.retain_until_consumed and launched.stop_on_launcher_exit
     assert launched.authority_check is authorize and launched.env == {"FIXTURE": "value"}
     assert launched.execution_scope.owner_home == launched.access_scope.owner_home == str(tmp_path)
