@@ -246,6 +246,16 @@ def test_unknown_command_passes_without_approval(tmp_path: Path) -> None:
     assert tool.executions == 1
 
 
+# LLM: 实机 l2 nit：数值/长度边界说明本身以"勿原样重试。"收尾，拼接参数清单时又补一个句号，模型看到"。。"。
+# 函数用途: 锁定 schema 边界拒绝文本句号不重复，参数清单照常给出。
+def test_schema_bound_rejection_does_not_double_the_full_stop(tmp_path: Path) -> None:
+    tool = _SchemaTool()
+    execution = _execute(tmp_path, tool, _call(tool, {"mode": "brief", "limit": 0}))
+    output = execution.result.output
+    assert "勿原样重试。该工具接受的参数: limit, mode" in output, output
+    assert "。。" not in output, output
+    assert not execution.result.handler_executed
+
 def test_schema_error_lists_public_fields_without_parameter_values(tmp_path: Path) -> None:
     tool = _SchemaTool()
     arguments = {"mode": "brief", "limit": 1, "untrusted": "do-not-echo-this-value"}

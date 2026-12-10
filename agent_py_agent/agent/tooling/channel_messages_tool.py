@@ -138,6 +138,11 @@ def _query(params):
     else:
         query = {}
     extra = sorted(set(params) - allowed)
+    if action == 'list' and selector != 'user' and 'chat_id' in extra:
+        # list 本身接受 chat_id，只是要求本人身份；说"不接受"会让模型误以为只能读当前群。
+        raise invalid_argument('chat_id', 'list 只在 selector="user"（私人助手会话，本人身份）时接受 chat_id：'
+                               '{"action":"list","selector":"user","chat_id":"<list_chats 返回的精确 chat_id>",'
+                               '"start_time":<Unix秒>,"end_time":<Unix秒>}；不传 selector 或传 "current_group" 时只读当前群，不接受 chat_id')
     if extra:
         raise invalid_argument(extra[0], f'{action} 不接受该参数；可用参数：'
                                + '、'.join(sorted(allowed - {'__network_access_mode'})))
@@ -216,7 +221,7 @@ _FAILURE_SPECS = {
     "FEISHU_PROVIDER_SCOPE_REQUIRED": (
         "飞书应用缺少本次历史查询所需的平台权限范围（scope），请求被飞书平台拒绝。",
         "feishu_provider_scope_missing",
-        '请查看返回 authorization.required_scopes 或调用 feishu_auth(action="permissions") 获取开发者后台权限开通链接，开通后再查询。',
+        '请查看返回 permission_guidance.required_scopes 或调用 feishu_auth(action="permissions") 获取开发者后台权限开通链接，开通后再查询。',
     ),
     "CHANNEL_MESSAGES_PERMISSION_DENIED": (
         "飞书平台拒绝当前机器人或本人身份访问目标会话消息（不在会话内或应用可用范围受限）。",
@@ -415,7 +420,7 @@ class ChannelMessagesTool(BaseTool):
                     facts['chat_discovery'] = _permission_facts(self.agent, selector, 'list_chats')
                     facts['message_search'] = _permission_facts(self.agent, selector, 'search')
                 return ToolHandlerOutcome('channel_messages', True, json.dumps(facts, ensure_ascii=False),
-                    result_envelope={'authorization': facts})
+                    result_envelope={'permission_guidance': facts})
             if params.get("__network_access_mode") == "disabled":
                 return _failure("NETWORK_DISABLED", agent=self.agent, params=params)
             if selector == 'user':
@@ -440,14 +445,14 @@ class ChannelMessagesTool(BaseTool):
             if isinstance(params, dict) and params.get('selector') == 'user':
                 facts = _permission_facts(self.agent, 'user', params.get('action', 'list'))
                 envelope = dict(result.result_envelope or {})
-                envelope['authorization'] = facts
+                envelope['permission_guidance'] = facts
                 result.result_envelope = envelope
                 result.output = json.dumps(
                     {
                         'error_code': exc.error_code,
                         'message': result.output,
                         'next_action': result.next_action,
-                        'authorization': facts,
+                        'permission_guidance': facts,
                         'error_details': envelope.get('error_details', {}),
                     },
                     ensure_ascii=False,

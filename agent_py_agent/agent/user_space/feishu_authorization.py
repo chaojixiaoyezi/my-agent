@@ -1,6 +1,7 @@
 """只读投影部署应用的授权入口；申请入口不是已获权限的证明。"""
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import urlencode
 
@@ -53,12 +54,96 @@ def permission_requirements(agent, *, required_scopes=(), identity='user',
     return result
 
 
-# 授权状态与下一步放在最前：申请清单变长后工具输出会被外置，预览里仍要先看到它们。
-_STATUS_FIRST = ('oauth_status', 'configuration_status', 'required_action', 'missing_requested_scopes')
+# 授权状态与下一步放在最前：申请清单变长后工具输出会被外置，预览里仍要先看到它们（含部署缺项与步骤）。
+_STATUS_FIRST = ('oauth_status', 'configuration_status', 'required_action', 'missing_requested_scopes',
+                 'application_setup_required', 'missing_configuration', 'deployment_config_path', 'admin_binding',
+                 'setup_instructions')
+# 粘贴回调地址的唯一入口：地址带一次性授权码，只有飞书私聊会被截下兑换；TUI 不拦截（会进对话与模型），群聊只拦不兑换。
+_PASTE_BACK_STEP = ('完成后调用 feishu_auth(action="authorize")，登录卡发到与机器人的飞书私聊；浏览器打不开回调页时，'
+                    '只能把地址栏里完整的回调地址粘贴到与机器人的飞书私聊（地址带一次性授权码，切勿粘贴到 TUI 或群聊）')
+_ADMIN_BINDING_STEPS = {
+    'missing': '本机 local/main 还没有绑定飞书管理员：管理员在与机器人的飞书私聊里发送 /admin <管理员密码>，'
+               '恰好绑定一个飞书账号（TUI 与授权卡都按这个账号认本人）',
+    'multiple': '本机 local/main 绑定了多个飞书管理员：在多余账号与机器人的飞书私聊里发送 /admin logout，只保留一个',
+    'disabled': '本机管理员飞书通道未启用：需 admin_channel_identity_enabled 为 true 且 admin_message_channels 含 feishu，'
+                '然后在与机器人的飞书私聊里发送 /admin <管理员密码>，恰好绑定一个飞书账号',
+    'unreadable': '管理员绑定记录无法读取：请部署者用 my-agent admin identities list 核对，确保恰好一个飞书管理员',
+}
 
 
 def _status_first(result):
     return {**{key: result[key] for key in _STATUS_FIRST if key in result}, **result}
+
+
+# LLM: 只对本机 local/main 有意义：TUI 与授权卡都按唯一绑定的飞书管理员认本人；沿用原解析入口，不另读绑定文件。
+# 函数用途: 返回 bound/missing/multiple/disabled/unreadable；非本机主 owner 返回空串。
+def _admin_binding(agent):
+    home = getattr(agent, 'home_paths', None)
+    if getattr(home, 'owner_kind', '') != 'main' or getattr(home, 'owner_provider', '') != 'local':
+        return ''
+    from ..capability.channel_message_target import resolve_message_target
+    try:
+        error = resolve_message_target(agent, 'feishu')[3]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 'unreadable'
+    return {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
+            'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
+
+
+# LLM: 回调键只从部署能力配置文件读取（与 oauth_configuration 同一入口），本机实测 my-agent config set 拒绝写这些键；
+#   应用凭据缺失才提示 config set 对应凭据键；只判断存在性，不输出密钥值。
+# 函数用途: 给出准确缺项、部署文件位置和按顺序的部署步骤。
+def _oauth_setup(agent, binding):
+    from ..settings.capability_config import default_capability_config_path
+    from . import feishu_oauth
+
+    path = default_capability_config_path(agent.home_paths.root)
+    try:
+        config = feishu_oauth.deployment_capability_config(agent.home_paths)
+    except (OSError, ValueError, TypeError, AttributeError):
+        config = None
+    missing = []
+    if config is not None and config.feishu_user_oauth_enabled is not True:
+        missing.append('feishu_user_oauth_enabled')
+    if config is None or feishu_oauth.redirect_uri_problem(config.feishu_oauth_redirect_uri):
+        missing += ['feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen']
+    else:
+        try:
+            feishu_oauth.oauth_callback_listener(config)
+        except feishu_oauth.FeishuOAuthError:
+            missing.append('feishu_oauth_callback_listen')
+    scopes = getattr(config, 'feishu_oauth_scopes', None)
+    if config is not None and (not isinstance(scopes, list) or not all(
+            isinstance(value, str) and value and not any(char.isspace() for char in value) for value in scopes)):
+        missing.append('feishu_oauth_scopes')
+    credentials = [key for key in ('feishu_app_id', 'feishu_app_secret')
+                   if not isinstance(getattr(agent.config, key, None), str) or not getattr(agent.config, key)]
+    values = {
+        'feishu_user_oauth_enabled': 'feishu_user_oauth_enabled: true',
+        'feishu_oauth_redirect_uri': 'feishu_oauth_redirect_uri: "http://<回环或内网IP>:<端口>/feishu/oauth/callback"'
+                                     '（域名须用 https://<域名>/feishu/oauth/callback）',
+        'feishu_oauth_callback_listen': 'feishu_oauth_callback_listen: "<监听IP>:<同一端口>"（如 127.0.0.1:18990，'
+                                        '独立回调端口，须与回调地址端口一致）',
+        'feishu_oauth_scopes': 'feishu_oauth_scopes 须为不含空白的 scope 列表（删掉该行即沿用默认申请清单）',
+    }
+    steps = []
+    if config is None:
+        steps.append(f'先修正部署能力配置文件 {path}（当前无法读取或解析）')
+    if missing:
+        absent = '' if os.path.lexists(path) else '（当前不存在，运行时用随包默认；新建该文件只写这些键，其余沿用默认）'
+        steps.append(f'编辑部署能力配置文件 {path}{absent}：' + '；'.join(values[key] for key in missing)
+                     + '。这些键不能用 my-agent config set 设置（会被拒绝），只能编辑该文件')
+    if 'feishu_oauth_redirect_uri' in missing:
+        steps.append('在飞书开发者后台「安全设置 > 重定向 URL」登记与 feishu_oauth_redirect_uri 逐字相同的地址')
+    if credentials:
+        steps.append('在部署机器运行 ' + '、'.join(f'my-agent config set {key} <值>' for key in credentials) + ' 配置应用凭据')
+    if config is None or missing or credentials:
+        steps.append('重启 Gateway 使配置生效（独立回调端口只在启动时打开）')
+    if binding in _ADMIN_BINDING_STEPS:
+        steps.append(_ADMIN_BINDING_STEPS[binding])
+    steps.append(_PASTE_BACK_STEP)
+    return {'missing_configuration': missing + credentials, 'deployment_config_path': str(path),
+            'setup_instructions': '；'.join(f'{number}) {step}' for number, step in enumerate(steps, 1)) + '。'}
 
 
 def authorization_guidance(agent):
@@ -108,6 +193,9 @@ def authorization_guidance(agent):
             config = None
         result['feature_switches'][label] = {key: value if type(value := getattr(config, key, None)) is bool else None
                                            for key in switches}
+    binding = _admin_binding(agent)
+    if binding:
+        result['admin_binding'] = binding
     result['notes'] = [
         '后台权限审核发布与用户本人 OAuth 是两步，申请链接不代表已经开通。',
         '只能读取当前已授权本人可见的数据；群历史仍受飞书机器人在群和历史可见性限制。',
@@ -122,9 +210,9 @@ def authorization_guidance(agent):
         feishu_oauth._application_credentials(agent)
     except (OSError, ValueError, TypeError):
         result['required_action'] = 'configure_application_oauth'
-        result['setup_instructions'] = ('部署者配置应用凭据与准确的 OAuth 回调（公网用 HTTPS；内网可用 http://<本机内网IP>:<端口>'
-                                        '/feishu/oauth/callback 并设置 feishu_oauth_callback_listen 为同一端口），'
-                                        '在开发者后台登记同一回调；随后发起本人授权。')
+        # 与 required_action 同口径：部署侧应用凭据或 OAuth 回调未配好时，应用设置就是“仍需完成”，不能只看 App ID。
+        result['application_setup_required'] = True
+        result.update(_oauth_setup(agent, binding))
         result['capabilities'] = features
         return _status_first(result)
     result['configuration_status'] = 'configured'
@@ -137,6 +225,10 @@ def authorization_guidance(agent):
         status = feishu_oauth.oauth_status(agent)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         result['oauth_status'] = 'current_personal_identity_required'
+        if result['required_action'] == 'authorize_current_user' and binding in _ADMIN_BINDING_STEPS:
+            # 认不出本人且本机 local/main 没有唯一飞书管理员（TUI 与登录卡都靠它）：先绑定，不能直接让模型 authorize。
+            result['required_action'] = 'bind_admin_identity'
+            result['setup_instructions'] = f'1) {_ADMIN_BINDING_STEPS[binding]}；2) {_PASTE_BACK_STEP}。'
         result['capabilities'] = features
         return _status_first(result)
     result['oauth_status'] = status['status']

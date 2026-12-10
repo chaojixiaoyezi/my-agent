@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from ..conversation.host_actor import HostActorError
 from ..user_space.feishu_authorization import authorization_guidance
 from ..user_space.feishu_oauth import (
     FeishuOAuthError,
@@ -41,10 +42,15 @@ def _available_auth_entry_advice(agent, guidance: dict, *, group_owner: bool = F
         url_hint = f"（开发者后台权限页：{url}）" if url else ""
         return (
             'feishu_auth(action="permissions")',
-            f'宿主尚未完成本人 OAuth 应用凭据或回调地址配置（未发起请求）：当前仅可调用只读 feishu_auth(action="permissions") 查看所需权限与配置说明{url_hint}，'
-            '请先由部署者配置 feishu_app_id/feishu_app_secret 与 /feishu/oauth/callback 后再发起 authorize。',
+            f'宿主尚未完成本人 OAuth 部署配置（未发起请求），按顺序完成：{guidance.get("setup_instructions") or ""}'
+            f'所需权限清单可调用只读 feishu_auth(action="permissions") 查看{url_hint}。',
         )
     if guidance.get("oauth_status") == "current_personal_identity_required":
+        if guidance.get("required_action") == "bind_admin_identity":
+            return (
+                'feishu_auth(action="permissions")',
+                f'当前会话没有可用的本人飞书身份（未发起请求），按顺序完成：{guidance.get("setup_instructions") or ""}',
+            )
         return (
             'feishu_auth(action="permissions")',
             '当前会话缺少可用的本人飞书通道身份绑定（未发起请求）：可调用只读 feishu_auth(action="permissions") 查看应用权限要求，'
@@ -65,6 +71,9 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
             details["provider_code"] = exc.provider_code
         if exc.phase in {"authorize", "revoke"}:
             reason = exc.reason_code
+    elif isinstance(exc, HostActorError):
+        # 本人飞书身份在建记录、发卡之前解析（request_oauth 先 oauth_actor）：认不出本人就是"未发起"，不是存储异常或未知副作用。
+        reason = "PERSONAL_IDENTITY_UNAVAILABLE"
     if reason == "OAUTH_PENDING_REQUEST_EXISTS":
         return (
             "本人飞书授权已有未到期的待处理登录卡，未重复发送新卡。",
@@ -82,7 +91,7 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
     if reason in {"GROUP_SESSION_OAUTH_UNSUPPORTED", "PERSONAL_IDENTITY_UNAVAILABLE"}:
         entry, advice = _available_auth_entry_advice(agent, guidance, group_owner=reason == "GROUP_SESSION_OAUTH_UNSUPPORTED")
         return (
-            str(exc),
+            str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。",
             "not_started",
             advice,
             {**details, "reason_code": "PERSONAL_IDENTITY_UNAVAILABLE", "available_entry": entry},
@@ -210,7 +219,7 @@ class FeishuAuthTool(BaseTool):
         if params['action'] in {'permissions', 'status'}:
             guidance = authorization_guidance(self.agent)
             return ToolHandlerOutcome('feishu_auth', True, json.dumps(guidance, ensure_ascii=False),
-                                      result_envelope={'authorization': guidance})
+                                      result_envelope={'permission_guidance': guidance})
         readiness = self._oauth_availability()
         if not readiness.available:
             guidance = authorization_guidance(self.agent)
@@ -233,7 +242,7 @@ class FeishuAuthTool(BaseTool):
                 readiness.reason,
                 error_code="TOOL_UNAVAILABLE",
                 effect_outcome="not_started",
-                result_envelope={"authorization": guidance, "error_details": details},
+                result_envelope={"permission_guidance": guidance, "error_details": details},
                 next_action=advice,
             )
         try:
@@ -251,7 +260,7 @@ class FeishuAuthTool(BaseTool):
                         error_code="FEISHU_USER_AUTH_REQUIRED",
                         effect_outcome="not_started",
                         result_envelope={
-                            "authorization": guidance,
+                            "permission_guidance": guidance,
                             "error_details": {
                                 "reason_code": "NETWORK_DISABLED",
                                 "action": "authorize",
@@ -275,6 +284,6 @@ class FeishuAuthTool(BaseTool):
                 message,
                 error_code="FEISHU_USER_AUTH_REQUIRED",
                 effect_outcome=effect,
-                result_envelope={"authorization": guidance, "error_details": details},
+                result_envelope={"permission_guidance": guidance, "error_details": details},
                 next_action=advice,
             )

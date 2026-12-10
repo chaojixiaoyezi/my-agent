@@ -341,11 +341,25 @@ def test_permission_help_remains_discoverable_without_oauth_configuration(ctx):
     assert tool.availability().available
     result = tool.execute({'action': 'permissions'})
     assert result.ok
-    details = result.result_envelope['authorization']
+    details = result.result_envelope['permission_guidance']
     assert details['required_action'] == 'configure_application_oauth'
     assert details['permission_settings_url'].startswith('https://open.feishu.cn/app/synthetic-app/auth?')
     assert details['oauth_status'] == 'not_configured'
     assert len(ctx.cards) == before_cards
+
+
+# LLM: P3-4 回归（实机 l2）：OAuth 回调未配置时 required_action=configure_application_oauth，application_setup_required
+#   却只看 App ID 而为 false，两字段互相矛盾；配好后两者同时回到"不需要部署设置"。
+# 函数用途: 锁定两字段在未配置与已配置两种状态下同口径。
+def test_application_setup_flag_matches_required_action(ctx):
+    tool = ctx.agent.tools.tools['feishu_auth']
+    ctx.oauth_config.feishu_oauth_redirect_uri = ''
+    pending = tool.execute({'action': 'status'}).result_envelope['permission_guidance']
+    assert (pending['required_action'], pending['application_setup_required']) == ('configure_application_oauth', True)
+    ctx.oauth_config.feishu_oauth_redirect_uri = 'https://callback.example.invalid/feishu/oauth/callback'
+    ready = tool.execute({'action': 'status'}).result_envelope['permission_guidance']
+    assert ready['configuration_status'] == 'configured' and ready['application_setup_required'] is False
+    assert ready['required_action'] != 'configure_application_oauth'
 
 
 def test_permission_help_does_not_accept_app_id_as_url_or_user_supplied_scope(ctx):
@@ -361,7 +375,7 @@ def test_permission_help_does_not_accept_app_id_as_url_or_user_supplied_scope(ct
 def test_permission_help_reports_deployment_scope_upper_bound(ctx):
     ctx.oauth_config.feishu_oauth_scopes = ['offline_access']
     result = ctx.agent.tools.tools['feishu_auth'].execute({'action': 'permissions'})
-    details = result.result_envelope['authorization']
+    details = result.result_envelope['permission_guidance']
     assert details['configuration_status'] == 'configured'
     assert details['required_action'] == 'configure_requested_scopes'
     assert 'im:message.p2p_msg:get_as_user' in details['missing_requested_scopes']
@@ -410,7 +424,7 @@ def test_permission_help_does_not_claim_partial_oauth_grants_are_ready(ctx, monk
     _dependency, state, payload = _authorize(ctx)
     _api(ctx, monkeypatch)
     oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code')
-    details = ctx.agent.tools.tools['feishu_auth'].execute({'action': 'status'}).result_envelope['authorization']
+    details = ctx.agent.tools.tools['feishu_auth'].execute({'action': 'status'}).result_envelope['permission_guidance']
     assert details['oauth_status'] == 'ready'
     assert details['required_action'] == 'reauthorize_current_user'
     assert details['permission_status'] == 'not_verified'

@@ -178,7 +178,7 @@ def test_missing_authorization_and_offline_status_expose_structured_application_
     assert facts['oauth_action'] == {'tool': 'feishu_auth', 'arguments': {'action': 'authorize'}}
     failed = tool.execute({'action': 'list_chats', 'selector': 'user'})
     assert failed.error_code == 'FEISHU_USER_AUTH_REQUIRED'
-    assert failed.result_envelope['authorization']['required_scopes'] == ['im:chat:read']
+    assert failed.result_envelope['permission_guidance']['required_scopes'] == ['im:chat:read']
     assert not ctx.history_calls
 
 
@@ -226,7 +226,7 @@ def test_platform_scope_rejection_is_not_an_empty_success(authorized):
     ctx.history_provider_code = 230027
     result = ChannelMessagesTool(ctx.agent).execute({'action': 'list_chats', 'selector': 'user'})
     assert not result.ok and result.error_code == 'FEISHU_PROVIDER_SCOPE_REQUIRED'
-    assert result.result_envelope['authorization']['required_scopes'] == ['im:chat:read']
+    assert result.result_envelope['permission_guidance']['required_scopes'] == ['im:chat:read']
     assert len(ctx.history_calls) == 1
 
 

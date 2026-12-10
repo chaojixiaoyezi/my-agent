@@ -1911,7 +1911,8 @@ def _decision_message(decision: ActionDecision) -> str:
         message += " 参数问题: " + rendered_issues
         allowed = decision.evidence.get("allowed_parameters")
         if isinstance(allowed, list) and all(isinstance(name, str) for name in allowed):
-            message += "。该工具接受的参数: " + ", ".join(allowed)
+            # 数值/长度边界说明本身以“勿原样重试。”收尾；只在缺句号时补，避免拼出“。。”。
+            message += ("" if message.endswith("。") else "。") + "该工具接受的参数: " + ", ".join(allowed)
     gate = decision.evidence.get("gate")
     if isinstance(gate, dict):
         message += _render_gate_findings(gate.get("findings"))
