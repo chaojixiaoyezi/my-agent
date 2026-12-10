@@ -3476,10 +3476,16 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
     repo = getattr(scheduler.scheduler_service, 'repository', None)
     try:
         if repo is not None:
-            run = repo.effect_run(signal.root_task_id)
-            verified = (run is not None and run['thread_id'] == signal.thread_id
-                        and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
-            if not verified or flush_attention(scheduler.runtime.agent, run['job_id']):
+            job_id = signal.metadata.get('scheduler_job_id')
+            if job_id is None:
+                # 升级前仍待消费的提醒按原轮次身份核对；新提醒由 job 的待发记录驱动。
+                run = repo.effect_run(signal.root_task_id)
+                verified = (run is not None and run['thread_id'] == signal.thread_id
+                            and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
+                job_id = run['job_id'] if verified else ''
+            elif job_id != signal.root_task_id:
+                job_id = ''
+            if not job_id or flush_attention(scheduler.runtime.agent, job_id, expected_thread_id=signal.thread_id):
                 scheduler._mark_signal(signal, current, handled)
                 scheduler._wake_retry_after.pop(wake_id, None)
                 return

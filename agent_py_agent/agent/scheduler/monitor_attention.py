@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from copy import deepcopy
 
 
@@ -317,6 +318,17 @@ def monitor_attention_facts(jobs) -> list[dict]:
                       'cause_key': episode.get('cause_key', ''), 'paused': job.get('status') == 'paused',
                       'pending_notices': len(undelivered)})
     return facts
+
+
+def pending_attention_notices(job):
+    if not isinstance(job, Mapping) or job.get('status') == 'deleted':
+        return ()
+    attention = job.get('attention')
+    notices = attention.get('notices', ()) if isinstance(attention, Mapping) else ()
+    if not isinstance(notices, (list, tuple)):
+        return ()
+    return tuple(item for item in notices if isinstance(item, Mapping) and item.get('status') == 'pending'
+                 and type(item.get('attempts', 0)) is int and item.get('attempts', 0) < NOTICE_ATTEMPTS_MAX_COUNT)
 
 
 # 函数用途: 把发送结果写回同一 job：已送达的移出待发；失败计次，超过上限标 undelivered（仍在 /status 显示）。

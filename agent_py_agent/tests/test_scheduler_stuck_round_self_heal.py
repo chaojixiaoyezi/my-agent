@@ -320,9 +320,144 @@ def test_slow_self_settlement_notice_is_recorded_once(tmp_path, owner, monkeypat
     assert len(_notices(agent, job)) == 1
     assert repo.get_job(job["job_id"])["attention"]["notices"] == []
     assert deadlines == [None]
-    assert publication_attempts == [stuck["run_id"]] * 2
+    assert publication_attempts == [job["job_id"]] * 2
     flush_attention(agent, job["job_id"])
     assert len(agent.delivery_service.sent) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_settlement_notice_retries_after_transient_delivery_failure(tmp_path, owner, monkeypatch):
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    agent.conversation_store.wakes.mark_handled(stuck["wake_signal_id"])
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    keys = []
+
+    if owner == "feishu-user":
+        deliver = agent.delivery_service.deliver
+
+        def fail_once(context, envelope):
+            keys.append(context.idempotency_key)
+            if len(keys) == 1:
+                return SimpleNamespace(delivery_status="unavailable")
+            return deliver(context, envelope)
+
+        monkeypatch.setattr(agent.delivery_service, "deliver", fail_once)
+    else:
+        append_once = agent.conversation_store.messages.append_once
+
+        def fail_once(request, *, dedupe_key):
+            keys.append(dedupe_key)
+            if len(keys) == 1:
+                raise OSError("synthetic transient transcript failure")
+            return append_once(request, dedupe_key=dedupe_key)
+
+        monkeypatch.setattr(agent.conversation_store.messages, "append_once", fail_once)
+
+    before_due = float(job["next_run_at"]) - 120
+    tick(now=before_due, steps=8)
+    assert repo.get_active_run(stuck["run_id"]) is None
+    (pending,) = repo.get_job(job["job_id"])["attention"]["notices"]
+    assert (pending["status"], pending["attempts"]) == ("pending", 1)
+    assert _notices(agent, job) == []
+
+    clock[0] += 60
+    tick(now=before_due + 60, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    clock[0] += 60
+    tick(now=before_due + 90, steps=8)
+    assert keys == [f"monitor-attention:{job['job_id']}:{pending['notice_id']}"] * 2
+    assert len(_notices(agent, job)) == 1 and _job_runs(repo, job["job_id"]) == []
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_restart_recovers_settlement_committed_before_wake_publication(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.owner_wake_discovery import _has_due_scheduler_fact
+    from agent_py_agent.agent.scheduler.recovery import prepare_repository
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    before_due = float(job["next_run_at"]) - 120
+    store = agent.conversation_store
+    service = agent.scheduler_service
+    for _ in range(12):
+        clock[0] += 3
+        service.prepare_tick_slice(now=before_due, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+        if repo.get_active_run(stuck["run_id"]) is None:
+            break
+
+    assert repo.effect_run(stuck["run_id"])["status"] == "unknown"
+    assert not any(signal.metadata.get("scheduler_attention_delivery") for signal in store.wakes.pending())
+    current = repo.get_job(job["job_id"])
+    (pending,) = current["attention"]["notices"]
+    assert (pending["status"], pending["attempts"]) == ("pending", 0)
+    repo.pause_job(job["job_id"], expected_version=current["version"])
+
+    assert _has_due_scheduler_fact(agent.home_paths.owner_home_dir)
+    service._tick_progress = prepare_repository(repo, store, now=before_due)
+    tick(now=before_due + 60, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    clock[0] += 60
+    tick(now=before_due + 120, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert not any(signal.metadata.get("scheduler_attention_delivery") for signal in store.wakes.pending())
+    assert not _has_due_scheduler_fact(agent.home_paths.owner_home_dir)
+    history, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(row["run_id"], row["status"]) for row in history] == [(stuck["run_id"], "unknown")]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_replaying_settlement_after_notice_writeback_error_delivers_once(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.adapter import feishu
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+    from agent_py_agent.agent.delivery import DeliveryService, build_default_channel_registry
+    from agent_py_agent.agent.scheduler.repository import SchedulerStoreBusyError
+
+    agent, repo, job, _stuck, _child_task = _stuck_round(tmp_path, owner)
+    sent = []
+    if owner == "feishu-user":
+        adapter = feishu.FeishuAdapter({"feishu_session_lock_enabled": False})
+        monkeypatch.setattr(adapter, "_get_tenant_access_token", lambda: "synthetic-only")
+
+        def send(_method, _path, body, _token):
+            sent.append(body["uuid"])
+            return {"code": 0, "data": {"message_id": "om_notice"}}
+
+        monkeypatch.setattr(feishu, "_feishu_msg_api_with_retry", send)
+        registry = build_default_channel_registry(agent.config)
+        registry.register_adapter("feishu", adapter, capabilities=registry.capabilities_for("feishu"))
+        agent.delivery_service = DeliveryService(registry)
+
+    clock = [1000.0]
+    _ticker(agent, monkeypatch, clock=clock)
+    before_due = float(job["next_run_at"]) - 120
+    service, store = agent.scheduler_service, agent.conversation_store
+    for _ in range(8):
+        clock[0] += 3
+        service.prepare_tick_slice(now=before_due, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+        wakes = [signal for signal in store.wakes.pending() if signal.metadata.get("scheduler_attention_delivery")]
+        if wakes:
+            break
+    (wake,) = wakes
+    worker = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+
+    def fail_writeback(*_args):
+        raise SchedulerStoreBusyError("synthetic notice writeback contention")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(repo, "update_job_attention", fail_writeback)
+        assert worker.tick_thread(wake.thread_id, now=before_due) == []
+
+    delivered = list(sent) if owner == "feishu-user" else _notices(agent, job)
+    assert len(delivered) == 1 and store.wakes.pending_one(wake.wake_signal_id) is not None
+    assert repo.get_job(job["job_id"])["attention"]["notices"][0]["status"] == "pending"
+    assert worker.tick_thread(wake.thread_id, now=before_due + 60) == []
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    assert store.wakes.pending_one(wake.wake_signal_id) is None
+    assert (sent if owner == "feishu-user" else _notices(agent, job)) == delivered
 
 
 @pytest.mark.parametrize("owner", OWNERS)

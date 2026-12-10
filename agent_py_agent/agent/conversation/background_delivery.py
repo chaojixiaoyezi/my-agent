@@ -1367,14 +1367,14 @@ def _prepare_credential_safe_background_inputs(
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
 def send_attention_notices(agent, job) -> dict[str, str]:
+    from ..scheduler.monitor_attention import pending_attention_notices
     from .background_routing import (
         BackgroundRouteDependencies,
         resolve_background_route,
     )
     from .channels import DeliveryContext, ReplyEnvelope
 
-    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
-    pending = [item for item in attention.get('notices', []) if isinstance(item, dict) and item.get('status') == 'pending']
+    pending = pending_attention_notices(job)
     service = getattr(agent, 'delivery_service', None)
     if not pending or service is None:
         return {}
@@ -1428,7 +1428,7 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
-def flush_attention(agent, job_id: str) -> bool:
+def flush_attention(agent, job_id: str, *, expected_thread_id: str = '') -> bool:
     import logging
 
     from ..scheduler.monitor_attention import record_notice_results
@@ -1439,7 +1439,7 @@ def flush_attention(agent, job_id: str) -> bool:
         return True
     try:
         job = repository.get_job(job_id, include_deleted=True)
-        if job.get('status') == 'deleted':
+        if job.get('status') == 'deleted' or (expected_thread_id and job['thread_id'] != expected_thread_id):
             return True
         results = send_attention_notices(agent, job)
         if results:
