@@ -216,3 +216,39 @@ def test_partial_foreach_round_notifies_once_and_the_next_round_runs(tmp_path, m
     store = WorkflowEngine(Path(case.agent.home_paths.owner_home_dir)).store
     ids = [re.search(r'"workflow_run_id": ?"([^"]+)"', str(row['response'])).group(1) for row in rows]  # 回执有界截断
     assert ids[0] != ids[1] and store.load_run(ids[0]).status == 'failed'
+
+
+# LLM: 实验室 walk-fail-3：TUI(local/main) 的投递服务对本地会话回 not_applicable，提醒试满 5 次后标 undelivered，TUI 用户一条都
+#   收不到。本地会话的送达面就是会话记录：提醒写进来源会话一次（按提醒 id 去重），飞书仍走渠道投递、不另写记录。
+# 函数用途: 守住 TUI 与飞书两种 owner 的提醒都能送达且不重复。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_attention_notice_reaches_tui_transcript_and_feishu_channel_once(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.conversation.background_delivery import send_attention_notices
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, delivery={'mode': 'origin', 'reply_policy': 'always'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    text = '监控「资产定时」执行失败（SCRIPT_FAILED）：合成原因。后续轮次照常执行。'
+    job = {**case.agent.scheduler_repository.get_job(case.job['job_id']), 'attention': {'notices': [
+        {'notice_id': 'n1', 'event': 'first_failure', 'cause_key': 'failed:SCRIPT_FAILED:', 'text': text,
+         'status': 'pending', 'attempts': 0, 'created_at': 1.0}]}}
+
+    def notices_in_transcript():
+        rows = case.agent.conversation_store.messages.recent(job['thread_id'], limit=50)
+        return [row for row in rows if (getattr(row, 'metadata', None) or {}).get('monitor_attention_notice')]
+
+    assert send_attention_notices(case.agent, job) == {'n1': 'sent'}
+    assert send_attention_notices(case.agent, job) == {'n1': 'sent'}  # 重试（如写回 attention 前进程退出）不重复
+    written = notices_in_transcript()
+    if owner == 'tui':
+        assert len(written) == 1 and written[0].content == text and written[0].role == 'assistant'
+        assert written[0].metadata['monitor_attention_notice'] == {'job_id': job['job_id'], 'notice_id': 'n1',
+                                                                    'event': 'first_failure'}
+    else:
+        assert written == [] and [item[1].content for item in case.agent.delivery_service.attempts][-1] == text

@@ -2,6 +2,7 @@
 # 模块用途: 分离后台内部执行结果与公开通知，允许无公开内容的成功运行，并复用原零工具表达修复。
 from __future__ import annotations
 
+from ...common import hot_json
 from ...common.fast_dataclass import fast_replace
 from ...common.structured_output import first_json_object_span, parse_structured_envelope
 from ...contracts.background_public_receipt import CONTRACT_KEY, RESULT_SCHEMA
@@ -44,9 +45,15 @@ def parse_background_result(text: str) -> tuple[dict[str, str] | None, str]:
     return _validate_background_result(value)
 
 
+# LLM: internal_result 只进内部账、不公开；模型把它写成非空对象/数组时按原样序列化成文本（无损、不补默认值），
+#   其余三个字段仍必须是字符串，公开正文与通知意图不做任何改写。
+# 函数用途: 校验后台回执四字段形态，并把结构化的内部总结收成文本。
 def _validate_background_result(value):
     if not isinstance(value, dict) or value.keys() != set(_RESULT_KEYS):
         return None, 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+    internal = value['internal_result']
+    if isinstance(internal, (dict, list)) and internal:
+        value = {**value, 'internal_result': hot_json.dumps(internal, ensure_ascii=False, compact=True)}
     if any(not isinstance(value[key], str) for key in _RESULT_KEYS):
         return None, 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     if value['schema'] != RESULT_SCHEMA or not value['internal_result'].strip():

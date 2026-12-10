@@ -150,7 +150,7 @@ _CHAT_LIST_DOC = 'https://github.com/larksuite/cli/blob/v1.0.98/skills/lark-im/r
 _MESSAGE_SEARCH_DOC = 'https://open.feishu.cn/document/server-docs/search-v2/suite-search/create'
 _CHAT_MEMBERS_DOC = 'https://open.feishu.cn/document/server-docs/group/chat-member/get'
 # 本人身份所需 scope 只从统一的本人能力表取（与默认申请清单、授权指引同源）。
-def _user_scopes(*features):
+def _user_scopes(features: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(scope for name in features for scope in FEISHU_USER_SCOPES[name]))
 
 
@@ -163,12 +163,12 @@ def _permission_facts(agent, selector, action):
     if selector != 'user':
         scopes = ('im:message:readonly', 'im:message.group_msg')
     elif action == 'list_chats':
-        scopes = _user_scopes('list_own_chats')
+        scopes = _user_scopes(('list_own_chats',))
     elif action == 'search':
-        scopes = _user_scopes('search_own_messages', *_READ_AS_USER, 'verify_own_group_membership', 'list_own_chat_members')
+        scopes = _user_scopes(('search_own_messages', *_READ_AS_USER, 'verify_own_group_membership', 'list_own_chat_members'))
         docs = (_MESSAGE_SEARCH_DOC, _MESSAGE_LIST_DOC, _CHAT_MEMBERS_DOC)
     else:
-        scopes = _user_scopes('verify_own_group_membership', *_READ_AS_USER, 'list_own_chat_members')
+        scopes = _user_scopes(('verify_own_group_membership', *_READ_AS_USER, 'list_own_chat_members'))
     facts = permission_requirements(agent, required_scopes=scopes, identity='user' if selector == 'user' else 'bot',
         official_api_docs=docs)
     if selector == 'user' and action in {'list', 'search'}:

@@ -1395,10 +1395,36 @@ def send_attention_notices(agent, job) -> dict[str, str]:
                                   mode='proactive', idempotency_key=f"monitor-attention:{job['job_id']}:{item['notice_id']}")
         try:
             receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
-            results[item['notice_id']] = str(getattr(receipt, 'delivery_status', '') or 'failed')
+            status = str(getattr(receipt, 'delivery_status', '') or 'failed')
         except (OSError, RuntimeError, ValueError) as exc:
             results[item['notice_id']] = f'failed:{type(exc).__name__}'
+            continue
+        if status == 'not_applicable':
+            # TUI/本地会话没有主动推送渠道（投递服务回 not_applicable）：会话记录本身就是送达面，与本地轮次结果同一处。
+            status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
+        results[item['notice_id']] = status
     return results
+
+
+# LLM: 只写来源会话（执行线程按来源引用回到原会话）；按提醒 id 去重，重试或重启都只留一条，不发外部消息。
+# 函数用途: 把一条监控提醒记进来源会话记录，供 TUI 等无推送渠道的会话看到；返回投递状态。
+def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
+    from ..runtime_errors import DataCorruptionError
+    from .execution_threads import execution_origin_thread
+
+    try:
+        origin = execution_origin_thread(store.threads.load, thread)
+    except DataCorruptionError:
+        return 'no_route'
+    messages = store.messages
+    request = {'thread_id': origin.thread_id, 'role': 'assistant', 'content': item['text'], 'channel': channel or 'internal',
+               'channel_message_id': '', 'metadata': {'assistant_part_id': 'final', 'monitor_attention_notice': {
+                   'job_id': str(job['job_id']), 'notice_id': item['notice_id'], 'event': str(item.get('event') or '')}}}
+    try:
+        messages.append_once(request, dedupe_key=f"monitor-attention:{job['job_id']}:{item['notice_id']}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f'failed:{type(exc).__name__}'
+    return 'sent'
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
