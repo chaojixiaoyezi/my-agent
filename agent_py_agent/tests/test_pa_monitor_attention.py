@@ -1056,6 +1056,90 @@ def test_legacy_unknown_without_error_code_is_uncertain_and_settleable(tmp_path,
     assert len(repo.reserve_due_runs(now=1600)) == 1
 
 
+# B4R2 Finding 10 (P1): 全部步骤均已成功落盘后进入 _publish_finished_run 收尾期间收到停止信号时，
+#   绝不能把已完成的运行改存为无暂停步骤的 paused_for_resume 挡住后续每轮监控；必须完成终态 succeeded 保存，下一轮到期达到 done。
+@pytest.mark.parametrize('stop_mode', ['check_stop', 'interrupt_flag'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_stop_after_all_steps_succeeded_completes_terminal_save_and_unblocks_next_round(
+    tmp_path, monkeypatch, owner, stop_mode
+):
+    from pathlib import Path
+
+    from agent_py_agent.agent.common.cancellation import (
+        CancellationToken,
+        bind_cancellation_token,
+    )
+    from agent_py_agent.agent.concurrency.interrupt import is_interrupted, set_interrupt
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.workflows import WorkflowEngine
+    from agent_py_agent.agent.workflows import engine as engine_mod
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    home = Path(case.agent.home_paths.owner_home_dir)
+    run, _ = _requeued_after_stop(case, 'not_started')
+    wf_run_id = round_workflow_run_id(run['run_id'])
+
+    engine = WorkflowEngine(home)
+    real_save_step = WorkflowRunStore.save_step_result
+    real_check_stop = engine_mod._check_stop
+    token = CancellationToken(_external_check=is_interrupted)
+    armed = []
+
+    def save_step_then_arm_stop(self, workflow_run_id, step_record, *args, **kwargs):
+        saved = real_save_step(self, workflow_run_id, step_record, *args, **kwargs)
+        if workflow_run_id == wf_run_id and step_record.step_id == 'one' and step_record.status == 'succeeded':
+            if stop_mode == 'check_stop':
+                armed.append(True)
+            else:
+                set_interrupt(True)
+                token.cancel('gateway stopping during finalization')
+        return saved
+
+    def final_stop_once():
+        if armed:
+            armed.clear()
+            raise InterruptedError('gateway stopping during finalization')
+        return real_check_stop()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowRunStore, 'save_step_result', save_step_then_arm_stop)
+        if stop_mode == 'check_stop':
+            patch.setattr(engine_mod, '_check_stop', final_stop_once)
+        try:
+            with bind_cancellation_token(token):
+                finished = engine.run_workflow(
+                    'scheduled_workflow',
+                    case.job['execution_target']['input_ref']['inputs'],
+                    owner_id=str(case.agent.home_paths.owner_id or ''),
+                    concurrency_policy='skip_if_running',
+                    workflow_run_id=wf_run_id,
+                )
+        finally:
+            set_interrupt(False)
+
+    persisted = engine.store.load_run(wf_run_id)
+    assert finished.status == 'succeeded' and persisted.status == 'succeeded', persisted.to_dict()
+    assert persisted.effect_outcome == 'confirmed'
+    assert [step.status for step in persisted.steps] == ['succeeded']
+
+    # 即使网关在调度器落回执前退出、本轮被交回队列重领并经 /schedule settle 收口，下一轮到期也必须顺利达到 done。
+    case.scheduler.tick(now=1100)
+    first_hist = repo.history()[0][0]
+    assert first_hist['run_id'] == run['run_id'] and first_hist['error_code'] == monitor_attention.STOP_INTERRUPTED_CODE
+    settled = settle_monitor_occurrence(case.agent, repo, repo.get_job(case.job['job_id']), 'done', 1, channel=channel)
+    assert settled['ok'], settled
+
+    case.agent.scheduler_service.enqueue_ready_runs(now=1600)
+    case.scheduler.tick(now=1601)
+    latest_hist = repo.history()[0][0]
+    assert latest_hist['run_id'] != run['run_id']
+    assert latest_hist['status'] == 'done', latest_hist
+
+
+
 
 
 

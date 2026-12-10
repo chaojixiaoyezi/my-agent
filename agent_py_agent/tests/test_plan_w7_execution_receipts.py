@@ -222,8 +222,8 @@ def test_cancel_after_confirmed_step_preserves_prefix_and_does_not_repeat(tmp_pa
 
 
 @pytest.mark.parametrize('boundary', ['finalize', 'terminal_write'])
-# LLM: 覆盖最终合同之后及原run写入之前的安全点，不外推未测试的原子rename竞态。
-# 函数用途: 检查终态停止保留原ID、实际阶段和成功前缀。
+# LLM: 全部步骤均已成功后，终态收尾或写入阶段的晚到取消不得把已完成运行改写成无暂停步骤的 paused_for_resume。
+# 函数用途: 检查全部步骤成功后的终态停止仍完成终态保存，保留原ID、terminal阶段、confirmed效果与已确认步骤。
 def test_cancel_at_final_publish_retains_original_receipt(tmp_path, monkeypatch, boundary):
     token = CancellationToken()
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'value': 1})
@@ -250,7 +250,7 @@ def test_cancel_at_final_publish_retains_original_receipt(tmp_path, monkeypatch,
         finally:
             in_terminal_save = False
 
-    # SQLite 写入成功终态头以后、事务提交以前，取消应保留原运行及已确认步骤。
+    # SQLite 写入成功终态头以后、事务提交以前置取消，已完成全部步骤的运行仍须提交终态。
     def write_then_cancel(conn, head):
         nonlocal cancelled_in_header
         result = write_header(conn, head)
@@ -263,15 +263,16 @@ def test_cancel_at_final_publish_retains_original_receipt(tmp_path, monkeypatch,
     monkeypatch.setattr(engine, '_finalize_record', finalize_then_cancel)
     monkeypatch.setattr(engine.store, 'save_run', save_terminal)
     monkeypatch.setattr(engine.store, '_put_published_header', write_then_cancel)
-    with bind_cancellation_token(token), pytest.raises(ToolCancelled) as caught:
-        engine.run_workflow(_workflow(_analysis()))
+    with bind_cancellation_token(token):
+        result = engine.run_workflow(_workflow(_analysis()))
+    assert token.cancelled
     assert cancelled_in_header is (boundary == 'terminal_write')
     run = engine.store.list_runs()[0]
-    assert run.status == 'paused_for_resume' and run.steps[0].status == 'succeeded'
-    assert caught.value.receipt['workflow_run_id'] == run.workflow_run_id
-    assert caught.value.receipt['phase'] in ('finalize', 'terminal')
-    assert caught.value.receipt['effect_outcome'] != 'not_started'
-    assert caught.value.receipt['confirmed_step_refs'] == ('one',)
+    assert result.workflow_run_id == run.workflow_run_id
+    assert result.status == 'succeeded' and run.status == 'succeeded'
+    assert run.steps[0].status == 'succeeded'
+    assert run.phase == 'terminal' and run.effect_outcome == 'confirmed'
+    assert run.confirmed_step_refs == ('one',)
 
 
 # LLM: 附属摘要故障不得改变原Store已经确认的成功事实。
