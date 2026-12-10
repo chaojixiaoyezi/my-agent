@@ -348,6 +348,20 @@ def test_permission_help_remains_discoverable_without_oauth_configuration(ctx):
     assert len(ctx.cards) == before_cards
 
 
+# LLM: P3-4 回归（实机 l2）：OAuth 回调未配置时 required_action=configure_application_oauth，application_setup_required
+#   却只看 App ID 而为 false，两字段互相矛盾；配好后两者同时回到"不需要部署设置"。
+# 函数用途: 锁定两字段在未配置与已配置两种状态下同口径。
+def test_application_setup_flag_matches_required_action(ctx):
+    tool = ctx.agent.tools.tools['feishu_auth']
+    ctx.oauth_config.feishu_oauth_redirect_uri = ''
+    pending = tool.execute({'action': 'status'}).result_envelope['permission_guidance']
+    assert (pending['required_action'], pending['application_setup_required']) == ('configure_application_oauth', True)
+    ctx.oauth_config.feishu_oauth_redirect_uri = 'https://callback.example.invalid/feishu/oauth/callback'
+    ready = tool.execute({'action': 'status'}).result_envelope['permission_guidance']
+    assert ready['configuration_status'] == 'configured' and ready['application_setup_required'] is False
+    assert ready['required_action'] != 'configure_application_oauth'
+
+
 def test_permission_help_does_not_accept_app_id_as_url_or_user_supplied_scope(ctx):
     from agent_py_agent.agent.user_space.feishu_authorization import permission_requirements
 

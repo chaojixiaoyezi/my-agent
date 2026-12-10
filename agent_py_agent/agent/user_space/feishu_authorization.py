@@ -122,6 +122,8 @@ def authorization_guidance(agent):
         feishu_oauth._application_credentials(agent)
     except (OSError, ValueError, TypeError):
         result['required_action'] = 'configure_application_oauth'
+        # 与 required_action 同口径：部署侧应用凭据或 OAuth 回调未配好时，应用设置就是“仍需完成”，不能只看 App ID。
+        result['application_setup_required'] = True
         result['setup_instructions'] = ('部署者配置应用凭据与准确的 OAuth 回调（公网用 HTTPS；内网可用 http://<本机内网IP>:<端口>'
                                         '/feishu/oauth/callback 并设置 feishu_oauth_callback_listen 为同一端口），'
                                         '在开发者后台登记同一回调；随后发起本人授权。')
