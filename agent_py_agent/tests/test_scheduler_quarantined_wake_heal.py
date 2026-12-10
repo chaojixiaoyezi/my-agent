@@ -1,0 +1,223 @@
+"""隔离的定时唤醒让出原轮次，后续周期和聊天提醒继续。"""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from agent_py_agent.agent.conversation.host_notices import pending_host_notices
+from agent_py_agent.agent.conversation.wake_attempt_tracking import quarantine_wake
+from agent_py_agent.agent.conversation.wake_poison import (
+    WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
+    verdict_for_missing_report,
+)
+from agent_py_agent.agent.scheduler import repository as scheduler_repository
+from agent_py_agent.agent.scheduler.dispatch import (
+    SchedulerTickPage,
+    SchedulerTickProgress,
+    _dispatch_queued_runs,
+)
+from agent_py_agent.tests.test_scheduler_script_tool_monitor import _round, _script_monitor
+
+QUARANTINED = "SCHEDULER_WAKE_QUARANTINED"
+
+
+@pytest.fixture(params=[("local", "main"), ("feishu", "ou_monitor_fixture")], ids=["tui", "feishu"])
+def monitor(request, tmp_path):
+    provider, owner_id = request.param
+    case = _script_monitor(tmp_path, tmp_path / "home", provider, owner_id)
+    try:
+        yield case
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+def _ready(case, now):
+    case.agent.scheduler_service.enqueue_ready_runs(now=now)
+    run, = case.agent.scheduler_repository.queued_runs(now=now)
+    wake = case.agent.conversation_store.wakes.pending_one(run["wake_signal_id"])
+    assert wake is not None and wake.dedupe_key == f"scheduler-run:{run['run_id']}"
+    return run, wake
+
+
+def _dispatch(case, now):
+    page = SchedulerTickPage(time.monotonic() + 10, 16)
+    return _dispatch_queued_runs(case.agent.scheduler_service, now=now, limit=16, page=page)
+
+
+def _seed_quarantine(case, wake, now):
+    wakes = case.agent.conversation_store.wakes
+    for step in range(WAKE_POISON_SAME_CAUSE_LIMIT_COUNT):
+        outcome = wakes.attempts.record(wake, verdict_for_missing_report(), now=now + step)
+    assert outcome.decision is not None and outcome.decision.reason_code == "run:no_report"
+    quarantine_wake(case.scheduler, wake, outcome.decision, now=now + WAKE_POISON_SAME_CAUSE_LIMIT_COUNT)
+    assert wakes.delivery_receipt(wake.thread_id, wake.dedupe_key) == "failed_permanently"
+
+
+def _reproduce_quarantine(case, wake, monkeypatch):
+    with monkeypatch.context() as dropped:
+        dropped.setattr("agent_py_agent.agent.conversation.background_claim.run_with_heartbeat",
+                        lambda *args, **kwargs: None)
+        for step in range(WAKE_POISON_SAME_CAUSE_LIMIT_COUNT):
+            assert case.scheduler.tick_thread(wake.thread_id, now=1001 + step * 400) == []
+    store = case.agent.conversation_store
+    assert store.wakes.delivery_receipt(wake.thread_id, wake.dedupe_key) == "failed_permanently"
+    assert store.tasks.load(wake.root_task_id).status == "active"
+
+
+def _history(case):
+    rows, errors = case.agent.scheduler_repository.history(job_id=case.job_id)
+    assert not errors
+    return rows
+
+
+def _assert_settled(case, run_id, *, status="failed", code=QUARANTINED):
+    assert case.agent.scheduler_repository.get_active_run(run_id) is None
+    row, = [item for item in _history(case) if item["run_id"] == run_id]
+    assert (row["status"], row["error_code"]) == (status, code)
+    return row
+
+
+def _notices(case):
+    return [envelope.content for context, envelope, _receipt in case.agent.delivery_service.attempts
+            if context.idempotency_key.startswith("monitor-attention:")]
+
+
+def _assert_failure_notice(case, run):
+    notice, = _notices(case)
+    assert QUARANTINED in notice and "你可以回复「查看详情」或「暂停监控」" in notice
+    assert all(word not in notice for word in ("CLI", "终端", "my-agent "))
+    store = case.agent.conversation_store
+    assert not any(row.source == "wake_poison" for row in pending_host_notices(store, run["thread_id"]))
+    if case.agent.home_paths.owner_provider == "local":
+        transcript = store.messages.recent(case.origin.thread_id, limit=20)
+        messages = [row.content for row in transcript if (row.metadata or {}).get("monitor_attention_notice")]
+        assert messages == [notice]
+    else:
+        (sent, receipt), = [(context, receipt) for context, _, receipt in case.agent.delivery_service.attempts
+                            if context.idempotency_key.startswith("monitor-attention:")]
+        assert (sent.channel, sent.target, receipt.delivery_status) == (
+            "feishu", case.origin.canonical_user_id, "sent")
+
+
+def _deliver_attention(case, now):
+    job = case.agent.scheduler_repository.get_job(case.job_id)
+    case.scheduler.tick_thread(job["thread_id"], now=now)
+
+
+def test_queued_wake_heals_and_next_occurrence_runs(monitor, monkeypatch):
+    case = monitor
+    agent = case.agent
+    repo = agent.scheduler_repository
+    run, = repo.reserve_due_runs(now=1000, limit=16)
+    assert run["status"] == "queued" and not run.get("wake_signal_id")
+    assert not _history(case)
+
+    wake_id, = _dispatch(case, 1000)
+    store = agent.conversation_store
+    wake = store.wakes.pending_one(wake_id)
+    assert wake is not None and wake.root_task_id == run["run_id"]
+    assert _dispatch(case, 1000) == [wake_id]
+    assert repo.get_active_run(run["run_id"])["status"] == "queued" and not _history(case)
+
+    _reproduce_quarantine(case, wake, monkeypatch)
+    db = agent.subagents.runtime_db
+    receipt = db.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=run["run_id"],
+                                     thread_id=wake.thread_id, run_id=run["run_id"], role="main",
+                                     attempt_status="pending")
+    db.settle_agent_run(agent_run_id=receipt["agent_run_id"], attempt_id=receipt["attempt_id"],
+                        status="cancelled", expected_attempt_status="pending", require_no_tool_operations=True)
+    assert db.get_task_run(receipt["task_run_id"])["closed_at"] == 0
+
+    agent.scheduler_service.enqueue_ready_runs(now=5000)
+    _assert_settled(case, run["run_id"])
+    assert store.tasks.load(run["run_id"]).status == "cancelled"
+    assert db.get_task_run(receipt["task_run_id"])["closed_at"] > 0
+    assert len(_history(case)) == 1
+    _deliver_attention(case, 5001)
+    _assert_failure_notice(case, run)
+
+    case.scripts.save_script(case.script, "import json\nprint(json.dumps({'marker': 'next round executed'}))")
+    later = _round(case, repo.get_job(case.job_id)["next_run_at"])
+    assert later["run_id"] != run["run_id"] and later["status"] == "done"
+    assert json.loads(later["response"])["output_data"] == {"marker": "next round executed"}
+
+
+def test_same_quarantine_cause_has_one_notice(monitor):
+    case = monitor
+    repo = case.agent.scheduler_repository
+    service = case.agent.scheduler_service
+    ids = []
+    now = 1000
+    for _ in range(2):
+        run, wake = _ready(case, now)
+        _seed_quarantine(case, wake, now + 1)
+        service.enqueue_ready_runs(now=now + 10)
+        _assert_settled(case, run["run_id"])
+        ids.append(run["run_id"])
+        _deliver_attention(case, now + 11)
+        _assert_failure_notice(case, run)
+        now = repo.get_job(case.job_id)["next_run_at"]
+    assert len(set(ids)) == len(_history(case)) == 2
+    episode = repo.get_job(case.job_id)["attention"]["episode"]
+    assert (episode["error_code"], episode["count"]) == (QUARANTINED, 2)
+
+
+def test_quarantined_claim_keeps_started_round_unknown_and_closes_unstarted_round(monitor, monkeypatch):
+    case = monitor
+    repo = case.agent.scheduler_repository
+    service = case.agent.scheduler_service
+    run, wake = _ready(case, 1000)
+    started = service.claim_wake(wake, lease_seconds=20, now=1001).claim
+    assert started is not None and started.run["claim_epoch"] == 1
+    repo.mark_run_running(started.run_id, started.claim_id, now=1002)
+    _seed_quarantine(case, wake, 1003)
+    with monkeypatch.context() as expired:
+        expired.setattr(scheduler_repository, "_process_state", lambda _pid: "dead")
+        service.enqueue_ready_runs(now=1022)
+    _assert_settled(case, run["run_id"], status="unknown", code="SCHEDULER_RUNNER_DIED")
+    assert repo.claim_run(run["run_id"], lease_seconds=10, now=1023) is None
+
+    due = repo.get_job(case.job_id)["next_run_at"]
+    later, wake = _ready(case, due)
+    waiting = service.claim_wake(wake, lease_seconds=20, now=due + 1).claim
+    assert waiting is not None and waiting.run["claim_epoch"] == 1 and not waiting.run["started_at"]
+    _seed_quarantine(case, wake, due + 2)
+    service.enqueue_ready_runs(now=due + 10)
+    assert repo.get_active_run(later["run_id"])["status"] == "claimed"
+    with monkeypatch.context() as expired:
+        expired.setattr(scheduler_repository, "_process_state", lambda _pid: "dead")
+        service.enqueue_ready_runs(now=due + 22)
+    _assert_settled(case, later["run_id"])
+    assert case.agent.conversation_store.tasks.load(later["run_id"]).status == "cancelled"
+
+
+def test_first_dispatch_heals_a_persisted_legacy_quarantine(monitor, monkeypatch):
+    case = monitor
+    agent = case.agent
+    repo = agent.scheduler_repository
+    job = repo.get_job(case.job_id)
+    rule = {key: job["rules"][0][key] for key in ("id", "name", "use_llm", "tool", "schedule")}
+    repo.update_job(case.job_id, expected_version=job["version"], now=900,
+                    patch={"rules": [rule, {**rule, "id": "second-check", "name": "第二条规则"}]})
+    agent.scheduler_service.enqueue_ready_runs(now=1000)
+    runs = repo.queued_runs(now=1000)
+    assert {run["rule_id"] for run in runs} == {"probe", "second-check"}
+    for run in runs:
+        wake = agent.conversation_store.wakes.pending_one(run["wake_signal_id"])
+        assert wake is not None
+        _reproduce_quarantine(case, wake, monkeypatch)
+    # 模拟升级后的新进程读取旧调度账和已经落盘的唤醒结案。
+    service = agent.scheduler_service
+    service._tick_progress = SchedulerTickProgress()
+    now = 1000 + 48 * 3600
+    assert all(repo.get_active_run(run["run_id"])["status"] == "queued" for run in runs)
+    _dispatch(case, now)
+    for run in runs:
+        _assert_settled(case, run["run_id"])
+    service._tick_progress._publish_pending_attention(service, SchedulerTickPage(time.monotonic() + 10, 16))
+    _deliver_attention(case, now)
+    for run in runs:
+        _assert_failure_notice(case, run)
+    assert len(_history(case)) == len(runs) == 2

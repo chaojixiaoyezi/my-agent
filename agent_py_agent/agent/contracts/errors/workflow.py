@@ -562,6 +562,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "本次定时运行尚未开始就超过计划的队列期限，已跳过；可调整执行模式或期限，后续周期使用新配置。",
     ),
     error_entry(
+        "SCHEDULER_WAKE_QUARANTINED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原轮次的唤醒反复失败并已隔离，后续轮次可继续执行。你可以回复「查看详情」或「暂停监控」。",
+    ),
+    error_entry(
         "SCHEDULER_PRECHECK_FAILED", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "只读预检失败，未推进检查点；核对原工具账、权限和 JSON 指针，修改计划后由后续周期或显式运行再检查。",

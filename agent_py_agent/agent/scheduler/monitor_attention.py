@@ -28,6 +28,7 @@ NOTICE_ATTEMPTS_MAX_COUNT = 5
 PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
 RUNNER_DIED_CODE = 'SCHEDULER_RUNNER_DIED'
+WAKE_QUARANTINED_CODE = 'SCHEDULER_WAKE_QUARANTINED'
 # 网关正常停止（SIGTERM、重启、部署）时本轮目标已开工被中断、回到队列；重新领取时不重跑，按此码收口：结果未确认。
 STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 # 已请求停止、但执行进程/工具的退出在停止重试退避到上限后仍无法确认的轮次：调度自行结清（dispatch.settle_unconfirmed_cancellation），
@@ -148,8 +149,10 @@ def failure_cause_key(run) -> str:
     if outcome.get('reason_code') == 'prior_run_unsettled':
         return f"prior_run_unsettled:{outcome.get('running_run_id') or ''}"
     facts = _round_facts(run)
-    step = str(facts.get('failed_step_id') or (facts.get('failed_step') or {}).get('step_id') or run.get('rule_id') or '')
     code = str(facts.get('reported_error_code') or run.get('error_code') or 'UNKNOWN')
+    # 原唤醒隔离是监控的派发故障，同一监控的旧轮次共用一次提醒。
+    step = ('' if code == WAKE_QUARANTINED_CODE else
+            str(facts.get('failed_step_id') or (facts.get('failed_step') or {}).get('step_id') or run.get('rule_id') or ''))
     return f"{'effect_unknown' if run_is_uncertain(run) else 'failed'}:{code}:{step}"
 
 

@@ -288,6 +288,8 @@ pending 和 handled 两种状态。所以尝试账不能写进信封。
      批次里有成员带尝试账时逐条执行（`isolate_wake_batch`）。
    - 旧定时提醒按运行 ID 复核历史来源。索引忙或回填未完成按 `SCHEDULER_HISTORY_INDEX_PENDING` 退避，记录不计数尝试。
      持久坏行按 `SCHEDULER_HISTORY_READ_FAILED` 计入五次失败上限。结案只记录一次原因，正常复核后清账。
+   - 定时轮次在派发前按原去重键复核隔离状态。已隔离的轮次沿原 CAS 结算，未开工记失败，已开工而效果无法确认则记结果未知。
+     同一监控的隔离故障沿原需处理事项提醒，后续轮次按原计划和策略继续。
    - C3 在途记录持久化这一片的精确回合号（`WakeAttemptStart.turn_id`，与 `_run_params` 注入补充消息时同源：定时 run、派活、
      会话消息唤醒），`inflight_attempts()` 的条目也带上。进程中途死亡时 C6 在 preflight 里按它收尾那一片认领的补充消息
      （`reject_pending(turn_id, reject_reserved=True)`），见 DESIGN_LEDGER 会话消息方案 A 条目。

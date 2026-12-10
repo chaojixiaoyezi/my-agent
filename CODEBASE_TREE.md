@@ -5,6 +5,7 @@
 - `agent_py_agent/agent/scheduler/active_run_closeout.py` 将到期轮次交给现有维护工位，复核后停止并结清。
 - `agent_py_agent/tests/test_scheduler_stall_watchdog.py` 覆盖 TUI 与飞书的检测、续跑竞争、用户决定与调度分页。
 - `agent_py_agent/tests/test_scheduler_merge_recovery.py` 联测两类 owner 的提醒归属、取消墓碑、投递路由与工作流重领。
+- `agent_py_agent/tests/test_scheduler_quarantined_wake_heal.py` 覆盖 TUI 与飞书的定时唤醒隔离、原轮结算和后续周期。
 
 ## 8420 工具归档索引回归
 

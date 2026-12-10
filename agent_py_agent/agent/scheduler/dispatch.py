@@ -667,8 +667,11 @@ def enqueue_ready_runs(service, *, now=None, limit=32, cheap_checks=True):
 
 
 def _dispatch_queued_runs(service, *, now, limit, page=None):
+    from ..conversation.store_wake_publication import published_signal
+    from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
+    from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
-    from .service import _SCHEDULER_WAKE_REASON, _wake_metadata
+    from .service import _SCHEDULER_WAKE_REASON, _wake_metadata, is_scheduler_run_wake
 
     current = now
     wake_ids: list[str] = []
@@ -679,6 +682,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
     else:
         candidates = service.repository.dispatchable_run_page(page, now=current)
     for run in candidates:
+        wake_key = f"scheduler-run:{run['run_id']}"
         progress = page.after if page is not None else None
         if page is not None:
             page.trace_run, page.trace_stage, page.trace_outcome = run, progress.phase, "selected"
@@ -689,16 +693,23 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 continue
             if not service.repository.event_run_is_current(run):
                 failure = "EVENT_SOURCE_RETIRED", "cancelled"
-            elif queue_expired(run, current):
-                failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
-            elif skill_error := service._skill_reference_error(run):
-                failure = skill_error, "failed"
-            if (page is not None and failure is None and run.get('wake_signal_id')
-                    and service.pending_run_wake(run, deadline=page.deadline) is not None):
-                # 原唤醒仍在等领取，无需重复做历史准入、物化线程和发布同一信号。
-                wake_ids.append(run['wake_signal_id'])
-                page.trace_outcome = 'wake_already_pending'
-                continue
+            else:
+                wake = published_signal(service.conversation_store.storage, run["thread_id"], wake_key)
+                if wake is not None and (not is_scheduler_run_wake(wake)
+                                         or wake.metadata["scheduler_job_id"] != run["job_id"]):
+                    wake = None
+                if wake is not None and wake.status == WAKE_STATUS_FAILED_PERMANENTLY:
+                    failure = WAKE_QUARANTINED_CODE, "unknown" if run.get("started_at") else "failed"
+                elif queue_expired(run, current):
+                    failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
+                elif skill_error := service._skill_reference_error(run):
+                    failure = skill_error, "failed"
+                elif (page is not None and wake is not None and wake.status == "pending"
+                      and wake.wake_signal_id == run.get("wake_signal_id")):
+                    # 原唤醒仍在等领取，无需重复做历史准入、物化线程和发布同一信号。
+                    wake_ids.append(wake.wake_signal_id)
+                    page.trace_outcome = 'wake_already_pending'
+                    continue
             if progress is not None:
                 progress.phase, progress.failure = "admit", failure
         if page is not None and page.expired():
@@ -706,7 +717,14 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         guard = {"expected_queued": run} if progress is not None else {}
         if failure is not None:
             code, status = failure
-            service._fail_without_execution(run, code, now=current, status=status, **guard)
+            if code == WAKE_QUARANTINED_CODE:
+                guard["expected_queued"] = run
+            settled = service._fail_without_execution(run, code, now=current, status=status, **guard)
+            if code == WAKE_QUARANTINED_CODE and settled is not None:
+                if page is None:
+                    _AttentionWake(run["job_id"]).publish(service)
+                else:
+                    page.attention_recheck_due = True
             continue
         try:
             if progress is None or progress.phase == "admit":
@@ -746,7 +764,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                         "urgency": "normal",
                         "reason": _SCHEDULER_WAKE_REASON,
                         "summary": f"Scheduled job is ready: {run['name']}",
-                        "dedupe_key": f"scheduler-run:{run['run_id']}",
+                        "dedupe_key": wake_key,
                         "metadata": _wake_metadata(run),
                         "now": current,
                     }

@@ -677,6 +677,7 @@ class SimpleAgent(
                 type(exc).__name__, getattr(exc, "error_code", "") or getattr(exc, "reason_code", "") or "-",
             )
         # 定时执行收口只凭结构化后续工作事实决定 waiting 还是结算；查询在调用时才读 subagents 等属性，宽限期从配置推出。
+        from .conversation.task_run_closeout import settle_terminal_task_run
         from .scheduler.control import cancel_scheduled_task
         from .scheduler.dispatch import settle_unconfirmed_cancellation
         from .scheduler.monitor_pool import shared_monitor_pool
@@ -695,6 +696,8 @@ class SimpleAgent(
             cancel_settlement_handler=lambda run, **facts: settle_unconfirmed_cancellation(
                 self, self.scheduler_repository, run, **facts),
             read_bytes_provider=lambda: self.config.retention_scan_slice_bytes,
+            task_run_closeout=lambda task_id: settle_terminal_task_run(
+                self.subagents.runtime_db, self.conversation_store, task_id=task_id),
         )
         with measure_restart_startup("db_open"):
             self.subagents = _build_subagent_manager(self, paths)

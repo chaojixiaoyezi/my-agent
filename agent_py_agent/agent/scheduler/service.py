@@ -158,6 +158,7 @@ class SchedulerService:
         monitor_pool: Any | None = None,
         monitor_jitter_window_seconds: int = 30,
         read_bytes_provider: Callable[[], int] | None = None,
+        task_run_closeout: Callable[[str], None] | None = None,
     ) -> None:
         self.repository = repository
         self.conversation_store = conversation_store
@@ -173,6 +174,7 @@ class SchedulerService:
                 cancel_retry_config_provider(), "scheduler_interval_overlap_policy", "backlog",
             )
         self.read_bytes_provider = read_bytes_provider
+        self.task_run_closeout = task_run_closeout
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
@@ -653,8 +655,8 @@ class SchedulerService:
         now: float,
         status: str = "failed",
         expected_queued: dict[str, object] | None = None,
-    ) -> None:
-        fail_unstarted(self, run, error_code, now=now, status=status, expected_queued=expected_queued)
+    ) -> dict[str, object] | None:
+        return fail_unstarted(self, run, error_code, now=now, status=status, expected_queued=expected_queued)
 
 
 # LLM: 来源仅由持久scheduler run构造；定时唤醒不可学习，模型字段不能覆盖，保留main的任务/权限元数据。
@@ -707,6 +709,14 @@ def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
 
 def is_scheduler_wake(signal: Any) -> bool:
     return str(getattr(signal, "reason", "") or "").strip().lower() == _SCHEDULER_WAKE_REASON
+
+
+def is_scheduler_run_wake(signal: Any) -> bool:
+    metadata = signal.metadata
+    return (is_scheduler_wake(signal) and bool(signal.root_task_id)
+            and signal.dedupe_key == f"scheduler-run:{signal.root_task_id}"
+            and isinstance(metadata, dict) and metadata.get("scheduler_run_id") == signal.root_task_id
+            and bool(metadata.get("scheduler_job_id")))
 
 
 __all__ = [

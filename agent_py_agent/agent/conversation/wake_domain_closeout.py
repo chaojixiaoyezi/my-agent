@@ -28,7 +28,7 @@ from .session_tasks import (
     SESSION_TASK_TERMINAL_STATUSES,
     SessionTaskUpdate,
 )
-from .wake_poison import QuarantineDecision, WakeStallAlert
+from .wake_poison import WAKE_STATUS_FAILED_PERMANENTLY, QuarantineDecision, WakeStallAlert
 
 # 唤醒被毒丸结案时派活任务的失败原因码（登记在 ERROR_CONTRACTS）。
 SESSION_TASK_WAKE_QUARANTINED = "SESSION_TASK_WAKE_QUARANTINED"
@@ -43,6 +43,8 @@ _LOG_PREFIX = "[background-wake-poison]"
 #   结构化字段。先收领域状态再留宿主提示，任何一步失败都不影响另一步。副作用：写会话任务与回报、写会话线程。
 # 函数用途: 唤醒结案后收回原派活或认证通知工作片，普通会话消息仍留待下一回合；不把通知失败当计划被停用。
 def close_out_quarantined_wake(agent: Any, signal: WakeSignal, decision: QuarantineDecision) -> None:
+    from ..scheduler.service import is_scheduler_run_wake
+
     try:
         _close_required_notice(agent, signal)
     except Exception as exc:  # noqa: BLE001 - 领域写入失败不取消原quarantine提示，也不冒充收口成功
@@ -50,6 +52,9 @@ def close_out_quarantined_wake(agent: Any, signal: WakeSignal, decision: Quarant
             _log('required_notice_closeout_failed', signal, {'error_type': type(exc).__name__})
         except Exception:  # noqa: BLE001 - 日志故障不反噬原宿主提示
             pass
+    # 原定时轮次由调度的需处理事项通知，通用提示会让同一监控收到两条消息。
+    if signal.status == WAKE_STATUS_FAILED_PERMANENTLY and is_scheduler_run_wake(signal):
+        return
     reason = _reason(signal)
     text = (f"后台唤醒（{reason or '未知来源'}）同一原因连续失败 {decision.same_cause_count} 次，已停止自动重试。"
             f"原因码：{decision.reason_code}。")
