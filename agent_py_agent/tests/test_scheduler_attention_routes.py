@@ -6,7 +6,9 @@ import pytest
 
 from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
-from agent_py_agent.tests.test_scheduler_stall_watchdog import OWNERS, _case
+from agent_py_agent.agent.scheduler.schedule import compute_next_run
+from agent_py_agent.agent.scheduler.watchdog import due_entries
+from agent_py_agent.tests.test_scheduler_stall_watchdog import OWNERS, _case, _tick
 
 
 def _second(agent, job, *, same_thread=False):
@@ -56,6 +58,36 @@ def test_owner_decisions_respect_destination_and_survive_missing_member(tmp_path
                 j['name'] for j in (first, second) if j['thread_id'] == thread}
 
 
+@pytest.mark.parametrize('owner', OWNERS)
+def test_route_backoff_defers_new_member_without_duplicate_freezes(tmp_path, owner):
+    agent, repo, first = _case(tmp_path, owner)
+    second = _second(agent, first, same_thread=True)
+    now = time.time()
+    attempts = []
+    def unreachable(context, envelope):
+        attempts.append(context.idempotency_key)
+        return SimpleNamespace(delivery_status='failed')
+    agent.delivery_service.deliver = unreachable
+    _pending(repo, first, now)
+    supervisor = agent.scheduler_service.round_supervision
+    supervisor._flush(now)
+    first_notice, = repo.get_job(first['job_id'])['attention']['notices']
+    when = first_notice['retry_at']
+    assert when > now+1 and len(attempts) == 1
+    _pending(repo, second, now+1)
+    supervisor._flush(now+1)
+    entries = due_entries(repo._store_snapshot(readonly=True, include_clock=False), compute_next_run)
+    assert all(t >= when for t, kind, _ in entries if kind == 'attention')
+    _tick(agent, now+2, steps=3)
+    assert len(attempts) == 1
+    received = []
+    def delivered(context, envelope):
+        received.append((context.idempotency_key, envelope.content))
+        return SimpleNamespace(delivery_status='sent')
+    agent.delivery_service.deliver = delivered
+    _tick(agent, when+1, steps=7)
+    assert any(key == attempts[0] for key, _ in received)
+    assert sum(second['name'] in text for _, text in received) == 1
 
 
 def test_deleted_notification_takeover_thread_only_defers_its_own_monitor(tmp_path):

@@ -1776,6 +1776,11 @@ class _SchedulerRunOperations:
             if selected:
                 retry = max(pending[k][i].get('retry_at', 0) for k, ids in selected.items() for i in ids)
                 if retry > now:
+                    for key, rows in pending.items():
+                        for row in rows.values():
+                            if row.get('retry_at', 0) < retry:
+                                row['retry_at'] = retry
+                                update_attention_due(store, store['jobs'][key], now)
                     if legacy is previous:
                         batches[route] = {**previous, 'route': route}
                     store['health_dispatch'] = {'routes': batches}
