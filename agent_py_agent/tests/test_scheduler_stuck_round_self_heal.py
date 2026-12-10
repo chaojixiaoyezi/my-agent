@@ -7,8 +7,12 @@
 """
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import time
 from collections import OrderedDict
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -91,12 +95,12 @@ def _waiting_due_round(agent, repo, job):
 
 
 # 函数用途: 子代理 runner 硬死（会话停在 running、无 session 身份）后取消当前轮：停止只能记为未确认。
-def _stuck_round(tmp_path, owner, *, alive=False):
+def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None):
     agent, repo, job = _case(tmp_path, owner)
     run = _waiting_due_round(agent, repo, job)
     child = _child(agent, run)
-    if alive:
-        pid = os.getpid()
+    if alive or runner_pid is not None:
+        pid = os.getpid() if runner_pid is None else runner_pid
         _legacy_cancelled(agent, child, pid=pid, birth=capture_process_birth_token(pid), session_status="running",
                           fresh_session_id=False)
     else:
@@ -110,16 +114,25 @@ def _stuck_round(tmp_path, owner, *, alive=False):
     return agent, repo, repo.get_job(job["job_id"]), stuck, child
 
 
-def _ticker(agent, monkeypatch):
-    clock = [1000.0]
+def _ticker(agent, monkeypatch, *, clock=None):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+
+    if clock is None:
+        clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     agent.scheduler_service.cancel_retry_config_provider = lambda: SimpleNamespace(
         orphan_supervision_interval_seconds=1, scheduler_cancel_retry_max_seconds=2)
+    store = agent.conversation_store
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
 
     def tick(*, now, steps):
         for _ in range(steps):
             clock[0] += 3
             agent.scheduler_service.prepare_tick_slice(now=now, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+            for signal in store.wakes.pending():
+                if signal.metadata.get("scheduler_attention_delivery") is True:
+                    assert signal.thread_id in scheduler.ready_thread_ids(now=now, deadline=clock[0] + 30)
+                    assert scheduler.tick_thread(signal.thread_id, now=now) == []
 
     return tick
 
@@ -222,6 +235,408 @@ def test_provably_alive_runner_is_held_once_then_settled_with_quarantine_facts(t
     assert [row["trigger"] for row in _job_runs(repo, job["job_id"])] == ["due"]
 
 
+@pytest.mark.parametrize("owner", OWNERS)
+def test_held_round_keeps_retrying_cleanup_after_schedule_advances(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        stale_scheduler_cancellations,
+    )
+
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as runner:
+        try:
+            agent, repo, job, stuck, child = _stuck_round(tmp_path, owner, runner_pid=runner.pid)
+            run_id = stuck["run_id"]
+            tick = _ticker(agent, monkeypatch)
+            frozen = float(job["next_run_at"])
+            tick(now=frozen - 30, steps=10)
+            assert repo.get_active_run(run_id) is None and runner.poll() is None
+
+            retries = []
+            original = agent.scheduler_service.cancellation_handler
+
+            def observe_retry(run):
+                result = original(run)
+                if run["run_id"] == run_id:
+                    retries.append(result)
+                return result
+
+            agent.scheduler_service.cancellation_handler = observe_retry
+            tick(now=frozen + 5, steps=8)
+            assert [row["trigger"] for row in _job_runs(repo, job["job_id"])] == ["due"]
+            quarantine = stale_scheduler_cancellations(agent, older_than_seconds=0, apply=False)
+            assert retries and _child_failures(retries[-1])
+            assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == [run_id]
+            assert [(row["run_id"], row["reason_code"], row["alive_pids"]) for row in quarantine] == [
+                (run_id, "CHILD_RUNNER_STILL_ALIVE", [runner.pid])]
+        finally:
+            runner.stdin.close()
+            runner.wait(timeout=10)
+
+    def complete_session(task):
+        task.attributes["runner_session"].update(status="completed", ended_at=time.time())
+
+    agent.subagents.mutate(child.id, complete_session)
+    tick(now=frozen + 5, steps=8)
+    assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == []
+    assert "orphan_stop_pending" not in agent.subagents.load(child.id).attributes
+    history, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(row["run_id"], row["status"]) for row in history] == [(run_id, "unknown")]
+    assert len(_notices(agent, job)) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_slow_self_settlement_notice_is_recorded_once(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.scheduler.repository import (
+        _SCHEDULER_TICK_DEADLINE,
+        _check_scheduler_write_budget,
+    )
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    original = agent.delivery_service.deliver
+    original_publish = agent.conversation_store.wakes.raise_signal
+    deadlines = []
+    publication_attempts = []
+
+    def try_publish(request, **options):
+        if request.get("metadata", {}).get("scheduler_attention_delivery") is True:
+            publication_attempts.append(request["root_task_id"])
+            if len(publication_attempts) == 1:
+                clock[0] += 0.12
+                _check_scheduler_write_budget(_SCHEDULER_TICK_DEADLINE.get())
+        return original_publish(request, **options)
+
+    def slow_delivery(context, envelope):
+        deadlines.append(_SCHEDULER_TICK_DEADLINE.get())
+        clock[0] += 0.12
+        return original(context, envelope)
+
+    monkeypatch.setattr(agent.conversation_store.wakes, "raise_signal", try_publish)
+    monkeypatch.setattr(agent.delivery_service, "deliver", slow_delivery)
+    tick(now=float(job["next_run_at"]) - 30, steps=8)
+
+    assert repo.get_active_run(stuck["run_id"]) is None
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    assert deadlines == [None]
+    assert publication_attempts == [job["job_id"]] * 2
+    flush_attention(agent, job["job_id"])
+    assert len(agent.delivery_service.sent) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_settlement_notice_retries_after_transient_delivery_failure(tmp_path, owner, monkeypatch):
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    agent.conversation_store.wakes.mark_handled(stuck["wake_signal_id"])
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    keys = []
+
+    if owner == "feishu-user":
+        deliver = agent.delivery_service.deliver
+
+        def fail_once(context, envelope):
+            keys.append(context.idempotency_key)
+            if len(keys) == 1:
+                return SimpleNamespace(delivery_status="unavailable")
+            return deliver(context, envelope)
+
+        monkeypatch.setattr(agent.delivery_service, "deliver", fail_once)
+    else:
+        append_once = agent.conversation_store.messages.append_once
+
+        def fail_once(request, *, dedupe_key):
+            keys.append(dedupe_key)
+            if len(keys) == 1:
+                raise OSError("synthetic transient transcript failure")
+            return append_once(request, dedupe_key=dedupe_key)
+
+        monkeypatch.setattr(agent.conversation_store.messages, "append_once", fail_once)
+
+    before_due = float(job["next_run_at"]) - 120
+    tick(now=before_due, steps=8)
+    assert repo.get_active_run(stuck["run_id"]) is None
+    (pending,) = repo.get_job(job["job_id"])["attention"]["notices"]
+    assert (pending["status"], pending["attempts"]) == ("pending", 1)
+    assert _notices(agent, job) == []
+
+    clock[0] += 60
+    tick(now=before_due + 60, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    clock[0] += 60
+    tick(now=before_due + 90, steps=8)
+    assert keys == [f"monitor-attention:{job['job_id']}:{pending['notice_id']}"] * 2
+    assert len(_notices(agent, job)) == 1 and _job_runs(repo, job["job_id"]) == []
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_restart_recovers_settlement_committed_before_wake_publication(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.owner_wake_discovery import _has_due_scheduler_fact
+    from agent_py_agent.agent.scheduler.recovery import prepare_repository
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    before_due = float(job["next_run_at"]) - 120
+    store = agent.conversation_store
+    service = agent.scheduler_service
+    for _ in range(12):
+        clock[0] += 3
+        service.prepare_tick_slice(now=before_due, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+        if repo.get_active_run(stuck["run_id"]) is None:
+            break
+
+    assert repo.effect_run(stuck["run_id"])["status"] == "unknown"
+    assert not any(signal.metadata.get("scheduler_attention_delivery") for signal in store.wakes.pending())
+    current = repo.get_job(job["job_id"])
+    (pending,) = current["attention"]["notices"]
+    assert (pending["status"], pending["attempts"]) == ("pending", 0)
+    repo.pause_job(job["job_id"], expected_version=current["version"])
+
+    assert _has_due_scheduler_fact(agent.home_paths.owner_home_dir)
+    service._tick_progress = prepare_repository(repo, store, now=before_due)
+    tick(now=before_due + 60, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    clock[0] += 60
+    tick(now=before_due + 120, steps=8)
+    assert len(_notices(agent, job)) == 1
+    assert not any(signal.metadata.get("scheduler_attention_delivery") for signal in store.wakes.pending())
+    assert not _has_due_scheduler_fact(agent.home_paths.owner_home_dir)
+    history, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(row["run_id"], row["status"]) for row in history] == [(stuck["run_id"], "unknown")]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_replaying_settlement_after_notice_writeback_error_delivers_once(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.adapter import feishu
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+    from agent_py_agent.agent.delivery import DeliveryService, build_default_channel_registry
+    from agent_py_agent.agent.scheduler.repository import SchedulerStoreBusyError
+
+    agent, repo, job, _stuck, _child_task = _stuck_round(tmp_path, owner)
+    sent = []
+    if owner == "feishu-user":
+        adapter = feishu.FeishuAdapter({"feishu_session_lock_enabled": False})
+        monkeypatch.setattr(adapter, "_get_tenant_access_token", lambda: "synthetic-only")
+
+        def send(_method, _path, body, _token):
+            sent.append(body["uuid"])
+            return {"code": 0, "data": {"message_id": "om_notice"}}
+
+        monkeypatch.setattr(feishu, "_feishu_msg_api_with_retry", send)
+        registry = build_default_channel_registry(agent.config)
+        registry.register_adapter("feishu", adapter, capabilities=registry.capabilities_for("feishu"))
+        agent.delivery_service = DeliveryService(registry)
+
+    clock = [1000.0]
+    _ticker(agent, monkeypatch, clock=clock)
+    before_due = float(job["next_run_at"]) - 120
+    service, store = agent.scheduler_service, agent.conversation_store
+    for _ in range(8):
+        clock[0] += 3
+        service.prepare_tick_slice(now=before_due, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+        wakes = [signal for signal in store.wakes.pending() if signal.metadata.get("scheduler_attention_delivery")]
+        if wakes:
+            break
+    (wake,) = wakes
+    worker = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+
+    def fail_writeback(*_args):
+        raise SchedulerStoreBusyError("synthetic notice writeback contention")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(repo, "update_job_attention", fail_writeback)
+        assert worker.tick_thread(wake.thread_id, now=before_due) == []
+
+    delivered = list(sent) if owner == "feishu-user" else _notices(agent, job)
+    assert len(delivered) == 1 and store.wakes.pending_one(wake.wake_signal_id) is not None
+    assert repo.get_job(job["job_id"])["attention"]["notices"][0]["status"] == "pending"
+    assert worker.tick_thread(wake.thread_id, now=before_due + 60) == []
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    assert store.wakes.pending_one(wake.wake_signal_id) is None
+    assert (sent if owner == "feishu-user" else _notices(agent, job)) == delivered
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_archived_held_round_cleans_up_after_runner_exits_without_closing_session(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        stale_scheduler_cancellations,
+    )
+
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as runner:
+        try:
+            agent, repo, job, stuck, child = _stuck_round(tmp_path, owner, runner_pid=runner.pid)
+            run_id = stuck["run_id"]
+            tick = _ticker(agent, monkeypatch)
+            frozen = float(job["next_run_at"])
+            tick(now=frozen - 30, steps=10)
+            assert repo.get_active_run(run_id) is None and runner.poll() is None
+            assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == [run_id]
+            terminal = repo.effect_run(run_id)
+            assert terminal["cancel_cleanup_settlement"]["held_reason_code"] == "CHILD_RUNNER_STILL_ALIVE"
+        finally:
+            runner.stdin.close()
+            runner.wait(timeout=10)
+
+    assert agent.subagents.load(child.id).attributes["runner_session"]["status"] == "running"
+    (item,) = stale_scheduler_cancellations(agent, older_than_seconds=0, apply=False)
+    assert item["eligible"] and item["reason_code"] == "CANCEL_CLEANUP_SETTLEABLE", item
+    tick(now=frozen + 5, steps=10)
+    assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == []
+    assert repo.effect_run(run_id) == terminal
+    assert len(_notices(agent, job)) == 1
+    (later,) = _job_runs(repo, job["job_id"])
+    assert later["run_id"] != run_id and later["trigger"] == "due"
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_runtime_backed_unknown_parent_reconciles_its_blocked_child(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        inspect_parent_terminal,
+        reconcile_capability_page,
+    )
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.tests.test_fw41_w2_capability_and_idle_approvals import _make_blocked_run
+
+    agent, repo, job = _case(tmp_path, owner)
+    run = repo.reserve_manual_run(job["job_id"])
+    now = run["dispatch_after"]
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
+    claim = agent.scheduler_service.claim_wake(signal, lease_seconds=1, now=now).claim
+    repo.mark_run_running(claim.run_id, claim.claim_id, now=now)
+
+    runtime = agent.subagents.runtime_db
+    main = runtime.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=claim.run_id,
+                                       thread_id=claim.run["thread_id"], run_id=claim.run_id, role="main")
+    orphan, request_id = _make_blocked_run(agent, parent_id=claim.run_id, root_id=claim.run_id, depth=1)
+    child = runtime.agent_run_for_run_id(orphan.id)
+    assert (child["task_run_id"], child["parent_agent_run_id"], child["status"]) == (
+        main["task_run_id"], main["agent_run_id"], "created")
+
+    monkeypatch.setattr(repository, "_process_state", lambda _pid: "dead")
+    assert repo.recover_interrupted_executions(now=now + 2) == [claim.run_id]
+    assert repo.effect_run(claim.run_id)["status"] == "unknown"
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert not proof["eligible"] and proof["reason_code"] == "ROOT_ACTIVE", proof
+    runtime.settle_agent_run(agent_run_id=main["agent_run_id"], attempt_id=main["attempt_id"], status="cancelled")
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert not proof["eligible"] and proof["reason_code"] == "DURABLE_TASK_ACTIVE", proof
+
+    agent.conversation_store.tasks.update_status({"task_id": claim.run_id, "status": "cancelled"})
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert proof["eligible"] and proof["proof_source"] == "runtime_db+scheduler.effect_run", proof
+    result = reconcile_capability_page(agent, run_ids=(orphan.id,), limit=1, apply=True)
+    assert result["items"][0]["repaired"], result
+    request = agent.subagents.load(orphan.id).capability_requests[0]
+    assert (request.id, request.status) == (request_id, "CLOSED")
+
+
+def _publish_legacy_attention(store, thread_id, run_id):
+    return store.wakes.raise_signal({
+        "thread_id": thread_id, "root_task_id": run_id, "reason": "scheduled_job_due", "urgency": "normal",
+        "dedupe_key": f"scheduler-attention:{run_id}", "metadata": {"scheduler_attention_delivery": True},
+    })
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_attention_wake_repository_error_defers_without_aborting_siblings(tmp_path, owner, monkeypatch, caplog):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+    from agent_py_agent.agent.scheduler.repository import SchedulerStoreBusyError
+
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    signal = _publish_legacy_attention(store, job["thread_id"], "srun_busy")
+    sibling = _publish_legacy_attention(store, job["thread_id"], "srun_sibling")
+    current = time.time()
+    calls = []
+
+    def read(run_id):
+        calls.append(run_id)
+        if run_id == signal.root_task_id:
+            raise SchedulerStoreBusyError("synthetic store contention")
+        return {"thread_id": sibling.thread_id, "status": "done"}
+
+    monkeypatch.setattr(repo, "effect_run", read)
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+    assert scheduler.tick_thread(signal.thread_id, now=current) == []
+    assert [row.wake_signal_id for row in store.wakes.pending()] == [signal.wake_signal_id]
+    retry_at = scheduler._wake_retry_after[signal.wake_signal_id]
+    assert retry_at > current
+    assert scheduler.tick_thread(signal.thread_id, now=current) == []
+    assert calls.count(signal.root_task_id) == 1
+    assert scheduler.tick_thread(signal.thread_id, now=retry_at) == []
+    assert calls.count(signal.root_task_id) == 2
+    diagnostics = [record for record in caplog.records if signal.wake_signal_id in record.getMessage()]
+    assert len(diagnostics) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_attention_wake_retires_when_its_run_is_missing(tmp_path, owner):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    signal = _publish_legacy_attention(store, job["thread_id"], "srun_missing")
+    assert repo.effect_run(signal.root_task_id) is None
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+    assert scheduler.tick_thread(signal.thread_id, now=time.time()) == []
+    assert store.wakes.pending() == []
+    assert signal.wake_signal_id not in scheduler._wake_retry_after
+    assert _notices(agent, job) == []
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_self_settled_unknown_parent_reconciles_orphaned_capability_request(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        inspect_parent_terminal,
+        reconcile_capability_page,
+    )
+    from agent_py_agent.tests.test_fw41_w2_capability_and_idle_approvals import _make_blocked_run
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    run_id = stuck["run_id"]
+    tick = _ticker(agent, monkeypatch)
+    tick(now=float(job["next_run_at"]) - 30, steps=8)
+    assert repo.get_active_run(run_id) is None and repo.effect_run(run_id)["status"] == "unknown"
+    orphan, request_id = _make_blocked_run(agent, parent_id=run_id, root_id=run_id, depth=1)
+
+    proof = inspect_parent_terminal(agent, run_id)
+    assert proof["eligible"] and proof["proof_source"] == "scheduler.effect_run", proof
+    result = reconcile_capability_page(agent, run_ids=(orphan.id,), limit=1, apply=True)
+    assert result["items"][0]["repaired"], result
+    request = agent.subagents.load(orphan.id).capability_requests[0]
+    assert (request.id, request.status) == (request_id, "CLOSED")
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_dead_runner_history_proves_parent_terminal_once_task_is_closed(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import inspect_parent_terminal
+    from agent_py_agent.agent.scheduler import repository
+
+    agent, repo, job = _case(tmp_path, owner)
+    run = repo.reserve_manual_run(job["job_id"])
+    now = run["dispatch_after"]
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
+    claim = agent.scheduler_service.claim_wake(signal, lease_seconds=1, now=now).claim
+    assert claim is not None
+    repo.mark_run_running(claim.run_id, claim.claim_id, now=now)
+    monkeypatch.setattr(repository, "_process_state", lambda _pid: "dead")
+    assert repo.recover_interrupted_executions(now=now + 2) == [claim.run_id]
+    terminal = repo.effect_run(claim.run_id)
+    assert (terminal["status"], terminal["error_code"]) == ("unknown", "SCHEDULER_RUNNER_DIED")
+
+    active = inspect_parent_terminal(agent, claim.run_id)
+    agent.conversation_store.tasks.update_status({"task_id": claim.run_id, "status": "cancelled"})
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert proof["eligible"] and proof["proof_source"] == "scheduler.effect_run", proof
+    assert not active["eligible"] and active["reason_code"] == "DURABLE_TASK_ACTIVE", active
+
+
 # 函数用途: 按原参数重建一个替换计划（生产里管理员绕开卡住轮次的做法），返回新 job。
 def _recreate(agent, repo, owner, job):
     from agent_py_agent.agent.scheduler.tool import ScheduleTool
@@ -279,6 +694,19 @@ def _governance(agent, arguments):
     return agent.tools.tools["runtime_governance"].execute(arguments)
 
 
+def _admin_chat_run_params(agent, entry):
+    actor = None
+    if entry in {"bound_admin_feishu", "unbound_feishu"}:
+        owner = agent.home_paths.owner_id
+        thread = agent.conversation_store.threads.get_or_create({
+            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
+            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
+        if entry == "bound_admin_feishu":
+            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
+        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
+    return RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+
+
 # LLM: 管理员对话出口：settle_stale_attempts 与宿主 runtime-stale-attempts --settle 走同一 settle_runtime_stale_attempts，
 #   只对本机管理员前台（本机 TUI 或当前绑定的管理员飞书私聊）且 admin_authorized=true 生效；其余一律拒绝且不改任何记录。
 @pytest.mark.parametrize("entry,admits", [
@@ -291,16 +719,7 @@ def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_pa
 
     agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
     execute_approval_mode_operation(agent.home_paths, "set", "full-access")
-    owner = agent.home_paths.owner_id
-    actor = None
-    if entry in {"bound_admin_feishu", "unbound_feishu"}:
-        thread = agent.conversation_store.threads.get_or_create({
-            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
-            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
-        if entry == "bound_admin_feishu":
-            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
-        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
-    agent._current_run_params = RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
     seen = []
     real = runtime_reconciliation.settle_runtime_stale_attempts
 
@@ -325,6 +744,45 @@ def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_pa
     item = next(row for row in report["scheduler_cancellations"] if row["run_id"] == stuck["run_id"])
     assert item["settled"] is True and item["settlement"]["admin_authorized"] is True, item
     assert repo.get_active_run(stuck["run_id"]) is None
+
+
+@pytest.mark.parametrize("entry", ("tui", "bound_admin_feishu"))
+@pytest.mark.parametrize(("field", "value"), [("run_ids", ["unrelated-run"]), ("limit", 1), ("cursor", ""),
+                                             ("wake_signal_ids", ["unrelated-wake"])])
+def test_admin_stale_settlement_refuses_unsupported_filters(tmp_path, entry, field, value):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
+
+    outcome = _governance(agent, {"action": "settle_stale_attempts", "admin_authorized": True,
+                                  "older_than_days": 0, field: value})
+
+    assert not outcome.ok and outcome.error_code == "TOOL_INVALID_ARGUMENTS", outcome.output
+    assert outcome.effect_outcome == "not_started" and field in json.loads(outcome.output)["error"]
+    assert repo.get_active_run(stuck["run_id"]) == stuck
+
+
+@pytest.mark.parametrize("entry", ("tui", "bound_admin_feishu"))
+@pytest.mark.parametrize("action", ("settle_stale_attempts", "reconcile_apply"))
+def test_admin_stale_settlement_reports_sqlite_error_after_committed_changes(tmp_path, entry, action, monkeypatch):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
+    runtime = agent.subagents.runtime_db
+
+    def fail_remaining_read():
+        assert repo.get_active_run(stuck["run_id"]) is None
+        with closing(sqlite3.connect(runtime.db_path)) as writer, closing(sqlite3.connect(runtime.db_path, timeout=0)) as blocked:
+            writer.execute("BEGIN IMMEDIATE")
+            blocked.execute("BEGIN IMMEDIATE")
+
+    monkeypatch.setattr(runtime, "unidentified_stale_attempts", fail_remaining_read)
+    outcome = _governance(agent, {"action": action, "admin_authorized": True, "older_than_days": 0})
+
+    assert not outcome.ok and outcome.error_code == "TOOL_PERSISTENCE_FAILED", outcome.output
+    assert outcome.effect_outcome == "unknown"
+    report = json.loads(outcome.output)
+    assert report["error_type"] == "OperationalError" and "database is locked" in report["error"]
+    assert report["error_details"]["sqlite_errorname"] == "SQLITE_BUSY"
+    assert "reconcile_preview" in report["next_action"]
 
 
 # LLM: 普通飞书用户的 owner 拿不到这个动作：没有管理员身份时，工具在任何读写之前拒绝。

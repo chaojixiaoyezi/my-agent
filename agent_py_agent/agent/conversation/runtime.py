@@ -33,6 +33,7 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from ..runtime_errors import compact_error_message, fallback_error_code
+from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
 from ..settings.thread_model_selection import is_model_configuration_unavailable
@@ -3411,6 +3412,12 @@ def _is_scheduler_wake_signal(signal: WakeSignal) -> bool:
     return str(getattr(signal, "reason", "") or "").strip().lower() == "scheduled_job_due"
 
 
+def _is_scheduler_attention_wake(signal: WakeSignal) -> bool:
+    metadata = getattr(signal, 'metadata', None)
+    return (_is_scheduler_wake_signal(signal) and isinstance(metadata, dict)
+            and metadata.get(ATTENTION_DELIVERY_WAKE_FIELD) is True)
+
+
 # LLM: pending wake 的 runnable limit 必须在 recovery-block 过滤后计算，且被
 # unknown 挡住的信号不可标 handled 或 attempted。
 # 函数用途: 消费本轮可运行的 durable wake，并保留等待恢复的旧信号。
@@ -3435,6 +3442,11 @@ def _consume_pending_wake_signals(
             continue
         if wake_limit > 0 and len(attempted) >= wake_limit:
             break
+        if _is_scheduler_attention_wake(signal):
+            if not _wake_waits_this_tick(scheduler, signal, current):
+                attempted.add(signal.wake_signal_id)
+                _consume_scheduler_attention_wake(scheduler, signal, current=current, handled=handled)
+            continue
         if _skip_pending_wake_signal(
             scheduler,
             signal,
@@ -3452,6 +3464,41 @@ def _consume_pending_wake_signals(
                 scheduler, signal, wake_batch, reports, reported, handled, attempted, current,
             )
     return reported
+
+
+def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
+    from ..common.cancellation import ToolCancelled
+    from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
+    from .background_delivery import flush_attention
+
+    wake_id = signal.wake_signal_id
+    retry_at = current + poison_backoff_seconds(1)
+    repo = getattr(scheduler.scheduler_service, 'repository', None)
+    try:
+        if repo is not None:
+            job_id = signal.metadata.get('scheduler_job_id')
+            if job_id is None:
+                # 升级前仍待消费的提醒按原轮次身份核对；新提醒由 job 的待发记录驱动。
+                run = repo.effect_run(signal.root_task_id)
+                verified = (run is not None and run['thread_id'] == signal.thread_id
+                            and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
+                job_id = run['job_id'] if verified else ''
+            elif job_id != signal.root_task_id:
+                job_id = ''
+            if not job_id or flush_attention(scheduler.runtime.agent, job_id, expected_thread_id=signal.thread_id):
+                scheduler._mark_signal(signal, current, handled)
+                scheduler._wake_retry_after.pop(wake_id, None)
+                return
+    except ToolCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 单条提醒的持久化异常不能阻断同线程其他工作。
+        if wake_id not in scheduler._wake_retry_after:
+            _HEARTBEAT_LOGGER.warning(
+                'SCHEDULER_ATTENTION_WAKE_DEFERRED wake_id=%s error_type=%s reason_code=%s retry_at=%s '
+                'effect_outcome=recheck_persisted_state next_action=retry_attention_wake',
+                wake_id, type(exc).__name__, getattr(exc, 'error_code', '-') or '-', retry_at,
+            )
+    scheduler._wake_retry_after[wake_id] = retry_at
 
 
 # LLM: 跳过只决定本 tick 不运行；除明确 stale/已投递分支外不得消费持久信号。
@@ -4195,7 +4242,7 @@ def _ready_background_thread_ids(
         retirement = _is_legacy_audit_wake(signal)
         if not retirement and _wake_waits_this_tick(scheduler, signal, current):
             continue
-        append(normalized, signal.root_task_id, retirement=retirement)
+        append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal))
         if limit > 0 and len(ready) >= limit:
             return tuple(ready)
     if limit > 0 and len(ready) >= limit:
@@ -4282,6 +4329,8 @@ def _gateway_due_progress_page(scheduler, *, current, deadline):
 #   成功完成通知等待合批，任一成立这一拍就不为它排车道；和工作线程的跳过判定保持一致，避免空转排车道。
 # 函数用途: 判断一条待处理唤醒这一拍是否还不能排后台车道。
 def _wake_waits_this_tick(scheduler: BackgroundMainAgentScheduler, signal: WakeSignal, current: float) -> bool:
+    if _is_scheduler_attention_wake(signal):
+        return current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0)
     from .input_dependencies import task_has_waiting_input
     return (
         (signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id))
@@ -4392,6 +4441,10 @@ class _BackgroundSchedulerThreadLaneMixin:
                     break
                 if _is_legacy_audit_wake(signal):
                     return True
+                if _is_scheduler_attention_wake(signal):
+                    if not _wake_waits_this_tick(self, signal, now):
+                        return True
+                    continue
                 if (not _wake_waits_this_tick(self, signal, now)
                         and self._supply_backoff.should_attempt(signal.thread_id, now)
                         and self._recovery_guard.block_for_task(signal.root_task_id) is None):

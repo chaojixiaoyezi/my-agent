@@ -1641,11 +1641,14 @@ class _SchedulerRunOperations:
         job_id = str(run["job_id"])
         job, _error = self._parse_job(store["jobs"].get(job_id))
         if job is not None:
-            if run.get("cancel_cleanup_confirmed") is True and run["run_id"] in job.get("cancel_pending_run_ids", ()):
-                job = {**job, "cancel_pending_run_ids": [
-                    key for key in job["cancel_pending_run_ids"] if key != run["run_id"]
-                ]}
-                store["jobs"][job_id] = job
+            pending = job.get("cancel_pending_run_ids", ())
+            run_id = run["run_id"]
+            if run.get("cancel_cleanup_confirmed") is True or terminal.get("cancel_cleanup_confirmed") is True:
+                if run_id in pending:
+                    job = {**job, "cancel_pending_run_ids": [key for key in pending if key != run_id]}
+            elif (terminal.get("cancel_cleanup_confirmed") is False
+                  and terminal.get("cancel_cleanup_settlement") and run_id not in pending):
+                job = {**job, "cancel_pending_run_ids": [*pending, run_id]}
             provider = self.interval_overlap_policy_provider
             overlap_policy = provider() if provider is not None else "backlog"
             if job.get("rules") is not None:
@@ -1949,7 +1952,8 @@ class _SchedulerWaitingRunOperations:
                 # 停止重试退避到上限后的系统结清：结清回执与终态同一事务落账，只收口取消已请求而清理仍未确认的原行。
                 if not run.get("cancel_requested_at") or run.get("cancel_cleanup_confirmed") is True:
                     raise SchedulerConflictError("定时运行的取消清理已确认或未请求取消，不能按未确认清理结清。")
-                run = {**run, "cancel_cleanup_confirmed": True,
+                # 仍可能在运行的原轮次退出活动账后，由原取消墓碑继续清理。
+                run = {**run, "cancel_cleanup_confirmed": "held_reason_code" not in cancel_settlement,
                        "cancel_cleanup_settlement": deepcopy(dict(cancel_settlement))}
             if expected_deleted_job is not None:
                 job = self._require_job(store, str(run["job_id"]))

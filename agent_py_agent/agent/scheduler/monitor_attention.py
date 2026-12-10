@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from copy import deepcopy
 
 
@@ -32,6 +33,7 @@ STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 CANCEL_UNCONFIRMED_CODE = 'SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED'
 # 调度恢复归档无 error_code 的旧活动 status="unknown" 行时赋予的收口码（recovery.settle_dead_run）：结果未确认。
 RUN_OUTCOME_UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
+ATTENTION_DELIVERY_WAKE_FIELD = 'scheduler_attention_delivery'
 # 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
                         STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，'),
@@ -356,6 +358,17 @@ def monitor_attention_facts(jobs) -> list[dict]:
                       'cause_key': episode.get('cause_key', ''), 'paused': job.get('status') == 'paused',
                       'pending_notices': len(undelivered)})
     return facts
+
+
+def pending_attention_notices(job):
+    if not isinstance(job, Mapping) or job.get('status') == 'deleted':
+        return ()
+    attention = job.get('attention')
+    notices = attention.get('notices', ()) if isinstance(attention, Mapping) else ()
+    if not isinstance(notices, (list, tuple)):
+        return ()
+    return tuple(item for item in notices if isinstance(item, Mapping) and item.get('status') == 'pending'
+                 and type(item.get('attempts', 0)) is int and item.get('attempts', 0) < NOTICE_ATTEMPTS_MAX_COUNT)
 
 
 # 函数用途: 把发送结果写回同一 job：已送达的移出待发；失败计次，超过上限标 undelivered（仍在 /status 显示）。

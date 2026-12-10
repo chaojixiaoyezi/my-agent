@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2097,
+  "count": 2098,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12042,6 +12042,14 @@
       "unit": "秒",
       "category": "比例阈值",
       "description": "墙钟相对单调钟多走超过此秒数时只提示可能暂停，并重置缺失确认；不能据此判断执行者死亡。"
+    },
+    {
+      "name": "_ATTENTION_WAKE_SCAN_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/dispatch.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已完成的提醒扫描隔一段时间才重开，避免反复扫描无变化的作业。"
     },
     {
       "name": "_PHASE_MAX_RETRY_SECONDS",

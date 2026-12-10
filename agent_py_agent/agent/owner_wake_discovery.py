@@ -1485,6 +1485,13 @@ def _retirement_processes_present(home, read):
     return False
 
 
+def _scheduler_attention_pending(ledger):
+    from .scheduler.monitor_attention import pending_attention_notices
+
+    jobs = ledger.get("jobs")
+    return isinstance(jobs, dict) and any(pending_attention_notices(job) for job in jobs.values())
+
+
 def _retirement_scheduler_present(home, read, now):
     from .assets.workspace_assets import _BATCH_FILE
     from .scheduler.due_index import _earliest_due_at
@@ -1499,6 +1506,8 @@ def _retirement_scheduler_present(home, read, now):
                    for name in ("runs", "jobs") for row in ledger[name].values())):
         raise ValueError("owner retirement scheduler ledger is malformed")
     if any(row["status"] in {"queued", "claimed", "running", "waiting"} for row in ledger["runs"].values()):
+        return True
+    if _scheduler_attention_pending(ledger):
         return True
     due = _earliest_due_at(ledger, now=now)
     if due:
@@ -1943,6 +1952,9 @@ def _has_due_scheduler_fact(
         # runtime health can report the failure instead of silently sleeping.
         return True
     if not isinstance(payload, dict):
+        return True
+    # 进程可能在写入提醒后、发布唤醒前退出；已暂停的作业也有投递工作。
+    if _scheduler_attention_pending(payload):
         return True
     runs = payload.get("runs")
     current = time.time()

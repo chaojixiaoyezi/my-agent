@@ -13,6 +13,7 @@ from ..assets import AssetLockBusy
 from ..common.cancellation import ToolCancelled
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
+    SchedulerCancelCleanupProof,
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerStateError,
@@ -25,6 +26,8 @@ from .schedule import log_scheduler_latency, monitor_dispatch_after, scheduler_d
 _LOGGER = logging.getLogger(__name__)
 # 失败相位的退避和相同阻塞诊断最多每 30 秒重试或记录一次。
 _PHASE_MAX_RETRY_SECONDS = 30.0
+# 已完成的提醒扫描隔一段时间才重开，避免反复扫描无变化的作业。
+_ATTENTION_WAKE_SCAN_INTERVAL_SECONDS = 30.0
 
 
 @dataclass
@@ -120,6 +123,7 @@ class SchedulerTickProgress:
         self._held_log_at = {}
         self._latency_started = {}
         self._latency_logged = {}
+        self._attention_scan_after = 0.0
         self.cancel_retries = OrderedDict()
 
     def pending(self):
@@ -140,6 +144,7 @@ class SchedulerTickProgress:
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
             ("dispatch", lambda page: _dispatch_queued_runs(service, now=now, limit=limit, page=page)),
+            ("attention", lambda page: self._publish_pending_attention(service, page)),
             ("notify", lambda page: notify()),
         )
         with scheduler_tick_deadline(deadline):
@@ -204,6 +209,36 @@ class SchedulerTickProgress:
             if not self.pending():
                 repo._release_tick_store_source()
 
+    def _publish_pending_attention(self, service, page):
+        from .monitor_attention import pending_attention_notices
+
+        if page.after is None and time.monotonic() < self._attention_scan_after:
+            return
+        repo = service.repository
+        candidates = page.prepare_keys(
+            lambda: repo._tick_store_view()["jobs"].items(),
+            lambda job_id, raw: ((job_id,),) if pending_attention_notices(raw) else (),
+        )
+        if candidates is None:
+            return
+        if not candidates:
+            page.complete_keys()
+        else:
+            jobs = repo._tick_store_view()["jobs"]
+            for (job_id,) in page.consume_keys(candidates):
+                raw = jobs.get(job_id)
+                if not pending_attention_notices(raw):
+                    continue
+                job, _error = repo._parse_job(raw)
+                if job is not None and job["job_id"] == job_id:
+                    try:
+                        _AttentionWake(job_id, job["thread_id"]).publish(service.conversation_store.wakes)
+                    except BlockingIOError:
+                        # 竞争中的提醒留在作业里，下轮重查，其余会话可继续发布。
+                        continue
+        if page.after is None:
+            self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
+
 
     def _note_latency(self, service, phase, page, result, outcome, *, now, started):
         current = time.monotonic()
@@ -264,6 +299,28 @@ class _CancelRetry:
     held: bool = False
 
 
+@dataclass(frozen=True)
+class _AttentionWake:
+    job_id: str
+    thread_id: str
+
+    def publish(self, wakes):
+        from .monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
+        from .service import _SCHEDULER_WAKE_REASON
+
+        try:
+            wakes.raise_signal({
+                "thread_id": self.thread_id,
+                "root_task_id": self.job_id,
+                "reason": _SCHEDULER_WAKE_REASON,
+                "urgency": "normal",
+                "dedupe_key": f"scheduler-attention:{self.job_id}",
+                "metadata": {ATTENTION_DELIVERY_WAKE_FIELD: True, "scheduler_job_id": self.job_id},
+            }, blocking=False)
+        except KeyError:
+            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s reason_code=THREAD_UNAVAILABLE", self.job_id)
+
+
 def _retry_cancellations(service, *, page=None, retries=None):
     from .control import capture_cancel_confirmation
 
@@ -279,8 +336,11 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if page.expired():
             page.resume_phase = True
             return
-        proof = page.after.draft
-        repo.record_cancel_cleanup(proof.run["run_id"], confirmed=True, proof=proof)
+        draft = page.after.draft
+        if isinstance(draft, _AttentionWake):
+            draft.publish(service.conversation_store.wakes)
+        else:
+            repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
         page.after.draft = None
         page.examined = 1
         page.complete_keys()
@@ -329,21 +389,25 @@ def _retry_cancellations(service, *, page=None, retries=None):
             finally:
                 retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
                 retries.move_to_end(run_id)
+        # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
+        settle = getattr(service, "cancel_settlement_handler", None)
+        if not receipts and saturated and settle is not None and run.get("status") in {"waiting", "unknown"}:
+            outcome = settle(run, attempts=attempts, held=held)
+            if cleanup := outcome.get("cleanup_proof"):
+                receipts.append(cleanup)
+            if outcome.get("settled"):
+                if not outcome.get("job_deleted"):
+                    # 本轮结清后，提醒走原会话车道投递，避免外部延迟耗尽调度写回预算。
+                    page.after.draft = _AttentionWake(run["job_id"], run["thread_id"])
+                page.resume_phase = True
+                return
+            if outcome.get("held"):
+                retries[run_id] = replace(retries[run_id], held=True)
         if receipts:
             retries.pop(run_id)
             page.after.draft = receipts[0]
             page.resume_phase = True
             return
-        # 退避到上限、本次停止重试仍未确认：waiting 轮次由调度自行结清（结果未确认、不重做），不再等管理员命令。
-        settle = getattr(service, "cancel_settlement_handler", None)
-        if saturated and settle is not None and run.get("status") == "waiting":
-            outcome = settle(run, attempts=attempts, held=held)
-            if outcome.get("settled"):
-                retries.pop(run_id, None)
-                page.resume_phase = True
-                return
-            if outcome.get("held"):
-                retries[run_id] = replace(retries[run_id], held=True)
 
 
 # LLM: 管理员显式运维入口（runtime-stale-attempts / runtime_governance settle_stale_attempts）调用；调度退避到上限后的自行结清
@@ -367,7 +431,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from ..subagents.cancellation import admin_stop_settlement_facts
     from .active_run_closeout import _task_execution_claim_live_or_unknown
-    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerCancelCleanupProof
+    from .repository import _CANCEL_CLEANUP_IDENTITY
     from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
@@ -433,16 +497,18 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
 #   下一次到上限的重试仍不齐也结清，作业不因一轮无限冻结。结清 = 原行同事务记终态 unknown + 结清回执（未确认/存活宿主事实留给
 #   后台继续清理与管理员隔离清单）+ apply_attention 记未确认轮次并排一条提醒（/schedule settle）；不重做、不改子代理事实、不发信号。
 #   计划已删除（含被删后重建替换）或已不存在时同样按同一上限结清，只留终态历史与结清回执，不发提醒、不碰替换它的新计划。
-# 函数用途: 系统自行结清一条取消清理长期未确认的 waiting 定时运行，返回逐条事实（settled / held / 原因码）。
+# 函数用途: 结清等待轮次，或为已归档轮次返回可提交的清理证明。
 def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, now=None):
     from .monitor_attention import CANCEL_UNCONFIRMED_CODE
-    from .repository import SchedulerConflictError, SchedulerNotFoundError, SchedulerRunFinish
+    from .repository import SchedulerConflictError, SchedulerRunFinish
 
     current = time.time() if now is None else float(now)
     run_id = str(run['run_id'])
     item = _stale_cancellation_item(agent, repository, getattr(agent, 'scheduler_service', None), run,
                                     current=current, older_than_seconds=0.0, apply=False)
     active = repository.get_active_run(run_id)
+    if active is None and run.get('status') == 'unknown' and item['eligible']:
+        return {**item, 'cleanup_proof': SchedulerCancelCleanupProof(run, active=False)}
     if (active is None or active.get('status') != 'waiting' or not active.get('cancel_requested_at')
             or active.get('cancel_cleanup_confirmed') is True or item['reason_code'] == 'SCHEDULER_RUN_NOT_WAITING'):
         return {**item, 'settled': False}
@@ -478,10 +544,6 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, n
         "effect_outcome=unknown next_action=user_decides_via_schedule_settle",
         run_id, item['job_id'], held_facts.get('held_reason_code', '-'), attempts,
     )
-    if not deleted:
-        from ..conversation.background_delivery import flush_attention
-
-        flush_attention(agent, item['job_id'])
     return {**item, 'settled': True, 'status': str(terminal.get('status') or ''), 'settlement': receipt,
             'job_deleted': deleted}
 
