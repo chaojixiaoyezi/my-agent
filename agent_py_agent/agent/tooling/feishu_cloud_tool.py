@@ -324,10 +324,12 @@ class FeishuCloudTool(BaseTool):
                 actor = oauth_actor(self.agent, scope)
                 adapter = UserCloudIdentity(adapter.app_id, adapter.app_secret, user_token, actor)
             if params['action'] in USER_ONLY_ACTIONS:
-                from ..user_space.admin_channel_identity import find_admin_channel_identity
+                from ..user_space.admin_channel_identity import find_active_admin_channel_identity
 
-                # 本人只读必为 identity=user（adapter 是已核验的本人身份）；管理员才拿到开发者后台的决定说明。
-                admin = find_admin_channel_identity(self.agent.home_paths.root, 'feishu', adapter.actor_id) is not None
+                # 本人只读必为 identity=user（adapter 是已核验的本人身份）；与 Gateway 共用有效管理员绑定判断。
+                admin = find_active_admin_channel_identity(
+                    self.agent.config, self.agent.home_paths.root, 'feishu', adapter.actor_id,
+                ) is not None
                 payload = run_user_read(adapter, cloud_request, params, owner_id=str(self.agent.home_paths.owner_id),
                                         requested_scopes=requested_scopes, admin=admin)
                 payload['resource_authorization'] = dict(PLATFORM_READ_AUTHORIZATION)

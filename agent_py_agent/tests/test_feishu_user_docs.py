@@ -960,3 +960,45 @@ def test_owner_scope_missing_is_unchanged_one_note_and_one_request(feishu, caplo
     assert data['coverage']['reasons'][0]['required_scopes'] == list(FEISHU_USER_SCOPES['resolve_user_names'])
     assert len([call for call in _business(feishu) if call['path'].startswith('/contact/')]) == 1
     assert _owner_warnings(caplog) == []
+
+
+@pytest.mark.parametrize('case', ['user_a', 'main_p2p'])
+def test_disabled_admin_binding_uses_plain_coverage(feishu, case):
+    from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_owner_identity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    agent, actor = _owner(feishu, case)
+    bind_admin_channel_identity(agent.home_paths.root, 'feishu', actor)
+    agent.config.admin_channel_identity_enabled = False
+    base = SimpleNamespace(
+        config=AgentConfig(gateway_per_user_owner_scoping=True, admin_channel_identity_enabled=False),
+        home_paths=agent.home_paths,
+    )
+    dm = {'user_id': actor, 'metadata': {'channel': 'feishu', 'channel_chat_type': 'p2p'}}
+    assert _resolve_request_owner_identity(base, dm) == OwnerIdentity.provider_user('feishu', actor)
+    _owner_corpus(feishu, [COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    partial = next(r for r in data['coverage']['reasons'] if r['reason'] == 'owner_names_partial')
+    assert partial['message'] == '1 位所有者姓名暂不可见，已留空。'
+
+
+def test_disabled_admin_binding_blocks_tui_personal_read(feishu):
+    agent, _actor = _owner(feishu, 'main_tui')
+    agent.config.admin_channel_identity_enabled = False
+    _failed(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}),
+            'PERSONAL_IDENTITY_UNAVAILABLE')
+    assert feishu.server.calls == []
+
+
+def test_ordinary_owner_with_stored_admin_binding_uses_plain_coverage(feishu):
+    agent, actor = _owner(feishu, 'user_a')
+    bind_admin_channel_identity(agent.home_paths.root, 'feishu', actor)
+    assert agent.config.admin_channel_identity_enabled is True
+    _owner_corpus(feishu, [COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    partial = next(r for r in data['coverage']['reasons'] if r['reason'] == 'owner_names_partial')
+    assert partial['message'] == '1 位所有者姓名暂不可见，已留空。'

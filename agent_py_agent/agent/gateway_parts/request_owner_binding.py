@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from ..runtime_errors import DataCorruptionError
-from ..user_space import admin_channel_identity, owner_resolver
+from ..user_space import admin_channel_identity
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from .ask_surface import REQUEST_SURFACE_KEY, current_ask_surface
 
@@ -83,12 +83,10 @@ def private_channel_identity(request_payload: dict) -> tuple[str, str] | None:
     return channel, user_id
 
 
-# LLM: 开关读显式配置，基础owner必须正是local/main；C与Agent不能各自推导另一管理员目标。
+# LLM: 开关读显式配置，基础owner必须正是local/main；C与Agent共用user_space唯一启用判据。
 # 函数用途: 在不物化Agent时复用原管理员私聊启用条件。
 def _admin_channel_identity_enabled_for_config(config) -> bool:
-    if not bool(getattr(config, "admin_channel_identity_enabled", False)):
-        return False
-    return owner_resolver.owner_identity_from_config(config) == owner_resolver.OwnerIdentity.local_main()
+    return admin_channel_identity.admin_channel_identity_enabled_for_config(config)
 
 
 # LLM: Agent查询与C查询共用唯一安全绑定读；此适配只传真实配置/根，不从请求或模型声明构造宿主。
@@ -103,14 +101,8 @@ def admin_channel_identity_for_request(agent, request_payload: dict):
 # 函数用途: 供C和原Agent同源匹配管理员私聊，不创建业务目录，沿原安全读取次数与权限门。
 def _admin_channel_identity_from_config(config, home_root, request_payload: dict, *, binding_snapshot=None):
     identity = private_channel_identity(request_payload) if isinstance(request_payload, dict) else None
-    if identity is None or not _admin_channel_identity_enabled_for_config(config):
+    if identity is None:
         return None
-    if not home_root:
-        return None
-
-    if binding_snapshot is not None:
-        if type(binding_snapshot) is not admin_channel_identity.AdminChannelIdentitySnapshot:
-            raise ValueError("admin_binding_snapshot_required")
-        return next((item for item in binding_snapshot.identities if (item.channel, item.user_id) == identity), None)
-
-    return admin_channel_identity.find_admin_channel_identity(home_root, *identity)
+    return admin_channel_identity.find_active_admin_channel_identity(
+        config, home_root, *identity, binding_snapshot=binding_snapshot,
+    )
