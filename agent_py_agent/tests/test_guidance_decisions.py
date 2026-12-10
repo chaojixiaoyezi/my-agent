@@ -43,6 +43,7 @@ from agent_py_agent.agent.settings.model_profiles import (
     ModelProfileError,
     execute_model_profile_operation,
 )
+from agent_py_agent.agent.tooling.feishu_auth_tool import FeishuAuthTool
 from agent_py_agent.agent.tooling.gateway_restart_tool import RestartGatewayTool
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
@@ -399,3 +400,67 @@ def test_deployment_parameter_read_only_guidance_uses_admin_decision_without_cli
         assert "my-agent " not in view
         assert "决定是否" in view
         assert "/restart" in view and "restart_gateway" in view
+
+
+@pytest.mark.parametrize("caller", ["tui_admin", "feishu_user"])
+def test_pending_authorize_retry_never_claims_card_was_sent_when_delivery_unconfirmed(
+    tmp_path, monkeypatch, caller,
+):
+    config = CapabilityConfig(feishu_oauth_redirect_uri="https://callback.example.invalid/feishu/oauth/callback")
+    monkeypatch.setattr(oauth, "deployment_capability_config", lambda _home: config)
+    agent, sent = _prepare_caller(tmp_path, caller)
+    run_id = str(agent._current_run_params.run_id)
+    attempts = []
+
+    def timeout_send(target, card, **_kwargs):
+        attempts.append(target)
+        raise TimeoutError("synthetic adapter timeout")
+
+    agent.channel_registry.register_adapter(
+        "feishu",
+        SimpleNamespace(
+            app_id="synthetic-app",
+            app_secret="Synthetic-App-Secret",
+            send_control_card=timeout_send,
+            _get_tenant_access_token=lambda: "Synthetic-Tenant-Token",
+        ),
+        capabilities=ChannelCapabilities(control_cards=True, proactive=True),
+    )
+
+    first = FeishuAuthTool(agent).execute({"action": "authorize"})
+    assert not first.ok and first.effect_outcome == "unknown" and len(attempts) == 1
+
+    direct_retry = FeishuAuthTool(agent).execute({"action": "authorize"})
+    retry = execute_registry_test_call(
+        agent.tools, "feishu_auth", {"action": "authorize"},
+        allowed_tools=["feishu_auth"], run_id=run_id, call_id="call-retry", register_with=agent,
+    )
+    assert not retry.ok and retry.effect_outcome == "not_started" and len(attempts) == 1
+    assert not direct_retry.ok and direct_retry.effect_outcome == "not_started" and len(attempts) == 1
+    rendered = render_tool_result_for_live_prompt(retry, {})
+    for visible in (retry.output, direct_retry.output, direct_retry.next_action or "", rendered):
+        assert "已私发" not in visible, (caller, visible)
+    assert "未确认" in retry.output
+    assert "revoke" in (direct_retry.next_action or "") and "authorize" in (direct_retry.next_action or "")
+    assert sent == []
+
+    assert FeishuAuthTool(agent).execute({"action": "revoke"}).ok
+    confirmed_sent = []
+    agent.channel_registry.register_adapter(
+        "feishu",
+        SimpleNamespace(
+            app_id="synthetic-app",
+            app_secret="Synthetic-App-Secret",
+            send_control_card=lambda target, card, **_kw: (
+                confirmed_sent.append(target) or {"message_id": "om_ok", "chat_id": f"oc_dm_{target}"}
+            ),
+            _get_tenant_access_token=lambda: "Synthetic-Tenant-Token",
+        ),
+        capabilities=ChannelCapabilities(control_cards=True, proactive=True),
+    )
+    assert FeishuAuthTool(agent).execute({"action": "authorize"}).ok and len(confirmed_sent) == 1
+    confirmed_retry = FeishuAuthTool(agent).execute({"action": "authorize"})
+    assert not confirmed_retry.ok and confirmed_retry.effect_outcome == "not_started"
+    assert confirmed_retry.result_envelope["error_details"]["delivery"]["status"] == "confirmed"
+    assert "已私发" in (confirmed_retry.next_action or "")
+

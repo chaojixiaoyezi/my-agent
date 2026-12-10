@@ -349,6 +349,17 @@ def _fail_oauth(agent, actor, input_id):
         resolve_input_dependency(agent, input_id, status="failed")
 
 
+def _pending_delivery_confirmed(row: object) -> bool:
+    control = row.get("im_control") if isinstance(row, dict) else None
+    return (
+        isinstance(control, dict)
+        and isinstance(control.get("message_id"), str)
+        and bool(control["message_id"].strip())
+        and isinstance(control.get("chat_id"), str)
+        and bool(control["chat_id"].strip())
+    )
+
+
 # LLM: private link/state 绑定本 owner 原任务，缺执行上下文先拒绝；容量或明确未发送写 failed 清密文，送达未确认保留原请求与输入，缺依赖不补偿建账。
 # 函数用途: 先登记必要输入再发送本人 OAuth 卡，登记失败不发卡，立即返回可归档的等待引用或固定错误。
 def request_oauth(agent, *, invocation_mode=None):
@@ -374,7 +385,15 @@ def request_oauth(agent, *, invocation_mode=None):
     with _credential_mutation(agent, oauth_path(agent, actor)) as admission:
         previous = read_json_object_report(oauth_path(agent, actor), context="oauth.request").payload
         if previous and previous.get("status") in {"pending", "exchanging"} and previous.get("expires_at", 0) > time.time():
-            raise FeishuOAuthError("本人授权已有待处理请求，请完成或撤销原授权。", phase="authorize", reason_code="OAUTH_PENDING_REQUEST_EXISTS")
+            confirmed = _pending_delivery_confirmed(previous)
+            raise FeishuOAuthError(
+                "本人授权已有待处理请求，请完成或撤销原授权。"
+                if confirmed
+                else "本人授权已有待处理请求，前一次登录卡送达尚未确认，未重复发送新卡。",
+                phase="authorize",
+                reason_code="OAUTH_PENDING_REQUEST_EXISTS",
+                delivery={"status": "confirmed" if confirmed else "unknown"},
+            )
         _save_credential_row(admission, oauth_path(agent, actor), row)
     try:
         create_input_dependency(agent, scope, input_id=nonce, provider="feishu_oauth", expires_at=expires,

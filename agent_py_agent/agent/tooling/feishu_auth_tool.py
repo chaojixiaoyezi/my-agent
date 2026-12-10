@@ -90,11 +90,25 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
         # 本人飞书身份在建记录、发卡之前解析（request_oauth 先 oauth_actor）：认不出本人就是"未发起"，不是存储异常或未知副作用。
         reason = "PERSONAL_IDENTITY_UNAVAILABLE"
     if reason == "OAUTH_PENDING_REQUEST_EXISTS":
+        delivery = dict(exc.delivery) if isinstance(exc, FeishuOAuthError) and exc.delivery else {"status": "unknown"}
+        pending_details = {
+            **details,
+            "reason_code": "OAUTH_PENDING_REQUEST_EXISTS",
+            "delivery": delivery,
+            "available_entry": 'feishu_auth(action="status")',
+        }
+        if delivery.get("status") == "confirmed":
+            return (
+                "本人飞书授权已有未到期的待处理登录卡，未重复发送新卡。",
+                "not_started",
+                '请提示用户完成已私发的飞书登录授权卡，或先调用 feishu_auth(action="status") 核实、必要时调用 feishu_auth(action="revoke") 撤销旧请求后再重新 authorize。',
+                pending_details,
+            )
         return (
-            "本人飞书授权已有未到期的待处理登录卡，未重复发送新卡。",
+            "本人飞书授权已有未到期的待处理请求，前一次登录卡送达尚未确认，未重复发送新卡。",
             "not_started",
-            '请提示用户完成已私发的飞书登录授权卡，或先调用 feishu_auth(action="status") 核实、必要时调用 feishu_auth(action="revoke") 撤销旧请求后再重新 authorize。',
-            {**details, "reason_code": "OAUTH_PENDING_REQUEST_EXISTS", "available_entry": 'feishu_auth(action="status")'},
+            '请由用户先查看飞书私聊是否收到登录授权卡：若已收到请直接完成授权；若未收到，请由用户决定调用 feishu_auth(action="revoke") 撤销原待处理请求后再调用 feishu_auth(action="authorize") 发送新卡（也可先调用只读 feishu_auth(action="status") 核对状态）。',
+            pending_details,
         )
     if reason == "NETWORK_DISABLED":
         return (

@@ -3197,7 +3197,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="OAUTH_PENDING_REQUEST_EXISTS",
         category="state",
         action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
-        hint="已有未到期的本人授权请求，未重复发卡；请用户完成原登录卡，或先查询状态、必要时撤销原请求后再发起，不并行发送第二张卡。",
+        hint="已有未到期的本人授权请求，未重复发卡；请用户确认是否收到原登录卡（已收到请完成授权，未收到时先撤销原请求后再发起），不并行发送第二张卡。",
     ),
     _error_entry(
         code="OAUTH_RECORD_UNREADABLE",

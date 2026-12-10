@@ -554,3 +554,19 @@ def test_unsettled_host_error_from_card_delivery_propagates_unchanged(ctx, monke
     row = _row(ctx)
     assert caught.value is raised
     assert row["status"] == "pending" and _input_status(ctx, row["input_id"]) == "pending"
+
+
+def test_pending_retry_preserves_unknown_delivery(ctx, ledger):
+    attempts = _card_adapter(ctx, TimeoutError("synthetic timeout"))
+    first = _authorize_operation(ctx, ledger, "oauth-unknown")
+    retry = FeishuAuthTool(ctx.agent).execute({"action": "authorize"})
+    assert first.effect_outcome == "unknown" and len(attempts) == 1
+    assert retry.effect_outcome == "not_started"
+    assert "已私发" not in retry.next_action
+    assert "已私发" not in retry.output
+    assert retry.result_envelope["error_details"]["reason_code"] == "OAUTH_PENDING_REQUEST_EXISTS"
+    assert retry.result_envelope["error_details"]["delivery"]["status"] == "unknown"
+    assert "未确认" in retry.output
+    assert 'feishu_auth(action="revoke")' in retry.next_action
+    assert 'feishu_auth(action="authorize")' in retry.next_action
+
