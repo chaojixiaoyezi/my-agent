@@ -341,6 +341,8 @@ def docs_search_live_view(result: dict) -> str:
     for row in result.get('items') or []:
         view = {key: row[key] for key in ('title', 'type', 'resource_id', 'url', 'owner_name', 'updated_at',
                                           'excerpt_status') if row.get(key) not in (None, '')}
+        if row.get('owner_is_self') and not view.get('owner_name'):
+            view['owner_name'] = '本人'
         if not view.get('owner_name') and row.get('owner_id'):
             view['owner_id'] = row['owner_id']
         if row.get('excerpts'):
@@ -435,9 +437,13 @@ def _attach_metadata(session: _ReadSession, items: list[dict], coverage: _Covera
 
 
 # LLM: 姓名只按本人 token 现查、只存在于本次结果；缺通讯录权限时整批留空并给一条说明，不改用机器人身份绕过。
+#   本人 open_id 是宿主核验过的授权身份（授权时已与 /authen/v1/user_info 比对）：本人的文档不查通讯录（应用的通讯录
+#   权限范围可能连本人都不含），只标 owner_is_self，模型视图显示「本人」；授权记录不存姓名，不为此新增存储。
 # 函数用途: 为命中所有者补姓名，查询人数有上限。
 def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Coverage) -> None:
-    owners = list(dict.fromkeys(row['owner_id'] for row in items if row['owner_id'].startswith('ou_')))
+    self_id = str(getattr(session.adapter, 'actor_id', '') or '')
+    owners = list(dict.fromkeys(row['owner_id'] for row in items
+                                if row['owner_id'].startswith('ou_') and row['owner_id'] != self_id))
     other_ids = sum(1 for row in items if row['owner_id'] and not row['owner_id'].startswith('ou_'))
     if other_ids:
         coverage.reason('owner_id_not_open_id', f'{other_ids} 个命中的所有者编号不是 open_id，无法查姓名，已留空。', {'count': other_ids})
@@ -474,6 +480,8 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
             failed += 1
     for row in items:
         row['owner_name'] = names.get(row['owner_id'], '')
+        if self_id and row['owner_id'] == self_id:
+            row['owner_is_self'] = True
     if failed:
         coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。',
                         {'count': failed, 'provider_codes': codes})

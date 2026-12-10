@@ -836,3 +836,36 @@ def test_owner_lookup_failures_keep_provider_codes_and_log_once(feishu, caplog, 
     assert warnings == [f'docs_search owner names unresolved: failed=2 provider_codes={{"{code}": 2}}']
     assert 'ou_' not in warnings[0] and '同事' not in warnings[0]
     assert not any(secret in warnings[0] for secret in TOKENS.values())
+
+
+# 函数用途: 取宿主交给模型的 docs_search 视图（与归档的完整结果分开）。
+def _live_view(result):
+    live = result.metadata['handler_details']['tool_output_policy']['live_prompt_output']
+    return live, json.loads(live)
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+def test_own_docs_resolve_as_self_without_contact_lookup(feishu, case):
+    # 现场形状：本人周报与一位同事的文档交替；应用通讯录范围连本人都不含（41050），旧代码两人都查且都失败。
+    agent, actor = _owner(feishu, case)
+    _owner_corpus(feishu, [actor, COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+    result = _call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD})
+    data = _ok(result)
+    mine = [item for item in data['items'] if item['owner_id'] == actor]
+    theirs = [item for item in data['items'] if item['owner_id'] == COLLEAGUES[0]]
+    assert len(mine) == len(theirs) == 10
+    assert all(item['owner_is_self'] is True and item['owner_name'] == '' for item in mine)
+    assert not any('owner_is_self' in item for item in theirs)
+    # 本人不查通讯录：只查同事一人，覆盖说明只计这一位。
+    contact = [call['path'] for call in _business(feishu) if call['path'].startswith('/contact/')]
+    assert contact == [f'/contact/v3/users/{COLLEAGUES[0]}'] and data['request_count'] == 2
+    reasons = {row['reason']: row for row in data['coverage']['reasons']}
+    assert reasons['owner_names_partial']['count'] == 1 and reasons['owner_names_partial']['provider_codes'] == {'41050': 1}
+    _live, view = _live_view(result)
+    assert len(view['items']) == 20
+    for item, row in zip(view['items'], data['items'], strict=True):
+        if row['owner_id'] == actor:
+            assert item['owner_name'] == '本人' and 'owner_id' not in item
+        else:
+            assert item['owner_id'] == COLLEAGUES[0] and 'owner_name' not in item
