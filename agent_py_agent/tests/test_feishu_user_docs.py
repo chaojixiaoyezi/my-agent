@@ -869,3 +869,94 @@ def test_own_docs_resolve_as_self_without_contact_lookup(feishu, case):
             assert item['owner_name'] == '本人' and 'owner_id' not in item
         else:
             assert item['owner_id'] == COLLEAGUES[0] and 'owner_name' not in item
+
+
+# 管理员（TUI / 管理员飞书私聊，owner local/main）拿到开发者后台的决定；普通飞书用户只看到“姓名暂不可见”。
+_NO_HOST_STEPS = ('服务器', '命令行', 'CLI', '终端', 'my-agent', '重启')
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'main_p2p', 'user_a'])
+@pytest.mark.parametrize(('status', 'code'), [(400, 41050), (400, 40004), (400, 41012), (429, 99991400)])
+def test_contact_range_denial_is_an_admin_decision_and_plain_for_users(feishu, case, status, code):
+    agent, _actor = _owner(feishu, case)
+    _owner_corpus(feishu, COLLEAGUES[:2])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (status, code)
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    message = {row['reason']: row for row in data['coverage']['reasons']}['owner_names_partial']['message']
+    if case.startswith('main') and code in {40004, 41050}:
+        assert message.startswith('2 位所有者姓名暂不可见，已留空。其中 2 位') and f'错误码 {code}' in message
+        assert '请管理员决定' in message and '飞书开发者后台' in message and '「通讯录权限范围」' in message
+        assert '发布新版本' in message and '不扩大则姓名继续留空' in message
+    else:
+        # 普通用户或非范围原因（离职/不存在、限流）：不给后台步骤。
+        assert message == '2 位所有者姓名暂不可见，已留空。'
+    assert not any(word in message for word in _NO_HOST_STEPS)
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+def test_mixed_owner_failures_count_each_code_and_resolve_self(feishu, caplog, case):
+    agent, actor = _owner(feishu, case)
+    _owner_corpus(feishu, [actor, *COLLEAGUES[:5]])
+    for owner, failure in zip(COLLEAGUES, [(400, 41050), (400, 40004), (400, 41012), (429, 99991400)]):
+        feishu.server.errors[('GET', f'/contact/v3/users/{owner}')] = failure
+    caplog.set_level(logging.WARNING, logger=_READS_LOG)
+    result = _call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD, 'count': 50})
+    data = _ok(result)
+    contact = [call['path'].rsplit('/', 1)[1] for call in _business(feishu) if call['path'].startswith('/contact/')]
+    assert contact == COLLEAGUES[:5]
+    partial = {row['reason']: row for row in data['coverage']['reasons']}['owner_names_partial']
+    assert partial['count'] == 4 and partial['provider_codes'] == {'41050': 1, '40004': 1, '41012': 1, '99991400': 1}
+    assert _owner_warnings(caplog) == ['docs_search owner names unresolved: failed=4 '
+                                       'provider_codes={"40004": 1, "41012": 1, "41050": 1, "99991400": 1}']
+    if case == 'main_tui':
+        assert '其中 2 位' in partial['message'] and '错误码 40004、41050' in partial['message']
+    else:
+        assert partial['message'] == '4 位所有者姓名暂不可见，已留空。'
+    _live, view = _live_view(result)
+    shown = {(item.get('owner_name'), item.get('owner_id')) for item in view['items']}
+    assert shown == {('本人', None), ('同事4', None), *((None, owner) for owner in COLLEAGUES[:4])}
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+def test_owner_names_at_10x_live_scale_keep_live_view_bounded(feishu, caplog, case):
+    # 10× 现场：560 命中（现场 56）、20 位所有者（现场 2，含本人），单次取飞书上限 50 条；同事交替范围拒绝与限流。
+    agent, actor = _owner(feishu, case)
+    _owner_corpus(feishu, [actor, *COLLEAGUES[:19]], total=560)
+    for index, owner in enumerate(COLLEAGUES[:19]):
+        feishu.server.errors[('GET', f'/contact/v3/users/{owner}')] = (400, 41050) if index % 2 == 0 else (429, 99991400)
+    caplog.set_level(logging.WARNING, logger=_READS_LOG)
+    result = _call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD, 'count': 50})
+    data = _ok(result)
+    assert len(data['items']) == 50 and data['total'] == 560 and data['next_offset'] == 50
+    contact = [call['path'].rsplit('/', 1)[1] for call in _business(feishu) if call['path'].startswith('/contact/')]
+    assert contact == COLLEAGUES[:DocsReadLimits.NAME_LOOKUPS_MAX] and data['request_count'] == 1 + len(contact)
+    reasons = {row['reason']: row for row in data['coverage']['reasons']}
+    assert reasons['owner_names_truncated']['count'] == 19 - DocsReadLimits.NAME_LOOKUPS_MAX
+    assert reasons['owner_names_partial']['provider_codes'] == {'41050': 5, '99991400': 5}
+    assert len(_owner_warnings(caplog)) == 1
+    assert sum(item.get('owner_is_self', False) for item in data['items']) == 3
+    # 模型视图：大小有界、形状固定；每条要么有姓名（本人显示「本人」），要么留 owner_id，放不下的只计数。
+    live, view = _live_view(result)
+    assert len(live) <= DocsReadLimits.LIVE_VIEW_MAX_CHARS
+    assert set(view) <= {'action', 'query', 'total', 'has_more', 'next_offset', 'items', 'coverage',
+                         'omitted_items', 'omitted_note'}
+    assert view['coverage'] == data['coverage'] and len(view['items']) + view.get('omitted_items', 0) == 50
+    for item, row in zip(view['items'], data['items']):
+        assert set(item) <= {'title', 'type', 'resource_id', 'url', 'owner_name', 'owner_id', 'updated_at'}
+        assert ('owner_name' in item) != ('owner_id' in item)
+        assert item.get('owner_name') == ('本人' if row['owner_id'] == actor else None)
+    assert any(item.get('owner_name') == '本人' for item in view['items'])
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'user_a'])
+def test_owner_scope_missing_is_unchanged_one_note_and_one_request(feishu, caplog, case):
+    # 缺通讯录 scope 仍是原来的单条说明并立即停查（守卫：修复前后都应通过）。
+    agent, _actor = _owner(feishu, case)
+    _owner_corpus(feishu, COLLEAGUES[:2])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 99991679)
+    caplog.set_level(logging.WARNING, logger=_READS_LOG)
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    assert [row['reason'] for row in data['coverage']['reasons']] == ['owner_names_scope_missing']
+    assert data['coverage']['reasons'][0]['required_scopes'] == list(FEISHU_USER_SCOPES['resolve_user_names'])
+    assert len([call for call in _business(feishu) if call['path'].startswith('/contact/')]) == 1
+    assert _owner_warnings(caplog) == []
