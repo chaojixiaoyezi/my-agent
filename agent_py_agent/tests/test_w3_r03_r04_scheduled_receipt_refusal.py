@@ -24,9 +24,12 @@ def test_refused_scheduled_run_closes_its_task_link_and_task_run(tmp_path):
         scheduler.tick(now=case.job["next_run_at"])
     assert caught.value.error_code == "BACKGROUND_RECEIPT_CONTRACT_INVALID"
     history, errors = case.agent.scheduler_repository.history()
-    assert not errors and history[0]["status"] == "failed" and len(prompts) == 2 and not channels.attempts
+    assert not errors and history[0]["status"] == "failed" and len(prompts) == 2
+    # 被拒的回执正文不发出；这一轮失败只按监控注意力发一条失败提醒。
+    assert [(context.idempotency_key.split(":", 1)[0], "BACKGROUND_RECEIPT_CONTRACT_INVALID" in envelope.content)
+            for context, envelope, _receipt in channels.attempts] == [("monitor-attention", True)]
     run_id = history[0]["run_id"]
     assert case.store.tasks.load(run_id).status == "failed"
     runs = case.agent.subagents.runtime_db.task_runs_for_task(run_id)
     assert runs and all(row["closed_at"] > 0 and row["status"] == "failed" for row in runs)
-    assert scheduler.tick(now=case.job["next_run_at"] + 31) == [] and len(prompts) == 2
+    assert scheduler.tick(now=case.job["next_run_at"] + 31) == [] and len(prompts) == 2 and len(channels.attempts) == 1
