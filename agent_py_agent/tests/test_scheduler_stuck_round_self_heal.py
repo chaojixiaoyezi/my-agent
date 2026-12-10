@@ -400,6 +400,60 @@ def test_runtime_backed_unknown_parent_reconciles_its_blocked_child(tmp_path, ow
     assert (request.id, request.status) == (request_id, "CLOSED")
 
 
+def _publish_legacy_attention(store, thread_id, run_id):
+    return store.wakes.raise_signal({
+        "thread_id": thread_id, "root_task_id": run_id, "reason": "scheduled_job_due", "urgency": "normal",
+        "dedupe_key": f"scheduler-attention:{run_id}", "metadata": {"scheduler_attention_delivery": True},
+    })
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_attention_wake_repository_error_defers_without_aborting_siblings(tmp_path, owner, monkeypatch, caplog):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+    from agent_py_agent.agent.scheduler.repository import SchedulerStoreBusyError
+
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    signal = _publish_legacy_attention(store, job["thread_id"], "srun_busy")
+    sibling = _publish_legacy_attention(store, job["thread_id"], "srun_sibling")
+    current = time.time()
+    calls = []
+
+    def read(run_id):
+        calls.append(run_id)
+        if run_id == signal.root_task_id:
+            raise SchedulerStoreBusyError("synthetic store contention")
+        return {"thread_id": sibling.thread_id, "status": "done"}
+
+    monkeypatch.setattr(repo, "effect_run", read)
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+    assert scheduler.tick_thread(signal.thread_id, now=current) == []
+    assert [row.wake_signal_id for row in store.wakes.pending()] == [signal.wake_signal_id]
+    retry_at = scheduler._wake_retry_after[signal.wake_signal_id]
+    assert retry_at > current
+    assert scheduler.tick_thread(signal.thread_id, now=current) == []
+    assert calls.count(signal.root_task_id) == 1
+    assert scheduler.tick_thread(signal.thread_id, now=retry_at) == []
+    assert calls.count(signal.root_task_id) == 2
+    diagnostics = [record for record in caplog.records if signal.wake_signal_id in record.getMessage()]
+    assert len(diagnostics) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_attention_wake_retires_when_its_run_is_missing(tmp_path, owner):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+
+    agent, repo, job = _case(tmp_path, owner)
+    store = agent.conversation_store
+    signal = _publish_legacy_attention(store, job["thread_id"], "srun_missing")
+    assert repo.effect_run(signal.root_task_id) is None
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+    assert scheduler.tick_thread(signal.thread_id, now=time.time()) == []
+    assert store.wakes.pending() == []
+    assert signal.wake_signal_id not in scheduler._wake_retry_after
+    assert _notices(agent, job) == []
+
+
 @pytest.mark.parametrize("owner", OWNERS)
 def test_self_settled_unknown_parent_reconciles_orphaned_capability_request(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.conversation.runtime_reconciliation import (

@@ -3467,18 +3467,32 @@ def _consume_pending_wake_signals(
 
 
 def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
+    from ..common.cancellation import ToolCancelled
     from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
     from .background_delivery import flush_attention
 
+    wake_id = signal.wake_signal_id
+    retry_at = current + poison_backoff_seconds(1)
     repo = getattr(scheduler.scheduler_service, 'repository', None)
-    run = repo.effect_run(signal.root_task_id) if repo is not None else None
-    verified = (run is not None and run['thread_id'] == signal.thread_id
-                and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
-    if run is not None and (not verified or flush_attention(scheduler.runtime.agent, run['job_id'])):
-        scheduler._mark_signal(signal, current, handled)
-        scheduler._wake_retry_after.pop(signal.wake_signal_id, None)
-    else:
-        scheduler._wake_retry_after[signal.wake_signal_id] = current + poison_backoff_seconds(1)
+    try:
+        if repo is not None:
+            run = repo.effect_run(signal.root_task_id)
+            verified = (run is not None and run['thread_id'] == signal.thread_id
+                        and run['status'] == 'unknown' and run.get('error_code') == CANCEL_UNCONFIRMED_CODE)
+            if not verified or flush_attention(scheduler.runtime.agent, run['job_id']):
+                scheduler._mark_signal(signal, current, handled)
+                scheduler._wake_retry_after.pop(wake_id, None)
+                return
+    except ToolCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 单条提醒的持久化异常不能阻断同线程其他工作。
+        if wake_id not in scheduler._wake_retry_after:
+            _HEARTBEAT_LOGGER.warning(
+                'SCHEDULER_ATTENTION_WAKE_DEFERRED wake_id=%s error_type=%s reason_code=%s retry_at=%s '
+                'effect_outcome=recheck_persisted_state next_action=retry_attention_wake',
+                wake_id, type(exc).__name__, getattr(exc, 'error_code', '-') or '-', retry_at,
+            )
+    scheduler._wake_retry_after[wake_id] = retry_at
 
 
 # LLM: 跳过只决定本 tick 不运行；除明确 stale/已投递分支外不得消费持久信号。
