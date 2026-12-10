@@ -405,7 +405,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "GATEWAY_RESTART_NOT_HOSTED", "tool",
         RecoveryAction.REPORT_BLOCKER,
-        "当前会话不在 Gateway 进程内，无法安排安全重启；告诉用户由管理员在终端执行 my-agent gateway restart，不要用 shell 自停或 kill。",
+        "当前会话不在 Gateway 进程内运行，本次未安排安全重启；请管理员决定是否在连接该 Gateway 的会话（如已绑定的管理员私聊或连接 Gateway 的会话）中发送 /restart 或由助手调用 restart_gateway 安排排空重启（受监管部署也可由监督器自动拉起），不要用 shell 自停或 kill。",
     ),
     error_entry(
         "GATEWAY_RESTART_ADMIN_ONLY", "permission",

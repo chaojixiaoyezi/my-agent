@@ -113,7 +113,7 @@ def _add_flat(data: dict, payload: dict) -> None:
         raise ModelProfileError("待编辑模型已不存在。")
     provider_id = previous["provider_id"] if editing else "provider-" + key
     if editing and any(other != key and model["provider_id"] == provider_id for other, model in data["profiles"].items()):
-        raise ModelProfileError("此连接被多个模型使用，请在终端管理连接。")
+        raise ModelProfileError("此服务商连接正被多个模型共用，不能由单模型表单直接改写连接；如需只改本模型参数（不改密钥）可在对话中让助手单独更新该模型，如需独立连接和密钥请在 /model 点「私聊新增模型」新建后切换。")
     draft = dict(value)
     if editing:
         original = data["providers"][provider_id]
