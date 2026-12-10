@@ -216,19 +216,48 @@ def test_fresh_gateway_turn_auth_revoke_clears_the_ready_row(feishu, kind):
     assert _thread_links(owner, CONVERSATIONS[kind][1]) == []
 
 
-# LLM: 授权行损坏时核对失败不是身份缺失：新回合三种本人 owner 都如实报 status_unavailable 与原因码，不冒充 current_personal_identity_required。
-# 函数用途: 经真实 Gateway 回合锁定状态指引不掩盖核对故障。
-@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
-def test_fresh_gateway_turn_auth_status_reports_a_damaged_row_truthfully(feishu, kind):
-    owner = search_world._owner(feishu, kind)
+_DAMAGE = {'invalid_json': lambda text: text[:len(text) // 2],
+           'invalid_deadline': lambda text: json.dumps({**json.loads(text), 'ready_expires_at': 'soon'})}
+# 模型可见内容不得让用户去服务器改文件或查配额；这些宿主排查线索只进日志。
+_HOST_DETAILS = ('data/private_interactions', '磁盘配额')
+
+
+def _damage_row(owner, damage):
     path = search_world.oauth.oauth_path_for_home(owner.agent.home_paths.owner_home_dir, owner.actor)
-    path.write_text(json.dumps({**json.loads(path.read_text()), 'ready_expires_at': 'soon'}))
+    path.write_text(_DAMAGE[damage](path.read_text()))
+    return path
+
+
+# LLM: 授权行读不出或期限损坏时既不是“未授权”也不是身份缺失：新回合三种本人 owner 都如实报 status_unavailable 与
+#   OAUTH_RECORD_UNREADABLE，模型可见内容不含服务器路径或运维步骤。
+# 函数用途: 经真实 Gateway 回合锁定状态查询不掩盖损坏记录。
+@pytest.mark.parametrize('damage', ['invalid_json', 'invalid_deadline'])
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_auth_status_reports_a_damaged_row_truthfully(feishu, kind, damage):
+    _damage_row(search_world._owner(feishu, kind), damage)
     _agent, _response, (status,) = _turn(_gateway(feishu), kind, [{'action': 'status'}], tool='feishu_auth')
     head = status.partition('\n')[0]
     assert 'tool=feishu_auth' in head and 'status=succeeded' in head, status[:1200]
     assert '{"oauth_status": "status_unavailable"' in status, status[:1200]
-    assert '"status_error": {"reason_code": "OAUTH_STATUS_UNAVAILABLE", "exception_type": "ValueError"}' in status, status[:1200]
-    assert 'current_personal_identity_required' not in status
+    assert '"status_error": {"reason_code": "OAUTH_RECORD_UNREADABLE"' in status, status[:1200]
+    assert 'current_personal_identity_required' not in status and '"not_authorized"' not in status, status[:1200]
+    assert not any(detail in status for detail in _HOST_DETAILS), status[:1200]
+
+
+# LLM: 授权行读不出时撤销不能谎称 revoked：如实报未执行、记录未改动（not_started），下一步是用户决定重新授权，回合正常结束。
+# 函数用途: 经真实 Gateway 回合锁定撤销结果如实且不改写损坏记录。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_revoke_of_an_unreadable_row_is_truthful_and_changes_nothing(feishu, kind):
+    path = _damage_row(search_world._owner(feishu, kind), 'invalid_json')
+    before = path.read_bytes()
+    _agent, _response, (revoke,) = _turn(_gateway(feishu), kind, [{'action': 'revoke'}], tool='feishu_auth')
+    head = revoke.partition('\n')[0]
+    assert 'status=failed' in head and 'effect_outcome=not_started' in head, revoke[:1500]
+    assert 'OAUTH_RECORD_UNREADABLE' in revoke and '未执行撤销' in revoke, revoke[:1500]
+    # next_action 在 live prompt 里是 JSON 编码，比较前还原引号。
+    assert 'feishu_auth(action="authorize")' in revoke.replace('\\"', '"'), revoke[:1500]
+    assert '"status": "revoked"' not in revoke and not any(detail in revoke for detail in _HOST_DETAILS), revoke[:1500]
+    assert path.read_bytes() == before
 
 
 # LLM: 本机 TUI 没有唯一飞书管理员时，撤销在读写记录之前就认不出本人：如实报身份问题且未执行（not_started），

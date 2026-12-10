@@ -100,6 +100,14 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
             advice,
             {**details, "reason_code": "PERSONAL_IDENTITY_UNAVAILABLE", "available_entry": entry},
         )
+    if reason == "OAUTH_RECORD_UNREADABLE":
+        # 记录读不出时不改写原文件；这份授权已不能使用，下一步是用户的决定，不是让用户去修服务器上的文件。
+        return (
+            "已存的本人授权记录无法读取（OAUTH_RECORD_UNREADABLE），未执行撤销，记录未改动；这份授权已不能使用。",
+            "not_started",
+            '请由用户决定是否重新授权：调用 feishu_auth(action="authorize") 发送新的登录卡，完成后新授权替换这条记录，无需再次撤销。',
+            {**details, "reason_code": "OAUTH_RECORD_UNREADABLE", "available_entry": 'feishu_auth(action="authorize")'},
+        )
     if reason == "EXECUTION_SCOPE_INACTIVE":
         return (
             str(exc),
