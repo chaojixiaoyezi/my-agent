@@ -1610,7 +1610,7 @@ def _history_rows(manager, db, count, *, prefix, root, thread):
         index.upsert(task, connection=db)
 
 
-@pytest.mark.parametrize("history", [100, 1000, 10000])
+@pytest.mark.parametrize("history", [100, 1000, pytest.param(10000, marks=pytest.mark.slow)])
 def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, record_property, history):
     from agent_py_agent.tests.test_opus60_p1_view_purity import _ReadAudit
 
@@ -2124,7 +2124,7 @@ def _host(tmp_path, manager):
                            home_paths=SimpleNamespace(owner_home_dir=tmp_path)), thread
 
 
-@pytest.mark.parametrize("history", [100, 1000, 10000])
+@pytest.mark.parametrize("history", [100, 1000, pytest.param(10000, marks=pytest.mark.slow)])
 def test_hot_read_counts_depend_on_current_obligations_not_history(tmp_path, monkeypatch, record_property, history):
     manager = _selected_manager(tmp_path)
     host, thread = _host(tmp_path, manager)
