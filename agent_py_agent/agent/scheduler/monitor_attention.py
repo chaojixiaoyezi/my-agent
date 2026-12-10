@@ -292,6 +292,8 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     else:
         partial = is_partial_result(run)
         uncertain = run_is_uncertain(run) and not partial
+        if notice_suppressed and not uncertain:
+            return job
         # 部分失败是业务结果；未确认轮次按 Q1 绝不延后或暂停后续轮次；额度用完按额度结算约定「job 周期不动、不自动暂停（节奏交给供应侧的车道暂停）」
         #   （runtime._finish_quota_scheduler_run）：三者都照常按原因提醒一次，但不退避、不暂停，下一个到期照常执行。
         escalate = not (partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')

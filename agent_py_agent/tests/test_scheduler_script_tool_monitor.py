@@ -886,3 +886,83 @@ def test_paused_workflow_retry_skips_reexecution_and_preserves_single_external_e
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
 
+
+@pytest.mark.parametrize("sequence", ["unsuppressed_failure_after_suppressed", "silent_done_after_suppressed"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_suppressed_required_action_never_consumes_attention_episode(
+    tmp_path, provider, owner_id, sequence,
+):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+
+    case = _paused_workflow_monitor(tmp_path, tmp_path / "home", provider, owner_id)
+    service = case.agent.scheduler_service
+    repo = case.agent.scheduler_repository
+    try:
+        # Round 1: required_user_action notice explicitly suppressed by governance.
+        service.enqueue_ready_runs(now=1000)
+        signal_1 = case.agent.conversation_store.wakes.pending()[0]
+        claim_1 = service.claim_wake(signal_1, now=1001).claim
+        repo.mark_run_running(claim_1.run_id, claim_1.claim_id, now=1001)
+        service.finish(
+            claim_1,
+            status="failed",
+            response="",
+            delivery_status="suppressed",
+            delivery_reason="required_action_cancelled",
+            error_code="SCHEDULED_TASK_ABANDONED",
+            error_message="scheduled task ended as abandoned",
+            now=1002,
+        )
+        case.agent.conversation_store.wakes.mark_handled(signal_1.wake_signal_id, now=1002)
+        flush_attention(case.agent, case.job_id)
+
+        job_after_1 = repo.get_job(case.job_id)
+        assert (job_after_1.get("attention") or {}).get("episode") is None
+
+        # Round 2: either an unsuppressed failure with the exact same cause_key or a silent done round.
+        service.enqueue_ready_runs(now=1060)
+        signal_2 = case.agent.conversation_store.wakes.pending()[0]
+        claim_2 = service.claim_wake(signal_2, now=1061).claim
+        repo.mark_run_running(claim_2.run_id, claim_2.claim_id, now=1061)
+        if sequence == "unsuppressed_failure_after_suppressed":
+            service.finish(
+                claim_2,
+                status="failed",
+                response="",
+                delivery_status="suppressed",
+                delivery_reason="required_action_expression_failed",
+                error_code="SCHEDULED_TASK_ABANDONED",
+                error_message="scheduled task ended as abandoned",
+                now=1062,
+            )
+        else:
+            service.finish(
+                claim_2,
+                status="done",
+                response="",
+                delivery_status="suppressed",
+                delivery_reason="scheduled_job_due",
+                now=1062,
+            )
+        case.agent.conversation_store.wakes.mark_handled(signal_2.wake_signal_id, now=1062)
+        flush_attention(case.agent, case.job_id)
+
+        if provider == "local":
+            rows = [m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                    if m.role == "assistant"]
+            events = [m.metadata["monitor_attention_notice"]["event"]
+                      for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
+            if sequence == "unsuppressed_failure_after_suppressed":
+                assert events == ["first_failure"]
+            else:
+                assert events == []
+        else:
+            notice_attempts = [a for a in case.agent.delivery_service.attempts
+                               if a[0].idempotency_key.startswith("monitor-attention:")]
+            if sequence == "unsuppressed_failure_after_suppressed":
+                assert len(notice_attempts) == 1
+                assert "SCHEDULED_TASK_ABANDONED" in notice_attempts[0][1].content
+            else:
+                assert notice_attempts == []
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
