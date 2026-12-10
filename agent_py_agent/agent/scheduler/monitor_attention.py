@@ -107,6 +107,10 @@ def round_workflow_run_id(scheduler_run_id: str) -> str:
 #   工作流目标的运行编号、失败步骤、脚本及其副作用声明只认账本事实，不解析回执里的预览文字。
 def _round_facts(run) -> dict:
     facts = dict(_response_facts(run))
+    script = _outcome(run).get('script')
+    if isinstance(script, dict):
+        # 脚本目标：轮次结束时从脚本库正式记录取得的编号与副作用声明（回执里只有预览文字）。
+        facts.update(script)
     recorded = _outcome(run).get('workflow_run')
     if isinstance(recorded, dict):
         facts.update(recorded)
@@ -313,6 +317,20 @@ def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> 
     if sent:
         attention['last_sent'] = sent[-1]
     return {**job, 'attention': attention}
+
+
+# 函数用途: /schedule history 每行的裁决标注：结果未确认的轮次显示"待裁决"或已记录的裁决（只读 job 的 attention）；其它轮次返回空串。
+def round_decision_text(job, run) -> str:
+    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
+    item = next((entry for entry in attention.get('uncertain', []) if isinstance(entry, dict)
+                 and entry.get('scheduler_run_id') and entry.get('scheduler_run_id') == run.get('run_id')), None)
+    if item is None:
+        return ''
+    # 与 /schedule settle 回执的用词一致。
+    labels = {'confirm_done': '已发生', 'confirm_not_done': '未发生/接受不确定', 'redo': '重做（已另起新运行）',
+              'settled_elsewhere': '此前已裁决'}
+    decision = item.get('decision')
+    return '  结果未确认:待裁决' if decision is None else f"  裁决:{labels.get(decision, str(decision))}"
 
 
 # 函数用途: 记录用户/agent 对某个未确认轮次的裁决（只改 attention，原运行由 workflows settle 收口）。

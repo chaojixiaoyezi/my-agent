@@ -328,6 +328,50 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
         assert '{"' not in text and 'error_code' not in text and 'TOOL_OPERATION_OUTCOME_UNKNOWN' not in text, text
 
 
+# LLM: MN P-5（2026-12-09 真机 l1）：/schedule settle job115 not_done 1 之后 /schedule history 仍只显示 failed；脚本目标声明了
+#   external，attention.uncertain[*].script_effects 却是空串（回执是账本包装，声明只在预览文字里）。真实跑两轮未确认（TUI 与飞书）：
+#   待裁决项的副作用声明取自脚本库正式记录；裁决一轮后，经 /schedule 控制入口查看的历史里这一轮显示所记裁决，另一轮显示待裁决。
+# 函数用途: 守住脚本目标未确认轮次的副作用声明与历史里的裁决可见（两个渠道同一入口）。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_script_round_records_declared_effects_and_history_shows_the_settle_decision(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, script_code='import sys\nsys.exit(1)\n',
+                         script_effects='external', delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    repo = case.agent.scheduler_repository
+    for due in (1000, 1600):
+        case.agent.scheduler_service.enqueue_ready_runs(now=due)
+        case.scheduler.tick(now=due + 1)
+    job = repo.get_job(case.job['job_id'])
+    items = job['attention']['uncertain']
+    assert [item['script_effects'] for item in items] == ['external', 'external'], items
+    scope = (GatewayControlScope('main', 'local', '', resolved_owner=OwnerIdentity.local_main()) if owner == 'tui'
+             else GatewayControlScope('synthetic', 'feishu', 'oc_synthetic', metadata={'channel_chat_type': 'p2p'},
+                                      resolved_owner=OwnerIdentity.provider_user('feishu', owner_id)))
+
+    def control(text):
+        result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
+        assert result.ok, (result.error_code, result.message)
+        return result.message
+
+    settled = control(f"/schedule settle {job['job_id']} not_done 1")
+    assert '未发生' in settled, settled
+    lines = control(f"/schedule history {job['job_id']}").splitlines()[2:]  # 最新在前；裁决的是较早的第 1 个待裁决轮次
+    assert len(lines) == 2 and lines[1].endswith('裁决:未发生/接受不确定'), lines
+    assert lines[0].endswith('结果未确认:待裁决'), lines
+
+
 # LLM: RG B2：工作流目标的未确认轮次，target_outcome.response 是宿主账本的 TOOL_OPERATION_OUTCOME_UNKNOWN 包装，运行编号只在
 #   预览文字里，提醒只记了调度编号，/schedule settle 的 redo 被拒、done/not_done 到不了工作流运行。真实跑一轮：未声明副作用的
 #   脚本退出 1（分类固定为未确认，两种 owner 的沙箱联网能力不同），提醒与待裁决项须指向本轮的工作流运行，裁决须落到该运行。

@@ -560,6 +560,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
                 outcome[extra_key] = parsed[extra_key]
     if (workflow_facts := _round_workflow_facts(agent, claim.run)):
         outcome['workflow_run'] = workflow_facts
+    elif (script_facts := _round_script_facts(agent, claim.run)):
+        outcome['script'] = script_facts
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
         error_message=outcome['error_message'])
@@ -581,6 +583,25 @@ def _round_workflow_facts(agent, run) -> dict:
     if record.workflow_id != target.get('asset_id'):
         return {}
     return round_attention_facts(record)
+
+
+# LLM: 脚本目标的未确认回执是宿主账本包装，脚本编号与副作用声明只在预览文字里；按目标编号读脚本库的正式记录，
+#   读不到就不记，不从回执正文猜（与工作流目标读运行账本同一做法）。
+# 函数用途: 取本轮脚本目标的提醒事实（脚本编号、副作用声明），非脚本目标返回空。
+def _round_script_facts(agent, run) -> dict:
+    from ..assets.script_effects import script_effects
+    from ..assets.script_store import ScriptStore
+
+    target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
+    if target.get('kind') != 'script' or not target.get('asset_id'):
+        return {}
+    try:
+        record = ScriptStore(agent.home_paths.owner_home_dir).get_script(str(target['asset_id']))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    return {'script_id': str(target['asset_id']), 'script_effects': script_effects(record)}
 
 
 def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, ok, code, count, error_message=''):
