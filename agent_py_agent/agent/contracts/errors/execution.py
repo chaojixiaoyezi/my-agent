@@ -3200,6 +3200,18 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="已有未到期的本人授权请求，未重复发卡；请用户完成原登录卡，或先查询状态、必要时撤销原请求后再发起，不并行发送第二张卡。",
     ),
     _error_entry(
+        code="OAUTH_RECORD_UNREADABLE",
+        category="state",
+        action=RecoveryAction.REQUEST_USER_INPUT,
+        hint="已存的本人授权记录无法读取，这份授权已不能使用，系统不会猜测或沿用它；由用户决定是否重新授权：调用 feishu_auth(action=\"authorize\") 发送新的登录卡，完成后新授权替换这条记录，不让用户去服务器改文件或运行命令。",
+    ),
+    _error_entry(
+        code="OAUTH_STATUS_UNAVAILABLE",
+        category="state",
+        action=RecoveryAction.RETRY_AFTER_BACKOFF,
+        hint="本人授权状态暂时无法核对，这不是缺少本人身份，已存授权未改动；稍后重试 feishu_auth(action=\"status\")，仍失败时由用户决定是否重新授权，不让用户去服务器改文件或运行命令。",
+    ),
+    _error_entry(
         code="PERSONAL_IDENTITY_UNAVAILABLE",
         category="permission",
         action=RecoveryAction.REPORT_BLOCKER,
