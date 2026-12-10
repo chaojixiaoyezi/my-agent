@@ -540,27 +540,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         if ok:
             raise
         parsed = output
-    from ..common.log_redaction import redact_sensitive_text
-
-    error_line = ''
-    if isinstance(parsed, dict):
-        raw_message = (
-            parsed.get('error_message')
-            or (parsed.get('escalation_context') or {}).get('error_message')
-            or parsed.get('stderr_preview')
-            or parsed.get('error')
-            or parsed.get('message')
-            or ''
-        )
-        message = redact_sensitive_text(str(raw_message or '').strip())[:500]
-        # 失败原因取自 stderr（如 Python 回溯：开头是启动器的调用栈，真正的原因在最后的异常行）时，提醒的简短原因
-        #   用最后一条有内容的行；在 500 字截断之前取，脱敏、有界（MN-2 (a)）。
-        stderr_texts = (parsed.get('stderr_preview'), (parsed.get('escalation_context') or {}).get('stderr_preview'))
-        lines = [line.strip() for line in str(raw_message or '').splitlines() if line.strip()]
-        if not ok and len(lines) > 1 and isinstance(raw_message, str) and raw_message in stderr_texts:
-            error_line = redact_sensitive_text(lines[-1])[:300]
-    else:
-        message = redact_sensitive_text(str(output or '').strip())[:500]
+    message, error_line = ('', '') if ok else tool_failure_detail(parsed)
     exit_code = parsed.get('exit_code') if isinstance(parsed, dict) and type(parsed.get('exit_code')) is int else None
     resolved_code = '' if ok else (code or 'SCHEDULER_EXECUTION_TARGET_FAILED')
     if not ok and not message:
@@ -581,6 +561,25 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
         error_message=outcome['error_message'])
+
+
+def tool_failure_detail(receipt) -> tuple[str, str]:
+    """从工具回执取脱敏说明和 stderr 的异常行，在截断长回溯前保留原因。"""
+    from ..common.log_redaction import redact_sensitive_text
+
+    if not isinstance(receipt, dict):
+        return redact_sensitive_text(str(receipt or '').strip())[:500], ''
+    context = receipt.get('escalation_context')
+    context = context if isinstance(context, dict) else {}
+    stderr = receipt.get('stderr_preview') or context.get('stderr_preview')
+    raw = (receipt.get('error_message') or context.get('error_message') or stderr
+           or receipt.get('error') or receipt.get('message') or '')
+    message = redact_sensitive_text(str(raw).strip())[:500]
+    if isinstance(raw, str) and raw in (receipt.get('stderr_preview'), context.get('stderr_preview')):
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if len(lines) > 1:
+            return message, redact_sensitive_text(lines[-1])[:300]
+    return message, ''
 
 
 # LLM: 只按本轮派生编号读工作流运行账本，并核对资产身份；读不到（未创建、被跳过前失败）就不记，不从回执正文猜。

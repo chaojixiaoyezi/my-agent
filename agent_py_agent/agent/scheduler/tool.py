@@ -1337,13 +1337,16 @@ def _job_projection(
 ) -> dict[str, object]:
     from .policy import normalize_policy
 
+    rules = job.get("rules") or []
+    # 单规则监控的运行状态只在该规则上结算，历史账本的顶层可能仍是建监控时的值。
+    run_state = rules[0] if len(rules) == 1 else job
     payload: dict[str, object] = {
         "job_id": job["job_id"],
         "execution_mode": "background" if normalize_execution(job.get("execution"))["mode"] == "isolated" or job.get("source_thread_id", job["thread_id"]) != job["thread_id"] else "current",
         "status": job["status"],
         "alias": job.get("alias", job["job_id"]),
         "run_count": job.get("run_count"),
-        "rules": ([{key: value for key, value in rule.items() if key in {"id", "use_llm", "enabled", "next_run_at", "last_run_at", "last_run_status", "run_count"} or not metadata_only} for rule in job.get("rules", [])]),
+        "rules": ([{key: value for key, value in rule.items() if key in {"id", "use_llm", "enabled", "next_run_at", "last_run_at", "last_run_status", "run_count"} or not metadata_only} for rule in rules]),
         "schedule": ({key: value for key, value in job.get("schedule", {}).items()
                       if key in {"kind", "at", "timezone", "every_seconds", "anchor_at", "expression"}}
                      if metadata_only else job.get("schedule")),
@@ -1351,17 +1354,17 @@ def _job_projection(
         "misfire_grace_seconds": job["misfire_grace_seconds"],
         "version": job["version"],
         "last_run_at": iso_from_timestamp(job.get("last_run_at")),
-        "last_run_status": job.get("last_run_status") or "",
-        "last_error_code": job.get("last_error_code") or "",
+        "last_run_status": run_state.get("last_run_status") or "",
+        "last_error_code": run_state.get("last_error_code") or "",
         "policy": normalize_policy(job.get("policy")),
         "execution": normalize_execution(job.get("execution")),
         "delivery": normalize_delivery(job.get("delivery")),
         "notification_binding_version": int((job.get('notification_binding') or {}).get('version') or 0),
         "precheck_enabled": job.get("precheck") is not None,
         "postcheck_enabled": job.get("postcheck") is not None,
-        "consecutive_failures": job.get("consecutive_failures", 0),
-        "failure_streak": _failure_streak_projection(job.get("failure_streak")),
-        "backoff_until": iso_from_timestamp(job.get("backoff_until")),
+        "consecutive_failures": run_state.get("consecutive_failures", 0),
+        "failure_streak": _failure_streak_projection(run_state.get("failure_streak")),
+        "backoff_until": iso_from_timestamp(run_state.get("backoff_until")),
         "current_run": _run_projection(active_run, metadata_only=metadata_only) if active_run is not None else None,
     }
     if metadata_only:

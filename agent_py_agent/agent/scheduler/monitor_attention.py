@@ -173,12 +173,11 @@ def clock_text(now) -> str:
 
 
 # 函数用途: 提醒里的简短原因：优先失败步骤或底层错误码（未确认包装里的 reported_error_code），再接一行压缩后的说明。
-#   未确认轮次的运行级说明只是宿主账本的包装话（"副作用是否完成仍不确定"），提醒正文已讲，只取失败步骤自己的说明。
+#   未确认的工具规则可取 handler 回执原因；固定目标的运行级说明可能只是宿主的未确认包装。
 def _short_cause(run, facts, limit, *, uncertain=False) -> str:
     code = str(facts.get('step_error_code') or facts.get('reported_error_code') or run.get('error_code') or '未知原因')
-    # stderr 的异常行（脚本目标轮次结束时取出）优先于截断过的整段 stderr；未确认轮次的运行级说明只是通用包装，不用。
     raw = (facts.get('step_error_message') or _outcome(run).get('error_line')
-           or ('' if uncertain else run.get('error_message')))
+           or (run.get('error_message') if not uncertain or run.get('tool') else ''))
     message = ' '.join(str(raw or '').split())[:limit].rstrip('。. ')
     return f"{code}：{message}" if message else code
 
