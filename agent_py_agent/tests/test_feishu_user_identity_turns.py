@@ -214,3 +214,18 @@ def test_fresh_gateway_turn_auth_revoke_clears_the_ready_row(feishu, kind):
     assert '{"oauth_status": "revoked"' in after, after[:1200]
     assert response['channel_delivery']['content'] == '已查到。'
     assert _thread_links(owner, CONVERSATIONS[kind][1]) == []
+
+
+# LLM: 授权行损坏时核对失败不是身份缺失：新回合三种本人 owner 都如实报 status_unavailable 与原因码，不冒充 current_personal_identity_required。
+# 函数用途: 经真实 Gateway 回合锁定状态指引不掩盖核对故障。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_auth_status_reports_a_damaged_row_truthfully(feishu, kind):
+    owner = search_world._owner(feishu, kind)
+    path = search_world.oauth.oauth_path_for_home(owner.agent.home_paths.owner_home_dir, owner.actor)
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'ready_expires_at': 'soon'}))
+    _agent, _response, (status,) = _turn(_gateway(feishu), kind, [{'action': 'status'}], tool='feishu_auth')
+    head = status.partition('\n')[0]
+    assert 'tool=feishu_auth' in head and 'status=succeeded' in head, status[:1200]
+    assert '{"oauth_status": "status_unavailable"' in status, status[:1200]
+    assert '"status_error": {"reason_code": "OAUTH_STATUS_UNAVAILABLE", "exception_type": "ValueError"}' in status, status[:1200]
+    assert 'current_personal_identity_required' not in status

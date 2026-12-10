@@ -1,6 +1,7 @@
 """只读投影部署应用的授权入口；申请入口不是已获权限的证明。"""
 from __future__ import annotations
 
+import logging
 import os
 import re
 from urllib.parse import urlencode
@@ -15,6 +16,7 @@ SHEETS_READ_DOC = 'https://open.feishu.cn/document/server-docs/docs/sheets-v3/da
 BITABLE_SEARCH_DOC = 'https://open.feishu.cn/document/docs/bitable-v1/app-table-record/search'
 WIKI_NODE_DOC = 'https://open.feishu.cn/document/server-docs/docs/wiki-v2/space-node/get_node'
 CONTACT_USER_DOC = 'https://open.feishu.cn/document/server-docs/contact-v3/user/get'
+_LOGGER = logging.getLogger(__name__)
 # 本人能力的官方文档；所需 scope 只从 FEISHU_USER_SCOPES 取，这里不另写。
 _USER_FEATURE_DOCS = {
     'list_own_chats': (CHAT_LIST_DOC,), 'verify_own_group_membership': (
@@ -55,7 +57,7 @@ def permission_requirements(agent, *, required_scopes=(), identity='user',
 
 
 # 授权状态与下一步放在最前：申请清单变长后工具输出会被外置，预览里仍要先看到它们（含部署缺项与步骤）。
-_STATUS_FIRST = ('oauth_status', 'configuration_status', 'required_action', 'missing_requested_scopes',
+_STATUS_FIRST = ('oauth_status', 'configuration_status', 'required_action', 'status_error', 'missing_requested_scopes',
                  'application_setup_required', 'missing_configuration', 'deployment_config_path', 'admin_binding',
                  'setup_instructions')
 # 粘贴回调地址的唯一入口：地址带一次性授权码，只有飞书私聊会被截下兑换；TUI 不拦截（会进对话与模型），群聊只拦不兑换。
@@ -73,6 +75,29 @@ _ADMIN_BINDING_STEPS = {
 
 def _status_first(result):
     return {**{key: result[key] for key in _STATUS_FIRST if key in result}, **result}
+
+
+# 只有认不出本人才报 current_personal_identity_required；执行范围、存储、配额或记录损坏另报 status_unavailable。
+_IDENTITY_REASONS = ('PERSONAL_IDENTITY_UNAVAILABLE', 'GROUP_SESSION_OAUTH_UNSUPPORTED')
+
+
+# LLM: 核对失败不等于没有本人身份或授权；如实给原因码与异常类型（不含正文/秘密），记录状态未知时不让模型直接 authorize。
+# 函数用途: 生成 status_unavailable 指引与修复步骤，并在 Gateway 日志留一条同口径告警。
+def _status_unavailable(result, features, exc):
+    kind = getattr(exc, 'original_error_type', '') or type(exc).__name__
+    code = getattr(exc, 'reason_code', '') or 'OAUTH_STATUS_UNAVAILABLE'
+    _LOGGER.warning('feishu oauth status unavailable: reason_code=%s exception_type=%s', code, kind)
+    result['oauth_status'] = 'status_unavailable'
+    result['status_error'] = {'reason_code': code, 'exception_type': kind}
+    if result['required_action'] == 'authorize_current_user':
+        result['required_action'] = 'retry_status'
+    result['setup_instructions'] = (
+        f'本人授权状态核对失败（{code}，{kind}），不是缺少本人身份，已存授权是否有效未知：'
+        '1) 不要因此调用 feishu_auth(action="authorize") 重新授权；2) 稍后在当前会话重试 feishu_auth(action="status")；'
+        '3) 仍失败时由部署者按 Gateway 日志 "feishu oauth status unavailable" 告警（同一原因码与异常类型）检查 owner 目录'
+        ' data/private_interactions/oauth_*.json 本人授权记录能否读取且字段完整、owner 磁盘配额，以及当前会话任务记录。')
+    result['capabilities'] = features
+    return _status_first(result)
 
 
 # LLM: 只对本机 local/main 有意义：TUI 与授权卡都按唯一绑定的飞书管理员认本人；沿用原解析入口，不另读绑定文件。
@@ -223,8 +248,11 @@ def authorization_guidance(agent):
         result['required_action'] = 'authorize_current_user'
     try:
         status = feishu_oauth.oauth_status(agent)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        if not (isinstance(exc, feishu_oauth.FeishuOAuthError) and exc.reason_code in _IDENTITY_REASONS):
+            return _status_unavailable(result, features, exc)
         result['oauth_status'] = 'current_personal_identity_required'
+        result['status_error'] = {'reason_code': exc.reason_code}
         if result['required_action'] == 'authorize_current_user' and binding in _ADMIN_BINDING_STEPS:
             # 认不出本人且本机 local/main 没有唯一飞书管理员（TUI 与登录卡都靠它）：先绑定，不能直接让模型 authorize。
             result['required_action'] = 'bind_admin_identity'

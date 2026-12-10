@@ -676,3 +676,38 @@ def test_completion_failure_logs_phase_and_reason_without_secrets(ctx, monkeypat
     lines = [record.getMessage() for record in caplog.records if 'FEISHU_OAUTH_COMPLETE_FAILED' in record.getMessage()]
     assert len(lines) == 1 and 'phase=probe' in lines[0] and '不是原发起人' in lines[0]
     assert all(secret not in lines[0] for secret in ('Synthetic-Code', 'Synthetic-Access-Token', state))
+
+
+# LLM: 状态核对失败不是身份缺失（实机曾把 oauth_status 的异常一律报 current_personal_identity_required）：损坏的授权期限与
+#   owner 配额不可读都如实报 status_unavailable、原因码、异常类型与修复步骤，不叫模型重新 authorize，并在日志留同口径告警。
+# 函数用途: 锁定状态指引区分身份问题与核对故障。
+@pytest.mark.parametrize('failure', ['damaged_deadline', 'quota_unavailable'])
+def test_status_check_failure_is_reported_truthfully_not_as_missing_identity(ctx, monkeypatch, caplog, failure):
+    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
+
+    _dependency, state, payload = _authorize(ctx)
+    _api(ctx, monkeypatch)
+    assert oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code')['ok']
+    if failure == 'damaged_deadline':
+        path = oauth.oauth_path(ctx.agent, 'ou_synthetic')
+        path.write_text(json.dumps({**_row(ctx), 'ready_expires_at': 'soon'}))
+        expected = {'reason_code': 'OAUTH_STATUS_UNAVAILABLE', 'exception_type': 'ValueError'}
+    else:
+        def refuse(*_args):
+            raise OwnerQuotaUnavailable('owner disk usage is unavailable', reason_code='usage_unavailable')
+        monkeypatch.setattr(oauth, '_credential_mutation', refuse)
+        expected = {'reason_code': 'usage_unavailable', 'exception_type': 'OwnerQuotaUnavailable'}
+    with caplog.at_level('WARNING', logger='agent_py_agent.agent.user_space.feishu_authorization'):
+        result = execute_registry_test_call(ctx.agent.tools, 'feishu_auth', {'action': 'status'},
+                                            allowed_tools=['feishu_auth'], run_id=ctx.task_id, register_with=ctx.agent)
+    assert result.ok, (result.error_code, result.output[:800])
+    details = json.loads(result.output)
+    assert details['oauth_status'] == 'status_unavailable' and details['status_error'] == expected
+    assert details['required_action'] == 'retry_status' and 'granted_scopes' not in details
+    assert list(details)[:4] == ['oauth_status', 'configuration_status', 'required_action', 'status_error']
+    for text in ('不是缺少本人身份', '不要因此调用 feishu_auth(action="authorize")', 'feishu_auth(action="status")',
+                 'data/private_interactions/oauth_*.json'):
+        assert text in details['setup_instructions'], details['setup_instructions']
+    warned = [record.getMessage() for record in caplog.records if 'feishu oauth status unavailable' in record.getMessage()]
+    assert warned == ['feishu oauth status unavailable: reason_code={reason_code} exception_type={exception_type}'.format(
+        **expected)]

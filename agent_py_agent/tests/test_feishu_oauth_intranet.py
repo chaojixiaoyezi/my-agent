@@ -684,6 +684,7 @@ def test_configured_main_without_admin_binding_is_told_to_bind_first(owners):
     guidance = json.loads(status.output)
     assert guidance['configuration_status'] == 'configured' and guidance['application_setup_required'] is False
     assert (guidance['required_action'], guidance['admin_binding']) == ('bind_admin_identity', 'missing')
+    assert guidance['status_error'] == {'reason_code': 'PERSONAL_IDENTITY_UNAVAILABLE'}
     for seen in (guidance['setup_instructions'], render_tool_result_for_live_prompt(status, {})):
         assert '/admin <管理员密码>' in seen and '恰好绑定一个飞书账号' in seen and '切勿粘贴到 TUI 或群聊' in seen, seen[:800]
 

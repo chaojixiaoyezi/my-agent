@@ -23,6 +23,7 @@ from ..capability.runtime_config_reload import deployment_capability_config
 from ..common.authenticated_http import open_authenticated_request
 from ..common.json_io import read_json_object_report
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..conversation.host_actor import HostActorError
 from ..conversation.im_tool_approval import (
     CurrentTurnScope,
     approval_recipient,
@@ -606,6 +607,12 @@ def oauth_status(agent, *, revoke=False):
             str(exc), phase=phase, provider_code=exc.provider_code, reason_code=exc.reason_code,
         ) from None
     except (OSError, ValueError, TypeError, KeyError) as exc:
+        # 查询认不出唯一可核验发起人仍是身份问题，保留原因码供状态指引与存储/范围故障区分；撤销可能已写入，不改原分类。
+        if not revoke and isinstance(exc, HostActorError):
+            raise FeishuOAuthError(
+                "当前会话没有可核验的本人飞书身份。", phase=phase, reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
+                original_error_type=type(exc).__name__,
+            ) from None
         raise FeishuOAuthError(
             "本人授权状态暂时无法核对。", phase=phase, original_error_type=type(exc).__name__,
         ) from None
