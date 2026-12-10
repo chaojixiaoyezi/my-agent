@@ -305,7 +305,8 @@ class _Sleeping(ScriptRunner):
 home = Path(sys.argv[1])
 engine = WorkflowEngine(home)
 engine.runner = _Sleeping(home)
-engine.run_workflow(json.loads(sys.argv[2]), {}, concurrency_policy='skip_if_running')
+engine.run_workflow(json.loads(sys.argv[2]), {}, concurrency_policy='skip_if_running',
+                    **({'workflow_run_id': sys.argv[3]} if len(sys.argv) > 3 else {}))
 '''
 
 
@@ -384,3 +385,62 @@ def test_gateway_crash_mid_round_never_blocks_later_rounds(owner_home, close_by)
     else:
         assert facts['effect_settlement']['decision'] == 'confirm_not_done'
     assert engine.runner._results == []  # 父进程只跑了新一轮一次；崩溃的那一轮没有被重做
+
+
+# LLM: RG B1 的提醒侧：调度恢复把崩溃的那一轮记为 SCHEDULER_RUNNER_DIED（结果未知）。它是未确认轮次：一条提醒如实说明被网关
+#   崩溃打断、结果未确认并给出 /schedule settle；待裁决项按本轮派生编号指向那次孤儿工作流运行，裁决落到该运行（执行进程已死）。
+#   进程若在创建工作流运行前就死了，派生编号不存在：done/not_done 只记在监控上，redo 拒绝并指向 /schedule run。
+# 函数用途: 守住崩溃轮次只提醒一次、可经 /schedule settle 收口到原工作流运行（TUI 与飞书）。
+def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(owner_home):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.monitor_attention import (
+        apply_attention,
+        round_workflow_run_id,
+    )
+
+    engine = _engine(owner_home, [])
+    orphan_id = round_workflow_run_id('srun_crash1')
+    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), orphan_id],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
+    try:
+        assert _running_holder_of(engine, child) == orphan_id
+    finally:
+        child.kill()
+        child.wait(timeout=60)
+    target = {'kind': 'workflow', 'asset_id': 'sync'}
+    dead = {'status': 'unknown', 'trigger': 'due', 'error_code': 'SCHEDULER_RUNNER_DIED', 'execution_target': target,
+            'error_message': '执行者已死亡，已开工操作的结果未知；不会自动重做。'}  # recovery.settle_dead_run 的收口
+    state = {'job': {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
+                     'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0}}}
+    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash1'}, now=1000.0)
+    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash2'}, now=1120.0)  # 未建运行就死
+    attention = state['job']['attention']
+    assert [item['event'] for item in attention['notices']] == ['uncertain']  # 同因只提醒一次
+    text = attention['notices'][0]['text']
+    assert '网关进程退出' in text and '结果未确认' in text and f'（运行 {orphan_id}）' in text
+    assert '/schedule settle job01 done' in text and 'redo' in text and '等人工输入' not in text
+    assert [item['workflow_run_id'] for item in attention['uncertain']] == [
+        orphan_id, round_workflow_run_id('srun_crash2')]
+    assert state['job']['status'] == 'active'
+
+    def update(job_id, change):
+        state['job'] = change(state['job'])
+        return state['job']
+
+    repo = SimpleNamespace(update_job_attention=update)
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=str(owner_home), owner_id=''))
+    settled = settle_monitor_occurrence(agent, repo, state['job'], 'not_done', 1, channel='test')
+    assert settled['ok'] and settled['workflow_run_id'] == orphan_id, settled
+    record = engine.store.load_run(orphan_id)  # 执行进程已死：裁决被接受并落到原运行
+    assert record.status == 'failed' and record.steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_not_done'
+    refused = settle_monitor_occurrence(agent, repo, state['job'], 'redo', 1, channel='test')
+    assert refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID' and '/schedule run job01' in refused['text']
+    done = settle_monitor_occurrence(agent, repo, state['job'], 'done', 1, channel='test')
+    assert done['ok'] and done['workflow_run_id'] == ''
+    assert [item['decision'] for item in state['job']['attention']['uncertain']] == ['confirm_not_done', 'confirm_done']
+    assert not (owner_home / 'data' / 'workflow_runs' / round_workflow_run_id('srun_crash2')).exists()
