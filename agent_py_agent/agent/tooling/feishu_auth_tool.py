@@ -210,7 +210,7 @@ class FeishuAuthTool(BaseTool):
         if params['action'] in {'permissions', 'status'}:
             guidance = authorization_guidance(self.agent)
             return ToolHandlerOutcome('feishu_auth', True, json.dumps(guidance, ensure_ascii=False),
-                                      result_envelope={'authorization': guidance})
+                                      result_envelope={'permission_guidance': guidance})
         readiness = self._oauth_availability()
         if not readiness.available:
             guidance = authorization_guidance(self.agent)
@@ -233,7 +233,7 @@ class FeishuAuthTool(BaseTool):
                 readiness.reason,
                 error_code="TOOL_UNAVAILABLE",
                 effect_outcome="not_started",
-                result_envelope={"authorization": guidance, "error_details": details},
+                result_envelope={"permission_guidance": guidance, "error_details": details},
                 next_action=advice,
             )
         try:
@@ -251,7 +251,7 @@ class FeishuAuthTool(BaseTool):
                         error_code="FEISHU_USER_AUTH_REQUIRED",
                         effect_outcome="not_started",
                         result_envelope={
-                            "authorization": guidance,
+                            "permission_guidance": guidance,
                             "error_details": {
                                 "reason_code": "NETWORK_DISABLED",
                                 "action": "authorize",
@@ -275,6 +275,6 @@ class FeishuAuthTool(BaseTool):
                 message,
                 error_code="FEISHU_USER_AUTH_REQUIRED",
                 effect_outcome=effect,
-                result_envelope={"authorization": guidance, "error_details": details},
+                result_envelope={"permission_guidance": guidance, "error_details": details},
                 next_action=advice,
             )

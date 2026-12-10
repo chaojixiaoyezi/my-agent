@@ -552,7 +552,7 @@ def test_identity_or_scope_failure_on_a_hit_fails_whole_search(feishu, personal)
         assert RARE not in json.dumps(data, ensure_ascii=False)
         assert data['error_details']['provider_code'] == code
         if expected == 'FEISHU_PROVIDER_SCOPE_REQUIRED':
-            assert 'search:message' in data['authorization']['required_scopes']
+            assert 'search:message' in data['permission_guidance']['required_scopes']
 
 
 def test_search_page_rejections_replay_to_specific_codes(feishu, personal):
@@ -568,8 +568,8 @@ def test_search_page_rejections_replay_to_specific_codes(feishu, personal):
         data = _failed(_search(personal, query=RARE), expected)
         assert len(feishu.requests) == 1 and data['error_details']['http_status'] == status, code
         if expected == 'FEISHU_PROVIDER_SCOPE_REQUIRED':
-            assert data['authorization']['required_scopes'][0] == 'search:message'
-            assert 'im:chat.members:read' in data['authorization']['required_scopes']
+            assert data['permission_guidance']['required_scopes'][0] == 'search:message'
+            assert 'im:chat.members:read' in data['permission_guidance']['required_scopes']
         if expected == 'TOOL_INVALID_ARGUMENTS':
             # 平台只说参数不合法、不说字段：回执写明请求已发出、平台码和期望形状，不猜字段。
             assert 'invalid_field' not in data['error_details'] and 'query' in data['error_details']['expected']

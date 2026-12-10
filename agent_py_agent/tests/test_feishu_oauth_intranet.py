@@ -573,3 +573,34 @@ def test_paste_route_requires_adapter_credential_private_chat_and_exact_body(int
     assert intranet.exchanges == 0 and _status(pending) == 'pending'
     status, payload = _request(port, 'POST', '/client/feishu-oauth-paste', body={'callback_url': pending.url}, headers=trusted)
     assert (status, payload['ok'], payload['message']) == (200, True, SAVED)
+
+
+# LLM: P2-2 回归（实机 l2）：本人模式读取失败时的权限指引原来放在 authorization 键下，命中凭据字段名脱敏，模型只看到
+#   占位符。这里走真实注册调用与实时提示投影，TUI 本机主（未绑定/已绑定管理员）与飞书用户同口径；真实 Authorization 头仍要遮住。
+# 函数用途: 锁定模型可见的权限指引，且请求头脱敏没有放松。
+@pytest.mark.parametrize('case', ['main_tui_unbound', 'main_tui', 'user_a'])
+def test_user_history_failure_shows_permission_guidance_to_model(owners, case):
+    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+    from agent_py_agent.agent.tooling.output_projection import redact_tool_output_text
+
+    if case == 'user_a':
+        agent, _cards = _agent(owners, 'user', USER_A)
+        _active(agent, actor_id=USER_A)
+    else:
+        agent, _cards = _agent(owners, 'main', 'main')
+        if case == 'main_tui':
+            bind_admin_channel_identity(agent.home_paths.root, 'feishu', ADMIN)
+        _tui(agent)
+    result = execute_registry_test_call(agent.tools, 'channel_messages', {'action': 'list_chats', 'selector': 'user'},
+        allowed_tools=['channel_messages'], run_id=str(agent._current_run_params.run_id), register_with=agent)
+    expected = 'PERSONAL_IDENTITY_UNAVAILABLE' if case == 'main_tui_unbound' else 'FEISHU_USER_AUTH_REQUIRED'
+    assert not result.ok and result.error_code == expected, (result.error_code, result.output[:800])
+    seen = render_tool_result_for_live_prompt(result, {})
+    assert '<redacted>' not in seen and '[REDACTED]' not in seen, seen[:1500]
+    assert '"permission_guidance": {' in seen and '"required_scopes": ["im:chat:read"]' in seen, seen[:1500]
+    assert 'https://open.feishu.cn/app/synthetic-app/auth?' in seen
+    bearer = 'Synthetic-Header-Bearer-7Kq2Lm9'
+    for text in (f'curl -H "Authorization: Bearer {bearer}" https://open.feishu.cn/open-apis/im/v1/chats',
+                 json.dumps({'headers': {'Authorization': f'Bearer {bearer}'}}),
+                 json.dumps({'authorization': f'Bearer {bearer}'})):
+        assert bearer not in redact_tool_output_text(text, redaction='default'), text
