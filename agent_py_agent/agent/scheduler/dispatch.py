@@ -232,7 +232,7 @@ class SchedulerTickProgress:
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
                     try:
-                        _AttentionWake(job_id, job["thread_id"]).publish(service.conversation_store.wakes)
+                        _AttentionWake(job_id).publish(service, job=job)
                     except BlockingIOError:
                         # 竞争中的提醒留在作业里，下轮重查，其余会话可继续发布。
                         continue
@@ -302,15 +302,27 @@ class _CancelRetry:
 @dataclass(frozen=True)
 class _AttentionWake:
     job_id: str
-    thread_id: str
 
-    def publish(self, wakes):
-        from .monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
+    def publish(self, service, *, job=None):
+        from .monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, pending_attention_notices
         from .service import _SCHEDULER_WAKE_REASON
+        from .thread_fallback import attention_delivery_thread
 
+        repo, store = service.repository, service.conversation_store
+        if job is None:
+            try:
+                job = repo.get_job(self.job_id)
+            except SchedulerNotFoundError:
+                return
+        if not pending_attention_notices(job):
+            return
+        thread = attention_delivery_thread(repo, store, job)
+        if thread is None:
+            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s reason_code=THREAD_UNAVAILABLE", self.job_id)
+            return
         try:
-            wakes.raise_signal({
-                "thread_id": self.thread_id,
+            store.wakes.raise_signal({
+                "thread_id": thread.thread_id,
                 "root_task_id": self.job_id,
                 "reason": _SCHEDULER_WAKE_REASON,
                 "urgency": "normal",
@@ -338,7 +350,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
             return
         draft = page.after.draft
         if isinstance(draft, _AttentionWake):
-            draft.publish(service.conversation_store.wakes)
+            draft.publish(service)
         else:
             repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
         page.after.draft = None
@@ -399,7 +411,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
             if outcome.get("settled"):
                 if not outcome.get("job_deleted"):
                     # 本轮结清后，提醒走原会话车道投递，避免外部延迟耗尽调度写回预算。
-                    page.after.draft = _AttentionWake(run["job_id"], run["thread_id"])
+                    page.after.draft = _AttentionWake(run["job_id"])
                 page.resume_phase = True
                 return
             if outcome.get("held"):

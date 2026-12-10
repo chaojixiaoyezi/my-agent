@@ -1366,8 +1366,9 @@ def _prepare_credential_safe_background_inputs(
 
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
-def send_attention_notices(agent, job) -> dict[str, str]:
+def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[str, str]:
     from ..scheduler.monitor_attention import pending_attention_notices
+    from ..scheduler.thread_fallback import attention_delivery_thread
     from .background_routing import (
         BackgroundRouteDependencies,
         resolve_background_route,
@@ -1379,7 +1380,9 @@ def send_attention_notices(agent, job) -> dict[str, str]:
     if not pending or service is None:
         return {}
     threads = agent.conversation_store.threads
-    thread = threads.load(str(job.get('thread_id') or ''))
+    thread = attention_delivery_thread(agent.scheduler_repository, agent.conversation_store, job)
+    if expected_thread_id and expected_thread_id != (thread.thread_id if thread is not None else job['thread_id']):
+        return {}
     if thread is None:
         return {item['notice_id']: 'no_route' for item in pending}
     home = getattr(agent, 'home_paths', None)
@@ -1439,9 +1442,9 @@ def flush_attention(agent, job_id: str, *, expected_thread_id: str = '') -> bool
         return True
     try:
         job = repository.get_job(job_id, include_deleted=True)
-        if job.get('status') == 'deleted' or (expected_thread_id and job['thread_id'] != expected_thread_id):
+        if job.get('status') == 'deleted':
             return True
-        results = send_attention_notices(agent, job)
+        results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id)
         if results:
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
     except SchedulerNotFoundError:

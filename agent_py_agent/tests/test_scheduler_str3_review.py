@@ -66,6 +66,112 @@ def _request_cancel(agent, repo, job, run, *, runner=None):
     return repo.get_active_run(run['run_id'])
 
 
+def _notice_job(agent, repo, existing_job, *, route):
+    from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
+    from agent_py_agent.agent.scheduler.delivery_policy import available_delivery_targets
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.agent.user_space.identity_store import (
+        ProviderIdentityRecord,
+        link_provider_identity,
+    )
+
+    store, home = agent.conversation_store, agent.home_paths
+    source = store.threads.require(existing_job.get('source_thread_id') or existing_job['thread_id'])
+    repo.pause_job(existing_job['job_id'], expected_version=existing_job['version'])
+    delivery, destination = {'mode': 'origin'}, source
+    feishu_owner = home.owner_kind == 'user'
+    if route.startswith('fallback'):
+        actor_id = 'ou_st_user' if feishu_owner else 'ou_admin'
+        if feishu_owner:
+            link_provider_identity(home, ProviderIdentityRecord(provider='feishu', provider_subject_id=actor_id,
+                                                               owner_kind='user', owner_id=actor_id))
+        destination = store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'oc_notice',
+            'channel_user_id': actor_id, 'canonical_user_id': actor_id, 'owner_id': home.owner_id,
+            'owner_home': str(home.owner_home_dir)})
+        row = next(row for row in available_delivery_targets(agent) if row['thread_id'] == destination.thread_id)
+        delivery = {'mode': 'bound', 'targets': [{'target_kind': 'channel_binding', 'binding_id': row['binding_id']}]}
+    thread = ensure_execution_thread(agent, source.thread_id, 'notice-job', kind='scheduled') if route == 'fallback-work' else source
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='合成提醒', prompt='合成检查', thread_id=thread.thread_id,
+        source_thread_id=source.thread_id,
+        creator=existing_job['creator'], delivery=delivery, execution={'mode': 'isolated' if route == 'isolated' else 'followup'},
+        schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'}, now=900))
+    if route.startswith('fallback'):
+        store.storage.thread_path(source.thread_id).unlink()
+    return job, destination
+
+
+def _delivery_receipts(agent, monkeypatch):
+    from agent_py_agent.agent.adapter import feishu
+    from agent_py_agent.agent.delivery import DeliveryService, build_default_channel_registry
+
+    adapter = feishu.FeishuAdapter({'feishu_session_lock_enabled': False})
+    monkeypatch.setattr(adapter, '_get_tenant_access_token', lambda: 'synthetic-only')
+    sent = []
+
+    def send(_method, _path, body, _token):
+        sent.append((body['receive_id'], body['uuid']))
+        return {'code': 0, 'data': {'message_id': 'om_str3_notice'}}
+
+    monkeypatch.setattr(feishu, '_feishu_msg_api_with_retry', send)
+    registry = build_default_channel_registry(agent.config)
+    registry.register_adapter('feishu', adapter, capabilities=registry.capabilities_for('feishu'))
+    agent.delivery_service = DeliveryService(registry)
+    return sent
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+@pytest.mark.parametrize('route', ('normal', 'isolated', 'fallback', 'fallback-work'))
+@pytest.mark.parametrize('wake_kind', ('immediate', 'legacy', 'restart'))
+def test_settlement_notice_reaches_exact_delivery_thread(tmp_path, owner, route, wake_kind, monkeypatch):
+    from agent_py_agent.agent.scheduler.recovery import prepare_repository
+
+    agent, repo, existing_job = _case(tmp_path, owner)
+    job, destination = _notice_job(agent, repo, existing_job, route=route)
+    sent = _delivery_receipts(agent, monkeypatch)
+    store = agent.conversation_store
+    run = _waiting_due_round(agent, repo, job)
+    if route.startswith('fallback'):
+        assert run['thread_fallback']['fallback_thread_id'] == run['thread_id']
+    if route == 'fallback-work':
+        assert store.threads.load(job['thread_id']) is not None
+    if route != 'normal':
+        assert run['thread_id'] != job['thread_id']
+    stuck = _request_cancel(agent, repo, job, run)
+    job = repo.get_job(job['job_id'])
+    clock, current = _commit_settlement(agent, repo, job, stuck, monkeypatch)
+    repo.pause_job(job['job_id'], expected_version=repo.get_job(job['job_id'])['version'])
+    if wake_kind == 'legacy':
+        agent.scheduler_service._tick_progress = prepare_repository(repo, store, now=current)
+        _publish_legacy_attention(store, run['thread_id'], run['run_id'])
+    else:
+        if wake_kind == 'restart':
+            agent.scheduler_service._tick_progress = prepare_repository(repo, store, now=current)
+        for _ in range(6):
+            _prepare(agent, clock, current)
+            if _attention_wakes(store):
+                break
+        if wake_kind == 'immediate':
+            assert clock[0] < 1030.0
+    worker = BackgroundMainAgentScheduler({'runtime': SimpleNamespace(agent=agent), 'store': store})
+    for signal in _attention_wakes(store):
+        assert worker.tick_thread(signal.thread_id, now=current) == []
+
+    if owner == 'feishu-user' or route.startswith('fallback'):
+        assert len(sent) == 1, sent
+        ((target, key),) = sent
+        assert target == destination.channel_bindings[0].channel_user_id and key
+    else:
+        assert len(_notices(agent, job)) == 1 and not sent
+        if route == 'isolated':
+            assert not _notices(agent, {'thread_id': run['thread_id']})
+    assert not _attention_wakes(store) and repo.get_job(job['job_id'])['attention']['notices'] == []
+    clock[0] += 35
+    _prepare(agent, clock, current + 60)
+    assert not _attention_wakes(store)
+    history, errors = repo.history(job_id=job['job_id'])
+    assert not errors and [(row['run_id'], row['status']) for row in history] == [(run['run_id'], 'unknown')]
+
+
 @pytest.mark.parametrize('owner', OWNERS)
 def test_legacy_attention_wake_defers_when_history_index_read_is_busy(tmp_path, owner, monkeypatch):
     agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
