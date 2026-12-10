@@ -9,9 +9,9 @@ HISTORY_SAMPLE_COUNT = 20
 # 至少五次真实完成才用分位数代替周期估计。
 HISTORY_MIN_COUNT = 5
 # 采用接近最慢一轮的第九十五百分位。
-DURATION_PERCENTILE_RATIO = .95
+DURATION_PERCENTILE_PERCENT = 95
 # 预留两倍历史慢轮耗时，覆盖供应侧正常波动。
-DURATION_MARGIN_FACTOR = 2
+DURATION_BUDGET_PERCENT = 200
 # 普通慢轮至少二十分钟才做首次观察。
 BUDGET_FLOOR_SECONDS = 1200
 # 再慢的历史也应在六小时内看一次进度。
@@ -37,7 +37,7 @@ SHARED_WINDOW_SECONDS = 120
 # 三个不同监控且至少半数在跑轮次停滞才推断共享故障。
 SHARED_MIN_COUNT = 3
 # 至少一半在跑监控同时停滞才按同一窗口合并。
-SHARED_MIN_RATIO = .5
+SHARED_MIN_PERCENT = 50
 # 补跑通过原队列额外打散一分钟。
 MAKEUP_JITTER_SECONDS = 60
 
@@ -48,7 +48,7 @@ UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
 def budget_seconds(schedule, durations, *, anchor=None, next_slot=None):
     if len(durations) >= HISTORY_MIN_COUNT:
         ordered = sorted(durations[-HISTORY_SAMPLE_COUNT:])
-        estimate = ordered[math.ceil(len(ordered) * DURATION_PERCENTILE_RATIO) - 1] * DURATION_MARGIN_FACTOR
+        estimate = ordered[math.ceil(len(ordered) * DURATION_PERCENTILE_PERCENT / 100) - 1] * DURATION_BUDGET_PERCENT / 100
     else:
         schedule = schedule or {}
         estimate = schedule.get('every_seconds') or DEFAULT_BUDGET_SECONDS

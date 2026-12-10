@@ -1084,7 +1084,7 @@ def register_stall(store, job, terminal, now):
 
 
 def shared_stall_quorum(batch):
-    return len(batch['jobs']) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_RATIO)
+    return len(batch['jobs']) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_PERCENT / 100)
 
 
 def register_shared_decisions(store, now):
@@ -1126,7 +1126,7 @@ def close_batch(store, now):
             observation = watch.get('deferred_check_at') or watch.get('check_at', 0)
             if watch.get('state') != 'waiting' and 0 < observation <= horizon:
                 candidates.add(r['job_id'])
-        if len(candidates) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_RATIO):
+        if len(candidates) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_PERCENT / 100):
             store['stall_batch'] = {**batch, 'until': max(now + 1, min(horizon, now + watchdog.SHARED_WINDOW_SECONDS))}
             return True
     previous = store.get('shared_stalls') or {}

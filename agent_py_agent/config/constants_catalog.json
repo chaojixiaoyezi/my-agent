@@ -12524,18 +12524,18 @@
       "description": "一次性或事件型任务没有固定周期，首次等待一小时。"
     },
     {
-      "name": "DURATION_MARGIN_FACTOR",
+      "name": "DURATION_BUDGET_PERCENT",
       "file": "agent_py_agent/agent/scheduler/watchdog.py",
-      "value": 2,
-      "unit": "",
+      "value": 200,
+      "unit": "%",
       "category": "比例阈值",
       "description": "预留两倍历史慢轮耗时，覆盖供应侧正常波动。"
     },
     {
-      "name": "DURATION_PERCENTILE_RATIO",
+      "name": "DURATION_PERCENTILE_PERCENT",
       "file": "agent_py_agent/agent/scheduler/watchdog.py",
-      "value": 0.95,
-      "unit": "",
+      "value": 95,
+      "unit": "%",
       "category": "比例阈值",
       "description": "采用接近最慢一轮的第九十五百分位。"
     },
@@ -12612,10 +12612,10 @@
       "description": "三个不同监控且至少半数在跑轮次停滞才推断共享故障。"
     },
     {
-      "name": "SHARED_MIN_RATIO",
+      "name": "SHARED_MIN_PERCENT",
       "file": "agent_py_agent/agent/scheduler/watchdog.py",
-      "value": 0.5,
-      "unit": "",
+      "value": 50,
+      "unit": "%",
       "category": "比例阈值",
       "description": "至少一半在跑监控同时停滞才按同一窗口合并。"
     },
