@@ -1515,6 +1515,7 @@ class ShellTool(BaseTool):
                 execution_scope=ProcessExecutionScope.from_run_scope(params.get("__run_scope"), self.path_access_policy.owner_scope_root),
                 context=context,
                 listen_scope=_background_listen_scope(params),
+                launch_deadline=time.monotonic() + timeout,
             )
         resolved = _resolve_shell_space_credential(self, params, command, context)
         if isinstance(resolved, ToolHandlerOutcome):
@@ -1677,7 +1678,7 @@ class ShellTool(BaseTool):
         self, command: str, target: Path, sandbox_roots: _ShellSandboxRoots,
         access_scope: ProcessAccessScope, completion_target: dict[str, str] | None = None,
         *, execution_scope: ProcessExecutionScope | None = None, context: ToolInvocationContext | None = None,
-        listen_scope: str = DEFAULT_LISTEN_SCOPE,
+        listen_scope: str = DEFAULT_LISTEN_SCOPE, launch_deadline: float | None = None,
     ) -> ToolHandlerOutcome:
         egress = None
         try:
@@ -1729,7 +1730,10 @@ class ShellTool(BaseTool):
                     and all((execution_scope.owner_home, execution_scope.thread_id, execution_scope.root_task_id,
                              execution_scope.run_id, execution_scope.attempt_id)) else None),
             )
-            hosted = start_background_process(request, **({"launcher": self.launcher} if self.launcher is not None else {}))
+            # 等宿主交接的上限取本次调用的真实剩余预算（已并入宿主截止），不用固定 3 秒；负载高时宿主冷启动会超过它。
+            startup = {} if launch_deadline is None else {"startup_timeout_seconds": max(0.1, launch_deadline - time.monotonic())}
+            hosted = start_background_process(request, **startup,
+                                              **({"launcher": self.launcher} if self.launcher is not None else {}))
         except BackgroundLaunchError as exc:
             if egress is not None:
                 if exc.cleanup_confirmed or egress.netns_handle is None:

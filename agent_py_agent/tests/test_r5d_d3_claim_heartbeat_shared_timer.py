@@ -146,6 +146,37 @@ def test_lost_or_failing_renew_ends_the_heartbeat_quietly(monkeypatch):
     assert hooked == []
 
 
+# LLM: 续约线程在重排程中途被挂起（CI 负载下的抢占）时，另一线程读 is_alive() 必须仍为真；只挂住新等待的构造，不替换心跳逻辑。
+# 函数用途: 守住重排程期间 is_alive() 无 _pending=None 空窗。
+def test_is_alive_stays_true_while_a_renewal_rearms_the_timer(monkeypatch):
+    from types import SimpleNamespace
+
+    import agent_py_agent.agent.conversation.run_claim as run_claim_mod
+
+    entered, release = threading.Event(), threading.Event()
+    real_deferred = run_claim_mod.daemon_executor.DeferredCall
+
+    def held_deferred_call(*args, **kwargs):
+        if threading.current_thread() is not threading.main_thread() and not entered.is_set():
+            entered.set()
+            release.wait(WAIT_SECONDS)
+        return real_deferred(*args, **kwargs)
+
+    monkeypatch.setattr(run_claim_mod, "daemon_executor", SimpleNamespace(
+        **{**vars(run_claim_mod.daemon_executor), "DeferredCall": held_deferred_call}))
+    claims = _Claims()
+    hb = _heartbeat(claims, "rearm")
+    hb.start()
+    try:
+        assert entered.wait(WAIT_SECONDS)
+        assert claims.count("rearm") == 1
+        assert hb.is_alive()
+    finally:
+        release.set()
+        hb.stop()
+    assert not hb.is_alive()
+
+
 def test_transient_os_error_reschedules_within_ttl_and_stops_after_ttl(monkeypatch):
     from agent_py_agent.agent.concurrency.interrupt import (
         is_interrupted,

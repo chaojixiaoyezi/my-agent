@@ -162,7 +162,7 @@ def test_background_start_running_is_not_unknown(monkeypatch, tmp_path):
 def test_background_attach_failure_reports_its_cause(monkeypatch, tmp_path):
     hosted = SimpleNamespace(record={"session_id": "s1"}, process=None, store_root=str(tmp_path))
     monkeypatch.setattr(shell, "_background_command_argv", lambda *_a, **_k: ["/usr/bin/true"])
-    monkeypatch.setattr(shell, "start_background_process", lambda _request: hosted)
+    monkeypatch.setattr(shell, "start_background_process", lambda _request, **_options: hosted)
 
     # 函数用途: 模拟交接后查询持久 session 失败。
     def broken_attach(*_args):

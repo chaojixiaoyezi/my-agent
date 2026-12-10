@@ -2627,7 +2627,10 @@ def test_rework_input_copy_retains_original_and_original_prepare_identity(tmp_pa
 
 def test_rework_production_maintenance_retains_input_but_archives_empty_outbox(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        owner_retention_maintenance_at,
+        run_owner_retention_if_due,
+    )
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 
     home = ensure_my_agent_home(tmp_path / 'home')
@@ -2637,12 +2640,16 @@ def test_rework_production_maintenance_retains_input_but_archives_empty_outbox(t
     original = hot.read_bytes()
     outbox = rework_outbox(paths, 'empty')
     pending = rework_outbox(paths, 'pending', entries={'message': {'request_id': 'pending'}})
-    for tick in range(20):
-        run_owner_retention_if_due(home, now=2000000 + tick, include_global_indexes=False,
+    now = 2000000
+    for _ in range(20):
+        run_owner_retention_if_due(home, now=now, include_global_indexes=False,
             quota_max_entries=4096, quota_max_ms=1000)
         state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
         if not state.get('maintenance_partial'):
             break
+        # 负载下连续两片无推进会记为停滞，续片按产品退避到期（尝试时刻 +300 s）；测试时钟跳到产品给出的
+        #   下次到期时刻（与生产调度一致），未停滞时仍只走 1 秒。
+        now = max(now + 1, owner_retention_maintenance_at(home.owner_home_dir, now=now + 1) or now + 1)
     assert not state['maintenance_partial']
     # SCALE-FU-01：control/wait读口已回落封存件，生产维护移除已核实的input原件。
     assert not hot.exists() and pending.exists() and not outbox.exists()

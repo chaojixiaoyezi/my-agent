@@ -31,6 +31,8 @@ from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import tui
 from agent_py_agent.cli.chat_parts.tui_params import TuiRunParams
 
+os.write(1, b"fixture-child-imported")
+
 root, phase = Path(sys.argv[1]), sys.argv[2]
 config = AgentConfig(
     session_workspace=str(root / "sessions"), my_agent_home=str(root / "home"),
@@ -166,6 +168,9 @@ def test_tui_signal_reattaches_terminal_without_leaking_mouse_bytes(tmp_path, ph
             "partial": b"fixture-partial-init",
             "stream": b"public-stream-progress-1",
         }.get(phase, b"\x1b[?1006h")
+        # 新解释器启动与导入 TUI 栈在 CI 负载下可远超 8 秒（子进程此前不输出任何字节）。先等子进程报告导入完成
+        #   （上限只防挂起；子进程退出即停），8 秒只计从导入完成到阶段标记的 TUI 构造与就绪。
+        read_until(b"fixture-child-imported", time.monotonic() + 40)
         read_until(phase_marker, time.monotonic() + 8)
         if phase != "partial":
             assert not termios.tcgetattr(slave)[3] & termios.ICANON

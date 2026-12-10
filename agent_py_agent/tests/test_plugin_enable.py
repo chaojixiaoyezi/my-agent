@@ -13,6 +13,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
 )
+from agent_py_agent.tests._managed_process_harness import delay_first_host_startup
 from agent_py_agent.tests.plugin_activation_fixtures import (
     installed_runtime_plugin,
     invoke_registered_tool,
@@ -23,7 +24,6 @@ from agent_py_agent.tests.plugin_enable_fixtures import (
     preview_legacy_enable,
     unrestricted_service,
 )
-from agent_py_agent.tests.plugin_environment_fixtures import delay_first_host_startup
 
 
 # 回归（HC 20261209）：CI 负载下环境准备宿主冷启动超过旧的固定 3 秒，交接前被放弃成 process_exit_unknown，确认启用

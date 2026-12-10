@@ -415,7 +415,6 @@ def test_exact_self_process_state_is_content_free_and_attempt_bound(tmp_path, mo
 
 @pytest.mark.sandbox_capability(SANDBOX_CAPABILITY)
 def test_exact_shell_freezes_actual_launch_read_scope(tmp_path, monkeypatch):
-    from agent_py_agent.agent.tooling import shell as shell_module
     from agent_py_agent.agent.tooling.process_registry import process_registry
     from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
     from agent_py_agent.agent.tooling.process_session_store import (
@@ -425,9 +424,6 @@ def test_exact_shell_freezes_actual_launch_read_scope(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.process_sessions import ProcessSessionTool
     from agent_py_agent.agent.tooling.shell import ShellTool, ShellToolOptions
 
-    launch = shell_module.start_background_process
-    monkeypatch.setattr(shell_module, 'start_background_process',
-                        lambda request, **options: launch(request, startup_timeout_seconds=HOST_STARTUP_SECONDS, **options))
     owner = tmp_path.resolve()
     boundary = {'read_scope_mode': 'exact', 'allowed_read_roots': [str(owner)], 'allowed_write_roots': [str(owner)]}
     scope = {'session_id': 'thread-test', 'root_task_id': 'task-test'}

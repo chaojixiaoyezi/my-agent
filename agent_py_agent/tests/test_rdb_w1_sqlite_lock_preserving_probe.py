@@ -236,6 +236,34 @@ def test_plain_file_check_preserves_single_link_requirement(tmp_path, suffix):
         require_plain_sqlite_files(db, beneath=tmp_path)
 
 
+# LLM: 内核 lstat 先解析名字再取属性；两步之间写者提交删掉旁车（DELETE 日志模式每次提交删 -journal），
+#   读者拿到的就是这个已 unlink inode 的属性（st_nlink=0）。这里持有旁车 FD 后 unlink，用真实 fstat 复现该返回值。
+# 函数用途: 正被删除的旁车按缺失处理；主库处于同一状态时仍拒绝，真实硬链接旁车由上一测试覆盖。
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_plain_file_check_treats_sidecar_unlinked_mid_lstat_as_missing(tmp_path, monkeypatch, suffix):
+    import agent_py_agent.agent.io.sqlite_probe as probe
+
+    db = tmp_path / "publication.sqlite3"
+    db.touch()
+    target = Path(str(db) + suffix)
+    target.write_bytes(b"x")
+    descriptor = os.open(target, os.O_RDONLY)
+    try:
+        os.unlink(target)
+        vanished = os.fstat(descriptor)
+        assert vanished.st_nlink == 0
+        real_lstat = probe.os.lstat
+        monkeypatch.setattr(probe.os, "lstat", lambda path, *args, **kwargs: (
+            vanished if str(path) == str(target) else real_lstat(path, *args, **kwargs)))
+        if suffix:
+            assert require_plain_sqlite_files(db, beneath=tmp_path) is None
+        else:
+            with pytest.raises(ValueError, match="单链接"):
+                require_plain_sqlite_files(db, beneath=tmp_path)
+    finally:
+        os.close(descriptor)
+
+
 def test_plain_file_check_performs_only_lstat(owner_home, monkeypatch):
     db = owner_home / "runtime.db"
     expected_uri = db.absolute().as_uri() + "?mode=ro"

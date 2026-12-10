@@ -175,5 +175,9 @@ def require_plain_sqlite_files(db: Path, *, beneath: Path | None = None) -> None
             if not suffix:
                 raise
             continue
+        if suffix and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+            # 并发提交正删除旁车（DELETE 日志模式每次提交删 -journal）：lstat 查到名字后、取属性前
+            # 已被 unlink 的 inode 报 st_nlink=0。它不是链接，与"已不存在"同一事实，按缺失处理。
+            continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("拒绝链接或非普通单链接 SQLite 文件")

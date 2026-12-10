@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -42,7 +43,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionTransaction,
 )
 from agent_py_agent.agent.tooling.shell import _background_launch_failure, _background_start_outcome
-from agent_py_agent.tests._managed_process_harness import managed_request
+from agent_py_agent.tests._managed_process_harness import delay_first_host_startup, managed_request
 
 
 # LLM: 仅替换观察层的 Store/进程探测，精确安排读状态后 host 提交终态；禁止真实启动或用 sleep 等待交错。
@@ -640,3 +641,61 @@ def test_other_owners_corrupt_store_does_not_break_new_handoff(tmp_path):
         assert record.status == "running"
     finally:
         assert registry.kill(hosted.record["session_id"], store_root=hosted.store_root)["termination"]["confirmed"]
+
+
+# 回归（HC-2 20261209）：启动等待原先固定 3 秒，CI 负载下宿主冷启动更慢，交接前就放弃（exact-read 用例的
+#   _StartupAuthorityTimeout）。调用方没给窗口、请求也没带期限时用宽上限；屏障把宿主发布 running 拖过 3 秒仍须交接。
+@_requires_background_launcher_identity
+def test_default_startup_wait_adopts_host_slower_than_three_seconds(tmp_path, monkeypatch):
+    barrier = delay_first_host_startup(monkeypatch, hold_seconds=3.5)
+    try:
+        hosted = launch.start_background_process(managed_request(tmp_path, code='print("adopted", flush=True)'))
+        assert hosted.process.wait(timeout=60) == 0
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"], "屏障须落在宿主发布 running 之前"
+    record = launch.ProcessSessionStore(hosted.store_root).load(hosted.record["session_id"]).record
+    assert hosted.record["handoff_confirmed"] and record["status"] == "exited" and record["exit_code"] == 0
+
+
+# 宽窗口不能拖慢死宿主：宿主解释器起不来立刻退出，启动按出生身份当轮判定失败并结清预留，不等满默认窗口。
+@_requires_background_launcher_identity
+def test_default_startup_wait_still_fails_fast_for_dead_host(tmp_path):
+    request = managed_request(tmp_path, env={**os.environ, "PYTHONHOME": str(tmp_path / "missing-python-home")})
+    started = time.monotonic()
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(request)
+    assert time.monotonic() - started < launch.BACKGROUND_START_DEFAULT_WAIT_SECONDS / 3
+    error = caught.value
+    assert error.process is not None and error.cleanup_confirmed and error.record["status"] == "not_started"
+
+
+# 回归（HC-2 20261209）：启动方等到期放弃后原先不写回原记录，宿主未登记的预留永远停在 starting（死宿主回收按启动方
+#   仍活而不接手；本地复现 26/28）。屏障占住 Store 锁越过短窗口，启动方先按出生身份终止宿主、之后才放行，
+#   有界锁等待内须写停止意图并把原预留结清成 not_started，清理确认。
+@_requires_background_launcher_identity
+def test_abandoned_startup_settles_reservation_instead_of_leaving_starting(tmp_path, monkeypatch):
+    release = threading.Event()
+    barrier = delay_first_host_startup(monkeypatch, hold_seconds=30, release=release)
+    terminate = launch.terminate_process_tree
+
+    def release_after_giving_up(*args, **kwargs):
+        receipt = terminate(*args, **kwargs)
+        release.set()
+        for holder in barrier.holders:
+            holder.join()
+        return receipt
+
+    monkeypatch.setattr(launch, "terminate_process_tree", release_after_giving_up)
+    try:
+        with pytest.raises(launch.BackgroundLaunchError) as caught:
+            launch.start_background_process(managed_request(tmp_path), startup_timeout_seconds=0.5)
+    finally:
+        release.set()
+        for holder in barrier.holders:
+            holder.join()
+    error = caught.value
+    assert isinstance(error.cause, TimeoutError) and barrier.statuses == ["starting"]
+    record = launch.ProcessSessionStore(tmp_path / "authority").load(error.record["session_id"]).record
+    assert record["status"] == "not_started" and record["stop_requested"] and error.cleanup_confirmed, record

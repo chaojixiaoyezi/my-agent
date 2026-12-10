@@ -1099,7 +1099,38 @@ def test_wp16_review_sqlite_aba_swap_is_rejected(store, monkeypatch, read_only, 
     monkeypatch.setattr(module.sqlite3, 'connect', connect_then_restore)
     with pytest.raises(PermissionError, match='DATASOURCE_SQLITE_PATH_REPLACED'):
         module.open_sqlite(store.get_datasource_spec('orders'), read_only=read_only)
-    assert len(opened) == 1
+    # 同 inode 换回与无关目录抖动同样只留下 ctime 差：每窗重取证，三窗都被换过则拒绝，且每条打开过的连接都已关闭。
+    assert len(opened) == 3
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            conn.execute('SELECT 1')
+
+
+# LLM: 另一进程在共享祖先目录（$TMPDIR、家目录）里增删无关条目只推进该目录 ctime；只在首个连接窗口注入一次，
+#   保留真实 sqlite3.connect。首窗连接须关闭，重新取证后交出的连接读到原库数据。
+# 函数用途: 祖先目录无关抖动不再让数据源打开误报 DATASOURCE_SQLITE_PATH_REPLACED。
+@pytest.mark.parametrize('read_only', [True, False])
+def test_sqlite_open_retries_unrelated_ancestor_churn(store, monkeypatch, read_only):
+    import agent_py_agent.agent.assets.datasource_store as module
+    database(store)
+    original_connect, opened = sqlite3.connect, []
+
+    def connect_amid_sibling_churn(*args, **kwargs):
+        if not opened:
+            sibling = store.owner_home.parent / 'unrelated-temp-entry'
+            sibling.touch()
+            sibling.unlink()
+        conn = original_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(module.sqlite3, 'connect', connect_amid_sibling_churn)
+    conn = module.open_sqlite(store.get_datasource_spec('orders'), read_only=read_only)
+    try:
+        assert conn.execute('SELECT count(*) FROM orders').fetchone() == (2,)
+    finally:
+        conn.close()
+    assert len(opened) == 2 and opened[1] is conn
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         opened[0].execute('SELECT 1')
 
