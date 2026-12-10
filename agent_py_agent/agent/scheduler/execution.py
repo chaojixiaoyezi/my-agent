@@ -670,8 +670,10 @@ def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool
     for epoch in range(max_epoch, 0, -1):
         try:
             record = store.load_run(round_workflow_run_id(str(run['run_id']), epoch))
-        except (FileNotFoundError, OSError, ValueError):
+        except FileNotFoundError:
             continue
+        except _WORKFLOW_READ_ERRORS:
+            return _UNVERIFIED_PREVIOUS_ATTEMPT
         if record.workflow_id in expected_ids and _workflow_run_started(record):
             return record
     try:

@@ -972,6 +972,54 @@ def test_corrupt_workflow_publication_db_never_aborts_recovery_or_startup(tmp_pa
     assert settled2['ok'] and settled2['workflow_run_id'] == ''
 
 
+# B4R2 Finding 4 (P1): 精确派生 ID 查询前代运行遇到瞬时 OSError 等读取异常时必须视为结果未确认并收口，绝不跳过并重跑该轮次。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_exact_prior_run_read_error_closes_uncertain_without_rerun(tmp_path, monkeypatch, owner):
+    import errno
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler import execution as execution_mod
+    from agent_py_agent.agent.workflows import ScriptRunner
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    run, old = _requeued_after_stop(case, 'pinned')
+
+    real_load = WorkflowRunStore.load_run
+    real_exec = execution_mod.execute_scheduled_target
+    armed, raised = [], []
+
+    def arm_then_exec(*args, **kwargs):
+        armed.append(True)
+        return real_exec(*args, **kwargs)
+
+    def one_shot_oserror(self, workflow_run_id):
+        if armed and workflow_run_id == old.workflow_run_id and not raised:
+            raised.append(workflow_run_id)
+            raise OSError(errno.EIO, 'transient prior run read failure')
+        return real_load(self, workflow_run_id)
+
+    monkeypatch.setattr(execution_mod, 'execute_scheduled_target', arm_then_exec)
+    monkeypatch.setattr(WorkflowRunStore, 'load_run', one_shot_oserror)
+    executed = []
+    original = ScriptRunner.run_script
+    monkeypatch.setattr(ScriptRunner, 'run_script', lambda self, *a, **k: executed.append(1) or original(self, *a, **k))
+
+    case.scheduler.tick(now=1100)
+    assert raised == [old.workflow_run_id]
+    row = repo.history()[0][0]
+    assert executed == [], row
+    assert row['status'] == 'failed' and row['error_code'] == monitor_attention.STOP_INTERRUPTED_CODE
+    assert row['target_outcome']['effect_outcome'] == 'unknown'
+    job = repo.get_job(case.job['job_id'])
+    item = job['attention']['uncertain'][0]
+    assert item['scheduler_run_id'] == run['run_id'] and item['workflow_run_id'] == ''
+    settled = settle_monitor_occurrence(case.agent, repo, job, 'not_done', 1, channel=channel)
+    assert settled['ok'] and settled['workflow_run_id'] == ''
+
+
+
 
 
 
