@@ -107,8 +107,14 @@ def test_failed_target_appends_original_local_chat_with_real_delivery(tmp_path, 
     assert not errors and rows[0]['status'] == 'failed'
     source = case.agent.conversation_store.messages.recent(run['origin_thread_id'], limit=20)
     execution = case.agent.conversation_store.messages.recent(rows[0]['thread_id'], limit=20)
-    assert len(source) == 1 and source[0].role == 'assistant', (rows[0], source, execution)
-    assert 'local-failure-notice' in source[0].content
+    # PA：未声明 effects 的脚本已开始后失败 = 结果未确认；来源会话里是本轮失败结果 + 恰好一条 uncertain 提醒
+    #   （/schedule settle 决定，不自动重做）。本地路由与飞书走同一提醒合同（2cb0814df 起本地提醒写入来源会话）。
+    notices = [message for message in source if message.metadata.get('monitor_attention_notice')]
+    results = [message for message in source if not message.metadata.get('monitor_attention_notice')]
+    assert len(results) == 1 and results[0].role == 'assistant', (rows[0], source, execution)
+    assert 'local-failure-notice' in results[0].content
+    assert [message.metadata['monitor_attention_notice']['event'] for message in notices] == ['uncertain']
+    assert notices[0].role == 'assistant' and '/schedule settle' in notices[0].content
     if rows[0]['thread_id'] != run['origin_thread_id']:
         assert not execution
 
