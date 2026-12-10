@@ -690,11 +690,11 @@ _BACKGROUND_TURN_SOURCES = frozenset({'background', 'background_main_agent', 'sc
 _SETTLE_DECISION_MEANINGS = {
     'confirm_done': '效果已经发生（例如消息已发出），只记录事实，不再执行。',
     'confirm_not_done': '效果没有发生，或接受"不确定"，只记录事实，不再执行。',
-    'redo': '按原输入另起一次新运行重做（只接受用户本人前台对话或 /schedule settle 命令）。',
+    'redo': '按原输入另起一次新运行重做（由用户本人在对话中决定）。',
 }
 _SETTLE_NEXT_ACTIONS = {
     'WORKFLOW_SETTLE_DECISION_INVALID': 'decision 填 confirm_done、confirm_not_done 或 redo 之一后重试。',
-    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复或用 /schedule settle <监控> redo 发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
+    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复「重做一次」发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
     'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
     'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
     'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
@@ -707,8 +707,32 @@ _NO_EFFECT_STEP_MODES = frozenset({'llm_skill_analysis', 'llm_prompt', 'conditio
 _SCRIPT_STEP_MODES = frozenset({'deterministic_script', 'script', 'script_transform'})
 
 
+def workflow_recovery_query(run_id: str) -> dict:
+    """首轮与重领使用同一原运行的只读查询和对话裁决。"""
+    return {
+        'requires_new_user_message': True,
+        'read_only': True,
+        'tool': 'workflows',
+        'parameters': {'action': 'inspect_run', 'workflow_run_id': run_id},
+        'resume_permitted': False,
+        'settle_options': dict(_SETTLE_DECISION_MEANINGS),
+        'instruction': (
+            f'本轮 {run_id} 已停止，可能已经产生外部效果。系统不会自动重做，后续轮次照常执行。'
+            '请另发一条消息，回复「查看详情」让我核对原运行，或回复「已发生」「未发生」「重做一次」让我按决定处理。'
+        ),
+    }
+
+
 # 结果未确认的暂停运行没有顶层失败说明；异常通常写在错误信息末尾，只取首个出错步骤的错误码与末尾一段。
 # 函数用途: 给结果未确认的工作流回执生成一行原错误说明；没有出错步骤时返回空串。
+def _is_workflow_admission_decision(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and 'event' not in value
+        and value.get('status') in ('queued', 'skipped', 'blocked')
+    )
+
+
 def _unknown_step_error_tail(steps) -> str:
     for step in steps if isinstance(steps, list) else ():
         if isinstance(step, dict) and step.get('error_code') and isinstance(step.get('error_message'), str):
@@ -716,6 +740,40 @@ def _unknown_step_error_tail(steps) -> str:
             if text:
                 return f"{step.get('step_id') or ''} {step['error_code']}: {text[-400:]}".strip()
     return ''
+
+
+def _run_receipt_facts(data, owner_home):
+    from ..scheduler.monitor_attention import STOP_INTERRUPTED_CODE
+    from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES, SETTLE_DECISIONS, _awaiting_decision
+
+    # 步骤裁决可能晚于运行摘要，首轮与重领都以最新的结构化步骤事实为准。
+    settlement = None
+    awaiting = False
+    steps = data.get('steps')
+    for step in steps if isinstance(steps, (tuple, list)) else ():
+        facts = step.get('escalation_result') if isinstance(step, dict) else None
+        if not isinstance(facts, dict):
+            continue
+        prior = facts.get('effect_settlement')
+        decision = prior.get('decision') if isinstance(prior, dict) else None
+        if decision == 'closed_unknown':
+            data = {**data, 'effect_outcome': 'unknown'}
+            break
+        awaiting |= _awaiting_decision(facts)
+        if settlement is None and decision in SETTLE_DECISIONS:
+            settlement = decision
+    else:
+        # 只读处理器启动过不等于有外部效果待裁决，沿用工具对确定失败的既有判定。
+        if awaiting and not definite_run_failure_effect(owner_home, data):
+            data = {**data, 'effect_outcome': 'unknown'}
+        elif not awaiting and settlement and data.get('effect_outcome') == 'unknown':
+            data = {**data, 'effect_outcome': 'confirmed' if settlement == 'confirm_done' else 'failed'}
+    bp = data.get('breakpoint') or {}
+    if (not data.get('error_code') and isinstance(bp, dict) and bp.get('error_code') == 'WORKFLOW_PAUSED'
+            and bp.get('error_type') in _INTERRUPTED_PAUSE_TYPES):
+        code = 'WORKFLOW_EXECUTION_FAILED' if bp['error_type'] == 'HolderProcessExited' else STOP_INTERRUPTED_CODE
+        data = {**data, 'error_code': code}
+    return data
 
 
 # 运行确定失败（非暂停、无未确认步骤）且此前执行过的步骤都不产生外部效果（分析类、声明 read_only/idempotent 的脚本、
@@ -1147,8 +1205,7 @@ class WorkflowsTool(BaseTool):
         factory = backend.engine_factory or self._business_engine
         admission = None
 
-        def is_run_decision(value):
-            return isinstance(value, dict) and 'event' not in value and value.get('status') in ('queued', 'skipped', 'blocked')
+        is_run_decision = _is_workflow_admission_decision
 
         # LLM: 运行策略只冻结到本次可信engine，不增加身份字段，不更改调度器payload协议。
         # 函数用途: 为业务执行器装配本次并发策略，避免第二次准入。
@@ -1225,11 +1282,14 @@ class WorkflowsTool(BaseTool):
 
     def execute_scoped(self, params, context):
         from ..capability.method_usage import method_usage_scope, record_workflow_receipts
-        from .result_display import workflow_result_display
         usage_params = self.run_params_provider() if callable(self.run_params_provider) else None
         with method_usage_scope(usage_params):
             outcome = self._execute(params)
             record_workflow_receipts(self, params, outcome)
+        return self._finalize_scoped_outcome(params, outcome, context=context)
+
+    def _finalize_scoped_outcome(self, params, outcome, *, context=None):
+        from .result_display import workflow_result_display
         data = outcome.result_envelope
         steps = data.get('steps', [])
         # 消费原执行器的结构化效果事实；未知副作用不能被通用错误回执诱导重放。
@@ -1247,16 +1307,7 @@ class WorkflowsTool(BaseTool):
                 data['error_message'] = detail
             original_run_id = data.get('workflow_run_id')
             if isinstance(original_run_id, str) and original_run_id:
-                data['recovery_query'] = {
-                    'requires_new_user_message': True, 'read_only': True, 'tool': 'workflows',
-                    'parameters': {'action': 'inspect_run', 'workflow_run_id': original_run_id},
-                    'resume_permitted': False,
-                    'settle_options': dict(_SETTLE_DECISION_MEANINGS),
-                    # 与 requires_new_user_message 一致：本轮到此为止，只读核查要等用户另发消息；裁决选项见 settle_options。
-                    'instruction': ('本轮已因未知副作用停止，系统不会自动重做，后续轮次照常执行。请另发一条消息，仅用 parameters '
-                                    '里的完整参数只读查询此原运行；由用户在 settle_options 里选定后调用 workflows(action='
-                                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
-                                    '不要 resume、重跑或更换幂等键。')}
+                data['recovery_query'] = workflow_recovery_query(original_run_id)
                 if not prior_next:
                     prior_next = data['recovery_query']['instruction']
             outcome = _outcome('workflows', data, False,
@@ -1278,6 +1329,55 @@ class WorkflowsTool(BaseTool):
             outcome.result_envelope, ok=outcome.ok, error_code=outcome.error_code)}
         return outcome
 
+    def _outcome_from_action_data(self, params: dict[str, Any], data: dict[str, Any], *, business: bool = False):
+        from ..scheduler.monitor_attention import STOP_INTERRUPTED_CODE
+
+        ok = (params['action'] not in ('run', 'resume')
+              or data.get('status') in ('succeeded', 'queued')
+              or data.get('status') == 'skipped' and data.get('error_code') == 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING'
+              or (data.get('status') == 'paused_for_resume' and not data.get('needs_repair')))
+        if business:
+            ok = data.get('state') not in ('failed', 'blocked')
+        if params['action'] == 'publish' and data.get('publish_complete') is False:
+            ok = False
+        code = ''
+        next_action = ''
+        if not ok:
+            if params['action'] in ('run', 'resume', 'workflows.run', 'workflow_runs.resume'):
+                data = _run_receipt_facts(data, self.owner_home)
+            if data.get('status') == 'paused_for_resume' and data.get('error_code') not in (STOP_INTERRUPTED_CODE, 'WORKFLOW_EXECUTION_FAILED'):
+                code = 'WORKFLOW_PAUSED'
+                next_action = 'inspect_run'
+                data = {**data, 'next_action': next_action}
+            else:
+                code, data, next_action = self._build_failure_outcome_fields(
+                    params['action'], data, business=business
+                )
+        effect = definite_run_failure_effect(self.owner_home, data) if not ok and code != 'WORKFLOW_PAUSED' else ''
+        return _outcome('workflows', data, ok, code, next_action=next_action,
+                        **({'effect_outcome': effect} if effect else {}))
+
+    def project_persisted_run_outcome(self, store, record):
+        """复用与首轮 workflows(action='run') 完全同源的回执投影（含 skipped 的 admission.json）。"""
+        if getattr(record, 'status', '') == 'skipped':
+            admission = store.load_admission_receipt(record.workflow_run_id)
+            if not _is_workflow_admission_decision(admission) or admission.get('status') != 'skipped':
+                raise ValueError('WORKFLOW_SKIPPED_ADMISSION_RECEIPT_MISSING')
+            data = {**_plain(admission), 'workflow_run_id': record.workflow_run_id}
+        else:
+            data = _plain(record)
+            if data.get('status') == 'cancelled':
+                data = {
+                    **data,
+                    'needs_repair': False,
+                    'error_code': str(data.get('error_code') or '').strip() or 'WORKFLOW_CANCELLED',
+                }
+        params = {'action': 'run', 'workflow_id': getattr(record, 'workflow_id', '')}
+        return self._finalize_scoped_outcome(
+            params,
+            self._outcome_from_action_data(params, data, business=False),
+        )
+
     def _execute(self, params):
         invalid = self.validate_invocation(params, None)
         if invalid is not None:
@@ -1285,28 +1385,7 @@ class WorkflowsTool(BaseTool):
         try:
             business = params['action'] in WORKFLOW_ACTION_FIELDS
             data = self._dispatch_business(params) if business else _dispatch(self, params)
-            ok = (params['action'] not in ('run', 'resume')
-                  or data.get('status') in ('succeeded', 'queued')
-                  or data.get('status') == 'skipped' and data.get('error_code') == 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING'
-                  or (data.get('status') == 'paused_for_resume' and not data.get('needs_repair')))
-            if business:
-                ok = data.get('state') not in ('failed', 'blocked')
-            if params['action'] == 'publish' and data.get('publish_complete') is False:
-                ok = False
-            code = ''
-            next_action = ''
-            if not ok:
-                if data.get('status') == 'paused_for_resume':
-                    code = 'WORKFLOW_PAUSED'
-                    next_action = 'inspect_run'
-                    data = {**data, 'next_action': next_action}
-                else:
-                    code, data, next_action = self._build_failure_outcome_fields(
-                        params['action'], data, business=business
-                    )
-            effect = definite_run_failure_effect(self.owner_home, data) if not ok and code != 'WORKFLOW_PAUSED' else ''
-            return _outcome('workflows', data, ok, code, next_action=next_action,
-                            **({'effect_outcome': effect} if effect else {}))
+            return self._outcome_from_action_data(params, data, business=business)
         except WorkflowTemplateError as exc:
             return _outcome('workflows', exc.details, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
         except AssetPostCommitReadbackError as exc:

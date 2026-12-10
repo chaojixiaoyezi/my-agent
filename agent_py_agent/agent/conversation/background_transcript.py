@@ -173,6 +173,7 @@ class _ThreadTranscriptState:
     sizes: deque[int] = field(default_factory=deque)
     task_id: str = ""
     next_seq: int = 0
+    task_event_seq: int = 0
     truncated_through_seq: int = 0
     events: deque[dict[str, object]] = field(
         default_factory=lambda: deque(maxlen=BACKGROUND_TRANSCRIPT_MAX_EVENTS)
@@ -1145,6 +1146,7 @@ def _background_transcript_rows(agent: object) -> _TranscriptRows:
 def _reset_transcript_events(rows, state):
     rows.retained_bytes -= state.retained_bytes
     state.events.clear()
+    state.task_event_seq = 0
     state.sizes.clear()
     state.retained_bytes = 0
     state.truncated_through_seq = 0
@@ -1337,6 +1339,8 @@ def _append_background_transcript_event(
         next_seq = max(0, _safe_int(getattr(agent, _TRANSCRIPT_SEQ_ATTR, 0))) + 1
         setattr(agent, _TRANSCRIPT_SEQ_ATTR, next_seq)
         state.next_seq = next_seq
+        if task_key:
+            state.task_event_seq = next_seq
         event = {
             "schema": BACKGROUND_TRANSCRIPT_SCHEMA,
             "seq": next_seq,
@@ -1373,7 +1377,7 @@ def _append_background_transcript_event(
 
 
 
-def peek_background_transcript_stamp(agent, thread_id):
+def peek_background_transcript_stamp(agent, thread_id, *, task_id=None):
     """只观察指定线程的进程水位，不初始化缓存、不读正文，也不等待发布者。"""
     lock = getattr(agent, _TRANSCRIPT_LOCK_ATTR, None)
     try:
@@ -1384,9 +1388,12 @@ def peek_background_transcript_stamp(agent, thread_id):
         try:
             rows = getattr(agent, _TRANSCRIPT_STATE_ATTR, None)
             row = rows.get(thread_id) if isinstance(rows, _TranscriptRows) else None
-            return (getattr(agent, _TRANSCRIPT_STREAM_ATTR, ""),
-                row.next_seq if row is not None else 0,
-                row.truncated_through_seq if row is not None else 0)
+            stream = getattr(agent, _TRANSCRIPT_STREAM_ATTR, "")
+            if row is None or task_id is not None and row.task_id != task_id:
+                return stream, 0, 0
+            if task_id is not None:
+                return stream, row.task_event_seq, 0
+            return stream, row.next_seq, row.truncated_through_seq
         finally:
             lock.release()
     except AttributeError:

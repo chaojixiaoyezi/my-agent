@@ -1151,13 +1151,19 @@ def _monitor_attention_text(items):
 
     parts = []
     for item in items[:3]:
+        if healed := item.get('self_heal'):
+            recent = _time.strftime('%m-%d %H:%M', _time.localtime(healed['last_at']))
+            text = f"「{item['name']}」自动恢复 {healed['count']} 次，最近 {recent}"
+            if makeup := healed.get('last_makeup'):
+                text += "，最近补跑成功于 " + _time.strftime('%m-%d %H:%M', _time.localtime(makeup['at']))
+            parts.append(text)
         if item.get('uncertain_open'):
             since = _time.strftime('%m-%d %H:%M', _time.localtime(item['oldest_uncertain_at']))
             parts.append(f"「{item['name']}」{item['uncertain_open']} 轮结果未确认（最早 {since}，未自动重做）"
-                         f"→ /schedule settle {item['job_ref']} done|not_done|redo")
+                         "，可回复「已发生」「未发生」或「重做一次」")
         elif item.get('failure_count'):
             since = _time.strftime('%m-%d %H:%M', _time.localtime(item['since']))
             state = '已暂停' if item.get('paused') else '仍在运行'
-            parts.append(f"「{item['name']}」自 {since} 同一原因失败 {item['failure_count']} 次（{state}）→ /schedule history {item['job_ref']}")
+            parts.append(f"「{item['name']}」自 {since} 同一原因失败 {item['failure_count']} 次（{state}），可回复「查看详情」")
     more = f"；另有 {len(items) - 3} 个" if len(items) > 3 else ''
     return '监控需处理：' + '；'.join(parts) + more

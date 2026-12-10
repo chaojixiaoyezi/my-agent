@@ -490,7 +490,7 @@ def test_real_script_failure_preserves_terminal_agreement_and_zero_fd_delta(case
     notice_context, notice, receipt = attempts[0]
     assert notice_context.idempotency_key.startswith(f"monitor-attention:{run.job['job_id']}:")
     assert receipt.delivery_status == 'sent'
-    assert '结果未确认' in notice.content and '/schedule settle' in notice.content and '{"' not in notice.content
+    assert '结果未确认' in notice.content and '重做一次' in notice.content and '/schedule' not in notice.content and '{"' not in notice.content
     _assert_case_fd_unchanged(case, fd_before)
 
 

@@ -14,6 +14,7 @@ from .repository import (
     SchedulerCancelCleanupProof,
     SchedulerConflictError,
     cancel_cleanup_check,
+    owner_stopped_round,
 )
 
 _CANCEL_CONFIRMATION_SINK = ContextVar("scheduler_cancel_confirmation_sink", default=None)
@@ -74,6 +75,38 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
         raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
 
 
+def reserve_requested_run(agent, repository, job_id, *, rule_id=''):
+    """用户明确要求新开一轮。只有已撤权、无活执行者的准确旧轮能交接车道。"""
+    import time
+
+    from .dispatch import _stale_cancellation_item
+
+    try:
+        return repository.reserve_manual_run(job_id, rule_id=rule_id)
+    except SchedulerConflictError as error:
+        if 'active_rule_id' not in error.details:
+            raise
+        lane = error.details['active_rule_id']
+        pending = repository.get_job(job_id).get('cancel_pending_run_ids') or ()
+        candidates = [row for key in pending if (row := repository.get_active_run(key)) and row['job_id'] == job_id
+                      and (not lane or row.get('rule_id') == lane) and owner_stopped_round(row)]
+        if len(candidates) != 1:
+            raise
+        run = candidates[0]
+        now = time.time()
+        facts = _stale_cancellation_item(agent, repository, agent.scheduler_service, run,
+                                         current=now, older_than_seconds=0, apply=False, owner_restart=True)
+        if not facts['eligible']:
+            raise SchedulerConflictError(f"原轮停止尚未确认（{facts['reason_code']}），请检查当前运行后再要求重跑。",
+                details={'effect_outcome': 'not_started', 'reason_code': facts['reason_code']}) from error
+    receipt = {**facts['settlement'], 'source': 'owner_requested_new_round', 'admin_authorized': False,
+               'settled_by': 'owner'}
+    fresh = repository.reserve_manual_run(job_id, rule_id=rule_id, stopped=(run, receipt))
+    from ..conversation.background_delivery import flush_attention
+    flush_attention(agent, job_id)
+    return fresh
+
+
 # LLM: 删除先在原仓库 CAS 关闭未来与 queued/claimed，再请求准确 active run 整树停止；异常保存 requested，不能宣称已退出。
 # 函数用途: 删除已授权监控并回收当前工作；群代清理保留原creator，重复删除沿原tombstone重试未确认取消。
 def delete_monitor(agent, repository, job_id, expected_version, *, actor=None, host_foreground_interactive: bool = False):
@@ -98,7 +131,15 @@ def _cancel_monitor(agent, repository, job_id, expected_version, *, actor, delet
     runs, failures = repository._valid_runs(repository._store_snapshot())
     selected = {run['run_id']: run for run in before if run['job_id'] == job_id and run['status'] in {'queued', 'claimed'}}
     selected.update({run['run_id']: run for run in repository.pending_cancellation_runs() if run['job_id'] == job_id})
-    cancellation = [cancel_scheduled_task(agent, repository, run) for run in selected.values()]
+    cancellation = []
+    for run in selected.values():
+        stopped = cancel_scheduled_task(agent, repository, run)
+        cancellation.append(stopped)
+        if not delete and run.get('cancel_initiated_by') == 'system':
+            # 已经由看门狗撤权的原轮仍走它的副作用结算；人工停止不再生成自动补跑。
+            import time
+            supervisor = agent.scheduler_service.round_supervision
+            supervisor._finish(run, time.time(), stop=stopped)
     errors.extend(failures)
     return {'job': deleted, 'cancellation': cancellation, 'load_error_codes': sorted(set(errors)),
             'cancellation_status': 'cancel_requested' if errors or any(row['status'] != 'stopped' for row in cancellation) else 'stopped'}
@@ -188,7 +229,13 @@ def cancel_scheduled_task(agent, repository, run):
     try:
         if run.get('owner') != repository.owner:
             raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
-        with (agent.subagents.creation_guard(), store.goals.transition_guard(thread_id),
+        from contextlib import nullcontext
+
+        from ..conversation.task_resources import round_claim_guard
+        from .active_run_closeout import _task_claim_scope
+        system_stop = run.get('cancel_initiated_by') == 'system' and run.get('status') not in _TERMINAL_RUN_STATUSES
+        with (agent.subagents.creation_guard(), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread_id, task_id)) if system_stop else nullcontext(),
+              store.goals.transition_guard(thread_id),
               store.tasks.transition_guard(task_id)):
             current = repository.get_active_run(task_id)
             if current is None:
@@ -211,12 +258,21 @@ def cancel_scheduled_task(agent, repository, run):
             if archived_link_missing and (service is None or _task_execution_claim_live_or_unknown(
                     service, run, task_missing=True)):
                 return {**facts, 'error_code': 'SCHEDULER_CLAIM_LIVE_OR_UNKNOWN'}
+            if system_stop:
+                scope = _task_claim_scope(agent.scheduler_service, thread_id, task_id)
+                if scope is None:
+                    return {**facts, 'error_code': 'SCHEDULER_TASK_UNAVAILABLE'}
+                claim, error = store.claims.load_report(thread_id, claim_scope_id=scope)
+                if error or (claim.get('task_id') == task_id and claim.get('status') == 'running'
+                             and claim.get('claim_id') != run['watchdog']['claim_id']):
+                    return {**facts, 'error_code': 'SCHEDULER_LEASE_ACTIVE'}
             with agent.subagents.creation_guard():
                 resource_scope = close_main_task_authority(agent.subagents.runtime_db,
                     owner_home=agent.home_paths.owner_home_dir, task_id=task_id, thread_id=thread_id)
                 main_signaled = interrupt_by_name(conversation_request_interrupt_name(task_id))
                 if link is not None and link.status == 'active':
                     store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': 'active'})
+                if (link is not None and link.status == 'active') or system_stop:
                     close_scheduled_successor_links(store, run_id=task_id, thread_id=thread_id, status='cancelled')
                 cancel_task_inputs(agent, task_id)
                 resources = freeze_task_resources(agent, resource_scope, task_id)

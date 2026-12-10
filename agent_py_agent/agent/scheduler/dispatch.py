@@ -41,6 +41,7 @@ class SchedulerTickPage:
     examined: int = field(default=0, init=False)
     resume_phase: bool = field(default=False, init=False)
     attention_recheck_due: bool = field(default=False, init=False)
+    yield_after: bool = field(default=False, init=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -137,7 +138,9 @@ class SchedulerTickProgress:
     def run(self, service, *, now, deadline, limit, notify):
         repo = service.repository
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
+        supervisor = getattr(service, "round_supervision", None)
         operations = (
+            *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
@@ -208,6 +211,8 @@ class SchedulerTickProgress:
                         # 观测不改变既有拍进度，也不能覆盖调度错误。
                         _LOGGER.debug("scheduler stage latency measurement unavailable", exc_info=True)
                 self.phase += 1
+                if page.yield_after:
+                    return
         if self.phase == len(operations):
             self.phase = 0
             if not self.pending():
@@ -360,7 +365,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
     repo = service.repository
     if page is None:
         for run in repo.pending_cancellation_runs(include_review=False):
-            if run.get("cancel_cleanup_confirmed") is not True:
+            if run.get("cancel_cleanup_confirmed") is not True and not _watchdog_owns_active_stop(run):
                 service.cancellation_handler(run)
                 if run.get("status") in _TERMINAL_RUN_STATUSES:
                     _record_archived_cancel_retry(repo, run)
@@ -404,6 +409,8 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if page.expired():
             page.resume_phase = True
             return
+        if _watchdog_owns_active_stop(run):
+            continue
         run_id = run["run_id"]
         requested_at = run.get("cancel_requested_at")
         current = time.monotonic()
@@ -454,6 +461,11 @@ def _retry_cancellations(service, *, page=None, retries=None):
             return
 
 
+def _watchdog_owns_active_stop(run):
+    # 活动轮由看门狗结案，归档后的同一轮只由取消重试核验残留资源。
+    return run.get('cancel_initiated_by') == 'system' and run.get('status') not in _TERMINAL_RUN_STATUSES
+
+
 def _record_archived_cancel_retry(repo, run):
     check = repo.record_cancel_cleanup_check(run, retry=True)
     if check.get('outcome') == 'unknown':
@@ -483,7 +495,7 @@ def acknowledge_scheduler_cancellation(agent, repository, run, *, older_than_sec
                                     older_than_seconds=older_than_seconds, apply=True, archived_only=True)
 
 
-def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply, archived_only=False):
+def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply, archived_only=False, owner_restart=False):
     import math
     import sqlite3
     from collections import Counter
@@ -491,7 +503,12 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from ..subagents.cancellation import admin_stop_settlement_facts
     from .active_run_closeout import _task_execution_claim_live_or_unknown
-    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerNotFoundError, cancel_cleanup_check
+    from .repository import (
+        _CANCEL_CLEANUP_IDENTITY,
+        SchedulerNotFoundError,
+        cancel_cleanup_check,
+        owner_stopped_round,
+    )
     from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
@@ -503,7 +520,9 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if age < older_than_seconds:
         return {**item, 'reason_code': 'OLDER_THAN_FILTER'}
     active = repository.get_active_run(run_id)
-    if active is not None and (active.get('status') != 'waiting'
+    if active is not None and not owner_restart and _watchdog_owns_active_stop(active):
+        return {**item, 'reason_code': 'SCHEDULER_WATCHDOG_STOP_IN_PROGRESS'}
+    if active is not None and (not (active.get('status') == 'waiting' or owner_restart and owner_stopped_round(active))
                                or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
         return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}
     review = None
@@ -674,6 +693,12 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
             elif skill_error := service._skill_reference_error(run):
                 failure = skill_error, "failed"
+            if (page is not None and failure is None and run.get('wake_signal_id')
+                    and service.pending_run_wake(run, deadline=page.deadline) is not None):
+                # 原唤醒仍在等领取，无需重复做历史准入、物化线程和发布同一信号。
+                wake_ids.append(run['wake_signal_id'])
+                page.trace_outcome = 'wake_already_pending'
+                continue
             if progress is not None:
                 progress.phase, progress.failure = "admit", failure
         if page is not None and page.expired():

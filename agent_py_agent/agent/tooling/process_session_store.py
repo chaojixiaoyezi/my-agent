@@ -55,9 +55,11 @@ from .process_session_commit import (
     _record_digest,
     _validate_redo,
     commit_process_records,
+    process_completion_task,
     process_list_publication,
     process_list_scope_key,
     publish_process_list,
+    read_completion_task,
     read_process_list_page,
     read_process_record,
     recover_process_commit,
@@ -168,7 +170,7 @@ def _process_list_row(session_id, record):
         return None
     return (session_id, process_list_scope_key(record["access_scope"]),
             int(record["status"] in PROCESS_TERMINAL_STATUSES), -float(record["started_at"]),
-            _record_digest(record))
+            _record_digest(record), process_completion_task(record))
 
 
 def _process_records_capacity() -> int:
@@ -304,8 +306,7 @@ def _store_process_records_projection(
     if before is None or after is None or after != before:
         return
     entry = _ProcessRecordsProjection(
-        stat_key=after,
-        records=tuple(records) if take_ownership else tuple(deepcopy(record) for record in records),
+        stat_key=after, records=tuple(records) if take_ownership else tuple(deepcopy(record) for record in records),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
         verified_at=time.time(),
     )
@@ -824,8 +825,13 @@ class ProcessSessionTransaction:
                     row = _process_list_row(session_id, record)
                     if row is None:
                         db.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+                        db.execute("DELETE FROM completion_tasks WHERE session_id=?", (session_id,))
                     else:
-                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row)
+                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row[:5])
+                        if row[5]:
+                            db.execute("INSERT OR REPLACE INTO completion_tasks VALUES(?,?)", (row[0], row[5]))
+                        else:
+                            db.execute("DELETE FROM completion_tasks WHERE session_id=?", (row[0],))
                 db.execute("UPDATE build SET stamp=?", (stamp,))
                 entries = state.discovery_entries
                 return bool(self.list_changes) and (
@@ -1234,7 +1240,11 @@ class ProcessSessionStore:
                         blocked = True
                         break
                     if row is not None and mutated is None:
-                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row)
+                        db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row[:5])
+                        if row[5]:
+                            db.execute("INSERT OR REPLACE INTO completion_tasks VALUES(?,?)", (row[0], row[5]))
+                        else:
+                            db.execute("DELETE FROM completion_tasks WHERE session_id=?", (row[0],))
                     db.execute("DELETE FROM names WHERE name=?", (name,))
                     if mutated is not None:
                         db.execute("DELETE FROM mutations WHERE session_id=?", (name[:-len(".json")],))
@@ -1244,6 +1254,8 @@ class ProcessSessionStore:
                 if covered:
                     db.execute("DELETE FROM publication")
                     db.execute("INSERT INTO publication VALUES (?,?)", (state.generation, stamp))
+                    db.execute("DELETE FROM completion_coverage")
+                    db.execute("INSERT INTO completion_coverage VALUES(?)", (state.generation,))
             if covered:
                 target = _process_list_path(self.root)
                 try:
@@ -1416,6 +1428,29 @@ class ProcessSessionStore:
 
     # LLM: 先取完整未过滤快照，再在存储层筛选并只复制命中；空规范目标{}不欠通知，错误不被过滤。
     # 函数用途: 提供完成协调专用查询，避免每tick深拷贝全部历史记录。
+    def completion_evidence(self, task_id, limit):
+        """核对同一代写者发表的位置和原记录，仅按本任务编号定位。"""
+        try:
+            _raise_if_process_redo_pending(self.root)
+            stamp = _process_list_stamp(self.root)
+            rows = read_completion_task(self.root, stamp, task_id, limit)
+            if len(rows) > limit:
+                return ProcessSessionListReport(*self._incomplete_list('task_page'))
+            records = []
+            for sid, digest in rows:
+                report = self.load(sid)
+                if report.load_error:
+                    return ProcessSessionListReport([], [report.load_error])
+                if _record_digest(report.record) != digest or process_completion_task(report.record) != task_id:
+                    return ProcessSessionListReport(*self._incomplete_list('source_changed'))
+                records.append(report.record)
+            _raise_if_process_redo_pending(self.root)
+            if stamp != _process_list_stamp(self.root):
+                return ProcessSessionListReport(*self._incomplete_list('source_changed'))
+            return ProcessSessionListReport(records, [])
+        except (OSError, sqlite3.Error, ProcessListProjectionUnavailable) as exc:
+            return ProcessSessionListReport([], [process_session_error_report(exc, 'process_session_store.task')])
+
     def list_pending_completion_records_report(
         self, *, owner_key: str = "", task_id: str = "", cheap_checks: bool = True
     ) -> ProcessSessionListReport:

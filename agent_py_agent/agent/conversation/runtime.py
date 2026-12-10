@@ -3164,6 +3164,19 @@ def _submit_observation_planning_repair(scheduler, after) -> None:
 _ORPHAN_RECLAIM_SLOT = threading.BoundedSemaphore(1)
 
 
+def submit_round_maintenance(callback):
+    """轮次退出核验和孤儿收尾共用原有单工位，满载不在队列里积压。"""
+    if not _ORPHAN_RECLAIM_SLOT.acquire(blocking=False):
+        return None
+    try:
+        future = _wake_reconcile_discovery_executor().submit(callback)
+    except BaseException:
+        _ORPHAN_RECLAIM_SLOT.release()
+        raise
+    future.add_done_callback(lambda _: _ORPHAN_RECLAIM_SLOT.release())
+    return future
+
+
 @dataclass(frozen=True)
 class _OrphanReclaimSweep:
     now: float
@@ -5089,7 +5102,13 @@ class _BackgroundSchedulerTickMixin:
         try:
             with bound_delivery_channels(agent, _configured_runtime_channels(getattr(self, "runtime", None))):
                 if deadline is None:
-                    self.scheduler_service.reconcile_waiting_runs(now=now)
+                    if supervision := getattr(self.scheduler_service, 'round_supervision', None):
+                        from ..scheduler.dispatch import SchedulerTickPage
+                        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+                        supervision.tick(now, SchedulerTickPage(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000, 16))
+                        self.scheduler_service.reconcile_waiting_runs(now=now, periodic=True)
+                    else:
+                        self.scheduler_service.reconcile_waiting_runs(now=now)
                     self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
                     notify()
                 else:
@@ -6586,6 +6605,8 @@ class BackgroundMainAgentScheduler(
         self.last_progress_policy_suppressed: list[dict[str, object]] = []
         self._last_supervision_at = 0.0
         self._supply_backoff = _supply_backoff_from_agent(self.runtime.agent)
+        if supervision := getattr(self.scheduler_service, 'round_supervision', None):
+            supervision.provider_ready_at = self._supply_backoff.next_attempt_at
         self._wake_retry_after: dict[str, float] = {}
         self._quota_fallback_wakes: set[str] = set()
         self._recovery_guard = BackgroundRecoveryGuard(

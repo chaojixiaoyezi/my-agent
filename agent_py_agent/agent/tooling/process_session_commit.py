@@ -191,6 +191,9 @@ _PROCESS_LIST_SCHEMA = (
        session_id TEXT PRIMARY KEY, scope TEXT NOT NULL, terminal INTEGER NOT NULL,
        started_desc REAL NOT NULL, digest TEXT NOT NULL
     )""",
+    "CREATE TABLE IF NOT EXISTS completion_tasks(session_id TEXT PRIMARY KEY,task_id TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS completion_tasks_by_task ON completion_tasks(task_id,session_id)",
+    "CREATE TABLE IF NOT EXISTS completion_coverage(generation TEXT PRIMARY KEY)",
     """CREATE INDEX IF NOT EXISTS sessions_page
        ON sessions (scope, terminal, started_desc, session_id)""",
 )
@@ -229,9 +232,27 @@ def _read_process_list_db(root: Path):
 def process_list_publication(root: Path) -> tuple[str, str] | None:
     try:
         with _read_process_list_db(root) as connection:
-            return connection.execute("SELECT generation, stamp FROM publication LIMIT 1").fetchone()
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='completion_coverage'").fetchone():
+                return None
+            return connection.execute("SELECT generation,stamp FROM publication JOIN completion_coverage "
+                                      "USING(generation) LIMIT 1").fetchone()
     except FileNotFoundError:
         return None
+
+
+def process_completion_task(record):
+    target = record.get('completion_target') or {}
+    return str(target.get('task_id') or '') if not record.get('completion_notice_id') else ''
+
+
+def read_completion_task(root, stamp, task_id, limit):
+    with _read_process_list_db(root) as conn:
+        conn.execute('BEGIN')
+        if not conn.execute('SELECT 1 FROM publication JOIN completion_coverage USING(generation) WHERE stamp=?',
+                            (stamp,)).fetchone():
+            raise ProcessListProjectionUnavailable('completion_coverage_unavailable')
+        return conn.execute('SELECT s.session_id,s.digest FROM completion_tasks c JOIN sessions s USING(session_id) '
+                            'WHERE c.task_id=? LIMIT ?', (task_id, limit + 1)).fetchall()
 
 
 def read_process_list_page(
@@ -312,8 +333,15 @@ def publish_process_list(
                    started_desc=excluded.started_desc, digest=excluded.digest""",
                 rows,
             )
+            connection.executemany("DELETE FROM completion_tasks WHERE session_id=?", ((sid,) for sid in changes))
+            connection.executemany("INSERT INTO completion_tasks VALUES(?,?)",
+                ((sid, task) for sid, record in changes.items() if record and not record.get('activation_scope')
+                 and (task := process_completion_task(record))))
+            gen = uuid.uuid4().hex
             connection.execute("DELETE FROM publication")
-            connection.execute("INSERT INTO publication VALUES (?, ?)", (uuid.uuid4().hex, stamp))
+            connection.execute("INSERT INTO publication VALUES (?, ?)", (gen, stamp))
+            connection.execute("DELETE FROM completion_coverage")
+            connection.execute("INSERT INTO completion_coverage VALUES(?)", (gen,))
         if rebuild:
             try:
                 path_info = path.lstat()

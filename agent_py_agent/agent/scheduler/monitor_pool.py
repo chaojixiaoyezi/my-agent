@@ -34,6 +34,7 @@ class MonitorPool:
         self._capacity = max_workers + queue_limit
         self._lock, self._pending, self._closed = Lock(), set(), False
         self._condition = Condition(self._lock)
+        self._waiting = {}
         self._shared_limits, self._running = (max_workers, queue_limit), 0
 
     def _reconfigure(self, max_workers, queue_limit):
@@ -71,6 +72,7 @@ class MonitorPool:
                 skipped.set_result({'status': 'skipped', 'error_code': 'WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING', 'reason': reason})
                 return skipped
             self._pending.add(key)
+            self._waiting[key] = run_id
         context = copy_context()
         try:
             future = Context().run(self._executor.submit, context.run, self._execute, owner_home, monitor_id, run_id,
@@ -78,6 +80,7 @@ class MonitorPool:
         except BaseException:
             with self._lock:
                 self._pending.discard(key)
+                self._waiting.pop(key, None)
             raise
         future.add_done_callback(lambda completed: self._release(key))
         return future
@@ -87,6 +90,7 @@ class MonitorPool:
     def _execute(self, owner_home, monitor_id, run_id, callback, run_params, bind_run_params):
         with self._condition:
             self._condition.wait_for(lambda: self._running < self._shared_limits[0])
+            self._waiting.pop((str(Path(owner_home).absolute()), monitor_id), None)
             self._running += 1
         try:
             with bind_run_params(run_params) if bind_run_params is not None else nullcontext():
@@ -98,9 +102,14 @@ class MonitorPool:
 
     # LLM: 所有成功、失败和取消Future都在回调中归还容量，不保留无界历史。
     # 函数用途: 释放一份监控池占位。
+    def waiting_for_capacity(self, owner_home, monitor_id, run_id):
+        with self._lock:
+            return self._waiting.get((str(Path(owner_home).absolute()), monitor_id)) == run_id
+
     def _release(self, key):
         with self._lock:
             self._pending.discard(key)
+            self._waiting.pop(key, None)
             self._retire_idle_workers()
 
     # LLM: 关闭仅作用于本池，等待行为由宿主显式选择。

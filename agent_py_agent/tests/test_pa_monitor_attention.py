@@ -71,7 +71,7 @@ def test_uncertain_rounds_are_kept_for_a_decision_and_never_pause(job):
     job = apply_attention(job, _uncertain('srun_2'), now=1120.0)
     attention = job['attention']
     assert [item['event'] for item in attention['notices']] == ['uncertain']
-    assert 'redo' in attention['notices'][0]['text'] and 'effects' in attention['notices'][0]['text']
+    assert '重做一次' in attention['notices'][0]['text'] and '还没声明副作用' in attention['notices'][0]['text']
     assert [item['workflow_run_id'] for item in attention['uncertain']] == ['wf_srun_1', 'wf_srun_2']
     assert attention['uncertain'][0]['cause_key'] == 'effect_unknown:WORKFLOW_PAUSED:collect'  # 失败步骤不丢
     assert '（运行 wf_srun_1）' in attention['notices'][0]['text']  # 提醒指向工作流运行，而不是调度编号
@@ -81,7 +81,7 @@ def test_uncertain_rounds_are_kept_for_a_decision_and_never_pause(job):
     assert 'episode' not in recovered['attention'] and len(recovered['attention']['uncertain']) == 2
     line = _monitor_status_text({'total': 1, 'active': 1, 'paused': 0, 'running_rules': 0, 'queued_rules': 0,
                                  'waiting_rules': 0, 'attention': monitor_attention_facts([recovered])})
-    assert '监控需处理' in line and '/schedule settle job01' in line
+    assert '监控需处理' in line and '重做一次' in line and '/schedule settle' not in line
 
 
 def test_blocked_by_intentional_pause_notifies_once_and_partial_results_are_exempt(job):
@@ -324,8 +324,8 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
     assert len(delivered) == 2, delivered
     first, recovered = delivered
     assert first.startswith('监控「资产定时」') and (
-        '结果未确认' in first and '/schedule settle' in first if effects == 'external'
-        else '执行失败（SCRIPT_EXIT_NONZERO：append failed: side.txt）' in first and '/schedule history' in first), first
+        '结果未确认' in first and '重做一次' in first and '/schedule' not in first if effects == 'external'
+        else '执行失败（SCRIPT_EXIT_NONZERO：append failed: side.txt）' in first and '查看详情' in first and '暂停监控' in first and '/schedule' not in first), first
     assert recovered.startswith('监控「资产定时」已恢复正常') and '失败 5 次' in recovered, recovered
     for text in delivered:
         assert '{"' not in text and 'error_code' not in text and 'TOOL_OPERATION_OUTCOME_UNKNOWN' not in text, text
@@ -468,7 +468,7 @@ def test_uncertain_workflow_round_names_its_run_and_settle_reaches_it(tmp_path, 
     sent = [entry[1].content for entry in case.agent.delivery_service.attempts if entry[1].content.startswith('监控「')]
     assert len(sent) == 1 and job['attention']['last_sent']['event'] == 'uncertain'  # 一条提醒，已发出
     assert item['workflow_run_id'] in sent[0] and row['run_id'] not in sent[0]
-    assert 'scripts update script_id=scheduled_script effects=' in sent[0]  # 脚本没声明副作用的提示
+    assert '脚本 scheduled_script 还没声明副作用' in sent[0] and 'scripts update' not in sent[0]  # 脚本没声明副作用的提示
     redo = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
     assert redo['ok'] and redo['redo']['workflow_run_id'], redo
     settled = store.load_run(item['workflow_run_id']).steps[0].escalation_result['effect_settlement']
@@ -604,7 +604,7 @@ def test_round_requeued_by_a_gateway_stop_is_never_rerun(tmp_path, monkeypatch, 
     assert item['at'] == 1002  # 轮次时间是本轮开工时刻，不是重启后发现的时刻
     sent = [entry[1].content for entry in case.agent.delivery_service.attempts if entry[1].content.startswith('监控「')]
     assert len(sent) == 1 and '网关正常停止时这一轮被中断，结果未确认' in sent[0], sent
-    assert previous.workflow_run_id in sent[0] and '/schedule settle' in sent[0]
+    assert previous.workflow_run_id in sent[0] and '重做一次' in sent[0] and '/schedule' not in sent[0]
     assert store.load_run(previous.workflow_run_id).status == 'paused_for_resume'  # 原运行保留，等用户裁决
     redo = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
     assert redo['ok'] and redo['redo']['workflow_run_id'], redo

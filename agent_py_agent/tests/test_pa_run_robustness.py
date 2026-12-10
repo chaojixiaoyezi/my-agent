@@ -194,7 +194,7 @@ def test_slash_settle_records_the_decision_on_the_run_and_the_monitor(owner_home
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=str(owner_home), owner_id=''))
     assert schedule_arguments('settle job01 not_done 2')[2][2:] == ['not_done', '2']
     ambiguous = settle_monitor_occurrence(agent, repo, state['job'], 'done', None)
-    assert not ambiguous['ok'] and '请带序号' in ambiguous['text']
+    assert not ambiguous['ok'] and '请回复要处理的轮次序号和决定' in ambiguous['text'] and '/schedule' not in ambiguous['text']
     done = settle_monitor_occurrence(agent, repo, state['job'], 'done', 1)
     assert done['ok'] and done['decision'] == 'confirm_done', done
     settled = engine.store.load_run(runs[0].workflow_run_id).steps[0].escalation_result['effect_settlement']
@@ -390,8 +390,8 @@ def test_gateway_crash_mid_round_never_blocks_later_rounds(owner_home, close_by)
 
 
 # LLM: RG B1 的提醒侧：调度恢复把崩溃的那一轮记为 SCHEDULER_RUNNER_DIED（结果未知）。它是未确认轮次：一条提醒如实说明被网关
-#   崩溃打断、结果未确认并给出 /schedule settle；待裁决项按本轮派生编号指向那次孤儿工作流运行，裁决落到该运行（执行进程已死）。
-#   进程若在创建工作流运行前就死了，派生编号不存在：done/not_done 只记在监控上，redo 拒绝并指向 /schedule run。
+#   崩溃打断、结果未确认并给出会话内选择；待裁决项按本轮派生编号指向那次孤儿工作流运行，裁决落到该运行（执行进程已死）。
+#   进程若在创建工作流运行前就死了，派生编号不存在：done/not_done 只记在监控上，redo 拒绝并说明如何在对话中请求新一轮。
 # 函数用途: 守住崩溃轮次只提醒一次、可经 /schedule settle 收口到原工作流运行（TUI 与飞书）。
 def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(owner_home):
     import os
@@ -426,7 +426,7 @@ def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(ow
     assert [item['event'] for item in attention['notices']] == ['uncertain']  # 同因只提醒一次
     text = attention['notices'][0]['text']
     assert '网关进程退出' in text and '结果未确认' in text and f'（运行 {orphan_id}）' in text
-    assert '/schedule settle job01 done' in text and 'redo' in text and '等人工输入' not in text
+    assert '请回复「已发生」「未发生」或「重做一次」' in text and '/schedule' not in text and '等人工输入' not in text
     assert [item['workflow_run_id'] for item in attention['uncertain']] == [
         orphan_id, round_workflow_run_id('srun_crash2')]
     # 轮次时间是本轮开工时刻（RG P3：曾写成恢复时发现崩溃的时刻）；没有开工时刻时才退回发现时刻。
@@ -444,7 +444,7 @@ def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(ow
     record = engine.store.load_run(orphan_id)  # 执行进程已死：裁决被接受并落到原运行
     assert record.status == 'failed' and record.steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_not_done'
     refused = settle_monitor_occurrence(agent, repo, state['job'], 'redo', 1, channel='test')
-    assert refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID' and '/schedule run job01' in refused['text']
+    assert refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID' and '回复「补跑一次」' in refused['text'] and '/schedule' not in refused['text']
     done = settle_monitor_occurrence(agent, repo, state['job'], 'done', 1, channel='test')
     assert done['ok'] and done['workflow_run_id'] == ''
     assert [item['decision'] for item in state['job']['attention']['uncertain']] == ['confirm_not_done', 'confirm_done']

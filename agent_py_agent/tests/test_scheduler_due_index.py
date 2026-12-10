@@ -676,7 +676,7 @@ def test_cpu6_parent_backoff_applies_to_monitor_candidates(tmp_path, monkeypatch
 
 # LLM: waiting运行在TaskLink仍active时不每秒唤醒，但TaskLink已终态时必须被发现层判定为硬事实以收口。
 # 函数用途: 回归R6-3冷owner终态waiting调度保持可发现并可由reconcile_waiting_runs收口。
-def test_terminal_waiting_run_remains_discoverable(tmp_path):
+def test_terminal_waiting_run_remains_discoverable(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.owner_wake_discovery import (
         _has_due_scheduler_fact,
@@ -713,6 +713,11 @@ def test_terminal_waiting_run_remains_discoverable(tmp_path):
     repo.mark_run_running(run["run_id"], claimed["claim_id"], now=202)
     conversation.tasks.bind({"thread_id": thread.thread_id, "task_id": run["run_id"], "goal": "probe", "now": 202})
     repo.park_run_waiting(run["run_id"], claimed["claim_id"], now=203)
+    # 这个夹具使用 1970 年的调度时钟。分别检查预算届满、预算之前与任务已终结的发现路径。
+    with monkeypatch.context() as clock:
+        clock.setattr(time, 'time', lambda: 2000.)
+        assert _has_due_scheduler_fact(home) is True
+    monkeypatch.setattr(time, 'time', lambda: 203.)
     assert _has_due_scheduler_fact(home) is False
     conversation.tasks.update_status({"task_id": run["run_id"], "status": "failed", "now": 204})
     assert _has_due_scheduler_fact(home) is True

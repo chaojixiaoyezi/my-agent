@@ -23,6 +23,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_text_atomic_beneath,
 )
+from . import watchdog
 from .rules import normalize_rules
 from .schedule import ScheduleValidationError, iso_from_timestamp
 
@@ -1046,3 +1047,122 @@ def monitor_description_block(owner_home_or_service, job_id) -> dict | None:
     if not isinstance(owner_home_or_service, (str, Path)):
         raise TypeError('owner_home_or_service 必须是 owner 根路径、SchedulerRepository、Agent 或 SchedulerService')
     return read_description_block(Path(owner_home_or_service).absolute(), str(job_id), prefix=('data', 'scheduler'))
+
+
+def register_stall(store, job, terminal, now):
+    from .schedule import compute_next_run
+
+    batch = dict(store.get('stall_batch') or {})
+    # 未处理的上一批保持同一截止，避免进程重启或持续涌入推迟结算。
+    if not batch.get('until'):
+        batch = {'until': now + watchdog.SHARED_WINDOW_SECONDS, 'opened_at': now, 'jobs': {}, 'running': 1 + sum(
+            r.get('status') in ('running', 'waiting') for r in store['runs'].values() if isinstance(r, Mapping))}
+    jobs = dict(batch['jobs'])
+    key = job['job_id']
+    rule = next((r for r in (job.get('rules') or ()) if r['id'] == terminal.get('rule_id')), None)
+    view = _view(job, rule) if rule else job
+    matched = (not job.get('rules') or rule is not None) and run_matches_definition(view, {**terminal, 'cancel_requested_at': 0})
+    eligible = (matched and terminal.get('cancel_reason') == watchdog.STALL_CODE and terminal['status'] == 'failed' and not terminal.get('makeup_for')
+                and not (terminal.get('watchdog') or {}).get('manual_cancelled_at')
+                and job.get('status') in ('active', 'completed') and (rule is None or rule.get('enabled'))
+                and terminal.get('trigger') not in ('failure_investigation', 'workflow_adoption'))
+    intents = list(jobs.get(key, ()))
+    if eligible and not any(row['run_id'] == terminal['run_id'] for row in intents):
+        intent = {field: terminal.get(field) for field in ('run_id', 'rule_id', 'scheduled_for',
+                                                           'event_source', 'event_batch', 'effect_policy')}
+        intents.append({**intent, 'definition_generation': definition_generation(view)})
+    jobs[key] = intents
+    store['stall_batch'] = {**batch, 'jobs': jobs}
+    if matched and view['schedule']['kind'] == 'at' and terminal['trigger'] in ('due', 'stall_makeup') and not eligible:
+        return merge_rule_view(job, {**view, 'status': 'paused', 'paused_reason': 'one_shot_finished',
+                                     'paused_at': now, 'next_run_at': 0., 'updated_at': now})
+    if (matched and job.get('status') == 'active' and view.get('schedule', {}).get('kind') in ('every', 'cron')
+            and 0 < float(view.get('next_run_at') or 0) <= now):
+        view = {**view, 'next_run_at': compute_next_run(view['schedule'], after=now), 'updated_at': now}
+        return merge_rule_view(job, view)
+    return job
+
+
+def shared_stall_quorum(batch):
+    return len(batch['jobs']) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_PERCENT / 100)
+
+
+def register_shared_decisions(store, now):
+    from .monitor_attention import queue_shared_decision, update_attention_due
+
+    previous = store.get('shared_stalls') or {}
+    batch = store.get('stall_batch') or {}
+    if (previous.get('count') != watchdog.ESCALATION_COUNT - 1 or not batch or batch.get('shared_decision')
+            or not shared_stall_quorum(batch) or not set(previous['jobs']).intersection(batch['jobs'])):
+        return
+    batch['shared_decision'] = True
+    for key in batch['jobs']:
+        job = store['jobs'].get(key)
+        if job and job.get('status') not in ('deleted', 'paused'):
+            selected = queue_shared_decision(job, now)
+            if selected is not job:
+                store['jobs'][key] = selected
+                update_attention_due(store, selected, now)
+
+
+def close_batch(store, now):
+    from .repository import _reserved_run
+
+    batch = store.get('stall_batch') or {}
+    if not batch.get('until') or batch['until'] > now:
+        return False
+    jobs = batch['jobs']
+    shared = shared_stall_quorum(batch)
+    # 一页只能核验有限轮次。其余同一批到期身份尚在取第二次样本时，不先放行一部分补跑。
+    # 页内锁争用可能依次错过首次观察和二次确认；重试时刻不改变原观察所属窗口。
+    opened = batch.get('opened_at', batch['until'])
+    horizon = opened + 2 * watchdog.STALL_WINDOW_SECONDS + watchdog.SHARED_WINDOW_SECONDS
+    if not shared and now < horizon:
+        candidates = set(jobs)
+        for r in store['runs'].values():
+            if not isinstance(r, Mapping) or r.get('status') not in ('running', 'waiting'):
+                continue
+            watch = r.get('watchdog') or {}
+            observation = watch.get('deferred_check_at') or watch.get('check_at', 0)
+            if watch.get('state') != 'waiting' and 0 < observation <= horizon:
+                candidates.add(r['job_id'])
+        if len(candidates) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_PERCENT / 100):
+            store['stall_batch'] = {**batch, 'until': max(now + 1, min(horizon, now + watchdog.SHARED_WINDOW_SECONDS))}
+            return True
+    previous = store.get('shared_stalls') or {}
+    if not shared:
+        store.pop('shared_stalls', None)
+    if shared:
+        same = previous and any((store['jobs'].get(key, {}).get('attention') or {}).get('self_heal', {}).get(
+            'consecutive', 0) > 1 for key in previous['jobs'] if key in jobs)
+        count = 1 + (previous['count'] if same else 0)
+        store['shared_stalls'] = {'count': count, 'last_at': now, 'jobs': sorted(jobs)}
+    for key, intents in jobs.items():
+        job = store['jobs'].get(key)
+        if not job or job['status'] in ('paused', 'deleted'):
+            continue
+        if shared:
+            continue
+        for intent in intents:
+            rule = next((r for r in (job.get('rules') or ()) if r['id'] == intent['rule_id']), None)
+            if job.get('rules') and (not rule or not rule.get('enabled')):
+                continue
+            view = _view(job, rule) if rule else job
+            if definition_generation(view) != intent['definition_generation']:
+                continue
+            import hashlib
+            digest = hashlib.sha256(('scheduler-makeup:' + intent['run_id']).encode()).hexdigest()
+            delay = int(digest[:8], 16) % (watchdog.MAKEUP_JITTER_SECONDS + 1)
+            makeup = _reserved_run(view, trigger='stall_makeup', scheduled_for=intent['scheduled_for'],
+                                   dispatch_after=now + delay, now=now)
+            stable_id = 'srun_' + digest[:32]
+            if makeup['execution']['mode'] == 'isolated':
+                makeup['thread_id'] = 'thread-' + stable_id
+            makeup.update(run_id=stable_id, makeup_for=intent['run_id'])
+            if intent.get('effect_policy'):
+                makeup['effect_policy'] = intent['effect_policy']
+            if intent['event_source']:
+                makeup.update(event_source=intent['event_source'], event_batch=intent['event_batch'])
+            store['runs'][makeup['run_id']] = makeup
+    store.pop('stall_batch', None)
+    return True

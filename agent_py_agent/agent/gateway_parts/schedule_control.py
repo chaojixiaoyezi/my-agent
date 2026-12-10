@@ -173,7 +173,8 @@ def execute_schedule_control(agent, command, scope):
                 {'job_id': job['job_id'], 'version': updated['version'], 'notification_binding_version': updated['notification_binding']['version']})
         if operation == 'run':
             with _new_monitor_work_guard(agent, repo, scope, operation):
-                run = repo.reserve_manual_run(job['job_id'], rule_id=parts[2] if len(parts)>2 else '')
+                from ..scheduler.control import reserve_requested_run
+                run = reserve_requested_run(agent, repo, job['job_id'], rule_id=parts[2] if len(parts)>2 else '')
             return _result(True,f"已排队：{job['name']} {run.get('rule_id') or 'rule1'}。", {'run_id':run['run_id']})
         creator_display = job['creator_display']
         with _new_monitor_work_guard(agent, repo, scope, operation):
@@ -466,7 +467,7 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     from copy import deepcopy
     from pathlib import Path
 
-    from ..scheduler.monitor_attention import clock_text, monitor_name, monitor_ref
+    from ..scheduler.monitor_attention import clock_text, monitor_name
     from ..tooling.workflows_tool import WorkflowsTool
     from ..workflows.business_scope import WorkflowPolicyRefusal
 
@@ -474,12 +475,12 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
     if not open_items:
         return {'ok': False, 'error_code': 'SCHEDULE_NO_UNSETTLED_OCCURRENCE',
-                'text': '这个监控没有待裁决的未确认轮次；用 /schedule history 查看最近执行。'}
+                'text': '这个监控没有待裁决的未确认轮次。可以让我查看最近执行。'}
     listing = '；'.join(f"{index}. {clock_text(item['at'])} 运行 {item.get('workflow_run_id') or item.get('scheduler_run_id')}"
                        for index, item in enumerate(open_items, 1))
     if number is None and len(open_items) > 1 or number is not None and not 1 <= number <= len(open_items):
         return {'ok': False, 'error_code': 'SCHEDULER_ARGUMENTS_INVALID',
-                'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请带序号，例如 /schedule settle {monitor_ref(job)} {word} 1。"}
+                'text': f"有 {len(open_items)} 个待裁决轮次：{listing}。请回复要处理的轮次序号和决定。"}
     item = open_items[(number or 1) - 1]
     decision = SETTLE_WORDS[word]
     redo, already = None, False
@@ -488,7 +489,7 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
         # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
         if decision == 'redo':
             return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
-                    'text': f"这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要再跑一轮请用 /schedule run {monitor_ref(job)}。"}
+                    'text': "这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
         item = {**item, 'workflow_run_id': ''}
     if item.get('workflow_run_id'):
         tool = WorkflowsTool(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
@@ -502,7 +503,7 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
             already = True
     elif decision == 'redo':
         return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
-                'text': f"这一轮不是工作流运行，不能按原输入重做；需要再跑一轮请用 /schedule run {monitor_ref(job)}。"}
+                'text': "这一轮不是工作流运行，不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
     run_id = item.get('scheduler_run_id')
 
     def mark(current):
