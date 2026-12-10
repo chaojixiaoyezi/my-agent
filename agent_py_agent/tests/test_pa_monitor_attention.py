@@ -313,6 +313,9 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
     case.agent.scheduler_service.enqueue_ready_runs(now=4000)
     case.scheduler.tick(now=4001)
     assert repo.history()[0][0]['status'] == 'done'
+    # MN-2 (b)：恢复那一轮就清掉 /status 的需处理行（未确认轮次仍待裁决时只留未确认那一行）。
+    after = _monitor_status_text(snapshot_monitor_counts(case.agent.home_paths))
+    assert '同一原因失败' not in after, after
     if owner == 'tui':  # 本地会话的送达面就是来源会话记录
         delivered = [row.content for row in case.agent.conversation_store.messages.recent(thread_id, limit=200)
                      if row.role == 'assistant']
