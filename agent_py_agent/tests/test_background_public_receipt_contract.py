@@ -16,6 +16,10 @@ from agent_py_agent.agent.agent_core.model.response_provenance import (
 from agent_py_agent.agent.agent_core.tool_loop import background_public_receipt as receipt
 from agent_py_agent.agent.agent_core.tool_loop.natural_user_reply import pending_natural_user_reply
 from agent_py_agent.agent.backends import ModelResponse
+from agent_py_agent.agent.contracts.background_public_receipt import (
+    UNVERIFIED_REPLY_SOURCE,
+    BackgroundPublicReceiptError,
+)
 from agent_py_agent.agent.contracts.model_call_ledger import (
     ModelCallFinishParams,
     ModelCallLedger,
@@ -124,7 +128,8 @@ def test_normal_user_json_remains_public_json_and_no_extra_phase():
     assert receipt.public_receipt_contract_prompt(ordinary) == ''
 
 
-@pytest.mark.parametrize('text', ['（空）', '（本轮没有达到门槛的事项）', '{"classification":"other"}',
+# 纯文字回复（含占位文字）不在此列：它们改走一次零工具格式修复，见 test_prose_only_reply_gets_one_format_repair。
+@pytest.mark.parametrize('text', ['{"classification":"other"}',
     _body('internal_only', '矛盾的公开正文'), _body('unknown'), _body(internal='')])
 def test_explicit_protocol_errors_are_not_silence_or_content_blacklists(text):
     params = _params()
@@ -263,8 +268,10 @@ def test_contract_is_prepared_only_from_exact_frozen_run_and_disabled_does_not_f
     configure_background_public_receipt(agent, request, params)
     assert receipt.explicit_public_receipt_active(params)
     agent.config.background_public_receipt_contract_enabled = False
-    with pytest.raises(RuntimeError, match='BACKGROUND_RECEIPT_CONTRACT_DISABLED'):
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
         configure_background_public_receipt(agent, request, params)
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_DISABLED'
+    assert 'BACKGROUND_RECEIPT' not in str(caught.value)
     run['delivery'] = {'mode': 'local', 'reply_policy': 'explicit'}
     configure_background_public_receipt(agent, request, params)
     assert params.delivery_contract is None
@@ -329,7 +336,6 @@ def test_complete_object_with_markdown_value_publishes_without_repair(wrap, valu
     '```python\n' + _body(public=_MARKDOWN_VALUES[0]) + '\n```',
     '```json\n' + _body(public=_MARKDOWN_VALUES[0]) + '\n```\n```json\n' + _body() + '\n```',
     '说明\n```text\n' + _body(public=_MARKDOWN_VALUES[1]) + '\n```',
-    '仅文字说明，并引用 ```text 片段``` 但没有对象。',
 ])
 def test_markdown_values_do_not_relax_non_json_or_ambiguous_framing(text):
     params = _params()
@@ -353,3 +359,96 @@ def test_markdown_value_repair_keeps_original_public_obligations(monkeypatch, re
     verdict, final = _natural_user_reply_step(None, params, corrected)
     assert verdict == 'finish' and final.runtime_reason == 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION'
     assert final.text == '' and final.public_receipt is None
+
+
+# Live P-6（2026-12-09 17:27:03，srun_16704718…，l1 的模型监控，reply_policy=explicit）：真实告警轮的最终回复是纯文字，
+#   原文没有落盘（助手消息为空、turn_end_reason=error），这里用按该监控提示写的同类告警句代替。原先纯文字不给修复、
+#   整轮按 BACKGROUND_RECEIPT_CONTRACT_INVALID 失败，用户只看到错误码，告警本身丢了。
+_LIVE_PROSE = '行数变了：/private/tmp/live-20261209/l1/work/input.txt 从 5 行变成 6 行。'
+
+
+# LLM: 纯文字（整段没有 JSON 对象，含占位文字）同样只有一次零工具修复：修复请求带上模型自己的原答复让它按合同重发，
+#   宿主不从正文抽取任何字段；修复成功只公开修复后的回执。
+# 函数用途: 钉住纯文字回复走唯一一次格式修复、修复成功照常公开、第二次不再排修复。
+@pytest.mark.parametrize('text', [_LIVE_PROSE, '（空）', '（本轮没有达到门槛的事项）', '仅文字说明，并引用 ```text 片段``` 但没有对象。'])
+def test_prose_only_reply_gets_one_format_repair(text):
+    from agent_py_agent.agent.agent_core.tool_loop.natural_user_reply import (
+        natural_user_reply_model_params,
+    )
+
+    params = _params()
+    response, _ = _response(params, text)
+    action, rejected = receipt.prepare_background_public_receipt(params, response)
+    assert action == 'repair' and rejected.text == '' and rejected.public_receipt is None
+    facts = pending_natural_user_reply(params)['facts']
+    assert facts['envelope_repair'] is True and facts['previous_reply_text'] == text
+    model_params = natural_user_reply_model_params(params)
+    assert model_params.allowed_tools == [] and '按本合同重新输出同一答复' in model_params.user_prompt
+    repair, _ = _response(params, _body(public=_LIVE_PROSE), purpose='background_receipt_repair', call_id='call-2')
+
+    verdict, final = _natural_user_reply_step(None, params, repair)
+
+    assert verdict == 'finish' and final.runtime_status == 'ok' and final.text == _LIVE_PROSE
+    assert final.public_receipt['execution_source']['call_id'] == 'call-1'
+    assert final.public_receipt['public_source']['call_id'] == 'call-2'
+    assert pending_natural_user_reply(params) is None
+    again, _ = _response(params, text, call_id='call-3')
+    action, final = receipt.prepare_background_public_receipt(params, again)
+    assert action == 'finish' and final.runtime_reason == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+
+
+# LLM: 唯一一次修复仍不合格（仍是纯文字或被出口拒绝）时整轮按格式失败收口：不公开任何正文，模型原文作为未核验内部结果
+#   保留并标来源，失败说明给人看——说明格式不对、附有界净化摘录、错误码只在 error_code 里出现一次。
+# 函数用途: 钉住纯文字回复修复失败后告警原文仍能经失败说明到达用户，且不会二次修复或公开未核验原文。
+@pytest.mark.parametrize('repair_text', ['还是一句纯文字。', '说明\n' + _body()])
+def test_failed_prose_repair_keeps_model_text_for_a_readable_failure(repair_text):
+    from agent_py_agent.agent.conversation.background_receipt_contract import (
+        raise_background_receipt_failure,
+    )
+
+    params = _params()
+    response, _ = _response(params, _LIVE_PROSE)
+    assert receipt.prepare_background_public_receipt(params, response)[0] == 'repair'
+    repair, _ = _response(params, repair_text, purpose='background_receipt_repair', call_id='call-2')
+
+    verdict, final = _natural_user_reply_step(None, params, repair)
+
+    assert verdict == 'finish' and final.runtime_status == 'failed' and final.text == ''
+    assert final.runtime_reason == 'BACKGROUND_RECEIPT_CONTRACT_INVALID' and final.public_receipt is None
+    assert (final.internal_response, final.runtime_source) == (_LIVE_PROSE, UNVERIFIED_REPLY_SOURCE)
+    assert pending_natural_user_reply(params) is None
+    persisted = []
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
+        raise_background_receipt_failure(final, persist_result=persisted.append)
+    message = str(caught.value)
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+    # 落盘仍是修复前的失败形状：未核验原文不成为本轮内部结果。
+    assert [(item.text, item.internal_response, item.runtime_source, item.runtime_reason) for item in persisted] == [
+        ('', '', 'background_public_receipt', 'BACKGROUND_RECEIPT_CONTRACT_INVALID')]
+    assert message.startswith('本轮回复没有按要求的回执格式输出') and 'BACKGROUND_RECEIPT' not in message
+    assert f'模型原文（未经核验）：「{_LIVE_PROSE}」' in message
+
+
+# LLM: 只有格式修复失败标来源的结果才摘录原文；内部总结（internal_result）不是公开内容，失败说明里绝不出现。
+# 函数用途: 钉住摘录有界、已净化，且不会把内部总结当作原文公开。
+def test_failure_excerpt_is_bounded_sanitized_and_never_internal_result():
+    from agent_py_agent.agent.conversation.background_receipt_contract import (
+        raise_background_receipt_failure,
+    )
+
+    long_text = '告警：' + '甲' * 300 + '\n\n第二段'
+    failed = ModelResponse(text='', backend='fake', runtime_status='failed',
+                           runtime_reason='BACKGROUND_RECEIPT_CONTRACT_INVALID',
+                           runtime_source=UNVERIFIED_REPLY_SOURCE, internal_response=long_text)
+    persisted = []
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
+        raise_background_receipt_failure(failed, persist_result=persisted.append)
+    excerpt = str(caught.value).split('「', 1)[1].rstrip('」')
+    assert excerpt.endswith('…') and len(excerpt) == 101 and '\n' not in excerpt
+    # 未核验原文不落成本轮内部结果：落盘形状与修复前的失败一致。
+    assert [(item.internal_response, item.runtime_source) for item in persisted] == [('', 'background_public_receipt')]
+    internal = replace(failed, runtime_reason='BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE',
+                       runtime_source='background_public_receipt', internal_response='内部总结，不公开。')
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
+        raise_background_receipt_failure(internal)
+    assert str(caught.value) == '本轮回复没有可公开的正文，未作为通知发出'

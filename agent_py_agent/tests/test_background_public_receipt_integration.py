@@ -6,17 +6,19 @@ import math
 import pytest
 
 from agent_py_agent.agent.backends import ModelResponse
+from agent_py_agent.agent.contracts.background_public_receipt import BackgroundPublicReceiptError
 from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
 from agent_py_agent.agent.conversation.runtime import BackgroundMainAgentRuntime
-from agent_py_agent.tests.test_background_public_receipt_contract import _body
+from agent_py_agent.tests.test_background_public_receipt_contract import _LIVE_PROSE, _body
 from agent_py_agent.tests.test_scheduler_im_l_integration import im_case
 from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 
 # LLM: 夹具通过正式schedule create建立冻结策略，后端只回复测试数据；不代被测agent修改任务产物或私有来源。
 # 函数用途: 给真实调度链装上无网络的脚本模型与渠道运输，并记录真实调用数。
-def _case(tmp_path, replies, *, delivery=None):
-    case = im_case(tmp_path, group=True, delivery=delivery or {'mode': 'origin', 'reply_policy': 'explicit'})
+def _case(tmp_path, replies, *, delivery=None, channel='feishu'):
+    delivery = delivery or {'mode': 'origin', 'reply_policy': 'explicit'}
+    case = _tui_case(tmp_path, delivery) if channel == 'tui' else im_case(tmp_path, group=True, delivery=delivery)
     prompts = []
 
     def generate(prompt, *_args, **_kwargs):
@@ -33,6 +35,34 @@ def _case(tmp_path, replies, *, delivery=None):
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': case.store,
         'scheduler_service': case.agent.scheduler_service})
     return case, prompts, channels, scheduler
+
+
+# LLM: 与 im_case 同一条正式 schedule create 路径，只把发起会话换成 local/main 的 TUI 线程；模型仍由 _case 注入脚本替身。
+# 函数用途: 给回执回归提供与飞书同形的 TUI（local/main）显式公开回执计划。
+def _tui_case(tmp_path, delivery):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime.loop_support import RunParams
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests.test_scheduler_runtime import _Backend
+
+    agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / 'home'), enable_tools=False,
+                                    orphan_supervision_interval_seconds=0), tmp_path)
+    agent.backend = _Backend()
+    store = agent.conversation_store
+    thread = store.threads.get_or_create({'canonical_user_id': 'local', 'channel': 'tui', 'channel_user_id': 'local',
+        'channel_conversation_id': 'local', 'owner_id': agent.home_paths.owner_id,
+        'owner_home': str(agent.home_paths.owner_home_dir), 'cwd': str(tmp_path), 'now': 900})
+    agent._current_run_params = RunParams(request_id='create-tui-plan',
+                                          task_attributes={'conversation_thread_id': thread.thread_id})
+    outcome = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成提醒',
+        'prompt': '整理自己的合成资料', 'schedule_kind': 'every', 'every_seconds': 600,
+        'execution': {'mode': 'followup'}, 'delivery': delivery})
+    assert outcome.ok, outcome.output
+    job = agent.scheduler_repository.list_jobs()[0][0]
+    return SimpleNamespace(agent=agent, store=store, thread=thread, job=job, backend=agent.backend)
 
 
 def test_explicit_no_public_content_keeps_monitor_success_without_extra_model_call(tmp_path):
@@ -86,8 +116,9 @@ def test_mixed_receipt_repairs_once_and_publishes_only_the_corrected_envelope(tm
     '```json\n{body}\n```\n```json\n{body}\n```'])
 def test_ambiguous_or_non_json_wrapper_cannot_silently_complete_or_reexecute(tmp_path, wrap):
     case, prompts, channels, scheduler = _case(tmp_path, [wrap.format(body=_body('internal_only', ''))])
-    with pytest.raises(RuntimeError, match='BACKGROUND_RECEIPT_CONTRACT_INVALID'):
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
         scheduler.tick(now=case.job['next_run_at'])
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed'
     assert len(prompts) == 1 and not channels.attempts
@@ -155,8 +186,9 @@ def test_explicit_final_failure_freezes_public_envelope_and_cold_retry_has_zero_
 
 def test_nonempty_unmanaged_final_cannot_bypass_explicit_contract_via_provider_metadata(tmp_path):
     case, prompts, channels, scheduler = _case(tmp_path, ['{"unmanaged_classification":true}'])
-    with pytest.raises(RuntimeError, match='BACKGROUND_RECEIPT_CONTRACT_INVALID'):
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
         scheduler.tick(now=case.job['next_run_at'])
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed', history
     assert history[0]['delivery_status'] != 'sent'
@@ -180,10 +212,11 @@ def test_real_core_no_tools_ordinary_json_still_rejects_wrong_call_source(tmp_pa
 
     monkeypatch.setattr(source, 'stamp_response_provenance', corrupted_stamp)
     code = 'MODEL_RESPONSE_PURPOSE_MISMATCH' if fault == 'purpose' else 'MODEL_RESPONSE_PROVENANCE_MISMATCH'
-    with pytest.raises(RuntimeError, match=code):
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
         scheduler.tick(now=case.job['next_run_at'])
+    assert caught.value.error_code == code and code not in str(caught.value)
     history, errors = case.agent.scheduler_repository.history()
-    assert not errors and history[0]['status'] == 'failed'
+    assert not errors and history[0]['status'] == 'failed' and history[0]['error_code'] == code
     assert not channels.attempts and len(prompts) == 1
 
 
@@ -250,3 +283,49 @@ def test_pending_attachment_repairs_suppression_once_through_scheduler(tmp_path,
     assert '"attachments_required": true' in prompts[1]
     rows = case.store.messages.recent(history[0]['thread_id'], limit=0)
     assert any(row.metadata.get('internal_execution_result') == internal for row in rows)
+
+
+# LLM: Live P-6：显式回执轮的模型最终回复是纯文字告警。现在走唯一一次零工具格式修复，修复请求带上它自己的原答复，
+#   修复成功后只公开修复后的回执一次；TUI 与飞书同一条路径。
+# 函数用途: 钉住纯文字告警经一次修复按原策略送达，不重跑业务、不额外调用模型。
+@pytest.mark.parametrize('channel', ['feishu', 'tui'])
+def test_prose_alert_repairs_once_and_reaches_the_user(tmp_path, channel):
+    case, prompts, channels, scheduler = _case(tmp_path, [_LIVE_PROSE, _body(public=_LIVE_PROSE)], channel=channel)
+
+    reports = scheduler.tick(now=case.job['next_run_at'])
+
+    history, errors = case.agent.scheduler_repository.history()
+    assert not errors and history[0]['status'] == 'done', history
+    assert len(prompts) == 2 and reports[0].wake_handled
+    assert _LIVE_PROSE in prompts[1] and '按本合同重新输出同一答复' in prompts[1]
+    rows = case.store.messages.recent(case.thread.thread_id, limit=0)
+    assert [row.content for row in rows if row.content == _LIVE_PROSE] == [_LIVE_PROSE]
+    assert [item[1].content for item in channels.attempts] == [_LIVE_PROSE]
+
+
+# LLM: 修复仍不合格时整轮失败，但失败记录与监控提醒给人看：说明本轮回复格式不对，附有界净化、标明未核验的模型原文，
+#   错误码在提醒里只出现一次；不公开未核验原文、不重跑业务。
+# 函数用途: 钉住纯文字告警在修复失败后仍经失败提醒到达用户，TUI 与飞书一致。
+@pytest.mark.parametrize('channel', ['feishu', 'tui'])
+def test_failed_prose_repair_fails_with_a_readable_notice_carrying_the_alert(tmp_path, channel):
+    from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+
+    case, prompts, channels, scheduler = _case(tmp_path, [_LIVE_PROSE, '还是一句纯文字。'], channel=channel)
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
+        scheduler.tick(now=case.job['next_run_at'])
+
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+    history, errors = case.agent.scheduler_repository.history()
+    run = history[0]
+    assert not errors and run['status'] == 'failed' and run['error_code'] == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+    assert 'BACKGROUND_RECEIPT' not in run['error_message']
+    assert f'模型原文（未经核验）：「{_LIVE_PROSE}」' in run['error_message']
+    assert len(prompts) == 2 and not channels.attempts
+    rows = [row for thread_id in {case.thread.thread_id, run['thread_id']}
+            for row in case.store.messages.recent(thread_id, limit=0)]
+    assert rows and not any(_LIVE_PROSE in row.content for row in rows)
+    assert not any(_LIVE_PROSE in str(dict(row.metadata or {}).get('internal_execution_result') or '') for row in rows)
+    job = case.agent.scheduler_repository.get_job(case.job['job_id'])
+    notice, = apply_attention(job, run, now=case.job['next_run_at'] + 1)['attention']['notices']
+    assert notice['event'] == 'first_failure'
+    assert notice['text'].count('BACKGROUND_RECEIPT_CONTRACT_INVALID') == 1 and _LIVE_PROSE in notice['text']

@@ -5,7 +5,11 @@ from __future__ import annotations
 from ...common import hot_json
 from ...common.fast_dataclass import fast_replace
 from ...common.structured_output import first_json_object_span, parse_structured_envelope
-from ...contracts.background_public_receipt import CONTRACT_KEY, RESULT_SCHEMA
+from ...contracts.background_public_receipt import (
+    CONTRACT_KEY,
+    RESULT_SCHEMA,
+    UNVERIFIED_REPLY_SOURCE,
+)
 from ...conversation.user_visible_text import sanitize_user_visible_text
 from ..model.response_provenance import response_provenance_error, response_provenance_projection
 from ..runtime.guidance import active_turn_user_reply_required, satisfy_active_turn_user_reply
@@ -135,6 +139,15 @@ def _invalid_receipt(response: object, code: str) -> object:
                         runtime_source='background_public_receipt', public_receipt=None)
 
 
+# LLM: 只用于纯文字最终回复的格式失败：模型原文（未核验）暂放进空的内部结果并标来源，只带到失败结算处摘录；
+#   结算落盘前还原为空。已有内部结果时不覆盖（不摘录），宿主不从原文中抽取字段。
+# 函数用途: 让格式修复失败的结果带上模型原文，不改变失败码、公开正文、投递资格或落盘形状。
+def _with_unverified_reply(failed: object, model_text: str) -> object:
+    if not model_text or str(getattr(failed, 'internal_response', '') or ''):
+        return failed
+    return fast_replace(failed, internal_response=model_text, runtime_source=UNVERIFIED_REPLY_SOURCE)
+
+
 # LLM: 回执修复的执行证据只来自本run原工具账，投影有界，不把模型内部总结升级为宿主证明。
 # 函数用途: 提供最近实际工具结果的状态、效果与产物引用，让一次表达修复能围绕已有事实说明。
 def _tool_receipt_facts(params: object) -> list[dict[str, object]]:
@@ -175,7 +188,9 @@ def prepare_background_public_receipt(params: object, response: object, *, agent
         return 'finish', _invalid_receipt(response, error)
     payload, error = _validate_background_result(supplied) if supplied is not None else parse_background_result(text)
     if error:
-        if supplied is None and _looks_like_mixed_object(text):
+        # 整段没有 JSON 对象的纯文字回复也用同一次零工具修复：请模型把自己的答复按合同重新输出，宿主不从正文抽取字段。
+        prose = text.strip() if supplied is None and first_json_object_span(text) is None else ''
+        if supplied is None and (prose or _looks_like_mixed_object(text)):
             reply_required = active_turn_user_reply_required(params)
             attachments_required = _has_pending_delivery_artifacts(params, agent=agent)
             facts = {'envelope_repair': True, 'expected_type': 'object', 'expected_fields': list(_RESULT_KEYS),
@@ -184,9 +199,12 @@ def prepare_background_public_receipt(params: object, response: object, *, agent
                      'public_reply_required': reply_required, 'attachments_required': attachments_required}
             original = {'envelope_repair': True, 'execution_source': response_provenance_projection(response),
                         'public_reply_required': reply_required, 'attachments_required': attachments_required}
+            if prose:
+                facts['previous_reply_text'] = prose
+                original.update(model_text=prose, repair_failure='BACKGROUND_RECEIPT_CONTRACT_INVALID')
             if _queue_background_repair(params, facts, original):
                 return 'repair', _invalid_receipt(response, error)
-        return 'finish', _invalid_receipt(response, error)
+        return 'finish', _with_unverified_reply(_invalid_receipt(response, error), prose)
     return _prepare_valid_receipt(params, response, payload, agent=agent)
 
 
@@ -232,22 +250,24 @@ def finish_background_receipt_repair(params: object, response: object, *, accept
     original = state.pop('_background_receipt_execution_response', None) if isinstance(state, dict) else None
     if not isinstance(original, dict):
         return _invalid_receipt(response, 'BACKGROUND_RECEIPT_CONTRACT_INVALID')
+    model_text = str(original.get('model_text') or '')
     error = response_provenance_error(params, response, purposes=('background_receipt_repair',))
     if error or not accepted:
         failed = _invalid_receipt(response, error or original.get('repair_failure')
                                   or 'BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
-        return fast_replace(failed, internal_response=str(original.get('internal_response') or ''))
+        return _with_unverified_reply(
+            fast_replace(failed, internal_response=str(original.get('internal_response') or '')), model_text)
     if original.get('envelope_repair') is True:
         payload, invalid = parse_background_result(response.text)
         if invalid:
-            return _invalid_receipt(response, invalid)
+            return _with_unverified_reply(_invalid_receipt(response, invalid), model_text)
         publish = payload['notification_intent'] == 'publish'
         public = sanitize_user_visible_text(payload['public_reply']).content
         reply_required = original['public_reply_required']
         attachments_required = original['attachments_required']
         if ((reply_required or attachments_required) and not publish
                 or publish and not public.strip() and (reply_required or not attachments_required)):
-            return _invalid_receipt(response, 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION')
+            return _with_unverified_reply(_invalid_receipt(response, 'BACKGROUND_RECEIPT_PUBLIC_OBLIGATION'), model_text)
         if publish and public.strip():
             satisfy_active_turn_user_reply(params)
         receipt = {'schema': RESULT_SCHEMA, 'notification_intent': payload['notification_intent'],
