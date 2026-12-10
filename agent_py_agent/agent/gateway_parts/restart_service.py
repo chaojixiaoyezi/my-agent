@@ -326,7 +326,7 @@ def submit_restart_request(
         return {"status": "conflict", "error_code": RESTART_CONFLICT_ERROR_CODE, "side_effect_state": "not_started",
                 "requested_operation": operation, "incumbent_operation": str(payload.get("operation") or "restart"),
                 "incumbent_request_id": str(payload.get("request_id") or ""), "request": payload,
-                "next_step": "等在位排空完成或取消后再提交；用 my-agent gateway status 查看在位请求进度，不要原样重试。"}
+                "next_step": "等在位排空完成或取消后再提交；用 gateway_status 工具查看在位请求进度，不要原样重试。"}
     if outcome.get("status") == "scheduled":
         _record_recent_request(paths, requester, current)
     return {"status": outcome.get("status", "scheduled"), "request": payload,
@@ -627,7 +627,7 @@ def cancel_restart_request(
     except OSError as exc:
         logging.getLogger(__name__).warning(
             "gateway_restart_cancel_summary_deferred request_id=%.96r error=%s errno=%s "
-            "side_effect_state=request_cancelled next_step=用 my-agent gateway status 核验原实例和取消状态",
+            "side_effect_state=request_cancelled next_step=用 gateway_status 工具核验原实例和取消状态",
             request.get("request_id"), type(exc).__name__, exc.errno,
         )
     return True

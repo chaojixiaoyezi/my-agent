@@ -205,7 +205,9 @@ def test_srun_d6dffa3c_hard_died_legacy_child_stays_unconfirmed_then_admin_settl
     assert agent.subagents.load(child.id).status == "CANCELLED"
     stuck = _backdate_run(repo, run["run_id"])
 
-    # 调度每拍重试：退避到上限后只告警一次并提示管理员结清，后续同签名降为 DEBUG。
+    # 调度每拍重试：退避到上限后只告警一次，后续同签名降为 DEBUG。本用例只验告警止刷与管理员显式结清，
+    #   关掉调度自行结清出口（它由 test_scheduler_stuck_round_self_heal 覆盖）。
+    agent.scheduler_service.cancel_settlement_handler = None
     clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     agent.scheduler_service.cancel_retry_config_provider = lambda: SimpleNamespace(
@@ -222,7 +224,10 @@ def test_srun_d6dffa3c_hard_died_legacy_child_stays_unconfirmed_then_admin_settl
     assert len(records) >= 6, [row.getMessage() for row in records]
     assert len(warnings) == 2, [row.getMessage() for row in warnings]
     assert "escalation" not in warnings[0].getMessage()
-    assert "escalation=admin_settle_required next_action=my-agent runtime-stale-attempts --settle" in warnings[1].getMessage()
+    # 退避到上限的告警说明由调度自行结清、管理员可在对话里提前结清，不再让人去终端执行命令。
+    assert ("escalation=self_settle_at_backoff_saturation next_action=scheduler_settles_round_as_uncertain"
+            " admin_chat_action=runtime_governance(action=settle_stale_attempts)") in warnings[1].getMessage()
+    assert "my-agent " not in warnings[1].getMessage()
     assert all(row.levelno == logging.DEBUG for row in records[2:])
     assert repo.get_active_run(run["run_id"])["cancel_cleanup_confirmed"] is False
 

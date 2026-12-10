@@ -154,6 +154,7 @@ class SchedulerService:
         follow_up: Any | None = None,
         cancellation_handler: Callable[[dict], Any] | None = None,
         cancel_retry_config_provider: Callable[[], Any] | None = None,
+        cancel_settlement_handler: Callable[..., dict] | None = None,
         monitor_pool: Any | None = None,
         monitor_jitter_window_seconds: int = 30,
         read_bytes_provider: Callable[[], int] | None = None,
@@ -165,6 +166,8 @@ class SchedulerService:
         self.follow_up = follow_up
         self.cancellation_handler = cancellation_handler
         self.cancel_retry_config_provider = cancel_retry_config_provider
+        # 停止重试退避到上限仍未确认清理时的系统结清（dispatch.settle_unconfirmed_cancellation）；未注入时保持原等待。
+        self.cancel_settlement_handler = cancel_settlement_handler
         if cancel_retry_config_provider is not None:
             repository.interval_overlap_policy_provider = lambda: getattr(
                 cancel_retry_config_provider(), "scheduler_interval_overlap_policy", "backlog",

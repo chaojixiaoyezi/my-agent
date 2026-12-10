@@ -159,7 +159,7 @@ def test_sandbox_hint_names_the_exact_tool_call(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         with host_state_guard.host_state_read_only_guard():
             raise PermissionError(errno.EPERM, "denied", "/x/runtime.db")
-    assert 'runtime_governance {"action":"reconcile_apply","admin_authorized":true}' in capsys.readouterr().err
+    assert 'runtime_governance {"action":"settle_stale_attempts","admin_authorized":true}' in capsys.readouterr().err
     monkeypatch.setattr("sys.argv", ["my-agent", "unknown-command"])
     with pytest.raises(SystemExit):
         with host_state_guard.host_state_read_only_guard():

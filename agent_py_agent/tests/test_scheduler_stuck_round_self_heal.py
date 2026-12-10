@@ -1,0 +1,374 @@
+"""一轮定时执行停在 waiting、取消后执行进程/工具退出一直无法确认时，作业不被冻结（TUI local/main 与飞书用户 owner 同测）。
+
+生产告警（2026-12-09，job51）：这一轮从 13:41 起停在 waiting，下一轮时间冻在 14:18，唯一出口是管理员终端命令。
+这里按真实记录形状复现：到期轮次 waiting → 子代理 runner 硬死、工具退出无法自证（RUNNER_WORKER_EXIT_UNCONFIRMED）→
+取消当前轮 → 调度按退避重试停止。修复后：退避到上限时调度自行结清（结果未确认、不重做、提醒一次、/schedule settle 可裁决），
+下一轮照常派发；管理员在对话里可用 runtime_governance settle_stale_attempts 走与宿主结清同一路径。
+"""
+import json
+import os
+import time
+from collections import OrderedDict
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.conversation.host_actor import HostChannelActor
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+from agent_py_agent.agent.scheduler import dispatch
+from agent_py_agent.agent.scheduler.control import cancel_scheduled_task
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.subagents import cancellation
+from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
+from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+from agent_py_agent.tests.test_schedule_control import _job
+from agent_py_agent.tests.test_scheduler_cancelled_subagent_cleanup_convergence import (
+    _child,
+    _child_failures,
+    _dead_pid,
+    _legacy_cancelled,
+)
+from agent_py_agent.tests.test_scheduler_control_lifecycle import local_case
+
+OWNERS = ("tui-local-main", "feishu-user")
+# 修复引入的收口码；用字面量，未修复的代码上本文件照常收集，按缺陷本身失败。
+CANCEL_UNCONFIRMED = "SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_stop_log_state(monkeypatch):
+    monkeypatch.setattr(cancellation, "_stop_failure_signatures", OrderedDict())
+    monkeypatch.setattr(cancellation, "_stop_failure_escalations", OrderedDict(), raising=False)
+
+
+class _Delivery:
+    """记录主动提醒；TUI 会话没有推送渠道（not_applicable → 写进来源会话），飞书按渠道送达。"""
+
+    def __init__(self, status):
+        self.status, self.sent = status, []
+
+    def deliver(self, context, envelope):
+        self.sent.append(envelope.content)
+        return SimpleNamespace(delivery_status=self.status)
+
+
+def _case(tmp_path, owner):
+    if owner == "tui-local-main":
+        agent, _source, _private, job, _actor, _scope = local_case(tmp_path)
+        agent.delivery_service = _Delivery("not_applicable")
+    else:
+        agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"),
+                                        my_agent_owner_provider="feishu", my_agent_owner_kind="user",
+                                        my_agent_owner_id="ou_st_user", enable_plugins=False), tmp_path)
+        job = _job(agent, "ou_st_user", "飞书私聊监控")
+        agent.delivery_service = _Delivery("sent")
+        assert (agent.home_paths.owner_provider, agent.home_paths.owner_kind) == ("feishu", "user")
+    return agent, agent.scheduler_repository, job
+
+
+def _job_runs(repo, job_id):
+    rows, _errors = repo._valid_runs(repo._store_snapshot())
+    return [row for row in rows if row["job_id"] == job_id]
+
+
+# 函数用途: 按生产形状走一轮到期执行：预留 → 唤醒 → 领取 → running → 有后续工作停在 waiting。
+def _waiting_due_round(agent, repo, job):
+    due = float(job["next_run_at"]) + 1
+    agent.scheduler_service.enqueue_ready_runs(now=due)
+    (run,) = _job_runs(repo, job["job_id"])
+    ready = max(due, float(run["dispatch_after"]))
+    agent.scheduler_service.enqueue_ready_runs(now=ready)
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
+    claim = agent.scheduler_service.claim_wake(signal, now=ready).claim
+    assert claim is not None
+    repo.mark_run_running(run["run_id"], claim.claim_id)
+    agent.scheduler_service.park_waiting(claim)
+    run = repo.get_active_run(run["run_id"])
+    assert run["status"] == "waiting" and run["trigger"] == "due"
+    return run
+
+
+# 函数用途: 子代理 runner 硬死（会话停在 running、无 session 身份）后取消当前轮：停止只能记为未确认。
+def _stuck_round(tmp_path, owner, *, alive=False):
+    agent, repo, job = _case(tmp_path, owner)
+    run = _waiting_due_round(agent, repo, job)
+    child = _child(agent, run)
+    if alive:
+        pid = os.getpid()
+        _legacy_cancelled(agent, child, pid=pid, birth=capture_process_birth_token(pid), session_status="running",
+                          fresh_session_id=False)
+    else:
+        _legacy_cancelled(agent, child, pid=_dead_pid(), session_status="running", fresh_session_id=False)
+    current = repo.get_job(job["job_id"])
+    repo.cancel_job_runs(job["job_id"], expected_version=current["version"])
+    facts = cancel_scheduled_task(agent, repo, repo.get_active_run(run["run_id"]))
+    assert facts["status"] == "cancel_requested" and _child_failures(facts), facts
+    stuck = repo.get_active_run(run["run_id"])
+    assert stuck["status"] == "waiting" and stuck["cancel_requested_at"] and stuck["cancel_cleanup_confirmed"] is False
+    return agent, repo, repo.get_job(job["job_id"]), stuck, child
+
+
+def _ticker(agent, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
+    agent.scheduler_service.cancel_retry_config_provider = lambda: SimpleNamespace(
+        orphan_supervision_interval_seconds=1, scheduler_cancel_retry_max_seconds=2)
+
+    def tick(*, now, steps):
+        for _ in range(steps):
+            clock[0] += 3
+            agent.scheduler_service.prepare_tick_slice(now=now, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+
+    return tick
+
+
+def _notices(agent, job):
+    if agent.home_paths.owner_kind == "user":
+        return [text for text in agent.delivery_service.sent if text.startswith("监控「")]
+    rows = agent.conversation_store.messages.recent(job["thread_id"], limit=200)
+    return [row.content for row in rows if (getattr(row, "metadata", None) or {}).get("monitor_attention_notice")]
+
+
+# LLM: 复现生产冻结：没有系统结清出口时，这一轮永远停在 waiting，job 的 next_run_at 冻住，到期也派不出下一轮。
+@pytest.mark.parametrize("owner", OWNERS)
+def test_stuck_waiting_round_freezes_the_job_without_a_settlement_exit(tmp_path, owner, monkeypatch):
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    agent.scheduler_service.cancel_settlement_handler = None
+    tick = _ticker(agent, monkeypatch)
+    frozen = float(job["next_run_at"])
+    tick(now=frozen + 5, steps=10)
+    assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
+    assert float(repo.get_job(job["job_id"])["next_run_at"]) == frozen
+    assert [row["run_id"] for row in _job_runs(repo, job["job_id"])] == [stuck["run_id"]]
+
+
+# LLM: 修复：退避到上限时调度自行结清——终态 unknown（结果未确认）、不重做、只提醒一次并给 /schedule settle 选项；
+#   未确认宿主事实留在结清回执里，子代理事实原样保留；下一轮按原周期派发，且是新一轮而不是重做。
+@pytest.mark.parametrize("owner", OWNERS)
+def test_stuck_round_self_settles_as_uncertain_notifies_once_and_the_next_round_dispatches(
+        tmp_path, owner, monkeypatch):
+    agent, repo, job, stuck, child = _stuck_round(tmp_path, owner)
+    tick = _ticker(agent, monkeypatch)
+    frozen = float(job["next_run_at"])
+    tick(now=frozen - 30, steps=8)
+
+    assert repo.get_active_run(stuck["run_id"]) is None
+    history, errors = repo.history(job_id=job["job_id"])
+    rows = [row for row in history if row["run_id"] == stuck["run_id"]]
+    assert not errors and len(rows) == 1, history
+    terminal = rows[0]
+    assert terminal["status"] == "unknown" and terminal["error_code"] == CANCEL_UNCONFIRMED, terminal
+    receipt = terminal["cancel_cleanup_settlement"]
+    assert receipt["schema"] == "scheduler-cancel-self-heal.v1" and receipt["settled_by"] == "system"
+    assert receipt["admin_authorized"] is False and receipt["unknown_runner_run_ids"] == [child.id]
+    assert receipt["runner_exit_counts"] == {"unknown": 1}
+    assert agent.subagents.load(child.id).status == "CANCELLED"
+    assert "orphan_stop_pending" in agent.subagents.load(child.id).attributes  # 后台清理事实原样保留
+
+    current = repo.get_job(job["job_id"])
+    open_items = [item for item in current["attention"]["uncertain"] if item["decision"] is None]
+    assert [item["scheduler_run_id"] for item in open_items] == [stuck["run_id"]]
+    notices = _notices(agent, job)
+    assert len(notices) == 1, notices
+    assert "无法确认" in notices[0] and "不会自动重做" in notices[0] and "/schedule settle" in notices[0]
+    assert "my-agent" not in notices[0] and "终端" not in notices[0]
+
+    tick(now=frozen + 5, steps=8)
+    later = _job_runs(repo, job["job_id"])
+    assert len(later) == 1 and later[0]["run_id"] != stuck["run_id"], later
+    assert later[0]["trigger"] == "due" and float(later[0]["scheduled_for"]) == frozen
+    assert float(repo.get_job(job["job_id"])["next_run_at"]) > frozen
+    assert any(row.root_task_id == later[0]["run_id"] for row in agent.conversation_store.wakes.pending())
+    history, _errors = repo.history(job_id=job["job_id"])
+    assert [row["run_id"] for row in history].count(stuck["run_id"]) == 1  # 从未重做
+    assert len(_notices(agent, job)) == 1
+
+    channel = "tui" if owner == "tui-local-main" else "feishu"
+    decided = settle_monitor_occurrence(agent, repo, repo.get_job(job["job_id"]), "not_done", None, channel=channel)
+    assert decided["ok"] is True and decided["decision"] == "confirm_not_done", decided
+    assert all(item["decision"] for item in repo.get_job(job["job_id"])["attention"]["uncertain"])
+
+
+# LLM: 重叠安全：旧 runner 可证明仍存活时，本次到上限的重试只扣留一次（原停止路径再发一次停止），下一次到上限的重试仍存活
+#   也结清（存活 PID 记进回执供后台继续清理），提醒仍只一条，作业不因一轮无限冻结。
+@pytest.mark.parametrize("owner", OWNERS)
+def test_provably_alive_runner_is_held_once_then_settled_with_quarantine_facts(tmp_path, owner, monkeypatch, caplog):
+    agent, repo, job, stuck, child = _stuck_round(tmp_path, owner, alive=True)
+    tick = _ticker(agent, monkeypatch)
+    frozen = float(job["next_run_at"])
+    calls = []
+    original = agent.scheduler_service.cancel_settlement_handler
+
+    def spy(run, **facts):
+        result = original(run, **facts)
+        calls.append((facts["held"], result.get("held", False), result.get("settled", False), result["reason_code"]))
+        return result
+
+    agent.scheduler_service.cancel_settlement_handler = spy
+    with caplog.at_level("WARNING", logger=dispatch.__name__):
+        tick(now=frozen - 30, steps=10)
+    assert calls[0] == (False, True, False, "CHILD_RUNNER_STILL_ALIVE"), calls
+    assert calls[1][0] is True and calls[1][2] is True, calls
+    assert any("SCHEDULER_CANCEL_SELF_HEAL_HELD" in row.getMessage() for row in caplog.records)
+    history, _errors = repo.history(job_id=job["job_id"])
+    terminal = next(row for row in history if row["run_id"] == stuck["run_id"])
+    receipt = terminal["cancel_cleanup_settlement"]
+    assert terminal["status"] == "unknown" and receipt["held_reason_code"] == "CHILD_RUNNER_STILL_ALIVE"
+    assert receipt["alive_pids"] == [os.getpid()] and receipt["child_run_id"] == child.id
+    assert len(_notices(agent, job)) == 1
+    tick(now=frozen + 5, steps=8)
+    assert [row["trigger"] for row in _job_runs(repo, job["job_id"])] == ["due"]
+
+
+# 函数用途: 按原参数重建一个替换计划（生产里管理员绕开卡住轮次的做法），返回新 job。
+def _recreate(agent, repo, owner, job):
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+
+    before = {row["job_id"] for row in repo.list_jobs()[0]}
+    if owner == "tui-local-main":
+        agent._current_run_params = RunParams(request_id="local-recreate", task_attributes={
+            "conversation_thread_id": job.get("source_thread_id") or job["thread_id"]})
+        result = ScheduleTool(agent).execute({"action": "create", "description": "合成监控说明", "name": "本机监控",
+                                              "prompt": "合成", "schedule_kind": "every", "every_seconds": 600})
+        assert result.ok, result.output
+    else:
+        _job(agent, "ou_st_user", "飞书私聊监控")
+    (created,) = [row for row in repo.list_jobs()[0] if row["job_id"] not in before]
+    return created
+
+
+# LLM: 生产后续（job51）：管理员删掉旧计划、按原参数重建；旧轮次仍停在 waiting，计划已删、进程已不在，聊天里没有出口。
+#   同一上限内由调度结清：终态 unknown、不重做；已删监控没有可提醒、可裁决的对象，所以不发任何提醒，事实只留在终态历史与
+#   结清回执（隔离清单）；替换它的新计划不被唤醒、不被改动。
+@pytest.mark.parametrize("owner", OWNERS)
+def test_deleted_and_replaced_job_round_self_settles_silently_without_touching_the_replacement(
+        tmp_path, owner, monkeypatch):
+    agent, repo, job, stuck, child = _stuck_round(tmp_path, owner)
+    current = repo.get_job(job["job_id"])
+    repo.delete_job(job["job_id"], expected_version=current["version"])
+    facts = cancel_scheduled_task(agent, repo, repo.get_active_run(stuck["run_id"]))
+    assert facts["status"] == "cancel_requested" and _child_failures(facts), facts
+    replacement = _recreate(agent, repo, owner, job)
+    assert replacement["job_id"] != job["job_id"]
+    wakes_before = sorted(row.wake_signal_id for row in agent.conversation_store.wakes.pending())
+    tick = _ticker(agent, monkeypatch)
+    tick(now=float(replacement["next_run_at"]) - 30, steps=8)
+
+    assert repo.get_active_run(stuck["run_id"]) is None
+    assert all(row["run_id"] != stuck["run_id"] for row in repo.pending_cancellation_runs())
+    history, errors = repo.history(job_id=job["job_id"])
+    rows = [row for row in history if row["run_id"] == stuck["run_id"]]
+    assert not errors and len(rows) == 1, history
+    terminal = rows[0]
+    assert terminal["status"] == "unknown" and terminal["error_code"] == CANCEL_UNCONFIRMED, terminal
+    receipt = terminal["cancel_cleanup_settlement"]
+    assert receipt["schema"] == "scheduler-cancel-self-heal.v1" and receipt["unknown_runner_run_ids"] == [child.id]
+    tomb = repo.get_job(job["job_id"], include_deleted=True)
+    assert tomb["status"] == "deleted" and tomb["cancel_pending_run_ids"] == []
+    assert not (tomb.get("attention") or {}).get("notices") and not (tomb.get("attention") or {}).get("uncertain")
+    assert _notices(agent, job) == [] and agent.delivery_service.sent == []
+    assert repo.get_job(replacement["job_id"]) == replacement
+    assert _job_runs(repo, replacement["job_id"]) == []
+    assert sorted(row.wake_signal_id for row in agent.conversation_store.wakes.pending()) == wakes_before
+    assert [row["run_id"] for row in repo.history(job_id=replacement["job_id"])[0]] == []
+
+
+def _governance(agent, arguments):
+    return agent.tools.tools["runtime_governance"].execute(arguments)
+
+
+# LLM: 管理员对话出口：settle_stale_attempts 与宿主 runtime-stale-attempts --settle 走同一 settle_runtime_stale_attempts，
+#   只对本机管理员前台（本机 TUI 或当前绑定的管理员飞书私聊）且 admin_authorized=true 生效；其余一律拒绝且不改任何记录。
+@pytest.mark.parametrize("entry,admits", [
+    ("tui", True), ("bound_admin_feishu", True), ("unbound_feishu", False), ("not_foreground", False),
+    ("missing_admin_authorized", False), ("other_owner", False),
+])
+def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_path, monkeypatch, entry, admits):
+    from agent_py_agent.agent.conversation import runtime_reconciliation
+    from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
+
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    execute_approval_mode_operation(agent.home_paths, "set", "full-access")
+    owner = agent.home_paths.owner_id
+    actor = None
+    if entry in {"bound_admin_feishu", "unbound_feishu"}:
+        thread = agent.conversation_store.threads.get_or_create({
+            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
+            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
+        if entry == "bound_admin_feishu":
+            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
+        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
+    agent._current_run_params = RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+    seen = []
+    real = runtime_reconciliation.settle_runtime_stale_attempts
+
+    def spy(target, *, days):
+        seen.append((target, days))
+        return real(target, days=days)
+
+    monkeypatch.setattr(runtime_reconciliation, "settle_runtime_stale_attempts", spy)
+    arguments = {"action": "settle_stale_attempts", "older_than_days": 0}
+    if entry != "missing_admin_authorized":
+        arguments["admin_authorized"] = True
+    if entry == "other_owner":
+        arguments["owner_id"] = "providers/feishu/users/ou_other"
+    outcome = _governance(agent, arguments)
+    if not admits:
+        assert not outcome.ok and seen == [], (outcome.error_code, outcome.output)
+        assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
+        return
+    assert outcome.ok, (outcome.error_code, outcome.output)
+    assert seen == [(agent, 0)]
+    report = json.loads(outcome.output)
+    item = next(row for row in report["scheduler_cancellations"] if row["run_id"] == stuck["run_id"])
+    assert item["settled"] is True and item["settlement"]["admin_authorized"] is True, item
+    assert repo.get_active_run(stuck["run_id"]) is None
+
+
+# LLM: 普通飞书用户的 owner 拿不到这个动作：没有管理员身份时，工具在任何读写之前拒绝。
+def test_ordinary_feishu_user_cannot_reach_the_admin_settle_action(tmp_path):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "feishu-user")
+    agent._current_run_params = RunParams(host_foreground_interactive=True)
+    handler = agent.tools.tools.get("runtime_governance")
+    if handler is not None:
+        outcome = handler.execute({"action": "settle_stale_attempts", "admin_authorized": True, "older_than_days": 0})
+        assert not outcome.ok and outcome.error_code == "ADMIN_CONTROL_DENIED", (outcome.error_code, outcome.output)
+    assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
+
+
+# LLM: 模型/用户可见的指引不得让 IM 或 TUI 用户去终端执行 my-agent 命令：停止告警的下一步、治理工具说明与沙箱提示。
+def test_guidance_for_stuck_rounds_never_tells_anyone_to_run_a_cli():
+    from agent_py_agent.agent.tooling.runtime_governance_tool import RuntimeGovernanceTool
+    from agent_py_agent.cli.host_state_guard import _tool_hint
+
+    assert "my-agent " not in cancellation._ADMIN_SETTLE_NEXT_ACTION
+    assert "settle_stale_attempts" in cancellation._ADMIN_SETTLE_NEXT_ACTION
+    spec = RuntimeGovernanceTool.model_spec
+    text = json.dumps({"description": spec.description, "schema": spec.input_schema,
+                       "use_cases": spec.hints.use_cases, "examples": spec.hints.examples}, ensure_ascii=False)
+    assert "settle_stale_attempts" in text and "my-agent " not in text and "runtime-stale-attempts" not in text
+    assert _tool_hint(["runtime-stale-attempts", "--settle"]) == (
+        'runtime_governance {"action":"settle_stale_attempts","admin_authorized":true}')
+    # 网关重启冲突/取消回执的下一步指向 gateway_status 工具，不让人去终端跑 my-agent gateway status。
+    import ast
+    import inspect
+
+    from agent_py_agent.agent.gateway_parts import restart_service
+
+    texts = [node.value for node in ast.walk(ast.parse(inspect.getsource(restart_service)))
+             if isinstance(node, ast.Constant) and isinstance(node.value, str) and "next_step" in node.value
+             or isinstance(node, ast.Constant) and isinstance(node.value, str) and "在位请求进度" in node.value]
+    assert texts and all("my-agent " not in text for text in texts) and any("gateway_status" in text for text in texts)
+
+
+# LLM: 结清是 dangerous 写动作：沿工具原审批（always + dangerous），已核验的前台全权限主代理之外都要逐次批准。
+def test_admin_settle_action_resolves_dangerous_and_requires_approval():
+    from agent_py_agent.agent.tooling.runtime_governance_tool import WRITES, RuntimeGovernanceTool
+
+    policy = RuntimeGovernanceTool.runtime_policy
+    mapped = dict(dict(policy.effect_resolver.by_parameter).get("action", ()))
+    assert "settle_stale_attempts" in WRITES
+    assert mapped.get("settle_stale_attempts", policy.effect_resolver.default_effect) == "dangerous"
+    assert "dangerous" in policy.approval_policy.always_effects
