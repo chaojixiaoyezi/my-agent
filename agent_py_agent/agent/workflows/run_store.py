@@ -1749,8 +1749,12 @@ def round_attention_facts(record) -> dict:
     if step is not None:
         declared = (step.escalation_result.get('script_execution') or {}).get('script_effects')
         # 失败步骤自己的说明（压成一行、有界）：提醒里的简短原因用它，不用运行级的长诊断串。
+        #   脚本步骤的说明是 stderr 的 Python 回溯时取最后的异常行（回溯开头只是启动器的调用栈）。
+        message = str(step.error_message or '')
+        if 'Traceback (most recent call last):' in message:
+            message = next((line for line in reversed(message.splitlines()) if line.strip()), '')
         facts.update(failed_step_id=step.step_id, step_error_code=step.error_code, script_id=step.script_id,
-                     step_error_message=' '.join(str(step.error_message or '').split())[:300],
+                     step_error_message=' '.join(message.split())[:300],
                      partial_failure=bool(record.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
                                           and isinstance(step.escalation_result.get('partial_failure'), dict)),
                      **({'script_effects': str(declared)} if declared else {}))

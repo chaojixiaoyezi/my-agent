@@ -313,6 +313,9 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
     case.agent.scheduler_service.enqueue_ready_runs(now=4000)
     case.scheduler.tick(now=4001)
     assert repo.history()[0][0]['status'] == 'done'
+    # MN-2 (b)：恢复那一轮就清掉 /status 的需处理行（未确认轮次仍待裁决时只留未确认那一行）。
+    after = _monitor_status_text(snapshot_monitor_counts(case.agent.home_paths))
+    assert '同一原因失败' not in after, after
     if owner == 'tui':  # 本地会话的送达面就是来源会话记录
         delivered = [row.content for row in case.agent.conversation_store.messages.recent(thread_id, limit=200)
                      if row.role == 'assistant']
@@ -326,6 +329,59 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
     assert recovered.startswith('监控「资产定时」已恢复正常') and '失败 5 次' in recovered, recovered
     for text in delivered:
         assert '{"' not in text and 'error_code' not in text and 'TOOL_OPERATION_OUTCOME_UNKNOWN' not in text, text
+
+
+# LLM: MN-2 (a)（2026-12-09 真机 l4，msg-ede25f1abf024c96）：脚本抛异常退出时，失败提醒的简短原因是启动器回溯的开头
+#   （"SCRIPT_EXIT_NONZERO：Traceback (most recent call last): File "<string>"…"），真正的原因是 stderr 最后一行的异常行。
+#   真实跑一轮（TUI 与飞书）：回溯超过 500 字（异常行在截断之外）时，简短原因仍是异常行，两个渠道同一正文。
+# 函数用途: 守住脚本异常失败提醒的简短原因取 stderr 最后一条有内容的行。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_script_exception_notice_cause_is_the_last_stderr_line(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    # 回溯里会带出这一行源码（超长注释），整段 stderr 远超 500 字，异常行在最后。
+    code = ('import sys\nsys.stderr.write("writing side.txt\\n")\n'
+            'raise PermissionError(13, "Permission denied", "/private/tmp/side.txt")  # ' + 'x' * 600 + '\n')
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, script_code=code, script_effects='read_only',
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+    case.scheduler.tick(now=1001)
+    assert [row['status'] for row in case.agent.scheduler_repository.history()[0]] == ['failed']
+    if owner == 'tui':
+        delivered = [row.content for row in case.agent.conversation_store.messages.recent(case.job['thread_id'], limit=50)
+                     if row.role == 'assistant']
+    else:
+        delivered = [item[1].content for item in case.agent.delivery_service.attempts]
+    assert len(delivered) == 1, delivered
+    assert ("执行失败（SCRIPT_EXIT_NONZERO：PermissionError: [Errno 13] Permission denied: "
+            "'/private/tmp/side.txt'）") in delivered[0], delivered[0]
+    assert 'Traceback' not in delivered[0] and 'xxxx' not in delivered[0], delivered[0]
+
+
+# 函数用途: 工作流脚本步骤的失败说明是 stderr 的 Python 回溯时，提醒事实里的步骤原因取最后的异常行（与脚本目标同一规则）。
+def test_workflow_script_step_traceback_cause_is_the_exception_line():
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.workflows.run_store import round_attention_facts
+
+    stderr = ('writing side.txt\nTraceback (most recent call last):\n  File "<string>", line 1, in <module>\n'
+              '    import runpy,sys,importlib.util as u\n'
+              "PermissionError: [Errno 13] Permission denied: '/private/tmp/side.txt'\n\n")
+    step = SimpleNamespace(step_id='write', status='failed', error_code='SCRIPT_EXIT_NONZERO', script_id='side',
+                           error_message=stderr, escalation_result={})
+    record = SimpleNamespace(steps=[step], failed_step_id='write', workflow_run_id='wf_1', workflow_id='wf',
+                             status='failed')
+    facts = round_attention_facts(record)
+    assert facts['step_error_message'] == "PermissionError: [Errno 13] Permission denied: '/private/tmp/side.txt'"
+    step.error_message = '步骤 write 失败：\n  输入缺少 path'  # 不是回溯：照旧压成一行
+    assert round_attention_facts(record)['step_error_message'] == '步骤 write 失败： 输入缺少 path'
 
 
 # LLM: MN P-5（2026-12-09 真机 l1）：/schedule settle job115 not_done 1 之后 /schedule history 仍只显示 failed；脚本目标声明了
