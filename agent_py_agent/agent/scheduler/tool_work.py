@@ -111,11 +111,9 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
                 claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
             task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
             write_boundary={'task_id': claim.run_id})
-        arguments = action.get('arguments') if isinstance(action.get('arguments'), dict) else {}
         pin_scope = (
             pinned_workflow_run_id(round_workflow_run_id(claim.run_id, active_run.get('claim_epoch', 1)))
-            if action['name'] == 'workflows' and arguments.get('action') == 'run'
-            else nullcontext()
+            if _is_workflow_run(action) else nullcontext()
         )
         with pin_scope:
             execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
@@ -221,6 +219,12 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         error_code=code, error_message=error_message, now=now)
 
 
+def _is_workflow_run(action):
+    arguments = action.get('arguments')
+    return (action.get('name') == 'workflows' and isinstance(arguments, dict)
+            and arguments.get('action') in ('run', 'workflows.run'))
+
+
 def _lookup_prior_workflow_attempt(
     agent,
     claim,
@@ -228,17 +232,17 @@ def _lookup_prior_workflow_attempt(
     *,
     active_run: dict,
 ) -> tuple[str, str, tuple[object, object] | None]:
-    """仅对 claim_epoch >= 2 的 workflows(action='run') 按最新早先代次查首条存在记录，绝不使用提示或跨新记录回翻。"""
-    arguments = action.get('arguments') if isinstance(action.get('arguments'), dict) else {}
+    """工作流重领只认最近早先代次的首条运行记录。"""
     claim_epoch = int(active_run.get('claim_epoch') or 1)
-    owner_home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
-    if (
-        action.get('name') != 'workflows'
-        or arguments.get('action') != 'run'
-        or claim_epoch < 2
-        or owner_home is None
-    ):
+    if claim_epoch < 2 or not _is_workflow_run(action):
         return 'none', '', None
+    arguments = action['arguments']
+    business_run = arguments['action'] == 'workflows.run'
+    # 业务入口用 Owner 和幂等键生成自己的编号。缺少调度 pin 无法证明前次未执行。
+    no_pin = 'unknown' if business_run else 'none'
+    owner_home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
+    if owner_home is None:
+        return no_pin, '', None
     from ..workflows.run_store import WorkflowRunStore
     from .monitor_attention import round_workflow_run_id
 
@@ -246,7 +250,7 @@ def _lookup_prior_workflow_attempt(
         store = WorkflowRunStore(owner_home)
     except _WORKFLOW_STORE_READ_ERRORS:
         return 'unknown', round_workflow_run_id(claim.run_id, claim_epoch - 1), None
-    expected_workflow_id = str(arguments.get('workflow_id') or '').strip()
+    expected_workflow_id = str(arguments.get('workflow_ref' if business_run else 'workflow_id') or '').strip()
     for epoch in range(claim_epoch - 1, 0, -1):
         candidate_id = round_workflow_run_id(claim.run_id, epoch)
         try:
@@ -258,7 +262,7 @@ def _lookup_prior_workflow_attempt(
         if expected_workflow_id and getattr(record, 'workflow_id', '') != expected_workflow_id:
             return 'unknown', candidate_id, None
         return _classify_prior_workflow_record(agent, store, record)
-    return 'none', '', None
+    return no_pin, '', None
 
 
 def _classify_prior_workflow_record(
