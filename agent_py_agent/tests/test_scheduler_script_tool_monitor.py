@@ -777,3 +777,112 @@ def test_failed_or_unresumable_workflow_stays_failed_without_repair_turn(
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
 
+
+@pytest.mark.parametrize("interruption", ["before_notify", "during_notify", "crash_before_rule_result"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_paused_workflow_retry_skips_reexecution_and_preserves_single_external_effect(
+    tmp_path, provider, owner_id, interruption,
+):
+    from pathlib import Path
+
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.conversation.runtime import BackgroundCompactPreflightDeferred
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+
+    case = _paused_workflow_monitor(tmp_path, tmp_path / "home", provider, owner_id, repair_prompt="核查断点并修复")
+    counter_file = Path(case.agent.tools.workspace_root) / "external_counter.txt"
+    case.scripts.save_script(
+        AssetDescriptor(
+            id="step1_counter",
+            kind="script",
+            name="外部计数步骤",
+            access_targets=({"target_id": "cnt", "type": "file", "endpoint": str(counter_file)},),
+            metadata={"effects": "external"},
+        ),
+        f"import pathlib\np = pathlib.Path({str(counter_file)!r})\n"
+        "n = int(p.read_text().strip()) + 1 if p.exists() else 1\n"
+        "p.write_text(f'{n}\\n')\n"
+        "print('{\"count\": ' + str(n) + '}')\n",
+    )
+    current_wf = case.workflows.get_workflow("wf_pause")
+    case.workflows.save_workflow({
+        "descriptor": {
+            "id": "wf_pause",
+            "kind": "workflow",
+            "name": "可自愈工作流",
+            "owner_id": case.agent.home_paths.owner_id,
+        },
+        "steps": [
+            {"step_id": "side_effect", "name": "外部计数", "mode": "deterministic_script",
+             "script_id": "step1_counter", "on_error": "fail"},
+            {"step_id": "collect", "name": "采集步骤", "mode": "deterministic_script",
+             "script_id": case.script.id, "on_error": "escalate_to_agent"},
+        ],
+    }, expected_revision=current_wf.descriptor.revision)
+
+    calls = {"count": 0}
+    if interruption == "before_notify":
+        orig_run_once = case.scheduler.runtime.run_once
+
+        def interrupt_before_notify(params):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise BackgroundAdmissionClosed("synthetic_gateway_restart")
+            return orig_run_once(params)
+
+        case.scheduler.runtime.run_once = interrupt_before_notify
+    elif interruption == "during_notify":
+        orig_generate = case.agent.backend.generate
+
+        def defer_during_notify(prompt, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise BackgroundCompactPreflightDeferred(
+                    "synthetic_compact_defer", code="COMPACT_CIRCUIT_OPEN",
+                )
+            return orig_generate(prompt, **kwargs)
+
+        case.agent.backend.generate = defer_during_notify
+    else:
+        orig_record = case.agent.scheduler_repository.record_rule_result
+
+        def crash_once_before_rule_result(run_id, claim_id, value, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise BackgroundAdmissionClosed("synthetic_crash_before_rule_result")
+            return orig_record(run_id, claim_id, value, **kwargs)
+
+        case.agent.scheduler_repository.record_rule_result = crash_once_before_rule_result
+
+    try:
+        case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+        try:
+            case.scheduler.tick(now=1001)
+        except BackgroundCompactPreflightDeferred:
+            pass
+        assert int(counter_file.read_text().strip()) == 1
+        assert case.agent.scheduler_repository.history()[0] == []
+
+        case.scheduler.tick(now=1040)
+        assert int(counter_file.read_text().strip()) == 1
+
+        history, errors = case.agent.scheduler_repository.history()
+        assert not errors and len(history) == 1
+        row = history[0]
+        assert row["status"] == "done" and row["error_code"] == ""
+        expected_wf_run_id = round_workflow_run_id(row["run_id"], 1)
+        assert row["structured_result"]["workflow_run_id"] == expected_wf_run_id
+        assert expected_wf_run_id in case.agent.backend.prompts[-1]
+
+        if provider == "local":
+            rows = [m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                    if m.role == "assistant"]
+            notices = [m for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
+            assert len(rows) == 1 and len(notices) == 0
+        else:
+            attempts = case.agent.delivery_service.attempts
+            notice_attempts = [a for a in attempts if a[0].idempotency_key.startswith("monitor-attention:")]
+            assert len(attempts) == 1 and len(notice_attempts) == 0
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+

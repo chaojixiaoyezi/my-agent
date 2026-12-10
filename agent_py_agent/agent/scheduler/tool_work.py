@@ -9,6 +9,8 @@ import time
 # LLM: 原租约/权限不变；断点先入账，run.prompt非空才借原notify修复；否则仅完成监控观察供依赖消费，不改变工具失败事实。
 # 函数用途: 运行NO工具并保存对象结果，结构化断点按任务冻结参数升级，普通失败保持零模型与原收口。
 def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None):
+    from contextlib import nullcontext
+
     from ..agent_core.runtime.loop_models import RunParams
     from ..agent_core.tool_only_execution import (
         execute_tool_work,
@@ -20,7 +22,9 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         _background_thread_workspace_ref,
         _run_request,
     )
+    from ..tooling.workflows_tool import pinned_workflow_run_id
     from .execution_policy import scheduled_business_context
+    from .monitor_attention import round_workflow_run_id
     from .schedule import ScheduleValidationError
 
     if _recover_tool_delivery(agent, service, claim, signal, kwargs):
@@ -58,6 +62,23 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
             now=now,
         )
         return
+    action = claim.run['tool']
+    active_run = service.repository.get_active_run(claim.run_id) or claim.run
+    prior_paused = _prior_paused_tool_breakpoint(agent, service, claim, action, active_run=active_run)
+    if prior_paused is not None:
+        if notify is not None and str(active_run.get('prompt') or '').strip():
+            return notify(_inject_paused_tool_context(kwargs, active_run, prior_paused, action['name']))
+        now = time.time()
+        service.conversation_store.tasks.update_status({
+            'task_id': claim.run_id, 'status': 'completed', 'expected_status': 'active', 'now': now,
+        })
+        _finish_tool_round(
+            agent, service, claim, signal, status='done',
+            response=json.dumps(prior_paused, ensure_ascii=False),
+            delivery_status='suppressed', delivery_reason='tool_only_internal_result',
+            error_code='', error_message='', now=now,
+        )
+        return
     thread = agent.conversation_store.threads.require(claim.run['thread_id'])
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source='scheduler_tool', root_user_prompt=claim.run['name'],
@@ -66,8 +87,14 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
             claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
         write_boundary={'task_id': claim.run_id})
-    action = claim.run['tool']
-    execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
+    arguments = action.get('arguments') if isinstance(action.get('arguments'), dict) else {}
+    pin_scope = (
+        pinned_workflow_run_id(round_workflow_run_id(claim.run_id, active_run.get('claim_epoch', 1)))
+        if action['name'] == 'workflows' and arguments.get('action') == 'run'
+        else nullcontext()
+    )
+    with pin_scope:
+        execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
     ok = execution.result.ok
     if not ok and notify is not None:
         from ..conversation.required_user_action import (
@@ -153,6 +180,70 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         delivery_status=commit.delivery_status if commit is not None else 'suppressed',
         delivery_reason='tool_rule_result' if commit is not None else 'tool_only_internal_result',
         error_code=code, error_message=error_message, now=now)
+
+
+def _is_recorded_resumable_pause(tool_name: str, result_body: object) -> bool:
+    if tool_name not in ('workflows', 'scripts') or not isinstance(result_body, dict):
+        return False
+    if result_body.get('effect_outcome') == 'unknown' or result_body.get('can_resume') is False:
+        return False
+    if result_body.get('error_code') in (
+        'WORKFLOW_EXECUTION_FAILED',
+        'WORKFLOW_COMPLETION_CLOCK_FAILED',
+        'WORKFLOW_RECONCILIATION_REQUIRED',
+    ):
+        return False
+    breakpoint_info = result_body.get('breakpoint')
+    if isinstance(breakpoint_info, dict) and (
+        breakpoint_info.get('can_resume') is False
+        or breakpoint_info.get('error_code') in ('WORKFLOW_EXECUTION_FAILED', 'WORKFLOW_COMPLETION_CLOCK_FAILED')
+    ):
+        return False
+    needs_repair = result_body.get('needs_repair') is True or result_body.get('status') == 'paused_for_resume'
+    return needs_repair and (
+        result_body.get('status') == 'paused_for_resume'
+        or (result_body.get('ok') is not False and result_body.get('status') != 'failed')
+    )
+
+
+def _prior_paused_tool_breakpoint(agent, service, claim, action: dict, *, active_run: dict) -> dict | None:
+    """重试同一调度轮次时复用已落盘的可恢复暂停断点，绝不重跑前序已完成步骤。"""
+    recorded = active_run.get('structured_result')
+    if _is_recorded_resumable_pause(action['name'], recorded):
+        return recorded
+    arguments = action.get('arguments') if isinstance(action.get('arguments'), dict) else {}
+    epoch_cap = int(active_run.get('claim_epoch') or 1)
+    owner_home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
+    if action['name'] == 'workflows' and arguments.get('action') == 'run' and epoch_cap > 1 and owner_home is not None:
+        from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES, WorkflowRunStore, _run_payload
+        from .monitor_attention import round_workflow_run_id
+
+        store = WorkflowRunStore(owner_home)
+        expected_workflow_id = str(arguments.get('workflow_id') or '').strip()
+        for epoch in range(epoch_cap - 1, 0, -1):
+            try:
+                record = store.load_run(round_workflow_run_id(claim.run_id, epoch))
+            except Exception:  # noqa: BLE001
+                continue
+            if expected_workflow_id and record.workflow_id != expected_workflow_id:
+                continue
+            bp = record.breakpoint if isinstance(record.breakpoint, dict) else {}
+            interrupted_pause = (
+                bp.get('error_code') == 'WORKFLOW_PAUSED'
+                and bp.get('error_type') in _INTERRUPTED_PAUSE_TYPES
+            )
+            if (
+                record.status == 'paused_for_resume'
+                and record.needs_repair
+                and not interrupted_pause
+                and bp.get('error_code') not in ('WORKFLOW_EXECUTION_FAILED', 'WORKFLOW_COMPLETION_CLOCK_FAILED')
+                and bp.get('can_resume') is not False
+            ):
+                recovered = {**_run_payload(record), 'next_action': 'inspect_run'}
+                if _is_recorded_resumable_pause('workflows', recovered):
+                    service.repository.record_rule_result(claim.run_id, claim.claim_id, recovered)
+                    return recovered
+    return None
 
 
 def _inject_paused_tool_context(kwargs: dict, run: dict, paused: dict, tool_name: str) -> dict:
