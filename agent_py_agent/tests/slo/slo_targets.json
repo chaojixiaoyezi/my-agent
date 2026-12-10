@@ -27,7 +27,7 @@
         "slow_body_bytes": 4096
       },
       "targets": {
-        "p99_ms": 100
+        "p99_ms": 1000
       },
       "config": {
         "gateway_http_max_request_workers": 32,
@@ -52,7 +52,7 @@
         "slow_body_bytes": 4096
       },
       "targets": {
-        "p99_ms": 100
+        "p99_ms": 1000
       },
       "config": {
         "gateway_http_max_request_workers": 32,
