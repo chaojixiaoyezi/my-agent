@@ -289,6 +289,13 @@ def test_unified_cli_and_slash_commands(capsys):
     assert "workflow_detail" in res_show
     assert "rendered" in res_show
 
+    # 2b. 帮助里写的 /workflow <ID>：列表编号与流程引用都读详情
+    for raw in ("/workflow 1", "/workflow wf-test"):
+        res_bare = consume_business_command(raw, session=session)
+        assert res_bare["ok"] is True and res_bare["workflow_detail"]["purpose"] == "流程目的"
+        assert transport.calls[-1]["action"] == "workflows.get"
+        assert transport.calls[-1]["params"] == {"workflow_ref": "wf-test"}
+
     # 3. /space create
     res_create = consume_business_command("/space create 空间A", session=session)
     assert res_create["ok"] is True

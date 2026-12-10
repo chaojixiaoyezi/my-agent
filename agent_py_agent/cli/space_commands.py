@@ -29,6 +29,14 @@ def _action_spec(action: str):
         return v13_action_spec(action)
 
 
+def _is_business_action(action: str) -> bool:
+    try:
+        _action_spec(action)
+    except HostAPIError:
+        return False
+    return True
+
+
 @lru_cache(maxsize=1)
 def _response_envelope_schema() -> dict:
     return standalone_schema(business_schema_bundle()['response_envelope_schema'])
@@ -225,6 +233,10 @@ def consume_business_command(raw: str, *, session: BusinessCommandSession) -> di
     if head not in prefixes:
         return None
     verb, _, arguments = tail.strip().partition(' ')
+    if (head == '/workflow' and verb and not arguments.strip() and verb.lower() not in _VERB_MAP[head]
+            and not _is_business_action(prefixes[head] + '.' + verb.lower())):
+        # 帮助里写的 /workflow <ID>：唯一参数不是动作名时，按列表编号或流程引用读详情。
+        verb, arguments = 'get', verb
     verb_lower = (verb or 'list').lower()
     action = _VERB_MAP.get(head, {}).get(verb_lower)
     if action is None:
