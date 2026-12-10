@@ -1398,7 +1398,10 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
                                 str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
     if selection is not None and getattr(home, 'owner_kind', '') == 'user':
         # 多监控汇总只发给这位 owner，不能把其他来源会话的监控名发进一个群。
-        channel, target = home.owner_provider, home.owner_id
+        from ..user_space.owner_resolver import owner_identity_from_owner_id
+        owner = owner_identity_from_owner_id(home.owner_id)
+        if owner.provider != 'local':
+            channel, target = owner.provider, owner.owner_id
     results = {}
     for item in pending:
         context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),

@@ -171,6 +171,7 @@ def test_restart_resumes_persisted_observation_and_makeup_cannot_recurse(tmp_pat
 @pytest.mark.parametrize('owner', OWNERS)
 def test_live_claim_acquired_during_probe_survives_stop_cas(tmp_path, owner, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
+
     from agent_py_agent.agent.scheduler.active_run_closeout import _task_claim_scope
     agent, repo, job, run = _round(tmp_path, owner, readonly=True)
     _legacy_cancelled(agent, _child(agent, run), pid=_dead_pid(), fresh_session_id=False)
@@ -216,6 +217,12 @@ def test_health_held_overnight_and_current_episode_flushed_at_most_once(tmp_path
     from agent_py_agent.agent.conversation.background_delivery import flush_attention
     from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
     agent, repo, job = _case(tmp_path, owner)
+    recipients = []
+    deliver = agent.delivery_service.deliver
+    def record_recipient(context, envelope):
+        recipients.append((context.channel, context.target))
+        return deliver(context, envelope)
+    agent.delivery_service.deliver = record_recipient
     night = datetime(2026, 3, 7, 23, 5, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
     morning = datetime(2026, 3, 8, 8, 0, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
     for n in range(4):
@@ -242,6 +249,7 @@ def test_health_held_overnight_and_current_episode_flushed_at_most_once(tmp_path
     assert len(attention['uncertain']) == 4
     if owner == 'feishu-user':
         assert len(agent.delivery_service.sent) == (0 if recover else 1)
+        assert recipients == ([] if recover else [('feishu', 'ou_st_user')])
     else:
         assert len(_notices(agent, job)) == (0 if recover else 1)
 
