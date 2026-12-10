@@ -690,11 +690,11 @@ _BACKGROUND_TURN_SOURCES = frozenset({'background', 'background_main_agent', 'sc
 _SETTLE_DECISION_MEANINGS = {
     'confirm_done': '效果已经发生（例如消息已发出），只记录事实，不再执行。',
     'confirm_not_done': '效果没有发生，或接受"不确定"，只记录事实，不再执行。',
-    'redo': '按原输入另起一次新运行重做（只接受用户本人前台对话或 /schedule settle 命令）。',
+    'redo': '按原输入另起一次新运行重做（由用户本人在对话中决定）。',
 }
 _SETTLE_NEXT_ACTIONS = {
     'WORKFLOW_SETTLE_DECISION_INVALID': 'decision 填 confirm_done、confirm_not_done 或 redo 之一后重试。',
-    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复或用 /schedule settle <监控> redo 发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
+    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复「重做一次」发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
     'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
     'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
     'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
@@ -705,6 +705,22 @@ _SETTLE_NEXT_ACTIONS = {
 # 不会产生外部效果的步骤模式：纯分析/条件/无脚本的变换；模型步骤在调用模型前失败（如 MODEL_NOT_CONFIGURED）也属此类。
 _NO_EFFECT_STEP_MODES = frozenset({'llm_skill_analysis', 'llm_prompt', 'condition', 'condition_branch'})
 _SCRIPT_STEP_MODES = frozenset({'deterministic_script', 'script', 'script_transform'})
+
+
+def workflow_recovery_query(run_id: str) -> dict:
+    """首轮与重领使用同一原运行的只读查询和对话裁决。"""
+    return {
+        'requires_new_user_message': True,
+        'read_only': True,
+        'tool': 'workflows',
+        'parameters': {'action': 'inspect_run', 'workflow_run_id': run_id},
+        'resume_permitted': False,
+        'settle_options': dict(_SETTLE_DECISION_MEANINGS),
+        'instruction': (
+            f'本轮 {run_id} 已停止，可能已经产生外部效果。系统不会自动重做，后续轮次照常执行。'
+            '请另发一条消息，回复「查看详情」让我核对原运行，或回复「已发生」「未发生」「重做一次」让我按决定处理。'
+        ),
+    }
 
 
 # 结果未确认的暂停运行没有顶层失败说明；异常通常写在错误信息末尾，只取首个出错步骤的错误码与末尾一段。
@@ -1247,16 +1263,7 @@ class WorkflowsTool(BaseTool):
                 data['error_message'] = detail
             original_run_id = data.get('workflow_run_id')
             if isinstance(original_run_id, str) and original_run_id:
-                data['recovery_query'] = {
-                    'requires_new_user_message': True, 'read_only': True, 'tool': 'workflows',
-                    'parameters': {'action': 'inspect_run', 'workflow_run_id': original_run_id},
-                    'resume_permitted': False,
-                    'settle_options': dict(_SETTLE_DECISION_MEANINGS),
-                    # 与 requires_new_user_message 一致：本轮到此为止，只读核查要等用户另发消息；裁决选项见 settle_options。
-                    'instruction': ('本轮已因未知副作用停止，系统不会自动重做，后续轮次照常执行。请另发一条消息，仅用 parameters '
-                                    '里的完整参数只读查询此原运行；由用户在 settle_options 里选定后调用 workflows(action='
-                                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
-                                    '不要 resume、重跑或更换幂等键。')}
+                data['recovery_query'] = workflow_recovery_query(original_run_id)
                 if not prior_next:
                     prior_next = data['recovery_query']['instruction']
             outcome = _outcome('workflows', data, False,

@@ -318,26 +318,29 @@ class SchedulerService:
     def _pending_delivery_for_claim(self, signal: Any, claim: SchedulerRunClaim) -> bool | None:
         from ..conversation.background_delivery import cached_owner_delivery
 
-        wake_id = str(getattr(signal, "wake_signal_id", "") or "")
-        current = self.conversation_store.wakes.pending_one(wake_id)
         run = claim.run
-        if (
-            current is None
-            or current.wake_signal_id != wake_id
-            or current.wake_signal_id != str(run.get("wake_signal_id") or "")
-            or current.thread_id != str(run["thread_id"])
-            or current.root_task_id != claim.run_id
-            or current.reason != _SCHEDULER_WAKE_REASON
-        ):
+        wake_id = str(getattr(signal, "wake_signal_id", "") or "")
+        if wake_id != run.get("wake_signal_id"):
             return None
-        metadata = current.metadata if isinstance(current.metadata, dict) else {}
-        if (
-            str(metadata.get("scheduler_run_id") or "") != claim.run_id
-            or str(metadata.get("scheduler_job_id") or "") != str(run["job_id"])
-        ):
+        current = self.pending_run_wake(run)
+        if current is None:
             return None
         from .execution import target_outcome_for_run
         return cached_owner_delivery(current) is not None or (bool(run.get("execution_target")) and target_outcome_for_run(run) is not None)
+
+    def pending_run_wake(self, run, *, deadline=None):
+        wake_id = str(run.get('wake_signal_id') or '')
+        if not wake_id:
+            return None
+        options = {'deadline': deadline} if deadline is not None else {}
+        current = self.conversation_store.wakes.pending_one(wake_id, **options)
+        if (current is None or current.wake_signal_id != wake_id or current.thread_id != run['thread_id']
+                or current.root_task_id != run['run_id'] or current.reason != _SCHEDULER_WAKE_REASON):
+            return None
+        metadata = current.metadata if isinstance(current.metadata, dict) else {}
+        if metadata.get('scheduler_run_id') == run['run_id'] and metadata.get('scheduler_job_id') == run['job_id']:
+            return current
+        return None
 
     # LLM: 原任务锁内读/建准确 link；started_at 由原 repository 在首次运行时写入，不能从 queued 状态猜首次。
     # 仅从未开始且没有 link 的新 run 可创建；已有记录原样保留，绑定失败由 claim_wake 收口，禁止补全局包或选择资格。
@@ -551,12 +554,17 @@ class SchedulerService:
             return settle_deleted_waiting_without_task(self, run, now=now)
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
+        if run.get('cancel_initiated_by') == 'system':
+            return None
         if run.get('cancel_requested_at'):
             from .active_run_closeout import _task_execution_claim_live_or_unknown
             if (terminal_status is None or not run.get('cancel_cleanup_confirmed')
                     or _task_execution_claim_live_or_unknown(self, run)):
                 return None
         if terminal_status is None:
+            # 调度拍只收割已经终结的任务；对 active 的昂贵核验在到期窗口运行。
+            if not include_clock and getattr(self, 'round_supervision', None) is not None:
+                return None
             return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
@@ -578,14 +586,14 @@ class SchedulerService:
     # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.
     # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。
     # 函数用途: 批量对账当前 owner 的等待定时执行，保证重启后最终状态仍会收口。
-    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None) -> list[str]:
+    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None, periodic=False) -> list[str]:
         if page is None:
             runs, _errors = self.repository.waiting_runs(cheap_checks=True)
             run_ids = (str(run.get("run_id") or "") for run in runs)
         else:
             run_ids = self.repository.waiting_run_id_page(page)
         settled: list[str] = []
-        options = {} if page is None else {"include_clock": False}
+        options = {} if page is None and not periodic else {"include_clock": False}
         for run_id in run_ids:
             if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)

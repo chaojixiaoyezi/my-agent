@@ -235,6 +235,27 @@ class SchedulerHistoryIndex:
         if not read_only:
             self._install()
 
+    def maintenance_stamp(self):
+        """只复用已完成的维护；规范历史、索引或 SQLite 事务文件变更都重新核实。"""
+        stamps = []
+        for path in (self.source, self.path, self.path.with_name(self.path.name + '-wal'),
+                     self.path.with_name(self.path.name + '-journal')):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if path in (self.source, self.path):
+                    return None
+                stamps.append(None)
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            # 只读连接也会创建或撤掉零字节 WAL，它没有数据库页，不撤销已经完成的维护。
+            if path not in (self.source, self.path) and info.st_size == 0:
+                stamps.append(None)
+            else:
+                stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(stamps)
+
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
     #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。

@@ -2,20 +2,35 @@
 # 模块用途: 为 Gateway 和本地控制提供共用的任务资源停止接线，不把访问范围当执行归属或扫描整个会话。
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from pathlib import Path
 
+from ..common.json_io import locked_json_path
+from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.run_cancellation import (
     RuntimeCancellationConflict,
     RuntimeCancellationTarget,
     cancel_runtime_run,
 )
+from ..scheduler.monitor_attention import round_workflow_run_id
+from ..scheduler.watchdog import (
+    EVIDENCE_DB_WAIT_SECONDS,
+    EVIDENCE_LIMIT_COUNT,
+    HARD_CAP_SECONDS,
+    LEGACY_HEADER_MAX_BYTES,
+    STALL_WINDOW_SECONDS,
+)
 from ..subagents.cancellation import (
     FrozenSubagentStops,
     cleanup_subagent_stops,
     deferrable_stop_error,
+    recorded_host_state,
+    round_child_liveness,
 )
 from ..tooling import process_resource_stop as process_resources
 from ..tooling.process_resource_stop import FrozenProcessStop
@@ -123,3 +138,335 @@ def close_main_task_authority(
         owner_home=str(Path(str(owner_home)).expanduser().resolve(strict=False)) if owner_home else "",
         thread_id=thread_id, root_task_id=task_id, run_id=target.run_id,
     )
+
+
+class PartialEvidence(ValueError):
+    """截断、来源换代或无法核验时只推迟复核。"""
+
+
+class WorkflowPinScanPending(PartialEvidence):
+    def __init__(self, cursor):
+        super().__init__('workflow_pin_scan_pending')
+        self.cursor = cursor
+
+
+@dataclass(frozen=True)
+class RoundEvidence:
+    cursor: tuple
+    claim_id: str
+    last_at: float
+    wait: bool
+    live: bool
+    effects: bool
+    visited: int
+    wait_until: float = 0.
+    legacy_live: bool = False
+    stream: tuple = ()
+
+
+def _bounded(rows):
+    rows = list(islice(rows, EVIDENCE_LIMIT_COUNT + 1))
+    if len(rows) > EVIDENCE_LIMIT_COUNT:
+        raise PartialEvidence('round_evidence_page_incomplete')
+    return rows
+
+
+def _stamp(path):
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return (0, 0, 0)
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def round_runtime_facts(agent, run, children):
+    owner = agent.subagents.runtime_db
+    runtime = RuntimeRepository(owner.db_path, read_only=True, existing_only=True)
+    cursor, last, effects, visited = [], 0., False, 0
+    seen = set()
+    workflow_ids = set()
+    approval_pending = False
+    target = run.get('target_start') or {}
+    readonly_op = target.get('operation') if (target.get('phase') == 'started' and
+        target.get('epoch') == run.get('claim_epoch') and target.get('effects') == 'read_only') else None
+    deadline = time.monotonic() + EVIDENCE_DB_WAIT_SECONDS
+    with runtime._runtime_connection(deadline=deadline) as conn:
+        conn.execute('BEGIN')
+        trees = _bounded(conn.execute('SELECT task_run_id FROM task_runs WHERE task_id=?', (run['run_id'],)))
+        for (tree,) in trees:
+            event = conn.execute('SELECT seq,created_at FROM runtime_events WHERE task_run_id=? '
+                                 'ORDER BY seq DESC LIMIT 1', (tree,)).fetchone()
+            if event:
+                cursor.append(event[0])
+                last = max(last, event[1])
+            agents = _bounded(conn.execute('SELECT agent_run_id,run_id,status FROM agent_runs WHERE task_run_id=?',
+                                           (tree,)))
+            visited += len(agents) + 1 + int(event is not None)
+            if visited > EVIDENCE_LIMIT_COUNT:
+                raise PartialEvidence('runtime_tree_page_incomplete')
+            for key, business_id, status in agents:
+                seen.add(business_id)
+                # 只读 handler 不进操作账；EXECUTING 前原事务已持久记录 handler_started_at。
+                operations = _bounded(conn.execute('SELECT operation_type,handler_started_at,status,updated_at '
+                    'FROM tool_operations WHERE agent_run_id=? LIMIT ?', (key, EVIDENCE_LIMIT_COUNT + 1)))
+                visited += len(operations)
+                for op, started, state, updated in operations:
+                    effects |= (bool(started) or state == 'UNKNOWN') and (not readonly_op or op != readonly_op)
+                    cursor.extend((op, state, updated))
+                # 存量 tombstone 或回收的操作不能被空查询抹掉。高水位由原 attempt 保存。
+                attempts = _bounded(conn.execute('SELECT a.status,g.high_water FROM agent_attempts a LEFT JOIN '
+                    'attempt_tool_generations g USING(attempt_id) WHERE a.agent_run_id=? LIMIT ?',
+                    (key, EVIDENCE_LIMIT_COUNT + 1)))
+                visited += len(attempts)
+                if visited > EVIDENCE_LIMIT_COUNT:
+                    raise PartialEvidence('runtime_operations_page_incomplete')
+                effects |= (status == 'unknown' or any(a == 'unknown' for a, _ in attempts)
+                            or sum(v or 0 for _, v in attempts) > len(operations))
+        unknown = any(child.id not in seen for child in children)
+    effects |= unknown and run.get('effect_policy') != 'read_only'
+    local = agent.local_store
+    with closing(sqlite3.connect(local.db_path.as_uri() + '?mode=ro', uri=True,
+                                 timeout=max(0., deadline - time.monotonic()))) as conn:
+        conn.execute('BEGIN')
+        business_runs = dict.fromkeys((run['run_id'], *(child.id for child in children), *sorted(i for i in seen if i)))
+        for key in _bounded(business_runs):
+            ops = _bounded(conn.execute('''SELECT tool,status,updated_at,
+                CASE WHEN tool='workflows' THEN CASE
+                    WHEN length(CAST(result_json AS BLOB)) > ? THEN -1
+                    WHEN json_extract(result_json,'$.redacted_input.action') IN ('run','workflows.run')
+                    THEN json_extract(result_json,'$.result_envelope.workflow_run_id') END END
+                FROM tool_operations WHERE owner_id=? AND run_id=? LIMIT ?''',
+                (LEGACY_HEADER_MAX_BYTES, agent.home_paths.owner_id, key, EVIDENCE_LIMIT_COUNT + 1)))
+            visited += len(ops)
+            if visited > EVIDENCE_LIMIT_COUNT:
+                raise PartialEvidence('tool_operations_page_incomplete')
+            for op, state, updated, workflow_id in ops:
+                if workflow_id is not None:
+                    if not isinstance(workflow_id, str) or not workflow_id:
+                        raise PartialEvidence('workflow_receipt_incomplete')
+                    workflow_ids.add(workflow_id)
+                effects |= not readonly_op or key != run['run_id'] or op != readonly_op
+                cursor.extend((op, state, updated))
+        gate = conn.execute('SELECT created_at,updated_at,status FROM runtime_gate_ledger WHERE task_id=? '
+                            'ORDER BY created_at DESC LIMIT 1', (run['run_id'],)).fetchone()
+        if gate:
+            visited += 1
+            last = max(last, gate[0], gate[1])
+            cursor.extend(gate)
+            approval_pending = gate[2] == 'approval_required'
+    effects |= bool(run.get('active_effects') or run.get('effect_receipts'))
+    return cursor, last, effects, visited, approval_pending, workflow_ids
+
+
+def _wakes(agent, run, children):
+    from ..runtime_errors import DataCorruptionError
+    from ..user_space.home_indexes import is_sqlite_busy
+    from .store_wake_publication import WakeIndexRepairRequired, root_wake_pending
+    roots = (run['run_id'], *(child.id for child in children))
+    try:
+        return root_wake_pending(agent.conversation_store.storage, roots, run.get('wake_signal_id') or '', EVIDENCE_LIMIT_COUNT)
+    except sqlite3.DatabaseError as exc:
+        if is_sqlite_busy(exc):
+            raise
+        raise WakeIndexRepairRequired('round wake index unreadable') from exc
+    except (DataCorruptionError, OSError) as exc:
+        raise WakeIndexRepairRequired('round wake evidence unavailable') from exc
+
+
+def round_process_facts(agent, run, children):
+    from ..tooling.process_session_store import ProcessSessionStore
+    from .process_events import _agent_process_root
+
+    root = _agent_process_root(agent)
+    if root is None:
+        raise PartialEvidence('process_root_unavailable')
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return False, False, []
+    store = ProcessSessionStore(root)
+    records = []
+    for key in (run['run_id'], *(child.id for child in children)):
+        result = store.completion_evidence(key, EVIDENCE_LIMIT_COUNT)
+        if result.load_errors or len(records) + len(result.records) > EVIDENCE_LIMIT_COUNT:
+            raise PartialEvidence('process_store_incomplete')
+        records.extend(result.records)
+    live, cursor = False, []
+    for record in records:
+        if (record.get('completion_target') or {}).get('store_root') != str(agent.conversation_store.storage.root):
+            raise PartialEvidence('process_target_changed')
+        hosts = [(record[key], record.get(token) or '') for key, token in (
+            ('pid', 'pid_birth_token'), ('launcher_pid', 'launcher_birth_token'), ('child_pid', 'child_pid_birth_token'))
+                 if record.get(key)]
+        states = [recorded_host_state(pid, birth) for pid, birth in hosts]
+        if 'unknown' in states:
+            raise PartialEvidence('process_identity_unknown')
+        live |= 'alive' in states
+        cursor.extend((record['session_id'], record.get('updated_at')))
+        if record.get('output_file'):
+            cursor.extend(_stamp(Path(record['output_file'])))
+    return live, bool(records), cursor
+
+
+def target_effects_possible(run):
+    if not run.get('execution_target'):
+        return False
+    target = run.get('target_start') or {}
+    return target.get('phase') != 'not_started' and not (
+        target.get('effects') == 'read_only' and target.get('epoch') == run.get('claim_epoch'))
+
+
+def round_workflow_head(agent, run, workflow_ids=()):
+    from ..workflows.run_store import WorkflowRunStore
+
+    workflows = WorkflowRunStore(agent.home_paths.owner_home_dir)
+
+    def read(key):
+        try:
+            with workflows._publication_reader(key, timeout=EVIDENCE_DB_WAIT_SECONDS) as conn:
+                head = workflows._published_header(conn, key, include_extras=False, max_bytes=LEGACY_HEADER_MAX_BYTES)
+            if head is None:
+                head = workflows._read_legacy(key, 'run.json', max_bytes=LEGACY_HEADER_MAX_BYTES)
+        except FileNotFoundError:
+            return None
+        if head is not None and head.get('workflow_run_id') != key:
+            raise PartialEvidence('workflow_identity_changed')
+        return head
+
+    # 重领沿同一调度身份从新到旧找已有 pin。独立的工具回执仍分别核对，不复活旧 pin。
+    epoch = max(1, int(run.get('claim_epoch') or 1))
+    action = run.get('tool') or {}
+    expected_workflow = (action.get('arguments') or {}).get('workflow_id') if action.get('name') == 'workflows' else None
+    independent = set(workflow_ids)
+    before, newest = epoch, ''
+    if epoch > EVIDENCE_LIMIT_COUNT:
+        stamp = list(_stamp(workflows.run_dir(round_workflow_run_id(run['run_id'], epoch)).parent))
+        identity = [epoch, sorted(workflow_ids), stamp]
+        saved = (run.get('watchdog') or {}).get('workflow_pin_scan') or {}
+        if saved.get('identity') == identity:
+            before, newest = saved['before'], saved['newest']
+            independent = set(saved['independent'])
+    low = max(0, before - EVIDENCE_LIMIT_COUNT)
+    heads = {}
+    for candidate in range(before, low, -1):
+        key = round_workflow_run_id(run['run_id'], candidate)
+        if not newest:
+            head = read(key)
+            if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
+                newest = key
+                heads[key] = head
+            elif head is None and key in independent:
+                raise PartialEvidence('workflow_head_missing')
+        independent.discard(key)
+        if newest and not independent:
+            break
+    else:
+        if low:
+            raise WorkflowPinScanPending({'identity': identity, 'before': low, 'newest': newest,
+                                         'independent': sorted(independent)})
+    if newest:
+        independent.add(newest)
+    elif action.get('name') == 'workflows' and isinstance(recorded := run.get('structured_result'), dict):
+        hint = recorded.get('workflow_run_id')
+        if isinstance(hint, str) and hint:
+            try:
+                workflows.run_dir(hint)
+            except ValueError:
+                pass
+            else:
+                head = read(hint)
+                if head is not None and (not expected_workflow or head.get('workflow_id') == expected_workflow):
+                    independent.add(hint)
+                    heads[hint] = head
+    waiting, cursor = False, []
+    for key in sorted(independent):
+        head = heads.get(key) or read(key)
+        if head is None:
+            raise PartialEvidence('workflow_head_missing')
+        waiting |= head['status'] in ('waiting_for_agent', 'paused_for_resume', 'paused', 'waiting_for_input')
+        cursor.extend((key, head['status'], head.get('updated_at')))
+    return waiting, cursor
+
+
+def observe_round(agent, run, scope):
+    from .agent_tool_approval import list_pending_agent_tool_approvals_report
+
+    store = agent.conversation_store
+    task, error = store.tasks.load_report(run['run_id'])
+    if error or task is None or task.thread_id != run['thread_id'] or task.task_id != run['run_id']:
+        raise PartialEvidence('task_identity_unreadable')
+    if scope is None:
+        raise PartialEvidence('claim_scope_unknown')
+    claim, error = store.claims.load_report(run['thread_id'], claim_scope_id=scope)
+    if error or not isinstance(claim, dict):
+        raise PartialEvidence('claim_unreadable')
+    claim_id = ''
+    if claim and claim.get('task_id') == run['run_id'] and claim.get('status') == 'running':
+        if not claim.get('claim_id') or claim.get('claim_scope_id') != (scope or run['thread_id']):
+            raise PartialEvidence('claim_identity_unknown')
+        claim_id = claim['claim_id']
+    children = _bounded(agent.subagent_runs_for_request(run['run_id'], limit=EVIDENCE_LIMIT_COUNT + 1))
+    cursor, last, effects, visited, approval_pending, workflow_ids = round_runtime_facts(agent, run, children)
+    approvals, complete = list_pending_agent_tool_approvals_report(agent, root_task_id=run['run_id'],
+        deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS, scan_limit=EVIDENCE_LIMIT_COUNT)
+    if not approvals and not complete:
+        raise PartialEvidence('interactive_approval_scan_incomplete')
+    approval_pending |= bool(approvals)
+    wake_id = run.get('wake_signal_id')
+    wait_until = 0.
+    if wake_id:
+        state, error = store.wakes.attempts.state_report(wake_id)
+        if error:
+            raise PartialEvidence('wake_retry_state_unreadable')
+        approval_pending |= bool(state.environment_pause_reason)
+        wait_until = state.next_attempt_at
+    pool = agent.scheduler_service.monitor_pool
+    if pool is not None:
+        approval_pending |= pool.waiting_for_capacity(agent.home_paths.owner_home_dir, run['job_id'], run['run_id'])
+    wait = approval_pending or task.status != 'active' or bool(task.input_dependency_refs)
+    child_wait, live, legacy_live, child_last, child_cursor = round_child_liveness(children, time.time() - STALL_WINDOW_SECONDS)
+    wait |= child_wait
+    last = max(last, child_last)
+    cursor.extend(child_cursor)
+    wait |= _wakes(agent, run, children)
+    process_live, process_effect, growth = round_process_facts(agent, run, children)
+    effects |= process_effect
+    cursor.extend(growth)
+    live |= process_live
+    workflow_wait, workflow_cursor = round_workflow_head(agent, run, workflow_ids)
+    wait |= workflow_wait
+    cursor.extend(workflow_cursor)
+    effects |= target_effects_possible(run) or run.get('delivery_status') in ('sent', 'pending')
+    from .background_transcript import peek_background_transcript_stamp
+    stream = peek_background_transcript_stamp(agent, run['thread_id'], task_id=run['run_id'])
+    if stream is None:
+        raise PartialEvidence('transcript_busy')
+    if run.get('origin_thread_id') != run['thread_id']:
+        message = _stamp(store.storage.message_path(run['thread_id']))
+        cursor.extend(message)
+        last = max(last, message[2] / 1e9)
+    return RoundEvidence(tuple(cursor), claim_id, last, wait, live, effects, visited + len(children), wait_until, legacy_live, stream)
+
+
+def decision(run, facts, now):
+    watch = run.get('watchdog') or {}
+    since = run.get('started_at') or run.get('waiting_since')
+    hard = now - since >= HARD_CAP_SECONDS
+    if facts.wait or facts.wait_until > now:
+        return 'waiting'
+    if facts.legacy_live:
+        return 'progressing'
+    if facts.claim_id and facts.claim_id != watch.get('claim_id'):
+        return 'progressing'
+    streamed = bool(facts.stream and facts.stream[1] > 0 and list(facts.stream) != list(watch.get('stream') or ()))
+    if not hard and (facts.live or 'cursor' not in watch or streamed or facts.last_at > now - STALL_WINDOW_SECONDS or
+                     ('cursor' in watch and list(facts.cursor) != list(watch['cursor']))):
+        return 'progressing'
+    return 'stalled'
+
+
+def round_claim_guard(agent, run, scope):
+    if scope is None:
+        raise PartialEvidence('claim_lane_changed')
+    return locked_json_path(agent.conversation_store.storage.background_claim_path(scope or run['thread_id']),
+                            blocking=False)

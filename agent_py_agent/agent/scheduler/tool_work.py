@@ -285,10 +285,10 @@ def _project_persisted_workflow_run(
     """将 WorkflowRunStore 最新记录按与首轮 WorkflowsTool.execute_scoped 同一口径投影为回执。"""
     from ..tooling.result_display import workflow_result_display
     from ..tooling.workflows_tool import (
-        _SETTLE_DECISION_MEANINGS,
         WorkflowsTool,
         _unknown_step_error_tail,
         definite_run_failure_effect,
+        workflow_recovery_query,
     )
     from ..workflows.run_store import (
         _INTERRUPTED_PAUSE_TYPES,
@@ -374,23 +374,9 @@ def _project_persisted_workflow_run(
                 data['error_message'] = detail
             original_run_id = data.get('workflow_run_id')
             if isinstance(original_run_id, str) and original_run_id:
-                instruction = (
-                    '本轮已因未知副作用停止，系统不会自动重做，后续轮次照常执行。请另发一条消息，仅用 parameters '
-                    '里的完整参数只读查询此原运行；由用户在 settle_options 里选定后调用 workflows(action='
-                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
-                    '不要 resume、重跑或更换幂等键。'
-                )
-                data['recovery_query'] = {
-                    'requires_new_user_message': True,
-                    'read_only': True,
-                    'tool': 'workflows',
-                    'parameters': {'action': 'inspect_run', 'workflow_run_id': original_run_id},
-                    'resume_permitted': False,
-                    'settle_options': dict(_SETTLE_DECISION_MEANINGS),
-                    'instruction': instruction,
-                }
+                data['recovery_query'] = workflow_recovery_query(original_run_id)
                 if not prior_next:
-                    prior_next = instruction
+                    prior_next = data['recovery_query']['instruction']
             if prior_next:
                 data['next_action'] = prior_next
             code = 'WORKFLOW_RECONCILIATION_REQUIRED'

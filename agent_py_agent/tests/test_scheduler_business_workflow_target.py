@@ -115,7 +115,7 @@ def test_failed_target_appends_original_local_chat_with_real_delivery(tmp_path, 
     assert results == [], (rows[0], source, execution)
     assert 'local-failure-notice' in str(rows[0]['response'])
     assert [message.metadata['monitor_attention_notice']['event'] for message in notices] == ['uncertain']
-    assert notices[0].role == 'assistant' and '/schedule settle' in notices[0].content
+    assert notices[0].role == 'assistant' and '重做一次' in notices[0].content and '/schedule' not in notices[0].content
     assert '{"' not in notices[0].content and 'TOOL_OPERATION_OUTCOME_UNKNOWN' not in notices[0].content
     if rows[0]['thread_id'] != run['origin_thread_id']:
         assert not execution

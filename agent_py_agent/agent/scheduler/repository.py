@@ -66,6 +66,7 @@ from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
 )
+from . import watchdog
 from .delivery_policy import normalize_delivery
 from .due_index import (
     SchedulerClaimClock,
@@ -90,10 +91,13 @@ from .history_index import (
     history_source_anchor,
     history_source_extends,
 )
+from .monitor_attention import update_attention_due
 from .monitor_state import (
     adapt_definition_generations,
+    close_batch,
     definition_generation,
     persisted_store,
+    register_stall,
     restore_persisted_store,
     run_matches_definition,
     sync_definition_generations,
@@ -127,7 +131,7 @@ _MAX_PROMPT_CHARS = 32_000
 _MAX_SKILL_REFS_COUNT = 32
 # 手动派活默认推迟 2 秒再入队：给调用方一个可确认的窗口，避免同一时刻重复派发。
 _MANUAL_DISPATCH_DELAY_SECONDS = 2.0
-_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:"
+_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:v2:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。
@@ -711,8 +715,14 @@ class _SchedulerJobOperations:
             for run_id, raw in list(store['runs'].items()):
                 run, _error = self._parse_run(raw)
                 if run is not None and run['job_id'] == job_id and run['status'] in {'running', 'waiting'}:
-                    store['runs'][run_id] = {**run, 'cancel_requested_at': current, 'cancel_reason': 'job_cancelled'}
+                    if run.get('cancel_initiated_by') == 'system':
+                        store['runs'][run_id] = {**run, 'watchdog': {**run['watchdog'], 'manual_cancelled_at': current}}
+                    elif not run.get('cancel_requested_at'):
+                        store['runs'][run_id] = {**run, 'cancel_requested_at': current, 'cancel_reason': 'job_cancelled'}
                     updated['cancel_pending_run_ids'].append(run_id)
+            # 用户已要求停止当前工作，收回同一轮尚未发放的补跑；保留共享故障计数。
+            if job_id in (store.get('stall_batch') or {}).get('jobs', {}):
+                store['stall_batch']['jobs'][job_id] = []
             updated['cancel_pending_run_ids'] = list(dict.fromkeys(updated['cancel_pending_run_ids']))
             self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
         return deepcopy(updated)
@@ -1015,7 +1025,7 @@ class _SchedulerReservationOperations:
 
     # LLM: job状态检查后在原锁内对账终态，再沿原rule/活动运行检查预留；失败不提交清理。
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
-    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None) -> dict[str, object]:
+    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None, stopped=None) -> dict[str, object]:
         current = _now(now)
         # 目标准入只需调度账本快照，独立资产写者无需阻塞预约；在途批次仍由读口与提交锁内各自检查。
         candidate = self._require_job(
@@ -1037,17 +1047,34 @@ class _SchedulerReservationOperations:
             if job.get("rules"):
                 from .monitor_state import manual_rule
                 job = manual_rule(job, rule_id, current)
-            if self._job_has_active_run(store, job_id, str(job.get("rule_id") or "")):
-                raise SchedulerConflictError("scheduler job already has an active run")
+            lane = str(job.get('rule_id') or '')
+            history = []
+            if stopped is not None:
+                expected, receipt = stopped
+                active = self._require_run(store, expected['run_id'])
+                if (active != expected or active['job_id'] != job_id or lane and active.get('rule_id') != lane
+                        or not owner_stopped_round(active)):
+                    raise SchedulerConflictError("原轮已变化，请查看当前运行后再决定是否重跑。")
+                from .monitor_attention import CANCEL_UNCONFIRMED_CODE
+                # 用户授权释放执行车道，资源退出仍以原轮的清理回执为准。
+                closed = {**active, 'cancel_cleanup_confirmed': active.get('cancel_cleanup_confirmed') is True,
+                          'cancel_cleanup_settlement': receipt}
+                terminal = _terminal_run_payload(closed, SchedulerRunFinish(status='unknown', error_code=CANCEL_UNCONFIRMED_CODE,
+                    error_message='原轮已停止，部分操作结果未确认；已按要求开始新一轮。', reexecutable=False), now=current)
+                self._record_terminal_unlocked(store, closed, terminal, now=current)
+                history.append(terminal)
+            if self._job_has_active_run(store, job_id, lane):
+                raise SchedulerConflictError("scheduler job already has an active run；请先停止当前轮，确认停止后再重跑。",
+                    details={'active_rule_id': lane, 'effect_outcome': 'not_started'})
             run = _reserved_run(
                 job,
                 trigger="manual",
                 scheduled_for=current,
-                dispatch_after=current + _MANUAL_DISPATCH_DELAY_SECONDS,
+                dispatch_after=current if history else current + _MANUAL_DISPATCH_DELAY_SECONDS,
                 now=current,
             )
             store["runs"][str(run["run_id"])] = run
-            self._write_store_unlocked(store, admission)
+            self._write_store_unlocked(store, admission, history_records=history)
         return deepcopy(run)
 
     # LLM: 与 failure_investigation 同形的宿主安排轮：原监控的线程、创建人身份与通知不变，提示词换成整理说明，不跑
@@ -1612,6 +1639,19 @@ class _SchedulerRunOperations:
         execution_root_ref: dict[str, object] | None = None,
     ) -> None:
         current = _now(now)
+        seed = None
+        existing = self.get_active_run(run_id, include_clock=False)
+        if existing and not existing.get('watchdog'):
+            prior_job = self.get_job(existing['job_id'], include_deleted=True)
+            key = str(existing.get('rule_id') or '')
+            if key not in (prior_job.get('round_durations') or {}) and self.history_path.is_file():
+                rows, errors = self._history_index.read(job_id=existing['job_id'], statuses=('done',),
+                                                      limit=watchdog.HISTORY_SAMPLE_COUNT,
+                                                      deadline=time.monotonic() + watchdog.EVIDENCE_DB_WAIT_SECONDS)
+                if not errors:
+                    seed = [row['ended_at'] - row['started_at'] for row in reversed(rows)
+                            if str(row.get('rule_id') or '') == key and row.get('started_at')
+                            and row['ended_at'] >= row['started_at']]
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
             from .event_sources import event_run_current
@@ -1619,6 +1659,16 @@ class _SchedulerRunOperations:
                 raise SchedulerConflictError('事件订阅已停止或更新')
             from .monitor_state import record_run_start
             record_run_start(self, store, run, current)
+            if not run.get('watchdog'):
+                job = store['jobs'][run['job_id']]
+                samples = job.get('round_durations') or {}
+                key = str(run.get('rule_id') or '')
+                if key not in samples and seed is not None:
+                    store['jobs'][run['job_id']] = job = {**job, 'round_durations': {**samples, key: seed}}
+                watch = watchdog.start_watch(job, run, run.get('started_at') or current, compute_next_run)
+                run = {**run, 'watchdog': watch}
+                if run.get('execution_target') and not run.get('started_at'):
+                    run['target_start'] = {'phase': 'not_started'}
             if run.get("postcheck") and not run.get("started_at") and "execution_root_ref" not in run:
                 run = {**run, "execution_root_ref": deepcopy(execution_root_ref)}
             store["runs"][run_id] = {
@@ -1685,6 +1735,16 @@ class _SchedulerRunOperations:
 
     # LLM: 数字只来自同 run 的原模型账汇总，原 claim CAS 下存历史投影，不作为执行或授权依据。
     # 函数用途: 在投递冻结或终态前保存本次资产执行的实际模型调用数。
+    def record_target_start(self, run_id, claim_id, target, effects, operation):
+        """在实际固定的目标调用前随原 claim 撤权，旧代或已取消的调用不能越过此边界。"""
+        with self._mutation_scope() as (store, admission):
+            run = self._require_claim(store, run_id, claim_id)
+            if run.get('cancel_requested_at') or run['status'] != 'running':
+                raise SchedulerConflictError('本轮已停止，定时目标尚未开始')
+            store['runs'][run_id] = {**run, 'target_start': {'phase': 'started', 'effects': effects,
+                'operation': operation, 'definition': target['execution_definition_ref'], 'epoch': run['claim_epoch']}}
+            self._write_store_unlocked(store, admission)
+
     def record_target_usage(self, run_id, claim_id, model_call_count):
         if type(model_call_count) is not int or model_call_count < 0:
             raise ValueError('模型调用数必须为非负整数')
@@ -1723,11 +1783,22 @@ class _SchedulerRunOperations:
                 )
             # 同一终态事务里更新需处理事项、同因计数与退避（P0-3）；提醒正文在事务外发送。
             from .monitor_attention import apply_attention
-            store["jobs"][job_id] = apply_attention(store["jobs"][job_id], terminal, now=now)
+            updated = watchdog.remember_duration(store["jobs"][job_id], terminal)
+            automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
+                              (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
+            if automatic_stop:
+                updated = register_stall(store, updated, terminal, now)
+            store["jobs"][job_id] = apply_attention(updated, terminal, now=now,
+                frozen_notice_ids={i for batch in _notice_batches(store).values()
+                                   for i in batch['members'].get(job_id, ())})
+            update_attention_due(store, store["jobs"][job_id], now)
+            if automatic_stop:
+                from .monitor_state import register_shared_decisions
+                register_shared_decisions(store, now)
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
     # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
-    def update_job_attention(self, job_id, update, *, expected_version: int | None = None):
+    def update_job_attention(self, job_id, update, *, expected_version: int | None = None, now=None):
         with self._mutation_scope() as (store, admission):
             job, error = self._parse_job(store["jobs"].get(job_id))
             if job is None:
@@ -1737,8 +1808,124 @@ class _SchedulerRunOperations:
                 return job
             changed = update(job)
             store["jobs"][job_id] = {**job, 'attention': changed.get('attention'), 'version': int(job['version']) + 1}
+            update_attention_due(store, store['jobs'][job_id], _now(now))
             self._write_store_unlocked(store, admission)
             return store["jobs"][job_id]
+
+    def freeze_owner_notice(self, route, members, now):
+        """按同一目的地冻结当前批次；重投期间新到的决定随该批退避。"""
+        import hashlib
+
+        from .monitor_attention import monitor_name, monitor_ref, stall_decision_text
+
+        with self._mutation_scope() as (store, admission):
+            batches = _notice_batches(store)
+            previous = batches.get(route) or {}
+            legacy = batches.get('')
+            if legacy and any(set(ids) & set(members.get(k, ())) for k, ids in legacy['members'].items()):
+                # 仅完整同路线的旧批次可复用投递键，混合目的地的旧正文必须重组。
+                if all(set(ids) <= set(members.get(k, ())) for k, ids in legacy['members'].items()):
+                    previous = legacy
+                del batches['']
+            selected, pending = {}, {}
+            for key, ids in members.items():
+                job = store['jobs'].get(key) or {}
+                if job.get('status') == 'deleted':
+                    continue
+                for row in (job.get('attention') or {}).get('notices', ()):
+                    if row['notice_id'] in ids and row['status'] == 'pending':
+                        pending.setdefault(key, {})[row['notice_id']] = row
+
+            for key, ids in previous.get('members', {}).items():
+                remaining = [i for i in ids if i in pending.get(key, {})]
+                if remaining:
+                    selected[key] = remaining
+            if selected:
+                retry = max(pending[k][i].get('retry_at', 0) for k, ids in selected.items() for i in ids)
+                if retry > now:
+                    for key, rows in pending.items():
+                        for row in rows.values():
+                            if row.get('retry_at', 0) < retry:
+                                row['retry_at'] = retry
+                                update_attention_due(store, store['jobs'][key], now)
+                    if legacy is previous:
+                        batches[route] = {**previous, 'route': route}
+                    store['health_dispatch'] = {'routes': batches}
+                    self._write_store_unlocked(store, admission)
+                    return None
+            else:
+                selected = {k: due for k, rows in pending.items()
+                            if (due := [i for i, row in rows.items() if max(row['created_at'], row.get('retry_at', 0)) <= now])}
+                if selected:
+                    # 旧版失读提醒已用作业级幂等键投递。按创建顺序单独冻结，保留原键、原文和其他决定。
+                    _, member, notice_id = min((pending[k][i]['created_at'], k, i) for k, ids in selected.items() for i in ids)
+                    if pending[member][notice_id]['event'] == 'wake_read_unavailable':
+                        selected = {member: [notice_id]}
+                    else:
+                        selected = {k: group for k, ids in selected.items()
+                                    if (group := [i for i in ids if pending[k][i]['event'] != 'wake_read_unavailable'])}
+            if not selected:
+                return None
+            key = next(iter(selected))
+            first = pending[key][selected[key][0]]
+            if previous.get('members') == selected:
+                item = previous['notice']
+            elif first['event'] == 'wake_read_unavailable':
+                item = {**first, 'dispatch_key': first.get('dispatch_key') or f"monitor-attention:{key}:{first['notice_id']}"}
+            else:
+                escalations, uncertain, shared = [], [], []
+                for member, ids in selected.items():
+                    job = store['jobs'][member]
+                    ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
+                    for i in ids:
+                        row = pending[member][i]
+                        if row['event'] == 'stall_uncertain':
+                            runs = row.get('run_ids') or [row['run_id']]
+                            count = int(row.get('count') or len(runs))
+                            uncertain.append(f"{ref}（{count} 轮，{'、'.join(runs)}）" if count > 1 else f"{ref} {runs[0]}")
+                        elif row['cause_key'] == 'shared':
+                            shared.append(ref)
+                        elif ref not in escalations:
+                            escalations.append(ref)
+                identity = '|'.join(sorted(i for ids in selected.values() for i in ids))
+                notice_id = hashlib.sha256(identity.encode()).hexdigest()
+                item = {**first, 'notice_id': notice_id,
+                        'dispatch_key': 'monitor-attention:owner:' + notice_id,
+                        'text': stall_decision_text(escalations, uncertain, shared)}
+            frozen = {'job_id': key, 'notice': item, 'members': selected, 'route': route}
+            if frozen != batches.get(route) or legacy:
+                batches[route] = frozen
+                store['health_dispatch'] = {'routes': batches}
+                self._write_store_unlocked(store, admission)
+            return frozen
+
+    def record_owner_notice_results(self, frozen, status, now, *, expected_versions=None):
+        from .monitor_attention import record_notice_results
+
+        with self._mutation_scope() as (store, admission):
+            batches = _notice_batches(store)
+            if batches.get(frozen['route']) != frozen:
+                return
+            for key, ids in frozen['members'].items():
+                job, _ = self._parse_job(store['jobs'].get(key))
+                if job is None:
+                    continue
+                if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
+                    continue
+                updated = record_notice_results(job, dict.fromkeys(ids, status), now=now)
+                store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
+                update_attention_due(store, updated, now)
+            # 成员已投递、删除或耗尽次数时移除旧批次，绑定迁移也不能留下永久冻结记录。
+            for route, batch in list(batches.items()):
+                if not any(r['status'] == 'pending' and r['notice_id'] in ids
+                           for key, ids in batch['members'].items()
+                           for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
+                    del batches[route]
+            if batches:
+                store['health_dispatch'] = {'routes': batches}
+            else:
+                store.pop('health_dispatch', None)
+            self._write_store_unlocked(store, admission)
 
     @property
     def last_history_coverage(self) -> str:
@@ -1821,11 +2008,21 @@ class _SchedulerRunOperations:
                     return {"complete": False, "rows": 0, "bytes": 0}
                 if self._tick_history_is_new():
                     return {"complete": True, "rows": 0, "bytes": 0}
-            return self._history_index.maintain(
+            stamp = self._history_index.maintenance_stamp() if deadline is not None else None
+            cached = self._history_maintenance_complete
+            if stamp is not None and cached is not None and cached[0] == stamp and time.monotonic() < cached[1]:
+                return {"complete": True, "rows": 0, "bytes": 0, "cleanup_pending": False}
+            result = self._history_index.maintain(
                 max_bytes=STORAGE_LANE_SLICE_BYTES,
                 deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0 if deadline is None else deadline,
                 **({"io_deadline": deadline} if deadline is not None else {}),
             )
+            if stamp is not None and result.get('complete') and not result.get('cleanup_pending'):
+                published = self._history_index.maintenance_stamp()
+                # maintain 自己可提交游标或退役状态，索引指纷取提交后；规范源和索引文件身份须仍匹配。
+                if published and published[0] == stamp[0] and published[1][:2] == stamp[1][:2]:
+                    self._history_maintenance_complete = (published, time.monotonic() + _STORE_PAYLOAD_CACHE_RECHECK_SECONDS)
+            return result
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"complete": False, "rows": 0, "bytes": 0, "error": type(exc).__name__}
 
@@ -1941,6 +2138,39 @@ class _SchedulerWaitingRunOperations:
             hit = self._store_projection_unlocked(_probe_store_bytes(self.store_path))
         return [deepcopy(row) for row in hit.waiting_rows], list(hit.errors)
 
+    def update_round_check(self, expected, watch, *, cancel_at=None):
+        """心跳只续租；核对业务代次和观察游标后才可设置系统停止。"""
+        key = expected['run_id']
+        with self._mutation_scope() as (store, admission):
+            current = store['runs'].get(key)
+            fields = (*_CANCEL_CLEANUP_IDENTITY, 'started_at', 'waiting_since', 'watchdog', 'target_start',
+                      'effect_policy', 'active_effects', 'effect_receipts', 'delivery_status')
+            if current is None or any(expected.get(k) != current.get(k) for k in fields):
+                return None
+            updated = {**current, 'watchdog': watch}
+            if watch.get('wake_decision') and not (current.get('watchdog') or {}).get('wake_decision'):
+                from .monitor_attention import queue_wake_read_decision
+                job = queue_wake_read_decision(store['jobs'][current['job_id']], current, watch['wake_decision'])
+                store['jobs'][current['job_id']] = job
+                update_attention_due(store, job, watch['wake_decision'])
+            if cancel_at is not None:
+                if current.get('cancel_requested_at'):
+                    return None
+                updated.update(cancel_requested_at=cancel_at, cancel_initiated_by='system',
+                               cancel_reason=watchdog.STALL_CODE, cancel_cleanup_confirmed=False,
+                               status='waiting', claim_id='', claim_expires_at=0,
+                               waiting_since=current.get('waiting_since') or cancel_at)
+            store['runs'][key] = updated
+            self._write_store_unlocked(store, admission)
+            return updated
+
+    def close_stall_batch(self, now):
+        with self._mutation_scope() as (store, admission):
+            if close_batch(store, now):
+                self._write_store_unlocked(store, admission)
+                return True
+            return False
+
     def waiting_run_id_page(self, page):
         if page.expired():
             return
@@ -2017,10 +2247,13 @@ class _SchedulerWaitingRunOperations:
                 raise SchedulerConflictError("定时运行的等待状态已变化，请从当前任务与取消记录重新核对。")
             if cancel_settlement is not None:
                 # 停止重试退避到上限后的系统结清：结清回执与终态同一事务落账，只收口取消已请求而清理仍未确认的原行。
-                if not run.get("cancel_requested_at") or run.get("cancel_cleanup_confirmed") is True:
+                if not run.get("cancel_requested_at") or (run.get("cancel_cleanup_confirmed") is True
+                        and run.get("cancel_initiated_by") != "system"):
                     raise SchedulerConflictError("定时运行的取消清理已确认或未请求取消，不能按未确认清理结清。")
                 # 仍可能在运行的原轮次退出活动账后，由原取消墓碑继续清理。
-                run = {**run, "cancel_cleanup_confirmed": "held_reason_code" not in cancel_settlement,
+                confirmed = (run.get('cancel_cleanup_confirmed') is True if run.get('cancel_initiated_by') == 'system'
+                             else 'held_reason_code' not in cancel_settlement)
+                run = {**run, "cancel_cleanup_confirmed": confirmed,
                        "cancel_cleanup_settlement": deepcopy(dict(cancel_settlement))}
             if expected_deleted_job is not None:
                 job = self._require_job(store, str(run["job_id"]))
@@ -2485,17 +2718,20 @@ class _SchedulerStoreSupport:
 
     def _refresh_claim_clock(
         self, store: dict[str, Any], *, admission: OwnerQuotaAdmission | None = None, components=None,
-        wait_for_clock: bool = True,
+        wait_for_clock: bool = True, round_checks=None,
     ) -> None:
         clock = self._claim_clock
+        generation = self._claim_store_generation()
+        if generation is None:
+            return
+        if round_checks is None:
+            round_checks = watchdog.due_entries(store, compute_next_run)
+        self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
         if not clock.exists() and not any(
             isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in store["runs"].values()
         ):
             return
-        source = self._claim_store_generation()
-        if source is None:
-            return
-        source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
+        source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
         old_size = clock.path.stat().st_size if clock.exists() else 0
         if not old_size:
             if admission is None:
@@ -2503,7 +2739,7 @@ class _SchedulerStoreSupport:
             admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
         with clock.write_scope(**({} if wait_for_clock else {"timeout": 0.0})) as conn:
             if clock.current_source(conn) != source:
-                clock.sync(conn, source, store, now=time.time(), components=components)
+                clock.sync(conn, source, store, now=time.time(), components=components, round_checks=round_checks)
                 if admission is not None:
                     size = clock.logical_bytes(conn)
                     if size > old_size:
@@ -2691,7 +2927,8 @@ class _SchedulerStoreSupport:
     def _encode_store_write(self, store):
         now = store["updated_at"] = time.time()
         text = json.dumps(persisted_store(store), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now))
+        checks = watchdog.due_entries(store, compute_next_run)
+        return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now, round_checks=checks), checks)
 
     def _write_store_unlocked(
         self,
@@ -2789,6 +3026,7 @@ class _SchedulerStoreSupport:
             try:
                 self._refresh_claim_clock(
                     store, admission=admission, components=prepared.components if prepared is not None else None,
+                    round_checks=prepared.round_checks if prepared is not None else None,
                     wait_for_clock=False,
                 )
             except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled) as exc:
@@ -3497,6 +3735,9 @@ class SchedulerRepository(
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
         self._store_payload_cache_epoch = 0
+        self._round_check_hint = None
+        self._history_maintenance_complete = None
+        self._recovery_history_absent = None
         self._bounded_store_source: _SchedulerStoreSource | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
@@ -3898,6 +4139,7 @@ class _SchedulerStoreEncoding:
     text: str
     data: bytes
     components: tuple
+    round_checks: list
 
     @property
     def earliest_due(self) -> float:
@@ -3968,6 +4210,17 @@ class SchedulerCancelCleanupProof:
 
     run: dict
     active: bool
+
+
+def _notice_batches(store):
+    dispatch = store.get('health_dispatch') or {}
+    return {'': dispatch} if 'members' in dispatch else dict(dispatch.get('routes') or {})
+
+
+def owner_stopped_round(run):
+    return (run.get('status') in ('waiting', 'running') and bool(run.get('cancel_requested_at'))
+            and (run.get('cancel_reason') == 'job_cancelled' or
+                 run.get('cancel_initiated_by') == 'system' and bool((run.get('watchdog') or {}).get('manual_cancelled_at'))))
 
 
 def _cancellation_keys(job_id, key, row, runs):
@@ -4895,7 +5148,7 @@ def _job_after_run(
         }
     if (
         job["status"] != "deleted"
-        and run.get("trigger") == "due"
+        and run.get("trigger") in ("due", "stall_makeup")
         and validate_schedule(job["schedule"])["kind"] == "at"
     ):
         updated.update(
@@ -5078,6 +5331,8 @@ def _apply_failure_streak_and_followups(
     status = str(terminal.get("status") or "")
     run_id = str(terminal.get("run_id") or "")
     existing_streak = updated.get("failure_streak")
+    if terminal.get('cancel_initiated_by') == 'system':
+        return updated
     if trigger == ADOPTION_TRIGGER:
         return updated  # 整理轮不是业务轮：不清零、不累加连续失败，也不预约调查或重试。
     if trigger == "failure_investigation":

@@ -72,21 +72,25 @@ def fallback_delivery_thread(agent, run, *, channel=''):
     raise KeyError('定时显式投递目标不可用')
 
 
-def attention_delivery_thread(repository, store, job):
+def load_attention_thread(store, thread_id):
+    from ..runtime_errors import DataCorruptionError
+    thread, error = store.threads.load_report(thread_id)
+    if error and error.get('error_type') != 'FileNotFoundError':
+        if error.get('category') == 'io':
+            raise BlockingIOError('定时提醒会话暂时无法读取')
+        raise DataCorruptionError('定时提醒会话不可读取')
+    return thread
+
+
+def attention_delivery_thread(repository, store, job, *, prefer_notification=False):
     """提醒走原作业会话；缺失时沿原定时认证目标确定投递会话。"""
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
     from ..runtime_errors import DataCorruptionError
-
-    def load(thread_id):
-        thread, error = store.threads.load_report(thread_id)
-        if error and error.get('error_type') != 'FileNotFoundError':
-            if error.get('category') == 'io':
-                raise BlockingIOError('定时提醒会话暂时无法读取')
-            raise DataCorruptionError('定时提醒会话不可读取')
-        return thread
+    from .repository import _thaw_store_payload
 
     try:
-        thread = load(job['thread_id'])
+        notification = _thaw_store_payload(job.get('notification_binding'))
+        thread = None if notification and prefer_notification else load_attention_thread(store, job['thread_id'])
         if thread is not None:
             origin = thread.metadata.get(EXECUTION_ORIGIN_KEY)
             if origin is None:
@@ -94,19 +98,21 @@ def attention_delivery_thread(repository, store, job):
             if not isinstance(origin, dict) or not isinstance(origin.get('source_thread_id'), str):
                 return None
             # 来源已删才允许走原认证兜底；内容损坏或来源绑定不符则无路由。
-            source = load(origin['source_thread_id'])
+            source = load_attention_thread(store, origin['source_thread_id'])
             if source is not None:
                 execution_origin_thread(lambda _thread_id: source, thread)
                 return thread
-        notification = job.get('notification_binding')
-        delivery = job.get('delivery') or {}
+        # 看门狗读取不可变快照，认证入口要求与已持久化策略相同的 JSON 容器。
+        delivery = _thaw_store_payload(job.get('delivery')) or {}
         if notification is None and not delivery.get('targets'):
             return None
         agent = _repository_delivery_agent(repository)
         if notification is None:
-            return fallback_delivery_thread(agent, job, channel='feishu')
+            return fallback_delivery_thread(agent, {'delivery': delivery}, channel='feishu')
         from .notification_binding import bound_notification_thread
 
+        if load_attention_thread(store, notification['source_thread_id']) is None:
+            return None
         target = bound_notification_thread(agent, notification,
             follow_latest_channel_session=delivery.get('follow_latest_channel_session', True))
         binding = notification['binding']

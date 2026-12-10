@@ -139,7 +139,7 @@ def test_unknown_effect_keeps_the_original_cause_and_settlement(tmp_path, provid
         assert item["scheduler_run_id"] == row["run_id"] and item["decision"] is None
         attempt, = case.agent.delivery_service.attempts
         assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in attempt[1].content
-        assert f"/schedule settle {job['alias']}" in attempt[1].content
+        assert '重做一次' in attempt[1].content and '/schedule' not in attempt[1].content
         assert not case.agent.backend.prompts
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
@@ -645,12 +645,14 @@ def test_runtime_delivery_channel_binding_isolates_nested_none_exceptions_and_31
         nested_checks: dict[str, object] = {}
         orig_reconcile = case_a.agent.scheduler_service.reconcile_waiting_runs
 
-        def reconcile_with_nested_and_child(*, now):
+        def reconcile_with_nested_and_child(*, now, periodic):
+            assert periodic is True
             nested_checks["self_bound"] = resolve_delivery_channels(case_a.agent)
             nested_checks["other_agent_inside_a"] = resolve_delivery_channels(case_b.agent)
             orig_b_reconcile = case_b.agent.scheduler_service.reconcile_waiting_runs
 
-            def check_inside_b_default_tick(*, now):
+            def check_inside_b_default_tick(*, now, periodic):
+                assert periodic is True
                 nested_checks["b_inside_none_bind"] = resolve_delivery_channels(case_b.agent)
                 nested_checks["a_inside_b_none_bind"] = resolve_delivery_channels(case_a.agent)
                 raise RuntimeError("synthetic nested tick failure")
@@ -673,7 +675,7 @@ def test_runtime_delivery_channel_binding_isolates_nested_none_exceptions_and_31
             worker.start()
             child_started.wait(timeout=5)
             nested_checks["worker"] = worker
-            return orig_reconcile(now=now)
+            return orig_reconcile(now=now, periodic=periodic)
 
         case_a.agent.scheduler_service.reconcile_waiting_runs = reconcile_with_nested_and_child
         try:

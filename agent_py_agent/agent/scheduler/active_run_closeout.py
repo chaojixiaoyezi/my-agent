@@ -9,13 +9,22 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from contextvars import Context
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .repository import SchedulerConflictError, SchedulerNotFoundError, SchedulerRunFinish
+from . import watchdog
+from .repository import (
+    SchedulerConflictError,
+    SchedulerNotFoundError,
+    SchedulerRunFinish,
+    _sqlite_lock_contended,
+)
+from .schedule import compute_next_run
 
 if TYPE_CHECKING:
     from ..conversation.task_follow_up import FollowUpFacts, FollowUpQuery
@@ -167,6 +176,9 @@ def settle_stale_waiting(
         return None
     if not code or service.repository.get_active_run(run_id, include_clock=False) != run:
         return None
+    if supervisor := getattr(service, 'round_supervision', None):
+        if unsafe_for_absence(supervisor.agent, run):
+            return None
     if not _block_task(service, run, code, now=current):
         return None
     try:
@@ -176,6 +188,8 @@ def settle_stale_waiting(
             delivery_reason=str(run.get("delivery_reason") or ""),
             error_code=code, error_message="scheduled task was waiting without readable follow-up work", now=current,
             transcript_delivered=run.get("transcript_delivered") is True,
+            reexecutable=False if code == SCHEDULED_TASK_FOLLOW_UP_UNREADABLE
+                or run.get('delivery_status') in ('sent', 'pending') else None,
         ), expected_waiting=run)
     except (SchedulerConflictError, SchedulerNotFoundError):
         return None
@@ -540,3 +554,326 @@ __all__ = [
     "settle_stale_waiting",
     "waiting_grace_seconds",
 ]
+
+
+_LOG = logging.getLogger(__name__)
+
+
+class RoundSupervision:
+    def __init__(self, agent):
+        self.agent = agent
+        self.future = None
+        self.last_rows = 0
+        self._generation = None
+        self._next_at = 0.
+        self.provider_ready_at = None
+
+    def observe(self, run):
+        from ..conversation.task_resources import observe_round
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+        scope = _task_claim_scope(self.agent.scheduler_service, run['thread_id'], run['run_id'])
+        try:
+            return observe_round(self.agent, run, scope)
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason not in ('projection_read_deadline', 'projection_generation_changed'):
+                raise
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_lock_contended(exc):
+                raise
+        # 瞬时换代、读锁忙或读片耗尽时在工位重新取一次完整快照，再失败就按原窗口延期。
+        return observe_round(self.agent, run, scope)
+
+    def tick(self, now, page):
+        self.last_rows = 0
+        if page.expired():
+            return
+        if self.future is not None:
+            if not self.future.done():
+                return
+            try:
+                self._generation, self._next_at, self.last_rows = self.future.result()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                _LOG.info('SCHEDULER_ROUND_PAGE_DEFERRED reason=%s', type(exc).__name__)
+                self._generation, self._next_at = None, 0.
+            finally:
+                self.future = None
+        repo = self.agent.scheduler_repository
+        generation = repo._claim_store_generation()
+        hint = repo._round_check_hint
+        if hint and hint[0] == generation and (not hint[1] or hint[1] > now):
+            return
+        if generation == self._generation and (not self._next_at or self._next_at > now):
+            return
+        from ..conversation.runtime import submit_round_maintenance
+        limit = min(page.limit, watchdog.CHECK_PAGE_COUNT)
+        from ..conversation.background_delivery import (
+            bound_delivery_channels,
+            resolve_delivery_channels,
+        )
+
+        channels = resolve_delivery_channels(self.agent)
+        def scan():
+            with bound_delivery_channels(self.agent, channels):
+                return self._scan_page(generation, limit, now)
+        self.future = submit_round_maintenance(lambda: Context().run(scan))
+        # 普通调度阶段在下一片续跑，避免与本页查证、提交争抢同代账本。
+        page.yield_after = self.future is not None
+
+    def _scan_page(self, generation, limit, now):
+        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+        from .repository import _CLAIM_CLOCK_PROJECTION_PREFIX
+
+        repo = self.agent.scheduler_repository
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+        page = repo._claim_clock.round_check_page(f'{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}', limit, deadline, now=now)
+        if page is None:
+            store = repo._store_snapshot(readonly=True, include_clock=False)
+            entries = watchdog.due_entries(store, compute_next_run)
+            runs = [row for row in entries if row[1] == 'run' and row[0] <= now]
+            checks, more = (runs or entries)[:limit], len(runs) > limit
+        else:
+            checks, more = page
+        keys = [(kind, key) for at, kind, key in checks if at <= now]
+        if keys:
+            changed = self._work(keys, now)
+            if changed and not more:
+                self._flush(now)
+            return generation, now, len(checks) + int(more)
+        return generation, checks[0][0] if checks else 0., len(checks)
+
+    def _work(self, keys, now):
+        repo = self.agent.scheduler_repository
+        from ..conversation.store_wake_publication import (
+            WakeIndexRepairRequired,
+            advance_root_wake_index,
+        )
+        # 同页先核实到期的执行身份，再决定是否放行补跑或聚合通知。
+        changed = False
+        wake_index_ready = None
+        for kind, key in keys:
+            try:
+                if kind == 'batch':
+                    changed |= bool(repo.close_stall_batch(now))
+                elif kind == 'attention':
+                    changed = True
+                else:
+                    run = repo.get_active_run(key, include_clock=False)
+                    if run and run.get('status') in ('running', 'waiting'):
+                        if not run.get('cancel_requested_at'):
+                            try:
+                                if wake_index_ready is None:
+                                    wake_index_ready = advance_root_wake_index(self.agent.conversation_store.storage,
+                                                                               watchdog.EVIDENCE_LIMIT_COUNT)
+                            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                                changed |= bool(self._defer_wake(run, now, exc))
+                                continue
+                            if not wake_index_ready:
+                                watch = run.get('watchdog') or {}
+                                if watch.get('state') != 'unknown':
+                                    repo.update_round_check(run, watchdog.defer_read(watch, now,
+                                                           WakeIndexRepairRequired('wake recovery in progress')))
+                                continue
+                        changed |= bool(self._check(run, now))
+            except (SchedulerNotFoundError, SchedulerConflictError):
+                continue
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                if kind == 'run' and (current := repo.get_active_run(key, include_clock=False)):
+                    watch = current.get('watchdog') or {}
+                    repo.update_round_check(current, watchdog.defer_read(watch, now, exc))
+                _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED kind=%s reason=%s', kind, type(exc).__name__)
+
+        return changed
+
+    def _defer_wake(self, run, now, error):
+        watch = run.get('watchdog') or {}
+        next_watch = watchdog.defer_read(watch, now, error)
+        failures = min(watchdog.ESCALATION_COUNT, int(watch.get('wake_read_failures', 0)) + 1)
+        next_watch['wake_read_failures'] = failures
+        if failures == watchdog.ESCALATION_COUNT:
+            next_watch.update(state='awaiting_decision', wake_decision=watch.get('wake_decision') or now)
+        return self.agent.scheduler_repository.update_round_check(run, next_watch)
+
+    def _flush(self, now):
+        from ..conversation.background_delivery import attention_route, flush_attention
+        from .monitor_attention import STALL_DECISIONS, record_notice_results
+        from .monitor_state import shared_stall_quorum
+
+        repo = self.agent.scheduler_repository
+        store = repo._store_snapshot(readonly=True, include_clock=False)
+        groups, due_routes = {}, set()
+        batch = store.get('stall_batch') or {}
+        previous = store.get('shared_stalls') or {}
+        shared_pending = (previous.get('count', 0) >= watchdog.ESCALATION_COUNT - 1 and batch
+                          and not shared_stall_quorum(batch))
+        if shared_pending:
+            cohort = set(previous['jobs'])
+            checking = {r.get('job_id') for r in store['runs'].values() if isinstance(r, Mapping)
+                        and r.get('job_id') in cohort and r.get('status') in ('running', 'waiting')
+                        and (r.get('watchdog') or {}).get('state') in ('unknown', 'observing')
+                        and (r.get('watchdog') or {}).get('deferred_check_at', now + 1) <= now}
+            shared_pending = len(set(batch['jobs']) | checking) >= watchdog.SHARED_MIN_COUNT
+        for key in store.get('health_due', {}):
+            job = store['jobs'].get(key) or {}
+            rows = [r for r in (job.get('attention') or {}).get('notices', ()) if r['status'] == 'pending']
+            if job.get('status') == 'deleted' or not rows:
+                continue
+            decisions = [r for r in rows if r['event'] in STALL_DECISIONS and not (
+                r['event'] == 'stall_escalation' and shared_pending and key in previous['jobs'] and key in batch['jobs'])]
+            if decisions:
+                try:
+                    route = attention_route(self.agent, job, decision=True)
+                except OSError:
+                    due = {r['notice_id']: 'deferred' for r in decisions if max(r['created_at'], r.get('retry_at', 0)) <= now}
+                    if due:
+                        repo.update_job_attention(key, lambda current: record_notice_results(current, due, now=now),
+                                                  expected_version=job['version'], now=now)
+                    continue
+                destination = route[3] if route else 'missing:' + key
+                groups.setdefault(destination, {})[key] = [r['notice_id'] for r in decisions]
+                if any(max(r['created_at'], r.get('retry_at', 0)) <= now for r in decisions):
+                    due_routes.add(destination)
+        for route, members in groups.items():
+            if route in due_routes:
+                frozen = repo.freeze_owner_notice(route, members, now)
+                if frozen:
+                    flush_attention(self.agent, frozen['job_id'], now=now, escalation=frozen)
+
+    def _check(self, run, now):
+        agent = self.agent
+        repo = agent.scheduler_repository
+        if run.get('cancel_requested_at'):
+            if run.get('cancel_initiated_by') == 'system':
+                return self._finish(run, now)
+            return
+        job = repo.get_job(run['job_id'], include_deleted=True)
+        if watchdog.check_at(run, job, compute_next_run) > now:
+            return
+        watch = dict(run.get('watchdog') or watchdog.start_watch(job, run, run.get('started_at') or run['waiting_since'], compute_next_run))
+        next_watch = {**watch, 'check_at': now + watchdog.STALL_WINDOW_SECONDS}
+        next_watch.pop('reason_code', None)
+        next_watch.pop('deferred_check_at', None)
+        next_watch.pop('wake_read_failures', None)
+        from ..conversation.store_wake_publication import (
+            WakeIndexRepairRequired,
+            advance_root_wake_index,
+        )
+        from ..conversation.task_resources import (
+            WorkflowPinScanPending,
+            decision,
+            round_claim_guard,
+        )
+        try:
+            facts = self.observe(run)
+            provider_until = max(watch.get('provider_until', 0), self.provider_ready_at(run['thread_id'])
+                                 if self.provider_ready_at is not None else 0)
+            state = 'waiting' if provider_until > now else decision(run, facts, now)
+            if provider_until > now:
+                next_watch.update(provider_until=provider_until, check_at=provider_until)
+            next_watch.update(cursor=list(facts.cursor), stream=list(facts.stream), claim_id=facts.claim_id, state=state)
+            if state != 'stalled':
+                repo.update_round_check(run, next_watch)
+                return
+            task_id, thread = run['run_id'], run['thread_id']
+            store = agent.conversation_store
+            from ..conversation.store_wake_publication import _task_index_guard
+            with (agent.subagents.creation_guard(blocking=False), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread, task_id)),
+                  store.goals.transition_guard(thread), _task_index_guard(store.storage, exclusive=True, blocking=False),
+                  store.tasks.transition_guard(task_id, blocking=False)):
+                fresh = self.observe(run)
+                if fresh != facts or self.provider_ready_at is not None and self.provider_ready_at(thread) > now:
+                    repo.update_round_check(run, {**watch, 'state': 'changed', 'check_at': next_watch['check_at']})
+                    return
+                next_watch.update(effects_possible=fresh.effects, check_at=now,
+                                  original_claim_id=run.get('claim_id') or '')
+                marked = repo.update_round_check(run, next_watch, cancel_at=now)
+                if marked is None:
+                    return
+                store.tasks.update_status({'task_id': task_id, 'status': 'cancelled',
+                                           'expected_status': 'active', 'now': now})
+            return self._finish(marked, now)
+        except WorkflowPinScanPending as exc:
+            deferred = watchdog.defer_read(watch, now, exc)
+            return repo.update_round_check(run, {**deferred, 'workflow_pin_scan': exc.cursor})
+        except WakeIndexRepairRequired as exc:
+            try:
+                advance_root_wake_index(agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT, rebuild=True)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as repair_error:
+                return self._defer_wake(run, now, repair_error)
+            return self._defer_wake(run, now, exc)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            # 读不全只推迟到下一窗口。保存旧观察游标，不能从异常推断零副作用。
+            _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
+            repo.update_round_check(run, watchdog.defer_read(watch, now, exc))
+
+    def _finish(self, run, now, *, stop=None):
+        repo = self.agent.scheduler_repository
+        try:
+            finished = self._settle_stopped(run, now, stop=stop)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            _LOG.info('SCHEDULER_ROUND_STOP_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
+            finished = False
+        if not finished:
+            current = repo.get_active_run(run['run_id'], include_clock=False)
+            if current and current.get('cancel_initiated_by') == 'system':
+                repo.update_round_check(current, {**current['watchdog'], 'check_at': now + watchdog.STALL_WINDOW_SECONDS})
+        return finished
+
+    def _settle_stopped(self, run, now, *, stop=None):
+        agent = self.agent
+        repo = agent.scheduler_repository
+        service = agent.scheduler_service
+        watch = run['watchdog']
+        # 恢复只关闭已经隔离的原轮；不以一次未确认的退出回执阻塞后续周期。
+        if stop is None:
+            stop = service.cancellation_handler(run)
+        if not isinstance(stop, dict) or stop.get('error_code'):
+            return
+        current = repo.get_active_run(run['run_id'], include_clock=False)
+        if not current or current.get('cancel_initiated_by') != 'system':
+            return
+        # 撤权后再核验最后一个工具开始的事实，覆盖探测与停止之间的窗口。
+        from ..conversation.task_resources import (
+            round_process_facts,
+            round_runtime_facts,
+            target_effects_possible,
+        )
+        effects = (watch['effects_possible'] or target_effects_possible(current)
+                   or current.get('delivery_status') in ('sent', 'pending'))
+        if not effects:
+            # 只有准备判为可补跑时才需重证无副作用；已确认可能生效的旧轮始终按结果未知收口。
+            children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
+            if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
+                return
+            _, _, effects, _, _, _ = round_runtime_facts(agent, current, children)
+            if not effects:
+                _, effects, _ = round_process_facts(agent, current, children)
+        status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', watchdog.STALL_CODE)
+        receipt = {'schema': 'scheduler-round-stall.v1', 'settled_by': 'system', 'settled_at': now,
+                   'reason_code': watchdog.STALL_CODE, 'cleanup_confirmed': bool(current.get('cancel_cleanup_confirmed')),
+                   'effects_possible': effects, 'original_claim_id': watch['original_claim_id']}
+        repo.finish_waiting_run(run['run_id'], SchedulerRunFinish(status=status, error_code=code,
+            error_message='本轮执行停滞，已由调度器结束本轮。', reexecutable=False, now=now),
+            expected_waiting=current, cancel_settlement=receipt)
+        return True
+
+
+def unsafe_for_absence(agent, run):
+    """显式生命周期通知已按原合同核对执行者和后续义务；独立核实工具与工作流权威。"""
+    from ..conversation.task_resources import (
+        round_process_facts,
+        round_runtime_facts,
+        round_workflow_head,
+        target_effects_possible,
+    )
+
+    try:
+        children = list(agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1))
+        if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
+            return True
+        _cursor, _last, effects, _visited, approval, workflow_ids = round_runtime_facts(agent, run, children)
+        live, process_effects, _growth = round_process_facts(agent, run, children)
+        workflow_wait, _cursor = round_workflow_head(agent, run, workflow_ids)
+        return bool(approval or workflow_wait or live or process_effects or effects or target_effects_possible(run))
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return True

@@ -40,6 +40,7 @@ from .cancellation_hosts import (
 from .lesson_ledger import LessonIdentity, append_run_status
 from .model_capabilities import capability_request_requires_parent_resolution
 from .models import (
+    SUBAGENT_ENDED_STATUSES,
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
     SUBAGENT_TERMINAL_STATUSES,
     FailureType,
@@ -342,6 +343,35 @@ def legacy_runner_exit_basis(task: SubAgentTask) -> LegacyRunnerExitBasis | None
 # LLM: 三态：确证退出（PID 不存在、僵尸或出生令牌证明换代）/确认存活（同出生令牌仍在）/未知（无令牌而 PID 仍在、
 #   观察失败）。只读，不发信号；未知绝不改写成退出。
 # 函数用途: 核对一个记录过的旧宿主在本机的存活状态。
+def round_child_liveness(children, fresh_after):
+    """核验旧 runner 出生身份、当前会话心跳及显式挂起状态。"""
+    wait = live = legacy_live = False
+    last, cursor = 0., []
+    for child in children:
+        status = child.status
+        if status not in SUBAGENT_ENDED_STATUSES and status != 'RUNNING' or status == 'PAUSED':
+            wait = True
+        if (child.attributes.get('task_control') or {}).get('state') in ('paused', 'pause_requested'):
+            wait = True
+        session = runner_session_of(child)
+        basis = legacy_runner_exit_basis(child)
+        if basis is None:
+            raise ValueError('child_identity_incomplete')
+        hosts = [recorded_host_state(pid, birth) for pid, birth in basis.hosts]
+        if status == 'RUNNING' and not basis.complete and not session.get('in_process') and not hosts:
+            raise ValueError('child_holder_incomplete')
+        if 'unknown' in hosts and status == 'RUNNING':
+            raise ValueError('child_holder_unknown')
+        if status == 'RUNNING':
+            if not session.get('session_id') and 'alive' in hosts:
+                legacy_live = True
+            live |= 'alive' in hosts or bool(session.get('in_process') and session.get('status') == 'running'
+                                             and session.get('heartbeat_at', 0) > fresh_after)
+        last = max(last, float(child.updated_at or 0), float(session.get('heartbeat_at') or 0))
+        cursor.extend((child.id, status, child.updated_at, session.get('heartbeat_at')))
+    return wait, live, legacy_live, last, cursor
+
+
 def recorded_host_state(pid: int, birth_token: str) -> str:
     try:
         if cancellation_hosts._process_instance_terminated(pid, birth_token):

@@ -233,7 +233,7 @@ def _release_interrupted_target(agent, claim) -> None:
 
 # LLM: 历史定义只选内容，不签发当前授权；脚本由原数据源执行器加载当前记录、校验 pin 并绑定有效快照。
 # 函数用途: 通过原工具执行器运行固定资产，保留审批、取消、归档、当前权限上限和 attempt 结算。
-def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1):
+def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1, on_target_start=None):
     from types import SimpleNamespace
 
     from ..agent_core._tool_loop_service import _record_tool_call
@@ -282,6 +282,11 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1)
             call = ToolCall(call_id=f'host-tool-{params.request_id}', tool_name=name, arguments=arguments,
                 source_protocol='text', schema_hash=runtime.model_spec.schema_hash,
                 run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
+            if on_target_start is not None:
+                from ..assets.script_effects import script_effects
+                from ..tooling.executor import _operation_identity
+                effects = script_effects(definition) if target['kind'] == 'script' else 'undeclared'
+                on_target_start(target, effects, _operation_identity(call, runtime))
             loop = _tool_only_params(bound, snapshot, cancellation, name)
             outputs = []
             execution = execute_traced_tool_call(ToolCallRuntimeRequest(agent,
@@ -464,7 +469,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             future = service.monitor_pool.submit(agent.home_paths.owner_home_dir, claim.run['job_id'], claim.run_id,
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
                     partial(_execute_target_tool, agent, params, claim.run['execution_target'], monitor_id=claim.run['job_id'],
-                            claim_epoch=claim.run.get('claim_epoch') or 1)),
+                            claim_epoch=claim.run.get('claim_epoch') or 1,
+                            on_target_start=partial(service.repository.record_target_start, claim.run_id, claim.claim_id))),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
             result = future.result()
         if is_interrupted():

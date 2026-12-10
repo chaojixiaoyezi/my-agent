@@ -185,7 +185,7 @@ def test_stuck_round_self_settles_as_uncertain_notifies_once_and_the_next_round_
     assert [item["scheduler_run_id"] for item in open_items] == [stuck["run_id"]]
     notices = _notices(agent, job)
     assert len(notices) == 1, notices
-    assert "无法确认" in notices[0] and "不会自动重做" in notices[0] and "/schedule settle" in notices[0]
+    assert "无法确认" in notices[0] and "不会自动重做" in notices[0] and '重做一次' in notices[0] and '/schedule' not in notices[0]
     assert "my-agent" not in notices[0] and "终端" not in notices[0]
 
     tick(now=frozen + 5, steps=8)

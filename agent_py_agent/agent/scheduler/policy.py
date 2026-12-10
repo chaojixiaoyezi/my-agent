@@ -78,7 +78,7 @@ def queue_expired(run: dict, now: float) -> bool:
 # LLM: 失败退避只延后未来新 run，不重放失败或 unknown 执行；只有明确 done 重置连续失败数，跳过不等于业务成功。
 # 函数用途: 把同次终态写入转成计数、退避或暂停事实，保留手动暂停/删除状态。
 def apply_run_policy(job: dict, run: dict, *, now: float) -> dict:
-    if run.get("trigger") in ("failure_investigation", ADOPTION_TRIGGER):
+    if run.get('cancel_initiated_by') == 'system' or run.get("trigger") in ("failure_investigation", ADOPTION_TRIGGER):
         return dict(job)
     updated = dict(job)
     status = run.get("status")

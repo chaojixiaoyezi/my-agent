@@ -698,6 +698,8 @@ class SimpleAgent(
         )
         with measure_restart_startup("db_open"):
             self.subagents = _build_subagent_manager(self, paths)
+        from .scheduler.active_run_closeout import RoundSupervision
+        self.scheduler_service.round_supervision = RoundSupervision(self)
         self.memory_curator.state_store.bind_compact_repository(self.subagents.runtime_db)
         # Adapter daemon health belongs to the shared gateway process, while channel binding,
         # conversations and credentials remain owner-scoped.  A scoped agent therefore inherits
