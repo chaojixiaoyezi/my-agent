@@ -152,7 +152,7 @@ def settle_dead_run(
             from .execution import crashed_round_workflow_facts
 
             workflow_facts = crashed_round_workflow_facts(_repository_owner_home(repository), run)
-            if workflow_facts:
+            if workflow_facts is not None:
                 terminal["target_outcome"] = {
                     "schema": "scheduler.target-outcome.v1",
                     "run_id": str(run.get("run_id") or ""),

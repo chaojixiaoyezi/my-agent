@@ -917,6 +917,62 @@ def test_open_decision_survives_newer_settled_rounds_and_overflow_is_disclosed(t
     assert '另有 2 轮更早的结果未确认记录未裁决' in history_res.message, history_res.message
 
 
+# B4R2 Finding 1 (P0): 死亡恢复回溯工作流账本遇到损坏的 publication.sqlite3 等存储读取错误时必须 fail-closed：
+#   按结果未知且无 workflow_run_id 收口，绝不中断 recover_interrupted_executions 或 SchedulerService 启动。
+@pytest.mark.parametrize('scheme', ['pinned', 'legacy'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_corrupt_workflow_publication_db_never_aborts_recovery_or_startup(tmp_path, monkeypatch, owner, scheme):
+    from pathlib import Path
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler import repository as repository_mod
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.scheduler.service import SchedulerService
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    home = Path(case.agent.home_paths.owner_home_dir)
+    run, old = _requeued_after_stop(case, scheme)
+    pub_db = home / 'data' / 'workflow_runs' / old.workflow_run_id / 'publication.sqlite3'
+    assert pub_db.is_file()
+    pub_db.write_bytes(b'not-a-valid-sqlite-database')
+
+    claim = repo.claim_run(run['run_id'], lease_seconds=1, now=1100)
+    repo.mark_run_running(run['run_id'], claim['claim_id'], now=1100)
+    monkeypatch.setattr(repository_mod, '_runner_liveness', lambda _run: 'dead')
+    assert repo.recover_interrupted_executions(now=1102) == [run['run_id']]
+    row = repo.history()[0][0]
+    assert row['run_id'] == run['run_id'] and row['status'] == 'unknown'
+    assert row['error_code'] == monitor_attention.RUNNER_DIED_CODE
+    assert row['target_outcome']['effect_outcome'] == 'unknown'
+    job = repo.get_job(case.job['job_id'])
+    item = job['attention']['uncertain'][0]
+    assert item['scheduler_run_id'] == run['run_id'] and item['workflow_run_id'] == ''
+    refused = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
+    assert not refused['ok'] and refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID'
+    settled = settle_monitor_occurrence(case.agent, repo, job, 'not_done', 1, channel=channel)
+    assert settled['ok'] and settled['workflow_run_id'] == ''
+
+    # 同时验证 epoch=1 的运行目录 publication.sqlite3 损坏时，SchedulerService 构造启动恢复不会崩溃，且不写入不可读的派生 workflow_run_id。
+    run2 = repo.reserve_due_runs(now=1600)[0]
+    claim2 = repo.claim_run(run2['run_id'], lease_seconds=1, now=1601)
+    repo.mark_run_running(run2['run_id'], claim2['claim_id'], now=1601)
+    epoch1_dir = home / 'data' / 'workflow_runs' / round_workflow_run_id(run2['run_id'], 1)
+    epoch1_dir.mkdir(parents=True, exist_ok=True)
+    (epoch1_dir / 'publication.sqlite3').write_bytes(b'damaged-epoch1-sqlite-header')
+    monkeypatch.setattr('agent_py_agent.agent.scheduler.service.time.time', lambda: 1610.0)
+    SchedulerService(repo, conversation_store=case.agent.conversation_store)
+    assert repo.get_active_run(run2['run_id']) is None
+    latest = repo.history()[0][0]
+    assert latest['run_id'] == run2['run_id'] and latest['status'] == 'unknown'
+    job2 = repo.get_job(case.job['job_id'])
+    open_items = [entry for entry in job2['attention']['uncertain'] if entry['decision'] is None]
+    assert len(open_items) == 1 and open_items[0]['workflow_run_id'] == ''
+    settled2 = settle_monitor_occurrence(case.agent, repo, job2, 'done', 1, channel=channel)
+    assert settled2['ok'] and settled2['workflow_run_id'] == ''
+
+
+
 
 
 

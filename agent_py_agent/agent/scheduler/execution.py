@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
@@ -596,7 +597,7 @@ def _round_workflow_facts(agent, run) -> dict:
     try:
         record = WorkflowRunStore(agent.home_paths.owner_home_dir).load_run(
             round_workflow_run_id(str(run['run_id']), run.get('claim_epoch')))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, sqlite3.Error, ValueError, LookupError, TypeError, OverflowError):
         return {}
     if not workflow_id or record.workflow_id != workflow_id:
         return {}
@@ -623,6 +624,7 @@ def _round_script_facts(agent, run) -> dict:
 
 
 _UNVERIFIED_PREVIOUS_ATTEMPT = object()
+_WORKFLOW_READ_ERRORS = (OSError, sqlite3.Error, ValueError, LookupError, TypeError, OverflowError)
 
 
 def _is_interrupted_legacy_run(store, record) -> bool:
@@ -672,10 +674,17 @@ def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool
             continue
         if record.workflow_id in expected_ids and _workflow_run_started(record):
             return record
-    if not pending_names(root, ('data', 'workflow_runs'), 1):
+    try:
+        has_runs = bool(pending_names(root, ('data', 'workflow_runs'), 1))
+    except _WORKFLOW_READ_ERRORS:
+        return _UNVERIFIED_PREVIOUS_ATTEMPT
+    if not has_runs:
         return None
     # 旧构建（编号随机）交回队列的轮次：同一工作流在本轮上次开工之后启动、停在被打断状态或已被后续轮次关闭的运行就是它的上一次执行。
-    page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running', 'failed'), limit=20)
+    try:
+        page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running', 'failed'), limit=20)
+    except _WORKFLOW_READ_ERRORS:
+        return _UNVERIFIED_PREVIOUS_ATTEMPT
     unreadable_candidate = False
     for row in page.get('runs', ()):
         run_id = str(row.get('workflow_run_id') or '')
@@ -683,12 +692,13 @@ def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool
             continue
         try:
             record = store.load_run(run_id)
+            matched = _is_interrupted_legacy_run(store, record)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
+        except _WORKFLOW_READ_ERRORS:
             unreadable_candidate = True
             continue
-        if _is_interrupted_legacy_run(store, record):
+        if matched:
             return record
     next_cursor = page.get('next_cursor')
     window_covered = (
@@ -705,19 +715,21 @@ def _interrupted_previous_attempt(agent, run):
     return _find_round_workflow_attempt(agent.home_paths.owner_home_dir, run, include_current_epoch=False)
 
 
-# 函数用途: 进程死亡恢复（SCHEDULER_RUNNER_DIED）回溯查找本轮最新实际存在的工作流运行事实，避免重领崩溃丢失上一代运行。
-def crashed_round_workflow_facts(owner_home, run) -> dict:
+# 函数用途: 进程死亡恢复（SCHEDULER_RUNNER_DIED）回溯查找本轮最新实际存在的工作流运行事实；
+#   非工作流目标或缺少 owner_home 返回 None；未找到或存储/读取异常时 fail-closed 返回空字典（不附带 workflow_run_id）。
+def crashed_round_workflow_facts(owner_home, run) -> dict | None:
     from ..workflows.run_store import round_attention_facts
 
-    if not owner_home:
-        return {}
+    target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
+    if not owner_home or target.get('kind') != 'workflow':
+        return None
     try:
         found = _find_round_workflow_attempt(owner_home, run, include_current_epoch=True)
-    except (OSError, ValueError, KeyError, TypeError):
+        if found is None or found is _UNVERIFIED_PREVIOUS_ATTEMPT:
+            return {}
+        return round_attention_facts(found)
+    except _WORKFLOW_READ_ERRORS:
         return {}
-    if found is None or found is _UNVERIFIED_PREVIOUS_ATTEMPT:
-        return {}
-    return round_attention_facts(found)
 
 
 # 函数用途: 运行是否真的开工过（有步骤离开 pending 或有效果事实）；只建了记录、被跳过或还在排队的不算。
