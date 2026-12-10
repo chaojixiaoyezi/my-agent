@@ -252,7 +252,10 @@ def test_actual_runtime_closeout_cannot_publish_after_handoff(tmp_path, monkeypa
     with ThreadPoolExecutor(max_workers=1) as executor:
         job = executor.submit(tick)
         try:
-            assert at_closeout.wait(4)
+            # 到达收口前要走完冷启动的整轮真实调度与模型调用（CI 负载下超过 4 秒）；这里等的是“到达收口”这一事实，
+            #   不是时限：本轮若没到收口就结束，立即带原结果/异常失败，真卡住由 pytest-timeout 兜底。
+            while not at_closeout.wait(0.05):
+                assert not job.done(), ("本轮在到达收口前已结束", job.exception() or job.result())
             now = time.monotonic()
             blockers = control.pause_for_restart(deadline=now, cleanup_deadline=now + 2)
             refs = control.prepare_restart_resume(blockers)
