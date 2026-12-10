@@ -52,10 +52,29 @@ def execute_tool_work(agent, params: RunParams, *, tool_name: str, arguments: di
             return result, output
 
 
-def _is_confirmed_host_breakpoint(tool_name: str, result, output: str) -> bool:
-    """确定性暂停断点（非未知副作用）属于已确认宿主阶段，使同租约后续模型修复轮可合法换代。"""
-    if getattr(result, "effect_outcome", "") == "unknown" or tool_name not in ("workflows", "scripts"):
+def is_resumable_pause_breakpoint(tool_name: str, result, parsed: object) -> bool:
+    """仅当工作流工具真实返回可恢复暂停（WORKFLOW_PAUSED 且 can_resume 不为 False）时确认为断点阶段。"""
+    if tool_name not in ("workflows", "scripts"):
         return False
+    if getattr(result, "effect_outcome", "") == "unknown" or getattr(result, "error_code", "") != "WORKFLOW_PAUSED":
+        return False
+    if not isinstance(parsed, dict) or parsed.get("effect_outcome") == "unknown" or parsed.get("can_resume") is False:
+        return False
+    breakpoint_info = parsed.get("breakpoint")
+    if isinstance(breakpoint_info, dict) and (
+        breakpoint_info.get("can_resume") is False
+        or breakpoint_info.get("error_code") in ("WORKFLOW_EXECUTION_FAILED", "WORKFLOW_COMPLETION_CLOCK_FAILED")
+    ):
+        return False
+    needs_repair = parsed.get("needs_repair") is True or parsed.get("status") == "paused_for_resume"
+    return needs_repair and (
+        parsed.get("status") == "paused_for_resume"
+        or (parsed.get("ok") is not False and parsed.get("status") != "failed")
+    )
+
+
+def _is_confirmed_host_breakpoint(tool_name: str, result, output: str) -> bool:
+    """确定性可恢复暂停断点（非未知副作用、非引擎异常）属于已确认宿主阶段，使同租约后续模型修复轮可合法换代。"""
     if not isinstance(output, str) or not output.lstrip().startswith("{"):
         return False
     import json
@@ -64,13 +83,7 @@ def _is_confirmed_host_breakpoint(tool_name: str, result, output: str) -> bool:
         parsed = json.loads(output)
     except (ValueError, TypeError):
         return False
-    if not isinstance(parsed, dict) or parsed.get("effect_outcome") == "unknown":
-        return False
-    needs_repair = parsed.get("needs_repair") is True or parsed.get("status") == "paused_for_resume"
-    return needs_repair and (
-        parsed.get("status") == "paused_for_resume"
-        or (parsed.get("ok") is not False and parsed.get("status") != "failed")
-    )
+    return is_resumable_pause_breakpoint(tool_name, result, parsed)
 
 
 # LLM: 只装配已有 ToolLoopExecuteParams，不启动模型或消费输入；原 run/attempt、工作区、取消及归档配置沿用宿主绑定。

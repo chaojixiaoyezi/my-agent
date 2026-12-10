@@ -714,3 +714,66 @@ def test_runtime_delivery_channel_binding_isolates_nested_none_exceptions_and_31
         case_a.agent.scheduler_service.monitor_pool.shutdown()
         case_b.agent.scheduler_service.monitor_pool.shutdown()
 
+
+@pytest.mark.parametrize("failure_mode", ["engine_crash", "unresumable_pause"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_failed_or_unresumable_workflow_stays_failed_without_repair_turn(
+    tmp_path, provider, owner_id, failure_mode,
+):
+    from agent_py_agent.agent.workflows.engine import WorkflowEngine
+
+    case = _paused_workflow_monitor(tmp_path, tmp_path / "home", provider, owner_id, repair_prompt="修复断点")
+    try:
+        if failure_mode == "engine_crash":
+            expected_code = "WORKFLOW_EXECUTION_FAILED"
+            expected_cause = "synthetic engine internal crash before start"
+
+            def crash_before_start(self, record, definition, start, *, execution_state=None):
+                raise RuntimeError(expected_cause)
+
+            active_patch = patch.object(WorkflowEngine, "_drive_steps", crash_before_start)
+        else:
+            expected_code = "WORKFLOW_PAUSED"
+            expected_cause = "ValueError: collect step deterministically failed"
+            orig_breakpoint = WorkflowEngine._breakpoint
+
+            def unresumable_breakpoint(self, step, index):
+                return {**orig_breakpoint(self, step, index), "can_resume": False}
+
+            active_patch = patch.object(WorkflowEngine, "_breakpoint", unresumable_breakpoint)
+
+        with active_patch:
+            row = _round(case, 1000)
+
+        assert row["status"] == "failed"
+        assert row["error_code"] == expected_code
+        assert expected_cause in row["error_message"]
+        assert not case.agent.backend.prompts
+
+        root = case.agent.subagents.runtime_db.agent_run_for_run_id(row["run_id"])
+        assert root["current_attempt_generation"] == 1 and root["status"] == "failed"
+
+        job = json.loads(case.tool.execute({"action": "get", "job_id": case.job_id}).output)["job"]
+        rule = job["rules"][0]
+        assert job["last_run_status"] == rule["last_run_status"] == "failed"
+        assert job["last_error_code"] == rule["last_error_code"] == expected_code
+        assert rule["result"]["value"]["status"] == "failed"
+        assert rule["result"]["value"]["error_code"] == expected_code
+        assert expected_cause in rule["result"]["value"]["error_message"]
+
+        if provider == "local":
+            rows = [m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                    if m.role == "assistant"]
+            notices = [m for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
+            assert len(notices) == 1
+            assert notices[0].metadata["monitor_attention_notice"]["event"] == "first_failure"
+            assert expected_code in notices[0].content and expected_cause in notices[0].content
+        else:
+            notice_attempts = [a for a in case.agent.delivery_service.attempts
+                               if a[0].idempotency_key.startswith("monitor-attention:")]
+            assert len(notice_attempts) == 1
+            assert expected_code in notice_attempts[0][1].content
+            assert expected_cause in notice_attempts[0][1].content
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+

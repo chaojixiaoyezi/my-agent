@@ -10,7 +10,10 @@ import time
 # 函数用途: 运行NO工具并保存对象结果，结构化断点按任务冻结参数升级，普通失败保持零模型与原收口。
 def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None):
     from ..agent_core.runtime.loop_models import RunParams
-    from ..agent_core.tool_only_execution import execute_tool_work
+    from ..agent_core.tool_only_execution import (
+        execute_tool_work,
+        is_resumable_pause_breakpoint,
+    )
     from ..conversation.background_execution import _BackgroundRunControl
     from ..conversation.runtime import (
         _background_task_attributes,
@@ -98,15 +101,28 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         ok, code = False, 'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE'
     needs_repair = (action['name'] in ('workflows', 'scripts') and isinstance(parsed, dict)
         and (parsed.get('needs_repair') is True or parsed.get('status') == 'paused_for_resume'))
-    if ok or needs_repair:
-        service.repository.record_rule_result(claim.run_id, claim.claim_id,
-            parsed if isinstance(parsed, dict) else {'call_id': execution.call.call_id, 'ok': True})
     # needs_repair 也随已经退出的失败工具返回。它可供下游修复规则观察，不能把本轮改成成功或借同一 claim 再开模型。
-    breakpoint = (execution.result.effect_outcome != 'unknown'
-        and needs_repair and parsed.get('effect_outcome') != 'unknown'
-        and (parsed.get('status') == 'paused_for_resume'
-             or (parsed.get('ok') is not False and parsed.get('status') != 'failed')))
+    breakpoint = is_resumable_pause_breakpoint(action['name'], execution.result, parsed)
     confirmed = ok or breakpoint
+    error_message = ''
+    if not confirmed:
+        from .execution import tool_failure_detail
+        # 未确认副作用的包装保留自己的错误码；底层原因从同次执行的 handler 回执读取。
+        details = execution.result.metadata.get('handler_details')
+        message, line = tool_failure_detail(details)
+        if not message and execution.result.effect_outcome != 'unknown':
+            message, line = tool_failure_detail(parsed if parsed is not None else output)
+        error_message = line or message
+    if ok or needs_repair:
+        recorded_result = parsed if isinstance(parsed, dict) else {'call_id': execution.call.call_id, 'ok': True}
+        if not confirmed and isinstance(recorded_result, dict):
+            recorded_result = {
+                **recorded_result,
+                **({'status': 'failed'} if recorded_result.get('status') == 'paused_for_resume' else {}),
+                **({'error_code': code} if code and not recorded_result.get('error_code') else {}),
+                **({'error_message': error_message} if error_message and not recorded_result.get('error_message') else {}),
+            }
+        service.repository.record_rule_result(claim.run_id, claim.claim_id, recorded_result)
     if breakpoint and notify is not None and str(claim.run.get('prompt') or '').strip():
         return notify(_inject_paused_tool_context(kwargs, claim.run, parsed, action['name']))
     now = time.time()
@@ -133,15 +149,6 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         # 零模型结果没有结构化公开回执，显式回执合同按原设计判为未投递；历史记已登记码而非空失败。
         if scheduled_explicit_public_receipt(agent, _run_request(kwargs)):
             code = 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
-    error_message = ''
-    if not confirmed:
-        from .execution import tool_failure_detail
-        # 未确认副作用的包装保留自己的错误码；底层原因从同次执行的 handler 回执读取。
-        details = execution.result.metadata.get('handler_details')
-        message, line = tool_failure_detail(details)
-        if not message and execution.result.effect_outcome != 'unknown':
-            message, line = tool_failure_detail(parsed if parsed is not None else output)
-        error_message = line or message
     _finish_tool_round(agent, service, claim, signal, status='done' if confirmed else 'failed', response=output,
         delivery_status=commit.delivery_status if commit is not None else 'suppressed',
         delivery_reason='tool_rule_result' if commit is not None else 'tool_only_internal_result',

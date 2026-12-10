@@ -197,7 +197,7 @@ def _monitor_tool_reply(monkeypatch, case, output, *, ok=False):
     from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 
     result = ToolResult(call_id='probe_call', tool_name=case.tool_name,
-        status='succeeded' if ok else 'failed', handler_executed=True, error_code='' if ok else 'WORKFLOW_PAUSED_FOR_RESUME')
+        status='succeeded' if ok else 'failed', handler_executed=True, error_code='' if ok else 'WORKFLOW_PAUSED')
     monkeypatch.setattr(tool_only_execution, 'execute_tool_work', lambda *args, **kwargs:
         (SimpleNamespace(result=result, call=SimpleNamespace(call_id='probe_call')), output))
     monkeypatch.setattr(tool_work.time, 'time', lambda: 1070)

@@ -571,12 +571,18 @@ def tool_failure_detail(receipt) -> tuple[str, str]:
         return redact_sensitive_text(str(receipt or '').strip())[:500], ''
     context = receipt.get('escalation_context')
     context = context if isinstance(context, dict) else {}
+    breakpoint_info = receipt.get('breakpoint')
+    breakpoint_info = breakpoint_info if isinstance(breakpoint_info, dict) else {}
     stderr = receipt.get('stderr_preview') or context.get('stderr_preview')
     raw = (receipt.get('error_message') or context.get('error_message') or stderr
-           or receipt.get('error') or receipt.get('message') or '')
+           or receipt.get('error') or breakpoint_info.get('error_message') or receipt.get('message') or '')
     redacted = redact_sensitive_text(str(raw).strip())
     message = redacted[:500]
-    if isinstance(raw, str) and raw in (receipt.get('stderr_preview'), context.get('stderr_preview')):
+    if isinstance(raw, str) and raw in (
+        receipt.get('stderr_preview'),
+        context.get('stderr_preview'),
+        breakpoint_info.get('error_message'),
+    ):
         lines = [line.strip() for line in redacted.splitlines() if line.strip()]
         if len(lines) > 1:
             return message, lines[-1][:300]
