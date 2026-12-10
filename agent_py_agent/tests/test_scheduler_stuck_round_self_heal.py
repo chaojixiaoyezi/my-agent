@@ -112,16 +112,25 @@ def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None):
     return agent, repo, repo.get_job(job["job_id"]), stuck, child
 
 
-def _ticker(agent, monkeypatch):
-    clock = [1000.0]
+def _ticker(agent, monkeypatch, *, clock=None):
+    from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler
+
+    if clock is None:
+        clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     agent.scheduler_service.cancel_retry_config_provider = lambda: SimpleNamespace(
         orphan_supervision_interval_seconds=1, scheduler_cancel_retry_max_seconds=2)
+    store = agent.conversation_store
+    scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
 
     def tick(*, now, steps):
         for _ in range(steps):
             clock[0] += 3
             agent.scheduler_service.prepare_tick_slice(now=now, deadline=clock[0] + 30, limit=16, notify=lambda: None)
+            for signal in store.wakes.pending():
+                if signal.metadata.get("scheduler_attention_delivery") is True:
+                    assert signal.thread_id in scheduler.ready_thread_ids(now=now, deadline=clock[0] + 30)
+                    assert scheduler.tick_thread(signal.thread_id, now=now) == []
 
     return tick
 
@@ -270,6 +279,48 @@ def test_held_round_keeps_retrying_cleanup_after_schedule_advances(tmp_path, own
     history, errors = repo.history(job_id=job["job_id"])
     assert not errors and [(row["run_id"], row["status"]) for row in history] == [(run_id, "unknown")]
     assert len(_notices(agent, job)) == 1
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_slow_self_settlement_notice_is_recorded_once(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.scheduler.repository import (
+        _SCHEDULER_TICK_DEADLINE,
+        _check_scheduler_write_budget,
+    )
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    clock = [1000.0]
+    tick = _ticker(agent, monkeypatch, clock=clock)
+    original = agent.delivery_service.deliver
+    original_publish = agent.conversation_store.wakes.raise_signal
+    deadlines = []
+    publication_attempts = []
+
+    def try_publish(request, **options):
+        if request.get("metadata", {}).get("scheduler_attention_delivery") is True:
+            publication_attempts.append(request["root_task_id"])
+            if len(publication_attempts) == 1:
+                clock[0] += 0.12
+                _check_scheduler_write_budget(_SCHEDULER_TICK_DEADLINE.get())
+        return original_publish(request, **options)
+
+    def slow_delivery(context, envelope):
+        deadlines.append(_SCHEDULER_TICK_DEADLINE.get())
+        clock[0] += 0.12
+        return original(context, envelope)
+
+    monkeypatch.setattr(agent.conversation_store.wakes, "raise_signal", try_publish)
+    monkeypatch.setattr(agent.delivery_service, "deliver", slow_delivery)
+    tick(now=float(job["next_run_at"]) - 30, steps=8)
+
+    assert repo.get_active_run(stuck["run_id"]) is None
+    assert len(_notices(agent, job)) == 1
+    assert repo.get_job(job["job_id"])["attention"]["notices"] == []
+    assert deadlines == [None]
+    assert publication_attempts == [stuck["run_id"]] * 2
+    flush_attention(agent, job["job_id"])
+    assert len(agent.delivery_service.sent) == 1
 
 
 # 函数用途: 按原参数重建一个替换计划（生产里管理员绕开卡住轮次的做法），返回新 job。

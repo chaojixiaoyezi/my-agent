@@ -30,6 +30,7 @@ STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 # 已请求停止、但执行进程/工具的退出在停止重试退避到上限后仍无法确认的轮次：调度自行结清（dispatch.settle_unconfirmed_cancellation），
 #   结果未确认、不自动重做，后续轮次照常派发。
 CANCEL_UNCONFIRMED_CODE = 'SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED'
+ATTENTION_DELIVERY_WAKE_FIELD = 'scheduler_attention_delivery'
 # 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
                         STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，'),

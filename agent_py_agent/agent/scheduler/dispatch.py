@@ -264,6 +264,28 @@ class _CancelRetry:
     held: bool = False
 
 
+@dataclass(frozen=True)
+class _CancelAttentionWake:
+    run_id: str
+    thread_id: str
+
+    def publish(self, wakes):
+        from .monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD
+        from .service import _SCHEDULER_WAKE_REASON
+
+        try:
+            wakes.raise_signal({
+                "thread_id": self.thread_id,
+                "root_task_id": self.run_id,
+                "reason": _SCHEDULER_WAKE_REASON,
+                "urgency": "normal",
+                "dedupe_key": f"scheduler-attention:{self.run_id}",
+                "metadata": {ATTENTION_DELIVERY_WAKE_FIELD: True},
+            }, blocking=False)
+        except KeyError:
+            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED run_id=%s reason_code=THREAD_UNAVAILABLE", self.run_id)
+
+
 def _retry_cancellations(service, *, page=None, retries=None):
     from .control import capture_cancel_confirmation
 
@@ -279,8 +301,11 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if page.expired():
             page.resume_phase = True
             return
-        proof = page.after.draft
-        repo.record_cancel_cleanup(proof.run["run_id"], confirmed=True, proof=proof)
+        draft = page.after.draft
+        if isinstance(draft, _CancelAttentionWake):
+            draft.publish(service.conversation_store.wakes)
+        else:
+            repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
         page.after.draft = None
         page.examined = 1
         page.complete_keys()
@@ -339,6 +364,9 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if saturated and settle is not None and run.get("status") == "waiting":
             outcome = settle(run, attempts=attempts, held=held)
             if outcome.get("settled"):
+                if not outcome.get("job_deleted"):
+                    # 本轮结清后，提醒走原会话车道投递，避免外部延迟耗尽调度写回预算。
+                    page.after.draft = _CancelAttentionWake(run_id, run["thread_id"])
                 page.resume_phase = True
                 return
             if outcome.get("held"):
@@ -477,10 +505,6 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, n
         "effect_outcome=unknown next_action=user_decides_via_schedule_settle",
         run_id, item['job_id'], held_facts.get('held_reason_code', '-'), attempts,
     )
-    if not deleted:
-        from ..conversation.background_delivery import flush_attention
-
-        flush_attention(agent, item['job_id'])
     return {**item, 'settled': True, 'status': str(terminal.get('status') or ''), 'settlement': receipt,
             'job_deleted': deleted}
 

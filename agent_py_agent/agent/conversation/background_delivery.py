@@ -1428,18 +1428,25 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
-def flush_attention(agent, job_id: str) -> None:
+def flush_attention(agent, job_id: str) -> bool:
     import logging
 
     from ..scheduler.monitor_attention import record_notice_results
+    from ..scheduler.repository import SchedulerNotFoundError
 
     repository = getattr(agent, 'scheduler_repository', None)
     if repository is None or not job_id:
-        return
+        return True
     try:
         job = repository.get_job(job_id, include_deleted=True)
+        if job.get('status') == 'deleted':
+            return True
         results = send_attention_notices(agent, job)
         if results:
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
+    except SchedulerNotFoundError:
+        return True
     except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口
         logging.getLogger(__name__).warning('MONITOR_ATTENTION_NOTICE_DEFERRED job=%s error_type=%s', job_id, type(exc).__name__)
+        return False
+    return True
