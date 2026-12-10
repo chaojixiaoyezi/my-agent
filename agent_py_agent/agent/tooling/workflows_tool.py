@@ -267,7 +267,7 @@ _SAVE_GUIDE = (
     '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
     '"day":{"step_id":"$inputs","key":"day"}}。'
     '改已有工作流（save/publish 改逻辑、delete、rollback、bind_skill、unbind_skill）默认要用户批准：带 change_basis 逐字引用'
-    '用户本轮同意的话；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
+    '用户本轮明确要求或同意改它的话（愿望或提问不算，先问用户）；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
     'allow_self_repair 时才可自修。自己为测试或排查新建的工作流用完删掉；不要删除或改绑用户的工作流。'
     '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
     '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
@@ -766,8 +766,9 @@ class WorkflowsTool(BaseTool):
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
             'change_basis': {'type': 'string', 'maxLength': 500,
                 'description': ('改已有工作流的逻辑（save/publish 改步骤、输入输出、引用、凭据）或 delete/rollback/bind_skill/'
-                                'unbind_skill 时必填：用户本轮消息里同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，'
-                                '先把诊断和修改方案告诉用户；用到该工作流的监控都开了 allow_self_repair 时可不填。只改描述、新建不需要。')},
+                                'unbind_skill 时必填：用户本轮消息里明确要求或批准修改这个工作流的原话（逐字摘录，1～500 字）。'
+                                '愿望、设想或提问（如"要是也能…就好了""能不能…"）不是批准：先把修改方案告诉用户并问要不要改，'
+                                '用户明确同意后再改；用到该工作流的监控都开了 allow_self_repair 时可不填。只改描述、新建不需要。')},
             'description': {'type': 'string', 'maxLength': 4000,
                 'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
                                 '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'

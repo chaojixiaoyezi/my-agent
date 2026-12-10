@@ -238,7 +238,8 @@ def change_approval_error(owner_home, kind, asset_id, *, basis, params, action):
     elif basis is None:
         error = f'对已有{label} {asset_id} 做{action}默认需要用户批准；本次调用没带 change_basis，未写入。'
         next_action = ('用户本轮消息已明确要求或同意这次修改时，把那句话原样放进 change_basis（1～500 字，逐字摘自用户本轮消息）'
-                       '后重试；用户只让你排查原因时，先把诊断和修改方案告诉用户，等用户同意。' + self_repair)
+                       '后重试；愿望、设想或提问（如"要是也能…就好了"）不是同意，用户只让你排查原因时也一样：'
+                       '先把诊断和修改方案告诉用户，问要不要改，等用户明确同意。' + self_repair)
     else:
         error = 'change_basis 不是用户本轮消息里的原话（需逐字摘录，空白不计），未写入。'
         next_action = '从用户本轮消息里逐字摘出同意这次修改的那句话放进 change_basis 后重试；用户没有同意就先问用户。'
