@@ -418,6 +418,8 @@ def current_asset_workspace(agent, skill_snapshot):
 
 
 # LLM: 根只来自宿主home_paths，目录仅读描述符；Skill只消费当前快照名卡，不预读正文或补扫其他Owner。
+#   推荐与首轮挂载都是提示面（不授权），与 system[1] 方法树同按 RF-W5 读已提交目录视图：条目超过 5 秒复核窗口时沿用
+#   最后提交行并照常请求后台刷新，不再随回合间隔时有时无；任一来源层冷态仍整体不给库存。执行仍走严格目录语义。
 # 函数用途: 为推荐及首轮挂载共用一份现有资产元数据发现入口。
 def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve_descriptors=False):
     from ..assets.monitor_adapter import list_monitor_badges
@@ -438,11 +440,14 @@ def inventory_for_agent(agent, *, runtime_snapshot, allowed_tools=None, preserve
     rows = []
     try:
         for name in names:
-            rows.extend(overlay.catalog_assets('script' if name == 'scripts' else 'workflow'))
+            view, complete = overlay.committed_catalog_view('script' if name == 'scripts' else 'workflow')
+            if not complete:
+                return [], [], home
+            rows.extend(view)
     except (OSError, ValueError, TypeError, AssetCatalogInitializing):
         return [], [], home
     try:
-        monitors = list_monitor_badges(home)
+        monitors = list_monitor_badges(home, allow_stale=True)
     except (OSError, ValueError, TypeError, AssetCatalogInitializing):
         monitors = []
     if not any(row.get('enabled') is True and isinstance(row.get('metadata'), dict)

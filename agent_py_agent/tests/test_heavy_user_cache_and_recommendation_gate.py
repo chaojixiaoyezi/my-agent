@@ -10,6 +10,7 @@ from copy import deepcopy
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams, RuntimeContextRequest
+from agent_py_agent.agent.assets import workspace_assets
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import (
     list_monitor_badges,
@@ -284,9 +285,20 @@ def _heavy_case(tmp_path, counts):
     return agent, provider, thread, descriptors
 
 
+# LLM: 真实回合间隔常超过资产目录 5 秒复核窗口，CI 负载下本用例的各轮之间也会超过；推荐与首轮挂载不能随之时有时无。
+#   每轮开始前把已提交目录条目的核验时间前移一个窗口，门禁固定走“条目已超龄”这一侧，不依赖本机快慢。
+# 函数用途: 让全部已提交资产目录条目处于复核窗口之外。
+def _age_committed_catalogs():
+    with workspace_assets._CATALOG_LOCK:
+        for key, (stamp, rows, verified_at, *rest) in list(workspace_assets._CATALOG_SNAPSHOTS.items()):
+            workspace_assets._CATALOG_SNAPSHOTS[key] = (
+                stamp, rows, verified_at - workspace_assets._CATALOG_REVALIDATE_SECONDS, *rest)
+
+
 # LLM: 使用真实canonical行与摘要视图建立每轮参数，不手工复制或补造工具加载状态。
 # 函数用途: 执行一轮真实工具循环，并持久化其正式native回放结果。
 def _run_turn(agent, provider, thread, phase, prompt, *, actions=()):
+    _age_committed_catalogs()
     store = agent.conversation_store
     current = store.threads.require(thread.thread_id)
     view = resolve_compact_summary_view(agent, current, THREAD_COMPACT_SCOPE)
