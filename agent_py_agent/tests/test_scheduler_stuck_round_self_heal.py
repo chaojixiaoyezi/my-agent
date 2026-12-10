@@ -428,6 +428,19 @@ def _governance(agent, arguments):
     return agent.tools.tools["runtime_governance"].execute(arguments)
 
 
+def _admin_chat_run_params(agent, entry):
+    actor = None
+    if entry in {"bound_admin_feishu", "unbound_feishu"}:
+        owner = agent.home_paths.owner_id
+        thread = agent.conversation_store.threads.get_or_create({
+            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
+            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
+        if entry == "bound_admin_feishu":
+            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
+        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
+    return RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+
+
 # LLM: 管理员对话出口：settle_stale_attempts 与宿主 runtime-stale-attempts --settle 走同一 settle_runtime_stale_attempts，
 #   只对本机管理员前台（本机 TUI 或当前绑定的管理员飞书私聊）且 admin_authorized=true 生效；其余一律拒绝且不改任何记录。
 @pytest.mark.parametrize("entry,admits", [
@@ -440,16 +453,7 @@ def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_pa
 
     agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
     execute_approval_mode_operation(agent.home_paths, "set", "full-access")
-    owner = agent.home_paths.owner_id
-    actor = None
-    if entry in {"bound_admin_feishu", "unbound_feishu"}:
-        thread = agent.conversation_store.threads.get_or_create({
-            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
-            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
-        if entry == "bound_admin_feishu":
-            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
-        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
-    agent._current_run_params = RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
     seen = []
     real = runtime_reconciliation.settle_runtime_stale_attempts
 
@@ -474,6 +478,21 @@ def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_pa
     item = next(row for row in report["scheduler_cancellations"] if row["run_id"] == stuck["run_id"])
     assert item["settled"] is True and item["settlement"]["admin_authorized"] is True, item
     assert repo.get_active_run(stuck["run_id"]) is None
+
+
+@pytest.mark.parametrize("entry", ("tui", "bound_admin_feishu"))
+@pytest.mark.parametrize(("field", "value"), [("run_ids", ["unrelated-run"]), ("limit", 1), ("cursor", ""),
+                                             ("wake_signal_ids", ["unrelated-wake"])])
+def test_admin_stale_settlement_refuses_unsupported_filters(tmp_path, entry, field, value):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
+
+    outcome = _governance(agent, {"action": "settle_stale_attempts", "admin_authorized": True,
+                                  "older_than_days": 0, field: value})
+
+    assert not outcome.ok and outcome.error_code == "TOOL_INVALID_ARGUMENTS", outcome.output
+    assert outcome.effect_outcome == "not_started" and field in json.loads(outcome.output)["error"]
+    assert repo.get_active_run(stuck["run_id"]) == stuck
 
 
 # LLM: 普通飞书用户的 owner 拿不到这个动作：没有管理员身份时，工具在任何读写之前拒绝。

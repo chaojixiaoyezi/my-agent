@@ -581,6 +581,10 @@ class RuntimeGovernanceTool(BaseTool):
         if not is_foreground_admin_interactive(self.agent):
             return _reply({'error': '当前调用没有本机管理员前台受理证明；请从本机前台或当前绑定管理员私聊发起。',
                            'effect_outcome': 'not_started'}, 'ADMIN_CONTROL_DENIED')
+        filters = {'run_ids', 'limit', 'cursor', 'wake_signal_ids'}.intersection(params)
+        if filters:
+            raise ValueError(f'settle_stale_attempts 不支持 {", ".join(sorted(filters))}。'
+                             '如需按 run_ids 查看，请用 reconcile_preview；如需结清当前 owner，请移除这些参数并确认年龄范围。')
         if getattr(getattr(self.agent, 'subagents', None), 'runtime_db', None) is None:
             return _reply({'error': '当前 owner 缺少权威运行库；请核对当前 Gateway 使用的 owner 和运行库。',
                            'effect_outcome': 'not_started'}, 'RECONCILIATION_CONTEXT_REQUIRED')
