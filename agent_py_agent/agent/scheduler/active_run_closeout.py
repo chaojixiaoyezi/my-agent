@@ -683,13 +683,13 @@ class RoundSupervision:
         return self.agent.scheduler_repository.update_round_check(run, next_watch)
 
     def _flush(self, now):
-        from ..conversation.background_delivery import flush_attention
-        from .monitor_attention import STALL_DECISIONS, next_notice_time
+        from ..conversation.background_delivery import attention_route, flush_attention
+        from .monitor_attention import STALL_DECISIONS
         from .monitor_state import shared_stall_quorum
 
         repo = self.agent.scheduler_repository
         store = repo._store_snapshot(readonly=True, include_clock=False)
-        members, ordinary, first = {}, [], None
+        groups, ordinary, due_routes = {}, [], set()
         batch = store.get('stall_batch') or {}
         previous = store.get('shared_stalls') or {}
         shared_pending = (previous.get('count', 0) >= watchdog.ESCALATION_COUNT - 1 and batch
@@ -703,24 +703,24 @@ class RoundSupervision:
             shared_pending = len(set(batch['jobs']) | checking) >= watchdog.SHARED_MIN_COUNT
         for key in store.get('health_due', {}):
             job = store['jobs'].get(key) or {}
-            if not (0 < next_notice_time(job, now) <= now):
+            rows = [r for r in (job.get('attention') or {}).get('notices', ()) if r['status'] == 'pending']
+            if job.get('status') == 'deleted' or not rows:
                 continue
-            rows = [r for r in job['attention']['notices'] if r['status'] == 'pending' and r.get('retry_at', 0) <= now]
-            if any(r['event'] not in STALL_DECISIONS for r in rows):
+            if any(r['event'] not in STALL_DECISIONS and max(r['created_at'], r.get('retry_at', 0)) <= now for r in rows):
                 ordinary.append(key)
             decisions = [r for r in rows if r['event'] in STALL_DECISIONS and not (
                 r['event'] == 'stall_escalation' and shared_pending and key in previous['jobs'] and key in batch['jobs'])]
             if decisions:
-                members[key] = [r['notice_id'] for r in decisions]
-                if first is None:
-                    first = (key, dict(decisions[0]))
-        if first:
-            import hashlib
-            key, notice = first
-            notice['notice_id'] = hashlib.sha256('|'.join(sorted(n for ids in members.values() for n in ids)).encode()).hexdigest()
-            frozen = repo.freeze_owner_notice(key, notice, members, now)
-            if frozen:
-                flush_attention(self.agent, frozen['job_id'], now=now, escalation=(frozen['notice'], frozen['members']))
+                route = attention_route(self.agent, job, decision=True)
+                destination = route[3] if route else 'missing:' + key
+                groups.setdefault(destination, {})[key] = [r['notice_id'] for r in decisions]
+                if any(max(r['created_at'], r.get('retry_at', 0)) <= now for r in decisions):
+                    due_routes.add(destination)
+        for route, members in groups.items():
+            if route in due_routes:
+                frozen = repo.freeze_owner_notice(route, members, now)
+                if frozen:
+                    flush_attention(self.agent, frozen['job_id'], now=now, escalation=frozen)
         for key in ordinary:
             flush_attention(self.agent, key, now=now)
 

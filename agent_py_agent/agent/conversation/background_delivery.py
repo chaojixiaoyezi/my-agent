@@ -1366,13 +1366,64 @@ def _prepare_credential_safe_background_inputs(
 
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
-def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str, str]:
-    from .background_routing import (
-        BackgroundRouteDependencies,
-        resolve_background_route,
-    )
-    from .channels import DeliveryContext, ReplyEnvelope
+def attention_route(agent, job, *, decision):
+    try:
+        return _attention_route(agent, job, decision)
+    except (KeyError, OSError, ValueError, RuntimeError):
+        return None
 
+
+def _attention_route(agent, job, decision):
+    import json
+
+    from .background_routing import BackgroundRouteDependencies, resolve_background_route
+    from .channels import binding_delivery_target
+    from .execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
+
+    threads = agent.conversation_store.threads
+    home = getattr(agent, 'home_paths', None)
+    if decision and job.get('notification_binding'):
+        from ..scheduler.notification_binding import bound_notification_thread
+        reference = job['notification_binding']
+        thread = bound_notification_thread(agent, reference,
+            follow_latest_channel_session=(job.get('delivery') or {}).get('follow_latest_channel_session', True))
+        binding = reference['binding']
+        channel = binding['channel']
+        target = binding_delivery_target(channel, binding['actor_id'], binding['conversation_id'])
+        return thread, channel, target, json.dumps(('binding', channel, binding['actor_id'], binding['conversation_id']))
+    thread = threads.load(str(job.get('thread_id') or ''))
+    if thread is None:
+        return None
+    # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
+    channel, target = resolve_background_route(BackgroundRouteDependencies(
+        load_thread=threads.load,
+        owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
+        owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
+                                str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
+    if decision and getattr(home, 'owner_kind', '') == 'user':
+        # 多监控汇总只发给这位 owner，不能把其他来源会话的监控名发进一个群。
+        from ..user_space.owner_resolver import owner_identity_from_owner_id
+        owner = owner_identity_from_owner_id(home.owner_id)
+        if owner.provider != 'local':
+            channel, target = owner.provider, owner.owner_id
+    if channel in PROACTIVE_PUSH_CHANNELS and target:
+        destination = ('channel', channel, target)
+        if decision and getattr(home, 'owner_kind', '') == 'main':
+            origin = (thread.metadata.get(EXECUTION_ORIGIN_KEY) or {}).get('binding')
+            binding = next((r for r in reversed(thread.channel_bindings) if r.channel == channel), None)
+            if origin:
+                destination = ('binding', channel, origin['actor_id'], origin['conversation_id'])
+            elif binding:
+                destination = ('binding', channel, binding.channel_user_id, binding.channel_conversation_id)
+            else:
+                destination = ('thread', thread.thread_id)
+    else:
+        destination = ('thread', execution_origin_thread(threads.load, thread).thread_id)
+    return thread, channel, target, json.dumps(destination, ensure_ascii=True)
+
+
+def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None) -> dict[str, str]:
+    from .channels import DeliveryContext, ReplyEnvelope
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
     from ..scheduler.monitor_attention import STALL_DECISIONS, notice_display_text
     if job.get('status') == 'deleted':
@@ -1384,23 +1435,10 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
     service = getattr(agent, 'delivery_service', None)
     if not pending or service is None:
         return {}
-    threads = agent.conversation_store.threads
-    thread = threads.load(str(job.get('thread_id') or ''))
-    if thread is None:
+    resolved = attention_route(agent, job, decision=selection is not None)
+    if resolved is None or expected_route is not None and resolved[3] != expected_route:
         return {item['notice_id']: 'no_route' for item in pending}
-    home = getattr(agent, 'home_paths', None)
-    # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
-    channel, target = resolve_background_route(BackgroundRouteDependencies(
-        load_thread=threads.load,
-        owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
-        owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
-                                str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
-    if selection is not None and getattr(home, 'owner_kind', '') == 'user':
-        # 多监控汇总只发给这位 owner，不能把其他来源会话的监控名发进一个群。
-        from ..user_space.owner_resolver import owner_identity_from_owner_id
-        owner = owner_identity_from_owner_id(home.owner_id)
-        if owner.provider != 'local':
-            channel, target = owner.provider, owner.owner_id
+    thread, channel, target, _ = resolved
     results = {}
     for item in pending:
         item = {**item, 'text': notice_display_text(item)}
@@ -1412,7 +1450,9 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
         except (OSError, RuntimeError, ValueError) as exc:
             results[item['notice_id']] = f'failed:{type(exc).__name__}'
             continue
-        if status == 'not_applicable':
+        if status == 'not_applicable' and expected_route is not None and channel in PROACTIVE_PUSH_CHANNELS:
+            status = 'no_route'
+        elif status == 'not_applicable':
             # TUI/本地会话没有主动推送渠道（投递服务回 not_applicable）：会话记录本身就是送达面，与本地轮次结果同一处。
             status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
         results[item['notice_id']] = status
@@ -1454,11 +1494,20 @@ def flush_attention(agent, job_id: str, *, now=None, escalation=None) -> None:
         clock = time.time() if now is None else now
         options = {} if now is None else {'now': now}
         if escalation is not None:
-            selected, members = escalation
-            results = send_attention_notices(agent, job, now=now, selection=[selected])
-            status = results.get(selected['notice_id'])
-            if status:
-                repository.record_owner_notice_results(members, status, clock)
+            frozen = escalation
+            selected, members, route = frozen['notice'], frozen['members'], frozen['route']
+            # 发送前重新核对整组来源。绑定被接管或线程被删除时，不能拿旧组的正文投到新路由。
+            snapshot = repository._store_snapshot(readonly=True, include_clock=False)
+            for key in members:
+                member = snapshot['jobs'].get(key) or {}
+                resolved = attention_route(agent, member, decision=True)
+                if member.get('status') == 'deleted' or resolved is None or resolved[3] != route:
+                    status = 'no_route'
+                    break
+            else:
+                results = send_attention_notices(agent, job, now=now, selection=[selected], expected_route=route)
+                status = results.get(selected['notice_id'], 'no_route')
+            repository.record_owner_notice_results(frozen, status, clock)
             return
         results = send_attention_notices(agent, job, **options)
         if results:

@@ -1725,7 +1725,8 @@ class _SchedulerRunOperations:
             if automatic_stop:
                 updated = register_stall(store, updated, terminal, now)
             store["jobs"][job_id] = apply_attention(updated, terminal, now=now,
-                frozen_notice_ids=(store.get('health_dispatch') or {}).get('members', {}).get(job_id, ()))
+                frozen_notice_ids={i for batch in _notice_batches(store).values()
+                                   for i in batch['members'].get(job_id, ())})
             update_attention_due(store, store["jobs"][job_id], now)
             if automatic_stop:
                 from .monitor_state import register_shared_decisions
@@ -1744,63 +1745,101 @@ class _SchedulerRunOperations:
             self._write_store_unlocked(store, admission)
             return store["jobs"][job_id]
 
-    def freeze_owner_notice(self, key, notice, members, now):
-        """投递前复核成员并冻结幂等键；崩溃后重试只列出仍待处理的同一批。"""
+    def freeze_owner_notice(self, route, members, now):
+        """按同一目的地冻结当前批次；重投期间新到的决定随该批退避。"""
+        import hashlib
+
         from .monitor_attention import monitor_name, monitor_ref, stall_decision_text
 
         with self._mutation_scope() as (store, admission):
-            previous = store.get('health_dispatch') or {}
-            selected = {}
-            escalations, uncertain, shared = [], [], []
-            for member, ids in (previous.get('members') or members).items():
-                job = store['jobs'].get(member) or {}
-                attention = job.get('attention') or {}
-                pending = {r['notice_id']: r for r in attention.get('notices', ()) if r['status'] == 'pending'}
-                remaining = [i for i in ids if i in pending]
-                if not remaining or job.get('status') == 'deleted':
+            batches = _notice_batches(store)
+            previous = batches.get(route) or {}
+            legacy = batches.get('')
+            if legacy and any(set(ids) & set(members.get(k, ())) for k, ids in legacy['members'].items()):
+                # 仅完整同路线的旧批次可复用投递键，混合目的地的旧正文必须重组。
+                if all(set(ids) <= set(members.get(k, ())) for k, ids in legacy['members'].items()):
+                    previous = legacy
+                del batches['']
+            selected, pending = {}, {}
+            for key, ids in members.items():
+                job = store['jobs'].get(key) or {}
+                if job.get('status') == 'deleted':
                     continue
-                if any(pending[i].get('retry_at', 0) > now for i in remaining):
-                    return None
-                selected[member] = remaining
-                ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
-                for i in remaining:
-                    row = pending[i]
-                    if row['event'] == 'stall_uncertain':
-                        ids = row.get('run_ids') or [row['run_id']]
-                        count = int(row.get('count') or len(ids))
-                        uncertain.append(f"{ref}（{count} 轮，{'、'.join(ids)}）" if count > 1 else f"{ref} {ids[0]}")
-                    elif row['cause_key'] == 'shared':
-                        shared.append(ref)
-                    elif ref not in escalations:
-                        escalations.append(ref)
-            if not selected:
-                if previous:
-                    store.pop('health_dispatch')
+                for row in (job.get('attention') or {}).get('notices', ()):
+                    if row['notice_id'] in ids and row['status'] == 'pending':
+                        pending.setdefault(key, {})[row['notice_id']] = row
+
+            for key, ids in previous.get('members', {}).items():
+                remaining = [i for i in ids if i in pending.get(key, {})]
+                if remaining:
+                    selected[key] = remaining
+            if selected:
+                retry = max(pending[k][i].get('retry_at', 0) for k, ids in selected.items() for i in ids)
+                if retry > now:
+                    if legacy is previous:
+                        batches[route] = {**previous, 'route': route}
+                    store['health_dispatch'] = {'routes': batches}
                     self._write_store_unlocked(store, admission)
+                    return None
+            else:
+                selected = {k: due for k, rows in pending.items()
+                            if (due := [i for i, row in rows.items() if max(row['created_at'], row.get('retry_at', 0)) <= now])}
+            if not selected:
                 return None
-            item = dict(previous.get('notice') or notice)
-            item['text'] = stall_decision_text(escalations, uncertain, shared)
-            item['dispatch_key'] = 'monitor-attention:owner:' + item['notice_id']
-            frozen = {'job_id': key if key in selected else next(iter(selected)), 'notice': item, 'members': selected}
-            if previous != frozen:
-                store['health_dispatch'] = frozen
+            key = next(iter(selected))
+            if previous.get('members') == selected:
+                item = previous['notice']
+            else:
+                escalations, uncertain, shared = [], [], []
+                for member, ids in selected.items():
+                    job = store['jobs'][member]
+                    ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
+                    for i in ids:
+                        row = pending[member][i]
+                        if row['event'] == 'stall_uncertain':
+                            runs = row.get('run_ids') or [row['run_id']]
+                            count = int(row.get('count') or len(runs))
+                            uncertain.append(f"{ref}（{count} 轮，{'、'.join(runs)}）" if count > 1 else f"{ref} {runs[0]}")
+                        elif row['cause_key'] == 'shared':
+                            shared.append(ref)
+                        elif ref not in escalations:
+                            escalations.append(ref)
+                identity = '|'.join(sorted(i for ids in selected.values() for i in ids))
+                notice_id = hashlib.sha256(identity.encode()).hexdigest()
+                item = {**pending[key][selected[key][0]], 'notice_id': notice_id,
+                        'dispatch_key': 'monitor-attention:owner:' + notice_id,
+                        'text': stall_decision_text(escalations, uncertain, shared)}
+            frozen = {'job_id': key, 'notice': item, 'members': selected, 'route': route}
+            if frozen != batches.get(route) or legacy:
+                batches[route] = frozen
+                store['health_dispatch'] = {'routes': batches}
                 self._write_store_unlocked(store, admission)
             return frozen
 
-    def record_owner_notice_results(self, members, status, now):
+    def record_owner_notice_results(self, frozen, status, now):
         from .monitor_attention import record_notice_results
 
         with self._mutation_scope() as (store, admission):
-            frozen = store.get('health_dispatch') or {}
-            if status == 'sent' and frozen.get('members') == members:
-                store.pop('health_dispatch')
-            for key, ids in members.items():
+            batches = _notice_batches(store)
+            if batches.get(frozen['route']) != frozen:
+                return
+            for key, ids in frozen['members'].items():
                 job, _ = self._parse_job(store['jobs'].get(key))
                 if job is None:
                     continue
                 updated = record_notice_results(job, dict.fromkeys(ids, status), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
+            # 成员已投递、删除或耗尽次数时移除旧批次，绑定迁移也不能留下永久冻结记录。
+            for route, batch in list(batches.items()):
+                if not any(r['status'] == 'pending' and r['notice_id'] in ids
+                           for key, ids in batch['members'].items()
+                           for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
+                    del batches[route]
+            if batches:
+                store['health_dispatch'] = {'routes': batches}
+            else:
+                store.pop('health_dispatch', None)
             self._write_store_unlocked(store, admission)
 
     @property
@@ -4041,6 +4080,11 @@ class SchedulerCancelCleanupProof:
 
     run: dict
     active: bool
+
+
+def _notice_batches(store):
+    dispatch = store.get('health_dispatch') or {}
+    return {'': dispatch} if 'members' in dispatch else dict(dispatch.get('routes') or {})
 
 
 def owner_stopped_round(run):
