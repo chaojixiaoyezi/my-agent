@@ -92,6 +92,22 @@ def test_injected_scope_or_invalid_params_rejected_without_http(environment, inj
     assert validation is not None and not validation.ok and not environment.calls
 
 
+# LLM: P3-5 回归（实机 l2）：list 带 chat_id 却没传 selector="user" 时，原回执说 "list 不接受该参数"，模型以为 list 不能指定会话。
+#   list 本身接受 chat_id，只是要求本人身份：拒绝仍在请求前发生，但要说明需要 selector="user" 及准确形状。
+# 函数用途: 锁定 chat_id 拒绝文本指向正确入口且不发 HTTP。
+@pytest.mark.parametrize("selector", [None, "current_group"])
+def test_list_chat_id_without_user_selector_names_the_accepted_shape(environment, selector):
+    tool = ChannelMessagesTool(environment.agent)
+    request = params(chat_id="oc_other", **({} if selector is None else {"selector": selector}))
+    result = tool.execute(request)
+    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS" and not environment.calls
+    assert "list 不接受该参数" not in result.output
+    for text in ('list 只在 selector="user"', '"selector":"user","chat_id":"<list_chats 返回的精确 chat_id>"',
+                 '不接受 chat_id'):
+        assert text in result.output, result.output
+    validation = tool.validate_invocation(request, SimpleNamespace())
+    assert validation is not None and 'selector="user"' in validation.output and not environment.calls
+
 # LLM: pytest 宿主网络上界回归；owner 开项不能覆盖继承的禁网络策略。
 # 函数用途: 检查网络被关掉时不会偷偷请求历史接口。
 def test_inherited_network_disable_blocks_even_with_enabled_owner(environment):

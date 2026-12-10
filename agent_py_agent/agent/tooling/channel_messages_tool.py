@@ -138,6 +138,11 @@ def _query(params):
     else:
         query = {}
     extra = sorted(set(params) - allowed)
+    if action == 'list' and selector != 'user' and 'chat_id' in extra:
+        # list 本身接受 chat_id，只是要求本人身份；说"不接受"会让模型误以为只能读当前群。
+        raise invalid_argument('chat_id', 'list 只在 selector="user"（私人助手会话，本人身份）时接受 chat_id：'
+                               '{"action":"list","selector":"user","chat_id":"<list_chats 返回的精确 chat_id>",'
+                               '"start_time":<Unix秒>,"end_time":<Unix秒>}；不传 selector 或传 "current_group" 时只读当前群，不接受 chat_id')
     if extra:
         raise invalid_argument(extra[0], f'{action} 不接受该参数；可用参数：'
                                + '、'.join(sorted(allowed - {'__network_access_mode'})))
