@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from contextvars import copy_context
@@ -1588,15 +1589,34 @@ def _observe(case, monkeypatch):
     return scans, reads, copies
 
 
+# LLM: 与 _task 落同一份 legacy 历史记录（同字段、同旧 mtime，同样经产品读取器得到任务再在调用方事务里 upsert），
+#   但每条只写一次、只读一次；原助手每条写两次、读三次，10000 条时夹具独占 CI 60 秒预算的大半，被测热读只占几秒。
+# 函数用途: 造只作历史背景的 DONE 任务并逐条写进同一索引事务。
+def _history_rows(manager, db, count, *, prefix, root, thread):
+    index = manager.persistence.run_index
+    old = time.time_ns() - 10_000_000_000
+    for number in range(count):
+        run_id = f"{prefix}-{number}"
+        path = manager.workspace / run_id / "task.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "id": run_id, "goal": "selection fixture", "thought": "", "plan": [], "status": "DONE",
+            "created_at": 1.0, "updated_at": 2.0, "attributes": {"nested": [], "conversation_thread_id": thread},
+            "root_id": root, "parent_id": "",
+        }), encoding="utf-8")
+        os.utime(path, ns=(old, old))
+        task = manager.load(run_id)
+        assert task.status == "DONE"
+        index.upsert(task, connection=db)
+
+
 @pytest.mark.parametrize("history", [100, 1000, 10000])
 def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, record_property, history):
     from agent_py_agent.tests.test_opus60_p1_view_purity import _ReadAudit
 
     index = case.manager.persistence.run_index
     with index.connect() as db:
-        for number in range(history):
-            task = _task(case.manager, f"history-{number}", "DONE", root="other-root", thread="other-thread")
-            index.upsert(task, connection=db)
+        _history_rows(case.manager, db, history, prefix="history", root="other-root", thread="other-thread")
     _claim_status_fixture(case)
     scans, reads, copies = _observe(case, monkeypatch)
     calls = case.writer.call_count
@@ -2109,9 +2129,7 @@ def test_hot_read_counts_depend_on_current_obligations_not_history(tmp_path, mon
     manager = _selected_manager(tmp_path)
     host, thread = _host(tmp_path, manager)
     with manager.persistence.run_index.connect() as db:
-        for number in range(history):
-            task = _task(manager, f"old-{number}", "DONE", root="elsewhere", thread="elsewhere")
-            manager.persistence.run_index.upsert(task, connection=db)
+        _history_rows(manager, db, history, prefix="old", root="elsewhere", thread="elsewhere")
     _run(manager, "live", thread=thread.thread_id, attributes={
         "conversation_thread_id": thread.thread_id, "allowed_skills": ["owner:live"]})
     reads, original = [], manager.persistence._cached_run_ref
