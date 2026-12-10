@@ -308,6 +308,8 @@ def round_workflow_head(agent, run):
 
 
 def observe_round(agent, run, scope):
+    from .agent_tool_approval import list_pending_agent_tool_approvals_report
+
     store = agent.conversation_store
     task, error = store.tasks.load_report(run['run_id'])
     if error or task is None or task.thread_id != run['thread_id'] or task.task_id != run['run_id']:
@@ -324,6 +326,11 @@ def observe_round(agent, run, scope):
         claim_id = claim['claim_id']
     children = _bounded(agent.subagent_runs_for_request(run['run_id'], limit=EVIDENCE_LIMIT_COUNT + 1))
     cursor, last, effects, visited, approval_pending = round_runtime_facts(agent, run, children)
+    approvals, complete = list_pending_agent_tool_approvals_report(agent, root_task_id=run['run_id'],
+        deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS, scan_limit=EVIDENCE_LIMIT_COUNT)
+    if not approvals and not complete:
+        raise PartialEvidence('interactive_approval_scan_incomplete')
+    approval_pending |= bool(approvals)
     wake_id = run.get('wake_signal_id')
     wait_until = 0.
     if wake_id:
