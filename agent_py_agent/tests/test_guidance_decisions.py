@@ -512,3 +512,61 @@ def test_im_database_recovery_omits_server_command_and_preserves_tui_text():
         assert "恢复" in text and "已通知管理员" in text and "稍后重试" in text, text
 
 
+@pytest.mark.parametrize("caller", ["feishu_user", "unbound_feishu_on_main", "tui_admin", "feishu_admin"])
+def test_ordinary_permissions_omit_deployment_keys_while_admins_keep_detail(tmp_path, monkeypatch, caller):
+    from agent_py_agent.agent.capability import runtime_config_reload
+
+    monkeypatch.setattr(
+        runtime_config_reload,
+        "deployment_capability_config",
+        lambda _home: CapabilityConfig(
+            feishu_oauth_redirect_uri="",
+            feishu_cloud_tools_enabled=True,
+            feishu_chat_history_enabled=False,
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_config_reload,
+        "capability_config_for_agent",
+        lambda _agent: CapabilityConfig(
+            feishu_oauth_redirect_uri="",
+            feishu_cloud_tools_enabled=False,
+            feishu_chat_history_enabled=True,
+        ),
+    )
+    agent, _sent = _prepare_caller(tmp_path, caller)
+    result = FeishuAuthTool(agent).execute({"action": "permissions"})
+    via_executor = execute_registry_test_call(
+        agent.tools, "feishu_auth", {"action": "permissions"},
+        allowed_tools=["feishu_auth"], run_id=str(agent._current_run_params.run_id), register_with=agent,
+    )
+    assert result.ok and via_executor.ok
+    payload = json.loads(result.output)
+    rendered = render_tool_result_for_live_prompt(via_executor, {})
+
+    if caller in {"tui_admin", "feishu_admin"}:
+        assert payload["feature_switches"]["deployment"]["feishu_cloud_tools_enabled"] is True
+        assert payload["feature_switches"]["deployment"]["feishu_chat_history_enabled"] is False
+        assert payload["feature_switches"]["owner"]["feishu_cloud_tools_enabled"] is False
+        assert any("feishu_oauth_scopes" in note for note in payload["notes"])
+    else:
+        for text in (result.output, rendered):
+            for forbidden_key in (
+                "feishu_cloud_tools_enabled",
+                "feishu_chat_history_enabled",
+                "feishu_user_subscriptions_enabled",
+                "feishu_bot_subscriptions_enabled",
+                "feishu_oauth_scopes",
+                "feishu_user_oauth_enabled",
+                "feishu_oauth_redirect_uri",
+                "feishu_oauth_callback_listen",
+                "feature_switches",
+            ):
+                assert forbidden_key not in text, (caller, forbidden_key, text[:600])
+        availability = payload["capability_availability"]
+        assert "管理员已关闭" in availability["飞书消息历史读取"]
+        assert "已关闭" in availability["飞书云文档与多维表格读取"]
+        assert availability["用户消息订阅触发"] == "已开启"
+
+
+
