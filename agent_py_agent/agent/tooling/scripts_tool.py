@@ -1116,8 +1116,10 @@ class ScriptsTool(BaseTool):
             if params['action'] == 'reject_candidate':
                 return reject_candidate(self.owner_home, params['candidate_id'], reason=params.get('reason') or '',
                                         actor='agent')
+            # 点名固化出新脚本时与 register 同一合同：最外层 effects 必须显式声明（只对脚本生效，技能与工作流草稿不用）。
             options = {'name': params.get('name') or None, 'description': params.get('description') or None,
-                       'actor': 'agent', 'workspace_root': self._workspace_root()}
+                       'actor': 'agent', 'workspace_root': self._workspace_root(),
+                       'effects': params.get('effects'), 'require_effects': True}
             if params.get('candidate_id'):
                 return approve_candidate(self.owner_home, params['candidate_id'], **options)
             return promote_path(self.owner_home, params['path'], **options)
@@ -1146,7 +1148,9 @@ class ScriptsTool(BaseTool):
         request = {'action': 'update', 'script_id': script_id, 'descriptor': descriptor,
                    'code': selected['entry_source'], 'entrypoint': selected.get('entrypoint', 'main.py'),
                    'interpreter': selected.get('interpreter', 'python3'),
-                   'timeout_seconds': selected.get('timeout_seconds', 120), 'expected_revision': params.get('expected_revision')}
+                   'timeout_seconds': selected.get('timeout_seconds', 120), 'expected_revision': params.get('expected_revision'),
+                   # 草稿提升带新代码，属于 agent 保存：沿用调用里显式声明的副作用（缺了由 _save 按 SCRIPT_EFFECTS_REQUIRED 拒绝）。
+                   **({'effects': params['effects']} if 'effects' in params else {})}
         return self._save(request, self._store().get_script(script_id)) | {'promoted_from_draft': params['draft_id']}
 
     # LLM: 读改写沿Store原值，不把展示脱敏字段回写；active候选仅加入显式scope_key，评估时间由宿主生成。

@@ -26,6 +26,7 @@ from .asset_description import (
     apply_description,
     description_view,
 )
+from .script_effects import SCRIPT_EFFECTS_KEY, validate_effects_declaration
 
 _LOGGER = logging.getLogger(__name__)
 _DDL = """
@@ -484,7 +485,7 @@ def _asset_description(kind, snapshot, override) -> str:
 # LLM: 已有同内容固定脚本直接复用（不重复登记）；否则在原 Store 锁内以 expected_revision=0 新建（并发同 ID 时 CAS 失败，
 #   再比对内容决定复用或换带 sha 后缀的 ID）。描述经 S2 的 description_scope 在原锁内写旁路文件（R2 立即满足）。
 # 函数用途: 把候选源文件登记为固定脚本，返回 (资产引用, 描述正文)。
-def _register_script(paths, payload, *, name, description, by_kind, by_display, roots):
+def _register_script(paths, payload, *, name, description, by_kind, by_display, roots, effects=None):
     from .description_scope import description_scope
     from .descriptor import asset_descriptor_from_definition
     from .script_store import ScriptStore
@@ -514,7 +515,9 @@ def _register_script(paths, payload, *, name, description, by_kind, by_display, 
         descriptor = asset_descriptor_from_definition(
             {'name': display, 'summary': text.split('\n', 1)[0][:200], 'access_targets': [], 'data_sources': [],
              'credential_refs': [], 'io_contract': {},
-             'metadata': {'promotion': {'source_path': evidence['path'], 'source_sha256': evidence['content_sha256']}}},
+             'metadata': {'promotion': {'source_path': evidence['path'], 'source_sha256': evidence['content_sha256']},
+                          # agent 点名固化时显式声明的副作用；宿主登记不带，由 Store 记 undeclared。
+                          **({SCRIPT_EFFECTS_KEY: effects} if effects else {})}},
             script_id, 'script')
         try:
             with description_scope(owner_home, 'script', script_id, text, by_kind=by_kind, by_display=by_display,
@@ -736,14 +739,14 @@ def declare_monitor_use(owner_home, job_id, kind, asset_id, *, now=None) -> dict
 #   脚本/skill 在来源监控声明 uses；返回新 payload（不写候选库，由调用方 CAS 落盘）。
 # 函数用途: 执行一次候选固化，返回更新后的候选 payload。
 def _promote(paths, kind, job_id, payload, *, name=None, description=None, actor=None, workspace_root=None, now,
-             agent=None):
+             agent=None, effects=None):
     by_kind, by_display = _actor(actor)
     owner_home = Path(paths.owner_home_dir)
     roots = [] if kind == 'workflow' else _source_roots(
         paths, workspace_root, (*_invocation_roots(paths, job_id, payload), *_thread_roots(paths, job_id, agent)))
     if kind == 'script':
         asset, text = _register_script(paths, payload, name=name, description=description, by_kind=by_kind,
-                                       by_display=by_display, roots=roots)
+                                       by_display=by_display, roots=roots, effects=effects)
     elif kind == 'skill':
         asset, text = _register_skill(paths, payload, name=name, description=description, by_kind=by_kind,
                                       by_display=by_display, roots=roots, now=now)
@@ -896,7 +899,7 @@ def monitor_workflow(owner_home, job_id) -> dict | None:
 #   CANDIDATE_ALREADY_SETTLED 并带出已有资产。rewire=True 只对工作流返回"由 agent 启动影子运行"的提示，这里不启动。
 # 函数用途: 批准并立即固化一个候选（S4 assets.candidates.approve 与工具 promote 的底层）。
 def approve_candidate(owner_home, candidate_id, *, name=None, description=None, rewire=False, actor,
-                      workspace_root=None) -> dict:
+                      workspace_root=None, effects=None, require_effects=False) -> dict:
     paths = _home(owner_home)
     row = _row(paths.owner_home_dir, candidate_id)
     if row is None:
@@ -905,9 +908,13 @@ def approve_candidate(owner_home, candidate_id, *, name=None, description=None, 
     if row[4] in _PROMOTED:
         raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'候选已经固化：{candidate_id}',
                                   detail={'status': row[4], 'asset': view['promoted_asset']})
+    if row[1] == 'script':
+        # agent 点名固化（scripts promote）与 agent 保存同一合同：副作用声明显式给出，缺了按 SCRIPT_EFFECTS_REQUIRED 拒绝（写入前）；
+        #   页面批准与维护拍自动固化是宿主登记（require_effects=False），不带声明时由 Store 记 undeclared。
+        effects = validate_effects_declaration(effects, required=require_effects)
     now = time.time()
     payload = _promote(paths, row[1], row[2], json.loads(row[7]), name=name, description=description, actor=actor,
-                       workspace_root=workspace_root, now=now)
+                       workspace_root=workspace_root, now=now, effects=effects if row[1] == 'script' else None)
     payload['approval'] = {'actor': _actor(actor)[1], 'at': _iso(now), 'previous_status': row[4]}
     if not _commit(paths.owner_home_dir, row[0], row[4], 'promoted', payload, now=now):
         current = _row(paths.owner_home_dir, candidate_id)
@@ -984,7 +991,8 @@ def set_candidate_rewire(owner_home, *, job_id, workflow_id, status, compared=0,
 #   已有候选（有则走 approve），没有就按各监控窗口内的指纹找来源监控（找不到也照样登记，只是不声明 uses），新建一条
 #   已固化候选，同一文件以后不再重复提议。
 # 函数用途: 按路径立即固化一个脚本或文档。
-def promote_path(owner_home, path, *, name=None, description=None, actor, workspace_root=None, window_days=None) -> dict:
+def promote_path(owner_home, path, *, name=None, description=None, actor, workspace_root=None, window_days=None,
+                 effects=None, require_effects=False) -> dict:
     paths = _home(owner_home)
     owner_dir = Path(paths.owner_home_dir)
     text = str(path or '').strip()
@@ -1019,9 +1027,12 @@ def promote_path(owner_home, path, *, name=None, description=None, actor, worksp
             raise AssetCandidateError('CANDIDATE_ALREADY_SETTLED', f'已经固化：{text}',
                                       detail={'status': row[4], 'asset': _view(row)['promoted_asset'],
                                               'candidate_id': row[0]})
+    if kind == 'script':
+        # 声明缺失或非法在登记候选之前就拒绝，不留下半截记录。
+        validate_effects_declaration(effects, required=require_effects)
     if rows:
         return approve_candidate(owner_dir, rows[0][0], name=name, description=description, actor=actor,
-                                 workspace_root=workspace_root)
+                                 workspace_root=workspace_root, effects=effects, require_effects=require_effects)
     shown = os.path.relpath(absolute, next(root for root in roots
                                            if os.path.realpath(absolute).startswith(os.path.realpath(root).rstrip('/') + '/')))
     job_id, evidence = _find_source_monitor(owner_dir, kind, sha, window_days or promotion_settings()[0])
@@ -1042,7 +1053,7 @@ def promote_path(owner_home, path, *, name=None, description=None, actor, worksp
                      (candidate_id, kind, job_id, fingerprint, 'pending', now, now,
                       json.dumps(payload, ensure_ascii=False, allow_nan=False)))
     return approve_candidate(owner_dir, candidate_id, name=name, description=description, actor=actor,
-                             workspace_root=workspace_root)
+                             workspace_root=workspace_root, effects=effects, require_effects=require_effects)
 
 
 # LLM: 只读各监控窗口内的指纹统计，按内容 sha 找轮次最多的那个监控；找不到返回 ('', None)。
