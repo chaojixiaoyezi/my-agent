@@ -183,12 +183,34 @@ def _inject_paused_tool_context(kwargs: dict, run: dict, paused: dict, tool_name
     return {**kwargs, 'wake_signal': {**wake, 'metadata': metadata, 'tool_names': merged}}
 
 
-def _finish_tool_round(agent, service, claim, signal, *, now, **result):
+def _finish_tool_round(
+    agent,
+    service,
+    claim,
+    signal,
+    *,
+    status: str,
+    response: str,
+    delivery_status: str,
+    delivery_reason: str,
+    error_code: str = '',
+    error_message: str = '',
+    now: float,
+) -> None:
     """工具轮自己确认 wake，须在终态提交后发出本轮产生的提醒。"""
     from ..conversation.background_delivery import flush_attention
     from ..conversation.task_run_closeout import settle_terminal_task_run
 
-    if service.finish(claim, now=now, **result) is None:
+    if service.finish(
+        claim,
+        status=status,
+        response=response,
+        delivery_status=delivery_status,
+        delivery_reason=delivery_reason,
+        error_code=error_code,
+        error_message=error_message,
+        now=now,
+    ) is None:
         return
     service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
     settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None),
@@ -253,5 +275,6 @@ def _recover_tool_delivery(agent, service, claim, signal, kwargs):
                              delivery_reason='tool_rule_result', now=now)
         return True
     _finish_tool_round(agent, service, claim, signal, status='done', response=frozen.content,
-                       delivery_status=commit.delivery_status, delivery_reason='tool_rule_result', now=now)
+                       delivery_status=commit.delivery_status, delivery_reason='tool_rule_result',
+                       error_code='', error_message='', now=now)
     return True
