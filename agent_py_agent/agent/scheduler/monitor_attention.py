@@ -54,9 +54,13 @@ def _effective_policy(job) -> dict:
         return dict(NOTICE_POLICY_DEFAULTS)
 
 
-# 函数用途: 业务部分成功不计入失败退避（PB 把 foreach 部分失败标成显式状态后在集成时接入同一标记）。
+# 函数用途: 业务部分成功不计入失败退避。工作流目标以轮次结束时从运行账本记下的事实为准（失败步骤报
+#   WORKFLOW_BATCH_PARTIAL_FAILURE 且带逐项清单；运行级错误码只是 WORKFLOW_FAILED），其它目标沿原错误码。
 def is_partial_result(run) -> bool:
     outcome = run.get('target_outcome') if isinstance(run.get('target_outcome'), dict) else {}
+    recorded = outcome.get('workflow_run') if isinstance(outcome.get('workflow_run'), dict) else {}
+    if recorded.get('partial_failure') is True:
+        return True
     facts = _response_facts(run)
     return PARTIAL_RESULT_CODE in (run.get('error_code'), outcome.get('error_code'), facts.get('error_code'),
                                    facts.get('reported_error_code'))
