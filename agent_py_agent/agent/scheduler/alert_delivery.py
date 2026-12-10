@@ -222,7 +222,8 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         return None
     if run.get('makeup_for') and options.get('frozen_retry') is None and delivery.task_status(request) == 'completed':
         from ..conversation.background_delivery import _uncommitted_delivery
-        return _uncommitted_delivery('', 'suppressed')
+        business, *_ = _credential_safe_business(delivery, request, _business_result(content, options, {}), options)
+        return _uncommitted_delivery(project_user_reply(business['content'], finalized=True).content, 'suppressed')
     if normalize_delivery(run.get("delivery"))["mode"] not in TARGET_DELIVERY_MODES:
         topic = _topic_delivery(delivery, request, reconcile_only=options.get('frozen_retry') is not None)
         return (record_one(topic, request, context, content, **options)
