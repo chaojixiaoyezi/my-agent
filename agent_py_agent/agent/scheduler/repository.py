@@ -810,7 +810,7 @@ class _SchedulerJobOperations:
             active, _error = self._parse_run(store["runs"].get(run_id))
             if (run["owner"] != self.owner or job is None or run_id not in job.get("cancel_pending_run_ids", ())
                     or (active is not None and any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY))
-                    or (retry and (active is not None or run["status"] != "unknown"))):
+                    or (retry and (run_id in store["runs"] or run["status"] not in _TERMINAL_RUN_STATUSES))):
                 return {}
             checks = job.get("cancel_cleanup_checks", {})
             before = dict(cancel_cleanup_check(job, run_id))
