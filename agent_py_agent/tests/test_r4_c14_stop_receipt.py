@@ -229,3 +229,28 @@ def test_one_corrupt_task_read_leaves_original_stop_scope_unverified(gateway, mo
     assert read_json_file(path)["stop_manifest"]["candidates"] == manifest["candidates"]
     assert tasks.load(hidden).status == "active" and source.read_bytes() == original
     assert later.is_file() and not read_json_file(later).get("cancel_requested")
+
+
+def test_redriven_stop_without_new_outcome_names_the_frozen_running_target():
+    """CI5：重驱发现冻结目标已停、本拍没有新执行结果时，completed 结论仍标原在跑回合（普通 /stop 没有 expected_turn_id）。"""
+    from types import SimpleNamespace
+
+    manifest = {"stop_requests": ["turn-live", "turn-queued", "turn-other"], "stop_request_generations": {
+        "turn-live": ["gateway-attempt-1", 1, "run-1", "attempt-1"], "turn-queued": ["", 0, "", ""],
+        "turn-other": ["gateway-attempt-2", 1, "", ""]}}
+    acted = {"requests": ["turn-live"], "roots": [], "turns": [], "processes": []}
+    plain = SimpleNamespace(expected_turn_id="")
+    result = operations._redriven_stop_result(plain, None, acted, manifest)
+    assert (result["ok"], result["request_id"], result["delivery_status"]) == (True, "turn-live", "accepted"), result
+    assert result["details"] == {"redriven": False}
+    # 排队项不是在跑回合；多于一个在跑目标时不指认其一；客户端钉住的回合始终优先。
+    assert operations._redriven_stop_result(plain, None, {**acted, "requests": ["turn-queued"]}, manifest)["request_id"] == ""
+    both = {**acted, "requests": ["turn-live", "turn-other"]}
+    assert operations._redriven_stop_result(plain, None, both, manifest)["request_id"] == ""
+    pinned = SimpleNamespace(expected_turn_id="turn-pinned")
+    assert operations._redriven_stop_result(pinned, None, acted, manifest)["request_id"] == "turn-pinned"
+    # 首次领取晚于冻结的排队原件已有执行身份，同样是被停下的在跑回合。
+    late = {**manifest, "activated_first_claims": {"turn-queued": ["", "gateway-attempt-3", 0, "run-3", "attempt-3", 0.0]}}
+    queued = {**acted, "requests": ["turn-queued"]}
+    assert operations._redriven_stop_result(plain, None, queued, late)["request_id"] == "turn-queued"
+

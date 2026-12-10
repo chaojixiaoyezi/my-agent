@@ -1164,7 +1164,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
             partial = partial or targets.partial
             manifest = merge_stop_input_cleanup(manifest, targets)
             count_stop_outcome("redriven")
-        result = _redriven_stop_result(receipt, outcome, acted)
+        result = _redriven_stop_result(receipt, outcome, acted, manifest)
         manifest = {**manifest, "acted": acted}
         manifest = _classify_stop_first_delivery(agent, paths, scope, manifest, partial=partial)
         receipt = replace(receipt, stop_manifest=manifest)
@@ -1258,13 +1258,17 @@ def _stop_manifest_exact(manifest) -> bool:
             and not manifest.get("pending_input_cleanup") and not manifest.get("pending_authority_close"))
 
 
-def _redriven_stop_result(receipt, outcome, acted):
-    from .stop_convergence import STOP_TARGET_KINDS
+# LLM: 本拍没有可用的执行结果（目标已由耐久证据计入、无需重投）时合成结论。request_id 只标目标回合：普通 /stop
+#   没有 expected_turn_id，仍须标冻结清单里已停下的那个在跑请求，与首个执行结果同一口径，渠道才能绑定被停的回合。
+# 函数用途: 构造同 ID 重驱后的 stop 结果。
+def _redriven_stop_result(receipt, outcome, acted, manifest):
+    from .stop_convergence import STOP_TARGET_KINDS, acted_live_stop_request
 
     total = sum(len(acted[kind]) for kind in STOP_TARGET_KINDS)
     if outcome is not None and (outcome.get("ok") or not total):
         return outcome
-    return {"kind": "stop", "ok": bool(total), "request_id": receipt.expected_turn_id,
+    target = receipt.expected_turn_id or acted_live_stop_request(manifest, acted)
+    return {"kind": "stop", "ok": bool(total), "request_id": target,
             "message": f"已停止首次受理时冻结的 {total} 个目标。" if total else "首次受理时冻结的目标已不在运行。",
             "delivery_status": "accepted" if total else "", "details": {"redriven": outcome is not None}}
 
