@@ -382,7 +382,8 @@ def test_unsupported_media_does_not_keep_unusable_full_history(tmp_path, monkeyp
     agent, thread_id, ids, ok, facts = lifetime._run_host(tmp_path, monkeypatch, host)
     assert facts["released"] is True
     body_chars = lifetime.COUNT * lifetime.BODY_SIZE
-    limit = body_chars * 3 // (8 if host == "background" else 4)
+    # 与摘要期驻留用例同一正文口径和上限：后台取八分之一份历史（约 8 条正文），其余取四分之三。
+    limit = body_chars // 8 if host == "background" else body_chars * 3 // 4
     assert facts["entry_bytes"] < limit, (host, facts)
     thread = agent.conversation_store.threads.require(thread_id)
     chain = committed_compact_checkpoint_chain(agent, thread)

@@ -4,7 +4,6 @@ from __future__ import annotations
 import gc
 import json
 import linecache
-import threading
 import tracemalloc
 
 import pytest
@@ -46,52 +45,48 @@ def _seed_history(store, thread_id: str) -> list[str]:
     return ids
 
 
-# 函数用途: 列出 Thread 引导帧（启动后、进入 run 之前）的源码行，供驻留统计扣除解释器线程簿记。
-def _thread_bootstrap_lines() -> frozenset[tuple[str, int]]:
-    codes = [threading.Thread._bootstrap.__code__, threading.Thread._bootstrap_inner.__code__,
-             threading.Thread._set_ident.__code__]
-    return frozenset((code.co_filename, line) for code in codes
-                     for _start, _end, line in code.co_lines() if line is not None)
+# 一条旧历史正文在任何表示下（JSON 行、解码后的 str、UTF-8 bytes、单条消息 JSON）单块都落在这一区间。
+_HISTORY_TRACE_MIN = BODY_SIZE
+_HISTORY_TRACE_MAX = 4 * BODY_SIZE + 4096
 
 
-_THREAD_BOOTSTRAP_LINES = _thread_bootstrap_lines()
-
-
-# LLM: 解释器自己的字符串驻留表（sys.intern）在测量窗口内扩容时会一次性分配数 MB，与被测链路是否驻留旧历史无关；
-#   是否恰好在窗口内扩容取决于同一进程此前导入与运行过的测试（2026-09-27 全仓分片里技能扫描的 pathlib 驻留路径片段
-#   触发了一次 3.84MB 的扩容）。只扣除“由调用 sys.intern 的那一行分配”的记录，其余一律照算。
-#   同一扩容也会由窗口内首次导入的模块装载代码触发（单文件运行时 Gateway 链懒导入 multiprocess_active_input，
-#   dataclass 生成方法的那行 exec 同样分配 3.84MB），所以只再扣除 importlib 装载帧与 dataclasses 生成方法的 exec 行；
-#   单帧即可判定，不加深 tracemalloc 栈（加深会让三宿主用例慢到超时），请求期分配一律照算。
-#   自由线程 CPython（3.14t）给每个新线程分配一张按进程内堆类型总数定长的本线程引用计数表，在 Thread 引导帧
-#   （_bootstrap_inner → _set_ident）首次触碰堆类型时一次分配：单文件约 0.5 MiB/线程，CI 整套慢测进程约 2 MiB/线程。
-#   进程级单例线程（mcp-borrow-release、runtime-deadline 等）恰在本窗口懒启动时这块簿记会被算进来，与旧历史无关，
-#   所以只再扣除 Thread 自身引导帧上的分配；线程实际运行（run 及其调用）的分配照算。
-# 函数用途: 统计摘要入口仍驻留、且属于被测链路的内存字节数。
-def _run_owned_bytes(snapshot: tracemalloc.Snapshot) -> int:
-    total = 0
+# LLM: 测量窗口里驻留的旧历史就是一百多块“正文大小”的分配（128 条正文，每条都带对象头和前后缀，单块不会恰为 2 的幂），
+#   所以只计这一区间内、且不为 2 的幂的单块。解释器簿记一律不计：3.14t 每线程引用计数表按进程内唯一 ID 总数定长
+#   （2 的幂：单文件约 0.5–1 MiB，CI 多文件进程约 2 MiB），线程在窗口内首次触碰新堆类型时一次分配，归到当时任意一行
+#   （如 threading.py 的 _allocate_lock、process_session_store 的批量扫描），按源码行无法可靠扣除；sys.intern 表、
+#   导入装载与 dataclass 生成方法的扩容同样是远大于正文的单块。前 5 个分配点（总量、其中计入的正文量、块数、最大块）
+#   随事实一并返回，CI 失败时直接看出是驻留历史还是簿记。整段历史被拼成一块的形状不在本口径内。
+# 函数用途: 返回摘要入口仍驻留的旧历史正文字节数和前 5 个分配点说明。
+def _retained_history_bytes(snapshot: tracemalloc.Snapshot) -> tuple[int, str]:
+    retained = 0
+    sites: dict[tuple[str, int], list[int]] = {}
     for trace in snapshot.traces:
+        size = trace.size
+        body = _HISTORY_TRACE_MIN <= size < _HISTORY_TRACE_MAX and size & (size - 1) != 0
         frame = trace.traceback[-1]
-        if (frame.filename, frame.lineno) in _THREAD_BOOTSTRAP_LINES:
-            continue
-        if "sys.intern(" in linecache.getline(frame.filename, frame.lineno):
-            continue
-        if frame.filename.startswith("<frozen importlib.") or (
-                frame.filename.endswith("dataclasses.py") and "exec(" in linecache.getline(frame.filename, frame.lineno)):
-            continue
-        total += trace.size
-    return total
+        site = sites.setdefault((frame.filename, frame.lineno), [0, 0, 0, 0])
+        site[0] += size
+        site[2] += 1
+        site[3] = max(site[3], size)
+        if body:
+            site[1] += size
+            retained += size
+    top = sorted(sites.items(), key=lambda item: item[1][0], reverse=True)[:5]
+    return retained, "; ".join(
+        f"{'/'.join(name.rsplit('/', 2)[-2:])}:{line} total={total} history={history} blocks={blocks} max={largest} "
+        f"{linecache.getline(name, line).strip()[:60]!r}"
+        for (name, line), (total, history, blocks, largest) in top)
 
 
 # LLM: 只观测，不改变摘要结果：摘要辅助回复固定，业务 HTTP 只回一句完成并记录是否带当前任务。
 # 函数用途: 在第一次进入摘要时记录驻留内存与旧历史是否已解绑，并替换网络端。
 def _instrument(monkeypatch, host: str) -> dict:
-    facts = {"entry_bytes": None, "released": None, "business": 0, "task_in_payload": False}
+    facts = {"entry_bytes": None, "entry_sites": None, "released": None, "business": 0, "task_in_payload": False}
     original_summarize = compact._summarize
 
     def summarize(*args, **kwargs):
         if facts["entry_bytes"] is None:
-            facts["entry_bytes"] = _run_owned_bytes(tracemalloc.take_snapshot())
+            facts["entry_bytes"], facts["entry_sites"] = _retained_history_bytes(tracemalloc.take_snapshot())
             current = _HOST.get()
             recovery = getattr(current, "compact_recovery", current)
             facts["released"] = recovery.render_params.provider_history_messages == []
@@ -183,12 +178,13 @@ def _run_host(tmp_path, monkeypatch, host: str):
 def test_summary_phase_does_not_hold_old_request_history(tmp_path, monkeypatch, host):
     agent, thread_id, ids, ok, facts = _run_host(tmp_path, monkeypatch, host)
     body_chars = COUNT * BODY_SIZE
-    # 解绑前三宿主摘要入口驻留 8.9–10.2MB（旧历史约 8.4MB）；解绑后低于一份历史正文的四分之三。
+    # 按正文口径：旧历史仍被引用时三宿主摘要入口均约 8.4MB（128 条正文）；解绑后 0–38KB；上限为一份历史正文的四分之三。
     assert facts["released"] is True, "进入摘要时原参数的旧历史已解绑"
-    assert facts["entry_bytes"] is not None and facts["entry_bytes"] < body_chars * 3 // 4
+    assert facts["entry_bytes"] is not None and facts["entry_bytes"] < body_chars * 3 // 4, facts["entry_sites"]
     if host == "background":
-        # 有种子时后台不再保留最近消息正文（原约 1.32MB）：摘要入口从约 2.48MB 降到约 1.15MB。
-        assert facts["entry_bytes"] < body_chars * 3 // 8
+        # 有种子时后台不再保留最近消息正文（原约 20 条、1.32MB）：本口径下后台合法驻留不到一条正文（约 38KB），
+        #   上限取八分之一份历史（约 8 条正文），最近正文重新驻留即失败。
+        assert facts["entry_bytes"] < body_chars // 8, facts["entry_sites"]
     thread = agent.conversation_store.threads.require(thread_id)
     chain = committed_compact_checkpoint_chain(agent, thread)
     assert ok and thread.compact_generation == 1
