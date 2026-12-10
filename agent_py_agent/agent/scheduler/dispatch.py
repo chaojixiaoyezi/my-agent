@@ -13,6 +13,7 @@ from ..assets import AssetLockBusy
 from ..common.cancellation import ToolCancelled
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
+    SchedulerCancelCleanupProof,
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerStateError,
@@ -354,15 +355,12 @@ def _retry_cancellations(service, *, page=None, retries=None):
             finally:
                 retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
                 retries.move_to_end(run_id)
-        if receipts:
-            retries.pop(run_id)
-            page.after.draft = receipts[0]
-            page.resume_phase = True
-            return
-        # 退避到上限、本次停止重试仍未确认：waiting 轮次由调度自行结清（结果未确认、不重做），不再等管理员命令。
+        # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
-        if saturated and settle is not None and run.get("status") == "waiting":
+        if not receipts and saturated and settle is not None and run.get("status") in {"waiting", "unknown"}:
             outcome = settle(run, attempts=attempts, held=held)
+            if cleanup := outcome.get("cleanup_proof"):
+                receipts.append(cleanup)
             if outcome.get("settled"):
                 if not outcome.get("job_deleted"):
                     # 本轮结清后，提醒走原会话车道投递，避免外部延迟耗尽调度写回预算。
@@ -371,6 +369,11 @@ def _retry_cancellations(service, *, page=None, retries=None):
                 return
             if outcome.get("held"):
                 retries[run_id] = replace(retries[run_id], held=True)
+        if receipts:
+            retries.pop(run_id)
+            page.after.draft = receipts[0]
+            page.resume_phase = True
+            return
 
 
 # LLM: 管理员显式运维入口（runtime-stale-attempts / runtime_governance settle_stale_attempts）调用；调度退避到上限后的自行结清
@@ -394,7 +397,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from ..subagents.cancellation import admin_stop_settlement_facts
     from .active_run_closeout import _task_execution_claim_live_or_unknown
-    from .repository import _CANCEL_CLEANUP_IDENTITY, SchedulerCancelCleanupProof
+    from .repository import _CANCEL_CLEANUP_IDENTITY
     from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
@@ -460,16 +463,18 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
 #   下一次到上限的重试仍不齐也结清，作业不因一轮无限冻结。结清 = 原行同事务记终态 unknown + 结清回执（未确认/存活宿主事实留给
 #   后台继续清理与管理员隔离清单）+ apply_attention 记未确认轮次并排一条提醒（/schedule settle）；不重做、不改子代理事实、不发信号。
 #   计划已删除（含被删后重建替换）或已不存在时同样按同一上限结清，只留终态历史与结清回执，不发提醒、不碰替换它的新计划。
-# 函数用途: 系统自行结清一条取消清理长期未确认的 waiting 定时运行，返回逐条事实（settled / held / 原因码）。
+# 函数用途: 结清等待轮次，或为已归档轮次返回可提交的清理证明。
 def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, now=None):
     from .monitor_attention import CANCEL_UNCONFIRMED_CODE
-    from .repository import SchedulerConflictError, SchedulerNotFoundError, SchedulerRunFinish
+    from .repository import SchedulerConflictError, SchedulerRunFinish
 
     current = time.time() if now is None else float(now)
     run_id = str(run['run_id'])
     item = _stale_cancellation_item(agent, repository, getattr(agent, 'scheduler_service', None), run,
                                     current=current, older_than_seconds=0.0, apply=False)
     active = repository.get_active_run(run_id)
+    if active is None and run.get('status') == 'unknown' and item['eligible']:
+        return {**item, 'cleanup_proof': SchedulerCancelCleanupProof(run, active=False)}
     if (active is None or active.get('status') != 'waiting' or not active.get('cancel_requested_at')
             or active.get('cancel_cleanup_confirmed') is True or item['reason_code'] == 'SCHEDULER_RUN_NOT_WAITING'):
         return {**item, 'settled': False}

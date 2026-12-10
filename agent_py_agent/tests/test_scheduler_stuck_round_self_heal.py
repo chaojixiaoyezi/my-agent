@@ -326,6 +326,38 @@ def test_slow_self_settlement_notice_is_recorded_once(tmp_path, owner, monkeypat
 
 
 @pytest.mark.parametrize("owner", OWNERS)
+def test_archived_held_round_cleans_up_after_runner_exits_without_closing_session(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        stale_scheduler_cancellations,
+    )
+
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as runner:
+        try:
+            agent, repo, job, stuck, child = _stuck_round(tmp_path, owner, runner_pid=runner.pid)
+            run_id = stuck["run_id"]
+            tick = _ticker(agent, monkeypatch)
+            frozen = float(job["next_run_at"])
+            tick(now=frozen - 30, steps=10)
+            assert repo.get_active_run(run_id) is None and runner.poll() is None
+            assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == [run_id]
+            terminal = repo.effect_run(run_id)
+            assert terminal["cancel_cleanup_settlement"]["held_reason_code"] == "CHILD_RUNNER_STILL_ALIVE"
+        finally:
+            runner.stdin.close()
+            runner.wait(timeout=10)
+
+    assert agent.subagents.load(child.id).attributes["runner_session"]["status"] == "running"
+    (item,) = stale_scheduler_cancellations(agent, older_than_seconds=0, apply=False)
+    assert item["eligible"] and item["reason_code"] == "CANCEL_CLEANUP_SETTLEABLE", item
+    tick(now=frozen + 5, steps=10)
+    assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == []
+    assert repo.effect_run(run_id) == terminal
+    assert len(_notices(agent, job)) == 1
+    (later,) = _job_runs(repo, job["job_id"])
+    assert later["run_id"] != run_id and later["trigger"] == "due"
+
+
+@pytest.mark.parametrize("owner", OWNERS)
 def test_runtime_backed_unknown_parent_reconciles_its_blocked_child(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.conversation.runtime_reconciliation import (
         inspect_parent_terminal,
