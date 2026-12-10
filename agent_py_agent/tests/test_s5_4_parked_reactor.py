@@ -470,8 +470,11 @@ def test_select_timeout_follows_deadline_then_blocks_forever_when_empty(harness,
     assert resumed_at >= response.deadline
     _until(lambda: selects.snapshot()[-1][1] is None)
     timeouts = [timeout for at, timeout in selects.snapshot() if at < resumed_at]
-    # 有提示订阅的来源补查在 60 秒外，等待只由 0.4 秒的截止驱动：至少有一次超时接近整段截止。
-    assert any(timeout is not None and timeout > 0.25 for timeout in timeouts), timeouts
+    # 有提示订阅的来源补查在 60 秒外，等待只由 0.4 秒的截止驱动：至少有一次超时长于一拍补查节拍。
+    #   按节拍补查时每次 select 超时都不超过一拍（结构性上限），超过一拍只能来自截止；不按“接近整段截止”判，
+    #   因为截止从建响应时起算，CI 负载下移交到首次 select 已用去约 0.22 秒（[None, 0.179, 0.218]）。
+    tick = http_lanes.PARKED_RECHECK_TICK_SECONDS
+    assert any(timeout is not None and timeout > tick for timeout in timeouts), timeouts
     assert deferred.parked_count() == 0
 
 
