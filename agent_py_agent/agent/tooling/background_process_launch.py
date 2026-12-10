@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -46,14 +47,17 @@ BACKGROUND_START_ABANDON_SETTLE_SECONDS = 0.5
 LAUNCH_SPEC_SCHEMA = "background_process_launch.v6"
 
 
-# LLM: 启动等待取调用方真实剩余期限：显式给出的窗口原样用；否则按请求自带的宿主期限算剩余；两者都没有才用宽上限。
-# 函数用途: 返回本次启动等待宿主交接的秒数。
-def _startup_wait_seconds(request: BackgroundLaunchRequest, explicit: float | None) -> float:
+# LLM: 启动等待在入口只算一次单调时钟绝对截止时间，贯穿准入、预留、派生、观察与最终交接，不再分阶段重启倒计时。
+# 函数用途: 返回本次启动等待宿主交接的绝对单调时钟截止时间。
+def _startup_deadline(request: BackgroundLaunchRequest, explicit: float | None) -> float:
     if explicit is not None:
-        return explicit
+        deadline = time.monotonic() + explicit
+        if request.deadline_monotonic > 0:
+            return min(deadline, request.deadline_monotonic)
+        return deadline
     if request.deadline_monotonic > 0:
-        return max(0.1, request.deadline_monotonic - time.monotonic())
-    return BACKGROUND_START_DEFAULT_WAIT_SECONDS
+        return request.deadline_monotonic
+    return time.monotonic() + BACKGROUND_START_DEFAULT_WAIT_SECONDS
 
 
 # LLM: 仅新启动准入调用；不收紧历史validator，可信home不得从cwd补造，共享MCP的业务空字段不参与此门。
@@ -183,11 +187,14 @@ def start_background_process(
 ) -> HostedBackgroundProcess:
     if not request.argv or not all(isinstance(item, str) and item for item in request.argv):
         raise ValueError("managed background argv is invalid")
-    startup_timeout_seconds = _startup_wait_seconds(request, startup_timeout_seconds)
+    startup_deadline = _startup_deadline(request, startup_timeout_seconds)
     if launcher is not None:
         _require_admission(request)
+        remaining = startup_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("managed background startup timeout")
         try:
-            hosted = launcher(request, startup_timeout_seconds=startup_timeout_seconds)
+            hosted = launcher(request, startup_timeout_seconds=remaining)
         except BackgroundLaunchError:
             raise
         except Exception as exc:
@@ -220,9 +227,16 @@ def start_background_process(
         redaction_read, redaction_write = os.pipe()
     handed_off = False
     spec_path = store.root / ".launches" / f"{session_id}.json"
+    def check_launch_wait() -> None:
+        raise_if_cancelled()
+        if time.monotonic() >= startup_deadline:
+            raise _StartupAuthorityTimeout("managed background startup authority lock deadline")
+
     try:
-        with store.transaction() as transaction:
+        with store.transaction(wait_check=check_launch_wait) as transaction:
             _require_admission(request)
+            if time.monotonic() >= startup_deadline:
+                raise TimeoutError("managed background startup timeout")
             record = transaction.write(record)
             # 启动 spec 含命令参数，写走私有原语：目录缺失按 0700 建、文件出生 0600、原子替换；
             # 已存在的目录一律不动（不再显式 chmod 收紧）。
@@ -242,8 +256,10 @@ def start_background_process(
                     "spawn_nonce": spawn_nonce,
                 },
             )
-        with store.transaction() as transaction:
+        with store.transaction(wait_check=check_launch_wait) as transaction:
             _require_admission(request)
+            if time.monotonic() >= startup_deadline:
+                raise TimeoutError("managed background startup timeout")
             current = transaction.load(session_id)
             if current is None or current["stop_requested"] or current["status"] != "starting":
                 raise RuntimeError("managed background reservation revoked")
@@ -284,9 +300,11 @@ def start_background_process(
             with os.fdopen(redaction_write, "wb") as transport:
                 redaction_write = None
                 transport.write(json.dumps(values, ensure_ascii=False).encode("utf-8"))
-        _observe_startup(store, session_id, process.pid, birth, startup_timeout_seconds)
-        with store.transaction() as transaction:
+        _observe_startup(store, session_id, process.pid, birth, max(0.0, startup_deadline - time.monotonic()))
+        with store.transaction(wait_check=check_launch_wait) as transaction:
             _require_admission(request)
+            if time.monotonic() >= startup_deadline:
+                raise TimeoutError("managed background startup timeout")
             current = transaction.load(session_id)
             if (
                 current is None
@@ -308,6 +326,8 @@ def start_background_process(
         handed_off = True
         return HostedBackgroundProcess(process, record, store.root)
     except _StartupAuthorityTimeout as exc:
+        if process is None and not record.get("revision"):
+            raise BackgroundLaunchError(exc, record, True) from exc
         # 原记录锁仍可能被占用：先只按出生身份终止本次尚未交接的已知实例，不以 OS 回执代签持久退出。
         #   再在有界的锁等待内沿其它启动失败同一 _abort_launch 写停止意图并结清原记录（未开 child 记 not_started）：
         #   宿主未登记时死宿主回收按启动方仍活而不接手，启动方不结清这条预留就会永远停在 starting。锁仍被占就保留未确认。
@@ -322,8 +342,10 @@ def start_background_process(
         # 已按出生身份证实终止的实例不再交给 _abort_launch 二次终止：已回收的 Popen 拿不到确认回执，会把结清误记成未确认。
         survivor = None if receipts and all(receipt.confirmed for receipt in receipts) else process
         try:
-            with process_completion_deadline(time.monotonic() + BACKGROUND_START_ABANDON_SETTLE_SECONDS):
-                settled, confirmed = _abort_launch(store, record, survivor, birth)
+            settled, confirmed = _abort_launch(
+                store, record, survivor, birth,
+                lock_wait_seconds=BACKGROUND_START_ABANDON_SETTLE_SECONDS,
+            )
         except ProcessSessionCleanupError:
             raise BackgroundLaunchError(exc, record, False, cleanup.report, process=process) from exc
         raise BackgroundLaunchError(exc, settled, confirmed, process=process) from exc
@@ -432,13 +454,12 @@ def _host_settled_terminal(record: dict[str, object]) -> bool:
 def _observe_startup(
     store: ProcessSessionStore, session_id: str, host_pid: int, birth: str, timeout: float
 ) -> None:
-    deadline = time.monotonic() + max(0.1, timeout)
+    deadline = time.monotonic() + max(0.0, timeout)
     settled_at = None
     host_exited = False
 
     def check_authority_wait() -> None:
-        # running 后仍允许原短稳态观察，锁等待不能跨过同一总预算。
-        if time.monotonic() >= deadline + (BACKGROUND_START_SETTLE_SECONDS if settled_at is not None else 0):
+        if time.monotonic() >= deadline:
             raise _StartupAuthorityTimeout("managed background startup authority lock deadline")
 
     while True:
@@ -462,35 +483,43 @@ def _observe_startup(
         if host_exited:
             raise RuntimeError("managed background host exited without terminal authority")
         now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError("managed background startup timeout")
         if record["status"] == "running":
             settled_at = settled_at or now + BACKGROUND_START_SETTLE_SECONDS
             if now >= settled_at:
                 return
-        elif now >= deadline:
-            raise TimeoutError("managed background startup timeout")
         if _process_instance_terminated(host_pid, birth):
             host_exited = True
             continue
-        time.sleep(0.02)
+        time.sleep(min(0.02, max(0.0, deadline - now)))
+
+
+def _lock_wait_budget(seconds: float | None):
+    return process_completion_deadline(time.monotonic() + seconds) if seconds is not None else nullcontext()
 
 
 # LLM: 只重读并停止原 ID，不重新按任务选择；写回失败不抹去可能的启动副作用，launcher 永不进入终止列表。
+#   lock_wait_seconds 只约束每次等 Store 锁的耗时，在锁外终止进程之后重新起算，不让终止耗时挤掉无竞争的最终写回。
 # 函数用途: 撤销尚未交接的启动，清理已知实例，保留未知或确认未启动的原记录。
 def _abort_launch(
     store: ProcessSessionStore,
     record: dict[str, object],
     process: subprocess.Popen | None,
     birth: str,
+    *,
+    lock_wait_seconds: float | None = None,
 ) -> tuple[dict[str, object], bool]:
     confirmed = False
     try:
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(record["session_id"])
             if current is None:
                 return record, process is None
             record = transaction.write({**current, "stop_requested": True})
         if record["pid"]:
-            cleanup = stop_process_session(store, record, host_process=process)
+            stop_options = {"lock_wait_seconds": lock_wait_seconds} if lock_wait_seconds is not None else {}
+            cleanup = stop_process_session(store, record, host_process=process, **stop_options)
             return cleanup.record, cleanup.confirmed
         confirmed = process is None
         if process is not None:
@@ -498,7 +527,7 @@ def _abort_launch(
                 process.pid, process, expected_birth_token=birth, grace_seconds=0.5
             )
             confirmed = receipt.confirmed
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(record["session_id"])
             if current is not None and not current["child_launch_started"]:
                 record = transaction.write(

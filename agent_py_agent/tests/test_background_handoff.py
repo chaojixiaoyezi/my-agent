@@ -699,3 +699,249 @@ def test_abandoned_startup_settles_reservation_instead_of_leaving_starting(tmp_p
     assert isinstance(error.cause, TimeoutError) and barrier.statuses == ["starting"]
     record = launch.ProcessSessionStore(tmp_path / "authority").load(error.record["session_id"]).record
     assert record["status"] == "not_started" and record["stop_requested"] and error.cleanup_confirmed, record
+
+
+# 回归（HC2R Finding 4）：启动入口须只计算一次绝对截止时间并贯穿准入、预留、派生、观察与最终交接，
+#   不能在准入消耗部分预算后又按完整相对窗口重新起算；覆盖 TUI 与飞书两类 owner。
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu:ou_synthetic_owner"])
+def test_single_startup_deadline_deducts_admission_for_injected_launcher(tmp_path, monkeypatch, owner_id):
+    import inspect
+    from unittest.mock import Mock
+
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    req = managed_request(
+        tmp_path,
+        access_scope=ProcessAccessScope(owner_id, "thread-test", str(tmp_path)),
+        deadline_monotonic=101.0,
+        authority_check=lambda: now.__setitem__(0, 100.8),
+    )
+    hosted = launch.HostedBackgroundProcess(
+        SimpleNamespace(wait=lambda **_kw: 0),
+        {"session_id": "bg-fake", "pid": 0, "started_at": 0, "status": "exited", "exit_code": 0},
+        req.store_root,
+    )
+    backend = Mock(return_value=hosted)
+    inspect.unwrap(launch.start_background_process)(req, launcher=backend)
+    assert backend.call_args.kwargs["startup_timeout_seconds"] == pytest.approx(0.2)
+
+
+def test_single_startup_deadline_bounds_native_observation_and_final_handoff(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(launch.time, "sleep", lambda dt: now.__setitem__(0, now[0] + dt))
+
+    calls = [0]
+
+    def slow_authority():
+        calls[0] += 1
+        if calls[0] == 2:
+            now[0] = 100.8  # 预留与派生消耗 0.8s，仅剩 0.2s 预算
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(launch, "_process_instance_terminated", lambda *a: False)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("SIGTERM", True, -15, 1),
+    )
+
+    orig_tx = ProcessSessionStore.transaction
+    observe_polls = [0]
+
+    @contextmanager
+    def tx_publishes_running_near_deadline(self, *a, **kw):
+        with orig_tx(self, *a, **kw) as tx:
+            if kw.get("wait_check") is not None and calls[0] >= 2:
+                observe_polls[0] += 1
+                if observe_polls[0] == 7:
+                    for path in self.root.glob("bg-*.json"):
+                        rec = tx.load(path.stem)
+                        if rec and rec["status"] == "starting":
+                            tx.write({
+                                **rec,
+                                "status": "running",
+                                "pid": 731,
+                                "pid_birth_token": "birth:731",
+                                "child_pid": 732,
+                                "child_pid_birth_token": "birth:732",
+                                "child_launch_started": True,
+                                "started_at": 1.0,
+                            })
+            yield tx
+
+    monkeypatch.setattr(ProcessSessionStore, "transaction", tx_publishes_running_near_deadline)
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(
+            managed_request(tmp_path, authority_check=slow_authority),
+            startup_timeout_seconds=1.0,
+        )
+    assert isinstance(caught.value.cause, TimeoutError)
+    assert now[0] <= 101.05
+
+
+def test_final_handoff_transaction_obeys_same_startup_deadline(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(launch, "_process_instance_terminated", lambda *a: False)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("SIGTERM", True, -15, 1),
+    )
+
+    orig_tx = ProcessSessionStore.transaction
+    observed_wait_checks = []
+    phase = {"after_observe": False}
+
+    def fake_observe(store, session_id, pid, birth, timeout):
+        with orig_tx(store) as tx:
+            rec = tx.load(session_id)
+            tx.write({
+                **rec,
+                "status": "running",
+                "pid": pid,
+                "pid_birth_token": birth,
+                "child_pid": 732,
+                "child_pid_birth_token": "birth:732",
+                "child_launch_started": True,
+                "started_at": 1.0,
+            })
+        phase["after_observe"] = True
+
+    @contextmanager
+    def capture_handoff_tx(self, *a, **kw):
+        if phase["after_observe"]:
+            observed_wait_checks.append(kw.get("wait_check"))
+            phase["after_observe"] = False
+            if kw.get("wait_check") is not None:
+                now[0] = 101.5
+                kw["wait_check"]()
+        with orig_tx(self, *a, **kw) as tx:
+            yield tx
+
+    monkeypatch.setattr(launch, "_observe_startup", fake_observe)
+    monkeypatch.setattr(ProcessSessionStore, "transaction", capture_handoff_tx)
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(managed_request(tmp_path), startup_timeout_seconds=1.0)
+    assert observed_wait_checks and observed_wait_checks[0] is not None
+    assert isinstance(caught.value.cause, TimeoutError)
+
+
+# 回归（HC2R Finding 7）：放弃启动后的 0.5s 结清上限只能覆盖等 Store 锁的时间，且须在锁外终止进程之后重新起算；
+#   终止耗时超过 0.5s 时，无竞争的最终写回绝不能被提前放弃而留下 starting/stop_requested 僵尸预留。
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu:ou_synthetic_owner"])
+def test_slow_reap_outside_lock_does_not_strand_unbound_reservation(tmp_path, monkeypatch, owner_id):
+    from agent_py_agent.agent.tooling import process_session_store as store_mod
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: now[0])
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(
+        launch,
+        "_observe_startup",
+        lambda *a, **k: (_ for _ in ()).throw(launch._StartupAuthorityTimeout("forced authority timeout")),
+    )
+
+    first = [True]
+
+    def slow_kill(*a, **k):
+        now[0] += 0.6
+        if first[0]:
+            first[0] = False
+            return ProcessTerminationReceipt("identity_unavailable", False, None, 0, (731,))
+        return ProcessTerminationReceipt("SIGTERM", True, -15, 1)
+
+    monkeypatch.setattr(launch, "terminate_process_tree", slow_kill)
+    req = managed_request(
+        tmp_path,
+        access_scope=ProcessAccessScope(owner_id, "thread-test", str(tmp_path)),
+    )
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(req)
+    saved = ProcessSessionStore(tmp_path / "authority").load(caught.value.record["session_id"]).record
+    assert saved["status"] == "not_started"
+    assert saved["stop_requested"] is True
+    assert caught.value.cleanup_confirmed is True
+
+
+def test_slow_reap_outside_lock_does_not_strand_bound_host_record(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import process_session_store as store_mod
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cleanup_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: now[0])
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+
+    def bind_then_timeout(store, session_id, pid, birth, timeout):
+        with store.transaction() as tx:
+            rec = tx.load(session_id)
+            tx.write({**rec, "pid": pid, "pid_birth_token": birth})
+        raise launch._StartupAuthorityTimeout("forced authority timeout")
+
+    monkeypatch.setattr(launch, "_observe_startup", bind_then_timeout)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("identity_unavailable", False, None, 0, (731,)),
+    )
+
+    def slow_frozen_kill(*a, **k):
+        now[0] += 0.6
+        return (ProcessTerminationReceipt("SIGTERM", True, -15, 1),)
+
+    monkeypatch.setattr(cleanup_module, "_terminate_frozen_instances", slow_frozen_kill)
+    monkeypatch.setattr(cleanup_module, "_process_instance_terminated", lambda *a: True)
+
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(managed_request(tmp_path))
+    saved = ProcessSessionStore(tmp_path / "authority").load(caught.value.record["session_id"]).record
+    assert saved["status"] == "not_started"
+    assert saved["stop_requested"] is True
+    assert caught.value.cleanup_confirmed is True
+
+
+# 回归（HC2R Finding 9）：delay_first_host_startup 的屏障须无缝衔接派生阶段持有的 Store 锁，
+#   即使主线程进入 _observe_startup 前被调度延迟，宿主也无法先一步发布 running/exited。
+@_requires_background_launcher_identity
+@pytest.mark.parametrize("inject_mode", ["host_first", "sleep_before_observe"])
+def test_startup_barrier_is_deterministic_despite_parent_scheduling_delay(tmp_path, monkeypatch, inject_mode):
+    barrier = delay_first_host_startup(
+        monkeypatch,
+        hold_seconds=0.0 if inject_mode == "host_first" else 0.5,
+    )
+    wrapped = launch._observe_startup
+
+    def delayed_observe(store, sid, *args):
+        if inject_mode == "host_first":
+            end = time.monotonic() + 5
+            while store.load(sid).record["status"] == "starting" and time.monotonic() < end:
+                time.sleep(0.01)
+        else:
+            time.sleep(0.3)
+        return wrapped(store, sid, *args)
+
+    monkeypatch.setattr(launch, "_observe_startup", delayed_observe)
+    try:
+        hosted = launch.start_background_process(managed_request(tmp_path, code="pass"))
+        assert hosted.process.wait(timeout=10) == 0
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"]

@@ -714,3 +714,62 @@ def test_external_workspace_background_log_uses_canonical_session_authority(tmp_
     detail = inspect_background_process(owner, payload["session_id"])
     assert detail["session_id"] == payload["session_id"]
     assert "canonical-log" in "\n".join(detail["log_tail"])
+
+
+# 回归（HC2R Finding 3）：工具预算在派发前（含沙箱/网络准备期间）耗尽时，不得再把 max(0.1, remaining) 当正窗口启动宿主，
+#   必须释放已申请网络资源并返回既有 TOOL_TIMEOUT / not_started / deadline_exceeded 结果；覆盖 TUI 与飞书两类 owner。
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu:ou_synthetic_owner"])
+@pytest.mark.parametrize("expire_during_provisioning", [False, True])
+def test_expired_background_launch_budget_refuses_dispatch_without_starting_host(
+    tmp_path, monkeypatch, owner_id, expire_during_provisioning
+):
+    from unittest.mock import Mock
+
+    from agent_py_agent.agent.tooling import shell
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
+    from agent_py_agent.agent.tooling.process_session_store import process_session_store_root
+
+    root = tmp_path.resolve()
+    now = [100.0]
+    monkeypatch.setattr(shell.time, "monotonic", lambda: now[0])
+    start = Mock(side_effect=AssertionError("budget expired: must not call start_background_process"))
+    released = []
+
+    class _FakeEgress:
+        netns_handle = object()
+        network_access = "disabled"
+        route = None
+
+        def provision_netns(self):
+            if expire_during_provisioning:
+                now[0] = 102.0
+
+        def effective_netns_plan(self):
+            return None
+
+        def release(self):
+            released.append(True)
+
+    monkeypatch.setattr(shell, "_sandbox_network_plan", lambda _self: _FakeEgress())
+    monkeypatch.setattr(shell, "_background_command_argv", lambda *a, **k: ["true"])
+    monkeypatch.setattr(shell, "start_background_process", start)
+
+    deadline = 101.0 if expire_during_provisioning else 99.0
+    outcome = shell.ShellTool(root)._start_background_command(
+        "true",
+        root,
+        (None, None, None),
+        ProcessAccessScope(owner_id, "thread-1", str(root)),
+        launch_deadline=deadline,
+    )
+    start.assert_not_called()
+    assert not outcome.ok
+    assert outcome.error_code == "TOOL_TIMEOUT"
+    assert outcome.effect_outcome == "not_started"
+    assert outcome.result_envelope["process"] == {"status": "not_started", "reason": "deadline_exceeded"}
+    assert "TOOL_DEADLINE_EXCEEDED" in outcome.output
+    if expire_during_provisioning:
+        assert released == [True]
+    # 预算耗尽拒派发不应在当前用例的会话日志目录残留空日志文件
+    log_dir = process_session_store_root(root, str(root)) / ".background_jobs"
+    assert not list(log_dir.glob("job-*.log")) if log_dir.exists() else True
