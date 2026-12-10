@@ -326,12 +326,16 @@ class FeishuCloudTool(BaseTool):
             if params['action'] in USER_ONLY_ACTIONS:
                 from ..user_space.admin_channel_identity import find_active_admin_channel_identity
 
-                # 本人只读必为 identity=user（adapter 是已核验的本人身份）；与 Gateway 共用有效管理员绑定判断。
-                admin = find_active_admin_channel_identity(
-                    self.agent.config, self.agent.home_paths.root, 'feishu', adapter.actor_id,
-                ) is not None
+                # 本人只读必为 identity=user（adapter 是已核验的本人身份）；惰性按 Gateway 规则核对管理员，
+                # 仅在 docs_search 命中通讯录范围拒绝时才读绑定，任何读取异常在读取层降级并记录告警。
+                def _is_contact_range_admin() -> bool:
+                    return find_active_admin_channel_identity(
+                        self.agent.config, self.agent.home_paths.root, 'feishu', adapter.actor_id,
+                        raise_on_error=True,
+                    ) is not None
+
                 payload = run_user_read(adapter, cloud_request, params, owner_id=str(self.agent.home_paths.owner_id),
-                                        requested_scopes=requested_scopes, admin=admin)
+                                        requested_scopes=requested_scopes, admin=_is_contact_range_admin)
                 payload['resource_authorization'] = dict(PLATFORM_READ_AUTHORIZATION)
                 envelope = ({'tool_output_policy': {'live_prompt_output': docs_search_live_view(payload)}}
                             if params['action'] == 'docs_search' else {})

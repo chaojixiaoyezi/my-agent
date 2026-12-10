@@ -204,10 +204,22 @@ class _ReadSession:
         self.request = request
         # 本人授权申请过的 scope（等于部署配置，授权记录已核对一致）；没申请的可选 scope 不发注定失败的请求。
         self.requested_scopes = frozenset(requested_scopes)
-        # 调用人是否为已绑定的管理员：只有管理员能在开发者后台做决定，普通用户的说明不带后台步骤。
-        self.admin = admin
+        # 调用人是否为有效管理员：允许传惰性判断函数，仅在确实需要通讯录范围提示时才读取绑定。
+        self._admin = admin
         self.deadline = time.monotonic() + _LIMITS.CALL_BUDGET_SECONDS
         self.requests = 0
+
+    def is_admin(self) -> bool:
+        if callable(self._admin):
+            try:
+                self._admin = bool(self._admin())
+            except Exception as exc:  # noqa: BLE001 可选管理员提示的绑定读取绝不能中断云文档只读。
+                _LOGGER.warning(
+                    'docs_search admin binding check failed; falling back to plain coverage: exception_type=%s',
+                    type(exc).__name__,
+                )
+                self._admin = False
+        return bool(self._admin)
 
     def remaining(self) -> float:
         return self.deadline - time.monotonic()
@@ -489,7 +501,7 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
     if failed:
         message = f'{failed} 位所有者姓名暂不可见，已留空。'
         ranged = sorted(code for code in codes if int(code) in _CONTACT_RANGE_CODES)
-        if ranged and session.admin:
+        if ranged and session.is_admin():
             message += (f'其中 {sum(codes[code] for code in ranged)} 位被飞书以不在本应用通讯录权限范围内拒绝（错误码 {"、".join(ranged)}）。'
                         '请管理员决定：是否在飞书开发者后台 → 本应用 →「权限管理」→「数据权限」→「通讯录权限范围」加入这些人所在的部门'
                         '（或选择全部成员），再创建并发布新版本；生效后重新搜索即可显示姓名。不扩大则姓名继续留空，命中、链接与更新时间不受影响。'
