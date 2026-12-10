@@ -102,11 +102,13 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         service.repository.record_rule_result(claim.run_id, claim.claim_id,
             parsed if isinstance(parsed, dict) else {'call_id': execution.call.call_id, 'ok': True})
     # needs_repair 也随已经退出的失败工具返回。它可供下游修复规则观察，不能把本轮改成成功或借同一 claim 再开模型。
-    breakpoint = needs_repair and (parsed.get('status') == 'paused_for_resume' or
-        (parsed.get('ok') is not False and parsed.get('status') != 'failed'))
+    breakpoint = (execution.result.effect_outcome != 'unknown'
+        and needs_repair and parsed.get('effect_outcome') != 'unknown'
+        and (parsed.get('status') == 'paused_for_resume'
+             or (parsed.get('ok') is not False and parsed.get('status') != 'failed')))
     confirmed = ok or breakpoint
     if breakpoint and notify is not None and str(claim.run.get('prompt') or '').strip():
-        return notify(kwargs)
+        return notify(_inject_paused_tool_context(kwargs, claim.run, parsed, action['name']))
     now = time.time()
     service.conversation_store.tasks.update_status({'task_id': claim.run_id, 'status': 'completed' if confirmed else 'abandoned',
         'expected_status': 'active', 'now': now})
@@ -144,6 +146,41 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         delivery_status=commit.delivery_status if commit is not None else 'suppressed',
         delivery_reason='tool_rule_result' if commit is not None else 'tool_only_internal_result',
         error_code=code, error_message=error_message, now=now)
+
+
+def _inject_paused_tool_context(kwargs: dict, run: dict, paused: dict, tool_name: str) -> dict:
+    """把脱敏有界（<= 4096 字节）断点上下文拼入修复轮调度提示，并预载对应修复工具。"""
+    from ..common.log_redaction import redact_sensitive_value
+    from ..conversation.runtime import wake_signal_payload
+
+    wake = wake_signal_payload(kwargs.get('wake_signal'))
+    if not isinstance(wake, dict):
+        return kwargs
+    priority = (
+        'workflow_id', 'workflow_run_id', 'status', 'needs_repair',
+        'failed_step_id', 'error_code', 'error_message', 'next_action', 'breakpoint',
+    )
+    ordered = {k: paused[k] for k in priority if k in paused}
+    for k, v in paused.items():
+        if k not in ordered and k != 'display':
+            ordered[k] = v
+    raw = json.dumps(redact_sensitive_value(ordered), ensure_ascii=False, indent=2)
+    encoded = raw.encode('utf-8')
+    if len(encoded) > 4096:
+        raw = encoded[:4096].decode('utf-8', errors='ignore')
+    metadata = dict(wake.get('metadata') or {})
+    base_prompt = str(metadata.get('scheduler_prompt') or run.get('prompt') or '').strip()
+    block = (
+        '\n\n[paused_workflow_context]\n'
+        f'{raw}\n'
+        '上述确定性运行已停在可恢复断点（paused_for_resume）并升级由你接手修复。'
+        '请结合该断点上下文核查失败步骤并完成修复或恢复续跑。'
+    )
+    metadata['scheduler_prompt'] = f'{base_prompt}{block}'.strip()
+    preload = ['workflows', 'scripts'] if tool_name == 'workflows' else [tool_name]
+    existing = wake.get('tool_names')
+    merged = list(dict.fromkeys([*(existing if isinstance(existing, list) else ()), *preload]))
+    return {**kwargs, 'wake_signal': {**wake, 'metadata': metadata, 'tool_names': merged}}
 
 
 def _finish_tool_round(agent, service, claim, signal, *, now, **result):

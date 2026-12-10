@@ -45,8 +45,32 @@ def execute_tool_work(agent, params: RunParams, *, tool_name: str, arguments: di
                 execution_states=result.states, actor="host"))
             if is_interrupted():
                 raise InterruptedError("宿主工具执行已中断")
-            turn.runtime_status = "ok" if result.result.ok else "failed"
-            return result, outputs[-1] if outputs else ""
+            output = outputs[-1] if outputs else ""
+            turn.runtime_status = (
+                "ok" if result.result.ok or _is_confirmed_host_breakpoint(tool_name, result.result, output) else "failed"
+            )
+            return result, output
+
+
+def _is_confirmed_host_breakpoint(tool_name: str, result, output: str) -> bool:
+    """确定性暂停断点（非未知副作用）属于已确认宿主阶段，使同租约后续模型修复轮可合法换代。"""
+    if getattr(result, "effect_outcome", "") == "unknown" or tool_name not in ("workflows", "scripts"):
+        return False
+    if not isinstance(output, str) or not output.lstrip().startswith("{"):
+        return False
+    import json
+
+    try:
+        parsed = json.loads(output)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(parsed, dict) or parsed.get("effect_outcome") == "unknown":
+        return False
+    needs_repair = parsed.get("needs_repair") is True or parsed.get("status") == "paused_for_resume"
+    return needs_repair and (
+        parsed.get("status") == "paused_for_resume"
+        or (parsed.get("ok") is not False and parsed.get("status") != "failed")
+    )
 
 
 # LLM: 只装配已有 ToolLoopExecuteParams，不启动模型或消费输入；原 run/attempt、工作区、取消及归档配置沿用宿主绑定。

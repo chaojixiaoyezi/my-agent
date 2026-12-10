@@ -198,3 +198,216 @@ def test_error_closeout_sends_attention_even_when_the_lane_raises(tmp_path, monk
                 if (r.metadata or {}).get("monitor_attention_notice")] == ["first_failure"]
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+def _paused_workflow_monitor(
+    workspace, home, provider, owner_id, *, repair_prompt="", on_error="escalate_to_agent", effects="read_only",
+):
+    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", enable_plugins=False, my_agent_home=str(home),
+        my_agent_owner_provider=provider, my_agent_owner_kind="main" if provider == "local" else "user",
+        my_agent_owner_id=owner_id), workspace)
+    agent.backend = _Backend()
+    agent.backend.probe_tool_capability = lambda: ProviderToolCapability(
+        provider="synthetic", endpoint="local://test", model="test", stream=False,
+        native_supported=True, evidence="synthetic",
+    )
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    channels = _RetryDelivery()
+    channels.status = "not_applicable" if provider == "local" else "sent"
+    agent.delivery_service = channels
+    store = agent.conversation_store
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store, "scheduler_service": agent.scheduler_service})
+    origin = store.threads.get_or_create({
+        "channel": provider, "channel_conversation_id": "oc_monitor_fixture", "channel_user_id": owner_id,
+        "canonical_user_id": owner_id, "owner_id": agent.home_paths.owner_id,
+        "owner_home": str(agent.home_paths.owner_home_dir), "cwd": str(workspace),
+    })
+    params = RunParams(request_id="workflow-monitor-fixture", task_attributes={"conversation_thread_id": origin.thread_id})
+    if provider == "feishu":
+        params.host_channel_actor = actor_from_scope(agent, SimpleNamespace(channel=provider,
+            channel_conversation_id="oc_monitor_fixture", channel_user_id=owner_id), origin.thread_id, params.request_id)
+    agent._current_run_params = params
+    scripts = ScriptStore(agent.home_paths.owner_home_dir, workspace_root=workspace)
+    script = AssetDescriptor(id="collect_probe", kind="script", name="采集探测", metadata={"effects": effects})
+    scripts.save_script(script, 'raise ValueError("collect step deterministically failed")')
+    workflows = WorkflowStore(agent.home_paths.owner_home_dir, workspace_root=workspace)
+    workflows.save_workflow({
+        "descriptor": {"id": "wf_pause", "kind": "workflow", "name": "可自愈工作流", "owner_id": agent.home_paths.owner_id},
+        "steps": [{"step_id": "collect", "name": "采集步骤", "mode": "deterministic_script",
+                   "script_id": script.id, "on_error": on_error}],
+    })
+    tool = ScheduleTool(agent)
+    rule = {"id": "probe", "name": "工作流探测", "use_llm": False,
+            "tool": {"name": "workflows", "arguments": {"action": "run", "workflow_id": "wf_pause"}},
+            "schedule": {"kind": "every", "every_seconds": 60, "anchor_at": 1000, "timezone": "UTC"}}
+    if repair_prompt:
+        rule["prompt"] = repair_prompt
+    with patch("agent_py_agent.agent.scheduler.tool.time.time", return_value=900):
+        created = tool.execute({"action": "create", "name": "工作流断点监控", "description": "验证断点升级修复",
+                                "rules": [rule], "delivery": {"mode": "origin"}})
+    assert created.ok, created.output
+    return SimpleNamespace(agent=agent, scripts=scripts, script=script, workflows=workflows, tool=tool,
+        origin=origin, job_id=json.loads(created.output)["job"]["job_id"], scheduler=scheduler)
+
+
+@pytest.mark.parametrize("repair_prompt", ["", "请结合暂停断点补齐输出并恢复工作流"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_paused_workflow_monitor_runs_repair_turn_with_context_and_one_notice(
+    tmp_path, provider, owner_id, repair_prompt,
+):
+    case = _paused_workflow_monitor(tmp_path, tmp_path / "home", provider, owner_id, repair_prompt=repair_prompt)
+    try:
+        row = _round(case, 1000)
+        assert row["status"] == "done" and row["error_code"] == ""
+        paused = row["structured_result"]
+        assert paused["status"] == "paused_for_resume" and paused["needs_repair"] is True
+        assert paused["failed_step_id"] == "collect" and paused["workflow_id"] == "wf_pause"
+        job = json.loads(case.tool.execute({"action": "get", "job_id": case.job_id}).output)["job"]
+        assert job["rules"][0]["result"]["value"]["workflow_run_id"] == paused["workflow_run_id"]
+
+        assert len(case.agent.backend.prompts) == 1
+        seen_prompt = case.agent.backend.prompts[0]
+        expected_prompt = repair_prompt or "工作流断点监控"
+        assert expected_prompt in seen_prompt
+        assert "[paused_workflow_context]" in seen_prompt
+        assert paused["workflow_run_id"] in seen_prompt
+        assert '"failed_step_id": "collect"' in seen_prompt
+
+        root = case.agent.subagents.runtime_db.agent_run_for_run_id(row["run_id"])
+        assert root["current_attempt_generation"] == 2 and root["status"] == "done"
+
+        if provider == "local":
+            messages = [m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                        if m.role == "assistant"]
+            notices = [m for m in messages if (m.metadata or {}).get("monitor_attention_notice")]
+            assert len(messages) == 1 and len(notices) == 0
+        else:
+            attempts = case.agent.delivery_service.attempts
+            attention_attempts = [a for a in attempts if a[0].idempotency_key.startswith("monitor-attention:")]
+            assert len(attempts) == 1 and len(attention_attempts) == 0
+            ctx, _, receipt = attempts[0]
+            assert ctx.channel == "feishu" and ctx.target == owner_id and receipt.delivery_status == "sent"
+
+        # Guard: non-compact failed background predecessors on the same claim remain rejected.
+        from agent_py_agent.agent.agent_core.runtime_mixin import (
+            RunCloseoutFacts,
+            _bind_main_agent_authority,
+            _settle_main_agent_run_status,
+        )
+        from agent_py_agent.agent.conversation.background_execution import _BackgroundRunControl
+        from agent_py_agent.agent.conversation.claim_execution_binding import (
+            ClaimExecutionBinding,
+            bind_claim_execution,
+        )
+        from agent_py_agent.agent.conversation.runtime import _background_thread_workspace_ref
+        from agent_py_agent.agent.runtime_db.operations import RuntimeRecoveryRequiredError
+
+        store = case.agent.conversation_store
+        thread_id = case.origin.thread_id
+        guard_task = f"srun_guard_{provider}_{bool(repair_prompt)}"
+        guard_claim = store.claims.acquire({"thread_id": thread_id, "task_id": guard_task, "lease_seconds": 120, "now": 2000.0})
+        assert guard_claim is not None
+        binding = ClaimExecutionBinding(
+            claims=store.claims, thread_id=thread_id, claim_id=guard_claim["claim_id"],
+            claim_scope_id=thread_id, clock=lambda: 2001.0,
+        )
+        control = _BackgroundRunControl(
+            guard_task, None, workspace_ref=_background_thread_workspace_ref(case.agent, case.origin),
+        )
+        guard_params = RunParams(
+            request_id=guard_task, run_id=guard_task, task_id=guard_task,
+            source="background_main_agent", root_user_prompt="guard check",
+            task_attributes={"conversation_thread_id": thread_id},
+            conversation_task_binding_callback=control,
+        )
+        with bind_claim_execution(binding):
+            bound1 = _bind_main_agent_authority(case.agent, guard_params)
+            _settle_main_agent_run_status(
+                case.agent, run_id=bound1.run_id, attempt_id=bound1.attempt_id,
+                facts=RunCloseoutFacts(runtime_status="failed", runtime_reason="synthetic_non_compact_failure"),
+            )
+            with pytest.raises(RuntimeRecoveryRequiredError):
+                _bind_main_agent_authority(case.agent, guard_params)
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_paused_workflow_repair_turn_heals_monitor_without_duplicate_recovery_notice(tmp_path, provider, owner_id):
+    import re
+    from pathlib import Path
+
+    from agent_py_agent.agent.backends import ModelResponse
+
+    case = _paused_workflow_monitor(tmp_path, tmp_path / "home", provider, owner_id,
+                                    repair_prompt="请核查暂停断点并补齐缺失的输入文件", on_error="fail")
+    feed = Path(case.agent.tools.workspace_root) / "feed.json"
+    case.scripts.save_script(
+        AssetDescriptor(
+            id=case.script.id, kind="script", name="采集探测",
+            access_targets=({"target_id": "feed", "type": "file", "endpoint": str(feed)},),
+            metadata={"effects": "read_only"},
+        ),
+        f"import pathlib\nprint(pathlib.Path({str(feed)!r}).read_text())\n",
+        expected_revision=1,
+    )
+    try:
+        first = _round(case, 1000)
+        assert first["status"] == "failed" and not case.agent.backend.prompts
+
+        current_wf = case.workflows.get_workflow("wf_pause")
+        case.workflows.save_workflow({
+            "descriptor": {"id": "wf_pause", "kind": "workflow", "name": "可自愈工作流",
+                           "owner_id": case.agent.home_paths.owner_id},
+            "steps": [{"step_id": "collect", "name": "采集步骤", "mode": "deterministic_script",
+                       "script_id": case.script.id, "on_error": "escalate_to_agent"}],
+        }, expected_revision=current_wf.descriptor.revision)
+
+        inspected_ids: list[str] = []
+
+        def scripted_repair(prompt, **_kwargs):
+            case.agent.backend.prompts.append(prompt)
+            if len(case.agent.backend.prompts) == 1:
+                match = re.search(r'"workflow_run_id":\s*"([^"]+)"', prompt)
+                assert match is not None, prompt
+                wf_run_id = match.group(1)
+                inspected_ids.append(wf_run_id)
+                return ModelResponse(text="", backend=case.agent.backend.name, tool_use_blocks=[
+                    {"id": "inspect-paused-wf", "name": "workflows",
+                     "input": {"action": "inspect_run", "workflow_run_id": wf_run_id}},
+                    {"id": "heal-feed", "name": "write_file",
+                     "input": {"path": "feed.json", "content": '{"ok": true}\n'}},
+                ])
+            return ModelResponse(text="已核查暂停断点并补齐工作区输入文件。", backend=case.agent.backend.name)
+
+        case.agent.backend.generate = scripted_repair
+
+        second = _round(case, 1060)
+        assert second["status"] == "done" and len(inspected_ids) == 1
+        assert len(case.agent.backend.prompts) == 2
+
+        job = json.loads(case.tool.execute({"action": "get", "job_id": case.job_id}).output)["job"]
+        assert job["consecutive_failures"] == 0 and job["failure_streak"] is None
+
+        if provider == "local":
+            messages = [m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                        if m.role == "assistant"]
+            notices = [m for m in messages if (m.metadata or {}).get("monitor_attention_notice")]
+            assert [m.metadata["monitor_attention_notice"]["event"] for m in notices] == ["first_failure"]
+            assert len(messages) == 2
+        else:
+            attempts = case.agent.delivery_service.attempts
+            attention_attempts = [a for a in attempts if a[0].idempotency_key.startswith("monitor-attention:")]
+            assert len(attention_attempts) == 1 and len(attempts) == 2
+
+        third = _round(case, 1120)
+        assert third["status"] == "done" and third["structured_result"]["status"] == "succeeded"
+        assert third["structured_result"]["final_output"] == {"ok": True}
+        assert len(case.agent.backend.prompts) == 2
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
