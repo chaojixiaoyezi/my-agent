@@ -9,6 +9,9 @@ import pytest
 from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
 
 SANDBOX_CAPABILITY = "nested_sandbox_exec" if sys.platform == "darwin" else "linux_bwrap"
+# 真实 host 启动观察的预算（秒）：本文件核对读范围而非启动延迟；产品默认 3 秒在 CI 并发分片里会被 host 冷启动用完
+# （_StartupAuthorityTimeout），沿 m21/r4 真实 host 用例的做法放宽，绑定成功即返回，不拉长正常路径。
+HOST_STARTUP_SECONDS = 30.0
 
 
 # ------------------------------------------------------------------ boundary 1: exact read scope
@@ -217,7 +220,7 @@ def test_exact_old_process_handle_refuses_output_but_preserves_owned_stop(tmp_pa
     hosted = start_background_process(managed_request(owner,
         code=f'from pathlib import Path; import time; print(Path({str(secret)!r}).read_text(), flush=True); time.sleep(30)',
         access_scope=access, execution_scope=ProcessExecutionScope(str(owner), 'same-thread', 'parent', 'parent-run', 'parent-attempt'),
-        store_root=store))
+        store_root=store), startup_timeout_seconds=HOST_STARTUP_SECONDS)
     record = process_registry.attach(hosted.record, hosted.process, hosted.store_root)
     tool = ProcessSessionTool(owner_scope_root=owner, workspace_root=owner)
     scope = {'owner_id': 'owner-test', 'owner_home': str(owner), 'session_id': 'same-thread',
@@ -407,6 +410,7 @@ def test_exact_self_process_state_is_content_free_and_attempt_bound(tmp_path, mo
 
 @pytest.mark.sandbox_capability(SANDBOX_CAPABILITY)
 def test_exact_shell_freezes_actual_launch_read_scope(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import shell as shell_module
     from agent_py_agent.agent.tooling.process_registry import process_registry
     from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
     from agent_py_agent.agent.tooling.process_session_store import (
@@ -416,6 +420,9 @@ def test_exact_shell_freezes_actual_launch_read_scope(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.process_sessions import ProcessSessionTool
     from agent_py_agent.agent.tooling.shell import ShellTool, ShellToolOptions
 
+    launch = shell_module.start_background_process
+    monkeypatch.setattr(shell_module, 'start_background_process',
+                        lambda request, **options: launch(request, startup_timeout_seconds=HOST_STARTUP_SECONDS, **options))
     owner = tmp_path.resolve()
     boundary = {'read_scope_mode': 'exact', 'allowed_read_roots': [str(owner)], 'allowed_write_roots': [str(owner)]}
     scope = {'session_id': 'thread-test', 'root_task_id': 'task-test'}
