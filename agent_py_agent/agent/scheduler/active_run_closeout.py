@@ -107,6 +107,7 @@ class SchedulerRunOutcome:
     runtime_status: str = ""
     runtime_reason: str = ""
     ignore_wake_ids: tuple[str, ...] = ()
+    transcript_delivered: bool = False
 
 
 # LLM: 只有存在结构化的后续工作事实才进 waiting（service.park_waiting）；没有后续工作就把会话任务 CAS 成 blocked、
@@ -118,9 +119,10 @@ def close_active_run(
     service: SchedulerService, claim: SchedulerRunClaim, outcome: SchedulerRunOutcome, *, now: float | None = None,
 ) -> dict[str, object] | None:
     facts = _follow_up(service, claim.run, outcome.ignore_wake_ids, now=now)
+    transcript_kw = {"transcript_delivered": True} if outcome.transcript_delivered else {}
     if facts is None or facts.present or facts.unreadable:
         return service.park_waiting(claim, response=outcome.response, delivery_status=outcome.delivery_status,
-                                    delivery_reason=outcome.delivery_reason, now=now)
+                                    delivery_reason=outcome.delivery_reason, now=now, **transcript_kw)
     code = (SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN if outcome.runtime_reason == _TOOL_OUTCOME_UNKNOWN_REASON
             else SCHEDULED_TASK_UNFINISHED)
     if not _block_task(service, claim.run, code, now=now):
@@ -132,7 +134,7 @@ def close_active_run(
         error_message=f"scheduled task left active without follow-up work "
                       f"(runtime_status={outcome.runtime_status or 'unknown'}, "
                       f"runtime_reason={outcome.runtime_reason or 'none'})",
-        now=now,
+        now=now, **transcript_kw,
     )
 
 
@@ -173,6 +175,7 @@ def settle_stale_waiting(
             delivery_status=str(run.get("delivery_status") or ""),
             delivery_reason=str(run.get("delivery_reason") or ""),
             error_code=code, error_message="scheduled task was waiting without readable follow-up work", now=current,
+            transcript_delivered=run.get("transcript_delivered") is True,
         ), expected_waiting=run)
     except (SchedulerConflictError, SchedulerNotFoundError):
         return None

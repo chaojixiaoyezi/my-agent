@@ -428,3 +428,168 @@ def test_tool_failure_detail_redacts_multiline_secrets_before_splitting(stderr, 
         message, error_line = tool_failure_detail(receipt)
         assert marker not in message
         assert marker not in error_line
+
+
+def test_internal_only_not_applicable_reply_never_suppresses_monitor_notice(tmp_path):
+    from agent_py_agent.agent.backends import ModelResponse
+    from agent_py_agent.agent.conversation.channels import DeliveryContext, ReplyEnvelope
+    from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+
+    agent = SimpleAgent(AgentConfig(
+        model_backend="echo", enable_tools=False, enable_plugins=False,
+        my_agent_home=str(tmp_path / "home"), orphan_supervision_interval_seconds=0,
+    ), tmp_path)
+    agent.backend = _Backend()
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    try:
+        # Case A1: DeliveryService._prepare returns not_applicable when projected content is empty
+        # while raw response is non-empty (e.g. only internal tags); apply_attention must not lose the notice.
+        raw_internal = '[natural-user-reply]\n[tool_call]\n{"name": "read_file"}\n[/tool_call]'
+        receipt = agent.delivery_service.deliver(
+            DeliveryContext(channel="tui", target="local", thread_id="thr_local", mode="proactive"),
+            ReplyEnvelope(content=raw_internal),
+        )
+        assert receipt.delivery_status == "not_applicable" and receipt.content == ""
+        job_state = {
+            "job_id": "job_internal_tags", "alias": "job01", "name": "标签监控",
+            "status": "active", "version": 1, "thread_id": "thr_local",
+            "schedule": {"kind": "every", "every_seconds": 60},
+        }
+        failed_run = {
+            "run_id": "srun_internal_1", "job_id": "job_internal_tags", "status": "failed",
+            "trigger": "due", "use_llm": True, "delivery": {"mode": "origin"},
+            "delivery_status": receipt.delivery_status, "delivery_reason": "scheduled_job_due",
+            "response": raw_internal, "error_code": "SCHEDULER_POSTCHECK_FAILED",
+            "error_message": "required output missing",
+        }
+        updated = apply_attention(job_state, failed_run, now=1000.0)
+        assert [n["event"] for n in updated["attention"]["notices"]] == ["first_failure"]
+
+        # Case A2: End-to-end TUI scheduler round whose LLM reply is only internal tags and fails postcheck
+        # leaves zero reply in the source transcript and must still deliver one first_failure notice.
+        agent.backend.generate = lambda prompt, **_kw: (
+            agent.backend.prompts.append(prompt) or ModelResponse(text=raw_internal, backend=agent.backend.name)
+        )
+        origin = agent.conversation_store.threads.get_or_create({
+            "channel": "tui", "channel_conversation_id": "local", "channel_user_id": "local",
+            "canonical_user_id": "local", "owner_id": agent.home_paths.owner_id,
+            "owner_home": str(agent.home_paths.owner_home_dir), "cwd": str(tmp_path), "now": 900,
+        })
+        agent._current_run_params = RunParams(
+            request_id="create-case-a", task_attributes={"conversation_thread_id": origin.thread_id},
+        )
+        tool = ScheduleTool(agent)
+        with patch("agent_py_agent.agent.scheduler.tool.time.time", return_value=900):
+            created = tool.execute({
+                "action": "create", "name": "空投影监控", "description": "验证内部标签空投影不丢提醒",
+                "prompt": "检查本地指标", "schedule_kind": "every", "every_seconds": 60,
+                "anchor_at": 1000, "timezone": "UTC", "delivery": {"mode": "origin"},
+                "postcheck": {"artifacts": [{"path": "never_created_marker.json", "min_bytes": 1}]},
+            })
+        assert created.ok, created.output
+        scheduler = BackgroundMainAgentScheduler({
+            "runtime": BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=agent.delivery_service),
+            "store": agent.conversation_store, "scheduler_service": agent.scheduler_service,
+        })
+        agent.scheduler_service.enqueue_ready_runs(now=1000)
+        scheduler.tick(now=1001)
+        history, errors = agent.scheduler_repository.history()
+        assert not errors and history[0]["status"] == "failed"
+        assert history[0]["error_code"] == "SCHEDULER_POSTCHECK_FAILED"
+        rows = [m for m in agent.conversation_store.messages.recent(origin.thread_id, limit=20) if m.role == "assistant"]
+        notices = [m for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
+        visible = [m for m in rows if m.content.strip()]
+        assert visible == notices and len(notices) == 1
+        assert not any((m.metadata or {}).get("background_delivery_reason") for m in rows)
+        assert notices[0].metadata["monitor_attention_notice"]["event"] == "first_failure"
+    finally:
+        agent.scheduler_service.monitor_pool.shutdown()
+
+
+def test_proactive_unsupported_explicit_target_never_suppresses_monitor_notice(tmp_path):
+    from agent_py_agent.agent.backends import ModelResponse
+    from agent_py_agent.agent.conversation.channels import DeliveryContext, ReplyEnvelope
+    from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+
+    # Case B: Explicit target on a channel without proactive or transcript support returns
+    # delivery_status="not_applicable" with error_code="CHANNEL_PROACTIVE_UNSUPPORTED".
+    # Its reply never reaches the source conversation transcript, so first_failure notice must still arrive.
+    agent = SimpleAgent(AgentConfig(
+        model_backend="echo", enable_tools=False, enable_plugins=False,
+        my_agent_home=str(tmp_path / "home"), orphan_supervision_interval_seconds=0,
+    ), tmp_path)
+    agent.backend = _Backend()
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    try:
+        probe = agent.delivery_service.deliver(
+            DeliveryContext(channel="webhook", target="wh_room", thread_id="thr_wh", mode="proactive"),
+            ReplyEnvelope(content="巡检完成但产物待核验"),
+        )
+        assert probe.delivery_status == "not_applicable"
+        assert probe.error_code == "CHANNEL_PROACTIVE_UNSUPPORTED"
+
+        agent.backend.generate = lambda prompt, **_kw: (
+            agent.backend.prompts.append(prompt)
+            or ModelResponse(text="巡检完成但产物待核验", backend=agent.backend.name)
+        )
+        origin = agent.conversation_store.threads.get_or_create({
+            "channel": "tui", "channel_conversation_id": "local", "channel_user_id": "local",
+            "canonical_user_id": "local", "owner_id": agent.home_paths.owner_id,
+            "owner_home": str(agent.home_paths.owner_home_dir), "cwd": str(tmp_path), "now": 900,
+        })
+        bound_identity = bind_admin_channel_identity(agent.home_paths.root, "webhook", "wh_admin")
+        webhook_thread = agent.conversation_store.threads.get_or_create({
+            "channel": "webhook", "channel_conversation_id": "wh_room", "channel_user_id": "wh_admin",
+            "canonical_user_id": "local", "owner_id": agent.home_paths.owner_id,
+            "owner_home": str(agent.home_paths.owner_home_dir), "cwd": str(tmp_path), "now": 901,
+        })
+        agent._current_run_params = RunParams(
+            request_id="create-case-b", task_attributes={"conversation_thread_id": origin.thread_id},
+        )
+        tool = ScheduleTool(agent)
+        with patch("agent_py_agent.agent.scheduler.tool.time.time", return_value=902):
+            created = tool.execute({
+                "action": "create", "name": "外发不支持监控", "description": "验证非主动外发目标不吞提醒",
+                "prompt": "检查产物状态", "schedule_kind": "every", "every_seconds": 60,
+                "anchor_at": 1000, "timezone": "UTC", "delivery": {"mode": "origin"},
+                "postcheck": {"artifacts": [{"path": "missing_postcheck_output.json", "min_bytes": 1}]},
+            })
+        assert created.ok, created.output
+        job_id = json.loads(created.output)["job"]["job_id"]
+        notification_binding = {
+            "schema_version": "scheduler_notification_binding.v1",
+            "version": 1,
+            "owner": {
+                "provider": agent.home_paths.owner_provider,
+                "kind": agent.home_paths.owner_kind,
+                "id": agent.home_paths.owner_id,
+            },
+            "source_thread_id": webhook_thread.thread_id,
+            "binding": {"channel": "webhook", "conversation_id": "wh_room", "actor_id": "wh_admin"},
+            "admin_bound_at": bound_identity.bound_at,
+            "request_id": "bind-webhook-target",
+        }
+        with agent.scheduler_repository._mutation_scope() as (store, admission):
+            store["jobs"][job_id] = {**store["jobs"][job_id], "notification_binding": notification_binding}
+            agent.scheduler_repository._write_store_unlocked(store, admission)
+
+        scheduler = BackgroundMainAgentScheduler({
+            "runtime": BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=agent.delivery_service),
+            "store": agent.conversation_store, "scheduler_service": agent.scheduler_service,
+        })
+        agent.scheduler_service.enqueue_ready_runs(now=1000)
+        scheduler.tick(now=1001)
+
+        history, errors = agent.scheduler_repository.history()
+        assert not errors and history[0]["status"] == "failed"
+        assert history[0]["delivery_status"] == "not_applicable"
+        assert history[0]["response"] == "巡检完成但产物待核验"
+        assert history[0].get("transcript_delivered") is not True
+
+        origin_rows = [m for m in agent.conversation_store.messages.recent(origin.thread_id, limit=20) if m.role == "assistant"]
+        notices = [m for m in origin_rows if (m.metadata or {}).get("monitor_attention_notice")]
+        assert not any(m.content == "巡检完成但产物待核验" for m in origin_rows)
+        assert len(notices) == 1
+        assert notices[0].metadata["monitor_attention_notice"]["event"] == "first_failure"
+    finally:
+        agent.scheduler_service.monitor_pool.shutdown()

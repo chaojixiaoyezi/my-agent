@@ -5630,6 +5630,15 @@ def _handle_nonquota_wake_error(
     scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=observed_at)
 
 
+def _report_transcript_delivered(report: BackgroundMainAgentReport) -> bool:
+    return (
+        report.delivery_status == "not_applicable"
+        and report.commit_kind == "canonical_record"
+        and bool(str(report.message_id or "").strip())
+        and report.route_ownership == "local"
+    )
+
+
 # LLM: 原交付事实先决定是否释放；已交付仍按当前任务状态复用服务映射，未知不得猜done或确认wake。
 #   额度通知报告（reason=_QUOTA_NOTICE_REPORT_REASON）已送达时交给 _finish_quota_scheduler_run 记 failed，不走按任务状态的分支。
 #   任务仍 active 时交给 scheduler.active_run_closeout.close_active_run：有结构化后续工作才 waiting，否则结算成受阻、
@@ -5694,6 +5703,7 @@ def _finish_scheduler_wake_claim(
         error_code=error_code,
         error_message=error_message,
         now=time.time(),
+        **({"transcript_delivered": True} if _report_transcript_delivered(report) else {}),
     )
     return report if terminal is not None else None
 
@@ -5732,6 +5742,7 @@ def _close_active_scheduler_run(
         response=report.response, delivery_status=report.delivery_status, delivery_reason=report.delivery_reason,
         runtime_status=report.runtime_status, runtime_reason=report.runtime_reason,
         ignore_wake_ids=(signal.wake_signal_id,),
+        transcript_delivered=_report_transcript_delivered(report),
     )
     return close_active_run(scheduler.scheduler_service, claim, outcome, now=time.time())
 

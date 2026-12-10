@@ -134,9 +134,20 @@ class SchedulerRunPreparation:
             run, _error = self._parse_run(store["runs"].get(report.task_id))
             if run is None or run["status"] != "waiting" or run["thread_id"] != report.thread_id:
                 return False
-            store["runs"][report.task_id] = {
+            transcript_delivered = (
+                report.delivery_status == "not_applicable"
+                and getattr(report, "commit_kind", "") == "canonical_record"
+                and bool(str(getattr(report, "message_id", "") or "").strip())
+                and getattr(report, "route_ownership", "") == "local"
+            )
+            updated = {
                 **run, "response": report.response[:4000], "delivery_status": report.delivery_status[:80],
                 "delivery_reason": report.delivery_reason[:160], "updated_at": now,
             }
+            if transcript_delivered:
+                updated["transcript_delivered"] = True
+            else:
+                updated.pop("transcript_delivered", None)
+            store["runs"][report.task_id] = updated
             self._write_store_unlocked(store, admission)
         return True

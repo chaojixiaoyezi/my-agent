@@ -252,11 +252,23 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
     notices = [item for item in attention.get('notices', []) if isinstance(item, dict)]
     # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
-    #   TUI 本地会话没有外部推送渠道（投递服务回 not_applicable，实际写入本地来源会话记录），与渠道 sent 同等视为已送达。
+    #   仅当本轮答复已作为 canonical 记录真实写入本地来源会话（transcript_delivered=True、origin 模式且无另绑通知目标）
+    #   时，not_applicable 才与渠道 sent 同等视为已送达；投影为空的内部标签回复或外发目标不支持主动推送均不能吞掉提醒。
     #   零模型轮次的结果只是资产原始输出，讲不清失败、跳过或恢复：这些事件一律由提醒告知，每个事件一条。
     delivery_status = str(run.get('delivery_status') or '')
     delivery_reason = str(run.get('delivery_reason') or '')
-    local_delivered = delivery_status == 'not_applicable' and bool(str(run.get('response') or '').strip())
+    raw_delivery = run.get('delivery')
+    delivery_mode = (
+        raw_delivery.get('mode', 'origin')
+        if isinstance(raw_delivery, dict)
+        else ('origin' if raw_delivery is None else '')
+    )
+    local_delivered = (
+        delivery_status == 'not_applicable'
+        and run.get('transcript_delivered') is True
+        and run.get('notification_binding') is None
+        and delivery_mode == 'origin'
+    )
     delivered = (delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
     # 认证需处理通知（required_user_action）在凭据已换代/撤销、通知关闭、来源绑定变更或表达取消时已按治理规则显式抑制外发，不再绕过它另发常规失败提醒。
     notice_suppressed = (
