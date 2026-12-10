@@ -250,6 +250,8 @@ class CuratorInputBatch:
     # 只有原消息读取调用已绑定的线程可独立隔离；正文和游标不发送模型，诊断随原运行账保存。
     isolated_message_errors: tuple[dict[str, object], ...] = ()
     date_backlog: bool = False
+    # 规范存储里已沉淀为缺失的线程：其 audit 事件按排除规则跳过，这里只留无正文诊断供运行账记录原因。
+    quarantined_audit_threads: tuple[dict[str, object], ...] = ()
 
     # LLM: 原始消息/游标完整保留，仅模型视图聚合跨线程广播；标签和关系仍核原来源hash与正式版本。
     # 函数用途: 生成一次后台模型调用的完整结构化输入。
@@ -434,6 +436,7 @@ def collect_curator_inputs(
         - len(json.dumps([item.to_model() for item in messages], ensure_ascii=False)),
     )
     audit_coverage = AuditCoverage()
+    quarantined_audit_threads: list[dict[str, object]] = []
     if (message_source.excluded_conversation_ids is None
             or source_range is not None and (not source_range["audit"]
                 or source_range["audit"] == state.last_processed_audit_event_id)):
@@ -449,7 +452,10 @@ def collect_curator_inputs(
             end_event_id=source_range["audit"] if source_range else "",
             endpoint=source_range.get("audit_endpoint") if source_range else None,
         )
-        audit_thread_ids, scope_errors = _audit_window_excluded_thread_ids(message_source, audit_events)
+        audit_thread_ids, scope_errors, quarantined_audit_threads = _audit_window_excluded_thread_ids(
+            message_source, audit_events,
+            # 模块 time 只用于 monotonic 预算（测试会替换它）；沉淀界限取墙钟 UTC。
+            settled_before=datetime.now(timezone.utc).timestamp() - max(0, int(config.interval_seconds)))
         audit_errors.extend(scope_errors)
         if audit_thread_ids is None:
             # 未核对的身份整页保留，不能借后面的健康事件把原游标跨过去。
@@ -493,6 +499,7 @@ def collect_curator_inputs(
         audit_range_endpoint=audit_coverage.endpoint,
         message_scan_reasons=scan_state["reasons"],
         isolated_message_errors=isolated_message_errors,
+        quarantined_audit_threads=tuple(quarantined_audit_threads),
     )
     if tool_reference_source is not None:
         from .task_file_evidence import attach_task_file_evidence
@@ -1083,39 +1090,68 @@ def _thread_learning_excluded(thread: object) -> bool:
 
 
 # 原有界候选页只点查不同的非空线程身份；空thread_id宿主事件保留原合同，不枚举库存。
-# 精确归属的坏线程沿原隔离规则跳过；缺源、无身份错误或错配仍未知，整页不消费。
+# 精确归属的坏线程沿原隔离规则跳过；无身份错误或错配仍未知，整页不消费。缺源只在本线程本页事件都早于
+# settled_before（一个策展间隔前）时才算已沉淀的缺失：按同一排除规则跳过（不进模型），并返回无正文诊断。
 def _audit_window_excluded_thread_ids(
-    source: CuratorMessageSource, events: list[CuratorAuditInput],
-) -> tuple[frozenset[str] | None, list[dict[str, object]]]:
+    source: CuratorMessageSource, events: list[CuratorAuditInput], *, settled_before: float | None = None,
+) -> tuple[frozenset[str] | None, list[dict[str, object]], list[dict[str, object]]]:
     if source.excluded_conversation_ids is None:
-        return None, []
+        return None, [], []
     thread_ids = sorted({event.thread_id for event in events if event.thread_id})
     if not thread_ids:
-        return frozenset(), []
+        return frozenset(), [], []
     loader = getattr(source.conversation_store.threads, 'load_report', None)
     excluded = set()
+    quarantined = []
     for thread_id in thread_ids:
         failure = {"context": "memory_curator.audit_thread", "error_code": "AUDIT_THREAD_UNAVAILABLE",
                    "error_type": "LookupError", "thread_id": thread_id, "scope_resolution": "thread_unknown"}
         if not callable(loader):
-            return None, [failure]
+            return None, [failure], []
         try:
             thread, error = loader(thread_id)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return None, [{**failure, "error_type": type(exc).__name__}]
+            return None, [{**failure, "error_type": type(exc).__name__}], []
         if error is not None:
             if not isinstance(error, dict) or error.get('thread_id') != thread_id:
-                return None, [failure]
+                return None, [failure], []
             excluded.add(thread_id)
             continue
         if thread is None:
-            return None, [failure]
+            settled = _audit_thread_absence_settled(events, thread_id, settled_before)
+            if settled is None:
+                return None, [failure], []
+            excluded.add(thread_id)
+            quarantined.append({"thread_id": thread_id, "error_code": "AUDIT_THREAD_UNAVAILABLE",
+                                "scope_resolution": "thread_missing", "events": settled})
+            continue
         if str(getattr(thread, 'thread_id', '') or '') != thread_id:
-            return None, [{**failure, "scope_resolution": "thread_mismatch"}]
+            return None, [{**failure, "scope_resolution": "thread_mismatch"}], []
         if (_thread_learning_excluded(thread)
                 or thread_is_excluded(thread, source.excluded_conversation_ids)):
             excluded.add(thread_id)
-    return frozenset(excluded), []
+    return frozenset(excluded), [], quarantined
+
+
+# LLM: 规范线程文件缺失可能是刚建线程的短暂竞态；只有本页该线程全部事件都有可解析时间且早于界限才算沉淀，
+#   任何时间缺失/不可解析/较新都返回 None，让调用方按原合同整页保留重试。
+# 函数用途: 判断缺失线程在本 audit 页的事件是否都已早于沉淀界限，返回其事件数或 None。
+def _audit_thread_absence_settled(
+    events: list[CuratorAuditInput], thread_id: str, settled_before: float | None,
+) -> int | None:
+    if settled_before is None:
+        return None
+    from .curator_due import parse_time
+
+    count = 0
+    for event in events:
+        if event.thread_id != thread_id:
+            continue
+        instant = parse_time(event.created_at)
+        if instant is None or instant.timestamp() >= settled_before:
+            return None
+        count += 1
+    return count or None
 
 
 # LLM: audit与消息共用名单及线程metadata门；逐记录读错只排除该线程，名单或无身份错误仍阻断游标。

@@ -3410,7 +3410,15 @@ def _message_read_warnings(batch: CuratorInputBatch) -> tuple[str, ...]:
         "error_code": str(item.get("error_code") or "MESSAGE_SOURCE_UNREADABLE")[:32],
         "effect_outcome": "not_started",
         "next_action": "repair_source_then_retry",
-    }, ensure_ascii=False, separators=(",", ":")) for item in batch.isolated_message_errors[:16])
+    }, ensure_ascii=False, separators=(",", ":")) for item in batch.isolated_message_errors[:16]) + tuple(
+        # 规范线程已沉淀缺失的 audit 事件按排除规则跳过；运行账逐线程记下跳过原因与事件数，不含正文。
+        "curator_audit_thread_quarantined=" + json.dumps({
+            "thread_id": str(item["thread_id"])[:64],
+            "error_code": str(item.get("error_code") or "AUDIT_THREAD_UNAVAILABLE")[:32],
+            "scope_resolution": str(item.get("scope_resolution") or "thread_missing")[:32],
+            "events": int(item.get("events") or 0),
+            "effect_outcome": "skipped",
+        }, ensure_ascii=False, separators=(",", ":")) for item in batch.quarantined_audit_threads[:8])
 
 
 def _has_committable_input(batch: CuratorInputBatch) -> bool:
