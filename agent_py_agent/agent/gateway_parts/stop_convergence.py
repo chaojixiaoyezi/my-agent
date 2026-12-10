@@ -408,6 +408,15 @@ def merge_acted(first: dict, second: dict) -> dict[str, list[str]]:
     return {kind: sorted(set(first.get(kind, ())) | set(second.get(kind, ()))) for kind in STOP_TARGET_KINDS}
 
 
+# LLM: 只认冻结代次（含其后的首次领取）带执行身份的请求；排队项、旧清单缺代次、或不止一个时都不指认，返回空串。
+# 函数用途: 返回本操作已停下、且在首次受理时已在执行的唯一请求 ID。
+def acted_live_stop_request(manifest: dict, acted: dict) -> str:
+    generations = _manifest_request_generations(manifest) or {}
+    live = [request_id for request_id in acted.get("requests", ())
+            if _valid_request_generation(row := generations.get(request_id)) and row[0]]
+    return live[0] if len(live) == 1 else ""
+
+
 # LLM: 只读：不写停止意图、不取回合锁。先列 inbox 再列 processing，从排队转入执行的请求总能在其中之一看到；
 #   客户端在首次受理前给出的精确回合（expected_turn_id / expected_execution）直接计入。任一来源读错或超上限只把
 #   清单标为不完整（未知部分最终如实报 physical_exit_unconfirmed），不阻止停止本身。

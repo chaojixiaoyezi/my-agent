@@ -1,6 +1,7 @@
 """W15 组合验收：走真实 HTTP、原存储和鉴权，不替产品补线或补产物。"""
 import json
 import subprocess
+import time
 
 import pytest
 
@@ -29,8 +30,23 @@ def native_http(tmp_path, monkeypatch):
         server.stop()
 
 
+# 网关在处理器前卸载的请求（503 HTTP_QUEUE_EXPIRED）未进入处理器、未开始任何效果，按 Retry-After 重发的总时限（秒）。
+_SHED_RETRY_SECONDS = 60.0
+
+
+def unshed_request(host, *args, **kwargs):
+    """负载下 worker 迟于排队时限才开工时按回包约定重发；判定只看真正进入处理器后的回答。"""
+    deadline = time.monotonic() + _SHED_RETRY_SECONDS
+    while True:
+        status, headers, raw = native_request(host, *args, **kwargs)
+        if (status != 503 or json.loads(raw).get('reason_code') != 'HTTP_QUEUE_EXPIRED'
+                or time.monotonic() >= deadline):
+            return status, headers, raw
+        time.sleep(float(headers.get('Retry-After', 1)))
+
+
 def call(host, action, params=None, **extra):
-    status, _, raw = native_request(host, 'POST', '/client/business', {
+    status, _, raw = unshed_request(host, 'POST', '/client/business', {
         'action': action, 'request_id': 'w15-' + action,
         'params': params or {}, **extra,
     })
@@ -121,14 +137,14 @@ def test_all_actions_and_both_media_routes_require_real_gateway_auth(native_http
     from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 
     for action in sorted(business_action_specs()):
-        status, _, raw = native_request(native_http, 'POST', '/client/business', {
+        status, _, raw = unshed_request(native_http, 'POST', '/client/business', {
             'action': action, 'request_id': 'w15-denied', 'params': {}},
             headers={'X-Gateway-Token': ''})
         assert status == 403, (action, raw)
     routes = [('POST', '/client/business/artifacts'),
               ('GET', '/client/business/artifacts/unknown-artifact/content')]
     for method, path in routes:
-        status, _, raw = native_request(native_http, method, path, headers={'X-Gateway-Token': ''})
+        status, _, raw = unshed_request(native_http, method, path, headers={'X-Gateway-Token': ''})
         assert status == 403, (method, path, raw)
     record_property('action_matrix_dimension', 'authentication_denied')
     record_property('tested_actions', json.dumps(sorted(business_action_specs())))
@@ -141,7 +157,7 @@ def test_owner_b_cannot_read_owner_a_space_through_real_native_transport(native_
     assert status == 200, created
     body = {'action': 'spaces.get', 'request_id': 'w15-owner-b-read',
             'params': {'space_id': created['data']['space_id']}}
-    status, _, raw = native_request(native_http, 'POST', '/client/business', body, user='business-bob')
+    status, _, raw = unshed_request(native_http, 'POST', '/client/business', body, user='business-bob')
     assert status == 404, raw
     assert 'Alice私人空间' not in raw.decode()
     assert call(native_http, 'spaces.get', body['params'])[0] == 200

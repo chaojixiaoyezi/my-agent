@@ -124,14 +124,21 @@ def test_c128_restart_receipt(tmp_path):
         loop.start()
 
         def request(index):
-            connection = HTTPConnection(*server.server_address, timeout=30)
-            try:
-                connection.request("GET", f"/{index}")
-                response = connection.getresponse()
-                assert response.status == 200
-                return response.read().decode()
-            finally:
-                connection.close()
+            while True:
+                connection = HTTPConnection(*server.server_address, timeout=30)
+                try:
+                    connection.request("GET", f"/{index}")
+                    response = connection.getresponse()
+                    body = response.read()
+                finally:
+                    connection.close()
+                # 负载下 worker 迟于排队时限才开工时，网关在处理器前卸载（503 HTTP_QUEUE_EXPIRED，未进入处理器），
+                #   按回包约定重发；屏障仍要求 128 个请求同时停在处理器里，屏障失效后不再重发。
+                if (response.status == 503 and json.loads(body).get("reason_code") == "HTTP_QUEUE_EXPIRED"
+                        and not entered.broken):
+                    continue
+                assert response.status == 200, body
+                return body.decode()
 
         try:
             with ThreadPoolExecutor(max_workers=workers) as clients:
