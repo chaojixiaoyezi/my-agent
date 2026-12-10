@@ -12,6 +12,12 @@ from .input_dependencies import (
     input_dependency_path,
 )
 
+# 已确认投递目标的固定白名单映射，禁止将未校验文本或授权链接带入自然回复事实。
+_CONFIRMED_DELIVERY_TARGETS = {
+    ('feishu', 'current_user_bot_dm'): '已发到你和机器人的飞书私聊',
+    ('feishu', 'bound_admin_bot_dm'): '已发到已绑定管理员账号与机器人的飞书私聊',
+}
+
 
 # LLM: 只消费executor真实input_dependency；取消可能早于工具归档，带resolution_delivery=retire的卡取消不得重新armed/发Wake或进入等待，泛用取消不变。
 # 函数用途: 将已归档工具的结构化输入依赖置为可恢复，短暂保存准确输入的公开运输状态；其它工具仍按原配对记录。
@@ -33,7 +39,11 @@ def record_input_wait(agent, params, result):
         status = delivery.get('status') if isinstance(delivery, dict) else None
         state.pop('waiting_input_delivery', None)
         if isinstance(status, str) and status in {'not_started', 'started', 'unknown', 'confirmed'}:
-            state['waiting_input_delivery'] = (row['input_id'], status)
+            target = (delivery.get('channel'), delivery.get('target_kind')) if isinstance(delivery, dict) else None
+            if status == 'confirmed' and target in _CONFIRMED_DELIVERY_TARGETS:
+                state['waiting_input_delivery'] = (row['input_id'], status, target)
+            else:
+                state['waiting_input_delivery'] = (row['input_id'], status)
 
 
 # LLM: 输入行仅取白名单，主轮执行仅复用公开归档核验；pending不证明投递，不能带秘密、整包历史、重跑申请或合成回执。
@@ -61,8 +71,13 @@ def prepare_input_wait_reply(agent, params):
 
     dependency = {key: row[key] for key in ('input_id', 'provider', 'status', 'expires_at')}
     dependency['result_available'] = False
-    if isinstance(delivery, tuple) and len(delivery) == 2 and delivery[0] == input_id:
-        dependency['request_delivery'] = {'status': delivery[1]}
+    if isinstance(delivery, tuple) and len(delivery) in {2, 3} and delivery[0] == input_id:
+        request_delivery = {'status': delivery[1]}
+        if len(delivery) == 3 and delivery[2] in _CONFIRMED_DELIVERY_TARGETS:
+            channel, target_kind = delivery[2]
+            request_delivery.update(channel=channel, target_kind=target_kind,
+                                    delivered_to=_CONFIRMED_DELIVERY_TARGETS[delivery[2]])
+        dependency['request_delivery'] = request_delivery
     queue_natural_user_reply(params, kind='input_wait', facts={
         **turn_execution_reply_facts(agent, params),
         'input_dependency': dependency,
