@@ -897,3 +897,35 @@ def test_transient_projection_deadline_keeps_the_original_observation_window(tmp
     assert not waiting.get('cancel_requested_at') and not agent.delivery_service.sent
     supervisor._check(waiting, waiting['watchdog']['check_at'])
     assert _terminal(repo, run)['status'] == 'failed'
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_busy_tool_evidence_reopens_once_before_extending_the_window(tmp_path, owner, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.conversation import task_resources
+    from agent_py_agent.agent.scheduler.watchdog import STALL_WINDOW_SECONDS
+
+    agent, repo, _, run = _round(tmp_path, owner, readonly=True)
+    _legacy_cancelled(agent, _child(agent, run), pid=_dead_pid(), fresh_session_id=False)
+    due = run['watchdog']['check_at']
+    original = task_resources.round_runtime_facts
+    path = tmp_path / 'contended-evidence.sqlite3'
+    with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path, timeout=0)) as reader:
+        writer.execute('CREATE TABLE evidence (item INTEGER)')
+        writer.execute('BEGIN EXCLUSIVE')
+
+        def during_write(host, current, children):
+            try:
+                reader.execute('SELECT item FROM evidence').fetchall()
+            finally:
+                writer.rollback()
+            return original(host, current, children)
+
+        monkeypatch.setattr(task_resources, 'round_runtime_facts', during_write)
+        agent.scheduler_service.round_supervision._check(run, due)
+    observed = repo.get_active_run(run['run_id'])
+    assert observed['watchdog']['state'] == 'progressing' and 'cursor' in observed['watchdog']
+    assert observed['watchdog']['check_at'] == due + STALL_WINDOW_SECONDS
+    assert not observed.get('cancel_requested_at')

@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from . import watchdog
-from .repository import SchedulerConflictError, SchedulerNotFoundError, SchedulerRunFinish
+from .repository import (
+    SchedulerConflictError,
+    SchedulerNotFoundError,
+    SchedulerRunFinish,
+    _sqlite_lock_contended,
+)
 from .schedule import compute_next_run
 
 if TYPE_CHECKING:
@@ -570,7 +575,10 @@ class RoundSupervision:
         except ProjectionReadUnavailableError as exc:
             if exc.reason not in ('projection_read_deadline', 'projection_generation_changed'):
                 raise
-        # 瞬时换代或读片耗尽时在工位重新取一次完整快照，再失败就按原窗口延期。
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_lock_contended(exc):
+                raise
+        # 瞬时换代、读锁忙或读片耗尽时在工位重新取一次完整快照，再失败就按原窗口延期。
         return observe_round(self.agent, run, scope)
 
     def tick(self, now, page):

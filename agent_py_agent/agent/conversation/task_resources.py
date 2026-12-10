@@ -182,7 +182,8 @@ def round_runtime_facts(agent, run, children):
     target = run.get('target_start') or {}
     readonly_op = target.get('operation') if (target.get('phase') == 'started' and
         target.get('epoch') == run.get('claim_epoch') and target.get('effects') == 'read_only') else None
-    with runtime._runtime_connection(deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS) as conn:
+    deadline = time.monotonic() + EVIDENCE_DB_WAIT_SECONDS
+    with runtime._runtime_connection(deadline=deadline) as conn:
         conn.execute('BEGIN')
         trees = _bounded(conn.execute('SELECT task_run_id FROM task_runs WHERE task_id=?', (run['run_id'],)))
         for (tree,) in trees:
@@ -217,7 +218,8 @@ def round_runtime_facts(agent, run, children):
         unknown = any(child.id not in seen for child in children)
     effects |= unknown and run.get('effect_policy') != 'read_only'
     local = agent.local_store
-    with closing(sqlite3.connect(local.db_path.as_uri() + '?mode=ro', uri=True, timeout=0)) as conn:
+    with closing(sqlite3.connect(local.db_path.as_uri() + '?mode=ro', uri=True,
+                                 timeout=max(0., deadline - time.monotonic()))) as conn:
         conn.execute('BEGIN')
         for key in (run['run_id'], *(child.id for child in children)):
             ops = _bounded(conn.execute('SELECT tool,status,updated_at FROM tool_operations WHERE owner_id=? AND run_id=? '
