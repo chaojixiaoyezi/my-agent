@@ -221,11 +221,13 @@ def test_partial_foreach_round_notifies_once_and_the_next_round_runs(tmp_path, m
         assert 'prior_run_unsettled' not in str(row['response'])  # 后一轮真正执行，没被前一轮的运行占住
         # 运行级错误码只是 WORKFLOW_FAILED；部分失败的权威事实来自本轮工作流运行账本。
         assert row['error_code'] == 'WORKFLOW_FAILED' and row['target_outcome']['workflow_run']['partial_failure'] is True
-    assert len({row['run_id'] for row in rows}) == 3 and results == [1, 2, 3]  # 每轮一条结果（列出失败项）即本轮提醒
-    assert not any(item[1].content.startswith('监控「') for item in attempts)  # 没有另发的需处理提醒
+    # MN P-1：同因的部分失败只在第一轮提醒一次（人话，列出失败项），后两轮不再逐轮贴原始回执，次数进 /status。
+    assert len({row['run_id'] for row in rows}) == 3 and results == [1, 1, 1]
+    sent = [item[1].content for item in attempts if item[1].content.startswith('监控「')]
+    assert len(sent) == 1 and '{"' not in sent[0], sent
     job = repo.get_job(case.job['job_id'])
     assert job['attention']['episode']['count'] == 3 and job['attention']['notices'] == []
-    assert job['attention']['last_sent']['via'] == 'round_result'
+    assert job['attention']['last_sent']['event'] == 'first_failure'
     assert not job.get('backoff_until') and not job['attention'].get('uncertain')
     assert job['status'] == 'active' and not job.get('paused_reason')
     history, _errors = repo.history()
@@ -269,6 +271,105 @@ def test_attention_notice_reaches_tui_transcript_and_feishu_channel_once(tmp_pat
                                                                     'event': 'first_failure'}
     else:
         assert written == [] and [item[1].content for item in case.agent.delivery_service.attempts][-1] == text
+
+
+# LLM: MN P-1（2026-12-09 真机 l1，job115）：直接执行脚本的监控每轮失败都把原始工具 JSON 贴进会话（25 分钟 6 条），未确认
+#   时还另有一条提醒。真实跑 5 轮同因失败再恢复（TUI 与飞书 owner；未确认与确定失败两种原因）：会话只收到首次失败（或未确认）
+#   一条、恢复一条，都是人话、不含原始 JSON；/status 显示合并的次数，恢复提醒带上次数。
+# 函数用途: 守住直接执行监控"一个事件一条提醒、同因不逐轮刷屏"。
+@pytest.mark.parametrize('effects', ['external', 'read_only'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tmp_path, monkeypatch, owner, effects):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.schedule_control import snapshot_monitor_counts
+    from agent_py_agent.agent.settings import AgentConfig
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    # 输入 value=7 时写一行 stderr 后退出 1（每轮同一原因），改成 8 后成功。
+    code = ('import json,sys\nx=json.load(sys.stdin)\nif x.get("value") == 7:\n'
+            '    sys.stderr.write("append failed: side.txt\\n"); sys.exit(1)\nprint(json.dumps({"ok": True}))\n')
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, script_code=code, script_effects=effects,
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    repo, thread_id = case.agent.scheduler_repository, case.job['thread_id']
+    # 退避按真实时钟记 backoff_until，本用例用合成时钟按计划间隔（600 秒）推进；退避另有用例，这里关掉以每轮都真跑。
+    monkeypatch.setitem(monitor_attention.NOTICE_POLICY_DEFAULTS, 'same_cause_backoff_after', 0)
+    for due in (1000, 1600, 2200, 2800, 3400):
+        case.agent.scheduler_service.enqueue_ready_runs(now=due)
+        case.scheduler.tick(now=due + 1)
+    rows = repo.history()[0]
+    assert [row['status'] for row in rows] == ['failed'] * 5, rows
+    status = _monitor_status_text(snapshot_monitor_counts(case.agent.home_paths))
+    assert ('5 轮结果未确认' if effects == 'external' else '同一原因失败 5 次') in status, status
+    current = repo.get_job(case.job['job_id'])
+    rebound = case.tool.execute({'action': 'update', 'job_id': current['job_id'], 'expected_version': current['version'],
+        'execution_target': {'kind': 'script', 'asset_id': 'scheduled_script', 'input_ref': {'inputs': {'value': 8}}},
+        'description': '合成：输入改为 8 后脚本成功'})
+    assert rebound.ok, rebound.output
+    case.agent.scheduler_service.enqueue_ready_runs(now=4000)
+    case.scheduler.tick(now=4001)
+    assert repo.history()[0][0]['status'] == 'done'
+    if owner == 'tui':  # 本地会话的送达面就是来源会话记录
+        delivered = [row.content for row in case.agent.conversation_store.messages.recent(thread_id, limit=200)
+                     if row.role == 'assistant']
+    else:
+        delivered = [item[1].content for item in case.agent.delivery_service.attempts]
+    assert len(delivered) == 2, delivered
+    first, recovered = delivered
+    assert first.startswith('监控「资产定时」') and (
+        '结果未确认' in first and '/schedule settle' in first if effects == 'external'
+        else '执行失败（SCRIPT_EXIT_NONZERO：append failed: side.txt）' in first and '/schedule history' in first), first
+    assert recovered.startswith('监控「资产定时」已恢复正常') and '失败 5 次' in recovered, recovered
+    for text in delivered:
+        assert '{"' not in text and 'error_code' not in text and 'TOOL_OPERATION_OUTCOME_UNKNOWN' not in text, text
+
+
+# LLM: MN P-5（2026-12-09 真机 l1）：/schedule settle job115 not_done 1 之后 /schedule history 仍只显示 failed；脚本目标声明了
+#   external，attention.uncertain[*].script_effects 却是空串（回执是账本包装，声明只在预览文字里）。真实跑两轮未确认（TUI 与飞书）：
+#   待裁决项的副作用声明取自脚本库正式记录；裁决一轮后，经 /schedule 控制入口查看的历史里这一轮显示所记裁决，另一轮显示待裁决。
+# 函数用途: 守住脚本目标未确认轮次的副作用声明与历史里的裁决可见（两个渠道同一入口）。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_script_round_records_declared_effects_and_history_shows_the_settle_decision(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'script', origin_channel=channel, script_code='import sys\nsys.exit(1)\n',
+                         script_effects='external', delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    repo = case.agent.scheduler_repository
+    for due in (1000, 1600):
+        case.agent.scheduler_service.enqueue_ready_runs(now=due)
+        case.scheduler.tick(now=due + 1)
+    job = repo.get_job(case.job['job_id'])
+    items = job['attention']['uncertain']
+    assert [item['script_effects'] for item in items] == ['external', 'external'], items
+    scope = (GatewayControlScope('main', 'local', '', resolved_owner=OwnerIdentity.local_main()) if owner == 'tui'
+             else GatewayControlScope('synthetic', 'feishu', 'oc_synthetic', metadata={'channel_chat_type': 'p2p'},
+                                      resolved_owner=OwnerIdentity.provider_user('feishu', owner_id)))
+
+    def control(text):
+        result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
+        assert result.ok, (result.error_code, result.message)
+        return result.message
+
+    settled = control(f"/schedule settle {job['job_id']} not_done 1")
+    assert '未发生' in settled, settled
+    lines = control(f"/schedule history {job['job_id']}").splitlines()[2:]  # 最新在前；裁决的是较早的第 1 个待裁决轮次
+    assert len(lines) == 2 and lines[1].endswith('裁决:未发生/接受不确定'), lines
+    assert lines[0].endswith('结果未确认:待裁决'), lines
 
 
 # LLM: RG B2：工作流目标的未确认轮次，target_outcome.response 是宿主账本的 TOOL_OPERATION_OUTCOME_UNKNOWN 包装，运行编号只在

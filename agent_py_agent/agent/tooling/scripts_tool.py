@@ -624,7 +624,8 @@ def _typed_descriptor_spec(spec):
 class ScriptsTool(BaseTool):
     model_spec = _spec('scripts', '管理Owner固化脚本、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
         '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。'
-        '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮同意的话）；无人值守轮次里不要改，'
+        '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮明确要求或同意改它的话；'
+        '愿望或提问不算，先问用户）；无人值守轮次里不要改，'
         '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
         '自己为测试或排查新建的固化脚本用完删掉，不要删除用户的脚本。',
         ['list', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
@@ -656,13 +657,15 @@ class ScriptsTool(BaseTool):
             'reason': {'type': 'string', 'maxLength': 500,
                 'description': 'reject_candidate 可选：拒绝原因（不要写入密钥等敏感值）。'},
             'effects': {'type': 'string', 'enum': ['read_only', 'idempotent', 'external'],
-                'description': ('register 必填；update 改了代码、入口、解释器、数据源或访问目标等逻辑时必填，否则返回 '
-                                'SCRIPT_EFFECTS_REQUIRED；也可单独传它补声明。' + effects_guidance())},
+                'description': ('register、promote_draft 与 promote 固化 .py/.sh 脚本时必填；update 改了代码、入口、解释器、'
+                                '数据源或访问目标等逻辑时必填，否则返回 SCRIPT_EFFECTS_REQUIRED；也可单独传它补声明。'
+                                + effects_guidance())},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
             'change_basis': {'type': 'string', 'maxLength': 500,
                 'description': ('改已有固定脚本的逻辑（代码、入口、解释器、数据源、凭据引用）或 delete/rollback 时必填：用户本轮消息里'
-                                '同意这次修改的原话（逐字摘录，1～500 字）。用户没同意就不要改，先把诊断和修改方案告诉用户；'
+                                '明确要求或批准修改这个脚本的原话（逐字摘录，1～500 字）。愿望、设想或提问（如"要是也能…就好了"'
+                                '"能不能…"）不是批准：先把修改方案告诉用户并问要不要改，用户明确同意后再改；'
                                 '用到该脚本的监控都开了 allow_self_repair 时可不填。只改 description、新建 register 不需要。')},
             'entrypoint': {'type': 'string',
                 'description': '可选脚本入口标识（默认使用标准脚本主入口）。'},
@@ -1116,8 +1119,10 @@ class ScriptsTool(BaseTool):
             if params['action'] == 'reject_candidate':
                 return reject_candidate(self.owner_home, params['candidate_id'], reason=params.get('reason') or '',
                                         actor='agent')
+            # 点名固化出新脚本时与 register 同一合同：最外层 effects 必须显式声明（只对脚本生效，技能与工作流草稿不用）。
             options = {'name': params.get('name') or None, 'description': params.get('description') or None,
-                       'actor': 'agent', 'workspace_root': self._workspace_root()}
+                       'actor': 'agent', 'workspace_root': self._workspace_root(),
+                       'effects': params.get('effects'), 'require_effects': True}
             if params.get('candidate_id'):
                 return approve_candidate(self.owner_home, params['candidate_id'], **options)
             return promote_path(self.owner_home, params['path'], **options)
@@ -1146,7 +1151,9 @@ class ScriptsTool(BaseTool):
         request = {'action': 'update', 'script_id': script_id, 'descriptor': descriptor,
                    'code': selected['entry_source'], 'entrypoint': selected.get('entrypoint', 'main.py'),
                    'interpreter': selected.get('interpreter', 'python3'),
-                   'timeout_seconds': selected.get('timeout_seconds', 120), 'expected_revision': params.get('expected_revision')}
+                   'timeout_seconds': selected.get('timeout_seconds', 120), 'expected_revision': params.get('expected_revision'),
+                   # 草稿提升带新代码，属于 agent 保存：沿用调用里显式声明的副作用（缺了由 _save 按 SCRIPT_EFFECTS_REQUIRED 拒绝）。
+                   **({'effects': params['effects']} if 'effects' in params else {})}
         return self._save(request, self._store().get_script(script_id)) | {'promoted_from_draft': params['draft_id']}
 
     # LLM: 读改写沿Store原值，不把展示脱敏字段回写；active候选仅加入显式scope_key，评估时间由宿主生成。

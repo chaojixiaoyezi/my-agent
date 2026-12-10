@@ -107,6 +107,10 @@ def round_workflow_run_id(scheduler_run_id: str) -> str:
 #   工作流目标的运行编号、失败步骤、脚本及其副作用声明只认账本事实，不解析回执里的预览文字。
 def _round_facts(run) -> dict:
     facts = dict(_response_facts(run))
+    script = _outcome(run).get('script')
+    if isinstance(script, dict):
+        # 脚本目标：轮次结束时从脚本库正式记录取得的编号与副作用声明（回执里只有预览文字）。
+        facts.update(script)
     recorded = _outcome(run).get('workflow_run')
     if isinstance(recorded, dict):
         facts.update(recorded)
@@ -150,10 +154,20 @@ def clock_text(now) -> str:
     return time.strftime('%m-%d %H:%M', time.localtime(now))
 
 
-def _uncertain_text(job, item, facts, *, interrupted=False) -> str:
+# 函数用途: 提醒里的简短原因：优先失败步骤或底层错误码（未确认包装里的 reported_error_code），再接一行压缩后的说明。
+#   未确认轮次的运行级说明只是宿主账本的包装话（"副作用是否完成仍不确定"），提醒正文已讲，只取失败步骤自己的说明。
+def _short_cause(run, facts, limit, *, uncertain=False) -> str:
+    code = str(facts.get('step_error_code') or facts.get('reported_error_code') or run.get('error_code') or '未知原因')
+    raw = facts.get('step_error_message') or ('' if uncertain else run.get('error_message'))
+    message = ' '.join(str(raw or '').split())[:limit].rstrip('。. ')
+    return f"{code}：{message}" if message else code
+
+
+def _uncertain_text(job, item, facts, run, *, interrupted=False) -> str:
     target = item.get('workflow_run_id') or item.get('scheduler_run_id')
     cause = '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，' if interrupted else ''
-    text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} 这一轮{cause}结果未确认（运行 {target}）：可能已经产生外部效果，"
+    text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} 这一轮{cause}结果未确认（运行 {target}）。"
+            f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
             f"系统不会自动重做，后续轮次照常执行。请决定：/schedule settle {monitor_ref(job)} done（已发生）| not_done（未发生）"
             f"| redo（重做一次）。")
     script_id = str(facts.get('script_id') or '')
@@ -162,10 +176,21 @@ def _uncertain_text(job, item, facts, *, interrupted=False) -> str:
     return text
 
 
+# 函数用途: 本轮是否计入监控需处理事项（业务轮次的终态）；调查、采纳等宿主轮次不计。
+def attention_tracks(run) -> bool:
+    return (str(run.get('trigger') or '') not in _NON_BUSINESS_TRIGGERS
+            and str(run.get('status') or '') in ('done', 'failed', 'unknown'))
+
+
+# 函数用途: 零模型轮次（直接执行目标或工具规则）：结果是资产原始输出，不由模型写给用户的话。
+def direct_round(run) -> bool:
+    return bool(run.get('execution_target')) or run.get('use_llm', True) is False
+
+
 # 函数用途: 在原终态事务内更新 job 的 attention、同因计数、退避与可选暂停；纯函数，返回新 job。
 def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     status = str(run.get('status') or '')
-    if str(run.get('trigger') or '') in _NON_BUSINESS_TRIGGERS or status not in ('done', 'failed', 'unknown'):
+    if not attention_tracks(run):
         return job
     policy = _effective_policy(job)
     updated = dict(job)
@@ -173,7 +198,8 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
     notices = [item for item in attention.get('notices', []) if isinstance(item, dict)]
     # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
-    delivered = str(run.get('delivery_status') or '') in ('sent', 'pending')
+    #   零模型轮次的结果只是资产原始输出，讲不清失败、跳过或恢复：这些事件一律由提醒告知，每个事件一条。
+    delivered = str(run.get('delivery_status') or '') in ('sent', 'pending') and not direct_round(run)
 
     def tell(event, cause_key, text):
         if delivered and event in ('first_failure', 'blocked', 'recovered'):
@@ -213,15 +239,16 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         if episode['count'] == 1:
             if uncertain and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
-                    job, item, facts, interrupted=run.get('error_code') == RUNNER_DIED_CODE), now))
+                    job, item, facts, run, interrupted=run.get('error_code') == RUNNER_DIED_CODE), now))
             elif not uncertain and policy['notify_on_failure']:
                 blocked = cause.startswith('prior_run_unsettled:')
                 tell('blocked' if blocked else 'first_failure', cause, (
                     f"监控「{monitor_name(job)}」本轮被跳过：工作流的上一次运行 {cause.partition(':')[2]} 还在等人工输入或审核，"
                     "处理前每一轮都会被跳过（同一原因不再重复提醒）。" if blocked else
-                    f"监控「{monitor_name(job)}」执行失败（{run.get('error_code') or '未知原因'}）："
-                    f"{str(run.get('error_message') or '')[:160]}。后续轮次照常执行，同一原因再失败不重复提醒"
-                    + ("，连续 3 次起自动拉长间隔。" if escalate else "。")))
+                    f"监控「{monitor_name(job)}」{clock_text(now)} 这一轮执行失败（{_short_cause(run, facts, 160)}）。"
+                    "后续轮次照常执行，同一原因再失败不重复提醒（次数见 /status）"
+                    + ("，连续 3 次起自动拉长间隔" if escalate else "")
+                    + f"。查看详情：/schedule history {monitor_ref(job)}；暂停：/schedule pause {monitor_ref(job)}。"))
         if escalate:
             _apply_backoff(updated, run, policy, episode['count'], now)
         pause_after = policy['same_cause_pause_after'] if escalate else 0
@@ -290,6 +317,20 @@ def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> 
     if sent:
         attention['last_sent'] = sent[-1]
     return {**job, 'attention': attention}
+
+
+# 函数用途: /schedule history 每行的裁决标注：结果未确认的轮次显示"待裁决"或已记录的裁决（只读 job 的 attention）；其它轮次返回空串。
+def round_decision_text(job, run) -> str:
+    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
+    item = next((entry for entry in attention.get('uncertain', []) if isinstance(entry, dict)
+                 and entry.get('scheduler_run_id') and entry.get('scheduler_run_id') == run.get('run_id')), None)
+    if item is None:
+        return ''
+    # 与 /schedule settle 回执的用词一致。
+    labels = {'confirm_done': '已发生', 'confirm_not_done': '未发生/接受不确定', 'redo': '重做（已另起新运行）',
+              'settled_elsewhere': '此前已裁决'}
+    decision = item.get('decision')
+    return '  结果未确认:待裁决' if decision is None else f"  裁决:{labels.get(decision, str(decision))}"
 
 
 # 函数用途: 记录用户/agent 对某个未确认轮次的裁决（只改 attention，原运行由 workflows settle 收口）。

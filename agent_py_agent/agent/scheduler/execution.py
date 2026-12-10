@@ -560,6 +560,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
                 outcome[extra_key] = parsed[extra_key]
     if (workflow_facts := _round_workflow_facts(agent, claim.run)):
         outcome['workflow_run'] = workflow_facts
+    elif (script_facts := _round_script_facts(agent, claim.run)):
+        outcome['script'] = script_facts
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
         error_message=outcome['error_message'])
@@ -581,6 +583,25 @@ def _round_workflow_facts(agent, run) -> dict:
     if record.workflow_id != target.get('asset_id'):
         return {}
     return round_attention_facts(record)
+
+
+# LLM: 脚本目标的未确认回执是宿主账本包装，脚本编号与副作用声明只在预览文字里；按目标编号读脚本库的正式记录，
+#   读不到就不记，不从回执正文猜（与工作流目标读运行账本同一做法）。
+# 函数用途: 取本轮脚本目标的提醒事实（脚本编号、副作用声明），非脚本目标返回空。
+def _round_script_facts(agent, run) -> dict:
+    from ..assets.script_effects import script_effects
+    from ..assets.script_store import ScriptStore
+
+    target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
+    if target.get('kind') != 'script' or not target.get('asset_id'):
+        return {}
+    try:
+        record = ScriptStore(agent.home_paths.owner_home_dir).get_script(str(target['asset_id']))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    return {'script_id': str(target['asset_id']), 'script_effects': script_effects(record)}
 
 
 def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, ok, code, count, error_message=''):
@@ -688,6 +709,20 @@ def scheduled_direct_public_receipt(agent, request, *, succeeded: bool) -> dict 
     return {'schema': RESULT_SCHEMA, 'notification_intent': 'internal_only' if succeeded else 'publish'}
 
 
+# LLM: 直接执行目标失败（含结果未确认）时，来源会话（origin 任一回执策略、local、none 的结果都落在这里）只收监控提醒：
+#   首次失败或未确认、暂停、恢复各一条，同因后续轮次不再发（次数进 /status 与下一条提醒），不逐轮贴原始回执。
+#   绑定外部目标（bound/multi/severity_routed）的结果另有收件人与级别路由，照原样投递；调查、采纳等宿主轮次不记提醒，也照原样。
+# 函数用途: 判断本轮失败是否改由监控提醒告知（不发本轮原始结果）。
+def scheduled_failure_told_by_attention(agent, request) -> bool:
+    from .delivery_policy import normalize_delivery
+    from .monitor_attention import attention_tracks
+
+    run = execution_run(agent, request)
+    if run is None or not attention_tracks({**run, 'status': 'failed'}):
+        return False
+    return normalize_delivery(run.get('delivery'))['mode'] in {'origin', 'local', 'none'}
+
+
 # LLM: 仅装配原sender依赖；与redeliver_cached_wake共用上下文/幂等键函数，权限、冻结及canonical仍由原链裁决。
 # 函数用途: 将一次固定资产结果交给原后台投递入口，避免初发硬编码run键而重投变成wake键。
 def _commit_target_result(agent, service, claim, kwargs, output):
@@ -709,8 +744,11 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
     # 成败只读本 run 已保存的目标执行事实；读不到按失败处理，宁可通知也不静默。
     outcome = target_outcome_for_run(service.repository.get_active_run(claim.run_id) or claim.run)
-    receipt = scheduled_direct_public_receipt(agent, request, succeeded=outcome is not None and outcome['status'] == 'succeeded')
-    internal_only = receipt is not None and receipt['notification_intent'] == 'internal_only'
+    succeeded = outcome is not None and outcome['status'] == 'succeeded'
+    # 确定失败（含未确认）的一轮由监控提醒告知，本轮按内部结果收口，不把原始工具回执发进会话。
+    told = outcome is not None and outcome['status'] == 'failed' and scheduled_failure_told_by_attention(agent, request)
+    receipt = scheduled_direct_public_receipt(agent, request, succeeded=succeeded or told)
+    internal_only = told or receipt is not None and receipt['notification_intent'] == 'internal_only'
     commit = record_background_response(dependencies, request, context, '' if internal_only else output, deliver=True,
         public_receipt=receipt, delivery_reason='tool_rule_result', local_transcript_only=scheduled_local_delivery(agent, request))
     _queue_completed_delivery(agent, claim.run, getattr(request, 'wake_signal', None), commit)

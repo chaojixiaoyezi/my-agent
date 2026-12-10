@@ -108,8 +108,10 @@ def execute_schedule_control(agent, command, scope):
         repo, job = matches[0]
         if operation == 'history':
             stage = 'history'
+            from ..scheduler.monitor_attention import round_decision_text
             history, failures = repo.history(job_id=job['job_id'], limit=3)
-            text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or '未知'}" for run in history)
+            # 结果未确认的轮次带上 /schedule settle 记录的裁决（或"待裁决"），两个渠道同一行文。
+            text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or '未知'}{round_decision_text(job, run)}" for run in history)
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
         if operation == 'shadow':
             stage = 'shadow'

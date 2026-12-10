@@ -1748,7 +1748,9 @@ def round_attention_facts(record) -> dict:
     facts = {'workflow_run_id': record.workflow_run_id, 'workflow_id': record.workflow_id, 'status': record.status}
     if step is not None:
         declared = (step.escalation_result.get('script_execution') or {}).get('script_effects')
+        # 失败步骤自己的说明（压成一行、有界）：提醒里的简短原因用它，不用运行级的长诊断串。
         facts.update(failed_step_id=step.step_id, step_error_code=step.error_code, script_id=step.script_id,
+                     step_error_message=' '.join(str(step.error_message or '').split())[:300],
                      partial_failure=bool(record.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
                                           and isinstance(step.escalation_result.get('partial_failure'), dict)),
                      **({'script_effects': str(declared)} if declared else {}))
