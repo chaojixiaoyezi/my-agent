@@ -90,6 +90,7 @@ class _Scope:
     last_outcome: int = 0
     started_attempts: int = 0
     attempts: int = 0
+    failed_attempts: int = 0
     seeded: bool = False
     last_access: float = _NEVER
     requested_after: float = _NEVER
@@ -419,12 +420,15 @@ class ReadView:
         remaining = gateway_request_remaining_seconds()
         if remaining is not None:
             timeout = min(timeout, remaining)
-        attempts = entry.attempts
-        if not self._kick(entry):
+        with self._lock:
+            if entry.snapshot is not None and done(entry.snapshot):
+                return entry.snapshot
+            failed_attempts = entry.failed_attempts
+        if not self._kick(entry, skip_if_done=done):
             return entry.snapshot
         deadline = time.monotonic() + timeout
         with self._published:
-            while not (entry.snapshot is not None and done(entry.snapshot)) and entry.attempts == attempts:
+            while not (entry.snapshot is not None and done(entry.snapshot)) and entry.failed_attempts == failed_attempts:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or (not entry.queued and not entry.building):
                     break
@@ -492,7 +496,8 @@ class ReadView:
         self._pending_jobs += 1
 
     # 函数用途: 把 scope 排进刷新队列（已在构建或已排队则忽略），必要时启动刷新线程。
-    def _kick(self, entry: _Scope, *, build=None, requested_after=_NEVER, blocking=True, background: bool = False) -> bool:
+    def _kick(self, entry: _Scope, *, build=None, requested_after=_NEVER, blocking=True, background: bool = False,
+              skip_if_done: Callable[[ViewSnapshot], bool] | None = None) -> bool:
         if not self._lock.acquire(blocking=blocking):
             return False
         try:
@@ -509,6 +514,8 @@ class ReadView:
             if build is not None:
                 entry.build = build
             entry.requested_after = max(entry.requested_after, requested_after)
+            if skip_if_done is not None and entry.snapshot is not None and skip_if_done(entry.snapshot):
+                return False
             if entry.building or entry.queued or time.monotonic() < entry.retry_at:
                 return True
             launch = self._reserve_worker_locked()
@@ -620,6 +627,8 @@ class ReadView:
                                     entry.queued = True
                                     self._enqueue_locked(entry.owner, entry, background=False)
                                     self._work.notify()
+                                else:
+                                    self._published.notify_all()
                 finally:
                     entry = None
                     with self._work:
@@ -693,6 +702,7 @@ class ReadView:
         initial = max(READ_VIEW_WRITE_WAIT_SECONDS, self.refresh_interval_seconds)
         delay = min(READ_VIEW_IDLE_WAKE_SECONDS, initial if previous is None else 2 * previous.delay)
         entry.last_outcome = attempt
+        entry.failed_attempts += 1
         entry.failure = failure = _RefreshFailure(code, delay, time.monotonic() + delay)
         return failure
 

@@ -860,3 +860,114 @@ def test_status_adapter_facts_serve_atomic_state_while_writer_is_held(tmp_path):
     worker.join(5)
     assert not worker.is_alive()
     assert facts[0]["adapter_state"] == "running"
+
+
+def test_read_your_writes_waits_past_stale_in_flight_build_completion(monkeypatch):
+    # 1) 旧在途构建（seq=1）在写者等待 seq=2 期间成功完成时，不能打断写者等待；
+    #    若 seq=2 构建卡住，写者仍须等满 READ_VIEW_WRITE_WAIT_SECONDS。
+    view = ReadView("ryw-stale-inflight", refresh_interval_seconds=60.0)
+    state = {"rows": ["a"]}
+    calls = 0
+    build2_entered = threading.Event()
+    build2_release = threading.Event()
+    build3_entered = threading.Event()
+    gate = threading.Event()
+    gate.set()
+
+    def build():
+        nonlocal calls
+        calls += 1
+        current = calls
+        if current == 2:
+            build2_entered.set()
+            assert build2_release.wait(5)
+            return ["a", "b"], "complete"
+        if current == 3:
+            build3_entered.set()
+        gate.wait(10)
+        return list(state["rows"]), "complete"
+
+    assert _wait_until(lambda: view.read("p\x1fs", build)[0] is not None)
+    state["rows"] = ["a", "b"]
+    view.note_write("p\x1f", writer="other")
+    view.read("p\x1fs", build, reader="non-writer")
+    assert build2_entered.wait(5)
+
+    gate.clear()
+    state["rows"] = ["a", "b", "c"]
+    view.note_write("p\x1f", writer="tui-1")
+
+    real_kick = view._kick
+
+    def kick_and_release_stale(*args, **kwargs):
+        result = real_kick(*args, **kwargs)
+        build2_release.set()
+        return result
+
+    monkeypatch.setattr(view, "_kick", kick_and_release_stale)
+    try:
+        started = time.monotonic()
+        snap, meta = view.read("p\x1fs", build, reader="tui-1")
+        waited = time.monotonic() - started
+    finally:
+        build2_release.set()
+        gate.set()
+
+    assert build3_entered.wait(5), "旧构建完成后必须自动重排 seq=2 的新构建"
+    assert read_views.READ_VIEW_WRITE_WAIT_SECONDS - 0.1 <= waited < read_views.READ_VIEW_WRITE_WAIT_SECONDS + 1.0
+    assert snap is not None and snap.data == ["a", "b"] and meta["state"] == "stale"
+
+    # 2) 若 seq=2 构建未卡住，写者一次 read() 就应跨过旧在途构建拿到 seq=2 的 ready 快照。
+    view2 = ReadView("ryw-stale-inflight-ready", refresh_interval_seconds=60.0)
+    calls2 = 0
+    stale_entered = threading.Event()
+    stale_release = threading.Event()
+
+    def build_fast():
+        nonlocal calls2
+        calls2 += 1
+        current = calls2
+        if current == 2:
+            stale_entered.set()
+            assert stale_release.wait(5)
+            return ["a", "b"], "complete"
+        return list(state["rows"]), "complete"
+
+    state["rows"] = ["a"]
+    assert _wait_until(lambda: view2.read("p\x1fs", build_fast)[0] is not None)
+    state["rows"] = ["a", "b"]
+    view2.note_write("p\x1f", writer="other")
+    view2.read("p\x1fs", build_fast, reader="non-writer")
+    assert stale_entered.wait(5)
+
+    state["rows"] = ["a", "b", "c"]
+    view2.note_write("p\x1f", writer="tui-1")
+    real_kick2 = view2._kick
+
+    def kick_and_release_stale2(*args, **kwargs):
+        result = real_kick2(*args, **kwargs)
+        stale_release.set()
+        return result
+
+    monkeypatch.setattr(view2, "_kick", kick_and_release_stale2)
+    snap2, meta2 = view2.read("p\x1fs", build_fast, reader="tui-1")
+    assert snap2 is not None and snap2.data == ["a", "b", "c"] and meta2["state"] == "ready" and meta2["applied_seq"] >= 2
+
+
+def test_kick_and_wait_skips_redundant_build_when_snapshot_already_satisfies_done():
+    view = ReadView("skip-done", refresh_interval_seconds=60.0)
+    calls = 0
+
+    def build():
+        nonlocal calls
+        calls += 1
+        return {"calls": calls}, "complete"
+
+    assert _wait_until(lambda: view.read("s", build)[0] is not None)
+    entry = view._scopes["s"]
+    assert _wait_until(lambda: not entry.building and not entry.queued)
+    before = calls
+    snap = view._kick_and_wait(entry, lambda current: current.applied_seq >= 0, 1.0)
+    assert snap is entry.snapshot
+    assert not entry.queued and not entry.building
+    assert calls == before
