@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -72,6 +73,10 @@ def _setup(tmp_path, monkeypatch, remote):
     return agent, thread, prior, records
 
 
+# LLM: 摘要辅助调用只在发起它的上下文内标记；预先摘要与下一次主请求按设计并发，主请求不能读到别的上下文的标记。
+_COMPACTING: ContextVar[bool] = ContextVar("compactcall_compacting", default=False)
+
+
 # LLM: 真WS客户端connect和send是观察点；保存完整序列化字节及全部握手参数，终态事件保持原解析形状。
 # 类用途: 一个不联网的socket，业务回合可触发真实压缩、辅助摘要返回合法结果。
 class _Socket:
@@ -81,7 +86,7 @@ class _Socket:
 
     def send(self, wire):
         payload = json.loads(wire)
-        compact = self.probe.compacting or payload["input"][-1].get("type") == "compaction_trigger"
+        compact = _COMPACTING.get() or payload["input"][-1].get("type") == "compaction_trigger"
         entry = {**self.handshake, "wire": wire, "body": payload, "worker": threading.current_thread().name, "compact": compact}
         self.probe.calls.append(entry)
         if compact:
@@ -111,18 +116,19 @@ class _Socket:
 class _Probe:
     def __init__(self, monkeypatch, remote, live):
         self.calls, self.remote, self.live = [], remote, live
-        self.compacting, self.finished = False, False
+        self.finished = False
         self.summary = "[compact-live-handoff.v2]\nuser_requirements: 保留要求\nkey_files: none\nverified_results: 文件\nerrors_and_side_effects: 无\npending_user_requests: 继续\ncurrent_work: 已读取\nnext_step: 核对"
         monkeypatch.setattr("websockets.sync.client.connect", self.connect)
         from agent_py_agent.agent.conversation import compact_request_budget
         original = compact_request_budget.generate_auxiliary_model_response
 
         def generate(request):
-            self.compacting = True
+            token = _COMPACTING.set(True)
             try:
                 return original(request)
             finally:
-                self.compacting, self.finished = False, True
+                _COMPACTING.reset(token)
+                self.finished = True
 
         monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response", generate)
 
@@ -173,8 +179,9 @@ def test_subscription_ws_live_route_and_full_prefix(tmp_path, monkeypatch, remot
     result = _run(agent, thread, prior, records)
     (tmp_path / "all-wires.json").write_text(json.dumps(probe.calls, ensure_ascii=False), encoding="utf-8")
     assert result.response == "完成"
-    index = next(i for i, call in enumerate(probe.calls) if call["compact"])
-    main, compact = probe.calls[index - 1:index + 1]
+    # 预先摘要冻结的是发出read_file的第二次主请求；第三次主请求与它并发，上线先后不定，按回合身份配对而不是按发送顺序。
+    main = [call for call in probe.calls if not call["compact"]][1]
+    compact = next(call for call in probe.calls if call["compact"])
     (tmp_path / "wire-pair.json").write_text(json.dumps([main, compact], ensure_ascii=False), encoding="utf-8")
     _assert_pair(main, compact)
     assert _encode(compact["body"]["input"][:len(main["body"]["input"])]) == _encode(main["body"]["input"])
@@ -240,4 +247,41 @@ def test_sticky_schema_survives_new_turn_after_live_compact(tmp_path, monkeypatc
     assert any(call["compact"] for call in probe.calls)
     count = len(probe.calls)
     assert _run(agent, thread, prior, []).response == "完成"
-    assert probe.calls[count]["body"]["tools"] == probe.calls[count - 1]["body"]["tools"]
+    before = [call for call in probe.calls[:count] if not call["compact"]]
+    after = [call for call in probe.calls[count:] if not call["compact"]]
+    assert after[0]["body"]["tools"] == before[-1]["body"]["tools"]
+
+
+# LLM: 用事件固定CI上出现过的交错：预先摘要已进入摘要调用、尚未发出时，第三次主请求先上线；不靠sleep。
+# 函数用途: 主请求按自身上下文应答，预先摘要的正文不能顶替主回答，回合照常完成。
+def test_live_precompute_overlapping_main_request_keeps_main_answer(tmp_path, monkeypatch):
+    agent, thread, prior, records = _setup(tmp_path, monkeypatch, False)
+    from agent_py_agent.agent.conversation import compact_request_budget
+    real = compact_request_budget.generate_auxiliary_model_response
+    entered, main_sent, mains, held = threading.Event(), threading.Event(), [], []
+
+    def hold(request):
+        entered.set()
+        held.append(main_sent.wait(timeout=30))
+        return real(request)
+
+    monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response", hold)
+    probe = _Probe(monkeypatch, False, live=True)
+    send = _Socket.send
+
+    def overlapped(socket, wire):
+        third = not _COMPACTING.get() and len(mains) == 2
+        if not _COMPACTING.get():
+            mains.append(wire)
+        if third:
+            assert entered.wait(timeout=30), "预先摘要须先进入摘要调用"
+        send(socket, wire)
+        if third:
+            main_sent.set()
+
+    monkeypatch.setattr(_Socket, "send", overlapped)
+    monkeypatch.setattr(agent.tools.tools["read_file"], "execute",
+                        lambda _params: ToolHandlerOutcome(tool="read_file", ok=True, output="x" * 280_000))
+    assert _run(agent, thread, prior, records).response == "完成"
+    assert held[:1] == [True], "预先摘要须在第三次主请求上线后才发出"
+    assert [call["compact"] for call in probe.calls][:4] == [False, False, False, True]

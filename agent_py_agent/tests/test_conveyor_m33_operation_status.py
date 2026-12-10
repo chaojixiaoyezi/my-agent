@@ -359,7 +359,9 @@ def _worker_fds():
 
 def _check_concurrent_settlement(ledger):
     repo, *_ = ledger
-    workers, operations_per_worker = 128, 50
+    # C128 要的是 128 个同库调用者同时结算：每个调用者跑满一轮 5 种结算事实即可覆盖全部分类。原先每人 50 次共 6400 次
+    # 争用写只拉长忙等时长（本机负载 31 时 121 秒，4 核 CI 超过 60 秒上限），不增加覆盖。
+    workers, operations_per_worker = 128, 5
     start = Barrier(workers)
     facts = [
         (True, "", ""),

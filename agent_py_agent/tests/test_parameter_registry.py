@@ -491,11 +491,11 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 249, "deployment": 205}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 249, "deployment": 206}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 180
+    assert len(DEPLOYMENT_ONLY_KEYS) == 181
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 468
+    assert len(registry) == 469
     for key in (
         "model_retry_after_max_seconds",
         "model_retry_jitter_ratio",
@@ -537,6 +537,12 @@ def test_listed_parameter_classification_has_exact_counts():
         assert key in DEPLOYMENT_ONLY_KEYS
         assert (spec.tier, spec.effect, spec.safety) == ("deployment", "immediate", "boundary")
         assert not spec.writable and not spec.user_editable
+    # f43a9f865 内网 OAuth 独立回调监听与 feishu_oauth_redirect_uri 同属部署层边界：只读、改后重启 Gateway 生效，说明取自 yaml 注释。
+    for key in ("feishu_oauth_redirect_uri", "feishu_oauth_callback_listen"):
+        spec = registry[key]
+        assert key in DEPLOYMENT_ONLY_KEYS and spec.source == "capability"
+        assert (spec.tier, spec.effect, spec.safety, spec.category) == ("deployment", "restart_gateway", "boundary", "IM 通道")
+        assert not spec.writable and not spec.user_editable and spec.description
     stream_wall = registry["model_call_max_seconds"]
     assert stream_wall.tier == "advanced" and stream_wall.writable and stream_wall.user_editable
     assert stream_wall.default == AgentConfig().model_call_max_seconds == 900

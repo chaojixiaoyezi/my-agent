@@ -12,6 +12,7 @@ from agent_py_agent.agent.conversation import (
     BackgroundMainAgentScheduler,
     FakeDeliveryService,
 )
+from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.input_dependencies import (
     arm_input_dependency,
     cancel_task_inputs,
@@ -139,6 +140,14 @@ def _raise_wake(
     return thread, signal
 
 
+# LLM: 规划拍把唤醒对账发现、观察索引修复与孤儿回收投到同一个单线程发现执行器，结果下一拍才应用；CI 负载下作业会拖过
+#   几拍才完成，预热拍数随之漂移。每拍前排一个空作业并等它跑完（单线程先进先出），先前投递的作业即已结束，不靠 sleep。
+# 函数用途: 等发现执行器上已投递的后台作业全部结束后再跑一拍规划。
+def _tick(case) -> None:
+    conversation_runtime._wake_reconcile_discovery_executor().submit(lambda: None).result(timeout=30)
+    case.supervisor._submit_ready_thread_ticks()
+
+
 # LLM: 首拍会建立或同步签名（首次打开规划 WAL 连接可能触发一次稳态刷新），随后连续空规划按 1/2/4/8/10 秒退避并在 cap 内重新检查。
 # 函数用途: 驱动多拍规划并断言指数退避节拍确实生效且无误提交。
 def _assert_exponential_backoff_ticks(case) -> None:
@@ -148,7 +157,7 @@ def _assert_exponential_backoff_ticks(case) -> None:
     # 首次规划打开 WAL 或同步初始签名后进入稳态退避。RF-W3 起唤醒对账的发现跑在执行器上、下一拍才应用（等输入场景
     # 在第二拍补排一次输入期限，写库后再同步一次签名），所以最多 3 次预热拍后即应开始 1.0s 退避。
     for _ in range(4):
-        supervisor._submit_ready_thread_ticks()
+        _tick(case)
         assert case.submitted == []
         next_at = getattr(supervisor, "_owner_next_check_at", {}).get(base_key, 0.0)
         if next_at > case.mono[0] and supervisor._owner_planner_signature(case.scheduler) == supervisor._owner_plan_signatures.get(base_key):
@@ -167,13 +176,13 @@ def _assert_exponential_backoff_ticks(case) -> None:
         before_calls = len(case.plan_calls)
         case.mono[0] += delay - 0.01
         case.wall[0] += delay - 0.01
-        supervisor._submit_ready_thread_ticks()
+        _tick(case)
         assert len(case.plan_calls) == before_calls
         assert case.submitted == []
         case.mono[0] += 0.01
         case.wall[0] += 0.01
         if delay != expected_delays[-1]:
-            supervisor._submit_ready_thread_ticks()
+            _tick(case)
             assert len(case.plan_calls) == before_calls + 1
             assert case.submitted == []
 
@@ -256,13 +265,13 @@ def test_waiting_input_dependency_retains_exponential_idle_backoff(
         arm_input_dependency(case.agent, "input-wait-1")
 
         # 先在预热拍收完真实发现；首次补排输入期限会写 WAL，尚有这次写入时不能断言规划已进入稳态。
+        # 7ca74337c 起投递签名为 (context, cursor) 并直接返回 future；旧的零参替身让每次投递都 TypeError，发现从未跑到。
         submit_discovery = case.scheduler._submit_wake_reconcile_discovery
 
-        def finish_discovery():
-            job = submit_discovery()
-            assert job is not None
-            job.future.result(timeout=5)
-            return job
+        def finish_discovery(context, cursor):
+            future = submit_discovery(context, cursor)
+            future.result(timeout=30)
+            return future
 
         monkeypatch.setattr(case.scheduler, "_submit_wake_reconcile_discovery", finish_discovery)
         assert case.scheduler.ready_thread_ids(now=case.wall[0]) == ()
