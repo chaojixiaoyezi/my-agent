@@ -787,7 +787,7 @@ class RoundSupervision:
             children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
             if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
                 return
-            _, _, effects, _, _ = round_runtime_facts(agent, current, children)
+            _, _, effects, _, _, _ = round_runtime_facts(agent, current, children)
             if not effects:
                 _, effects, _ = round_process_facts(agent, current, children)
         status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', watchdog.STALL_CODE)
@@ -813,9 +813,9 @@ def unsafe_for_absence(agent, run):
         children = list(agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1))
         if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
             return True
-        _cursor, _last, effects, _visited, approval = round_runtime_facts(agent, run, children)
+        _cursor, _last, effects, _visited, approval, workflow_ids = round_runtime_facts(agent, run, children)
         live, process_effects, _growth = round_process_facts(agent, run, children)
-        workflow_wait, _cursor = round_workflow_head(agent, run)
+        workflow_wait, _cursor = round_workflow_head(agent, run, workflow_ids)
         return bool(approval or workflow_wait or live or process_effects or effects or target_effects_possible(run))
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         return True

@@ -178,6 +178,7 @@ def round_runtime_facts(agent, run, children):
     runtime = RuntimeRepository(owner.db_path, read_only=True, existing_only=True)
     cursor, last, effects, visited = [], 0., False, 0
     seen = set()
+    workflow_ids = set()
     approval_pending = False
     target = run.get('target_start') or {}
     readonly_op = target.get('operation') if (target.get('phase') == 'started' and
@@ -221,13 +222,23 @@ def round_runtime_facts(agent, run, children):
     with closing(sqlite3.connect(local.db_path.as_uri() + '?mode=ro', uri=True,
                                  timeout=max(0., deadline - time.monotonic()))) as conn:
         conn.execute('BEGIN')
-        for key in (run['run_id'], *(child.id for child in children)):
-            ops = _bounded(conn.execute('SELECT tool,status,updated_at FROM tool_operations WHERE owner_id=? AND run_id=? '
-                                       'LIMIT ?', (agent.home_paths.owner_id, key, EVIDENCE_LIMIT_COUNT + 1)))
+        business_runs = dict.fromkeys((run['run_id'], *(child.id for child in children), *sorted(i for i in seen if i)))
+        for key in _bounded(business_runs):
+            ops = _bounded(conn.execute('''SELECT tool,status,updated_at,
+                CASE WHEN tool='workflows' THEN CASE
+                    WHEN length(CAST(result_json AS BLOB)) > ? THEN -1
+                    WHEN json_extract(result_json,'$.redacted_input.action') IN ('run','workflows.run')
+                    THEN json_extract(result_json,'$.result_envelope.workflow_run_id') END END
+                FROM tool_operations WHERE owner_id=? AND run_id=? LIMIT ?''',
+                (LEGACY_HEADER_MAX_BYTES, agent.home_paths.owner_id, key, EVIDENCE_LIMIT_COUNT + 1)))
             visited += len(ops)
             if visited > EVIDENCE_LIMIT_COUNT:
                 raise PartialEvidence('tool_operations_page_incomplete')
-            for op, state, updated in ops:
+            for op, state, updated, workflow_id in ops:
+                if workflow_id is not None:
+                    if not isinstance(workflow_id, str) or not workflow_id:
+                        raise PartialEvidence('workflow_receipt_incomplete')
+                    workflow_ids.add(workflow_id)
                 effects |= not readonly_op or key != run['run_id'] or op != readonly_op
                 cursor.extend((op, state, updated))
         gate = conn.execute('SELECT created_at,updated_at,status FROM runtime_gate_ledger WHERE task_id=? '
@@ -238,7 +249,7 @@ def round_runtime_facts(agent, run, children):
             cursor.extend(gate)
             approval_pending = gate[2] == 'approval_required'
     effects |= bool(run.get('active_effects') or run.get('effect_receipts'))
-    return cursor, last, effects, visited, approval_pending
+    return cursor, last, effects, visited, approval_pending, workflow_ids
 
 
 def _wakes(agent, run, children):
@@ -290,21 +301,29 @@ def target_effects_possible(run):
         target.get('effects') == 'read_only' and target.get('epoch') == run.get('claim_epoch'))
 
 
-def round_workflow_head(agent, run):
+def round_workflow_head(agent, run, workflow_ids=()):
     from ..workflows.run_store import WorkflowRunStore
+
     workflows = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    key = round_workflow_run_id(run['run_id'], run.get('claim_epoch'))
-    try:
-        with workflows._publication_reader(key) as conn:
-            head = workflows._published_header(conn, key, include_extras=False, max_bytes=LEGACY_HEADER_MAX_BYTES)
+    direct = round_workflow_run_id(run['run_id'], run.get('claim_epoch'))
+    waiting, cursor = False, []
+    for key in sorted({direct, *workflow_ids}):
+        try:
+            with workflows._publication_reader(key, timeout=EVIDENCE_DB_WAIT_SECONDS) as conn:
+                head = workflows._published_header(conn, key, include_extras=False, max_bytes=LEGACY_HEADER_MAX_BYTES)
+            if head is None:
+                head = workflows._read_legacy(key, 'run.json', max_bytes=LEGACY_HEADER_MAX_BYTES)
+        except FileNotFoundError:
+            head = None
         if head is None:
-            head = workflows._read_legacy(key, 'run.json', max_bytes=LEGACY_HEADER_MAX_BYTES)
-    except FileNotFoundError:
-        return False, ()
-    if head is None:
-        return False, ()
-    return head['status'] in ('waiting_for_agent', 'paused_for_resume', 'paused', 'waiting_for_input'), (
-        head['status'], head.get('updated_at'))
+            if key in workflow_ids:
+                raise PartialEvidence('workflow_head_missing')
+            continue
+        if head.get('workflow_run_id') != key:
+            raise PartialEvidence('workflow_identity_changed')
+        waiting |= head['status'] in ('waiting_for_agent', 'paused_for_resume', 'paused', 'waiting_for_input')
+        cursor.extend((key, head['status'], head.get('updated_at')))
+    return waiting, cursor
 
 
 def observe_round(agent, run, scope):
@@ -325,7 +344,7 @@ def observe_round(agent, run, scope):
             raise PartialEvidence('claim_identity_unknown')
         claim_id = claim['claim_id']
     children = _bounded(agent.subagent_runs_for_request(run['run_id'], limit=EVIDENCE_LIMIT_COUNT + 1))
-    cursor, last, effects, visited, approval_pending = round_runtime_facts(agent, run, children)
+    cursor, last, effects, visited, approval_pending, workflow_ids = round_runtime_facts(agent, run, children)
     approvals, complete = list_pending_agent_tool_approvals_report(agent, root_task_id=run['run_id'],
         deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS, scan_limit=EVIDENCE_LIMIT_COUNT)
     if not approvals and not complete:
@@ -352,7 +371,7 @@ def observe_round(agent, run, scope):
     effects |= process_effect
     cursor.extend(growth)
     live |= process_live
-    workflow_wait, workflow_cursor = round_workflow_head(agent, run)
+    workflow_wait, workflow_cursor = round_workflow_head(agent, run, workflow_ids)
     wait |= workflow_wait
     cursor.extend(workflow_cursor)
     effects |= target_effects_possible(run) or run.get('delivery_status') in ('sent', 'pending')
