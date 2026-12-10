@@ -299,6 +299,7 @@ from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
 
 class _Sleeping(ScriptRunner):
     def run_script(self, script_id, inputs=None, **_options):
+        Path(sys.argv[3]).write_text('in script step')  # 已过效果准入、正在执行脚本步骤
         time.sleep(120)
         raise SystemExit(3)
 
@@ -306,19 +307,19 @@ home = Path(sys.argv[1])
 engine = WorkflowEngine(home)
 engine.runner = _Sleeping(home)
 engine.run_workflow(json.loads(sys.argv[2]), {}, concurrency_policy='skip_if_running',
-                    **({'workflow_run_id': sys.argv[3]} if len(sys.argv) > 3 else {}))
+                    **({'workflow_run_id': sys.argv[4]} if len(sys.argv) > 4 else {}))
 '''
 
 
-# 函数用途: 等子进程的运行进入 running 且准入证明记的执行进程就是该子进程，返回运行编号。
-def _running_holder_of(engine, child, deadline_seconds=90.0):
+# 函数用途: 等子进程进入脚本步骤（已过效果准入，信号文件出现），且运行为 running、准入证明记的执行进程就是该子进程，返回运行编号。
+def _running_holder_of(engine, child, ready, deadline_seconds=90.0):
     import time
 
     deadline = time.monotonic() + deadline_seconds
     root = engine.store.owner_home / 'data' / 'workflow_runs'
     while time.monotonic() < deadline:
         assert child.poll() is None, child.stderr.read().decode(errors='replace')[-2000:]
-        for folder in (root.iterdir() if root.is_dir() else ()):
+        for folder in (root.iterdir() if root.is_dir() and ready.exists() else ()):
             try:
                 data = engine.store._read(folder.name, 'run.json', concurrent_publication=True)
             except (OSError, ValueError, KeyError):
@@ -344,10 +345,11 @@ def test_gateway_crash_mid_round_never_blocks_later_rounds(owner_home, close_by)
     from agent_py_agent.agent.workflows.concurrency_policy import _identity_live
 
     engine = _engine(owner_home, [_result(ok=True)])
-    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW)],
+    ready = owner_home.parent / 'crash-child.ready'
+    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), str(ready)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
     try:
-        orphan = _running_holder_of(engine, child)
+        orphan = _running_holder_of(engine, child, ready)
         # 执行进程还活着：下一轮照常跳过（不关闭、不改记录），裁决也拒绝。
         alive = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
         assert alive['status'] == 'skipped' and alive['running_run_id'] == orphan, alive
@@ -405,10 +407,11 @@ def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(ow
 
     engine = _engine(owner_home, [])
     orphan_id = round_workflow_run_id('srun_crash1')
-    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), orphan_id],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
+    ready = owner_home.parent / 'crash-child.ready'
+    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), str(ready),
+                              orphan_id], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
     try:
-        assert _running_holder_of(engine, child) == orphan_id
+        assert _running_holder_of(engine, child, ready) == orphan_id
     finally:
         child.kill()
         child.wait(timeout=60)
