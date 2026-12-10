@@ -533,7 +533,8 @@ def _is_transient(error: Exception) -> bool:
                           RuntimeConflictError, BackgroundCompactSliceYield)):
         return True
     err_code = str(getattr(error, "error_code", "") or "").strip()
-    if err_code in {"OWNER_CAPACITY_UNAVAILABLE", "SUBAGENT_RUN_INDEX_UNAVAILABLE"}:
+    if err_code in {"OWNER_CAPACITY_UNAVAILABLE", "SUBAGENT_RUN_INDEX_UNAVAILABLE",
+                    "SCHEDULER_HISTORY_INDEX_PENDING", "SCHEDULER_HISTORY_INDEX_INCOMPLETE"}:
         return True
     if err_code == "GATEWAY_HISTORY_INDEX_PENDING" and getattr(error, "retryable", False) is True:
         return True
