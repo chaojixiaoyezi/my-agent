@@ -707,7 +707,7 @@ def test_status_check_failure_is_reported_truthfully_not_as_missing_identity(ctx
     details = json.loads(result.output)
     assert details['oauth_status'] == 'status_unavailable' and details['status_error'] == expected
     assert details['required_action'] == action and 'granted_scopes' not in details
-    assert list(details)[:4] == ['oauth_status', 'configuration_status', 'required_action', 'status_error']
+    assert list(details)[:3] == ['oauth_status', 'required_action', 'status_error']
     assert step in details['setup_instructions'], details['setup_instructions']
     for host_detail in ('data/private_interactions', 'oauth_', '部署者', '磁盘配额', 'my-agent ', '日志'):
         assert host_detail not in details['setup_instructions'], (host_detail, details['setup_instructions'])

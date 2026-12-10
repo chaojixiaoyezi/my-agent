@@ -77,6 +77,21 @@ def _status_first(result):
     return {**{key: result[key] for key in _STATUS_FIRST if key in result}, **result}
 
 
+# status 的决策视图：先给状态、下一步与“已配置但未授予”的 scope（重新授权会新增的），再给错误、配置、绑定与 scope 数量；
+# 完整清单、各能力明细与后台链接只由 action="permissions" 给出，状态结果保持紧凑、不被外置成切片。
+_STATUS_SUMMARY = ('oauth_status', 'required_action', 'configured_scopes_not_granted', 'status_error',
+                   'configuration_status', 'missing_requested_scopes', 'granted_scopes_not_configured',
+                   'granted_scope_count', 'configured_scope_count', 'permission_status', 'application_setup_required',
+                   'missing_configuration', 'deployment_config_path', 'admin_binding', 'setup_instructions')
+
+
+# 函数用途: 从完整授权指引投影出紧凑的状态结果，并注明完整明细的入口。
+def status_summary(guidance):
+    summary = {key: guidance[key] for key in _STATUS_SUMMARY if key in guidance}
+    summary['full_details'] = 'feishu_auth(action="permissions")'
+    return summary
+
+
 # 只有认不出本人才报 current_personal_identity_required；执行范围、存储、配额或记录损坏另报 status_unavailable。
 _IDENTITY_REASONS = ('PERSONAL_IDENTITY_UNAVAILABLE', 'GROUP_SESSION_OAUTH_UNSUPPORTED')
 
@@ -244,6 +259,7 @@ def authorization_guidance(agent):
         result['capabilities'] = features
         return _status_first(result)
     result['configuration_status'] = 'configured'
+    result['configured_scope_count'] = len(scopes)
     result['missing_requested_scopes'] = sorted(set(required) - set(scopes))
     if result['missing_requested_scopes']:
         result['required_action'] = 'configure_requested_scopes'
@@ -264,6 +280,11 @@ def authorization_guidance(agent):
         return _status_first(result)
     result['oauth_status'] = status['status']
     result['granted_scopes'] = status['granted_scopes'].split()
+    result['granted_scope_count'] = len(result['granted_scopes'])
+    if result['granted_scopes']:
+        # 已存授权相对当前申请清单的差：重新授权会新增哪些、哪些已不在清单里（configuration_changed 时据此决策）。
+        result['configured_scopes_not_granted'] = sorted(set(scopes) - set(result['granted_scopes']))
+        result['granted_scopes_not_configured'] = sorted(set(result['granted_scopes']) - set(scopes))
     if status['status'] == 'ready' and not result['missing_requested_scopes']:
         result['required_action'] = ('none' if set(required).issubset(result['granted_scopes'])
                                      else 'reauthorize_current_user')

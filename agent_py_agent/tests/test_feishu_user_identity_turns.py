@@ -270,3 +270,23 @@ def test_fresh_gateway_turn_revoke_without_identity_says_so(feishu):
     assert 'status=failed' in head and 'effect_outcome=not_started' in head, revoke[:1500]
     assert 'PERSONAL_IDENTITY_UNAVAILABLE' in revoke and '未执行撤销' in revoke, revoke[:1500]
     assert 'OAUTH_RUNTIME_ERROR' not in revoke and 'OUTCOME_UNKNOWN' not in revoke, revoke[:1500]
+
+
+# LLM: 申请清单新增 scope 后已存授权变 configuration_changed（实机 14,499 字被外置成切片，模型误称没有查询结果）。
+#   status 须紧凑不外置、决策字段在前，并点名已配置但未授予的 scope 与授予/配置数量；TUI 与飞书调用方一致。
+# 函数用途: 经真实 Gateway 回合锁定状态结果的大小上限与配置/授予差。
+@pytest.mark.parametrize('kind', ['user_a', 'p2p_main', 'tui_main'])
+def test_fresh_gateway_turn_status_is_compact_and_names_scopes_to_grant(feishu, kind):
+    search_world._owner(feishu, kind)
+    added = 'drive:drive.metadata:readonly'
+    feishu.config.feishu_oauth_scopes = [*search_world.SCOPES, added]
+    _agent, _response, (status,) = _turn(_gateway(feishu), kind, [{'action': 'status'}], tool='feishu_auth')
+    assert '完整工具输出已外置' not in status and len(status) < 2000, (len(status), status[:800])
+    facts, _end = json.JSONDecoder().raw_decode(status[status.index('{'):])
+    assert list(facts)[:3] == ['oauth_status', 'required_action', 'configured_scopes_not_granted'], list(facts)
+    assert facts['oauth_status'] == 'configuration_changed' and facts['configured_scopes_not_granted'] == [added]
+    assert facts['granted_scopes_not_configured'] == [] and facts['full_details'] == 'feishu_auth(action="permissions")'
+    assert (facts['granted_scope_count'], facts['configured_scope_count']) == (
+        len(search_world.SCOPES), len(search_world.SCOPES) + 1)
+    assert not {'capabilities', 'optional_capabilities', 'granted_scopes', 'permission_settings_url', 'notes'} & set(facts)
+

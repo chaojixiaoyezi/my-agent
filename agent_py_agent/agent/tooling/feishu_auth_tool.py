@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from ..conversation.host_actor import HostActorError
-from ..user_space.feishu_authorization import authorization_guidance
+from ..user_space.feishu_authorization import authorization_guidance, status_summary
 from ..user_space.feishu_oauth import (
     FeishuOAuthError,
     _application_credentials,
@@ -229,9 +229,11 @@ class FeishuAuthTool(BaseTool):
                 next_action='仅支持 {"action": "permissions"|"status"|"authorize"|"revoke"}，请删除多余参数并修正 action 后再试。',
             )
         if params['action'] in {'permissions', 'status'}:
+            # status 只给紧凑决策视图（不被外置成切片）；完整清单与各能力明细由 permissions 给出，不另加参数。
             guidance = authorization_guidance(self.agent)
-            return ToolHandlerOutcome('feishu_auth', True, json.dumps(guidance, ensure_ascii=False),
-                                      result_envelope={'permission_guidance': guidance})
+            shown = guidance if params['action'] == 'permissions' else status_summary(guidance)
+            return ToolHandlerOutcome('feishu_auth', True, json.dumps(shown, ensure_ascii=False),
+                                      result_envelope={'permission_guidance': shown})
         readiness = self._oauth_availability()
         if not readiness.available:
             guidance = authorization_guidance(self.agent)
