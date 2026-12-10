@@ -126,6 +126,14 @@ def externalize_tool_result(result: Any, *, min_chars: int | None = None) -> tup
     blob = ToolResultBlob(sha256_hex(data), data)
     output = result.get("output")
     slim = {**result, **{key: _placeholder(key) for key in fields}}
+    # 工作流正文可以外置，但等待判定要能只读这一行，沿实际动作找到同一 Owner 的运行头。
+    if result.get("tool") == "workflows":
+        args, envelope = result.get("redacted_input"), result.get("result_envelope")
+        action = args.get("action") if isinstance(args, dict) else None
+        run_id = envelope.get("workflow_run_id") if isinstance(envelope, dict) else None
+        if action in ("run", "workflows.run") and isinstance(run_id, str) and 0 < len(run_id) <= TOOL_RESULT_PREVIEW_CHARS:
+            slim["redacted_input"] = {"action": action}
+            slim["result_envelope"] = {"workflow_run_id": run_id}
     slim["externalized"] = {
         "schema": TOOL_RESULT_BLOB_SCHEMA, "ref": blob.ref, "bytes": len(data), "fields": fields,
         "preview": output[:TOOL_RESULT_PREVIEW_CHARS] if isinstance(output, str) else "",

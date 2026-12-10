@@ -179,6 +179,16 @@ def _stamp(path):
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _record_workflow_id(workflow_ids, value):
+    from ..workflows.models import safe_path_part
+
+    if value is not None:
+        try:
+            workflow_ids.add(safe_path_part(value))
+        except ValueError as exc:
+            raise PartialEvidence('workflow_receipt_incomplete') from exc
+
+
 def round_runtime_facts(agent, run, children):
     owner = agent.subagents.runtime_db
     runtime = RuntimeRepository(owner.db_path, read_only=True, existing_only=True)
@@ -207,10 +217,19 @@ def round_runtime_facts(agent, run, children):
             for key, business_id, status in agents:
                 seen.add(business_id)
                 # 只读 handler 不进操作账；EXECUTING 前原事务已持久记录 handler_started_at。
-                operations = _bounded(conn.execute('SELECT operation_type,handler_started_at,status,updated_at '
-                    'FROM tool_operations WHERE agent_run_id=? LIMIT ?', (key, EVIDENCE_LIMIT_COUNT + 1)))
+                operations = _bounded(conn.execute('''SELECT operation_type,handler_started_at,status,updated_at,
+                    CASE WHEN operation_type='workflows' THEN CASE
+                        WHEN length(CAST(outcome_json AS BLOB)) > ? THEN -1
+                        WHEN NOT json_valid(outcome_json) THEN -1
+                        WHEN json_extract(outcome_json,'$.result.redacted_input.action') IN ('run','workflows.run')
+                         AND json_extract(outcome_json,'$.result.result_envelope.workflow_run_id') IS NOT NULL
+                        THEN json_extract(outcome_json,'$.result.result_envelope.workflow_run_id')
+                        WHEN json_type(outcome_json,'$.result.externalized') IS NOT NULL THEN -1 END END
+                    FROM tool_operations WHERE agent_run_id=? LIMIT ?''',
+                    (LEGACY_HEADER_MAX_BYTES, key, EVIDENCE_LIMIT_COUNT + 1)))
                 visited += len(operations)
-                for op, started, state, updated in operations:
+                for op, started, state, updated, workflow_id in operations:
+                    _record_workflow_id(workflow_ids, workflow_id)
                     effects |= (bool(started) or state == 'UNKNOWN') and (not readonly_op or op != readonly_op)
                     cursor.extend((op, state, updated))
                 # 存量 tombstone 或回收的操作不能被空查询抹掉。高水位由原 attempt 保存。
@@ -241,10 +260,7 @@ def round_runtime_facts(agent, run, children):
             if visited > EVIDENCE_LIMIT_COUNT:
                 raise PartialEvidence('tool_operations_page_incomplete')
             for op, state, updated, workflow_id in ops:
-                if workflow_id is not None:
-                    if not isinstance(workflow_id, str) or not workflow_id:
-                        raise PartialEvidence('workflow_receipt_incomplete')
-                    workflow_ids.add(workflow_id)
+                _record_workflow_id(workflow_ids, workflow_id)
                 effects |= not readonly_op or key != run['run_id'] or op != readonly_op
                 cursor.extend((op, state, updated))
         gate = conn.execute('SELECT created_at,updated_at,status FROM runtime_gate_ledger WHERE task_id=? '
