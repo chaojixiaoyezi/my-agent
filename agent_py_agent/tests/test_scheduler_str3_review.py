@@ -199,6 +199,39 @@ def test_legacy_attention_wake_defers_when_history_index_read_is_busy(tmp_path, 
 
 
 @pytest.mark.parametrize('owner', OWNERS)
+def test_deleted_route_exhausts_notice_attempts_and_releases_owner(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.owner_wake_discovery import (
+        _has_due_scheduler_fact,
+        _retirement_scheduler_present,
+        _RetirementRead,
+    )
+    from agent_py_agent.agent.scheduler.monitor_attention import NOTICE_ATTEMPTS_MAX_COUNT
+
+    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
+    clock, current = _commit_settlement(agent, repo, job, stuck, monkeypatch)
+    paused = repo.pause_job(job['job_id'], expected_version=repo.get_job(job['job_id'])['version'])
+    assert paused['status'] == 'paused'
+    store = agent.conversation_store
+    store.wakes.mark_handled(stuck['wake_signal_id'])
+    store.storage.thread_path(job['thread_id']).unlink()
+    assert store.threads.load(job['thread_id']) is None
+    home = agent.home_paths.owner_home_dir
+    assert _has_due_scheduler_fact(home)
+    assert _retirement_scheduler_present(home, _RetirementRead(clock[0] + 30, home=home), current)
+
+    for _ in range(NOTICE_ATTEMPTS_MAX_COUNT + 3):
+        clock[0] += 35
+        _prepare(agent, clock, current)
+
+    notice, = repo.get_job(job['job_id'])['attention']['notices']
+    assert (notice['status'], notice['attempts'], notice.get('last_status')) == (
+        'undelivered', NOTICE_ATTEMPTS_MAX_COUNT, 'no_route')
+    assert not _attention_wakes(store) and not agent.delivery_service.sent
+    assert not _has_due_scheduler_fact(home)
+    assert not _retirement_scheduler_present(home, _RetirementRead(clock[0] + 30, home=home), current)
+
+
+@pytest.mark.parametrize('owner', OWNERS)
 @pytest.mark.parametrize('resource', ('background', 'pty'))
 def test_archived_cleanup_waits_for_live_round_resource(tmp_path, owner, resource, monkeypatch):
     from agent_py_agent.agent.conversation.runtime_reconciliation import (

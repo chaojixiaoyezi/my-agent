@@ -1668,11 +1668,14 @@ class _SchedulerRunOperations:
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
     # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
-    def update_job_attention(self, job_id, update):
+    def update_job_attention(self, job_id, update, *, expected_version: int | None = None):
         with self._mutation_scope() as (store, admission):
             job, error = self._parse_job(store["jobs"].get(job_id))
             if job is None:
                 raise SchedulerNotFoundError(error or job_id)
+            if expected_version is not None and job["version"] != expected_version:
+                # 路由观察只适用于当时的作业版本，换代后的待发记录留给下一拍。
+                return job
             changed = update(job)
             store["jobs"][job_id] = {**job, 'attention': changed.get('attention'), 'version': int(job['version']) + 1}
             self._write_store_unlocked(store, admission)

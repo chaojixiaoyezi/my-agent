@@ -304,7 +304,11 @@ class _AttentionWake:
     job_id: str
 
     def publish(self, service, *, job=None):
-        from .monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, pending_attention_notices
+        from .monitor_attention import (
+            ATTENTION_DELIVERY_WAKE_FIELD,
+            pending_attention_notices,
+            record_notice_results,
+        )
         from .service import _SCHEDULER_WAKE_REASON
         from .thread_fallback import attention_delivery_thread
 
@@ -314,11 +318,14 @@ class _AttentionWake:
                 job = repo.get_job(self.job_id)
             except SchedulerNotFoundError:
                 return
-        if not pending_attention_notices(job):
+        pending = pending_attention_notices(job)
+        if not pending:
             return
         thread = attention_delivery_thread(repo, store, job)
         if thread is None:
-            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s reason_code=THREAD_UNAVAILABLE", self.job_id)
+            results = {notice["notice_id"]: "no_route" for notice in pending}
+            repo.update_job_attention(self.job_id, lambda current: record_notice_results(current, results, now=time.time()),
+                                      expected_version=job["version"])
             return
         try:
             store.wakes.raise_signal({
