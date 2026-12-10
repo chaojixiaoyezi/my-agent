@@ -1,6 +1,8 @@
 """W3 展示缓存和有界热路径使用真实安装表；发送的 require 始终绕过缓存。"""
+import json
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -9,6 +11,7 @@ from agent_py_agent.agent import plugin_activation_ref as refs
 from agent_py_agent.agent import plugin_install_store
 from agent_py_agent.agent.plugin_activation import PluginActivationRequest
 from agent_py_agent.agent.plugin_activation_ref import PluginActivationRef
+from agent_py_agent.agent.plugin_installation import PluginInstallation
 from agent_py_agent.tests.test_plugin_activation_ref import plugin_reference
 
 
@@ -17,6 +20,29 @@ def _aged(owner):
     old = time.time_ns() - 10_000_000_000
     os.utime(path, ns=(old, old))
     return path
+
+
+# LLM: 真实 Store 每次变更都全量解码并重验全部安装行；逐包暂存 N 包共解码约 1.5·N² 行（100 包约 15000 行，负载下约 40 s，
+#   占满 60 s 时限的大头）。暂存期间按行原文复用同一份已验证的不可变解码结果：每个不同的行仍经完整校验一次，磁盘内容与
+#   Store 流程不变；计量段之前撤销，计量路径只用原解码。
+# 函数用途: 让暂存 N 个包的行解码随包数线性增长，不改变被计量的热路径。
+@contextmanager
+def _staging_reuses_validated_rows():
+    validated = {}
+    original = PluginInstallation.from_payload.__func__
+
+    def from_payload(cls, value):
+        try:
+            key = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return original(cls, value)
+        if key not in validated:
+            validated[key] = original(cls, value)
+        return validated[key]
+
+    with pytest.MonkeyPatch.context() as staging:
+        staging.setattr(PluginInstallation, "from_payload", classmethod(from_payload))
+        yield
 
 
 def _count(monkeypatch):
@@ -103,8 +129,9 @@ def test_unused_packs_have_one_decode_zero_launches_and_silent_schemas(tmp_path,
     from agent_py_agent.agent.user_space.owner_resolver import resolve_owner_home
     from agent_py_agent.tests.test_cpack_w3_lazy_activation import pack_registry, staged_pack
     owner = resolve_owner_home(tmp_path / "home")
-    for index in range(pack_count):
-        staged_pack(tmp_path, name=f"pack-{index}", tools=10, owner=owner)
+    with _staging_reuses_validated_rows():
+        for index in range(pack_count):
+            staged_pack(tmp_path, name=f"pack-{index}", tools=10, owner=owner)
     _aged(owner)
     refs._ACTIVATION_AVAILABILITY_MEMO.clear()
     plugin_registration._INSTALLATION_SNAPSHOTS.clear()
