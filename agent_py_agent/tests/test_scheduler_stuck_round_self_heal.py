@@ -7,10 +7,12 @@
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
 from collections import OrderedDict
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -493,6 +495,30 @@ def test_admin_stale_settlement_refuses_unsupported_filters(tmp_path, entry, fie
     assert not outcome.ok and outcome.error_code == "TOOL_INVALID_ARGUMENTS", outcome.output
     assert outcome.effect_outcome == "not_started" and field in json.loads(outcome.output)["error"]
     assert repo.get_active_run(stuck["run_id"]) == stuck
+
+
+@pytest.mark.parametrize("entry", ("tui", "bound_admin_feishu"))
+@pytest.mark.parametrize("action", ("settle_stale_attempts", "reconcile_apply"))
+def test_admin_stale_settlement_reports_sqlite_error_after_committed_changes(tmp_path, entry, action, monkeypatch):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    agent._current_run_params = _admin_chat_run_params(agent, entry)
+    runtime = agent.subagents.runtime_db
+
+    def fail_remaining_read():
+        assert repo.get_active_run(stuck["run_id"]) is None
+        with closing(sqlite3.connect(runtime.db_path)) as writer, closing(sqlite3.connect(runtime.db_path, timeout=0)) as blocked:
+            writer.execute("BEGIN IMMEDIATE")
+            blocked.execute("BEGIN IMMEDIATE")
+
+    monkeypatch.setattr(runtime, "unidentified_stale_attempts", fail_remaining_read)
+    outcome = _governance(agent, {"action": action, "admin_authorized": True, "older_than_days": 0})
+
+    assert not outcome.ok and outcome.error_code == "TOOL_PERSISTENCE_FAILED", outcome.output
+    assert outcome.effect_outcome == "unknown"
+    report = json.loads(outcome.output)
+    assert report["error_type"] == "OperationalError" and "database is locked" in report["error"]
+    assert report["error_details"]["sqlite_errorname"] == "SQLITE_BUSY"
+    assert "reconcile_preview" in report["next_action"]
 
 
 # LLM: 普通飞书用户的 owner 拿不到这个动作：没有管理员身份时，工具在任何读写之前拒绝。

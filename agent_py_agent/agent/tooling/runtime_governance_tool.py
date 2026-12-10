@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -539,18 +540,23 @@ class RuntimeGovernanceTool(BaseTool):
             return _reply(self._configure(params))
         except ValueError as exc:
             return _reply({'error': str(exc)}, 'TOOL_INVALID_ARGUMENTS')
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            from ..io.sqlite_connection import sqlite_error_details
             from ..runtime_errors import compact_error_message, structured_exception_summary
 
-            is_read = action == 'status'
+            is_read = action not in WRITES
             effect = 'not_started' if is_read else 'unknown'
-            err_code = 'TOOL_PERSISTENCE_FAILED' if (not is_read and isinstance(exc, OSError)) else 'TOOL_RUNTIME_ERROR'
-            advice = (
-                '请先用 runtime_governance(action="status") 核对当前服务与锁状态，再决定下一步治理动作。'
-                if effect == 'unknown'
-                else '请核对宿主工作区目录及权限状态后再查询。'
-            )
+            persistence_error = isinstance(exc, (OSError, sqlite3.Error))
+            err_code = 'TOOL_PERSISTENCE_FAILED' if not is_read and persistence_error else 'TOOL_RUNTIME_ERROR'
+            if not is_read and action in {'reconcile_apply', 'settle_stale_attempts'}:
+                advice = '前序变更可能已提交。请先用 runtime_governance(action="reconcile_preview") 核对运行账，再决定是否继续结清。'
+            elif not is_read:
+                advice = '请先用 runtime_governance(action="status") 核对当前服务与锁状态，再决定下一步治理动作。'
+            else:
+                advice = '请核对宿主工作区目录及权限状态后再查询。'
             details = structured_exception_summary(exc, stage='execute')
+            if isinstance(exc, sqlite3.Error):
+                details.update(sqlite_error_details(exc, include_cleanup=False))
             return _reply(
                 {
                     'error': f'治理动作未完成（{type(exc).__name__}）: {compact_error_message(exc)}',
