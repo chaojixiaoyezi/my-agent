@@ -1306,6 +1306,16 @@ class WorkflowRunStore:
                         self._commit_run_data(lease.record['run_id'], data)
             return proof['phase']
 
+    # LLM: 只读原run.json里的准入证明，复用pid+内核出生身份核验；EPERM、异域、缺身份都按未知返回False，绝不判活运行为死。
+    # 函数用途: 调用方已持该运行执行锁时，判断其准入证明记录的执行进程是否已确证退出。
+    def holder_process_exited(self, workflow_run_id) -> bool:
+        from .concurrency_policy import _identity_live
+
+        proof = self._read(workflow_run_id, 'run.json').get('concurrency_claim') or {}
+        if proof.get('phase') not in ('executing', 'retained'):
+            return False
+        return _identity_live(proof.get('callback_identity', (proof.get('record') or {}).get('identity'))) is False
+
     # LLM: ACK可在替换后报错重放；已确认同代不重复写，不接受其它阶段或不同租约。
     # 函数用途: 幂等确认已不再持叶的准确释放代次。
     def _ack_concurrency_release(self, lease):
@@ -1700,8 +1710,49 @@ def _awaiting_decision(facts) -> bool:
     return _unsettled_effect(facts) or (isinstance(settlement, dict) and settlement.get('decision') == 'closed_unknown')
 
 
+# 执行进程已确证退出（网关崩溃、kill -9、断电）而停在 running 的运行按"被打断"记录时用的打断类型（不是异常类名）。
+ORPHANED_RUN_ERROR_TYPE = 'HolderProcessExited'
+ORPHANED_RUN_MESSAGE = '执行这次运行的网关进程已退出（崩溃、被强制结束或断电），运行被打断，结果未确认；系统不会自动重做。'
 # 引擎 _pause_failed_run(interrupted=True) 记录的打断类型：停止/取消/进程退出，不是主动等人工输入的暂停。
-_INTERRUPTED_PAUSE_TYPES = frozenset({'InterruptedError', 'ToolCancelled', 'KeyboardInterrupt', 'SystemExit'})
+_INTERRUPTED_PAUSE_TYPES = frozenset({'InterruptedError', 'ToolCancelled', 'KeyboardInterrupt', 'SystemExit',
+                                      ORPHANED_RUN_ERROR_TYPE})
+
+
+# LLM: 与 engine._pause_failed_run(interrupted=True) 同形：running 步骤转暂停待修复，断点记 WORKFLOW_PAUSED 与打断类型；
+#   预约中的效果不在这里推断，留给 load_run 按"被打断"裁决（已有准入标记即未确认），所以调用方保存后须重新读取。
+# 函数用途: 把执行进程已确证退出而停在 running 的孤儿运行改写成被打断的暂停；不是 running 时返回 None。
+def interrupted_orphan_record(record, *, now: float):
+    if record.status != 'running':
+        return None
+    steps = tuple(replace(step, status='paused_for_resume', needs_repair=True, ended_at=now,
+                          error_message=step.error_message or ORPHANED_RUN_MESSAGE)
+                  if step.status == 'running' else step for step in record.steps)
+    started = any(step.status == 'running' or step.escalation_result.get('effect_started')
+                  or step.escalation_result.get('effect_state') in ('reserved', 'unknown') for step in record.steps)
+    breakpoint = {'error_code': 'WORKFLOW_PAUSED', 'error_message': ORPHANED_RUN_MESSAGE,
+                  'error_type': ORPHANED_RUN_ERROR_TYPE, 'phase': record.phase,
+                  'can_resume': not any(step.escalation_result.get('cleanup_pending') for step in steps)}
+    current = replace_run_record(record, dict(steps=steps, status='paused_for_resume', needs_repair=True, ended_at=now,
+                                              completed_steps=sum(step.status in _SUCCESSFUL_STEPS for step in steps),
+                                              breakpoint=breakpoint))
+    execution_receipt(current, effect_outcome='unknown' if started else 'not_started')
+    return current
+
+
+# 函数用途: 给监控提醒用的本轮工作流运行事实（运行编号、失败步骤、脚本及其副作用声明、是否 foreach 部分失败），取自运行账本。
+def round_attention_facts(record) -> dict:
+    step = next((item for item in record.steps if record.failed_step_id and item.step_id == record.failed_step_id), None)
+    if step is None:
+        step = next((item for item in record.steps if item.status in ('failed', 'paused_for_resume')
+                     or _unsettled_effect(item.escalation_result)), None)
+    facts = {'workflow_run_id': record.workflow_run_id, 'workflow_id': record.workflow_id, 'status': record.status}
+    if step is not None:
+        declared = (step.escalation_result.get('script_execution') or {}).get('script_effects')
+        facts.update(failed_step_id=step.step_id, step_error_code=step.error_code, script_id=step.script_id,
+                     partial_failure=bool(record.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+                                          and isinstance(step.escalation_result.get('partial_failure'), dict)),
+                     **({'script_effects': str(declared)} if declared else {}))
+    return facts
 
 
 # 只关"出错后升级而暂停"或"终态仍留未确认效果"的运行；有意暂停（_pause_for_resume 等人工输入、待审）、

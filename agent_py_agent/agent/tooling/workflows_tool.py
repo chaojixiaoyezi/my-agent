@@ -1081,12 +1081,14 @@ class WorkflowsTool(BaseTool):
         current = self.run_params_provider() if callable(self.run_params_provider) else None
         context = getattr(current, 'business_context', None)
         requested = {key: params[key] for key in ('space_id', 'project_ref') if key in params}
+        # 定时轮次由宿主在工具副本上固定运行编号（scheduler execution._bind_pinned_tool），模型参数不能指定。
+        pinned = getattr(self, '_pinned_workflow_run_id', None)
         if context is None and not requested:
-            return ({'owner_id': self.owner_id} if self.owner_id else {}), None
+            return ({'owner_id': self.owner_id} if self.owner_id else {}) | ({'workflow_run_id': pinned} if pinned else {}), None
         binding = self._execution_business_binding()
         service, actor = binding
         import uuid
-        identity = uuid.uuid4().hex
+        identity = pinned or uuid.uuid4().hex
         context, origin = service.resolve_run_context(actor, requested, workflow_run_id=identity,
             scope=workflow_state(definition)['scope'], inherited_context=context)
         options = {'workflow_run_id': identity, 'business_context': context, 'owner_id': service.owner_id}

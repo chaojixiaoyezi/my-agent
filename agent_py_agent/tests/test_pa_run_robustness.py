@@ -289,3 +289,161 @@ def test_interrupted_run_is_closed_by_the_next_occurrence_without_redo(owner_hom
     assert engine.runner._results == []  # 只跑了被打断的一次和新一轮的一次，没有重做
     with pytest.raises(ValueError, match='WORKFLOW_RUN_CLOSED_BY_NEWER_RUN'):
         engine.resume_workflow_run(first.workflow_run_id)
+
+
+# 子进程里的真实引擎：脚本步骤在 runner 里睡眠（确定性的"慢脚本"），父进程 kill -9 它，等同网关在本轮执行中崩溃。
+_CRASH_CHILD = '''
+import json, sys, time
+from pathlib import Path
+from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+
+class _Sleeping(ScriptRunner):
+    def run_script(self, script_id, inputs=None, **_options):
+        Path(sys.argv[3]).write_text('in script step')  # 已过效果准入、正在执行脚本步骤
+        time.sleep(120)
+        raise SystemExit(3)
+
+home = Path(sys.argv[1])
+engine = WorkflowEngine(home)
+engine.runner = _Sleeping(home)
+engine.run_workflow(json.loads(sys.argv[2]), {}, concurrency_policy='skip_if_running',
+                    **({'workflow_run_id': sys.argv[4]} if len(sys.argv) > 4 else {}))
+'''
+
+
+# 函数用途: 等子进程进入脚本步骤（已过效果准入，信号文件出现），且运行为 running、准入证明记的执行进程就是该子进程，返回运行编号。
+def _running_holder_of(engine, child, ready, deadline_seconds=90.0):
+    import time
+
+    deadline = time.monotonic() + deadline_seconds
+    root = engine.store.owner_home / 'data' / 'workflow_runs'
+    while time.monotonic() < deadline:
+        assert child.poll() is None, child.stderr.read().decode(errors='replace')[-2000:]
+        for folder in (root.iterdir() if root.is_dir() and ready.exists() else ()):
+            try:
+                data = engine.store._read(folder.name, 'run.json', concurrent_publication=True)
+            except (OSError, ValueError, KeyError):
+                continue
+            identity = (data.get('concurrency_claim') or {}).get('callback_identity') or {}
+            if data.get('status') == 'running' and identity.get('pid') == child.pid:
+                return folder.name
+        time.sleep(0.05)
+    raise AssertionError('子进程的工作流运行没有进入 running')
+
+
+# LLM: RG B1：网关在工作流目标轮次中被 kill -9 后，运行永远停在 running、准入证明记着已死进程，之后每一轮都被跳过且
+#   settle_run 拒绝。执行进程活着时必须照常挡住（skip_if_running、拒绝裁决、不改记录）；确证死亡（pid+出生身份）后，
+#   下一轮按"被打断"关闭为 closed_unknown、不重做并释放名额，或由用户裁决收口。用真实子进程与真实 SIGKILL，不伪造 pid。
+# 函数用途: 守住崩溃留下的孤儿运行不卡死后续轮次，且活运行绝不被误收口。
+@pytest.mark.parametrize('close_by', ['next_occurrence', 'settle'])
+def test_gateway_crash_mid_round_never_blocks_later_rounds(owner_home, close_by):
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.workflows.concurrency_policy import _identity_live
+
+    engine = _engine(owner_home, [_result(ok=True)])
+    ready = owner_home.parent / 'crash-child.ready'
+    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), str(ready)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
+    try:
+        orphan = _running_holder_of(engine, child, ready)
+        # 执行进程还活着：下一轮照常跳过（不关闭、不改记录），裁决也拒绝。
+        alive = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+        assert alive['status'] == 'skipped' and alive['running_run_id'] == orphan, alive
+        assert alive['holder_phase'] == 'executing'
+        with pytest.raises(RuntimeError, match='WORKFLOW_SETTLE_RUN_EXECUTING'):
+            engine.settle_workflow_run(orphan, 'confirm_not_done', actor={'actor_kind': 'user'})
+        assert engine.store.load_run(orphan).status == 'running'
+    finally:
+        child.kill()  # SIGKILL：子进程没有任何收尾机会，等同网关被 kill -9 / OOM / 断电
+        child.wait(timeout=60)
+    assert child.returncode == -signal.SIGKILL
+    proof = engine.store._read(orphan, 'run.json')['concurrency_claim']
+    assert proof['callback_identity']['pid'] == child.pid and _identity_live(proof['callback_identity']) is False
+    assert engine.store.load_run(orphan).status == 'running'  # 崩溃本身不会收口它
+    if close_by == 'settle':
+        receipt = engine.settle_workflow_run(orphan, 'confirm_not_done', actor={'actor_kind': 'user', 'channel': 'test'})
+        assert receipt['decision'] == 'confirm_not_done' and receipt['settled_step_ids'] == ['collect'], receipt
+    second = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
+    assert getattr(second, 'status', None) == 'succeeded', second  # 名额已释放，新一轮照常执行
+    closed = engine.store.load_run(orphan)
+    step = closed.steps[0]
+    facts = step.escalation_result
+    assert closed.status == 'failed' and step.status == 'failed'
+    assert '网关进程已退出' in step.error_message and '结果未确认' in step.error_message  # 如实说明被崩溃打断
+    if close_by == 'next_occurrence':
+        assert facts['closure']['reason'] == 'superseded_by_next_occurrence'
+        assert facts['closure']['superseding_run_id'] == second.workflow_run_id
+        assert facts['closure']['outcome'] == 'unknown_not_redone'
+        assert facts['effect_settlement']['decision'] == 'closed_unknown'
+        with pytest.raises(ValueError, match='WORKFLOW_RUN_CLOSED_BY_NEWER_RUN'):
+            engine.resume_workflow_run(orphan)
+        # 关闭后仍等用户裁决一次（/schedule settle 或 settle_run）。
+        settled = engine.settle_workflow_run(orphan, 'confirm_done', actor={'actor_kind': 'user', 'channel': 'test'})
+        assert settled['settled_step_ids'] == ['collect']
+    else:
+        assert facts['effect_settlement']['decision'] == 'confirm_not_done'
+    assert engine.runner._results == []  # 父进程只跑了新一轮一次；崩溃的那一轮没有被重做
+
+
+# LLM: RG B1 的提醒侧：调度恢复把崩溃的那一轮记为 SCHEDULER_RUNNER_DIED（结果未知）。它是未确认轮次：一条提醒如实说明被网关
+#   崩溃打断、结果未确认并给出 /schedule settle；待裁决项按本轮派生编号指向那次孤儿工作流运行，裁决落到该运行（执行进程已死）。
+#   进程若在创建工作流运行前就死了，派生编号不存在：done/not_done 只记在监控上，redo 拒绝并指向 /schedule run。
+# 函数用途: 守住崩溃轮次只提醒一次、可经 /schedule settle 收口到原工作流运行（TUI 与飞书）。
+def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(owner_home):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.monitor_attention import (
+        apply_attention,
+        round_workflow_run_id,
+    )
+
+    engine = _engine(owner_home, [])
+    orphan_id = round_workflow_run_id('srun_crash1')
+    ready = owner_home.parent / 'crash-child.ready'
+    child = subprocess.Popen([sys.executable, '-c', _CRASH_CHILD, str(owner_home), json.dumps(_WORKFLOW), str(ready),
+                              orphan_id], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(os.environ))
+    try:
+        assert _running_holder_of(engine, child, ready) == orphan_id
+    finally:
+        child.kill()
+        child.wait(timeout=60)
+    target = {'kind': 'workflow', 'asset_id': 'sync'}
+    dead = {'status': 'unknown', 'trigger': 'due', 'error_code': 'SCHEDULER_RUNNER_DIED', 'execution_target': target,
+            'error_message': '执行者已死亡，已开工操作的结果未知；不会自动重做。'}  # recovery.settle_dead_run 的收口
+    state = {'job': {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
+                     'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0}}}
+    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash1'}, now=1000.0)
+    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash2'}, now=1120.0)  # 未建运行就死
+    attention = state['job']['attention']
+    assert [item['event'] for item in attention['notices']] == ['uncertain']  # 同因只提醒一次
+    text = attention['notices'][0]['text']
+    assert '网关进程退出' in text and '结果未确认' in text and f'（运行 {orphan_id}）' in text
+    assert '/schedule settle job01 done' in text and 'redo' in text and '等人工输入' not in text
+    assert [item['workflow_run_id'] for item in attention['uncertain']] == [
+        orphan_id, round_workflow_run_id('srun_crash2')]
+    assert state['job']['status'] == 'active'
+
+    def update(job_id, change):
+        state['job'] = change(state['job'])
+        return state['job']
+
+    repo = SimpleNamespace(update_job_attention=update)
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=str(owner_home), owner_id=''))
+    settled = settle_monitor_occurrence(agent, repo, state['job'], 'not_done', 1, channel='test')
+    assert settled['ok'] and settled['workflow_run_id'] == orphan_id, settled
+    record = engine.store.load_run(orphan_id)  # 执行进程已死：裁决被接受并落到原运行
+    assert record.status == 'failed' and record.steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_not_done'
+    refused = settle_monitor_occurrence(agent, repo, state['job'], 'redo', 1, channel='test')
+    assert refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID' and '/schedule run job01' in refused['text']
+    done = settle_monitor_occurrence(agent, repo, state['job'], 'done', 1, channel='test')
+    assert done['ok'] and done['workflow_run_id'] == ''
+    assert [item['decision'] for item in state['job']['attention']['uncertain']] == ['confirm_not_done', 'confirm_done']
+    assert not (owner_home / 'data' / 'workflow_runs' / round_workflow_run_id('srun_crash2')).exists()

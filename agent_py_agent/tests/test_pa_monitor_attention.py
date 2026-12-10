@@ -10,6 +10,7 @@ import pytest
 from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.control_commands import _monitor_status_text
 from agent_py_agent.agent.scheduler import execution as scheduler_execution
+from agent_py_agent.agent.scheduler import monitor_attention
 from agent_py_agent.agent.scheduler.monitor_attention import (
     NOTICE_ATTEMPTS_MAX_COUNT,
     apply_attention,
@@ -33,11 +34,21 @@ def _failed(run_id, code='SCRIPT_EXIT_NONZERO', **extra):
     return {'run_id': run_id, 'status': 'failed', 'trigger': 'due', 'error_code': code, 'error_message': 'exit 1', **extra}
 
 
+# 真实工作流目标轮次的形状（RG B2，见 test_uncertain_workflow_round_names_its_run_and_settle_reaches_it）：response 是宿主账本的
+#   TOOL_OPERATION_OUTCOME_UNKNOWN 包装，运行编号只在预览文字里；本轮工作流运行的事实由调度在轮次结束时从运行账本记入
+#   target_outcome.workflow_run。
 def _uncertain(run_id):
-    response = json.dumps({'workflow_run_id': f'wf_{run_id}', 'failed_step_id': 'collect', 'script_id': 'sync',
-                           'script_effects': 'undeclared'})
-    return _failed(run_id, 'WORKFLOW_RECONCILIATION_REQUIRED',
-                   target_outcome={'effect_outcome': 'unknown', 'response': response})
+    preview = json.dumps({'workflow_run_id': f'wf_{run_id}', 'status': 'paused_for_resume', 'failed_step_id': 'collect'})
+    response = json.dumps({'ok': False, 'error': '工具调用已结束等待，但副作用是否完成仍不确定；系统已阻止自动重做。',
+                           'error_code': 'TOOL_OPERATION_OUTCOME_UNKNOWN', 'reported_error_code': 'WORKFLOW_PAUSED',
+                           'reported_output_preview': preview}, ensure_ascii=False)
+    facts = {'workflow_run_id': f'wf_{run_id}', 'workflow_id': 'sync', 'status': 'paused_for_resume',
+             'failed_step_id': 'collect', 'step_error_code': 'SCRIPT_EXIT_NONZERO', 'script_id': 'sync',
+             'script_effects': 'undeclared', 'partial_failure': False}
+    return _failed(run_id, 'TOOL_OPERATION_OUTCOME_UNKNOWN', execution_target={'kind': 'workflow', 'asset_id': 'sync'},
+                   target_outcome={'schema': 'scheduler.target-outcome.v1', 'run_id': run_id, 'status': 'failed',
+                                   'error_code': 'TOOL_OPERATION_OUTCOME_UNKNOWN', 'error_message': '副作用是否完成仍不确定',
+                                   'response': response, 'workflow_run': facts})
 
 
 def test_same_cause_failures_notify_once_then_back_off_from_the_third(job):
@@ -62,6 +73,8 @@ def test_uncertain_rounds_are_kept_for_a_decision_and_never_pause(job):
     assert [item['event'] for item in attention['notices']] == ['uncertain']
     assert 'redo' in attention['notices'][0]['text'] and 'effects' in attention['notices'][0]['text']
     assert [item['workflow_run_id'] for item in attention['uncertain']] == ['wf_srun_1', 'wf_srun_2']
+    assert attention['uncertain'][0]['cause_key'] == 'effect_unknown:WORKFLOW_PAUSED:collect'  # 失败步骤不丢
+    assert '（运行 wf_srun_1）' in attention['notices'][0]['text']  # 提醒指向工作流运行，而不是调度编号
     assert job['status'] == 'active'
     recovered = apply_attention(job, {'run_id': 'srun_3', 'status': 'done', 'trigger': 'due'}, now=1240.0)
     assert recovered['attention']['notices'][-1]['event'] == 'recovered'
@@ -194,28 +207,32 @@ def test_partial_foreach_round_notifies_once_and_the_next_round_runs(tmp_path, m
     monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
         self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
     case.agent.delivery_service.status = 'sent'
+    # RG B3：同因退避从第 3 次起、按设置第 N 次暂停；部分失败必须跑满 3 轮仍不退避、不暂停（即使设置了同因暂停）。
+    monkeypatch.setitem(monitor_attention.NOTICE_POLICY_DEFAULTS, 'same_cause_pause_after', 3)
     attempts = case.agent.delivery_service.attempts
     rows, results = [], []
-    for due in (1000, 1600):  # 每 600 秒一轮
+    for due in (1000, 1600, 2200):  # 每 600 秒一轮
         case.agent.scheduler_service.enqueue_ready_runs(now=due)
         case.scheduler.tick(now=due + 1)
         rows.append(repo.history()[0][0])
         results.append(sum('down-db' in item[1].content for item in attempts))
-    first, second = rows
     for row in rows:
         assert row['status'] == 'failed' and 'WORKFLOW_BATCH_PARTIAL_FAILURE' in str(row['response']), row
-        assert 'prior_run_unsettled' not in str(row['response'])  # 第二轮真正执行，没被第一轮的运行占住
-    assert first['run_id'] != second['run_id'] and results == [1, 2]  # 每轮一条结果（列出失败项）即本轮提醒
+        assert 'prior_run_unsettled' not in str(row['response'])  # 后一轮真正执行，没被前一轮的运行占住
+        # 运行级错误码只是 WORKFLOW_FAILED；部分失败的权威事实来自本轮工作流运行账本。
+        assert row['error_code'] == 'WORKFLOW_FAILED' and row['target_outcome']['workflow_run']['partial_failure'] is True
+    assert len({row['run_id'] for row in rows}) == 3 and results == [1, 2, 3]  # 每轮一条结果（列出失败项）即本轮提醒
     assert not any(item[1].content.startswith('监控「') for item in attempts)  # 没有另发的需处理提醒
     job = repo.get_job(case.job['job_id'])
-    assert job['attention']['episode']['count'] == 2 and job['attention']['notices'] == []
+    assert job['attention']['episode']['count'] == 3 and job['attention']['notices'] == []
     assert job['attention']['last_sent']['via'] == 'round_result'
     assert not job.get('backoff_until') and not job['attention'].get('uncertain')
+    assert job['status'] == 'active' and not job.get('paused_reason')
     history, _errors = repo.history()
-    assert len(history) == 2 and {row['trigger'] for row in history} == {'due'}  # 没有自动重做的第三次
+    assert len(history) == 3 and {row['trigger'] for row in history} == {'due'}  # 没有自动重做的额外一轮
     store = WorkflowEngine(Path(case.agent.home_paths.owner_home_dir)).store
-    ids = [re.search(r'"workflow_run_id": ?"([^"]+)"', str(row['response'])).group(1) for row in rows]  # 回执有界截断
-    assert ids[0] != ids[1] and store.load_run(ids[0]).status == 'failed'
+    ids = [row['target_outcome']['workflow_run']['workflow_run_id'] for row in rows]
+    assert len(set(ids)) == 3 and all(store.load_run(run_id).status == 'failed' for run_id in ids)
 
 
 # LLM: 实验室 walk-fail-3：TUI(local/main) 的投递服务对本地会话回 not_applicable，提醒试满 5 次后标 undelivered，TUI 用户一条都
@@ -252,3 +269,51 @@ def test_attention_notice_reaches_tui_transcript_and_feishu_channel_once(tmp_pat
                                                                     'event': 'first_failure'}
     else:
         assert written == [] and [item[1].content for item in case.agent.delivery_service.attempts][-1] == text
+
+
+# LLM: RG B2：工作流目标的未确认轮次，target_outcome.response 是宿主账本的 TOOL_OPERATION_OUTCOME_UNKNOWN 包装，运行编号只在
+#   预览文字里，提醒只记了调度编号，/schedule settle 的 redo 被拒、done/not_done 到不了工作流运行。真实跑一轮：未声明副作用的
+#   脚本退出 1（分类固定为未确认，两种 owner 的沙箱联网能力不同），提醒与待裁决项须指向本轮的工作流运行，裁决须落到该运行。
+# 函数用途: 守住监控的未确认轮次能经 /schedule settle 收口到原工作流运行（TUI 与飞书）。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_uncertain_workflow_round_names_its_run_and_settle_reaches_it(tmp_path, monkeypatch, owner):
+    from pathlib import Path
+
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+    from agent_py_agent.agent.workflows import WorkflowEngine, script_runner
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    monkeypatch.setattr(script_runner, 'classify_started_failure', lambda **_facts: ('unknown', 'undetermined'))
+    case = w8.asset_case(tmp_path, 'workflow', origin_channel=channel,
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'}, script_code='import sys\nsys.exit(1)\n')
+    monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
+        self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
+    case.agent.delivery_service.status = 'sent'
+    repo = case.agent.scheduler_repository
+    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+    case.scheduler.tick(now=1001)
+    row = repo.history()[0][0]
+    response = json.loads(row['target_outcome']['response'])
+    assert row['status'] == 'failed' and response['error_code'] == 'TOOL_OPERATION_OUTCOME_UNKNOWN', row
+    job = repo.get_job(case.job['job_id'])
+    item = job['attention']['uncertain'][0]
+    store = WorkflowEngine(Path(case.agent.home_paths.owner_home_dir)).store
+    record = store.load_run(item['workflow_run_id'])  # 指向本轮真实的工作流运行，不是调度编号
+    assert record.workflow_id == 'scheduled_workflow' and item['scheduler_run_id'] == row['run_id']
+    assert item['cause_key'].endswith(':' + record.steps[0].step_id) and item['script_effects'] == 'undeclared'
+    sent = [entry[1].content for entry in case.agent.delivery_service.attempts if entry[1].content.startswith('监控「')]
+    assert len(sent) == 1 and job['attention']['last_sent']['event'] == 'uncertain'  # 一条提醒，已发出
+    assert item['workflow_run_id'] in sent[0] and row['run_id'] not in sent[0]
+    assert 'scripts update script_id=scheduled_script effects=' in sent[0]  # 脚本没声明副作用的提示
+    redo = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
+    assert redo['ok'] and redo['redo']['workflow_run_id'], redo
+    settled = store.load_run(item['workflow_run_id']).steps[0].escalation_result['effect_settlement']
+    assert settled['decision'] == 'redo' and settled['redo_run_id'] == redo['redo']['workflow_run_id']
+    assert repo.get_job(case.job['job_id'])['attention']['uncertain'][0]['decision'] == 'redo'

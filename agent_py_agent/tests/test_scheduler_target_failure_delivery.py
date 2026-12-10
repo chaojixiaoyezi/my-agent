@@ -53,7 +53,9 @@ def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monke
     case.scheduler.tick(now=1001)
     attempts, notices = _split_attempts(channel)
     assert len(attempts) == 1
-    _assert_uncertain_notice(notices, run['run_id'])
+    # 工作流目标的提醒指向本轮的工作流运行（RG B2：/schedule settle 要落到它）；脚本目标仍指向调度运行。
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    _assert_uncertain_notice(notices, round_workflow_run_id(run['run_id']) if kind == 'workflow' else run['run_id'])
     # P1-1（01f1a9234）：投递失败不再占住本轮——run 已按执行结果收口，历史先记 pending，同一唤醒保留冻结结果待重投。
     assert case.agent.scheduler_repository.get_active_run(run['run_id']) is None
     rows, errors = case.agent.scheduler_repository.history()

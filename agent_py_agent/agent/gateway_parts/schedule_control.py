@@ -442,6 +442,18 @@ def _space_label(scope):
 SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 'redo'}
 
 
+# 函数用途: 只读核对工作流运行是否存在（不建目录、不取锁）；崩溃轮次的派生编号可能从未创建。
+def _workflow_run_exists(owner_home, workflow_run_id) -> bool:
+    from pathlib import Path
+
+    from ..workflows.run_store import WorkflowRunStore
+    try:
+        WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 # 斜杠命令来自用户本人（TUI/飞书），redo 视为用户前台发起；多个待裁决轮次必须带序号，不替用户挑选。
 # 函数用途: 处理 /schedule settle：对监控的一个未确认轮次记录裁决，工作流运行经 workflows settle_run 收口。
 def settle_monitor_occurrence(agent, repository, job, word: str, number: int | None, *, channel: str = '') -> dict:
@@ -465,8 +477,14 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     item = open_items[(number or 1) - 1]
     decision = SETTLE_WORDS[word]
     redo, already = None, False
+    home = agent.home_paths
+    if item.get('workflow_run_id') and not _workflow_run_exists(home.owner_home_dir, item['workflow_run_id']):
+        # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
+        if decision == 'redo':
+            return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
+                    'text': f"这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要再跑一轮请用 /schedule run {monitor_ref(job)}。"}
+        item = {**item, 'workflow_run_id': ''}
     if item.get('workflow_run_id'):
-        home = agent.home_paths
         tool = WorkflowsTool(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
         try:
             receipt = tool._settle_run({'workflow_run_id': item['workflow_run_id'], 'decision': decision},
