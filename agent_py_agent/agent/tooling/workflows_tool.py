@@ -742,25 +742,31 @@ def _unknown_step_error_tail(steps) -> str:
     return ''
 
 
-def _run_receipt_facts(data):
+def _run_receipt_facts(data, owner_home):
     from ..scheduler.monitor_attention import STOP_INTERRUPTED_CODE
     from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES, SETTLE_DECISIONS, _awaiting_decision
 
     # 步骤裁决可能晚于运行摘要，首轮与重领都以最新的结构化步骤事实为准。
     settlement = None
+    awaiting = False
     steps = data.get('steps')
     for step in steps if isinstance(steps, (tuple, list)) else ():
         facts = step.get('escalation_result') if isinstance(step, dict) else None
         if not isinstance(facts, dict):
             continue
-        if _awaiting_decision(facts):
+        prior = facts.get('effect_settlement')
+        decision = prior.get('decision') if isinstance(prior, dict) else None
+        if decision == 'closed_unknown':
             data = {**data, 'effect_outcome': 'unknown'}
             break
-        prior = facts.get('effect_settlement')
-        if settlement is None and isinstance(prior, dict) and prior.get('decision') in SETTLE_DECISIONS:
-            settlement = prior['decision']
+        awaiting |= _awaiting_decision(facts)
+        if settlement is None and decision in SETTLE_DECISIONS:
+            settlement = decision
     else:
-        if settlement and data.get('effect_outcome') == 'unknown':
+        # 只读处理器启动过不等于有外部效果待裁决，沿用工具对确定失败的既有判定。
+        if awaiting and not definite_run_failure_effect(owner_home, data):
+            data = {**data, 'effect_outcome': 'unknown'}
+        elif not awaiting and settlement and data.get('effect_outcome') == 'unknown':
             data = {**data, 'effect_outcome': 'confirmed' if settlement == 'confirm_done' else 'failed'}
     bp = data.get('breakpoint') or {}
     if (not data.get('error_code') and isinstance(bp, dict) and bp.get('error_code') == 'WORKFLOW_PAUSED'
@@ -1338,7 +1344,7 @@ class WorkflowsTool(BaseTool):
         next_action = ''
         if not ok:
             if params['action'] in ('run', 'resume', 'workflows.run', 'workflow_runs.resume'):
-                data = _run_receipt_facts(data)
+                data = _run_receipt_facts(data, self.owner_home)
             if data.get('status') == 'paused_for_resume' and data.get('error_code') not in (STOP_INTERRUPTED_CODE, 'WORKFLOW_EXECUTION_FAILED'):
                 code = 'WORKFLOW_PAUSED'
                 next_action = 'inspect_run'

@@ -333,19 +333,20 @@ def test_original_and_retried_workflow_offer_same_in_chat_settlement(tmp_path, o
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('facts,effect,expected,code', [
-    ({'effect_settlement': {'decision': 'closed_unknown'}}, 'failed', 'unknown', 'WORKFLOW_RECONCILIATION_REQUIRED'),
-    ({'effect_outcome': 'confirmed', 'effect_settlement': {'decision': 'confirm_done'}}, 'unknown', 'confirmed', 'WORKFLOW_FAILED'),
-    ({}, 'failed', 'failed', 'SCHEDULED_TASK_INTERRUPTED'),
+@pytest.mark.parametrize('mode,facts,effect,expected,code', [
+    ('script', {'effect_settlement': {'decision': 'closed_unknown'}}, 'failed', 'unknown', 'WORKFLOW_RECONCILIATION_REQUIRED'),
+    ('script', {'effect_outcome': 'confirmed', 'effect_settlement': {'decision': 'confirm_done'}}, 'unknown', 'confirmed', 'WORKFLOW_FAILED'),
+    ('script', {}, 'failed', 'failed', 'SCHEDULED_TASK_INTERRUPTED'),
+    ('llm_skill_analysis', {'effect_started': True}, 'failed', 'failed', 'WORKFLOW_FAILED'),
 ])
-def test_first_and_persisted_run_keep_original_step_decision_and_stop_code(tmp_path, owner, facts, effect, expected, code, monkeypatch):
+def test_first_and_persisted_run_keep_original_step_decision_and_stop_code(tmp_path, owner, mode, facts, effect, expected, code, monkeypatch):
     from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
     from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
     from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
     agent, _, _ = _case(tmp_path, owner)
     home = agent.home_paths
-    step = StepExecutionRecord('step', '核对', 'script', 'failed', 1., 2., 1000., False,
+    step = StepExecutionRecord('step', '核对', mode, 'failed', 1., 2., 1000., False,
         error_code='STEP_FAILED', error_message='合成步骤结尾', escalation_result=facts)
     stop = {'error_code': 'WORKFLOW_PAUSED', 'error_type': 'InterruptedError'} if not facts else {}
     record = WorkflowRunRecord('receipt-identity', 'example', home.owner_id, 'scheduled', 'failed', 1., 2., 1000.,
