@@ -1739,6 +1739,22 @@ def interrupted_orphan_record(record, *, now: float):
     return current
 
 
+# 函数用途: 给监控提醒用的本轮工作流运行事实（运行编号、失败步骤、脚本及其副作用声明、是否 foreach 部分失败），取自运行账本。
+def round_attention_facts(record) -> dict:
+    step = next((item for item in record.steps if record.failed_step_id and item.step_id == record.failed_step_id), None)
+    if step is None:
+        step = next((item for item in record.steps if item.status in ('failed', 'paused_for_resume')
+                     or _unsettled_effect(item.escalation_result)), None)
+    facts = {'workflow_run_id': record.workflow_run_id, 'workflow_id': record.workflow_id, 'status': record.status}
+    if step is not None:
+        declared = (step.escalation_result.get('script_execution') or {}).get('script_effects')
+        facts.update(failed_step_id=step.step_id, step_error_code=step.error_code, script_id=step.script_id,
+                     partial_failure=bool(record.status == 'failed' and step.error_code == 'WORKFLOW_BATCH_PARTIAL_FAILURE'
+                                          and isinstance(step.escalation_result.get('partial_failure'), dict)),
+                     **({'script_effects': str(declared)} if declared else {}))
+    return facts
+
+
 # 只关"出错后升级而暂停"或"终态仍留未确认效果"的运行；有意暂停（_pause_for_resume 等人工输入、待审）、
 #   进程组未回收、仍有外部义务或部分完成的运行不关。
 # 函数用途: 判断旧运行能否被下一次运行关闭。

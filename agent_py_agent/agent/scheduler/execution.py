@@ -262,7 +262,7 @@ def _execute_target_tool(agent, params, target, *, monitor_id=''):
                 target = resolve_monitor_target(agent.home_paths.owner_home_dir, monitor_id, target)
                 target.pop('upgrade_notice', None)
             target, definition = resolve_execution_target(agent, target, runtime=runtime)
-            tool = _bind_pinned_tool(runtime.handler, target, definition)
+            tool = _bind_pinned_tool(runtime.handler, target, definition, scheduler_run_id=params.run_id)
             # 只有 scheduler 冻结的结果出口可通知，不能按当前会话另发一条。
             tool.im_notifier = None
             scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: 'suppressed'))
@@ -294,8 +294,10 @@ def _execute_target_tool(agent, params, target, *, monitor_id=''):
 
 # LLM: 仅修改本次handler和engine副本；版本参数不经模型schema、不改共享工具注册表。
 # 函数用途: 把准确的工作流版本或脚本SHA接到原工具执行入口。
-def _bind_pinned_tool(handler, target, definition):
+def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id=''):
     from types import SimpleNamespace
+
+    from .monitor_attention import round_workflow_run_id
     tool = copy(handler)
     # 执行仍沿原工具运行范围；版本绑定不能把所有同类资产压到一个定义锁。
     if target['kind'] == 'workflow':
@@ -303,6 +305,9 @@ def _bind_pinned_tool(handler, target, definition):
             get_workflow=lambda identifier: deepcopy(definition) if identifier == target['asset_id'] else None)
         if 'definition_version' in target:
             tool._pinned_definition_version = target['definition_version']
+        if scheduler_run_id:
+            # 本轮的工作流运行编号由调度编号派生：提醒与 /schedule settle 凭它找到原运行，崩溃后也不丢。
+            tool._pinned_workflow_run_id = round_workflow_run_id(scheduler_run_id)
     elif 'expected_script_pin' in target:
         tool._dispatch = partial(_pinned_script_dispatch, tool, target)
     return tool
@@ -553,9 +558,29 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         for extra_key in ('reason_code', 'running_run_id', 'effect_outcome', 'next_action', 'holder_phase'):
             if extra_key in parsed:
                 outcome[extra_key] = parsed[extra_key]
+    if (workflow_facts := _round_workflow_facts(agent, claim.run)):
+        outcome['workflow_run'] = workflow_facts
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
         error_message=outcome['error_message'])
+
+
+# LLM: 只按本轮派生编号读工作流运行账本，并核对资产身份；读不到（未创建、被跳过前失败）就不记，不从回执正文猜。
+# 函数用途: 取本轮工作流运行的提醒事实（运行编号、失败步骤、脚本副作用声明、是否 foreach 部分失败），非工作流目标返回空。
+def _round_workflow_facts(agent, run) -> dict:
+    from ..workflows.run_store import WorkflowRunStore, round_attention_facts
+    from .monitor_attention import round_workflow_run_id
+
+    target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
+    if target.get('kind') != 'workflow':
+        return {}
+    try:
+        record = WorkflowRunStore(agent.home_paths.owner_home_dir).load_run(round_workflow_run_id(str(run['run_id'])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if record.workflow_id != target.get('asset_id'):
+        return {}
+    return round_attention_facts(record)
 
 
 def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, ok, code, count, error_message=''):

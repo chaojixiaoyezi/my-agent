@@ -87,12 +87,31 @@ def _response_facts(run) -> dict:
     return {}
 
 
+# 定时工作流目标的运行编号由本轮调度编号确定性派生（execution 绑定给工具）：本轮与它的工作流运行一一对应，
+#   不靠回执正文，进程死亡后只剩调度记录时也能指到同一运行。
+# 函数用途: 返回某一轮调度运行对应的工作流运行编号（32 位十六进制，与随机编号同形）。
+def round_workflow_run_id(scheduler_run_id: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(f'scheduler-round-workflow-run.v1:{scheduler_run_id}'.encode()).hexdigest()[:32]
+
+
+# 函数用途: 本轮事实：回执 JSON 顶层字段，再由轮次结束时从工作流运行账本取得的事实（target_outcome.workflow_run）覆盖；
+#   工作流目标的运行编号、失败步骤、脚本及其副作用声明只认账本事实，不解析回执里的预览文字。
+def _round_facts(run) -> dict:
+    facts = dict(_response_facts(run))
+    recorded = _outcome(run).get('workflow_run')
+    if isinstance(recorded, dict):
+        facts.update(recorded)
+    return facts
+
+
 # 函数用途: 同因键：错误码 + 失败步骤/规则；被前置运行挡住时按那次运行区分。
 def failure_cause_key(run) -> str:
     outcome = _outcome(run)
     if outcome.get('reason_code') == 'prior_run_unsettled':
         return f"prior_run_unsettled:{outcome.get('running_run_id') or ''}"
-    facts = _response_facts(run)
+    facts = _round_facts(run)
     step = str(facts.get('failed_step_id') or (facts.get('failed_step') or {}).get('step_id') or run.get('rule_id') or '')
     code = str(facts.get('reported_error_code') or run.get('error_code') or 'UNKNOWN')
     return f"{'effect_unknown' if run_is_uncertain(run) else 'failed'}:{code}:{step}"
@@ -169,7 +188,7 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                        'error_code': str(run.get('error_code') or '')}
         attention['episode'] = episode
         uncertain = run_is_uncertain(run) and not partial
-        facts = _response_facts(run)
+        facts = _round_facts(run)
         if uncertain:
             items = [item for item in attention.get('uncertain', []) if isinstance(item, dict)]
             item = {'scheduler_run_id': str(run.get('run_id') or ''), 'rule_id': str(run.get('rule_id') or ''),
