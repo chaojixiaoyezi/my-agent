@@ -402,8 +402,13 @@ def test_exact_self_process_state_is_content_free_and_attempt_bound(tmp_path, mo
         with pytest.raises(ValueError):
             merge_process_record(legacy, original)
     finally:
+        # 子进程只睡 0.6 秒，正常会自行退出；宿主可能已归档记录而宿主进程尚未退出（此时按会话停止会读不到权威记录）。
+        #   先等它自然退出，只有真卡住才按会话停止，收尾不随归档时序翻红。
+        import subprocess
 
-        if hosted.process.poll() is None:
+        try:
+            hosted.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
             process_registry.kill(record.session_id, access, store)
         hosted.process.wait(timeout=5)
 
