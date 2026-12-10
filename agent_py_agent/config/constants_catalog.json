@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2095,
+  "count": 2097,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -586,6 +586,22 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "回执里单个路径文本的长度上限，以及最多列出的不可见输入条数；超出只计数，不塞进回执。"
+    },
+    {
+      "name": "SUPERVISION_UNREADABLE_REWARN_SECONDS",
+      "file": "agent_py_agent/agent/agent_core/orchestration/dispatch/capability_auto_sweep.py",
+      "value": 3600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一不可读行再次以 WARNING 报告的最短间隔（仅影响日志，不影响读取与隔离）"
+    },
+    {
+      "name": "_SUPERVISION_UNREADABLE_MEMO_ENTRIES",
+      "file": "agent_py_agent/agent/agent_core/orchestration/dispatch/capability_auto_sweep.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "其它",
+      "description": "进程内告警去重记录的条目上限；满了清空，最多多报一次"
     },
     {
       "name": "ORPHAN_REVIVE_BACKOFF_INITIAL_SECONDS",
