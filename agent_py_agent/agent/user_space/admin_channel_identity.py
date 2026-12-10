@@ -113,7 +113,7 @@ def _validated_identities(payload) -> list[AdminChannelIdentity]:
         channel, user_id = normalize_admin_channel_identity(row.get("channel"), row.get("user_id"))
         try:
             bound_at = float(row.get("bound_at") or 0.0)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise AdminIdentityStoreError("管理员身份绑定记录已损坏，未做任何更改。") from exc
         if not math.isfinite(bound_at):
             raise AdminIdentityStoreError("管理员身份绑定记录已损坏，未做任何更改。")
