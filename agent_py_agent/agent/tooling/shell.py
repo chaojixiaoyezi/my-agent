@@ -1488,14 +1488,7 @@ class ShellTool(BaseTool):
             )
         timeout = _timeout_from_params(params, self.default_timeout)
         if timeout <= 0:
-            return ToolHandlerOutcome(
-                self.model_spec.name,
-                False,
-                "TOOL_DEADLINE_EXCEEDED: 外层任务剩余时间不足，系统没有启动新的 shell 命令。",
-                error_code="TOOL_TIMEOUT",
-                effect_outcome="not_started",
-                result_envelope={"process": {"status": "not_started", "reason": "deadline_exceeded"}},
-            )
+            return _tool_deadline_exceeded_outcome(self.model_spec.name)
         sandbox_write_roots = _sandbox_write_roots(params)
         sandbox_read_roots = _sandbox_read_roots(params)
         sandbox_protected_paths = _sandbox_protected_write_paths(params)
@@ -1681,9 +1674,12 @@ class ShellTool(BaseTool):
         listen_scope: str = DEFAULT_LISTEN_SCOPE, launch_deadline: float | None = None,
     ) -> ToolHandlerOutcome:
         egress = None
+        log_path: Path | None = None
         try:
             execution_scope = execution_scope or ProcessExecutionScope(owner_home=access_scope.owner_home)
             validate_launch_owner_scopes(access_scope, execution_scope)
+            if launch_deadline is not None and launch_deadline - time.monotonic() <= 0:
+                return _tool_deadline_exceeded_outcome(self.model_spec.name)
             egress = _sandbox_network_plan(self)
             try:
                 egress.provision_netns()
@@ -1730,8 +1726,21 @@ class ShellTool(BaseTool):
                     and all((execution_scope.owner_home, execution_scope.thread_id, execution_scope.root_task_id,
                              execution_scope.run_id, execution_scope.attempt_id)) else None),
             )
-            # 等宿主交接的上限取本次调用的真实剩余预算（已并入宿主截止），不用固定 3 秒；负载高时宿主冷启动会超过它。
-            startup = {} if launch_deadline is None else {"startup_timeout_seconds": max(0.1, launch_deadline - time.monotonic())}
+            # 等宿主交接的上限取本次调用的真实剩余预算（已并入宿主截止），不用固定 3 秒；预算耗尽则拒绝启动宿主。
+            if launch_deadline is None:
+                startup = {}
+            else:
+                remaining = launch_deadline - time.monotonic()
+                if remaining <= 0:
+                    if egress is not None:
+                        egress.release()
+                    if log_path is not None:
+                        try:
+                            log_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    return _tool_deadline_exceeded_outcome(self.model_spec.name)
+                startup = {"startup_timeout_seconds": remaining}
             hosted = start_background_process(request, **startup,
                                               **({"launcher": self.launcher} if self.launcher is not None else {}))
         except BackgroundLaunchError as exc:
@@ -2593,6 +2602,17 @@ def _background_start_outcome(
         json.dumps(payload, ensure_ascii=False),
         error_code="BACKGROUND_LISTEN_SCOPE_VIOLATION" if violated else "COMMAND_FAILED",
         effect_outcome="failed",
+    )
+
+
+def _tool_deadline_exceeded_outcome(tool_name: str) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        tool_name,
+        False,
+        "TOOL_DEADLINE_EXCEEDED: 外层任务剩余时间不足，系统没有启动新的 shell 命令。",
+        error_code="TOOL_TIMEOUT",
+        effect_outcome="not_started",
+        result_envelope={"process": {"status": "not_started", "reason": "deadline_exceeded"}},
     )
 
 
