@@ -31,14 +31,29 @@ from .process_registry import (
 from .process_scope import ProcessAccessScope, ProcessExecutionScope
 from .process_session_cleanup import ProcessSessionCleanupError, stop_process_session
 from .process_session_records import PROCESS_SESSION_SCHEMA
-from .process_session_store import ProcessSessionStore
+from .process_session_store import ProcessSessionStore, process_completion_deadline
 
 if TYPE_CHECKING:
     from ..plugin_activation_ref import PluginActivationRef
 
 # 后台进程启动后等 0.5 秒再判定存活/收集输出：给进程留出启动时间，避免误报启动失败。
 BACKGROUND_START_SETTLE_SECONDS = 0.5
+# 负载高时宿主冷启动（解释器启动加模块导入）会超过 3 秒；死宿主不靠这个上限快速失败，_observe_startup 每轮按出生身份核对。
+# 调用方既没给启动等待、请求也没带宿主期限时，等宿主交接的上限。
+BACKGROUND_START_DEFAULT_WAIT_SECONDS = 30.0
+# 启动等待到期放弃后，写停止意图并结清原记录时排队等 Store 锁的上限；锁仍被占就保留未确认，不抢写。
+BACKGROUND_START_ABANDON_SETTLE_SECONDS = 0.5
 LAUNCH_SPEC_SCHEMA = "background_process_launch.v6"
+
+
+# LLM: 启动等待取调用方真实剩余期限：显式给出的窗口原样用；否则按请求自带的宿主期限算剩余；两者都没有才用宽上限。
+# 函数用途: 返回本次启动等待宿主交接的秒数。
+def _startup_wait_seconds(request: BackgroundLaunchRequest, explicit: float | None) -> float:
+    if explicit is not None:
+        return explicit
+    if request.deadline_monotonic > 0:
+        return max(0.1, request.deadline_monotonic - time.monotonic())
+    return BACKGROUND_START_DEFAULT_WAIT_SECONDS
 
 
 # LLM: 仅新启动准入调用；不收紧历史validator，可信home不得从cwd补造，共享MCP的业务空字段不参与此门。
@@ -163,11 +178,12 @@ class _StartupAuthorityTimeout(TimeoutError):
 # LLM: 准入与交接在原 Store 锁内；Popen 只执行一次，提交后异常恢复原 session；未交出的 stdio 由本入口关闭。
 # 函数用途: 预留资源并启动独立 host，交接成功后返回原句柄及管道，失败精确清理。
 def start_background_process(
-    request: BackgroundLaunchRequest, *, startup_timeout_seconds: float = 3.0,
+    request: BackgroundLaunchRequest, *, startup_timeout_seconds: float | None = None,
     launcher: BackgroundProcessLauncher | None = None,
 ) -> HostedBackgroundProcess:
     if not request.argv or not all(isinstance(item, str) and item for item in request.argv):
         raise ValueError("managed background argv is invalid")
+    startup_timeout_seconds = _startup_wait_seconds(request, startup_timeout_seconds)
     if launcher is not None:
         _require_admission(request)
         try:
@@ -292,7 +308,10 @@ def start_background_process(
         handed_off = True
         return HostedBackgroundProcess(process, record, store.root)
     except _StartupAuthorityTimeout as exc:
-        # 原记录锁仍可能被占用。只清理本次尚未交接的已知出生实例，不以 OS 回执代签持久退出。
+        # 原记录锁仍可能被占用：先只按出生身份终止本次尚未交接的已知实例，不以 OS 回执代签持久退出。
+        #   再在有界的锁等待内沿其它启动失败同一 _abort_launch 写停止意图并结清原记录（未开 child 记 not_started）：
+        #   宿主未登记时死宿主回收按启动方仍活而不接手，启动方不结清这条预留就会永远停在 starting。锁仍被占就保留未确认。
+        receipts = ()
         try:
             receipts = (terminate_process_tree(
                 process.pid, process, expected_birth_token=birth, grace_seconds=0.5,
@@ -300,7 +319,14 @@ def start_background_process(
             cleanup = ProcessSessionCleanupError(exc, record, receipts, False)
         except (OSError, RuntimeError, TypeError, ValueError) as cleanup_error:
             cleanup = ProcessSessionCleanupError(cleanup_error, record, (), False)
-        raise BackgroundLaunchError(exc, record, False, cleanup.report, process=process) from exc
+        # 已按出生身份证实终止的实例不再交给 _abort_launch 二次终止：已回收的 Popen 拿不到确认回执，会把结清误记成未确认。
+        survivor = None if receipts and all(receipt.confirmed for receipt in receipts) else process
+        try:
+            with process_completion_deadline(time.monotonic() + BACKGROUND_START_ABANDON_SETTLE_SECONDS):
+                settled, confirmed = _abort_launch(store, record, survivor, birth)
+        except ProcessSessionCleanupError:
+            raise BackgroundLaunchError(exc, record, False, cleanup.report, process=process) from exc
+        raise BackgroundLaunchError(exc, settled, confirmed, process=process) from exc
     except Exception as exc:
         report = store.load(session_id)
         if report.record.get("handoff_confirmed") and process is not None:

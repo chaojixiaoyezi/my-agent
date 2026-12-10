@@ -541,12 +541,17 @@ def test_shell_background_wires_launcher_after_sandbox_and_keeps_scopes(tmp_path
     monkeypatch.setattr(shell, "_record_background_job", Mock())
     monkeypatch.setattr(shell, "_background_start_outcome", lambda **kw: ToolHandlerOutcome("run_command", True, "fixture-handoff"))
     tool = shell.ShellTool(tmp_path, sandbox_factory=factory, launcher=launcher)
+    monkeypatch.delenv("MY_AGENT_TOOL_DEADLINE_UNIX", raising=False)
+    started = time.monotonic()
     result = tool.execute({"command": "echo fixture", "run_in_background": True,
                            "__run_scope": {"owner_home": str(tmp_path), "run_id": "run-fixture", "thread_id": "thread-fixture"}},
                           context=SimpleNamespace(execution_authority_check=authorize))
+    finished = time.monotonic()
     assert result.ok and result.output == "fixture-handoff" and len(launcher.calls) == 1
     request, timeout = launcher.calls[0]
-    assert request.argv[:2] == ["fixture-sandbox", "--"] and timeout == 3.0
+    # 等宿主交接的窗口是本次调用的剩余预算（调用开始时的 timeout 减去已用时间），不是固定 3 秒。
+    assert request.argv[:2] == ["fixture-sandbox", "--"]
+    assert tool.default_timeout - (finished - started) <= timeout <= tool.default_timeout
     assert request.access_scope.owner_home == request.execution_scope.owner_home == str(tmp_path)
     assert request.execution_scope.run_id == "run-fixture" and request.authority_check is authorize
     assert request.listen_scope == "loopback" and request.listen_scope_enforce
