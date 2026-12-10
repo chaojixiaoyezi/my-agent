@@ -1074,3 +1074,32 @@ def test_failed_turn_restart_then_explicit_close_does_not_republish_old_failure(
     assert call('close', {'session_id': sid})['closed']
     assert session.record['state'] == 'closed'
     assert [event['kind'] for event in session.events] == ['turn_failed', 'process_exited']
+
+
+# LLM: 只读投影不持提交锁：提交方原子替换 .transaction.json 时读取可能撞上换名窗口（CI 偶发
+#   "managed file changed during open"）；瞬态竞态有界重读后照常读出，非瞬态的路径错误仍原样上抛。
+# 函数用途: 锁定 V13Store 读取未完成日志时对瞬态打开竞态的有界重读。
+def test_pending_journal_read_retries_transient_open_race_only(tmp_path, monkeypatch):
+    from agent_py_agent.agent.business_spaces import v13_store
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+
+    store = v13_store.V13Store(tmp_path, owner_id='local/main')
+    real_read = v13_store.read_bytes_beneath
+    calls = []
+
+    def racing(root, parts, *args, **kwargs):
+        calls.append(parts)
+        if len(calls) == 1:
+            raise NoFollowPathError('managed file changed during open', transient_open_race=True)
+        return real_read(root, parts, *args, **kwargs)
+
+    monkeypatch.setattr(v13_store, 'read_bytes_beneath', racing)
+    assert store._pending() == {}
+    assert len(calls) == 2
+
+    def broken(root, parts, *args, **kwargs):
+        raise NoFollowPathError('managed path is a symlink')
+
+    monkeypatch.setattr(v13_store, 'read_bytes_beneath', broken)
+    with pytest.raises(NoFollowPathError):
+        store._pending()

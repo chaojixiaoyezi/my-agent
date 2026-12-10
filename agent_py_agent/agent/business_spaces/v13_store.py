@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..common.directory_lock import locked_private_directory
-from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath, write_bytes_atomic_beneath
 from ..conversation.business_access import BusinessError
 from ..conversation.business_receipt_rows import discard_pending_candidates
 from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
@@ -266,7 +266,14 @@ class V13Store:
     # LLM: 日志是唯一跨文件提交点，读取只投影，不执行恢复写入。
     # 函数用途: 读取未完成物化的已提交集合与审计快照。
     def _pending(self):
-        raw = read_bytes_beneath(self.owner_home, ('data', 'business_v13', '.transaction.json'))
+        # 读取不持锁：并发提交原子替换日志时 open 可能撞上换名窗口（transient_open_race），有界重读；非瞬态照常上抛。
+        for attempt in range(3):
+            try:
+                raw = read_bytes_beneath(self.owner_home, ('data', 'business_v13', '.transaction.json'))
+                break
+            except NoFollowPathError as error:
+                if not error.transient_open_race or attempt == 2:
+                    raise
         if raw is None:
             return {}
         try:
