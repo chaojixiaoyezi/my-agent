@@ -124,7 +124,7 @@ def _prepare_caller(root: Path, caller: str) -> tuple[SimpleAgent, list[tuple[st
     return agent, sent
 
 
-@pytest.mark.parametrize("caller", ["tui_admin", "unbound_feishu_on_main", "background_main"])
+@pytest.mark.parametrize("caller", ["tui_admin", "unbound_feishu_on_main", "background_main", "feishu_user"])
 def test_unreadable_admin_binding_gates_setup_text_and_never_names_cli(tmp_path, monkeypatch, caplog, caller):
     config = CapabilityConfig(feishu_oauth_redirect_uri="https://callback.example.invalid/feishu/oauth/callback")
     monkeypatch.setattr(oauth, "deployment_capability_config", lambda _home: config)
@@ -138,27 +138,43 @@ def test_unreadable_admin_binding_gates_setup_text_and_never_names_cli(tmp_path,
             agent.tools, "feishu_auth", {"action": "status"},
             allowed_tools=["feishu_auth"], run_id=str(agent._current_run_params.run_id), register_with=agent,
         )
+    body = json.loads(status.output)
+    if caller == "feishu_user":
+        assert status.ok
+        assert "admin_binding" not in body
+        for text in (status.output, render_tool_result_for_live_prompt(status, {})):
+            assert "/admin" not in text
+            assert "管理员绑定" not in text
+            assert "损坏" not in text
+        return
+
+    with caplog.at_level("WARNING"):
         refusal = execute_registry_test_call(
             agent.tools, "feishu_auth", {"action": "authorize"},
             allowed_tools=["feishu_auth"], run_id=str(agent._current_run_params.run_id), register_with=agent,
         )
     assert status.ok and not refusal.ok and sent == []
-    body = json.loads(status.output)
     assert body["required_action"] == "bind_admin_identity"
     for text in (status.output, render_tool_result_for_live_prompt(status, {}),
                  render_tool_result_for_live_prompt(refusal, {})):
         assert "my-agent " not in text
         assert "admin identities list" not in text
+        assert "本机前台" not in text
+        assert "不会从聊天里改管理员身份" not in text
     if caller == "tui_admin":
         assert body["admin_binding"] == "unreadable"
-        expected = "管理员绑定记录读不出来；系统已暂停依赖管理员身份的操作，不会从聊天里改管理员身份；请管理员在本机前台重新绑定（/admin）"
+        expected = (
+            "管理员绑定记录已损坏或无法读取：请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，"
+            "验证通过后系统会将损坏记录移存保留并替换为新的绑定记录"
+        )
         assert expected in body["setup_instructions"]
         assert expected in render_tool_result_for_live_prompt(refusal, {})
     else:
         assert "admin_binding" not in body
         assert body["setup_instructions"] == "飞书授权暂不可用，已通知管理员。"
         assert "飞书授权暂不可用，已通知管理员。" in render_tool_result_for_live_prompt(refusal, {})
-        assert "不会从聊天里改管理员身份" not in body["setup_instructions"]
+        assert "/admin" not in body["setup_instructions"]
+        assert "损坏" not in body["setup_instructions"]
     assert any("feishu admin binding unreadable" in rec.getMessage() for rec in caplog.records)
 
 

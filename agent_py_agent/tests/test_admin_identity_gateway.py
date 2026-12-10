@@ -424,3 +424,68 @@ def test_corrupt_admin_timestamp_preserves_feishu_routing(monkeypatch, tmp_path,
     assert _resolve_request_owner_from_config(config, payload, tmp_path) == (
         OwnerIdentity.provider_user("feishu", sender)
     )
+
+
+def test_corrupt_binding_wrong_password_changes_nothing_and_correct_password_self_heals(tmp_path):
+    import stat as stat_mod
+
+    from agent_py_agent.agent.user_space.admin_channel_identity import (
+        admin_channel_identities_path,
+        list_admin_channel_identities,
+    )
+
+    agent = _agent(tmp_path)
+    home = agent.home_paths.root
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    set_admin_password(home, _SECRET)
+
+    identities_file = admin_channel_identities_path(home)
+    corrupt_raw = b"{corrupt-admin-binding\n"
+    identities_file.write_bytes(corrupt_raw)
+
+    # Corrupt file + wrong password -> nothing changed, no moved-aside copy created.
+    wrong = _control(agent, paths, "/admin wrong-password-99")
+    assert (wrong.ok, wrong.error_code) == (False, "ADMIN_PASSWORD_REJECTED")
+    assert identities_file.read_bytes() == corrupt_raw
+    assert sorted(identities_file.parent.glob("admin-channel-identities.corrupt-*.json")) == []
+    assert find_admin_channel_identity(home, "feishu", "ou_admin") is None
+
+    # Corrupt file + correct password in Feishu private chat -> corrupt copy preserved, fresh binding written.
+    healed = _control(agent, paths, f"/admin {_SECRET}")
+    assert healed.ok is True and "已验证管理员身份" in healed.message
+    corrupt_copies = sorted(identities_file.parent.glob("admin-channel-identities.corrupt-*.json"))
+    assert len(corrupt_copies) == 1
+    assert corrupt_copies[0].read_bytes() == corrupt_raw
+    assert stat_mod.S_IMODE(corrupt_copies[0].stat().st_mode) == 0o600
+    assert stat_mod.S_IMODE(identities_file.stat().st_mode) == 0o600
+    bound = list_admin_channel_identities(home)
+    assert len(bound) == 1 and (bound[0].channel, bound[0].user_id) == ("feishu", "ou_admin")
+    assert _resolve_request_owner_identity(agent, _request()) == _LOCAL_MAIN
+    assert _files_containing(tmp_path, _SECRET) == []
+
+
+def test_corrupt_binding_admin_status_and_logout_have_no_dead_end_guidance(tmp_path):
+    from agent_py_agent.agent.user_space.admin_channel_identity import admin_channel_identities_path
+
+    agent = _agent(tmp_path)
+    home = agent.home_paths.root
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    set_admin_password(home, _SECRET)
+
+    identities_file = admin_channel_identities_path(home)
+    corrupt_raw = b"{corrupt-admin-binding\n"
+    identities_file.write_bytes(corrupt_raw)
+
+    status_before = _control(agent, paths, "/admin status")
+    assert status_before.ok is True
+    assert "/admin <管理员密码>" in status_before.message
+    assert "替换" in status_before.message
+    assert "config 目录" not in status_before.message and "本机前台" not in status_before.message
+
+    logout_before = _control(agent, paths, "/admin logout")
+    assert (logout_before.ok, logout_before.error_code) == (False, "ADMIN_IDENTITY_STORE_UNAVAILABLE")
+    assert "/admin <管理员密码>" in logout_before.message
+    assert "替换" in logout_before.message
+    assert "config 目录" not in logout_before.message and "my-agent " not in logout_before.message
+    assert identities_file.read_bytes() == corrupt_raw
+

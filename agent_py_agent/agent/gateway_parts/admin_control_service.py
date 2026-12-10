@@ -28,6 +28,8 @@ from ..user_space.admin_channel_identity import (
     AdminIdentityStoreError,
     bind_admin_channel_identity,
     find_admin_channel_identity,
+    list_admin_channel_identities,
+    normalize_admin_channel_identity,
     remove_admin_channel_identity,
 )
 from ..user_space.admin_password import (
@@ -56,7 +58,15 @@ _BASE_CHANNEL_REFUSAL = (
 )
 _PRIVATE_ONLY_REFUSAL = "/admin、/approve、/deny 只能在与机器人的一对一私聊中使用，群聊不支持。"
 _DISABLED_REFUSAL = "本服务没有启用 IM 管理员身份（需要本机主用户部署，且 admin_channel_identity_enabled 为 true）。"
-_STORE_UNAVAILABLE = "管理员身份记录暂时无法读写，没有做任何更改；请本机管理员检查 my-agent 的 config 目录。"
+_STORE_UNAVAILABLE = "管理员身份记录暂时无法读写，没有做任何更改；请稍后重试。"
+_CORRUPT_BINDING_STATUS = (
+    "管理员身份绑定记录已损坏或无法读取，当前未按管理员运行；"
+    "请在本飞书私聊发送 /admin <管理员密码> 重新登录，验证通过后系统会将损坏记录移存保留并替换为新的绑定记录。"
+)
+_CORRUPT_BINDING_LOGOUT = (
+    "管理员身份绑定记录已损坏或无法读取，没有做任何更改；"
+    "请管理员在与机器人的飞书私聊中发送 /admin <管理员密码> 重新登录，系统会将损坏记录移存保留并替换为新的绑定记录。"
+)
 _NOT_BOUND = "本私聊还没有绑定管理员身份，不能批准；请先发送 /admin <管理员密码> 完成验证。"
 _NO_PENDING = "本会话当前没有等待确认的操作。"
 _AMBIGUOUS = "本会话有多个等待确认的操作，系统不猜测处理哪一个；请先用 /stop 结束当前回合。"
@@ -203,7 +213,8 @@ def _private_admin_scope(
     return identity, None
 
 
-# LLM: 有副作用：login 成功写绑定文件、logout 删除绑定、status 只读；密码校验失败或存储损坏都不改绑定。
+# LLM: 有副作用：login 经密码校验通过后写绑定文件（若原绑定文件已损坏则移存保留后替换）、logout 删除绑定、status 只读；
+#   密码校验失败或未授权调用绝不改动任何绑定记录。
 # 函数用途: 执行 /admin 的登录、查看和解除三种操作。
 def _execute_admin_identity(
     home_root: object,
@@ -211,15 +222,24 @@ def _execute_admin_identity(
     identity: tuple[str, str],
 ) -> ConversationControlResult:
     if command.operation == "status":
-        return ConversationControlResult("admin", True, _status_message(find_admin_channel_identity(home_root, *identity)))
-    try:
-        if command.operation == "logout":
+        try:
+            wanted = normalize_admin_channel_identity(*identity)
+            identities = list_admin_channel_identities(home_root)
+        except AdminIdentityStoreError:
+            return ConversationControlResult("admin", True, _CORRUPT_BINDING_STATUS)
+        bound = next((item for item in identities if (item.channel, item.user_id) == wanted), None)
+        return ConversationControlResult("admin", True, _status_message(bound))
+    if command.operation == "logout":
+        try:
             removed = remove_admin_channel_identity(home_root, *identity)
-            return ConversationControlResult("admin", True, _LOGOUT_DONE if removed else _LOGOUT_NOOP)
-        refusal = _password_refusal(home_root, command, identity)
-        if refusal is not None:
-            return refusal
-        bind_admin_channel_identity(home_root, *identity)
+        except AdminIdentityStoreError:
+            return _refusal("admin", _CORRUPT_BINDING_LOGOUT, "ADMIN_IDENTITY_STORE_UNAVAILABLE")
+        return ConversationControlResult("admin", True, _LOGOUT_DONE if removed else _LOGOUT_NOOP)
+    refusal = _password_refusal(home_root, command, identity)
+    if refusal is not None:
+        return refusal
+    try:
+        bind_admin_channel_identity(home_root, *identity, replace_corrupt=True)
     except AdminIdentityStoreError:
         return _refusal("admin", _STORE_UNAVAILABLE, "ADMIN_IDENTITY_STORE_UNAVAILABLE")
     return ConversationControlResult("admin", True, _LOGIN_DONE + _DELETE_HINT)

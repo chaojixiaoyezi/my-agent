@@ -70,8 +70,8 @@ _ADMIN_BINDING_STEPS = {
     'multiple': '本机 local/main 绑定了多个飞书管理员：在多余账号与机器人的飞书私聊里发送 /admin logout，只保留一个',
     'disabled': '本机管理员飞书通道未启用：需 admin_channel_identity_enabled 为 true 且 admin_message_channels 含 feishu，'
                 '然后在与机器人的飞书私聊里发送 /admin <管理员密码>，恰好绑定一个飞书账号',
-    'unreadable': '管理员绑定记录读不出来；系统已暂停依赖管理员身份的操作，不会从聊天里改管理员身份；'
-                  '请管理员在本机前台重新绑定（/admin）',
+    'unreadable': '管理员绑定记录已损坏或无法读取：请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，'
+                  '验证通过后系统会将损坏记录移存保留并替换为新的绑定记录',
 }
 
 
