@@ -1367,6 +1367,7 @@ def _prepare_credential_safe_background_inputs(
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
 def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[str, str]:
+    from ..runtime_errors import DataCorruptionError
     from ..scheduler.monitor_attention import pending_attention_notices
     from ..scheduler.thread_fallback import attention_delivery_thread
     from .background_routing import (
@@ -1381,18 +1382,21 @@ def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[
         return {}
     threads = agent.conversation_store.threads
     thread = attention_delivery_thread(agent.scheduler_repository, agent.conversation_store, job)
-    if expected_thread_id and expected_thread_id != (thread.thread_id if thread is not None else job['thread_id']):
-        return {}
     if thread is None:
         return {item['notice_id']: 'no_route' for item in pending}
+    if expected_thread_id and expected_thread_id != thread.thread_id:
+        return {}
     home = getattr(agent, 'home_paths', None)
     # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
     # 兜底会话已筛选精确绑定，读取投递路由时仍使用这一份会话快照。
-    channel, target = resolve_background_route(BackgroundRouteDependencies(
-        load_thread=lambda thread_id: thread if thread_id == thread.thread_id else threads.load(thread_id),
-        owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
-        owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
-                                str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
+    try:
+        channel, target = resolve_background_route(BackgroundRouteDependencies(
+            load_thread=lambda thread_id: thread if thread_id == thread.thread_id else threads.load(thread_id),
+            owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
+            owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
+                                    str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
+    except (DataCorruptionError, KeyError, ValueError):
+        return {item['notice_id']: 'no_route' for item in pending}
     results = {}
     for item in pending:
         context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
@@ -1447,7 +1451,13 @@ def flush_attention(agent, job_id: str, *, expected_thread_id: str = '') -> bool
             return True
         results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id)
         if results:
-            repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
+            def update(current):
+                return record_notice_results(current, results, now=time.time())
+
+            if all(result == 'no_route' for result in results.values()):
+                repository.update_job_attention(job_id, update, expected_version=job['version'])
+            else:
+                repository.update_job_attention(job_id, update)
     except SchedulerNotFoundError:
         return True
     except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口

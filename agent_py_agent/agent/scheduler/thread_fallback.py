@@ -6,7 +6,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from .delivery_policy import (
-    ScheduleDeliveryTargetUnauthorized,
     _repository_delivery_agent,
     available_delivery_targets,
     validate_delivery_targets,
@@ -75,8 +74,7 @@ def fallback_delivery_thread(agent, run, *, channel=''):
 
 def attention_delivery_thread(repository, store, job):
     """提醒走原作业会话；缺失时沿原定时认证目标确定投递会话。"""
-    from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY
-    from ..conversation.host_actor import HostActorError
+    from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
     from ..runtime_errors import DataCorruptionError
 
     def load(thread_id):
@@ -85,17 +83,23 @@ def attention_delivery_thread(repository, store, job):
             raise DataCorruptionError('定时提醒会话不可读取')
         return thread
 
-    thread = load(job['thread_id'])
-    if thread is not None:
-        # IM 的原工作线程可以留下，来源会话已删除时仍需走认证兜底。
-        origin = thread.metadata.get(EXECUTION_ORIGIN_KEY)
-        if origin is None or load(origin['source_thread_id']) is not None:
-            return thread
-    notification = job.get('notification_binding')
-    delivery = job.get('delivery') or {}
-    if notification is None and not delivery.get('targets'):
-        return None
     try:
+        thread = load(job['thread_id'])
+        if thread is not None:
+            origin = thread.metadata.get(EXECUTION_ORIGIN_KEY)
+            if origin is None:
+                return thread
+            if not isinstance(origin, dict) or not isinstance(origin.get('source_thread_id'), str):
+                return None
+            # 来源已删才允许走原认证兜底；内容损坏或来源绑定不符则无路由。
+            source = load(origin['source_thread_id'])
+            if source is not None:
+                execution_origin_thread(lambda _thread_id: source, thread)
+                return thread
+        notification = job.get('notification_binding')
+        delivery = job.get('delivery') or {}
+        if notification is None and not delivery.get('targets'):
+            return None
         agent = _repository_delivery_agent(repository)
         if notification is None:
             return fallback_delivery_thread(agent, job, channel='feishu')
@@ -107,5 +111,5 @@ def attention_delivery_thread(repository, store, job):
         selected = tuple(row for row in target.channel_bindings if row.channel == binding['channel']
                          and row.channel_user_id == binding['actor_id'] and row.channel_conversation_id == binding['conversation_id'])
         return replace(target, channel_bindings=selected)
-    except (KeyError, HostActorError, ScheduleDeliveryTargetUnauthorized):
+    except (DataCorruptionError, KeyError, ValueError):
         return None

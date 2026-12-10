@@ -231,11 +231,7 @@ class SchedulerTickProgress:
                     continue
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
-                    try:
-                        _AttentionWake(job_id).publish(service, job=job)
-                    except BlockingIOError:
-                        # 竞争中的提醒留在作业里，下轮重查，其余会话可继续发布。
-                        continue
+                    _AttentionWake(job_id).publish(service, job=job)
         if page.after is None:
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
@@ -313,31 +309,39 @@ class _AttentionWake:
         from .thread_fallback import attention_delivery_thread
 
         repo, store = service.repository, service.conversation_store
-        if job is None:
-            try:
+        try:
+            if job is None:
                 job = repo.get_job(self.job_id)
-            except SchedulerNotFoundError:
+            pending = pending_attention_notices(job)
+            if not pending:
                 return
-        pending = pending_attention_notices(job)
-        if not pending:
-            return
-        thread = attention_delivery_thread(repo, store, job)
-        if thread is None:
+            thread = attention_delivery_thread(repo, store, job)
+            if thread is not None:
+                try:
+                    store.wakes.raise_signal({
+                        "thread_id": thread.thread_id,
+                        "root_task_id": self.job_id,
+                        "reason": _SCHEDULER_WAKE_REASON,
+                        "urgency": "normal",
+                        "dedupe_key": f"scheduler-attention:{self.job_id}",
+                        "metadata": {ATTENTION_DELIVERY_WAKE_FIELD: True, "scheduler_job_id": self.job_id},
+                    }, blocking=False)
+                    return
+                except KeyError:
+                    # 发布前会话可能刚被删除，下一次扫描会重新核对原认证路由。
+                    pass
             results = {notice["notice_id"]: "no_route" for notice in pending}
             repo.update_job_attention(self.job_id, lambda current: record_notice_results(current, results, now=time.time()),
                                       expected_version=job["version"])
+        except (BlockingIOError, SchedulerNotFoundError):
+            # 作业账本仍持有待投递记录，当前页可继续处理其它作业。
             return
-        try:
-            store.wakes.raise_signal({
-                "thread_id": thread.thread_id,
-                "root_task_id": self.job_id,
-                "reason": _SCHEDULER_WAKE_REASON,
-                "urgency": "normal",
-                "dedupe_key": f"scheduler-attention:{self.job_id}",
-                "metadata": {ATTENTION_DELIVERY_WAKE_FIELD: True, "scheduler_job_id": self.job_id},
-            }, blocking=False)
-        except KeyError:
-            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s reason_code=THREAD_UNAVAILABLE", self.job_id)
+        except ToolCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 单条提醒发布失败不回滚结清或阻塞其它作业。
+            _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s error_type=%s "
+                            "effect_outcome=recheck_persisted_state next_action=retry_pending_attention",
+                            self.job_id, type(exc).__name__)
 
 
 def _retry_cancellations(service, *, page=None, retries=None):
@@ -357,10 +361,12 @@ def _retry_cancellations(service, *, page=None, retries=None):
             return
         draft = page.after.draft
         if isinstance(draft, _AttentionWake):
+            # 已持久化的待投递记录负责补发；发布异常不应再占住取消续点。
+            page.after.draft = None
             draft.publish(service)
         else:
             repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
-        page.after.draft = None
+            page.after.draft = None
         page.examined = 1
         page.complete_keys()
         page.examined = 0
