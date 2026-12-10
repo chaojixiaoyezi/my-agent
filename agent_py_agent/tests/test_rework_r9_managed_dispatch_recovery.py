@@ -281,6 +281,35 @@ def test_reconcile_is_bounded_and_resumes_next_round(home, monkeypatch):
         reconcile_managed_dispatches(home, commit_transition=None)
 
 
+# LLM: 全读旧队列本身可能比交接预算慢（CI 负载或旧队列积压）；预算若在读之前起算，每轮都在第一条前截断，派单永不迁入。
+# 函数用途: 队列读取耗尽整份预算时，同一轮仍交接第一条派单并对其余截断。
+def test_slow_queue_read_still_hands_off_one_dispatch_per_round(home, monkeypatch):
+    dispatches = [_legacy_dispatch(home, f"Slow read item {index}") for index in range(2)]
+    now = SimpleNamespace(value=1000.0)
+    clock = SimpleNamespace(**vars(recovery.time))
+    clock.monotonic = lambda: now.value
+    monkeypatch.setattr(recovery, "time", clock)
+    original_read, original_handoff = WakeStore.pending_report, recovery._hand_off
+
+    def slow_read(self, *args, **kwargs):
+        result = original_read(self, *args, **kwargs)
+        now.value += 0.051
+        return result
+
+    def slow_handoff(*args, **kwargs):
+        result = original_handoff(*args, **kwargs)
+        now.value += 0.051
+        return result
+
+    monkeypatch.setattr(WakeStore, "pending_report", slow_read)
+    monkeypatch.setattr(recovery, "_hand_off", slow_handoff)
+    first = reconcile_managed_dispatches(home, commit_transition=lambda operation: operation(), max_ms=50)
+    assert len(first["handed_off"]) == 1 and first["truncated"] is True and not first["retained"]
+    second = reconcile_managed_dispatches(home, commit_transition=lambda operation: operation(), max_ms=50)
+    assert len(second["handed_off"]) == 1 and second["truncated"] is False and not second["retained"]
+    assert sorted(first["handed_off"] + second["handed_off"]) == sorted(item.task_id for item in dispatches)
+
+
 def test_reconcile_respects_time_budget_and_resumes_real_handoffs(home, monkeypatch):
     dispatches = [_legacy_dispatch(home, f"Timed item {index}") for index in range(3)]
     now = SimpleNamespace(value=1000.0)

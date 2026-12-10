@@ -551,7 +551,14 @@ def test_f17_maintenance_clock_survives_hot_observation(learned):
     from agent_py_agent.agent.capability.skill_learning_maintenance import maintain_learning
 
     _, store = learned
-    maintain_learning(store, mode='autonomous', now=1, protection_complete=True)
+    # 维护按 75 ms 切片推进并以游标续跑；CI 负载下一次调用可能只走完部分阶段，时钟要到最后阶段才写。每片至少前进一步，
+    #   按产品续跑语义跑完再观察，先确认时钟已落到 1，热反馈之后它仍须保持 1。
+    for _ in range(64):
+        if not maintain_learning(store, mode='autonomous', now=1, protection_complete=True)['backlog']:
+            break
+    else:
+        pytest.fail('maintenance did not finish within 64 slices')
+    assert store.load_registry().last_maintenance_at == 1
     current = store.load_registry().skills['csv-cleaner']
     observe_learning(store, current.name, sha256=current.sha256, task_id='hot', outcome='adopted')
     service = SkillLearningService(store, SkillLearningSettings(maintenance_mode='autonomous'), SimpleNamespace())
