@@ -164,6 +164,21 @@ def test_each_transition_reaches_its_origin_once(episode):
     assert "已恢复正常" in recovered and "失败 2 次" in recovered
 
 
+def test_single_rule_monitor_projects_its_current_failure_streak(episode):
+    _, rounds = episode
+    for r, count in zip(rounds, (1, 2, 0, 0), strict=True):
+        job = r.job
+        rule, = job["rules"]
+        assert job["last_run_status"] == rule["last_run_status"] == r.run["status"]
+        assert job["last_error_code"] == rule["last_error_code"] == r.run["error_code"]
+        assert job["consecutive_failures"] == rule["consecutive_failures"] == count
+        assert job["failure_streak"] == rule["failure_streak"]
+        if count:
+            assert job["failure_streak"]["count"] == count
+        else:
+            assert job["failure_streak"] is None
+
+
 def test_error_closeout_sends_attention_even_when_the_lane_raises(tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core import tool_only_execution
     from agent_py_agent.agent.runtime_db.operations import RuntimeRecoveryRequiredError
