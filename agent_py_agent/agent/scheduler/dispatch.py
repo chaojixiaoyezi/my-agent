@@ -36,6 +36,7 @@ class SchedulerTickPage:
     after: object = None
     examined: int = field(default=0, init=False)
     resume_phase: bool = field(default=False, init=False)
+    yield_after: bool = field(default=False, init=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -133,9 +134,9 @@ class SchedulerTickProgress:
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         supervisor = getattr(service, "round_supervision", None)
         operations = (
+            *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
-            *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
@@ -201,6 +202,8 @@ class SchedulerTickProgress:
                         # 观测不改变既有拍进度，也不能覆盖调度错误。
                         _LOGGER.debug("scheduler stage latency measurement unavailable", exc_info=True)
                 self.phase += 1
+                if page.yield_after:
+                    return
         if self.phase == len(operations):
             self.phase = 0
             if not self.pending():
@@ -532,6 +535,12 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
             elif skill_error := service._skill_reference_error(run):
                 failure = skill_error, "failed"
+            if (page is not None and failure is None and run.get('wake_signal_id')
+                    and service.pending_run_wake(run, deadline=page.deadline) is not None):
+                # 原唤醒仍在等领取，无需重复做历史准入、物化线程和发布同一信号。
+                wake_ids.append(run['wake_signal_id'])
+                page.trace_outcome = 'wake_already_pending'
+                continue
             if progress is not None:
                 progress.phase, progress.failure = "admit", failure
         if page is not None and page.expired():

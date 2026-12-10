@@ -569,44 +569,50 @@ class RoundSupervision:
         self.last_rows = 0
         if page.expired():
             return
-        repo = self.agent.scheduler_repository
         if self.future is not None:
             if not self.future.done():
                 return
             try:
-                sampled = self.future.result()
-                self._generation, self._next_at = sampled or (None, 0.)
+                self._generation, self._next_at, self.last_rows = self.future.result()
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 _LOG.info('SCHEDULER_ROUND_PAGE_DEFERRED reason=%s', type(exc).__name__)
                 self._generation, self._next_at = None, 0.
             finally:
                 self.future = None
+        repo = self.agent.scheduler_repository
         generation = repo._claim_store_generation()
+        hint = repo._round_check_hint
+        if hint and hint[0] == generation and (not hint[1] or hint[1] > now):
+            return
         if generation == self._generation and (not self._next_at or self._next_at > now):
-            self.last_rows = 0
             return
         from ..conversation.runtime import submit_round_maintenance
-        from .repository import _CLAIM_CLOCK_PROJECTION_PREFIX
         limit = min(page.limit, watchdog.CHECK_PAGE_COUNT)
-        checks = repo._claim_clock.round_check_page(f'{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}', limit, page.deadline)
-        if checks is None:
-            self.future = submit_round_maintenance(lambda: Context().run(self._legacy_page, generation, limit, now))
-            return
-        self._generation, self._next_at = generation, checks[0][0] if checks else 0.
-        self.last_rows = len(checks)
+        self.future = submit_round_maintenance(lambda: Context().run(self._scan_page, generation, limit, now))
+        # 普通调度阶段在下一片续跑，避免与本页查证、提交争抢同代账本。
+        page.yield_after = self.future is not None
+
+    def _scan_page(self, generation, limit, now):
+        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+        from .repository import _CLAIM_CLOCK_PROJECTION_PREFIX
+
+        repo = self.agent.scheduler_repository
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+        page = repo._claim_clock.round_check_page(f'{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}', limit, deadline, now=now)
+        if page is None:
+            store = repo._store_snapshot(readonly=True, include_clock=False)
+            entries = watchdog.due_entries(store, compute_next_run)
+            runs = [row for row in entries if row[1] == 'run' and row[0] <= now]
+            checks, more = (runs or entries)[:limit], len(runs) > limit
+        else:
+            checks, more = page
         keys = [(kind, key) for at, kind, key in checks if at <= now]
         if keys:
-            self.future = submit_round_maintenance(lambda: Context().run(self._work, keys, now))
-
-    def _legacy_page(self, generation, limit, now):
-        repo = self.agent.scheduler_repository
-        store = repo._store_snapshot(readonly=True, include_clock=False)
-        checks = watchdog.due_entries(store, compute_next_run)
-        keys = [(kind, key) for at, kind, key in checks[:limit] if at <= now]
-        if keys:
-            self._work(keys, now)
-            return None
-        return generation, checks[0][0] if checks else 0.
+            changed = self._work(keys, now)
+            if changed and not more:
+                self._flush(now)
+            return generation, now, len(checks) + int(more)
+        return generation, checks[0][0] if checks else 0., len(checks)
 
     def _work(self, keys, now):
         repo = self.agent.scheduler_repository

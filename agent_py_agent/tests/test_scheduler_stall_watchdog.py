@@ -500,3 +500,90 @@ def test_provider_cooldown_is_observed_at_deadline_and_survives_reopen(tmp_path,
     _tick(reopened, cooldown['next_attempt_at'] - 1, steps=3)
     assert not repo.get_active_run(run['run_id']).get('cancel_requested_at')
     assert not agent.delivery_service.sent
+
+
+def test_cold_watchdog_query_runs_off_tick_and_yields_before_regular_store_work(tmp_path, monkeypatch):
+    from threading import get_ident
+
+    agent, repo, _ = _case(tmp_path, OWNERS[0])
+    service = agent.scheduler_service
+    thread = get_ident()
+    began, release = Event(), Event()
+    observed = []
+    repo._round_check_hint = None  # 冷加载的 owner 没有本进程发表的代次提示。
+    original = repo._claim_clock.round_check_page
+    def query(*args, **kwargs):
+        observed.append(get_ident())
+        began.set()
+        if get_ident() != thread:
+            assert release.wait(3)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(repo._claim_clock, 'round_check_page', query)
+    calls = []
+    try:
+        service.prepare_tick_slice(now=time.time(), deadline=time.monotonic()+.075, limit=16, notify=lambda: calls.append('notify'))
+        assert began.wait(2) and observed == [observed[0]] and observed[0] != thread
+        assert not calls and service.round_supervision.future is not None
+    finally:
+        release.set()
+        if service.round_supervision.future is not None:
+            service.round_supervision.future.result(timeout=5)
+    for _ in range(6):
+        service.prepare_tick_slice(now=time.time(), deadline=time.monotonic()+.075, limit=16, notify=lambda: calls.append('notify'))
+    assert calls
+
+
+def test_prepared_wake_does_not_repeat_history_admission_and_missing_wake_is_repaired(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, _dispatch_queued_runs
+
+    agent, repo, job = _case(tmp_path, OWNERS[0])
+    now = job['next_run_at'] + 1
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    run, = _job_runs(repo, job['job_id'])
+    now = max(run['dispatch_after'], now) + 1
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    run = repo.get_active_run(run['run_id'])
+    wake_id = run['wake_signal_id']
+    admissions = []
+    admit = repo.admit_run_dispatch
+    def tracked(*args, **kwargs):
+        admissions.append(args[0])
+        return admit(*args, **kwargs)
+    monkeypatch.setattr(repo, 'admit_run_dispatch', tracked)
+    def dispatch():
+        page = SchedulerTickPage(time.monotonic()+1, 16)
+        return _dispatch_queued_runs(agent.scheduler_service, now=now, limit=16, page=page)
+    assert dispatch() == [wake_id] and not admissions
+    agent.conversation_store.wakes.mark_handled(wake_id)
+    assert dispatch() and admissions == [run['run_id']]
+    current = repo.get_active_run(run['run_id'])
+    assert agent.conversation_store.wakes.pending_one(current['wake_signal_id']).root_task_id == run['run_id']
+
+
+def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_are_rechecked(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    agent, repo, job = _case(tmp_path, OWNERS[0])
+    now = time.time()
+    run = _park_manual(agent, job, now)
+    repo.finish_waiting_run(run['run_id'], SchedulerRunFinish(status='done', now=now+30), expected_waiting=run)
+    calls = []
+    maintain = repo._history_index.maintain
+    def counted(**kwargs):
+        calls.append(True)
+        return maintain(**kwargs)
+    monkeypatch.setattr(repo._history_index, 'maintain', counted)
+    for _ in range(3):
+        assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
+    assert len(calls) == 1
+    new = _park_manual(agent, job, now+40)
+    repo.finish_waiting_run(new['run_id'], SchedulerRunFinish(status='done', now=now+60), expected_waiting=new)
+    before = len(calls)
+    assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
+    assert len(calls) == before + 1
+    from shutil import copyfile
+    index = repo._history_index.path
+    temporary = index.with_suffix('.replacement')
+    copyfile(index, temporary)
+    temporary.replace(index)
+    assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
+    assert len(calls) == before + 2

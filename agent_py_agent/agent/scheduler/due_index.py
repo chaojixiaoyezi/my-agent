@@ -881,7 +881,7 @@ class SchedulerClaimClock:
         row = conn.execute("SELECT source FROM claim_clock_state WHERE singleton = 1").fetchone()
         return str(row[0]) if row is not None else None
 
-    def round_check_page(self, source, limit, deadline):
+    def round_check_page(self, source, limit, deadline, *, now):
         """与 claim 原代次同事务维护的只读索引；旧代或未播种交给维护工位。"""
         if not self.exists():
             return None
@@ -891,17 +891,27 @@ class SchedulerClaimClock:
                 return None
             if self.current_source(conn) != source:
                 return None
-            return conn.execute('SELECT due_at,kind,item FROM round_checks ORDER BY due_at,kind,item LIMIT ?',
+            # 同一观察时刻已到期的轮次优先完成。多读一个索引键判断是否还有一页，之后一次汇总。
+            runs = conn.execute("SELECT due_at,kind,item FROM round_checks WHERE kind='run' AND due_at<=? "
+                                "ORDER BY due_at,item LIMIT ?", (now, limit + 1)).fetchall()
+            if runs:
+                return runs[:limit], len(runs) > limit
+            rows = conn.execute('SELECT due_at,kind,item FROM round_checks ORDER BY due_at,kind,item LIMIT ?',
                                 (limit,)).fetchall()
+            return rows, False
 
-    def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None) -> None:
-        static_due, claims = _due_components(store, now=now) if components is None else components
-        from .schedule import compute_next_run
-        from .watchdog import due_entries
+    def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None,
+             round_checks=None) -> None:
+        if round_checks is None:
+            from .schedule import compute_next_run
+            from .watchdog import due_entries
+            round_checks = due_entries(store, compute_next_run)
+        static_due, claims = _due_components(store, now=now, round_checks=round_checks) if components is None else components
         conn.execute('CREATE TABLE IF NOT EXISTS round_checks (due_at REAL, kind TEXT, item TEXT, '
                      'PRIMARY KEY(due_at,kind,item)) WITHOUT ROWID')
+        conn.execute('CREATE INDEX IF NOT EXISTS round_checks_by_kind ON round_checks(kind,due_at,item)')
         existing_checks = set(conn.execute('SELECT due_at,kind,item FROM round_checks'))
-        requested_checks = set(due_entries(store, compute_next_run))
+        requested_checks = set(round_checks)
         conn.executemany('DELETE FROM round_checks WHERE due_at=? AND kind=? AND item=?',
                          existing_checks - requested_checks)
         conn.executemany('INSERT INTO round_checks VALUES(?,?,?)', requested_checks - existing_checks)
@@ -951,7 +961,7 @@ def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
 
 
 def _due_components(
-    store: dict[str, object], *, now: float,
+    store: dict[str, object], *, now: float, round_checks=None,
 ) -> tuple[float, dict[str, tuple[str, float, float]]]:
     from .repository import _claim_matches
 
@@ -987,11 +997,12 @@ def _due_components(
             claims[run_id] = (identity, value, _positive_timestamp(raw.get("updated_at")))
         else:
             candidates.append(value)
-    from .schedule import compute_next_run
-    from .watchdog import due_entries
-    checks = due_entries(store, compute_next_run)
-    if checks:
-        candidates.append(checks[0][0])
+    if round_checks is None:
+        from .schedule import compute_next_run
+        from .watchdog import due_entries
+        round_checks = due_entries(store, compute_next_run)
+    if round_checks:
+        candidates.append(round_checks[0][0])
     return min(candidates, default=0.0), claims
 
 

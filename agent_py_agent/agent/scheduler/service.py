@@ -318,26 +318,29 @@ class SchedulerService:
     def _pending_delivery_for_claim(self, signal: Any, claim: SchedulerRunClaim) -> bool | None:
         from ..conversation.background_delivery import cached_owner_delivery
 
-        wake_id = str(getattr(signal, "wake_signal_id", "") or "")
-        current = self.conversation_store.wakes.pending_one(wake_id)
         run = claim.run
-        if (
-            current is None
-            or current.wake_signal_id != wake_id
-            or current.wake_signal_id != str(run.get("wake_signal_id") or "")
-            or current.thread_id != str(run["thread_id"])
-            or current.root_task_id != claim.run_id
-            or current.reason != _SCHEDULER_WAKE_REASON
-        ):
+        wake_id = str(getattr(signal, "wake_signal_id", "") or "")
+        if wake_id != run.get("wake_signal_id"):
             return None
-        metadata = current.metadata if isinstance(current.metadata, dict) else {}
-        if (
-            str(metadata.get("scheduler_run_id") or "") != claim.run_id
-            or str(metadata.get("scheduler_job_id") or "") != str(run["job_id"])
-        ):
+        current = self.pending_run_wake(run)
+        if current is None:
             return None
         from .execution import target_outcome_for_run
         return cached_owner_delivery(current) is not None or (bool(run.get("execution_target")) and target_outcome_for_run(run) is not None)
+
+    def pending_run_wake(self, run, *, deadline=None):
+        wake_id = str(run.get('wake_signal_id') or '')
+        if not wake_id:
+            return None
+        options = {'deadline': deadline} if deadline is not None else {}
+        current = self.conversation_store.wakes.pending_one(wake_id, **options)
+        if (current is None or current.wake_signal_id != wake_id or current.thread_id != run['thread_id']
+                or current.root_task_id != run['run_id'] or current.reason != _SCHEDULER_WAKE_REASON):
+            return None
+        metadata = current.metadata if isinstance(current.metadata, dict) else {}
+        if metadata.get('scheduler_run_id') == run['run_id'] and metadata.get('scheduler_job_id') == run['job_id']:
+            return current
+        return None
 
     # LLM: 原任务锁内读/建准确 link；started_at 由原 repository 在首次运行时写入，不能从 queued 状态猜首次。
     # 仅从未开始且没有 link 的新 run 可创建；已有记录原样保留，绑定失败由 claim_wake 收口，禁止补全局包或选择资格。

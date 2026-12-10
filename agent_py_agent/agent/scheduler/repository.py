@@ -131,7 +131,7 @@ _MAX_PROMPT_CHARS = 32_000
 _MAX_SKILL_REFS_COUNT = 32
 # 手动派活默认推迟 2 秒再入队：给调用方一个可确认的窗口，避免同一时刻重复派发。
 _MANUAL_DISPATCH_DELAY_SECONDS = 2.0
-_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:"
+_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:v2:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 每个 job 只保留最近若干轮「重投后的最终投递状态」（P1-1），history() 读出时补到 pending 行上。
@@ -1849,11 +1849,21 @@ class _SchedulerRunOperations:
                     return {"complete": False, "rows": 0, "bytes": 0}
                 if self._tick_history_is_new():
                     return {"complete": True, "rows": 0, "bytes": 0}
-            return self._history_index.maintain(
+            stamp = self._history_index.maintenance_stamp() if deadline is not None else None
+            cached = self._history_maintenance_complete
+            if stamp is not None and cached is not None and cached[0] == stamp and time.monotonic() < cached[1]:
+                return {"complete": True, "rows": 0, "bytes": 0, "cleanup_pending": False}
+            result = self._history_index.maintain(
                 max_bytes=STORAGE_LANE_SLICE_BYTES,
                 deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0 if deadline is None else deadline,
                 **({"io_deadline": deadline} if deadline is not None else {}),
             )
+            if stamp is not None and result.get('complete') and not result.get('cleanup_pending'):
+                published = self._history_index.maintenance_stamp()
+                # maintain 自己可提交游标或退役状态，索引指纷取提交后；规范源和索引文件身份须仍匹配。
+                if published and published[0] == stamp[0] and published[1][:2] == stamp[1][:2]:
+                    self._history_maintenance_complete = (published, time.monotonic() + _STORE_PAYLOAD_CACHE_RECHECK_SECONDS)
+            return result
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"complete": False, "rows": 0, "bytes": 0, "error": type(exc).__name__}
 
@@ -2534,17 +2544,20 @@ class _SchedulerStoreSupport:
 
     def _refresh_claim_clock(
         self, store: dict[str, Any], *, admission: OwnerQuotaAdmission | None = None, components=None,
-        wait_for_clock: bool = True,
+        wait_for_clock: bool = True, round_checks=None,
     ) -> None:
         clock = self._claim_clock
+        generation = self._claim_store_generation()
+        if generation is None:
+            return
+        if round_checks is None:
+            round_checks = watchdog.due_entries(store, compute_next_run)
+        self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
         if not clock.exists() and not any(
             isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in store["runs"].values()
         ):
             return
-        source = self._claim_store_generation()
-        if source is None:
-            return
-        source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
+        source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
         old_size = clock.path.stat().st_size if clock.exists() else 0
         if not old_size:
             if admission is None:
@@ -2552,7 +2565,7 @@ class _SchedulerStoreSupport:
             admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
         with clock.write_scope(**({} if wait_for_clock else {"timeout": 0.0})) as conn:
             if clock.current_source(conn) != source:
-                clock.sync(conn, source, store, now=time.time(), components=components)
+                clock.sync(conn, source, store, now=time.time(), components=components, round_checks=round_checks)
                 if admission is not None:
                     size = clock.logical_bytes(conn)
                     if size > old_size:
@@ -2740,7 +2753,8 @@ class _SchedulerStoreSupport:
     def _encode_store_write(self, store):
         now = store["updated_at"] = time.time()
         text = json.dumps(persisted_store(store), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now))
+        checks = watchdog.due_entries(store, compute_next_run)
+        return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now, round_checks=checks), checks)
 
     def _write_store_unlocked(
         self,
@@ -2838,6 +2852,7 @@ class _SchedulerStoreSupport:
             try:
                 self._refresh_claim_clock(
                     store, admission=admission, components=prepared.components if prepared is not None else None,
+                    round_checks=prepared.round_checks if prepared is not None else None,
                     wait_for_clock=False,
                 )
             except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled) as exc:
@@ -3545,6 +3560,9 @@ class SchedulerRepository(
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
         self._store_payload_cache_epoch = 0
+        self._round_check_hint = None
+        self._history_maintenance_complete = None
+        self._recovery_history_absent = None
         self._bounded_store_source: _SchedulerStoreSource | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
@@ -3946,6 +3964,7 @@ class _SchedulerStoreEncoding:
     text: str
     data: bytes
     components: tuple
+    round_checks: list
 
     @property
     def earliest_due(self) -> float:

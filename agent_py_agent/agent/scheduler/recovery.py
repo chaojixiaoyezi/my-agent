@@ -247,9 +247,23 @@ def _prepare_recovery_batch(repository, page, candidates):
         batch = sweep.inputs = _RecoveryBatch(source, runs)
     if page.expired():
         return False
-    terminals = repository._history_terminal_runs({"runs": batch.runs}, run_ids=candidates)
+    # 上一页已经从规范历史证明不存在的运行，无需每拍再开 SQLite；原账、历史或索引换代即失效。
+    from .repository import _STORE_PROJECTION_MAX_ROWS_COUNT
+    proof = repository._history_maintenance_complete
+    reusable = (stamp is not None and proof is not None and time.monotonic() < proof[1]
+                and repository._history_index.maintenance_stamp() == proof[0])
+    identity = (batch.source.generation, stamp, proof) if reusable else None
+    previous = repository._recovery_history_absent
+    known = previous[1] if identity is not None and previous and previous[0] == identity else frozenset()
+    unchecked = [key for key in candidates if key not in known]
+    terminals = (repository._history_terminal_runs({"runs": batch.runs}, run_ids=unchecked) if unchecked else {})
     if _history_file_stamp(repository.history_path) != stamp:
         return False
+    if reusable and unchecked and repository._history_index.maintenance_stamp() == proof[0]:
+        # 单个 owner 复用原投影的行数上限；超限丢弃旧证明，下一次按规范来源重查。
+        fresh = frozenset(key for key in unchecked if key not in terminals)
+        retained = known | fresh
+        repository._recovery_history_absent = (identity, retained if len(retained) <= _STORE_PROJECTION_MAX_ROWS_COUNT else fresh)
     batch.history = stamp, terminals
     return not page.expired()
 
