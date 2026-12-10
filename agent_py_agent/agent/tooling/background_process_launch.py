@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -341,8 +342,10 @@ def start_background_process(
         # 已按出生身份证实终止的实例不再交给 _abort_launch 二次终止：已回收的 Popen 拿不到确认回执，会把结清误记成未确认。
         survivor = None if receipts and all(receipt.confirmed for receipt in receipts) else process
         try:
-            with process_completion_deadline(time.monotonic() + BACKGROUND_START_ABANDON_SETTLE_SECONDS):
-                settled, confirmed = _abort_launch(store, record, survivor, birth)
+            settled, confirmed = _abort_launch(
+                store, record, survivor, birth,
+                lock_wait_seconds=BACKGROUND_START_ABANDON_SETTLE_SECONDS,
+            )
         except ProcessSessionCleanupError:
             raise BackgroundLaunchError(exc, record, False, cleanup.report, process=process) from exc
         raise BackgroundLaunchError(exc, settled, confirmed, process=process) from exc
@@ -492,23 +495,31 @@ def _observe_startup(
         time.sleep(min(0.02, max(0.0, deadline - now)))
 
 
+def _lock_wait_budget(seconds: float | None):
+    return process_completion_deadline(time.monotonic() + seconds) if seconds is not None else nullcontext()
+
+
 # LLM: 只重读并停止原 ID，不重新按任务选择；写回失败不抹去可能的启动副作用，launcher 永不进入终止列表。
+#   lock_wait_seconds 只约束每次等 Store 锁的耗时，在锁外终止进程之后重新起算，不让终止耗时挤掉无竞争的最终写回。
 # 函数用途: 撤销尚未交接的启动，清理已知实例，保留未知或确认未启动的原记录。
 def _abort_launch(
     store: ProcessSessionStore,
     record: dict[str, object],
     process: subprocess.Popen | None,
     birth: str,
+    *,
+    lock_wait_seconds: float | None = None,
 ) -> tuple[dict[str, object], bool]:
     confirmed = False
     try:
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(record["session_id"])
             if current is None:
                 return record, process is None
             record = transaction.write({**current, "stop_requested": True})
         if record["pid"]:
-            cleanup = stop_process_session(store, record, host_process=process)
+            stop_options = {"lock_wait_seconds": lock_wait_seconds} if lock_wait_seconds is not None else {}
+            cleanup = stop_process_session(store, record, host_process=process, **stop_options)
             return cleanup.record, cleanup.confirmed
         confirmed = process is None
         if process is not None:
@@ -516,7 +527,7 @@ def _abort_launch(
                 process.pid, process, expected_birth_token=birth, grace_seconds=0.5
             )
             confirmed = receipt.confirmed
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(record["session_id"])
             if current is not None and not current["child_launch_started"]:
                 record = transaction.write(

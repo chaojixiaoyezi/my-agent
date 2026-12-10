@@ -833,3 +833,85 @@ def test_final_handoff_transaction_obeys_same_startup_deadline(tmp_path, monkeyp
         launch.start_background_process(managed_request(tmp_path), startup_timeout_seconds=1.0)
     assert observed_wait_checks and observed_wait_checks[0] is not None
     assert isinstance(caught.value.cause, TimeoutError)
+
+
+# 回归（HC2R Finding 7）：放弃启动后的 0.5s 结清上限只能覆盖等 Store 锁的时间，且须在锁外终止进程之后重新起算；
+#   终止耗时超过 0.5s 时，无竞争的最终写回绝不能被提前放弃而留下 starting/stop_requested 僵尸预留。
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu:ou_synthetic_owner"])
+def test_slow_reap_outside_lock_does_not_strand_unbound_reservation(tmp_path, monkeypatch, owner_id):
+    from agent_py_agent.agent.tooling import process_session_store as store_mod
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: now[0])
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(
+        launch,
+        "_observe_startup",
+        lambda *a, **k: (_ for _ in ()).throw(launch._StartupAuthorityTimeout("forced authority timeout")),
+    )
+
+    first = [True]
+
+    def slow_kill(*a, **k):
+        now[0] += 0.6
+        if first[0]:
+            first[0] = False
+            return ProcessTerminationReceipt("identity_unavailable", False, None, 0, (731,))
+        return ProcessTerminationReceipt("SIGTERM", True, -15, 1)
+
+    monkeypatch.setattr(launch, "terminate_process_tree", slow_kill)
+    req = managed_request(
+        tmp_path,
+        access_scope=ProcessAccessScope(owner_id, "thread-test", str(tmp_path)),
+    )
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(req)
+    saved = ProcessSessionStore(tmp_path / "authority").load(caught.value.record["session_id"]).record
+    assert saved["status"] == "not_started"
+    assert saved["stop_requested"] is True
+    assert caught.value.cleanup_confirmed is True
+
+
+def test_slow_reap_outside_lock_does_not_strand_bound_host_record(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import process_session_store as store_mod
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cleanup_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: now[0])
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+
+    def bind_then_timeout(store, session_id, pid, birth, timeout):
+        with store.transaction() as tx:
+            rec = tx.load(session_id)
+            tx.write({**rec, "pid": pid, "pid_birth_token": birth})
+        raise launch._StartupAuthorityTimeout("forced authority timeout")
+
+    monkeypatch.setattr(launch, "_observe_startup", bind_then_timeout)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("identity_unavailable", False, None, 0, (731,)),
+    )
+
+    def slow_frozen_kill(*a, **k):
+        now[0] += 0.6
+        return (ProcessTerminationReceipt("SIGTERM", True, -15, 1),)
+
+    monkeypatch.setattr(cleanup_module, "_terminate_frozen_instances", slow_frozen_kill)
+    monkeypatch.setattr(cleanup_module, "_process_instance_terminated", lambda *a: True)
+
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(managed_request(tmp_path))
+    saved = ProcessSessionStore(tmp_path / "authority").load(caught.value.record["session_id"]).record
+    assert saved["status"] == "not_started"
+    assert saved["stop_requested"] is True
+    assert caught.value.cleanup_confirmed is True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 
 from .process_registry import (
@@ -22,7 +23,7 @@ from .process_session_records import (
     PROCESS_TERMINAL_STATUSES,
     merge_process_record,
 )
-from .process_session_store import ProcessSessionStore
+from .process_session_store import ProcessSessionStore, process_completion_deadline
 
 
 # LLM: confirmed 只说明冻结的已知实例清理；业务文件或外部副作用不因此回滚，不可据此自动重放命令。
@@ -209,24 +210,29 @@ def _count_live_leaders(record: dict[str, object]) -> int:
     return live
 
 
+def _lock_wait_budget(seconds: float | None):
+    return process_completion_deadline(time.monotonic() + seconds) if seconds is not None else nullcontext()
+
+
 def stop_process_session(
     store: ProcessSessionStore,
     selected: dict[str, object],
     *,
     host_process: subprocess.Popen | None = None,
+    lock_wait_seconds: float | None = None,
 ) -> ProcessSessionCleanup:
     if selected.get("schema") not in MANAGED_PROCESS_SESSION_SCHEMAS:
         raise ValueError("managed session cleanup requires versioned authority")
     frozen, receipts, committed = selected, (), False
     try:
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(str(selected["session_id"]))
             if current is None:
                 return ProcessSessionCleanup(selected, False, authority_missing=True)
             merge_process_record(selected, current)
             frozen = transaction.write({**current, "stop_requested": True})
             committed = True
-        _await_original_host_cleanup(store, frozen)
+        _await_original_host_cleanup(store, frozen, lock_wait_seconds=lock_wait_seconds)
         leaders_live_at_start = _count_live_leaders(frozen)
         _frozen_receipt_targets.entry = None
         try:
@@ -239,7 +245,7 @@ def stop_process_session(
             if isinstance(target_entry, tuple) and len(target_entry) == 2 and target_entry[0] is receipts
             else None
         )
-        with store.transaction() as transaction:
+        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(str(frozen["session_id"]))
             if current is None:
                 return ProcessSessionCleanup(frozen, False, receipts)
@@ -409,7 +415,12 @@ def stop_process_session(
 # LLM: stop意图已耐久提交，host仍持有原child Popen与出生身份，应先让它收树、wait并发表原凭证。
 #   只等当前精确session，锁外最多覆盖常态1秒观察+0.5秒TERM宽限；无凭证/身份变化仍走原清理，不推断成功。
 # 函数用途: 给托管host有界协作收尾窗口，避免先杀host而丢失其直接子树退出证明。
-def _await_original_host_cleanup(store: ProcessSessionStore, frozen: dict[str, object]) -> None:
+def _await_original_host_cleanup(
+    store: ProcessSessionStore,
+    frozen: dict[str, object],
+    *,
+    lock_wait_seconds: float | None = None,
+) -> None:
     if (frozen["status"] in PROCESS_TERMINAL_STATUSES or not frozen["pid"]
             or not frozen["child_launch_started"] or not frozen["child_pid"]):
         return
@@ -419,7 +430,8 @@ def _await_original_host_cleanup(store: ProcessSessionStore, frozen: dict[str, o
         if (capture_process_birth_token(frozen["pid"]) != frozen["pid_birth_token"]
                 or _process_instance_terminated(frozen["pid"], frozen["pid_birth_token"])):
             return
-        report = store.load(str(frozen["session_id"]))
+        with _lock_wait_budget(lock_wait_seconds):
+            report = store.load(str(frozen["session_id"]))
         if report.load_error or not report.record:
             raise ProcessSessionAuthorityError(report.load_error or {"error_type": "authority_missing"})
         merge_process_record(frozen, report.record)
