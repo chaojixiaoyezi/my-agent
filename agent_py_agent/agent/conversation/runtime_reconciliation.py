@@ -303,17 +303,20 @@ def inspect_parent_terminal(agent, root_id: str) -> dict[str, object]:
         scheduler = getattr(agent, 'scheduler_repository', None)
         scheduled = _scheduler_effect_readonly(scheduler, root_id) if scheduler is not None else None
         if scheduled is not None:
+            from ..scheduler.repository import _TERMINAL_RUN_STATUSES
+
             expected = {'provider': agent.home_paths.owner_provider, 'kind': agent.home_paths.owner_kind, 'id': owner}
             if scheduled.get('owner') != expected:
                 return {**result, 'reason_code': 'OWNER_MISMATCH'}
-            if scheduled.get('status') not in {'done', 'failed', 'cancelled', 'skipped'}:
+            if scheduled.get('status') not in _TERMINAL_RUN_STATUSES:
                 return {**result, 'reason_code': 'SCHEDULER_LEASE_ACTIVE', 'proof_source': 'scheduler.effect_run'}
-            if not result['observed_identity']:
-                # 旧定时父级没有同名运行账：以调度终态历史为准，但同任务的执行账、持久任务与 claim 仍须全部已结束。
+            if not result['observed_identity'] or scheduled['status'] == 'unknown':
+                # 结果未确认的轮次可能先于执行清理结案，仍须核对同任务的执行账、持久任务与 claim。
                 blocked = (_task_runtime_block_reason(repo, root_id)
                            or _durable_task_block_reason(agent, root_id, str(scheduled.get('thread_id') or '')))
                 if blocked:
                     return {**result, 'reason_code': blocked, 'proof_source': 'scheduler.effect_run'}
+            if not result['observed_identity']:
                 return {**result, 'eligible': True, 'terminal_reason': 'parent_turn_ended',
                         'reason_code': 'PARENT_TERMINAL_PROVEN', 'proof_source': 'scheduler.effect_run'}
             result['proof_source'] = 'runtime_db+scheduler.effect_run'
@@ -342,24 +345,31 @@ def _durable_task_block_reason(agent, task_id, thread_id):
     link, error = agent.conversation_store.tasks.load_report(task_id)
     if error and error.get('error_type') != 'FileNotFoundError':
         return 'PROOF_INCOMPLETE'
-    if link is None:
+    if link is None and not thread_id:
         return None
-    from .task_state import conversation_task_link_is_terminal
-    if thread_id and link.thread_id != thread_id:
-        return 'PARENT_MISMATCH'
-    if not conversation_task_link_is_terminal(link.status):
-        return 'DURABLE_TASK_ACTIVE'
     from ..scheduler.active_run_closeout import _claim_may_still_execute
     from .run_claim import detached_task_claim_scope_id
-    if link.cancellation_scope == 'foreground':
-        scope_id = ''
-    elif link.cancellation_scope == 'detached':
-        scope_id = detached_task_claim_scope_id(link.thread_id, task_id)
+    from .task_state import conversation_task_link_is_terminal
+
+    if link is None:
+        # 定时历史仍提供线程身份，任务文件缺失时须核对两条可能的执行车道。
+        scopes = ('', detached_task_claim_scope_id(thread_id, task_id))
     else:
-        return 'PROOF_INCOMPLETE'
-    claim, claim_error = agent.conversation_store.claims.load_report(link.thread_id, claim_scope_id=scope_id)
-    if claim_error or (claim and _claim_may_still_execute(claim, link.thread_id, task_id, scope_id)):
-        return 'CURRENT_ATTEMPT_ACTIVE'
+        if thread_id and link.thread_id != thread_id:
+            return 'PARENT_MISMATCH'
+        if not conversation_task_link_is_terminal(link.status):
+            return 'DURABLE_TASK_ACTIVE'
+        thread_id = link.thread_id
+        if link.cancellation_scope == 'foreground':
+            scopes = ('',)
+        elif link.cancellation_scope == 'detached':
+            scopes = (detached_task_claim_scope_id(thread_id, task_id),)
+        else:
+            return 'PROOF_INCOMPLETE'
+    for scope_id in scopes:
+        claim, claim_error = agent.conversation_store.claims.load_report(thread_id, claim_scope_id=scope_id)
+        if claim_error or (claim and _claim_may_still_execute(claim, thread_id, task_id, scope_id)):
+            return 'CURRENT_ATTEMPT_ACTIVE'
     return None
 
 
