@@ -609,10 +609,12 @@ class RuntimeGovernanceTool(BaseTool):
         return _reply(report)
 
     def _acknowledge_owner_scheduler_cleanup(self, owner_id, run_id, *, days):
+        from ..conversation.runtime_reconciliation import settle_scoped_scheduler_cancellation
         from ..scheduler.repository import SchedulerRepository
         from ..user_space.owner_quota import owner_quota_enforcer_from_policy
 
-        home = _owner_view(self.agent, owner_id, writable=False).home_paths
+        target = _owner_view(self.agent, owner_id, writable=False)
+        home = target.home_paths
         root = home.owner_scheduler_dir
         store_path = root / 'store.json'
         if root.resolve() != root or store_path.is_symlink() or not store_path.is_file():
@@ -620,10 +622,12 @@ class RuntimeGovernanceTool(BaseTool):
         repository = SchedulerRepository(root, owner_provider=home.owner_provider, owner_kind=home.owner_kind,
             owner_id=home.owner_id, initialize_storage=False,
             quota_enforcer=owner_quota_enforcer_from_policy(home.owner_home_dir, quota_path=home.owner_quota_json))
-        result = repository.acknowledge_archived_cancel_cleanup(run_id, older_than_seconds=days * 86400)
-        if not result:
-            raise ValueError('未找到符合年龄条件且尚未确认的清理结案记录；请核对 owner_id、轮次编号及年龄范围。')
-        return _reply({'owner_id': owner_id, 'scheduler_cancellations': [result]}, effect='succeeded')
+        result = settle_scoped_scheduler_cancellation(target, repository, run_id, older_than_seconds=days * 86400)
+        report = {'owner_id': owner_id, 'scheduler_cancellations': [result]}
+        if not result['settled']:
+            report['next_action'] = '请根据轮次原因码核对年龄范围、运行账及清理进度，再决定是否确认。'
+            return _reply(report, result['reason_code'])
+        return _reply(report, effect='succeeded')
 
     # LLM: PID/state/heartbeat任何记录中的角色PID都排除；控制时损坏记录拒绝，不把未读到角色当作孤儿。
     # 函数用途: 构造当前受保护的进程编号集合。

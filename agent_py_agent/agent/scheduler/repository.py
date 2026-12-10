@@ -830,24 +830,21 @@ class _SchedulerJobOperations:
                 self._write_store_unlocked(store, admission)
             return deepcopy(check)
 
-    def acknowledge_archived_cancel_cleanup(self, run_id, *, older_than_seconds=0, job_id=None):
+    def acknowledge_archived_cancel_cleanup(self, run_id, *, job_id, expected_check):
         """只确认已限次结案的原清理责任，保留归档轮次、进程观察和墓碑。"""
         now = time.time()
         with self._mutation_scope() as (store, admission):
-            if run_id in store["runs"]:
+            job, _error = self._parse_job(store["jobs"].get(job_id))
+            if run_id in store["runs"] or job is None or run_id not in job.get("cancel_pending_run_ids", ()):
                 return {}
-            for identifier, job in self._cancellation_job_rows(store, job_ids=(job_id,) if job_id else None):
-                check = cancel_cleanup_check(job, run_id)
-                if (run_id not in job.get("cancel_pending_run_ids", ()) or check.get("outcome") != "unknown"
-                        or check.get("admin_acknowledged_at") or now - check["outcome_at"] < older_than_seconds):
-                    continue
-                checks = {**job["cancel_cleanup_checks"], run_id: {**check, "admin_acknowledged_at": now}}
-                store["jobs"][identifier] = {**store["jobs"][identifier], "cancel_cleanup_checks": checks}
-                self._write_store_unlocked(store, admission)
-                return {"run_id": run_id, "job_id": identifier, "settled": True,
-                        "settlement": {"cleanup_outcome": "unknown", "stop_retry_attempts": check["attempts"],
-                                       "settled_at": now, "admin_authorized": True}}
-            return {}
+            check = cancel_cleanup_check(job, run_id)
+            if check != expected_check or check.get("outcome") != "unknown" or check.get("admin_acknowledged_at"):
+                return {}
+            checks = {**job["cancel_cleanup_checks"], run_id: {**check, "admin_acknowledged_at": now}}
+            store["jobs"][job_id] = {**store["jobs"][job_id], "cancel_cleanup_checks": checks}
+            self._write_store_unlocked(store, admission)
+            return {"cleanup_outcome": "unknown", "stop_retry_attempts": check["attempts"],
+                    "settled_at": now, "admin_authorized": True}
 
     # LLM: 仅管理员显式结清入口（runtime-stale-attempts --settle）调用；CAS 复核同一取消事实身份且仍为未确认的 waiting，
     #   结构化回执随原 run 进入终态历史。不改 claim、任务终态或其它 run；身份变化返回 False 留待重新预览。

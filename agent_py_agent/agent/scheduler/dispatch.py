@@ -477,7 +477,13 @@ def settle_stale_cancellations(agent, repository, *, older_than_seconds, apply, 
             for run in repository.pending_cancellation_runs() if run.get('cancel_cleanup_confirmed') is not True]
 
 
-def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply):
+def acknowledge_scheduler_cancellation(agent, repository, run, *, older_than_seconds):
+    """跨 owner 入口只允许确认一条已限次结案的归档取消记录。"""
+    return _stale_cancellation_item(agent, repository, agent, run, current=time.time(),
+                                    older_than_seconds=older_than_seconds, apply=True, archived_only=True)
+
+
+def _stale_cancellation_item(agent, repository, service, run, *, current, older_than_seconds, apply, archived_only=False):
     import math
     import sqlite3
     from collections import Counter
@@ -500,6 +506,17 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if active is not None and (active.get('status') != 'waiting'
                                or any(active.get(key) != run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
         return {**item, 'reason_code': 'SCHEDULER_RUN_NOT_WAITING'}
+    review = None
+    if active is None and run.get('status') in _TERMINAL_RUN_STATUSES:
+        try:
+            job = repository.get_job(run['job_id'], include_deleted=True)
+        except SchedulerNotFoundError:
+            return {**item, 'reason_code': 'SOURCE_CHANGED'}
+        check = cancel_cleanup_check(job, run_id)
+        if run_id in job.get('cancel_pending_run_ids', ()) and check.get('outcome') == 'unknown':
+            review = check
+    if archived_only and review is None:
+        return {**item, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING'}
     link, error = agent.conversation_store.tasks.load_report(run_id)
     if error:
         return {**item, 'reason_code': 'SCHEDULED_TASK_UNREADABLE'}
@@ -531,23 +548,17 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
                'runner_exit_counts': dict(Counter(row['runner_exit'] for row in facts)),
                'unknown_runner_run_ids': unknown[:STORAGE_LANE_SLICE_ENTRIES]}
     item.update(eligible=True, reason_code='CANCEL_CLEANUP_SETTLEABLE', settlement=receipt)
-    if active is None and run.get('status') in _TERMINAL_RUN_STATUSES:
-        try:
-            job = repository.get_job(run['job_id'], include_deleted=True)
-        except SchedulerNotFoundError:
-            return {**item, 'eligible': False, 'reason_code': 'SOURCE_CHANGED'}
-        check = cancel_cleanup_check(job, run_id)
-        if check.get('outcome') == 'unknown':
-            receipt.update(cleanup_outcome='unknown', stop_retry_attempts=check['attempts'])
-            if check.get('admin_acknowledged_at'):
-                return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
-            item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
-            if apply:
-                acknowledged = repository.acknowledge_archived_cancel_cleanup(run_id, job_id=run['job_id'])
-                if not acknowledged:
-                    return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
-                receipt.update(acknowledged['settlement'])
-                return {**item, 'settled': True}
+    if review is not None:
+        receipt.update(cleanup_outcome='unknown', stop_retry_attempts=review['attempts'])
+        if review.get('admin_acknowledged_at'):
+            return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
+        item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
+        if apply:
+            acknowledged = repository.acknowledge_archived_cancel_cleanup(run_id, job_id=run['job_id'], expected_check=review)
+            if not acknowledged:
+                return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
+            receipt.update(acknowledged)
+            return {**item, 'settled': True}
     if not apply:
         return item
     if active is not None:

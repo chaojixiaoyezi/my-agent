@@ -47,7 +47,7 @@ from .services.indexing.records import LocalRecordParams
 from .services.lifecycle import SubAgentLifecycleService
 from .services.memory_candidates import SubAgentMemoryCandidateService
 from .services.persistence import SubAgentPersistenceService
-from .services.persistence.run_index import SubagentRunIndexUnavailable
+from .services.persistence.run_index import SubagentRunIndexUnavailable, request_scope_task_matches
 from .services.persistence.service import SubAgentListRunsReport
 from .services.runner_context_service import SubAgentRunnerContextService
 from .services.runner_result_service import SubAgentRunnerResultService
@@ -588,7 +588,6 @@ def stop_scope_runs(
 def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
     if not isinstance(manager, SubAgentManager):
         return manager.list_runs()
-    from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 
     scope_ids = {str(value).strip() for value in scope_ids if str(value).strip()}
     request_key = str(request_key or "").strip()
@@ -603,15 +602,7 @@ def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
         error.load_errors = report.load_errors
         raise error
     for task in report.runs:
-        attrs = task.attributes if isinstance(task.attributes, dict) else {}
-        lineage = {str(value or "").strip() for value in
-                   (task.id, task.root_id, task.parent_id, attrs.get("conversation_task_id"))}
-        try:
-            canonical_epoch = max(0, int(attrs.get("audit_run_epoch") or 0))
-        except (TypeError, ValueError):
-            canonical_epoch = None
-        if (not (lineage & scope_ids or request_key and str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip() == request_key)
-                or epoch is not None and epoch != canonical_epoch):
+        if not request_scope_task_matches(task, scope_ids, request_key, epoch):
             raise SubagentRunIndexUnavailable("subagent request index canonical relation changed")
     return report.runs
 
