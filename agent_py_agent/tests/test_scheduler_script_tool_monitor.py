@@ -137,6 +137,49 @@ def test_unknown_effect_keeps_the_original_cause_and_settlement(tmp_path, provid
         job = case.agent.scheduler_repository.get_job(case.job_id)
         item, = job["attention"]["uncertain"]
         assert item["scheduler_run_id"] == row["run_id"] and item["decision"] is None
+        attempt, = case.agent.delivery_service.attempts
+        assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in attempt[1].content
+        assert f"/schedule settle {job['alias']}" in attempt[1].content
         assert not case.agent.backend.prompts
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+def test_each_transition_reaches_its_origin_once(episode):
+    case, rounds = episode
+    if case.agent.home_paths.owner_provider == "local":
+        assert [len(r.notices) for r in rounds] == [1, 1, 2, 2]
+        notices = rounds[-1].notices
+        assert [r.metadata["monitor_attention_notice"]["event"] for r in notices] == ["first_failure", "recovered"]
+        delivered = [r.content for r in notices]
+    else:
+        assert [len(r.attempts) for r in rounds] == [1, 1, 2, 2]
+        attempts = rounds[-1].attempts
+        assert all(ctx.channel == "feishu" and ctx.target == case.origin.canonical_user_id
+                   and receipt.delivery_status == "sent" for ctx, _, receipt in attempts)
+        assert len({ctx.idempotency_key for ctx, _, _ in attempts}) == 2
+        delivered = [envelope.content for _, envelope, _ in attempts]
+    first, recovered = delivered
+    assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in first
+    assert "已恢复正常" in recovered and "失败 2 次" in recovered
+
+
+def test_error_closeout_sends_attention_even_when_the_lane_raises(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core import tool_only_execution
+    from agent_py_agent.agent.runtime_db.operations import RuntimeRecoveryRequiredError
+
+    case = _script_monitor(tmp_path, tmp_path / "home", "local", "main")
+    def unavailable(*args, **kwargs):
+        raise RuntimeRecoveryRequiredError("执行账需要核实")
+
+    monkeypatch.setattr(tool_only_execution, "execute_tool_work", unavailable)
+    try:
+        with pytest.raises(RuntimeRecoveryRequiredError):
+            _round(case, 1000)
+        row, = case.agent.scheduler_repository.history(job_id=case.job_id)[0]
+        assert row["error_code"] == "RUN_RECOVERY_REQUIRED"
+        messages = case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=10)
+        assert [r.metadata["monitor_attention_notice"]["event"] for r in messages
+                if (r.metadata or {}).get("monitor_attention_notice")] == ["first_failure"]
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()

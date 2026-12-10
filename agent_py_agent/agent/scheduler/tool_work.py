@@ -44,8 +44,8 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
             'expected_status': 'active',
             'now': now,
         })
-        service.finish(
-            claim,
+        _finish_tool_round(
+            agent, service, claim, signal,
             status='failed',
             response=response,
             delivery_status='suppressed',
@@ -53,13 +53,6 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
             error_code=code,
             error_message=str(exc) or reason,
             now=now,
-        )
-        service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        from ..conversation.task_run_closeout import settle_terminal_task_run
-        settle_terminal_task_run(
-            getattr(getattr(agent, 'subagents', None), 'runtime_db', None),
-            service.conversation_store,
-            task_id=claim.run_id,
         )
         return
     thread = agent.conversation_store.threads.require(claim.run['thread_id'])
@@ -147,13 +140,23 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         if not message and execution.result.effect_outcome != 'unknown':
             message, line = tool_failure_detail(parsed if parsed is not None else output)
         error_message = line or message
-    service.finish(claim, status='done' if confirmed else 'failed', response=output,
+    _finish_tool_round(agent, service, claim, signal, status='done' if confirmed else 'failed', response=output,
         delivery_status=commit.delivery_status if commit is not None else 'suppressed',
         delivery_reason='tool_rule_result' if commit is not None else 'tool_only_internal_result',
         error_code=code, error_message=error_message, now=now)
-    service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+
+
+def _finish_tool_round(agent, service, claim, signal, *, now, **result):
+    """工具轮自己确认 wake，须在终态提交后发出本轮产生的提醒。"""
+    from ..conversation.background_delivery import flush_attention
     from ..conversation.task_run_closeout import settle_terminal_task_run
-    settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None), service.conversation_store, task_id=claim.run_id)
+
+    if service.finish(claim, now=now, **result) is None:
+        return
+    service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+    settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None),
+                             service.conversation_store, task_id=claim.run_id)
+    flush_attention(agent, claim.run['job_id'])
 
 
 # LLM: 工具结果与 LLM 结果共用原投递、来源校验、canonical 记录和冻结重投；通知失败不重跑业务工具。
@@ -211,11 +214,6 @@ def _recover_tool_delivery(agent, service, claim, signal, kwargs):
         service.park_waiting(claim, response=frozen.content, delivery_status=commit.delivery_status,
                              delivery_reason='tool_rule_result', now=now)
         return True
-    terminal = service.finish(claim, status='done', response=frozen.content, delivery_status=commit.delivery_status,
-                              delivery_reason='tool_rule_result', now=now)
-    if terminal is not None:
-        service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        from ..conversation.task_run_closeout import settle_terminal_task_run
-        settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None),
-                                 service.conversation_store, task_id=claim.run_id)
+    _finish_tool_round(agent, service, claim, signal, status='done', response=frozen.content,
+                       delivery_status=commit.delivery_status, delivery_reason='tool_rule_result', now=now)
     return True
