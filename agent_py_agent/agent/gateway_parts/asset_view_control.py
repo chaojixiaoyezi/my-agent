@@ -392,14 +392,14 @@ def render_asset_list(kind, rows, *, surface='local', usage=None, zone=None, max
     return '\n'.join(lines)
 
 
-# LLM: 描述显示版本、更新时间、作者与来源；没有描述写"暂无描述"。飞书截断超长描述并提示到 TUI 看全文。
+# LLM: 描述显示版本、更新时间、作者与来源；没有描述写"暂无描述"。飞书截断超长描述并提示在对话中查看全文。
 # 函数用途: 渲染描述段。
 def _description_lines(row, surface, zone, max_im_chars):
     text = row.get('description') or ''
     if not text:
         return ['描述：暂无描述']
     if surface == 'im' and len(text) > max_im_chars:
-        text = text[:max_im_chars] + f'……（共 {len(row["description"])} 字，完整描述请在 TUI 查看）'
+        text = text[:max_im_chars] + f'……（共 {len(row["description"])} 字，可在对话中让助手发送完整描述）'
     if row.get('description_origin') == 'skill_md':
         return [f'描述：{text}', '  来自 SKILL.md（未单独写描述）']
     by = row.get('description_updated_by') or {}

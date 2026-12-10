@@ -227,10 +227,10 @@ def _writable_spec(key: str) -> ParameterSpec:
                    and spec.key in CLI_DEPLOYMENT_WRITABLE_KEYS)
     mcp_allowed = _MCP_SERVERS_WRITE.get() and spec.source == SOURCE_AGENT and spec.key == "mcp_servers"
     if spec.tier == "deployment" and not (cli_allowed or mcp_allowed):
-        entry = (f"在部署机器运行 `my-agent config set {spec.key} <值>` 或编辑启动配置"
+        entry = (f"决定是否在宿主启动配置中变更 '{spec.key}'，并在更新后确认安全重启 Gateway（发送 /restart 或调用 restart_gateway）使配置生效"
                  if spec.source == SOURCE_AGENT and spec.key in CLI_DEPLOYMENT_WRITABLE_KEYS else
-                 "编辑共享数据目录 config/capability_config.yaml"
-                 if spec.source == SOURCE_CAPABILITY else "使用对应宿主部署入口")
+                 "决定是否在共享数据目录 config/capability_config.yaml 中更新部署策略，并在更新后确认安全重启 Gateway（发送 /restart 或调用 restart_gateway）"
+                 if spec.source == SOURCE_CAPABILITY else "决定是否通过对应宿主部署配置变更并确认重启生效")
         raise ParameterChangeError(
             "PARAMETER_SOURCE_READ_ONLY",
             f"'{spec.key}' 属于宿主部署配置（{spec.source}），未执行写入（not_started）。"

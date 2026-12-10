@@ -225,8 +225,8 @@ def curator_extraction_status_line(status: dict[str, object]) -> str:
     if reason == "cooldown":
         hint = f"约 {status.get('cooldown_remaining_seconds', 0)} 秒后自动重试。"
     elif reason in {"profile_not_configured", "profile_unavailable"}:
-        hint = ("可在终端 /model →「默认模型与共享」→「后台辅助模型」选择，"
-                "或由管理员 /settings set memory_curator_model_profile <档案编号>（会额外消耗 token）。")
+        hint = ("管理员可先发 /model 查看档案编号，再用 /settings set memory_curator_model_profile <档案编号> 指定后台辅助模型（会额外消耗 token）；"
+                "普通用户请联系管理员设置。")
     elif reason == "curator_disabled":
         hint = "管理员可用 /settings set memory_curator_enabled true 打开。"
     else:

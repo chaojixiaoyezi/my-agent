@@ -264,7 +264,8 @@ def _tui(agent):
     store.tasks.bind({'thread_id': thread.thread_id, 'task_id': task_id, 'goal': '查事项负责人', 'status': 'active'})
     store.tasks.select_workspace_task({'thread_id': thread.thread_id, 'task_id': task_id})
     store.claims.acquire({'thread_id': thread.thread_id, 'task_id': task_id, 'reason': 'thread_goal_continue'})
-    agent._current_run_params = SimpleNamespace(run_id=task_id, task_id=task_id, task_attributes={})
+    agent._current_run_params = SimpleNamespace(run_id=task_id, task_id=task_id, task_attributes={},
+                                                host_foreground_interactive=True)
 
 
 def _grant(env, agent, cards, actor, scopes=None):

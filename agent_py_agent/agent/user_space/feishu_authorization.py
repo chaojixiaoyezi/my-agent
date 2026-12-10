@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 MESSAGE_HISTORY_DOC = 'https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list'
@@ -69,8 +70,29 @@ _ADMIN_BINDING_STEPS = {
     'multiple': '本机 local/main 绑定了多个飞书管理员：在多余账号与机器人的飞书私聊里发送 /admin logout，只保留一个',
     'disabled': '本机管理员飞书通道未启用：需 admin_channel_identity_enabled 为 true 且 admin_message_channels 含 feishu，'
                 '然后在与机器人的飞书私聊里发送 /admin <管理员密码>，恰好绑定一个飞书账号',
-    'unreadable': '管理员绑定记录无法读取：请部署者用 my-agent admin identities list 核对，确保恰好一个飞书管理员',
+    'unreadable': '管理员绑定记录读不出来；系统已暂停依赖管理员身份的操作，不会从聊天里改管理员身份；'
+                  '请管理员在本机前台重新绑定（/admin）',
 }
+
+
+def is_foreground_admin(agent) -> bool:
+    """仅本机前台或当前已核验绑定管理员私聊的主代理可查看宿主部署与管理员绑定指引。"""
+    from ..contracts.owner_access import is_complete_local_admin_owner, is_permission_admin
+    from ..runtime_context import current_subagent_run_id
+    from ..tooling.delegated_scope import is_delegated_read_only
+    from .owner_access import is_foreground_admin_interactive
+
+    home = getattr(agent, 'home_paths', None)
+    if not is_permission_admin(home):
+        return False
+    if getattr(agent, '_current_run_params', None) is None:
+        return (is_complete_local_admin_owner(home)
+                and not current_subagent_run_id(agent)
+                and not is_delegated_read_only())
+    try:
+        return is_foreground_admin_interactive(agent)
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        return False
 
 
 def _status_first(result):
@@ -126,16 +148,23 @@ def _admin_binding(agent):
         return ''
     from ..capability.channel_message_target import resolve_message_target
     try:
-        error = resolve_message_target(agent, 'feishu')[3]
-    except (OSError, ValueError, TypeError, AttributeError):
+        host = SimpleNamespace(home_paths=home, config=getattr(agent, 'config', None))
+        error = resolve_message_target(host, 'feishu')[3]
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        _LOGGER.warning('feishu admin binding unreadable: owner=%s error_type=%s',
+                        getattr(home, 'owner_id', ''), type(exc).__name__)
         return 'unreadable'
-    return {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
-            'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
+    state = {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
+             'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
+    if state == 'unreadable':
+        _LOGGER.warning('feishu admin binding unreadable: owner=%s error_code=%s',
+                        getattr(home, 'owner_id', ''), error)
+    return state
 
 
-# LLM: 回调键只从部署能力配置文件读取（与 oauth_configuration 同一入口），本机实测 my-agent config set 拒绝写这些键；
-#   应用凭据缺失才提示 config set 对应凭据键；只判断存在性，不输出密钥值。
-# 函数用途: 给出准确缺项、部署文件位置和按顺序的部署步骤。
+# LLM: 仅对已核验前台管理员展示缺项、部署文件位置与启用决策（不输出密钥值或宿主 shell 命令）；
+#   普通用户与非前台会话只收用户侧联系/通知提示，不暴露宿主路径或配置键。
+# 函数用途: 给出管理员决策与部署要求，或面向普通用户的简短提示。
 def _oauth_setup(agent, binding):
     from ..settings.capability_config import default_capability_config_path
     from . import feishu_oauth
@@ -169,19 +198,23 @@ def _oauth_setup(agent, binding):
                                         '独立回调端口，须与回调地址端口一致）',
         'feishu_oauth_scopes': 'feishu_oauth_scopes 须为不含空白的 scope 列表（删掉该行即沿用默认申请清单）',
     }
-    steps = []
+    steps = [
+        '请管理员决定是否启用飞书用户授权：启用后系统可向用户与机器人的飞书私聊发送本人登录卡，'
+        '在授权范围内读取本人可见的飞书消息与云文档（不经过聊天收发应用密钥或个人令牌）',
+    ]
     if config is None:
-        steps.append(f'先修正部署能力配置文件 {path}（当前无法读取或解析）')
+        steps.append(f'由部署者先恢复部署能力配置文件 {path}（当前无法读取或解析）')
     if missing:
         absent = '' if os.path.lexists(path) else '（当前不存在，运行时用随包默认；新建该文件只写这些键，其余沿用默认）'
-        steps.append(f'编辑部署能力配置文件 {path}{absent}：' + '；'.join(values[key] for key in missing)
-                     + '。这些键不能用 my-agent config set 设置（会被拒绝），只能编辑该文件')
+        steps.append(f'由部署者在部署能力配置文件 {path}{absent} 中登记：' + '；'.join(values[key] for key in missing)
+                     + '（部署级配置，不在对话中直接改写）')
     if 'feishu_oauth_redirect_uri' in missing:
-        steps.append('在飞书开发者后台「安全设置 > 重定向 URL」登记与 feishu_oauth_redirect_uri 逐字相同的地址')
+        steps.append('由部署者在飞书开发者后台「安全设置 > 重定向 URL」登记与 feishu_oauth_redirect_uri 逐字相同的地址')
     if credentials:
-        steps.append('在部署机器运行 ' + '、'.join(f'my-agent config set {key} <值>' for key in credentials) + ' 配置应用凭据')
+        steps.append('由部署者在宿主启动配置中提供应用凭据 ' + '、'.join(credentials) + '（应用密钥不经聊天传输）')
     if config is None or missing or credentials:
-        steps.append('重启 Gateway 使配置生效（独立回调端口只在启动时打开）')
+        steps.append('配置就绪后由管理员确认安全重启 Gateway（发送 /restart 或由助手调用 restart_gateway 工具），'
+                     '系统将打开独立回调监听并加载配置')
     if binding in _ADMIN_BINDING_STEPS:
         steps.append(_ADMIN_BINDING_STEPS[binding])
     steps.append(_PASTE_BACK_STEP)
@@ -236,8 +269,9 @@ def authorization_guidance(agent):
             config = None
         result['feature_switches'][label] = {key: value if type(value := getattr(config, key, None)) is bool else None
                                            for key in switches}
+    admin_view = is_foreground_admin(agent)
     binding = _admin_binding(agent)
-    if binding:
+    if binding and admin_view:
         result['admin_binding'] = binding
     result['notes'] = [
         '后台权限审核发布与用户本人 OAuth 是两步，申请链接不代表已经开通。',
@@ -255,7 +289,13 @@ def authorization_guidance(agent):
         result['required_action'] = 'configure_application_oauth'
         # 与 required_action 同口径：部署侧应用凭据或 OAuth 回调未配好时，应用设置就是“仍需完成”，不能只看 App ID。
         result['application_setup_required'] = True
-        result.update(_oauth_setup(agent, binding))
+        if admin_view:
+            result.update(_oauth_setup(agent, binding))
+        else:
+            result['setup_instructions'] = (
+                '飞书授权暂不可用，已通知管理员。' if binding == 'unreadable'
+                else '飞书授权尚未开通，请联系管理员。'
+            )
         result['capabilities'] = features
         return _status_first(result)
     result['configuration_status'] = 'configured'
@@ -275,7 +315,10 @@ def authorization_guidance(agent):
         if result['required_action'] == 'authorize_current_user' and binding in _ADMIN_BINDING_STEPS:
             # 认不出本人且本机 local/main 没有唯一飞书管理员（TUI 与登录卡都靠它）：先绑定，不能直接让模型 authorize。
             result['required_action'] = 'bind_admin_identity'
-            result['setup_instructions'] = f'1) {_ADMIN_BINDING_STEPS[binding]}；2) {_PASTE_BACK_STEP}。'
+            result['setup_instructions'] = (
+                f'1) {_ADMIN_BINDING_STEPS[binding]}；2) {_PASTE_BACK_STEP}。' if admin_view
+                else '飞书授权暂不可用，已通知管理员。'
+            )
         result['capabilities'] = features
         return _status_first(result)
     result['oauth_status'] = status['status']

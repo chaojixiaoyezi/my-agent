@@ -50,8 +50,10 @@ def test_im_user_without_models_gets_guidance_instead_of_unsupported(tmp_path, m
     base.config.model_backend = ""  # 部署配置没有模型，与真实飞书用户同样处境
     result = _run(base, "/model")
     assert result.ok is True and result.kind == "model"
-    assert "还没有可选模型" in result.message and "默认模型与共享" in result.message
-    assert "/model" in gateway_client_error_message("MODEL_NOT_CONFIGURED")
+    assert "还没有可选模型" in result.message and "请联系管理员开放共享模型" in result.message
+    assert "终端" not in result.message and "TUI" not in result.message
+    msg = gateway_client_error_message("MODEL_NOT_CONFIGURED")
+    assert "/model" in msg and "终端" not in msg and "TUI" not in msg
 
 
 def test_im_user_selects_shared_model_for_this_conversation_without_secrets(tmp_path, monkeypatch):

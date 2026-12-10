@@ -42,7 +42,7 @@ from ..conversation.tool_approval_scope import (
 )
 from ..delivery import DeliveryContext
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
-from .admin_channel_identity import find_admin_channel_identity
+from .admin_channel_identity import AdminIdentityStoreError, find_admin_channel_identity
 from .interaction_refs import interaction_key, sign_interaction_reference
 from .owner_policy import owner_network_scope
 from .owner_resolver import owner_identity_from_config
@@ -229,7 +229,11 @@ def oauth_actor(agent, scope=None):
         raise FeishuOAuthError("当前 owner 没有本人飞书身份。", phase="authorize", reason_code="PERSONAL_IDENTITY_UNAVAILABLE")
     channel, actor = (current_turn_recipient(agent, scope) if isinstance(scope, CurrentTurnScope)
                       else approval_recipient(agent, scope))
-    if channel != "feishu" or find_admin_channel_identity(agent.home_paths.root, channel, actor) is None:
+    try:
+        bound = channel == "feishu" and find_admin_channel_identity(agent.home_paths.root, channel, actor) is not None
+    except AdminIdentityStoreError:
+        bound = False
+    if not bound:
         raise FeishuOAuthError("当前管理员本人绑定已失效。", phase="authorize", reason_code="PERSONAL_IDENTITY_UNAVAILABLE")
     return actor
 
@@ -360,7 +364,8 @@ def request_oauth(agent, *, invocation_mode=None):
     nonce, verifier = "oauth_" + secrets.token_hex(16), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     expires = time.time() + 1800
-    payload = {"kind": "feishu_oauth", "owner": asdict(owner_identity_from_config(agent.config)),
+    owner = owner_identity_from_config(agent.config)
+    payload = {"kind": "feishu_oauth", "owner": asdict(owner),
                "channel": "feishu", "actor_id": actor, "expires_at": expires, "input_id": nonce}
     state = sign_interaction_reference(agent.home_paths.owner_home_dir, payload)
     row = {**payload, **facts, "schema_version": "feishu_oauth.v1", "state": state, "status": "pending",
@@ -382,7 +387,37 @@ def request_oauth(agent, *, invocation_mode=None):
         raise _card_delivery_error("failed", {"stage": "input_registration", "input_id": nonce,
                                               "effect_outcome": "not_started"}) from None
     _deliver_oauth_card(agent, scope, row, challenge)
-    return {"input_id": nonce, "status": "waiting_input", "expires_at": expires}
+    target_kind, delivered_to = _oauth_delivery_target(agent, current, scope, owner, actor)
+    return {
+        "input_id": nonce,
+        "status": "waiting_input",
+        "expires_at": expires,
+        "delivered_to": delivered_to,
+        "request_delivery": {
+            "status": "confirmed",
+            "channel": "feishu",
+            "target_kind": target_kind,
+            "delivered_to": delivered_to,
+        },
+    }
+
+
+# LLM: 仅根据宿主已核验的 owner、会话通道绑定与本次发卡接收者说明登录卡送达位置，绝不返回或拼装授权 URL。
+# 函数用途: 区分发到当前用户与机器人的飞书私聊，还是本机会话转投已绑定管理员的机器人私聊。
+def _oauth_delivery_target(agent, current, scope, owner, actor) -> tuple[str, str]:
+    if owner.provider == "feishu" and owner.owner_kind == "user":
+        return "current_user_bot_dm", "已发到你和机器人的飞书私聊"
+    turn_actor = getattr(current, "host_channel_actor", None)
+    if getattr(turn_actor, "channel", "") == "feishu" and getattr(turn_actor, "actor_id", "") == actor:
+        return "current_user_bot_dm", "已发到你和机器人的飞书私聊"
+    store = getattr(agent, "conversation_store", None)
+    thread = store.threads.load(scope.thread_id) if store is not None and getattr(scope, "thread_id", "") else None
+    if thread is not None and any(
+        binding.channel == "feishu" and binding.channel_user_id == actor
+        for binding in getattr(thread, "channel_bindings", ())
+    ):
+        return "current_user_bot_dm", "已发到你和机器人的飞书私聊"
+    return "bound_admin_bot_dm", "已发到已绑定管理员账号与机器人的飞书私聊"
 
 
 # LLM: effect只取登记阶段或送达回执的结构化事实；unknown保留原待处理请求和输入供核对，已知未送达才沿原文案收口失败。

@@ -384,7 +384,7 @@ def render_vector_choices(listing: dict) -> str:
     if not listing.get("can_change"):
         return "\n".join([*lines, "你不是本机管理员，只能查看；要改请让管理员操作。"])
     if not listing.get("choices"):
-        lines.append("还没有嵌入模型：先在 TUI 的 /model → 新增模型 里添加，用途选 embedding（例如 MiniMax embo-01）。")
+        lines.append("还没有嵌入模型：若已有可用服务商，可在当前对话让助手为该服务商添加用途为 embedding 的模型档案（无需在聊天里发密钥），再用 /model vector <编号> 选用；若需新建含密钥的服务商，请通过私人模型配置入口录入凭据，不要在普通聊天里发送密钥。")
     lines.append("用法：/model vector <编号> 选用并打开语义记忆；/model vector off 关闭。保存后重启 Gateway 生效。")
     return "\n".join(lines)
 
@@ -432,7 +432,10 @@ def render_model_choices(listing: dict) -> str:
     if execution:
         lines.append(execution)
     if not rows:
-        lines.append("还没有可选模型。请让管理员在终端 TUI 的 /model →「默认模型与共享」里开放一个模型或指定初始模型，再发送 /model 查看。")
+        if listing.get("can_share"):
+            lines.append("还没有可选模型。管理员可在 /model 模型卡点「私聊新增模型」填写私人表单（密钥不进聊天），保存后在对话中开放共享或设为初始模型，再发送 /model 查看。")
+        else:
+            lines.append("还没有可选模型。请联系管理员开放共享模型或指定初始模型后再发送 /model 查看，或在 /model 模型卡点「私聊新增模型」添加你自己的私人模型。")
     else:
         lines.append("可选模型：")
         for index, row in enumerate(rows, start=1):
@@ -448,7 +451,7 @@ def render_model_choices(listing: dict) -> str:
     # 未选模型时投影给的是 TUI 菜单用语（“新增并选择”），聊天里改由上面的“未选择”和用法引导，不重复显示。
     if listing.get("warning") and not (current == "default" and not listing.get("selection_available")):
         lines.append(str(listing["warning"]))
-    lines.append("新增或修改模型请使用模型卡的私人表单或终端 TUI，普通聊天里不收发密钥。")
+    lines.append("新增或修改模型请发送 /model 打开模型卡的私人表单填写，普通聊天里不收发密钥。")
     return "\n".join(lines)
 
 
