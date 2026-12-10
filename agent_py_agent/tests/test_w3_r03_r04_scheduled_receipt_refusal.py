@@ -20,8 +20,9 @@ def test_receipt_refusal_is_reported_as_a_contract_error_not_programmer_bug(code
 
 def test_refused_scheduled_run_closes_its_task_link_and_task_run(tmp_path):
     case, prompts, channels, scheduler = _case(tmp_path, ["说明\n" + _body("internal_only", ""), "{}"])
-    with pytest.raises(RuntimeError, match="BACKGROUND_RECEIPT_CONTRACT_INVALID"):
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
         scheduler.tick(now=case.job["next_run_at"])
+    assert caught.value.error_code == "BACKGROUND_RECEIPT_CONTRACT_INVALID"
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]["status"] == "failed" and len(prompts) == 2 and not channels.attempts
     run_id = history[0]["run_id"]

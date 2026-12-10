@@ -512,8 +512,11 @@ def process_completion_delivery_state(agent: object, signal: object) -> str:
     if target != {"store_root": str(store.storage.root), "thread_id": signal.thread_id,
                   "task_id": signal.root_task_id, "run_id": signal.source_agent_id}:
         return ""
+    from .task_promotion import conversation_task_lineage_status
+
     link = store.tasks.load(signal.root_task_id)
-    if link is None or link.thread_id != signal.thread_id or link.status != "completed":
+    # 同一回合的前一条完成唤醒已把根换代续作时，按继任链当前代次是否完成判断，不当作根已失效。
+    if link is None or link.thread_id != signal.thread_id or conversation_task_lineage_status(store, link) != "completed":
         return ""
     if any(goal.task_id == signal.root_task_id and goal.status != "complete"
            for goal in store.goals.list(signal.thread_id)):

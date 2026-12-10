@@ -384,6 +384,9 @@ def _reply_guidance(phase: dict[str, object]) -> str:
             "后者的 public_reply 必须为空。存在待交付附件或回复义务时使用 publish，"
             "有回复义务时 public_reply 须包含正文。"
             "只修复回执形态，不调用工具、不重复发布、不猜测执行结果。"
+            + ("previous_reply_text 是你本轮上一条最终回复（纯文字，没有按合同输出，宿主未核验）："
+               "按本合同重新输出同一答复，不要改变其中的结论；需要通知用户就用 publish 并把要告诉用户的内容放进 public_reply。"
+               if facts.get("previous_reply_text") else "")
         )
     payload = {
         "reply_kind": str(phase.get("kind") or "background_update"),

@@ -3491,6 +3491,10 @@ def _tool_step_or_limit_steps(agent, request: _ToolStepRequest, *, park):
         next_round, final_response = yield from _run_tool_round_steps(agent, round_request, park=True)
     else:
         next_round, final_response = _run_tool_round(agent, round_request)
+    # 用户停止落在本批工具期间：本批工具账与收口标记已按原合同记下，不再为收口或下一轮请求模型
+    # （收口装配的停止闸会抛出未分类的中断），按循环入口同一停止回执结束本回合。
+    if final_response is None and _native_compact_interrupted(request.params):
+        return request.current_prompt, _interrupted_conversation_response(agent), next_round
     # 这里处理部署者显式开启的 hard_failure_halt，以及子代理授权阶段同码连续失败收口。默认同类失败只会把
     # 结构化错误和换路提示交还模型，不会设置 repeated_failure_halt。
     if request.params.repeated_failure_halt is not None:

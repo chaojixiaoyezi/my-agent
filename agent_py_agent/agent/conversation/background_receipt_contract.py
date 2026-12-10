@@ -2,14 +2,18 @@
 # 模块用途: 连接已有调度通知策略和主模型完成合同，不拥有调度状态、投递队列或用户身份。
 from __future__ import annotations
 
+from ..common.fast_dataclass import fast_replace
 from ..contracts.background_public_receipt import (
     CONTRACT_KEY,
     RECEIPT_FAILURE_CODES,
     RESULT_SCHEMA,
+    UNVERIFIED_REPLY_SOURCE,
     BackgroundPublicReceiptError,
 )
+from ..contracts.diagnostics import redact_diagnostic_text
 from ..scheduler.delivery_policy import normalize_delivery
 from ..scheduler.execution import execution_run
+from .user_visible_text import sanitize_user_visible_text
 
 
 # LLM: 只读本 request 精确活动run，缺省always；local/none不引入公开表达成本。
@@ -55,6 +59,18 @@ def raise_background_receipt_failure(result: object, *, persist_result: object =
         return
     code = str(getattr(result, 'runtime_reason', '') or '')
     if code in RECEIPT_FAILURE_CODES:
+        excerpt = ''
+        if str(getattr(result, 'runtime_source', '') or '') == UNVERIFIED_REPLY_SOURCE:
+            excerpt = _unverified_reply_excerpt(getattr(result, 'internal_response', ''))
+            # 未核验原文只进失败说明；落盘仍是原失败形状（无内部结果、来源为回执合同），不当作本轮内部结果。
+            result = fast_replace(result, internal_response='', runtime_source=CONTRACT_KEY)
         if callable(persist_result):
             persist_result(result)
-        raise BackgroundPublicReceiptError(code)
+        raise BackgroundPublicReceiptError(code, unverified_excerpt=excerpt)
+
+
+# LLM: 只摘录格式修复失败时保留的模型原文：去掉内部协议块、凭据样式内容并合成一行，按字数截断，不解析或改写结论。
+# 函数用途: 给失败提醒一段有界、已净化的模型原文摘录，让本轮结果不因格式错误而丢失。
+def _unverified_reply_excerpt(text: object, *, max_chars: int = 100) -> str:
+    content = ' '.join(redact_diagnostic_text(sanitize_user_visible_text(text).content).split())
+    return content if len(content) <= max_chars else content[:max_chars] + '…'

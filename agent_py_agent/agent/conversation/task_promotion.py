@@ -831,6 +831,17 @@ def _resolve_superseded_successor_link(store, link, *, thread_id):
     return None
 
 
+# LLM: 已结束回合被换代续作（后台唤醒自己的工作工具也会这样做）只把根记为 superseded 并留继任边，工作并未被取代；
+#   这里只沿同一条有界持久继任链读当前代次的状态。无继任边的取代、坏链或当前代次不可续接时原样返回 superseded。
+# 函数用途: 返回一条会话任务工作现在的状态，供后台交付与完成唤醒判断，不写任何记录。
+def conversation_task_lineage_status(store: object, link: object) -> str:
+    status = str(getattr(link, "status", "") or "").strip().lower()
+    if status != "superseded" or not str(getattr(link, "superseded_by_task_id", "") or "").strip():
+        return status
+    current = _resolve_superseded_successor_link(store, link, thread_id=str(getattr(link, "thread_id", "") or ""))
+    return str(getattr(current, "status", "") or "").strip().lower() if current is not None else status
+
+
 # LLM: 只有原选择确属superseded或读取失效时阻止新任务回落；不改变普通新提示的原有选择规则。
 # 函数用途: 防止坏继任链被非空提示绕过为影子执行。
 def _superseded_workspace_selection_failed(store, task_id) -> bool:
