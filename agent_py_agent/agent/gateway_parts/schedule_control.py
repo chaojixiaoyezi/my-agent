@@ -108,11 +108,14 @@ def execute_schedule_control(agent, command, scope):
         repo, job = matches[0]
         if operation == 'history':
             stage = 'history'
-            from ..scheduler.monitor_attention import round_decision_text
+            from ..scheduler.monitor_attention import round_decision_text, uncertain_overflow_text
             history, failures = repo.history(job_id=job['job_id'], limit=3)
             # 结果未确认的轮次带上 /schedule settle 记录的裁决（或"待裁决"），两个渠道同一行文；
             # 跳过的轮次（如退避跳过）没有投递，如实标“未投递”，不写“未知”。
             text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or ('未投递（本轮跳过）' if run['status'] == 'skipped' else '未知')}{round_decision_text(job, run)}" for run in history)
+            overflow_note = uncertain_overflow_text(job)
+            if overflow_note:
+                text = f"{text}\n{overflow_note}" if text else overflow_note
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
         if operation == 'shadow':
             stage = 'shadow'

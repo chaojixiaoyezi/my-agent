@@ -36,7 +36,7 @@ from ..assets.workflow_store import (
 )
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.nofollow_fs import read_text_beneath, write_text_atomic_beneath
-from ..concurrency.interrupt import is_interrupted
+from ..concurrency.interrupt import interrupt_shield, is_interrupted
 from .analysis_gate import apply_analysis_gate, isolation_params, query_health
 from .batching import (
     BatchContinuation,
@@ -1990,15 +1990,23 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record = self._finalize_record(record, definition)
         if record.status == 'failed':
             self._notify_unattended_run_failure(record)
-        _check_stop()
         outcome = 'confirmed' if record.status == 'succeeded' else 'failed'
         # DAG 收尾时，未能确认结束的并行步骤仍使运行副作用结果未知。
         if report_unknown_effects and any(step.escalation_result.get('effect_state') == 'unknown' for step in record.steps):
             outcome = 'unknown'
+        all_steps_succeeded = (
+            bool(record.steps)
+            and record.status == 'succeeded'
+            and outcome == 'confirmed'
+            and all(step.status in SUCCESS for step in record.steps)
+        )
+        if not all_steps_succeeded:
+            _check_stop()
         execution_receipt(record, phase='finalize' if record.breakpoint else 'terminal', effect_outcome=outcome,
             definition_ref=workflow_definition_ref(definition, kind='workflow'))
         state.update(record=record, phase='terminal')
-        self.store.save_run(record)
+        with interrupt_shield() if all_steps_succeeded else nullcontext():
+            self.store.save_run(record)
         state.update(record=record, committed=True)
         if record.breakpoint:
             self._notify_breakpoint(record)
