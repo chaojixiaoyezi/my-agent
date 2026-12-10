@@ -915,3 +915,69 @@ def test_slow_reap_outside_lock_does_not_strand_bound_host_record(tmp_path, monk
     assert saved["status"] == "not_started"
     assert saved["stop_requested"] is True
     assert caught.value.cleanup_confirmed is True
+
+
+# 回归（HC2R Finding 5）：其它线程/进程占住 .process-sessions.lock 期间，若宿主已按出生身份退出，
+#   锁等待回调须在不取锁前提下探测存活并快速失败，不得空等满 30 秒默认启动上限。
+def test_dead_host_fails_fast_during_contended_lock_wait(monkeypatch):
+    import itertools
+
+    ticks = itertools.count()
+    monkeypatch.setattr(launch.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(launch, "_process_instance_terminated", lambda *a: True)
+
+    @contextmanager
+    def busy(*, wait_check):
+        while True:
+            wait_check()
+        yield
+
+    with pytest.raises((OSError, RuntimeError)):
+        launch._observe_startup(SimpleNamespace(transaction=busy), "bg-dead", 731, "731", 30)
+    assert next(ticks) < 10
+
+
+@_requires_background_launcher_identity
+def test_dead_host_under_real_store_lock_contention_fails_fast_without_waiting_default_window(
+    tmp_path, monkeypatch
+):
+    request = managed_request(
+        tmp_path,
+        env={**os.environ, "PYTHONHOME": str(tmp_path / "missing-python-home")},
+    )
+    observed = launch._observe_startup
+    code = """import sys
+from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+print("ready", flush=True)
+if sys.stdin.readline().strip() == "lock":
+    with ProcessSessionStore(sys.argv[1]).transaction():
+        print("held", flush=True)
+        sys.stdin.readline()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(request.store_root)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+            started = []
+
+            def hold_during_observation(store, session_id, pid, birth, timeout):
+                holder.stdin.write("lock\n")
+                holder.stdin.flush()
+                assert holder.stdout.readline().strip() == "held"
+                started.append(time.monotonic())
+                return observed(store, session_id, pid, birth, timeout)
+
+            monkeypatch.setattr(launch, "_observe_startup", hold_during_observation)
+            with pytest.raises(launch.BackgroundLaunchError) as caught:
+                launch.start_background_process(request)
+            elapsed = time.monotonic() - started[0]
+            assert elapsed < 5.0, f"dead host under lock contention waited {elapsed:.2f}s"
+            assert holder.poll() is None
+            assert isinstance(caught.value.cause, RuntimeError)
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=5)
