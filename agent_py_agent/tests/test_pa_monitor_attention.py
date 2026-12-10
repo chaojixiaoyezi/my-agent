@@ -515,3 +515,98 @@ def test_history_labels_skipped_rounds_as_not_delivered(tmp_path, monkeypatch, o
     lines = result.message.splitlines()[2:]
     assert '  skipped  投递:未投递（本轮跳过）' in lines[0] and '未知' not in lines[0], lines
     assert '投递:未投递' not in lines[1], lines
+
+
+# LLM: RG B4：网关正常停止（SIGTERM/重启/部署）时，已开工的工作流目标轮次被交回队列。重启后再领取：新构建按派生编号撞号
+#   （TOOL_INVALID_ARGUMENTS 运行编号已存在，假失败、无裁决项），旧构建交回的轮次（随机编号）则整轮自动重跑（违背 Q1）。
+#   造出同一状态：领取、记开工、上一次领取建的运行被停止打断（paused_for_resume），再交还领取。
+# 函数用途: 返回 (调度运行, 上一次领取建的工作流运行或 None)；scheme 为 pinned（新构建编号）、legacy（旧构建随机编号）或 not_started。
+def _requeued_after_stop(case, scheme):
+    from pathlib import Path
+
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.scheduler.service import SchedulerRunClaim
+    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+
+    class _Stopped(ScriptRunner):
+        def run_script(self, script_id, inputs=None, **_options):
+            raise InterruptedError('gateway stopping')
+
+    repo = case.agent.scheduler_repository
+    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+    run = repo.queued_runs(now=1000)[0]
+    claim = repo.claim_run(run['run_id'], lease_seconds=30, now=1001)
+    case.agent.scheduler_service._prepare_task_link(SchedulerRunClaim(run['run_id'], claim['claim_id'], claim), now=1001)
+    repo.mark_run_running(run['run_id'], claim['claim_id'], now=1002)
+    previous = None
+    if scheme != 'not_started':
+        home = Path(case.agent.home_paths.owner_home_dir)
+        engine = WorkflowEngine(home)
+        engine.runner = _Stopped(home)
+        # 首次领取的编号与 e327 的派生式相同（单参数调用在新旧构建上都成立）。
+        pinned = {'workflow_run_id': round_workflow_run_id(run['run_id'])} if scheme == 'pinned' else {}
+        with pytest.raises(InterruptedError) as caught:
+            engine.run_workflow('scheduled_workflow', case.job['execution_target']['input_ref']['inputs'],
+                                owner_id=str(case.agent.home_paths.owner_id or ''), concurrency_policy='skip_if_running',
+                                **pinned)
+        previous = caught.value.record
+        assert previous.status == 'paused_for_resume' and previous.breakpoint['error_type'] == 'InterruptedError'
+    assert repo.release_run_claim(run['run_id'], claim['claim_id'], now=1003)  # 停止路径把本轮交回队列
+    queued = repo.get_active_run(run['run_id'])
+    assert queued['status'] == 'queued' and queued['started_at'] == 1002 and queued['claim_epoch'] == 1
+    return run, previous
+
+
+# LLM: B4 合同（与 B1 一致）：上一次领取已开工的轮次绝不重跑、不撞号；本轮记为被中断、结果未确认，一条如实提醒（网关正常停止时
+#   这一轮被中断…/schedule settle），待裁决项指向那次运行，settle redo|done|not_done 落到它。从未开工的轮次照常重新执行。
+# 函数用途: 守住停止交回队列的工作流目标轮次不被自动重做（新/旧编号方案，TUI 与飞书）。
+@pytest.mark.parametrize('scheme', ['pinned', 'legacy', 'not_started'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_round_requeued_by_a_gateway_stop_is_never_rerun(tmp_path, monkeypatch, owner, scheme):
+    from pathlib import Path
+
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'workflow', origin_channel=channel,
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
+        self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
+    case.agent.delivery_service.status = 'sent'
+    run, previous = _requeued_after_stop(case, scheme)
+    executed = []
+    original = ScriptRunner.run_script
+    monkeypatch.setattr(ScriptRunner, 'run_script', lambda self, *a, **k: executed.append(1) or original(self, *a, **k))
+    case.scheduler.tick(now=1100)  # 重启后再次领取同一轮
+    repo = case.agent.scheduler_repository
+    row = repo.history()[0][0]
+    job = repo.get_job(case.job['job_id'])
+    store = WorkflowEngine(Path(case.agent.home_paths.owner_home_dir)).store
+    if scheme == 'not_started':  # 上一次领取没建运行：照常执行一次（第二次领取用新编号）
+        assert row['status'] == 'done' and executed == [1], row
+        assert row['target_outcome']['workflow_run']['workflow_run_id'] == round_workflow_run_id(run['run_id'], 2)
+        assert not job.get('attention', {}).get('uncertain')
+        return
+    assert executed == [] and 'TOOL_INVALID_ARGUMENTS' not in str(row), row  # 不重跑、不撞号
+    assert row['status'] == 'failed' and row['error_code'] == 'SCHEDULED_TASK_INTERRUPTED', row
+    assert row['target_outcome']['workflow_run']['workflow_run_id'] == previous.workflow_run_id
+    item = job['attention']['uncertain'][0]
+    assert len(job['attention']['uncertain']) == 1 and item['workflow_run_id'] == previous.workflow_run_id
+    assert item['at'] == 1002  # 轮次时间是本轮开工时刻，不是重启后发现的时刻
+    sent = [entry[1].content for entry in case.agent.delivery_service.attempts if entry[1].content.startswith('监控「')]
+    assert len(sent) == 1 and '网关正常停止时这一轮被中断，结果未确认' in sent[0], sent
+    assert previous.workflow_run_id in sent[0] and '/schedule settle' in sent[0]
+    assert store.load_run(previous.workflow_run_id).status == 'paused_for_resume'  # 原运行保留，等用户裁决
+    redo = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
+    assert redo['ok'] and redo['redo']['workflow_run_id'], redo
+    settled = store.load_run(previous.workflow_run_id).steps[0].escalation_result['effect_settlement']
+    assert settled['decision'] == 'redo' and executed == [1]  # 只有用户裁决的 redo 才再跑一次

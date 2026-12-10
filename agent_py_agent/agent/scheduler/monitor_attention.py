@@ -25,6 +25,11 @@ NOTICE_ATTEMPTS_MAX_COUNT = 5
 PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
 RUNNER_DIED_CODE = 'SCHEDULER_RUNNER_DIED'
+# 网关正常停止（SIGTERM、重启、部署）时本轮目标已开工被中断、回到队列；重新领取时不重跑，按此码收口：结果未确认。
+STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
+# 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
+_INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
+                        STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，')}
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
 
 
@@ -75,7 +80,7 @@ def run_is_uncertain(run) -> bool:
     outcome = _outcome(run)
     # SCHEDULER_RUNNER_DIED：执行本轮的网关进程在执行中退出（崩溃、kill -9、断电），已开工操作的结果未知。
     if run.get('error_code') in ('SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN', 'TOOL_OPERATION_OUTCOME_UNKNOWN',
-                                 'WORKFLOW_RECONCILIATION_REQUIRED', RUNNER_DIED_CODE):
+                                 'WORKFLOW_RECONCILIATION_REQUIRED', RUNNER_DIED_CODE, STOP_INTERRUPTED_CODE):
         return True
     return outcome.get('effect_outcome') == 'unknown' and outcome.get('reason_code') != 'prior_run_unsettled'
 
@@ -97,10 +102,13 @@ def _response_facts(run) -> dict:
 # 定时工作流目标的运行编号由本轮调度编号确定性派生（execution 绑定给工具）：本轮与它的工作流运行一一对应，
 #   不靠回执正文，进程死亡后只剩调度记录时也能指到同一运行。
 # 函数用途: 返回某一轮调度运行对应的工作流运行编号（32 位十六进制，与随机编号同形）。
-def round_workflow_run_id(scheduler_run_id: str) -> str:
+#   每次领取（claim_epoch）各有一个编号：首次领取沿用原派生式；被停止交回队列后再次领取用新编号，永不撞号。
+def round_workflow_run_id(scheduler_run_id: str, claim_epoch=1) -> str:
     import hashlib
 
-    return hashlib.sha256(f'scheduler-round-workflow-run.v1:{scheduler_run_id}'.encode()).hexdigest()[:32]
+    epoch = int(claim_epoch or 1)
+    seed = scheduler_run_id if epoch <= 1 else f'{scheduler_run_id}:{epoch}'
+    return hashlib.sha256(f'scheduler-round-workflow-run.v1:{seed}'.encode()).hexdigest()[:32]
 
 
 # 函数用途: 本轮事实：回执 JSON 顶层字段，再由轮次结束时从工作流运行账本取得的事实（target_outcome.workflow_run）覆盖；
@@ -116,7 +124,7 @@ def _round_facts(run) -> dict:
         facts.update(recorded)
     elif run.get('error_code') == RUNNER_DIED_CODE and (run.get('execution_target') or {}).get('kind') == 'workflow':
         # 进程死在本轮执行中，没有目标回执：按派生编号指向本轮的工作流运行（可能还没创建，裁决时再核对）。
-        facts['workflow_run_id'] = round_workflow_run_id(str(run.get('run_id') or ''))
+        facts['workflow_run_id'] = round_workflow_run_id(str(run.get('run_id') or ''), run.get('claim_epoch'))
     return facts
 
 
@@ -165,10 +173,10 @@ def _short_cause(run, facts, limit, *, uncertain=False) -> str:
     return f"{code}：{message}" if message else code
 
 
-def _uncertain_text(job, item, facts, run, *, interrupted=False) -> str:
+def _uncertain_text(job, item, facts, run) -> str:
     target = item.get('workflow_run_id') or item.get('scheduler_run_id')
-    cause = '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，' if interrupted else ''
-    text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} 这一轮{cause}结果未确认（运行 {target}）。"
+    before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
+    text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
             f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
             f"系统不会自动重做，后续轮次照常执行。请决定：/schedule settle {monitor_ref(job)} done（已发生）| not_done（未发生）"
             f"| redo（重做一次）。")
@@ -231,7 +239,9 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         if uncertain:
             items = [item for item in attention.get('uncertain', []) if isinstance(item, dict)]
             item = {'scheduler_run_id': str(run.get('run_id') or ''), 'rule_id': str(run.get('rule_id') or ''),
-                    'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause, 'at': now,
+                    # 轮次时间取本轮开工时刻（崩溃/中断在下一次领取或恢复时才收口，不能写成发现时刻）。
+                    'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause,
+                    'at': float(run.get('started_at') or now),
                     'script_effects': str(facts.get('script_effects') or ''), 'decision': None}
             items.append(item)
             if len(items) > UNCERTAIN_MAX_ENTRIES:
@@ -241,7 +251,7 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         if episode['count'] == 1:
             if uncertain and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
-                    job, item, facts, run, interrupted=run.get('error_code') == RUNNER_DIED_CODE), now))
+                    job, item, facts, run), now))
             elif not uncertain and policy['notify_on_failure']:
                 blocked = cause.startswith('prior_run_unsettled:')
                 tell('blocked' if blocked else 'first_failure', cause, (
