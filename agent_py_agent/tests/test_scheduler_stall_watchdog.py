@@ -851,3 +851,40 @@ def test_explicit_restart_preserves_live_old_executor(tmp_path, owner):
     new = tool.execute({'action': 'run_now', 'job_id': job['job_id']})
     assert not new.ok and repo.get_active_run(run['run_id'])['status'] == 'waiting'
     assert not any(row['trigger'] == 'manual' for row in _job_runs(repo, job['job_id']))
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_transient_projection_deadline_keeps_the_original_observation_window(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.task_resources import RuntimeRepository
+    from agent_py_agent.agent.scheduler.watchdog import STALL_WINDOW_SECONDS
+
+    agent, repo, _, run = _round(tmp_path, owner, readonly=True)
+    _legacy_cancelled(agent, _child(agent, run), pid=_dead_pid(), fresh_session_id=False)
+    supervisor = agent.scheduler_service.round_supervision
+    original = RuntimeRepository._runtime_connection
+    expires = [True]
+
+    def bounded_read(reader, *, deadline=None):
+        if reader.read_only and deadline is not None and expires:
+            expires.pop()
+            deadline = time.monotonic() - 1
+        return original(reader, deadline=deadline)
+
+    monkeypatch.setattr(RuntimeRepository, '_runtime_connection', bounded_read)
+    initial = run['watchdog']['check_at']
+    supervisor._check(run, initial)
+    current = repo.get_active_run(run['run_id'])
+    assert not expires and current['watchdog']['state'] == 'progressing'
+    assert current['watchdog']['check_at'] == initial + STALL_WINDOW_SECONDS
+
+    # 两次读都过期时保留原执行身份和首个有效游标，直到完整证据恢复。
+    expires.extend((True, True))
+    due = current['watchdog']['check_at']
+    supervisor._check(current, due)
+    waiting = repo.get_active_run(run['run_id'])
+    assert not expires and waiting['watchdog']['state'] == 'unknown'
+    assert waiting['watchdog']['reason_code'] == 'projection_read_deadline'
+    assert waiting['watchdog']['cursor'] == current['watchdog']['cursor']
+    assert not waiting.get('cancel_requested_at') and not agent.delivery_service.sent
+    supervisor._check(waiting, waiting['watchdog']['check_at'])
+    assert _terminal(repo, run)['status'] == 'failed'

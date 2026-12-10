@@ -562,7 +562,15 @@ class RoundSupervision:
 
     def observe(self, run):
         from ..conversation.task_resources import observe_round
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
         scope = _task_claim_scope(self.agent.scheduler_service, run['thread_id'], run['run_id'])
+        try:
+            return observe_round(self.agent, run, scope)
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason not in ('projection_read_deadline', 'projection_generation_changed'):
+                raise
+        # 瞬时换代或读片耗尽时在工位重新取一次完整快照，再失败就按原窗口延期。
         return observe_round(self.agent, run, scope)
 
     def tick(self, now, page):

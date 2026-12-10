@@ -90,7 +90,7 @@ def check_at(run, job, next_slot):
 def defer_read(watch, now, error):
     # 锁忙只延期读取，不能向后移动故障所属的原观察窗口。
     retry = SHARED_WINDOW_SECONDS if isinstance(error, BlockingIOError) else STALL_WINDOW_SECONDS
-    return {**watch, 'state': 'unknown', 'reason_code': type(error).__name__,
+    return {**watch, 'state': 'unknown', 'reason_code': getattr(error, 'reason', None) or type(error).__name__,
             'deferred_check_at': watch.get('deferred_check_at', watch.get('check_at', now)), 'check_at': now + retry}
 
 
