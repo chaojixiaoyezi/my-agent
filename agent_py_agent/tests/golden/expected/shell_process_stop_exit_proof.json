@@ -2574,7 +2574,7 @@
     "disposition": "committed",
     "response": "",
     "ok": true,
-    "tool_calls": 0,
+    "tool_calls": 1,
     "tool_rounds": 1,
     "attempts": 1,
     "closeout_acknowledged": true
