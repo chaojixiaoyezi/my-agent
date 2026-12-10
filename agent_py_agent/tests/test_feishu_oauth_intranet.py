@@ -580,7 +580,9 @@ def test_paste_route_requires_adapter_credential_private_chat_and_exact_body(int
 # 函数用途: 锁定模型可见的权限指引，且请求头脱敏没有放松。
 @pytest.mark.parametrize('case', ['main_tui_unbound', 'main_tui', 'user_a'])
 def test_user_history_failure_shows_permission_guidance_to_model(owners, case):
-    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+    from agent_py_agent.agent.agent_core.tool_context.reducer import (
+        render_tool_result_for_live_prompt,
+    )
     from agent_py_agent.agent.tooling.output_projection import redact_tool_output_text
 
     if case == 'user_a':
@@ -632,7 +634,9 @@ def _auth_call(agent, action):
 def test_oauth_setup_guidance_names_keys_file_binding_and_dm_only_paste(owners, case):
     from pathlib import Path
 
-    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+    from agent_py_agent.agent.agent_core.tool_context.reducer import (
+        render_tool_result_for_live_prompt,
+    )
 
     owners.config.feishu_oauth_redirect_uri = ''
     agent, cards = _setup_case_agent(owners, case)
@@ -671,7 +675,9 @@ def test_oauth_setup_guidance_names_only_the_missing_app_credential(owners):
 #   required_action 也不能是 authorize_current_user。
 # 函数用途: 锁定已配置状态下的管理员绑定指引。
 def test_configured_main_without_admin_binding_is_told_to_bind_first(owners):
-    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+    from agent_py_agent.agent.agent_core.tool_context.reducer import (
+        render_tool_result_for_live_prompt,
+    )
 
     agent, _cards = _setup_case_agent(owners, 'main_tui_unbound')
     status = _auth_call(agent, 'status')
@@ -686,7 +692,9 @@ def test_configured_main_without_admin_binding_is_told_to_bind_first(owners):
 #   报 TOOL_OPERATION_OUTCOME_UNKNOWN（"副作用是否完成仍不确定"）。身份在建记录与发卡前解析，应是未发起的拒绝并给出绑定步骤。
 # 函数用途: 锁定 authorize 拒绝为 not_started，且模型看到 /admin 绑定与私聊粘贴规则。
 def test_authorize_without_admin_binding_is_a_not_started_refusal(owners):
-    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+    from agent_py_agent.agent.agent_core.tool_context.reducer import (
+        render_tool_result_for_live_prompt,
+    )
 
     agent, cards = _setup_case_agent(owners, 'main_tui_unbound')
     refusal = _auth_call(agent, 'authorize')
