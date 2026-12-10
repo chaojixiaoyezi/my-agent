@@ -7,7 +7,10 @@ from agent_py_agent.tests.test_scheduler_stall_watchdog import OWNERS, _round
 
 @pytest.mark.parametrize('owner', OWNERS)
 def test_pin_scan_sees_publication_inside_existing_current_epoch_directory(tmp_path, owner, monkeypatch):
-    from agent_py_agent.agent.conversation.task_resources import EVIDENCE_LIMIT_COUNT, round_workflow_head
+    from agent_py_agent.agent.conversation.task_resources import (
+        EVIDENCE_LIMIT_COUNT,
+        round_workflow_head,
+    )
     from agent_py_agent.agent.workflows.models import WorkflowRunRecord
     from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
@@ -46,8 +49,11 @@ def test_admin_settlement_cannot_mutate_deferred_active_watchdog_stop(tmp_path, 
     from agent_py_agent.agent.contracts.error_taxonomy import error_contract
     from agent_py_agent.agent.scheduler.dispatch import settle_stale_cancellations
     from agent_py_agent.agent.scheduler.tool import ScheduleTool
-
-    from agent_py_agent.tests.test_scheduler_stall_watchdog import _child, _dead_pid, _legacy_cancelled
+    from agent_py_agent.tests.test_scheduler_stall_watchdog import (
+        _child,
+        _dead_pid,
+        _legacy_cancelled,
+    )
 
     agent, repo, job, run = _round(tmp_path, owner)
     actor = agent._current_run_params

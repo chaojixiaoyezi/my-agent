@@ -108,7 +108,9 @@ def test_business_run_retry_after_recorded_tool_call_never_reexecutes(tmp_path, 
     from agent_py_agent.agent.agent_core import _tool_loop_service, tool_only_execution
     from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
     from agent_py_agent.agent.tooling.workflows_tool import _PINNED_WORKFLOW_RUN_ID
-    from agent_py_agent.tests.test_scheduler_script_tool_monitor import _assert_single_unknown_notice
+    from agent_py_agent.tests.test_scheduler_script_tool_monitor import (
+        _assert_single_unknown_notice,
+    )
 
     case = _case(tmp_path, owner)
     agent = case.agent
