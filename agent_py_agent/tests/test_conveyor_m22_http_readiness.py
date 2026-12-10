@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import random
+import selectors
 import sys
 import sysconfig
 import threading
@@ -62,7 +63,14 @@ def g1_case_http_server_params():
 
 
 def test_readiness_delay_does_not_consume_queue_timeout(server):
+    # 先让状态车道出生一个工位：负载下冷池起线程本身就可超过 0.3 秒排队期限，那段等待与就绪延迟无关。
+    with request(server) as warm:
+        assert b"200 OK" in response(warm)
+    # 只放宽首行期限这一场景几何（原 0.5 秒只给 0.2 秒窗口，客户端睡眠超时就被静默断开）；排队期限不变。
+    server._lanes.header_timeout_seconds = server.request_queue_timeout + 2
     with connect(server) as client:
+        # 从服务端登记这条空闲连接起计时，服务端看到的就绪等待一定超过排队期限。
+        eventually(lambda: sum(len(shard.pending) for shard in server._lanes.shards) == 1)
         time.sleep(server.request_queue_timeout + 0.04)
         client.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
         assert b"200 OK" in response(client)
@@ -221,15 +229,28 @@ def test_500_status_requests_while_all_business_workers_are_busy():
     try:
         with ExitStack() as sockets:
             polls = [sockets.enter_context(connect(listener)) for _ in range(500)]
+            answers = sockets.enter_context(selectors.DefaultSelector())
             for _ in range(workers):
-                sockets.enter_context(request(listener, "POST", "/ask"))
-            # 前置条件只是 128 个业务请求都已占住执行槽；CI 并发分片里接入与起线程可超过原 2 秒，条件一成立即返回。
+                answers.register(sockets.enter_context(request(listener, "POST", "/ask")), selectors.EVENT_READ)
+            # 前置条件只是 128 个业务请求都已占住执行槽。冷池在负载下逐个出生 128 个工位可接近 2 秒排队期限，
+            #   过期票据按合同回 503（not_started）且永不开工；像真实客户端一样重发被拒的那几个，等真实状态收敛。
             # 被测的是之后 500 个状态请求在排队超时内全部答复，那条断言不放宽。
-            eventually(lambda: listener.started == workers, timeout=30)
+            converge_by = time.monotonic() + 30
+            while listener.started != workers:
+                assert time.monotonic() < converge_by, '等待真实资源状态收敛超时'
+                for rejected, _mask in answers.select(0.005):
+                    answers.unregister(rejected.fileobj)
+                    rejected.fileobj.close()
+                    answers.register(sockets.enter_context(request(listener, "POST", "/ask")), selectors.EVENT_READ)
             started = time.monotonic()
             for client in polls:
                 client.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert sum(b"200 OK" in response(client) for client in polls) == 500
+            answered = 0
+            for client in polls:
+                # 每次读取等到被测期限为止，而不是连接默认的 1 秒：晚于 1 秒、早于排队期限的答复仍合规。
+                client.settimeout(max(0.001, started + listener.request_queue_timeout - time.monotonic()))
+                answered += b"200 OK" in response(client)
+            assert answered == 500
             assert time.monotonic() - started < listener.request_queue_timeout
     finally:
         listener.release.set()
