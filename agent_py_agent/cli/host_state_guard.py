@@ -22,7 +22,7 @@ _SQLITE_PERMISSION_CODES = frozenset({3, 8, 14})
 CLI_HOST_STATE_READ_ONLY = "CLI_HOST_STATE_READ_ONLY"
 # 沙箱里起不来的宿主状态子命令 → 可直接照抄的内置工具调用；按顺序取第一条全部词都出现在命令行里的映射，未列出的保持通用提示。
 _tool_hints = (
-    (("runtime-stale-attempts", "--settle"), 'runtime_governance {"action":"reconcile_apply","admin_authorized":true}'),
+    (("runtime-stale-attempts", "--settle"), 'runtime_governance {"action":"settle_stale_attempts","admin_authorized":true}'),
     (("runtime-stale-attempts",), 'runtime_governance {"action":"reconcile_preview"}'),
     (("home-retention",), 'runtime_governance {"action":"reconcile_preview"}'),
     (("home-index-rebuild",), 'runtime_governance {"action":"reconcile_preview"}'),

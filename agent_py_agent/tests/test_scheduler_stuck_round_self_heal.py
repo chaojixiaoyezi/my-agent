@@ -273,3 +273,77 @@ def test_deleted_and_replaced_job_round_self_settles_silently_without_touching_t
     assert _job_runs(repo, replacement["job_id"]) == []
     assert sorted(row.wake_signal_id for row in agent.conversation_store.wakes.pending()) == wakes_before
     assert [row["run_id"] for row in repo.history(job_id=replacement["job_id"])[0]] == []
+
+
+def _governance(agent, arguments):
+    return agent.tools.tools["runtime_governance"].execute(arguments)
+
+
+# LLM: 管理员对话出口：settle_stale_attempts 与宿主 runtime-stale-attempts --settle 走同一 settle_runtime_stale_attempts，
+#   只对本机管理员前台（本机 TUI 或当前绑定的管理员飞书私聊）且 admin_authorized=true 生效；其余一律拒绝且不改任何记录。
+@pytest.mark.parametrize("entry,admits", [
+    ("tui", True), ("bound_admin_feishu", True), ("unbound_feishu", False), ("not_foreground", False),
+    ("missing_admin_authorized", False), ("other_owner", False),
+])
+def test_admin_chat_settle_action_is_gated_and_reuses_the_host_settlement(tmp_path, monkeypatch, entry, admits):
+    from agent_py_agent.agent.conversation import runtime_reconciliation
+    from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
+
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "tui-local-main")
+    execute_approval_mode_operation(agent.home_paths, "set", "full-access")
+    owner = agent.home_paths.owner_id
+    actor = None
+    if entry in {"bound_admin_feishu", "unbound_feishu"}:
+        thread = agent.conversation_store.threads.get_or_create({
+            "owner_id": owner, "owner_home": str(agent.home_paths.owner_home_dir), "canonical_user_id": owner,
+            "channel": "feishu", "channel_user_id": "administrator", "channel_conversation_id": "private-chat"})
+        if entry == "bound_admin_feishu":
+            assert bind_admin_channel_identity(agent.home_paths.root, "feishu", "administrator")
+        actor = HostChannelActor(owner, thread.thread_id, "entry-request", "feishu", "private-chat", "administrator")
+    agent._current_run_params = RunParams(host_foreground_interactive=entry != "not_foreground", host_channel_actor=actor)
+    seen = []
+    real = runtime_reconciliation.settle_runtime_stale_attempts
+
+    def spy(target, *, days):
+        seen.append((target, days))
+        return real(target, days=days)
+
+    monkeypatch.setattr(runtime_reconciliation, "settle_runtime_stale_attempts", spy)
+    arguments = {"action": "settle_stale_attempts", "older_than_days": 0}
+    if entry != "missing_admin_authorized":
+        arguments["admin_authorized"] = True
+    if entry == "other_owner":
+        arguments["owner_id"] = "providers/feishu/users/ou_other"
+    outcome = _governance(agent, arguments)
+    if not admits:
+        assert not outcome.ok and seen == [], (outcome.error_code, outcome.output)
+        assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
+        return
+    assert outcome.ok, (outcome.error_code, outcome.output)
+    assert seen == [(agent, 0)]
+    report = json.loads(outcome.output)
+    item = next(row for row in report["scheduler_cancellations"] if row["run_id"] == stuck["run_id"])
+    assert item["settled"] is True and item["settlement"]["admin_authorized"] is True, item
+    assert repo.get_active_run(stuck["run_id"]) is None
+
+
+# LLM: 普通飞书用户的 owner 拿不到这个动作：没有管理员身份时，工具在任何读写之前拒绝。
+def test_ordinary_feishu_user_cannot_reach_the_admin_settle_action(tmp_path):
+    agent, repo, _job_row, stuck, _child_task = _stuck_round(tmp_path, "feishu-user")
+    agent._current_run_params = RunParams(host_foreground_interactive=True)
+    handler = agent.tools.tools.get("runtime_governance")
+    if handler is not None:
+        outcome = handler.execute({"action": "settle_stale_attempts", "admin_authorized": True, "older_than_days": 0})
+        assert not outcome.ok and outcome.error_code == "ADMIN_CONTROL_DENIED", (outcome.error_code, outcome.output)
+    assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
+
+
+# LLM: 结清是 dangerous 写动作：沿工具原审批（always + dangerous），已核验的前台全权限主代理之外都要逐次批准。
+def test_admin_settle_action_resolves_dangerous_and_requires_approval():
+    from agent_py_agent.agent.tooling.runtime_governance_tool import WRITES, RuntimeGovernanceTool
+
+    policy = RuntimeGovernanceTool.runtime_policy
+    mapped = dict(dict(policy.effect_resolver.by_parameter).get("action", ()))
+    assert "settle_stale_attempts" in WRITES
+    assert mapped.get("settle_stale_attempts", policy.effect_resolver.default_effect) == "dangerous"
+    assert "dangerous" in policy.approval_policy.always_effects
