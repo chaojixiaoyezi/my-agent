@@ -1092,14 +1092,17 @@ def close_batch(store, now):
     jobs = batch['jobs']
     shared = len(jobs) >= watchdog.SHARED_MIN_COUNT and len(jobs) >= watchdog.SHARED_MIN_RATIO * batch['running']
     # 一页只能核验有限轮次。其余同一批到期身份尚在取第二次样本时，不先放行一部分补跑。
-    horizon = batch.get('opened_at', batch['until']) + watchdog.STALL_WINDOW_SECONDS + watchdog.SHARED_WINDOW_SECONDS
-    if not shared:
+    # 页内锁争用可能依次错过首次观察和二次确认；重试时刻不改变原观察所属窗口。
+    opened = batch.get('opened_at', batch['until'])
+    horizon = opened + 2 * watchdog.STALL_WINDOW_SECONDS + watchdog.SHARED_WINDOW_SECONDS
+    if not shared and now < horizon:
         candidates = set(jobs)
         for r in store['runs'].values():
             if not isinstance(r, Mapping) or r.get('status') not in ('running', 'waiting'):
                 continue
             watch = r.get('watchdog') or {}
-            if watch.get('state') != 'waiting' and 0 < watch.get('check_at', 0) <= horizon:
+            observation = watch.get('deferred_check_at') or watch.get('check_at', 0)
+            if watch.get('state') != 'waiting' and 0 < observation <= horizon:
                 candidates.add(r['job_id'])
         if len(candidates) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_RATIO):
             store['stall_batch'] = {**batch, 'until': max(now + 1, min(horizon, now + watchdog.SHARED_WINDOW_SECONDS))}

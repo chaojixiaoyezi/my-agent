@@ -629,8 +629,7 @@ class RoundSupervision:
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
                 if kind == 'run' and (current := repo.get_active_run(key, include_clock=False)):
                     watch = current.get('watchdog') or {}
-                    repo.update_round_check(current, {**watch, 'state': 'unknown', 'reason_code': type(exc).__name__,
-                                                      'check_at': now + watchdog.STALL_WINDOW_SECONDS})
+                    repo.update_round_check(current, watchdog.defer_read(watch, now, exc))
                 _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED kind=%s reason=%s', kind, type(exc).__name__)
 
     def _flush(self, job_id, now):
@@ -687,6 +686,8 @@ class RoundSupervision:
             return
         watch = dict(run.get('watchdog') or watchdog.start_watch(job, run, run.get('started_at') or run['waiting_since'], compute_next_run))
         next_watch = {**watch, 'check_at': now + watchdog.STALL_WINDOW_SECONDS}
+        next_watch.pop('reason_code', None)
+        next_watch.pop('deferred_check_at', None)
         try:
             from ..conversation.task_resources import decision, round_claim_guard
             facts = self.observe(run)
@@ -720,8 +721,7 @@ class RoundSupervision:
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             # 读不全只推迟到下一窗口。保存旧观察游标，不能从异常推断零副作用。
             _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
-            repo.update_round_check(run, {**watch, 'state': 'unknown', 'reason_code': type(exc).__name__,
-                                          'check_at': now + watchdog.STALL_WINDOW_SECONDS})
+            repo.update_round_check(run, watchdog.defer_read(watch, now, exc))
 
     def _finish(self, run, now):
         repo = self.agent.scheduler_repository

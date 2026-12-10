@@ -44,9 +44,9 @@ def _round(tmp_path, owner, *, readonly=False):
     return agent, repo, job, repo.get_active_run(run['run_id'])
 
 
-def _advance(agent, start):
+def _advance(agent, start, *, ticks=2):
     for step in range(9):
-        _tick(agent, start + step * 305, steps=2)
+        _tick(agent, start + step * 305, steps=ticks)
 
 
 def _unconfirmed_child_with_operation_ledger(agent, run):
@@ -367,7 +367,7 @@ def _park_manual(agent, job, when, *, rule=''):
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_windows(tmp_path, owner):
+def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_windows(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
     agent, repo, anchor = _case(tmp_path, owner)
     repo.default_timezone = 'UTC'
@@ -375,13 +375,24 @@ def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_win
     jobs = [repo.create_job(SchedulerJobCreateRequest(name='合成巡检' + str(i), prompt='读取本轮结果',
             thread_id=anchor['thread_id'], creator=anchor.get('creator'), schedule={'kind': 'every', 'every_seconds': 3600,
             'anchor_at': start + 10 * 86400, 'timezone': 'UTC'}, now=start - 60))[0] for i in range(3)]
+    deferred = {}
+    supervisor = getattr(agent.scheduler_service, 'round_supervision', None)
+    if supervisor is not None:
+        observe = supervisor.observe
+        def busy_then_observe(row):
+            key = row['run_id']
+            if row['job_id'] == jobs[-1]['job_id'] and 'cursor' in row.get('watchdog', {}) and deferred.get(key, 0) < 2:
+                deferred[key] = deferred.get(key, 0) + 1
+                raise BlockingIOError('observation temporarily busy')
+            return observe(row)
+        monkeypatch.setattr(supervisor, 'observe', busy_then_observe)
     for window in range(3):
         at = start + window * 86400
         runs = [_park_manual(agent, job, at) for job in jobs]
         for run in runs:
             # 一个有界窗口内，三个实际领取的轮次均停止推进；没有子执行或外部操作。
             assert not run.get('cancel_requested_at')
-        _advance(agent, at + 4000)
+        _advance(agent, at + 4000, ticks=6)
         for job, run in zip(jobs, runs, strict=True):
             assert _terminal(repo, run)['error_code'] == 'SCHEDULER_OUTPUT_STALLED'
             assert not any(r.get('makeup_for') for r in _job_runs(repo, job['job_id']))
@@ -389,6 +400,7 @@ def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_win
     assert all(job['name'] in agent.delivery_service.sent[0] for job in jobs)
     _tick(agent, at + 8000, steps=4)
     assert len(agent.delivery_service.sent) == 1
+    assert sorted(deferred.values()) == [2, 2, 2]
 
 
 @pytest.mark.parametrize('owner', OWNERS)
