@@ -135,7 +135,8 @@ def task_responsibility_guard(storage: ConversationStorage, thread_id: str, task
 def signal_responsibility_guard(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True):
     identity = session_task_identity(signal)
     if identity is None:
-        with _publication_guard(storage.root, blocking=blocking):
+        with (_publication_guard(storage.root, blocking=blocking),
+              _task_index_guard(storage, exclusive=False, blocking=blocking)):
             yield
     else:
         with task_responsibility_guard(storage, *identity, blocking=blocking):
@@ -168,18 +169,26 @@ def _task_index_coverage(storage: ConversationStorage, *, blocking: bool = True)
     coverage = metadata.get("coverage")
     if locators is None or coverage not in {"complete", "unknown"}:
         return None
-    return coverage if metadata == {"schema": "wake-task-locators.v1", "coverage": coverage} else None
+    if metadata == {"schema": "wake-task-locators.v1", "coverage": "complete"}:
+        return "legacy_complete"
+    return coverage if metadata == {"schema": "wake-task-locators.v2", "coverage": coverage} else None
 
 
 # LLM: schema只描述定位字段与覆盖，不复制状态；旧无发布账的canonical在显式重建时标为legacy引用。
 # 函数用途: 在新派生库内建立按thread/task寻址的主键。
+def _create_root_locators(connection):
+    connection.execute("CREATE TABLE root_locators (root TEXT, wake_id TEXT, thread_id TEXT, dedupe_key TEXT, "
+                       "PRIMARY KEY(root,wake_id)) WITHOUT ROWID")
+
+
 def _create_task_index(connection, coverage: str) -> None:
     connection.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     connection.execute("CREATE TABLE locators (thread_id TEXT NOT NULL, task_id TEXT NOT NULL, "
         "wake_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, urgency TEXT NOT NULL, receipt_required INTEGER NOT NULL, "
         "PRIMARY KEY(thread_id, task_id, wake_id))")
+    _create_root_locators(connection)
     connection.executemany("INSERT INTO metadata VALUES (?, ?)", (
-        ("schema", "wake-task-locators.v1"), ("coverage", coverage)))
+        ("schema", "wake-task-locators.v2"), ("coverage", coverage)))
 
 
 # LLM: 可写初始化（ensure_dirs）入口；索引只是投影，创建或重建的任何错误都不得让ensure_dirs失败，读者保持fail-closed，task门下次懒修复。
@@ -204,6 +213,15 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
           _task_index_guard(storage, exclusive=True, blocking=blocking)):
         coverage = _task_index_coverage(storage, blocking=blocking)
         if coverage == "complete":
+            return
+        if coverage == "legacy_complete":
+            # 旧 task 索引仍准确；启动只装空的根投影和持久目录游标，历史由后台按页补。
+            with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as conn, conn:
+                conn.execute('BEGIN IMMEDIATE')
+                _create_root_locators(conn)
+                conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
+                conn.execute("INSERT INTO root_upgrade VALUES(0,'','')")
+                conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
             return
         sources = (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir)
         if blocking:
@@ -305,14 +323,77 @@ def recover_task_responsibility_index(storage: ConversationStorage, *, blocking:
 #   锁忙原样上抛，非阻塞争用仍在任何prepared/canonical写前拒绝；其它SQLite错误是投影丢失：删索引让读者报unknown，
 #   canonical照常发布，下次task门入口或可写初始化从权威源重建；删不掉则上抛，不能带着缺这条定位的complete覆盖继续。
 # 函数用途: 在原task锁内预留可重建位置，不保存状态或冻结内容的副本。
-def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True) -> None:
+def _index_signal(conn, signal, receipt_required):
     identity = session_task_identity(signal)
-    if identity is None:
+    if identity is not None:
+        conn.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
+                     (*identity, signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(receipt_required)))
+    roots = {key for key in (signal.root_task_id, signal.source_agent_id, identity[1] if identity else '') if key}
+    conn.executemany("INSERT OR REPLACE INTO root_locators VALUES(?,?,?,?)",
+                     ((key, signal.wake_signal_id, signal.thread_id, signal.dedupe_key) for key in roots))
+
+
+def advance_root_wake_index(storage, limit):
+    """在维护工位迁移一个有界页；每一页随原发布门提交，跨重启复用目录位置。"""
+    from ..io.bounded_directory import directory_generation, directory_page
+
+    with closing(_task_index_connection(storage, blocking=False)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
+            return True
+    directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
+    with (_publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False),
+          closing(_task_index_connection(storage, writable=True, blocking=False)) as conn, conn):
+        conn.execute('BEGIN IMMEDIATE')
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
+            return True
+        part, cookie, generation = conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone()
+        directory = directories[part]
+        stamp = str(directory_generation(directory))
+        names, following, done = directory_page(directory, cookie if generation == stamp else '', limit=limit)
+        for name in names:
+            if name.endswith('.json'):
+                item = _projection_source(storage, directory / name, receipt=part == 2)
+                if item is not None:
+                    _index_signal(conn, *item)
+        if done and part == len(directories) - 1:
+            conn.execute('DROP TABLE root_upgrade')
+            return True
+        conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?',
+                     (part + int(done), '' if done else following, '' if done else stamp))
+        return False
+
+
+def root_wake_pending(storage, roots, ignore_id):
+    """每个执行根只需找一条当前或 prepared 唤醒。孤立定位或不完整覆盖保持未知。"""
+    with closing(_task_index_connection(storage, blocking=False)) as conn:
+        conn.execute('BEGIN')
+        if dict(conn.execute('SELECT key,value FROM metadata')) != {
+                'schema': 'wake-task-locators.v2', 'coverage': 'complete'}:
+            raise DataCorruptionError('wake root coverage incomplete')
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
+            raise DataCorruptionError('wake root migration incomplete')
+        for root in roots:
+            row = conn.execute('SELECT wake_id,thread_id,dedupe_key FROM root_locators '
+                               'WHERE root=? AND wake_id<>? LIMIT 1', (root, ignore_id)).fetchone()
+            if row:
+                wake_id, thread_id, key = row
+                signal = _read_existing_identity(storage, wake_id)
+                if signal is None and key:
+                    record = _read_record(storage.wake_dedupe_path(thread_id, key))
+                    if record and record.get('phase') == 'prepared':
+                        _, signal = _frozen_pair(record, thread_id, key)
+                if signal is None or signal.wake_signal_id != wake_id or signal.status != 'pending':
+                    raise DataCorruptionError('wake root locator needs repair')
+                return True
+    return False
+
+
+def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True) -> None:
+    if not (session_task_identity(signal) or signal.root_task_id or signal.source_agent_id):
         return
     try:
         with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as connection, connection:
-            connection.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
-                (*identity, signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(bool(signal.dedupe_key))))
+            _index_signal(connection, signal, bool(signal.dedupe_key))
     except sqlite3.DatabaseError as exc:
         if is_sqlite_busy(exc):
             raise
@@ -323,7 +404,7 @@ def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, b
 # 函数用途: 删除终态的派生引用，避免积累历史代次导致热查询放大。
 def remove_task_locator(storage: ConversationStorage, signal: WakeSignal) -> None:
     identity = session_task_identity(signal)
-    if identity is None:
+    if not (identity or signal.root_task_id or signal.source_agent_id):
         return
     for kind in ("urgent", "normal"):
         try:
@@ -336,8 +417,11 @@ def remove_task_locator(storage: ConversationStorage, signal: WakeSignal) -> Non
             return
     try:
         with closing(_task_index_connection(storage, writable=True)) as connection, connection:
-            connection.execute("DELETE FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
-                (*identity, signal.wake_signal_id))
+            if identity:
+                connection.execute("DELETE FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
+                                   (*identity, signal.wake_signal_id))
+            for root in {signal.root_task_id, signal.source_agent_id, identity[1] if identity else ''} - {''}:
+                connection.execute("DELETE FROM root_locators WHERE root=? AND wake_id=?", (root, signal.wake_signal_id))
     except (OSError, sqlite3.Error):
         # 底层canonical已经结案；后续report会暴露索引缺失/损坏，不把它解释成空责任。
         return
@@ -758,7 +842,7 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
     try:
         with closing(_task_index_connection(storage)) as connection:
             metadata = dict(connection.execute("SELECT key, value FROM metadata"))
-            if metadata != {"schema": "wake-task-locators.v1", "coverage": "complete"}:
+            if metadata != {"schema": "wake-task-locators.v2", "coverage": "complete"}:
                 raise DataCorruptionError("task wake locator coverage is unknown")
             locators = connection.execute("SELECT wake_id, dedupe_key, urgency, receipt_required FROM locators "
                 "WHERE thread_id=? AND task_id=? ORDER BY wake_id", (thread_id, task_id)).fetchall()
@@ -771,36 +855,38 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
 # LLM: 仅由显式重建入口调用；读取当前队列和原发布账，不读取handled历史正文，canonical决定是否仍有责任。
 # 函数用途: 在热路径之外从原权威源提取可重建定位引用。
 def _task_projection_sources(storage: ConversationStorage):
-    for kind in ("urgent", "normal"):
-        for path in (storage.wake_queue_dir / kind).glob("*.json"):
-            record = _read_record(path)
-            if record is None:
-                raise DataCorruptionError("task wake queue record missing during rebuild")
-            signal = _signal(record)
-            if path.stem != signal.wake_signal_id:
-                raise DataCorruptionError("task wake filename identity conflicts")
-            if signal.status == "pending" and session_task_identity(signal) is not None:
-                yield signal, bool(signal.dedupe_key and storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key).is_file())
-    for path in storage.wake_dedupe_dir.glob("*.json"):
-        record = _read_record(path)
-        if record is None:
-            raise DataCorruptionError("task wake receipt missing during rebuild")
-        if record.get("schema_version") == _LEGACY_SCHEMA:
-            signal = _read_existing_identity(storage, str(record.get("wake_signal_id") or ""))
-            if signal is None or (signal.thread_id, signal.dedupe_key) != (record.get("thread_id"), record.get("dedupe_key")):
-                raise DataCorruptionError("legacy task publication has no canonical signal")
-        else:
-            _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
-            if session_task_identity(frozen) is None:
-                continue
-            signal = _installed_signal(storage, frozen)
-            if signal is None:
-                if record["phase"] != "prepared":
-                    raise DataCorruptionError("published task wake is missing during rebuild")
-                signal = frozen
-        if signal.status == "pending" and session_task_identity(signal) is not None:
-            yield signal, True
+    for directory in (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir):
+        for path in directory.glob("*.json"):
+            item = _projection_source(storage, path, receipt=directory == storage.wake_dedupe_dir)
+            if item is not None:
+                yield item
 
+
+def _projection_source(storage, path, *, receipt):
+    record = _read_record(path)
+    if record is None:
+        raise DataCorruptionError("task wake record missing during rebuild")
+    if not receipt:
+        signal = _signal(record)
+        if path.stem != signal.wake_signal_id:
+            raise DataCorruptionError("task wake filename identity conflicts")
+    elif record.get("schema_version") == _LEGACY_SCHEMA:
+        signal = _read_existing_identity(storage, str(record.get("wake_signal_id") or ""))
+        if signal is None or (signal.thread_id, signal.dedupe_key) != (record.get("thread_id"), record.get("dedupe_key")):
+            raise DataCorruptionError("legacy task publication has no canonical signal")
+    else:
+        _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
+        if not (frozen.root_task_id or frozen.source_agent_id or session_task_identity(frozen)):
+            return None
+        signal = _installed_signal(storage, frozen)
+        if signal is None:
+            if record["phase"] != "prepared":
+                raise DataCorruptionError("published task wake is missing during rebuild")
+            signal = frozen
+    if signal.status == "pending" and (signal.root_task_id or signal.source_agent_id or session_task_identity(signal)):
+        required = receipt or bool(signal.dedupe_key and storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key).is_file())
+        return signal, required
+    return None
 
 # LLM: 明确写入口，ownerSH→索引EX与所有发布/确认/replay互斥；新库原子替换，失败也发布unknown而不留下旧空覆盖。
 # 函数用途: 显式重建旧库或损坏投影；不在查询或每task热路径触发。
@@ -824,8 +910,7 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
             _create_task_index(connection, "unknown")
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             for signal, receipt_required in _task_projection_sources(storage):
-                connection.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
-                    (*session_task_identity(signal), signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(receipt_required)))
+                _index_signal(connection, signal, receipt_required)
             connection.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
     finally:
         os.replace(temporary, storage.wake_task_index_path)
