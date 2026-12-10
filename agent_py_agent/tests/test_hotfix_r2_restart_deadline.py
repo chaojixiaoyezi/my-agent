@@ -110,11 +110,14 @@ def test_final_marker_lock_cannot_grant_handoff_after_updater_timeout(gateway, c
                 assert phase["reason"] == "restart_marker_publish_deadline"
             else:
                 # 超时后的状态投影只尝试一次，可能与更新器的状态读取相撞。
+                # 按格式化后的正文匹配：同进程先装上的脱敏 LogRecord 工厂会预先插值并清空 record.args。
                 assert phase["phase"] == "tool_drain"
                 assert any(
                     record.name == handover.__name__
-                    and record.msg.startswith("gateway_restart_cleanup_failure_write_deferred ")
-                    and record.args == (marker["request_id"], paths.state.name, "BlockingIOError")
+                    and record.getMessage() == (
+                        f"gateway_restart_cleanup_failure_write_deferred request_id={marker['request_id']!r:.96} "
+                        f"record={paths.state.name} error=BlockingIOError"
+                    )
                     for record in caplog.records
                 )
         return marker
