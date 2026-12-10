@@ -127,6 +127,11 @@ def takeover_notifications(agent, repository, job_id, expected_version, actor):
     return repository.update_notification_binding(job_id, binding, expected_version=expected_version)
 
 
+def _process_stop_confirmed(report):
+    return ((report.get('background_confirmed') is True or report.get('status') in {'not_selected', 'not_requested'})
+            and (report.get('pty') or {}).get('status') in {None, 'not_selected'})
+
+
 # LLM: 先 CG 再 Goal/task guard（MP-00），内层 CG 重入；锁内关闭原 RuntimeDB 权限和输入、固定整树资源，claim 留给原执行者收口。
 # 函数用途: 请求停止准确定时主根及孩子，并报告已确认与仍待收口的区别。
 def cancel_scheduled_task(agent, repository, run):
@@ -183,14 +188,17 @@ def cancel_scheduled_task(agent, repository, run):
         main = cleanup['main']
         children = cleanup['children']
         facts['unmanaged_pty'] = unmanaged_pty
-        confirmed = (not resources.unconfirmed and not main_signaled and children.get('ok') is True
-            and all((child.get('pid_report') or {}).get('status') in {'no_pid', 'exited', 'instance_replaced'}
-                and child.get('thread_interrupt') != 'attempt_signaled'
-                and ((child.get('resources') or {}).get('pty') or {}).get('status') in {None, 'not_selected'}
-                for child in children.get('cancelled', ()))
+        child_reports = children.get('cancelled', ())
+        # 旧 runner 缺结束回执可另行核对；任一后台资源、PTY 或仍在执行的线程均须先收口。
+        processes_confirmed = (not resources.unconfirmed and not main_signaled and _process_stop_confirmed(main)
             and (unmanaged_pty or {}).get('status') in {None, 'not_selected'}
-            and main.get('status') != 'unknown' and main.get('background_confirmed') is not False
-            and (main.get('pty') or {}).get('status') in {None, 'not_selected'})
+            and all(child.get('thread_interrupt') != 'attempt_signaled'
+                and _process_stop_confirmed(child.get('resources') or {}) for child in child_reports)
+            and all(failure.get('error_code') in {'RUNNER_EXIT_UNCONFIRMED', 'RUNNER_WORKER_EXIT_UNCONFIRMED'}
+                for failure in children.get('failed', ())))
+        confirmed = (processes_confirmed and children.get('ok') is True
+            and all((child.get('pid_report') or {}).get('status') in {'no_pid', 'exited', 'instance_replaced'}
+                for child in child_reports))
         service = getattr(agent, 'scheduler_service', None)
         execution_pending = True
         if service is not None:
@@ -200,7 +208,7 @@ def cancel_scheduled_task(agent, repository, run):
         if cleanup_confirmed and _defer_cancel_confirmation(current or run, active=current is not None):
             return {**facts, "cleanup_confirmation_pending": True}
         if _CANCEL_CONFIRMATION_SINK.get() is not None:
-            return facts
+            return {**facts, 'round_processes_confirmed': processes_confirmed}
         repository.record_cancel_cleanup(task_id, confirmed=cleanup_confirmed)
         if service is not None:
             service.reconcile_waiting_run(task_id)

@@ -385,14 +385,15 @@ def _retry_cancellations(service, *, page=None, retries=None):
                 page.resume_phase = True
                 return
             try:
-                service.cancellation_handler(run)
+                facts = service.cancellation_handler(run)
             finally:
                 retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
                 retries.move_to_end(run_id)
         # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
         if not receipts and saturated and settle is not None and run.get("status") in {"waiting", "unknown"}:
-            outcome = settle(run, attempts=attempts, held=held)
+            outcome = settle(run, attempts=attempts, held=held,
+                processes_confirmed=isinstance(facts, dict) and facts.get('round_processes_confirmed') is True)
             if cleanup := outcome.get("cleanup_proof"):
                 receipts.append(cleanup)
             if outcome.get("settled"):
@@ -486,6 +487,10 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
         remaining = repository.get_active_run(run_id)
         # 墓碑在终态写入时随已确认取消一并撤下；缺任务记录的已删计划需等待对账再次确认后收口。
         return {**item, 'settled': True, 'status': str((remaining or {}).get('status') or 'terminal')}
+    if run.get('status') == 'unknown':
+        # 管理入口没有当前停止回执；原调度重试确认整轮资源后再清除墓碑。
+        return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING',
+                'next_action': 'scheduler_retries_pending_resources'}
     repository.record_cancel_cleanup(run_id, confirmed=True, proof=SchedulerCancelCleanupProof(run, active=False))
     settled = all(row['run_id'] != run_id for row in repository.pending_cancellation_runs())
     return {**item, 'settled': settled, **({} if settled else {'reason_code': 'SOURCE_CHANGED'})}
@@ -498,7 +503,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
 #   后台继续清理与管理员隔离清单）+ apply_attention 记未确认轮次并排一条提醒（/schedule settle）；不重做、不改子代理事实、不发信号。
 #   计划已删除（含被删后重建替换）或已不存在时同样按同一上限结清，只留终态历史与结清回执，不发提醒、不碰替换它的新计划。
 # 函数用途: 结清等待轮次，或为已归档轮次返回可提交的清理证明。
-def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, now=None):
+def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, processes_confirmed, now=None):
     from .monitor_attention import CANCEL_UNCONFIRMED_CODE
     from .repository import SchedulerConflictError, SchedulerRunFinish
 
@@ -506,6 +511,8 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, n
     run_id = str(run['run_id'])
     item = _stale_cancellation_item(agent, repository, getattr(agent, 'scheduler_service', None), run,
                                     current=current, older_than_seconds=0.0, apply=False)
+    if item['eligible'] and not processes_confirmed:
+        item = {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_PENDING'}
     active = repository.get_active_run(run_id)
     if active is None and run.get('status') == 'unknown' and item['eligible']:
         return {**item, 'cleanup_proof': SchedulerCancelCleanupProof(run, active=False)}
