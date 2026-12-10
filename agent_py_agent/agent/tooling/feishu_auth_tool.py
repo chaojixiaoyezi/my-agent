@@ -90,8 +90,12 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
         )
     if reason in {"GROUP_SESSION_OAUTH_UNSUPPORTED", "PERSONAL_IDENTITY_UNAVAILABLE"}:
         entry, advice = _available_auth_entry_advice(agent, guidance, group_owner=reason == "GROUP_SESSION_OAUTH_UNSUPPORTED")
+        message = str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。"
+        if action == "revoke":
+            # 身份在读写记录前解析：撤销没有执行，原授权未改动，不能报成结果未知。
+            message = "当前会话没有可核验的本人飞书身份（PERSONAL_IDENTITY_UNAVAILABLE），未执行撤销，已存本人授权未改动。"
         return (
-            str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。",
+            message,
             "not_started",
             advice,
             {**details, "reason_code": "PERSONAL_IDENTITY_UNAVAILABLE", "available_entry": entry},

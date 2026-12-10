@@ -607,12 +607,6 @@ def oauth_status(agent, *, revoke=False):
             str(exc), phase=phase, provider_code=exc.provider_code, reason_code=exc.reason_code,
         ) from None
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        # 查询认不出唯一可核验发起人仍是身份问题，保留原因码供状态指引与存储/范围故障区分；撤销可能已写入，不改原分类。
-        if not revoke and isinstance(exc, HostActorError):
-            raise FeishuOAuthError(
-                "当前会话没有可核验的本人飞书身份。", phase=phase, reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
-                original_error_type=type(exc).__name__,
-            ) from None
         raise FeishuOAuthError(
             "本人授权状态暂时无法核对。", phase=phase, original_error_type=type(exc).__name__,
         ) from None
@@ -634,11 +628,17 @@ def _status_scope(agent, current):
 
 
 def _oauth_status(agent, *, revoke):
+    phase = "revoke" if revoke else "probe"
     current = getattr(agent, "_current_run_params", None)
     owner = owner_identity_from_config(agent.config)
     needs_scope = revoke or owner.provider != "feishu" or owner.owner_kind != "user"
     scope = _status_scope(agent, current) if current and needs_scope else None
-    actor = oauth_actor(agent, scope)
+    try:
+        actor = oauth_actor(agent, scope)
+    except HostActorError as exc:
+        # 认不出唯一可核验发起人：在读写记录之前拒绝，查询与撤销都如实报身份问题，未改动任何记录。
+        raise FeishuOAuthError("当前会话没有可核验的本人飞书身份。", phase=phase, reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
+                               original_error_type=type(exc).__name__) from None
     with _credential_mutation(agent, oauth_path(agent, actor)) as admission:
         row = read_json_object_report(oauth_path(agent, actor), context="oauth.status").payload
         if revoke and row:

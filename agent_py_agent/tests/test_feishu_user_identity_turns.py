@@ -229,3 +229,15 @@ def test_fresh_gateway_turn_auth_status_reports_a_damaged_row_truthfully(feishu,
     assert '{"oauth_status": "status_unavailable"' in status, status[:1200]
     assert '"status_error": {"reason_code": "OAUTH_STATUS_UNAVAILABLE", "exception_type": "ValueError"}' in status, status[:1200]
     assert 'current_personal_identity_required' not in status
+
+
+# LLM: 本机 TUI 没有唯一飞书管理员时，撤销在读写记录之前就认不出本人：如实报身份问题且未执行（not_started），
+#   不是 OAUTH_RUNTIME_ERROR/结果未知，回合也不被阻断。
+# 函数用途: 经真实 Gateway 回合锁定身份失败的撤销结果。
+def test_fresh_gateway_turn_revoke_without_identity_says_so(feishu):
+    search_world._owner(feishu, 'tui_main', admins=(), authorize=False)
+    _agent, _response, (revoke,) = _turn(_gateway(feishu), 'tui_main', [{'action': 'revoke'}], tool='feishu_auth')
+    head = revoke.partition('\n')[0]
+    assert 'status=failed' in head and 'effect_outcome=not_started' in head, revoke[:1500]
+    assert 'PERSONAL_IDENTITY_UNAVAILABLE' in revoke and '未执行撤销' in revoke, revoke[:1500]
+    assert 'OAUTH_RUNTIME_ERROR' not in revoke and 'OUTCOME_UNKNOWN' not in revoke, revoke[:1500]
