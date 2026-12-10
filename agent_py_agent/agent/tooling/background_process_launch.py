@@ -179,10 +179,6 @@ class _StartupAuthorityTimeout(TimeoutError):
     """本代启动观察在取得进程记录锁前用完预算。"""
 
 
-class _StartupHostExited(RuntimeError):
-    """本代宿主在等待进程记录锁期间已按出生身份确认退出。"""
-
-
 # LLM: 准入与交接在原 Store 锁内；Popen 只执行一次，提交后异常恢复原 session；未交出的 stdio 由本入口关闭。
 # 函数用途: 预留资源并启动独立 host，交接成功后返回原句柄及管道，失败精确清理。
 def start_background_process(
@@ -329,7 +325,7 @@ def start_background_process(
             record = transaction.write({**current, "handoff_confirmed": True})
         handed_off = True
         return HostedBackgroundProcess(process, record, store.root)
-    except (_StartupAuthorityTimeout, _StartupHostExited) as exc:
+    except _StartupAuthorityTimeout as exc:
         if process is None and not record.get("revision"):
             raise BackgroundLaunchError(exc, record, True) from exc
         # 原记录锁仍可能被占用：先只按出生身份终止本次尚未交接的已知实例，不以 OS 回执代签持久退出。
@@ -461,31 +457,17 @@ def _observe_startup(
     deadline = time.monotonic() + max(0.0, timeout)
     settled_at = None
     host_exited = False
-    lock_wait_started: float | None = None
-    next_liveness_probe = 0.0
 
     def check_authority_wait() -> None:
-        nonlocal lock_wait_started, next_liveness_probe
-        now = time.monotonic()
-        if now >= deadline:
+        if time.monotonic() >= deadline:
             raise _StartupAuthorityTimeout("managed background startup authority lock deadline")
-        # 仅在确实发生锁竞争等待时按 0.1s 节流探测宿主出生身份（不取锁）：无竞争路径零额外开销，
-        # 短命令写完 exited 后退出的正常读盘不会被提前打断；锁被长占时死宿主快速失败而不空等默认 30s。
-        if lock_wait_started is None:
-            lock_wait_started = now
-            next_liveness_probe = now + 0.1
-        elif now >= next_liveness_probe:
-            next_liveness_probe = now + 0.1
-            if _process_instance_terminated(host_pid, birth):
-                raise _StartupHostExited("managed background host exited while waiting for authority lock")
 
     while True:
         raise_if_cancelled()
-        lock_wait_started = None
         try:
             with store.transaction(wait_check=check_authority_wait) as transaction:
                 record = transaction.load(session_id)
-        except (_StartupAuthorityTimeout, _StartupHostExited):
+        except _StartupAuthorityTimeout:
             raise
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise OSError("managed background authority unreadable") from exc
