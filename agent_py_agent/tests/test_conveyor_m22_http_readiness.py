@@ -223,7 +223,9 @@ def test_500_status_requests_while_all_business_workers_are_busy():
             polls = [sockets.enter_context(connect(listener)) for _ in range(500)]
             for _ in range(workers):
                 sockets.enter_context(request(listener, "POST", "/ask"))
-            eventually(lambda: listener.started == workers, timeout=2)
+            # 前置条件只是 128 个业务请求都已占住执行槽；CI 并发分片里接入与起线程可超过原 2 秒，条件一成立即返回。
+            # 被测的是之后 500 个状态请求在排队超时内全部答复，那条断言不放宽。
+            eventually(lambda: listener.started == workers, timeout=30)
             started = time.monotonic()
             for client in polls:
                 client.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
