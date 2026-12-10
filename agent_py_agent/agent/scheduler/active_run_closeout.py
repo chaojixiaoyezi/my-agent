@@ -772,13 +772,16 @@ class RoundSupervision:
             round_runtime_facts,
             target_effects_possible,
         )
-        children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
-        if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
-            return
-        _, _, final_effects, _, _ = round_runtime_facts(agent, current, children)
-        _, process_effect, _ = round_process_facts(agent, current, children)
-        effects = (watch['effects_possible'] or final_effects or process_effect or target_effects_possible(current)
+        effects = (watch['effects_possible'] or target_effects_possible(current)
                    or current.get('delivery_status') in ('sent', 'pending'))
+        if not effects:
+            # 只有准备判为可补跑时才需重证无副作用；已确认可能生效的旧轮始终按结果未知收口。
+            children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
+            if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
+                return
+            _, _, effects, _, _ = round_runtime_facts(agent, current, children)
+            if not effects:
+                _, effects, _ = round_process_facts(agent, current, children)
         status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', watchdog.STALL_CODE)
         receipt = {'schema': 'scheduler-round-stall.v1', 'settled_by': 'system', 'settled_at': now,
                    'reason_code': watchdog.STALL_CODE, 'cleanup_confirmed': bool(current.get('cancel_cleanup_confirmed')),

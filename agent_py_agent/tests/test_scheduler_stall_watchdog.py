@@ -691,7 +691,8 @@ def test_stop_then_restart_executes_pinned_workflow_with_skip_if_running(tmp_pat
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-def test_effectful_stalls_in_same_observation_window_cross_pages_as_one_decision(tmp_path, owner):
+def test_effectful_stalls_in_same_observation_window_cross_pages_as_one_decision(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation import task_resources
     from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
     from agent_py_agent.agent.scheduler.watchdog import CHECK_PAGE_COUNT
 
@@ -707,6 +708,14 @@ def test_effectful_stalls_in_same_observation_window_cross_pages_as_one_decision
         _legacy_cancelled(agent, _child(agent, old), pid=_dead_pid(), fresh_session_id=False)
         jobs.append(job)
         runs.append(old)
+    read_facts = task_resources.round_runtime_facts
+
+    def evidence_after_stop(host, row, children):
+        if row['run_id'] == runs[-1]['run_id'] and row.get('cancel_initiated_by') == 'system':
+            raise OSError('post-stop projection unavailable')
+        return read_facts(host, row, children)
+
+    monkeypatch.setattr(task_resources, 'round_runtime_facts', evidence_after_stop)
     _advance(agent, max(old['watchdog']['check_at'] for old in runs) + 1, ticks=9)
     assert all(_terminal(repo, old)['status'] == 'unknown' for old in runs)
     assert not any(r.get('makeup_for') for job in jobs for r in _job_runs(repo, job['job_id']))
