@@ -679,31 +679,30 @@ class RuntimeGovernanceTool(BaseTool):
     # LLM: 原执行器按真实动作锁定写根；参数不能注入任意根，status不声明写入，不放宽主/子路径或审批。
     # 函数用途: 向宿主声明准确服务状态与用户unit写入目录。
     def effective_write_roots(self, arguments, write_boundary, workspace_root):
-        if arguments.get('action') not in WRITES:
+        action = arguments.get('action')
+        if action not in WRITES:
             return ()
-        if arguments.get('action') == 'settle_stale_attempts':
-            # 与本 owner 的无过滤 reconcile_apply 结清同一写面：owner 目录与本机网关状态计数。
-            root = getattr(getattr(self.agent, 'home_paths', None), 'owner_home_dir', None)
-            return tuple(str(path) for path in (root, self.workspace) if path is not None)
-        if arguments.get('action') in {'reconcile_apply', 'quarantined_wakes_dismiss', 'quarantined_wakes_replay'}:
-            root = getattr(getattr(self.agent, 'home_paths', None), 'owner_home_dir', None)
+        if action in {'reconcile_apply', 'quarantined_wakes_dismiss', 'quarantined_wakes_replay', 'settle_stale_attempts'}:
+            home = getattr(self.agent, 'home_paths', None)
+            root = getattr(home, 'owner_home_dir', None)
+            own = getattr(home, 'owner_id', None)
             owner_id = arguments.get('owner_id')
-            if owner_id and owner_id != getattr(getattr(self.agent, 'home_paths', None), 'owner_id', None):
+            cross_owner = bool(owner_id and owner_id != own)
+            if cross_owner:
                 from ..user_space.owner_resolver import (
                     home_paths_with_owner,
                     owner_identity_from_owner_id,
                     resolve_owner_home,
                 )
 
-                home = self.agent.home_paths
                 root = home_paths_with_owner(home, resolve_owner_home(home.root, owner_identity_from_owner_id(owner_id))).owner_home_dir
             roots = [str(root)] if root is not None else []
-            own = getattr(getattr(self.agent, 'home_paths', None), 'owner_id', None)
-            if self.workspace is not None and _is_unfiltered_reconcile_apply(arguments, own):
+            if self.workspace is not None and not cross_owner and (
+                    action == 'settle_stale_attempts' or _is_unfiltered_reconcile_apply(arguments, own)):
                 roots.append(str(self.workspace))
             return tuple(roots)
         roots = [str(self.workspace)] if self.workspace is not None else []
-        if arguments.get('action') == 'configure_watchdog_service':
+        if action == 'configure_watchdog_service':
             roots.append(str(Path.home() / '.config/systemd/user'))
         return tuple(roots)
 
