@@ -420,7 +420,7 @@ def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(ow
             'error_message': '执行者已死亡，已开工操作的结果未知；不会自动重做。'}  # recovery.settle_dead_run 的收口
     state = {'job': {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
                      'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0}}}
-    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash1'}, now=1000.0)
+    state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash1', 'started_at': 970.0}, now=1000.0)
     state['job'] = apply_attention(state['job'], {**dead, 'run_id': 'srun_crash2'}, now=1120.0)  # 未建运行就死
     attention = state['job']['attention']
     assert [item['event'] for item in attention['notices']] == ['uncertain']  # 同因只提醒一次
@@ -429,6 +429,8 @@ def test_crashed_round_offers_settle_once_and_settle_reaches_the_orphaned_run(ow
     assert '/schedule settle job01 done' in text and 'redo' in text and '等人工输入' not in text
     assert [item['workflow_run_id'] for item in attention['uncertain']] == [
         orphan_id, round_workflow_run_id('srun_crash2')]
+    # 轮次时间是本轮开工时刻（RG P3：曾写成恢复时发现崩溃的时刻）；没有开工时刻时才退回发现时刻。
+    assert [item['at'] for item in attention['uncertain']] == [970.0, 1120.0]
     assert state['job']['status'] == 'active'
 
     def update(job_id, change):

@@ -203,7 +203,9 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         if uncertain:
             items = [item for item in attention.get('uncertain', []) if isinstance(item, dict)]
             item = {'scheduler_run_id': str(run.get('run_id') or ''), 'rule_id': str(run.get('rule_id') or ''),
-                    'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause, 'at': now,
+                    # 轮次时间取本轮开工时刻（崩溃/中断在下一次领取或恢复时才收口，不能写成发现时刻）。
+                    'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause,
+                    'at': float(run.get('started_at') or now),
                     'script_effects': str(facts.get('script_effects') or ''), 'decision': None}
             items.append(item)
             if len(items) > UNCERTAIN_MAX_ENTRIES:
