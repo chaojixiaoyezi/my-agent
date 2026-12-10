@@ -6,12 +6,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import time
 from urllib.parse import quote, urlencode
 
 from ..adapter.feishu_cloud import FeishuCloudError, FeishuUserReadError, user_read_error
 from ..settings.capability_config import FEISHU_USER_OPTIONAL_SCOPES, FEISHU_USER_SCOPES
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class DocsReadLimits:
@@ -75,6 +78,8 @@ _URL_PATHS = {'docx': 'docx', 'doc': 'docs', 'sheet': 'sheets', 'bitable': 'base
 _PUBLIC_DOC_ORIGIN = 'https://www.feishu.cn'
 _ADVANCED_PERMISSION_NOTE = ('多维表格开启高级权限时，若你没有「可管理」权限，飞书可能返回空数据而不报错；'
                              '确认表里有数据却查不到时，请联系表格管理员。')
+# 通讯录「无用户权限 / 无部门权限」：目标用户不在本应用的通讯录权限范围内（本人 token 还叠加授权人的组织架构可见范围）。
+_CONTACT_RANGE_CODES = frozenset({40004, 41050})
 
 
 # LLM: 拒绝只说明字段、期望形状和修法，不替用户补值；网络前抛出时没有任何副作用。
@@ -194,11 +199,13 @@ def _validate_resource(params: dict, expected: str) -> None:
 # LLM: 预算只约束可选补充；首个主请求总能发出。每次调用都走同一本人身份请求函数并按本人只读口径重分类错误。
 # 类用途: 记录本次调用的请求数与截止时间，统一发出只读请求。
 class _ReadSession:
-    def __init__(self, adapter, request, requested_scopes=frozenset()):
+    def __init__(self, adapter, request, requested_scopes=frozenset(), admin=False):
         self.adapter = adapter
         self.request = request
         # 本人授权申请过的 scope（等于部署配置，授权记录已核对一致）；没申请的可选 scope 不发注定失败的请求。
         self.requested_scopes = frozenset(requested_scopes)
+        # 调用人是否为已绑定的管理员：只有管理员能在开发者后台做决定，普通用户的说明不带后台步骤。
+        self.admin = admin
         self.deadline = time.monotonic() + _LIMITS.CALL_BUDGET_SECONDS
         self.requests = 0
 
@@ -301,11 +308,11 @@ def _resolve(session: _ReadSession, params: dict, expected: str) -> str:
 
 # LLM: 入口只接已通过 validate_user_read_params 的参数和宿主构造的本人身份请求函数；结果只含本次调用的数据。
 # 函数用途: 执行一个本人只读动作，返回可直接序列化的结果（含 coverage 与 request_count）。
-def run_user_read(adapter, request, params: dict, *, owner_id: str, requested_scopes=frozenset()) -> dict:
+def run_user_read(adapter, request, params: dict, *, owner_id: str, requested_scopes=frozenset(), admin=False) -> dict:
     if params['action'] not in _FIELDS:
         raise ValueError('不是本人只读动作。')
     validate_user_read_params(params)
-    session = _ReadSession(adapter, request, requested_scopes)
+    session = _ReadSession(adapter, request, requested_scopes, admin)
     coverage = _Coverage()
     authority = ('user', owner_id, str(getattr(adapter, 'app_id', '') or ''), str(getattr(adapter, 'actor_id', '') or ''))
     try:
@@ -338,6 +345,8 @@ def docs_search_live_view(result: dict) -> str:
     for row in result.get('items') or []:
         view = {key: row[key] for key in ('title', 'type', 'resource_id', 'url', 'owner_name', 'updated_at',
                                           'excerpt_status') if row.get(key) not in (None, '')}
+        if row.get('owner_is_self') and not view.get('owner_name'):
+            view['owner_name'] = '本人'
         if not view.get('owner_name') and row.get('owner_id'):
             view['owner_id'] = row['owner_id']
         if row.get('excerpts'):
@@ -432,13 +441,17 @@ def _attach_metadata(session: _ReadSession, items: list[dict], coverage: _Covera
 
 
 # LLM: 姓名只按本人 token 现查、只存在于本次结果；缺通讯录权限时整批留空并给一条说明，不改用机器人身份绕过。
+#   本人 open_id 是宿主核验过的授权身份（授权时已与 /authen/v1/user_info 比对）：本人的文档不查通讯录（应用的通讯录
+#   权限范围可能连本人都不含），只标 owner_is_self，模型视图显示「本人」；授权记录不存姓名，不为此新增存储。
 # 函数用途: 为命中所有者补姓名，查询人数有上限。
 def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Coverage) -> None:
-    owners = list(dict.fromkeys(row['owner_id'] for row in items if row['owner_id'].startswith('ou_')))
+    self_id = str(getattr(session.adapter, 'actor_id', '') or '')
+    owners = list(dict.fromkeys(row['owner_id'] for row in items
+                                if row['owner_id'].startswith('ou_') and row['owner_id'] != self_id))
     other_ids = sum(1 for row in items if row['owner_id'] and not row['owner_id'].startswith('ou_'))
     if other_ids:
         coverage.reason('owner_id_not_open_id', f'{other_ids} 个命中的所有者编号不是 open_id，无法查姓名，已留空。', {'count': other_ids})
-    names, failed = {}, 0
+    names, failed, codes = {}, 0, {}
     for index, owner in enumerate(owners):
         if index >= _LIMITS.NAME_LOOKUPS_MAX:
             rest = len(owners) - index
@@ -459,6 +472,9 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
                     {'required_scopes': list(_SCOPES['contact'])})
                 break
             failed += 1
+            # 只留飞书数值错误码及次数（不含编号、姓名、正文）：范围拒绝、离职、限流靠它区分；无码的失败只计入 count。
+            if type(exc.provider_code) is int:
+                codes[str(exc.provider_code)] = codes.get(str(exc.provider_code), 0) + 1
             continue
         user = data.get('user')
         name = user.get('name') if isinstance(user, dict) else None
@@ -468,8 +484,19 @@ def _attach_owner_names(session: _ReadSession, items: list[dict], coverage: _Cov
             failed += 1
     for row in items:
         row['owner_name'] = names.get(row['owner_id'], '')
+        if self_id and row['owner_id'] == self_id:
+            row['owner_is_self'] = True
     if failed:
-        coverage.reason('owner_names_partial', f'{failed} 位所有者的姓名没有查到（可能已离职或不在你的通讯录可见范围），已留空。', {'count': failed})
+        message = f'{failed} 位所有者姓名暂不可见，已留空。'
+        ranged = sorted(code for code in codes if int(code) in _CONTACT_RANGE_CODES)
+        if ranged and session.admin:
+            message += (f'其中 {sum(codes[code] for code in ranged)} 位被飞书以不在本应用通讯录权限范围内拒绝（错误码 {"、".join(ranged)}）。'
+                        '请管理员决定：是否在飞书开发者后台 → 本应用 →「权限管理」→「数据权限」→「通讯录权限范围」加入这些人所在的部门'
+                        '（或选择全部成员），再创建并发布新版本；生效后重新搜索即可显示姓名。不扩大则姓名继续留空，命中、链接与更新时间不受影响。'
+                        '若范围已包含他们仍被拒，则是管理后台的组织架构可见范围对授权人隐藏了这些人，同样由管理员决定是否放开。')
+        coverage.reason('owner_names_partial', message, {'count': failed, 'provider_codes': codes})
+        _LOGGER.warning('docs_search owner names unresolved: failed=%d provider_codes=%s',
+                        failed, json.dumps(codes, sort_keys=True))
 
 
 def _search_terms(key: str) -> list[str]:
