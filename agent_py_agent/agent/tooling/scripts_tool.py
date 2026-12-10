@@ -339,6 +339,9 @@ def _plain(value):
 def _outcome(name, data, ok=True, code='', *, effect_outcome='', failure_stage='', next_action='', reported_error_code=''):
     if isinstance(data, dict) and data.get('effect_outcome'):
         effect_outcome = data['effect_outcome']
+        # 原操作已由用户确认仍保留在业务回执中；失败的工具调用使用工具协议的确定失败状态。
+        if not ok and effect_outcome == 'confirmed':
+            effect_outcome = 'failed'
     if not ok and not effect_outcome:
         cleanup_unverified = isinstance(data, dict) and (
             bool((data.get('escalation_context') or {}).get('cleanup_error'))

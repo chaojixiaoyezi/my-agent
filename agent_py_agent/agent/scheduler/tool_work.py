@@ -83,15 +83,23 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         return
     action = claim.run['tool']
     active_run = service.repository.get_active_run(claim.run_id) or claim.run
-    prior_state, prior_record = _lookup_prior_workflow_run(agent, claim, action, active_run=active_run)
-    if prior_state == 'defer':
-        _defer_scheduled_tool_transiently(service, claim)
-        return None
-    reconciled_from_store = prior_state == 'found' and prior_record is not None
-    if reconciled_from_store:
-        ok, code, effect_outcome, details, parsed, output = _project_persisted_workflow_run(
-            agent, prior_record,
+    prior_state, prior_run_id, prior_projected = _lookup_prior_workflow_attempt(
+        agent, claim, action, active_run=active_run,
+    )
+    if prior_state == 'unknown':
+        _settle_unknown_prior_workflow_round(
+            agent, service, claim, signal, workflow_run_id=prior_run_id, active_run=active_run,
         )
+        return None
+    reconciled_from_store = prior_state in ('resumable_pause', 'settled') and prior_projected is not None
+    if reconciled_from_store:
+        prior_record, outcome = prior_projected
+        ok = outcome.ok
+        code = outcome.error_code or ''
+        effect_outcome = outcome.effect_outcome or ''
+        parsed = outcome.result_envelope if isinstance(outcome.result_envelope, dict) else None
+        output = json.dumps(parsed, ensure_ascii=False) if isinstance(parsed, dict) else outcome.output
+        details = _prior_record_failure_details(prior_record, parsed)
         result_view = _ProjectedWorkflowToolResult(ok=ok, error_code=code, effect_outcome=effect_outcome)
         call_id = f'host-tool-{claim.run_id}'
     else:
@@ -213,174 +221,101 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         error_code=code, error_message=error_message, now=now)
 
 
-def _defer_scheduled_tool_transiently(service, claim) -> None:
-    """运行账本读取失败或运行仍未退出时按瞬态让出，不重跑步骤也不提前收口本轮。"""
-    from ..conversation.background_execution import BackgroundCompactSliceYield
-    from ..conversation.claim_execution_binding import current_claim_execution
-
-    if current_claim_execution() is not None:
-        raise BackgroundCompactSliceYield('workflow run store read deferred')
-    service.release(claim, now=time.time())
-
-
-def _lookup_prior_workflow_run(agent, claim, action: dict, *, active_run: dict) -> tuple[str, object | None]:
-    """以 WorkflowRunStore 为唯一真值，按最新早先代次向回取第一条存在记录（structured_result 仅作编号提示）。"""
-    if action.get('name') != 'workflows':
-        return 'none', None
-    owner_home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
-    if owner_home is None:
-        return 'none', None
+def _lookup_prior_workflow_attempt(
+    agent,
+    claim,
+    action: dict,
+    *,
+    active_run: dict,
+) -> tuple[str, str, tuple[object, object] | None]:
+    """仅对 claim_epoch >= 2 的 workflows(action='run') 按最新早先代次查首条存在记录，绝不使用提示或跨新记录回翻。"""
     arguments = action.get('arguments') if isinstance(action.get('arguments'), dict) else {}
-    recorded = active_run.get('structured_result') if isinstance(active_run.get('structured_result'), dict) else None
-    hint_run_id = str(recorded.get('workflow_run_id') or '').strip() if recorded is not None else ''
-    if arguments.get('action') != 'run' and not hint_run_id:
-        return 'none', None
-    from ..workflows.run_store import WorkflowRunStore, interrupted_orphan_record
+    claim_epoch = int(active_run.get('claim_epoch') or 1)
+    owner_home = getattr(getattr(agent, 'home_paths', None), 'owner_home_dir', None)
+    if (
+        action.get('name') != 'workflows'
+        or arguments.get('action') != 'run'
+        or claim_epoch < 2
+        or owner_home is None
+    ):
+        return 'none', '', None
+    from ..workflows.run_store import WorkflowRunStore
     from .monitor_attention import round_workflow_run_id
 
     try:
         store = WorkflowRunStore(owner_home)
     except _WORKFLOW_STORE_READ_ERRORS:
-        return 'defer', None
-    epoch_cap = max(1, int(active_run.get('claim_epoch') or 1))
-    candidate_ids = [round_workflow_run_id(claim.run_id, epoch) for epoch in range(epoch_cap - 1, 0, -1)]
-    if hint_run_id and hint_run_id not in candidate_ids:
-        try:
-            store._folder(hint_run_id)
-        except ValueError:
-            pass
-        except _WORKFLOW_STORE_READ_ERRORS:
-            return 'defer', None
-        else:
-            candidate_ids.append(hint_run_id)
-    if not candidate_ids:
-        return 'none', None
+        return 'unknown', round_workflow_run_id(claim.run_id, claim_epoch - 1), None
     expected_workflow_id = str(arguments.get('workflow_id') or '').strip()
-    for candidate_id in candidate_ids:
+    for epoch in range(claim_epoch - 1, 0, -1):
+        candidate_id = round_workflow_run_id(claim.run_id, epoch)
         try:
             record = store.load_run(candidate_id)
         except FileNotFoundError:
             continue
         except _WORKFLOW_STORE_READ_ERRORS:
-            return 'defer', None
-        if expected_workflow_id and record.workflow_id != expected_workflow_id:
-            continue
-        if record.status in ('running', 'waiting_for_agent', 'cancelling'):
-            if record.status == 'running':
-                try:
-                    exited = store.holder_process_exited(record.workflow_run_id)
-                except _WORKFLOW_STORE_READ_ERRORS:
-                    return 'defer', None
-                if exited:
-                    return 'found', interrupted_orphan_record(record, now=time.time()) or record
-            return 'defer', None
-        return 'found', record
-    return 'none', None
+            return 'unknown', candidate_id, None
+        if expected_workflow_id and getattr(record, 'workflow_id', '') != expected_workflow_id:
+            return 'unknown', candidate_id, None
+        return _classify_prior_workflow_record(agent, store, record)
+    return 'none', '', None
 
 
-def _project_persisted_workflow_run(
+def _classify_prior_workflow_record(
     agent,
+    store,
     record,
-) -> tuple[bool, str, str, dict, dict, str]:
-    """将 WorkflowRunStore 最新记录按与首轮 WorkflowsTool.execute_scoped 同一口径投影为回执。"""
-    from ..tooling.result_display import workflow_result_display
-    from ..tooling.workflows_tool import (
-        WorkflowsTool,
-        _unknown_step_error_tail,
-        definite_run_failure_effect,
-        workflow_recovery_query,
-    )
-    from ..workflows.run_store import (
-        _INTERRUPTED_PAUSE_TYPES,
-        _run_payload,
-        prior_settlement,
-        steps_awaiting_decision,
-    )
-    from .monitor_attention import STOP_INTERRUPTED_CODE
+) -> tuple[str, str, tuple[object, object] | None]:
+    from ..tooling.workflows_tool import WorkflowsTool
+    from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES
 
-    owner_home = agent.home_paths.owner_home_dir
-    owner_id = getattr(agent.home_paths, 'owner_id', '')
-    data = _run_payload(record)
-    settlement = prior_settlement(record)
-    awaiting_decision = bool(steps_awaiting_decision(record))
-    if settlement is not None and not awaiting_decision and data.get('effect_outcome') == 'unknown':
-        data = {
-            **data,
-            'effect_outcome': 'confirmed' if settlement.get('decision') == 'confirm_done' else 'failed',
-        }
-    if data.get('status') == 'cancelled':
-        data = {
-            **data,
-            'needs_repair': False,
-            'error_code': str(data.get('error_code') or '').strip() or 'WORKFLOW_CANCELLED',
-        }
-    bp = data.get('breakpoint') if isinstance(data.get('breakpoint'), dict) else {}
-    interrupted_pause = (
+    run_id = str(getattr(record, 'workflow_run_id', '') or '')
+    status = str(getattr(record, 'status', '') or '')
+    bp = record.breakpoint if isinstance(getattr(record, 'breakpoint', None), dict) else {}
+    interrupted = (
         bp.get('error_code') == 'WORKFLOW_PAUSED'
         and bp.get('error_type') in _INTERRUPTED_PAUSE_TYPES
     )
-    crashed_pause = bp.get('error_code') in ('WORKFLOW_EXECUTION_FAILED', 'WORKFLOW_COMPLETION_CLOCK_FAILED')
-    ok = (
-        data.get('status') in ('succeeded', 'queued')
-        or (data.get('status') == 'paused_for_resume' and not data.get('needs_repair'))
-    )
-    code = ''
-    effect = str(data.get('effect_outcome') or '') if ok else ''
-    if not ok:
-        if crashed_pause:
-            code = 'WORKFLOW_EXECUTION_FAILED'
-            effect = str(data.get('effect_outcome') or 'unknown')
-            if bp.get('error_message') and not data.get('error'):
-                data = {**data, 'error': bp['error_message'], 'error_code': bp['error_code']}
-        elif (
-            data.get('status') == 'paused_for_resume'
-            and not interrupted_pause
-            and bp.get('can_resume') is not False
-        ):
-            code = 'WORKFLOW_PAUSED'
-            data = {**data, 'next_action': 'inspect_run'}
-        else:
-            if interrupted_pause and not data.get('error_code'):
-                data = {
-                    **data,
-                    'error_code': (
-                        'WORKFLOW_EXECUTION_FAILED'
-                        if bp.get('error_type') == 'HolderProcessExited'
-                        else STOP_INTERRUPTED_CODE
-                    ),
-                }
-            tools_map = getattr(getattr(agent, 'tools', None), 'tools', None)
-            wf_tool = tools_map.get('workflows') if isinstance(tools_map, dict) else None
-            if not isinstance(wf_tool, WorkflowsTool):
-                wf_tool = WorkflowsTool(owner_home, owner_id=owner_id)
-            code, data, _next_action = wf_tool._build_failure_outcome_fields('run', data, business=False)
-            effect = definite_run_failure_effect(owner_home, data)
-        steps = data.get('steps', [])
-        unknown_step = (
-            any(
-                isinstance(step, dict)
-                and isinstance(step.get('escalation_result'), dict)
-                and step['escalation_result'].get('effect_outcome') == 'unknown'
-                for step in steps
+    if status == 'paused_for_resume':
+        if interrupted:
+            return 'unknown', run_id, None
+        if record.needs_repair is True:
+            unknown_step = any(
+                getattr(step, 'escalation_result', {}).get('effect_outcome') == 'unknown'
+                for step in getattr(record, 'steps', ())
             )
-            if isinstance(steps, list)
-            else False
+            if (
+                getattr(record, 'effect_outcome', '') == 'unknown'
+                or unknown_step
+                or bp.get('can_resume') is False
+                or bp.get('error_code') in ('WORKFLOW_EXECUTION_FAILED', 'WORKFLOW_COMPLETION_CLOCK_FAILED')
+            ):
+                return 'unknown', run_id, None
+            kind = 'resumable_pause'
+        elif record.needs_repair is False:
+            kind = 'settled'
+        else:
+            return 'unknown', run_id, None
+    elif status in ('succeeded', 'failed', 'cancelled', 'skipped'):
+        kind = 'settled'
+    else:
+        return 'unknown', run_id, None
+
+    tools_map = getattr(getattr(agent, 'tools', None), 'tools', None)
+    wf_tool = tools_map.get('workflows') if isinstance(tools_map, dict) else None
+    if not isinstance(wf_tool, WorkflowsTool):
+        wf_tool = WorkflowsTool(
+            agent.home_paths.owner_home_dir,
+            owner_id=getattr(agent.home_paths, 'owner_id', ''),
         )
-        if awaiting_decision or data.get('effect_outcome') == 'unknown' or unknown_step:
-            reported_code = code
-            prior_next = str(data.get('next_action') or '').strip() if code != 'WORKFLOW_PAUSED' else ''
-            data = {**data, 'effect_outcome': 'unknown', 'reported_error_code': reported_code}
-            if not (data.get('error') or data.get('error_message')) and (detail := _unknown_step_error_tail(steps)):
-                data['error_message'] = detail
-            original_run_id = data.get('workflow_run_id')
-            if isinstance(original_run_id, str) and original_run_id:
-                data['recovery_query'] = workflow_recovery_query(original_run_id)
-                if not prior_next:
-                    prior_next = data['recovery_query']['instruction']
-            if prior_next:
-                data['next_action'] = prior_next
-            code = 'WORKFLOW_RECONCILIATION_REQUIRED'
-            effect = 'unknown'
+    try:
+        outcome = wf_tool.project_persisted_run_outcome(store, record)
+    except _WORKFLOW_STORE_READ_ERRORS:
+        return 'unknown', run_id, None
+    return kind, run_id, (record, outcome)
+
+
+def _prior_record_failure_details(record, parsed: dict | None) -> dict | None:
     step_error_raw = next(
         (
             str(step.error_message)
@@ -390,13 +325,65 @@ def _project_persisted_workflow_run(
         ),
         '',
     ) or next((str(step.error_message) for step in getattr(record, 'steps', ()) if getattr(step, 'error_message', '')), '')
-    details = (
-        {'stderr_preview': step_error_raw}
-        if step_error_raw
-        else ({'breakpoint': bp} if bp.get('error_message') else data)
+    if step_error_raw:
+        return {'stderr_preview': step_error_raw}
+    bp = record.breakpoint if isinstance(getattr(record, 'breakpoint', None), dict) else {}
+    if bp.get('error_message'):
+        return {'breakpoint': bp}
+    return parsed
+
+
+def _settle_unknown_prior_workflow_round(
+    agent,
+    service,
+    claim,
+    signal,
+    *,
+    workflow_run_id: str,
+    active_run: dict,
+) -> None:
+    """上一次尝试已启动但无法确认结果时，走既有 SCHEDULER_RUN_OUTCOME_UNKNOWN 终态收口，绝不延后或自动重做。"""
+    from .execution import close_scheduled_successor_links
+    from .monitor_attention import RUN_OUTCOME_UNKNOWN_CODE
+
+    cause = '本轮工作流的上一次执行已启动，其执行结果无法确认。'
+    now = time.time()
+    body = {
+        'ok': False,
+        'status': 'unknown',
+        'error_code': RUN_OUTCOME_UNKNOWN_CODE,
+        'error_message': cause,
+        'effect_outcome': 'unknown',
+        **({'workflow_run_id': workflow_run_id} if workflow_run_id else {}),
+    }
+    if active_run.get('structured_result') is not None:
+        service.repository.record_rule_result(claim.run_id, claim.claim_id, body)
+    service.conversation_store.tasks.update_status({
+        'task_id': claim.run_id,
+        'status': 'abandoned',
+        'expected_status': 'active',
+        'now': now,
+    })
+    close_scheduled_successor_links(
+        service.conversation_store,
+        run_id=claim.run_id,
+        thread_id=claim.run.get('thread_id'),
+        status='abandoned',
+        now=now,
     )
-    enriched = {**data, 'display': workflow_result_display('run', data, ok=ok, error_code=code)}
-    return ok, code, effect, details, enriched, json.dumps(enriched, ensure_ascii=False)
+    _finish_tool_round(
+        agent,
+        service,
+        claim,
+        signal,
+        status='unknown',
+        response=json.dumps(body, ensure_ascii=False),
+        delivery_status='suppressed',
+        delivery_reason='tool_only_internal_result',
+        error_code=RUN_OUTCOME_UNKNOWN_CODE,
+        error_message=cause,
+        now=now,
+    )
 
 
 def _inject_paused_tool_context(kwargs: dict, run: dict, paused: dict, tool_name: str) -> dict:

@@ -1327,19 +1327,362 @@ def test_transient_workflow_store_read_failure_defers_without_rerunning_or_settl
         with patch.object(WorkflowRunStore, "load_run", transient_unreadable_load):
             case.scheduler.tick(now=1040)
 
-        # Must neither re-run step 1 nor settle the occurrence while the store read fails.
+        # MN3R5: an unreadable prior record after one read settles unknown immediately (no deferral, no re-run).
         assert int(counter.read_text().strip()) == 1
         assert not case.agent.backend.prompts
-        assert case.agent.scheduler_repository.history()[0] == []
-        assert [r["run_id"] for r in case.agent.scheduler_repository.queued_runs(now=1041)] == [srun_id]
-
-        # Once the store read succeeds after exponential neutral backoff (1040 + 60s), it reconciles cleanly.
-        case.scheduler.tick(now=1105)
-        assert int(counter.read_text().strip()) == 1
-        assert not case.agent.backend.prompts
+        assert case.agent.scheduler_repository.queued_runs(now=1041) == []
         row = case.agent.scheduler_repository.history()[0][0]
-        assert row["status"] == "done"
-        assert row["structured_result"]["workflow_run_id"] == wf_run_1
-        assert row["structured_result"]["status"] == "succeeded"
+        assert row["run_id"] == srun_id
+        assert row["status"] == "unknown"
+        assert row["error_code"] == "SCHEDULER_RUN_OUTCOME_UNKNOWN"
+        assert "本轮工作流的上一次执行已启动，其执行结果无法确认" in row["error_message"]
+        _assert_single_unknown_notice(case, provider, wf_run_1)
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+def _assert_single_unknown_notice(case, provider: str, expected_wf_run_id: str) -> None:
+    expected_cause = "本轮工作流的上一次执行已启动，其执行结果无法确认"
+    if provider == "local":
+        rows = [
+            m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+            if m.role == "assistant"
+        ]
+        notices = [m for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
+        assert len(notices) == 1
+        assert notices[0].metadata["monitor_attention_notice"]["event"] == "uncertain"
+        assert "SCHEDULER_RUN_OUTCOME_UNKNOWN" in notices[0].content
+        assert expected_cause in notices[0].content
+        assert expected_wf_run_id in notices[0].content
+    else:
+        notice_attempts = [
+            a for a in case.agent.delivery_service.attempts
+            if a[0].idempotency_key.startswith("monitor-attention:")
+        ]
+        assert len(notice_attempts) == 1
+        assert "SCHEDULER_RUN_OUTCOME_UNKNOWN" in notice_attempts[0][1].content
+        assert expected_cause in notice_attempts[0][1].content
+        assert expected_wf_run_id in notice_attempts[0][1].content
+
+
+@pytest.mark.parametrize("prior_status", ["running", "waiting_for_agent", "cancelling"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_unsettled_or_dead_holder_prior_record_settles_unknown_immediately_and_unblocks_later_rounds(
+    tmp_path, provider, owner_id, prior_status,
+):
+    import dataclasses
+
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.workflows.engine import WorkflowEngine
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+
+    case = _paused_workflow_monitor(
+        tmp_path / "ws", tmp_path / "home", provider, owner_id, on_error="fail",
+    )
+    try:
+        case.scripts.save_script(
+            AssetDescriptor(
+                id=case.script.id, kind="script", name="成功采集步骤", metadata={"effects": "read_only"},
+            ),
+            'import json\nprint(json.dumps({"ok": True}))\n',
+            expected_revision=1,
+        )
+        template = WorkflowEngine(
+            case.agent.home_paths.owner_home_dir,
+            workspace_root=case.agent.tools.workspace_root,
+            owner_id=case.agent.home_paths.owner_id,
+        ).run_workflow("wf_pause")
+        case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+        srun_1 = case.agent.scheduler_repository.queued_runs(now=1000)[0]["run_id"]
+        wf_id1 = round_workflow_run_id(srun_1, 1)
+        wstore = WorkflowRunStore(case.agent.home_paths.owner_home_dir)
+
+        def crash_leaving_unsettled_record(*_args, **_kwargs):
+            wstore.create_run(
+                dataclasses.replace(template, workflow_run_id=wf_id1, status=prior_status, ended_at="")
+            )
+            raise BackgroundAdmissionClosed(f"worker_interrupted_at_{prior_status}")
+
+        with patch(
+            "agent_py_agent.agent.agent_core.tool_only_execution.execute_tool_work",
+            side_effect=crash_leaving_unsettled_record,
+        ):
+            case.scheduler.tick(now=1001)
+
+        # First retry settles unknown immediately with zero deferral and exactly one uncertain notice.
+        case.scheduler.tick(now=1040)
+        assert case.agent.scheduler_repository.queued_runs(now=1041) == []
+        rows_1 = case.agent.scheduler_repository.history(job_id=case.job_id)[0]
+        assert len(rows_1) == 1
+        assert rows_1[0]["run_id"] == srun_1
+        assert rows_1[0]["status"] == "unknown"
+        assert rows_1[0]["error_code"] == "SCHEDULER_RUN_OUTCOME_UNKNOWN"
+        assert "本轮工作流的上一次执行已启动，其执行结果无法确认" in rows_1[0]["error_message"]
+        _assert_single_unknown_notice(case, provider, wf_id1)
+
+        # Later scheduled rounds are not blocked and execute normally.
+        case.agent.scheduler_service.enqueue_ready_runs(now=1120)
+        queued_2 = case.agent.scheduler_repository.queued_runs(now=1120)
+        assert len(queued_2) == 1 and queued_2[0]["run_id"] != srun_1
+        srun_2 = queued_2[0]["run_id"]
+        case.scheduler.tick(now=1121)
+        rows_2 = case.agent.scheduler_repository.history(job_id=case.job_id)[0]
+        row_2 = next(r for r in rows_2 if r["run_id"] == srun_2)
+        assert row_2["status"] == "done"
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["inspect_run_retry", "epoch1_foreign_hint"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_non_run_workflow_actions_and_epoch1_foreign_hints_execute_normally(
+    tmp_path, provider, owner_id, mode,
+):
+    from pathlib import Path
+
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.workflows.engine import WorkflowEngine
+
+    case = _paused_workflow_monitor(
+        tmp_path / "ws", tmp_path / "home", provider, owner_id, repair_prompt="只读或首轮提示词",
+    )
+    try:
+        foreign_paused = WorkflowEngine(
+            case.agent.home_paths.owner_home_dir,
+            workspace_root=case.agent.tools.workspace_root,
+            owner_id=case.agent.home_paths.owner_id,
+        ).run_workflow("wf_pause")
+        assert foreign_paused.status == "paused_for_resume"
+        store_path = Path(case.agent.home_paths.owner_home_dir) / "data" / "scheduler" / "store.json"
+
+        if mode == "inspect_run_retry":
+            inspect_tool = {
+                "name": "workflows",
+                "arguments": {"action": "inspect_run", "workflow_run_id": foreign_paused.workflow_run_id},
+            }
+            raw = json.loads(store_path.read_text())
+            raw["jobs"][case.job_id]["rules"][0]["tool"] = inspect_tool
+            if raw["jobs"][case.job_id].get("tool"):
+                raw["jobs"][case.job_id]["tool"] = inspect_tool
+            store_path.write_text(json.dumps(raw))
+            case.agent.scheduler_repository._cache = None
+
+            orig_record = case.agent.scheduler_repository.record_rule_result
+            calls = {"n": 0}
+
+            def interrupt_after_record(run_id, claim_id, value, **kwargs):
+                res = orig_record(run_id, claim_id, value, **kwargs)
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise BackgroundAdmissionClosed("synthetic_restart_after_inspect_record")
+                return res
+
+            case.agent.scheduler_repository.record_rule_result = interrupt_after_record
+            case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+            case.scheduler.tick(now=1001)
+            assert not case.agent.backend.prompts
+
+            case.scheduler.tick(now=1040)
+            assert not case.agent.backend.prompts
+            row = case.agent.scheduler_repository.history()[0][0]
+            assert row["status"] == "done" and row["error_code"] == ""
+            assert row["structured_result"]["workflow_run_id"] == foreign_paused.workflow_run_id
+        else:
+            counter = Path(case.agent.tools.workspace_root) / "epoch1_run_count.txt"
+            case.scripts.save_script(
+                AssetDescriptor(
+                    id=case.script.id,
+                    kind="script",
+                    name="首轮正常执行步骤",
+                    access_targets=({"target_id": "cnt", "type": "file", "endpoint": str(counter)},),
+                    metadata={"effects": "read_only"},
+                ),
+                f"import json, pathlib\np = pathlib.Path({str(counter)!r})\n"
+                "n = int(p.read_text().strip()) + 1 if p.exists() else 1\n"
+                "p.write_text(f'{n}\\n')\nprint(json.dumps({'ok': True, 'count': n}))\n",
+                expected_revision=1,
+            )
+            case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+            srun_id = case.agent.scheduler_repository.queued_runs(now=1000)[0]["run_id"]
+            raw = json.loads(store_path.read_text())
+            raw["runs"][srun_id]["structured_result"] = {
+                "workflow_id": "wf_pause",
+                "workflow_run_id": foreign_paused.workflow_run_id,
+                "status": "paused_for_resume",
+                "needs_repair": True,
+            }
+            store_path.write_text(json.dumps(raw))
+            case.agent.scheduler_repository._cache = None
+
+            case.scheduler.tick(now=1001)
+            assert not case.agent.backend.prompts
+            assert counter.exists() and int(counter.read_text().strip()) == 1
+            row = case.agent.scheduler_repository.history()[0][0]
+            assert row["status"] == "done"
+            assert row["structured_result"]["workflow_run_id"] == round_workflow_run_id(srun_id, 1)
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+@pytest.mark.parametrize("orphan_shape", ["running_dead_holder_reserved_step", "persisted_interrupted_orphan"])
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_interrupted_orphan_workflow_record_settles_unknown(
+    tmp_path, provider, owner_id, orphan_shape,
+):
+    import dataclasses
+
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.workflows import concurrency_policy as cp_mod
+    from agent_py_agent.agent.workflows.engine import WorkflowEngine
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore, interrupted_orphan_record
+
+    case = _paused_workflow_monitor(
+        tmp_path / "ws", tmp_path / "home", provider, owner_id,
+        on_error="fail", effects="external", repair_prompt="修复断点",
+    )
+    try:
+        case.scripts.save_script(
+            AssetDescriptor(
+                id=case.script.id, kind="script", name="外部成功脚本", metadata={"effects": "external"},
+            ),
+            'import json\nprint(json.dumps({"ok": True}))\n',
+            expected_revision=1,
+        )
+        template = WorkflowEngine(
+            case.agent.home_paths.owner_home_dir,
+            workspace_root=case.agent.tools.workspace_root,
+            owner_id=case.agent.home_paths.owner_id,
+        ).run_workflow("wf_pause")
+        dead_ident = {**cp_mod._self_identity(), "pid": 99999999}
+        case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+        srun_id = case.agent.scheduler_repository.queued_runs(now=1000)[0]["run_id"]
+        wf_id1 = round_workflow_run_id(srun_id, 1)
+        wstore = WorkflowRunStore(case.agent.home_paths.owner_home_dir)
+
+        def crash_leaving_orphan(*_args, **_kwargs):
+            step0 = dataclasses.replace(
+                template.steps[0],
+                status="running",
+                ended_at="",
+                escalation_result={
+                    "effects": "external",
+                    "attempt_id": "att_1",
+                    "effect_state": "reserved",
+                    "effect_reservation_id": "res_1",
+                },
+            )
+            running_rec = dataclasses.replace(
+                template, workflow_run_id=wf_id1, status="running", ended_at="", steps=(step0,),
+            )
+            wstore.create_run(running_rec)
+            if orphan_shape == "running_dead_holder_reserved_step":
+                with wstore._lock(wf_id1):
+                    data = wstore._read(wf_id1, "run.json")
+                    data["concurrency_claim"] = {"phase": "executing", "callback_identity": dead_ident}
+                    wstore._commit_run_data(wf_id1, data)
+            else:
+                persisted = interrupted_orphan_record(wstore.load_run(wf_id1), now=1001.0)
+                wstore.save_run(persisted)
+            raise BackgroundAdmissionClosed("worker_died_leaving_orphan")
+
+        with patch(
+            "agent_py_agent.agent.agent_core.tool_only_execution.execute_tool_work",
+            side_effect=crash_leaving_orphan,
+        ):
+            case.scheduler.tick(now=1001)
+
+        case.scheduler.tick(now=1040)
+        assert not case.agent.backend.prompts
+        row = case.agent.scheduler_repository.history(job_id=case.job_id)[0][0]
+        assert row["status"] == "unknown"
+        assert row["error_code"] == "SCHEDULER_RUN_OUTCOME_UNKNOWN"
+        assert "本轮工作流的上一次执行已启动，其执行结果无法确认" in row["error_message"]
+        _assert_single_unknown_notice(case, provider, wf_id1)
+    finally:
+        case.agent.scheduler_service.monitor_pool.shutdown()
+
+
+@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
+def test_skipped_workflow_retry_uses_admission_receipt_and_stays_silent(
+    tmp_path, provider, owner_id,
+):
+    import threading
+    import time
+    from pathlib import Path
+
+    from agent_py_agent.agent.agent_core import tool_only_execution as toe_mod
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundAdmissionClosed
+    from agent_py_agent.agent.workflows.engine import WorkflowEngine
+
+    case = _paused_workflow_monitor(
+        tmp_path / "ws", tmp_path / "home", provider, owner_id, on_error="fail",
+    )
+    try:
+        case.scripts.save_script(
+            AssetDescriptor(
+                id=case.script.id, kind="script", name="慢速持有人步骤", metadata={"effects": "read_only"},
+            ),
+            "import time, json\ntime.sleep(1.5)\nprint(json.dumps({'ok': True}))\n",
+            expected_revision=1,
+        )
+        store_path = Path(case.agent.home_paths.owner_home_dir) / "data" / "scheduler" / "store.json"
+        raw = json.loads(store_path.read_text())
+        raw["jobs"][case.job_id]["rules"][0]["tool"]["arguments"]["concurrency_policy"] = "skip_if_running"
+        if raw["jobs"][case.job_id].get("tool"):
+            raw["jobs"][case.job_id]["tool"]["arguments"]["concurrency_policy"] = "skip_if_running"
+        store_path.write_text(json.dumps(raw))
+        case.agent.scheduler_repository._cache = None
+
+        eng = WorkflowEngine(
+            case.agent.home_paths.owner_home_dir,
+            workspace_root=case.agent.tools.workspace_root,
+            owner_id=case.agent.home_paths.owner_id,
+        )
+        holder = threading.Thread(
+            target=lambda: eng.run_workflow("wf_pause", concurrency_policy="skip_if_running"),
+            daemon=True,
+        )
+        holder.start()
+        time.sleep(0.25)
+        try:
+            orig_etw = toe_mod.execute_tool_work
+            calls = {"n": 0}
+
+            def crash_after_skipped_store_write(*args, **kwargs):
+                res = orig_etw(*args, **kwargs)
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise BackgroundAdmissionClosed("synthetic_crash_after_skipped_store_write")
+                return res
+
+            with patch(
+                "agent_py_agent.agent.agent_core.tool_only_execution.execute_tool_work",
+                side_effect=crash_after_skipped_store_write,
+            ):
+                case.agent.scheduler_service.enqueue_ready_runs(now=1000)
+                case.scheduler.tick(now=1001)
+                case.scheduler.tick(now=1040)
+
+            assert calls["n"] == 1
+            row = case.agent.scheduler_repository.history(job_id=case.job_id)[0][0]
+            assert row["status"] == "skipped"
+            assert row["error_code"] == "WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING"
+            if provider == "local":
+                notices = [
+                    m for m in case.agent.conversation_store.messages.recent(case.origin.thread_id, limit=20)
+                    if (m.metadata or {}).get("monitor_attention_notice")
+                ]
+                assert notices == []
+            else:
+                notice_attempts = [
+                    a for a in case.agent.delivery_service.attempts
+                    if a[0].idempotency_key.startswith("monitor-attention:")
+                ]
+                assert notice_attempts == []
+        finally:
+            holder.join(timeout=3.0)
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
