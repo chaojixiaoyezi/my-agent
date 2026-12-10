@@ -224,7 +224,10 @@ def test_srun_d6dffa3c_hard_died_legacy_child_stays_unconfirmed_then_admin_settl
     assert len(records) >= 6, [row.getMessage() for row in records]
     assert len(warnings) == 2, [row.getMessage() for row in warnings]
     assert "escalation" not in warnings[0].getMessage()
-    assert "escalation=admin_settle_required next_action=my-agent runtime-stale-attempts --settle" in warnings[1].getMessage()
+    # 退避到上限的告警说明由调度自行结清、管理员可在对话里提前结清，不再让人去终端执行命令。
+    assert ("escalation=self_settle_at_backoff_saturation next_action=scheduler_settles_round_as_uncertain"
+            " admin_chat_action=runtime_governance(action=settle_stale_attempts)") in warnings[1].getMessage()
+    assert "my-agent " not in warnings[1].getMessage()
     assert all(row.levelno == logging.DEBUG for row in records[2:])
     assert repo.get_active_run(run["run_id"])["cancel_cleanup_confirmed"] is False
 

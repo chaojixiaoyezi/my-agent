@@ -570,11 +570,14 @@ _stop_failure_signatures = OrderedDict()
 _stop_failure_escalations = OrderedDict()
 _stop_failure_log_lock = Lock()
 _stop_retry_logging = ContextVar("subagent_stop_retry_logging", default=None)
-# 只靠本机观察无法自行确认的宿主/工具退出类失败：退避到上限后不再每拍告警，改为提示管理员显式结清。
+# 只靠本机观察无法自行确认的宿主/工具退出类失败：退避到上限后不再每拍告警；定时轮次由调度在同一时点自行结清
+#   （scheduler.dispatch.settle_unconfirmed_cancellation：结果未确认、不重做、提醒一次），管理员可在对话里用治理工具提前结清。
 _ADMIN_SETTLE_REASON_CODES = frozenset({
     "RUNNER_EXIT_UNCONFIRMED", "RUNNER_WORKER_EXIT_UNCONFIRMED", "RUNNER_TOOL_EXIT_UNCONFIRMED",
 })
-_ADMIN_SETTLE_NEXT_ACTION = "my-agent runtime-stale-attempts --settle"
+# 日志与模型可见的下一步：不让任何人去终端执行命令。
+_ADMIN_SETTLE_NEXT_ACTION = ("scheduler_settles_round_as_uncertain"
+                             " admin_chat_action=runtime_governance(action=settle_stale_attempts)")
 
 
 @contextmanager
@@ -588,7 +591,8 @@ def subagent_stop_retry_logging(*, attempts: int, next_retry_s: float, backoff_s
 
 
 # LLM: 同签名去重只在无重试上下文时生效；调度重试照常告警，但退避到上限后、失败全属“无法自行确认退出”类时，
-#   首次告警附管理员结清提示，此后同 run 同签名只记 DEBUG，避免每 15 分钟无限刷屏。签名变化或回到未饱和即恢复告警。
+#   首次告警注明由调度自行结清（管理员可用对话治理动作提前结清），此后同 run 同签名只记 DEBUG，避免每 15 分钟无限刷屏。
+#   签名变化或回到未饱和即恢复告警。
 # 函数用途: 记录停止未确认的失败签名并按重试上下文决定告警级别。
 def _log_unconfirmed_stops(failed):
     failures = {}
@@ -622,7 +626,7 @@ def _log_unconfirmed_stops(failed):
         message = "SUBAGENT_STOP_UNCONFIRMED run_id=%s reason_code=%s attempts=%d next_retry_s=%.3f"
         values = [run_id, ",".join(signature), attempts, next_retry_s]
         if escalated:
-            message += " escalation=admin_settle_required next_action=%s"
+            message += " escalation=self_settle_at_backoff_saturation next_action=%s"
             values.append(_ADMIN_SETTLE_NEXT_ACTION)
         log = logging.getLogger(__name__)
         (log.debug if repeated else log.warning)(message, *values)

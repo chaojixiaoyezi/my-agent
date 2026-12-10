@@ -338,6 +338,31 @@ def test_ordinary_feishu_user_cannot_reach_the_admin_settle_action(tmp_path):
     assert repo.get_active_run(stuck["run_id"])["status"] == "waiting"
 
 
+# LLM: 模型/用户可见的指引不得让 IM 或 TUI 用户去终端执行 my-agent 命令：停止告警的下一步、治理工具说明与沙箱提示。
+def test_guidance_for_stuck_rounds_never_tells_anyone_to_run_a_cli():
+    from agent_py_agent.agent.tooling.runtime_governance_tool import RuntimeGovernanceTool
+    from agent_py_agent.cli.host_state_guard import _tool_hint
+
+    assert "my-agent " not in cancellation._ADMIN_SETTLE_NEXT_ACTION
+    assert "settle_stale_attempts" in cancellation._ADMIN_SETTLE_NEXT_ACTION
+    spec = RuntimeGovernanceTool.model_spec
+    text = json.dumps({"description": spec.description, "schema": spec.input_schema,
+                       "use_cases": spec.hints.use_cases, "examples": spec.hints.examples}, ensure_ascii=False)
+    assert "settle_stale_attempts" in text and "my-agent " not in text and "runtime-stale-attempts" not in text
+    assert _tool_hint(["runtime-stale-attempts", "--settle"]) == (
+        'runtime_governance {"action":"settle_stale_attempts","admin_authorized":true}')
+    # 网关重启冲突/取消回执的下一步指向 gateway_status 工具，不让人去终端跑 my-agent gateway status。
+    import ast
+    import inspect
+
+    from agent_py_agent.agent.gateway_parts import restart_service
+
+    texts = [node.value for node in ast.walk(ast.parse(inspect.getsource(restart_service)))
+             if isinstance(node, ast.Constant) and isinstance(node.value, str) and "next_step" in node.value
+             or isinstance(node, ast.Constant) and isinstance(node.value, str) and "在位请求进度" in node.value]
+    assert texts and all("my-agent " not in text for text in texts) and any("gateway_status" in text for text in texts)
+
+
 # LLM: 结清是 dangerous 写动作：沿工具原审批（always + dangerous），已核验的前台全权限主代理之外都要逐次批准。
 def test_admin_settle_action_resolves_dangerous_and_requires_approval():
     from agent_py_agent.agent.tooling.runtime_governance_tool import WRITES, RuntimeGovernanceTool

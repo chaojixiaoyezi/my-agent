@@ -1301,7 +1301,7 @@ def _append_status_load_errors(
 
 
 # LLM: 只投影 Gateway 启动时写进 state.json 的 unidentified_stale_attempts 计数；0、缺失或非法不出行，
-#   不查 runtime.db、不自动结清（显式结清走 my-agent runtime-stale-attempts --settle）。
+#   不查 runtime.db、不自动结清（管理员在对话里用 runtime_governance settle_stale_attempts 结清）。
 # 函数用途: 在 gateway status 里提醒还有多少条没有进程身份的悬挂运行轮等用户处理。
 def _append_unidentified_stale_attempts(lines: list[str], state: object) -> None:
     count = _int_value(state.get("unidentified_stale_attempts")) if isinstance(state, dict) else 0
