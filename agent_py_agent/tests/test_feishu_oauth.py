@@ -632,3 +632,47 @@ def test_unsupported_token_type_is_not_used_as_bearer(ctx, monkeypatch, token_ty
     with pytest.raises(ValueError):
         oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code')
     assert _row(ctx)['status'] == 'failed'
+
+
+# 常量用途: 2026-12-09 真实飞书探针的 token 返回范围（只申请 13 项，飞书按该账号对本应用的累计授予返回 41 项），
+#   末尾补上本次默认新申请的 2 项 contact 范围。
+_REAL_CUMULATIVE_GRANT = (
+    'auth:user.id:read bitable:app:readonly docx:document:readonly drive:drive:readonly im:chat.managers:write_only '
+    'im:chat.members:read im:chat.members:write_only im:chat.membership_application:read '
+    'im:chat.membership_application:write im:chat.moderation:read im:chat.nickname:read im:chat.nickname:write '
+    'im:chat.user_setting:read im:chat.user_setting:write im:chat:create_by_user im:chat:moderation:write_only '
+    'im:chat:read im:chat:readonly im:chat:update im:feed.flag:read im:feed.flag:write im:feed.shortcut:read '
+    'im:feed.shortcut:write im:feed_group_v1:read im:feed_group_v1:write im:message im:message.group_msg:get_as_user '
+    'im:message.p2p_msg:get_as_user im:message.pins:read im:message.pins:write_only im:message.reactions:read '
+    'im:message.reactions:write_only im:message:readonly im:message:recall im:message:update im:resource '
+    'offline_access search:docs:read search:message sheets:spreadsheet:readonly wiki:wiki:readonly '
+    'contact:contact.base:readonly contact:user.base:readonly')
+
+
+# LLM: 飞书返回的范围是累计授予的超集；多出的范围不能让本人授权失败，保存值如实反映供应商返回。
+# 函数用途: 用真实返回形状验证超集范围下授权保存、token 可用且原任务被唤醒。
+def test_cumulative_granted_scope_superset_from_feishu_is_saved_truthfully(ctx, monkeypatch):
+    dependency, state, payload = _authorize(ctx)
+    arm_input_dependency(ctx.agent, dependency['input_id'])
+    _api(ctx, monkeypatch, {'code': 0, 'access_token': 'Synthetic-Access-Token', 'expires_in': 7200,
+                            'refresh_token': 'Synthetic-Refresh-Token', 'refresh_token_expires_in': 604800,
+                            'token_type': 'Bearer', 'scope': _REAL_CUMULATIVE_GRANT})
+    assert oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code') == {'ok': True, 'status': 'ready'}
+    row = _row(ctx)
+    assert row['status'] == 'ready' and row['granted_scopes'] == _REAL_CUMULATIVE_GRANT
+    assert set(row['requested_scopes']) <= set(_REAL_CUMULATIVE_GRANT.split())
+    assert oauth.user_access_token(ctx.agent) == 'Synthetic-Access-Token'
+    assert len(ctx.store.wakes.pending()) == 1 and not task_has_waiting_input(ctx.agent, ctx.task_id)
+
+
+# LLM: 回调页文案固定，运维须能从日志看出失败阶段与原因；日志不得出现授权码、token 或 state。
+# 函数用途: 验证账号不符的失败留下可诊断且不含秘密的日志行。
+def test_completion_failure_logs_phase_and_reason_without_secrets(ctx, monkeypatch, caplog):
+    dependency, state, payload = _authorize(ctx)
+    arm_input_dependency(ctx.agent, dependency['input_id'])
+    _api(ctx, monkeypatch, actor='ou_other')
+    with caplog.at_level('WARNING', logger=oauth.__name__), pytest.raises(ValueError):
+        oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code')
+    lines = [record.getMessage() for record in caplog.records if 'FEISHU_OAUTH_COMPLETE_FAILED' in record.getMessage()]
+    assert len(lines) == 1 and 'phase=probe' in lines[0] and '不是原发起人' in lines[0]
+    assert all(secret not in lines[0] for secret in ('Synthetic-Code', 'Synthetic-Access-Token', state))

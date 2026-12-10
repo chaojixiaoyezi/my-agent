@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import secrets
 import time
@@ -39,6 +40,7 @@ from .owner_resolver import owner_identity_from_config
 from .task_credentials import _cipher, _credential_mutation, _save_credential_row
 
 _API = "https://open.feishu.cn/open-apis"
+_LOGGER = logging.getLogger(__name__)
 # 常量用途: 原执行权、有界退出与工具写上下文的未结异常须同对象穿透，不能被本地收口成已知失败。
 _UNSETTLED_EXECUTION_ERRORS = (BoundedCallExitUnconfirmedError,
                                ToolWriteContextUnavailable)
@@ -309,7 +311,9 @@ def _ready_row(agent, row, result, *, phase="token_exchange"):
     if "refresh_token_expires_in" in result and not refresh:
         _expires_seconds(result["refresh_token_expires_in"], phase=phase)
     granted = result.get("scope", row.get("granted_scopes", ""))
-    if not isinstance(granted, str) or not set(granted.split()).issubset(row["requested_scopes"]):
+    # 飞书返回该账号对本应用历来授予的全部范围，可多于本次申请（12-09 真实探针：申请 13 项、返回 41 项），
+    # 不能按“须为申请子集”拒收；只校验形状并原样保存，是否覆盖所需范围由状态按 requested ⊆ granted 判断。
+    if not isinstance(granted, str) or len(granted) > 16384 or not granted.isprintable():
         raise FeishuOAuthError("本人授权返回的范围无效。", phase=phase)
     _verify_actor(token, row["actor_id"])
     secret = {"access_token": token, "refresh_token": refresh}
@@ -460,6 +464,10 @@ def complete_oauth(agent, payload, state, code):
             _fail_oauth(agent, actor, input_id)
         phase = exc.phase if isinstance(exc, FeishuOAuthError) and exc.phase == "probe" else "token_exchange"
         provider_code = exc.provider_code if isinstance(exc, FeishuOAuthError) else None
+        # 回调页只给固定文案；运维日志只记本模块固定原因、阶段与供应商错误码，不含授权码、token、URL 或供应商正文。
+        _LOGGER.warning("FEISHU_OAUTH_COMPLETE_FAILED phase=%s provider_code=%s reason=%s",
+                        getattr(exc, "phase", phase), provider_code,
+                        str(exc) if isinstance(exc, FeishuOAuthError) else type(exc).__name__)
         raise FeishuOAuthError(
             "本人授权未完成，请重新发起授权。", phase=phase, provider_code=provider_code,
         ) from None
