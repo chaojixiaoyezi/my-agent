@@ -205,7 +205,9 @@ def test_srun_d6dffa3c_hard_died_legacy_child_stays_unconfirmed_then_admin_settl
     assert agent.subagents.load(child.id).status == "CANCELLED"
     stuck = _backdate_run(repo, run["run_id"])
 
-    # 调度每拍重试：退避到上限后只告警一次并提示管理员结清，后续同签名降为 DEBUG。
+    # 调度每拍重试：退避到上限后只告警一次，后续同签名降为 DEBUG。本用例只验告警止刷与管理员显式结清，
+    #   关掉调度自行结清出口（它由 test_scheduler_stuck_round_self_heal 覆盖）。
+    agent.scheduler_service.cancel_settlement_handler = None
     clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     agent.scheduler_service.cancel_retry_config_provider = lambda: SimpleNamespace(

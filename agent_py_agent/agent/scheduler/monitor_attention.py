@@ -27,9 +27,14 @@ PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 RUNNER_DIED_CODE = 'SCHEDULER_RUNNER_DIED'
 # 网关正常停止（SIGTERM、重启、部署）时本轮目标已开工被中断、回到队列；重新领取时不重跑，按此码收口：结果未确认。
 STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
+# 已请求停止、但执行进程/工具的退出在停止重试退避到上限后仍无法确认的轮次：调度自行结清（dispatch.settle_unconfirmed_cancellation），
+#   结果未确认、不自动重做，后续轮次照常派发。
+CANCEL_UNCONFIRMED_CODE = 'SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED'
 # 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
-                        STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，')}
+                        STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，'),
+                        CANCEL_UNCONFIRMED_CODE: ('', '已停止，但执行进程或工具是否已退出一直无法确认；系统已自动结清这一轮，'
+                                                      '后台继续清理残留进程，')}
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
 
 
@@ -80,7 +85,8 @@ def run_is_uncertain(run) -> bool:
     outcome = _outcome(run)
     # SCHEDULER_RUNNER_DIED：执行本轮的网关进程在执行中退出（崩溃、kill -9、断电），已开工操作的结果未知。
     if run.get('error_code') in ('SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN', 'TOOL_OPERATION_OUTCOME_UNKNOWN',
-                                 'WORKFLOW_RECONCILIATION_REQUIRED', RUNNER_DIED_CODE, STOP_INTERRUPTED_CODE):
+                                 'WORKFLOW_RECONCILIATION_REQUIRED', RUNNER_DIED_CODE, STOP_INTERRUPTED_CODE,
+                                 CANCEL_UNCONFIRMED_CODE):
         return True
     return outcome.get('effect_outcome') == 'unknown' and outcome.get('reason_code') != 'prior_run_unsettled'
 
@@ -200,7 +206,8 @@ def direct_round(run) -> bool:
 # 函数用途: 在原终态事务内更新 job 的 attention、同因计数、退避与可选暂停；纯函数，返回新 job。
 def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     status = str(run.get('status') or '')
-    if not attention_tracks(run):
+    # 已删除的监控没有后续轮次，也没有可提醒、可裁决的监控：不记需处理事项、不排提醒，事实只留在终态历史。
+    if not attention_tracks(run) or job.get('status') == 'deleted':
         return job
     policy = _effective_policy(job)
     updated = dict(job)

@@ -678,6 +678,7 @@ class SimpleAgent(
             )
         # 定时执行收口只凭结构化后续工作事实决定 waiting 还是结算；查询在调用时才读 subagents 等属性，宽限期从配置推出。
         from .scheduler.control import cancel_scheduled_task
+        from .scheduler.dispatch import settle_unconfirmed_cancellation
         from .scheduler.monitor_pool import shared_monitor_pool
 
         self.scheduler_service = SchedulerService(
@@ -691,6 +692,8 @@ class SimpleAgent(
             follow_up=_scheduler_follow_up_policy(self),
             cancellation_handler=lambda run: cancel_scheduled_task(self, self.scheduler_repository, run),
             cancel_retry_config_provider=lambda: self.config,
+            cancel_settlement_handler=lambda run, **facts: settle_unconfirmed_cancellation(
+                self, self.scheduler_repository, run, **facts),
             read_bytes_provider=lambda: self.config.retention_scan_slice_bytes,
         )
         with measure_restart_startup("db_open"):

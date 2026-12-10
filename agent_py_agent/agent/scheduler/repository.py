@@ -1931,6 +1931,7 @@ class _SchedulerWaitingRunOperations:
         *,
         expected_waiting: Mapping[str, object] | None = None,
         expected_deleted_job: Mapping[str, object] | None = None,
+        cancel_settlement: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         terminal_status = result.status
         if terminal_status not in _TERMINAL_RUN_STATUSES:
@@ -1944,6 +1945,12 @@ class _SchedulerWaitingRunOperations:
                 raise SchedulerConflictError("scheduler run is not waiting for task completion")
             if expected_waiting is not None and run != expected_waiting:
                 raise SchedulerConflictError("定时运行的等待状态已变化，请从当前任务与取消记录重新核对。")
+            if cancel_settlement is not None:
+                # 停止重试退避到上限后的系统结清：结清回执与终态同一事务落账，只收口取消已请求而清理仍未确认的原行。
+                if not run.get("cancel_requested_at") or run.get("cancel_cleanup_confirmed") is True:
+                    raise SchedulerConflictError("定时运行的取消清理已确认或未请求取消，不能按未确认清理结清。")
+                run = {**run, "cancel_cleanup_confirmed": True,
+                       "cancel_cleanup_settlement": deepcopy(dict(cancel_settlement))}
             if expected_deleted_job is not None:
                 job = self._require_job(store, str(run["job_id"]))
                 if job["status"] != "deleted" or job != expected_deleted_job:
