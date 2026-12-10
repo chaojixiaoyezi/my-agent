@@ -181,7 +181,7 @@ def test_background_and_terminal_commands_also_get_the_owner_home(tmp_path, monk
     captured: dict[str, dict[str, str]] = {}
 
     # 函数用途: 截下后台启动请求里的子进程环境，并按启动失败返回。
-    def fake_start(request):
+    def fake_start(request, **_options):
         captured["background"] = dict(request.env)
         raise ValueError("captured")
 

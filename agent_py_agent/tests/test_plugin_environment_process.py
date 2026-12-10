@@ -13,10 +13,8 @@ from agent_py_agent.agent.common.cancellation import (
     bind_cancellation_token,
 )
 from agent_py_agent.agent.user_space.owner_resolver import resolve_owner_home
-from agent_py_agent.tests.plugin_environment_fixtures import (
-    delay_first_host_startup,
-    environment_operation,
-)
+from agent_py_agent.tests._managed_process_harness import delay_first_host_startup
+from agent_py_agent.tests.plugin_environment_fixtures import environment_operation
 from agent_py_agent.tests.plugin_wheel_fixtures import make_wheel, package_wheels
 
 

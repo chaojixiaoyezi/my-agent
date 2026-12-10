@@ -42,7 +42,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionTransaction,
 )
 from agent_py_agent.agent.tooling.shell import _background_launch_failure, _background_start_outcome
-from agent_py_agent.tests._managed_process_harness import managed_request
+from agent_py_agent.tests._managed_process_harness import delay_first_host_startup, managed_request
 
 
 # LLM: 仅替换观察层的 Store/进程探测，精确安排读状态后 host 提交终态；禁止真实启动或用 sleep 等待交错。
@@ -640,3 +640,31 @@ def test_other_owners_corrupt_store_does_not_break_new_handoff(tmp_path):
         assert record.status == "running"
     finally:
         assert registry.kill(hosted.record["session_id"], store_root=hosted.store_root)["termination"]["confirmed"]
+
+
+# 回归（HC-2 20261209）：启动等待原先固定 3 秒，CI 负载下宿主冷启动更慢，交接前就放弃（exact-read 用例的
+#   _StartupAuthorityTimeout）。调用方没给窗口、请求也没带期限时用宽上限；屏障把宿主发布 running 拖过 3 秒仍须交接。
+@_requires_background_launcher_identity
+def test_default_startup_wait_adopts_host_slower_than_three_seconds(tmp_path, monkeypatch):
+    barrier = delay_first_host_startup(monkeypatch, hold_seconds=3.5)
+    try:
+        hosted = launch.start_background_process(managed_request(tmp_path, code='print("adopted", flush=True)'))
+        assert hosted.process.wait(timeout=60) == 0
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"], "屏障须落在宿主发布 running 之前"
+    record = launch.ProcessSessionStore(hosted.store_root).load(hosted.record["session_id"]).record
+    assert hosted.record["handoff_confirmed"] and record["status"] == "exited" and record["exit_code"] == 0
+
+
+# 宽窗口不能拖慢死宿主：宿主解释器起不来立刻退出，启动按出生身份当轮判定失败并结清预留，不等满默认窗口。
+@_requires_background_launcher_identity
+def test_default_startup_wait_still_fails_fast_for_dead_host(tmp_path):
+    request = managed_request(tmp_path, env={**os.environ, "PYTHONHOME": str(tmp_path / "missing-python-home")})
+    started = time.monotonic()
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(request)
+    assert time.monotonic() - started < launch.BACKGROUND_START_DEFAULT_WAIT_SECONDS / 3
+    error = caught.value
+    assert error.process is not None and error.cleanup_confirmed and error.record["status"] == "not_started"

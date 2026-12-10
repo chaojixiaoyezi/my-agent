@@ -38,7 +38,20 @@ if TYPE_CHECKING:
 
 # 后台进程启动后等 0.5 秒再判定存活/收集输出：给进程留出启动时间，避免误报启动失败。
 BACKGROUND_START_SETTLE_SECONDS = 0.5
+# 负载高时宿主冷启动（解释器启动加模块导入）会超过 3 秒；死宿主不靠这个上限快速失败，_observe_startup 每轮按出生身份核对。
+# 调用方既没给启动等待、请求也没带宿主期限时，等宿主交接的上限。
+BACKGROUND_START_DEFAULT_WAIT_SECONDS = 30.0
 LAUNCH_SPEC_SCHEMA = "background_process_launch.v6"
+
+
+# LLM: 启动等待取调用方真实剩余期限：显式给出的窗口原样用；否则按请求自带的宿主期限算剩余；两者都没有才用宽上限。
+# 函数用途: 返回本次启动等待宿主交接的秒数。
+def _startup_wait_seconds(request: BackgroundLaunchRequest, explicit: float | None) -> float:
+    if explicit is not None:
+        return explicit
+    if request.deadline_monotonic > 0:
+        return max(0.1, request.deadline_monotonic - time.monotonic())
+    return BACKGROUND_START_DEFAULT_WAIT_SECONDS
 
 
 # LLM: 仅新启动准入调用；不收紧历史validator，可信home不得从cwd补造，共享MCP的业务空字段不参与此门。
@@ -163,11 +176,12 @@ class _StartupAuthorityTimeout(TimeoutError):
 # LLM: 准入与交接在原 Store 锁内；Popen 只执行一次，提交后异常恢复原 session；未交出的 stdio 由本入口关闭。
 # 函数用途: 预留资源并启动独立 host，交接成功后返回原句柄及管道，失败精确清理。
 def start_background_process(
-    request: BackgroundLaunchRequest, *, startup_timeout_seconds: float = 3.0,
+    request: BackgroundLaunchRequest, *, startup_timeout_seconds: float | None = None,
     launcher: BackgroundProcessLauncher | None = None,
 ) -> HostedBackgroundProcess:
     if not request.argv or not all(isinstance(item, str) and item for item in request.argv):
         raise ValueError("managed background argv is invalid")
+    startup_timeout_seconds = _startup_wait_seconds(request, startup_timeout_seconds)
     if launcher is not None:
         _require_admission(request)
         try:
