@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from ..conversation.host_actor import HostActorError
-from ..user_space.feishu_authorization import authorization_guidance
+from ..user_space.feishu_authorization import authorization_guidance, status_summary
 from ..user_space.feishu_oauth import (
     FeishuOAuthError,
     _application_credentials,
@@ -90,11 +90,23 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
         )
     if reason in {"GROUP_SESSION_OAUTH_UNSUPPORTED", "PERSONAL_IDENTITY_UNAVAILABLE"}:
         entry, advice = _available_auth_entry_advice(agent, guidance, group_owner=reason == "GROUP_SESSION_OAUTH_UNSUPPORTED")
+        message = str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。"
+        if action == "revoke":
+            # 身份在读写记录前解析：撤销没有执行，原授权未改动，不能报成结果未知。
+            message = "当前会话没有可核验的本人飞书身份（PERSONAL_IDENTITY_UNAVAILABLE），未执行撤销，已存本人授权未改动。"
         return (
-            str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。",
+            message,
             "not_started",
             advice,
             {**details, "reason_code": "PERSONAL_IDENTITY_UNAVAILABLE", "available_entry": entry},
+        )
+    if reason == "OAUTH_RECORD_UNREADABLE":
+        # 记录读不出时不改写原文件；这份授权已不能使用，下一步是用户的决定，不是让用户去修服务器上的文件。
+        return (
+            "已存的本人授权记录无法读取（OAUTH_RECORD_UNREADABLE），未执行撤销，记录未改动；这份授权已不能使用。",
+            "not_started",
+            '请由用户决定是否重新授权：调用 feishu_auth(action="authorize") 发送新的登录卡，完成后新授权替换这条记录，无需再次撤销。',
+            {**details, "reason_code": "OAUTH_RECORD_UNREADABLE", "available_entry": 'feishu_auth(action="authorize")'},
         )
     if reason == "EXECUTION_SCOPE_INACTIVE":
         return (
@@ -217,9 +229,11 @@ class FeishuAuthTool(BaseTool):
                 next_action='仅支持 {"action": "permissions"|"status"|"authorize"|"revoke"}，请删除多余参数并修正 action 后再试。',
             )
         if params['action'] in {'permissions', 'status'}:
+            # status 只给紧凑决策视图（不被外置成切片）；完整清单与各能力明细由 permissions 给出，不另加参数。
             guidance = authorization_guidance(self.agent)
-            return ToolHandlerOutcome('feishu_auth', True, json.dumps(guidance, ensure_ascii=False),
-                                      result_envelope={'permission_guidance': guidance})
+            shown = guidance if params['action'] == 'permissions' else status_summary(guidance)
+            return ToolHandlerOutcome('feishu_auth', True, json.dumps(shown, ensure_ascii=False),
+                                      result_envelope={'permission_guidance': shown})
         readiness = self._oauth_availability()
         if not readiness.available:
             guidance = authorization_guidance(self.agent)

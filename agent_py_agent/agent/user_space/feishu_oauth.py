@@ -607,12 +607,6 @@ def oauth_status(agent, *, revoke=False):
             str(exc), phase=phase, provider_code=exc.provider_code, reason_code=exc.reason_code,
         ) from None
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        # 查询认不出唯一可核验发起人仍是身份问题，保留原因码供状态指引与存储/范围故障区分；撤销可能已写入，不改原分类。
-        if not revoke and isinstance(exc, HostActorError):
-            raise FeishuOAuthError(
-                "当前会话没有可核验的本人飞书身份。", phase=phase, reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
-                original_error_type=type(exc).__name__,
-            ) from None
         raise FeishuOAuthError(
             "本人授权状态暂时无法核对。", phase=phase, original_error_type=type(exc).__name__,
         ) from None
@@ -633,23 +627,46 @@ def _status_scope(agent, current):
         return CurrentTurnScope(thread_id)
 
 
+# LLM: 记录读不出或期限字段损坏时不猜成未授权、不改写原文件；路径与错误类型只进宿主日志，模型侧只得原因码。
+# 函数用途: 记一条宿主告警并返回“本人授权记录不可读”的失败。
+def _unreadable_oauth_record(path, phase, error_type):
+    _LOGGER.warning("feishu oauth record unreadable: path=%s error_type=%s", path, error_type)
+    return FeishuOAuthError("本人授权记录无法读取，未改动。", phase=phase, reason_code="OAUTH_RECORD_UNREADABLE",
+                            original_error_type=str(error_type or ""))
+
+
 def _oauth_status(agent, *, revoke):
+    phase = "revoke" if revoke else "probe"
     current = getattr(agent, "_current_run_params", None)
     owner = owner_identity_from_config(agent.config)
     needs_scope = revoke or owner.provider != "feishu" or owner.owner_kind != "user"
     scope = _status_scope(agent, current) if current and needs_scope else None
-    actor = oauth_actor(agent, scope)
-    with _credential_mutation(agent, oauth_path(agent, actor)) as admission:
-        row = read_json_object_report(oauth_path(agent, actor), context="oauth.status").payload
+    try:
+        actor = oauth_actor(agent, scope)
+    except HostActorError as exc:
+        # 认不出唯一可核验发起人：在读写记录之前拒绝，查询与撤销都如实报身份问题，未改动任何记录。
+        raise FeishuOAuthError("当前会话没有可核验的本人飞书身份。", phase=phase, reason_code="PERSONAL_IDENTITY_UNAVAILABLE",
+                               original_error_type=type(exc).__name__) from None
+    path = oauth_path(agent, actor)
+    with _credential_mutation(agent, path) as admission:
+        report = read_json_object_report(path, context="oauth.status")
+        if report.load_error is not None:
+            raise _unreadable_oauth_record(path, phase, report.load_error.get("error_type"))
+        row = report.payload
         if revoke and row:
-            _save_credential_row(admission, oauth_path(agent, actor), {**row, "status": "revoked", "ciphertext": ""})
+            _save_credential_row(admission, path, {**row, "status": "revoked", "ciphertext": ""})
         status = "revoked" if revoke else (row.get("status", "not_authorized") if row else "not_authorized")
         if status == "ready":
             try:
                 _assert_configuration(agent, row)
             except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                 status = "configuration_changed"
-            if status == "ready" and _stored_deadline(row.get("ready_expires_at")) <= time.time():
+        if status == "ready":
+            try:
+                deadline = _stored_deadline(row.get("ready_expires_at"))
+            except ValueError:
+                raise _unreadable_oauth_record(path, phase, "ValueError") from None
+            if deadline <= time.time():
                 status = "expired"
     if revoke and row and row.get("status") in {"pending", "exchanging"}:
         resolve_input_dependency(agent, row["input_id"], status="revoked")

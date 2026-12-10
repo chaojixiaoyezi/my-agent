@@ -77,25 +77,43 @@ def _status_first(result):
     return {**{key: result[key] for key in _STATUS_FIRST if key in result}, **result}
 
 
+# status 的决策视图：先给状态、下一步与“已配置但未授予”的 scope（重新授权会新增的），再给错误、配置、绑定与 scope 数量；
+# 完整清单、各能力明细与后台链接只由 action="permissions" 给出，状态结果保持紧凑、不被外置成切片。
+_STATUS_SUMMARY = ('oauth_status', 'required_action', 'configured_scopes_not_granted', 'status_error',
+                   'configuration_status', 'missing_requested_scopes', 'granted_scopes_not_configured',
+                   'granted_scope_count', 'configured_scope_count', 'permission_status', 'application_setup_required',
+                   'missing_configuration', 'deployment_config_path', 'admin_binding', 'setup_instructions')
+
+
+# 函数用途: 从完整授权指引投影出紧凑的状态结果，并注明完整明细的入口。
+def status_summary(guidance):
+    summary = {key: guidance[key] for key in _STATUS_SUMMARY if key in guidance}
+    summary['full_details'] = 'feishu_auth(action="permissions")'
+    return summary
+
+
 # 只有认不出本人才报 current_personal_identity_required；执行范围、存储、配额或记录损坏另报 status_unavailable。
 _IDENTITY_REASONS = ('PERSONAL_IDENTITY_UNAVAILABLE', 'GROUP_SESSION_OAUTH_UNSUPPORTED')
 
 
-# LLM: 核对失败不等于没有本人身份或授权；如实给原因码与异常类型（不含正文/秘密），记录状态未知时不让模型直接 authorize。
-# 函数用途: 生成 status_unavailable 指引与修复步骤，并在 Gateway 日志留一条同口径告警。
+# LLM: 核对失败不等于没有本人身份或授权；模型侧只给原因码、异常类型与用户可做的决定（重试查询或重新授权），
+#   不让用户去改服务器文件或跑命令；宿主侧排查线索只写日志。记录读不出时授权已不可用，由用户决定是否重新授权。
+# 函数用途: 生成 status_unavailable 指引，并在 Gateway 日志留一条带宿主排查线索的告警。
 def _status_unavailable(result, features, exc):
     kind = getattr(exc, 'original_error_type', '') or type(exc).__name__
     code = getattr(exc, 'reason_code', '') or 'OAUTH_STATUS_UNAVAILABLE'
-    _LOGGER.warning('feishu oauth status unavailable: reason_code=%s exception_type=%s', code, kind)
+    _LOGGER.warning('feishu oauth status unavailable: reason_code=%s exception_type=%s; host checks: owner '
+                    'data/private_interactions/oauth_*.json record, owner disk quota, conversation task record', code, kind)
     result['oauth_status'] = 'status_unavailable'
     result['status_error'] = {'reason_code': code, 'exception_type': kind}
+    unreadable = code == 'OAUTH_RECORD_UNREADABLE'
     if result['required_action'] == 'authorize_current_user':
-        result['required_action'] = 'retry_status'
+        result['required_action'] = 'reauthorize_current_user' if unreadable else 'retry_status'
     result['setup_instructions'] = (
-        f'本人授权状态核对失败（{code}，{kind}），不是缺少本人身份，已存授权是否有效未知：'
-        '1) 不要因此调用 feishu_auth(action="authorize") 重新授权；2) 稍后在当前会话重试 feishu_auth(action="status")；'
-        '3) 仍失败时由部署者按 Gateway 日志 "feishu oauth status unavailable" 告警（同一原因码与异常类型）检查 owner 目录'
-        ' data/private_interactions/oauth_*.json 本人授权记录能否读取且字段完整、owner 磁盘配额，以及当前会话任务记录。')
+        '已存的本人授权记录无法读取，这份授权已不能使用，系统不会猜测或沿用它：请由用户决定是否重新授权，'
+        '调用 feishu_auth(action="authorize") 发送新的登录卡，完成后新授权替换这条记录。' if unreadable else
+        f'本人授权状态暂时无法核对（{code}），这不是缺少本人身份，已存授权未改动：稍后重试 feishu_auth(action="status")，'
+        '不要因此重新授权。')
     result['capabilities'] = features
     return _status_first(result)
 
@@ -241,6 +259,7 @@ def authorization_guidance(agent):
         result['capabilities'] = features
         return _status_first(result)
     result['configuration_status'] = 'configured'
+    result['configured_scope_count'] = len(scopes)
     result['missing_requested_scopes'] = sorted(set(required) - set(scopes))
     if result['missing_requested_scopes']:
         result['required_action'] = 'configure_requested_scopes'
@@ -261,6 +280,11 @@ def authorization_guidance(agent):
         return _status_first(result)
     result['oauth_status'] = status['status']
     result['granted_scopes'] = status['granted_scopes'].split()
+    result['granted_scope_count'] = len(result['granted_scopes'])
+    if result['granted_scopes']:
+        # 已存授权相对当前申请清单的差：重新授权会新增哪些、哪些已不在清单里（configuration_changed 时据此决策）。
+        result['configured_scopes_not_granted'] = sorted(set(scopes) - set(result['granted_scopes']))
+        result['granted_scopes_not_configured'] = sorted(set(result['granted_scopes']) - set(scopes))
     if status['status'] == 'ready' and not result['missing_requested_scopes']:
         result['required_action'] = ('none' if set(required).issubset(result['granted_scopes'])
                                      else 'reauthorize_current_user')
