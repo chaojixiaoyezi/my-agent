@@ -403,3 +403,24 @@ def test_model_view_without_choices_adds_admin_hint_only_when_empty(tmp_path):
     assert "/admin <管理员密码>" in _admin_hint(agent, empty, _scope())
     assert _admin_hint(agent, {"profiles": [{"id": "p1", "available": True}]}, _scope()) == "", "有可选模型时不提示"
     assert _admin_hint(agent, empty, _scope(chat_type="group")) == ""
+
+
+# A corrupt binding (bound_at overflows float) confers no admin authority and must not
+# abort owner routing: both the bound sender and an unrelated sender keep their own owner.
+@pytest.mark.parametrize("sender", ["fixture-bound", "fixture-other"])
+def test_corrupt_admin_timestamp_preserves_feishu_routing(monkeypatch, tmp_path, sender):
+    from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_owner_from_config
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space import admin_password
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    binding = json.dumps({
+        "schema": "admin_channel_identities.v1",
+        "identities": [{"channel": "feishu", "user_id": "fixture-bound", "bound_at": 10**309}],
+    })
+    monkeypatch.setattr(admin_password, "read_text_beneath", lambda *_: binding)
+    config = AgentConfig(admin_channel_identity_enabled=True, gateway_per_user_owner_scoping=True)
+    payload = {"user_id": sender, "metadata": {"channel": "feishu", "channel_chat_type": "p2p"}}
+    assert _resolve_request_owner_from_config(config, payload, tmp_path) == (
+        OwnerIdentity.provider_user("feishu", sender)
+    )

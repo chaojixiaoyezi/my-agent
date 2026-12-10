@@ -960,3 +960,167 @@ def test_owner_scope_missing_is_unchanged_one_note_and_one_request(feishu, caplo
     assert data['coverage']['reasons'][0]['required_scopes'] == list(FEISHU_USER_SCOPES['resolve_user_names'])
     assert len([call for call in _business(feishu) if call['path'].startswith('/contact/')]) == 1
     assert _owner_warnings(caplog) == []
+
+
+@pytest.mark.parametrize('case', ['user_a', 'main_p2p'])
+def test_disabled_admin_binding_uses_plain_coverage(feishu, case):
+    from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_owner_identity
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    agent, actor = _owner(feishu, case)
+    bind_admin_channel_identity(agent.home_paths.root, 'feishu', actor)
+    agent.config.admin_channel_identity_enabled = False
+    base = SimpleNamespace(
+        config=AgentConfig(gateway_per_user_owner_scoping=True, admin_channel_identity_enabled=False),
+        home_paths=agent.home_paths,
+    )
+    dm = {'user_id': actor, 'metadata': {'channel': 'feishu', 'channel_chat_type': 'p2p'}}
+    assert _resolve_request_owner_identity(base, dm) == OwnerIdentity.provider_user('feishu', actor)
+    _owner_corpus(feishu, [COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    partial = next(r for r in data['coverage']['reasons'] if r['reason'] == 'owner_names_partial')
+    assert partial['message'] == '1 位所有者姓名暂不可见，已留空。'
+
+
+def test_disabled_admin_binding_blocks_tui_personal_read(feishu):
+    agent, _actor = _owner(feishu, 'main_tui')
+    agent.config.admin_channel_identity_enabled = False
+    _failed(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}),
+            'PERSONAL_IDENTITY_UNAVAILABLE')
+    assert feishu.server.calls == []
+
+
+def test_ordinary_owner_with_stored_admin_binding_uses_plain_coverage(feishu):
+    agent, actor = _owner(feishu, 'user_a')
+    bind_admin_channel_identity(agent.home_paths.root, 'feishu', actor)
+    assert agent.config.admin_channel_identity_enabled is True
+    _owner_corpus(feishu, [COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    partial = next(r for r in data['coverage']['reasons'] if r['reason'] == 'owner_names_partial')
+    assert partial['message'] == '1 位所有者姓名暂不可见，已留空。'
+
+
+# 函数用途: 统计且可拦截工具正文阶段（oauth 身份核验之后）对管理员绑定文件的读取。
+def _hook_post_oauth_binding_reads(monkeypatch, on_read):
+    from agent_py_agent.agent.user_space import admin_channel_identity as bindings
+
+    orig_read = bindings.read_private_config_json
+    orig_actor = oauth.oauth_actor
+    orig_assert = oauth._assert_actor
+    oauth_depth = [0]
+    post_auth_reads = [0]
+
+    def wrapped_actor(*args, **kwargs):
+        oauth_depth[0] += 1
+        try:
+            return orig_actor(*args, **kwargs)
+        finally:
+            oauth_depth[0] -= 1
+
+    def wrapped_assert(*args, **kwargs):
+        oauth_depth[0] += 1
+        try:
+            return orig_assert(*args, **kwargs)
+        finally:
+            oauth_depth[0] -= 1
+
+    def wrapped_read(*args, **kwargs):
+        if oauth_depth[0] == 0:
+            post_auth_reads[0] += 1
+            return on_read(*args, **kwargs)
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(oauth, 'oauth_actor', wrapped_actor)
+    monkeypatch.setattr(oauth, '_assert_actor', wrapped_assert)
+    monkeypatch.setattr(bindings, 'read_private_config_json', wrapped_read)
+    return post_auth_reads
+
+
+def test_document_read_survives_corrupt_admin_binding(feishu, monkeypatch):
+    from agent_py_agent.agent.user_space import admin_channel_identity as bindings
+
+    agent, _ = _owner(feishu, 'user_a')
+    payload = {
+        'schema': bindings.ADMIN_CHANNEL_IDENTITIES_SCHEMA,
+        'identities': [{'channel': 'feishu', 'user_id': ADMIN, 'bound_at': 10**309}],
+    }
+    reads = [0]
+
+    def corrupt_read(*_args, **_kwargs):
+        reads[0] += 1
+        return payload
+
+    monkeypatch.setattr(bindings, 'read_private_config_json', corrupt_read)
+
+    result = _call(agent, {'action': 'document_text', 'identity': 'user', 'resource_token': 'docxtok001'})
+    assert result.ok
+    assert reads[0] == 0
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'main_p2p', 'user_a'])
+@pytest.mark.parametrize(
+    ('params', 'contact_error'),
+    [
+        ({'action': 'document_text', 'identity': 'user', 'resource_token': 'docxtok001'}, None),
+        ({'action': 'bitable_tables', 'identity': 'user', 'resource_token': 'bitabletok000'}, None),
+        ({'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}, None),
+        ({'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}, (400, 41012)),
+    ],
+)
+def test_non_hint_reads_do_not_read_admin_binding(feishu, monkeypatch, case, params, contact_error):
+    from agent_py_agent.agent.user_space import admin_channel_identity as bindings
+
+    agent, _actor = _owner(feishu, case)
+    if params['action'] == 'docs_search':
+        _owner_corpus(feishu, [COLLEAGUES[0]])
+        if contact_error is not None:
+            feishu.server.errors[('GET', '/contact/v3/users/')] = contact_error
+    payload = {
+        'schema': bindings.ADMIN_CHANNEL_IDENTITIES_SCHEMA,
+        'identities': [{'channel': 'feishu', 'user_id': ADMIN, 'bound_at': 10**309}],
+    }
+    post_auth_reads = _hook_post_oauth_binding_reads(monkeypatch, lambda *_a, **_kw: payload)
+
+    data = _ok(_call(agent, params))
+    assert data['action'] == params['action']
+    assert post_auth_reads[0] == 0
+
+
+@pytest.mark.parametrize('case', ['main_tui', 'main_p2p'])
+@pytest.mark.parametrize('corruption', ['overflow', 'corrupt_json', 'io_error'])
+def test_corrupt_admin_binding_during_contact_range_denial_warns_and_falls_back(
+    feishu, monkeypatch, caplog, case, corruption,
+):
+    from agent_py_agent.agent.user_space import admin_channel_identity as bindings
+    from agent_py_agent.agent.user_space.admin_password import AdminPasswordError
+
+    agent, _actor = _owner(feishu, case)
+    _owner_corpus(feishu, [COLLEAGUES[0]])
+    feishu.server.errors[('GET', '/contact/v3/users/')] = (400, 41050)
+
+    def broken_read(*_args, **_kwargs):
+        if corruption == 'overflow':
+            return {
+                'schema': bindings.ADMIN_CHANNEL_IDENTITIES_SCHEMA,
+                'identities': [{'channel': 'feishu', 'user_id': ADMIN, 'bound_at': 10**309}],
+            }
+        if corruption == 'corrupt_json':
+            raise AdminPasswordError('corrupt binding json')
+        raise OSError('synthetic binding read failure')
+
+    post_auth_reads = _hook_post_oauth_binding_reads(monkeypatch, broken_read)
+    caplog.set_level(logging.WARNING, logger=_READS_LOG)
+
+    data = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD}))
+    partial = next(r for r in data['coverage']['reasons'] if r['reason'] == 'owner_names_partial')
+    assert partial['message'] == '1 位所有者姓名暂不可见，已留空。'
+    assert post_auth_reads[0] == 1
+    warnings = _owner_warnings(caplog)
+    admin_warnings = [msg for msg in warnings if 'admin binding' in msg]
+    assert len(admin_warnings) == 1
+    assert 'ou_' not in admin_warnings[0] and ADMIN not in admin_warnings[0]
+    assert not any(secret in admin_warnings[0] for secret in TOKENS.values())

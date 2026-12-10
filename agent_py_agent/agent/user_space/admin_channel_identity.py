@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from . import owner_resolver
 from .admin_password import (
     CONFIG_DIR_NAME,
     AdminPasswordError,
@@ -112,7 +113,7 @@ def _validated_identities(payload) -> list[AdminChannelIdentity]:
         channel, user_id = normalize_admin_channel_identity(row.get("channel"), row.get("user_id"))
         try:
             bound_at = float(row.get("bound_at") or 0.0)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise AdminIdentityStoreError("管理员身份绑定记录已损坏，未做任何更改。") from exc
         if not math.isfinite(bound_at):
             raise AdminIdentityStoreError("管理员身份绑定记录已损坏，未做任何更改。")
@@ -147,6 +148,44 @@ def find_admin_channel_identity(
     except AdminIdentityStoreError:
         return None
     return next((item for item in identities if (item.channel, item.user_id) == wanted), None)
+
+
+# LLM: 开关读显式配置，基础 owner 必须正是 local/main；Gateway、C 与工具共用同一启用判据，不各自另写。
+# 函数用途: 判断当前配置是否允许已绑定的 IM 私聊按本机管理员身份生效。
+def admin_channel_identity_enabled_for_config(config: object) -> bool:
+    if not bool(getattr(config, "admin_channel_identity_enabled", False)):
+        return False
+    return owner_resolver.owner_identity_from_config(config) == owner_resolver.OwnerIdentity.local_main()
+
+
+# LLM: Gateway owner 解析与工具文案共用同一有效管理员绑定判据；开关关闭或非 local/main 时不读绑定文件直接返回 None。
+# 函数用途: 按当前配置判断指定渠道身份是否为有效管理员绑定，支持快照读取或按需向上抛出读取异常。
+def find_active_admin_channel_identity(
+    config: object,
+    home_root: str | Path | None,
+    channel: object,
+    user_id: object,
+    *,
+    binding_snapshot: AdminChannelIdentitySnapshot | None = None,
+    raise_on_error: bool = False,
+) -> AdminChannelIdentity | None:
+    if not admin_channel_identity_enabled_for_config(config) or not home_root:
+        return None
+    if binding_snapshot is not None:
+        if type(binding_snapshot) is not AdminChannelIdentitySnapshot:
+            raise ValueError("admin_binding_snapshot_required")
+        try:
+            wanted = normalize_admin_channel_identity(channel, user_id)
+        except AdminIdentityStoreError:
+            if raise_on_error:
+                raise
+            return None
+        return next((item for item in binding_snapshot.identities if (item.channel, item.user_id) == wanted), None)
+    if raise_on_error:
+        wanted = normalize_admin_channel_identity(channel, user_id)
+        identities = list_admin_channel_identities(home_root)
+        return next((item for item in identities if (item.channel, item.user_id) == wanted), None)
+    return find_admin_channel_identity(home_root, channel, user_id)
 
 
 # LLM: 有副作用：在文件锁内读改写绑定文件（0600）；同一身份重复绑定只刷新 bound_at，不产生重复行。
@@ -215,7 +254,9 @@ __all__ = [
     "AdminChannelIdentitySnapshot",
     "AdminIdentityStoreError",
     "admin_channel_identities_path",
+    "admin_channel_identity_enabled_for_config",
     "bind_admin_channel_identity",
+    "find_active_admin_channel_identity",
     "find_admin_channel_identity",
     "list_admin_channel_identities",
     "normalize_admin_channel_identity",

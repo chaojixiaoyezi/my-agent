@@ -62,6 +62,9 @@ def test_version_covers_complete_valid_payload_without_whitespace_dependency(hom
      "identities": [{"channel": "feishu", "user_id": "fixture user"}]},
     {"schema": identities.ADMIN_CHANNEL_IDENTITIES_SCHEMA,
      "identities": [{"channel": "feishu", "user_id": "fixture-user", "bound_at": float("inf")}]},
+    # A JSON integer too large for float() raises OverflowError, not ValueError.
+    {"schema": identities.ADMIN_CHANNEL_IDENTITIES_SCHEMA,
+     "identities": [{"channel": "feishu", "user_id": "fixture-user", "bound_at": 10**309}]},
 ])
 def test_snapshot_and_default_query_keep_same_corruption_rejection(home, monkeypatch, payload):
     monkeypatch.setattr(identities, "read_private_config_json", lambda *_: payload)
