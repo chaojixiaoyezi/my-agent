@@ -16,6 +16,12 @@ class ToolApprovalScopeUnavailable(FileNotFoundError):
     pass
 
 
+# LLM: 主执行尚无 TaskLink（新回合未晋升）与记录不可读不同；只读本人身份查询据此改用本轮宿主会话，审批仍按原失败处理。
+# 类用途: 区分“任务尚未绑定”与其它执行范围故障；仍是 ToolApprovalScopeUnavailable，原调用方行为不变。
+class ToolApprovalTaskUnbound(ToolApprovalScopeUnavailable):
+    pass
+
+
 # LLM: 即时投影冻结 child 执行轮/main claim；前后台已发布身份均冻结准确 core attempt，复读相等才有效，不创建批准源。
 # 类用途: 描述一条审批所属的代理、会话、主任务及当前执行租约。
 @dataclass(frozen=True)
@@ -65,7 +71,7 @@ def tool_approval_scope(agent: object, run_id: str) -> ToolApprovalScope:
     if error is not None:
         raise ToolApprovalScopeUnavailable("tool approval task is unreadable")
     if link is None:
-        raise ToolApprovalScopeUnavailable("tool approval execution is unavailable")
+        raise ToolApprovalTaskUnbound("tool approval execution is unavailable")
     thread, error = store.threads.load_report(link.thread_id)
     if error is not None or thread is None:
         raise ToolApprovalScopeUnavailable("tool approval thread is unreadable")

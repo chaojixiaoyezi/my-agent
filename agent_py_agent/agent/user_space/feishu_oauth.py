@@ -23,14 +23,22 @@ from ..capability.runtime_config_reload import deployment_capability_config
 from ..common.authenticated_http import open_authenticated_request
 from ..common.json_io import read_json_object_report
 from ..common.owner_write_errors import ToolWriteContextUnavailable
-from ..conversation.im_tool_approval import approval_recipient
+from ..conversation.im_tool_approval import (
+    CurrentTurnScope,
+    approval_recipient,
+    current_turn_recipient,
+)
 from ..conversation.input_dependencies import (
     create_input_dependency,
     input_dependency_current,
     input_dependency_path,
     resolve_input_dependency,
 )
-from ..conversation.tool_approval_scope import tool_approval_scope, tool_approval_scope_is_current
+from ..conversation.tool_approval_scope import (
+    ToolApprovalTaskUnbound,
+    tool_approval_scope,
+    tool_approval_scope_is_current,
+)
 from ..delivery import DeliveryContext
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .admin_channel_identity import find_admin_channel_identity
@@ -218,7 +226,8 @@ def oauth_actor(agent, scope=None):
         return owner.owner_id
     if owner.provider != "local" or owner.owner_kind != "main" or scope is None:
         raise FeishuOAuthError("当前 owner 没有本人飞书身份。", phase="authorize", reason_code="PERSONAL_IDENTITY_UNAVAILABLE")
-    channel, actor = approval_recipient(agent, scope)
+    channel, actor = (current_turn_recipient(agent, scope) if isinstance(scope, CurrentTurnScope)
+                      else approval_recipient(agent, scope))
     if channel != "feishu" or find_admin_channel_identity(agent.home_paths.root, channel, actor) is None:
         raise FeishuOAuthError("当前管理员本人绑定已失效。", phase="authorize", reason_code="PERSONAL_IDENTITY_UNAVAILABLE")
     return actor
@@ -602,12 +611,26 @@ def oauth_status(agent, *, revoke=False):
         ) from None
 
 
+# LLM: status/revoke 不晋升任务：已有原执行（持久任务或子代理）沿原审批范围；当前主回合尚未晋升（无 TaskLink）时改用本轮
+#   宿主已认证会话，与晋升冻结的身份同源。子代理、缺会话或记录不可读仍按原失败上抛，不放宽本人核验。
+# 函数用途: 取得只读状态与撤销的本人身份执行范围，不创建任务。
+def _status_scope(agent, current):
+    try:
+        return tool_approval_scope(agent, str(getattr(current, "run_id", "") or getattr(current, "task_id", "")))
+    except ToolApprovalTaskUnbound:
+        from ..runtime_context import current_subagent_run_id
+
+        thread_id = str((getattr(current, "task_attributes", None) or {}).get("conversation_thread_id") or "")
+        if not thread_id or current_subagent_run_id(agent):
+            raise
+        return CurrentTurnScope(thread_id)
+
+
 def _oauth_status(agent, *, revoke):
     current = getattr(agent, "_current_run_params", None)
     owner = owner_identity_from_config(agent.config)
     needs_scope = revoke or owner.provider != "feishu" or owner.owner_kind != "user"
-    scope = (tool_approval_scope(agent, str(getattr(current, "run_id", "") or getattr(current, "task_id", "")))
-             if current and needs_scope else None)
+    scope = _status_scope(agent, current) if current and needs_scope else None
     actor = oauth_actor(agent, scope)
     with _credential_mutation(agent, oauth_path(agent, actor)) as admission:
         row = read_json_object_report(oauth_path(agent, actor), context="oauth.status").payload
