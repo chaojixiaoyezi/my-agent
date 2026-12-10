@@ -729,8 +729,8 @@ class RoundSupervision:
             store = agent.conversation_store
             from ..conversation.store_wake_publication import _task_index_guard
             with (agent.subagents.creation_guard(blocking=False), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread, task_id)),
-                  _task_index_guard(store.storage, exclusive=True, blocking=False),
-                  store.goals.transition_guard(thread), store.tasks.transition_guard(task_id, blocking=False)):
+                  store.goals.transition_guard(thread), _task_index_guard(store.storage, exclusive=True, blocking=False),
+                  store.tasks.transition_guard(task_id, blocking=False)):
                 fresh = self.observe(run)
                 if fresh != facts or self.provider_ready_at is not None and self.provider_ready_at(thread) > now:
                     repo.update_round_check(run, {**watch, 'state': 'changed', 'check_at': next_watch['check_at']})
