@@ -326,6 +326,49 @@ def test_slow_self_settlement_notice_is_recorded_once(tmp_path, owner, monkeypat
 
 
 @pytest.mark.parametrize("owner", OWNERS)
+def test_runtime_backed_unknown_parent_reconciles_its_blocked_child(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        inspect_parent_terminal,
+        reconcile_capability_page,
+    )
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.tests.test_fw41_w2_capability_and_idle_approvals import _make_blocked_run
+
+    agent, repo, job = _case(tmp_path, owner)
+    run = repo.reserve_manual_run(job["job_id"])
+    now = run["dispatch_after"]
+    agent.scheduler_service.enqueue_ready_runs(now=now)
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
+    claim = agent.scheduler_service.claim_wake(signal, lease_seconds=1, now=now).claim
+    repo.mark_run_running(claim.run_id, claim.claim_id, now=now)
+
+    runtime = agent.subagents.runtime_db
+    main = runtime.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id=claim.run_id,
+                                       thread_id=claim.run["thread_id"], run_id=claim.run_id, role="main")
+    orphan, request_id = _make_blocked_run(agent, parent_id=claim.run_id, root_id=claim.run_id, depth=1)
+    child = runtime.agent_run_for_run_id(orphan.id)
+    assert (child["task_run_id"], child["parent_agent_run_id"], child["status"]) == (
+        main["task_run_id"], main["agent_run_id"], "created")
+
+    monkeypatch.setattr(repository, "_process_state", lambda _pid: "dead")
+    assert repo.recover_interrupted_executions(now=now + 2) == [claim.run_id]
+    assert repo.effect_run(claim.run_id)["status"] == "unknown"
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert not proof["eligible"] and proof["reason_code"] == "ROOT_ACTIVE", proof
+    runtime.settle_agent_run(agent_run_id=main["agent_run_id"], attempt_id=main["attempt_id"], status="cancelled")
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert not proof["eligible"] and proof["reason_code"] == "DURABLE_TASK_ACTIVE", proof
+
+    agent.conversation_store.tasks.update_status({"task_id": claim.run_id, "status": "cancelled"})
+    proof = inspect_parent_terminal(agent, claim.run_id)
+    assert proof["eligible"] and proof["proof_source"] == "runtime_db+scheduler.effect_run", proof
+    result = reconcile_capability_page(agent, run_ids=(orphan.id,), limit=1, apply=True)
+    assert result["items"][0]["repaired"], result
+    request = agent.subagents.load(orphan.id).capability_requests[0]
+    assert (request.id, request.status) == (request_id, "CLOSED")
+
+
+@pytest.mark.parametrize("owner", OWNERS)
 def test_self_settled_unknown_parent_reconciles_orphaned_capability_request(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.conversation.runtime_reconciliation import (
         inspect_parent_terminal,

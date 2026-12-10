@@ -373,14 +373,16 @@ def _durable_task_block_reason(agent, task_id, thread_id):
     return None
 
 
-# LLM: 按任务（而非同名 run_id）只读核对运行账；任一执行账未终态或 unknown 都阻断，无库或无行不阻断。
+# 按任务核对所有根运行账；待关闭的子代理不参与父级终态证明。
 # 函数用途: 返回同一任务下仍可能执行的运行账原因码，无阻断返回 None。
 def _task_runtime_block_reason(repo, task_id):
     if repo is None or not Path(repo.db_path).is_file():
         return None
     with _snapshot(repo.db_path) as conn:
+        # 根身份只作过滤，保留按 task_id 查找的索引路径。
         statuses = {row[0] for row in conn.execute(
-            'SELECT ar.status FROM agent_runs ar JOIN task_runs tr USING(task_run_id) WHERE tr.task_id=?', (task_id,))}
+            'SELECT ar.status FROM agent_runs ar JOIN task_runs tr USING(task_run_id) '
+            "WHERE tr.task_id=? AND +ar.parent_agent_run_id = ''", (task_id,))}
     if 'unknown' in statuses:
         return 'ATTEMPT_UNKNOWN'
     return 'ROOT_ACTIVE' if statuses - AGENT_RUN_TERMINAL_STATUSES else None
