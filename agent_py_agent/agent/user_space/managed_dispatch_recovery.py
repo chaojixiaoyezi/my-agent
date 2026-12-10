@@ -81,14 +81,15 @@ def reconcile_managed_dispatches(home, *, commit_transition, limit=32, max_ms=50
     legacy = open_legacy_conversation_store(home)
     if legacy is None:
         return report
-    deadline = time.monotonic() + max_ms / 1000.0
     signals, errors = legacy.wakes.pending_report(limit=0)
     report["load_errors"] = len(errors)
+    # 预算只计交接，从全读旧队列之后起算；每轮至少交接一条。旧队列读得比预算慢（负载或积压）时不能整轮零进展，否则每轮都截断而永不迁入。
+    deadline = time.monotonic() + max_ms / 1000.0
     handled = 0
     for signal in signals:
         if signal.reason != _DISPATCH_REASON:
             continue
-        if handled >= limit or time.monotonic() >= deadline:
+        if handled >= limit or (handled and time.monotonic() >= deadline):
             report["truncated"] = True
             break
         handled += 1
