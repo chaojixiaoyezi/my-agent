@@ -89,6 +89,8 @@ _QUOTA_HOST_FILES = frozenset({
     ('memory', 'curator', 'state.quarantine-backoff'),
     ('memory', 'curator', 'run_log.jsonl'),
     ('memory', 'curator', 'pending_condense.json'),
+    # 事务恢复维护每个重扫周期在准入外原子重写的有界游标；不登记时同拍提交会核出memory/curator摘要漂移而拒绝增长。
+    ('memory', 'curator', 'transaction_recovery.json'),
 })
 # 宿主在准入外维护的整棵owner子树（对话压缩归档）：同样照常计费、不进目录摘要。
 _QUOTA_HOST_TREES = frozenset({'compact'})
