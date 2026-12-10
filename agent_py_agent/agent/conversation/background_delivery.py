@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1366,19 +1367,24 @@ def _prepare_credential_safe_background_inputs(
     )
 
 
+def _bound_agent_ref(agent: object) -> Callable[[], object | None]:
+    try:
+        return weakref.ref(agent)
+    except TypeError:
+        return lambda _agent=agent: _agent
+
+
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
-_ACTIVE_DELIVERY_CHANNELS: ContextVar[object | None] = ContextVar(
+_ACTIVE_DELIVERY_CHANNELS: ContextVar[tuple[Callable[[], object | None], object] | None] = ContextVar(
     "background_active_delivery_channels",
     default=None,
 )
 
 
 @contextmanager
-def bound_delivery_channels(channels: object | None):
-    if channels is None:
-        yield
-        return
-    token = _ACTIVE_DELIVERY_CHANNELS.set(channels)
+def bound_delivery_channels(agent: object | None, channels: object | None = None):
+    binding = None if agent is None or channels is None else (_bound_agent_ref(agent), channels)
+    token = _ACTIVE_DELIVERY_CHANNELS.set(binding)
     try:
         yield
     finally:
@@ -1389,8 +1395,10 @@ def resolve_delivery_channels(agent: object, channels: object | None = None) -> 
     if channels is not None:
         return channels
     bound = _ACTIVE_DELIVERY_CHANNELS.get()
-    if bound is not None:
-        return bound
+    if bound is not None and agent is not None:
+        agent_ref, bound_channels = bound
+        if agent_ref() is agent and bound_channels is not None:
+            return bound_channels
     return getattr(agent, "delivery_service", None)
 
 

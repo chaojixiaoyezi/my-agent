@@ -5018,7 +5018,7 @@ class _BackgroundSchedulerTickMixin:
         from .background_delivery import bound_delivery_channels
 
         try:
-            with bound_delivery_channels(_configured_runtime_channels(getattr(self, "runtime", None))):
+            with bound_delivery_channels(agent, _configured_runtime_channels(getattr(self, "runtime", None))):
                 if deadline is None:
                     self.scheduler_service.reconcile_waiting_runs(now=now)
                     self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
@@ -5076,8 +5076,9 @@ class _BackgroundSchedulerWakeMixin:
     ) -> BackgroundMainAgentReport | None:
         from .background_delivery import bound_delivery_channels
 
+        runtime = getattr(self, "runtime", None)
         try:
-            with bound_delivery_channels(_configured_runtime_channels(getattr(self, "runtime", None))):
+            with bound_delivery_channels(getattr(runtime, "agent", None), _configured_runtime_channels(runtime)):
                 return self._run_wake_signal_under_gate(signal, now=now)
         except BackgroundCommitRefused:
             return None

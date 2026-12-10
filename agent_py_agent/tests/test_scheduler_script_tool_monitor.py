@@ -593,3 +593,124 @@ def test_proactive_unsupported_explicit_target_never_suppresses_monitor_notice(t
         assert notices[0].metadata["monitor_attention_notice"]["event"] == "first_failure"
     finally:
         agent.scheduler_service.monitor_pool.shutdown()
+
+
+def test_runtime_delivery_channel_binding_isolates_nested_none_exceptions_and_314t_threads(tmp_path):
+    import threading
+
+    from agent_py_agent.agent.conversation.background_delivery import (
+        bound_delivery_channels,
+        flush_attention,
+        resolve_delivery_channels,
+    )
+    from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
+
+    case_a = _paused_workflow_monitor(tmp_path / "ws_a", tmp_path / "home_a", "feishu", "ou_owner_a")
+    case_b = _paused_workflow_monitor(tmp_path / "ws_b", tmp_path / "home_b", "feishu", "ou_owner_b")
+    try:
+        channels_a = _RetryDelivery()
+        channels_a.status = "sent"
+        channels_b = _RetryDelivery()
+        channels_b.status = "sent"
+        channels_override = _RetryDelivery()
+        channels_override.status = "sent"
+        case_a.scheduler.runtime.channels = channels_a
+        case_b.agent.delivery_service = channels_b
+        runtime_b = BackgroundMainAgentRuntime(agent=case_b.agent, store=case_b.agent.conversation_store)
+        scheduler_b = BackgroundMainAgentScheduler({
+            "runtime": runtime_b,
+            "store": case_b.agent.conversation_store,
+            "scheduler_service": case_b.agent.scheduler_service,
+        })
+        case_b.agent.scheduler_repository.update_job_attention(
+            case_b.job_id,
+            lambda job: {
+                **job,
+                "attention": {
+                    "notices": [{
+                        "notice_id": "n_b_thread",
+                        "event": "first_failure",
+                        "cause_key": "failed:ERR:",
+                        "text": "owner B failure notice",
+                        "status": "pending",
+                        "attempts": 0,
+                        "created_at": 1000.0,
+                    }],
+                },
+            },
+        )
+
+        parent_exited = threading.Event()
+        child_started = threading.Event()
+        nested_checks: dict[str, object] = {}
+        orig_reconcile = case_a.agent.scheduler_service.reconcile_waiting_runs
+
+        def reconcile_with_nested_and_child(*, now):
+            nested_checks["self_bound"] = resolve_delivery_channels(case_a.agent)
+            nested_checks["other_agent_inside_a"] = resolve_delivery_channels(case_b.agent)
+            orig_b_reconcile = case_b.agent.scheduler_service.reconcile_waiting_runs
+
+            def check_inside_b_default_tick(*, now):
+                nested_checks["b_inside_none_bind"] = resolve_delivery_channels(case_b.agent)
+                nested_checks["a_inside_b_none_bind"] = resolve_delivery_channels(case_a.agent)
+                raise RuntimeError("synthetic nested tick failure")
+
+            case_b.agent.scheduler_service.reconcile_waiting_runs = check_inside_b_default_tick
+            try:
+                scheduler_b.prepare_tick(now=now)
+            finally:
+                case_b.agent.scheduler_service.reconcile_waiting_runs = orig_b_reconcile
+            nested_checks["a_restored_after_nested_error"] = resolve_delivery_channels(case_a.agent)
+
+            def child_worker():
+                child_started.set()
+                parent_exited.wait(timeout=5)
+                nested_checks["child_direct_b"] = resolve_delivery_channels(case_b.agent)
+                scheduler_b.prepare_tick(now=now)
+                flush_attention(case_b.agent, case_b.job_id)
+
+            worker = threading.Thread(target=child_worker)
+            worker.start()
+            child_started.wait(timeout=5)
+            nested_checks["worker"] = worker
+            return orig_reconcile(now=now)
+
+        case_a.agent.scheduler_service.reconcile_waiting_runs = reconcile_with_nested_and_child
+        try:
+            case_a.scheduler.prepare_tick(now=950)
+        finally:
+            case_a.agent.scheduler_service.reconcile_waiting_runs = orig_reconcile
+        parent_exited.set()
+        worker = nested_checks.pop("worker")
+        worker.join(timeout=5)
+
+        assert nested_checks["self_bound"] is channels_a
+        assert nested_checks["other_agent_inside_a"] is channels_b
+        assert nested_checks["b_inside_none_bind"] is channels_b
+        assert nested_checks["a_inside_b_none_bind"] is case_a.agent.delivery_service
+        assert nested_checks["a_restored_after_nested_error"] is channels_a
+        assert nested_checks["child_direct_b"] is channels_b
+        assert len(channels_a.attempts) == 0
+        assert len(channels_b.attempts) == 1
+
+        # Direct structural bind checks: nested binds, explicit None clearing, and exception token reset.
+        with bound_delivery_channels(case_a.agent, channels_a):
+            assert resolve_delivery_channels(case_a.agent) is channels_a
+            assert resolve_delivery_channels(case_b.agent) is channels_b
+            with bound_delivery_channels(case_b.agent, channels_override):
+                assert resolve_delivery_channels(case_b.agent) is channels_override
+                assert resolve_delivery_channels(case_a.agent) is case_a.agent.delivery_service
+            assert resolve_delivery_channels(case_a.agent) is channels_a
+            with bound_delivery_channels(case_a.agent, None):
+                assert resolve_delivery_channels(case_a.agent) is case_a.agent.delivery_service
+            assert resolve_delivery_channels(case_a.agent) is channels_a
+            with pytest.raises(ValueError, match="synthetic inner bind error"):
+                with bound_delivery_channels(case_a.agent, channels_override):
+                    assert resolve_delivery_channels(case_a.agent) is channels_override
+                    raise ValueError("synthetic inner bind error")
+            assert resolve_delivery_channels(case_a.agent) is channels_a
+        assert resolve_delivery_channels(case_a.agent) is case_a.agent.delivery_service
+    finally:
+        case_a.agent.scheduler_service.monitor_pool.shutdown()
+        case_b.agent.scheduler_service.monitor_pool.shutdown()
+
