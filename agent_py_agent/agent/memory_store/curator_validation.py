@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 from .candidate_models import (
     MemoryScope,
@@ -14,6 +15,7 @@ from .candidate_models import (
     normalize_iso_time,
     normalize_reference_list,
     normalize_string_list,
+    normalized_validity_window,
 )
 from .candidate_target_binding import binding_history
 from .curator_inputs import CuratorAuditInput, CuratorInputBatch, CuratorMessageInput
@@ -54,6 +56,20 @@ def _preflight_candidate_expiry(extraction: CuratorExtraction) -> None:
             _expiry_epoch(candidate.valid_until)
     except (TypeError, ValueError, OverflowError) as exc:
         raise CuratorEvidenceError("candidate_expiry_invalid") from exc
+
+
+# LLM: 候选账本提交时按 normalize_iso_time 归一并要求 valid_until 晚于 valid_from；这里用同一归一口径提前判定，
+#   坏窗口只丢这一条候选（逐条证据错误），不能拖到整批提交才以 CURATOR_COMMIT_FAILED 连坐日报与其他合法候选。
+# 函数用途: 校验单条候选的有效期窗口与提交端一致，非法时抛可逐条丢弃的证据错误。
+def _require_validity_window(observation) -> None:
+    try:
+        valid_from, valid_until = normalized_validity_window(observation.valid_from, observation.valid_until)
+        inverted = bool(valid_from and valid_until
+                        and datetime.fromisoformat(valid_until) <= datetime.fromisoformat(valid_from))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CuratorEvidenceError("candidate_validity_window_invalid") from exc
+    if inverted:
+        raise CuratorEvidenceError("candidate_validity_window_invalid")
 
 
 # LLM: Provider证据不能自授owner权威；写前全批校验expiry，再冻结引用，拒绝观察只保留无正文来源/版本约束。
@@ -302,6 +318,7 @@ def _validated_candidate(
         except (TypeError, ValueError) as exc:
             raise CuratorEvidenceError("candidate_scope_invalid") from exc
         observation = replace(observation, scope=canonical_scope)
+    _require_validity_window(observation)
     message_refs = _canonical_message_refs(observation.source_message_refs, messages)
     tool_refs = _canonical_tool_refs(
         observation.source_tool_refs,
