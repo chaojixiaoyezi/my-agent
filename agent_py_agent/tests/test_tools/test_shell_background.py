@@ -345,16 +345,22 @@ def test_w16_registry_wait_adapts_and_clamps_remaining_budget(monkeypatch, use_t
     clock, sleeps = [0.0], []
     registry = module.ProcessRegistry()
     record = module.BackgroundProcess("bg-wait", "test", 123, 0.0)
+    # module.time 就是标准库 time，替换对进程内所有线程生效：前序用例留下的登记表清理循环等线程的真实睡眠
+    #   不能记进本用例、也不能推进假时钟（CI 曾记到一次 0.5339 s 的抖动睡眠），只有本线程走假时钟。
+    test_thread, real_sleep, real_monotonic = threading.get_ident(), module.time.sleep, module.time.monotonic
 
     # LLM: 假等待只推进时钟；保留真实wait循环与deadline算法，超出次数立即失败而非卡住。
     # 函数用途: 收集两种等待分支的实际预算。
     def wait(interval):
+        if threading.get_ident() != test_thread:
+            return real_sleep(interval)
         assert len(sleeps) < 200
         sleeps.append((clock[0], interval))
         clock[0] += interval
 
     monkeypatch.setattr(registry, "get", lambda *args: record)
-    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "monotonic",
+                        lambda: clock[0] if threading.get_ident() == test_thread else real_monotonic())
     monkeypatch.setattr(module.time, "sleep", wait)
     monkeypatch.setattr(module, "current_cancellation_token", lambda: SimpleNamespace(wait=wait) if use_token else None)
     result = registry.wait("bg-wait", 4.07)
