@@ -840,7 +840,8 @@ class ScheduleTool(BaseTool):
     def _mutate_existing(self, repository, action, params, prepared, asset_input=None):
         job_id = str(params.get('job_id') or '').strip()
         if action == "run_now":
-            run = repository.reserve_manual_run(job_id, rule_id=str(params.get("rule_id") or ""))
+            from .control import reserve_requested_run
+            run = reserve_requested_run(self.agent, repository, job_id, rule_id=str(params.get("rule_id") or ""))
             return _success(action, {"run": _run_projection(run)})
         expected_version = _expected_version(params, required=action in _MUTATING_EXISTING_ACTIONS)
         if isinstance(expected_version, ToolHandlerOutcome):

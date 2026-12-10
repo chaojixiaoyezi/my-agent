@@ -732,10 +732,10 @@ class RoundSupervision:
             _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
             repo.update_round_check(run, watchdog.defer_read(watch, now, exc))
 
-    def _finish(self, run, now):
+    def _finish(self, run, now, *, stop=None):
         repo = self.agent.scheduler_repository
         try:
-            finished = self._settle_stopped(run, now)
+            finished = self._settle_stopped(run, now, stop=stop)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             _LOG.info('SCHEDULER_ROUND_STOP_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
             finished = False
@@ -745,13 +745,14 @@ class RoundSupervision:
                 repo.update_round_check(current, {**current['watchdog'], 'check_at': now + watchdog.STALL_WINDOW_SECONDS})
         return finished
 
-    def _settle_stopped(self, run, now):
+    def _settle_stopped(self, run, now, *, stop=None):
         agent = self.agent
         repo = agent.scheduler_repository
         service = agent.scheduler_service
         watch = run['watchdog']
         # 恢复只关闭已经隔离的原轮；不以一次未确认的退出回执阻塞后续周期。
-        stop = service.cancellation_handler(run)
+        if stop is None:
+            stop = service.cancellation_handler(run)
         if not isinstance(stop, dict) or stop.get('error_code'):
             return
         current = repo.get_active_run(run['run_id'], include_clock=False)

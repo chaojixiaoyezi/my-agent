@@ -68,6 +68,39 @@ def authorize_job(repository, job, actor=None, *, home_root=None, agent=None, op
         raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
 
 
+def reserve_requested_run(agent, repository, job_id, *, rule_id=''):
+    """用户明确要求新开一轮。只有已撤权、无活执行者的准确旧轮能交接车道。"""
+    import time
+
+    from .dispatch import _stale_cancellation_item
+
+    try:
+        return repository.reserve_manual_run(job_id, rule_id=rule_id)
+    except SchedulerConflictError as error:
+        if 'active_rule_id' not in error.details:
+            raise
+        lane = error.details['active_rule_id']
+        pending = repository.get_job(job_id).get('cancel_pending_run_ids') or ()
+        candidates = [row for key in pending if (row := repository.get_active_run(key)) and row['job_id'] == job_id
+                      and (not lane or row.get('rule_id') == lane) and row['status'] == 'waiting'
+                      and row.get('cancel_reason') == 'job_cancelled']
+        if len(candidates) != 1:
+            raise
+        run = candidates[0]
+        now = time.time()
+        facts = _stale_cancellation_item(agent, repository, agent.scheduler_service, run,
+                                         current=now, older_than_seconds=0, apply=False)
+        if not facts['eligible']:
+            raise SchedulerConflictError(f"原轮停止尚未确认（{facts['reason_code']}），请检查当前运行后再要求重跑。",
+                details={'effect_outcome': 'not_started', 'reason_code': facts['reason_code']}) from error
+    receipt = {**facts['settlement'], 'source': 'owner_requested_new_round', 'admin_authorized': False,
+               'settled_by': 'owner'}
+    fresh = repository.reserve_manual_run(job_id, rule_id=rule_id, stopped=(run, receipt))
+    from ..conversation.background_delivery import flush_attention
+    flush_attention(agent, job_id)
+    return fresh
+
+
 # LLM: 删除先在原仓库 CAS 关闭未来与 queued/claimed，再请求准确 active run 整树停止；异常保存 requested，不能宣称已退出。
 # 函数用途: 删除已授权监控并回收当前工作；群代清理保留原creator，重复删除沿原tombstone重试未确认取消。
 def delete_monitor(agent, repository, job_id, expected_version, *, actor=None, host_foreground_interactive: bool = False):
@@ -92,7 +125,15 @@ def _cancel_monitor(agent, repository, job_id, expected_version, *, actor, delet
     runs, failures = repository._valid_runs(repository._store_snapshot())
     selected = {run['run_id']: run for run in before if run['job_id'] == job_id and run['status'] in {'queued', 'claimed'}}
     selected.update({run['run_id']: run for run in repository.pending_cancellation_runs() if run['job_id'] == job_id})
-    cancellation = [cancel_scheduled_task(agent, repository, run) for run in selected.values()]
+    cancellation = []
+    for run in selected.values():
+        stopped = cancel_scheduled_task(agent, repository, run)
+        cancellation.append(stopped)
+        if not delete and run.get('cancel_initiated_by') == 'system':
+            # 已经由看门狗撤权的原轮仍走它的副作用结算；人工停止不再生成自动补跑。
+            import time
+            supervisor = agent.scheduler_service.round_supervision
+            supervisor._finish(run, time.time(), stop=stopped)
     errors.extend(failures)
     return {'job': deleted, 'cancellation': cancellation, 'load_error_codes': sorted(set(errors)),
             'cancellation_status': 'cancel_requested' if errors or any(row['status'] != 'stopped' for row in cancellation) else 'stopped'}

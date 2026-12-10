@@ -1063,6 +1063,7 @@ def register_stall(store, job, terminal, now):
     view = _view(job, rule) if rule else job
     matched = (not job.get('rules') or rule is not None) and run_matches_definition(view, {**terminal, 'cancel_requested_at': 0})
     eligible = (matched and terminal.get('cancel_reason') == watchdog.STALL_CODE and terminal['status'] == 'failed' and not terminal.get('makeup_for')
+                and not (terminal.get('watchdog') or {}).get('manual_cancelled_at')
                 and job.get('status') in ('active', 'completed') and (rule is None or rule.get('enabled'))
                 and terminal.get('trigger') not in ('failure_investigation', 'workflow_adoption'))
     intents = list(jobs.get(key, ()))

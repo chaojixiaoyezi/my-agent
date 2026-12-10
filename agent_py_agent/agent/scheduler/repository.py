@@ -702,8 +702,14 @@ class _SchedulerJobOperations:
             for run_id, raw in list(store['runs'].items()):
                 run, _error = self._parse_run(raw)
                 if run is not None and run['job_id'] == job_id and run['status'] in {'running', 'waiting'}:
-                    store['runs'][run_id] = {**run, 'cancel_requested_at': current, 'cancel_reason': 'job_cancelled'}
+                    if run.get('cancel_initiated_by') == 'system':
+                        store['runs'][run_id] = {**run, 'watchdog': {**run['watchdog'], 'manual_cancelled_at': current}}
+                    elif not run.get('cancel_requested_at'):
+                        store['runs'][run_id] = {**run, 'cancel_requested_at': current, 'cancel_reason': 'job_cancelled'}
                     updated['cancel_pending_run_ids'].append(run_id)
+            # 用户已要求停止当前工作，收回同一轮尚未发放的补跑；保留共享故障计数。
+            if job_id in (store.get('stall_batch') or {}).get('jobs', {}):
+                store['stall_batch']['jobs'][job_id] = []
             updated['cancel_pending_run_ids'] = list(dict.fromkeys(updated['cancel_pending_run_ids']))
             self._write_store_unlocked(store, admission, history_records=cancelled, source_changed_job_ids=(job_id,))
         return deepcopy(updated)
@@ -960,7 +966,7 @@ class _SchedulerReservationOperations:
 
     # LLM: job状态检查后在原锁内对账终态，再沿原rule/活动运行检查预留；失败不提交清理。
     # 函数用途: 手动预约前清掉已完成的旧副本，不绕过任务状态与活动车道。
-    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None) -> dict[str, object]:
+    def reserve_manual_run(self, job_id: str, *, rule_id: str = "", now: float | None = None, stopped=None) -> dict[str, object]:
         current = _now(now)
         # 目标准入只需调度账本快照，独立资产写者无需阻塞预约；在途批次仍由读口与提交锁内各自检查。
         candidate = self._require_job(
@@ -982,17 +988,33 @@ class _SchedulerReservationOperations:
             if job.get("rules"):
                 from .monitor_state import manual_rule
                 job = manual_rule(job, rule_id, current)
-            if self._job_has_active_run(store, job_id, str(job.get("rule_id") or "")):
-                raise SchedulerConflictError("scheduler job already has an active run")
+            lane = str(job.get('rule_id') or '')
+            history = []
+            if stopped is not None:
+                expected, receipt = stopped
+                active = self._require_run(store, expected['run_id'])
+                if (active != expected or active['job_id'] != job_id or lane and active.get('rule_id') != lane
+                        or active['status'] != 'waiting' or active.get('cancel_reason') != 'job_cancelled'
+                        or not active.get('cancel_requested_at')):
+                    raise SchedulerConflictError("原轮已变化，请查看当前运行后再决定是否重跑。")
+                from .monitor_attention import CANCEL_UNCONFIRMED_CODE
+                closed = {**active, 'cancel_cleanup_confirmed': True, 'cancel_cleanup_settlement': receipt}
+                terminal = _terminal_run_payload(closed, SchedulerRunFinish(status='unknown', error_code=CANCEL_UNCONFIRMED_CODE,
+                    error_message='原轮已停止，部分操作结果未确认；已按要求开始新一轮。', reexecutable=False), now=current)
+                self._record_terminal_unlocked(store, closed, terminal, now=current)
+                history.append(terminal)
+            if self._job_has_active_run(store, job_id, lane):
+                raise SchedulerConflictError("scheduler job already has an active run；请先停止当前轮，确认停止后再重跑。",
+                    details={'active_rule_id': lane, 'effect_outcome': 'not_started'})
             run = _reserved_run(
                 job,
                 trigger="manual",
                 scheduled_for=current,
-                dispatch_after=current + _MANUAL_DISPATCH_DELAY_SECONDS,
+                dispatch_after=current if history else current + _MANUAL_DISPATCH_DELAY_SECONDS,
                 now=current,
             )
             store["runs"][str(run["run_id"])] = run
-            self._write_store_unlocked(store, admission)
+            self._write_store_unlocked(store, admission, history_records=history)
         return deepcopy(run)
 
     # LLM: 与 failure_investigation 同形的宿主安排轮：原监控的线程、创建人身份与通知不变，提示词换成整理说明，不跑

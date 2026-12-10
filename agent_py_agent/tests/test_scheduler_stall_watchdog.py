@@ -498,6 +498,39 @@ def test_provider_cooldown_is_observed_at_deadline_and_survives_reopen(tmp_path,
     assert not repo.get_active_run(run['run_id']).get('cancel_requested_at')
     assert not agent.delivery_service.sent
 
+@pytest.mark.parametrize('owner', OWNERS)
+@pytest.mark.parametrize('policy', ['skip', 'coalesce', 'backlog'])
+def test_user_cancel_then_run_now_claims_fresh_round_while_old_exit_is_unknown(tmp_path, owner, policy):
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+
+    agent, repo, job = _case(tmp_path, owner)
+    agent.config.scheduler_interval_overlap_policy = policy
+    repo.interval_overlap_policy_provider = lambda: agent.config.scheduler_interval_overlap_policy
+    actor = agent._current_run_params
+    old = _waiting_due_round(agent, repo, job)
+    _legacy_cancelled(agent, _child(agent, old), pid=_dead_pid(), fresh_session_id=False)
+    agent._current_run_params = actor
+    tool = ScheduleTool(agent)
+    cancel = tool.execute({'action': 'cancel', 'job_id': job['job_id'], 'expected_version': repo.get_job(job['job_id'])['version']})
+    assert cancel.ok, cancel.output
+    restart = tool.execute({'action': 'run_now', 'job_id': job['job_id']})
+    assert restart.ok, restart.output
+    new = json.loads(restart.output)['run']
+    assert new['run_id'] != old['run_id'] and new['trigger'] == 'manual'
+    terminal = _terminal(repo, old)
+    assert terminal['status'] == 'unknown' and terminal['reexecutable'] is False
+    service = agent.scheduler_service
+    at = time.time() + 3
+    service.enqueue_ready_runs(now=at)
+    signals = agent.conversation_store.wakes.pending(limit=0)
+    fresh = next(w for w in signals if w.root_task_id == new['run_id'])
+    claim = service.claim_wake(fresh, now=at).claim
+    assert claim and claim.run_id == new['run_id']
+    repo.mark_run_running(claim.run_id, claim.claim_id, now=at)
+    service.finish(claim, status='done', response='新轮已完成', now=at + 1)
+    assert _terminal(repo, new)['status'] == 'done'
+    assert repo.get_active_run(old['run_id']) is None
+    assert not any(r.get('makeup_for') == old['run_id'] for r in _job_runs(repo, job['job_id']))
 
 @pytest.mark.parametrize('owner', OWNERS)
 def test_successful_automatic_makeup_executes_script_silently_and_records_both_rounds(tmp_path, owner):
@@ -593,6 +626,68 @@ def test_prepared_wake_does_not_repeat_history_admission_and_missing_wake_is_rep
     assert agent.conversation_store.wakes.pending_one(current['wake_signal_id']).root_task_id == run['run_id']
 
 
+@pytest.mark.parametrize('owner', OWNERS)
+def test_stop_then_restart_executes_pinned_workflow_with_skip_if_running(tmp_path, owner):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.assets.workflow_store import (
+        WorkflowDefinition,
+        WorkflowStepSpec,
+        WorkflowStore,
+    )
+    from agent_py_agent.agent.conversation import (
+        BackgroundMainAgentRuntime,
+        BackgroundMainAgentScheduler,
+    )
+    from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+    from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
+
+    agent, repo, anchor = _case(tmp_path, owner)
+    home = agent.home_paths.owner_home_dir
+    scripts, workflows = ScriptStore(home, workspace_root=tmp_path), WorkflowStore(home, workspace_root=tmp_path)
+    scripts.save_script(AssetDescriptor(id='round_probe', kind='script', name='计算'),
+                        'import json\nprint(json.dumps({"calculated": sum(range(12))}))')
+    workflow = WorkflowDefinition(AssetDescriptor(id='round_flow', kind='workflow', name='计算工作流'),
+                steps=(WorkflowStepSpec(step_id='calc', name='计算', mode='deterministic_script', script_id='round_probe'),))
+    workflows.save_workflow(workflow)
+    at = time.time()
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='工作流重跑', prompt='', thread_id=anchor['thread_id'],
+        creator=anchor['creator'], execution_target={'kind': 'workflow', 'asset_id': 'round_flow',
+            'execution_definition_ref': execution_definition_ref('workflow', 'round_flow', workflows.get_workflow('round_flow')),
+            'input_ref': {'inputs': {}}}, delivery={'mode': 'none'},
+        schedule={'kind': 'every', 'every_seconds': 86400, 'anchor_at': at+86400, 'timezone': 'UTC'}, now=at))
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    actor = agent._current_run_params
+    old = _park_manual(agent, job, at)
+    _legacy_cancelled(agent, _child(agent, old), pid=_dead_pid(), fresh_session_id=False)
+    agent._current_run_params = actor
+    tool = ScheduleTool(agent)
+    job_id = job['job_id']
+    cancelled = tool.execute({'action': 'cancel', 'job_id': job_id, 'expected_version': repo.get_job(job_id)['version']})
+    assert cancelled.ok, cancelled.output
+    started = tool.execute({'action': 'run_now', 'job_id': job_id})
+    assert started.ok, started.output
+    new = json.loads(started.output)['run']
+    assert _terminal(repo, old)['status'] == 'unknown' and new['run_id'] != old['run_id']
+    channels = _RetryDelivery()
+    channels.status = 'not_applicable' if owner == 'tui-local-main' else 'sent'
+    agent.delivery_service = channels
+    service, store = agent.scheduler_service, agent.conversation_store
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': service})
+    ready = time.time()+3
+    service.enqueue_ready_runs(now=ready)
+    wake = next(w for w in store.wakes.pending(limit=0) if w.root_task_id == new['run_id'])
+    scheduler.tick_thread(wake.thread_id, now=ready)
+    done = _terminal(repo, new)
+    assert done['status'] == 'done', (done['error_code'], done['error_message'])
+    execution = WorkflowRunStore(home).load_run(round_workflow_run_id(new['run_id'], done['claim_epoch']))
+    assert execution and execution.status == 'succeeded'
+    assert not any(r.get('makeup_for') == old['run_id'] for r in _job_runs(repo, job_id))
 
 
 @pytest.mark.parametrize('owner', OWNERS)
@@ -680,6 +775,25 @@ def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_a
     assert len(calls) == before + 2
 
 
+@pytest.mark.parametrize('owner', OWNERS)
+def test_explicit_stop_midway_through_system_recovery_consumes_original_makeup(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    agent, repo, job = _case(tmp_path, owner)
+    actor = agent._current_run_params
+    old = _waiting_due_round(agent, repo, job)
+    now = old['watchdog']['check_at'] + 1
+    fenced = repo.update_round_check(old, {**old['watchdog'], 'claim_id': '', 'effects_possible': False,
+        'original_claim_id': old.get('claim_id') or '', 'check_at': now}, cancel_at=now)
+    assert fenced and fenced['cancel_initiated_by'] == 'system'
+    agent._current_run_params = actor
+    tool = ScheduleTool(agent)
+    cancelled = tool.execute({'action': 'cancel', 'job_id': job['job_id'], 'expected_version': repo.get_job(job['job_id'])['version']})
+    assert cancelled.ok, cancelled.output
+    replacement = tool.execute({'action': 'run_now', 'job_id': job['job_id']})
+    assert replacement.ok, replacement.output
+    assert _terminal(repo, old)['cancel_reason'] == 'SCHEDULER_OUTPUT_STALLED'
+    _tick(agent, now+600, steps=6)
+    assert not any(r.get('makeup_for') == old['run_id'] for r in _job_runs(repo, job['job_id']))
 
 
 @pytest.mark.parametrize('owner', OWNERS)
@@ -716,3 +830,24 @@ def test_successful_model_makeup_keeps_result_in_history_without_a_chat_message(
     assert terminal['status'] == 'done' and terminal['response'] == '已按计划完成。'
     assert terminal['delivery_status'] == 'suppressed' and not channels.attempts
     assert not any('已按计划完成。' in row.content for row in store.messages.recent(job['thread_id'], limit=0))
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_explicit_restart_preserves_live_old_executor(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
+
+    agent, repo, job = _case(tmp_path, owner)
+    actor = agent._current_run_params
+    run = _waiting_due_round(agent, repo, job)
+    # 用当前进程的身份表示仍存活的共享宿主，原取消合同不会对它发信号。
+    import os
+    _legacy_cancelled(agent, _child(agent, run), pid=os.getpid(), birth=capture_process_birth_token(os.getpid()),
+                      session_status='running', fresh_session_id=False)
+    agent._current_run_params = actor
+    tool = ScheduleTool(agent)
+    cancelled = tool.execute({'action': 'cancel', 'job_id': job['job_id'], 'expected_version': repo.get_job(job['job_id'])['version']})
+    assert cancelled.ok, cancelled.output
+    new = tool.execute({'action': 'run_now', 'job_id': job['job_id']})
+    assert not new.ok and repo.get_active_run(run['run_id'])['status'] == 'waiting'
+    assert not any(row['trigger'] == 'manual' for row in _job_runs(repo, job['job_id']))

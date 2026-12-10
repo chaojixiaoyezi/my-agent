@@ -173,7 +173,8 @@ def execute_schedule_control(agent, command, scope):
                 {'job_id': job['job_id'], 'version': updated['version'], 'notification_binding_version': updated['notification_binding']['version']})
         if operation == 'run':
             with _new_monitor_work_guard(agent, repo, scope, operation):
-                run = repo.reserve_manual_run(job['job_id'], rule_id=parts[2] if len(parts)>2 else '')
+                from ..scheduler.control import reserve_requested_run
+                run = reserve_requested_run(agent, repo, job['job_id'], rule_id=parts[2] if len(parts)>2 else '')
             return _result(True,f"已排队：{job['name']} {run.get('rule_id') or 'rule1'}。", {'run_id':run['run_id']})
         creator_display = job['creator_display']
         with _new_monitor_work_guard(agent, repo, scope, operation):
