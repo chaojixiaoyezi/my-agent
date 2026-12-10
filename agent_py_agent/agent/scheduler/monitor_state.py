@@ -401,8 +401,12 @@ def finish_rule(job, run, now, *, store=None, overlap_policy="backlog"):
         return {**job, 'last_run_status': run['status'], 'last_error_code': run.get('error_code', '')}
     updated = _job_after_run(view, run, now=now, overlap_policy=overlap_policy)
     updated['last_run_at'] = candidates[0].get('last_run_at', 0)
-    if run.get('structured_result') is not None and run['status'] == 'done':
-        updated['result'] = {'value': deepcopy(run['structured_result']), 'confirmed_at': now,
+    observation = run.get('structured_result')
+    # 工具虽失败，已由原 claim 确认的修复事实仍供显式依赖它的规则读取。
+    repair_observed = (run['status'] == 'failed' and run.get('delivery_reason') == 'tool_only_internal_result'
+                       and isinstance(observation, dict) and observation.get('needs_repair') is True)
+    if observation is not None and (run['status'] == 'done' or repair_observed):
+        updated['result'] = {'value': deepcopy(observation), 'confirmed_at': now,
             'run_id': run['run_id'], 'definition_generation': run.get('definition_generation', 1)}
     if store is not None:
         updated = _apply_failure_streak_and_followups(
