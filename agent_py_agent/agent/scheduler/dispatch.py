@@ -339,7 +339,6 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if saturated and settle is not None and run.get("status") == "waiting":
             outcome = settle(run, attempts=attempts, held=held)
             if outcome.get("settled"):
-                retries.pop(run_id, None)
                 page.resume_phase = True
                 return
             if outcome.get("held"):

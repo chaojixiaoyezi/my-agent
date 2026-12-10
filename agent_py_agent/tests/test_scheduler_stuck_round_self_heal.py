@@ -7,6 +7,8 @@
 """
 import json
 import os
+import subprocess
+import sys
 import time
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -91,12 +93,12 @@ def _waiting_due_round(agent, repo, job):
 
 
 # 函数用途: 子代理 runner 硬死（会话停在 running、无 session 身份）后取消当前轮：停止只能记为未确认。
-def _stuck_round(tmp_path, owner, *, alive=False):
+def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None):
     agent, repo, job = _case(tmp_path, owner)
     run = _waiting_due_round(agent, repo, job)
     child = _child(agent, run)
-    if alive:
-        pid = os.getpid()
+    if alive or runner_pid is not None:
+        pid = os.getpid() if runner_pid is None else runner_pid
         _legacy_cancelled(agent, child, pid=pid, birth=capture_process_birth_token(pid), session_status="running",
                           fresh_session_id=False)
     else:
@@ -220,6 +222,54 @@ def test_provably_alive_runner_is_held_once_then_settled_with_quarantine_facts(t
     assert len(_notices(agent, job)) == 1
     tick(now=frozen + 5, steps=8)
     assert [row["trigger"] for row in _job_runs(repo, job["job_id"])] == ["due"]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_held_round_keeps_retrying_cleanup_after_schedule_advances(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.conversation.runtime_reconciliation import (
+        stale_scheduler_cancellations,
+    )
+
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as runner:
+        try:
+            agent, repo, job, stuck, child = _stuck_round(tmp_path, owner, runner_pid=runner.pid)
+            run_id = stuck["run_id"]
+            tick = _ticker(agent, monkeypatch)
+            frozen = float(job["next_run_at"])
+            tick(now=frozen - 30, steps=10)
+            assert repo.get_active_run(run_id) is None and runner.poll() is None
+
+            retries = []
+            original = agent.scheduler_service.cancellation_handler
+
+            def observe_retry(run):
+                result = original(run)
+                if run["run_id"] == run_id:
+                    retries.append(result)
+                return result
+
+            agent.scheduler_service.cancellation_handler = observe_retry
+            tick(now=frozen + 5, steps=8)
+            assert [row["trigger"] for row in _job_runs(repo, job["job_id"])] == ["due"]
+            quarantine = stale_scheduler_cancellations(agent, older_than_seconds=0, apply=False)
+            assert retries and _child_failures(retries[-1])
+            assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == [run_id]
+            assert [(row["run_id"], row["reason_code"], row["alive_pids"]) for row in quarantine] == [
+                (run_id, "CHILD_RUNNER_STILL_ALIVE", [runner.pid])]
+        finally:
+            runner.stdin.close()
+            runner.wait(timeout=10)
+
+    def complete_session(task):
+        task.attributes["runner_session"].update(status="completed", ended_at=time.time())
+
+    agent.subagents.mutate(child.id, complete_session)
+    tick(now=frozen + 5, steps=8)
+    assert repo.get_job(job["job_id"])["cancel_pending_run_ids"] == []
+    assert "orphan_stop_pending" not in agent.subagents.load(child.id).attributes
+    history, errors = repo.history(job_id=job["job_id"])
+    assert not errors and [(row["run_id"], row["status"]) for row in history] == [(run_id, "unknown")]
+    assert len(_notices(agent, job)) == 1
 
 
 # 函数用途: 按原参数重建一个替换计划（生产里管理员绕开卡住轮次的做法），返回新 job。
