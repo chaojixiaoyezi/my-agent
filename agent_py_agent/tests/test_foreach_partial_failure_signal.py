@@ -81,6 +81,7 @@ def test_monitor_round_with_partial_foreach_failure_is_failed_and_notifies(tmp_p
     assert row["status"] == "failed", row
     response = str(row["response"])
     assert "WORKFLOW_BATCH_PARTIAL_FAILURE" in response and "down-db" in response and "down-cache" in response
-    attempts = case.agent.delivery_service.attempts
-    assert row["delivery_status"] == "sent" and len(attempts) == 1, row
-    assert "down-db" in attempts[0][1].content
+    # MN P-1：失败轮次不再贴原始工具回执；这一轮由监控的首次失败提醒告知（人话，列出失败项），恰好一条。
+    attempts = [item for item in case.agent.delivery_service.attempts if item[1].content.startswith("监控「")]
+    assert row["delivery_status"] == "suppressed" and len(attempts) == 1, row
+    assert "down-db" in attempts[0][1].content and '{"' not in attempts[0][1].content

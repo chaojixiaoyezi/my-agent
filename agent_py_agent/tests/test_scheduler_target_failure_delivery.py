@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-from agent_py_agent.agent.conversation.background_delivery import cached_owner_delivery
 from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
 
 
@@ -52,29 +51,33 @@ def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monke
     run = case.agent.scheduler_repository.queued_runs(now=1000)[0]
     case.scheduler.tick(now=1001)
     attempts, notices = _split_attempts(channel)
-    assert len(attempts) == 1
+    # MN P-1（2026-12-09 真机 l1）：失败轮次不再贴本轮原始结果，来源会话只收监控提醒（每个事件一条）；本轮按内部结果收口，
+    #   没有冻结待重投的结果。原 P1-1 的"拒收后同键重投"由提醒承担：拒收的提醒留在 attention（/status 可见），同键重发。
+    assert attempts == []
     # 工作流目标的提醒指向本轮的工作流运行（RG B2：/schedule settle 要落到它）；脚本目标仍指向调度运行。
     from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
     _assert_uncertain_notice(notices, round_workflow_run_id(run['run_id']) if kind == 'workflow' else run['run_id'])
-    # P1-1（01f1a9234）：投递失败不再占住本轮——run 已按执行结果收口，历史先记 pending，同一唤醒保留冻结结果待重投。
     assert case.agent.scheduler_repository.get_active_run(run['run_id']) is None
     rows, errors = case.agent.scheduler_repository.history()
-    assert not errors and [(row['run_id'], row['delivery_status']) for row in rows] == [(run['run_id'], 'pending')]
+    assert not errors and [(row['run_id'], row['delivery_status']) for row in rows] == [(run['run_id'], 'suppressed')]
     outcome = rows[0]['target_outcome']
     assert outcome['status'] == 'failed'
     code = outcome['error_code']
     assert code and not code.startswith('SCHEDULED_TASK_') and rows[0]['error_code'] == code
-    pending = next(x for x in case.agent.conversation_store.wakes.pending() if x.root_task_id == run['run_id'])
-    assert cached_owner_delivery(pending) is not None
-    original = attempts[0][0].idempotency_key
+    assert not [x for x in case.agent.conversation_store.wakes.pending() if x.root_task_id == run['run_id']]
+    job_id = run['job_id']
+    held = case.agent.scheduler_repository.get_job(job_id)['attention']['notices']
+    assert [(item['status'], item['attempts']) for item in held] == [('pending', 1)], held
+    original = notices[0][0].idempotency_key
     channel.status = 'sent'
-    case.scheduler.tick(now=1040)
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    flush_attention(case.agent, job_id)
+    attempts, notices = _split_attempts(channel)
+    assert attempts == [] and [row[0].idempotency_key for row in notices] == [original, original]
+    assert case.agent.scheduler_repository.get_job(job_id)['attention']['notices'] == []
     rows, errors = case.agent.scheduler_repository.history()
     assert not errors and len(rows) == 1, rows
     assert rows[0]['status'] == 'failed' and rows[0]['error_code'] == code
-    assert rows[0]['delivery_status'] == 'sent'
-    attempts, _notices = _split_attempts(channel)
-    assert len(attempts) == 2 and attempts[1][0].idempotency_key == original
     assert case.agent.backend.prompts == []
     assert len(calls) == 1
     assert 'synthetic-target-failure' in json.dumps(rows[0]['structured_result'])
@@ -90,18 +93,17 @@ def test_failed_target_no_delivery_or_cancelled_retry_does_not_send(tmp_path, de
     channel = case.scheduler.runtime.channels
     attempts, notices = _split_attempts(channel)
     _assert_uncertain_notice(notices, run['run_id'])
-    if delivery_mode == 'none':
-        assert attempts == []
-        rows, _ = case.agent.scheduler_repository.history()
-        assert rows[0]['status'] == 'failed'
-    else:
-        assert len(attempts) == 1
+    # MN P-1：两种模式下失败轮次都不贴本轮结果（origin 也由监控提醒告知），也就没有可在取消后重投的冻结结果。
+    assert attempts == []
+    rows, _ = case.agent.scheduler_repository.history()
+    assert rows[0]['status'] == 'failed'
+    if delivery_mode == 'origin':
         case.agent.conversation_store.tasks.update_status({'task_id': run['run_id'], 'status': 'cancelled',
             'expected_status': 'abandoned', 'now': 1002})
         channel.status = 'sent'
         case.scheduler.tick(now=1040)
         attempts, _notices = _split_attempts(channel)
-        assert len(attempts) == 1
+        assert attempts == []
 
 
 def test_failed_target_initial_delivery_success_still_records_failed_execution(tmp_path):
@@ -112,10 +114,11 @@ def test_failed_target_initial_delivery_success_still_records_failed_execution(t
     case.scheduler.tick(now=1001)
     rows, errors = case.agent.scheduler_repository.history()
     assert not errors and len(rows) == 1
-    assert rows[0]['status'] == 'failed' and rows[0]['delivery_status'] == 'sent'
+    # MN P-1：失败照记，本轮结果按内部收口（suppressed）；渠道可用时用户收到的是那一条未确认提醒。
+    assert rows[0]['status'] == 'failed' and rows[0]['delivery_status'] == 'suppressed'
     assert rows[0]['error_code'] == rows[0]['target_outcome']['error_code']
     attempts, notices = _split_attempts(case.scheduler.runtime.channels)
-    assert len(attempts) == 1
+    assert attempts == []
     _assert_uncertain_notice(notices, rows[0]['run_id'])
 
 
@@ -156,9 +159,10 @@ def test_saved_target_result_before_freeze_recovers_without_execution(tmp_path, 
     rows, errors = case.agent.scheduler_repository.history()
     assert not errors and len(rows) == 1, (case.agent.scheduler_repository.get_active_run(run_id), case.agent.conversation_store.wakes.pending(), attempts)
     assert rows[0]['status'] == ('cancelled' if cancelled else 'failed' if failure else 'done'), rows[0]
-    assert rows[0]['delivery_status'] == ('suppressed' if cancelled else 'sent')
+    # MN P-1：失败轮次的结果按内部收口（由监控提醒告知），只有成功轮次在 always 下照常发本轮结果。
+    assert rows[0]['delivery_status'] == ('suppressed' if cancelled or failure else 'sent')
     attempts, notices = _split_attempts(case.scheduler.runtime.channels)
-    assert len(calls) == 1 and len(attempts) == (0 if cancelled else 1)
+    assert len(calls) == 1 and len(attempts) == (0 if cancelled or failure else 1)
     if failure and not cancelled:
         _assert_uncertain_notice(notices, run_id)
     else:
@@ -196,17 +200,23 @@ def test_success_business_field_is_preserved(tmp_path, monkeypatch):
     assert not errors and rows[0]['structured_result'] == payload
 
 
-def test_failure_delivery_rejects_cross_thread_and_forged_wake(tmp_path):
+def test_failure_delivery_rejects_cross_thread_and_forged_wake(tmp_path, monkeypatch):
     from copy import deepcopy
 
     from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest
+    from agent_py_agent.agent.scheduler import execution
     from agent_py_agent.agent.scheduler.execution import scheduled_target_failure
 
     case = asset_case(tmp_path, origin_channel='feishu', delivery={'mode': 'origin'},
         script_code='raise RuntimeError("scope-failure")')
+    # MN P-1 起失败结果不再冻结待重投，唤醒随本轮收口；让进程在保存失败事实后、投递前退出，留下同一唤醒来核对伪造。
+    def exit_before_delivery(*_args, **_kwargs):
+        raise OSError('simulated process exit before delivery')
+    monkeypatch.setattr(execution, '_commit_target_result', exit_before_delivery)
     case.agent.scheduler_service.enqueue_ready_runs(now=1000)
     run = case.agent.scheduler_repository.queued_runs(now=1000)[0]
-    case.scheduler.tick(now=1001)
+    with pytest.raises(OSError, match='simulated process exit'):
+        case.scheduler.tick(now=1001)
     wake = case.agent.conversation_store.wakes.pending_one(run['wake_signal_id']).to_dict()
     request = BackgroundRunRequest(thread_id=run['thread_id'], task_id=run['run_id'],
         reason='scheduled_job_due', wake_signal=wake)

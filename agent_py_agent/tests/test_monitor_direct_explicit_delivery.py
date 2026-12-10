@@ -38,9 +38,10 @@ def test_failed_direct_round_with_explicit_policy_notifies(tmp_path, origin_chan
                       script_effects="read_only")
     row = _round(case)
     assert row["status"] == "failed", row
-    # 失败必须对外：不能再被显式回执合同挡成 failed 而一条消息都没有。
-    assert row["delivery_status"] != "failed", row
+    # 失败必须对外：不能再被显式回执合同挡成 failed 而一条消息都没有。MN P-1 起由监控的首次失败提醒告知（人话、带原因，
+    #   同因后续轮次不再逐轮贴原始回执），本轮结果按内部收口（suppressed）。
+    assert row["delivery_status"] == "suppressed", row
     attempts = case.agent.delivery_service.attempts
-    assert row["delivery_status"] == "sent" and len(attempts) == 1, row
-    assert attempts[0][0].channel == origin_channel
-    assert "upstream host down" in attempts[0][1].content
+    assert len(attempts) == 1, attempts
+    assert attempts[0][0].channel == origin_channel and attempts[0][1].content.startswith("监控「")
+    assert "upstream host down" in attempts[0][1].content and '{"' not in attempts[0][1].content
