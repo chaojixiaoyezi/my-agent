@@ -6,6 +6,7 @@ stderr，后续步骤用 condition 分支；对话里运行和监控按执行目
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 
 import pytest
@@ -23,6 +24,10 @@ MODULE = ("import sys, pathlib\n"
           "print('checked', sys.argv[1:])\n"
           "print('x' * 50000 if '--loud' in sys.argv else '', end='')\n"
           "sys.exit(10 if '--changed' in sys.argv else 0)\n")
+
+# Linux 上 local/main 的命令在 bwrap 里只看得到系统只读根（/usr、/bin…）；CI 的解释器装在 /opt/hostedtoolcache，
+# 沙箱内不存在（退出码 127）。上面的模块只用标准库，Linux 上改用系统 python3。
+PYTHON = (shutil.which('python3', path='/usr/bin:/bin') if sys.platform.startswith('linux') else None) or sys.executable
 
 
 def _agent(tmp_path, channel):
@@ -46,7 +51,7 @@ def _flow(name, steps):
 
 def _command(step_id, args, workdir, *, ok_exit_codes=None, condition=None):
     spec = {'tool_name': 'run_command',
-            'arguments': {'command': f'{sys.executable} -m mod {args}', 'working_dir': str(workdir)}}
+            'arguments': {'command': f'{PYTHON} -m mod {args}', 'working_dir': str(workdir)}}
     if ok_exit_codes is not None:
         spec['ok_exit_codes'] = ok_exit_codes
     return {'step_id': step_id, 'name': step_id, 'mode': 'tool_call', 'on_error': 'fail', 'tool_spec': spec,
