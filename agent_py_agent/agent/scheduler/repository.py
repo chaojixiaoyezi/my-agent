@@ -4898,6 +4898,7 @@ def _is_effect_unknown(terminal: dict[str, object]) -> bool:
         SCHEDULED_TASK_FOLLOW_UP_UNREADABLE,
         SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN,
     )
+    from .monitor_attention import CANCEL_UNCONFIRMED_CODE, STOP_INTERRUPTED_CODE
 
     if str(terminal.get("status") or "") == "unknown" or terminal.get("pending_effects"):
         return True
@@ -4906,6 +4907,8 @@ def _is_effect_unknown(terminal: dict[str, object]) -> bool:
         SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN,
         _TOOL_OUTCOME_UNKNOWN_REASON,
         SCHEDULED_TASK_FOLLOW_UP_UNREADABLE,
+        STOP_INTERRUPTED_CODE,
+        CANCEL_UNCONFIRMED_CODE,
         "OUTCOME_UNKNOWN",
         "RUN_OUTCOME_UNKNOWN",
         "SCHEDULER_RUN_OUTCOME_UNKNOWN",

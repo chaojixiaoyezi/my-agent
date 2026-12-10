@@ -610,3 +610,48 @@ def test_round_requeued_by_a_gateway_stop_is_never_rerun(tmp_path, monkeypatch, 
     assert redo['ok'] and redo['redo']['workflow_run_id'], redo
     settled = store.load_run(previous.workflow_run_id).steps[0].escalation_result['effect_settlement']
     assert settled['decision'] == 'redo' and executed == [1]  # 只有用户裁决的 redo 才再跑一次
+
+
+def _b4r_workflow_case(tmp_path, monkeypatch, owner):
+    import agent_py_agent.tests.test_plan_w8_schedule_target as w8
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+
+    provider, kind, owner_id, channel = _PARTIAL_OWNERS[owner]
+    monkeypatch.setattr(w8, '_agent', lambda path: SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(path / 'home'), my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind, my_agent_owner_id=owner_id, enable_plugins=False), path))
+    case = w8.asset_case(tmp_path, 'workflow', origin_channel=channel,
+                         delivery={'mode': 'origin', 'reply_policy': 'explicit'})
+    monkeypatch.setattr(type(case.agent.backend), 'probe_tool_capability', lambda self: ProviderToolCapability(
+        self.name, 'local://fixture', 'fixture', False, True, 'test-native'), raising=False)
+    case.agent.delivery_service.status = 'not_applicable' if owner == 'tui' else 'sent'
+    return case, channel
+
+
+# Finding 1 (P0): 被停止中断并收口的轮次必须带结构化 effect_outcome="unknown"，绝不触发 policy.on_failure.retry_once 自动重试。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_interrupted_round_never_reserves_retry(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.scheduler.repository import _is_effect_unknown
+    from agent_py_agent.agent.workflows import ScriptRunner
+
+    case, _channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    current = repo.get_job(case.job['job_id'])
+    repo.update_job(current['job_id'], expected_version=current['version'],
+                    patch={'policy': {'on_failure': {'retry_once': True}}}, now=900)
+    _requeued_after_stop(case, 'pinned')
+    executed = []
+    original = ScriptRunner.run_script
+    monkeypatch.setattr(ScriptRunner, 'run_script', lambda self, *a, **k: executed.append(1) or original(self, *a, **k))
+    case.scheduler.tick(now=1100)
+    updated = repo.get_job(case.job['job_id'])
+    assert not updated['failure_streak']['retry_run_id']
+    assert [r for r in repo.queued_runs(now=2000) if r.get('trigger') == 'failure_retry'] == []
+    row = repo.history()[0][0]
+    assert executed == [], row
+    assert row['error_code'] == monitor_attention.STOP_INTERRUPTED_CODE
+    assert row['target_outcome'].get('effect_outcome') == 'unknown'
+    assert _is_effect_unknown(row) is True
+

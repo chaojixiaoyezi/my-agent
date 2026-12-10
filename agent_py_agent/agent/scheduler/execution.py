@@ -682,7 +682,8 @@ def _close_interrupted_round(agent, service, claim, signal, kwargs, record):
                          'effect_outcome': 'unknown',
                          'next_action': f'inspect_and_settle_workflow_run:{record.workflow_run_id}'}, ensure_ascii=False)
     outcome = {'schema': 'scheduler.target-outcome.v1', 'run_id': claim.run_id, 'status': 'failed', 'response': output,
-               'error_code': STOP_INTERRUPTED_CODE, 'error_message': message, 'workflow_run': facts}
+               'error_code': STOP_INTERRUPTED_CODE, 'error_message': message, 'effect_outcome': 'unknown',
+               'workflow_run': facts}
     service.repository.record_rule_result(claim.run_id, claim.claim_id, json.loads(output), target_outcome=outcome)
     logging.getLogger(__name__).warning('SCHEDULER_TARGET_INTERRUPTED_NOT_RERUN run=%s workflow_run=%s',
                                         claim.run_id, record.workflow_run_id)
