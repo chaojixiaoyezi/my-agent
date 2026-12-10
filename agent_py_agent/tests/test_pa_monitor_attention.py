@@ -1019,6 +1019,44 @@ def test_exact_prior_run_read_error_closes_uncertain_without_rerun(tmp_path, mon
     assert settled['ok'] and settled['workflow_run_id'] == ''
 
 
+# B4R2 Finding 7 (P1): 恢复归档无 error_code 的旧 status="unknown" 行（归档为 SCHEDULER_RUN_OUTCOME_UNKNOWN）
+#   必须按结果未确认分类：绝不触发退避或 failure_pause_after=1 暂停，且生成可经 /schedule settle 裁决的待处理项。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_legacy_unknown_without_error_code_is_uncertain_and_settleable(tmp_path, monkeypatch, owner):
+    import json
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    cur = repo.get_job(case.job['job_id'])
+    repo.update_job(cur['job_id'], expected_version=cur['version'], patch={
+        'policy': {'failure_backoff_seconds': 300, 'failure_pause_after': 1},
+        'notice_policy': {'same_cause_backoff_after': 1, 'same_cause_pause_after': 1},
+    }, now=950)
+    run = repo.reserve_due_runs(now=1000)[0]
+    claim = repo.claim_run(run['run_id'], lease_seconds=30, now=1001)
+    repo.mark_run_running(run['run_id'], claim['claim_id'], now=1002)
+    store = repo._store_snapshot()
+    store['runs'][run['run_id']].update(status='unknown', ended_at=1005, updated_at=1005, error_code='', error_message='')
+    repo.store_path.write_text(json.dumps(store), encoding='utf-8')
+
+    assert repo.recover_interrupted_executions(now=1010) == [run['run_id']]
+    archived = repo.history()[0][0]
+    assert archived['status'] == 'unknown' and archived['error_code'] == 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
+    after = repo.get_job(cur['job_id'])
+    assert after['status'] == 'active'
+    assert float(after.get('backoff_until') or 0) == 0.0
+    assert int(after.get('consecutive_failures') or 0) == 0
+    assert [n['event'] for n in after['attention']['notices']] == ['uncertain']
+    open_items = [entry for entry in after['attention']['uncertain'] if entry['decision'] is None]
+    assert len(open_items) == 1 and open_items[0]['scheduler_run_id'] == run['run_id']
+    settled = settle_monitor_occurrence(case.agent, repo, after, 'not_done', 1, channel=channel)
+    assert settled['ok'], settled
+    assert len(repo.reserve_due_runs(now=1600)) == 1
+
+
+
 
 
 

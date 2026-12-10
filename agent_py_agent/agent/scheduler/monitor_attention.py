@@ -30,6 +30,8 @@ STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 # 已请求停止、但执行进程/工具的退出在停止重试退避到上限后仍无法确认的轮次：调度自行结清（dispatch.settle_unconfirmed_cancellation），
 #   结果未确认、不自动重做，后续轮次照常派发。
 CANCEL_UNCONFIRMED_CODE = 'SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED'
+# 调度恢复归档无 error_code 的旧活动 status="unknown" 行时赋予的收口码（recovery.settle_dead_run）：结果未确认。
+RUN_OUTCOME_UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
 # 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
                         STOP_INTERRUPTED_CODE: ('网关正常停止时', '被中断，'),
@@ -86,7 +88,9 @@ def run_is_uncertain(run) -> bool:
     # SCHEDULER_RUNNER_DIED：执行本轮的网关进程在执行中退出（崩溃、kill -9、断电），已开工操作的结果未知。
     if run.get('error_code') in ('SCHEDULED_TASK_TOOL_OUTCOME_UNKNOWN', 'TOOL_OPERATION_OUTCOME_UNKNOWN',
                                  'WORKFLOW_RECONCILIATION_REQUIRED', RUNNER_DIED_CODE, STOP_INTERRUPTED_CODE,
-                                 CANCEL_UNCONFIRMED_CODE):
+                                 CANCEL_UNCONFIRMED_CODE, RUN_OUTCOME_UNKNOWN_CODE):
+        return True
+    if run.get('status') == 'unknown' and 'recovered_claim_id' in run:
         return True
     return outcome.get('effect_outcome') == 'unknown' and outcome.get('reason_code') != 'prior_run_unsettled'
 

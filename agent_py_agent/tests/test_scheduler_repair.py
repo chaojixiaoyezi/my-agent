@@ -99,18 +99,38 @@ def test_health_reports_invalid_run_instead_of_healthy_zero(tmp_path):
     assert snapshot["load_error_codes"] == ["SCHEDULER_RUN_INVALID"]
 
 
-def test_legacy_unknown_run_is_moved_to_history_without_reexecuting(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_code,expected_code", [
+    ("SYNTHETIC_OPERATION_UNKNOWN", "SYNTHETIC_OPERATION_UNKNOWN"),
+    ("", "SCHEDULER_RUN_OUTCOME_UNKNOWN"),
+])
+def test_legacy_unknown_run_is_moved_to_history_without_reexecuting(tmp_path, monkeypatch, legacy_code, expected_code):
     case = _case(tmp_path)
+    current_job = case.repo.get_job(case.job["job_id"])
+    case.repo.update_job(
+        current_job["job_id"],
+        expected_version=current_job["version"],
+        patch={
+            "policy": {"failure_pause_after": 1, "failure_backoff_seconds": 120},
+            "notice_policy": {"same_cause_pause_after": 1},
+        },
+        now=1001,
+    )
     run = _dead_run(case, monkeypatch)
     store = case.repo._store_snapshot()
     store["runs"][run["run_id"]].update(status="unknown", ended_at=1080, updated_at=1080,
-        error_code="SYNTHETIC_OPERATION_UNKNOWN", error_message="原动作结果未确认")
+        error_code=legacy_code, error_message="原动作结果未确认")
     case.repo.store_path.write_text(json.dumps(store))
     assert case.repo.recover_interrupted_executions(now=1090) == [run["run_id"]]
     assert case.repo.history()[0][0]["status"] == "unknown"
-    assert case.repo.history()[0][0]["error_code"] == "SYNTHETIC_OPERATION_UNKNOWN"
+    assert case.repo.history()[0][0]["error_code"] == expected_code
     assert case.repo.queued_runs(now=1090) == []
     assert case.repo.corruption_report()["corrupt"] is False
+    after = case.repo.get_job(case.job["job_id"])
+    assert after["status"] == "active"
+    assert float(after.get("backoff_until") or 0) == 0.0
+    assert int(after.get("consecutive_failures") or 0) == 0
+    open_items = [entry for entry in after.get("attention", {}).get("uncertain", []) if entry.get("decision") is None]
+    assert [entry["scheduler_run_id"] for entry in open_items] == [run["run_id"]]
 
 
 def test_store_error_codes_distinguish_json_schema_and_owner(tmp_path):
