@@ -676,34 +676,40 @@ def test_supports_dir_fd_throughput_with_sixteen_threads(request):
             spans = list(pool.map(sample, range(workers)))
         return sum(n for n, _, _ in spans) / (max(end for _, _, end in spans) - min(start for _, start, _ in spans))
 
-    # 每个线程数下相邻测量实现与对照，交替先后次序以降低共享 CI 的时段差异。
-    actual_samples, control_samples = defaultdict(list), defaultdict(list)
+    # 每轮在同一进程里相邻测量实现与对照（1 与 16 线程，交替先后），按轮算"实现扩展倍数 / 对照扩展倍数"，取中位数。
+    # 4 vCPU 跑机上对照本身只有约 1.5–2.2 倍，绝对倍数下限量的是跑机核数而不是实现；每次调用查共享 set 的旧实现
+    #   在 16 线程下互相排队，按轮效率约 0.04–0.28，正常实现约 0.6–1.4。
+    free_threaded_multicore = not getattr(sys, "_is_gil_enabled", lambda: True)() and (os.cpu_count() or 1) >= 4
+    actual_samples, control_samples, efficiencies = defaultdict(list), defaultdict(list), []
     measurements = ((_supports_dir_fd, actual_samples), (_reference_dir_fd, control_samples))
-    for workers_order, call_order in (
-        ((1, 16), measurements),
-        ((16, 1), measurements[::-1]),
-        ((1, 16), measurements),
-    ):
-        for workers in workers_order:
-            for call, samples in call_order:
-                samples[workers].append(rate(call, workers))
+    for round_index in range(9):
+        forward = round_index % 2 == 0
+        current = {}
+        for workers in ((1, 16) if forward else (16, 1)):
+            for call, samples in (measurements if forward else measurements[::-1]):
+                current[call, workers] = rate(call, workers)
+                samples[workers].append(current[call, workers])
+        efficiencies.append((current[_supports_dir_fd, 16] / current[_supports_dir_fd, 1])
+                            / (current[_reference_dir_fd, 16] / current[_reference_dir_fd, 1]))
+        # 至少三轮；多核无 GIL 解释器再等对照真的表现出并行余量（至多九轮），余量不足时效率比分辨不出排队。
+        control_factor = median(control_samples[16]) / median(control_samples[1])
+        if round_index >= 2 and (not free_threaded_multicore or control_factor > 1.5):
+            break
     actual = {workers: median(values) for workers, values in actual_samples.items()}
     control = {workers: median(values) for workers, values in control_samples.items()}
     speedup = actual[16] / actual[1]
     reference_speedup = control[16] / control[1]
+    efficiency = median(efficiencies)
     # 两端都核验实际调用率；仅无 GIL 的多核解释器应表现出并行加速。
     for key, value in (("dir_fd_rate_1", actual[1]), ("dir_fd_rate_16", actual[16]),
-                       ("dir_fd_ratio_16_to_1", speedup), ("dir_fd_control_factor", reference_speedup)):
+                       ("dir_fd_ratio_16_to_1", speedup), ("dir_fd_control_factor", reference_speedup),
+                       ("dir_fd_paired_efficiency", efficiency), ("dir_fd_rounds", len(efficiencies))):
         request.node.user_properties.append((key, value))
     print(f"nofollow _supports_dir_fd rate 1={actual[1]:.0f}, 16={actual[16]:.0f}, "
-          f"ratio={speedup:.3f}x, reference={reference_speedup:.3f}x")
+          f"ratio={speedup:.3f}x, reference={reference_speedup:.3f}x, "
+          f"paired efficiency={efficiency:.3f} over {len(efficiencies)} rounds")
     assert all(rate > 0 for rates in (actual, control) for rate in rates.values())
-    if not getattr(sys, "_is_gil_enabled", lambda: True)():
-        if (os.cpu_count() or 1) >= 4:
-            assert reference_speedup > 1.5, control
-            # 给同机对照留出测量余量，折减后的对照达到 2 倍才要求实现也达到 2 倍。
-            measurement_tolerance = 0.05
-            absolute_floor = min(2.0, reference_speedup * (1 - measurement_tolerance))
-            assert speedup >= max(absolute_floor, reference_speedup / 2), (actual, control)
-        else:
-            assert speedup >= reference_speedup / 2, (actual, control)
+    if free_threaded_multicore and reference_speedup > 1.5:
+        assert efficiency >= 0.5, (efficiencies, actual, control)
+    elif not getattr(sys, "_is_gil_enabled", lambda: True)():
+        assert speedup >= reference_speedup / 2, (actual, control)
