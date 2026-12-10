@@ -785,5 +785,76 @@ def test_second_crash_preserves_first_workflow_id(tmp_path, monkeypatch, owner, 
     assert record.steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_not_done'
 
 
+# Finding 7 (P1): 连续未确认轮次（含 SCHEDULED_TASK_INTERRUPTED 与 ST 的 SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED）
+#   按 PA §4 同因只发一条提醒、每轮都可独立裁决，且绝不进入失败退避或自动暂停挡住后续轮次。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_uncertain_rounds_never_feed_backoff_or_pause_including_cancel_unconfirmed(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+
+    # 1) 评审数字：默认策略下 120 秒周期监控在 1000/1120/1240 连续三轮被停止中断，不得退避到 1480 挡住 1360 的下一轮。
+    default_job = {
+        'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
+        'owner': _OWNERS[owner], 'thread_id': 'thr_1',
+        'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0},
+    }
+    for index, timestamp in enumerate((1000, 1120, 1240)):
+        default_job = apply_attention(default_job, _failed(f'srun_{index}', monitor_attention.STOP_INTERRUPTED_CODE),
+                                      now=float(timestamp))
+    assert default_job.get('backoff_until', 0) <= 1360
+    assert default_job.get('backoff_until', 0) == 0
+
+    # 2) 配置 same_cause_pause_after=1 与普通 failure_pause_after=1 / failure_backoff_seconds=120 时同样不退避、不暂停。
+    configured = {
+        **default_job, 'attention': {},
+        'policy': {'failure_backoff_seconds': 120, 'failure_pause_after': 1},
+        'notice_policy': {'same_cause_backoff_after': 3, 'same_cause_pause_after': 1},
+    }
+    for index, timestamp in enumerate((1000, 1120, 1240)):
+        configured = apply_attention(configured, _failed(f'srun_{index}', monitor_attention.STOP_INTERRUPTED_CODE),
+                                     now=float(timestamp))
+    notices = [n for n in configured['attention']['notices'] if n['event'] == 'uncertain']
+    assert len(notices) == 1  # PA §4：同一原因只发一条提醒
+    assert [n for n in configured['attention']['notices'] if n['event'] == 'paused'] == []
+    assert configured['status'] == 'active' and configured.get('backoff_until', 0) == 0
+    assert [r['scheduler_run_id'] for r in configured['attention']['uncertain'] if r['decision'] is None] == [
+        'srun_0', 'srun_1', 'srun_2']
+
+    # 3) ST 的 SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED（终态 unknown）走真实仓库终态事务：同样不退避、不暂停，三轮皆可裁决。
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    cur = repo.get_job(case.job['job_id'])
+    repo.update_job(cur['job_id'], expected_version=cur['version'], patch={
+        'policy': {'failure_backoff_seconds': 300, 'failure_pause_after': 1},
+        'notice_policy': {'same_cause_backoff_after': 2, 'same_cause_pause_after': 1},
+    }, now=900)
+    run_ids = []
+    for index, due in enumerate((1000, 1600, 2200)):
+        reserved = repo.reserve_due_runs(now=due)
+        assert len(reserved) == 1, f'round {index} blocked at {due}: {repo.get_job(cur["job_id"])}'
+        run = reserved[0]
+        run_ids.append(run['run_id'])
+        claim = repo.claim_run(run['run_id'], lease_seconds=30, now=due + 1)
+        repo.mark_run_running(run['run_id'], claim['claim_id'], now=due + 2)
+        repo.park_run_waiting(run['run_id'], claim['claim_id'], now=due + 3)
+        repo.cancel_job_runs(cur['job_id'], expected_version=repo.get_job(cur['job_id'])['version'])
+        waiting = repo.get_active_run(run['run_id'])
+        repo.finish_waiting_run(
+            run['run_id'],
+            SchedulerRunFinish(status='unknown', error_code=monitor_attention.CANCEL_UNCONFIRMED_CODE,
+                               error_message='停止后清理未确认', now=due + 5, reexecutable=False),
+            expected_waiting=waiting,
+            cancel_settlement={'schema': 'scheduler-cancel-self-heal.v1', 'settled_by': 'system', 'settled_at': due + 5},
+        )
+    after = repo.get_job(cur['job_id'])
+    assert after['status'] == 'active' and float(after.get('backoff_until') or 0) == 0.0
+    assert int(after.get('consecutive_failures') or 0) == 0
+    assert [r['scheduler_run_id'] for r in after['attention']['uncertain'] if r['decision'] is None] == run_ids
+    for _ in range(3):
+        settled = settle_monitor_occurrence(case.agent, repo, repo.get_job(cur['job_id']), 'not_done', 1, channel=channel)
+        assert settled['ok'], settled
+
+
+
 
 

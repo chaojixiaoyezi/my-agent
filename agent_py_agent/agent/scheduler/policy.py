@@ -87,6 +87,10 @@ def apply_run_policy(job: dict, run: dict, *, now: float) -> dict:
         return updated
     if status not in {"failed", "unknown"}:
         return updated
+    from .monitor_attention import is_partial_result, run_is_uncertain
+
+    if run_is_uncertain(run) and not is_partial_result(run):
+        return updated
     failures = int(job.get("consecutive_failures") or 0) + 1
     policy = normalize_policy(job.get("policy"))
     delay = min(604800, policy["failure_backoff_seconds"] * 2 ** min(failures - 1, 16))
