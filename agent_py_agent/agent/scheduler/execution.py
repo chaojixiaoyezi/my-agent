@@ -640,11 +640,10 @@ def _is_interrupted_legacy_run(store, record) -> bool:
     return False
 
 
-# LLM: 只认运行账本：本轮此前各次领取的派生编号（新构建），或旧构建随机编号下、本轮上次开工后启动且已被打断（或已被下一轮按
-#   superseded_by_next_occurrence 关闭）的同一工作流运行。若运行目录非空而状态索引 partial / 时间窗内 truncated，按未知收口（不带
-#   workflow_run_id），绝不放行自动重跑；确证从未开工则照常执行（每次领取编号不同，不会撞号）。
-# 函数用途: 被停止交回队列的工作流目标轮次再次领取时，返回上一次领取已开工的工作流运行、未核实哨兵，或确证未开工时返回 None。
-def _interrupted_previous_attempt(agent, run):
+# LLM: 只认运行账本：按领取代次从近到远查派生编号（新构建），再查旧构建随机编号下、本轮上次开工后启动且已被打断（或已被下一轮按
+#   superseded_by_next_occurrence 关闭）的同一工作流运行。若运行目录非空而状态索引 partial / 时间窗内 truncated，返回未核实哨兵。
+# 函数用途: 查找本轮调度运行实际开工过的工作流运行记录；include_current_epoch=True 供进程死亡恢复从当前代次往前回溯。
+def _find_round_workflow_attempt(owner_home, run, *, include_current_epoch: bool = False):
     from pathlib import Path
 
     from ..workflows.run_list_index import pending_names
@@ -654,24 +653,26 @@ def _interrupted_previous_attempt(agent, run):
 
     target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
     started_at = float(run.get('started_at') or 0)
-    if target.get('kind') != 'workflow' or started_at <= 0 or int(run.get('claim_epoch') or 1) <= 1:
-        return None  # 首次领取，或此前各次领取都没开工过（开工前就交回的轮次）
-    owner_home = Path(agent.home_paths.owner_home_dir)
-    workflow_id = resolved_monitor_workflow_id(owner_home, run.get('job_id'), target)
+    epoch_cap = int(run.get('claim_epoch') or 1)
+    if target.get('kind') != 'workflow' or started_at <= 0 or (not include_current_epoch and epoch_cap <= 1):
+        return None
+    root = Path(owner_home)
+    workflow_id = resolved_monitor_workflow_id(root, run.get('job_id'), target)
     if not workflow_id:
         return None
     expected_ids = {workflow_id, str(target.get('asset_id') or '')} - {''}
-    store = WorkflowRunStore(owner_home)
+    store = WorkflowRunStore(root)
+    max_epoch = max(1, epoch_cap) if include_current_epoch else epoch_cap - 1
     own_ids = {round_workflow_run_id(str(run['run_id']), epoch)
-               for epoch in range(1, int(run.get('claim_epoch') or 1) + 1)}
-    for epoch in range(int(run.get('claim_epoch') or 1) - 1, 0, -1):
+               for epoch in range(1, max(1, epoch_cap) + 1)}
+    for epoch in range(max_epoch, 0, -1):
         try:
             record = store.load_run(round_workflow_run_id(str(run['run_id']), epoch))
-        except FileNotFoundError:
+        except (FileNotFoundError, OSError, ValueError):
             continue
         if record.workflow_id in expected_ids and _workflow_run_started(record):
             return record
-    if not pending_names(owner_home, ('data', 'workflow_runs'), 1):
+    if not pending_names(root, ('data', 'workflow_runs'), 1):
         return None
     # 旧构建（编号随机）交回队列的轮次：同一工作流在本轮上次开工之后启动、停在被打断状态或已被后续轮次关闭的运行就是它的上一次执行。
     page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running', 'failed'), limit=20)
@@ -698,6 +699,25 @@ def _interrupted_previous_attempt(agent, run):
     if unreadable_candidate or page.get('coverage') != 'complete' or not window_covered:
         return _UNVERIFIED_PREVIOUS_ATTEMPT
     return None
+
+
+def _interrupted_previous_attempt(agent, run):
+    return _find_round_workflow_attempt(agent.home_paths.owner_home_dir, run, include_current_epoch=False)
+
+
+# 函数用途: 进程死亡恢复（SCHEDULER_RUNNER_DIED）回溯查找本轮最新实际存在的工作流运行事实，避免重领崩溃丢失上一代运行。
+def crashed_round_workflow_facts(owner_home, run) -> dict:
+    from ..workflows.run_store import round_attention_facts
+
+    if not owner_home:
+        return {}
+    try:
+        found = _find_round_workflow_attempt(owner_home, run, include_current_epoch=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if found is None or found is _UNVERIFIED_PREVIOUS_ATTEMPT:
+        return {}
+    return round_attention_facts(found)
 
 
 # 函数用途: 运行是否真的开工过（有步骤离开 pending 或有效果事实）；只建了记录、被跳过或还在排队的不算。

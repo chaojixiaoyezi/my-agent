@@ -112,6 +112,14 @@ def existing_terminal(repository, run: dict) -> dict | None:
     return existing_terminals(repository, (run,)).get(run_id)
 
 
+def _repository_owner_home(repository):
+    owner_home = getattr(getattr(repository, "quota_enforcer", None), "owner_root", None)
+    root = getattr(repository, "root", None)
+    if owner_home is not None and root is not None and owner_home == root and root.parts[-2:] == ("data", "scheduler"):
+        return root.parent.parent
+    return owner_home
+
+
 # LLM: 终态共用 repository 的原落账入口；保存死亡原因和原 claim 引用，不伪造业务成功或额外对外回复。
 # 函数用途: 将已死的 running 或旧 unknown 记录写入历史并从活动账本移出。
 def settle_dead_run(
@@ -139,6 +147,23 @@ def settle_dead_run(
             delivery_reason=str(run.get("delivery_reason") or ""), error_code=code,
             error_message=message, now=ended), now=ended)
         terminal["recovered_claim_id"] = str(run.get("claim_id") or "")
+        existing_outcome = terminal.get("target_outcome") if isinstance(terminal.get("target_outcome"), dict) else {}
+        if not legacy and not isinstance(existing_outcome.get("workflow_run"), dict):
+            from .execution import crashed_round_workflow_facts
+
+            workflow_facts = crashed_round_workflow_facts(_repository_owner_home(repository), run)
+            if workflow_facts:
+                terminal["target_outcome"] = {
+                    "schema": "scheduler.target-outcome.v1",
+                    "run_id": str(run.get("run_id") or ""),
+                    "status": "failed",
+                    "response": str(terminal.get("response") or ""),
+                    "error_code": code,
+                    "error_message": message,
+                    **existing_outcome,
+                    "effect_outcome": "unknown",
+                    "workflow_run": workflow_facts,
+                }
     repository._record_terminal_unlocked(store, run, terminal, now=float(terminal.get("ended_at") or current))
     return terminal
 

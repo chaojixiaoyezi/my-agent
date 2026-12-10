@@ -758,4 +758,32 @@ def test_legacy_index_partial_truncated_or_superseded_never_reruns(tmp_path, mon
         assert done['ok'] and done['workflow_run_id'] == ''
 
 
+# Finding 5 (P1): epoch 2 写入 running 后、在 B4 收口前进程崩溃，死亡恢复须回溯找到真正存在的工作流运行（epoch 1 或旧随机运行）。
+@pytest.mark.parametrize('scheme', ['pinned', 'legacy'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_second_crash_preserves_first_workflow_id(tmp_path, monkeypatch, owner, scheme):
+    from pathlib import Path
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler import repository as repository_mod
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    run, old = _requeued_after_stop(case, scheme)
+    claim = repo.claim_run(run['run_id'], lease_seconds=1, now=1100)
+    repo.mark_run_running(run['run_id'], claim['claim_id'], now=1100)
+    monkeypatch.setattr(repository_mod, '_runner_liveness', lambda _run: 'dead')
+    repo.recover_interrupted_executions(now=1102)
+    job = repo.get_job(case.job['job_id'])
+    item = job['attention']['uncertain'][0]
+    assert item['workflow_run_id'] == old.workflow_run_id
+    assert old.workflow_run_id in job['attention']['notices'][0]['text']
+    settled = settle_monitor_occurrence(case.agent, repo, job, 'not_done', 1, channel=channel)
+    assert settled['ok'] and settled['workflow_run_id'] == old.workflow_run_id
+    record = WorkflowRunStore(Path(case.agent.home_paths.owner_home_dir)).load_run(old.workflow_run_id)
+    assert record.steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_not_done'
+
+
+
 
