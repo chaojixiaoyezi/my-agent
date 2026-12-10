@@ -53,7 +53,7 @@ def execute_tool_work(agent, params: RunParams, *, tool_name: str, arguments: di
 
 
 def is_resumable_pause_breakpoint(tool_name: str, result, parsed: object) -> bool:
-    """仅当工作流工具真实返回可恢复暂停（WORKFLOW_PAUSED 且 can_resume 不为 False）时确认为断点阶段。"""
+    """仅当工作流工具真实返回可恢复修复断点（WORKFLOW_PAUSED、needs_repair=True 且非打断/异常）时确认为断点阶段。"""
     if tool_name not in ("workflows", "scripts"):
         return False
     if getattr(result, "effect_outcome", "") == "unknown" or getattr(result, "error_code", "") != "WORKFLOW_PAUSED":
@@ -61,12 +61,23 @@ def is_resumable_pause_breakpoint(tool_name: str, result, parsed: object) -> boo
     if not isinstance(parsed, dict) or parsed.get("effect_outcome") == "unknown" or parsed.get("can_resume") is False:
         return False
     breakpoint_info = parsed.get("breakpoint")
-    if isinstance(breakpoint_info, dict) and (
-        breakpoint_info.get("can_resume") is False
-        or breakpoint_info.get("error_code") in ("WORKFLOW_EXECUTION_FAILED", "WORKFLOW_COMPLETION_CLOCK_FAILED")
-    ):
-        return False
-    needs_repair = parsed.get("needs_repair") is True or parsed.get("status") == "paused_for_resume"
+    if isinstance(breakpoint_info, dict):
+        from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES
+
+        if (
+            breakpoint_info.get("can_resume") is False
+            or breakpoint_info.get("error_code") in ("WORKFLOW_EXECUTION_FAILED", "WORKFLOW_COMPLETION_CLOCK_FAILED")
+            or (
+                breakpoint_info.get("error_code") == "WORKFLOW_PAUSED"
+                and breakpoint_info.get("error_type") in _INTERRUPTED_PAUSE_TYPES
+            )
+        ):
+            return False
+    needs_repair = (
+        parsed.get("needs_repair") is True
+        if "needs_repair" in parsed
+        else parsed.get("status") == "paused_for_resume"
+    )
     return needs_repair and (
         parsed.get("status") == "paused_for_resume"
         or (parsed.get("ok") is not False and parsed.get("status") != "failed")
