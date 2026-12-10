@@ -101,14 +101,20 @@ def test_invalid_redirect_rejection_names_problem_and_accepted_forms_without_car
     result = execute_registry_test_call(agent.tools, 'feishu_auth', {'action': 'authorize'}, allowed_tools=['feishu_auth'],
         run_id=str(agent._current_run_params.run_id), register_with=agent)
     assert not result.ok and cards == []
-    for text in ('http 回调只允许回环或内网 IP 字面量', 'https://<域名或IP>[:端口]/feishu/oauth/callback',
-                 'http://<回环或内网IP>[:端口]/feishu/oauth/callback', '192.168.0.0/16'):
-        assert text in result.output
-    assert 'callback.example.com' not in result.output
+    assert 'callback.example.com' not in result.output and 'my-agent ' not in result.output
     guidance = json.loads(execute_registry_test_call(agent.tools, 'feishu_auth', {'action': 'permissions'},
         allowed_tools=['feishu_auth'], run_id=str(agent._current_run_params.run_id), register_with=agent).output)
     assert guidance['required_action'] == 'configure_application_oauth'
-    assert 'feishu_oauth_callback_listen' in guidance['setup_instructions']
+    assert 'my-agent ' not in guidance['setup_instructions']
+    if case == 'main_tui':
+        for text in ('http 回调只允许回环或内网 IP 字面量', 'https://<域名或IP>[:端口]/feishu/oauth/callback',
+                     'http://<回环或内网IP>[:端口]/feishu/oauth/callback', '192.168.0.0/16'):
+            assert text in result.output
+        assert 'feishu_oauth_callback_listen' in guidance['setup_instructions']
+    else:
+        assert '飞书授权尚未开通，请联系管理员' in result.output
+        assert guidance['setup_instructions'] == '飞书授权尚未开通，请联系管理员。'
+        assert 'feishu_oauth_callback_listen' not in guidance['setup_instructions']
 
 
 def _listen(listen, redirect):
@@ -608,16 +614,21 @@ def test_user_history_failure_shows_permission_guidance_to_model(owners, case):
         assert bearer not in redact_tool_output_text(text, redaction='default'), text
 
 
-# 函数用途: 建一个 P2-3 场景的 owner：TUI 本机主（未绑定/已绑定飞书管理员）或飞书私聊用户。
+# 函数用途: 建一个 P2-3 场景的 owner：TUI 本机主（未绑定/已绑定飞书管理员）、已绑定管理员飞书私聊或飞书普通用户。
 def _setup_case_agent(owners, case):
     if case == 'user_a':
         agent, cards = _agent(owners, 'user', USER_A)
         _active(agent, actor_id=USER_A)
+        agent._current_run_params.host_foreground_interactive = True
         return agent, cards
     agent, cards = _agent(owners, 'main', 'main')
-    if case == 'main_tui':
+    if case in {'main_tui', 'main_p2p'}:
         bind_admin_channel_identity(agent.home_paths.root, 'feishu', ADMIN)
-    _tui(agent)
+    if case == 'main_p2p':
+        _active(agent, actor_id=ADMIN)
+        agent._current_run_params.host_foreground_interactive = True
+    else:
+        _tui(agent)
     return agent, cards
 
 
@@ -626,11 +637,10 @@ def _auth_call(agent, action):
         run_id=str(agent._current_run_params.run_id), register_with=agent)
 
 
-# LLM: P2-3 回归（实机 l2）：未配回调时，status 的 setup_instructions 与 authorize 拒绝的 next_action 必须写明准确键名、
-#   部署文件、config set 不可用、开发者后台登记、重启、local/main 的 /admin 绑定，以及粘贴回调只能在与机器人的飞书私聊；
-#   应用凭据已配时不得再要求 feishu_app_id/secret。断言走模型实际看到的实时提示投影。
-# 函数用途: 锁定 TUI 本机主与飞书用户同口径的部署指引。
-@pytest.mark.parametrize('case', ['main_tui_unbound', 'main_tui', 'user_a'])
+# LLM: 未配回调时，仅已核验前台管理员（TUI 或已绑定管理员飞书私聊）看到启用决策与部署配置项，且不含任何 my-agent CLI 命令；
+#   普通飞书用户不暴露宿主路径、配置键或管理员绑定状态，只给联系管理员提示。断言走模型实际看到的实时提示投影。
+# 函数用途: 锁定前台管理员决策指引与普通用户隔离文案。
+@pytest.mark.parametrize('case', ['main_tui_unbound', 'main_tui', 'main_p2p', 'user_a'])
 def test_oauth_setup_guidance_names_keys_file_binding_and_dm_only_paste(owners, case):
     from pathlib import Path
 
@@ -644,30 +654,44 @@ def test_oauth_setup_guidance_names_keys_file_binding_and_dm_only_paste(owners, 
     guidance = json.loads(status.output)
     path = str(Path(agent.home_paths.root) / 'config' / 'capability_config.yaml')
     assert guidance['required_action'] == 'configure_application_oauth' and guidance['application_setup_required'] is True
-    assert guidance['missing_configuration'] == ['feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen']
-    assert guidance['deployment_config_path'] == path
-    assert guidance.get('admin_binding') == {'main_tui_unbound': 'missing', 'main_tui': 'bound'}.get(case)
     refusal = _auth_call(agent, 'authorize')
     assert not refusal.ok and refusal.error_code == 'TOOL_UNAVAILABLE' and cards == []
-    for seen in (guidance['setup_instructions'], render_tool_result_for_live_prompt(status, {}),
-                 render_tool_result_for_live_prompt(refusal, {})):
-        for text in ('feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen', path, '不能用 my-agent config set 设置',
-                     '/feishu/oauth/callback', '重定向 URL', '重启 Gateway', '只能把地址栏里完整的回调地址粘贴到与机器人的飞书私聊',
-                     '一次性授权码', '切勿粘贴到 TUI 或群聊'):
+    seen_views = (guidance['setup_instructions'], render_tool_result_for_live_prompt(status, {}),
+                  render_tool_result_for_live_prompt(refusal, {}))
+    for seen in seen_views:
+        assert 'my-agent ' not in seen and '只能编辑该文件' not in seen, (case, seen[:600])
+    if case == 'user_a':
+        assert 'missing_configuration' not in guidance and 'deployment_config_path' not in guidance
+        assert 'admin_binding' not in guidance
+        assert guidance['setup_instructions'] == '飞书授权尚未开通，请联系管理员。'
+        for seen in seen_views:
+            assert '飞书授权尚未开通，请联系管理员。' in seen, (case, seen[:600])
+            for hidden in (path, 'feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen', '重启 Gateway'):
+                assert hidden not in seen, (case, hidden, seen[:600])
+        return
+    assert guidance['missing_configuration'] == ['feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen']
+    assert guidance['deployment_config_path'] == path
+    assert guidance.get('admin_binding') == {'main_tui_unbound': 'missing', 'main_tui': 'bound', 'main_p2p': 'bound'}[case]
+    for seen in seen_views:
+        for text in ('请管理员决定是否启用飞书用户授权', 'feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen', path,
+                     '/feishu/oauth/callback', '重定向 URL', '/restart', 'restart_gateway',
+                     '只能把地址栏里完整的回调地址粘贴到与机器人的飞书私聊', '一次性授权码', '切勿粘贴到 TUI 或群聊'):
             assert text in seen, (case, text, seen[:600])
         assert 'feishu_app_id' not in seen and 'feishu_app_secret' not in seen, seen[:600]
         assert ('/admin <管理员密码>' in seen and '恰好绑定一个飞书账号' in seen) is (case == 'main_tui_unbound'), seen[:600]
 
 
-# LLM: 应用凭据缺哪项就只点名哪项，并给出 config set 白名单内的写法；回调键仍要求编辑部署文件。
-# 函数用途: 锁定只缺 App Secret 时不会误报 App ID。
+# LLM: 应用凭据缺哪项就只点名哪项，陈述宿主配置要求而不给 my-agent config set 命令。
+# 函数用途: 锁定只缺 App Secret 时不会误报 App ID，也不含 CLI 命令。
 def test_oauth_setup_guidance_names_only_the_missing_app_credential(owners):
     owners.config.feishu_oauth_redirect_uri = ''
     agent, _cards = _setup_case_agent(owners, 'main_tui')
     agent.config.feishu_app_secret = ''
     guidance = json.loads(_auth_call(agent, 'status').output)
     assert guidance['missing_configuration'] == ['feishu_oauth_redirect_uri', 'feishu_oauth_callback_listen', 'feishu_app_secret']
-    assert 'my-agent config set feishu_app_secret <值>' in guidance['setup_instructions']
+    assert 'feishu_app_secret' in guidance['setup_instructions']
+    assert '请管理员决定是否启用飞书用户授权' in guidance['setup_instructions']
+    assert 'my-agent ' not in guidance['setup_instructions']
     assert 'feishu_app_id' not in guidance['setup_instructions']
 
 

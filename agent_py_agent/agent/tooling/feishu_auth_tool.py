@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 
 from ..conversation.host_actor import HostActorError
-from ..user_space.feishu_authorization import authorization_guidance, status_summary
+from ..user_space.feishu_authorization import (
+    authorization_guidance,
+    is_foreground_admin,
+    status_summary,
+)
 from ..user_space.feishu_oauth import (
     FeishuOAuthError,
     _application_credentials,
@@ -38,6 +42,12 @@ def _available_auth_entry_advice(agent, guidance: dict, *, group_owner: bool = F
             '查看应用权限清单可调 feishu_auth(action="permissions")，本人 OAuth 登录请在用户私人助手会话中执行 feishu_auth(action="authorize")。',
         )
     if guidance.get("configuration_status") != "configured":
+        if not is_foreground_admin(agent):
+            text = guidance.get("setup_instructions") or "飞书授权尚未开通，请联系管理员。"
+            return (
+                'feishu_auth(action="permissions")',
+                f'{text}（只读应用权限说明可调用 feishu_auth(action="permissions") 查看）',
+            )
         url = guidance.get("permission_settings_url") or ""
         url_hint = f"（开发者后台权限页：{url}）" if url else ""
         return (
@@ -47,6 +57,11 @@ def _available_auth_entry_advice(agent, guidance: dict, *, group_owner: bool = F
         )
     if guidance.get("oauth_status") == "current_personal_identity_required":
         if guidance.get("required_action") == "bind_admin_identity":
+            if not is_foreground_admin(agent):
+                return (
+                    'feishu_auth(action="status")',
+                    guidance.get("setup_instructions") or "飞书授权暂不可用，已通知管理员。",
+                )
             return (
                 'feishu_auth(action="permissions")',
                 f'当前会话没有可用的本人飞书身份（未发起请求），按顺序完成：{guidance.get("setup_instructions") or ""}',
@@ -207,12 +222,16 @@ class FeishuAuthTool(BaseTool):
             oauth_configuration(self.agent)
             _application_credentials(self.agent)
         except FeishuOAuthError as exc:
-            # 回调地址/开关/申请清单的具体问题与接受的形式要原样给出，部署者才知道改哪一项。
+            if not is_foreground_admin(self.agent):
+                return ToolAvailability.unavailable("飞书授权尚未开通，请联系管理员。")
+            # 回调地址/开关/申请清单的具体问题与接受的形式要原样给出，管理员才知道缺哪一项。
             if exc.reason_code == "OAUTH_CONFIGURATION_UNAVAILABLE":
                 return ToolAvailability.unavailable(str(exc))
-            return ToolAvailability.unavailable("本人飞书授权尚未配置，请部署者登记回调和应用用户权限。")
+            return ToolAvailability.unavailable("本人飞书授权尚未配置，需管理员决定启用并完成应用凭据与回调配置。")
         except (OSError, ValueError, TypeError):
-            return ToolAvailability.unavailable("本人飞书授权尚未配置，请部署者登记回调和应用用户权限。")
+            if not is_foreground_admin(self.agent):
+                return ToolAvailability.unavailable("飞书授权尚未开通，请联系管理员。")
+            return ToolAvailability.unavailable("本人飞书授权尚未配置，需管理员决定启用并完成应用凭据与回调配置。")
         return ToolAvailability.ready()
 
     # LLM: 返回仅有状态/引用，无state链接或密码；等待依赖让原模型循环在完整归档后结束。
@@ -250,13 +269,14 @@ class FeishuAuthTool(BaseTool):
                 "required_action": guidance.get("required_action", ""),
                 "available_entry": available_entry,
             }
+            shown_guidance = guidance if (is_group or is_foreground_admin(self.agent)) else status_summary(guidance)
             return ToolHandlerOutcome(
                 "feishu_auth",
                 False,
                 readiness.reason,
                 error_code="TOOL_UNAVAILABLE",
                 effect_outcome="not_started",
-                result_envelope={"permission_guidance": guidance, "error_details": details},
+                result_envelope={"permission_guidance": shown_guidance, "error_details": details},
                 next_action=advice,
             )
         try:
@@ -292,12 +312,20 @@ class FeishuAuthTool(BaseTool):
         except (OSError, ValueError, TypeError, KeyError) as exc:
             guidance = authorization_guidance(self.agent)
             message, effect, advice, details = _classify_oauth_runtime_failure(self.agent, params["action"], exc, guidance)
+            shown_guidance = (
+                status_summary(guidance)
+                if not is_foreground_admin(self.agent) and (
+                    guidance.get("configuration_status") != "configured"
+                    or guidance.get("required_action") == "bind_admin_identity"
+                )
+                else guidance
+            )
             return ToolHandlerOutcome(
                 "feishu_auth",
                 False,
                 message,
                 error_code="FEISHU_USER_AUTH_REQUIRED",
                 effect_outcome=effect,
-                result_envelope={"permission_guidance": guidance, "error_details": details},
+                result_envelope={"permission_guidance": shown_guidance, "error_details": details},
                 next_action=advice,
             )
