@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from ..conversation.host_actor import HostActorError
 from ..user_space.feishu_authorization import authorization_guidance
 from ..user_space.feishu_oauth import (
     FeishuOAuthError,
@@ -70,6 +71,9 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
             details["provider_code"] = exc.provider_code
         if exc.phase in {"authorize", "revoke"}:
             reason = exc.reason_code
+    elif isinstance(exc, HostActorError):
+        # 本人飞书身份在建记录、发卡之前解析（request_oauth 先 oauth_actor）：认不出本人就是"未发起"，不是存储异常或未知副作用。
+        reason = "PERSONAL_IDENTITY_UNAVAILABLE"
     if reason == "OAUTH_PENDING_REQUEST_EXISTS":
         return (
             "本人飞书授权已有未到期的待处理登录卡，未重复发送新卡。",
@@ -87,7 +91,7 @@ def _classify_oauth_runtime_failure(agent, action: str, exc: Exception, guidance
     if reason in {"GROUP_SESSION_OAUTH_UNSUPPORTED", "PERSONAL_IDENTITY_UNAVAILABLE"}:
         entry, advice = _available_auth_entry_advice(agent, guidance, group_owner=reason == "GROUP_SESSION_OAUTH_UNSUPPORTED")
         return (
-            str(exc),
+            str(exc) if isinstance(exc, FeishuOAuthError) else "当前会话没有唯一可核验的本人飞书身份，未发起本人授权。",
             "not_started",
             advice,
             {**details, "reason_code": "PERSONAL_IDENTITY_UNAVAILABLE", "available_entry": entry},

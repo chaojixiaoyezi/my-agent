@@ -680,3 +680,19 @@ def test_configured_main_without_admin_binding_is_told_to_bind_first(owners):
     assert (guidance['required_action'], guidance['admin_binding']) == ('bind_admin_identity', 'missing')
     for seen in (guidance['setup_instructions'], render_tool_result_for_live_prompt(status, {})):
         assert '/admin <管理员密码>' in seen and '恰好绑定一个飞书账号' in seen and '切勿粘贴到 TUI 或群聊' in seen, seen[:800]
+
+
+# LLM: 回调已配好、本机 local/main 在 TUI 里却没有唯一飞书管理员时，authorize 原来把 HostActorError 当存储/运行时异常，
+#   报 TOOL_OPERATION_OUTCOME_UNKNOWN（"副作用是否完成仍不确定"）。身份在建记录与发卡前解析，应是未发起的拒绝并给出绑定步骤。
+# 函数用途: 锁定 authorize 拒绝为 not_started，且模型看到 /admin 绑定与私聊粘贴规则。
+def test_authorize_without_admin_binding_is_a_not_started_refusal(owners):
+    from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+
+    agent, cards = _setup_case_agent(owners, 'main_tui_unbound')
+    refusal = _auth_call(agent, 'authorize')
+    seen = render_tool_result_for_live_prompt(refusal, {})
+    assert not refusal.ok and refusal.error_code == 'FEISHU_USER_AUTH_REQUIRED' and cards == [], seen[:800]
+    assert refusal.effect_outcome == 'not_started' and 'OUTCOME_UNKNOWN' not in seen, seen[:800]
+    assert '/admin <管理员密码>' in seen and '恰好绑定一个飞书账号' in seen and '切勿粘贴到 TUI 或群聊' in seen, seen[:800]
+    records = oauth.oauth_path_for_home(agent.home_paths.owner_home_dir, ADMIN).parent
+    assert not records.exists() or not any(records.iterdir())
