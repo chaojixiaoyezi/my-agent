@@ -1153,7 +1153,10 @@ def _monitor_attention_text(items):
     for item in items[:3]:
         if healed := item.get('self_heal'):
             recent = _time.strftime('%m-%d %H:%M', _time.localtime(healed['last_at']))
-            parts.append(f"「{item['name']}」自动恢复 {healed['count']} 次，最近 {recent}")
+            text = f"「{item['name']}」自动恢复 {healed['count']} 次，最近 {recent}"
+            if makeup := healed.get('last_makeup'):
+                text += "，最近补跑成功于 " + _time.strftime('%m-%d %H:%M', _time.localtime(makeup['at']))
+            parts.append(text)
         if item.get('uncertain_open'):
             since = _time.strftime('%m-%d %H:%M', _time.localtime(item['oldest_uncertain_at']))
             parts.append(f"「{item['name']}」{item['uncertain_open']} 轮结果未确认（最早 {since}，未自动重做）"

@@ -12,7 +12,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import Context
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -618,18 +618,19 @@ class RoundSupervision:
         repo = self.agent.scheduler_repository
         from ..conversation.store_wake_publication import advance_root_wake_index
         # 同页先核实到期的执行身份，再决定是否放行补跑或聚合通知。
-        for kind, key in sorted(keys, key=lambda entry: {'run': 0, 'batch': 1, 'attention': 2}[entry[0]]):
+        changed = False
+        for kind, key in keys:
             try:
                 if kind == 'batch':
-                    repo.close_stall_batch(now)
+                    changed |= bool(repo.close_stall_batch(now))
                 elif kind == 'attention':
-                    self._flush(key, now)
+                    changed = True
                 else:
                     run = repo.get_active_run(key, include_clock=False)
                     if run and run.get('status') in ('running', 'waiting'):
                         if not advance_root_wake_index(self.agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT):
                             return
-                        self._check(run, now)
+                        changed |= bool(self._check(run, now))
             except (SchedulerNotFoundError, SchedulerConflictError):
                 continue
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
@@ -638,54 +639,56 @@ class RoundSupervision:
                     repo.update_round_check(current, watchdog.defer_read(watch, now, exc))
                 _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED kind=%s reason=%s', kind, type(exc).__name__)
 
-    def _flush(self, job_id, now):
+        return changed
+
+    def _flush(self, now):
         from ..conversation.background_delivery import flush_attention
-        from .monitor_attention import quiet_until
+        from .monitor_attention import STALL_DECISIONS, next_notice_time
+        from .monitor_state import shared_stall_quorum
 
         repo = self.agent.scheduler_repository
         store = repo._store_snapshot(readonly=True, include_clock=False)
-        job = repo.get_job(job_id, include_deleted=True)
-        health = job.get('attention') or {}
-        if job['status'] == 'deleted' or quiet_until(now, health.get('timezone', '')):
-            repo.update_job_attention(job_id, lambda current: current, now=now)
-            return
-        relevant = any(item.get('event') == 'stall_escalation' and item.get('status') == 'pending'
-                       and item.get('not_before', 0) <= now for item in health.get('notices', ()))
-        if not relevant:
-            flush_attention(self.agent, job_id, now=now)
-            return
-        due = store.get('health_due') or {}
-        members, first = {}, None
-        for key in sorted(k for k, at in due.items() if at <= now):
-            current = store['jobs'].get(key) or {}
-            attention = current.get('attention') or {}
-            if current.get('status') == 'deleted' or quiet_until(now, attention.get('timezone', '')):
+        members, ordinary, first = {}, [], None
+        batch = store.get('stall_batch') or {}
+        previous = store.get('shared_stalls') or {}
+        shared_pending = (previous.get('count', 0) >= watchdog.ESCALATION_COUNT - 1 and batch
+                          and not shared_stall_quorum(batch))
+        if shared_pending:
+            cohort = set(previous['jobs'])
+            checking = {r.get('job_id') for r in store['runs'].values() if isinstance(r, Mapping)
+                        and r.get('job_id') in cohort and r.get('status') in ('running', 'waiting')
+                        and (r.get('watchdog') or {}).get('state') in ('unknown', 'observing')
+                        and (r.get('watchdog') or {}).get('deferred_check_at', now + 1) <= now}
+            shared_pending = len(set(batch['jobs']) | checking) >= watchdog.SHARED_MIN_COUNT
+        for key in store.get('health_due', {}):
+            job = store['jobs'].get(key) or {}
+            if not (0 < next_notice_time(job, now) <= now):
                 continue
-            escalations = [item for item in attention.get('notices', ()) if item['status'] == 'pending'
-                           and item['event'] == 'stall_escalation' and item.get('not_before', 0) <= now]
-            if key in (store.get('stall_batch') or {}).get('jobs', {}):
-                continue
-            if not escalations:
-                continue
-            if first is None:
-                first = (key, dict(escalations[0]))
-            members[key] = [item['notice_id'] for item in escalations]
+            rows = [r for r in job['attention']['notices'] if r['status'] == 'pending' and r.get('retry_at', 0) <= now]
+            if any(r['event'] not in STALL_DECISIONS for r in rows):
+                ordinary.append(key)
+            decisions = [r for r in rows if r['event'] in STALL_DECISIONS and not (
+                r['event'] == 'stall_escalation' and shared_pending and key in previous['jobs'] and key in batch['jobs'])]
+            if decisions:
+                members[key] = [r['notice_id'] for r in decisions]
+                if first is None:
+                    first = (key, dict(decisions[0]))
         if first:
             import hashlib
             key, notice = first
-            # 使用原 outbox 的确定性键，投递成功与批量确认之间的崩溃仍复用同一份消息。
             notice['notice_id'] = hashlib.sha256('|'.join(sorted(n for ids in members.values() for n in ids)).encode()).hexdigest()
             frozen = repo.freeze_owner_notice(key, notice, members, now)
             if frozen:
                 flush_attention(self.agent, frozen['job_id'], now=now, escalation=(frozen['notice'], frozen['members']))
-        flush_attention(self.agent, job_id, now=now)
+        for key in ordinary:
+            flush_attention(self.agent, key, now=now)
 
     def _check(self, run, now):
         agent = self.agent
         repo = agent.scheduler_repository
         if run.get('cancel_requested_at'):
             if run.get('cancel_initiated_by') == 'system':
-                self._finish(run, now)
+                return self._finish(run, now)
             return
         job = repo.get_job(run['job_id'], include_deleted=True)
         if watchdog.check_at(run, job, compute_next_run) > now:
@@ -723,7 +726,7 @@ class RoundSupervision:
                     return
                 store.tasks.update_status({'task_id': task_id, 'status': 'cancelled',
                                            'expected_status': 'active', 'now': now})
-            self._finish(marked, now)
+            return self._finish(marked, now)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             # 读不全只推迟到下一窗口。保存旧观察游标，不能从异常推断零副作用。
             _LOG.info('SCHEDULER_ROUND_CHECK_DEFERRED run=%s reason=%s', run['run_id'], type(exc).__name__)
@@ -740,6 +743,7 @@ class RoundSupervision:
             current = repo.get_active_run(run['run_id'], include_clock=False)
             if current and current.get('cancel_initiated_by') == 'system':
                 repo.update_round_check(current, {**current['watchdog'], 'check_at': now + watchdog.STALL_WINDOW_SECONDS})
+        return finished
 
     def _settle_stopped(self, run, now):
         agent = self.agent

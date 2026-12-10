@@ -1701,9 +1701,12 @@ class _SchedulerRunOperations:
             updated = watchdog.remember_duration(store["jobs"][job_id], terminal)
             if terminal.get('cancel_initiated_by') == 'system':
                 updated = register_stall(store, updated, terminal, now)
-            store["jobs"][job_id] = apply_attention(updated, terminal, now=now, timezone_name=self.default_timezone,
-                batch_until=(store.get('stall_batch') or {}).get('until', 0))
+            store["jobs"][job_id] = apply_attention(updated, terminal, now=now,
+                frozen_notice_ids=(store.get('health_dispatch') or {}).get('members', {}).get(job_id, ()))
             update_attention_due(store, store["jobs"][job_id], now)
+            if terminal.get('cancel_initiated_by') == 'system':
+                from .monitor_state import register_shared_decisions
+                register_shared_decisions(store, now)
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
     # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
@@ -1720,12 +1723,12 @@ class _SchedulerRunOperations:
 
     def freeze_owner_notice(self, key, notice, members, now):
         """投递前复核成员并冻结幂等键；崩溃后重试只列出仍待处理的同一批。"""
-        from .monitor_attention import monitor_name, quiet_until
+        from .monitor_attention import monitor_name, monitor_ref, stall_decision_text
 
         with self._mutation_scope() as (store, admission):
             previous = store.get('health_dispatch') or {}
             selected = {}
-            names = []
+            escalations, uncertain, shared = [], [], []
             for member, ids in (previous.get('members') or members).items():
                 job = store['jobs'].get(member) or {}
                 attention = job.get('attention') or {}
@@ -1733,18 +1736,27 @@ class _SchedulerRunOperations:
                 remaining = [i for i in ids if i in pending]
                 if not remaining or job.get('status') == 'deleted':
                     continue
-                if quiet_until(now, attention.get('timezone', '')) or any(pending[i].get('not_before', 0) > now for i in remaining):
+                if any(pending[i].get('retry_at', 0) > now for i in remaining):
                     return None
                 selected[member] = remaining
-                names.append(monitor_name(job))
+                ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
+                for i in remaining:
+                    row = pending[i]
+                    if row['event'] == 'stall_uncertain':
+                        ids = row.get('run_ids') or [row['run_id']]
+                        count = int(row.get('count') or len(ids))
+                        uncertain.append(f"{ref}（{count} 轮，{'、'.join(ids)}）" if count > 1 else f"{ref} {ids[0]}")
+                    elif row['cause_key'] == 'shared':
+                        shared.append(ref)
+                    elif ref not in escalations:
+                        escalations.append(ref)
             if not selected:
                 if previous:
                     store.pop('health_dispatch')
                     self._write_store_unlocked(store, admission)
                 return None
             item = dict(previous.get('notice') or notice)
-            item['text'] = ('以下监控连续未能自动恢复：' + '、'.join(names) +
-                            '。后续仍按计划执行。你可以在这里指定要暂停的监控，或继续自动处理。')
+            item['text'] = stall_decision_text(escalations, uncertain, shared)
             item['dispatch_key'] = 'monitor-attention:owner:' + item['notice_id']
             frozen = {'job_id': key if key in selected else next(iter(selected)), 'notice': item, 'members': selected}
             if previous != frozen:
@@ -2004,6 +2016,8 @@ class _SchedulerWaitingRunOperations:
         with self._mutation_scope() as (store, admission):
             if close_batch(store, now):
                 self._write_store_unlocked(store, admission)
+                return True
+            return False
 
     def waiting_run_id_page(self, page):
         if page.expired():

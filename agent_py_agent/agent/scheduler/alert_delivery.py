@@ -220,6 +220,9 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
     # 普通wake仍由原单路sender处理；群thread偏好不能把它提升为调度告警。
     if run is None:
         return None
+    if run.get('makeup_for') and options.get('frozen_retry') is None and delivery.task_status(request) == 'completed':
+        from ..conversation.background_delivery import _uncommitted_delivery
+        return _uncommitted_delivery('', 'suppressed')
     if normalize_delivery(run.get("delivery"))["mode"] not in TARGET_DELIVERY_MODES:
         topic = _topic_delivery(delivery, request, reconcile_only=options.get('frozen_retry') is not None)
         return (record_one(topic, request, context, content, **options)

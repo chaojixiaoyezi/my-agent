@@ -109,8 +109,10 @@ def due_entries(store, next_slot):
             continue
         if type(due) in (int, float) and math.isfinite(due) and due > 0:
             entries.append((due, 'run', key))
-    entries.extend((at, 'attention', key) for key, at in store.get('health_due', {}).items()
-                   if type(at) in (int, float) and math.isfinite(at) and at > 0)
+    from .monitor_attention import next_notice_time
+    for key in store.get('health_due', {}):
+        if due := next_notice_time(store['jobs'].get(key) or {}, 0):
+            entries.append((due, 'attention', key))
     batch = store.get('stall_batch') or {}
     if batch.get('until'):
         entries.append((batch['until'], 'batch', ''))

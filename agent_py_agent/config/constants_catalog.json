@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2118,
+  "count": 2116,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12098,22 +12098,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "每个监控最多排队的待发提醒条数。"
-    },
-    {
-      "name": "QUIET_END_HOURS",
-      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
-      "value": 8,
-      "unit": "小时",
-      "category": "其它",
-      "description": "八点恢复健康提醒投递，跨夏令时按当地日历算次日。"
-    },
-    {
-      "name": "QUIET_START_HOURS",
-      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
-      "value": 23,
-      "unit": "小时",
-      "category": "其它",
-      "description": "夜间健康提醒从二十三点起延至本地清晨。"
     },
     {
       "name": "UNCERTAIN_MAX_ENTRIES",

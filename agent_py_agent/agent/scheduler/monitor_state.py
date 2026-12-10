@@ -1082,15 +1082,36 @@ def register_stall(store, job, terminal, now):
     return job
 
 
+def shared_stall_quorum(batch):
+    return len(batch['jobs']) >= max(watchdog.SHARED_MIN_COUNT, batch['running'] * watchdog.SHARED_MIN_RATIO)
+
+
+def register_shared_decisions(store, now):
+    from .monitor_attention import queue_shared_decision, update_attention_due
+
+    previous = store.get('shared_stalls') or {}
+    batch = store.get('stall_batch') or {}
+    if (previous.get('count') != watchdog.ESCALATION_COUNT - 1 or not batch or batch.get('shared_decision')
+            or not shared_stall_quorum(batch) or not set(previous['jobs']).intersection(batch['jobs'])):
+        return
+    batch['shared_decision'] = True
+    for key in batch['jobs']:
+        job = store['jobs'].get(key)
+        if job and job.get('status') not in ('deleted', 'paused'):
+            selected = queue_shared_decision(job, now)
+            if selected is not job:
+                store['jobs'][key] = selected
+                update_attention_due(store, selected, now)
+
+
 def close_batch(store, now):
-    from .monitor_attention import update_attention_due
     from .repository import _reserved_run
 
     batch = store.get('stall_batch') or {}
     if not batch.get('until') or batch['until'] > now:
         return False
     jobs = batch['jobs']
-    shared = len(jobs) >= watchdog.SHARED_MIN_COUNT and len(jobs) >= watchdog.SHARED_MIN_RATIO * batch['running']
+    shared = shared_stall_quorum(batch)
     # 一页只能核验有限轮次。其余同一批到期身份尚在取第二次样本时，不先放行一部分补跑。
     # 页内锁争用可能依次错过首次观察和二次确认；重试时刻不改变原观察所属窗口。
     opened = batch.get('opened_at', batch['until'])
@@ -1120,15 +1141,6 @@ def close_batch(store, now):
         if not job or job['status'] in ('paused', 'deleted'):
             continue
         if shared:
-            attention = dict(job.get('attention') or {})
-            attention['notices'] = [notice for notice in attention.get('notices', ())
-                                    if notice['event'] != 'stall_escalation' or notice['cause_key'] == 'shared']
-            store['jobs'][key] = job = {**job, 'attention': attention}
-            update_attention_due(store, job, now)
-            if count == watchdog.ESCALATION_COUNT:
-                from .monitor_attention import queue_stall_escalation
-                store['jobs'][key] = job = queue_stall_escalation(job, now, 'shared')
-                update_attention_due(store, job, now)
             continue
         for intent in intents:
             rule = next((r for r in (job.get('rules') or ()) if r['id'] == intent['rule_id']), None)

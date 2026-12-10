@@ -91,7 +91,11 @@ def test_unconfirmed_exit_releases_due_lane_once_without_notice(tmp_path, owner,
     if not readonly:
         assert any(row['trigger'] == 'due' for row in current)
     assert repo.get_job(job['job_id'])['next_run_at'] > frozen
-    assert not _notices(agent, job)
+    assert len(agent.delivery_service.sent) == int(not readonly)
+    if not readonly:
+        assert '补跑一次' in agent.delivery_service.sent[0] and '不用' in agent.delivery_service.sent[0]
+    if owner == 'tui-local-main':
+        assert len(_notices(agent, job)) == int(not readonly)
 
 
 @pytest.mark.parametrize('owner', OWNERS)
@@ -212,46 +216,39 @@ def test_live_claim_acquired_during_probe_survives_stop_cas(tmp_path, owner, mon
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('recover', [False, True])
-def test_health_held_overnight_and_current_episode_flushed_at_most_once(tmp_path, owner, recover):
-    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+def test_owner_decisions_at_three_am_are_immediate_aggregated_and_idempotent(tmp_path, owner):
     from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+
     agent, repo, job = _case(tmp_path, owner)
+    other, _ = repo.create_job(SchedulerJobCreateRequest(name='另一监控', prompt='检查', thread_id=job['thread_id'],
+        creator=job.get('creator'), schedule=job['schedule']))
+    night = datetime.now().replace(hour=3, minute=0, second=0, microsecond=0).timestamp()
     recipients = []
     deliver = agent.delivery_service.deliver
-    def record_recipient(context, envelope):
-        recipients.append((context.channel, context.target))
+    def record(context, envelope):
+        recipients.append((context.channel, context.target, context.idempotency_key))
         return deliver(context, envelope)
-    agent.delivery_service.deliver = record_recipient
-    night = datetime(2026, 3, 7, 23, 5, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
-    morning = datetime(2026, 3, 8, 8, 0, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
-    for n in range(4):
-        run = {'status': 'unknown', 'error_code': 'SCHEDULER_RUN_OUTCOME_UNKNOWN', 'run_id': f'srun_stall{n}',
-               'trigger': 'due', 'cancel_reason': 'SCHEDULER_OUTPUT_STALLED', 'cancel_initiated_by': 'system'}
-        def finish(current):
-            if hasattr(agent.scheduler_service, 'round_supervision'):
-                return apply_attention(current, run, now=night + n, timezone_name='America/Los_Angeles')
-            return apply_attention(current, run, now=night + n)
-        if hasattr(agent.scheduler_service, 'round_supervision'):
-            repo.update_job_attention(job['job_id'], finish, now=night + n)
-        else:
-            repo.update_job_attention(job['job_id'], finish)
-    if recover:
-        repo.update_job_attention(job['job_id'], lambda cur: apply_attention(cur, {
-            'run_id': 'srun_recovered', 'status': 'done', 'trigger': 'due'}, now=night + 300))
-    if hasattr(agent.scheduler_service, 'round_supervision'):
-        flush_attention(agent, job['job_id'], now=night + 301)
-    _tick(agent, night + 302, steps=2)
-    assert not _notices(agent, job) and not agent.delivery_service.sent
-    _tick(agent, morning + 1, steps=5)
-    attention = repo.get_job(job['job_id'])['attention']
-    assert attention['self_heal']['count'] == 4
-    assert len(attention['uncertain']) == 4
+    agent.delivery_service.deliver = record
+    for n, target in enumerate([job, job, job, other, other]):
+        uncertain = target == other
+        row = {'status': 'unknown' if uncertain else 'failed', 'trigger': 'due',
+               'error_code': 'SCHEDULER_RUN_OUTCOME_UNKNOWN' if uncertain else 'SCHEDULER_OUTPUT_STALLED',
+               'run_id': f'srun_stall{n}', 'cancel_initiated_by': 'system', 'cancel_reason': 'SCHEDULER_OUTPUT_STALLED'}
+        repo.update_job_attention(target['job_id'], lambda current: apply_attention(current, row, now=night), now=night)
+    _tick(agent, night, steps=6)
+    assert len(agent.delivery_service.sent) == 1
+    text = agent.delivery_service.sent[0]
+    assert all(word in text for word in (job['name'], other['name'], 'srun_stall3', 'srun_stall4', '停掉重跑',
+               '交给我排查', '暂停这个监控', '已停止', '消息可能已经发出', '避免重复', '没有自动重跑', '补跑一次', '不用'))
+    assert not any(word in text for word in ('/schedule', 'CLI'))
     if owner == 'feishu-user':
-        assert len(agent.delivery_service.sent) == (0 if recover else 1)
-        assert recipients == ([] if recover else [('feishu', 'ou_st_user')])
+        assert recipients[0][:2] == ('feishu', 'ou_st_user')
     else:
-        assert len(_notices(agent, job)) == (0 if recover else 1)
+        assert _notices(agent, job) == [text]
+    assert len(repo.get_job(other['job_id'])['attention']['uncertain']) == 2
+    _tick(agent, night + 1, steps=4)
+    assert len(agent.delivery_service.sent) == 1
 
 
 @pytest.mark.parametrize('owner', OWNERS)
@@ -272,7 +269,7 @@ def test_started_external_operation_overrides_readonly_legacy_and_runs_next_slot
     assert terminal['status'] == 'unknown' and terminal['reexecutable'] is False
     assert not any(row.get('makeup_for') for row in _job_runs(repo, job['job_id']))
     assert any(row['trigger'] == 'due' for row in _job_runs(repo, job['job_id']))
-    assert not agent.delivery_service.sent
+    assert len(agent.delivery_service.sent) == 1 and '补跑一次' in agent.delivery_service.sent[0]
 
 
 @pytest.mark.parametrize('owner', OWNERS)
@@ -332,26 +329,26 @@ def test_deletion_between_stall_intent_and_stop_leaves_history_and_no_makeup(tmp
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('recover', [False, True])
-def test_night_failure_is_current_at_sunrise_and_output_route_is_available(tmp_path, owner, recover):
+def test_monitor_health_follows_each_policy_at_three_am(tmp_path, owner):
     from agent_py_agent.agent.conversation.background_delivery import flush_attention
     from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+
     agent, repo, job = _case(tmp_path, owner)
-    night = datetime(2026, 11, 1, 1, 10, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
-    morning = datetime(2026, 11, 1, 8, 0, tzinfo=ZoneInfo('America/Los_Angeles')).timestamp()
-    fixed = hasattr(agent.scheduler_service, 'round_supervision')
-    for i, code in enumerate(['SYNTHETIC_A', 'SYNTHETIC_B', *([''] if recover else [])]):
-        at = night + i * 60
-        run = {'status': 'failed' if code else 'done', 'trigger': 'due', 'run_id': 'test-' + str(i), 'error_code': code}
-        kwargs = {'timezone_name': 'America/Los_Angeles'} if fixed else {}
-        repo.update_job_attention(job['job_id'], lambda current: apply_attention(current, run, now=at, **kwargs),
-                                  **({'now': at} if fixed else {}))
-        flush_attention(agent, job['job_id'], **({'now': at} if fixed else {}))
-    assert not agent.delivery_service.sent and not _notices(agent, job)
-    _tick(agent, morning, steps=5)
-    assert len(agent.delivery_service.sent) == int(not recover)
-    if not recover:
-        assert 'SYNTHETIC_B' in agent.delivery_service.sent[0] and 'SYNTHETIC_A' not in agent.delivery_service.sent[0]
+    at = datetime.now().replace(hour=3, minute=0, second=0, microsecond=0).timestamp()
+    for n, (status, code, word) in enumerate([
+        ('failed', 'SYNTHETIC_FAILURE', 'SYNTHETIC_FAILURE'), ('done', '', '已恢复正常'),
+        ('unknown', 'SCHEDULER_RUN_OUTCOME_UNKNOWN', '未确认')]):
+        run = {'status': status, 'trigger': 'due', 'run_id': f'srun_night{n}', 'error_code': code}
+        repo.update_job_attention(job['job_id'], lambda cur: apply_attention(cur, run, now=at), now=at)
+        flush_attention(agent, job['job_id'], now=at)
+        assert len(agent.delivery_service.sent) == n + 1
+        assert word in agent.delivery_service.sent[-1]
+    quiet_job = {**job, 'notice_policy': {'notify_on_failure': False, 'notify_on_uncertain': False,
+                                          'notify_on_recovery': False}}
+    for status, code in [('failed', 'SYNTHETIC_FAILURE'), ('unknown', 'SCHEDULER_RUN_OUTCOME_UNKNOWN'), ('done', '')]:
+        quiet_job = apply_attention(quiet_job, {'status': status, 'trigger': 'due', 'run_id': 'srun_muted',
+                                                'error_code': code}, now=at)
+        assert not quiet_job['attention']['notices']
 
 
 def _park_manual(agent, job, when, *, rule=''):
@@ -502,6 +499,42 @@ def test_provider_cooldown_is_observed_at_deadline_and_survives_reopen(tmp_path,
     assert not agent.delivery_service.sent
 
 
+@pytest.mark.parametrize('owner', OWNERS)
+def test_successful_automatic_makeup_executes_script_silently_and_records_both_rounds(tmp_path, owner):
+    from agent_py_agent.agent.conversation.control_commands import _monitor_attention_text
+    from agent_py_agent.agent.scheduler.monitor_attention import monitor_attention_facts
+    from agent_py_agent.tests.test_scheduler_script_tool_monitor import _script_monitor
+
+    provider, identity = ('local', 'main') if owner == 'tui-local-main' else ('feishu', 'ou_monitor_test')
+    case = _script_monitor(tmp_path, tmp_path / 'home', provider, identity)
+    agent, repo = case.agent, case.agent.scheduler_repository
+    job = repo.get_job(case.job_id)
+    actor = agent._current_run_params
+    case.scripts.save_script(case.script, 'import json\nprint(json.dumps({"makeup_verified": 12345}))')
+    run = _waiting_due_round(agent, repo, job)
+    _advance(agent, run['waiting_since'] + 4000)
+    terminal = _terminal(repo, run)
+    assert terminal['error_code'] == 'SCHEDULER_OUTPUT_STALLED'
+    makeup, = [r for r in _job_runs(repo, case.job_id) if r.get('makeup_for') == run['run_id']]
+    # 按真实唤醒带回准确的补跑；并发到期的普通轮有自己的通知合同。
+    ready = max(makeup['dispatch_after'] + 1, time.time())
+    agent.scheduler_service.enqueue_ready_runs(now=ready)
+    signal = next(w for w in agent.conversation_store.wakes.pending(limit=0) if w.root_task_id == makeup['run_id'])
+    case.scheduler.tick_thread(signal.thread_id, now=ready)
+    result = _terminal(repo, makeup)
+    assert result['status'] == 'done' and '12345' in result['response']
+    assert result['delivery_status'] == 'suppressed'
+    assert not agent.delivery_service.attempts
+    assert not any('12345' in row.content for row in agent.conversation_store.messages.recent(job['thread_id'], limit=0))
+    agent._current_run_params = actor
+    got = case.tool.execute({'action': 'get', 'job_id': case.job_id})
+    assert got.ok
+    healed = json.loads(got.output)['job']['self_heal']
+    assert healed['count'] == 1 and healed['last_makeup']['run_id'] == makeup['run_id']
+    assert healed['last_makeup']['for'] == run['run_id']
+    assert '最近补跑成功于' in _monitor_attention_text(monitor_attention_facts([repo.get_job(case.job_id)]))
+
+
 def test_cold_watchdog_query_runs_off_tick_and_yields_before_regular_store_work(tmp_path, monkeypatch):
     from threading import get_ident
 
@@ -560,6 +593,64 @@ def test_prepared_wake_does_not_repeat_history_admission_and_missing_wake_is_rep
     assert agent.conversation_store.wakes.pending_one(current['wake_signal_id']).root_task_id == run['run_id']
 
 
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_effectful_stalls_in_same_observation_window_cross_pages_as_one_decision(tmp_path, owner):
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.agent.scheduler.watchdog import CHECK_PAGE_COUNT
+
+    agent, repo, anchor = _case(tmp_path, owner)
+    at = time.time()
+    actor = agent._current_run_params
+    jobs, runs = [], []
+    for n in range(CHECK_PAGE_COUNT + 2):
+        job, _ = repo.create_job(SchedulerJobCreateRequest(name=f'待核实监控{n}', prompt='检查', thread_id=anchor['thread_id'],
+            schedule={'kind': 'every', 'every_seconds': 86400, 'anchor_at': at + 3 * 86400, 'timezone': 'UTC'},
+            creator=anchor['creator'], now=at))
+        old = _park_manual(agent, job, at)
+        _legacy_cancelled(agent, _child(agent, old), pid=_dead_pid(), fresh_session_id=False)
+        jobs.append(job)
+        runs.append(old)
+    _advance(agent, max(old['watchdog']['check_at'] for old in runs) + 1, ticks=9)
+    assert all(_terminal(repo, old)['status'] == 'unknown' for old in runs)
+    assert not any(r.get('makeup_for') for job in jobs for r in _job_runs(repo, job['job_id']))
+    decision, = agent.delivery_service.sent
+    assert all(job['name'] in decision for job in jobs)
+    assert all(old['run_id'] in decision for old in runs)
+    assert '补跑一次' in decision and '不用' in decision and '停掉重跑' not in decision
+    agent._current_run_params = actor
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    consent = ScheduleTool(agent).execute({'action': 'run_now', 'job_id': jobs[0]['job_id']})
+    assert consent.ok, consent.output
+    fresh = json.loads(consent.output)['run']
+    repo_run = repo.get_active_run(fresh['run_id'])
+    service = agent.scheduler_service
+    service.enqueue_ready_runs(now=repo_run['dispatch_after']+1)
+    signal = next(w for w in agent.conversation_store.wakes.pending(limit=0) if w.root_task_id == fresh['run_id'])
+    claim = service.claim_wake(signal, now=repo_run['dispatch_after']+1).claim
+    assert claim and claim.run_id != runs[0]['run_id'] and claim.run['trigger'] == 'manual'
+    assert len(agent.delivery_service.sent) == 1
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_notice_stored_before_upgrade_is_eligible_on_first_three_am_dispatch(tmp_path, owner):
+    from agent_py_agent.agent.core import SimpleAgent
+    agent, repo, job = _case(tmp_path, owner)
+    at = datetime.now().replace(hour=3, minute=0, second=0).timestamp()
+    with repo._mutation_scope() as (store, admission):
+        record = store['jobs'][job['job_id']]
+        record['attention'] = {'notices': [{'event': 'first_failure', 'cause_key': 'synthetic',
+            'text': '此前的运行失败', 'notice_id': 'held-before-upgrade', 'created_at': at - 60,
+            'attempts': 0, 'status': 'pending', 'not_before': at + 18000}]}
+        store['health_due'] = {job['job_id']: at + 18000}
+        repo._write_store_unlocked(store, admission)
+    reopened = SimpleAgent(agent.config, agent.root)
+    reopened.delivery_service = agent.delivery_service
+    _tick(reopened, at, steps=5)
+    assert reopened.delivery_service.sent == ['此前的运行失败']
+
+
 def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_are_rechecked(tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
     agent, repo, job = _case(tmp_path, OWNERS[0])
@@ -587,3 +678,41 @@ def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_a
     temporary.replace(index)
     assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
     assert len(calls) == before + 2
+
+
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_successful_model_makeup_keeps_result_in_history_without_a_chat_message(tmp_path, owner):
+    from agent_py_agent.agent.conversation import (
+        BackgroundMainAgentRuntime,
+        BackgroundMainAgentScheduler,
+    )
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
+
+    agent, repo, anchor = _case(tmp_path, owner)
+    agent.config.enable_tools = False
+    at = time.time()
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='模型监控', prompt='给出本次检查结果', thread_id=anchor['thread_id'],
+        creator=anchor['creator'], execution={'mode': 'isolated'}, delivery={'mode': 'origin'},
+        schedule={'kind': 'every', 'every_seconds': 86400, 'anchor_at': at + 3*86400, 'timezone': 'UTC'}, now=at))
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    old = _park_manual(agent, job, at)
+    _advance(agent, old['watchdog']['check_at'] + 1, ticks=4)
+    makeup, = [r for r in _job_runs(repo, job['job_id']) if r.get('makeup_for') == old['run_id']]
+    channels = _RetryDelivery()
+    channels.status = 'not_applicable' if owner == 'tui-local-main' else 'sent'
+    agent.backend = _Backend()
+    agent.delivery_service = channels
+    service, store = agent.scheduler_service, agent.conversation_store
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': service})
+    ready = makeup['dispatch_after'] + 1
+    service.enqueue_ready_runs(now=ready)
+    wake = next(w for w in store.wakes.pending(limit=0) if w.root_task_id == makeup['run_id'])
+    scheduler.tick_thread(wake.thread_id, now=ready)
+    terminal = _terminal(repo, makeup)
+    assert terminal['status'] == 'done' and terminal['response'] == '已按计划完成。'
+    assert terminal['delivery_status'] == 'suppressed' and not channels.attempts
+    assert not any('已按计划完成。' in row.content for row in store.messages.recent(job['thread_id'], limit=0))

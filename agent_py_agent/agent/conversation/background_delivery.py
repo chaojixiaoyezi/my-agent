@@ -1374,12 +1374,11 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
     from .channels import DeliveryContext, ReplyEnvelope
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
-    from ..scheduler.monitor_attention import quiet_until
-    current = time.time() if now is None else now
-    if job.get('status') == 'deleted' or quiet_until(current, attention.get('timezone', '')):
+    from ..scheduler.monitor_attention import STALL_DECISIONS
+    if job.get('status') == 'deleted':
         return {}
     pending = [row for row in attention.get('notices', ()) if row.get('status') == 'pending'
-               and row.get('not_before', 0) <= current and row.get('event') != 'stall_escalation']
+               and row.get('event') not in STALL_DECISIONS]
     if selection is not None:
         pending = selection
     service = getattr(agent, 'delivery_service', None)
