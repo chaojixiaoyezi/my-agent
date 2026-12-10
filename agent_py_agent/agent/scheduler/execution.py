@@ -534,6 +534,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         parsed = output
     from ..common.log_redaction import redact_sensitive_text
 
+    error_line = ''
     if isinstance(parsed, dict):
         raw_message = (
             parsed.get('error_message')
@@ -544,6 +545,12 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             or ''
         )
         message = redact_sensitive_text(str(raw_message or '').strip())[:500]
+        # 失败原因取自 stderr（如 Python 回溯：开头是启动器的调用栈，真正的原因在最后的异常行）时，提醒的简短原因
+        #   用最后一条有内容的行；在 500 字截断之前取，脱敏、有界（MN-2 (a)）。
+        stderr_texts = (parsed.get('stderr_preview'), (parsed.get('escalation_context') or {}).get('stderr_preview'))
+        lines = [line.strip() for line in str(raw_message or '').splitlines() if line.strip()]
+        if not ok and len(lines) > 1 and isinstance(raw_message, str) and raw_message in stderr_texts:
+            error_line = redact_sensitive_text(lines[-1])[:300]
     else:
         message = redact_sensitive_text(str(output or '').strip())[:500]
     exit_code = parsed.get('exit_code') if isinstance(parsed, dict) and type(parsed.get('exit_code')) is int else None
@@ -553,6 +560,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     outcome = {'schema': 'scheduler.target-outcome.v1', 'run_id': claim.run_id,
         'status': 'succeeded' if ok else 'failed', 'response': output,
         'error_code': resolved_code, 'error_message': message if not ok else '',
+        **({'error_line': error_line} if error_line else {}),
         **({'exit_code': exit_code} if exit_code is not None else {})}
     if not ok and isinstance(parsed, dict) and parsed.get('reason_code') == 'prior_run_unsettled':
         for extra_key in ('reason_code', 'running_run_id', 'effect_outcome', 'next_action', 'holder_phase'):
