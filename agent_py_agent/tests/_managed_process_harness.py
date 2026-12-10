@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,33 +38,70 @@ def managed_request(
     return BackgroundLaunchRequest(**values)
 
 
-
-# LLM: 屏障只借进程会话 Store 原有的锁（进程内互斥加 flock），不新增产品锁：宿主出生后、发布 running 之前占住锁，
-#   拖过 hold_seconds 再放行，确定地复现 CI 高负载下宿主冷启动超过旧的 3 秒启动上限的交错。只拦第一次启动；
-#   statuses 记下屏障落下时原记录的状态（须仍是 starting，证明确实挡在宿主发布之前），holders 留给用例收尾 join；
-#   给了 release 就在它被置位时提前放行。
-# 函数用途: 让下一次托管宿主启动在发布 running 之前被拖过固定时长，返回屏障的观察记录。
+# LLM: 屏障直接接管第一次启动中派生宿主的 Store 事务，由屏障线程持同一原锁（线程锁+flock）完成派生后继续按住
+#   hold_seconds 再释放，消除派生事务放锁与 _observe_startup 重抢锁之间的竞态窗口；不新增产品锁。
+#   statuses 记下锁未释放时原记录的状态（必然仍是 starting），holders 留给用例收尾 join；给了 release 可提前放行。
+# 函数用途: 让下一次托管宿主启动在派生后无缝按住原 Store 锁固定时长，返回确定性的屏障观察记录。
 def delay_first_host_startup(monkeypatch, hold_seconds=3.5, release=None):
-    from agent_py_agent.agent.tooling import background_process_launch
+    from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
 
-    observe = background_process_launch._observe_startup
+    orig_transaction = ProcessSessionStore.transaction
     barrier = SimpleNamespace(statuses=[], holders=[])
+    gate_lock = threading.Lock()
 
-    def observe_behind_barrier(store, session_id, host_pid, birth, timeout):
-        if not barrier.holders:
-            held = threading.Event()
+    @contextmanager
+    def transaction_with_barrier(self, *args, **kwargs):
+        launches = self.root / ".launches"
+        spec_files = sorted(launches.glob("*.json")) if launches.is_dir() else []
+        claim = False
+        if spec_files:
+            with gate_lock:
+                if not barrier.holders:
+                    claim = True
+                    session_id = spec_files[0].stem
+                    entered = threading.Event()
+                    body_done = threading.Event()
+                    recorded = threading.Event()
+                    box: dict[str, object] = {}
 
-            def hold():
-                with store.transaction() as transaction:
-                    barrier.statuses.append((transaction.load(session_id) or {}).get("status"))
-                    held.set()
-                    (release or threading.Event()).wait(hold_seconds)
+                    def hold():
+                        try:
+                            with orig_transaction(self, *args, **kwargs) as tx:
+                                box["tx"] = tx
+                                entered.set()
+                                body_done.wait()
+                                if not box.get("failed"):
+                                    barrier.statuses.append((tx.load(session_id) or {}).get("status"))
+                                    recorded.set()
+                                    (release or threading.Event()).wait(hold_seconds)
+                                else:
+                                    recorded.set()
+                        except BaseException as exc:
+                            box["exc"] = exc
+                            entered.set()
+                            recorded.set()
 
-            holder = threading.Thread(target=hold, name="host-startup-barrier", daemon=True)
-            barrier.holders.append(holder)
-            holder.start()
-            held.wait(10)
-        return observe(store, session_id, host_pid, birth, timeout)
+                    ctx = copy_context()
+                    holder = threading.Thread(
+                        target=ctx.run, args=(hold,), name="host-startup-barrier", daemon=True
+                    )
+                    barrier.holders.append(holder)
+                    holder.start()
+        if not claim:
+            with orig_transaction(self, *args, **kwargs) as tx:
+                yield tx
+            return
+        entered.wait(10)
+        if "exc" in box:
+            raise box["exc"]
+        try:
+            yield box["tx"]
+        except BaseException:
+            box["failed"] = True
+            raise
+        finally:
+            body_done.set()
+            recorded.wait(10)
 
-    monkeypatch.setattr(background_process_launch, "_observe_startup", observe_behind_barrier)
+    monkeypatch.setattr(ProcessSessionStore, "transaction", transaction_with_barrier)
     return barrier

@@ -981,3 +981,33 @@ if sys.stdin.readline().strip() == "lock":
         finally:
             holder.stdin.close()
             holder.wait(timeout=5)
+
+
+# 回归（HC2R Finding 9）：delay_first_host_startup 的屏障须无缝衔接派生阶段持有的 Store 锁，
+#   即使主线程进入 _observe_startup 前被调度延迟，宿主也无法先一步发布 running/exited。
+@_requires_background_launcher_identity
+@pytest.mark.parametrize("inject_mode", ["host_first", "sleep_before_observe"])
+def test_startup_barrier_is_deterministic_despite_parent_scheduling_delay(tmp_path, monkeypatch, inject_mode):
+    barrier = delay_first_host_startup(
+        monkeypatch,
+        hold_seconds=0.0 if inject_mode == "host_first" else 0.5,
+    )
+    wrapped = launch._observe_startup
+
+    def delayed_observe(store, sid, *args):
+        if inject_mode == "host_first":
+            end = time.monotonic() + 5
+            while store.load(sid).record["status"] == "starting" and time.monotonic() < end:
+                time.sleep(0.01)
+        else:
+            time.sleep(0.3)
+        return wrapped(store, sid, *args)
+
+    monkeypatch.setattr(launch, "_observe_startup", delayed_observe)
+    try:
+        hosted = launch.start_background_process(managed_request(tmp_path, code="pass"))
+        assert hosted.process.wait(timeout=10) == 0
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"]
