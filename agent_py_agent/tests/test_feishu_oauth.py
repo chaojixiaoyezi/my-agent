@@ -238,11 +238,27 @@ def test_expired_status_revoke_and_network_revocation_prevent_token_use(ctx, mon
     ctx.agent._current_run_params.write_boundary = {}
     path = oauth.oauth_path(ctx.agent, 'ou_synthetic')
     row = _row(ctx)
-    path.write_text(json.dumps({**row, 'ready_expires_at': time.time() - 1}))
+    path.write_text(json.dumps({**row, 'ready_expires_at': time.time() - 1, 'refresh_expires_at': time.time() - 1}))
     assert oauth.oauth_status(ctx.agent)['status'] == 'expired'
     assert oauth.oauth_status(ctx.agent, revoke=True)['status'] == 'revoked'
     with pytest.raises(ValueError):
         oauth.user_access_token(ctx.agent)
+
+
+def test_status_stays_ready_while_refresh_token_can_renew_an_expired_access_token(ctx, monkeypatch):
+    # 实测：访问令牌约两小时到期后 status 报 expired 让用户重新授权，而下一次本人调用其实会自动刷新成功。
+    dependency, state, payload = _authorize(ctx)
+    _api(ctx, monkeypatch)
+    oauth.complete_oauth(ctx.agent, payload, state, 'Synthetic-Code')
+    path = oauth.oauth_path(ctx.agent, 'ou_synthetic')
+    row = _row(ctx)
+    path.write_text(json.dumps({**row, 'ready_expires_at': time.time() - 1}))
+    assert oauth.oauth_status(ctx.agent)['status'] == 'ready'
+    assert oauth.user_access_token(ctx.agent) == 'Synthetic-Access-Token'
+    assert ('POST', '/authen/v2/oauth/token') in ctx.api_calls
+    # 只有访问令牌（无刷新令牌）的授权到期后仍如实报过期。
+    path.write_text(json.dumps({**_row(ctx), 'ready_expires_at': time.time() - 1, 'refresh_expires_at': time.time() - 1}))
+    assert oauth.oauth_status(ctx.agent)['status'] == 'expired'
 
 
 def test_refresh_does_not_hold_record_lock_and_revocation_wins(ctx, monkeypatch):

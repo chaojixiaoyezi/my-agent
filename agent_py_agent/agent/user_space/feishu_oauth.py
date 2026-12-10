@@ -734,9 +734,11 @@ def _oauth_status(agent, *, revoke):
         if status == "ready":
             try:
                 deadline = _stored_deadline(row.get("ready_expires_at"))
+                # 访问令牌到期而刷新令牌仍在期内：下一次本人调用沿原授权自动刷新（与取令牌同口径），不算过期。
+                refresh = _stored_deadline(row.get("refresh_expires_at", 0)) if deadline <= time.time() else deadline
             except ValueError:
                 raise _unreadable_oauth_record(path, phase, "ValueError") from None
-            if deadline <= time.time():
+            if refresh <= time.time():
                 status = "expired"
     if revoke and row and row.get("status") in {"pending", "exchanging"}:
         resolve_input_dependency(agent, row["input_id"], status="revoked")
