@@ -94,6 +94,14 @@ def defer_read(watch, now, error):
             'deferred_check_at': watch.get('deferred_check_at', watch.get('check_at', now)), 'check_at': now + retry}
 
 
+def next_notice_time(job, now):
+    if job.get('status') == 'deleted':
+        return 0.
+    notices = (job.get('attention') or {}).get('notices', ())
+    return min((max(float(row['created_at']), float(row.get('retry_at') or 0))
+                for row in notices if row.get('status') == 'pending'), default=0.)
+
+
 def due_entries(store, next_slot):
     entries = []
     runs = store.get('runs')
@@ -109,7 +117,6 @@ def due_entries(store, next_slot):
             continue
         if type(due) in (int, float) and math.isfinite(due) and due > 0:
             entries.append((due, 'run', key))
-    from .monitor_attention import next_notice_time
     for key in store.get('health_due', {}):
         if due := next_notice_time(store['jobs'].get(key) or {}, 0):
             entries.append((due, 'attention', key))

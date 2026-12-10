@@ -6,7 +6,7 @@ import time
 import uuid
 from copy import deepcopy
 
-from .watchdog import ESCALATION_COUNT, STALL_CODE
+from .watchdog import ESCALATION_COUNT, STALL_CODE, next_notice_time
 
 
 # 本模块是调度记账的叶子模块（不反向依赖 scheduler 其它模块，避免进入运行时导入环）；ValueError 子类，调用方按 ValueError 拒绝。
@@ -178,12 +178,6 @@ def queue_shared_decision(job, now):
         return job
     notice = _notice('stall_escalation', 'shared', stall_decision_text([], [], [monitor_name(job)]), now)
     return {**job, 'attention': {**attention, 'notices': [*attention.get('notices', ()), notice]}}
-
-
-def next_notice_time(job, now):
-    notices = (job.get('attention') or {}).get('notices', ())
-    return min((max(float(row['created_at']), float(row.get('retry_at') or 0))
-                for row in notices if row.get('status') == 'pending' and job.get('status') != 'deleted'), default=0.)
 
 
 def stall_decision_text(escalations, uncertain, shared=()):
