@@ -501,8 +501,11 @@ def test_background_launcher_gets_same_validated_request_without_shadow_store(tm
     hosted, authorized = _hosted_fixture(tmp_path), Mock()
     launcher = _Launcher(hosted)
     request = managed_request(tmp_path, authority_check=authorized, listen_scope="loopback", deadline_monotonic=time.monotonic() + 10)
+    started = time.monotonic()
     assert background.start_background_process(request, startup_timeout_seconds=1.5, launcher=launcher) is launcher.hosted
-    assert launcher.calls == [(request, 1.5)]
+    finished = time.monotonic()
+    assert len(launcher.calls) == 1 and launcher.calls[0][0] is request
+    assert 1.5 - (finished - started) <= launcher.calls[0][1] <= 1.5
     assert authorized.call_args_list == [call()] * 2
     assert not request.store_root.exists()
 
@@ -569,13 +572,15 @@ def test_mcp_launcher_preserves_activation_stdio_and_timeout(tmp_path, monkeypat
     monkeypatch.setattr(PluginActivationRef, "require", lambda self, **kw: checks.append((self, kw)))
     if not injected:
         monkeypatch.setattr(mcp_managed_process, "start_background_process", launcher)
+    started = time.monotonic()
     result = mcp_managed_process.ManagedMCPProcess.launch(activation, argv=["host-program"], cwd=tmp_path,
         environment={"FIXTURE": "value"}, timeout=1.25, **({"launcher": launcher} if injected else {}))
+    finished = time.monotonic()
     try:
         assert result.hosted is launcher.hosted and result.activation is activation
         assert isinstance(process.stdout, io.TextIOWrapper) and process.stdout.read() == "out"
         request, timeout = launcher.calls[0]
-        assert timeout == 1.25 and request.activation is activation
+        assert 1.25 - (finished - started) <= timeout <= 1.25 and request.activation is activation
         assert request.io_mode == "stdio" and request.stop_on_launcher_exit and request.log_path is None
         assert request.execution_scope.owner_home == request.access_scope.owner_home == str(owner.home_dir)
         assert request.env == {"FIXTURE": "value"}

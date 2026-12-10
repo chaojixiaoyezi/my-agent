@@ -699,3 +699,137 @@ def test_abandoned_startup_settles_reservation_instead_of_leaving_starting(tmp_p
     assert isinstance(error.cause, TimeoutError) and barrier.statuses == ["starting"]
     record = launch.ProcessSessionStore(tmp_path / "authority").load(error.record["session_id"]).record
     assert record["status"] == "not_started" and record["stop_requested"] and error.cleanup_confirmed, record
+
+
+# 回归（HC2R Finding 4）：启动入口须只计算一次绝对截止时间并贯穿准入、预留、派生、观察与最终交接，
+#   不能在准入消耗部分预算后又按完整相对窗口重新起算；覆盖 TUI 与飞书两类 owner。
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu:ou_synthetic_owner"])
+def test_single_startup_deadline_deducts_admission_for_injected_launcher(tmp_path, monkeypatch, owner_id):
+    import inspect
+    from unittest.mock import Mock
+
+    from agent_py_agent.agent.tooling.process_scope import ProcessAccessScope
+
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    req = managed_request(
+        tmp_path,
+        access_scope=ProcessAccessScope(owner_id, "thread-test", str(tmp_path)),
+        deadline_monotonic=101.0,
+        authority_check=lambda: now.__setitem__(0, 100.8),
+    )
+    hosted = launch.HostedBackgroundProcess(
+        SimpleNamespace(wait=lambda **_kw: 0),
+        {"session_id": "bg-fake", "pid": 0, "started_at": 0, "status": "exited", "exit_code": 0},
+        req.store_root,
+    )
+    backend = Mock(return_value=hosted)
+    inspect.unwrap(launch.start_background_process)(req, launcher=backend)
+    assert backend.call_args.kwargs["startup_timeout_seconds"] == pytest.approx(0.2)
+
+
+def test_single_startup_deadline_bounds_native_observation_and_final_handoff(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(launch.time, "sleep", lambda dt: now.__setitem__(0, now[0] + dt))
+
+    calls = [0]
+
+    def slow_authority():
+        calls[0] += 1
+        if calls[0] == 2:
+            now[0] = 100.8  # 预留与派生消耗 0.8s，仅剩 0.2s 预算
+
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(launch, "_process_instance_terminated", lambda *a: False)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("SIGTERM", True, -15, 1),
+    )
+
+    orig_tx = ProcessSessionStore.transaction
+    observe_polls = [0]
+
+    @contextmanager
+    def tx_publishes_running_near_deadline(self, *a, **kw):
+        with orig_tx(self, *a, **kw) as tx:
+            if kw.get("wait_check") is not None and calls[0] >= 2:
+                observe_polls[0] += 1
+                if observe_polls[0] == 7:
+                    for path in self.root.glob("bg-*.json"):
+                        rec = tx.load(path.stem)
+                        if rec and rec["status"] == "starting":
+                            tx.write({
+                                **rec,
+                                "status": "running",
+                                "pid": 731,
+                                "pid_birth_token": "birth:731",
+                                "child_pid": 732,
+                                "child_pid_birth_token": "birth:732",
+                                "child_launch_started": True,
+                                "started_at": 1.0,
+                            })
+            yield tx
+
+    monkeypatch.setattr(ProcessSessionStore, "transaction", tx_publishes_running_near_deadline)
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(
+            managed_request(tmp_path, authority_check=slow_authority),
+            startup_timeout_seconds=1.0,
+        )
+    assert isinstance(caught.value.cause, TimeoutError)
+    assert now[0] <= 101.05
+
+
+def test_final_handoff_transaction_obeys_same_startup_deadline(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(launch.time, "monotonic", lambda: now[0])
+    fake_proc = SimpleNamespace(pid=731, poll=lambda: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *a, **k: fake_proc)
+    monkeypatch.setattr(launch, "capture_process_birth_token", lambda pid: f"birth:{pid}")
+    monkeypatch.setattr(launch, "_process_instance_terminated", lambda *a: False)
+    monkeypatch.setattr(
+        launch,
+        "terminate_process_tree",
+        lambda *a, **k: ProcessTerminationReceipt("SIGTERM", True, -15, 1),
+    )
+
+    orig_tx = ProcessSessionStore.transaction
+    observed_wait_checks = []
+    phase = {"after_observe": False}
+
+    def fake_observe(store, session_id, pid, birth, timeout):
+        with orig_tx(store) as tx:
+            rec = tx.load(session_id)
+            tx.write({
+                **rec,
+                "status": "running",
+                "pid": pid,
+                "pid_birth_token": birth,
+                "child_pid": 732,
+                "child_pid_birth_token": "birth:732",
+                "child_launch_started": True,
+                "started_at": 1.0,
+            })
+        phase["after_observe"] = True
+
+    @contextmanager
+    def capture_handoff_tx(self, *a, **kw):
+        if phase["after_observe"]:
+            observed_wait_checks.append(kw.get("wait_check"))
+            phase["after_observe"] = False
+            if kw.get("wait_check") is not None:
+                now[0] = 101.5
+                kw["wait_check"]()
+        with orig_tx(self, *a, **kw) as tx:
+            yield tx
+
+    monkeypatch.setattr(launch, "_observe_startup", fake_observe)
+    monkeypatch.setattr(ProcessSessionStore, "transaction", capture_handoff_tx)
+    with pytest.raises(launch.BackgroundLaunchError) as caught:
+        launch.start_background_process(managed_request(tmp_path), startup_timeout_seconds=1.0)
+    assert observed_wait_checks and observed_wait_checks[0] is not None
+    assert isinstance(caught.value.cause, TimeoutError)
