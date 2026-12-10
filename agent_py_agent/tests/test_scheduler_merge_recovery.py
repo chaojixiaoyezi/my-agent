@@ -361,3 +361,43 @@ def test_first_and_persisted_run_keep_original_step_decision_and_stop_code(tmp_p
         if expected == 'unknown':
             assert outcome.result_envelope['recovery_query']['requires_new_user_message']
             assert '合成步骤结尾' in (outcome.result_envelope.get('error') or outcome.result_envelope['error_message'])
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+@pytest.mark.parametrize('sliced', [False, True], ids=['tick', 'gateway-slice'])
+def test_wake_queue_io_failure_delivers_one_direct_decision(tmp_path, owner, sliced, monkeypatch):
+    from agent_py_agent.agent.conversation import store_wake_publication
+
+    agent, repo, _, run = _round(tmp_path, owner, readonly=True)
+    store = agent.conversation_store
+    store.wakes.mark_handled(run['wake_signal_id'])
+    scheduler = _runtime(agent, agent.delivery_service)
+    advances, attention_writes = [], []
+
+    def unreadable(storage, limit, *, rebuild=False):
+        advances.append(storage.wake_queue_dir)
+        raise OSError('合成唤醒目录读取失败')
+
+    def unwritable(request, *, blocking=True):
+        if (request.get('metadata') or {}).get('scheduler_attention_delivery'):
+            attention_writes.append(request['dedupe_key'])
+        raise OSError('合成唤醒目录写入失败')
+
+    monkeypatch.setattr(store_wake_publication, 'advance_root_wake_index', unreadable)
+    monkeypatch.setattr(store.wakes, 'raise_signal', unwritable)
+    start = run['watchdog']['check_at'] + 1
+    for step in range(7):
+        now = start + 305 * step
+        for _ in range(4):
+            if sliced:
+                scheduler.prepare_tick(now=now, deadline=time.monotonic() + 1)
+                scheduler.tick_thread(run['thread_id'], now=now)
+            else:
+                scheduler.tick(now=now)
+            future = agent.scheduler_service.round_supervision.future
+            if future is not None:
+                future.result(timeout=10)
+    assert len(advances) >= 3 and repo.get_active_run(run['run_id'])['watchdog']['wake_decision']
+    sent = agent.delivery_service.sent
+    assert len(sent) == 1 and '停掉重跑' in sent[0] and '无法读取唤醒记录' in sent[0]
+    assert not attention_writes and not _attention_wakes(store)
