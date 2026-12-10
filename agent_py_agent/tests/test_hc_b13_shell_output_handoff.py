@@ -13,10 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from agent.common.cancellation import CancellationToken, bind_cancellation_token
-from agent.subagents import shell_gateway_execution as execution
-from agent.subagents.shell_gateway import ShellGatewayRequest
-from agent.tooling.process_registry import (
+
+from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
+from agent_py_agent.agent.subagents import shell_gateway_execution as execution
+from agent_py_agent.agent.subagents.shell_gateway import ShellGatewayRequest
+from agent_py_agent.agent.tooling.process_registry import (
     _process_instance_terminated,
     capture_process_birth_token,
     observe_owned_posix_root,
