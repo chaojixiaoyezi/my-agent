@@ -564,7 +564,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
 
 
 def tool_failure_detail(receipt) -> tuple[str, str]:
-    """从工具回执取脱敏说明和 stderr 的异常行，在截断长回溯前保留原因。"""
+    """从工具回执取脱敏说明和 stderr 的异常行，先整段脱敏再切行截断以避免拆断多行凭据。"""
     from ..common.log_redaction import redact_sensitive_text
 
     if not isinstance(receipt, dict):
@@ -574,11 +574,12 @@ def tool_failure_detail(receipt) -> tuple[str, str]:
     stderr = receipt.get('stderr_preview') or context.get('stderr_preview')
     raw = (receipt.get('error_message') or context.get('error_message') or stderr
            or receipt.get('error') or receipt.get('message') or '')
-    message = redact_sensitive_text(str(raw).strip())[:500]
+    redacted = redact_sensitive_text(str(raw).strip())
+    message = redacted[:500]
     if isinstance(raw, str) and raw in (receipt.get('stderr_preview'), context.get('stderr_preview')):
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        lines = [line.strip() for line in redacted.splitlines() if line.strip()]
         if len(lines) > 1:
-            return message, redact_sensitive_text(lines[-1])[:300]
+            return message, lines[-1][:300]
     return message, ''
 
 

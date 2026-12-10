@@ -411,3 +411,20 @@ def test_paused_workflow_repair_turn_heals_monitor_without_duplicate_recovery_no
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
 
+
+@pytest.mark.parametrize(("stderr", "marker"), [
+    ("load failed:\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PEM_BODY_LINE_0123456789", "SYNTHETIC_PEM_BODY_LINE_0123456789"),
+    ('config err:\napi_key="part1\nSYNTHETIC_QUOTED_VALUE_LINE2"', "SYNTHETIC_QUOTED_VALUE_LINE2"),
+    ("curl err:\n--password \\\nSYNTHETIC_CLI_PASS_LINE2", "SYNTHETIC_CLI_PASS_LINE2"),
+])
+def test_tool_failure_detail_redacts_multiline_secrets_before_splitting(stderr, marker):
+    from agent_py_agent.agent.scheduler.execution import tool_failure_detail
+
+    closed_pem = "load failed:\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PEM_BODY_LINE_0123456789\n-----END PRIVATE KEY-----"
+    closed_msg, closed_line = tool_failure_detail({"stderr_preview": closed_pem})
+    assert "SYNTHETIC_PEM_BODY_LINE_0123456789" not in closed_msg
+    assert "SYNTHETIC_PEM_BODY_LINE_0123456789" not in closed_line
+    for receipt in ({"stderr_preview": stderr}, {"escalation_context": {"stderr_preview": stderr}}):
+        message, error_line = tool_failure_detail(receipt)
+        assert marker not in message
+        assert marker not in error_line
