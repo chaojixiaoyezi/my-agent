@@ -587,7 +587,9 @@ def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_
         })
         assert code in (200, 202), stop
         pending_operation = None
-        if stop.get("ok") is False:
+        # An accepted stop may still be converging (HTTP 202, control_state=stop_convergence_pending), with ok
+        #   either False or True; any pending handoff must converge to completed.
+        if stop.get("ok") is False or stop.get("control_state") == "stop_convergence_pending":
             assert code == 202 and stop.get("control_state") == "stop_convergence_pending", stop
             pending_operation = stop.get("operation_id")
             assert isinstance(pending_operation, str) and pending_operation, stop
