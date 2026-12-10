@@ -480,3 +480,35 @@ def test_pending_authorize_retry_never_claims_card_was_sent_when_delivery_unconf
     assert confirmed_retry.result_envelope["error_details"]["delivery"]["status"] == "confirmed"
     assert "已私发" in (confirmed_retry.next_action or "")
 
+
+def test_im_database_recovery_omits_server_command_and_preserves_tui_text():
+    from agent_py_agent.agent.adapter.manager import (
+        _format_gateway_im_error,
+        _render_runtime_progress_event,
+    )
+    from agent_py_agent.cli.chat_parts.tui_worker_paths import _format_gateway_client_failure
+
+    expected_tui = (
+        "运行时数据库发生无法自动完成抢救的结构性异常，系统已保留原始库与备份文件；"
+        "重复重试无法成功，请停止写入并通过 scripts/runtime_db_salvage.py 指定 --source 与 --target 全新路径完成离线抢救后再恢复服务。"
+    )
+    assert gateway_client_error_message("RUNTIME_DB_RECOVERY_REQUIRED") == expected_tui
+    assert _format_gateway_client_failure({"error_code": "RUNTIME_DB_RECOVERY_REQUIRED"}) == expected_tui
+
+    im_minimal = _format_gateway_im_error({"error_code": "RUNTIME_DB_RECOVERY_REQUIRED"})
+    im_full = _format_gateway_im_error({
+        "ok": False,
+        "error_code": "RUNTIME_DB_RECOVERY_REQUIRED",
+        "user_error": expected_tui,
+        "error": expected_tui,
+        "next_action": error_contract("RUNTIME_DB_RECOVERY_REQUIRED").recovery_hint,
+    })
+    im_progress = _render_runtime_progress_event({
+        "retry": {"final": True, "error_code": "RUNTIME_DB_RECOVERY_REQUIRED"},
+    })
+    for text in (im_minimal, im_full, im_progress):
+        for forbidden in ("runtime_db_salvage.py", "scripts/", "runtime.db", "--source", "--target", ".py"):
+            assert forbidden not in text, (forbidden, text)
+        assert "恢复" in text and "已通知管理员" in text and "稍后重试" in text, text
+
+

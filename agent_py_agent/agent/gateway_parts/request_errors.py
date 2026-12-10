@@ -368,6 +368,18 @@ def gateway_client_error_message(error_code: object) -> str:
     return "任务处理失败，请稍后重试；如持续失败，请查看运行诊断。"
 
 
+_IM_RUNTIME_DB_RECOVERY_REQUIRED_MESSAGE = (
+    "服务正在恢复数据存储，本轮请求尚未处理；已通知管理员，请稍后重试。"
+)
+
+
+def gateway_im_error_message(error_code: object) -> str:
+    code = str(error_code or "").strip().upper()
+    if code == "RUNTIME_DB_RECOVERY_REQUIRED":
+        return _IM_RUNTIME_DB_RECOVERY_REQUIRED_MESSAGE
+    return gateway_client_error_message(error_code)
+
+
 def _clean_single_token(value: object) -> str:
     token = str(value or "").strip()
     return token if token and not any(ch.isspace() for ch in token) else ""

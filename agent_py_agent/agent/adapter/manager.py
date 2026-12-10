@@ -36,7 +36,10 @@ from ..delivery import ChannelAdapterRegistry, DeliveryService, ReplyEnvelope
 from ..delivery.service import ChannelDeliveryContext as DeliveryContext
 from ..gateway_parts.client_credentials import GatewayClientCredentials, gateway_client_credentials
 from ..gateway_parts.local_client_token import LocalClientCredentialError
-from ..gateway_parts.request_errors import gateway_client_error_message
+from ..gateway_parts.request_errors import (
+    gateway_client_error_message,
+    gateway_im_error_message,
+)
 from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
 from ..turn_end import operation_verification_calm_notice, result_turn_end_reason, turn_end_notice
@@ -200,7 +203,7 @@ def _render_runtime_progress_event(event: dict[str, object]) -> str:
         if retry.get("final") is True:
             err_code = str(retry.get("error_code") or "").strip()
             if err_code:
-                return gateway_client_error_message(err_code)
+                return gateway_im_error_message(err_code)
             return text or "本轮自动重试已停止。"
         if text:
             if type(status_code) is int and f"HTTP {status_code}" not in text and f" {status_code}" not in text:
@@ -1384,10 +1387,13 @@ def _format_gateway_im_error(
     raw_user_error = str(body.get("user_error") or "").strip()
     raw_error = str(body.get("error") or "").strip()
     fallback_generic = gateway_client_error_message(None)
-    mapped = gateway_client_error_message(error_code or "UNKNOWN_ERROR")
+    normalized_code = error_code.upper()
+    mapped = gateway_im_error_message(error_code or "UNKNOWN_ERROR")
 
     primary = ""
-    if raw_user_error and raw_user_error.lower() != "unknown":
+    if normalized_code == "RUNTIME_DB_RECOVERY_REQUIRED":
+        primary = mapped
+    elif raw_user_error and raw_user_error.lower() != "unknown":
         primary = str(redact_sensitive_value(raw_user_error) or "").strip()
     elif raw_error and raw_error.lower() != "unknown" and (not error_code or mapped == fallback_generic):
         primary = str(redact_sensitive_value(raw_error) or "").strip()
@@ -1397,22 +1403,23 @@ def _format_gateway_im_error(
     if type(http_status) is int and 100 <= http_status <= 599 and f"HTTP {http_status}" not in primary:
         primary = f"HTTP {http_status}：{primary}"
 
-    next_action = str(redact_sensitive_value(str(body.get("next_action") or "").strip()) or "").strip()
-    copy_commands = body.get("copy_commands")
-    first_cmd = ""
-    if isinstance(copy_commands, list):
-        for item in copy_commands:
-            if isinstance(item, str) and item.strip():
-                first_cmd = str(redact_sensitive_value(item.strip()) or "").strip()
-                break
-    if not first_cmd:
-        raw_cmd = str(body.get("copy_command") or "").strip()
-        if raw_cmd:
-            first_cmd = str(redact_sensitive_value(raw_cmd) or "").strip()
-    if next_action and next_action not in primary:
-        primary = f"{primary} 建议下一步：{next_action}"
-    elif first_cmd and first_cmd not in primary:
-        primary = f"{primary} 可执行：{first_cmd}"
+    if normalized_code != "RUNTIME_DB_RECOVERY_REQUIRED":
+        next_action = str(redact_sensitive_value(str(body.get("next_action") or "").strip()) or "").strip()
+        copy_commands = body.get("copy_commands")
+        first_cmd = ""
+        if isinstance(copy_commands, list):
+            for item in copy_commands:
+                if isinstance(item, str) and item.strip():
+                    first_cmd = str(redact_sensitive_value(item.strip()) or "").strip()
+                    break
+        if not first_cmd:
+            raw_cmd = str(body.get("copy_command") or "").strip()
+            if raw_cmd:
+                first_cmd = str(redact_sensitive_value(raw_cmd) or "").strip()
+        if next_action and next_action not in primary:
+            primary = f"{primary} 建议下一步：{next_action}"
+        elif first_cmd and first_cmd not in primary:
+            primary = f"{primary} 可执行：{first_cmd}"
 
     diag_parts: list[str] = []
     safe_code = error_code or "UNKNOWN_ERROR"
