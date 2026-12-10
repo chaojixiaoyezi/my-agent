@@ -139,7 +139,7 @@ def test_unknown_effect_keeps_the_original_cause_and_settlement(tmp_path, provid
         assert item["scheduler_run_id"] == row["run_id"] and item["decision"] is None
         attempt, = case.agent.delivery_service.attempts
         assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in attempt[1].content
-        assert f"/schedule settle {job['alias']}" in attempt[1].content
+        assert '重做一次' in attempt[1].content and '/schedule' not in attempt[1].content
         assert not case.agent.backend.prompts
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()

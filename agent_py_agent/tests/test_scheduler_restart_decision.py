@@ -64,3 +64,23 @@ def test_decision_starts_one_new_identity_and_rejects_late_finish(tmp_path, monk
     wake = next(s for s in agent.conversation_store.wakes.pending() if s.root_task_id == new['run_id'])
     fresh = service.claim_wake(wake, now=ready).claim
     assert fresh and fresh.run_id == new['run_id']
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_queued_legacy_notice_gives_chat_choices_on_delivery(tmp_path, owner):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+    agent, repo, job = _case(tmp_path, owner)
+    now = time.time()
+    def old_notice(current):
+        current = apply_attention(current, {'status': 'unknown', 'trigger': 'due', 'run_id': 'pending-old-round',
+            'error_code': 'SCHEDULER_RUN_OUTCOME_UNKNOWN'}, now=now)
+        row, = current['attention']['notices']
+        row['text'] = ('原轮 pending-old-round 结果未确认。请决定：/schedule settle job01 done（已发生）'
+                       '| not_done（未发生）| redo（重做一次）。')
+        return current
+    repo.update_job_attention(job['job_id'], old_notice, now=now)
+    flush_attention(agent, job['job_id'], now=now)
+    delivered, = agent.delivery_service.sent
+    assert 'pending-old-round' in delivered and '请回复「已发生」「未发生」或「重做一次」' in delivered
+    assert '/schedule' not in delivered

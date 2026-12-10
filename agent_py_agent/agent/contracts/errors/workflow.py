@@ -325,7 +325,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_SETTLE_DECISION_NOT_PERMITTED", "permission",
         RecoveryAction.REQUEST_APPROVAL,
-        "redo 会再次执行可能有外部效果的步骤，只接受用户本人在前台对话或 /schedule settle 命令里发起；请把选项告诉用户，由用户决定。",
+        "redo 会再次执行可能有外部效果的步骤，由用户本人在对话中决定；请把选项告诉用户，由用户决定。",
     ),
     error_entry(
         "WORKFLOW_RUN_NOT_UNSETTLED", "state",
@@ -345,7 +345,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "该运行已因后续轮次需要同一工作流而关闭（结果未确认、未重做），不能再续跑；需要重做请用 settle_run decision=redo 或 /schedule settle。",
+        "该运行已因后续轮次需要同一工作流而关闭（结果未确认、未重做），不能再续跑；需要重做时请用户回复「重做一次」。",
     ),
     error_entry(
         "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",

@@ -32,7 +32,7 @@ def _split_attempts(channel):
 # 函数用途: 核对监控提醒恰是本轮的一条未确认提醒。
 def _assert_uncertain_notice(notices, run_id):
     assert notices and len({row[0].idempotency_key for row in notices}) == 1
-    assert all(run_id in row[1].content and '/schedule settle' in row[1].content for row in notices)
+    assert all(run_id in row[1].content and '重做一次' in row[1].content and '/schedule' not in row[1].content for row in notices)
 
 
 @pytest.mark.parametrize('kind', ['script', 'workflow'])

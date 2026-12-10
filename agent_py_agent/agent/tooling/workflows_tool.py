@@ -676,11 +676,11 @@ _BACKGROUND_TURN_SOURCES = frozenset({'background', 'background_main_agent', 'sc
 _SETTLE_DECISION_MEANINGS = {
     'confirm_done': '效果已经发生（例如消息已发出），只记录事实，不再执行。',
     'confirm_not_done': '效果没有发生，或接受"不确定"，只记录事实，不再执行。',
-    'redo': '按原输入另起一次新运行重做（只接受用户本人前台对话或 /schedule settle 命令）。',
+    'redo': '按原输入另起一次新运行重做（由用户本人在对话中决定）。',
 }
 _SETTLE_NEXT_ACTIONS = {
     'WORKFLOW_SETTLE_DECISION_INVALID': 'decision 填 confirm_done、confirm_not_done 或 redo 之一后重试。',
-    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复或用 /schedule settle <监控> redo 发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
+    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '把三个选项告诉用户，由用户回复「重做一次」发起重做；你可以先用 confirm_done/confirm_not_done 记录已核实的事实。',
     'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
     'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
     'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
@@ -1241,7 +1241,7 @@ class WorkflowsTool(BaseTool):
                     # 与 requires_new_user_message 一致：本轮到此为止，只读核查要等用户另发消息；裁决选项见 settle_options。
                     'instruction': ('本轮已因未知副作用停止，系统不会自动重做，后续轮次照常执行。请另发一条消息，仅用 parameters '
                                     '里的完整参数只读查询此原运行；由用户在 settle_options 里选定后调用 workflows(action='
-                                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)，或由用户发 /schedule settle。'
+                                    f'"settle_run", workflow_run_id="{original_run_id}", decision=...)。'
                                     '不要 resume、重跑或更换幂等键。')}
                 if not prior_next:
                     prior_next = data['recovery_query']['instruction']

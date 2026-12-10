@@ -254,16 +254,32 @@ def uncertain_overflow_text(job) -> str:
             f"（待裁决列表最多保留最近 {UNCERTAIN_MAX_ENTRIES} 轮，更早记录保存在执行历史中）。")
 
 
+def notice_display_text(item):
+    """旧 outbox 保存了完整文案。仅替换旧版固定操作提示，保留原轮事实和投递身份。"""
+    import re
+
+    text = item['text']
+    if item['event'] == 'uncertain':
+        text = re.sub(r'。请决定：/schedule settle [^ ]+ done（已发生）\| not_done（未发生）\| redo（重做一次）。',
+                      '。请回复「已发生」「未发生」或「重做一次」。', text)
+        text = re.sub(r'请让助手补声明：scripts update script_id=[^ ]+ effects=\.\.\.', '可以让我核对并补充声明', text)
+    elif item['event'] == 'first_failure' and '。查看详情：/schedule history ' in text:
+        text = text.partition('。查看详情：/schedule history ')[0].replace('（次数见 /status）', '')
+        text += '。你可以回复「查看详情」或「暂停监控」。'
+    elif item['event'] == 'paused' and '恢复：/schedule resume ' in text:
+        text = text.partition('恢复：/schedule resume ')[0] + '需要恢复时请回复「恢复监控」。'
+    return text
+
+
 def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     target = item.get('workflow_run_id') or item.get('scheduler_run_id')
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
             f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
-            f"系统不会自动重做，后续轮次照常执行。请决定：/schedule settle {monitor_ref(job)} done（已发生）| not_done（未发生）"
-            f"| redo（重做一次）。")
+            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。")
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
-        text += f" 脚本 {script_id} 还没声明副作用，请让助手补声明：scripts update script_id={script_id} effects=...。"
+        text += f" 脚本 {script_id} 还没声明副作用，可以让我核对并补充声明。"
     if overflow > 0:
         text += (f" 另有 {overflow} 轮更早的结果未确认记录未裁决"
                  f"（待裁决列表最多保留最近 {UNCERTAIN_MAX_ENTRIES} 轮，更早记录保存在执行历史中）。")
@@ -376,9 +392,9 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
                     f"监控「{monitor_name(job)}」本轮被跳过：工作流的上一次运行 {cause.partition(':')[2]} 还在等人工输入或审核，"
                     "处理前每一轮都会被跳过（同一原因不再重复提醒）。" if blocked else
                     f"监控「{monitor_name(job)}」{clock_text(now)} 这一轮执行失败（{_short_cause(run, facts, 160)}）。"
-                    "后续轮次照常执行，同一原因再失败不重复提醒（次数见 /status）"
+                    "后续轮次照常执行，同一原因再失败不重复提醒"
                     + ("，连续 3 次起自动拉长间隔" if escalate else "")
-                    + f"。查看详情：/schedule history {monitor_ref(job)}；暂停：/schedule pause {monitor_ref(job)}。"))
+                    + "。你可以回复「查看详情」或「暂停监控」。"))
         elif uncertain and not owner_restarted and undecided_dropped and previous_overflow == 0 and policy['notify_on_uncertain']:
             notices.append(_notice('uncertain', cause, _uncertain_text(
                 job, item, facts, run, overflow=overflow), now))
@@ -388,7 +404,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
         if pause_after and episode['count'] >= pause_after and updated.get('status') == 'active':
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"
-                                   f"恢复：/schedule resume {monitor_ref(job)}", now))
+                                   "需要恢复时请回复「恢复监控」。", now))
     # 优先保留尚未发出的用户决定，普通同因通知仍按原有上限保留。
     decisions = [n for n in notices if n['event'] in STALL_DECISIONS and n['status'] == 'pending']
     remaining = max(0, PENDING_NOTICES_MAX_COUNT - len(decisions))

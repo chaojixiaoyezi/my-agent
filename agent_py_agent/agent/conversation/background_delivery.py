@@ -1374,7 +1374,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
     from .channels import DeliveryContext, ReplyEnvelope
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
-    from ..scheduler.monitor_attention import STALL_DECISIONS
+    from ..scheduler.monitor_attention import STALL_DECISIONS, notice_display_text
     if job.get('status') == 'deleted':
         return {}
     pending = [row for row in attention.get('notices', ()) if row.get('status') == 'pending'
@@ -1403,6 +1403,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str,
             channel, target = owner.provider, owner.owner_id
     results = {}
     for item in pending:
+        item = {**item, 'text': notice_display_text(item)}
         context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
                                   mode='proactive', idempotency_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
         try:
