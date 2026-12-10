@@ -655,3 +655,52 @@ def test_interrupted_round_never_reserves_retry(tmp_path, monkeypatch, owner):
     assert row['target_outcome'].get('effect_outcome') == 'unknown'
     assert _is_effect_unknown(row) is True
 
+
+# Finding 2 (P1): 追加步骤的组合监控实际运行 monitor-<job_id>；重新领取须与解析后的工作流 ID 比较，绝不漏认并重跑组合工作流。
+@pytest.mark.parametrize('scheme', ['pinned', 'legacy'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_composed_monitor_recognizes_its_interrupted_run(tmp_path, monkeypatch, owner, scheme):
+    from pathlib import Path
+
+    from agent_py_agent.agent.assets.monitor_adapter import save_monitor_binding
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
+    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+
+    class _Stopped(ScriptRunner):
+        def run_script(self, script_id, inputs=None, **_options):
+            raise InterruptedError('gateway stopping')
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    home = Path(case.agent.home_paths.owner_home_dir)
+    binding = save_monitor_binding(
+        home, case.job['job_id'], workflow_ids=['scheduled_workflow'],
+        appended_steps=[{'step_id': 'tail', 'name': 'tail', 'mode': 'deterministic_script',
+                         'script_id': 'scheduled_script'}],
+    )
+    actual = binding['metadata']['execution_target']['asset_id']
+    assert actual == f"monitor-{case.job['job_id']}"
+    run, _ = _requeued_after_stop(case, 'not_started')
+    engine = WorkflowEngine(home)
+    engine.runner = _Stopped(home)
+    pinned = {'workflow_run_id': round_workflow_run_id(run['run_id'])} if scheme == 'pinned' else {}
+    with pytest.raises(InterruptedError) as caught:
+        engine.run_workflow(actual, case.job['execution_target']['input_ref']['inputs'],
+                            owner_id=str(case.agent.home_paths.owner_id or ''), concurrency_policy='skip_if_running',
+                            definition_version=binding['metadata']['composition_version'], **pinned)
+    old = caught.value.record
+    executed = []
+    original = ScriptRunner.run_script
+    monkeypatch.setattr(ScriptRunner, 'run_script', lambda self, *a, **k: executed.append(1) or original(self, *a, **k))
+    case.scheduler.tick(now=1100)
+    row = repo.history()[0][0]
+    assert executed == [], row
+    assert row['error_code'] == monitor_attention.STOP_INTERRUPTED_CODE
+    job = repo.get_job(case.job['job_id'])
+    assert job['attention']['uncertain'][0]['workflow_run_id'] == old.workflow_run_id
+    settled = settle_monitor_occurrence(case.agent, repo, job, 'not_done', 1, channel=channel)
+    assert settled['ok'] and settled['workflow_run_id'] == old.workflow_run_id, settled
+    assert engine.store.load_run(old.workflow_run_id).status == 'failed'
+
+

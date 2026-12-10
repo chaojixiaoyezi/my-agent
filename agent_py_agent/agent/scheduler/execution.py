@@ -584,16 +584,18 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
 def _round_workflow_facts(agent, run) -> dict:
     from ..workflows.run_store import WorkflowRunStore, round_attention_facts
     from .monitor_attention import round_workflow_run_id
+    from .pinned_targets import resolved_monitor_workflow_id
 
     target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
     if target.get('kind') != 'workflow':
         return {}
+    workflow_id = resolved_monitor_workflow_id(agent.home_paths.owner_home_dir, run.get('job_id'), target)
     try:
         record = WorkflowRunStore(agent.home_paths.owner_home_dir).load_run(
             round_workflow_run_id(str(run['run_id']), run.get('claim_epoch')))
     except (OSError, ValueError, KeyError, TypeError):
         return {}
-    if record.workflow_id != target.get('asset_id'):
+    if not workflow_id or record.workflow_id != workflow_id:
         return {}
     return round_attention_facts(record)
 
@@ -625,12 +627,17 @@ def _interrupted_previous_attempt(agent, run):
 
     from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES, WorkflowRunStore
     from .monitor_attention import round_workflow_run_id
+    from .pinned_targets import resolved_monitor_workflow_id
 
     target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
     started_at = float(run.get('started_at') or 0)
     if target.get('kind') != 'workflow' or started_at <= 0 or int(run.get('claim_epoch') or 1) <= 1:
         return None  # 首次领取，或此前各次领取都没开工过（开工前就交回的轮次）
-    store = WorkflowRunStore(Path(agent.home_paths.owner_home_dir))
+    owner_home = Path(agent.home_paths.owner_home_dir)
+    workflow_id = resolved_monitor_workflow_id(owner_home, run.get('job_id'), target)
+    if not workflow_id:
+        return None
+    store = WorkflowRunStore(owner_home)
     own_ids = {round_workflow_run_id(str(run['run_id']), epoch)
                for epoch in range(1, int(run.get('claim_epoch') or 1) + 1)}
     for epoch in range(int(run.get('claim_epoch') or 1) - 1, 0, -1):
@@ -638,10 +645,10 @@ def _interrupted_previous_attempt(agent, run):
             record = store.load_run(round_workflow_run_id(str(run['run_id']), epoch))
         except FileNotFoundError:
             continue
-        if record.workflow_id == target.get('asset_id') and _workflow_run_started(record):
+        if record.workflow_id == workflow_id and _workflow_run_started(record):
             return record
     # 旧构建（编号随机）交回队列的轮次：同一工作流在本轮上次开工之后启动、停在被打断状态的运行就是它的上一次执行。
-    page = store.status_page(target.get('asset_id'), statuses=('paused_for_resume', 'running'), limit=20)
+    page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running'), limit=20)
     for row in page.get('runs', ()):
         run_id = str(row.get('workflow_run_id') or '')
         if not run_id or run_id in own_ids or float(row.get('started_at') or 0) < started_at - 1:

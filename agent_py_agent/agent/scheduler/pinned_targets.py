@@ -128,3 +128,30 @@ def resolve_monitor_target(owner_home, monitor_id, target):
     if notice:
         result['upgrade_notice'] = notice
     return result
+
+
+# 函数用途: 只读解析本轮实际执行的工作流资产编号（含追加步骤的 monitor-<job_id> 组合流程），不推进绑定版本、不取写锁。
+def resolved_monitor_workflow_id(owner_home, monitor_id, target) -> str:
+    if not isinstance(target, dict) or target.get('kind') != 'workflow':
+        return ''
+    asset_id = str(target.get('asset_id') or '')
+    if not monitor_id or not owner_home:
+        return asset_id
+    try:
+        binding = _read_object(Path(owner_home), ('data', 'monitors', str(monitor_id) + '.json'))
+    except (OSError, ValueError, TypeError):
+        return asset_id
+    metadata = binding.get('metadata') if isinstance(binding, dict) else None
+    if not isinstance(metadata, dict) or not isinstance(metadata.get('base_target'), dict):
+        return asset_id
+    base, pin = metadata['base_target'], metadata.get('pinned_version')
+    execution = metadata.get('execution_target')
+    if (base.get('kind'), base.get('asset_id')) != (target.get('kind'), asset_id) and (
+            not isinstance(execution, dict)
+            or (execution.get('kind'), execution.get('asset_id')) != (target.get('kind'), asset_id)):
+        return asset_id
+    if type(pin) is not int or pin < 1:
+        return asset_id
+    resolved = execution if isinstance(execution, dict) else base
+    return str(resolved.get('asset_id') or asset_id) if resolved.get('kind') == 'workflow' else asset_id
+
