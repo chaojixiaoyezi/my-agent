@@ -855,6 +855,8 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(
             original_wait = signal.wait
 
             def hold_fallback(_original_timeout):
+                if original_wait(0):
+                    return True  # 已到达的唤醒照常立即消费；只有无待处理唤醒、真正停下时才算在等兜底。
                 waiting.set()
                 signalled = original_wait(10)
                 if not signalled:
@@ -875,6 +877,8 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(
         original_wait = SignalView.wait
 
         def hold_ring_fallback(signal, _original_timeout, stop):
+            if original_wait(signal, 0, stop):
+                return True  # 环里留下的领取等事件先消费掉，派发器真正停下后才通知测试。
             waiting.set()
             signalled = original_wait(signal, 10, stop)
             if not signalled and not stop.is_set():
@@ -908,7 +912,13 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(
 
         _enqueue(paths, "legacy", "legacy")
         assert claims == ["native"]
+        # 车道一片只有 75 ms：负载下可在提交后、通知前用完（名字留作重试提示），生产车道按节拍续跑；测试同样续跑到发出提示。
+        deadline = time.monotonic() + 5
         dispatcher._ready_index_lane_step(())
+        while len(notifications) < 2:
+            assert time.monotonic() < deadline, "等待旧文件补发发出就绪提示超时"
+            time.sleep(0.01)
+            dispatcher._ready_index_lane_step(())
         _wait_until(lambda: claims == ["native", "legacy"], "旧文件补发唤醒并领取")
         assert notifications == ["ready", "ready"] and not fallback_released.is_set()
     finally:
