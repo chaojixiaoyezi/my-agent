@@ -39,6 +39,7 @@ class SchedulerTickPage:
     after: object = None
     examined: int = field(default=0, init=False)
     resume_phase: bool = field(default=False, init=False)
+    attention_recheck_due: bool = field(default=False, init=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -198,6 +199,8 @@ class SchedulerTickProgress:
                         return
                 finally:
                     self.after[name] = page.after
+                    if page.attention_recheck_due:
+                        self._attention_scan_after = 0.0
                     try:
                         self._note_latency(service, name, page, result, outcome, now=now, started=started)
                     except Exception:
@@ -231,7 +234,11 @@ class SchedulerTickProgress:
                     continue
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
-                    _AttentionWake(job_id).publish(service, job=job)
+                    try:
+                        _AttentionWake(job_id).publish(service, job=job)
+                    except SchedulerTickBudgetExhausted:
+                        # 当前键仍由作业账本持有。续页从同批其它作业继续。
+                        continue
         if page.after is None:
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
@@ -336,7 +343,7 @@ class _AttentionWake:
         except (BlockingIOError, SchedulerNotFoundError):
             # 作业账本仍持有待投递记录，当前页可继续处理其它作业。
             return
-        except ToolCancelled:
+        except (SchedulerTickBudgetExhausted, ToolCancelled):
             raise
         except Exception as exc:  # noqa: BLE001 - 单条提醒发布失败不回滚结清或阻塞其它作业。
             _LOGGER.warning("MONITOR_ATTENTION_NOTICE_DEFERRED job_id=%s error_type=%s "
@@ -365,7 +372,10 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if isinstance(draft, _AttentionWake):
             # 已持久化的待投递记录负责补发；发布异常不应再占住取消续点。
             page.after.draft = None
-            draft.publish(service)
+            try:
+                draft.publish(service)
+            except SchedulerTickBudgetExhausted:
+                page.attention_recheck_due = True
         else:
             repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
             page.after.draft = None
