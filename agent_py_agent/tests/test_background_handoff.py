@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -668,3 +669,33 @@ def test_default_startup_wait_still_fails_fast_for_dead_host(tmp_path):
     assert time.monotonic() - started < launch.BACKGROUND_START_DEFAULT_WAIT_SECONDS / 3
     error = caught.value
     assert error.process is not None and error.cleanup_confirmed and error.record["status"] == "not_started"
+
+
+# 回归（HC-2 20261209）：启动方等到期放弃后原先不写回原记录，宿主未登记的预留永远停在 starting（死宿主回收按启动方
+#   仍活而不接手；本地复现 26/28）。屏障占住 Store 锁越过短窗口，启动方先按出生身份终止宿主、之后才放行，
+#   有界锁等待内须写停止意图并把原预留结清成 not_started，清理确认。
+@_requires_background_launcher_identity
+def test_abandoned_startup_settles_reservation_instead_of_leaving_starting(tmp_path, monkeypatch):
+    release = threading.Event()
+    barrier = delay_first_host_startup(monkeypatch, hold_seconds=30, release=release)
+    terminate = launch.terminate_process_tree
+
+    def release_after_giving_up(*args, **kwargs):
+        receipt = terminate(*args, **kwargs)
+        release.set()
+        for holder in barrier.holders:
+            holder.join()
+        return receipt
+
+    monkeypatch.setattr(launch, "terminate_process_tree", release_after_giving_up)
+    try:
+        with pytest.raises(launch.BackgroundLaunchError) as caught:
+            launch.start_background_process(managed_request(tmp_path), startup_timeout_seconds=0.5)
+    finally:
+        release.set()
+        for holder in barrier.holders:
+            holder.join()
+    error = caught.value
+    assert isinstance(error.cause, TimeoutError) and barrier.statuses == ["starting"]
+    record = launch.ProcessSessionStore(tmp_path / "authority").load(error.record["session_id"]).record
+    assert record["status"] == "not_started" and record["stop_requested"] and error.cleanup_confirmed, record

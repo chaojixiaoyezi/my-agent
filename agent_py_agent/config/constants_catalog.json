@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2094,
+  "count": 2095,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13498,6 +13498,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "托管进程运行满一分钟后的常态观察间隔（秒）；停止方先给原host有界协作窗口，超时才沿原精确实例清理。"
+    },
+    {
+      "name": "BACKGROUND_START_ABANDON_SETTLE_SECONDS",
+      "file": "agent_py_agent/agent/tooling/background_process_launch.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "启动等待到期放弃后，写停止意图并结清原记录时排队等 Store 锁的上限；锁仍被占就保留未确认，不抢写。"
     },
     {
       "name": "BACKGROUND_START_DEFAULT_WAIT_SECONDS",
