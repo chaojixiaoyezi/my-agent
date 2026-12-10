@@ -855,6 +855,69 @@ def test_uncertain_rounds_never_feed_backoff_or_pause_including_cancel_unconfirm
         assert settled['ok'], settled
 
 
+# Finding 8 (P1): 16 条上限优先淘汰已裁决项，绝不静默挤掉未裁决项；全部 16 条都是未裁决项而继续溢出时保持有界计数，
+#   且提醒与 /schedule history 都明确告知仍有更早的未裁决轮次。
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_open_decision_survives_newer_settled_rounds_and_overflow_is_disclosed(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation.background_delivery import flush_attention
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+    from agent_py_agent.agent.scheduler.monitor_attention import (
+        UNCERTAIN_MAX_ENTRIES,
+        record_uncertain_decision,
+    )
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    # 1) 保留第 1 轮待裁决，随后 16 轮均已裁决：第 1 轮不被挤掉，无未裁决溢出。
+    state = {'job_id': 'job_pa01', 'alias': 'job01', 'name': '缓存同步', 'status': 'active', 'version': 3,
+             'owner': _OWNERS[owner], 'thread_id': 'thr_1',
+             'schedule': {'kind': 'every', 'every_seconds': 120}, 'policy': {'failure_backoff_seconds': 0}}
+    for index in range(UNCERTAIN_MAX_ENTRIES + 1):
+        state = apply_attention(state, _failed(f'srun_{index}', monitor_attention.STOP_INTERRUPTED_CODE),
+                                now=1000.0 + index)
+        if index:
+            state = record_uncertain_decision(state, -1, 'confirm_done', now=1100.0 + index)
+    assert len(state['attention']['uncertain']) == UNCERTAIN_MAX_ENTRIES
+    assert [r['scheduler_run_id'] for r in state['attention']['uncertain'] if r['decision'] is None] == ['srun_0']
+    assert int(state['attention'].get('uncertain_overflow') or 0) == 0
+
+    # 2) 连续 18 轮全部未裁决：列表保持 16 条有界不膨胀，overflow=2；首次溢出发一条提醒（后续同因溢出不再刷屏），
+    #    且 /schedule history 明确告知存在更早的未裁决轮次。
+    case, _channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    job_id = case.job['job_id']
+    for index in range(UNCERTAIN_MAX_ENTRIES + 2):
+        due = 1000 + index * 600
+        run = repo.reserve_due_runs(now=due)[0]
+        claim = repo.claim_run(run['run_id'], lease_seconds=30, now=due + 1)
+        repo.mark_run_running(run['run_id'], claim['claim_id'], now=due + 2)
+        repo.finish_run(run['run_id'], claim['claim_id'], SchedulerRunFinish(
+            status='failed', error_code=monitor_attention.STOP_INTERRUPTED_CODE,
+            error_message='网关停止中断', now=due + 3))
+        flush_attention(case.agent, job_id)
+    full_job = repo.get_job(job_id)
+    assert len(full_job['attention']['uncertain']) == UNCERTAIN_MAX_ENTRIES
+    assert full_job['attention']['uncertain_overflow'] == 2
+    if owner == 'tui':
+        delivered = [row.content for row in case.agent.conversation_store.messages.recent(case.job['thread_id'], limit=50)
+                     if (getattr(row, 'metadata', None) or {}).get('monitor_attention_notice')]
+    else:
+        delivered = [entry[1].content for entry in case.agent.delivery_service.attempts
+                     if entry[1].content.startswith('监控「')]
+    assert len(delivered) == 2, delivered  # 第 1 轮首次未确认 1 条 + 第 17 轮首次溢出 1 条（第 18 轮不重复刷屏）
+    assert '另有 1 轮更早的结果未确认记录未裁决' in delivered[-1], delivered[-1]
+    _provider, _kind, owner_id, _ch = _PARTIAL_OWNERS[owner]
+    scope = (GatewayControlScope('main', 'local', '', resolved_owner=OwnerIdentity.local_main()) if owner == 'tui'
+             else GatewayControlScope('synthetic', 'feishu', 'oc_synthetic', metadata={'channel_chat_type': 'p2p'},
+                                      resolved_owner=OwnerIdentity.provider_user('feishu', owner_id)))
+    history_res = execute_schedule_control(case.agent, parse_conversation_control(f'/schedule history {job_id}'), scope)
+    assert history_res.ok, (history_res.error_code, history_res.message)
+    assert '另有 2 轮更早的结果未确认记录未裁决' in history_res.message, history_res.message
+
+
+
 
 
 

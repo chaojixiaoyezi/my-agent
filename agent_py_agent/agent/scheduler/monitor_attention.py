@@ -179,7 +179,34 @@ def _short_cause(run, facts, limit, *, uncertain=False) -> str:
     return f"{code}：{message}" if message else code
 
 
-def _uncertain_text(job, item, facts, run) -> str:
+# 函数用途: 有界裁剪结果未确认列表（不超过 limit 条）：优先按时间顺序淘汰已裁决项；仅当全部为未裁决项仍超上限时才淘汰最老未裁决项并返回溢出数。
+def _trim_uncertain_entries(items: list[dict], limit: int) -> tuple[list[dict], int]:
+    excess = len(items) - limit
+    if excess <= 0:
+        return items, 0
+    kept: list[dict] = []
+    for entry in items:
+        if excess > 0 and entry.get('decision') is not None:
+            excess -= 1
+            continue
+        kept.append(entry)
+    if len(kept) <= limit:
+        return kept, 0
+    undecided_dropped = len(kept) - limit
+    return kept[-limit:], undecided_dropped
+
+
+# 函数用途: 当待裁决列表已被未裁决轮次占满并发生溢出时，给提醒与 /schedule history 输出明确的更早未裁决说明。
+def uncertain_overflow_text(job) -> str:
+    attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
+    overflow = int(attention.get('uncertain_overflow') or 0)
+    if overflow <= 0:
+        return ''
+    return (f"另有 {overflow} 轮更早的结果未确认记录未裁决"
+            f"（待裁决列表最多保留最近 {UNCERTAIN_MAX_ENTRIES} 轮，更早记录保存在执行历史中）。")
+
+
+def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     target = item.get('workflow_run_id') or item.get('scheduler_run_id')
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
@@ -189,6 +216,9 @@ def _uncertain_text(job, item, facts, run) -> str:
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
         text += f" 脚本 {script_id} 还没声明副作用，请让助手补声明：scripts update script_id={script_id} effects=...。"
+    if overflow > 0:
+        text += (f" 另有 {overflow} 轮更早的结果未确认记录未裁决"
+                 f"（待裁决列表最多保留最近 {UNCERTAIN_MAX_ENTRIES} 轮，更早记录保存在执行历史中）。")
     return text
 
 
@@ -243,22 +273,26 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                        'error_code': str(run.get('error_code') or '')}
         attention['episode'] = episode
         facts = _round_facts(run)
+        previous_overflow = int(attention.get('uncertain_overflow') or 0)
+        overflow = previous_overflow
+        undecided_dropped = 0
         if uncertain:
-            items = [item for item in attention.get('uncertain', []) if isinstance(item, dict)]
+            items = [entry for entry in attention.get('uncertain', []) if isinstance(entry, dict)]
             item = {'scheduler_run_id': str(run.get('run_id') or ''), 'rule_id': str(run.get('rule_id') or ''),
                     # 轮次时间取本轮开工时刻（崩溃/中断在下一次领取或恢复时才收口，不能写成发现时刻）。
                     'workflow_run_id': str(facts.get('workflow_run_id') or ''), 'cause_key': cause,
                     'at': float(run.get('started_at') or now),
                     'script_effects': str(facts.get('script_effects') or ''), 'decision': None}
             items.append(item)
-            if len(items) > UNCERTAIN_MAX_ENTRIES:
-                attention['uncertain_overflow'] = int(attention.get('uncertain_overflow') or 0) + len(items) - UNCERTAIN_MAX_ENTRIES
-                items = items[-UNCERTAIN_MAX_ENTRIES:]
+            items, undecided_dropped = _trim_uncertain_entries(items, UNCERTAIN_MAX_ENTRIES)
+            if undecided_dropped:
+                overflow = previous_overflow + undecided_dropped
+                attention['uncertain_overflow'] = overflow
             attention['uncertain'] = items
         if episode['count'] == 1:
             if uncertain and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
-                    job, item, facts, run), now))
+                    job, item, facts, run, overflow=overflow), now))
             elif not uncertain and policy['notify_on_failure']:
                 blocked = cause.startswith('prior_run_unsettled:')
                 tell('blocked' if blocked else 'first_failure', cause, (
@@ -268,6 +302,9 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                     "后续轮次照常执行，同一原因再失败不重复提醒（次数见 /status）"
                     + ("，连续 3 次起自动拉长间隔" if escalate else "")
                     + f"。查看详情：/schedule history {monitor_ref(job)}；暂停：/schedule pause {monitor_ref(job)}。"))
+        elif uncertain and undecided_dropped and previous_overflow == 0 and policy['notify_on_uncertain']:
+            notices.append(_notice('uncertain', cause, _uncertain_text(
+                job, item, facts, run, overflow=overflow), now))
         if escalate:
             _apply_backoff(updated, run, policy, episode['count'], now)
         pause_after = policy['same_cause_pause_after'] if escalate else 0
