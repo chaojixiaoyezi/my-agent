@@ -255,10 +255,18 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     #   TUI 本地会话没有外部推送渠道（投递服务回 not_applicable，实际写入本地来源会话记录），与渠道 sent 同等视为已送达。
     #   零模型轮次的结果只是资产原始输出，讲不清失败、跳过或恢复：这些事件一律由提醒告知，每个事件一条。
     delivery_status = str(run.get('delivery_status') or '')
+    delivery_reason = str(run.get('delivery_reason') or '')
     local_delivered = delivery_status == 'not_applicable' and bool(str(run.get('response') or '').strip())
     delivered = (delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+    # 认证需处理通知（required_user_action）在凭据已换代/撤销、通知关闭、来源绑定变更或表达取消时已按治理规则显式抑制外发，不再绕过它另发常规失败提醒。
+    notice_suppressed = (
+        delivery_status == 'suppressed'
+        and delivery_reason in ('required_user_action', 'required_action_superseded', 'required_action_cancelled')
+    )
 
     def tell(event, cause_key, text):
+        if notice_suppressed:
+            return
         if delivered and event in ('first_failure', 'blocked', 'recovered'):
             attention['last_sent'] = {'event': event, 'cause_key': cause_key, 'at': now, 'via': 'round_result'}
         else:

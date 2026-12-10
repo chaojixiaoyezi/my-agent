@@ -1058,7 +1058,13 @@ class BackgroundMainAgentRuntime:
         # 收口、Goal 工具、原生历史与调度对账必须使用这一个会话存储。
         if getattr(agent, "conversation_store", None) is not store:
             agent.conversation_store = store
-        self.channels = channels or FakeDeliveryService()
+        if channels is None:
+            default_channels = FakeDeliveryService()
+            self._default_channels: DeliveryServiceProtocol | None = default_channels
+            self.channels = default_channels
+        else:
+            self._default_channels = None
+            self.channels = channels
 
     # LLM: 原wake需处理义务先只通知、不重业务；加载canonical目标后先拒旧插件task/message，trusted学习wake保持原路；普通工作仍沿原身份与结果链。
     # 函数用途: 执行后台工作或恢复原必要通知，沿同一冻结投递结束原失败片，不能将静默当已通知。
@@ -4292,6 +4298,15 @@ def _wake_waits_this_tick(scheduler: BackgroundMainAgentScheduler, signal: WakeS
 
 # LLM: This mixin owns the public synchronous tick and Gateway's per-thread
 # execution projection; maintenance implementation remains in the tick mixin below.
+def _configured_runtime_channels(runtime: object | None) -> object | None:
+    if runtime is None:
+        return None
+    current = getattr(runtime, "channels", None)
+    if current is None or current is getattr(runtime, "_default_channels", None):
+        return None
+    return current
+
+
 # 类用途: 把 owner 级后台消费拆成可独立运行的会话车道。
 class _BackgroundSchedulerThreadLaneMixin:
     # LLM: Direct/CLI ticks retain synchronous all-thread behavior; Gateway uses
@@ -5000,15 +5015,18 @@ class _BackgroundSchedulerTickMixin:
                 from ..business_spaces.gap158_w6_notify import resume_notifications
                 resume_notifications(agent, now=now)
 
+        from .background_delivery import bound_delivery_channels
+
         try:
-            if deadline is None:
-                self.scheduler_service.reconcile_waiting_runs(now=now)
-                self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
-                notify()
-            else:
-                self.scheduler_service.prepare_tick_slice(
-                    now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
-                )
+            with bound_delivery_channels(_configured_runtime_channels(getattr(self, "runtime", None))):
+                if deadline is None:
+                    self.scheduler_service.reconcile_waiting_runs(now=now)
+                    self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
+                    notify()
+                else:
+                    self.scheduler_service.prepare_tick_slice(
+                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
+                    )
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"
@@ -5056,8 +5074,11 @@ class _BackgroundSchedulerWakeMixin:
     def _run_wake_signal(
         self, signal: WakeSignal, *, now: float
     ) -> BackgroundMainAgentReport | None:
+        from .background_delivery import bound_delivery_channels
+
         try:
-            return self._run_wake_signal_under_gate(signal, now=now)
+            with bound_delivery_channels(_configured_runtime_channels(getattr(self, "runtime", None))):
+                return self._run_wake_signal_under_gate(signal, now=now)
         except BackgroundCommitRefused:
             return None
 

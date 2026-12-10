@@ -897,6 +897,7 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         BackgroundDeliveryDependencies,
         background_delivery_idempotency_key,
         record_background_response,
+        resolve_delivery_channels,
     )
     from ..conversation.background_im_progress import background_delivery_context
     from ..conversation.runtime import _run_request
@@ -907,7 +908,7 @@ def _commit_target_result(agent, service, claim, kwargs, output):
     context = background_delivery_context(agent, thread, channel=channel, target=target,
         owner_thread_id=owner_thread.thread_id, task_id=claim.run_id, request=request,
         idempotency_key=background_delivery_idempotency_key(request))
-    dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, agent.delivery_service,
+    dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, resolve_delivery_channels(agent),
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
     # 成败只读本 run 已保存的目标执行事实；读不到按失败处理，宁可通知也不静默。
     outcome = target_outcome_for_run(service.repository.get_active_run(claim.run_id) or claim.run)

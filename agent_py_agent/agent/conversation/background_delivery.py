@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -1365,8 +1367,35 @@ def _prepare_credential_safe_background_inputs(
 
 
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
+_ACTIVE_DELIVERY_CHANNELS: ContextVar[object | None] = ContextVar(
+    "background_active_delivery_channels",
+    default=None,
+)
+
+
+@contextmanager
+def bound_delivery_channels(channels: object | None):
+    if channels is None:
+        yield
+        return
+    token = _ACTIVE_DELIVERY_CHANNELS.set(channels)
+    try:
+        yield
+    finally:
+        _ACTIVE_DELIVERY_CHANNELS.reset(token)
+
+
+def resolve_delivery_channels(agent: object, channels: object | None = None) -> object | None:
+    if channels is not None:
+        return channels
+    bound = _ACTIVE_DELIVERY_CHANNELS.get()
+    if bound is not None:
+        return bound
+    return getattr(agent, "delivery_service", None)
+
+
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
-def send_attention_notices(agent, job) -> dict[str, str]:
+def send_attention_notices(agent, job, *, channels: object | None = None) -> dict[str, str]:
     from .background_routing import (
         BackgroundRouteDependencies,
         resolve_background_route,
@@ -1375,7 +1404,7 @@ def send_attention_notices(agent, job) -> dict[str, str]:
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
     pending = [item for item in attention.get('notices', []) if isinstance(item, dict) and item.get('status') == 'pending']
-    service = getattr(agent, 'delivery_service', None)
+    service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
     threads = agent.conversation_store.threads
@@ -1401,6 +1430,10 @@ def send_attention_notices(agent, job) -> dict[str, str]:
             continue
         if status == 'not_applicable':
             # TUI/本地会话没有主动推送渠道（投递服务回 not_applicable）：会话记录本身就是送达面，与本地轮次结果同一处。
+            if supports_transcript_delivery(channel):
+                status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
+        elif status == 'sent' and supports_transcript_delivery(channel) and not _channel_declares_proactive(service, channel):
+            # 测试替身对非主动本地通道路由返回 sent 时，同样落入来源会话记录（按提醒 id 去重）。
             status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
         results[item['notice_id']] = status
     return results
@@ -1428,7 +1461,7 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
-def flush_attention(agent, job_id: str) -> None:
+def flush_attention(agent, job_id: str, *, channels: object | None = None) -> None:
     import logging
 
     from ..scheduler.monitor_attention import record_notice_results
@@ -1438,7 +1471,7 @@ def flush_attention(agent, job_id: str) -> None:
         return
     try:
         job = repository.get_job(job_id, include_deleted=True)
-        results = send_attention_notices(agent, job)
+        results = send_attention_notices(agent, job, channels=channels)
         if results:
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
     except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口
