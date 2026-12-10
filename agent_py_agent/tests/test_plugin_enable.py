@@ -23,6 +23,23 @@ from agent_py_agent.tests.plugin_enable_fixtures import (
     preview_legacy_enable,
     unrestricted_service,
 )
+from agent_py_agent.tests.plugin_environment_fixtures import delay_first_host_startup
+
+
+# 回归（HC 20261209）：CI 负载下环境准备宿主冷启动超过旧的固定 3 秒，交接前被放弃成 process_exit_unknown，确认启用
+#   随之落成 outcome_unknown（attempt_status=unknown）。屏障用原 Store 锁确定地复现这段交错；期限内必须照常启用成功。
+def test_confirmed_enable_survives_host_startup_slower_than_three_seconds(tmp_path, monkeypatch):
+    service = unrestricted_service(installed_runtime_plugin(tmp_path))
+    preview = preview_legacy_enable(service, "sample-peek")
+    barrier = delay_first_host_startup(monkeypatch)
+    try:
+        result = confirm_legacy_enable(service, preview)
+    finally:
+        for holder in barrier.holders:
+            holder.join()
+    assert barrier.statuses == ["starting"], "屏障须落在宿主发布 running 之前"
+    assert result["state"] == "succeeded" and result["attempt_status"] == "done", result
+    assert service.installations.snapshot()[0].activation.phase == "active"
 
 
 def test_enable_active_is_unchanged_and_missing_plugin_has_explicit_failure(tmp_path, monkeypatch):
