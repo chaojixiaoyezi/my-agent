@@ -1366,7 +1366,7 @@ def _prepare_credential_safe_background_inputs(
 
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
-def send_attention_notices(agent, job) -> dict[str, str]:
+def send_attention_notices(agent, job, *, now=None, selection=None) -> dict[str, str]:
     from .background_routing import (
         BackgroundRouteDependencies,
         resolve_background_route,
@@ -1374,7 +1374,14 @@ def send_attention_notices(agent, job) -> dict[str, str]:
     from .channels import DeliveryContext, ReplyEnvelope
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
-    pending = [item for item in attention.get('notices', []) if isinstance(item, dict) and item.get('status') == 'pending']
+    from ..scheduler.monitor_attention import quiet_until
+    current = time.time() if now is None else now
+    if job.get('status') == 'deleted' or quiet_until(current, attention.get('timezone', '')):
+        return {}
+    pending = [row for row in attention.get('notices', ()) if row.get('status') == 'pending'
+               and row.get('not_before', 0) <= current and row.get('event') != 'stall_escalation']
+    if selection is not None:
+        pending = selection
     service = getattr(agent, 'delivery_service', None)
     if not pending or service is None:
         return {}
@@ -1389,10 +1396,13 @@ def send_attention_notices(agent, job) -> dict[str, str]:
         owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
         owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
                                 str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
+    if selection is not None and getattr(home, 'owner_kind', '') == 'user':
+        # 多监控汇总只发给这位 owner，不能把其他来源会话的监控名发进一个群。
+        channel, target = home.owner_provider, home.owner_id
     results = {}
     for item in pending:
         context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
-                                  mode='proactive', idempotency_key=f"monitor-attention:{job['job_id']}:{item['notice_id']}")
+                                  mode='proactive', idempotency_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
         try:
             receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
             status = str(getattr(receipt, 'delivery_status', '') or 'failed')
@@ -1421,14 +1431,14 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
                'channel_message_id': '', 'metadata': {'assistant_part_id': 'final', 'monitor_attention_notice': {
                    'job_id': str(job['job_id']), 'notice_id': item['notice_id'], 'event': str(item.get('event') or '')}}}
     try:
-        messages.append_once(request, dedupe_key=f"monitor-attention:{job['job_id']}:{item['notice_id']}")
+        messages.append_once(request, dedupe_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
     except (OSError, RuntimeError, ValueError) as exc:
         return f'failed:{type(exc).__name__}'
     return 'sent'
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
-def flush_attention(agent, job_id: str) -> None:
+def flush_attention(agent, job_id: str, *, now=None, escalation=None) -> None:
     import logging
 
     from ..scheduler.monitor_attention import record_notice_results
@@ -1438,8 +1448,17 @@ def flush_attention(agent, job_id: str) -> None:
         return
     try:
         job = repository.get_job(job_id, include_deleted=True)
-        results = send_attention_notices(agent, job)
+        clock = time.time() if now is None else now
+        options = {} if now is None else {'now': now}
+        if escalation is not None:
+            selected, members = escalation
+            results = send_attention_notices(agent, job, now=now, selection=[selected])
+            status = results.get(selected['notice_id'])
+            if status:
+                repository.record_owner_notice_results(members, status, clock)
+            return
+        results = send_attention_notices(agent, job, **options)
         if results:
-            repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=time.time()))
+            repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=clock), **options)
     except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口
         logging.getLogger(__name__).warning('MONITOR_ATTENTION_NOTICE_DEFERRED job=%s error_type=%s', job_id, type(exc).__name__)

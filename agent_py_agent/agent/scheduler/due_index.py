@@ -881,8 +881,30 @@ class SchedulerClaimClock:
         row = conn.execute("SELECT source FROM claim_clock_state WHERE singleton = 1").fetchone()
         return str(row[0]) if row is not None else None
 
+    def round_check_page(self, source, limit, deadline):
+        """与 claim 原代次同事务维护的只读索引；旧代或未播种交给维护工位。"""
+        if not self.exists():
+            return None
+        with closing(self.connect(timeout=0, deadline=deadline)) as conn:
+            conn.execute('BEGIN')
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_checks'").fetchone():
+                return None
+            if self.current_source(conn) != source:
+                return None
+            return conn.execute('SELECT due_at,kind,item FROM round_checks ORDER BY due_at,kind,item LIMIT ?',
+                                (limit,)).fetchall()
+
     def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None) -> None:
         static_due, claims = _due_components(store, now=now) if components is None else components
+        from .schedule import compute_next_run
+        from .watchdog import due_entries
+        conn.execute('CREATE TABLE IF NOT EXISTS round_checks (due_at REAL, kind TEXT, item TEXT, '
+                     'PRIMARY KEY(due_at,kind,item)) WITHOUT ROWID')
+        existing_checks = set(conn.execute('SELECT due_at,kind,item FROM round_checks'))
+        requested_checks = set(due_entries(store, compute_next_run))
+        conn.executemany('DELETE FROM round_checks WHERE due_at=? AND kind=? AND item=?',
+                         existing_checks - requested_checks)
+        conn.executemany('INSERT INTO round_checks VALUES(?,?,?)', requested_checks - existing_checks)
         existing = {key for key, in conn.execute("SELECT run_id FROM claim_clock")}
         conn.executemany("DELETE FROM claim_clock WHERE run_id=?", ((key,) for key in existing - claims.keys()))
         # 续租只随原 claim 保留，由 SQLite 在原主键冲突处合并。
@@ -965,6 +987,11 @@ def _due_components(
             claims[run_id] = (identity, value, _positive_timestamp(raw.get("updated_at")))
         else:
             candidates.append(value)
+    from .schedule import compute_next_run
+    from .watchdog import due_entries
+    checks = due_entries(store, compute_next_run)
+    if checks:
+        candidates.append(checks[0][0])
     return min(candidates, default=0.0), claims
 
 

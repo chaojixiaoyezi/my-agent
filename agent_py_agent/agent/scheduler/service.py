@@ -547,12 +547,17 @@ class SchedulerService:
             return settle_deleted_waiting_without_task(self, run, now=now)
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
+        if run.get('cancel_initiated_by') == 'system':
+            return None
         if run.get('cancel_requested_at'):
             from .active_run_closeout import _task_execution_claim_live_or_unknown
             if (terminal_status is None or not run.get('cancel_cleanup_confirmed')
                     or _task_execution_claim_live_or_unknown(self, run)):
                 return None
         if terminal_status is None:
+            # 调度拍只收割已经终结的任务；对 active 的昂贵核验在到期窗口运行。
+            if not include_clock and getattr(self, 'round_supervision', None) is not None:
+                return None
             return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
@@ -573,14 +578,14 @@ class SchedulerService:
     # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.
     # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。
     # 函数用途: 批量对账当前 owner 的等待定时执行，保证重启后最终状态仍会收口。
-    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None) -> list[str]:
+    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None, periodic=False) -> list[str]:
         if page is None:
             runs, _errors = self.repository.waiting_runs(cheap_checks=True)
             run_ids = (str(run.get("run_id") or "") for run in runs)
         else:
             run_ids = self.repository.waiting_run_id_page(page)
         settled: list[str] = []
-        options = {} if page is None else {"include_clock": False}
+        options = {} if page is None and not periodic else {"include_clock": False}
         for run_id in run_ids:
             if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)

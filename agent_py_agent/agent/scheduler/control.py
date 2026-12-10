@@ -146,7 +146,13 @@ def cancel_scheduled_task(agent, repository, run):
     try:
         if run.get('owner') != repository.owner:
             raise HostActorError('CHANNEL_ACTOR_SCOPE_MISMATCH')
-        with (agent.subagents.creation_guard(), store.goals.transition_guard(thread_id),
+        from contextlib import nullcontext
+
+        from ..conversation.task_resources import round_claim_guard
+        from .active_run_closeout import _task_claim_scope
+        system_stop = run.get('cancel_initiated_by') == 'system'
+        with (agent.subagents.creation_guard(), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread_id, task_id)) if system_stop else nullcontext(),
+              store.goals.transition_guard(thread_id),
               store.tasks.transition_guard(task_id)):
             current = repository.get_active_run(task_id)
             if current is None:
@@ -164,12 +170,21 @@ def cancel_scheduled_task(agent, repository, run):
                 return {**facts, 'status': 'stopped'}
             if error or link is None or link.thread_id != thread_id:
                 return {**facts, 'error_code': 'SCHEDULER_TASK_UNAVAILABLE'}
+            if system_stop:
+                scope = _task_claim_scope(agent.scheduler_service, thread_id, task_id)
+                if scope is None:
+                    return {**facts, 'error_code': 'SCHEDULER_TASK_UNAVAILABLE'}
+                claim, error = store.claims.load_report(thread_id, claim_scope_id=scope)
+                if error or (claim.get('task_id') == task_id and claim.get('status') == 'running'
+                             and claim.get('claim_id') != run['watchdog']['claim_id']):
+                    return {**facts, 'error_code': 'SCHEDULER_LEASE_ACTIVE'}
             with agent.subagents.creation_guard():
                 resource_scope = close_main_task_authority(agent.subagents.runtime_db,
                     owner_home=agent.home_paths.owner_home_dir, task_id=task_id, thread_id=thread_id)
                 main_signaled = interrupt_by_name(conversation_request_interrupt_name(task_id))
                 if link.status == 'active':
                     store.tasks.update_status({'task_id': task_id, 'status': 'cancelled', 'expected_status': 'active'})
+                if link.status == 'active' or system_stop:
                     close_scheduled_successor_links(store, run_id=task_id, thread_id=thread_id, status='cancelled')
                 cancel_task_inputs(agent, task_id)
                 resources = freeze_task_resources(agent, resource_scope, task_id)

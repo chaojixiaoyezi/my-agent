@@ -1,3 +1,10 @@
+## 调度轮次进度和恢复
+
+- `agent_py_agent/agent/scheduler/watchdog.py` 计算轮次历史预算和到期条目。
+- `agent_py_agent/agent/conversation/task_resources.py` 核验本轮持久进度、执行权与副作用。
+- `agent_py_agent/agent/scheduler/active_run_closeout.py` 将到期轮次交给现有维护工位，复核后停止并结清。
+- `agent_py_agent/tests/test_scheduler_stall_watchdog.py` 覆盖 TUI 与飞书的检测、续跑竞争和健康提醒。
+
 ## 8420 工具归档索引回归
 
 - `agent_py_agent/tests/test_hotfix_8420_artifact.py` 覆盖并发追加水位、共享构建通知、前台索引预算和短引用查找边界。

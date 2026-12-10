@@ -1362,6 +1362,7 @@ def _job_projection(
         "notification_binding_version": int((job.get('notification_binding') or {}).get('version') or 0),
         "precheck_enabled": job.get("precheck") is not None,
         "postcheck_enabled": job.get("postcheck") is not None,
+        **({"self_heal": dict(job["attention"]["self_heal"])} if (job.get("attention") or {}).get("self_heal") else {}),
         "consecutive_failures": run_state.get("consecutive_failures", 0),
         "failure_streak": _failure_streak_projection(run_state.get("failure_streak")),
         "backoff_until": iso_from_timestamp(run_state.get("backoff_until")),

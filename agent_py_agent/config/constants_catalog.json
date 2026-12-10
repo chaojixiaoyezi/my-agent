@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2097,
+  "count": 2118,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12084,12 +12084,36 @@
       "description": "一条提醒最多尝试发送的次数；之后只在 /status 显示。"
     },
     {
+      "name": "NOTICE_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "重试",
+      "description": "外部投递失败后延后一分再用原幂等键重试。"
+    },
+    {
       "name": "PENDING_NOTICES_MAX_COUNT",
       "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
       "value": 8,
       "unit": "个",
       "category": "上限预算",
       "description": "每个监控最多排队的待发提醒条数。"
+    },
+    {
+      "name": "QUIET_END_HOURS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 8,
+      "unit": "小时",
+      "category": "其它",
+      "description": "八点恢复健康提醒投递，跨夏令时按当地日历算次日。"
+    },
+    {
+      "name": "QUIET_START_HOURS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 23,
+      "unit": "小时",
+      "category": "其它",
+      "description": "夜间健康提醒从二十三点起延至本地清晨。"
     },
     {
       "name": "UNCERTAIN_MAX_ENTRIES",
@@ -12482,6 +12506,150 @@
       "unit": "秒",
       "category": "其它",
       "description": "墙钟与单调时钟的偏移跨过此不变量边界时，重算全部活跃闹钟。"
+    },
+    {
+      "name": "BUDGET_CAP_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 21600,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "再慢的历史也应在六小时内看一次进度。"
+    },
+    {
+      "name": "BUDGET_FLOOR_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 1200,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "普通慢轮至少二十分钟才做首次观察。"
+    },
+    {
+      "name": "CHECK_PAGE_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个维护片最多核验四个到时身份。"
+    },
+    {
+      "name": "DEFAULT_BUDGET_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "一次性或事件型任务没有固定周期，首次等待一小时。"
+    },
+    {
+      "name": "DURATION_MARGIN_FACTOR",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 2,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "预留两倍历史慢轮耗时，覆盖供应侧正常波动。"
+    },
+    {
+      "name": "DURATION_PERCENTILE_RATIO",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 0.95,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "采用接近最慢一轮的第九十五百分位。"
+    },
+    {
+      "name": "ESCALATION_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 3,
+      "unit": "个",
+      "category": "其它",
+      "description": "三轮连续同因停滞才请用户决策。"
+    },
+    {
+      "name": "EVIDENCE_DB_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 0.05,
+      "unit": "秒",
+      "category": "其它",
+      "description": "运行时事实查询只占用五十毫秒的 SQLite 准入等待。"
+    },
+    {
+      "name": "EVIDENCE_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单个身份查询超过此数即保留为未知，不按截断的集合取消。"
+    },
+    {
+      "name": "HARD_CAP_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "即使不断产生输出，一轮执行最多占用一天；显式等输入不受此限。"
+    },
+    {
+      "name": "HISTORY_MIN_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "至少五次真实完成才用分位数代替周期估计。"
+    },
+    {
+      "name": "HISTORY_SAMPLE_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 20,
+      "unit": "个",
+      "category": "其它",
+      "description": "每条规则保留最近二十个成功耗时，足以分辨一个长尾样本。"
+    },
+    {
+      "name": "LEGACY_HEADER_MAX_BYTES",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "旧工作流的单文件头超过六十四 KiB 时保留未知，避免读入整份步骤历史。"
+    },
+    {
+      "name": "MAKEUP_JITTER_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "补跑通过原队列额外打散一分钟。"
+    },
+    {
+      "name": "SHARED_MIN_COUNT",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 3,
+      "unit": "个",
+      "category": "其它",
+      "description": "三个不同监控且至少半数在跑轮次停滞才推断共享故障。"
+    },
+    {
+      "name": "SHARED_MIN_RATIO",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 0.5,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "至少一半在跑监控同时停滞才按同一窗口合并。"
+    },
+    {
+      "name": "SHARED_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 120,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一批故障先合并两分钟，再放行补跑。"
+    },
+    {
+      "name": "STALL_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": "两次进度观察至少间隔五分钟，抑制大量并发轮询。"
     },
     {
       "name": "_KEY_LEN_BYTES",

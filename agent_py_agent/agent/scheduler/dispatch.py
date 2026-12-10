@@ -131,9 +131,11 @@ class SchedulerTickProgress:
     def run(self, service, *, now, deadline, limit, notify):
         repo = service.repository
         advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
+        supervisor = getattr(service, "round_supervision", None)
         operations = (
             ("asset", lambda page: _asset_phase(repo)),
             ("history", lambda page: advance_history(deadline=deadline)),
+            *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
@@ -272,7 +274,7 @@ def _retry_cancellations(service, *, page=None, retries=None):
     repo = service.repository
     if page is None:
         for run in repo.pending_cancellation_runs():
-            if run.get("cancel_cleanup_confirmed") is not True:
+            if run.get("cancel_cleanup_confirmed") is not True and run.get("cancel_initiated_by") != "system":
                 service.cancellation_handler(run)
         return
     if page.after is not None and page.after.draft is not None:
@@ -306,6 +308,8 @@ def _retry_cancellations(service, *, page=None, retries=None):
         if page.expired():
             page.resume_phase = True
             return
+        if run.get('cancel_initiated_by') == 'system':
+            continue
         run_id = run["run_id"]
         requested_at = run.get("cancel_requested_at")
         current = time.monotonic()

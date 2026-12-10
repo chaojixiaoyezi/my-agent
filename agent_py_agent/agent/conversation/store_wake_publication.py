@@ -363,7 +363,7 @@ def advance_root_wake_index(storage, limit):
         return False
 
 
-def root_wake_pending(storage, roots, ignore_id):
+def root_wake_pending(storage, roots, ignore_id, limit):
     """每个执行根只需找一条当前或 prepared 唤醒。孤立定位或不完整覆盖保持未知。"""
     with closing(_task_index_connection(storage, blocking=False)) as conn:
         conn.execute('BEGIN')
@@ -373,18 +373,20 @@ def root_wake_pending(storage, roots, ignore_id):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
             raise DataCorruptionError('wake root migration incomplete')
         for root in roots:
-            row = conn.execute('SELECT wake_id,thread_id,dedupe_key FROM root_locators '
-                               'WHERE root=? AND wake_id<>? LIMIT 1', (root, ignore_id)).fetchone()
-            if row:
-                wake_id, thread_id, key = row
+            rows = conn.execute('SELECT wake_id,thread_id,dedupe_key FROM root_locators '
+                                'WHERE root=? AND wake_id<>? LIMIT ?', (root, ignore_id, limit + 1))
+            for index, (wake_id, thread_id, key) in enumerate(rows):
+                if index == limit:
+                    raise DataCorruptionError('wake root locator page incomplete')
                 signal = _read_existing_identity(storage, wake_id)
                 if signal is None and key:
                     record = _read_record(storage.wake_dedupe_path(thread_id, key))
                     if record and record.get('phase') == 'prepared':
                         _, signal = _frozen_pair(record, thread_id, key)
-                if signal is None or signal.wake_signal_id != wake_id or signal.status != 'pending':
+                if signal is None or (signal.wake_signal_id, signal.thread_id) != (wake_id, thread_id):
                     raise DataCorruptionError('wake root locator needs repair')
-                return True
+                if signal.status == 'pending':
+                    return True
     return False
 
 

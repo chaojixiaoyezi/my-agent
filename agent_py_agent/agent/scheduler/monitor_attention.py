@@ -5,6 +5,11 @@ from __future__ import annotations
 import time
 import uuid
 from copy import deepcopy
+from datetime import datetime, timedelta
+from datetime import time as clock_time
+from zoneinfo import ZoneInfo
+
+from .watchdog import ESCALATION_COUNT
 
 
 # 本模块是调度记账的叶子模块（不反向依赖 scheduler 其它模块，避免进入运行时导入环）；ValueError 子类，调用方按 ValueError 拒绝。
@@ -160,6 +165,41 @@ def _notice(event, cause_key, text, now) -> dict:
             'created_at': now, 'attempts': 0, 'status': 'pending'}
 
 
+# 夜间健康提醒从二十三点起延至本地清晨。
+QUIET_START_HOURS = 23
+# 八点恢复健康提醒投递，跨夏令时按当地日历算次日。
+QUIET_END_HOURS = 8
+# 外部投递失败后延后一分再用原幂等键重试。
+NOTICE_RETRY_SECONDS = 60
+
+
+def quiet_until(now, timezone_name=''):
+    zone = ZoneInfo(timezone_name) if timezone_name else None
+    local = datetime.fromtimestamp(now, zone)
+    if QUIET_END_HOURS <= local.hour < QUIET_START_HOURS:
+        return 0
+    day = local.date() + timedelta(days=int(local.hour >= QUIET_START_HOURS))
+    return datetime.combine(day, clock_time(QUIET_END_HOURS), tzinfo=zone).timestamp()
+
+
+def queue_stall_escalation(job, now, cause):
+    attention = dict(job.get('attention') or {})
+    notices = list(attention.get('notices') or ())
+    notices.append(_notice('stall_escalation', cause,
+                           f"监控「{monitor_name(job)}」连续停滞。可以在这里要求暂停监控，或继续自动处理。", now))
+    attention['notices'] = notices[-PENDING_NOTICES_MAX_COUNT:]
+    return {**job, 'attention': attention}
+
+
+def next_notice_time(job, now):
+    attention = job.get('attention') or {}
+    dates = [max(float(row.get('not_before') or row['created_at']), float(row.get('retry_at') or 0)) for row in attention.get('notices', ())
+             if row.get('status') == 'pending']
+    if not dates or job.get('status') == 'deleted':
+        return 0
+    return max(min(dates), quiet_until(now, attention.get('timezone', '')))
+
+
 def monitor_name(job) -> str:
     return str(job.get('name') or job.get('alias') or job.get('job_id') or '')[:60]
 
@@ -237,7 +277,7 @@ def direct_round(run) -> bool:
 
 
 # 函数用途: 在原终态事务内更新 job 的 attention、同因计数、退避与可选暂停；纯函数，返回新 job。
-def apply_attention(job: dict, run: dict, *, now: float) -> dict:
+def apply_attention(job: dict, run: dict, *, now: float, timezone_name: str = '', batch_until: float = 0) -> dict:
     status = str(run.get('status') or '')
     # 已删除的监控没有后续轮次，也没有可提醒、可裁决的监控：不记需处理事项、不排提醒，事实只留在终态历史。
     if not attention_tracks(run) or job.get('status') == 'deleted':
@@ -257,8 +297,23 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         else:
             notices.append(_notice(event, cause_key, text, now))
 
+    if timezone_name:
+        attention['timezone'] = timezone_name
+    held_until = quiet_until(now, attention.get('timezone', ''))
+    stall = run.get('cancel_initiated_by') == 'system'
+    healed = dict(attention.get('self_heal') or {})
+    prior_stall = bool(healed.get('consecutive'))
+    if stall:
+        previous_cause = healed.get('cause')
+        cause = run.get('cancel_reason')
+        healed.update(count=int(healed.get('count') or 0) + 1, last_at=now, cause=cause,
+                      consecutive=1 + (int(healed.get('consecutive') or 0) if cause == previous_cause else 0))
+        attention['self_heal'] = healed
+    elif healed:
+        attention['self_heal'] = {**healed, 'consecutive': 0}
     if status == 'done':
-        if episode and policy['notify_on_recovery']:
+        notices = [] if held_until else [n for n in notices if not n.get('quiet') and n.get('event') != 'stall_escalation']
+        if episode and policy['notify_on_recovery'] and not prior_stall and not held_until:
             tell('recovered', episode.get('cause_key', ''),
                  f"监控「{monitor_name(job)}」已恢复正常（此前同一原因失败 {episode.get('count', 0)} 次，自 {clock_text(episode.get('since', now))} 起）。")
         attention.pop('episode', None)
@@ -267,7 +322,7 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
         uncertain = run_is_uncertain(run) and not partial
         # 部分失败是业务结果；未确认轮次按 Q1 绝不延后或暂停后续轮次；额度用完按额度结算约定「job 周期不动、不自动暂停（节奏交给供应侧的车道暂停）」
         #   （runtime._finish_quota_scheduler_run）：三者都照常按原因提醒一次，但不退避、不暂停，下一个到期照常执行。
-        escalate = not (partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')
+        escalate = not (stall or partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')
         cause = failure_cause_key(run)
         if episode.get('cause_key') == cause:
             episode = {**episode, 'count': int(episode.get('count') or 0) + 1, 'last_at': now}
@@ -292,7 +347,13 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
                 overflow = previous_overflow + undecided_dropped
                 attention['uncertain_overflow'] = overflow
             attention['uncertain'] = items
-        if episode['count'] == 1:
+        if stall:
+            if healed['consecutive'] == ESCALATION_COUNT:
+                notice = _notice('stall_escalation', cause,
+                    f"监控「{monitor_name(job)}」连续 {ESCALATION_COUNT} 轮未能完成，后续仍会按计划执行。"
+                    "可以在这里要求暂停监控，或继续自动处理。", now)
+                notices.append({**notice, 'not_before': max(held_until, batch_until)})
+        elif episode['count'] == 1:
             if uncertain and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
                     job, item, facts, run, overflow=overflow), now))
@@ -315,6 +376,13 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"
                                    f"恢复：/schedule resume {monitor_ref(job)}", now))
+    if held_until and status != 'done' and notices:
+        # 夜间只保留当前原因的最新决定，历史与待裁决清单仍逐轮保留。
+        newest = notices[-1]
+        if newest['cause_key'] == (attention.get('episode') or {}).get('cause_key'):
+            notices = [{**newest, 'quiet': True, 'not_before': max(held_until, newest.get('not_before', 0))}]
+        else:
+            notices = []
     attention['notices'] = notices[-PENDING_NOTICES_MAX_COUNT:]
     attention['updated_at'] = now
     updated['attention'] = attention
@@ -348,13 +416,13 @@ def monitor_attention_facts(jobs) -> list[dict]:
         open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
         episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
         undelivered = [item for item in attention.get('notices', []) if isinstance(item, dict)]
-        if not (open_items or episode or job.get('paused_reason') == 'same_cause_failures'):
+        if not (open_items or episode or attention.get('self_heal') or job.get('paused_reason') == 'same_cause_failures'):
             continue
         facts.append({'job_ref': monitor_ref(job), 'name': monitor_name(job), 'uncertain_open': len(open_items),
                       'oldest_uncertain_at': min((item['at'] for item in open_items), default=0),
                       'failure_count': int(episode.get('count') or 0), 'since': episode.get('since', 0),
                       'cause_key': episode.get('cause_key', ''), 'paused': job.get('status') == 'paused',
-                      'pending_notices': len(undelivered)})
+                       'self_heal': attention.get('self_heal') or {}, 'pending_notices': len(undelivered)})
     return facts
 
 
@@ -370,7 +438,7 @@ def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> 
             sent.append({'event': item['event'], 'cause_key': item['cause_key'], 'at': now})
         else:
             attempts = int(item.get('attempts') or 0) + 1
-            kept.append({**item, 'attempts': attempts, 'last_status': status,
+            kept.append({**item, 'attempts': attempts, 'last_status': status, 'retry_at': now + NOTICE_RETRY_SECONDS,
                          'status': 'undelivered' if attempts >= NOTICE_ATTEMPTS_MAX_COUNT else 'pending'})
     attention['notices'] = kept
     if sent:
@@ -398,3 +466,15 @@ def record_uncertain_decision(job: dict, index: int, decision: str, *, now: floa
     items = attention.get('uncertain', [])
     items[index] = {**items[index], 'decision': decision, 'decided_at': now}
     return {**job, 'attention': attention}
+
+
+def update_attention_due(store, job, now):
+    pending = store.get('health_due') or {}
+    due = next_notice_time(job, now)
+    if due or job['job_id'] in pending:
+        pending = dict(pending)
+        if due:
+            pending[job['job_id']] = due
+        else:
+            pending.pop(job['job_id'], None)
+        store['health_due'] = pending

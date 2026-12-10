@@ -28,7 +28,10 @@ class ProviderSupplyBackoff:
     # LLM: 只读本实例的 deadline；恰好到期即可尝试，就绪扫描与实际消费使用同一判据。
     # 函数用途: 判断某会话是否已结束供应冷却，不读取时钟、不领取或消费任务。
     def should_attempt(self, thread_id: str, now: float) -> bool:
-        return now >= self._next_attempt_at.get(str(thread_id), 0.0)
+        return now >= self.next_attempt_at(thread_id)
+
+    def next_attempt_at(self, thread_id: str) -> float:
+        return self._next_attempt_at.get(str(thread_id), 0.0)
 
     # LLM: now 是失败时刻；保持原指数、封顶和日志字段，不能改成持久 policy 的失败计数。
     # 函数用途: 增加该会话的内存失败次数并推迟下次尝试，返回供日志使用的事实。

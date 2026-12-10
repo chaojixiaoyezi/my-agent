@@ -1,0 +1,110 @@
+"""轮次时限和恢复义务。所有时刻、裁决和补跑身份随原调度账本提交。"""
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+
+# 每条规则保留最近二十个成功耗时，足以分辨一个长尾样本。
+HISTORY_SAMPLE_COUNT = 20
+# 至少五次真实完成才用分位数代替周期估计。
+HISTORY_MIN_COUNT = 5
+# 采用接近最慢一轮的第九十五百分位。
+DURATION_PERCENTILE_RATIO = .95
+# 预留两倍历史慢轮耗时，覆盖供应侧正常波动。
+DURATION_MARGIN_FACTOR = 2
+# 普通慢轮至少二十分钟才做首次观察。
+BUDGET_FLOOR_SECONDS = 1200
+# 再慢的历史也应在六小时内看一次进度。
+BUDGET_CAP_SECONDS = 21600
+# 一次性或事件型任务没有固定周期，首次等待一小时。
+DEFAULT_BUDGET_SECONDS = 3600
+# 两次进度观察至少间隔五分钟，抑制大量并发轮询。
+STALL_WINDOW_SECONDS = 300
+# 即使不断产生输出，一轮执行最多占用一天；显式等输入不受此限。
+HARD_CAP_SECONDS = 86400
+# 每个维护片最多核验四个到时身份。
+CHECK_PAGE_COUNT = 4
+# 单个身份查询超过此数即保留为未知，不按截断的集合取消。
+EVIDENCE_LIMIT_COUNT = 32
+# 旧工作流的单文件头超过六十四 KiB 时保留未知，避免读入整份步骤历史。
+LEGACY_HEADER_MAX_BYTES = 65536
+# 运行时事实查询只占用五十毫秒的 SQLite 准入等待。
+EVIDENCE_DB_WAIT_SECONDS = .05
+# 三轮连续同因停滞才请用户决策。
+ESCALATION_COUNT = 3
+# 同一批故障先合并两分钟，再放行补跑。
+SHARED_WINDOW_SECONDS = 120
+# 三个不同监控且至少半数在跑轮次停滞才推断共享故障。
+SHARED_MIN_COUNT = 3
+# 至少一半在跑监控同时停滞才按同一窗口合并。
+SHARED_MIN_RATIO = .5
+# 补跑通过原队列额外打散一分钟。
+MAKEUP_JITTER_SECONDS = 60
+
+STALL_CODE = 'SCHEDULER_OUTPUT_STALLED'
+UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
+
+
+def budget_seconds(schedule, durations, *, anchor=None, next_slot=None):
+    if len(durations) >= HISTORY_MIN_COUNT:
+        ordered = sorted(durations[-HISTORY_SAMPLE_COUNT:])
+        estimate = ordered[math.ceil(len(ordered) * DURATION_PERCENTILE_RATIO) - 1] * DURATION_MARGIN_FACTOR
+    else:
+        schedule = schedule or {}
+        estimate = schedule.get('every_seconds') or DEFAULT_BUDGET_SECONDS
+        if schedule.get('kind') == 'cron' and anchor and next_slot is not None:
+            first = next_slot(schedule, after=anchor)
+            estimate = next_slot(schedule, after=first) - first
+    return min(BUDGET_CAP_SECONDS, max(BUDGET_FLOOR_SECONDS, estimate))
+
+
+def start_watch(job, run, now, next_slot):
+    rule = next((r for r in (job.get('rules') or ()) if r['id'] == run.get('rule_id')), job)
+    samples = (job.get('round_durations') or {}).get(str(run.get('rule_id') or ''), ())
+    seconds = budget_seconds(rule.get('schedule'), samples, anchor=now, next_slot=next_slot)
+    return {'budget_seconds': seconds, 'check_at': now + seconds}
+
+
+def remember_duration(job, run):
+    started, ended = run.get('started_at'), run.get('ended_at')
+    if run.get('status') != 'done' or not started or not ended or ended < started:
+        return job
+    key = str(run.get('rule_id') or '')
+    samples = dict(job.get('round_durations') or {})
+    samples[key] = [*samples.get(key, ())[-(HISTORY_SAMPLE_COUNT - 1):], ended - started]
+    return {**job, 'round_durations': samples}
+
+
+def check_at(run, job, next_slot):
+    if run.get('cancel_requested_at') and run.get('cancel_initiated_by') != 'system':
+        return 0
+    if run.get('status') not in ('running', 'waiting'):
+        return 0
+    watch = run.get('watchdog')
+    if isinstance(watch, Mapping) and type(watch.get('check_at')) in (float, int):
+        return watch['check_at']
+    started = run.get('started_at') or run.get('waiting_since')
+    return start_watch(job, run, started, next_slot)['check_at'] if started else 0
+
+
+def due_entries(store, next_slot):
+    entries = []
+    runs = store.get('runs')
+    for key, run in (runs.items() if isinstance(runs, Mapping) else ()):
+        if not isinstance(run, Mapping):
+            continue
+        job = store['jobs'].get(run.get('job_id'))
+        if not isinstance(job, Mapping):
+            continue
+        try:
+            due = check_at(run, job, next_slot)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if type(due) in (int, float) and math.isfinite(due) and due > 0:
+            entries.append((due, 'run', key))
+    entries.extend((at, 'attention', key) for key, at in store.get('health_due', {}).items()
+                   if type(at) in (int, float) and math.isfinite(at) and at > 0)
+    batch = store.get('stall_batch') or {}
+    if batch.get('until'):
+        entries.append((batch['until'], 'batch', ''))
+    return sorted(entries)
