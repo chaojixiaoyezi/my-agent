@@ -439,7 +439,10 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             ok=prior['status'] == 'succeeded', code=prior['error_code'], count=claim.run.get('model_call_count', 0),
             error_message=prior.get('error_message', ''))
     if (interrupted := _interrupted_previous_attempt(agent, claim.run)) is not None:
-        return _close_interrupted_round(agent, service, claim, signal, kwargs, interrupted)
+        return _close_interrupted_round(
+            agent, service, claim, signal, kwargs,
+            None if interrupted is _UNVERIFIED_PREVIOUS_ATTEMPT else interrupted,
+        )
     thread = service.conversation_store.threads.require(claim.run['thread_id'])
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source='scheduler_tool', root_user_prompt=claim.run['name'],
@@ -619,13 +622,33 @@ def _round_script_facts(agent, run) -> dict:
     return {'script_id': str(target['asset_id']), 'script_effects': script_effects(record)}
 
 
-# LLM: 只认运行账本：本轮此前各次领取的派生编号（新构建），或旧构建随机编号下、本轮上次开工后启动且已被打断的同一工作流运行。
-#   找到已开工的运行就绝不重跑（重跑即自动重做，违背 Q1）；从未开工则照常执行（每次领取编号不同，不会撞号）。
-# 函数用途: 被停止交回队列的工作流目标轮次再次领取时，返回上一次领取已开工的工作流运行；没有则返回 None。
+_UNVERIFIED_PREVIOUS_ATTEMPT = object()
+
+
+def _is_interrupted_legacy_run(store, record) -> bool:
+    from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES
+
+    breakpoint = record.breakpoint or {}
+    if (record.status == 'paused_for_resume' and breakpoint.get('error_code') == 'WORKFLOW_PAUSED'
+            and breakpoint.get('error_type') in _INTERRUPTED_PAUSE_TYPES):
+        return True
+    if record.status == 'running' and store.holder_process_exited(record.workflow_run_id):
+        return True
+    if record.status == 'failed':
+        return any((step.escalation_result.get('closure') or {}).get('reason') == 'superseded_by_next_occurrence'
+                   for step in record.steps)
+    return False
+
+
+# LLM: 只认运行账本：本轮此前各次领取的派生编号（新构建），或旧构建随机编号下、本轮上次开工后启动且已被打断（或已被下一轮按
+#   superseded_by_next_occurrence 关闭）的同一工作流运行。若运行目录非空而状态索引 partial / 时间窗内 truncated，按未知收口（不带
+#   workflow_run_id），绝不放行自动重跑；确证从未开工则照常执行（每次领取编号不同，不会撞号）。
+# 函数用途: 被停止交回队列的工作流目标轮次再次领取时，返回上一次领取已开工的工作流运行、未核实哨兵，或确证未开工时返回 None。
 def _interrupted_previous_attempt(agent, run):
     from pathlib import Path
 
-    from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES, WorkflowRunStore
+    from ..workflows.run_list_index import pending_names
+    from ..workflows.run_store import WorkflowRunStore
     from .monitor_attention import round_workflow_run_id
     from .pinned_targets import resolved_monitor_workflow_id
 
@@ -637,6 +660,7 @@ def _interrupted_previous_attempt(agent, run):
     workflow_id = resolved_monitor_workflow_id(owner_home, run.get('job_id'), target)
     if not workflow_id:
         return None
+    expected_ids = {workflow_id, str(target.get('asset_id') or '')} - {''}
     store = WorkflowRunStore(owner_home)
     own_ids = {round_workflow_run_id(str(run['run_id']), epoch)
                for epoch in range(1, int(run.get('claim_epoch') or 1) + 1)}
@@ -645,23 +669,34 @@ def _interrupted_previous_attempt(agent, run):
             record = store.load_run(round_workflow_run_id(str(run['run_id']), epoch))
         except FileNotFoundError:
             continue
-        if record.workflow_id == workflow_id and _workflow_run_started(record):
+        if record.workflow_id in expected_ids and _workflow_run_started(record):
             return record
-    # 旧构建（编号随机）交回队列的轮次：同一工作流在本轮上次开工之后启动、停在被打断状态的运行就是它的上一次执行。
-    page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running'), limit=20)
+    if not pending_names(owner_home, ('data', 'workflow_runs'), 1):
+        return None
+    # 旧构建（编号随机）交回队列的轮次：同一工作流在本轮上次开工之后启动、停在被打断状态或已被后续轮次关闭的运行就是它的上一次执行。
+    page = store.status_page(workflow_id, statuses=('paused_for_resume', 'running', 'failed'), limit=20)
+    unreadable_candidate = False
     for row in page.get('runs', ()):
         run_id = str(row.get('workflow_run_id') or '')
         if not run_id or run_id in own_ids or float(row.get('started_at') or 0) < started_at - 1:
             continue
         try:
             record = store.load_run(run_id)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             continue
-        breakpoint = record.breakpoint or {}
-        if (record.status == 'paused_for_resume' and breakpoint.get('error_code') == 'WORKFLOW_PAUSED'
-                and breakpoint.get('error_type') in _INTERRUPTED_PAUSE_TYPES
-                or record.status == 'running' and store.holder_process_exited(run_id)):
+        except (OSError, ValueError):
+            unreadable_candidate = True
+            continue
+        if _is_interrupted_legacy_run(store, record):
             return record
+    next_cursor = page.get('next_cursor')
+    window_covered = (
+        not page.get('truncated')
+        or (isinstance(next_cursor, tuple) and len(next_cursor) == 2
+            and type(next_cursor[0]) in (int, float) and -float(next_cursor[0]) < started_at - 1)
+    )
+    if unreadable_candidate or page.get('coverage') != 'complete' or not window_covered:
+        return _UNVERIFIED_PREVIOUS_ATTEMPT
     return None
 
 
@@ -673,9 +708,9 @@ def _workflow_run_started(record) -> bool:
                or step.escalation_result.get('effect_state') for step in record.steps)
 
 
-# LLM: 不执行目标、不新建运行；本轮按"网关正常停止时被中断、结果未确认"收口，事实取自那次运行的账本，
-#   由 apply_attention 记待裁决项并发一条如实提醒，/schedule settle 落到该运行。
-# 函数用途: 收口一轮上一次领取已开工、被停止交回队列的工作流目标轮次（不重跑）。
+# LLM: 不执行目标、不新建运行；本轮按"网关正常停止时被中断、结果未确认"收口，事实取自那次运行的账本（索引不完整时无运行编号，仅在监控上裁决），
+#   由 apply_attention 记待裁决项并发一条如实提醒，/schedule settle 落到该运行或监控。
+# 函数用途: 收口一轮上一次领取已开工（或索引不完整无法排除已开工）、被停止交回队列的工作流目标轮次（不重跑）。
 def _close_interrupted_round(agent, service, claim, signal, kwargs, record):
     import logging
 
@@ -683,17 +718,21 @@ def _close_interrupted_round(agent, service, claim, signal, kwargs, record):
     from .monitor_attention import STOP_INTERRUPTED_CODE
 
     message = '网关正常停止时这一轮被中断，结果未确认；系统不会自动重做，后续轮次照常执行。'
-    facts = round_attention_facts(record)
-    output = json.dumps({'ok': False, 'error_code': STOP_INTERRUPTED_CODE, 'error_message': message,
-                         'workflow_run_id': record.workflow_run_id, 'workflow_status': record.status,
-                         'effect_outcome': 'unknown',
-                         'next_action': f'inspect_and_settle_workflow_run:{record.workflow_run_id}'}, ensure_ascii=False)
-    outcome = {'schema': 'scheduler.target-outcome.v1', 'run_id': claim.run_id, 'status': 'failed', 'response': output,
-               'error_code': STOP_INTERRUPTED_CODE, 'error_message': message, 'effect_outcome': 'unknown',
-               'workflow_run': facts}
-    service.repository.record_rule_result(claim.run_id, claim.claim_id, json.loads(output), target_outcome=outcome)
+    payload = {'ok': False, 'error_code': STOP_INTERRUPTED_CODE, 'error_message': message,
+               'effect_outcome': 'unknown'}
+    outcome = {'schema': 'scheduler.target-outcome.v1', 'run_id': claim.run_id, 'status': 'failed',
+               'error_code': STOP_INTERRUPTED_CODE, 'error_message': message, 'effect_outcome': 'unknown'}
+    if record is not None:
+        payload.update(workflow_run_id=record.workflow_run_id, workflow_status=record.status,
+                       next_action=f'inspect_and_settle_workflow_run:{record.workflow_run_id}')
+        outcome['workflow_run'] = round_attention_facts(record)
+    else:
+        payload['next_action'] = f"settle_monitor_occurrence:{claim.run.get('job_id') or claim.run_id}"
+    output = json.dumps(payload, ensure_ascii=False)
+    outcome['response'] = output
+    service.repository.record_rule_result(claim.run_id, claim.claim_id, payload, target_outcome=outcome)
     logging.getLogger(__name__).warning('SCHEDULER_TARGET_INTERRUPTED_NOT_RERUN run=%s workflow_run=%s',
-                                        claim.run_id, record.workflow_run_id)
+                                        claim.run_id, record.workflow_run_id if record is not None else 'unindexed')
     return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=False, code=STOP_INTERRUPTED_CODE,
                                     count=0, error_message=message)
 

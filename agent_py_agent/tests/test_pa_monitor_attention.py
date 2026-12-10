@@ -704,3 +704,58 @@ def test_composed_monitor_recognizes_its_interrupted_run(tmp_path, monkeypatch, 
     assert engine.store.load_run(old.workflow_run_id).status == 'failed'
 
 
+# Finding 4 (P1): 旧随机编号回退遇到索引 partial / truncated 时绝不重跑，按无运行编号的未确认中断收口（仅在监控上裁决）；
+#   已被后续运行按 superseded_by_next_occurrence 关闭为 failed 的旧运行也能被准确认出。
+@pytest.mark.parametrize('mode', ['partial', 'truncated', 'superseded_closed'])
+@pytest.mark.parametrize('owner', sorted(_PARTIAL_OWNERS))
+def test_legacy_index_partial_truncated_or_superseded_never_reruns(tmp_path, monkeypatch, owner, mode):
+    from pathlib import Path
+
+    from agent_py_agent.agent.gateway_parts.schedule_control import settle_monitor_occurrence
+    from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
+    from agent_py_agent.agent.workflows.run_list_index import RunListIndex
+    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+
+    case, channel = _b4r_workflow_case(tmp_path, monkeypatch, owner)
+    repo = case.agent.scheduler_repository
+    home = Path(case.agent.home_paths.owner_home_dir)
+    _run, old = _requeued_after_stop(case, 'legacy')
+    if mode == 'partial':
+        def _missing_index(*_args, **_kwargs):
+            raise FileNotFoundError('index missing')
+        monkeypatch.setattr(RunListIndex, 'status_page', _missing_index)
+    elif mode == 'truncated':
+        monkeypatch.setattr(WorkflowRunStore, 'status_page', lambda *_args, **_kwargs: {
+            'runs': [], 'coverage': 'complete', 'truncated': True, 'next_cursor': None, 'read_count': 0, 'issues': []})
+    else:
+        superseding = WorkflowEngine(home).run_workflow(
+            'scheduled_workflow', {'value': 8}, owner_id=str(case.agent.home_paths.owner_id or ''),
+            concurrency_policy='skip_if_running')
+        assert getattr(superseding, 'status', None) == 'succeeded'
+        closed_old = WorkflowRunStore(home).load_run(old.workflow_run_id)
+        assert closed_old.status == 'failed'
+        assert closed_old.steps[0].escalation_result['closure']['reason'] == 'superseded_by_next_occurrence'
+    executed = []
+    original = ScriptRunner.run_script
+    monkeypatch.setattr(ScriptRunner, 'run_script', lambda self, *a, **k: executed.append(1) or original(self, *a, **k))
+    case.scheduler.tick(now=1100)
+    row = repo.history()[0][0]
+    assert executed == [], row
+    assert row['status'] == 'failed' and row['error_code'] == monitor_attention.STOP_INTERRUPTED_CODE
+    assert row['target_outcome'].get('effect_outcome') == 'unknown'
+    job = repo.get_job(case.job['job_id'])
+    item = job['attention']['uncertain'][0]
+    if mode == 'superseded_closed':
+        assert item['workflow_run_id'] == old.workflow_run_id
+        done = settle_monitor_occurrence(case.agent, repo, job, 'done', 1, channel=channel)
+        assert done['ok'] and done['workflow_run_id'] == old.workflow_run_id
+        assert WorkflowRunStore(home).load_run(old.workflow_run_id).steps[0].escalation_result['effect_settlement']['decision'] == 'confirm_done'
+    else:
+        assert item['workflow_run_id'] == ''
+        refused = settle_monitor_occurrence(case.agent, repo, job, 'redo', 1, channel=channel)
+        assert not refused['ok'] and refused['error_code'] == 'WORKFLOW_SETTLE_DECISION_INVALID'
+        done = settle_monitor_occurrence(case.agent, repo, job, 'not_done', 1, channel=channel)
+        assert done['ok'] and done['workflow_run_id'] == ''
+
+
+
