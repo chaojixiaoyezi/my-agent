@@ -101,6 +101,32 @@ def test_one_database_scopes_parallel_writes_and_windows(tmp_path, monkeypatch, 
     assert counts == {thread_id: number + 1 for number, thread_id in enumerate(thread_ids)}
 
 
+# LLM: 最后一条连接关闭时的 checkpoint 与随后的 WAL 索引恢复会短暂独占库（CI 上并行写读时窗口读报 database is locked）。
+#   这里用另一条独占锁模式连接确定地复现这段独占期：开读那一刻锁仍被持有，持有者稍后释放。
+# 函数用途: 验证时间窗口读等到短暂独占的持有者释放后返回完整事件，不把瞬时锁冲突当成读失败。
+def test_window_read_waits_out_a_transient_exclusive_holder(tmp_path):
+    usage, [thread_id] = _store(tmp_path / "owner", 1)
+    events = [usage.append_once(_request(thread_id, ordinal)) for ordinal in range(3)]
+    assert usage.wait_window_sources(10)
+    db = owner_usage_index.owner_usage_db_path(usage._directory)
+    holder = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+    release = threading.Timer(0.5, holder.close)
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=0)) as probe:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                probe.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        release.start()
+        report, errors = usage.events_window_report(thread_id, since=0, until=100)
+        assert not errors and list(report) == events
+    finally:
+        release.cancel()
+        if release.ident is not None:
+            release.join()
+        holder.close()
+
+
 # 函数用途: 验证重复回放、冲突拒绝、失库复建及跨所有者物理隔离。
 def test_duplicate_and_projection_rebuild_preserve_billing(tmp_path):
     left, [left_id] = _store(tmp_path / "left", 1)

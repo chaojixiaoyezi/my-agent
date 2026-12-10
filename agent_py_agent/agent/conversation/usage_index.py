@@ -452,6 +452,9 @@ class UsageIndex(ObservationIndex):
         return event
 
     # LLM: 只读事务与 PRAGMA 每次借用时设置，作用域缓存命中也核对来源。
+    #   读连接与写连接同样有界忙等（5 秒）：最后一条连接关闭时的 checkpoint 与随后的 WAL 索引恢复会短暂独占库，
+    #   此时开读事务得到 SQLITE_BUSY(_RECOVERY)；3.14t 上用量连接不停放、每次读写都新开和关闭，这个窗口反复出现。
+    #   这里没有兜底读法，瞬时锁冲突不能当成读失败抛给调用方。
     # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
     @contextmanager
     def _range_connection(self):
@@ -462,7 +465,7 @@ class UsageIndex(ObservationIndex):
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
         def connect():
             # 工厂只设行工厂，query_only 与 BEGIN 在每次借用处执行。
-            conn = connect_projection_sqlite(self.path, read_only=True, timeout=0.0, reusable=True)
+            conn = connect_projection_sqlite(self.path, read_only=True, timeout=5, reusable=True)
             try:
                 conn.row_factory = sqlite3.Row
                 return conn
@@ -473,7 +476,7 @@ class UsageIndex(ObservationIndex):
                     object.__setattr__(error, 'sqlite_cleanup_error', cleanup)
                     object.__setattr__(error, 'sqlite_unclosed_factory_connection', conn)
                 raise
-        with scoped_connection(self.path, True, connect, admission_wait_seconds=0.0,
+        with scoped_connection(self.path, True, connect,
                                shared=_usage_connection_sharing("usage_index.read")) as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
