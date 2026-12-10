@@ -11,11 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..common.nofollow_fs import (
+    read_bytes_beneath,
+    regular_file_exists_beneath,
+    write_bytes_atomic_beneath,
+)
 from . import owner_resolver
 from .admin_password import (
     CONFIG_DIR_NAME,
@@ -188,24 +194,72 @@ def find_active_admin_channel_identity(
     return find_admin_channel_identity(home_root, channel, user_id)
 
 
+def _corrupt_identities_archive_name(home_root: str | Path, moment: float) -> str:
+    try:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(moment))
+    except (OSError, OverflowError, ValueError):
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(0))
+    stem = Path(_IDENTITIES_FILE).stem
+    suffix = Path(_IDENTITIES_FILE).suffix
+    candidate = f"{stem}.corrupt-{stamp}{suffix}"
+    counter = 1
+    while regular_file_exists_beneath(home_root, (CONFIG_DIR_NAME, candidate)):
+        candidate = f"{stem}.corrupt-{stamp}-{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def _archive_corrupt_identities_file(home_root: str | Path, moment: float) -> str | None:
+    try:
+        raw = read_bytes_beneath(home_root, (CONFIG_DIR_NAME, _IDENTITIES_FILE))
+    except OSError as exc:
+        raise AdminIdentityStoreError("管理员身份绑定记录无法读取，未做任何更改。") from exc
+    if raw is None:
+        return None
+    archived_name = _corrupt_identities_archive_name(home_root, moment)
+    try:
+        write_bytes_atomic_beneath(home_root, (CONFIG_DIR_NAME, archived_name), raw)
+        os.chmod(Path(home_root) / CONFIG_DIR_NAME, 0o700)
+    except OSError as exc:
+        raise AdminIdentityStoreError("管理员身份绑定记录无法写入，未做任何更改。") from exc
+    return archived_name
+
+
 # LLM: 有副作用：在文件锁内读改写绑定文件（0600）；同一身份重复绑定只刷新 bound_at，不产生重复行。
-#   只能在密码校验成功之后调用；损坏文件抛 AdminIdentityStoreError，不覆盖。
+#   默认损坏文件抛 AdminIdentityStoreError 不覆盖；仅经 IM 私聊管理员密码核验通过的登录显式传 replace_corrupt=True，
+#   在同一路径锁内把损坏原件按时间戳移存到同级私有 config 目录后再写入新绑定，绝不删除原件。
 # 函数用途: 把一个 IM 私聊身份登记为管理员。
-# LLM: 密码确认仍由原caller负责；进程拒门先于绑定目录/锁/状态写，不能从本门获得管理员身份。
-# 函数用途: 在原管理员绑定写入前拒绝W，保留原绑定与损坏拒绝语义。
 def bind_admin_channel_identity(
     home_root: str | Path,
     channel: object,
     user_id: object,
     *,
     now: float | None = None,
+    replace_corrupt: bool = False,
 ) -> AdminChannelIdentity:
 
     identity = AdminChannelIdentity(*normalize_admin_channel_identity(channel, user_id), time.time() if now is None else float(now))
     path = admin_channel_identities_path(home_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_json_path(path):
-        others = [item for item in list_admin_channel_identities(home_root) if item.key != identity.key]
+        try:
+            existing = list_admin_channel_identities(home_root)
+        except AdminIdentityStoreError:
+            if not replace_corrupt:
+                raise
+            _archive_corrupt_identities_file(home_root, identity.bound_at)
+            existing = []
+        else:
+            if replace_corrupt and identity.channel == "feishu" and any(
+                item.channel == "feishu" and not (item.user_id.startswith("ou_") and len(item.user_id) > 3)
+                for item in existing
+            ):
+                _archive_corrupt_identities_file(home_root, identity.bound_at)
+                existing = [
+                    item for item in existing
+                    if item.channel != "feishu" or (item.user_id.startswith("ou_") and len(item.user_id) > 3)
+                ]
+        others = [item for item in existing if item.key != identity.key]
         _write_identities(home_root, [*others, identity])
     return identity
 

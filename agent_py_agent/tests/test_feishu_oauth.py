@@ -398,6 +398,7 @@ def test_permission_help_reports_owner_override_without_claiming_enabled(ctx, mo
     from agent_py_agent.agent.capability import runtime_config_reload
     from agent_py_agent.agent.user_space.feishu_authorization import authorization_guidance
 
+    ctx.agent._current_run_params.host_foreground_interactive = True
     monkeypatch.setattr(runtime_config_reload, 'deployment_capability_config',
                         lambda home: replace(ctx.oauth_config, feishu_chat_history_enabled=True))
     monkeypatch.setattr(runtime_config_reload, 'capability_config_for_agent',

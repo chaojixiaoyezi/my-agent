@@ -191,7 +191,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "ADMIN_IDENTITY_STORE_UNAVAILABLE", "state",
         RecoveryAction.MANUAL_REVIEW,
-        "管理员密码、失败计数或身份绑定记录无法读写，没有做任何更改；请本机管理员检查 my-agent 的 config 目录后再试。",
+        "管理员密码、失败计数或身份绑定记录无法读写，没有做任何更改；若是身份绑定记录损坏，请管理员在与机器人的飞书私聊中发送 /admin <管理员密码> 重新登录，系统会移存损坏记录并写入新绑定。",
     ),
     *(error_entry(code, "permission", RecoveryAction.REPORT_BLOCKER, "当前回合的宿主通道主体不可确认或与原来源冲突；本次未授权任务控制。核对准确原会话与根任务，不从模型属性补身份或改用管理员。")
       for code in (

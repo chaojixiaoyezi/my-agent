@@ -70,8 +70,10 @@ _ADMIN_BINDING_STEPS = {
     'multiple': '本机 local/main 绑定了多个飞书管理员：在多余账号与机器人的飞书私聊里发送 /admin logout，只保留一个',
     'disabled': '本机管理员飞书通道未启用：需 admin_channel_identity_enabled 为 true 且 admin_message_channels 含 feishu，'
                 '然后在与机器人的飞书私聊里发送 /admin <管理员密码>，恰好绑定一个飞书账号',
-    'unreadable': '管理员绑定记录读不出来；系统已暂停依赖管理员身份的操作，不会从聊天里改管理员身份；'
-                  '请管理员在本机前台重新绑定（/admin）',
+    'unreadable': '管理员绑定记录已损坏或无法读取：请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，'
+                  '验证通过后系统会将损坏记录移存保留并替换为新的绑定记录',
+    'invalid_recipient': '本机绑定的管理员飞书身份不是有效的用户 open_id（须以 ou_ 开头）：'
+                         '请管理员在与机器人的飞书私聊里重新发送 /admin <管理员密码> 登录，系统会将损坏记录移存保留并替换为本人飞书账号',
 }
 
 
@@ -147,13 +149,17 @@ def _admin_binding(agent):
     if getattr(home, 'owner_kind', '') != 'main' or getattr(home, 'owner_provider', '') != 'local':
         return ''
     from ..capability.channel_message_target import resolve_message_target
+    from .feishu_oauth import is_feishu_user_open_id
     try:
         host = SimpleNamespace(home_paths=home, config=getattr(agent, 'config', None))
-        error = resolve_message_target(host, 'feishu')[3]
+        _channel, target, _owner_root, error = resolve_message_target(host, 'feishu')
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         _LOGGER.warning('feishu admin binding unreadable: owner=%s error_type=%s',
                         getattr(home, 'owner_id', ''), type(exc).__name__)
         return 'unreadable'
+    if not error and not is_feishu_user_open_id(target):
+        _LOGGER.warning('feishu admin binding recipient invalid: owner=%s', getattr(home, 'owner_id', ''))
+        return 'invalid_recipient'
     state = {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
              'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
     if state == 'unreadable':
@@ -222,6 +228,32 @@ def _oauth_setup(agent, binding):
             'setup_instructions': '；'.join(f'{number}) {step}' for number, step in enumerate(steps, 1)) + '。'}
 
 
+_PLAIN_SWITCH_LABELS = (
+    ('feishu_chat_history_enabled', '飞书消息历史读取'),
+    ('feishu_user_subscriptions_enabled', '用户消息订阅触发'),
+    ('feishu_bot_subscriptions_enabled', '其他机器人消息订阅触发'),
+    ('feishu_cloud_tools_enabled', '飞书云文档与多维表格读取'),
+)
+
+
+def _plain_capability_availability(feature_switches: dict[str, dict[str, bool | None]]) -> dict[str, str]:
+    deployment = feature_switches.get('deployment') or {}
+    owner = feature_switches.get('owner') or {}
+    summary: dict[str, str] = {}
+    for key, label in _PLAIN_SWITCH_LABELS:
+        dep_val = deployment.get(key)
+        own_val = owner.get(key)
+        if dep_val is False:
+            summary[label] = '未开启（管理员已关闭）'
+        elif own_val is False:
+            summary[label] = '未开启（当前会话空间已关闭）'
+        elif dep_val is True and own_val is True:
+            summary[label] = '已开启'
+        else:
+            summary[label] = '状态待确认'
+    return summary
+
+
 def authorization_guidance(agent):
     """让 Agent 在尚未配置 OAuth 时仍能说明申请路径和准确阻塞项。"""
     from ..capability.runtime_config_reload import (
@@ -258,29 +290,38 @@ def authorization_guidance(agent):
     result['oauth_status'] = 'not_configured'
     result['configuration_status'] = 'not_configured'
     result['missing_requested_scopes'] = []
-    # 帮助不能把“提供了接口”说成开关已开启；保留用户覆盖与配置损坏的未知状态。
-    switches = ('feishu_chat_history_enabled', 'feishu_user_subscriptions_enabled',
-                'feishu_bot_subscriptions_enabled', 'feishu_cloud_tools_enabled')
-    result['feature_switches'] = {}
+    # 帮助不能把“提供了接口”说成开关已开启；保留用户覆盖与配置损坏的未知状态。普通用户只看平实能力状态，不暴露宿主配置键名。
+    switches = tuple(key for key, _label in _PLAIN_SWITCH_LABELS)
+    raw_switches = {}
     for label, read in (('deployment', deployment_capability_config), ('owner', capability_config_for_agent)):
         try:
             config = read(agent.home_paths if label == 'deployment' else agent)
         except (OSError, ValueError, TypeError, AttributeError):
             config = None
-        result['feature_switches'][label] = {key: value if type(value := getattr(config, key, None)) is bool else None
-                                           for key in switches}
+        raw_switches[label] = {key: value if type(value := getattr(config, key, None)) is bool else None
+                               for key in switches}
     admin_view = is_foreground_admin(agent)
+    if admin_view:
+        result['feature_switches'] = raw_switches
+    else:
+        result['capability_availability'] = _plain_capability_availability(raw_switches)
     binding = _admin_binding(agent)
     if binding and admin_view:
         result['admin_binding'] = binding
+    optional_meta_note = (
+        '可选的 drive:drive.metadata:readonly 默认不申请（管理员未开通会让一键授权失败）；部署者在后台开通并加入'
+        ' feishu_oauth_scopes 后，云文档搜索结果才带真实链接与更新时间，否则链接按类型拼出。'
+        if admin_view
+        else '可选的云文档元数据权限（drive:drive.metadata:readonly）默认不申请；管理员在应用后台开通并启用该可选权限后，'
+             '云文档搜索结果才带真实链接与更新时间，否则链接按文档类型生成。'
+    )
     result['notes'] = [
         '后台权限审核发布与用户本人 OAuth 是两步，申请链接不代表已经开通。',
         '只能读取当前已授权本人可见的数据；群历史仍受飞书机器人在群和历史可见性限制。',
         '首次本人授权需要用户点击登录卡；完成后沿宿主原授权自动刷新。',
         '申请清单变化后已保存授权显示 configuration_changed，用户须重新点授权卡；新增的消息/云文档/通讯录能力在重新授权前不可用。',
         '云文档读取只返回本人在飞书里本来就能看到的内容；高级权限的多维表格可能返回空数据。',
-        '可选的 drive:drive.metadata:readonly 默认不申请（管理员未开通会让一键授权失败）；部署者在后台开通并加入'
-        ' feishu_oauth_scopes 后，云文档搜索结果才带真实链接与更新时间，否则链接按类型拼出。',
+        optional_meta_note,
     ]
     try:
         _uri, scopes = feishu_oauth.oauth_configuration(agent)
