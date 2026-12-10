@@ -252,6 +252,7 @@ def _deliver_required_notice(runtime, request, execution=None, *, execution_iden
         reason='required_user_action', response=commit.content, route_channel=channel, route_target=target,
         created_at=request.now, delivery_status=commit.delivery_status, delivery_reason='required_user_action',
         wake_handled=handled, task_status=store.tasks.load(request.task_id).status,
+        commit_kind=commit.commit_kind, message_id=commit.message_id, route_ownership=route.ownership,
         runtime_status='failed', runtime_reason='PERMISSION_BLOCKED')
     return replace(result, tool_call_count=getattr(execution, 'tool_call_count', 0))
 

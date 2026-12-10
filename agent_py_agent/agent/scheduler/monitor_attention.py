@@ -233,9 +233,13 @@ def attention_tracks(run) -> bool:
             and str(run.get('status') or '') in ('done', 'failed', 'unknown'))
 
 
-# 函数用途: 零模型轮次（直接执行目标或工具规则）：结果是资产原始输出，不由模型写给用户的话。
+# 函数用途: 零模型轮次（直接执行目标或未升级模型的工具规则）：结果是资产原始输出，不由模型写给用户的话。
 def direct_round(run) -> bool:
-    return bool(run.get('execution_target')) or run.get('use_llm', True) is False
+    if run.get('execution_target'):
+        return True
+    if run.get('use_llm', True) is not False:
+        return False
+    return str(run.get('delivery_reason') or '') in ('', 'tool_rule_result', 'tool_only_internal_result')
 
 
 # 函数用途: 在原终态事务内更新 job 的 attention、同因计数、退避与可选暂停；纯函数，返回新 job。
@@ -250,10 +254,33 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
     notices = [item for item in attention.get('notices', []) if isinstance(item, dict)]
     # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
+    #   仅当本轮答复已作为 canonical 记录真实写入本地来源会话（transcript_delivered=True、origin 模式且无另绑通知目标）
+    #   时，not_applicable 才与渠道 sent 同等视为已送达；投影为空的内部标签回复或外发目标不支持主动推送均不能吞掉提醒。
     #   零模型轮次的结果只是资产原始输出，讲不清失败、跳过或恢复：这些事件一律由提醒告知，每个事件一条。
-    delivered = str(run.get('delivery_status') or '') in ('sent', 'pending') and not direct_round(run)
+    delivery_status = str(run.get('delivery_status') or '')
+    delivery_reason = str(run.get('delivery_reason') or '')
+    raw_delivery = run.get('delivery')
+    delivery_mode = (
+        raw_delivery.get('mode', 'origin')
+        if isinstance(raw_delivery, dict)
+        else ('origin' if raw_delivery is None else '')
+    )
+    local_delivered = (
+        delivery_status == 'not_applicable'
+        and run.get('transcript_delivered') is True
+        and run.get('notification_binding') is None
+        and delivery_mode == 'origin'
+    )
+    delivered = (delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+    # 认证需处理通知（required_user_action）在凭据已换代/撤销、通知关闭、来源绑定变更或表达取消时已按治理规则显式抑制外发，不再绕过它另发常规失败提醒。
+    notice_suppressed = (
+        delivery_status == 'suppressed'
+        and delivery_reason in ('required_user_action', 'required_action_superseded', 'required_action_cancelled')
+    )
 
     def tell(event, cause_key, text):
+        if notice_suppressed:
+            return
         if delivered and event in ('first_failure', 'blocked', 'recovered'):
             attention['last_sent'] = {'event': event, 'cause_key': cause_key, 'at': now, 'via': 'round_result'}
         else:
@@ -267,6 +294,8 @@ def apply_attention(job: dict, run: dict, *, now: float) -> dict:
     else:
         partial = is_partial_result(run)
         uncertain = run_is_uncertain(run) and not partial
+        if notice_suppressed and not uncertain:
+            return job
         # 部分失败是业务结果；未确认轮次按 Q1 绝不延后或暂停后续轮次；额度用完按额度结算约定「job 周期不动、不自动暂停（节奏交给供应侧的车道暂停）」
         #   （runtime._finish_quota_scheduler_run）：三者都照常按原因提醒一次，但不退避、不暂停，下一个到期照常执行。
         escalate = not (partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')

@@ -401,3 +401,65 @@ def test_new_closeout_failure_does_not_suppress_original_quarantine_notice(tmp_p
     closeout.close_out_quarantined_wake(case.agent, case.signal,
         SimpleNamespace(same_cause_count=5, reason_code='CHANNEL_UNAVAILABLE'))
     assert len(notices) == 1
+
+
+@pytest.mark.parametrize('sequence', ['unsuppressed_failure', 'silent_recovery'])
+def test_suppressed_required_action_round_preserves_next_round_attention_transitions(
+    tmp_path, monkeypatch, sequence,
+):
+    from agent_py_agent.agent.backends import ModelResponse
+    from agent_py_agent.agent.contracts.background_public_receipt import (
+        BackgroundPublicReceiptError,
+    )
+    from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+
+    case = notice_case(tmp_path, monkeypatch)
+    # Round 1: expression cancelled -> required_action_cancelled suppresses notice without consuming episode.
+    case.backend.generate = lambda prompt, **_kw: (
+        case.backend.prompts.append(prompt)
+        or ModelResponse(text='', backend=case.backend.name, runtime_status='cancelled', turn_end_reason='aborted')
+    )
+    case.scheduler.tick(now=1000)
+    assert not case.channels.attempts
+    job_1 = case.agent.scheduler_repository.get_job(case.job['job_id'])
+    assert (job_1.get('attention') or {}).get('episode') is None
+
+    # Enqueue Round 2 on the same recurring monitor job.
+    job_current = case.agent.scheduler_repository.get_job(case.job['job_id'])
+    if sequence == 'silent_recovery':
+        case.agent.scheduler_repository.update_job(
+            case.job['job_id'],
+            patch={'delivery': {'mode': 'origin', 'reply_policy': 'explicit'}},
+            expected_version=job_current['version'],
+            now=1030,
+        )
+        def ok_auth(*_a, **_kw):
+            return ToolHandlerOutcome('web_fetch', True, '{"ok": true}'), ()
+
+        monkeypatch.setattr(
+            'agent_py_agent.agent.user_space.task_credential_http.credential_authenticated_request', ok_auth,
+        )
+        case.agent.tools.tools['web_fetch'].credential_authenticator = ok_auth
+        from agent_py_agent.tests.test_background_public_receipt_contract import _body
+
+        silent_receipt = _body('internal_only', '', '内部检查完成，无公开内容。')
+        case.backend.generate = lambda prompt, **_kw: ModelResponse(text=silent_receipt, backend='synthetic')
+    else:
+        def fail_expression(prompt, **_kw):
+            raise BackgroundPublicReceiptError('BACKGROUND_RECEIPT_PUBLIC_UNAVAILABLE')
+
+        case.backend.generate = fail_expression
+
+    case.agent.scheduler_service.enqueue_ready_runs(now=1600)
+    case.signal = case.store.wakes.pending()[0]
+    case.scheduler.tick(now=1601)
+
+    notice_attempts = [
+        item for item in case.channels.attempts
+        if item[0].idempotency_key.startswith('monitor-attention:')
+    ]
+    if sequence == 'unsuppressed_failure':
+        assert len(notice_attempts) == 1
+        assert 'SCHEDULED_TASK_ABANDONED' in notice_attempts[0][1].content
+    else:
+        assert notice_attempts == []

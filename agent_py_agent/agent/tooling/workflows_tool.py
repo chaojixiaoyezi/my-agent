@@ -5,13 +5,27 @@ from __future__ import annotations
 import copy
 import json
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import fields, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
+_PINNED_WORKFLOW_RUN_ID: ContextVar[str | None] = ContextVar(
+    'scheduled_pinned_workflow_run_id',
+    default=None,
+)
+
+
+@contextmanager
+def pinned_workflow_run_id(workflow_run_id: str | None):
+    token = _PINNED_WORKFLOW_RUN_ID.set(str(workflow_run_id or '').strip() or None)
+    try:
+        yield
+    finally:
+        _PINNED_WORKFLOW_RUN_ID.reset(token)
 from ..assets import AssetPostCommitReadbackError
 from ..assets.asset_dependents import (
     AssetActionError,
@@ -1082,8 +1096,8 @@ class WorkflowsTool(BaseTool):
         current = self.run_params_provider() if callable(self.run_params_provider) else None
         context = getattr(current, 'business_context', None)
         requested = {key: params[key] for key in ('space_id', 'project_ref') if key in params}
-        # 定时轮次由宿主在工具副本上固定运行编号（scheduler execution._bind_pinned_tool），模型参数不能指定。
-        pinned = getattr(self, '_pinned_workflow_run_id', None)
+        # 定时轮次由宿主固定运行编号（工具副本属性或宿主执行栈 ContextVar），模型参数不能指定。
+        pinned = getattr(self, '_pinned_workflow_run_id', None) or _PINNED_WORKFLOW_RUN_ID.get()
         if context is None and not requested:
             return ({'owner_id': self.owner_id} if self.owner_id else {}) | ({'workflow_run_id': pinned} if pinned else {}), None
         binding = self._execution_business_binding()

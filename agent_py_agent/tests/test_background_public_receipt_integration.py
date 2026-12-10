@@ -14,6 +14,14 @@ from agent_py_agent.tests.test_scheduler_im_l_integration import im_case
 from agent_py_agent.tests.test_scheduler_runtime import _RetryDelivery
 
 
+def _split_attempts(channels, job_id: str):
+    prefix = f'monitor-attention:{job_id}:'
+    public = [item for item in channels.attempts if not item[0].idempotency_key.startswith(prefix)]
+    notices = [item for item in channels.attempts if item[0].idempotency_key.startswith(prefix)]
+    assert len(public) + len(notices) == len(channels.attempts)
+    return public, notices
+
+
 # LLM: 夹具通过正式schedule create建立冻结策略，后端只回复测试数据；不代被测agent修改任务产物或私有来源。
 # 函数用途: 给真实调度链装上无网络的脚本模型与渠道运输，并记录真实调用数。
 def _case(tmp_path, replies, *, delivery=None, channel='feishu'):
@@ -121,8 +129,10 @@ def test_ambiguous_or_non_json_wrapper_cannot_silently_complete_or_reexecute(tmp
     assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed'
-    assert len(prompts) == 1 and not channels.attempts
+    public_attempts, notice_attempts = _split_attempts(channels, case.job['job_id'])
+    assert len(prompts) == 1 and not public_attempts and len(notice_attempts) == 1
     assert scheduler.tick(now=case.job['next_run_at'] + 31) == [] and len(prompts) == 1
+    assert _split_attempts(channels, case.job['job_id']) == ([], notice_attempts)
 
 
 def test_explicit_public_json_only_reaches_original_group_and_preserves_source(tmp_path):
@@ -192,8 +202,11 @@ def test_nonempty_unmanaged_final_cannot_bypass_explicit_contract_via_provider_m
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed', history
     assert history[0]['delivery_status'] != 'sent'
-    assert len(prompts) == 1 and not channels.attempts
+    public_attempts, notice_attempts = _split_attempts(channels, case.job['job_id'])
+    assert len(prompts) == 1 and not public_attempts and len(notice_attempts) == 1
+    assert 'unmanaged_classification' not in str(case.store.messages.recent(case.thread.thread_id, limit=0))
     assert scheduler.tick(now=case.job['next_run_at'] + 31) == [] and len(prompts) == 1
+    assert _split_attempts(channels, case.job['job_id']) == ([], notice_attempts)
 
 
 @pytest.mark.parametrize('fault', ['purpose', 'run', 'thread'])
@@ -217,7 +230,8 @@ def test_real_core_no_tools_ordinary_json_still_rejects_wrong_call_source(tmp_pa
     assert caught.value.error_code == code and code not in str(caught.value)
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed' and history[0]['error_code'] == code
-    assert not channels.attempts and len(prompts) == 1
+    public_attempts, notice_attempts = _split_attempts(channels, case.job['job_id'])
+    assert not public_attempts and len(notice_attempts) == 1 and len(prompts) == 1
 
 
 def test_disabled_contract_retains_typed_scheduler_error_without_model_or_retry(tmp_path):
@@ -235,9 +249,10 @@ def test_disabled_contract_retains_typed_scheduler_error_without_model_or_retry(
     history, errors = case.agent.scheduler_repository.history()
     assert not errors and history[0]['status'] == 'failed'
     assert history[0]['error_code'] == 'BACKGROUND_RECEIPT_CONTRACT_DISABLED'
-    assert not prompts and not channels.attempts
+    public_attempts, notice_attempts = _split_attempts(channels, case.job['job_id'])
+    assert not prompts and not public_attempts and len(notice_attempts) == 1
     assert scheduler.tick(now=case.job['next_run_at'] + 31) == []
-    assert not prompts and not channels.attempts
+    assert not prompts and _split_attempts(channels, case.job['job_id']) == ([], notice_attempts)
 
 
 _LOG_SAMPLE = '日志摘录：\n```text\nERROR synthetic case 1\n```'
@@ -308,8 +323,6 @@ def test_prose_alert_repairs_once_and_reaches_the_user(tmp_path, channel):
 # 函数用途: 钉住纯文字告警在修复失败后仍经失败提醒到达用户，TUI 与飞书一致。
 @pytest.mark.parametrize('channel', ['feishu', 'tui'])
 def test_failed_prose_repair_fails_with_a_readable_notice_carrying_the_alert(tmp_path, channel):
-    from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
-
     case, prompts, channels, scheduler = _case(tmp_path, [_LIVE_PROSE, '还是一句纯文字。'], channel=channel)
     with pytest.raises(BackgroundPublicReceiptError) as caught:
         scheduler.tick(now=case.job['next_run_at'])
@@ -319,13 +332,99 @@ def test_failed_prose_repair_fails_with_a_readable_notice_carrying_the_alert(tmp
     run = history[0]
     assert not errors and run['status'] == 'failed' and run['error_code'] == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     assert 'BACKGROUND_RECEIPT' not in run['error_message']
-    assert f'模型原文（未经核验）：「{_LIVE_PROSE}」' in run['error_message']
-    assert len(prompts) == 2 and not channels.attempts
+    unverified_quote = f'模型原文（未经核验）：「{_LIVE_PROSE}」'
+    assert unverified_quote in run['error_message']
+    assert len(prompts) == 2
+    public_attempts, attention_attempts = _split_attempts(channels, case.job['job_id'])
+    assert not public_attempts
+    assert len(attention_attempts) == 1
+    notice_ctx, notice_env, _notice_rcpt = attention_attempts[0]
+    assert notice_ctx.mode == 'proactive'
+    assert unverified_quote in notice_env.content
+    assert notice_env.content.count('BACKGROUND_RECEIPT_CONTRACT_INVALID') == 1
     rows = [row for thread_id in {case.thread.thread_id, run['thread_id']}
             for row in case.store.messages.recent(thread_id, limit=0)]
-    assert rows and not any(_LIVE_PROSE in row.content for row in rows)
+    notice_rows = [row for row in rows if dict(row.metadata or {}).get('monitor_attention_notice')]
+    non_notice_rows = [row for row in rows if not dict(row.metadata or {}).get('monitor_attention_notice')]
+    assert non_notice_rows and not any(_LIVE_PROSE in row.content for row in non_notice_rows)
+    assert not any(dict(row.metadata or {}).get('public_receipt') for row in rows)
     assert not any(_LIVE_PROSE in str(dict(row.metadata or {}).get('internal_execution_result') or '') for row in rows)
+    if channel == 'tui':
+        assert len(notice_rows) == 1
+        notice_row = notice_rows[0]
+        assert notice_row.metadata['monitor_attention_notice']['event'] == 'first_failure'
+        assert unverified_quote in notice_row.content
+        assert notice_row.content.count('BACKGROUND_RECEIPT_CONTRACT_INVALID') == 1
+    else:
+        assert notice_rows == []
+        assert (notice_ctx.channel, notice_ctx.target) == ('feishu', 'oc_group')
     job = case.agent.scheduler_repository.get_job(case.job['job_id'])
-    notice, = apply_attention(job, run, now=case.job['next_run_at'] + 1)['attention']['notices']
-    assert notice['event'] == 'first_failure'
-    assert notice['text'].count('BACKGROUND_RECEIPT_CONTRACT_INVALID') == 1 and _LIVE_PROSE in notice['text']
+    assert job['attention']['notices'] == []
+    assert job['attention']['last_sent']['event'] == 'first_failure'
+
+
+def test_failed_prose_repair_delivers_first_failure_notice_for_feishu_user_owner(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+    from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests.test_scheduler_runtime import _Backend
+
+    config = replace(
+        AgentConfig(my_agent_home=str(tmp_path / 'home'), enable_tools=False, orphan_supervision_interval_seconds=0),
+        my_agent_owner_provider='feishu', my_agent_owner_kind='user', my_agent_owner_id='ou_user_synthetic',
+    )
+    agent = SimpleAgent(config, tmp_path)
+    agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(im_scheduled_tasks_background=True))
+    agent.backend = _Backend()
+    prompts = []
+
+    def generate(prompt, *_args, **_kwargs):
+        prompts.append(prompt)
+        return ModelResponse(text=[_LIVE_PROSE, '还是一句纯文字。'][len(prompts) - 1], backend='synthetic')
+
+    agent.backend.generate = generate
+    store = agent.conversation_store
+    thread = store.threads.get_or_create({
+        'canonical_user_id': 'ou_user_synthetic', 'channel': 'feishu',
+        'channel_user_id': 'ou_user_synthetic', 'channel_conversation_id': 'oc_p2p_synthetic',
+        'owner_id': agent.home_paths.owner_id, 'owner_home': str(agent.home_paths.owner_home_dir),
+        'cwd': str(tmp_path), 'now': 900,
+    })
+    agent._current_run_params = SimpleNamespace(
+        request_id='create-feishu-user-plan', task_attributes={'conversation_thread_id': thread.thread_id},
+    )
+    agent._current_run_params.host_channel_actor = actor_from_scope(
+        agent, SimpleNamespace(channel='feishu', channel_user_id='ou_user_synthetic', channel_conversation_id='oc_p2p_synthetic'),
+        thread.thread_id, 'create-feishu-user-plan',
+    )
+    created = ScheduleTool(agent).execute({
+        'action': 'create', 'description': '合成用户监控说明', 'name': '用户合成提醒', 'prompt': '整理自己的合成资料',
+        'schedule_kind': 'every', 'every_seconds': 600, 'execution': {'mode': 'followup'},
+        'delivery': {'mode': 'origin', 'reply_policy': 'explicit'},
+    })
+    assert created.ok, created.output
+    job = agent.scheduler_repository.list_jobs()[0][0]
+    channels = _RetryDelivery()
+    channels.status = 'sent'
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': agent.scheduler_service})
+
+    with pytest.raises(BackgroundPublicReceiptError) as caught:
+        scheduler.tick(now=job['next_run_at'])
+    assert caught.value.error_code == 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
+    run = agent.scheduler_repository.history()[0][0]
+    attention_prefix = f"monitor-attention:{job['job_id']}:"
+    assert len(channels.attempts) == 1
+    ctx, env, _rcpt = channels.attempts[0]
+    assert ctx.idempotency_key.startswith(attention_prefix)
+    assert (ctx.channel, ctx.target, ctx.mode) == ('feishu', 'ou_user_synthetic', 'proactive')
+    assert f'模型原文（未经核验）：「{_LIVE_PROSE}」' in env.content
+    assert env.content.count('BACKGROUND_RECEIPT_CONTRACT_INVALID') == 1
+    rows = [row for tid in {thread.thread_id, run['thread_id']} for row in store.messages.recent(tid, limit=0)]
+    assert rows and not any(_LIVE_PROSE in row.content for row in rows)
+    assert not any(dict(row.metadata or {}).get('public_receipt') for row in rows)

@@ -531,6 +531,7 @@ class SchedulerRunFinish:
     failure_kind: str = field(default="", kw_only=True)
     failure_stage: str = field(default="", kw_only=True)
     reexecutable: bool | None = field(default=None, kw_only=True)
+    transcript_delivered: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "status", str(self.status or "").strip().lower())
@@ -1968,6 +1969,7 @@ class _SchedulerWaitingRunOperations:
         response: str = "",
         delivery_status: str = "",
         delivery_reason: str = "",
+        transcript_delivered: bool = False,
         now: float | None = None,
     ) -> dict[str, object]:
         current = _now(now)
@@ -1984,6 +1986,10 @@ class _SchedulerWaitingRunOperations:
                 "delivery_reason": str(delivery_reason or "")[:160],
                 "updated_at": current,
             }
+            if transcript_delivered:
+                waiting["transcript_delivered"] = True
+            else:
+                waiting.pop("transcript_delivered", None)
             store["runs"][run_id] = waiting
             self._write_store_unlocked(store, admission)
         return deepcopy(waiting)
@@ -3287,7 +3293,8 @@ class _SchedulerRecordParsing:
             requested = raw.get('cancel_requested_at', 0)
             if (isinstance(requested, bool) or not isinstance(requested, (int, float))
                     or not math.isfinite(requested) or requested < 0
-                    or 'cancel_cleanup_confirmed' in raw and type(raw['cancel_cleanup_confirmed']) is not bool):
+                    or 'cancel_cleanup_confirmed' in raw and type(raw['cancel_cleanup_confirmed']) is not bool
+                    or 'transcript_delivered' in raw and type(raw['transcript_delivered']) is not bool):
                 raise ValueError('cancel intent')
             parsed = dict(raw)
             parsed["claim_epoch"] = claim_epoch
@@ -4958,6 +4965,10 @@ def _terminal_run_payload(
            if (bounded_obs := _bounded_postcheck_observation(result.postcheck_observation)) is not None
            else {}),
     }
+    if result.transcript_delivered:
+        terminal["transcript_delivered"] = True
+    else:
+        terminal.pop("transcript_delivered", None)
     effects = dict(run.get("effect_receipts") or {})
     keys = list(run.get("idempotency_keys") or ())
     target = None

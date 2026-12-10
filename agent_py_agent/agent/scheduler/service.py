@@ -424,6 +424,7 @@ class SchedulerService:
         model_call_count: int | None = None,
         failure_kind: str = "",
         postcheck_observation: dict[str, object] | None = None,
+        transcript_delivered: bool = False,
         _writer: Callable[[SchedulerRunFinish], dict[str, object] | None] | None = None,
     ) -> dict[str, object] | None:
         final_status = status
@@ -490,6 +491,7 @@ class SchedulerService:
                     model_call_count=model_call_count,
                     failure_kind=final_failure_kind,
                     postcheck_observation=final_postcheck_observation,
+                    transcript_delivered=transcript_delivered,
                 )
             )
         except (SchedulerConflictError, SchedulerNotFoundError):
@@ -505,6 +507,7 @@ class SchedulerService:
         response: str = "",
         delivery_status: str = "",
         delivery_reason: str = "",
+        transcript_delivered: bool = False,
         now: float | None = None,
     ) -> dict[str, object] | None:
         try:
@@ -514,6 +517,7 @@ class SchedulerService:
                 response=response,
                 delivery_status=delivery_status,
                 delivery_reason=delivery_reason,
+                transcript_delivered=transcript_delivered,
                 now=now,
             )
         except (SchedulerConflictError, SchedulerNotFoundError):
@@ -566,6 +570,7 @@ class SchedulerService:
             error_code=error_code,
             error_message="" if terminal_status == "done" else f"scheduled task ended as {task_status}",
             now=now,
+            transcript_delivered=run.get("transcript_delivered") is True,
             _writer=lambda result: self.repository.finish_waiting_run(selected, result, expected_waiting=run),
         )
 

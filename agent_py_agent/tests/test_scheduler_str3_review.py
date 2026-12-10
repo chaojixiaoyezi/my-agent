@@ -333,3 +333,113 @@ def test_archived_cleanup_waits_for_live_round_resource(tmp_path, owner, resourc
             _prepare(agent, clock, before_due)
         assert repo.get_job(job['job_id'])['cancel_pending_run_ids'] == []
         assert repo.effect_run(stuck['run_id']) == terminal
+
+
+def _runtime_only_feishu_channels(agent, monkeypatch):
+    from agent_py_agent.agent.adapter import feishu
+    from agent_py_agent.agent.delivery import DeliveryService, build_default_channel_registry
+
+    # Leave agent.delivery_service without a Feishu adapter so only runtime.channels can deliver to Feishu.
+    agent.delivery_service = DeliveryService(build_default_channel_registry(agent.config))
+    adapter = feishu.FeishuAdapter({'feishu_session_lock_enabled': False})
+    monkeypatch.setattr(adapter, '_get_tenant_access_token', lambda: 'synthetic-only')
+    sent = []
+
+    def send(_method, _path, body, _token):
+        sent.append((body['receive_id'], body['uuid']))
+        return {'code': 0, 'data': {'message_id': 'om_mn3m_notice'}}
+
+    monkeypatch.setattr(feishu, '_feishu_msg_api_with_retry', send)
+    registry = build_default_channel_registry(agent.config)
+    registry.register_adapter('feishu', adapter, capabilities=registry.capabilities_for('feishu'))
+    return DeliveryService(registry), sent
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+@pytest.mark.parametrize('route', ('isolated', 'fallback', 'fallback-work'))
+@pytest.mark.parametrize('wake_kind', ('immediate', 'restart', 'legacy'))
+def test_attention_notice_uses_runtime_channels_on_verified_routes(
+    tmp_path, owner, route, wake_kind, monkeypatch,
+):
+    from agent_py_agent.agent.conversation.runtime import BackgroundMainAgentRuntime
+    from agent_py_agent.agent.scheduler.recovery import prepare_repository
+
+    agent, repo, existing_job = _case(tmp_path, owner)
+    job, destination = _notice_job(agent, repo, existing_job, route=route)
+    runtime_channels, sent = _runtime_only_feishu_channels(agent, monkeypatch)
+    store = agent.conversation_store
+    run = _waiting_due_round(agent, repo, job)
+    stuck = _request_cancel(agent, repo, job, run)
+    job = repo.get_job(job['job_id'])
+    clock, current = _commit_settlement(agent, repo, job, stuck, monkeypatch)
+    repo.pause_job(job['job_id'], expected_version=repo.get_job(job['job_id'])['version'])
+    if wake_kind == 'legacy':
+        agent.scheduler_service._tick_progress = prepare_repository(repo, store, now=current)
+        _publish_legacy_attention(store, run['thread_id'], run['run_id'])
+    else:
+        if wake_kind == 'restart':
+            agent.scheduler_service._tick_progress = prepare_repository(repo, store, now=current)
+        for _ in range(6):
+            _prepare(agent, clock, current)
+            if _attention_wakes(store):
+                break
+
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=runtime_channels)
+    worker = BackgroundMainAgentScheduler({
+        'runtime': runtime,
+        'store': store,
+        'scheduler_service': agent.scheduler_service,
+    })
+    for signal in _attention_wakes(store):
+        assert worker.tick_thread(signal.thread_id, now=current) == []
+
+    if owner == 'feishu-user' or route.startswith('fallback'):
+        assert len(sent) == 1, sent
+        ((target, key),) = sent
+        assert target == destination.channel_bindings[0].channel_user_id and key
+    else:
+        assert len(_notices(agent, job)) == 1 and not sent
+        assert not _notices(agent, {'thread_id': run['thread_id']})
+    assert not _attention_wakes(store)
+    assert repo.get_job(job['job_id'])['attention']['notices'] == []
+
+
+@pytest.mark.parametrize('owner', OWNERS)
+def test_failed_round_closeout_delivers_fallback_attention_via_runtime_channels(
+    tmp_path, owner, monkeypatch,
+):
+    from agent_py_agent.agent.conversation.runtime import BackgroundMainAgentRuntime
+
+    agent, repo, existing_job = _case(tmp_path, owner)
+    job, destination = _notice_job(agent, repo, existing_job, route='fallback')
+    job = repo.update_job(
+        job['job_id'],
+        patch={
+            'rules': [{
+                'id': 'probe',
+                'name': '确定性探测',
+                'use_llm': False,
+                'tool': {'name': 'read_file', 'arguments': {'path': 'missing_mn3m_probe.json'}},
+                'schedule': {'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'},
+            }],
+        },
+        expected_version=job['version'],
+        now=950,
+    )
+    runtime_channels, sent = _runtime_only_feishu_channels(agent, monkeypatch)
+    store = agent.conversation_store
+
+    agent.scheduler_service.enqueue_ready_runs(now=1000)
+    signal = next(row for row in store.wakes.pending() if row.root_task_id.startswith('srun_'))
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=runtime_channels)
+    worker = BackgroundMainAgentScheduler({
+        'runtime': runtime,
+        'store': store,
+        'scheduler_service': agent.scheduler_service,
+    })
+    assert worker.tick_thread(signal.thread_id, now=1001) == []
+
+    assert len(sent) == 1, sent
+    ((target, key),) = sent
+    assert target == destination.channel_bindings[0].channel_user_id and key
+    assert repo.get_job(job['job_id'])['attention']['notices'] == []

@@ -1059,7 +1059,13 @@ class BackgroundMainAgentRuntime:
         # 收口、Goal 工具、原生历史与调度对账必须使用这一个会话存储。
         if getattr(agent, "conversation_store", None) is not store:
             agent.conversation_store = store
-        self.channels = channels or FakeDeliveryService()
+        if channels is None:
+            default_channels = FakeDeliveryService()
+            self._default_channels: DeliveryServiceProtocol | None = default_channels
+            self.channels = default_channels
+        else:
+            self._default_channels = None
+            self.channels = channels
 
     # LLM: 原wake需处理义务先只通知、不重业务；加载canonical目标后先拒旧插件task/message，trusted学习wake保持原路；普通工作仍沿原身份与结果链。
     # 函数用途: 执行后台工作或恢复原必要通知，沿同一冻结投递结束原失败片，不能将静默当已通知。
@@ -3470,11 +3476,13 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
     from ..common.cancellation import ToolCancelled
     from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
     from ..scheduler.repository import SchedulerHistoryIndexPending, SchedulerHistoryIndexUnreadable
-    from .background_delivery import flush_attention
+    from .background_delivery import bound_delivery_channels, flush_attention
 
     wake_id = signal.wake_signal_id
     retry_at = current + poison_backoff_seconds(1)
     repo = getattr(scheduler.scheduler_service, 'repository', None)
+    runtime = getattr(scheduler, 'runtime', None)
+    agent = getattr(runtime, 'agent', None)
     try:
         if repo is not None:
             job_id = signal.metadata.get('scheduler_job_id')
@@ -3488,7 +3496,9 @@ def _consume_scheduler_attention_wake(scheduler, signal, *, current, handled):
                 target_thread_id = ''
             elif job_id != signal.root_task_id:
                 job_id = ''
-            if not job_id or flush_attention(scheduler.runtime.agent, job_id, expected_thread_id=target_thread_id):
+            with bound_delivery_channels(agent, _configured_runtime_channels(runtime)):
+                flushed = not job_id or flush_attention(agent, job_id, expected_thread_id=target_thread_id)
+            if flushed:
                 scheduler._mark_signal(signal, current, handled)
                 scheduler._wake_retry_after.pop(wake_id, None)
                 attempts = scheduler.store.wakes.attempts
@@ -4353,6 +4363,15 @@ def _wake_waits_this_tick(scheduler: BackgroundMainAgentScheduler, signal: WakeS
 
 # LLM: This mixin owns the public synchronous tick and Gateway's per-thread
 # execution projection; maintenance implementation remains in the tick mixin below.
+def _configured_runtime_channels(runtime: object | None) -> object | None:
+    if runtime is None:
+        return None
+    current = getattr(runtime, "channels", None)
+    if current is None or current is getattr(runtime, "_default_channels", None):
+        return None
+    return current
+
+
 # 类用途: 把 owner 级后台消费拆成可独立运行的会话车道。
 class _BackgroundSchedulerThreadLaneMixin:
     # LLM: Direct/CLI ticks retain synchronous all-thread behavior; Gateway uses
@@ -5065,15 +5084,18 @@ class _BackgroundSchedulerTickMixin:
                 from ..business_spaces.gap158_w6_notify import resume_notifications
                 resume_notifications(agent, now=now)
 
+        from .background_delivery import bound_delivery_channels
+
         try:
-            if deadline is None:
-                self.scheduler_service.reconcile_waiting_runs(now=now)
-                self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
-                notify()
-            else:
-                self.scheduler_service.prepare_tick_slice(
-                    now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
-                )
+            with bound_delivery_channels(agent, _configured_runtime_channels(getattr(self, "runtime", None))):
+                if deadline is None:
+                    self.scheduler_service.reconcile_waiting_runs(now=now)
+                    self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
+                    notify()
+                else:
+                    self.scheduler_service.prepare_tick_slice(
+                        now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
+                    )
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"
@@ -5121,8 +5143,12 @@ class _BackgroundSchedulerWakeMixin:
     def _run_wake_signal(
         self, signal: WakeSignal, *, now: float
     ) -> BackgroundMainAgentReport | None:
+        from .background_delivery import bound_delivery_channels
+
+        runtime = getattr(self, "runtime", None)
         try:
-            return self._run_wake_signal_under_gate(signal, now=now)
+            with bound_delivery_channels(getattr(runtime, "agent", None), _configured_runtime_channels(runtime)):
+                return self._run_wake_signal_under_gate(signal, now=now)
         except BackgroundCommitRefused:
             return None
 
@@ -5674,6 +5700,15 @@ def _handle_nonquota_wake_error(
     scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=observed_at)
 
 
+def _report_transcript_delivered(report: BackgroundMainAgentReport) -> bool:
+    return (
+        report.delivery_status == "not_applicable"
+        and report.commit_kind == "canonical_record"
+        and bool(str(report.message_id or "").strip())
+        and report.route_ownership == "local"
+    )
+
+
 # LLM: 原交付事实先决定是否释放；已交付仍按当前任务状态复用服务映射，未知不得猜done或确认wake。
 #   额度通知报告（reason=_QUOTA_NOTICE_REPORT_REASON）已送达时交给 _finish_quota_scheduler_run 记 failed，不走按任务状态的分支。
 #   任务仍 active 时交给 scheduler.active_run_closeout.close_active_run：有结构化后续工作才 waiting，否则结算成受阻、
@@ -5738,6 +5773,7 @@ def _finish_scheduler_wake_claim(
         error_code=error_code,
         error_message=error_message,
         now=time.time(),
+        **({"transcript_delivered": True} if _report_transcript_delivered(report) else {}),
     )
     return report if terminal is not None else None
 
@@ -5776,6 +5812,7 @@ def _close_active_scheduler_run(
         response=report.response, delivery_status=report.delivery_status, delivery_reason=report.delivery_reason,
         runtime_status=report.runtime_status, runtime_reason=report.runtime_reason,
         ignore_wake_ids=(signal.wake_signal_id,),
+        transcript_delivered=_report_transcript_delivered(report),
     )
     return close_active_run(scheduler.scheduler_service, claim, outcome, now=time.time())
 

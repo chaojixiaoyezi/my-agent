@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import inspect
 import time
+import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -1364,9 +1367,49 @@ def _prepare_credential_safe_background_inputs(
     )
 
 
+def _bound_agent_ref(agent: object) -> Callable[[], object | None]:
+    try:
+        return weakref.ref(agent)
+    except TypeError:
+        return lambda _agent=agent: _agent
+
+
 # 监控需处理提醒（scheduler/monitor_attention 记账）走原投递服务主动发往来源路由，delivery.mode=local|none 也发。
+_ACTIVE_DELIVERY_CHANNELS: ContextVar[tuple[Callable[[], object | None], object] | None] = ContextVar(
+    "background_active_delivery_channels",
+    default=None,
+)
+
+
+@contextmanager
+def bound_delivery_channels(agent: object | None, channels: object | None = None):
+    binding = None if agent is None or channels is None else (_bound_agent_ref(agent), channels)
+    token = _ACTIVE_DELIVERY_CHANNELS.set(binding)
+    try:
+        yield
+    finally:
+        _ACTIVE_DELIVERY_CHANNELS.reset(token)
+
+
+def resolve_delivery_channels(agent: object, channels: object | None = None) -> object | None:
+    if channels is not None:
+        return channels
+    bound = _ACTIVE_DELIVERY_CHANNELS.get()
+    if bound is not None and agent is not None:
+        agent_ref, bound_channels = bound
+        if agent_ref() is agent and bound_channels is not None:
+            return bound_channels
+    return getattr(agent, "delivery_service", None)
+
+
 # 函数用途: 在原投递服务上发送待发提醒（事务外，不持锁）；返回 {notice_id: 投递状态}。
-def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[str, str]:
+def send_attention_notices(
+    agent,
+    job,
+    *,
+    expected_thread_id: str = '',
+    channels: object | None = None,
+) -> dict[str, str]:
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.monitor_attention import pending_attention_notices
     from ..scheduler.thread_fallback import attention_delivery_thread
@@ -1377,7 +1420,7 @@ def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[
     from .channels import DeliveryContext, ReplyEnvelope
 
     pending = pending_attention_notices(job)
-    service = getattr(agent, 'delivery_service', None)
+    service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
     threads = agent.conversation_store.threads
@@ -1409,6 +1452,10 @@ def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[
             continue
         if status == 'not_applicable':
             # TUI/本地会话没有主动推送渠道（投递服务回 not_applicable）：会话记录本身就是送达面，与本地轮次结果同一处。
+            if supports_transcript_delivery(channel):
+                status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
+        elif status == 'sent' and supports_transcript_delivery(channel) and not _channel_declares_proactive(service, channel):
+            # 测试替身对非主动本地通道路由返回 sent 时，同样落入来源会话记录（按提醒 id 去重）。
             status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
         results[item['notice_id']] = status
     return results
@@ -1436,7 +1483,13 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
 
 
 # 函数用途: 事务外发送某监控的待发提醒并写回结果；任何失败只记日志，提醒仍留在 attention 供 /status 展示与下次重试。
-def flush_attention(agent, job_id: str, *, expected_thread_id: str = '') -> bool:
+def flush_attention(
+    agent,
+    job_id: str,
+    *,
+    expected_thread_id: str = '',
+    channels: object | None = None,
+) -> bool:
     import logging
 
     from ..scheduler.monitor_attention import record_notice_results
@@ -1449,7 +1502,12 @@ def flush_attention(agent, job_id: str, *, expected_thread_id: str = '') -> bool
         job = repository.get_job(job_id, include_deleted=True)
         if job.get('status') == 'deleted':
             return True
-        results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id)
+        results = send_attention_notices(
+            agent,
+            job,
+            expected_thread_id=expected_thread_id,
+            channels=channels,
+        )
         if results:
             def update(current):
                 return record_notice_results(current, results, now=time.time())

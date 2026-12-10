@@ -564,21 +564,28 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
 
 
 def tool_failure_detail(receipt) -> tuple[str, str]:
-    """从工具回执取脱敏说明和 stderr 的异常行，在截断长回溯前保留原因。"""
+    """从工具回执取脱敏说明和 stderr 的异常行，先整段脱敏再切行截断以避免拆断多行凭据。"""
     from ..common.log_redaction import redact_sensitive_text
 
     if not isinstance(receipt, dict):
         return redact_sensitive_text(str(receipt or '').strip())[:500], ''
     context = receipt.get('escalation_context')
     context = context if isinstance(context, dict) else {}
+    breakpoint_info = receipt.get('breakpoint')
+    breakpoint_info = breakpoint_info if isinstance(breakpoint_info, dict) else {}
     stderr = receipt.get('stderr_preview') or context.get('stderr_preview')
     raw = (receipt.get('error_message') or context.get('error_message') or stderr
-           or receipt.get('error') or receipt.get('message') or '')
-    message = redact_sensitive_text(str(raw).strip())[:500]
-    if isinstance(raw, str) and raw in (receipt.get('stderr_preview'), context.get('stderr_preview')):
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+           or receipt.get('error') or breakpoint_info.get('error_message') or receipt.get('message') or '')
+    redacted = redact_sensitive_text(str(raw).strip())
+    message = redacted[:500]
+    if isinstance(raw, str) and raw in (
+        receipt.get('stderr_preview'),
+        context.get('stderr_preview'),
+        breakpoint_info.get('error_message'),
+    ):
+        lines = [line.strip() for line in redacted.splitlines() if line.strip()]
         if len(lines) > 1:
-            return message, redact_sensitive_text(lines[-1])[:300]
+            return message, lines[-1][:300]
     return message, ''
 
 
@@ -896,6 +903,7 @@ def _commit_target_result(agent, service, claim, kwargs, output):
         BackgroundDeliveryDependencies,
         background_delivery_idempotency_key,
         record_background_response,
+        resolve_delivery_channels,
     )
     from ..conversation.background_im_progress import background_delivery_context
     from ..conversation.runtime import _run_request
@@ -906,7 +914,7 @@ def _commit_target_result(agent, service, claim, kwargs, output):
     context = background_delivery_context(agent, thread, channel=channel, target=target,
         owner_thread_id=owner_thread.thread_id, task_id=claim.run_id, request=request,
         idempotency_key=background_delivery_idempotency_key(request))
-    dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, agent.delivery_service,
+    dependencies = BackgroundDeliveryDependencies(agent, service.conversation_store, resolve_delivery_channels(agent),
         lambda _request: service.conversation_store.tasks.load(claim.run_id).status)
     # 成败只读本 run 已保存的目标执行事实；读不到按失败处理，宁可通知也不静默。
     outcome = target_outcome_for_run(service.repository.get_active_run(claim.run_id) or claim.run)
