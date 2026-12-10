@@ -96,6 +96,9 @@ def _notice_job(agent, repo, existing_job, *, route):
         creator=existing_job['creator'], delivery=delivery, execution={'mode': 'isolated' if route == 'isolated' else 'followup'},
         schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'}, now=900))
     if route.startswith('fallback'):
+        additional = store.threads.bind_channel({'thread_id': destination.thread_id, 'channel': 'feishu',
+            'channel_conversation_id': 'oc_other_notice', 'channel_user_id': 'ou_str3_unselected'})
+        assert additional.channel_bindings[-1].channel_user_id == 'ou_str3_unselected'
         store.storage.thread_path(source.thread_id).unlink()
     return job, destination
 

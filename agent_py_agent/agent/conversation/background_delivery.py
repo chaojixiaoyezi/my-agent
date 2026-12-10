@@ -1387,8 +1387,9 @@ def send_attention_notices(agent, job, *, expected_thread_id: str = '') -> dict[
         return {item['notice_id']: 'no_route' for item in pending}
     home = getattr(agent, 'home_paths', None)
     # 与后台唤醒同一套路由依赖：执行线程按原来源引用回到来源会话（飞书 p2p/群），再退到 owner 身份。
+    # 兜底会话已筛选精确绑定，读取投递路由时仍使用这一份会话快照。
     channel, target = resolve_background_route(BackgroundRouteDependencies(
-        load_thread=threads.load,
+        load_thread=lambda thread_id: thread if thread_id == thread.thread_id else threads.load(thread_id),
         owner_paths=lambda: [str(getattr(home, key, '') or '') for key in ('owner_home', 'owner_home_dir', 'root')],
         owner_identity=lambda: (str(getattr(home, 'owner_provider', '') or '').strip(),
                                 str(getattr(home, 'owner_id', '') or '').strip())), thread.thread_id)
