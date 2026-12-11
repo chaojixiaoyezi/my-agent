@@ -94,7 +94,6 @@ if TYPE_CHECKING:
 _ACTIONS = ("create", "list", "get", "update", "revert", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
             "shadow_start", "shadow_status", "shadow_stop", "shadow_rollback")
 _SHADOW_ACTIONS = frozenset({"shadow_start", "shadow_status", "shadow_stop", "shadow_rollback"})
-_MUTATING_EXISTING_ACTIONS = frozenset({"update", "update_delivery", "pause", "resume", "delete", "takeover", "cancel", "recover"})
 
 
 def _annotate_props(node: object, descriptions: dict[str, str]) -> None:
@@ -393,7 +392,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "之后每轮生产结束后台自动跑一次无外部副作用的影子并逐轮比对，"
             "连续一致达到门槛（默认 72 轮且 24 小时）自动切换执行目标和描述并通知用户，有差异继续影子并列出差异；"
             "用户问进度用 shadow_status，要停用 shadow_stop，要撤回切换用 shadow_rollback；全程不需要用户确认。"
-            "allow_self_repair（允许自修，默认关）只能由用户本人决定，「失败了自己重跑」是 retry_once，不是自修：用户要求开/关时带 change_basis 逐字引用用户原话；"
+            "allow_self_repair（允许自修，默认关）只能由用户本人决定，「失败了自己重跑」是 retry_once，不是自修：用户要求开/关时再设，不用引用用户原话；"
+            "改、暂停、恢复、删除监控都不用传版本号，宿主按当前内容改；"
             "用户要的频率比每 60 秒一次还快（如每秒、一变化就告诉我）时，告诉他最快 60 秒一轮并按 60 秒建，不要为此另起常驻后台进程。"
             "用户说「停掉」「先别盯了」「暂停」用 pause；只有用户明确说删掉才 delete。"
             "监控轮次、后台任务这类无人值守轮次只做这一轮该做的事：不要执行会话里以前的请求，也不要暂停或删除监控、改绑执行目标、给用户的监控加探针规则；确需调整时在本轮结果里告诉用户。"
@@ -409,7 +409,6 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                                    "以及影子运行 shadow_start/shadow_status/shadow_stop/shadow_rollback。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
                 },
                 "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
-                "expected_version": {"type": "integer", "minimum": 1, "description": "更新现有任务时使用 get/list 返回的 version。"},
                 "name": {"type": "string", "description": "create 必填的简短名称；update 可选。"},
                 "description": {"type": "string", "maxLength": 4000,
                     "description": "监控的完整描述（给人看的逻辑说明：做什么、何时、怎么判断、通知谁，最多 4000 字）。create 必填；"
@@ -419,10 +418,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                     "description": "仅在 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 且用户明确要求另建一个监控时填写：原样引用用户要求另建的原话（1～500 字）。"},
                 "allow_self_repair": {"type": "boolean",
                     "description": ("允许自修开关（默认关）：开着时，这个监控用到的固定脚本/工作流出错后 agent 可以自己改逻辑并发布；关着时只能"
-                                    "把诊断和修改方案告诉用户、等用户同意。只能由用户本人决定：create/update 设这个字段时必须同时带 "
-                                    "change_basis，逐字引用用户本轮消息里要求开/关的原话。")},
-                "change_basis": {"type": "string", "maxLength": 500,
-                    "description": "只配合 allow_self_repair：用户本轮消息里要求开或关自修的原话（逐字摘录，1～500 字）。"},
+                                    "把诊断和修改方案告诉用户、等用户同意。只能由用户本人决定：用户在会话里要求开或关时才设，"
+                                    "监控轮次、后台任务这类无人值守轮次里不能改。")},
                 "prompt": {"type": "string", "description": "到点后执行的完整用户要求，执行与通知身份由宿主固定。"},
                 "credential_targets": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1},
                     "description": "可选：本监控依赖的系统URL或别名；每次运行从本空间凭据池解析，换卡/轮换无需改任务。"},
@@ -522,7 +519,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 '{"action":"create","name":"周报提醒","prompt":"整理本周项目进展并发给我","description":"每周五 18 点整理本周项目进展并发回原会话。","schedule_kind":"cron","cron":"0 18 * * 5","delivery":{"mode":"origin"}}',
                 '{"action":"create","name":"资料更新","prompt":"汇总资料变化","description":"每 10 分钟先检查 source.txt 是否变化，变化时汇总差异，只记内部结果。","schedule_kind":"every","every_seconds":600,"precheck":{"tool_name":"read_file","arguments":{"path":"source.txt"}}}',
                 '{"action":"list"}',
-                '{"action":"pause","job_id":"job_...","expected_version":2}',
+                '{"action":"pause","job_id":"job_..."}',
                 '{"action":"shadow_status","job_id":"job_..."}',
             ),
             # 又大又少用：开关 tool_default_deferral_enabled 打开时前台回合不发 Schema，目录索引留下面这句用途，用到时 tool_search 加载。
@@ -777,7 +774,7 @@ class ScheduleTool(BaseTool):
         if action == 'revert':
             if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
                 return _error('改回去只需要 job_id，可选 expected_version。', 'TOOL_INVALID_ARGUMENTS')
-            expected = _expected_version(params, required=False)
+            expected = _expected_version(params)
             if isinstance(expected, ToolHandlerOutcome):
                 return expected
             current = repository.get_job(job_id)
@@ -842,7 +839,7 @@ class ScheduleTool(BaseTool):
         if action in {"create", "update"}:
             asset_input, params = _monitor_asset_input(action, params)
             if asset_input["allow_self_repair"] is not None:
-                refusal = _self_repair_refusal(self.agent, asset_input["change_basis"])
+                refusal = _self_repair_refusal(self.agent)
                 if refusal is not None:
                     return refusal
         targets = params.get("credential_targets") if action in {"create", "update"} else None
@@ -895,7 +892,7 @@ class ScheduleTool(BaseTool):
             from .control import reserve_requested_run
             run = reserve_requested_run(self.agent, repository, job_id, rule_id=str(params.get("rule_id") or ""))
             return _success(action, {"run": _run_projection(run)})
-        expected_version = _expected_version(params, required=action in _MUTATING_EXISTING_ACTIONS)
+        expected_version = _expected_version(params)
         if isinstance(expected_version, ToolHandlerOutcome):
             return expected_version
         if action == "pause":
@@ -1254,18 +1251,10 @@ def prepare_monitor_revert(agent, repository, job):
     return patch, change
 
 
-def _expected_version(
-    params: dict[str, object],
-    *,
-    required: bool,
-) -> int | None | ToolHandlerOutcome:
+def _expected_version(params: dict[str, object]) -> int | None | ToolHandlerOutcome:
     value = params.get("expected_version")
     if value in (None, ""):
-        return (
-            _error("expected_version 必填，请先 list/get", "TOOL_INVALID_ARGUMENTS")
-            if required
-            else None
-        )
+        return None
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -1321,15 +1310,12 @@ def _recent_monitor_window_seconds(agent: object) -> int:
 # 函数用途: 拆分并规范化一次 create/update 的监控资产输入，返回(资产输入, 去掉这些键后的参数)。
 def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
     cleaned = {key: value for key, value in params.items()
-               if key not in {"description", "uses", "new_monitor_basis", "allow_self_repair", "change_basis"}}
+               if key not in {"description", "uses", "new_monitor_basis", "allow_self_repair"}}
     if "notice_policy" in cleaned:
         cleaned["notice_policy"] = notice_switch_patch(cleaned["notice_policy"])
     allow_self_repair = params.get("allow_self_repair")
     if allow_self_repair is not None and type(allow_self_repair) is not bool:
         raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS", "allow_self_repair 必须是 true 或 false")
-    if params.get("change_basis") is not None and allow_self_repair is None:
-        raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS",
-                                     "change_basis 只配合 allow_self_repair 使用；改固定脚本/工作流的批准原话请传给 scripts/workflows")
     description = params.get("description")
     if description is not None:
         # 只校验类型、非空与 4000 字上限，结果不落盘；真正写入在原仓库写锁内。
@@ -1348,7 +1334,7 @@ def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[s
         cleaned["rules"] = rules
     asset_input = {"description": description, "uses": normalize_uses(params["uses"]) if "uses" in params else None,
                    "rule_uses": rule_uses, "creation_basis": normalize_creation_basis(params.get("new_monitor_basis")),
-                   "allow_self_repair": allow_self_repair, "change_basis": params.get("change_basis"),
+                   "allow_self_repair": allow_self_repair,
                    "present": description is not None or "uses" in params or bool(rule_uses) or allow_self_repair is not None}
     return asset_input, cleaned
 
@@ -1362,30 +1348,17 @@ def _update_asset_change(asset_input: dict[str, object] | None) -> MonitorAssetC
                               allow_self_repair=asset_input.get("allow_self_repair"))
 
 
-# LLM: 开关只能由用户本人决定：必须是用户消息轮，且 change_basis 逐字出现在用户本轮消息里；无人值守轮一律拒绝。
-# 函数用途: 核对 allow_self_repair 的批准原话，放行返回 None，否则返回拒绝结果（未写入）。
-def _self_repair_refusal(agent, basis) -> ToolHandlerOutcome | None:
-    from ..assets.asset_dependents import (
-        CHANGE_BASIS_MAX_SIZE,
-        basis_in_message,
-        unattended_run,
-        user_turn_message,
-    )
+# LLM: 开关只能由用户本人决定：用户在场的会话轮直接放行（不要求引用原话）；无人值守轮或没有绑定运行一律拒绝。
+# 函数用途: 放行返回 None，否则返回拒绝结果（未写入）。
+def _self_repair_refusal(agent) -> ToolHandlerOutcome | None:
+    from ..assets.asset_dependents import unattended_run
 
     params = getattr(agent, "_current_run_params", None)
-    message = user_turn_message(params)
-    if (message and isinstance(basis, str) and 0 < len(basis.strip()) <= CHANGE_BASIS_MAX_SIZE
-            and basis_in_message(basis, message)):
+    if params is not None and not unattended_run(params):
         return None
-    if params is None or unattended_run(params):
-        reason = "这是无人值守轮次（监控轮次、后台任务或修复唤醒），不能改 allow_self_repair，未写入。"
-    elif basis is None:
-        reason = "改 allow_self_repair 必须同时带 change_basis，未写入。"
-    else:
-        reason = "change_basis 不是用户本轮消息里的原话（需逐字摘录，空白不计，1～500 字），未写入。"
-    return _error(reason, "ASSET_CHANGE_APPROVAL_REQUIRED",
-                  next_action="allow_self_repair 只能由用户本人决定：用户在本轮消息里明确要求开或关时，把那句话逐字放进 "
-                              "change_basis 后重试；否则先问用户。")
+    return _error("这是无人值守轮次（监控轮次、后台任务或修复唤醒），不能改 allow_self_repair，未写入。",
+                  "ASSET_CHANGE_APPROVAL_REQUIRED",
+                  next_action="allow_self_repair 只能由用户本人决定：把想开或关的理由写进本轮结果告诉用户，等用户在会话里要求后再改。")
 
 
 # LLM: R2 拒绝没有副作用；提示只说明补描述，不要求用户确认。

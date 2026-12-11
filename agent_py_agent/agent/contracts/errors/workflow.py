@@ -374,13 +374,20 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "改了逻辑却没有同步给出描述；在同一次提交里带上修改后的完整 description 重试，描述由 agent 维护，不需要用户确认。",
         retryable=True,
     ),
-    # P1-4（12-09 用户决定）：已有固定脚本/工作流的逻辑改动、删除、回滚、改 skill 绑定默认要用户批准；监控开了
-    #   allow_self_repair 时可自修。无人值守轮次只能把诊断和方案告诉用户。
+    # 12-11 用户决定：无人值守轮次（没有用户在场）不能改或删已有固定脚本/工作流、不能改监控的 allow_self_repair；
+    #   监控开了 allow_self_repair 时可自修。前台轮不再要求引用用户原话。
     error_entry(
         "ASSET_CHANGE_APPROVAL_REQUIRED", "permission",
         RecoveryAction.REQUEST_APPROVAL,
-        "改已有固定脚本/工作流（或改监控的 allow_self_repair）需要用户批准，本次未写入；用户本轮消息已同意时把那句原话"
-        "逐字放进 change_basis 重试，否则把诊断和修改方案告诉用户、等用户同意；无人值守轮次不要另建绕过用的资产。",
+        "无人值守轮次（监控轮次、后台任务、修复唤醒）不能改或删用户已有的固定脚本/工作流，也不能改监控的 allow_self_repair，"
+        "本次未写入；把诊断和修改方案写进本轮结果告诉用户，等用户在会话里同意后再改；不要另建绕过用的资产。",
+    ),
+    # 12-11 用户决定：删除正被工作流或监控使用的固定脚本/工作流前先告诉用户，用户回答后再删；不是资产之间的绑定。
+    error_entry(
+        "ASSET_IN_USE_ASK_USER", "permission",
+        RecoveryAction.REQUEST_APPROVAL,
+        "要删的固定脚本/工作流正被工作流或监控使用，本次没有删除；先用大白话告诉用户删了以后会怎样（用它的监控每一轮都会"
+        "失败告警），问用户要不要删、用它的监控要不要一起删掉或先暂停；用户回答后在下一轮再删。",
     ),
     error_entry(
         "ASSET_DESCRIPTION_INVALID", "tool",
@@ -589,7 +596,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'SCHEDULER_WAKE_QUARANTINED', 'state', RecoveryAction.CHANGE_STRATEGY,
-        '本轮反复唤醒失败，已隔离，后续轮次照常。调 schedule(action="history", job_id=...) 查原因；本人要暂停时先用 get 读 job.version，再调 schedule(action="pause", job_id=..., expected_version=...)。',
+        '本轮反复唤醒失败，已隔离，后续轮次照常。调 schedule(action="history", job_id=...) 查原因；本人要暂停时调 schedule(action="pause", job_id=...)，不用传版本号。',
     ),
     error_entry(
         "SCHEDULER_PRECHECK_FAILED", "tool",

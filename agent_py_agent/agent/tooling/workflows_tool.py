@@ -285,10 +285,11 @@ _SAVE_GUIDE = (
     '运行时宿主也会要求它返回这些键；'
     '用上游输出或工作流输入写 inputs_map，如 {"log":{"step_id":"上游步骤","key":"stdout"},'
     '"day":{"step_id":"$inputs","key":"day"}}。'
-    '改已有工作流（save/publish 改逻辑、delete、rollback、bind_skill、unbind_skill）默认要用户批准：带 change_basis 逐字引用'
-    '用户本轮明确要求或同意改它的话（愿望或提问不算，先问用户）；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
+    '用户要改已有工作流时直接改，不用引用用户原话；改完把回执里「用它的监控」告诉用户。用户只是许愿、提问或让你排查原因时，'
+    '先把诊断和修改方案告诉用户，问要不要改。监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
     'allow_self_repair 时才可自修。自己为测试或排查新建的工作流用完删掉；不要删除或改绑用户的工作流。'
-    '删除前先 get 看 used_by：有监控在用它时，先告诉用户删了会影响什么，等用户确认再删。'
+    '删除时没人用就直接删；有监控在用它时，宿主第一次不删并告诉你谁在用：先用大白话告诉用户删了会怎样（监控每一轮都会失败告警），'
+    '用户回答后在下一轮再删；用户只让删工作流时，不要顺手删用它的监控。'
     '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
     '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
     '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
@@ -819,7 +820,7 @@ class WorkflowsTool(BaseTool):
         'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
         '用户说「那个工作流」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
-        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
+        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version 和 expected_revision，无需本人提供编号。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
         + _SAVE_GUIDE,
         list(ACTIONS), {
@@ -831,11 +832,6 @@ class WorkflowsTool(BaseTool):
                 'description': 'diff 对比的目标整数版本号或 rollback 要恢复到的历史版本号（>= 1）。'},
             'summary_line': {'type': 'string', 'maxLength': 120,
                 'description': '版本变更简短摘要说明（最长 120 字符）。'},
-            'change_basis': {'type': 'string', 'maxLength': 500,
-                'description': ('改已有工作流的逻辑（save/publish 改步骤、输入输出、引用、凭据）或 delete/rollback/bind_skill/'
-                                'unbind_skill 时必填：用户本轮消息里明确要求或批准修改这个工作流的原话（逐字摘录，1～500 字）。'
-                                '愿望、设想或提问（如"要是也能…就好了""能不能…"）不是批准：先把修改方案告诉用户并问要不要改，'
-                                '用户明确同意后再改；用到该工作流的监控都开了 allow_self_repair 时可不填。只改描述、新建不需要。')},
             'description': {'type': 'string', 'maxLength': 4000,
                 'description': ('工作流给人看的完整逻辑描述（最多 4000 字）。save/publish 新建或改了步骤、输入输出、引用、'
                                 '凭据等逻辑时必填，否则返回 ASSET_DESCRIPTION_STALE；只改描述时定义原样传回并给新描述，'
@@ -998,8 +994,8 @@ class WorkflowsTool(BaseTool):
     def _change_approval(self, params, workflow_id, action):
         if not callable(self.run_params_provider):
             return None
-        return change_approval_error(self.owner_home, 'workflow', workflow_id, basis=params.get('change_basis'),
-                                     params=self.run_params_provider(), action=action)
+        return change_approval_error(self.owner_home, 'workflow', workflow_id, params=self.run_params_provider(),
+                                     action=action)
 
     # LLM: None表示无快照，空受限快照仍原样传递；项目只来自宿主且每次读取，不缓存其它Owner权限。
     # 函数用途: 取得可信宿主当前的技能发现范围。

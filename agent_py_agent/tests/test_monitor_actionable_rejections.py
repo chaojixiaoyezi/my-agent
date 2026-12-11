@@ -84,9 +84,9 @@ def test_version_conflict_returns_current_version_and_retry_steps(tmp_path, orig
                                 "name": "改名后的监控"})
     assert not result.ok and result.error_code == "SCHEDULER_CONFLICT"
     assert result.result_envelope["current_version"] == current
-    assert f"expected_version 改成 {current}" in result.next_action
-    retried = case.tool.execute({"action": "update", "job_id": case.job["job_id"], "expected_version": current,
-                                 "name": "改名后的监控"})
+    # 12-11：监控不用传版本号，冲突时让模型去掉 expected_version 原样重试。
+    assert "去掉 expected_version" in result.next_action
+    retried = case.tool.execute({"action": "update", "job_id": case.job["job_id"], "name": "改名后的监控"})
     assert retried.ok, retried.output
 
 

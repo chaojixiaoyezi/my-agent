@@ -1,6 +1,7 @@
 """资产清单的只读依赖和L1投影；不执行资产或授予权限。"""
 from __future__ import annotations
 
+import time
 from dataclasses import fields
 
 from .asset_metadata import (
@@ -139,19 +140,24 @@ def workflow_projection(owner_home, definition, *, workspace_root=None, skill_sn
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# P1-4（用户 12-09 决定）：已有固定脚本/工作流的逻辑改动、删除、回滚、改 skill 绑定默认要用户批准；监控级"允许自修"
-#   (job 顶层 allow_self_repair=true) 覆盖到的资产可由 agent 自己修。描述同步、新建资产、临时脚本提升不受此门限制。
-#   批准只认两种事实：本轮是用户消息轮且 change_basis 逐字出现在用户本轮消息里；或用到该资产的每个监控都开了自修。
-#   宿主无法判断语义，前台轮里引用是否真表示同意由模型按工具说明负责；无人值守轮（监控、后台、修复唤醒）没有用户消息，
-#   一律过不了第一条，这是硬保证。判定只读资产目录与调度账本，在任何存储锁之外算好，再交给写路径。
+# 12-11 用户决定（取代 12-09 P1-4 的"逐字引用用户原话"）：用户当小学生看，不要求引用原话，改为告知。
+#   - 前台轮（用户在场）改已有固定脚本/工作流（逻辑改动、回滚、改 skill 绑定）直接放行；保存回执的 monitor_usage_note
+#     已列出用到它的监控，由模型转告用户。
+#   - 前台轮删除：没有别的资产用它就直接删；有工作流或监控在用时，第一次删除先不删，把谁在用、删了会怎样交给模型，
+#     模型告诉用户，用户回答后（同一会话的下一轮）再删。这只是删之前先让用户知道：不拒绝、不连带删除、不锁版本。
+#   - 无人值守轮（监控轮次、后台任务、修复唤醒）没有用户在场：照旧只在用到它的监控全部开了 allow_self_repair 时放行。
+#   判定只读资产目录与调度账本，在任何存储锁之外算好，再交给写路径。
 # ---------------------------------------------------------------------------------------------------------------------
 
-# 没有用户本轮消息的运行来源：这些运行里的 root_user_prompt 是监控提示词或宿主事件，不能当作用户批准。
+# 没有用户本轮消息的运行来源：这些运行里的 root_user_prompt 是监控提示词或宿主事件，不是用户在场。
 UNATTENDED_RUN_SOURCES = frozenset({'background', 'background_main_agent', 'scheduler', 'scheduler_tool',
                                     'scheduler_precheck', 'system', 'plugin', 'subagent'})
-# change_basis（用户同意这次修改的原话）最多的字符数，与 new_monitor_basis 同一上限。
-CHANGE_BASIS_MAX_SIZE = 500
-_KIND_LABELS = {'script': '固定脚本', 'workflow': '工作流'}
+_KIND_LABELS = {'script': '固定脚本', 'workflow': '工作流', 'monitor': '监控', 'skill': 'skill'}
+# 已把"删了会影响谁"交给模型的删除：(owner_home, 会话, kind, asset_id) -> (那次提示所在的运行, monotonic 时间)。
+#   只在本进程内存：网关重启或满额清空后丢失只会让模型再问一次用户（安全方向）。单个 dict 操作是原子的，不加锁。
+_DELETE_ANNOUNCED: dict[tuple[str, str, str, str], tuple[str, float]] = {}
+_DELETE_ANNOUNCED_LIMIT = 256
+_DELETE_ANNOUNCED_TTL_SECONDS = 3600.0
 
 
 # LLM: 只认宿主冻结的运行参数：唤醒触发、调度/后台/系统/插件/子代理来源、任务内或控制面作用域都没有用户在场。
@@ -160,21 +166,6 @@ def unattended_run(params) -> bool:
     return (getattr(params, 'turn_trigger', None) is not None
             or str(getattr(params, 'source', '') or '') in UNATTENDED_RUN_SOURCES
             or str(getattr(params, 'context_scope', '') or 'default') not in {'default', 'conversation'})
-
-
-# LLM: 用户触发的普通轮才返回用户原话；无人值守运行或没有绑定运行时返回空串。
-# 函数用途: 取本轮用户消息原文，不是用户消息轮时返回空串。
-def user_turn_message(params) -> str:
-    if params is None or unattended_run(params):
-        return ''
-    return str(getattr(params, 'root_user_prompt', '') or '')
-
-
-# LLM: 空白差异不算改写（模型常把换行压成空格）；其余必须逐字一致。
-# 函数用途: 判断 basis 是否逐字出现在用户本轮消息里。
-def basis_in_message(basis: str, message: str) -> bool:
-    squash = ' '.join(str(basis).split())
-    return bool(squash) and squash in ' '.join(str(message).split())
 
 
 # LLM: 沿结构化拓扑反向边走到监控，脚本经工作流间接被监控使用也算；只读一次清单，不扫历史。
@@ -209,22 +200,15 @@ def monitor_content_update_note(owner_home, kind, asset_id) -> str:
     return '用它的监控：' + '、'.join(monitors[identifier] for identifier in identifiers) + '，下一轮起使用新内容'
 
 
-# LLM: 用户批准优先；否则只在至少一个监控用到它、且这些监控全部开了 allow_self_repair 时放行。拒绝时说清楚缺什么、
-#   该怎么做（前台：带 change_basis；无人值守：把方案告诉用户、或请用户对这些监控打开自修），不写入任何东西。
-# 函数用途: 返回 None 表示放行，否则返回要抛出的 AssetActionError（ASSET_CHANGE_APPROVAL_REQUIRED 或参数错误）。
-def change_approval_error(owner_home, kind, asset_id, *, basis, params, action):
+# LLM: 前台轮改动放行、删除按 _delete_in_use_error；无人值守轮只在用到它的监控全部开了 allow_self_repair 时放行。
+#   拒绝时说清楚缺什么、该怎么做，不写入任何东西。
+# 函数用途: 返回 None 表示放行，否则返回要抛出的 AssetActionError。
+def change_approval_error(owner_home, kind, asset_id, *, params, action):
     if params is None:
         # 没有绑定运行：宿主自身的内部调用（生产里模型的工具调用都在已绑定的运行里），不是模型的决定。
         return None
-    unattended = unattended_run(params)
-    message = user_turn_message(params)
-    if basis is not None:
-        if not isinstance(basis, str) or not basis.strip() or len(basis.strip()) > CHANGE_BASIS_MAX_SIZE:
-            return AssetActionError('TOOL_INVALID_ARGUMENTS', {
-                'field': 'change_basis', 'expected': f'1～{CHANGE_BASIS_MAX_SIZE} 字的字符串',
-                'error': 'change_basis 必须是用户本轮消息里同意这次修改的原话（逐字摘录）'})
-        if message and basis_in_message(basis, message):
-            return None
+    if not unattended_run(params):
+        return _delete_in_use_error(owner_home, kind, asset_id, params) if action == '删除' else None
     from .monitor_adapter import _jobs
 
     monitors = monitors_affected(owner_home, kind, asset_id)
@@ -234,21 +218,46 @@ def change_approval_error(owner_home, kind, asset_id, *, basis, params, action):
         return None
     label = _KIND_LABELS.get(kind, kind)
     missing = [job_id for job_id in monitors if job_id not in allowed]
-    self_repair = (f"如果用户希望这些监控以后出错时自己修，请用户本人同意后对监控 {', '.join(missing)} 打开 allow_self_repair"
-                   "（schedule update，带 change_basis 引用用户同意的原话）。" if monitors else
-                   '这个资产没有被监控使用，只能在用户同意后修改。')
-    if unattended:
-        error = f'这是无人值守轮次（监控轮次、后台任务或修复唤醒），默认不能对已有{label} {asset_id} 做{action}，未写入。'
-        next_action = ('把诊断和修改方案（改哪里、为什么、改后效果）写进本轮结果告诉用户，等用户在会话里同意后再改；'
-                       '不要另建绕过用的新资产，也不要删除、改绑用户的资产或给用户的监控加探针规则。' + self_repair)
-    elif basis is None:
-        error = f'对已有{label} {asset_id} 做{action}默认需要用户批准；本次调用没带 change_basis，未写入。'
-        next_action = ('用户本轮消息已明确要求或同意这次修改时，把那句话原样放进 change_basis（1～500 字，逐字摘自用户本轮消息）'
-                       '后重试；愿望、设想或提问（如"要是也能…就好了"）不是同意，用户只让你排查原因时也一样：'
-                       '先把诊断和修改方案告诉用户，问要不要改，等用户明确同意。' + self_repair)
-    else:
-        error = 'change_basis 不是用户本轮消息里的原话（需逐字摘录，空白不计），未写入。'
-        next_action = '从用户本轮消息里逐字摘出同意这次修改的那句话放进 change_basis 后重试；用户没有同意就先问用户。'
+    self_repair = (f"如果用户希望这些监控以后出错时自己修，请用户在会话里同意后，对监控 {', '.join(missing)} 打开 "
+                   "allow_self_repair（schedule update）。" if monitors else '这个资产没有被监控使用，只能在用户在场时修改。')
     return AssetActionError('ASSET_CHANGE_APPROVAL_REQUIRED', {
         'kind': kind, 'asset_id': asset_id, 'action': action, 'monitors': monitors,
-        'monitors_without_self_repair': missing, 'unattended': unattended, 'error': error, 'next_action': next_action})
+        'monitors_without_self_repair': missing, 'unattended': True,
+        'error': f'这是无人值守轮次（监控轮次、后台任务或修复唤醒），默认不能对已有{label} {asset_id} 做{action}，未写入。',
+        'next_action': ('把诊断和修改方案（改哪里、为什么、改后效果）写进本轮结果告诉用户，等用户在会话里同意后再改；'
+                        '不要另建绕过用的新资产，也不要删除、改绑用户的资产或给用户的监控加探针规则。' + self_repair)})
+
+
+# LLM: 没有工作流或监控用它就放行；有的话同一会话里第一次删除只提示、不删，下一轮（用户已回答）再删就放行。
+#   分不出轮次（没有运行号）时放行，不能把删除永远卡住；同一轮里重试仍然提示，逼模型先问用户。
+# 函数用途: 返回 None 表示可以删，否则返回 ASSET_IN_USE_ASK_USER（未删除）。
+def _delete_in_use_error(owner_home, kind, asset_id, params):
+    rows = inventory(owner_home)
+    users = dependents(owner_home, kind, asset_id, descriptors=rows)
+    monitors = monitors_affected(owner_home, kind, asset_id, descriptors=rows)
+    run = str(getattr(params, 'run_id', '') or '')
+    if not (users or monitors) or not run:
+        return None
+    attributes = getattr(params, 'task_attributes', None)
+    thread = str(attributes.get('conversation_thread_id') or '') if isinstance(attributes, dict) else ''
+    key, now = (str(owner_home), thread, kind, asset_id), time.monotonic()
+    announced = _DELETE_ANNOUNCED.get(key)
+    fresh = announced is not None and now - announced[1] < _DELETE_ANNOUNCED_TTL_SECONDS
+    if fresh and announced[0] != run:
+        _DELETE_ANNOUNCED.pop(key, None)
+        return None
+    if not fresh:
+        if len(_DELETE_ANNOUNCED) >= _DELETE_ANNOUNCED_LIMIT:
+            _DELETE_ANNOUNCED.clear()  # 清空只会让模型再问一次用户
+        _DELETE_ANNOUNCED[key] = (run, now)
+    names = {row['id']: row.get('name') or row['id'] for row in rows if row.get('kind') == 'monitor'}
+    who = [f"{_KIND_LABELS.get(row['kind'], row['kind'])}「{row.get('name') or row['id']}」" for row in users
+           if row['kind'] != 'monitor']
+    who += [f"监控「{names.get(job_id, job_id)}」" for job_id in monitors]
+    label = _KIND_LABELS.get(kind, kind)
+    return AssetActionError('ASSET_IN_USE_ASK_USER', {
+        'kind': kind, 'asset_id': asset_id, 'action': '删除', 'used_by': users, 'monitors': monitors,
+        'error': f"{label} {asset_id} 正被{'、'.join(who)}使用，这次没有删除。",
+        'next_action': ('先用大白话告诉用户：删掉以后，用它的这些东西下次运行会失败（监控每一轮都会失败告警）；'
+                        '问用户还要不要删，用它的监控要不要一起删掉或先暂停。用户回答后，在下一轮再调用 delete；'
+                        '用户没让删的东西不要删。')})

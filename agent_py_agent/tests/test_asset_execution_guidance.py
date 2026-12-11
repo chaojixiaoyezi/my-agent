@@ -115,7 +115,7 @@ def test_tool_discovery_summaries_and_rollback_calls_are_complete():
         assert '回滚' in spec.hints.deferred_summary and '运行' in spec.hints.deferred_summary
         assert '改回去' in spec.description
         assert '无需本人提供编号' in spec.description
-        for field in ('versions', 'rollback', 'to_version', 'expected_revision', 'change_basis'):
+        for field in ('versions', 'rollback', 'to_version', 'expected_revision'):
             assert field in spec.description
 
 

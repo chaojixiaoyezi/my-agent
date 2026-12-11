@@ -643,11 +643,12 @@ class ScriptsTool(BaseTool):
         '读本机文件不算数据源：descriptor.data_sources 只写已登记的数据源，读本机文件时写 []，文件路径作为 inputs 传入。'
         '固定脚本运行时不能写用户的文件（只能写自己的临时目录，跑完就清掉）：结果都放进 stdout 那行 JSON；'
         '用户要导出文件时，把内容放进输出，再由你写到用户要的位置。'
-        '删除前先 get 看 used_by：有监控或工作流在用它时，先告诉用户删了会影响什么，等用户确认再删。'
+        '删除时没人用就直接删；有监控或工作流在用它时，宿主第一次不删并告诉你谁在用：先用大白话告诉用户删了会怎样，'
+        '用户回答后在下一轮再删；用户只让删脚本时，不要顺手删用它的监控或工作流。'
         '用户说「那个脚本」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
-        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
-        '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮明确要求或同意改它的话；'
-        '愿望或提问不算，先问用户）；无人值守轮次里不要改，'
+        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version 和 expected_revision，无需本人提供编号。'
+        '用户要改时直接改，不用引用用户原话；改完把回执里「用它的监控」告诉用户。用户只是许愿、提问或让你排查原因时，'
+        '先把诊断和修改方案告诉用户，问要不要改。无人值守轮次里不要改，'
         '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
         '自己为测试或排查新建的固化脚本用完删掉，不要删除用户的脚本。',
         ['list', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
@@ -684,11 +685,6 @@ class ScriptsTool(BaseTool):
                                 + effects_guidance())},
             'code': {'type': 'string',
                 'description': 'register 必填或 update 可选的源码。成功时 stdout 输出单行 JSON 对象；外部操作失败须把失败项写入 stderr 并以非零状态退出。'},
-            'change_basis': {'type': 'string', 'maxLength': 500,
-                'description': ('改已有固定脚本的逻辑（代码、入口、解释器、数据源、凭据引用）或 delete/rollback 时必填：用户本轮消息里'
-                                '明确要求或批准修改这个脚本的原话（逐字摘录，1～500 字）。愿望、设想或提问（如"要是也能…就好了"'
-                                '"能不能…"）不是批准：先把修改方案告诉用户并问要不要改，用户明确同意后再改；'
-                                '用到该脚本的监控都开了 allow_self_repair 时可不填。只改 description、新建 register 不需要。')},
             'entrypoint': {'type': 'string',
                 'description': '可选脚本入口标识（默认使用标准脚本主入口）。'},
             'interpreter': {'type': 'string',
@@ -735,8 +731,8 @@ class ScriptsTool(BaseTool):
     def _change_approval(self, params, action):
         if not callable(self.run_params_provider):
             return None
-        return change_approval_error(self.owner_home, 'script', params['script_id'], basis=params.get('change_basis'),
-                                     params=self.run_params_provider(), action=action)
+        return change_approval_error(self.owner_home, 'script', params['script_id'], params=self.run_params_provider(),
+                                     action=action)
 
     # LLM: 只使用宿主提供的项目；无显式项目时兼容已绑定runner范围，不从脚本元数据恢复权限。
     # 函数用途: 获取当前操作使用的项目根。

@@ -669,12 +669,11 @@ def test_workflow_change_lists_monitors_to_review(tmp_path, monkeypatch, identit
                              upgrade_policy="pinned")
         # 有监控依赖后保存要带 expected_revision（原有的 G1）；不带时的拒绝里列了依赖方，带上以后保存成功也要提醒。
         changed = call(action="save", workflow_id="round_flow", definition=flow(180),
-                       description="分析日志，最长 180 秒", expected_revision=first["descriptor"]["revision"],
-                       change_basis=save_basis)
+                       description="分析日志，最长 180 秒", expected_revision=first["descriptor"]["revision"])
         drafted = call(action="save", workflow_id="round_flow", draft=True, definition=flow(240))
         published = call(action="publish", workflow_id="round_flow", description="分析日志，最长 240 秒",
-                         expected_revision=changed["descriptor"]["revision"], change_basis=publish_basis)
-        rolled = call(action="rollback", workflow_id="round_flow", to_version=2, change_basis=rollback_basis,
+                         expected_revision=changed["descriptor"]["revision"])
+        rolled = call(action="rollback", workflow_id="round_flow", to_version=2,
                       expected_revision=published["descriptor"]["revision"])
         turn.runtime_status = "ok"
     for data in (changed, published, rolled):

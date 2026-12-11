@@ -3207,8 +3207,8 @@ class _SchedulerStoreSupport:
                 "版本号除了定义修改，也会随每轮运行（排程推进、记录上轮结果）自动增加"
             )
             error.current_version = int(job["version"])
-            error.next_action = (f"先用 schedule get 核对该任务定义没有被别人改动，再把 expected_version 改成 {job['version']} "
-                                 "原样重试同一请求；若定义已变，按最新定义合并修改后再提交。")
+            error.next_action = ("监控不用传版本号：去掉 expected_version 原样重试，宿主按当前内容改；"
+                                 "不放心时先用 schedule get 看一眼当前定义。")
             raise error
         return job
 

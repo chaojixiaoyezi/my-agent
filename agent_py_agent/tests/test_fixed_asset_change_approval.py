@@ -1,6 +1,7 @@
 # LLM: 真实SimpleAgent注册的scripts/workflows/schedule工具与真实调度账本，TUI(local/main)与飞书owner同测；不调用模型。
-# 模块用途: 守住P1-4：已有固定脚本/工作流的逻辑改动、删除、回滚、改skill绑定默认要用户批准（change_basis逐字引用
-#   用户本轮原话），无人值守轮次一律不能改，监控allow_self_repair全覆盖时可自修；描述同步与新建不受影响。
+# 模块用途: 守住12-11用户决定：前台轮改已有固定脚本/工作流直接改、不要求引用用户原话；删除正被工作流或监控使用的
+#   资产时第一次只告诉模型谁在用、不删，用户回答后的下一轮再删；无人值守轮次一律不能改，监控allow_self_repair全覆盖时
+#   可自修；描述同步与新建不受影响；已取消的change_basis传了明确拒绝。
 import json
 from types import SimpleNamespace
 
@@ -8,6 +9,8 @@ import pytest
 
 from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_anthropic_tool
+from agent_py_agent.agent.contracts.tool_input_schema import validate_tool_input
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
@@ -82,9 +85,10 @@ def _refused(pair, *, unattended):
 
 # LLM: 用参数构造本轮运行事实：gateway用户轮带原话；后台唤醒轮是无人值守。
 # 函数用途: 在指定运行事实下执行一组工具调用。
-def _in_run(agent, source, prompt, calls):
-    params = RunParams(run_id=f"run-{source}", request_id=f"req-{source}", attempt_id=f"att-{source}", save=False,
-                       source=source, root_user_prompt=prompt)
+def _in_run(agent, source, prompt, calls, *, run_id=None):
+    run_id = run_id or f"run-{source}"
+    params = RunParams(run_id=run_id, request_id=f"req-{run_id}", attempt_id=f"att-{run_id}", save=False,
+                       source=source, root_user_prompt=prompt, task_attributes={"conversation_thread_id": "thread-1"})
     with host_turn_scope(agent, "", params, reason="p14", tool_rounds=1) as turn:
         results = [call() for call in calls]
         turn.runtime_status = "ok"
@@ -118,19 +122,35 @@ def test_unattended_round_cannot_change_fixed_assets(tmp_path, monkeypatch, iden
 
 
 @pytest.mark.parametrize("identity", IDENTITIES)
-def test_user_turn_needs_verbatim_basis(tmp_path, monkeypatch, identity):
-    agent, _job_id = _seeded(tmp_path, monkeypatch, identity)
-    missing, wrong, approved = _in_run(agent, "gateway", USER_TEXT, [
-        lambda: _tool(agent, "scripts", action="update", effects="external", script_id="check_mail", expected_revision=1, code=CODE_V2, description="v2"),
-        lambda: _tool(agent, "scripts", action="update", effects="external", script_id="check_mail", expected_revision=1, code=CODE_V2, description="v2",
-                      change_basis="用户同意修改"),
-        # 换行被压成空格也算原话。
-        lambda: _tool(agent, "scripts", action="update", effects="external", script_id="check_mail", expected_revision=1, code=CODE_V2, description="v2",
-                      change_basis="邮箱巡检一直报错。 你直接把 check_mail 脚本改好吧"),
-    ])
-    assert "change_basis" in _refused(missing, unattended=False)["error"]
-    assert "原话" in _refused(wrong, unattended=False)["error"]
-    _ok(approved)
+def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_answer(tmp_path, monkeypatch, identity):
+    agent, job_id = _seeded(tmp_path, monkeypatch, identity)
+    changed, quoted, held, held_again, scratch, scratch_delete = _in_run(agent, "gateway", USER_TEXT, [
+        lambda: _tool(agent, "scripts", action="update", effects="external", script_id="check_mail", expected_revision=1,
+                      code=CODE_V2, description="v2"),
+        lambda: _tool(agent, "scripts", action="update", effects="external", script_id="check_mail", code=CODE_V1,
+                      description="v1", change_basis="你直接把 check_mail 脚本改好吧"),
+        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
+        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
+        lambda: _tool(agent, "scripts", action="register", effects="external", script_id="scratch", descriptor=_descriptor("scratch"),
+                      code=CODE_V1, description="没人用的临时脚本"),
+        lambda: _tool(agent, "scripts", action="delete", script_id="scratch"),
+    ], run_id="turn-1")
+    assert "邮箱巡检" in _ok(changed)["monitor_usage_note"]
+    # change_basis 已取消：工具参数里不再有它，传了按未声明字段明确拒绝。
+    result, payload = quoted
+    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS", payload
+    assert [issue["path"] for issue in payload["issues"]] == ["$.change_basis"]
+    for result, payload in (held, held_again):
+        # 同一轮重试也不删：用户还没回答。
+        assert not result.ok and result.error_code == "ASSET_IN_USE_ASK_USER", payload
+        assert payload["monitors"] == [job_id] and "邮箱巡检" in payload["error"] and "下一轮" in payload["next_action"]
+    _ok(scratch)
+    assert _ok(scratch_delete)["deleted"] is True
+    assert _ok(_tool(agent, "workflows", action="get", workflow_id="mail_flow"))["descriptor"]["id"] == "mail_flow"
+    (answered,) = _in_run(agent, "gateway", "删吧，监控我自己处理", [
+        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
+    ], run_id="turn-2")
+    assert _ok(answered)["deleted"] is True
     assert _ok(_tool(agent, "scripts", action="get", script_id="check_mail"))["code"] == CODE_V2
 
 
@@ -179,29 +199,23 @@ def test_allow_self_repair_switch_is_the_users_call(tmp_path, owner):
                             __tool_call_id="c1"))["job"]
     job_id, version = created["job_id"], created["version"]
     assert created.get("allow_self_repair") is False
-    refused = [
-        _schedule(host, "background_main_agent", text, action="update", job_id=job_id, expected_version=version,
-                  allow_self_repair=True, change_basis="允许自修"),
-        _schedule(host, "gateway", text, action="update", job_id=job_id, expected_version=version, allow_self_repair=True),
-        _schedule(host, "gateway", text, action="update", job_id=job_id, expected_version=version,
-                  allow_self_repair=True, change_basis="你可以随便改"),
-    ]
-    for result, payload in refused:
-        assert not result.ok and result.error_code == "ASSET_CHANGE_APPROVAL_REQUIRED", payload
+    refused, _ = _schedule(host, "background_main_agent", text, action="update", job_id=job_id, allow_self_repair=True)
+    assert not refused.ok and refused.error_code == "ASSET_CHANGE_APPROVAL_REQUIRED"
     assert host.scheduler_repository.get_job(job_id).get("allow_self_repair") is None
-    granted = _ok(_schedule(host, "gateway", text, action="update", job_id=job_id, expected_version=version,
-                            allow_self_repair=True, change_basis="允许自修"))
+    # 用户在场就直接改，不要求引用原话，也不要求版本号。
+    granted = _ok(_schedule(host, "gateway", text, action="update", job_id=job_id, allow_self_repair=True))
     assert granted["job"]["allow_self_repair"] is True
     assert host.scheduler_repository.get_job(job_id)["allow_self_repair"] is True
     turned_off = _ok(_schedule(host, "gateway", "别让它自己修了，关掉自修", action="update", job_id=job_id,
-                               expected_version=granted["job"]["version"], allow_self_repair=False, change_basis="关掉自修"))
+                               allow_self_repair=False))
     assert turned_off["job"]["allow_self_repair"] is False
     assert "allow_self_repair" not in host.scheduler_repository.get_job(job_id)
+    assert version < host.scheduler_repository.get_job(job_id)["version"]
 
 
-def test_change_basis_on_schedule_without_switch_is_rejected(tmp_path):
-    host = _schedule_host(tmp_path, SCHEDULE_OWNERS[0])
-    result, payload = _schedule(host, "gateway", USER_TEXT, action="create", name="邮箱巡检", prompt="检查邮箱",
-                                description="每 30 分钟检查邮箱", schedule_kind="every", every_seconds=1800,
-                                change_basis="你直接把 check_mail 脚本改好吧", __tool_call_id="c2")
-    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS", payload
+def test_schedule_schema_has_no_quote_or_version_fields(tmp_path):
+    # 模型的调用先过工具参数校验：引用原话和版本号都已取消，传了按未声明字段明确拒绝。
+    surface = tool_model_spec_to_anthropic_tool(ScheduleTool(_schedule_host(tmp_path, SCHEDULE_OWNERS[0])).model_spec)
+    for field, value in (("change_basis", "你直接把 check_mail 脚本改好吧"), ("expected_version", 3)):
+        check = validate_tool_input({"action": "pause", "job_id": "job_x", field: value}, surface["input_schema"])
+        assert not check.ok and [issue.path for issue in check.issues] == [f"$.{field}"]

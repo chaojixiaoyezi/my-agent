@@ -80,7 +80,7 @@ def test_provider_precheck_schema_accepts_native_arguments_and_create_persists_t
     job = _payload(result)["job"]
     assert job["precheck_enabled"] is True and job["precheck"] == expected
     assert agent.scheduler_repository.get_job(job["job_id"])["precheck"] == expected
-    cleared = {"action": "update", "job_id": job["job_id"], "expected_version": job["version"], "precheck": None,
+    cleared = {"action": "update", "job_id": job["job_id"], "precheck": None,
                "description": "合成：去掉前置检查后的说明"}
     assert validate_tool_input(cleared, surface).ok
     assert _payload(tool.execute(cleared))["job"]["precheck_enabled"] is False
@@ -277,7 +277,7 @@ def test_schedule_create_refuses_to_guess_thread_or_skill(tmp_path) -> None:
     assert invalid_grace.error_code == "SCHEDULER_INVALID_SCHEDULE"
 
 
-def test_schedule_mutations_require_version_and_run_now_is_durable(tmp_path) -> None:
+def test_schedule_mutations_need_no_version_and_run_now_is_durable(tmp_path) -> None:
     agent = _agent(tmp_path)
     tool = ScheduleTool(agent)
     job = _payload(
@@ -291,9 +291,10 @@ def test_schedule_mutations_require_version_and_run_now_is_durable(tmp_path) -> 
             }
         )
     )["job"]
-    denied = tool.execute({"action": "delete", "job_id": job["job_id"]})
-    assert denied.ok is False
-    assert denied.error_code == "TOOL_INVALID_ARGUMENTS"
+    # 12-11：监控不用传版本号（每轮运行都会推进版本，模型拿到的总是过期的），宿主按当前内容改。
+    for action in ("pause", "resume"):
+        changed = tool.execute({"action": action, "job_id": job["job_id"]})
+        assert changed.ok, changed.output
 
     run = _payload(tool.execute({"action": "run_now", "job_id": job["job_id"]}))["run"]
     assert run["status"] == "queued"
