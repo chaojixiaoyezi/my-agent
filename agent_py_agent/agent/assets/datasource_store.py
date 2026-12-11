@@ -1083,9 +1083,9 @@ class DatasourceStore(_DatasourceMigration):
         with closing(open_sqlite(replace(spec, read_only=False))) as conn:
             conn.execute('SELECT 1')
 
-    # LLM: workspace存在即优先，损坏不可回退Owner；只返回无秘密的原规格，SQLite路径每次重查。
-    # 函数用途: 解析当前作用域下的有效连接。
-    def get_datasource_spec(self, datasource_id, *, workspace_root=None):
+    # LLM: workspace存在即优先，损坏不可回退Owner；只返回无秘密的原规格，连接与测试读口每次重查SQLite路径范围。
+    # 函数用途: 按作用域读取连接规格，可选是否在本次读取时强校验SQLite路径位于当前工作区。
+    def _read_datasource_spec(self, datasource_id, *, workspace_root=None, verify_database_path=True):
         safe_asset_id(datasource_id)
         scopes = ('workspace', 'owner') if workspace_root is not None else ('owner',)
         for scope in scopes:
@@ -1096,12 +1096,17 @@ class DatasourceStore(_DatasourceMigration):
             spec = DatasourceConnectionSpec(**data)
             if spec.datasource_id != datasource_id or spec.scope != scope:
                 raise ValueError('DATASOURCE_RECORD_IDENTITY_MISMATCH')
-            if spec.kind == 'sqlite' and spec.database_path != ':memory:':
+            if verify_database_path and spec.kind == 'sqlite' and spec.database_path != ':memory:':
                 database_path(spec.database_path, self.owner_home, workspace_root)
             return spec
         raise KeyError('DATASOURCE_NOT_FOUND')
 
-    # LLM: 只经nofollow枚举本作用域，workspace覆盖Owner同ID；结果无秘密也不创建目录。
+    # LLM: workspace存在即优先，损坏不可回退Owner；只返回无秘密的原规格，SQLite路径每次重查。
+    # 函数用途: 解析当前作用域下的有效连接。
+    def get_datasource_spec(self, datasource_id, *, workspace_root=None):
+        return self._read_datasource_spec(datasource_id, workspace_root=workspace_root, verify_database_path=True)
+
+    # LLM: 只经nofollow枚举本作用域，workspace覆盖Owner同ID；列表只读持久化规格摘要，不因其它工作区保存的SQLite路径拒列整表。
     # 函数用途: 列出有效数据源公开摘要。
     def list_datasources(self, *, workspace_root=None):
         ids = set()
@@ -1112,7 +1117,8 @@ class DatasourceStore(_DatasourceMigration):
             except FileNotFoundError:
                 names = []
             ids.update(name[:-5] for name in names if name.endswith('.json'))
-        specs = (self.get_datasource_spec(key, workspace_root=workspace_root) for key in sorted(ids))
+        specs = (self._read_datasource_spec(key, workspace_root=workspace_root, verify_database_path=False)
+                 for key in sorted(ids))
         return [self.public_summary(spec) for spec in specs]
 
     # LLM: 连通性与结构验证分别标注，TCP成功不代表数据库认证成功，HTTP不绕过私网/SSRF限制。
