@@ -211,6 +211,38 @@ def test_drawer_persists_across_runs_with_credentials_and_delete_removes_it(tmp_
     assert not expected_drawer.exists(), "delete must remove <owner_home>/script_data/<script_id>/"
 
 
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_legacy_declared_systems_bound_explicit_credentials_and_save_keeps_disabled(tmp_path, kind):
+    space = _space(tmp_path, kind)
+    _submit(space, PORTAL, secret="SYNTHETIC_LEGACY_PORTAL_SECRET_4242")
+    _submit(space, LOG_PORTAL, secret="SYNTHETIC_LEGACY_LOG_SECRET_4243", alias=LOG_ALIAS)
+    owner_home = Path(space.agent.home_paths.owner_home_dir)
+    store = ScriptStore(owner_home, workspace_root=space.agent.root)
+    # 12-08 存下的旧脚本：声明过 PORTAL 站点和一个已轮换掉的旧凭据引用。
+    legacy = AssetDescriptor.from_dict({
+        "id": "legacy_portal", "kind": "script", "name": "旧门户脚本",
+        "access_targets": [{"target_id": "portal", "type": "http", "endpoint": PORTAL + "/login"}],
+        "credential_refs": [{"credential_ref": "cred_rotated_away", "alias": "portal-legacy"}],
+    })
+    store.save_script(legacy, "print('ok')\n")
+
+    allowed = _tool(space, "scripts", {"action": "run", "script_id": "legacy_portal", "credentials": [PORTAL]})
+    assert allowed.ok, allowed.output
+    refused = _tool(space, "scripts", {"action": "run", "script_id": "legacy_portal", "credentials": [LOG_ALIAS]})
+    data = json.loads(refused.output)
+    assert not refused.ok and data["error_code"] == "CREDENTIAL_NOT_AUTHORIZED" and data["started"] is False
+    assert LOG_ALIAS in data["error_message"] and "另存为新的 script_id" in data["error_message"]
+    _no_secret(space, allowed.output, refused.output)
+
+    store.set_enabled("legacy_portal", False)
+    saved = _tool(space, "scripts", {"action": "save", "script_id": "legacy_portal",
+                                     "description": "改一下说明", "code": "print('still ok')\n"})
+    assert saved.ok, saved.output
+    assert store.get_script("legacy_portal")["enabled"] is False
+    blocked = _tool(space, "scripts", {"action": "run", "script_id": "legacy_portal", "credentials": [PORTAL]})
+    assert not blocked.ok and json.loads(blocked.output)["started"] is False
+
+
 def test_two_credentials_reach_child_via_tool_and_run_fixed_script(tmp_path):
     space = _space(tmp_path, "user")
     sec_a = "SYNTHETIC_DUAL_CRED_A_1111"

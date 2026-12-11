@@ -1895,7 +1895,10 @@ class ScriptRunner:
 
                         raise CredentialInputError(
                             'CREDENTIAL_BINDING_INVALID',
-                            '凭据卡绑定的站点 origin 不在该固化脚本声明的 access_targets 范围内，未向子进程下发凭据。',
+                            f'凭据{(" " + target_key) if target_key else ""}的站点'
+                            f' {getattr(material, "origin", "") or "未知"} 不在这个固化脚本声明的访问站点'
+                            f'（{"、".join(lease.declared_origins)}）内，凭据未下发、脚本未启动。'
+                            '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
                             stage='authorization',
                             effect_outcome='not_started',
                         )

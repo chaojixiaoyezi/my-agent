@@ -37,7 +37,7 @@ from ..assets.descriptor import (
     clean_json,
     execution_definition_ref,
 )
-from ..assets.script_store import ScriptStore, _logic_ref, remove_script_drawer
+from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
@@ -787,7 +787,7 @@ def _build_scripts_spec():
             "code": {
                 "type": "string",
                 "minLength": 1,
-                "description": "save 必填：完整源码（出错写 stderr 并以非零退出）。运行时的工作目录与 MY_AGENT_SCRIPT_DATA_DIR 均为该脚本的持久化数据目录。",
+                "description": "save 必填：完整源码（出错写 stderr 并以非零退出）。运行时的工作目录与 MY_AGENT_SCRIPT_DATA_DIR 均为该脚本的持久化数据目录（只存水位线等状态，不要写入账号密码）。",
             },
             "interpreter": {
                 "type": "string",
@@ -1233,10 +1233,30 @@ def execute_fixed_script(
         elif targets:
             if callable(authority_check):
                 authority_check()
+            # 旧脚本声明过凭据或访问站点时，显式传入的凭据也只能是声明过的（新脚本未声明，不受限）；
+            #   按站点或别名命中的轮换新凭据照旧放行。
+            declared_origins = tuple(dict.fromkeys(_declared_origins(old)))
+            raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
+            declared_refs = {str(item.get("credential_ref")).strip() for item in raw_refs
+                             if isinstance(item, dict) and str(item.get("credential_ref") or "").strip()}
+            declared_aliases = {str(item.get("alias")).strip().lower() for item in raw_refs
+                                if isinstance(item, dict) and item.get("alias")}
+            declared_sites = set(_declared_origins(old, include_endpoint=True))
             for tgt in targets:
                 current_target = tgt
                 selection = credential_use.resolve_space_target(tgt, consumer="shell")
-                resolutions.append(_execution_facts(selection, tgt, auto=False))
+                facts = _execution_facts(selection, tgt, auto=False)
+                resolutions.append(facts)
+                if declared_refs and facts["credential_ref"] not in declared_refs and not (
+                        facts["origin"] in declared_sites
+                        or (facts["alias"] and facts["alias"].strip().lower() in declared_aliases)):
+                    raise CredentialInputError(
+                        "CREDENTIAL_NOT_AUTHORIZED",
+                        f"凭据 {tgt} 不是这个旧脚本声明过的系统，凭据未下发、脚本未启动。"
+                        '要用到其它系统，请用 scripts(action="save") 另存为新的 script_id 再运行。',
+                        stage="authorization",
+                        effect_outcome="not_started",
+                    )
                 lease_entries.append(
                     (
                         tgt,
@@ -1245,7 +1265,7 @@ def execute_fixed_script(
                             credential_use=credential_use,
                             authority_check=authority_check,
                             expected_definition_ref=def_ref,
-                            declared_origins=(),
+                            declared_origins=declared_origins,
                         ),
                     )
                 )
@@ -1747,8 +1767,8 @@ class ScriptsTool(BaseTool):
         if action == "delete":
             if (refusal := self._change_approval(params, "删除")) is not None:
                 raise refusal
+            # 抽屉只由脚本库在同一把锁里、且确实删掉定义后清理；删不掉（如工作区内置脚本）时抽屉原样保留。
             deleted = store.delete_script(script_id)
-            remove_script_drawer(self.owner_home, script_id)
             return {"deleted": bool(deleted), "script_id": script_id}
 
         raise ValueError(f"未知脚本 action: {action}")
@@ -1775,6 +1795,9 @@ class ScriptsTool(BaseTool):
                 "tags": list(prior.get("tags") or []),
                 "metadata": prior_meta,
             }
+            if prior.get("enabled") is False:
+                # 停用是 Owner 的运行闸：改说明或代码不能顺手重新启用。
+                raw_def["enabled"] = False
         descriptor = asset_descriptor_from_definition(raw_def, script_id, "script")
         metadata, stripped = model_metadata(descriptor.metadata)
         descriptor = replace(descriptor, metadata=metadata)
