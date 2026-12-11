@@ -35,7 +35,7 @@ risk_level: low
 
 ## 编写
 
-使用授权文件工具写入已确认的普通 Skill 根。按当前正式 frontmatter 规范填写 `name`、`description`、`when_to_use`、`tags`、`scope`、`risk_level`；`name` 使用加载器接受的名称。描述短，触发条件写场景，正文写可执行步骤。
+使用授权文件工具写入已确认的普通 Skill 根。按当前正式 frontmatter 规范填写 `name`、`description`、`when_to_use`、`tags`、`scope`、`risk_level`；`name` 使用加载器接受的名称。`description` 用 1–2 句非技术人员也能看懂的大白话，说清这个 Skill 做什么、什么时候用；`when_to_use` 写触发场景；正文写可执行步骤。
 
 长领域材料放 `references/`，已有脚本和模板用精确资源引用复用。只创建确实需要的文件，不制造空目录、重复副本或额外报告。不得修改人格、权限配置、安装记录或运行账本来模拟激活。
 

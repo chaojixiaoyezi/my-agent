@@ -54,6 +54,9 @@ jobs:
       - name: Check boolean switch binary law
         run: python3 scripts/check_boolean_switches_and_hot_reload.py
 
+      - name: Check tool schema budget
+        run: python3 scripts/check_tool_schema_budget.py
+
       - name: Lint with ruff
         run: ruff check agent_py_agent scripts setup.py package_boundary_policy.py
 
