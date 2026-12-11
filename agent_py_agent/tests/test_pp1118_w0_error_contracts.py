@@ -10,8 +10,8 @@ from agent_py_agent.agent.contracts.recovery import RECOVERY_ACTIONS, RecoveryAc
 
 def test_credential_recovery_checks_local_script_before_requesting_card():
     hint = error_contract('CREDENTIAL_INPUT_UNAVAILABLE').recovery_hint
-    assert hint.index('是否确需凭据') < hint.index('descriptor.credential_refs') < hint.index('[]')
-    assert '已有修改授权' in hint and '读回后再运行' in hint
+    assert hint.index('是否确需凭据') < hint.index('scripts(action="view"') < hint.index('scripts save') < hint.index('request_credentials') < hint.index('安全卡')
+    assert '已有修改授权' in hint and '保存后再运行' in hint
     assert all(term in hint for term in ('安全卡', '原任务', '原群', '本人私聊', '加密', '输入容量'))
 
 
