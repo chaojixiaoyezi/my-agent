@@ -349,6 +349,8 @@ def _outcome(name, data, ok=True, code='', *, effect_outcome='', failure_stage='
         )
         effect_outcome = 'unknown' if cleanup_unverified else ('not_started' if code == 'TOOL_INVALID_ARGUMENTS' else 'failed')
     plain = _plain(data)
+    if not next_action and not ok and isinstance(plain, dict) and isinstance(plain.get('next_action'), str):
+        next_action = plain['next_action']
     outcome = ToolHandlerOutcome(name, ok, json.dumps(plain, ensure_ascii=False), error_code=code,
         reported_error_code=reported_error_code,
         result_envelope=plain if isinstance(plain, dict) else {},
@@ -616,7 +618,7 @@ def _typed_descriptor_spec(spec):
         examples=(
             '{"action":"list"}',
             '{"action":"get","script_id":"daily_summary"}',
-            '{"action":"register","script_id":"daily_summary","code":"import json\\nprint(json.dumps({\\"result\\": 1}))\\n","descriptor":{"name":"每日汇总","access_targets":[],"data_sources":[],"credential_refs":[],"io_contract":{"inputs":[],"outputs":["result"]}}}',
+            '{"action":"register","script_id":"daily_summary","description":"输出每日汇总结果","effects":"read_only","code":"import json\\nprint(json.dumps({\\"result\\": 1}))\\n","descriptor":{"name":"每日汇总","access_targets":[],"data_sources":[],"credential_refs":[],"io_contract":{"inputs":[],"outputs":["result"]}}}',
         ),
     )
     return replace(spec, input_schema=schema, hints=hints, schema_hash='')
@@ -625,8 +627,10 @@ def _typed_descriptor_spec(spec):
 # LLM: Store与runner均绑定同一个可信Owner；纯schema/descriptor沿共享构造器，execute不接收执行身份或任意命令。
 # 类用途: 为Agent提供脚本目录、管理、源评估和受控运行工具。
 class ScriptsTool(BaseTool):
-    model_spec = _spec('scripts', '管理Owner固化脚本、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
-        '正式工作流步骤要交付文件时，写入宿主提供的MY_AGENT_RUN_OUT目录。'
+    model_spec = _spec('scripts', '管理、运行与回滚固化脚本，支持工作区脚本固化、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
+        '调用外部接口封禁、发送或写入失败时，将失败项写入 stderr 并以非零状态退出，才能按通知策略报告首次失败和恢复。'
+        '只记表或在正常输出写 {"ok":false} 不能代替非零退出。正式工作流的交付文件写入 MY_AGENT_RUN_OUT。'
+        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
         '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮明确要求或同意改它的话；'
         '愿望或提问不算，先问用户）；无人值守轮次里不要改，'
         '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
@@ -664,7 +668,7 @@ class ScriptsTool(BaseTool):
                                 '数据源或访问目标等逻辑时必填，否则返回 SCRIPT_EFFECTS_REQUIRED；也可单独传它补声明。'
                                 + effects_guidance())},
             'code': {'type': 'string',
-                'description': 'register 必填或 update 可选的脚本源码正文；运行时应向 stdout 输出单行 JSON 对象。'},
+                'description': 'register 必填或 update 可选的源码。成功时 stdout 输出单行 JSON 对象；外部操作失败须把失败项写入 stderr 并以非零状态退出。'},
             'change_basis': {'type': 'string', 'maxLength': 500,
                 'description': ('改已有固定脚本的逻辑（代码、入口、解释器、数据源、凭据引用）或 delete/rollback 时必填：用户本轮消息里'
                                 '明确要求或批准修改这个脚本的原话（逐字摘录，1～500 字）。愿望、设想或提问（如"要是也能…就好了"'
@@ -794,7 +798,9 @@ class ScriptsTool(BaseTool):
                     err_code = 'COMMAND_FAILED' if data.get('exit_code') not in (None, 0) else 'TOOL_RUNTIME_ERROR'
                     if raw_data_code:
                         rep_code = raw_data_code
-            if not ok and params.get('credential_ref'):
+            if err_code == 'ASSET_DISABLED_BY_OWNER':
+                next_act = data.get('escalation_context', {}).get('execution_error', {}).get('next_action', '')
+            if not ok and not next_act and params.get('credential_ref'):
                 eff = str(data.get('effect_outcome') or '')
                 if data.get('error_code') == 'SCRIPT_CREDENTIAL_ARTIFACT_BLOCKED':
                     err_code = 'ARTIFACT_VALIDATION_FAILED'

@@ -820,10 +820,16 @@ class _WorkflowRunLifecycle:
             definition = self.store.load_workflow_snapshot(workflow_run_id)
             if not operation_key and expected_revision is not None and expected_revision != record.revision:
                 raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
-            from .run_store import closed_by_newer_run
+            from .run_store import closed_by_newer_run, steps_awaiting_decision
             if closed_by_newer_run(record):
-                # 已被后续运行关闭（或已裁决）的运行不能就地续跑，避免与更新的运行并发；重做走 settle_run redo。
-                raise ValueError('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN')
+                from ..assets.asset_dependents import AssetActionError
+                from ..contracts.errors.workflow import closed_workflow_run_hint
+
+                pending = [step.step_id for step in steps_awaiting_decision(record)]
+                raise AssetActionError('WORKFLOW_RUN_CLOSED_BY_NEWER_RUN', {
+                    'workflow_run_id': workflow_run_id, 'awaiting_step_ids': pending,
+                    'effect_outcome': 'not_started', 'next_action': closed_workflow_run_hint(bool(pending)),
+                })
             self._require_workflow_enabled(definition)
             if operation_key:
                 self._authorize_run(record, 'preflight')
@@ -2498,8 +2504,11 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         descriptor = definition['descriptor']
         current = WorkflowStore(self.owner_home, workspace_root=self.workspace_root).get_workflow(descriptor['id'])
         business = current.descriptor.metadata.get('business_workflow', {}) if current is not None else {}
-        if (business.get('lifecycle', 'active') != 'active'
-                or definition.get('enabled', True) is False or descriptor.get('enabled', True) is False
+        if business.get('lifecycle', 'active') != 'active':
+            from .business_scope import WorkflowPolicyRefusal
+
+            raise WorkflowPolicyRefusal('WORKFLOW_RECYCLED')
+        if (definition.get('enabled', True) is False or descriptor.get('enabled', True) is False
                 or current is not None and not current.enabled):
             raise AssetDisabledError('workflow', descriptor['id'])
 
@@ -2513,7 +2522,7 @@ class WorkflowEngine(_WorkflowRunLifecycle):
                 except _EntrypointMissing:
                     script = None
             if script is not None and script.get('enabled', True) is False:
-                raise AssetDisabledError('script', spec['script_id'])
+                raise AssetDisabledError('script', spec['script_id'], scope_layer=script.get('scope_layer', 'owner'))
         self._require_skills_enabled(spec.get('skill_ids', ()))
 
     # LLM: 精确来源缺失交原宿主resolver处理，已发现Owner技能的关闭不能被外部分析回调绕过。
