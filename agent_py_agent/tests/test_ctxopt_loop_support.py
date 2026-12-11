@@ -50,7 +50,7 @@ def _loaded(monkeypatch, *, prompt="继续核对", source="cli", attrs=None, all
     from agent_py_agent.agent.capability import method_carry
 
     available = set(available if available is not None else {
-        *BACKGROUND_CONTINUATION_REQUIRED_TOOLS, "scripts", "workflows", "custom_plugin",
+        *BACKGROUND_CONTINUATION_REQUIRED_TOOLS, "scripts", "custom_plugin",
     })
     monkeypatch.setattr(loop_support, "thread_loaded_tools", lambda *_: set(thread))
     monkeypatch.setattr(method_carry, "prompt_method_ids", lambda *_: tuple(methods))
@@ -86,20 +86,20 @@ def test_background_context_lifecycle_and_explicit_task_tools_are_preloaded(monk
     assert "watch_stream" not in loaded
 
 
-@pytest.mark.parametrize("signal", ["selected", "method", "attributes", "skill", "workflow", "工作流", "脚本", "named"])
+@pytest.mark.parametrize("signal", ["selected", "method", "attributes", "skill", "脚本", "named"])
 def test_authoring_schema_preload_uses_current_run_signals(monkeypatch, signal):
     kwargs = {"selected": ("builtin:method",)} if signal == "selected" else {}
     if signal == "method":
         kwargs["methods"] = ("builtin:method",)
     if signal == "attributes":
-        kwargs["attrs"] = {"workflow_id": "workflow-1"}
-    if signal in {"skill", "workflow", "工作流", "脚本", "named"}:
+        kwargs["attrs"] = {"script_id": "script-1"}
+    if signal in {"skill", "脚本", "named"}:
         kwargs["prompt"] = "请使用 " + ("custom_plugin" if signal == "named" else signal)
-    assert {"skill_search", "scripts", "workflows"} <= _loaded(monkeypatch, **kwargs)
+    assert {"skill_search", "scripts"} <= _loaded(monkeypatch, **kwargs)
 
 
 def test_authoring_preload_cannot_widen_scope_and_keeps_recovery(monkeypatch):
-    loaded = _loaded(monkeypatch, prompt="创建 workflow", allowed=["read_file", "skill_search"],
+    loaded = _loaded(monkeypatch, prompt="创建 script", allowed=["read_file", "skill_search"],
                      carried=["read_artifact"], thread=["read_file"])
     assert loaded == {"read_file", "read_artifact", "skill_search"}
     assert _loaded(monkeypatch, prompt="你好", carried=["read_file"]) == {"read_file"}
@@ -130,10 +130,10 @@ def test_loop_support_authoring_first_generate_and_compact_share_native_schemas(
 
     monkeypatch.setattr(loop_support, "_initial_loop_loaded_tool_names", capture)
     allowed = ["read_file", "tool_search"] if restricted else None
-    agent.run("创建一个 workflow + skill", params=RunParams(save=False, allowed_tools=allowed))
+    agent.run("创建一个 script + skill", params=RunParams(save=False, allowed_tools=allowed))
     assert backend.calls == 1
     generated = {row["name"]: row for row in backend.kwargs[0]["tools"]}
-    authoring = {"skill_search", "scripts", "workflows"}
+    authoring = {"skill_search", "scripts"}
     if restricted:
         assert generated.keys() == set(allowed)
         assert not authoring.intersection(observed["loaded"])

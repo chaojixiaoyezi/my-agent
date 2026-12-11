@@ -48,9 +48,9 @@ def test_authoring_preload_stays_on_the_next_turn(tmp_path, monkeypatch):
         record = simulator.calls[index]
         assert record.hit_tokens >= CROSS_TURN_HIT_FLOOR * record.prompt_tokens, (record.hit_tokens, record.prompt_tokens)
     thread = chain.agent.conversation_store.threads.require(chain.threads["SIM"])
-    assert not {"scripts", "workflows"} & set(thread.loaded_tool_names)
-    assert {"scripts", "workflows"} <= set(thread.metadata["discovered_tool_history"])
-    assert {"scripts", "workflows"} <= set(tool_discovery.active_tools_for_compact(thread))
+    assert not {"scripts", "skill_search"} & set(thread.loaded_tool_names)
+    assert {"scripts", "skill_search"} <= set(thread.metadata["discovered_tool_history"])
+    assert {"scripts", "skill_search"} <= set(tool_discovery.active_tools_for_compact(thread))
 
 
 # 函数用途: 只写线程里还没有的名字，按名称排序追加；重复回合不再写盘。
@@ -94,13 +94,13 @@ def test_background_turn_preloads_are_not_persisted(tmp_path, monkeypatch, sourc
 
     agent, store, thread = _store_case(tmp_path)
     monkeypatch.setattr(method_carry, "prompt_method_ids", lambda *_: ())
-    snapshot = SimpleNamespace(available_tool_names=frozenset({"read_file", "skill_search", "scripts", "workflows"}),
+    snapshot = SimpleNamespace(available_tool_names=frozenset({"read_file", "skill_search", "scripts"}),
                                runtimes=(), presentation_deferred_names=frozenset())
     params = SimpleNamespace(source=source, allowed_tools=None, user_prompt="帮我写个脚本", context_scope="default",
                              task_attributes={"conversation_thread_id": thread.thread_id}, turn_trigger=None, config=None,
                              owner_policy=None)
     seed = SimpleNamespace(effective_contract_snapshot=None, selected_skill_ids=(), tool_runtime_snapshot=snapshot)
     loaded = loop_support._initial_loop_loaded_tool_names(agent, params, seed, SimpleNamespace(loaded_tool_names=set()))
-    assert {"scripts", "workflows"} <= loaded
+    assert {"scripts", "skill_search"} <= loaded
     persisted = set(store.threads.require(thread.thread_id).loaded_tool_names)
-    assert persisted == (set() if source == "background_main_agent" else {"skill_search", "scripts", "workflows"})
+    assert persisted == (set() if source == "background_main_agent" else {"skill_search", "scripts"})
