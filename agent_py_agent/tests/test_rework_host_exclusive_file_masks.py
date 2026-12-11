@@ -1,6 +1,6 @@
 """R1 / OPUS-R4-P0-01：宿主独占来源集合（config_path 与外部 file: 来源）在 Linux 以精确单文件遮罩隐藏，命令链路接线同一集合。
 
-真实 load_config、SimpleAgent 装配、脚本/工作流注册与 ScriptRunner、Shell 装配、插件规格工厂和 bwrap 参数编译；
+真实 load_config、SimpleAgent 装配、脚本保存与 ScriptRunner、Shell 装配、插件规格工厂和 bwrap 参数编译；
 Linux 编译边界只替换平台判定、就绪探针与进程启动点，bwrap 从不执行。真实 Seatbelt / bwrap 车道按平台与就绪跳过。
 来源全是临时合成文件，不含真实凭据。
 """
@@ -18,7 +18,6 @@ from unittest.mock import Mock
 import pytest
 
 from agent_py_agent.agent import plugin_sandbox
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.attempt import sandbox as attempt
 from agent_py_agent.agent.common.config_paths import DEFAULT_CONFIG
 from agent_py_agent.agent.core import SimpleAgent
@@ -86,16 +85,18 @@ def _assert_config_masked_last(argv: list[str], config_path: Path) -> None:
     assert argv[chdir - 3:chdir] == [*_MASK, str(config_path)], argv
 
 
-# 函数用途: 经原 scripts 工具注册并运行一个只打印空对象的脚本。
-def _run_registered_script(agent: SimpleAgent, script_id: str, interpreter: str):
+# 函数用途: 经原 scripts 工具保存并运行一个只打印空对象的脚本。
+def _run_saved_script(agent: SimpleAgent, script_id: str, interpreter: str):
     tool = agent.tools.tools["scripts"]
     code = "print('{}')" if interpreter == "python3" else "printf '{}\\n'"
-    registered = tool.execute({
-        "action": "register", "effects": "external", "description": "测试描述", "script_id": script_id, "code": code, "interpreter": interpreter,
-        "descriptor": {"name": script_id, "access_targets": [], "data_sources": [],
-                       "credential_refs": [], "io_contract": {"inputs": [], "outputs": []}},
+    saved = tool.execute({
+        "action": "save",
+        "script_id": script_id,
+        "description": "测试描述",
+        "code": code,
+        "interpreter": interpreter,
     })
-    assert registered.ok, registered.output
+    assert saved.ok, saved.output
     return tool.execute({"action": "run", "script_id": script_id})
 
 
@@ -127,7 +128,7 @@ def test_script_launch_succeeds_with_config_path_masked_last(tmp_path, monkeypat
     agent = SimpleAgent(config, project)
     try:
         assert not config_path.is_relative_to(Path(agent.home_paths.root) / "config")
-        result = _run_registered_script(agent, f"mask-{interpreter}", interpreter)
+        result = _run_saved_script(agent, f"mask-{interpreter}", interpreter)
     finally:
         agent.tools.close_mcp_clients()
     assert result.ok, result.output
@@ -141,39 +142,12 @@ def test_packaged_default_config_outside_every_script_mount_does_not_block_launc
     project.mkdir()
     agent = SimpleAgent(config, project)
     try:
-        result = _run_registered_script(agent, f"plain-{interpreter}", interpreter)
+        result = _run_saved_script(agent, f"plain-{interpreter}", interpreter)
     finally:
         agent.tools.close_mcp_clients()
     # 源码检出里的打包配置通常不在任何脚本挂载之下：不可见位置无需遮罩，启动不再失败关闭；若检出恰被挂载则只遮罩它。
     assert result.ok, result.output
     assert set(_final_masks(_single_business_start(linux_boundary))) <= {str(DEFAULT_CONFIG.resolve())}
-
-
-def test_workflow_script_step_launches_with_config_path_masked(tmp_path, monkeypatch, linux_boundary):
-    config = _config_for("packaged-default", tmp_path, monkeypatch)
-    project = tmp_path / "project"
-    project.mkdir()
-    agent = SimpleAgent(config, project)
-    try:
-        scripts = agent.tools.tools["scripts"]
-        registered = scripts.execute({
-            "action": "register", "effects": "external", "description": "测试描述", "script_id": "mask-step", "code": "print('{}')", "interpreter": "python3",
-            "descriptor": {"name": "mask-step", "access_targets": [], "data_sources": [],
-                           "credential_refs": [], "io_contract": {"inputs": [], "outputs": []}},
-        })
-        assert registered.ok, registered.output
-        workflows = agent.tools.tools["workflows"]
-        definition = {"descriptor": AssetDescriptor("mask-flow", "workflow", "mask-flow").to_dict(),
-                      "steps": [{"step_id": "collect", "name": "collect", "mode": "deterministic_script",
-                                 "script_id": "mask-step", "on_error": "fail"}]}
-        saved = workflows.execute({"action": "save", "description": "测试描述", "workflow_id": "mask-flow", "definition": definition})
-        assert saved.ok, saved.output
-        outcome = workflows.execute({"action": "run", "workflow_id": "mask-flow"})
-    finally:
-        agent.tools.close_mcp_clients()
-    assert outcome.ok, outcome.output
-    assert json.loads(outcome.output)["status"] == "succeeded", outcome.output
-    _assert_config_masked_last(_single_business_start(linux_boundary), Path(config.config_path).resolve())
 
 
 # 函数用途: 建一个 SimpleAgent，其部署配置的 feishu_app_secret 指向合成 file: 来源；命令经结构化读根看得到该部署目录。
