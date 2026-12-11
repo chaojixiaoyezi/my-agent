@@ -29,6 +29,7 @@ from .task_credentials import (
 
 CREDENTIAL_REF_PATTERN = r"^cred_[0-9a-f]{32}$"
 CREDENTIAL_FILE_ENV = "MY_AGENT_CREDENTIAL_FILE"
+CREDENTIAL_FILES_ENV = "MY_AGENT_CREDENTIAL_FILES"
 LINUX_CHILD_CREDENTIAL_DIR = "/dev/shm/.my-agent-credential"
 LINUX_CHILD_CREDENTIAL_MOUNT = f"{LINUX_CHILD_CREDENTIAL_DIR}/credential.json"
 _CREDENTIAL_REF_RE = re.compile(CREDENTIAL_REF_PATTERN)
@@ -166,14 +167,21 @@ def credential_scratch_dir() -> Iterator[tuple[Path, dict[str, bool]]]:
             _try_prune_empty_dir(parent)
 
 
-def _resolve_child_backend(sandbox_backend: str) -> tuple[str, str | None]:
+def _resolve_child_backend(sandbox_backend: str, *, slot_index: int = 0) -> tuple[str, str | None]:
     from ..tooling.sandbox import SandboxUnavailable
 
     normalized = str(sandbox_backend or "").strip().lower()
     if normalized in {"darwin", "macos", "seatbelt"}:
         return "darwin", None
     if normalized in {"linux", "bwrap"}:
-        return "linux", LINUX_CHILD_CREDENTIAL_MOUNT
+        if type(slot_index) is not int or slot_index < 0:
+            raise ValueError("credential slot_index must be a non-negative integer")
+        mount = (
+            LINUX_CHILD_CREDENTIAL_MOUNT
+            if slot_index == 0
+            else f"{LINUX_CHILD_CREDENTIAL_DIR}/credential_{slot_index}.json"
+        )
+        return "linux", mount
     raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: CREDENTIAL_FD_UNSUPPORTED_BACKEND:{normalized or 'unknown'}")
 
 
@@ -182,13 +190,14 @@ def credential_file_for_child(
     material: Any,
     *,
     sandbox_backend: str,
+    slot_index: int = 0,
 ) -> Iterator[ChildCredentialFile]:
     """先创建 0700/0600 排他文件、核验 inode 后立即 unlink 文件与空目录，再写入秘密并仅向子进程暴露只读 FD。"""
     from ..tooling.sandbox import SandboxUnavailable
 
     if os.name != "posix":
         raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_FD_POSIX_REQUIRED")
-    backend_kind, child_mount = _resolve_child_backend(sandbox_backend)
+    backend_kind, child_mount = _resolve_child_backend(sandbox_backend, slot_index=slot_index)
     raw_values = getattr(material, "values", None)
     if not isinstance(raw_values, Mapping):
         raise CredentialInputError(
@@ -617,8 +626,8 @@ def classify_credential_exception(
         raw_stage = str(exc.stage or default_stage)
         if code == "TOOL_INVALID_ARGUMENTS":
             if tool_name == 'scripts':
-                next_action = (f'请用 scripts(action="run", script_id=原脚本ID, credential_ref="{ref_hint}")；'
-                               'credential_ref 和 credential_target 只选其一，勿传空串或明文。')
+                next_action = ('请用 scripts(action="run", script_id=原脚本ID, credentials=["https://<目标系统地址>"])；'
+                               'credentials 传非空系统 URL 或别名数组，勿传空串或明文。')
             else:
                 next_action = (f'请修正参数后重试，例如 {tool_name}(command="python3 query.py", credential_ref="{ref_hint}")；'
                                '不要传入空串、明文密码或后台/PTY标志。')
@@ -728,6 +737,7 @@ def build_credential_telemetry(
 
 
 __all__ = [
+    "CREDENTIAL_FILES_ENV",
     "CREDENTIAL_FILE_ENV",
     "CREDENTIAL_REF_PATTERN",
     "LINUX_CHILD_CREDENTIAL_DIR",

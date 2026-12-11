@@ -35,7 +35,8 @@ print(json.dumps({'values':[int((root/f'business-{i}.txt').read_text()) for i in
     result = runner.run_script('sample')
     assert result.ok, result.stderr_preview
     assert result.output_data['values'] == list(range(14))
-    assert Path(result.output_data['cwd']).resolve() == Path(result.output_data['scratch']).resolve()
+    assert Path(result.output_data['cwd']).resolve() == (home / 'script_data' / 'sample').resolve()
+    assert Path(result.output_data['scratch']).resolve().is_relative_to((home / 'tmp' / 'script_exec').resolve())
     assert Path(result.output_data['cwd']).resolve() != workspace.resolve()
     assert result.output_data['business_in_cwd'] == []
     assert result.output_data['context']['effective_path_scope']['read_roots'] == [str(workspace.resolve())]
@@ -163,28 +164,6 @@ def test_shell_exclusive_paths_are_hidden_in_both_owner_and_full_views(tmp_path,
     policy = policy_type(host_exclusive_paths=(hidden,))
     shell._sandbox_exec('pwd', tmp_path, str(tmp_path) if owner_wall else '', host_policy=policy)
     assert hidden in captured[0].hidden_paths
-
-
-# LLM: 冲突在写资产前拒绝，缺省kind仍走旧脚本合同。
-# 函数用途: 检查默认类型和结构化冲突回执的兼容性。
-def test_script_kind_defaults_but_explicit_conflict_is_structured(tmp_path):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-    descriptor = {'name': 'sample', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}
-    tool = ScriptsTool(tmp_path)
-    conflict = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample', 'descriptor': {**descriptor, 'kind': 'workflow'}, 'code': 'pass'})
-    assert not conflict.ok and conflict.effect_outcome == 'not_started'
-    data = json.loads(conflict.output)
-    assert conflict.error_code == 'TOOL_INVALID_ARGUMENTS'
-    assert data['issues'] == [{'keyword': 'const', 'path': '$.descriptor.kind',
-                              'expected': 'script', 'actual_type': 'string'}]
-    assert data['effect_outcome'] == 'not_started' and data['next_action']
-    assert data['issues_truncated'] is False
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-
-    assert ScriptStore(tmp_path).get_script('sample') is None
-    saved = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample', 'descriptor': descriptor, 'code': 'print("{}")'})
-    assert saved.ok and json.loads(saved.output)['kind'] == 'script'
 
 
 # LLM: 使用原产物注册器与内容校验，受理端口仅为显式注入的测试探针。

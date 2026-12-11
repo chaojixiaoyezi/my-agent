@@ -136,7 +136,9 @@ def _init_guard():
     allow_net = bool(cfg.get("network_access", False))
     denied_ports = {int(p) for p in cfg.get("denied_ports", ()) if int(p) > 0}
     block_subproc = bool(cfg.get("block_subprocess", False))
-    cred_file_raw = str(cfg.get("credential_read_file") or "")
+    cred_files_raw = [str(item) for item in (cfg.get("credential_read_files") or ()) if str(item or "")]
+    if cfg.get("credential_read_file"):
+        cred_files_raw.append(str(cfg["credential_read_file"]))
     _guard_tls = threading.local()
     fsdecode = os.fsdecode
     perm_err = PermissionError
@@ -212,8 +214,8 @@ def _init_guard():
             _guard_tls.active = previous
 
     cred_file_paths = (
-        frozenset({Path(cred_file_raw), _resolve(cred_file_raw)})
-        if cred_file_raw
+        frozenset(p for raw_item in cred_files_raw for p in (Path(raw_item), _resolve(raw_item)))
+        if cred_files_raw
         else frozenset()
     )
 
@@ -662,7 +664,7 @@ class ScriptCredentialLease:
 
 def _sanitize_or_block_credential_run_out(
     folder: Path,
-    cred_lease: ScriptCredentialLease,
+    cred_lease: ScriptCredentialLease | tuple[ScriptCredentialLease, ...],
     *,
     max_files: int = 64,
     max_bytes: int = 64 * 1024 * 1024,
@@ -682,8 +684,10 @@ def _sanitize_or_block_credential_run_out(
     manifest = read_run_out_manifest(folder, max_files=max_files, max_bytes=max_bytes)
     if not manifest:
         return
-    turn_red = getattr(cred_lease.credential_use, "turn_redaction", None)
-    redactions = (turn_red,) if turn_red is not None else ()
+    leases = cred_lease if isinstance(cred_lease, tuple) else (cred_lease,)
+    redactions = tuple(
+        tr for lease in leases if (tr := getattr(lease.credential_use, "turn_redaction", None)) is not None
+    )
     for parts, _size in manifest:
         rel_parts = parts[1:]
         parent_parts = rel_parts[:-1]
@@ -746,7 +750,12 @@ def _sanitize_or_block_credential_run_out(
                 archive_phase="credential_artifact_gate",
                 path_role="run_out_binary",
             ) from exc
-        safe_text = turn_red.public_text(text) if turn_red is not None else str(redact_sensitive_value(text))
+        safe_text = text
+        if redactions:
+            for tr in redactions:
+                safe_text = tr.public_text(safe_text)
+        else:
+            safe_text = str(redact_sensitive_value(text))
         if safe_text != text:
             write_text_atomic_beneath(folder, parts, safe_text, file_mode=0o600)
 
@@ -854,18 +863,22 @@ def _network_access(metadata, override):
     return not targets or any(access_target_requires_network(target) for target in targets)
 
 
-# LLM: 从宿主副本清洗凭据及旧run-out，仅添加引用占位符；工作目录、HOME与TMPDIR均指向本次冻结目录。
+# LLM: 从宿主副本清洗凭据及旧run-out，仅添加引用占位符；HOME与TMPDIR指向本次冻结scratch，数据抽屉单独注入。
 # 函数用途: 准备脚本输入和不携带宿主密钥的环境。
-def _environment(metadata, folder, input_json, sources, *, host_credential_env_names=frozenset(), work_context=None):
+def _environment(metadata, folder, input_json, sources, *, host_credential_env_names=frozenset(), work_context=None,
+                 drawer_dir: Path | None = None):
     environment = scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names)
     # 不继承另一运行或操作者环境伪造的工作上下文；只有本启动器可注入当前冻结值。
     for key in tuple(environment):
         if key.startswith('MY_AGENT_SCRIPT_INPUT_') or key in (
                 'MY_AGENT_SCRIPT_WORK_CONTEXT_JSON', 'MY_AGENT_SCRIPT_WORK_CONTEXT_FILE', 'MY_AGENT_RUN_OUT',
-                'MY_AGENT_SCRIPT_WATERMARK_JSON'):
+                'MY_AGENT_SCRIPT_WATERMARK_JSON', 'MY_AGENT_SCRIPT_DATA_DIR',
+                'MY_AGENT_CREDENTIAL_FILE', 'MY_AGENT_CREDENTIAL_FILES'):
             environment.pop(key, None)
     environment.update(PYTHONIOENCODING='utf-8', PAGER='cat', GIT_PAGER='cat', HOME=str(folder), TMPDIR=str(folder),
                        MY_AGENT_DATA_SOURCES_JSON=json.dumps(sources, ensure_ascii=False, allow_nan=False))
+    if drawer_dir is not None:
+        environment['MY_AGENT_SCRIPT_DATA_DIR'] = str(drawer_dir)
     protocol = metadata.get('metadata', {}).get('script_input_protocol', 'script-input.v1')
     if protocol not in ('script-input.v1', 'script-input.v2'):
         raise ScriptInputTransportError('SCRIPT_INPUT_PROTOCOL_INVALID')
@@ -1097,10 +1110,16 @@ def _script_admission_owner_key(capture, folder) -> str:
 #   名额内、启动之前按已解出材料再核一次。不通过就不启动：名额由 _execute 归还，凭据 FD 与 scratch 由 _prepare 关闭清理，
 #   错误按原类型上抛，回执记未启动。
 # 函数用途: 拿到名额后复核 owner 代次、脚本凭据和暂存脚本的出站计划。
-def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: dict) -> None:
+def _recheck_before_launch(cred_leases: tuple[ScriptCredentialLease, ...], capture: dict) -> None:
     require_managed_owner_generation("native_script_launch")
-    if cred_lease is not None:
-        cred_lease.verify_before_attempt(capture.get('definition_ref', ''), capture.get('cred_material'))
+    lease_materials = capture.get('cred_lease_materials')
+    if lease_materials:
+        for lease, mat in lease_materials:
+            lease.verify_before_attempt(capture.get('definition_ref', ''), mat)
+    elif cred_leases:
+        single_mat = capture.get('cred_material')
+        for idx, lease in enumerate(cred_leases):
+            lease.verify_before_attempt(capture.get('definition_ref', ''), single_mat if idx == 0 else None)
     staging_network_check = capture.get('staging_network_check')
     if staging_network_check is not None:
         staging_network_check()
@@ -1113,7 +1132,11 @@ def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: di
 # 函数用途: 真正启动脚本并返回退出码、输出及超时或输出超限标记。
 def _execute(command, folder, environment, input_json, timeout, capture, *, cred_file=None, cred_redaction=None):
     # 连同数据源/守卫/继承环境与 argv 一起检查；不能截断环境或误报进程已启动。
-    cred_file = cred_file if cred_file is not None else (capture.get('cred_file') if isinstance(capture, dict) else None)
+    cred_files = list(capture.get('cred_files') or ()) if isinstance(capture, dict) else []
+    if not cred_files:
+        single = cred_file if cred_file is not None else (capture.get('cred_file') if isinstance(capture, dict) else None)
+        if single is not None:
+            cred_files = [single]
     cred_redaction = cred_redaction if cred_redaction is not None else (capture.get('cred_redaction') if isinstance(capture, dict) else None)
     size = sum(len((str(key) + '=' + str(value)).encode('utf-8')) + 1 for key, value in environment.items())
     size += sum(len(str(arg).encode('utf-8')) + 1 for arg in command)
@@ -1121,11 +1144,11 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
         raise ScriptInputTransportError('SCRIPT_ENVIRONMENT_LIMIT')
     spawn_cmd = command
     pass_fds: tuple[int, ...] = ()
-    if cred_file is not None:
+    if cred_files:
         from ..attempt.sandbox import adopt_prebuilt_landlock_ruleset
 
         spawn_cmd, landlock_fds = adopt_prebuilt_landlock_ruleset(command) if isinstance(command, list) else (command, ())
-        pass_fds = tuple(dict.fromkeys((*landlock_fds, int(cred_file.read_fd))))
+        pass_fds = tuple(dict.fromkeys((*landlock_fds, *(int(cf.read_fd) for cf in cred_files))))
     from ..tooling.process_registry import capture_owned_process_birth, observe_owned_posix_root
 
     with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
@@ -1311,6 +1334,79 @@ def parse_script_output(stdout, contract):
     return output, ''
 
 
+def _parse_flexible_script_output(stdout: str, contract: dict):
+    """固定脚本宽松输出解析：允许空输出（监控静默）或纯文本，仅在显式 v1 信封时解包投递意向。"""
+    stripped = stdout.strip()
+    if not stripped:
+        return {}, (), ''
+    try:
+        _check_json_depth(stripped)
+        value = json.loads(stripped)
+    except (ValueError, TypeError, RecursionError):
+        return {}, (), ''
+    if isinstance(value, dict) and 'protocol_version' in value:
+        return _parse_result_envelope(stripped, contract)
+    if isinstance(value, dict):
+        return payload(value), (), ''
+    return {}, (), ''
+
+
+def _apply_extra_credential_sandbox_rules(command: list[str], cred_files: list) -> list[str]:
+    """当携带多个凭据 FD 时，为第 2..N 个只读 FD 补齐 macOS Seatbelt 规则或 Linux bwrap 挂载。"""
+    if len(cred_files) <= 1 or not isinstance(command, list):
+        return command
+    if sys.platform == 'darwin':
+        if len(command) >= 3 and command[1] == '-p' and isinstance(command[2], str):
+            first_fd = getattr(cred_files[0], 'read_fd', None)
+            extra_lines: list[str] = []
+            for cf in cred_files[1:]:
+                rfd = getattr(cf, 'read_fd', None)
+                epath = str(getattr(cf, 'env_path', '') or '')
+                if type(rfd) is not int or rfd < 3 or epath != f'/dev/fd/{rfd}':
+                    raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: CREDENTIAL_FD_SPEC_INVALID')
+                lit = json.dumps(epath)
+                extra_lines.append(f'(allow file-read* (literal {lit}))')
+                extra_lines.append(f'(deny file-write* (literal {lit}))')
+            extra_block = '\n'.join(extra_lines)
+            profile = command[2]
+            anchor = f'(deny file-write* (literal "/dev/fd/{first_fd}"))'
+            if anchor in profile:
+                profile = profile.replace(anchor, f'{anchor}\n{extra_block}', 1)
+            else:
+                profile = f'{profile}\n{extra_block}'
+            return [command[0], command[1], profile, *command[3:]]
+        return command
+    if sys.platform.startswith('linux'):
+        from ..user_space.task_credential_material import LINUX_CHILD_CREDENTIAL_DIR
+
+        extra_mounts: list[str] = []
+        for cf in cred_files[1:]:
+            rfd = getattr(cf, 'read_fd', None)
+            target = str(getattr(cf, 'child_mount', None) or getattr(cf, 'env_path', '') or '')
+            if type(rfd) is not int or rfd < 3 or not target.startswith(f'{LINUX_CHILD_CREDENTIAL_DIR}/'):
+                raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: CREDENTIAL_FD_MOUNT_SPEC_INVALID')
+            extra_mounts.extend(['--perms', '0600', '--ro-bind-data', str(rfd), target])
+        for idx in range(len(command) - 1):
+            if command[idx] == '--remount-ro' and command[idx + 1] == LINUX_CHILD_CREDENTIAL_DIR:
+                return [*command[:idx], *extra_mounts, *command[idx:]]
+    return command
+
+
+def _normalized_runner_cred_entries(runner) -> tuple[tuple[str, ScriptCredentialLease], ...]:
+    """统一归一多凭据 _credential_leases 与旧单凭据 _credential_lease。"""
+    raw_multi = getattr(runner, '_credential_leases', None)
+    if raw_multi:
+        entries: list[tuple[str, ScriptCredentialLease]] = []
+        for item in raw_multi:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], ScriptCredentialLease):
+                entries.append((str(item[0] or ''), item[1]))
+            elif isinstance(item, ScriptCredentialLease):
+                entries.append(('', item))
+        return tuple(entries)
+    single: ScriptCredentialLease | None = getattr(runner, '_credential_lease', None)
+    if single is not None:
+        return (('', single),)
+    return ()
 # LLM: 新控制字段仅在显式协议中解析；旧业务JSON即使含delivery_intents也原样保留；全批先验再有任何受理。
 # 函数用途: 解开版本化结果，校验业务IO和不可变投递意向，不发送消息或登记成功。
 def _parse_result_envelope(stdout, contract):
@@ -1678,13 +1774,16 @@ class ScriptRunner:
                     raise refusal
 
             capture['staging_network_check'] = recheck_staging_network
-        cred_lease: ScriptCredentialLease | None = getattr(self, '_credential_lease', None)
+        cred_entries = _normalized_runner_cred_entries(self)
+        cred_leases = tuple(lease for _target, lease in cred_entries)
+        has_cred = bool(cred_leases)
         timings = capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))
         clock = time.monotonic()
         _, metadata = load_script(self.owner_home, script_id, workspace_root=self.workspace_root)
         capture['definition_ref'] = execution_definition_ref(metadata, kind='script')
-        if cred_lease is not None:
-            cred_lease.verify_before_attempt(capture['definition_ref'])
+        if has_cred:
+            for lease in cred_leases:
+                lease.verify_before_attempt(capture['definition_ref'])
             if not self.use_sandbox or os.name != 'posix' or sys.platform not in ('darwin', 'linux'):
                 raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SCRIPT_CREDENTIAL_SANDBOX_REQUIRED')
             if sys.platform == 'linux':
@@ -1714,11 +1813,17 @@ class ScriptRunner:
         clock = time.monotonic()
         root = self.owner_home / 'tmp' / 'script_exec'
         ensure_private_dir(root, canonical_root=self.owner_home)
+        drawer_base = self.owner_home / 'script_data'
+        ensure_private_dir(drawer_base, canonical_root=self.owner_home)
+        drawer_dir = drawer_base / script_id
+        ensure_private_dir(drawer_dir, canonical_root=self.owner_home)
         staging_root = Path(tempfile.mkdtemp(prefix=f'{script_id}_', dir=root))
         folder = staging_root
+        capture['scratch_folder'] = folder
+        capture['drawer_dir'] = drawer_dir
         ds_runtime = None
         cred_stack = ExitStack()
-        cred_file = None
+        cred_files: list = []
         cancelling: ToolCancelled | None = None
         # 出站规划持有路由租约：脚本进程组由 _execute 回收后，在本上下文退出时释放。
         egress: SandboxEgressPlan | None = None
@@ -1729,6 +1834,7 @@ class ScriptRunner:
                     folder = materialize_script(self.owner_home, history, staging_root)
                 except AssetHistoryError as exc:
                     raise _HistorySnapshotMissing('history_blob_missing') from exc
+            capture['scratch_folder'] = folder
             entrypoint = safe_path(folder, metadata.get('entrypoint', 'main.py'))
             if history is None:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, entrypoint.name),
@@ -1756,45 +1862,59 @@ class ScriptRunner:
                     context['run_out_dir'] = str(folder / 'run_out')
             capture['work_context'] = context
             env = _environment(metadata, folder, input_json, sources,
-                host_credential_env_names=self.host_credential_env_names, work_context=context)
+                host_credential_env_names=self.host_credential_env_names, work_context=context,
+                drawer_dir=drawer_dir)
             if target is not None:
                 env['MY_AGENT_RUN_OUT'] = str(folder / 'run_out')
             ds_runtime = ScriptDatasourceRuntime(self.owner_home, metadata, folder, env, timeout,
                 capture if capture is not None else {}, workspace_root=self.workspace_root)
-            private_roots = _script_private_roots(self.owner_home, self.workspace_root) if (self.restrict_to_roots or cred_lease is not None) else ()
+            private_roots = _script_private_roots(self.owner_home, self.workspace_root) if (self.restrict_to_roots or has_cred) else ()
             host = self.host_path_protection
             protected_paths = tuple(dict.fromkeys((*self.write_protection.absolute_paths, *host.readonly)))
             # 数据源写者复核依赖的精确规格/闸门叶：沙箱与Python守卫都按只读保护，更宽写根下也不可改写；不单独改变守卫启用条件。
             readonly_paths = tuple(dict.fromkeys((*protected_paths, *ds_runtime.readonly_control_paths)))
             denied_write_roots = tuple(dict.fromkeys((*private_roots, *self.write_protection.denied_roots)))
             hidden_paths = tuple(dict.fromkeys((*host.hidden, *self.host_exclusive_paths)))
-            if cred_lease is not None:
+            if has_cred:
                 from ..user_space.task_credential_material import (
                     CREDENTIAL_FILE_ENV,
+                    CREDENTIAL_FILES_ENV,
                     credential_file_for_child,
                     credential_staging_root,
                 )
 
                 hidden_paths = tuple(dict.fromkeys((*hidden_paths, credential_staging_root())))
-                material = cred_stack.enter_context(
-                    cred_lease.credential_use(cred_lease.credential_ref, consumer='shell')
-                )
-                if cred_lease.declared_origins and str(getattr(material, 'origin', '') or '') not in cred_lease.declared_origins:
-                    from ..user_space.task_credential_storage import CredentialInputError
-
-                    raise CredentialInputError(
-                        'CREDENTIAL_BINDING_INVALID',
-                        '凭据卡绑定的站点 origin 不在该固化脚本声明的 access_targets 范围内，未向子进程下发凭据。',
-                        stage='authorization',
-                        effect_outcome='not_started',
+                cred_files_map: dict[str, str] = {}
+                lease_materials: list[tuple[ScriptCredentialLease, object]] = []
+                for idx, (target_key, lease) in enumerate(cred_entries):
+                    material = cred_stack.enter_context(
+                        lease.credential_use(lease.credential_ref, consumer='shell')
                     )
-                cred_file = cred_stack.enter_context(
-                    credential_file_for_child(material, sandbox_backend=_platform.system())
-                )
-                env[CREDENTIAL_FILE_ENV] = str(cred_file.env_path)
-                capture['cred_material'] = material
-                capture['cred_file'] = cred_file
-                capture['cred_redaction'] = getattr(cred_lease.credential_use, 'redaction', None)
+                    if lease.declared_origins and str(getattr(material, 'origin', '') or '') not in lease.declared_origins:
+                        from ..user_space.task_credential_storage import CredentialInputError
+
+                        raise CredentialInputError(
+                            'CREDENTIAL_BINDING_INVALID',
+                            '凭据卡绑定的站点 origin 不在该固化脚本声明的 access_targets 范围内，未向子进程下发凭据。',
+                            stage='authorization',
+                            effect_outcome='not_started',
+                        )
+                    cf = cred_stack.enter_context(
+                        credential_file_for_child(material, sandbox_backend=_platform.system(), slot_index=idx)
+                    )
+                    cred_files.append(cf)
+                    lease_materials.append((lease, material))
+                    map_key = target_key or str(getattr(material, 'origin', '') or lease.credential_ref)
+                    if map_key:
+                        cred_files_map[map_key] = str(cf.env_path)
+                env[CREDENTIAL_FILE_ENV] = str(cred_files[0].env_path)
+                env[CREDENTIAL_FILES_ENV] = json.dumps(cred_files_map, ensure_ascii=False)
+                capture['cred_material'] = lease_materials[0][1]
+                capture['cred_lease_materials'] = tuple(lease_materials)
+                capture['cred_file'] = cred_files[0]
+                capture['cred_files'] = tuple(cred_files)
+                capture['cred_redaction'] = getattr(cred_leases[-1].credential_use, 'redaction', None)
+            first_cred_file = cred_files[0] if cred_files else None
             command = [executable, '-I', '-B', str(entrypoint)] if interpreter == 'python3' else [executable, str(entrypoint)]
             applied_sandbox = False
             exact_read_scope = self.read_scope_mode == 'exact'
@@ -1802,23 +1922,25 @@ class ScriptRunner:
             if exact_read_scope and interpreter == 'python3':
                 runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(executable))
             if exact_read_scope:
-                _validate_exact_owner_roots((*runtime_read_roots, *ds_runtime.read_roots),
+                _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, *ds_runtime.read_roots),
                                            self.owner_scope_root, self.agent_home_root)
+            child_cwd = folder if history is not None else drawer_dir
             if self.use_sandbox:
-                shared_root = folder if (self.restrict_to_roots or cred_lease is not None) else self.owner_home
+                shared_root = child_cwd if (self.restrict_to_roots or has_cred) else self.owner_home
                 shared_skill_roots = ()
                 if (sys.platform.startswith('linux') and self.owner_scope_root is not None
                         and self.agent_home_root is not None and not exact_read_scope
-                        and not self.restrict_to_roots and cred_lease is None):
+                        and not self.restrict_to_roots and not has_cred):
                     # 普通 owner 已有共享 Skill 的读取权限。Linux 空根沙箱需要显式只读挂载。
                     skills = self.agent_home_root / 'shared' / 'skills'
                     if skills.is_dir() and skills.resolve(strict=False) == skills:
                         shared_skill_roots = (skills,)
                 sandbox = AttemptExecutionSandbox(AttemptSandboxSpec(
-                    attempt_view=folder, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
-                    extra_write_roots=(folder, *self.extra_write_roots, *ds_runtime.write_roots),
-                    public_read_roots=tuple(dict.fromkeys((*runtime_read_roots, *self.public_read_roots,
-                                                          *ds_runtime.read_roots, *shared_skill_roots))),
+                    attempt_view=child_cwd, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
+                    extra_write_roots=(folder, drawer_dir, *self.extra_write_roots, *ds_runtime.write_roots),
+                    public_read_roots=tuple(dict.fromkeys((folder, drawer_dir, *runtime_read_roots,
+                                                          *self.public_read_roots, *ds_runtime.read_roots,
+                                                          *shared_skill_roots))),
                     private_read_roots=private_roots,
                     protected_write_paths=readonly_paths,
                     write_scope_denied_roots=denied_write_roots,
@@ -1827,20 +1949,20 @@ class ScriptRunner:
                     protected_write_patterns=host.patterns,
                     protected_directory_write_patterns=host.directory_write_patterns,
                     protected_directory_unlink_patterns=host.directory_unlink_patterns,
-                    implicit_attempt_write_roots=not exact_read_scope and cred_lease is None,
+                    implicit_attempt_write_roots=not exact_read_scope and not has_cred,
                     read_only_root=exact_read_scope,
                     read_mode='allowlist' if exact_read_scope else None,
                     system_read_roots=system_read_roots,
                     network_access=net_allowed,
                     deny_gateway_ports=denied_ports if net_allowed else (),
-                    credential_file=cred_file,
+                    credential_file=first_cred_file,
                     egress_route=egress.route,
                 ))
-                if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or cred_lease is not None):
+                if _can_apply_sandbox(sandbox, strict=self.strict_sandbox or has_cred):
                     applied_sandbox = True
             if (not net_allowed or egress.route is not None) and not applied_sandbox:
                 raise _network_sandbox_refusal('NESTED_SHELL_SANDBOX_UNAVAILABLE')
-            enforces_scope = exact_read_scope or self.restrict_to_roots or cred_lease is not None or bool(self.owner_scope_root or hidden_paths or protected_paths
+            enforces_scope = exact_read_scope or self.restrict_to_roots or has_cred or bool(self.owner_scope_root or hidden_paths or protected_paths
                 or denied_write_roots or host.patterns or host.directory_write_patterns or host.directory_unlink_patterns)
             guarded = enforces_scope and interpreter == 'python3'
             if guarded:
@@ -1848,11 +1970,12 @@ class ScriptRunner:
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, guard.name),
                                           _PYTHON_GUARD_CODE, file_mode=0o700)
                 resolved_folder = folder.resolve(strict=False)
-                write_roots = (resolved_folder, *self.extra_write_roots, *ds_runtime.write_roots, Path('/dev'))
+                resolved_drawer = drawer_dir.resolve(strict=False)
+                write_roots = (resolved_folder, resolved_drawer, *self.extra_write_roots, *ds_runtime.write_roots, Path('/dev'))
                 persona_paths = tuple(path.resolve(strict=False) for path in persona_process_protected_paths(self.owner_home))
                 guard_cfg = {
                     'read_scope_mode': self.read_scope_mode,
-                    'read_roots': [str(p) for p in (resolved_folder, *self.public_read_roots, *self.extra_write_roots, *ds_runtime.read_roots)],
+                    'read_roots': [str(p) for p in (resolved_folder, resolved_drawer, *self.public_read_roots, *self.extra_write_roots, *ds_runtime.read_roots)],
                     'runtime_read_roots': [str(p) for p in (*runtime_read_roots, *system_read_roots)],
                     'owner_scope_root': str(self.owner_scope_root or ''),
                     'agent_home_root': str(self.agent_home_root or ''),
@@ -1868,8 +1991,9 @@ class ScriptRunner:
                     'denied_ports': list(denied_ports),
                     'block_subprocess': not applied_sandbox,
                 }
-                if cred_file is not None:
-                    guard_cfg['credential_read_file'] = str(cred_file.env_path)
+                if cred_files:
+                    guard_cfg['credential_read_file'] = str(cred_files[0].env_path)
+                    guard_cfg['credential_read_files'] = [str(cf.env_path) for cf in cred_files]
                 env['MY_AGENT_SCRIPT_GUARD_JSON'] = json.dumps(guard_cfg)
                 command = [executable, '-I', '-B', str(guard), str(entrypoint)]
             elif enforces_scope and not applied_sandbox:
@@ -1883,10 +2007,12 @@ class ScriptRunner:
             clock = time.monotonic()
             if applied_sandbox:
                 command = sandbox.build_argv(command)
+                if len(cred_files) > 1:
+                    command = _apply_extra_credential_sandbox_rules(command, cred_files)
                 if sys.platform == 'linux' and interpreter == 'python3':
                     command = _linux_python_loader_argv(command, env, executable, runtime_read_roots)
             timings['directory_discovery_ms'] += (time.monotonic() - clock) * 1000
-            yield metadata, sources, (command, str(folder), env, input_json, timeout)
+            yield metadata, sources, (command, str(child_cwd), env, input_json, timeout)
         except ToolCancelled as exc:
             # 取消是本次尝试的首要终态：下方各拆除步骤照常执行，其异常只记诊断，不能替换取消而改判为配置/清理失败。
             cancelling = exc
@@ -1903,8 +2029,8 @@ class ScriptRunner:
                     _record_teardown_error(capture, 'credential_close', 'credential_file', exc)
                 finally:
                     # 回收回执只写已核实事实：关闭失败时也读凭据文件自身状态，不留默认值冒充已关闭。
-                    if cred_file is not None:
-                        capture['cred_fd_closed'] = cred_file.fd_closed
+                    if cred_files:
+                        capture['cred_fd_closed'] = all(cf.fd_closed for cf in cred_files)
             finally:
                 try:
                     if ds_runtime is not None:
@@ -1937,13 +2063,19 @@ class ScriptRunner:
     # LLM: 原摘要/超时/沙箱链不变；run-out清理前暂存、清理后发表；归档异常硬失败并透传有界脱敏首因。
     # 函数用途: 执行脚本并返回结构化结果，单步调试可显式禁止资产摘要写入。
     def run_script(self, script_id, inputs=None, *, timeout_seconds: int | float | None = None,
-                   override_data_sources=None, network_access: bool | None = None, record_summary: bool = True):
+                   override_data_sources=None, network_access: bool | None = None, record_summary: bool = True,
+                   require_json_output: bool = True):
         from ..tooling.sandbox import SandboxUnavailable
         from ..user_space.task_credential_storage import CredentialInputError
 
         if type(record_summary) is not bool:
             raise ValueError('record_summary必须是布尔值')
-        cred_lease: ScriptCredentialLease | None = getattr(self, '_credential_lease', None)
+        if type(require_json_output) is not bool:
+            raise ValueError('require_json_output必须是布尔值')
+        cred_entries = _normalized_runner_cred_entries(self)
+        cred_leases = tuple(lease for _target, lease in cred_entries)
+        has_cred = bool(cred_leases)
+        parse_envelope = _parse_result_envelope if require_json_output else _parse_flexible_script_output
         # 每次启动尝试在第一道启动前闸门之前取得唯一 launch_id；重试同一逻辑任务会得到新值，不能用可重现的 run_id 代替。
         launch_id = uuid.uuid4().hex
         started_at, timer = time.time(), time.monotonic()
@@ -1962,22 +2094,23 @@ class ScriptRunner:
                 metadata, sources, execution = prepared
                 # 原生脚本进程启动前复核受管原代次；失效时进程未启动。排队拿到名额后、启动前再核一次（Q-04）。
                 require_managed_owner_generation("native_script_launch")
-                capture['prelaunch_check'] = lambda: _recheck_before_launch(cred_lease, capture)
+                capture['prelaunch_check'] = lambda: _recheck_before_launch(cred_leases, capture)
                 exit_code, stdout, stderr, error, cleanup = _execute(*execution, capture)
+                scratch_folder = Path(capture.get('scratch_folder') or execution[1])
                 if capture.get('run_out_target') is not None and not error and exit_code == 0 and not cleanup:
                     capture['phase'] = 'finalize'
-                    output, intents, error = _parse_result_envelope(stdout, metadata.get('io_contract', {}))
+                    output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
                     envelope_parsed = True
                     if not error:
-                        if cred_lease is not None:
+                        if has_cred:
                             _sanitize_or_block_credential_run_out(
-                                Path(execution[1]),
-                                cred_lease,
+                                scratch_folder,
+                                cred_leases,
                                 max_files=self.RUN_OUT_MAX_FILES,
                                 max_bytes=self.RUN_OUT_MAX_BYTES,
                             )
                         batch = RunArtifactBatch(capture['run_out_target'], self.run_out_quota)
-                        batch.stage(Path(execution[1]), max_files=self.RUN_OUT_MAX_FILES, max_bytes=self.RUN_OUT_MAX_BYTES)
+                        batch.stage(scratch_folder, max_files=self.RUN_OUT_MAX_FILES, max_bytes=self.RUN_OUT_MAX_BYTES)
             if cleanup:
                 if exit_code is None and not error:
                     error = 'SCRIPT_CLEANUP_ERROR'
@@ -1985,15 +2118,16 @@ class ScriptRunner:
                 error = 'SCRIPT_EXIT_NONZERO'
             if not error and not envelope_parsed:
                 capture['phase'] = 'finalize'
-                output, intents, error = _parse_result_envelope(stdout, metadata.get('io_contract', {}))
+                output, intents, error = parse_envelope(stdout, metadata.get('io_contract', {}))
             if cleanup:
                 error = error or 'SCRIPT_CLEANUP_ERROR'
             if not error:
-                if cred_lease is not None:
-                    turn_red = getattr(cred_lease.credential_use, 'turn_redaction', None)
-                    if turn_red is not None:
-                        output = turn_red.redact_value(output)
-                        intents = turn_red.redact_value(intents)
+                if has_cred:
+                    for lease in cred_leases:
+                        turn_red = getattr(lease.credential_use, 'turn_redaction', None)
+                        if turn_red is not None:
+                            output = turn_red.redact_value(output)
+                            intents = turn_red.redact_value(intents)
                 self._admit_delivery(intents, output, metadata, capture.get('work_context'), receipts=delivery_receipts)
                 if batch is not None and batch.artifacts:
                     output_dir, output_artifacts = batch.publish()
@@ -2016,7 +2150,7 @@ class ScriptRunner:
             _stamp_launch_id(exc, launch_id)
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            if cred_lease is not None and not capture.get('started') and not isinstance(
+            if has_cred and not capture.get('started') and not isinstance(
                 exc, (_EntrypointMissing, _HistorySnapshotMissing, AssetDisabledError, ScriptInputTransportError, RunOutError)
             ) and any(tok in str(exc) for tok in ('凭据', '不属于', '身份无法核验', '无权', '已过期', '已撤销', '未就绪')):
                 _stamp_launch_id(exc, launch_id)
@@ -2059,18 +2193,19 @@ class ScriptRunner:
             stderr += '\n进程组清理失败: ' + cleanup['message']
         output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown = redact_datasource_values(
             [output, stdout, stderr, cleanup, execution_error, inputs, sources, teardown], capture.get('datasource_secrets', ()))
-        if cred_lease is not None:
-            turn_red = getattr(cred_lease.credential_use, 'turn_redaction', None)
-            if turn_red is not None:
-                output = turn_red.redact_value(output)
-                stdout = turn_red.public_text(stdout)
-                stderr = turn_red.public_text(stderr)
-                cleanup = turn_red.redact_value(cleanup)
-                execution_error = turn_red.redact_value(execution_error)
-                teardown = turn_red.redact_value(teardown)
-                inputs = turn_red.redact_value(inputs)
-                sources = turn_red.redact_value(sources)
-                delivery_receipts = list(turn_red.redact_value(delivery_receipts))
+        if has_cred:
+            for lease in cred_leases:
+                turn_red = getattr(lease.credential_use, 'turn_redaction', None)
+                if turn_red is not None:
+                    output = turn_red.redact_value(output)
+                    stdout = turn_red.public_text(stdout)
+                    stderr = turn_red.public_text(stderr)
+                    cleanup = turn_red.redact_value(cleanup)
+                    execution_error = turn_red.redact_value(execution_error)
+                    teardown = turn_red.redact_value(teardown)
+                    inputs = turn_red.redact_value(inputs)
+                    sources = turn_red.redact_value(sources)
+                    delivery_receipts = list(turn_red.redact_value(delivery_receipts))
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。
@@ -2081,8 +2216,8 @@ class ScriptRunner:
             delivery_unverified=bool(delivery_receipts) or delivery_unverified,
         ) if capture.get('started') and error else ('', '')
         context = {'script_id': script_id, 'error_code': error, 'exit_code': exit_code,
-                   'stderr_preview': stderr[:PREVIEW_CHARS], 'stdout_tail': stdout[:PREVIEW_CHARS],
-                   'stderr_tail': stderr[:PREVIEW_CHARS], 'input_payload': inputs, 'data_sources': sources, 'inputs': inputs,
+                   'stderr_preview': stderr[:PREVIEW_CHARS], 'stdout_tail': stdout[-PREVIEW_CHARS:],
+                   'stderr_tail': stderr[-PREVIEW_CHARS:], 'input_payload': inputs, 'data_sources': sources, 'inputs': inputs,
                    'io_contract': metadata.get('io_contract', {})}
         if cleanup:
             context['cleanup_error'] = cleanup
@@ -2107,24 +2242,36 @@ class ScriptRunner:
         # 效果回执与下方回收回执绑定同一次启动尝试。
         result.launch_id = launch_id
         result.process_cleanup_observation = capture.get('process_cleanup_observation', {})
-        if cred_lease is not None:
+        result.full_stdout = stdout
+        result.stderr_tail = stderr[-PREVIEW_CHARS:]
+        result.started = bool(capture.get('started'))
+        result.cleanup_failed = bool(cleanup)
+        if has_cred:
             from ..user_space.task_credential_material import build_credential_telemetry
 
-            mat = capture.get('cred_material')
-            self._last_credential_telemetry = build_credential_telemetry(
-                credential_ref=cred_lease.credential_ref,
-                effective_credential_ref=str(getattr(mat, 'credential_ref', '') or cred_lease.credential_ref),
-                generation=int(getattr(mat, 'generation', 1)) if mat is not None else 0,
-                access_scope=str(getattr(mat, 'access_scope', '') or ''),
-                origin=str(getattr(mat, 'origin', '') or ''),
-                status_code='OK' if result.ok else str(error or 'SCRIPT_FAILED'),
-                failure_stage='' if result.ok else ('runtime_gate' if result.effect_outcome == 'not_started' else 'execution'),
-                effect_outcome='succeeded' if result.ok else str(result.effect_outcome or 'unknown'),
-                fd_closed=bool(capture.get('cred_fd_closed', True)),
-                scratch_cleaned=bool(capture.get('cred_scratch_cleaned', True)),
-                process_tree_reaped=capture.get('process_tree_reaped') is True,
-                launch_id=launch_id,
-            )
+            lease_materials = list(capture.get('cred_lease_materials') or ())
+            if not lease_materials:
+                mat0 = capture.get('cred_material')
+                lease_materials = [(lease, mat0 if idx == 0 else None) for idx, lease in enumerate(cred_leases)]
+            telemetries = [
+                build_credential_telemetry(
+                    credential_ref=lease.credential_ref,
+                    effective_credential_ref=str(getattr(mat, 'credential_ref', '') or lease.credential_ref),
+                    generation=int(getattr(mat, 'generation', 1)) if mat is not None else 0,
+                    access_scope=str(getattr(mat, 'access_scope', '') or ''),
+                    origin=str(getattr(mat, 'origin', '') or ''),
+                    status_code='OK' if result.ok else str(error or 'SCRIPT_FAILED'),
+                    failure_stage='' if result.ok else ('runtime_gate' if result.effect_outcome == 'not_started' else 'execution'),
+                    effect_outcome='succeeded' if result.ok else str(result.effect_outcome or 'unknown'),
+                    fd_closed=bool(capture.get('cred_fd_closed', True)),
+                    scratch_cleaned=bool(capture.get('cred_scratch_cleaned', True)),
+                    process_tree_reaped=capture.get('process_tree_reaped') is True,
+                    launch_id=launch_id,
+                )
+                for lease, mat in lease_materials
+            ]
+            self._last_credential_telemetries = telemetries
+            self._last_credential_telemetry = telemetries[0]
         if cancelled is not None:
             # 取消不是脚本失败，不计入资产摘要；同一异常对象带上本次完整回执原样上抛，取消信号不被吞成普通结果。
             _stamp_launch_id(cancelled, launch_id)
