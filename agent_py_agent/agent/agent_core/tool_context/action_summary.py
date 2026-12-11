@@ -122,12 +122,12 @@ def _tool_call_lines(fields: dict[str, object]) -> list[str]:
     return lines
 
 
+# 和外置摘要同一规则：宿主的 blob 路径只用于归档，不给模型（MiniMax 第 7 轮：模型照抄 output_path 去 read_artifact）。
 def _archive_lines(record: dict[str, object]) -> list[str]:
     return [
-        f"- output_path: {record.get('output_path', '')}",
-        f"- output_artifact_ref: {record.get('artifact_ref') or record.get('output_path') or ''}",
         f"- output_call_id: {record.get('id', '')}",
         f"- output_scoped_call_id: {record.get('scoped_call_id', '')}",
+        "- artifact_ref_policy: use output_scoped_call_id for read_artifact; absolute blob paths are archival only.",
         f"- output_hash: {record.get('output_hash', '')}",
     ]
 

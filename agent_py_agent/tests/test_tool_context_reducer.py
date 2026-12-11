@@ -8,6 +8,9 @@ from agent_py_agent.agent.agent_core.orchestration.shared_context import (
     parent_shared_context_packs,
     shared_context_packs_from_archive,
 )
+from agent_py_agent.agent.agent_core.tool_context.action_summary import (
+    actionable_tool_result_summary,
+)
 from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
 from agent_py_agent.agent.tooling.output_projection import project_tool_output_body
 from agent_py_agent.agent.tooling.runtime_contracts import (
@@ -136,6 +139,15 @@ def test_model_output_uses_logical_archive_anchor_and_preserves_canonical_refs(s
         assert business_ref.ref in rendered
     assert result.to_dict() == before_result
     assert record == before_record
+
+
+def test_archived_actionable_summary_names_the_scoped_ref_not_the_blob_path():
+    blob = "/owner/blobs/tool_outputs/session_search-call-1-abcd.json"
+    result = _result("session_search", True, json.dumps({"hint": "最近 15 条记录", "records": []}))
+    summary = actionable_tool_result_summary(result, {"output_path": blob, "artifact_ref": blob, "id": "call-1",
+                                                      "scoped_call_id": "gwreq-1:call-1", "output_hash": "h"})
+    # MiniMax 第 7 轮：模型照抄这里的 output_path 去 read_artifact；读回原文只给 output_scoped_call_id。
+    assert blob not in summary and "- output_scoped_call_id: gwreq-1:call-1" in summary
 
 
 def test_externalized_result_keeps_original_summary_selection_with_archive_ref_block():
