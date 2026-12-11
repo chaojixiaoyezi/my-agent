@@ -396,3 +396,78 @@ def test_post_commit_readback_never_repeats_write(
     assert envelope["effect_outcome"] == "unknown"
     assert envelope["target_asset_id"] == "demo_asset"
     assert envelope["operation_action"] in {"register", "save"}
+
+
+@pytest.mark.parametrize('owner,tool_name,code', [
+    ('local/main', 'asset_delivery', 'DELIVERY_TARGET_INVALID'),
+    ('providers/feishu/users/ou_fixture', 'asset_delivery', 'DELIVERY_TARGET_INVALID'),
+    ('local/main', 'audit_group_invoke_asset', 'AUDIT_GROUP_SELF_INVOCATION_UNSUPPORTED'),
+    ('local/member', 'audit_group_invoke_asset', 'AUDIT_GROUP_SELF_INVOCATION_UNSUPPORTED'),
+])
+def test_self_target_receipt_has_no_effect_to_reconcile(tmp_path, owner, tool_name, code):
+    home = tmp_path / 'owners' / owner
+    if owner == 'local/member':
+        from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
+        from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+
+        LocalUserLifecycle(LocalUserStore(tmp_path)).create('member', in_audit_group=True, idempotency_key='create_member_01')
+    else:
+        home.mkdir(parents=True)
+    if tool_name == 'asset_delivery':
+        tool = AssetDeliveryTool(tmp_path, owner)
+        args = {'action': 'send', 'recipient_owner_id': owner, 'asset_kind': 'skill', 'asset_id': 'demo'}
+    else:
+        tool = AuditGroupInvokeAssetTool(tmp_path, owner)
+        args = {'source_owner': owner, 'asset_type': 'script', 'asset_id': 'demo'}
+
+    before = set(home.rglob('*'))
+    result = _approved_asset_call(tmp_path, owner, tool, args)
+    assert result.handler_executed and not result.ok
+    assert set(home.rglob('*')) == before
+    assert result.effect_outcome == 'not_started'
+    assert result.error_code == code and json.loads(result.output)['error_code'] == code
+    assert result.operation.status == 'failed'
+    assert result.metadata['handler_details']['tool_operation']['action'] == 'executed'
+    assert result.metadata['next_action'] and '未知' not in result.metadata['next_action']
+
+
+def test_feishu_self_target_audit_invocation_preserves_membership_refusal(tmp_path):
+    owner = 'providers/feishu/users/ou_fixture'
+    tool = AuditGroupInvokeAssetTool(tmp_path, owner)
+    result = tool.execute({'source_owner': owner, 'asset_type': 'script', 'asset_id': 'demo'})
+    assert result.error_code == 'AUDIT_GROUP_ACCESS_DENIED' and result.effect_outcome == 'not_started'
+    assert result.result_envelope['error_details']['dispatched'] is False
+    assert not (tmp_path / 'owners').exists()
+
+
+def test_delivery_receipt_reconciles_when_publish_acknowledgement_is_lost(tmp_path, monkeypatch):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+
+    sender, recipient = 'local/main', 'providers/feishu/users/ou_fixture'
+    home = tmp_path / 'owners' / sender
+    home.mkdir(parents=True)
+    (tmp_path / 'owners' / recipient).mkdir(parents=True)
+    ScriptStore(home).save_script(AssetDescriptor('demo', 'script', '示例'), 'print("{}")')
+    tool = AssetDeliveryTool(tmp_path, sender)
+    publish = tool.service._publish
+
+    def lose_ack(sender_home, recipient_home, envelope, items, admissions):
+        publish(sender_home, recipient_home, envelope, items, admissions)
+        raise OSError('delivery acknowledgement lost')
+
+    monkeypatch.setattr(tool.service, '_publish', lose_ack)
+    result = _approved_asset_call(tmp_path, sender, tool, {
+        'action': 'send', 'recipient_owner_id': recipient, 'asset_kind': 'script', 'asset_id': 'demo'})
+    assert len(tool.service.list_inbox(recipient)['deliveries']) == 1
+    assert not result.ok and result.effect_outcome == 'unknown'
+    assert result.operation.status == 'unknown'
+    assert result.metadata['handler_details']['tool_operation']['action'] == 'reconcile'
+
+
+def _approved_asset_call(root, owner, tool, args):
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
+    from agent_py_agent.tests.test_tool_operation_idempotency import _registry
+
+    registry = _registry(root, LocalStore(root / 'operations.db', enable_fts=False), tool, owner_id=owner)
+    return execute_approved_registry_test_call(registry, tool.model_spec.name, args)

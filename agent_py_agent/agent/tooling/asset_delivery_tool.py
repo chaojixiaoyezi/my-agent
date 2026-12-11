@@ -257,7 +257,7 @@ class AssetDeliveryTool(BaseTool):
             explicit_effect = data.get('effect_outcome') if isinstance(data.get('effect_outcome'), str) else ''
             effect = explicit_effect or ('not_started' if read_only else 'unknown')
             return _outcome('asset_delivery', data, False, error.error_code, effect_outcome=effect,
-                next_action=_delivery_next_action(action, operation, read_only=(effect == 'not_started')))
+                next_action=data.get('next_action') or _delivery_next_action(action, operation, read_only=read_only))
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             exc_type = type(exc).__name__
             # 结构化原因（如配额对账未完成）只取异常显式字符串属性，不解析异常正文。

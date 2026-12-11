@@ -55,7 +55,10 @@ class AuditGroupBlackboxInvokeService:
         try:
             home, policy = caller_policy(self.root_dir, caller_owner, asset_type)
             if owner_identity(source_owner) == home.identity:
-                raise AuditGroupError("AUDIT_GROUP_SELF_INVOCATION_UNSUPPORTED", status_code=409)
+                raise AuditGroupError("AUDIT_GROUP_SELF_INVOCATION_UNSUPPORTED", status_code=409, details={
+                    "effect_outcome": "not_started",
+                    "next_action": "本人资产未启动黑盒执行。请按本人已有授权，从该资产的原生入口调用。",
+                })
             snapshot = SourceAssetSnapshot.freeze(self.root_dir, source_owner, asset_type, asset_id, rule_id=rule_id)
             if expected_revision is not None and (type(expected_revision) not in (str, int)
                                                   or str(expected_revision) != str(snapshot.revision)):

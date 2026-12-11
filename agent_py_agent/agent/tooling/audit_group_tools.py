@@ -130,6 +130,7 @@ class _AuditGroupTool(BaseTool):
             dispatched = True
             return _outcome(self.model_spec.name, self.dispatch(params))
         except AuditGroupError as error:
+            dispatched = dispatched and error.details.get("effect_outcome") != "not_started"
             effect = "not_started" if (is_query or not dispatched) else "unknown"
             next_step = (
                 "请核对审计组成员资格与查询过滤参数；此只读查询未产生任何写入副作用。"
@@ -156,7 +157,7 @@ class _AuditGroupTool(BaseTool):
                 False,
                 error.code,
                 effect_outcome=effect,
-                next_action=next_step,
+                next_action=error.details.get("next_action") or next_step,
             )
         except (ValueError, TypeError, KeyError, OSError) as exc:
             effect = "not_started" if (is_query or not dispatched) else "unknown"
