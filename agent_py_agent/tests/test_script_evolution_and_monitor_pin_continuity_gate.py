@@ -179,7 +179,6 @@ def _run_monitor(gate, monitor_id):
     selected = resolve_monitor_target(gate.home, monitor_id,
         {'kind': 'script', 'asset_id': 'continuity',
          'input_ref': {'inputs': {'value': 7, 'identify': True}}})
-    notice = selected.pop('upgrade_notice', None)
     target, _definition = resolve_execution_target(gate.host, selected,
         runtime=SimpleNamespace(handler=gate.scripts))
     identifier = 'gate3-monitor-' + uuid4().hex
@@ -190,8 +189,6 @@ def _run_monitor(gate, monitor_id):
     result = json.loads(output)
     assert result['ok'] is True and result['exit_code'] == 0, result
     assert result['output_data']['value'] == 8
-    if notice is not None:
-        target['upgrade_notice'] = notice
     return target, result
 
 
@@ -257,19 +254,13 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
     assert service.process('gate3-turn')['duplicate'] is True
     assert read_compat_edges(gate.home, 'script', 'continuity') == edges
 
-    # 4. 固定策略执行历史字节；跟随策略仅沿通过边升级，且重复解析不再升级。
-    projection = get_monitor_descriptor(gate.home, 'fixed-monitor')['metadata']
-    assert projection['version_projection'] == '当前 v1 · 最新 v2'
-    fixed, old_result = _run_monitor(gate, 'fixed-monitor')
-    assert fixed['pinned_version'] == fixed['definition_version'] == 1
-    assert old_result['source_check']['pin_resolution'] == {'mode': 'history', 'version': 1, 'code_sha256': sha1}
-    assert old_result['output_data']['code_sha256'] == sha1
-    following, new_result = _run_monitor(gate, 'following-monitor')
-    assert following['pinned_version'] == following['definition_version'] == 2
-    assert following['upgrade_notice'] == {'from_version': 1, 'to_version': 2, 'reason': 'replay_passed'}
-    assert new_result['output_data']['code_sha256'] == sha2
-    assert get_monitor_descriptor(gate.home, 'following-monitor')['metadata']['pinned_version'] == 2
-    assert 'upgrade_notice' not in _run_monitor(gate, 'following-monitor')[0]
+    # 4. 两种旧绑定策略都跟随当前内容，原发布历史及已保存的绑定保持可读。
+    for monitor_id in ('fixed-monitor', 'following-monitor'):
+        selected, result = _run_monitor(gate, monitor_id)
+        assert 'pinned_version' not in selected and 'upgrade_notice' not in selected
+        assert result['source_check']['pin_resolution'] == {'mode': 'current'}
+        assert result['output_data']['code_sha256'] == sha2
+        assert get_monitor_descriptor(gate.home, monitor_id)['metadata']['pinned_version'] == 1
 
     # 5. 重新构造引擎读取断点，证明恢复靠持久快照，而非旧实例保留的数据。
     restarted = WorkflowEngine(gate.home, analysis_handler=_pause_analysis)
@@ -325,15 +316,16 @@ def test_gate3_script_evolution_and_monitor_pin_continuity(gate):
     assert [row['version'] for row in list_versions(gate.home, 'script', 'continuity')] == [3, 2, 1]
     assert get_version(gate.home, 'script', 'continuity', 1) == v1
     assert get_version(gate.home, 'script', 'continuity', 2) == v2
-    assert resolve_monitor_target(gate.home, 'following-monitor',
-        {'kind': 'script', 'asset_id': 'continuity'})['pinned_version'] == 2
+    assert get_monitor_descriptor(gate.home, 'following-monitor')['metadata']['pinned_version'] == 1
 
-    # 9. 当前正文仍存在时移除历史 blob，必须明确 STALE，绝不能静默执行当前正文。
+    # 9. 冻结历史损坏不影响新定时轮次；明确的历史读取仍然失败关闭。
     blob = gate.home / 'data' / 'asset_evolution' / 'blobs' / sha1[:2] / sha1
     blob.unlink()
     assert gate.store.get_script('continuity')['code'] == gate.code_v1
+    assert _run_monitor(gate, 'fixed-monitor')[1]['output_data']['code_sha256'] == sha1
     with pytest.raises(ExecutionTargetError) as stale:
-        _run_monitor(gate, 'fixed-monitor')
+        resolve_execution_target(gate.host, {'kind': 'script', 'asset_id': 'continuity', 'pinned_version': 1},
+                                 runtime=SimpleNamespace(handler=gate.scripts), historical=True)
     assert stale.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
     assert stale.value.reason == 'blob_missing'
     assert get_monitor_descriptor(gate.home, 'fixed-monitor')['metadata']['pinned_version'] == 1
@@ -383,7 +375,8 @@ def test_gate3_changed_replay_output_cannot_advance_monitor(gate):
     assert read_compat_edges(gate.home, 'script', 'continuity') == []
     selected = resolve_monitor_target(gate.home, 'following-monitor',
         {'kind': 'script', 'asset_id': 'continuity'})
-    assert selected['pinned_version'] == 1 and 'upgrade_notice' not in selected
+    assert selected == {'kind': 'script', 'asset_id': 'continuity'}
+    assert get_monitor_descriptor(gate.home, 'following-monitor')['metadata']['pinned_version'] == 1
 
 
 # LLM: 成功回执之后未经执行的新正文不是可学习候选，不可复用旧退出证明。

@@ -695,15 +695,15 @@ def test_composition_returned_version_resolves_inherited_script_pin(tmp_path):
         {'step_id': 'tail', 'name': '追加分析', 'mode': 'llm_skill_analysis'}])
     metadata = binding['metadata']
     target = resolve_monitor_target(tmp_path, 'job48', {'kind': 'workflow', 'asset_id': 'base'})
-    assert target['pinned_version'] == metadata['composition_version']
+    assert 'pinned_version' not in target
     assert target['asset_id'] == metadata['execution_target']['asset_id']
-    definition, frozen = resolve_definition(tmp_path, target['asset_id'], target['pinned_version'])
+    definition, frozen = resolve_definition(tmp_path, target['asset_id'], metadata['composition_version'])
     assert frozen['one']['code_sha256'] == inherited['code_sha256']
     assert [step['step_id'] for step in definition['steps']] == ['one', 'tail']
     assert get_version(tmp_path, 'workflow', 'base', publication['version']) == publication
     records = list_versions(tmp_path, 'workflow', target['asset_id'])
     assert len(records) == 1
-    exact = get_version(tmp_path, 'workflow', target['asset_id'], target['pinned_version'])
+    exact = get_version(tmp_path, 'workflow', target['asset_id'], metadata['composition_version'])
     assert exact == latest_version(tmp_path, 'workflow', target['asset_id'])
     assert exact['pins']['scripts']['collect'] == inherited
     assert exact['storage_revision'] == store.get_workflow(target['asset_id']).descriptor.revision
@@ -719,7 +719,7 @@ def test_exact_composition_version_runs_historical_script(tmp_path):
         {'step_id': 'tail', 'name': '追加分析', 'mode': 'llm_skill_analysis'}])
     target = resolve_monitor_target(tmp_path, 'job48', {'kind': 'workflow', 'asset_id': 'base'})
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, skills: {'tail': True})
-    run = engine.run_workflow(target['asset_id'], definition_version=target['pinned_version'])
+    run = engine.run_workflow(target['asset_id'], definition_version=binding['metadata']['composition_version'])
     assert not isinstance(run, dict), run
     assert run.status == 'succeeded'
     assert run.definition_version == binding['metadata']['composition_version']

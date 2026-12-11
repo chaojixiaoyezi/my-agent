@@ -1,15 +1,13 @@
-"""调度器的历史目标解析，绝不从草稿或当前替代定义恢复固定版本。"""
+"""调度绑定身份与明确请求的历史目标解析。"""
 import json
-import logging
 from copy import deepcopy
 from pathlib import Path
 
-from ..assets.monitor_adapter import _read_object, save_monitor_binding
+from ..assets.monitor_adapter import _read_object
 from ..assets.revision_history import (
     AssetHistoryError,
     blob_exists,
     blob_get,
-    compatible_successor,
     find_version,
     get_version,
     list_versions,
@@ -93,41 +91,24 @@ def _find_legacy_version(owner_home, kind, identifier, digest, *, history_limit=
     return None
 
 
-# LLM: 显式binding是用户的版本选择，job未指定pin时只是同资产选择器；输入明确pin冲突拒绝，自动升级仅follow_compatible。
-# 函数用途: 合并监控固定目标，沿原CAS升级并发出不写资产定义的临时通知。
 def resolve_monitor_target(owner_home, monitor_id, target):
-    binding = _read_object(Path(owner_home), ('data', 'monitors', monitor_id + '.json'))
+    """只读取匹配的绑定，保留本轮输入并选择实际目标的资产身份。"""
+    binding = _read_object(Path(owner_home), ('data', 'monitors', str(monitor_id) + '.json'))
     metadata = binding.get('metadata') if isinstance(binding, dict) else None
     if not isinstance(metadata, dict) or not isinstance(metadata.get('base_target'), dict):
         return deepcopy(target)
-    base, pin = metadata['base_target'], metadata.get('pinned_version')
-    execution = metadata.get('execution_target')
-    if (base.get('kind'), base.get('asset_id')) != (target.get('kind'), target.get('asset_id')) and (
-            not isinstance(execution, dict) or (execution.get('kind'), execution.get('asset_id')) != (target.get('kind'), target.get('asset_id'))):
-        return deepcopy(target)
-    if type(pin) is not int or pin < 1:
-        return deepcopy(target)
-    expected = metadata.get('composition_version') if metadata.get('composition') and target.get('asset_id') == execution.get('asset_id') else pin
-    if target.get('pinned_version') not in (None, expected):
-        _stale('history_missing')
-    notice = None
-    if metadata.get('upgrade_policy') == 'follow_compatible':
-        successor = compatible_successor(owner_home, base['kind'], base['asset_id'], from_version=pin)
-        if type(successor) is int and successor > pin:
-            changed = save_monitor_binding(owner_home, monitor_id, pinned_version=successor,
-                                           expected_revision=binding['revision'])
-            metadata = changed['metadata']
-            notice = {'from_version': pin, 'to_version': successor, 'reason': 'replay_passed'}
-            pin = successor
-            logging.getLogger(__name__).info('监控固定版本已沿兼容链推进',
-                extra={'event': 'monitor_pin_advanced', 'monitor_id': monitor_id, **notice})
+    base = metadata['base_target']
     execution = metadata.get('execution_target') or base
-    result = {**deepcopy(target), 'kind': execution['kind'], 'asset_id': execution['asset_id'],
-              'pinned_version': metadata.get('composition_version') if metadata.get('composition') else pin,
-              'execution_definition_ref': None}
-    if notice:
-        result['upgrade_notice'] = notice
-    return result
+    if not isinstance(execution, dict):
+        return deepcopy(target)
+    identity = (target.get('kind'), target.get('asset_id'))
+    if identity not in ((base.get('kind'), base.get('asset_id')), (execution.get('kind'), execution.get('asset_id'))):
+        return deepcopy(target)
+    if execution.get('kind') != identity[0] or not execution.get('asset_id'):
+        return deepcopy(target)
+    if execution['asset_id'] == identity[1]:
+        return deepcopy(target)
+    return {**deepcopy(target), 'asset_id': execution['asset_id'], 'execution_definition_ref': None}
 
 
 # 函数用途: 只读解析本轮实际执行的工作流资产编号（含追加步骤的 monitor-<job_id> 组合流程），不推进绑定版本、不取写锁。
@@ -138,20 +119,8 @@ def resolved_monitor_workflow_id(owner_home, monitor_id, target) -> str:
     if not monitor_id or not owner_home:
         return asset_id
     try:
-        binding = _read_object(Path(owner_home), ('data', 'monitors', str(monitor_id) + '.json'))
+        resolved = resolve_monitor_target(owner_home, monitor_id, target)
     except (OSError, ValueError, TypeError):
         return asset_id
-    metadata = binding.get('metadata') if isinstance(binding, dict) else None
-    if not isinstance(metadata, dict) or not isinstance(metadata.get('base_target'), dict):
-        return asset_id
-    base, pin = metadata['base_target'], metadata.get('pinned_version')
-    execution = metadata.get('execution_target')
-    if (base.get('kind'), base.get('asset_id')) != (target.get('kind'), asset_id) and (
-            not isinstance(execution, dict)
-            or (execution.get('kind'), execution.get('asset_id')) != (target.get('kind'), asset_id)):
-        return asset_id
-    if type(pin) is not int or pin < 1:
-        return asset_id
-    resolved = execution if isinstance(execution, dict) else base
-    return str(resolved.get('asset_id') or asset_id) if resolved.get('kind') == 'workflow' else asset_id
+    return str(resolved.get('asset_id') or asset_id)
 

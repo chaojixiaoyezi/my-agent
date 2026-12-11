@@ -20,7 +20,7 @@ from typing import Literal
 
 from ..assets import canonical_skill_name
 from ..assets.delivery_contracts import AssetDisabledError
-from ..assets.descriptor import execution_definition_ref, workflow_output_contract_version
+from ..assets.descriptor import workflow_output_contract_version
 from ..assets.script_store import ScriptStore
 from ..assets.skill_adapter import get_owner_skill_descriptor
 from ..assets.workflow_store import (
@@ -65,6 +65,7 @@ from .datasource_runtime import (
     emit_asset_im_notification,
     run_script_with_datasources,
 )
+from .datasource_runtime import script_execution_pin as _script_pin
 from .models import (
     AnalysisContext,
     StepDebugResult,
@@ -263,15 +264,6 @@ def _same_pin(first, second):
         return (first.get('script_id'), first['execution_definition_ref'], first.get('source_scope')) == (
             second.get('script_id'), second.get('execution_definition_ref'), second.get('source_scope'))
     return first == second
-
-
-# LLM: 本次代码与CAS读取来自同一冻结record；统计更新不能在第二次读取中制造假的版本不一致。
-# 函数用途: 从原资产快照生成数据源旧门所需读取令牌及新执行身份。
-def _script_pin(script_id, row):
-    return {'script_id': script_id, 'revision': row.get('revision', 0),
-        'code_sha256': hashlib.sha256(row['code'].encode('utf-8')).hexdigest(),
-        'source_scope': row.get('source_scope', 'owner'),
-        'execution_definition_ref': execution_definition_ref(row, kind='script')}
 
 
 # LLM: 生命周期持有冻结定义、版本和断点合同，步骤调度由子类_drive提供，不建立另一执行器。

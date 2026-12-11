@@ -50,6 +50,14 @@ _SOURCE_CHECK_TIMESTAMPS = OrderedDict()
 _SOURCE_CHECK_TIMESTAMP_LOCK = RLock()
 
 
+def script_execution_pin(script_id, row):
+    """为已读取的脚本内容生成单次运行的身份，供原执行器核验。"""
+    return {'script_id': script_id, 'revision': row.get('revision', 0),
+        'code_sha256': hashlib.sha256(row['code'].encode('utf-8')).hexdigest(),
+        'source_scope': row.get('source_scope', 'owner'),
+        'execution_definition_ref': execution_definition_ref(row, kind='script')}
+
+
 # LLM: 仅可信执行包装器绑定已验版本；副本按Owner/脚本/workspace隔离，用户子进程不继承宿主ContextVar。
 # 函数用途: 让原runner的Store加载取得本次已核对的同份代码与合同。
 @contextmanager
