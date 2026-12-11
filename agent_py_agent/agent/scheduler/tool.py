@@ -230,7 +230,7 @@ def _build_annotated_schedule_subschemas() -> dict[str, dict[str, object]]:
                 {
                     "rule_id": "作为比较数据来源的前序规则 ID。",
                     "pointer": "提取比较值的 JSON 字段路径或指针。",
-                    "op": "结构化比较操作符（如 eq、neq、gt、gte、lt、lte、contains、exists）。",
+                    "op": "结构化比较操作符，只支持 eq、ne、exists、truthy；要比大小时先让脚本输出布尔字段再用 truthy。",
                     "value": "参与比较的目标阈值或期望常量。",
                     "max_age_seconds": "允许复用前序规则结果的最大有效秒数。",
                 },
@@ -383,6 +383,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "固定命令用 tool_call+run_command 在原目录跑，退出码当信号（如 10 表示有变化）时写 ok_exit_codes；"
             "命令里每次会变的值（IP、时间等）还不能代入 run_command 命令，这样的命令留在 prompt 里；"
             "监控 prompt 写明每轮先运行该工作流、再按结果判断（需要模型判断的部分留在 prompt），uses 声明这个工作流；以后改流程就改工作流。"
+            "每轮要跑的脚本先用 scripts register 固化，prompt 里写 script_id 并用 uses 声明；不要把本轮临时目录里的文件路径写进 prompt，那里会被清理。"
             "影子运行（用户说把某监控改成工作流、先影子运行）：shadow_start 只传 job_id 即可，省略 candidate 时用该监控自动生成的工作流（草稿自动发布）；"
             "该监控还没有自动生成的工作流时先用 scripts/workflows 建好并 publish，再传 candidate{kind:workflow,id,version}；"
             "parity、step_policies、description_after_switch 都可省略（缺省逐个比较工作流脚本步骤的调用与参数、脚本步骤复用本轮生产同一调用、"
@@ -400,6 +401,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "type": "string",
                 "enum": list(_ACTIONS),
                     "description": "create/list/get/update/revert/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status，"
+                                   "delivery_targets 列出可投递的已认证目标，update_delivery 只改通知设置，"
                                    "以及影子运行 shadow_start/shadow_status/shadow_stop/shadow_rollback。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
                 },
                 "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
@@ -425,8 +427,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "at": {
                 "type": "string",
                 "description": (
-                    "Future absolute ISO-8601 time for schedule_kind=at; "
-                    "never pass a duration or relative seconds."
+                    "schedule_kind=at 时的未来绝对时间（ISO-8601，带时区，如 2026-12-11T09:00:00+08:00）；"
+                    "不要传时长或相对秒数。"
                 ),
                 },
                 "after_seconds": {
@@ -434,14 +436,14 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "minimum": 1,
                 "maximum": 31622400,
                 "description": (
-                    "Relative seconds from now for schedule_kind=at; "
-                    "the runtime persists the resolved absolute instant."
+                    "schedule_kind=at 时距现在的秒数，用于「X 分钟后提醒我」；"
+                    "宿主换算成绝对时间保存。"
                 ),
                 },
-                "every_seconds": {"type": "integer", "minimum": 60, "description": "every 的间隔秒数。"},
+                "every_seconds": {"type": "integer", "minimum": 60, "description": "every 的间隔秒数，最少 60；「挂了早点告诉我」用 60 或 300。"},
                 "anchor_at": {"description": "every 的可选锚点时间。"},
-                "cron": {"type": "string", "description": "五段 cron 表达式（分 时 日 月 周）。"},
-                "timezone": {"type": "string", "description": "IANA 时区，如 Asia/Shanghai。"},
+                "cron": {"type": "string", "description": "五段 cron（分 时 日 月 周），按 timezone 解释。每天9点：0 9 * * *；只在工作日9点：0 9 * * 1-5（法定节假日不会自动跳过）。"},
+                "timezone": {"type": "string", "description": "IANA 时区，如 Asia/Shanghai；用 cron 时按用户所在时区一并传。"},
                 "misfire_grace_seconds": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "错过后允许补执行的秒数。"},
                 "notice_policy": {"type": "object", "description": "创建或更新监控的提醒。只改给出的开关，需要本人决定时仍会询问。",
                     "properties": {
@@ -504,7 +506,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "在已授权群内订阅引用的机器人后续消息，交原监控分析并按规则通知",
             ),
             avoid_when=(
-                "当前长任务内部等待使用 wait",
+                "当前长任务里等后台进程结束用 process_session 的 wait，不要为纯等待建监控",
                 "用户没有要求跨当前执行轮持续存在时不要创建计划",
                 "不能指定其他用户、群或任意会话",
                 "仅需注册/维护单次脚本或多步可恢复工作流（不登记未来定时或群事件订阅）时用 scripts / workflows",
@@ -699,7 +701,7 @@ class ScheduleTool(BaseTool):
                 effect_outcome="not_started" if metadata_only else "unknown",
                 metadata_only=metadata_only,
                 exception_type=type(exc).__name__,
-                next_action="请稍后重试 scheduler 查询，或检查本地调度存储健康状态。",
+                next_action="稍后用 schedule 重试；写操作结果未确认时先 get 核对是否已生效再决定是否重做，不要自己去修存储。",
             )
         except Exception as exc:  # noqa: BLE001 - 元数据查询的未知失败也不能回显自由文本
             if not metadata_only:
@@ -710,7 +712,7 @@ class ScheduleTool(BaseTool):
                 effect_outcome="not_started",
                 metadata_only=True,
                 exception_type=type(exc).__name__,
-                next_action="请稍后重试 scheduler 只读查询，或检查本地调度存储状态。",
+                next_action="稍后用 schedule 重试这次只读查询；仍失败就告诉用户监控暂时读不出来。",
             )
 
     # LLM: 元数据查询原样早返回；写入沿原CAS，成功后退出policy锁再补本工具结构化job的姓名展示，不改变权限或效果字段。
