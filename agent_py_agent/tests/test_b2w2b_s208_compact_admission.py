@@ -564,8 +564,8 @@ def test_explicit_permission_revocation_still_removes_tool_after_compact(tmp_pat
     )
 
     agent, params = _native_turn(tmp_path, monkeypatch)
-    table = ("workflows", "package_build")
+    table = ("business_execution", "package_build")
     dropped, _published, _estimator = _run_native_plan(monkeypatch, agent, params, baseline=table, committed=table)
     assert dropped == 1 and _rendered_discovered(agent, params) == table
-    revoked = replace(params, allowed_tools=set(params.tool_runtime_snapshot.available_tool_names) - {"workflows"})
+    revoked = replace(params, allowed_tools=set(params.tool_runtime_snapshot.available_tool_names) - {"business_execution"})
     assert _rendered_discovered(agent, revoked) == ("package_build",)
