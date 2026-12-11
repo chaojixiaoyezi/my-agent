@@ -138,7 +138,7 @@ def test_self_map_display_ignores_live_classification(agent, surface):
     registry = agent.tools
     registry.catalog_default_deferral_enabled = True
     snapshot = replace(
-        registry.runtime_snapshot(allowed_tools=['self_map', 'tool_search', 'read_file', 'workflows']),
+        registry.runtime_snapshot(allowed_tools=['self_map', 'tool_search', 'read_file', 'scripts']),
         allowed_tools=None,
     )
     if surface != 'direct':
@@ -161,4 +161,4 @@ def test_self_map_display_ignores_live_classification(agent, surface):
     assert after['counts'] == before['counts']
     rows = {row['id']: row for row in after['items']}
     assert rows['read_file']['state'] == ('deferred' if surface == 'deferred' else 'ready')
-    assert rows['workflows']['state'] == 'deferred'
+    assert rows['scripts']['state'] == 'deferred'
