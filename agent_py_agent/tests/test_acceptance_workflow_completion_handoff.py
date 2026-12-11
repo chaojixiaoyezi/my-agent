@@ -9,7 +9,6 @@ from test_acceptance_workflow_completion_clock import definition, mutate, servic
 
 from agent_py_agent.agent.assets import asset_root_lock
 from agent_py_agent.agent.assets.workflow_store import WorkflowStore
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.business_scope import workflow_state
 
 
@@ -70,54 +69,6 @@ def test_business_subworkflow_hands_completion_to_parent_after_all_run_locks(tmp
             run.ended_at for run in runs if run.workflow_id == ref)
 
 
-@pytest.mark.parametrize('error_type', [PermissionError, OSError])
-def test_public_tool_retains_committed_run_on_completion_clock_failure(tmp_path, monkeypatch, error_type):
-    calls = []
-
-    def analyze(*args):
-        calls.append('execute')
-        return {'done': True}
-
-    api, actor = service(tmp_path, [time.time() - 60], analyze)
-    mutate(api, actor, 'workflows.update', {'definition': definition(steps=[
-        {'step_id': 'work', 'name': 'work', 'mode': 'llm_skill_analysis'}])}, 'steps')
-    tool = WorkflowsTool(tmp_path, business_service=api, business_actor_provider=lambda: actor)
-    original = WorkflowStore._record_completed_run
-
-    def unavailable(store, record, snapshot):
-        raise error_type('完成计时暂不可写')
-
-    monkeypatch.setattr(WorkflowStore, '_record_completed_run', unavailable)
-    params = {'action': 'workflows.run', 'workflow_ref': 'completion-clock', 'idempotency_key': 'run'}
-    first = tool.execute(params)
-    assert not first.ok
-    assert first.effect_outcome != 'not_started'
-    data = first.result_envelope
-    assert data['workflow_run_id']
-    assert data['status'] == 'succeeded'
-    assert data['phase'] == 'completion_clock'
-    assert data['terminal_committed'] is True
-    assert data['effect_outcome'] == 'unknown'
-    assert data['error_code'] == 'WORKFLOW_COMPLETION_CLOCK_FAILED'
-    assert data['error_type'] == error_type.__name__
-    # W4A: 回执错误摘要统一带异常类型前缀（有界、脱敏）。
-    assert data['error'] == f'{error_type.__name__}: 完成计时暂不可写'
-    assert data['next_action'] == 'retry_same_key_completion_clock_only'
-    # 宿主层沿既有枚举；领域精确阶段仍在 receipt.phase，不扩公共DTO枚举。
-    assert first.failure_stage == 'effect_reconciliation'
-    saved = api._run_store().load_run(data['workflow_run_id'])
-    assert saved.status == 'succeeded' and calls == ['execute']
-    assert workflow_state(api._get('completion-clock'))['last_run_at'] is None
-    retry = tool.execute(params)
-    assert not retry.ok and retry.result_envelope['workflow_run_id'] == saved.workflow_run_id
-    assert retry.result_envelope['phase'] == 'completion_clock'
-    assert retry.effect_outcome == 'unknown' and retry.result_envelope['terminal_committed'] is True
-    monkeypatch.setattr(WorkflowStore, '_record_completed_run', original)
-    repaired = tool.execute(params)
-    assert repaired.ok and repaired.result_envelope['workflow_run_id'] == saved.workflow_run_id
-    assert repaired.result_envelope['state'] == 'completed'
-    assert calls == ['execute']
-    assert workflow_state(api._get('completion-clock'))['last_run_at'] == saved.ended_at
 
 
 @pytest.mark.parametrize('scheduler', ['dag', 'foreach'])

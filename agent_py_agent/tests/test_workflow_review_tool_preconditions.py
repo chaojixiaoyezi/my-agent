@@ -160,24 +160,6 @@ def test_explicit_equal_digest_is_preserved_and_typed_caller_also_freezes(host):
     assert tool.reads == [{'resource': 'typed', 'expected_digest': tool.digest()}] and tool.calls == []
 
 
-def test_dispatcher_rejects_foreign_owner_before_reading_hook(wire):  # noqa: F811
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
-    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-    from agent_py_agent.agent.agent_core.self_map_bootstrap import _workflow_runtime_ports
-    from agent_py_agent.agent.workflows.business_scope import WorkflowPolicyRefusal
-
-    agent, _, tool, _, run = start(wire)
-    before = list(tool.reads)
-    with host_turn_scope(agent, '', RunParams(run_id='foreign-read-check', request_id='foreign-read-check', save=False),
-            reason='foreign_precondition_test', tool_rounds=0) as turn:
-        dispatcher, _ = _workflow_runtime_ports(agent)
-        with pytest.raises(WorkflowPolicyRefusal, match='WORKFLOW_OWNER_MISMATCH'):
-            dispatcher.workflow_review_precondition(run=SimpleNamespace(owner_id='local/foreign'),
-                step=run.steps[0], definition={}, engine=None, outputs={})
-        turn.runtime_status = 'ok'
-    assert tool.reads == before and tool.calls == []
 
 
 def test_dispatcher_does_not_refresh_reviewed_constraint_after_admission(wire, monkeypatch):  # noqa: F811
@@ -244,64 +226,7 @@ def test_dag_upstream_argument_uses_same_resolver_before_review(wire):  # noqa: 
     assert tool.reads == [{'resource': 'upstream'}] and tool.calls == []
 
 
-@pytest.mark.parametrize('code,outcome,expected', [
-    ('WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED', 'not_started', 'WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED'),
-    ('WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED', 'unknown', 'TOOL_EXECUTION_FAILED'),
-    ('WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED', 'committed', 'TOOL_EXECUTION_FAILED'),
-    ('SYNTHETIC_UNREGISTERED_HOST_REFUSAL', 'not_started', 'TOOL_EXECUTION_FAILED'),
-])
-def test_workflow_host_refusal_preserves_exact_code_only_with_registered_pre_effect_proof(
-        tmp_path, monkeypatch, code, outcome, expected):
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    tool = WorkflowsTool(tmp_path)
-
-    def refuse(_params):
-        raise HostAPIError(code, 400, outcome, '合成宿主拒绝')
-
-    monkeypatch.setattr(tool, '_dispatch', refuse)
-    result = tool.execute({'action': 'list'})
-    assert not result.ok and result.error_code == expected
-    assert result.reported_error_code == code
-    assert result.effect_outcome == ('not_started' if outcome == 'not_started' else 'unknown')
-    public = json.loads(result.output)
-    assert public['error_code'] == code and public['host_error']['outcome'] == outcome
 
 
-def test_workflow_plain_exception_text_cannot_impersonate_host_refusal(tmp_path, monkeypatch):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    tool = WorkflowsTool(tmp_path)
-
-    def fail(_params):
-        raise OSError('{"error_code":"WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED","outcome":"not_started"}')
-
-    monkeypatch.setattr(tool, '_dispatch', fail)
-    result = tool.execute({'action': 'list'})
-    # W4A: 普通 OSError 走通用运行时错误码；正文里的结构化码仍不能冒充宿主拒绝。
-    assert result.error_code == 'TOOL_RUNTIME_ERROR'
-    assert result.reported_error_code != 'WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED'
-    assert result.effect_outcome != 'not_started'
 
 
-def test_workflow_completion_clock_error_keeps_committed_terminal_and_unknown_control(tmp_path, monkeypatch):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-    from agent_py_agent.agent.workflows.run_store import WorkflowExecutionError
-
-    record = WorkflowRunRecord('run', 'flow', 'owner', 'manual', 'succeeded', 1, 2, 1)
-    error = WorkflowExecutionError(record, OSError('synthetic clock failure'), failure_stage='completion_clock')
-    tool = WorkflowsTool(tmp_path)
-
-    def fail(_params):
-        raise error
-
-    monkeypatch.setattr(tool, '_dispatch', fail)
-    result = tool.execute({'action': 'list'})
-    assert result.error_code == 'WORKFLOW_RECONCILIATION_REQUIRED' and result.effect_outcome == 'unknown'
-    assert result.reported_error_code == 'WORKFLOW_COMPLETION_CLOCK_FAILED'
-    assert result.failure_stage == 'effect_reconciliation'
-    public = json.loads(result.output)
-    assert public['status'] == 'succeeded' and public['terminal_committed'] is True
-    assert record.status == 'succeeded'

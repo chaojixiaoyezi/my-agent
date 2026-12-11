@@ -35,44 +35,6 @@ def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, fie
 
 # LLM: FF-11引用实际SkillsService快照；目录ID与逻辑中文稳定引用分别核对。
 # 函数用途: 验证英文目录别名、中文稳定引用及中文真实目录均可保存并绑定工作流。
-@pytest.mark.parametrize('directory,reference', [
-    ('paper-digest', 'paper-digest'), ('paper-digest', 'workspace:论文摘要'),
-    ('论文摘要', '论文摘要'), ('论文摘要', 'workspace:论文摘要'),
-    ('中文目录', '中文目录'), ('中文目录', '论文摘要'), ('中文目录', 'workspace:论文摘要'),
-])
-def test_native_chinese_skill_snapshot_can_save_and_bind(tmp_path, api, directory, reference):
-    from agent_py_agent.agent.assets import safe_asset_id
-    from agent_py_agent.agent.assets.skill_adapter import get_owner_skill_descriptor
-    from agent_py_agent.tests.test_ctxopt_skill_catalog import service
-
-    home, workspace = tmp_path / 'owner', tmp_path / 'workspace'
-    path = workspace / '.agents/skills' / directory / 'SKILL.md'
-    path.parent.mkdir(parents=True)
-    text = '---\nid: paper-digest\nname: 论文摘要\ndescription: 整理每日论文\n---\n生成结构化日报。'
-    path.write_text(text)
-    snapshot = service(home, workspace).snapshot_for()
-    skill = get_owner_skill_descriptor(home, reference, skill_snapshot=snapshot, include_body=True)
-    assert skill['metadata']['stable_id'] == 'workspace:论文摘要'
-    assert skill['body_markdown'] == text
-    assert safe_asset_id(skill['id']) == skill['id']
-    discovered = get_owner_skill_descriptor(home, reference, workspace_root=workspace, include_body=True)
-    assert discovered['metadata']['stable_id'] == skill['metadata']['stable_id']
-    assert discovered['body_markdown'] == text
-    tool = api[1](home, skill_snapshot_provider=lambda: snapshot)
-    definition = {'descriptor': descriptor('audit', 'workflow'), 'steps': [
-        {'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_ids': [reference]}]}
-    saved = tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'audit', 'definition': definition})
-    assert saved.ok, saved.output
-    bound = tool.execute({'action': 'bind_skill', 'workflow_id': 'audit', 'step_id': 'judge', 'skill_id': reference})
-    assert bound.ok, bound.output
-    stored = tool._store().get_workflow('audit')
-    assert stored.steps[0].skill_ids == (reference,)
-    assert all(safe_asset_id(key) == key for key in stored.descriptor.refs.skills)
-    preview = tool.execute({'action': 'preview', 'workflow_id': 'audit'})
-    assert preview.ok, preview.output
-    assert json.loads(preview.output)['steps'][0]['resolved_skills'] == [reference]
-    assert '生成结构化日报' in preview.output
-    assert path.read_text() == text
 
 
 # LLM: 仅放宽Skill逻辑名称，不放宽脚本/工作流磁盘ID或来源命名域。
@@ -112,9 +74,8 @@ def test_unicode_skill_reference_rejects_unsafe_identity(reference):
 # 函数用途: 加载两个工具公共类型供定向测试。
 @pytest.fixture
 def api():
-    names = [f'agent_py_agent.agent.tooling.{name}_tool' for name in ('scripts', 'workflows')]
-    assert all(importlib.util.find_spec(name) is not None for name in names), '尚未实现脚本/工作流工具'
-    return tuple(getattr(importlib.import_module(name), cls) for name, cls in zip(names, ('ScriptsTool', 'WorkflowsTool')))
+    mod = importlib.import_module('agent_py_agent.agent.tooling.scripts_tool')
+    return (mod.ScriptsTool, None)
 
 
 # LLM: 请求样本采用c4的平铺描述符，无真实凭据或Owner路径。
@@ -234,25 +195,6 @@ def test_script_run_and_override(api, tmp_path):
 
 # LLM: 保存时覆盖陈旧refs；Skill只能挂分析/混合步，解绑后移除不再被其他步骤使用的引用。
 # 函数用途: 验证工作流CRUD、说明文件、引用重算和Skill动态绑定。
-def test_workflow_crud_refs_and_skills(api, tmp_path):
-    _, workflows = api
-    tool = workflows(tmp_path)
-    data = definition()
-    data['descriptor']['refs'] = {'scripts': ['stale'], 'skills': ['stale']}
-    saved = call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    assert saved['descriptor']['refs']['scripts'] == ['collect']
-    assert saved['descriptor']['refs']['skills'] == ['skill-A']
-    assert (tmp_path / 'workflows/daily/WORKFLOW.md').read_text() == '# 每日链路\n'
-    assert len(call(tool, 'list')['workflows']) == 1
-    call(tool, 'bind_skill', workflow_id='daily', step_id='judge', skill_id='skill-B')
-    call(tool, 'bind_skill', workflow_id='daily', step_id='judge', skill_id='skill-B')
-    call(tool, 'unbind_skill', workflow_id='daily', step_id='judge', skill_id='skill-A')
-    saved = call(workflows(tmp_path), 'get', workflow_id='daily')
-    assert saved['steps'][1]['skill_ids'] == ['skill-B']
-    assert saved['descriptor']['refs']['skills'] == ['skill-B']
-    assert not tool.execute({'action': 'bind_skill', 'workflow_id': 'daily', 'step_id': 'fetch', 'skill_id': 'X'}).ok
-    assert call(tool, 'delete', workflow_id='daily')['deleted'] is True
-    assert call(tool, 'list')['workflows'] == []
 
 
 # LLM: 成功引用必须有可读Skill，不让任意字符串绕过缺失校验。
@@ -265,35 +207,6 @@ def readable_skill(home, name):
 
 # LLM: 实际引擎失败后重建工具续跑，真实Skill存在但缺分析器时保留失败，成功前缀不得重跑。
 # 函数用途: 从工具端到端验证失败断点与恢复后的每步输出。
-def test_workflow_run_inspect_and_resume(api, tmp_path, monkeypatch):
-    readable_skill(tmp_path, 'skill-A')
-    scripts, workflows = api
-    module = importlib.import_module('agent_py_agent.agent.workflows')
-    executions, original = [], module.ScriptRunner.run_script
-    # LLM: 实际执行结果不替换，计数点覆盖工具到runner的真实调用。
-    # 函数用途: 验证恢复分析步骤不会重新运行采集脚本。
-    def observe(runner, script_id, *args, **kwargs):
-        executions.append(script_id)
-        return original(runner, script_id, *args, **kwargs)
-    monkeypatch.setattr(module.ScriptRunner, 'run_script', observe)
-    register(scripts(tmp_path))
-    tool = workflows(tmp_path, engine=module.WorkflowEngine(tmp_path))
-    call(tool, 'save', workflow_id='daily', definition=definition(), description='测试描述')
-    outcome = tool.execute({'action': 'run', 'workflow_id': 'daily', 'inputs': {'number': 2}})
-    first = json.loads(outcome.output)
-    assert not outcome.ok and first['status'] == 'failed'
-    assert [s['status'] for s in first['steps']] == ['succeeded', 'failed']
-    assert first['steps'][1]['error_code'] == 'ANALYZER_UNAVAILABLE'
-    assert not first['steps'][1]['escalation_result'].get('effect_started', False)
-    run_id = first['workflow_run_id']
-    assert call(workflows(tmp_path), 'inspect_run', workflow_run_id=run_id)['steps'] == first['steps']
-    engine = importlib.import_module('agent_py_agent.agent.workflows').WorkflowEngine(
-        tmp_path, analysis_handler=lambda spec, outputs, skills: {'decision': 'alert'})
-    resumed = call(workflows(tmp_path, engine=engine), 'resume', workflow_run_id=run_id)
-    assert resumed['status'] == 'succeeded' and resumed['final_output'] == {'decision': 'alert'}
-    assert resumed['steps'][0] == first['steps'][0]
-    assert executions == ['collect']
-    assert not workflows(tmp_path / 'other').execute({'action': 'inspect_run', 'workflow_run_id': run_id}).ok
 
 
 # LLM: 符号链接叶不得成为读写跳板，失败后外部哨兵逐字保持。
@@ -315,14 +228,14 @@ def test_symlink_code_refused(api, tmp_path):
 # 函数用途: 核对真实Schema、副作用和默认收起声明。
 def test_tool_policies_and_schemas(api, tmp_path):
     from agent_py_agent.agent.tooling.models import ToolRuntime, tool_effect_for_runtime_policy
-    for cls, reads in zip(api, (('list', 'get'), ('list', 'get', 'inspect_run'))):
-        tool = cls(tmp_path)
-        ToolRuntime(tool.model_spec, tool.runtime_policy, tool)
-        assert tool.model_spec.hints.default_deferred
-        for action in reads:
-            assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'read_only'
-        for action in ('run', 'delete'):
-            assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'dangerous'
+    cls = api[0]
+    tool = cls(tmp_path)
+    ToolRuntime(tool.model_spec, tool.runtime_policy, tool)
+    assert tool.model_spec.hints.default_deferred
+    for action in ('list', 'get'):
+        assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'read_only'
+    for action in ('run', 'delete'):
+        assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'dangerous'
     assert 'override_data_sources' in api[0](tmp_path).model_spec.input_schema['properties']
 
 
@@ -332,8 +245,7 @@ def test_tool_policies_and_schemas(api, tmp_path):
     (0, {'action': 'run'}), (0, {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'x', 'code': 'pass'}),
     (0, {'action': 'record_candidate', 'script_id': 'x', 'source_id': 'apps'}),
     (0, {'action': 'run', 'script_id': 'x', 'override_data_sources': 'bad'}),
-    (1, {'action': 'resume'}), (1, {'action': 'bind_skill', 'workflow_id': 'w', 'step_id': 's'}),
-    (0, {'action': 'list', 'owner_home': '/not-authorized'}), (1, {'action': 'launch'}),
+    (0, {'action': 'list', 'owner_home': '/not-authorized'}),
 ])
 def test_preclaim_rejects_without_io(api, tmp_path, which, params):
     home = tmp_path / 'must-not-be-created'
@@ -347,13 +259,6 @@ def test_preclaim_rejects_without_io(api, tmp_path, which, params):
 
 # LLM: 注入对象也必须绑定当前Owner，不可把另一Owner的Store/Engine当正常依赖。
 # 函数用途: 验证构造器拒绝明显跨Owner的领域实例。
-def test_injected_backend_owner_must_match(api, tmp_path):
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.workflows import WorkflowEngine
-    with pytest.raises(ValueError):
-        api[0](tmp_path / 'one', store=ScriptStore(tmp_path / 'two'))
-    with pytest.raises(ValueError):
-        api[1](tmp_path / 'one', engine=WorkflowEngine(tmp_path / 'two'))
 
 
 # LLM: 固定资产协议不再猜可选模块；注入Store接收正式描述符，业务行为保持可观测。
@@ -398,17 +303,6 @@ def test_script_run_repairable_errors(api, tmp_path, code):
 
 # LLM: 工作流显式回退只重跑后缀，空或非法步骤不能改变原运行。
 # 函数用途: 验证from_step_id的真实续跑行为及坏目标拒绝。
-def test_workflow_explicit_resume_from_step(api, tmp_path):
-    readable_skill(tmp_path, 'skill-A')
-    from agent_py_agent.agent.workflows import WorkflowEngine
-    register(api[0](tmp_path))
-    engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: {'done': True})
-    tool = api[1](tmp_path, engine=engine)
-    call(tool, 'save', workflow_id='daily', definition=definition(), description='测试描述')
-    first = call(tool, 'run', workflow_id='daily')
-    resumed = call(tool, 'resume', workflow_run_id=first['workflow_run_id'], from_step_id='judge')
-    assert resumed['resumed_from_step_id'] == 'judge' and resumed['steps'][0] == first['steps'][0]
-    assert not tool.execute({'action': 'resume', 'workflow_run_id': first['workflow_run_id'], 'from_step_id': 'absent'}).ok
 
 
 # LLM: 使用原唯一ToolExecutor，不把直接execute当作已验证全宿主；拒绝回执不得执行脚本。
@@ -433,8 +327,6 @@ def test_canonical_executor_reads_and_denied_run(api, tmp_path):
 @pytest.mark.parametrize(('which', 'params'), [
     (0, {'action': 'get', 'script_id': '../escape'}),
     (0, {'action': 'update', 'description': '测试描述', 'script_id': 'collect', 'entrypoint': '../evil.py'}),
-    (1, {'action': 'resume', 'workflow_run_id': '../../other'}),
-    (1, {'action': 'bind_skill', 'workflow_id': 'daily', 'step_id': 'judge', 'skill_id': '../secret'}),
 ])
 def test_preclaim_rejects_path_ids(api, tmp_path, which, params):
     tool = api[which](tmp_path / 'must-not-be-created')
@@ -517,54 +409,6 @@ def test_concurrent_source_adds_preserve_both_updates(api, tmp_path):
 
 # LLM: 默认run失败关闭，preview只读；真实回调须取得实际Skill与完整输入。
 # 函数用途: 分别验收预览、实际分析及缺Skill硬失败。
-@pytest.mark.parametrize('mode', ['llm_skill_analysis', 'hybrid'])
-@pytest.mark.parametrize('match', ['id', 'name', 'summary', 'refs', 'fallback'])
-def test_default_workflow_skill_analysis(api, tmp_path, mode, match):
-    root = tmp_path / 'skills' / 'audit'
-    root.mkdir(parents=True)
-    (root / 'SKILL.md').write_text('---\nid: audit-id\nname: audit-name\ndescription: 日志异常分析\nrefs: {"skills": ["safety"]}\n---\n只读分析')
-    register(api[0](tmp_path))
-    spec = {'step_id': 'judge', 'name': '分析', 'mode': mode,
-            'inputs_map': {'mapped': {'step_id': '$inputs', 'key': 'task'}}}
-    if mode == 'hybrid':
-        spec['script_id'] = 'collect'
-    if match in ('id', 'name', 'fallback'):
-        spec['skill_ids'] = [{'id': 'audit-id', 'name': 'audit-name', 'fallback': 'missing-id'}[match]]
-    else:
-        spec['skill_tags'] = ['日志异常' if match == 'summary' else 'safety']
-    data = definition()
-    data['steps'] = [spec]
-    # 本例验证Skill解析与上下文，最终分析产物是decision；采集脚本自己的value合同保持不变。
-    data['descriptor']['io_contract']['outputs'] = ['decision']
-    tool = api[1](tmp_path)
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    refused = tool.execute({'action': 'run', 'workflow_id': 'daily', 'inputs': {'task': 'review'}})
-    failed = json.loads(refused.output)
-    assert not refused.ok and failed['status'] == 'failed'
-    assert failed['steps'][0]['error_code'] == ('SKILL_NOT_FOUND' if match == 'fallback' else 'ANALYZER_UNAVAILABLE')
-    assert failed['steps'][0]['llm_involved'] is False
-    if match == 'fallback':
-        assert not tool.execute({'action': 'preview', 'workflow_id': 'daily'}).ok
-        return
-    expected = ['audit-id'] if match == 'id' else ['audit-name'] if match == 'name' else ['owner:audit-name']
-    preview = call(tool, 'preview', workflow_id='daily')
-    assert preview['status'] == 'previewed' and preview['llm_involved'] is False
-    assert preview['skill_summaries'] == [{'id': 'audit-id', 'name': 'audit-name',
-        'summary': '日志异常分析', 'procedure_preview': '只读分析'}]
-
-    # LLM: 消费真实完整Skill详情与输入，不将预览作为业务输出。
-    # 函数用途: 验证工具到引擎的实际分析协议。
-    def analyze(step, context, references):
-        assert list(references) == expected
-        assert context.run_inputs == {'task': 'review'} and context.step_inputs['mapped'] == 'review'
-        assert '只读分析' in context.skill_details[0]['body_markdown']
-        if mode == 'hybrid':
-            assert context.prior_outputs['judge'] == {'value': 1}
-        return {'decision': 'alert'}
-    active = api[1](tmp_path, analysis_handler=analyze)
-    run = call(active, 'run', workflow_id='daily', inputs={'task': 'review'})
-    assert run['steps'][0]['resolved_skill_ids'] == expected
-    assert run['steps'][0]['llm_involved'] and run['final_output'] == {'decision': 'alert'}
 
 
 # LLM: 同形JSON字符串不是原生结构，预检拒绝时不能创建Owner或进入后端。
@@ -573,8 +417,6 @@ def test_default_workflow_skill_analysis(api, tmp_path, mode, match):
     (0, {'action': 'run', 'script_id': 'x', 'inputs': '{}'}),
     (0, {'action': 'run', 'script_id': 'x', 'override_data_sources': '[]'}),
     (0, {'action': 'update_sources', 'script_id': 'x', 'source_id': 'a', 'add': '["x"]'}),
-    (1, {'action': 'save', 'description': '测试描述', 'workflow_id': 'x', 'definition': '{}'}),
-    (1, {'action': 'run', 'workflow_id': 'x', 'inputs': '{}'}),
 ])
 def test_native_json_parameters_only(api, tmp_path, which, params):
     home = tmp_path / 'absent'
@@ -596,226 +438,26 @@ def test_run_inherits_script_timeout(api, tmp_path):
 
 # LLM: refs空字段的键名和序列化标点不是技能标签，不得扩大匹配结果。
 # 函数用途: 验证只出现于refs结构键名中的词不会误命中。
-def test_default_resolver_does_not_match_reference_keys(api, tmp_path):
-    root = tmp_path / 'skills' / 'audit'
-    root.mkdir(parents=True)
-    (root / 'SKILL.md').write_text('---\nname: audit\ndescription: 日志分析\n---\n正文')
-    data = definition()
-    data['steps'] = [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_tags': ['scripts']}]
-    data['descriptor']['io_contract']['outputs'] = ['done']
-    tool = api[1](tmp_path, analysis_handler=lambda *args: {'done': True})
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    run = call(tool, 'run', workflow_id='daily')
-    assert run['steps'][0]['resolved_skill_ids'] == []
-    assert call(tool, 'preview', workflow_id='daily')['skill_summaries'] == []
 
 
 # LLM: 工具使用真实资产与运行账本；修复输出必须经过Schema和脚本契约而不是直接改状态。
 # 函数用途: 验证工具补丁恢复、摘要回写及全流程修复标记清除。
-def test_tool_patched_resume_and_workflow_summary(api, tmp_path):
-    scripts, workflows = api
-    missing = [{'source_id': 'missing', 'system': 'logs', 'query_scope': {}, 'evaluated_candidates': []}]
-    script = descriptor()
-    script['data_sources'] = missing
-    call(scripts(tmp_path), 'register', script_id='collect', descriptor=script,
-         code='raise AssertionError("preflight must prevent execution")', description='测试描述')
-    tool = workflows(tmp_path)
-    data = definition()
-    data['descriptor']['data_sources'] = missing
-    data['steps'] = data['steps'][:1]
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    paused = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
-    assert paused['status'] == 'paused_for_resume'
-    assert paused['steps'][0]['error_code'] == 'DATASOURCE_MISSING'
-    assert paused['steps'][0]['escalation_result']['effect_started'] is False
-    assert paused['steps'][0]['escalation_result']['effect_outcome'] == 'not_started'
-    assert 'patched_step_output' in tool.model_spec.input_schema['properties']
-    bad = tool.execute({'action': 'resume', 'workflow_run_id': paused['workflow_run_id'], 'patched_step_output': {}})
-    assert not bad.ok and bad.error_code == 'TOOL_INVALID_ARGUMENTS'
-    final = call(workflows(tmp_path), 'resume', workflow_run_id=paused['workflow_run_id'], patched_step_output={'value': 12})
-    assert final['status'] == 'succeeded' and final['steps'][0]['status'] == 'escalated_recovered'
-    summary = call(tool, 'get', workflow_id='daily')['descriptor']['runtime_summary']
-    assert summary['run_count'] == 2 and summary['last_status'] == 'succeeded'
 
 
-@pytest.mark.parametrize('patch', [None, {}, {'value': 12}])
-def test_executed_script_failure_requires_proof_before_patch_or_retry(api, tmp_path, monkeypatch, patch):
-    scripts, workflows = api
-    from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-    calls = []
-    original = ScriptRunner.run_script
-    def observe(runner, *args, **kwargs):
-        calls.append(args[0])
-        return original(runner, *args, **kwargs)
-    monkeypatch.setattr(ScriptRunner, 'run_script', observe)
-    register(scripts(tmp_path), code='raise SystemExit(4)')
-    tool = workflows(tmp_path)
-    data = definition()
-    data['steps'] = data['steps'][:1]
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    paused = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
-    assert paused['status'] == 'paused_for_resume'
-    assert paused['steps'][0]['escalation_result']['script_execution']['exit_code'] == 4
-    assert paused['steps'][0]['escalation_result']['effect_outcome'] == 'unknown'
-    before = tool._engine().store.load_run(paused['workflow_run_id']).to_dict()
-    options = {} if patch is None else {'patched_step_output': patch}
-    outcome = workflows(tmp_path).execute({'action': 'resume', 'workflow_run_id': paused['workflow_run_id'], **options})
-    assert not outcome.ok and outcome.error_code == 'WORKFLOW_RECONCILIATION_REQUIRED'
-    assert 'operation_binding_unavailable_or_mismatched' in outcome.output
-    assert calls == ['collect']
-    assert tool._engine().store.load_run(paused['workflow_run_id']).to_dict() == before
 
 
-def test_invoked_analysis_failure_remains_unknown_on_raw_resume(api, tmp_path):
-    from agent_py_agent.agent.workflows import WorkflowEngine
-
-    readable_skill(tmp_path, 'skill-A')
-    calls = []
-    def analyze(*_):
-        calls.append('called')
-        raise TimeoutError('analysis completed external effect but receipt lost')
-    tool = api[1](tmp_path, engine=WorkflowEngine(tmp_path, analysis_handler=analyze))
-    data = definition()
-    data['steps'] = data['steps'][1:]
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    failed = json.loads(tool.execute({'action': 'run', 'workflow_id': 'daily'}).output)
-    assert failed['steps'][0]['escalation_result']['effect_started'] is True
-    outcome = tool.execute({'action': 'resume', 'workflow_run_id': failed['workflow_run_id']})
-    assert not outcome.ok and outcome.error_code == 'WORKFLOW_RECONCILIATION_REQUIRED'
-    assert calls == ['called']
 
 
 # LLM: 显式预览脱敏截断，实际分析器仍须取得完整正文和输入，不能互相冒充。
 # 函数用途: 校验静态预览与完整分析详情边界。
-def test_default_analysis_loads_real_skill_summaries(api, tmp_path):
-    root = tmp_path / 'skills' / 'audit'
-    root.mkdir(parents=True)
-    (root / 'SKILL.md').write_text('---\nid: audit-id\nname: audit\ndescription: 诊断步骤\n---\n先查错误\npassword="test-only-secret"\n' + '继续只读核验。' * 100)
-    tool, data = api[1](tmp_path), definition()
-    data['steps'] = [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_tags': ['诊断']}]
-    data['descriptor']['io_contract']['outputs'] = ['diagnosis']
-    call(tool, 'save', workflow_id='daily', definition=data, description='测试描述')
-    preview = call(tool, 'preview', workflow_id='daily')
-    row, = preview['skill_summaries']
-    assert (row['id'], row['name'], row['summary']) == ('audit-id', 'audit', '诊断步骤')
-    assert '先查错误' in row['procedure_preview'] and len(row['procedure_preview']) <= 200
-    assert 'test-only-secret' not in row['procedure_preview']
-    assert preview['llm_involved'] is False
-    assert not tool.execute({'action': 'run', 'workflow_id': 'daily'}).ok
-
-    # LLM: 合成分析器只验证完整上下文，不代表在线模型验收。
-    # 函数用途: 证明分析正文没有被截成200字预览。
-    def analyze(step, context, references):
-        assert len(context.skill_details[0]['body_markdown']) > 200
-        assert context.run_inputs == {'task': 'review'}
-        return {'diagnosis': '核验完成'}
-    run = call(api[1](tmp_path, analysis_handler=analyze), 'run', workflow_id='daily', inputs={'task': 'review'})
-    assert run['final_output'] == {'diagnosis': '核验完成'} and run['steps'][0]['llm_involved']
 
 
 # LLM: Full Access下run/resume不应反复弹审批，已启动脚本退出失败保留业务效果unknown，未启动拒绝保持not_started。
 # 函数用途: 回归本地TUI创建脚本与工作流时的审批模式、确定性失败终态与无错暂停契约。
-def test_full_access_approval_and_deterministic_effect_outcomes(api, tmp_path):
-    from agent_py_agent.agent.local_storage import TOOL_OPERATION_FAILED, TOOL_OPERATION_UNKNOWN
-    from agent_py_agent.agent.tooling.action_policy import ActionPolicy, ActionPolicyRequest
-    from agent_py_agent.agent.tooling.tool_operation_coordinator import _operation_status_for_result
-    from agent_py_agent.tests._tool_runtime_harness import (
-        canonical_test_call,
-        runtime_snapshot_for_tools,
-    )
-
-    scripts_cls, workflows_cls = api
-    scripts, workflows = scripts_cls(tmp_path), workflows_cls(tmp_path)
-    snapshot = runtime_snapshot_for_tools({'scripts': scripts, 'workflows': workflows}, run_id='r1')
-    policy = ActionPolicy()
-    for tool_name, args in (('scripts', {'action': 'run', 'script_id': 'collect'}),
-                            ('workflows', {'action': 'run', 'workflow_id': 'daily'})):
-        inv = canonical_test_call(snapshot, tool_name, args)
-        auto_decision = policy.decide(ActionPolicyRequest(
-            call=inv, runtime_snapshot=snapshot, workspace_root=tmp_path, approval_mode='auto', require_model_visibility=False))
-        assert auto_decision.status == 'allow'
-        ask_decision = policy.decide(ActionPolicyRequest(
-            call=inv, runtime_snapshot=snapshot, workspace_root=tmp_path, approval_mode='ask', require_model_visibility=False))
-        assert ask_decision.status == 'ask'
-
-    # descriptor 缺省自动补齐 id/kind，且退出码失败不能证明业务未写，返回 effect_outcome='unknown'
-    desc_without_id_kind = {k: v for k, v in descriptor('collect', 'script').items() if k not in ('id', 'kind')}
-    assert scripts.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'descriptor': desc_without_id_kind, 'code': 'import sys; sys.exit(9)'}).ok
-    failed = scripts.execute({'action': 'run', 'script_id': 'collect'})
-    assert not failed.ok and failed.effect_outcome == 'unknown'
-    failed.handler_executed = True
-    assert _operation_status_for_result(failed) == TOOL_OPERATION_UNKNOWN
-
-    invalid = scripts.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'bad', 'descriptor': {'name': 'x'}, 'code': 'pass'})
-    assert not invalid.ok and invalid.effect_outcome == 'not_started'
-    invalid.handler_executed = True
-    assert _operation_status_for_result(invalid) == TOOL_OPERATION_FAILED
-
-    from agent_py_agent.agent.tooling.scripts_tool import _outcome
-    unverified = _outcome('scripts', {'escalation_context': {'cleanup_error': {'errno': 1}}}, False, 'TOOL_EXECUTION_FAILED')
-    unverified.handler_executed = True
-    assert unverified.effect_outcome == 'unknown' and _operation_status_for_result(unverified) == TOOL_OPERATION_UNKNOWN
 
 
 # LLM: 确认值经显式fallback进入部署，原始输入不暗改；真实分析使用工作区Skill正文。
 # 函数用途: 验证工作流可按初始输入分支并在无错确认点暂停与续跑。
-def test_workflow_inputs_condition_pause_and_workspace_skill_discovery(api, tmp_path):
-    scripts_cls, workflows_cls = api
-    # LLM: 合成分析器只消费完整方法，不执行实际模型服务或部署。
-    # 函数用途: 返回业务摘要而非静态预览。
-    def analyze(step, context, references):
-        assert '生成结构化日报' in context.skill_details[0]['body_markdown']
-        return {'digest': context.skill_details[0]['name']}
-    scripts, workflows = scripts_cls(tmp_path), workflows_cls(tmp_path, analysis_handler=analyze)
-    ws_skill = tmp_path / 'workspace/.agent/skills/paper-digest'
-    ws_skill.mkdir(parents=True)
-    (ws_skill / 'SKILL.md').write_text('---\nid: paper-digest\nname: 论文摘要\ndescription: 整理每日论文\n---\n生成结构化日报。')
-
-    call(scripts, 'register', script_id='recommend', descriptor={
-        'name': '推荐模型', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-        'io_contract': {'inputs': [], 'outputs': ['selected_model']}},
-        code='import json; print(json.dumps({"selected_model": "qwen-7b", "_pause_for_resume": True}))', description='测试描述')
-    call(scripts, 'register', script_id='deploy', descriptor={
-        'name': '部署模型', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-        'io_contract': {'inputs': ['model'], 'outputs': ['deployed']}},
-        code='import json, sys; d=json.load(sys.stdin); print(json.dumps({"deployed": d.get("model") or d.get("selected_model")}))', description='测试描述')
-
-    wf_def = {
-        'descriptor': {'name': '按需确认部署', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-        'body_markdown': '# 流程\n',
-        'steps': [
-            {'step_id': 'ask_model', 'name': '推荐并等待确认', 'mode': 'deterministic_script', 'script_id': 'recommend',
-             'condition': {'step_id': '$inputs', 'key': 'model', 'equals': ''}},
-            {'step_id': 'summarize', 'name': '技能分析', 'mode': 'llm_skill_analysis', 'skill_ids': ['paper-digest']},
-            {'step_id': 'run_deploy', 'name': '执行部署', 'mode': 'deterministic_script', 'script_id': 'deploy',
-             'inputs_map': {'model': {'step_id': 'ask_model', 'key': 'selected_model',
-                                       'fallback': {'step_id': '$inputs', 'key': 'model'}}}},
-        ],
-    }
-    call(workflows, 'save', workflow_id='deploy_flow', definition=wf_def, description='测试描述')
-
-    # 1) 未指定 model：在 ask_model 主动无错暂停（ok=True, status='paused_for_resume', needs_repair=False）
-    paused_outcome = workflows.execute({'action': 'run', 'workflow_id': 'deploy_flow', 'inputs': {}})
-    assert paused_outcome.ok, paused_outcome.output
-    paused = json.loads(paused_outcome.output)
-    assert paused['status'] == 'paused_for_resume' and paused['needs_repair'] is False
-    assert paused['current_step_id'] == 'ask_model' and paused['failed_step_id'] == ''
-    assert paused['final_output']['selected_model'] == 'qwen-7b'
-
-    # 确认后续跑：注入 patched_step_output 后继续执行 summarize（发现 workspace/.agent/skills）与 run_deploy
-    resumed = call(workflows, 'resume', workflow_run_id=paused['workflow_run_id'], patched_step_output={'selected_model': 'qwen-14b'})
-    assert resumed['status'] == 'succeeded'
-    assert resumed['steps'][1]['resolved_skill_ids'] == ['paper-digest']
-    assert resumed['steps'][1]['output_snapshot'] == {'digest': '论文摘要'}
-    assert resumed['final_output'] == {'deployed': 'qwen-14b'}
-    assert resumed['steps'][0]['llm_involved'] is False
-    assert resumed['steps'][0]['escalation_result']['resolution_origin'] == 'user'
-
-    # 2) 已指定 model：跳过 ask_model，一次跑完无需暂停
-    direct = call(workflows, 'run', workflow_id='deploy_flow', inputs={'model': 'deepseek-r1'})
-    assert direct['status'] == 'succeeded'
-    assert [s['status'] for s in direct['steps']] == ['skipped', 'succeeded', 'succeeded']
-    assert direct['final_output'] == {'deployed': 'deepseek-r1'}
 
 
 # LLM: Linux便携式runtime不在/usr只读根内，ScriptRunner必须将解析后的prefix/base_prefix作为public_read_roots挂入AttemptSandboxSpec。
@@ -1284,39 +926,6 @@ exec(sys.stdin.read())
     assert json.loads(result.stdout) == [denied, [] if denied else [True]]
 
 
-def test_workflow_model_definition_types_reject_strings_then_accept_corrected_save(tmp_path):
-    from agent_py_agent.agent.tooling.input_schema import validate_tool_input
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    tool = WorkflowsTool(tmp_path)
-    definition = {'descriptor': {'name': '类型修正', 'access_targets': [], 'data_sources': [],
-                                'credential_refs': [], 'io_contract': {}}, 'steps': []}
-    request = {'action': 'save', 'description': '测试描述', 'workflow_id': 'typed-definition', 'definition': definition}
-    schema = tool.model_spec.input_schema
-    from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_anthropic_tool
-
-    wire = tool_model_spec_to_anthropic_tool(tool.model_spec)
-    visible = wire['input_schema']['properties']['definition']
-    assert visible['type'] == 'object'
-    descriptor_fields = visible['properties']['descriptor']['properties']
-    for key in ('access_targets', 'data_sources', 'credential_refs'):
-        assert descriptor_fields[key]['type'] == 'array'
-    assert visible['properties']['steps']['items']['properties']['inputs_map']['type'] == 'object'
-    assert len(json.dumps(wire).encode()) < 65536
-    assert validate_tool_input(request, json.loads(json.dumps(wire))['input_schema']).ok
-    for field, original in [('steps', []), ('io_contract', {}), ('access_targets', [])]:
-        target = definition if field == 'steps' else definition['descriptor']
-        target[field] = ''
-        invalid = validate_tool_input(request, schema)
-        assert not invalid.ok
-        assert any(issue.path.endswith('.' + field) and issue.keyword == 'type' for issue in invalid.issues)
-        assert tool._store().get_workflow('typed-definition') is None
-        target[field] = original
-    assert validate_tool_input(request, schema).ok
-    saved = tool.execute(request)
-    assert saved.ok, saved.output
-    assert tool._store().get_workflow('typed-definition') is not None
-    assert definition['descriptor']['io_contract'] == {}, '禁止修改模型原输入或把字符串隐式转换成对象'
 
 
 def test_scripts_descriptor_schema_rejects_bad_nested_type_then_corrected_register_runs(tmp_path):
@@ -1389,46 +998,6 @@ def test_scripts_descriptor_schema_preserves_complex_json_and_rejects_undeclared
                for i in invalid_output.issues)
 
 
-def test_workflow_step_progress_uses_real_run_params_and_independent_execution_bindings(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    class Sink:
-        def __init__(self):
-            self.events = []
-        def write_workflow_step_progress(self, event):
-            self.events.append(event)
-
-    sinks = [Sink(), Sink()]
-    active = [RunParams(request_id='first', on_chunk=sinks[0])]
-    barrier = Barrier(2)
-    def analyze(*args, **kwargs):
-        barrier.wait(timeout=5)
-        return {'value': 1}
-    tool = WorkflowsTool(tmp_path, run_params_provider=lambda: active[0], analysis_handler=analyze)
-    first = tool._execution_engine()
-    active[0] = RunParams(request_id='second', on_chunk=sinks[1])
-    second = tool._execution_engine()
-    workflows = [WorkflowDefinition(AssetDescriptor(id=f'progress-{i}', name=f'进度{i}', kind='workflow'),
-        (WorkflowStepSpec('analysis', '分析', 'llm_skill_analysis'),)) for i in range(2)]
-    with ThreadPoolExecutor(2) as pool:
-        futures = [pool.submit(engine.run_workflow, definition)
-            for engine, definition in zip((first, second), workflows)]
-        runs = [future.result(timeout=10) for future in futures]
-    assert all(run.status == 'succeeded' for run in runs)
-    for sink, run in zip(sinks, runs):
-        assert sink.events
-        assert {event['workflow_run_id'] for event in sink.events} == {run.workflow_run_id}
-        assert [event['status'] for event in sink.events] == ['pending', 'running', 'succeeded']
-        assert [event['seq'] for event in sink.events] == sorted({event['seq'] for event in sink.events})
-    active[0] = RunParams(request_id='silent', on_chunk=None)
-    assert tool._execution_engine().step_observer is None
-    assert tool._engine().step_observer is None, '共享惰性engine不能保留上一执行的进度出口'
 
 
 def test_script_cancellation_before_launch_has_no_process_side_effect(tmp_path, monkeypatch):
@@ -1519,163 +1088,14 @@ def test_script_cancellation_reaps_own_process_group_and_preserves_other_run(tmp
         protected.wait(timeout=5)
 
 
-@pytest.mark.parametrize('defect', ['wrong_field', 'missing_key', 'missing_revision', 'wrong_definition_type', 'wrong_protocol'])
-def test_business_preclaim_reports_exact_fields_without_alias_or_side_effects(api, tmp_path, defect):
-    home = tmp_path / 'no-write-on-refusal'
-    tool = api[1](home)
-    definition = {'descriptor': {'id': 'clock-edit', 'kind': 'workflow', 'name': 'clock-edit',
-        'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'steps': []}
-    params = {'action': 'workflows.update', 'workflow_ref': 'clock-edit', 'definition': definition,
-              'expected_revision': 1, 'idempotency_key': 'corrected-update-key'}
-    if defect == 'wrong_field':
-        params['workflow_id'] = params.pop('workflow_ref')
-    elif defect == 'missing_key':
-        params.pop('idempotency_key')
-    elif defect == 'missing_revision':
-        params.pop('expected_revision')
-    elif defect == 'wrong_protocol':
-        params['definition']['descriptor']['schema_version'] = '1'
-    else:
-        params['definition'] = 'private-input-not-an-object'
-    result = tool.validate_invocation(params, None)
-    assert result is not None and not result.ok and result.effect_outcome == 'not_started'
-    body = json.loads(result.output)
-    assert not home.exists() and 'private-input-not-an-object' not in result.output
-    if defect == 'wrong_protocol':
-        assert body['error_code'] == 'INVALID_SCHEMA'
-        assert body['details']['field'] == 'definition.descriptor.schema_version'
-        assert body['details']['expected'] == 'asset_descriptor.v1'
-    elif defect == 'wrong_definition_type':
-        assert body['error_code'] == 'WORKFLOW_SCHEMA_INVALID'
-        assert any(issue['path'] == '$.definition' and issue['actual_type'] == 'string' for issue in body['issues'])
-    else:
-        details = body['details']
-        assert details['action'] == 'workflows.update'
-        assert details['idempotency_required'] and details['expected_revision_required']
-        assert 'workflow_ref' in details['call_example'] and 'workflow_id' not in details['call_example']
-        if defect == 'wrong_field':
-            assert details['missing_fields'] == ['workflow_ref']
-            assert details['unsupported_fields'] == ['workflow_id']
-        else:
-            assert details['field'] == ('idempotency_key' if defect == 'missing_key' else 'expected_revision')
-    assert tool.validate_invocation({'action': 'run', 'workflow_id': 'clock-edit'}, None) is None
-    assert not home.exists()
 
 
-def test_workflow_pause_emits_canonical_step_progress(api, tmp_path):
-    from agent_py_agent.agent.conversation.background_transcript import public_workflow_step_display
-    from agent_py_agent.agent.gateway_parts.stream_events import workflow_step_event
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    scripts_cls, workflows_cls = api
-    scripts = scripts_cls(tmp_path)
-    call(scripts, 'register', script_id='pause-checkpoint', descriptor={'name': '暂停核对',
-         'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {'outputs': ['value']}},
-         code='import json; print(json.dumps({"value":42,"_pause_for_resume":True}))', description='测试描述')
-    events = []
-    workflow = workflows_cls(tmp_path, engine=WorkflowEngine(tmp_path, step_observer=events.append))
-    call(workflow, 'save', workflow_id='pause-progress', definition={'descriptor': {'name': '暂停步骤流',
-        'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
-        'steps': [{'step_id': 'pause', 'name': '暂停核对', 'mode': 'deterministic_script', 'script_id': 'pause-checkpoint'}]}, description='测试描述')
-    result = call(workflow, 'run', workflow_id='pause-progress')
-    assert result['status'] == 'paused_for_resume'
-    assert [row['status'] for row in events] == ['pending', 'running', 'paused_for_resume']
-    assert {row['workflow_run_id'] for row in events} == {result['workflow_run_id']}
-    assert workflow_step_event(events[-1])['status'] == 'paused_for_resume'
-    assert '已暂停／待恢复' in public_workflow_step_display(events[-1])['text']
-    assert not workflow_step_event({**events[-1], 'status': 'made-up-paused'})
 
 
-def _qualified_dag_tool(tmp_path, handler, *, queue_limit=None):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.agent.workflows.reference_sources import WorkflowManagementService
-    from agent_py_agent.tests.test_wf_07_08_foreach_and_dag import _flow
-
-    class Engine(WorkflowEngine):
-        def run_workflow(self, *args, **kwargs):
-            if queue_limit is not None:
-                kwargs["queue_limit"] = queue_limit
-            return super().run_workflow(*args, **kwargs)
-
-    caller = SimpleNamespace(owner_id="alice")
-    service = WorkflowManagementService(tmp_path, owner_id=caller.owner_id,
-        authorize=lambda current, action, ref: current is caller,
-        engine_factory=lambda home, **options: Engine(home, analysis_handler=handler, **options))
-    definition = _flow([{"step_id": "one", "mode": "llm_skill_analysis"}], execution_mode="dag",
-                       descriptor={"access_targets": [], "data_sources": [], "credential_refs": [], "io_contract": {}})
-    definition["descriptor"].pop("owner_id")
-    service.execute("workflows.create", {"definition": definition,
-        "scope": {"scope_mode": "owner_global", "space_ids": []}}, actor=caller, idempotency_key="create")
-    tool = WorkflowsTool(tmp_path, business_service=service, business_actor_provider=lambda: caller)
-    return tool, service
 
 
-def test_qualified_dag_run_returns_its_completed_receipt(tmp_path):
-    effects = []
-
-    def analyze(*_):
-        effects.append(1)
-        return {"value": "complete"}
-
-    tool, service = _qualified_dag_tool(tmp_path, analyze)
-    params = {"action": "workflows.run", "workflow_ref": "dag-flow", "idempotency_key": "run-dag"}
-    first = tool.execute(params)
-    assert first.ok, first.output
-    body = json.loads(first.output)
-    assert body["state"] == "completed"
-    run = service._run_store().load_run(body["workflow_run_id"])
-    assert run.status == "succeeded"
-    assert run.final_output == {"value": "complete"}
-    replay = tool.execute(params)
-    assert replay.ok and json.loads(replay.output) == body
-    assert effects == [1]
 
 
-@pytest.mark.parametrize(("policy", "queue_limit", "state", "stored_status"), [
-    ("queue", None, "pending", "queued"),
-    ("skip_if_running", None, "completed", "skipped"),
-    ("queue", 0, "blocked", "skipped"),
-])
-def test_qualified_dag_projects_only_run_admission(tmp_path, policy, queue_limit, state, stored_status):
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
-    executing, release = Event(), Event()
-    def analyze(spec, context, skills):
-        if context.run_inputs.get("holder"):
-            executing.set()
-            assert release.wait(10)
-        return {"value": "complete"}
-
-    tool, service = _qualified_dag_tool(tmp_path, analyze, queue_limit=queue_limit)
-    request = {"action": "workflows.run", "workflow_ref": "dag-flow"}
-    held = {**request, "concurrency_policy": "skip_if_running", "idempotency_key": "holder",
-            "inputs": {"holder": True}}
-    contender = {**request, "concurrency_policy": policy, "idempotency_key": "contender"}
-    with ThreadPoolExecutor(max_workers=1) as driver:
-        first = driver.submit(tool.execute, held)
-        try:
-            assert executing.wait(5)
-            result = tool.execute(contender)
-            body = json.loads(result.output)
-            assert body["state"] == state
-            assert result.ok is (state != "blocked")
-            bound = service._run_store().load_run(body["workflow_run_id"])
-            assert bound.status == stored_status
-            replay = json.loads(tool.execute(contender).output)
-            assert replay["workflow_run_id"] == body["workflow_run_id"]
-            assert replay["state"] == state
-        finally:
-            release.set()
-        assert first.result(timeout=10).ok
-    if stored_status == "queued":
-        deadline = time.monotonic() + 5
-        while (status := service._run_store().load_run(bound.workflow_run_id).status) != "succeeded":
-            assert time.monotonic() < deadline, status
-            time.sleep(0.01)
 
 
 @pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/ou_fixture'])

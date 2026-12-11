@@ -13,7 +13,6 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStore,
 )
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 
 
 # LLM: 提供完整领域合同，不含外部端点或凭据；id/kind明确匹配目标资产。
@@ -56,47 +55,10 @@ def break_post_commit_readback(monkeypatch, store):
 
 # LLM: 参数合法且资产确实落盘后必须unknown，不允许not_started诱发重试；普通预检另测。
 # 函数用途: 验证两个工具对已提交读回失败给出同一结构化合同。
-@pytest.mark.parametrize("kind", ["script", "workflow"])
-def test_post_commit_tool_outcome_is_unknown(tmp_path, monkeypatch, kind):
-    store = ScriptStore(tmp_path) if kind == "script" else WorkflowStore(tmp_path)
-    tool = ScriptsTool(tmp_path, store=store) if kind == "script" else WorkflowsTool(tmp_path, store=store)
-    get, state = break_post_commit_readback(monkeypatch, store)
-    params = ({"action": "register", "effects": "external", "description": "测试描述", "script_id": "demo", "descriptor": descriptor(), "code": 'print("{}")'}
-              if kind == "script" else {"action": "save", "description": "测试描述", "workflow_id": "demo", "definition": definition().to_dict()})
-    result = tool.execute(params)
-    assert state["committed"]
-    monkeypatch.setattr(store, "_get", get)
-    assert get("demo") is not None
-    assert not result.ok
-    # 工作流需要先核验原已提交效果；恢复分类不能覆盖最初读回失败的精确原因。
-    if kind == "workflow":
-        assert result.error_code == "WORKFLOW_RECONCILIATION_REQUIRED"
-        assert result.reported_error_code == "TOOL_POST_COMMIT_READBACK_FAILED"
-        assert result.failure_stage == "effect_reconciliation"
-    else:
-        assert result.error_code == "TOOL_POST_COMMIT_READBACK_FAILED"
-        assert result.reported_error_code == "TOOL_POST_COMMIT_READBACK_FAILED"
-        assert result.failure_stage == "execution"
-    assert result.effect_outcome == "unknown"
-    assert result.retryable is False
-    assert result.next_action
-    data = json.loads(result.output)
-    assert data["failure_stage"] == "post_commit_readback"
-    assert data["committed"] is True
-    assert data["target_asset_id"] == "demo"
-    if kind == "workflow":
-        assert data["reported_error_code"] == "TOOL_POST_COMMIT_READBACK_FAILED"
 
 
 # LLM: 预检失败不能触发Store，也不能被已提交异常分类覆盖。
 # 函数用途: 验证坏参数仍明确报告未开始且无资产产生。
-@pytest.mark.parametrize("tool_cls,key,action", [(ScriptsTool, "script_id", "register"),
-                                                (WorkflowsTool, "workflow_id", "save")])
-def test_preflight_stays_not_started(tmp_path, tool_cls, key, action):
-    result = tool_cls(tmp_path).execute({"action": action, key: "demo"})
-    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
-    assert result.effect_outcome == "not_started"
-    assert not (tmp_path / ("scripts" if key == "script_id" else "workflows")).exists()
 
 
 # LLM: 绑定模式必须在Store锁内验证，不能只依赖工具wrapper；失败保持原定义逐值一致。

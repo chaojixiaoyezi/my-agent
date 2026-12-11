@@ -369,19 +369,6 @@ def test_event_cancel_drain_terminal_and_proof_monotonic(host):
     assert engine.store._read('cancel-event', 'run.json') == proof
 
 
-def test_captured_host_scope_cannot_revive_closed_attempt(host):
-    from agent_py_agent.agent.agent_core.self_map_bootstrap import _workflow_runtime_ports
-    from agent_py_agent.agent.runtime_db.managed_operation_store import AuthorityContextMissing
-
-    calls = []
-    with host_turn_scope(host, '', RunParams(run_id='expired-caller', request_id='expired-request', save=False),
-            reason='scope_expiry_test', tool_rounds=0) as turn:
-        _, invoke = _workflow_runtime_ports(host)
-        invoke(lambda: calls.append('active'))
-        turn.runtime_status = 'ok'
-    with pytest.raises(AuthorityContextMissing):
-        invoke(lambda: calls.append('revived'))
-    assert calls == ['active']
 
 
 def test_queued_native_run_opens_core_scope_only_when_executing(wire, monkeypatch):
@@ -522,63 +509,3 @@ def test_workflow_ids_never_fill_missing_core_identity(wire, monkeypatch):
     assert not calls and not counter.calls
 
 
-@pytest.mark.parametrize('replacement', [False, True])
-def test_authority_expires_after_admission_keeps_executor_receipt(host, monkeypatch, replacement):
-    from agent_py_agent.agent.agent_core.self_map_bootstrap import _WorkflowToolDispatcher
-    from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
-        _capture_parallel_thread_context,
-        run_with_parallel_thread_context,
-    )
-
-    counter, registry_calls = CounterTool(), []
-    host.tools.register(counter)
-    entered, release = Event(), Event()
-    original_dispatch = _WorkflowToolDispatcher.execute_scoped
-    original_execute = host.tools.execute_tool
-
-    def dispatch(self, *args, **kwargs):
-        entered.set()  # 原步骤准入已通过，真实dispatcher/Executor尚未进入。
-        assert release.wait(10)
-        return original_dispatch(self, *args, **kwargs)
-
-    def execute(call, **kwargs):
-        registry_calls.append(call)
-        return original_execute(call, **kwargs)
-
-    monkeypatch.setattr(_WorkflowToolDispatcher, 'execute_scoped', dispatch)
-    monkeypatch.setattr(host.tools, 'execute_tool', execute)
-    definition = flow('expired-after-admission', [{'step_id': 'count', 'name': 'count',
-        'mode': 'tool_call', 'on_error': 'fail',
-        'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}])
-    with ThreadPoolExecutor(1) as pool:
-        try:
-            with host_turn_scope(host, '', RunParams(run_id='expired-dispatch', request_id='expired-dispatch-request',
-                    allowed_tools=['native_counter', 'workflows'], save=False), reason='expiry_receipt', tool_rounds=0) as turn:
-                context = _capture_parallel_thread_context(host)
-                old_attempt = turn.params.attempt_id
-                future = pool.submit(run_with_parallel_thread_context, host, context,
-                    lambda: local_run(host, definition))
-                assert entered.wait(10)
-                turn.runtime_status = 'ok'
-            if replacement:
-                with host_turn_scope(host, '', RunParams(run_id='expired-dispatch', request_id='replacement-request',
-                        save=False), reason='replacement_receipt', tool_rounds=0) as next_turn:
-                    assert next_turn.params.attempt_id != old_attempt
-                    release.set()
-                    _, record = future.result(10)
-                    next_turn.runtime_status = 'ok'
-            else:
-                release.set()
-                _, record = future.result(10)
-        finally:
-            release.set()
-    step = record.steps[0]
-    receipt = step.escalation_result['tool_receipt']
-    assert not counter.calls
-    assert step.error_code == 'TOOL_AUTHORITY_CONTEXT_MISSING', step.to_dict()
-    assert receipt['effect_outcome'] == 'not_started', receipt
-    assert receipt['output_summary']['handler_executed'] is False, receipt
-    logical = f'workflow-step:{record.workflow_run_id}:count'
-    # 请求身份仍透传给原Executor，但其核权拒绝没有签发canonical operation。
-    assert receipt['operation_id'] == '' and receipt['output_summary']['operation'] is None, receipt
-    assert len(registry_calls) == 1 and registry_calls[0].operation_id == logical

@@ -28,7 +28,6 @@ from agent_py_agent.agent.tooling.channel_messages_tool import ChannelMessagesTo
 from agent_py_agent.agent.tooling.feishu_auth_tool import FeishuAuthTool
 from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool, _outcome
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
 
 _W3_TOOLS = (
@@ -96,53 +95,6 @@ def _schema_gaps(schema: dict) -> list[str]:
     return sorted(set(missing))
 
 
-def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
-    raw_rules_snapshot = json.dumps(RULES_SCHEMA, sort_keys=True, ensure_ascii=False)
-    raw_delivery_snapshot = json.dumps(DELIVERY_SCHEMA, sort_keys=True, ensure_ascii=False)
-
-    for business_enabled in (False, True):
-        workspace = tmp_path / f"ws_{business_enabled}"
-        workspace.mkdir(parents=True, exist_ok=True)
-        agent = SimpleAgent(
-            AgentConfig(
-                model_backend="echo",
-                my_agent_home=str(tmp_path / f"home_{business_enabled}"),
-                business_spaces_enabled=business_enabled,
-            ),
-            workspace,
-        )
-        tools = agent.tools.tools
-        for name in _W3_TOOLS:
-            assert name in tools, f"missing registered tool {name}"
-            spec = tools[name].model_spec
-            gaps = _schema_gaps(spec.input_schema)
-            assert gaps == [], f"{name} still has undescribed schema paths: {gaps}"
-            assert spec.hints.use_cases, f"{name} missing use_cases"
-            assert spec.hints.examples, f"{name} missing examples"
-            valid_examples = [
-                ex for ex in spec.hints.examples if validate_tool_input(json.loads(ex), spec.input_schema).ok
-            ]
-            assert len(valid_examples) == len(spec.hints.examples), f"{name} has invalid example(s)"
-
-    # 验证关键嵌套结构未被删减，且只读共享模块常量未被原位污染。
-    assert json.dumps(RULES_SCHEMA, sort_keys=True, ensure_ascii=False) == raw_rules_snapshot
-    assert json.dumps(DELIVERY_SCHEMA, sort_keys=True, ensure_ascii=False) == raw_delivery_snapshot
-    sched_props = build_schedule_tool_model_spec().input_schema["properties"]
-    assert "targets" in sched_props["delivery"]["properties"]
-    assert "condition" in sched_props["rules"]["items"]["properties"]
-    assert "access_targets" in ScriptsTool.model_spec.input_schema["properties"]["descriptor"]["properties"]
-    assert "steps" in WorkflowsTool.model_spec.input_schema["properties"]["definition"]["properties"]
-    assert "scope_mode" in WorkflowsTool.model_spec.input_schema["properties"]["scope"]["properties"]
-
-    # 验证相邻编排与消息工具之间的区分引导（avoid_when）。
-    scripts_avoid = " ".join(ScriptsTool.model_spec.hints.avoid_when)
-    workflows_avoid = " ".join(WorkflowsTool.model_spec.hints.avoid_when)
-    schedule_avoid = " ".join(build_schedule_tool_model_spec().hints.avoid_when)
-    channel_avoid = " ".join(ChannelMessagesTool.model_spec.hints.avoid_when)
-    assert "workflows" in scripts_avoid and "tool_program" in scripts_avoid and "schedule" in scripts_avoid
-    assert "scripts" in workflows_avoid and "tool_program" in workflows_avoid and "schedule" in workflows_avoid
-    assert "scripts" in schedule_avoid and "workflows" in schedule_avoid and "tool_program" in schedule_avoid
-    assert "send_message" in channel_avoid and "session_search" in channel_avoid
 
 
 def test_domain_errors_keep_specific_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,107 +247,6 @@ def test_domain_errors_keep_specific_cause(tmp_path: Path, monkeypatch: pytest.M
     assert cm_private_group.next_action
 
 
-@pytest.mark.parametrize("kind", ["script", "workflow"])
-def test_post_commit_readback_never_repeats_write(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: str,
-) -> None:
-    # 兼容检查：旧位置参数调用 _outcome 保持完全向后兼容。
-    legacy = _outcome("scripts", {"ok": True}, True, "")
-    assert legacy.ok and legacy.next_action == ""
-
-    owner_home = tmp_path / f"owner_{kind}"
-    owner_home.mkdir(parents=True, exist_ok=True)
-    exec_root = tmp_path / f"exec_{kind}"
-    exec_root.mkdir(parents=True, exist_ok=True)
-
-    if kind == "script":
-        store = ScriptStore(owner_home)
-        tool = ScriptsTool(owner_home, store=store)
-        tool_name = "scripts"
-        params = {
-            "action": "register", "effects": "external", "description": "测试描述",
-            "script_id": "demo_asset",
-            "code": 'print("{}")\n',
-            "descriptor": {
-                "name": "演示脚本",
-                "access_targets": [],
-                "data_sources": [],
-                "credential_refs": [],
-                "io_contract": {},
-            },
-        }
-    else:
-        store = WorkflowStore(owner_home)
-        tool = WorkflowsTool(owner_home, store=store)
-        tool_name = "workflows"
-        wf_def = WorkflowDefinition.from_dict(
-            {
-                "descriptor": {
-                    "id": "demo_asset",
-                    "kind": "workflow",
-                    "name": "演示工作流",
-                    "access_targets": [],
-                    "data_sources": [],
-                    "credential_refs": [],
-                    "io_contract": {},
-                },
-                "steps": [{"step_id": "s1", "name": "步骤一", "mode": "llm_skill_analysis", "skill_ids": []}],
-            }
-        )
-        params = {"action": "save", "description": "测试描述", "workflow_id": "demo_asset", "definition": wf_def.to_dict()}
-
-    raw_write = store._write
-    raw_get = store._get
-    counts = {"writes": 0, "committed": False}
-
-    def counted_write(*args, **kwargs):
-        out = raw_write(*args, **kwargs)
-        counts["writes"] += 1
-        counts["committed"] = True
-        return out
-
-    def simulated_readback_get(*args, **kwargs):
-        if counts["committed"]:
-            raise OSError("simulated I/O error during post-commit readback")
-        return raw_get(*args, **kwargs)
-
-    monkeypatch.setattr(store, "_write", counted_write)
-    monkeypatch.setattr(store, "_get", simulated_readback_get)
-
-    execution = execute_canonical_test_call(
-        exec_root,
-        tools={tool_name: tool},
-        tool_name=tool_name,
-        arguments=params,
-        allowed_tools=[tool_name],
-    )
-    result = execution.result
-    assert counts["writes"] == 1, "post-commit readback failure must never repeat the primary write"
-
-    monkeypatch.setattr(store, "_get", raw_get)
-    assert raw_get("demo_asset") is not None, "primary write must remain committed on disk"
-
-    assert not result.ok
-    assert result.effect_outcome == "unknown"
-    assert result.retryable is False
-    if kind == "workflow":
-        assert result.error_code == "WORKFLOW_RECONCILIATION_REQUIRED"
-        assert result.metadata.get("reported_error_code") == "TOOL_POST_COMMIT_READBACK_FAILED"
-    else:
-        assert result.error_code == "TOOL_POST_COMMIT_READBACK_FAILED"
-
-    next_action = result.metadata.get("next_action", "")
-    assert isinstance(next_action, str) and "demo_asset" in next_action
-    assert 'action="get"' in next_action or 'action="versions"' in next_action
-
-    envelope = json.loads(result.output)
-    assert envelope["committed"] is True
-    assert envelope["failure_stage"] == "post_commit_readback"
-    assert envelope["effect_outcome"] == "unknown"
-    assert envelope["target_asset_id"] == "demo_asset"
-    assert envelope["operation_action"] in {"register", "save"}
 
 
 @pytest.mark.parametrize('owner,tool_name,code', [

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2122,
+  "count": 2120,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1378,22 +1378,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "未闭合工具开始标记的最大个数，防流解析失配。"
-    },
-    {
-      "name": "_REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT",
-      "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
-      "value": 128,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "派工准入时只读原 TaskRun 内这一页现役直属运行，超界时保留未覆盖事实。"
-    },
-    {
-      "name": "_REVIEW_DISPATCH_MAX_BATCH_COUNT",
-      "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
-      "value": 32,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "每次最多对账这么多批评审；达到单次预算后由原任务持久续扫。"
     },
     {
       "name": "_DISCOVERY_MAX_RECORDS",

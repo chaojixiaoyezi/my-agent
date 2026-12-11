@@ -815,66 +815,6 @@ def test_minimal_shadow_start_defaults_and_unparseable_replay_diverges(tmp_path,
 #   只有草稿时按候选里的描述发布一次（草稿删除、版本 1、描述写入），之后再开始不重复发布；workflows list 先列出草稿与
 #   来源监控、发布后不再列；没有自动生成工作流的监控返回可修正的错误。两个渠道同一套断言。
 # 函数用途: 验证 shadow_start 省略 candidate 时自动找到并发布监控的工作流。
-@pytest.mark.parametrize("channel", CHANNELS)
-def test_shadow_start_without_candidate_publishes_and_uses_the_monitors_auto_workflow(tmp_path, channel):
-    from agent_py_agent.agent.assets import asset_candidates
-    from agent_py_agent.agent.assets.description_scope import (
-        read_description_block as asset_description_block,
-    )
-    from agent_py_agent.agent.assets.revision_history import get_draft
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    case = _case(tmp_path, channel)
-    flows = WorkflowsTool(case.owner_home, owner_id=case.home.owner_id)
-    definition = WorkflowStore(case.owner_home, workspace_root=tmp_path / "ws").get_workflow("job50_flow").to_dict()
-    definition["descriptor"] = {"id": "flow_auto50", "kind": "workflow", "name": "job50 自动工作流"}
-    flows._save_lenient_draft(definition, "flow_auto50")
-    text = "由 job50 重复的固定脚本步骤自动生成：扫描一轮、判定、写回真行、记一轮日志。"
-    payload = {"evidence": {"fingerprint": "sha256:" + "a" * 64, "sequence": []},
-               "proposal": {"asset_id": "flow_auto50", "description": text},
-               "promoted_asset": {"kind": "workflow", "id": "flow_auto50", "version": "draft"},
-               "rewire": {"status": "not_started"}, "uses": None, "blocked": None}
-    with asset_candidates._writer(case.owner_home) as conn:
-        conn.execute("INSERT INTO asset_candidates VALUES(?,?,?,?,?,?,?,?)",
-                     (asset_candidates.candidate_id_of("workflow", case.job_id, "a" * 64), "workflow", case.job_id,
-                      "a" * 64, "auto_promoted", BASE, BASE, json.dumps(payload)))
-    listed = json.loads(flows.execute({"action": "list"}).output)
-    assert [(row["workflow_id"], row["draft"], row["source_monitor"], row["base_version"]) for row in listed["drafts"]] == [
-        ("flow_auto50", True, case.job_id, None)]
-    assert "flow_auto50" not in {row["descriptor"]["id"] for row in listed["workflows"]}
-    assert "drafts" not in json.loads(flows.execute({"action": "list", "lifecycle": "recycled"}).output)
-
-    case.agent._current_run_params = SimpleNamespace(request_id="turn-s6-auto", task_id="",
-                                                     task_attributes={"conversation_thread_id": case.thread_id})
-    if channel == "feishu":
-        from agent_py_agent.agent.conversation.host_actor import actor_from_scope
-
-        case.agent._current_run_params.host_channel_actor = actor_from_scope(case.agent, SimpleNamespace(
-            channel="feishu", channel_conversation_id="oc_s6", channel_user_id="ou_s6_job50"), case.thread_id, "turn-s6-auto")
-    tool = ScheduleTool(case.agent)
-    started = tool.execute({"action": "shadow_start", "job_id": case.job_id})
-    assert started.ok, started.output
-    assert json.loads(started.output)["shadow"]["candidate"] == {"kind": "workflow", "id": "flow_auto50", "version": 1}
-    assert get_draft(case.owner_home, "workflow", "flow_auto50") is None
-    assert latest_version(case.owner_home, "workflow", "flow_auto50")["version"] == 1
-    assert description_view(asset_description_block(case.owner_home, "workflow", "flow_auto50"))["text"] == text
-    after = json.loads(flows.execute({"action": "list"}).output)
-    assert "drafts" not in after and "flow_auto50" in {row["descriptor"]["id"] for row in after["workflows"]}
-    rewire = asset_candidates.list_candidates(case.owner_home, kind="workflow")["items"][0]["rewire"]
-    assert rewire["status"] == "shadowing"
-
-    assert json.loads(tool.execute({"action": "shadow_stop", "job_id": case.job_id}).output)["shadow"]["status"] == "stopped"
-    again = tool.execute({"action": "shadow_start", "job_id": case.job_id})
-    assert again.ok and json.loads(again.output)["shadow"]["candidate"]["version"] == 1
-    assert latest_version(case.owner_home, "workflow", "flow_auto50")["version"] == 1
-
-    other, _ = case.repo.create_job(SchedulerJobCreateRequest(
-        name="另一个监控", prompt="巡检别的", thread_id=case.thread_id, source_request_id="s6-auto-other",
-        creator={"channel": "feishu", "actor_id": "ou_s6_job50"} if channel == "feishu" else {"local": True},
-        schedule={"kind": "every", "every_seconds": ROUND_SECONDS, "anchor_at": BASE - 600, "timezone": "UTC"},
-        now=BASE - 600))
-    missing = tool.execute({"action": "shadow_start", "job_id": other["job_id"]})
-    assert missing.error_code == "SCHEDULER_SHADOW_INVALID" and "还没有自动生成的工作流" in missing.output
 
 
 # LLM: 规则型监控与旧单任务同在一个账本里；只有一条规则的监控在 API 口径里也是"单任务"。

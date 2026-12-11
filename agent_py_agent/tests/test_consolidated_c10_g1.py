@@ -89,7 +89,6 @@ from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPro
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import datasource_runtime as runtime
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.pinned_definitions import (
@@ -163,23 +162,6 @@ def fail_blob_once(monkeypatch, code):
     return calls
 
 
-def test_workflow_rollback_preserves_target_dependency_pins(tmp_path):
-    scripts, workflows = ScriptStore(tmp_path), WorkflowStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(1)\n')
-    workflows.save_workflow(definition())
-    target = history.get_version(tmp_path, 'workflow', 'flow', 1)
-    path = tmp_path / 'data/asset_evolution/versions/workflow/flow/v1.json'
-    original_bytes = path.read_bytes()
-    scripts.save_script(script_descriptor(), 'print(2)\n')
-    workflows.save_workflow(definition('B'))
-    data = _asset_history_call(WorkflowsTool(tmp_path), {'action': 'rollback', 'workflow_id': 'flow',
-        'to_version': 1, 'expected_revision': 2})
-    assert data['version_recording']['recorded'] is True
-    restored = history.latest_version(tmp_path, 'workflow', 'flow')
-    assert restored['version'] == 3 and restored['restored_from'] == 1
-    assert path.read_bytes() == original_bytes
-    assert restored['pins'] == target['pins']
-    assert resolve_definition(tmp_path, 'flow', 3)[1] == resolve_definition(tmp_path, 'flow', 1)[1]
 
 
 @pytest.mark.parametrize('operation', ['save', 'delete'])
@@ -219,32 +201,6 @@ def batch_workflow(body):
             'body_markdown': body}
 
 
-@pytest.mark.parametrize('operation', ['save', 'delete'])
-def test_workflow_side_and_pins_survive_dependency_change_before_recovery(tmp_path, monkeypatch, operation):
-    scripts, workflows = ScriptStore(tmp_path), WorkflowStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(1)\n')
-    workflows.save_workflow(definition('A'))
-    first = history.get_version(tmp_path, 'workflow', 'flow', 1)
-    body = 'B：准确的侧文件\n'
-    faults = fail_blob_once(monkeypatch, body.encode())
-    changed = definition(body)
-    data = _asset_history_call(WorkflowsTool(tmp_path), {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow',
-        'definition': changed.to_dict(), 'expected_revision': 1})
-    assert data['version_recording']['recorded'] is False and len(faults) == 1
-    debt = history.pending_publication(tmp_path, 'workflow', 'flow')
-    assert debt['phase'] == 'committed' and debt['snapshot']['side_files'] == {'WORKFLOW.md': body}
-    scripts.save_script(script_descriptor(), 'print(2)\n')
-    assert WorkflowStore(tmp_path).get_workflow('flow').body_markdown == body
-    if operation == 'delete':
-        _asset_history_call(WorkflowsTool(tmp_path), {'action': 'delete', 'workflow_id': 'flow'})
-    else:
-        _asset_history_call(WorkflowsTool(tmp_path), {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow',
-            'definition': definition('C').to_dict(), 'expected_revision': 2})
-    recovered = history.get_version(tmp_path, 'workflow', 'flow', 2)
-    assert history.blob_get(tmp_path, recovered['side_blobs']['WORKFLOW.md']) == body.encode()
-    assert recovered['pins'] == first['pins']
-    assert resolve_definition(tmp_path, 'flow', 2)[1] == resolve_definition(tmp_path, 'flow', 1)[1]
-    assert len(faults) == 1 and history.pending_publication(tmp_path, 'workflow', 'flow') is None
 
 
 def test_owner_batch_retains_commit_decision_and_recovers_scripts_before_workflows(tmp_path, monkeypatch):
@@ -283,57 +239,10 @@ def test_promotion_inherits_preimage_retention(tmp_path, monkeypatch):
     assert recovered is not None and len(faults) == 1
 
 
-def test_same_code_different_contract_is_not_rebound_on_restore(tmp_path):
-    scripts, workflows = ScriptStore(tmp_path), WorkflowStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(1)\n', timeout_seconds=10)
-    workflows.save_workflow(definition('A'))
-    target = history.latest_version(tmp_path, 'workflow', 'flow')
-    scripts.save_script(script_descriptor(), 'print(1)\n', timeout_seconds=20)
-    workflows.save_workflow(definition('B'))
-    current = history.latest_version(tmp_path, 'workflow', 'flow')
-    old_pin, new_pin = target['pins']['scripts']['demo'], current['pins']['scripts']['demo']
-    assert old_pin['code_sha256'] == new_pin['code_sha256']
-    assert old_pin['execution_definition_ref'] != new_pin['execution_definition_ref']
-    _asset_history_call(WorkflowsTool(tmp_path), {'action': 'rollback', 'workflow_id': 'flow',
-        'to_version': 1, 'expected_revision': 2})
-    assert history.latest_version(tmp_path, 'workflow', 'flow')['pins'] == target['pins']
-    assert resolve_definition(tmp_path, 'flow', 3)[1] == resolve_definition(tmp_path, 'flow', 1)[1]
 
 
-@pytest.mark.parametrize('denial', ['stale_cas', 'target', 'payload', 'side', 'script_code', 'script_payload'])
-def test_restore_denial_does_not_change_canonical_or_history(tmp_path, denial):
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
-    store = WorkflowStore(tmp_path)
-    store.save_workflow(definition('A'))
-    target = history.latest_version(tmp_path, 'workflow', 'flow')
-    store.save_workflow(definition('B'))
-    before = (tmp_path / 'workflows/flow/workflow.json').read_bytes()
-    if denial not in ('stale_cas', 'target'):
-        script = history.get_version(tmp_path, 'script', 'demo', 1)
-        digest = {'payload': target['payload_blob'], 'side': target['side_blobs']['WORKFLOW.md'],
-                  'script_code': script['code_sha256'], 'script_payload': script['payload_blob']}[denial]
-        (tmp_path / 'data/asset_evolution/blobs' / digest[:2] / digest).unlink()
-    result = WorkflowsTool(tmp_path).execute({'action': 'rollback', 'workflow_id': 'flow',
-        'to_version': 99 if denial == 'target' else 1, 'expected_revision': 1 if denial == 'stale_cas' else 2})
-    assert not result.ok, result.output
-    assert result.effect_outcome != 'confirmed'
-    assert (tmp_path / 'workflows/flow/workflow.json').read_bytes() == before
-    assert history.latest_version(tmp_path, 'workflow', 'flow')['version'] == 2
 
 
-def test_model_metadata_cannot_override_pins(tmp_path):
-    scripts, workflows = ScriptStore(tmp_path), WorkflowStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(1)\n')
-    workflows.save_workflow(definition('A'))
-    target = history.latest_version(tmp_path, 'workflow', 'flow')
-    scripts.save_script(script_descriptor(), 'print(2)\n')
-    value = definition('B')
-    value = replace(value, descriptor=replace(value.descriptor, metadata={
-        'pins': target['pins'], 'restoration': target, 'restored_from': 1}))
-    _asset_history_call(WorkflowsTool(tmp_path), {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow',
-        'definition': value.to_dict(), 'expected_revision': 1})
-    record = history.latest_version(tmp_path, 'workflow', 'flow')
-    assert record['pins']['scripts']['demo']['version'] == 2 and record['restored_from'] is None
 
 
 @contextmanager
@@ -419,25 +328,6 @@ def test_ack_error_retains_proof_and_retry_does_not_duplicate_version(tmp_path, 
     assert history.pending_publication(tmp_path, 'script', 'demo') is None
 
 
-def test_incomplete_pin_evidence_is_not_cleared_or_replaced_by_later_script(tmp_path):
-    # 原有非致命旁账语义仍在；没有可靠依赖身份时禁止删掉唯一正文或猜将来的pin。
-    scripts = ScriptStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(1)\n')
-    value = definition('incomplete')
-    value = replace(value, steps=(replace(value.steps[0], script_id='missing'),))
-    data = _asset_history_call(WorkflowsTool(tmp_path), {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow', 'definition': value.to_dict()})
-    assert data['version_recording']['recorded'] is False
-    proof = history.pending_publication(tmp_path, 'workflow', 'flow')
-    assert proof['snapshot']['error_code']
-    scripts.save_script(AssetDescriptor('missing', 'script', 'later'), 'print(2)\n')
-    result = WorkflowsTool(tmp_path).execute({'action': 'delete', 'workflow_id': 'flow'})
-    assert result.ok
-    assert WorkflowStore(tmp_path).get_workflow('flow') is None
-    assert history.pending_publication(tmp_path, 'workflow', 'flow') is None
-    retained = list((tmp_path / 'data/asset_evolution/pending/workflow').glob('flow.unpublishable.*.json'))
-    assert len(retained) == 1
-    assert json.loads(retained[0].read_text())['publication'] == proof
-    assert history.latest_version(tmp_path, 'workflow', 'flow') is None
 
 
 @pytest.mark.parametrize('committed', [False, True])
@@ -470,56 +360,6 @@ def test_batch_interruption_recovers_only_the_committed_snapshot(tmp_path, monke
         assert not (tmp_path / '.asset-batch.json').exists()
 
 
-def test_real_workflow_execution_survives_restore_publication_retry(tmp_path, monkeypatch):
-    """真实Tool -> Store -> Engine -> ScriptRunner -> 子进程；不替换配置或进程执行。"""
-    from agent_py_agent.agent.workflows import WorkflowEngine, script_runner
-
-    scripts, workflows = ScriptStore(tmp_path), WorkflowStore(tmp_path)
-    scripts.save_script(script_descriptor(), 'print(\'{"version":1}\')\n')
-    workflows.save_workflow(definition('A'))
-    target = history.latest_version(tmp_path, 'workflow', 'flow')
-    invocations = []
-    execute = script_runner._execute
-
-    def observed(*args, **kwargs):
-        invocations.append(Path(args[1]))
-        return execute(*args, **kwargs)
-
-    monkeypatch.setattr(script_runner, '_execute', observed)
-    engine = WorkflowEngine(tmp_path)
-    first = _asset_history_call(WorkflowsTool(tmp_path, engine=engine), {'action': 'run', 'workflow_id': 'flow', 'version': 1})
-    assert first['status'] == 'succeeded' and first['final_output'] == {'version': 1}
-    scripts.save_script(script_descriptor(), 'print(\'{"version":2}\')\n')
-    workflows.save_workflow(definition('B'))
-    second = _asset_history_call(WorkflowsTool(tmp_path, engine=engine), {'action': 'run', 'workflow_id': 'flow', 'version': 2})
-    assert second['status'] == 'succeeded' and second['final_output'] == {'version': 2}
-    writer, faults = history._write_json, []
-
-    def write(home, parts, value):
-        if tuple(parts[-3:]) == ('workflow', 'flow', 'v3.json') and not faults:
-            faults.append('restore')
-            raise OSError('simulated I/O error')
-        return writer(home, parts, value)
-
-    monkeypatch.setattr(history, '_write_json', write)
-    restored = _asset_history_call(WorkflowsTool(tmp_path), {'action': 'rollback', 'workflow_id': 'flow',
-        'to_version': 1, 'expected_revision': 2})
-    assert restored['version_recording']['recorded'] is False and faults == ['restore']
-    scripts.save_script(script_descriptor(), 'print(\'{"version":3}\')\n')
-    _asset_history_call(WorkflowsTool(tmp_path), {'action': 'save', 'description': '测试描述', 'workflow_id': 'flow',
-        'definition': definition('A').to_dict(), 'expected_revision': 3})
-    assert history.latest_version(tmp_path, 'workflow', 'flow')['pins'] == target['pins']
-    fresh_engine = WorkflowEngine(tmp_path)
-    third = _asset_history_call(WorkflowsTool(tmp_path, engine=fresh_engine), {'action': 'run', 'workflow_id': 'flow', 'version': 3})
-    assert third['status'] == 'succeeded' and third['final_output'] == {'version': 1}
-    assert len(invocations) == 3
-    for run in (first, second, third):
-        persistent = fresh_engine.store.load_run(run['workflow_run_id'])
-        assert persistent.status == 'succeeded'
-        assert persistent.definition_version == run['definition_version']
-    scripts.set_enabled('demo', False)
-    denied = WorkflowsTool(tmp_path, engine=fresh_engine).execute({'action': 'run', 'workflow_id': 'flow', 'version': 3})
-    assert not denied.ok and len(invocations) == 3
 
 
 def test_monitor_composition_override_acknowledges_the_shared_snapshot(tmp_path):

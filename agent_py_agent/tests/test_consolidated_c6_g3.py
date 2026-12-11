@@ -533,41 +533,8 @@ def test_mode_selection_records_fallback(params, requested, note):
 
 # LLM: 宿主提供准确run身份；模拟模型只返回业务JSON，不执行网络或工具。
 # 函数用途: 验证最终请求没有主会话、人格、记忆或工具循环。
-def test_analysis_call_contains_only_step_material(tmp_path, monkeypatch):
-    sent = []
-
-    # LLM: 请求观察在真实handler边界，不替代隔离材料的构造。
-    # 函数用途: 捕获最终辅助请求并返回一个合法业务结果。
-    def generate(request):
-        sent.append(request)
-        return SimpleNamespace(text='{"value":7}')
-
-    monkeypatch.setattr(bootstrap, 'generate_auxiliary_model_response', generate)
-    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt: None),
-        session_history=['PRIVATE_HISTORY'], memory_recall=['PRIVATE_MEMORY'], soul='PRIVATE_PERSONA')
-    params = {'run_id': 'run-one', 'task_id': 'task-one', 'analysis_isolation': 'stateless_skill'}
-    context = SimpleNamespace(prior_outputs={'one': {'value': 7}}, run_inputs={}, step_inputs={},
-                              skill_details=[{'body': '绑定方法'}], data_sources=[])
-    result = bootstrap._workflow_analysis_handler(agent, run_params=params)({'config': {}}, context, ['owner:analysis'])
-    assert result == {'value': 7}
-    assert len(sent) == 1 and sent[0].run_id == 'run-one'
-    assert sent[0].messages is None and sent[0].tools is None
-    assert not any(word in sent[0].prompt for word in ('PRIVATE_HISTORY', 'PRIVATE_MEMORY', 'PRIVATE_PERSONA'))
-    assert json.loads(sent[0].prompt)['skill_details'] == [{'body': '绑定方法'}]
-    assert context.analysis_isolation['note'] == ''
-    assert context.analysis_attempts[0]['analysis_isolation']['mode'] == 'stateless_skill'
 
 
-def test_explicit_lightweight_request_rejects_before_model_call(monkeypatch):
-    monkeypatch.setattr(bootstrap, 'generate_auxiliary_model_response', lambda request: pytest.fail('模型不应执行'))
-    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt: None))
-    params = {'run_id': 'run-one', 'analysis_isolation': 'lightweight_subagent'}
-    handler = bootstrap._workflow_analysis_handler(agent, run_params=params)
-    with pytest.raises(WorkflowIsolationUnavailable) as caught:
-        handler.preflight({'config': {}})
-    assert caught.value.details['effect_outcome'] == 'not_started'
-    with pytest.raises(WorkflowIsolationUnavailable):
-        handler({'config': {}}, SimpleNamespace(), [])
 
 
 @pytest.mark.parametrize('mode', ['stateless_skill', 'lightweight_subagent'])

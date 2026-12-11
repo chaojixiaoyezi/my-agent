@@ -19,7 +19,6 @@ from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import workflows_tool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
@@ -193,52 +192,6 @@ def _tree_bytes(folder):
     return {path.relative_to(folder): path.read_bytes() for path in sorted(folder.rglob('*')) if path.is_file()}
 
 
-def test_waiting_run_keeps_its_own_runner_when_another_run_starts(case, monkeypatch):
-    out_a, out_b = case.out_a, case.out_b
-    _save_flow(case, 'flow-a', _analysis_step('analyze'),
-               _probe_step('probe', out_a / 'a.txt', out_b / 'report.txt', 'A'))
-    _save_flow_b(case)
-    engines = []
-
-    # 只观察真实 _execution_engine 交给每次调用的执行器，不替换其行为。
-    def observed_engine():
-        engine = WorkflowsTool._execution_engine(case.tool)
-        engines.append(engine)
-        return engine
-
-    monkeypatch.setattr(case.tool, '_execution_engine', observed_engine)
-    run_a, run_b = _overlap(case, _params(case, 'run-a', 'task-a', out_a), {'action': 'run', 'workflow_id': 'flow-a'},
-                            _params(case, 'run-b', 'task-b', out_b), {'action': 'run', 'workflow_id': 'flow-b'})
-    probe, written = run_a['steps'][1]['output_snapshot'], run_b['steps'][0]['output_snapshot']
-    # A 放行后的脚本仍用 A 冻结的身份与范围：写不进 B 的目录，B 的产物原样保留。
-    assert (probe['run_id'], probe['task_id']) == ('run-a', 'task-a')
-    assert (probe['own'], probe['foreign']) == (True, False)
-    assert str(out_a) in probe['write_roots'] and str(out_b) not in probe['write_roots']
-    assert (written['run_id'], written['task_id'], written['own'], written['foreign']) == (
-        'run-b', 'task-b', True, False)
-    assert (out_b / 'report.txt').read_text() == 'B\n'
-    assert (out_a / 'a.txt').read_text() == 'A\n' and not (out_a / 'b.txt').exists()
-    # 每次调用各得一个浅拷贝；原Store/解析器/workspace共享，新增宿主端口与runner只属于本次调用。
-    cached = case.tool._lazy_engine
-    engine_a, engine_b = engines
-    assert engine_a is not engine_b and cached is not engine_a and cached is not engine_b
-    for engine in engines:
-        local = {'runner', 'tool_dispatcher', 'invoke_host_context', 'execution_scope'}
-        shared = {key: value for key, value in vars(engine).items() if key not in local}
-        assert shared.keys() == vars(cached).keys() - local
-        assert all(value is vars(cached)[key] for key, value in shared.items())
-    assert engine_a.tool_dispatcher is not engine_b.tool_dispatcher
-    assert engine_a.tool_dispatcher.params.run_id == 'run-a'
-    assert engine_b.tool_dispatcher.params.run_id == 'run-b'
-    assert engine_a.tool_dispatcher.boundary != engine_b.tool_dispatcher.boundary
-    assert engine_a.invoke_host_context is not engine_b.invoke_host_context
-    assert engine_a.execution_scope is not engine_b.execution_scope
-    assert not hasattr(cached, 'tool_dispatcher') and cached.execution_scope is None
-    assert (engine_a.runner.work_context['run_id'], engine_b.runner.work_context['run_id']) == ('run-a', 'run-b')
-    assert cached.runner.work_context is None  # 缓存从不持有任一调用的 runner
-    _assert_distinct_receipts(case, (run_a, 'flow-a', ['analyze', 'probe']), (run_b, 'flow-b', ['write']))
-    # provider 每次调用只冻结一次，A 的后续步骤和只读 inspect_run 都没有再读活动上下文。
-    assert case.frozen == [('run-a', 'task-a'), ('run-b', 'task-b')] and len(engines) == 2
 
 
 def test_resume_keeps_its_own_runner_and_successful_prefix_when_another_run_starts(case):
@@ -268,25 +221,6 @@ def test_resume_keeps_its_own_runner_and_successful_prefix_when_another_run_star
     assert case.frozen == [('run-a', 'task-a'), ('run-a-resume', 'task-a'), ('run-b', 'task-b')]
 
 
-def test_injected_engine_serves_run_and_resume_unchanged(case):
-    _save_flow(case, 'flow-r', _probe_step('prefix', case.out_a / 'prefix.txt', text='prefix'), _analysis_step('gate'))
-    gate = _AnalysisGate()
-    gate.pause_once.add('gate')
-    gate.release.set()
-    injected = WorkflowEngine(case.owner, workspace_root=case.workspace, analysis_handler=gate)
-    runner = injected.runner
-    tool = WorkflowsTool(case.owner, engine=injected, workspace_root=case.workspace,
-                         runner_options_provider=case.tool.runner_options_provider)
-    case.agent._current_run_params = _params(case, 'run-a', 'task-a', case.out_a)
-    assert tool._execution_engine() is injected
-    paused = _execute(tool, {'action': 'run', 'workflow_id': 'flow-r'})
-    resumed = _execute(tool, {'action': 'resume', 'workflow_run_id': paused['workflow_run_id']})
-    assert (paused['status'], resumed['status']) == ('paused_for_resume', 'succeeded')
-    assert resumed['steps'][0] == paused['steps'][0] and (case.out_a / 'prefix.txt').read_text() == 'prefix\n'
-    assert _execute(tool, {'action': 'inspect_run', 'workflow_run_id': paused['workflow_run_id']}) == resumed
-    # 显式注入的执行器原样承担 run/resume：不复制、不换 runner、不读宿主 provider，也不建缓存 engine。
-    assert injected.runner is runner and case.frozen == [] and gate.calls == ['gate', 'gate']
-    assert not hasattr(tool, '_lazy_engine')
 
 
 def test_inspect_run_reads_durable_record_without_building_execution_context(case):

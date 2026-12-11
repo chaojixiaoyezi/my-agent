@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core import self_map_bootstrap as bootstrap
-from agent_py_agent.agent.tooling.workflows_tool import _summarize_failed_workflow_run
 from agent_py_agent.agent.workflows.engine import WorkflowEngine, analysis_required_output_keys
 from agent_py_agent.agent.workflows.models import AnalysisContext
 from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
@@ -63,52 +62,12 @@ def test_engine_hands_required_keys_to_the_analyzer_and_the_run_meets_its_contra
 
 
 # 上游没返回下游要的键：说清哪一步的哪个 inputs_map、引用了谁的什么键、对方实际返回了哪些键、怎么改；错误码不变。
-def test_missing_upstream_key_says_which_reference_and_what_upstream_returned(tmp_path):
-    def analyze(spec, context, resolved):
-        return {"conclusion": "没有错误"} if spec["step_id"] == "judge" else {"summary": "汇总"}
-
-    flow = _flow([
-        {"step_id": "judge", "mode": "llm_prompt"},
-        {"step_id": "summarize", "mode": "llm_prompt", "inputs_map": {"judgment": {"step_id": "judge", "key": "text"}}},
-    ])
-    run = WorkflowEngine(tmp_path, analysis_handler=analyze).run_workflow(flow)
-    assert run.status == "failed" and run.failed_step_id == "summarize"
-    step = next(item for item in run.steps if item.step_id == "summarize")
-    assert step.error_code == "STEP_EXECUTION_ERROR"
-    for text in ("inputs_map.judgment", '步骤 judge 输出里的 "text"', "只输出了: conclusion", "description 里写明要返回 \"text\""):
-        assert text in step.error_message, step.error_message
-    summary, info, _ = _summarize_failed_workflow_run(run.to_dict())
-    assert "只输出了: conclusion" in info["step_error_summary"]
 
 
 # 各步都成功但声明输出缺键：回执说清缺哪个声明输出、最后一步实际返回了哪些键、怎么修定义、怎么只补这一次。
-def test_output_contract_failure_names_missing_and_returned_keys(tmp_path):
-    flow = _flow([{"step_id": "judge", "mode": "llm_prompt"}], outputs=["message"])
-    run = WorkflowEngine(tmp_path, analysis_handler=lambda spec, context, resolved: {"reminder": "无新退款"}).run_workflow(flow)
-    assert run.status == "failed"
-    assert run.breakpoint["output_contract_validation"]["missing_keys"] == ["message"]
-    summary, info, next_action = _summarize_failed_workflow_run(run.to_dict())
-    assert info["step_error_code"] == "WORKFLOW_OUTPUT_CONTRACT_VIOLATION"
-    for text in ("io_contract.outputs 声明的 message", "返回的键是: reminder", "description 里写明要返回这些键"):
-        assert text in info["step_error_summary"], info["step_error_summary"]
-    assert "from_step_id='judge'" in next_action and "先用 save 修定义" in next_action
-    assert "succeeded with WORKFLOW_FAILED" not in summary
 
 
 # 生产分析器把必须返回的键写进指令和材料；没有要求时材料和指令与原来一致。
-def test_analysis_handler_tells_the_model_which_keys_to_return(monkeypatch):
-    sent = []
-    monkeypatch.setattr(bootstrap, "generate_auxiliary_model_response",
-                        lambda request: sent.append(request) or SimpleNamespace(text='{"conclusion": "ok"}'))
-    agent = SimpleNamespace(backend=SimpleNamespace(generate=lambda prompt: None))
-    handler = bootstrap._workflow_analysis_handler(agent, run_params={"run_id": "run-keys", "task_id": "task-keys"})
-    assert handler({"step_id": "judge", "config": {}}, AnalysisContext(required_output_keys=("conclusion",)), []) == {"conclusion": "ok"}
-    material = json.loads(sent[0].prompt)
-    assert material["required_output_keys"] == ["conclusion"]
-    assert "required_output_keys" in material["instruction"]
-    handler({"step_id": "judge", "config": {}}, AnalysisContext(), [])
-    material = json.loads(sent[1].prompt)
-    assert "required_output_keys" not in material and "required_output_keys" not in material["instruction"]
 
 
 # 本机 main 与飞书 owner 走同一条路：工具保存一个"命令 + 模型判断"的工作流并运行，模型按材料里要求的键返回，运行成功。

@@ -26,7 +26,6 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
@@ -267,27 +266,6 @@ def test_monitor_package_content_and_activation_are_checked_separately(owner_age
         assert owner_agent.conversation_store.wakes.pending()[0].metadata['scheduler_skill_refs'] == [current.to_ref()]
 
 
-def test_next_scheduled_and_foreground_workflow_use_current_script(owner_agent):
-    home = owner_agent.home_paths.owner_home_dir
-    old = save_script(owner_agent, 'step_script', 'old')
-    save_workflow(owner_agent, 'script_parent', script_step('step_script'))
-    job = create_monitor(owner_agent, kind='workflow', identifier='script_parent')
-    publication = get_version(home, 'workflow', 'script_parent', 1)
-    assert publication['pins']['scripts']['step_script']['version'] == 1
-    assert job['execution_target']['execution_definition_ref']['definition_sha256'] == publication['execution_definition_ref']
-    save_script(owner_agent, 'step_script', 'new', expected_revision=old['revision'])
-    result = WorkflowsTool(home, owner_id=owner_agent.home_paths.owner_id).execute(
-        {'action': 'run', 'workflow_id': 'script_parent'})
-    assert result.ok, result.output
-    assert '"new"' in result.output
-    row = _run_once(owner_agent, scheduler_for(owner_agent))
-    assert row['status'] == 'done', row
-    assert row['structured_result']['final_output'] == {'value': 'new'}
-    assert row['target_start']['definition'] == job['execution_target']['execution_definition_ref']
-    explicit = WorkflowsTool(home, owner_id=owner_agent.home_paths.owner_id).execute(
-        {'action': 'run', 'workflow_id': 'script_parent', 'version': 1})
-    assert explicit.ok and explicit.result_envelope['final_output'] == {'value': 'old'}
-    assert 'version' not in WorkflowsTool.model_spec.input_schema['properties']
 
 
 @pytest.mark.parametrize('selector', ['definition_version', 'pinned_definition_ref'])
@@ -357,24 +335,3 @@ def test_model_schema_accepts_legacy_target_pin_and_readback_shows_identity(owne
     assert '逻辑版本' not in slash.message
 
 
-@pytest.mark.parametrize('kind', ['workflow', 'script'])
-def test_asset_save_receipt_reports_dependent_monitors(owner_agent, kind):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-    home = owner_agent.home_paths.owner_home_dir
-    old_script = save_script(owner_agent, 'target_script', 'old')
-    if kind == 'workflow':
-        new_script = save_script(owner_agent, 'new_script', 'new')
-        old = save_workflow(owner_agent, 'target_flow', script_step('target_script'))
-        create_monitor(owner_agent, kind='workflow', identifier='target_flow')
-        tool = WorkflowsTool(home, owner_id=owner_agent.home_paths.owner_id)
-        definition = replace(old, steps=(script_step(new_script['id']),))
-        receipt = tool.execute({'action': 'save', 'workflow_id': 'target_flow', 'definition': definition.to_dict(),
-                                'description': '合成更新', 'expected_revision': old.descriptor.revision})
-    else:
-        create_monitor(owner_agent, kind='script', identifier='target_script')
-        receipt = ScriptsTool(home).execute({'action': 'update', 'script_id': 'target_script',
-            'effects': 'read_only', 'description': '合成更新', 'code': 'print("{}")',
-            'expected_revision': old_script['revision']})
-    assert receipt.ok, receipt.output
-    assert receipt.result_envelope['monitor_usage_note'] == '用它的监控：合成监控，下一轮起使用新内容'

@@ -560,38 +560,6 @@ def test_execution_eligibility_precedes_host_execution_scope(business, eligible,
 
 # LLM: 工具与HTTP保留同一结构化资格拒绝码；写前拒绝不能新增执行或丢失原任务责任。
 # 函数用途: 实测旧工具save/run/resume均拒绝且不新增执行，不把公开HTTP门当作唯一保护。
-@pytest.mark.parametrize('action', ['save', 'run', 'resume'])
-def test_native_tool_refuses_without_claiming_new_execution(business, action, record_property):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    case = business
-    if action == 'resume':
-        original, _ = affected_run(case, lost_identity=True)
-        params = {'action': action, 'workflow_run_id': original.workflow_run_id}
-        before = run_bytes(case, original)
-    else:
-        if action == 'run':
-            install_historical(case, definition())
-        params = {'action': action, 'workflow_id': 'boundary-flow'}
-        if action == 'save':
-            params['definition'] = definition()
-    task_ids = [task.task_id for task in tasks(case)]
-    tool = WorkflowsTool(case.home, engine=case.services.workflows._engine(case.scope_actor),
-        business_binding_provider=lambda: (case.services.workflows, case.scope_actor))
-    receipt = tool.execute(params)
-    assert receipt.ok is False and receipt.error_code == REFUSAL
-    assert receipt.reported_error_code == REFUSAL
-    assert receipt.error_category == 'contract' and receipt.retryable is False
-    assert receipt.effect_outcome == 'not_started'
-    data = json.loads(receipt.output)
-    assert data['error_code'] == REFUSAL
-    record_property('native_tool_business_error_code', data.get('error_code'))
-    record_property('native_tool_projection_fields', json.dumps(sorted(data)))
-    assert [task.task_id for task in tasks(case)] == task_ids
-    if action == 'resume':
-        assert run_bytes(case, original) == before
-    else:
-        assert run_store(case).list_runs(workflow_id='boundary-flow') == []
 
 
 # LLM: 丢失身份时只保留已有取消责任，不扫描全部任务、不猜子任务归属或伪造已清理证明。

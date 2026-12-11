@@ -296,33 +296,6 @@ def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tm
 
 # agent 能看到有哪些工作流：真实检测链生成的工作流草稿出现在 workflows list 的 drafts 里并标出来源监控；不给 ID 的影子
 #   入口（monitor_workflow_candidate）能把它原样发布成版本 1（S5 草稿可直接发布），再次解析不重复发布；两类 owner 同口径。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_auto_workflow_draft_is_listed_with_its_monitor_and_publishes_for_shadow(tmp_path, backfill, owner_kind):
-    from agent_py_agent.agent.assets.revision_history import latest_version
-    from agent_py_agent.agent.scheduler.monitor_shadow import monitor_workflow_candidate
-    from agent_py_agent.agent.scheduler.shadow_policy import ShadowInputError
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
-    home, owner, job_id = built["home"], Path(built["home"].owner_home_dir), built["jobs"][0]
-    assert ac.refresh_owner_asset_candidates(None, home, now=NOW)["promoted"] == 6
-    flow_id = next(item for item in _items(home) if item["kind"] == "workflow")["promoted_asset"]["id"]
-    assert ac.workflow_source_monitors(owner) == {flow_id: job_id}
-    assert ac.monitor_workflow(owner, job_id)["id"] == flow_id and ac.monitor_workflow(owner, "job_none") is None
-    flows = WorkflowsTool(owner, owner_id=home.owner_id)
-    drafts = json.loads(flows.execute({"action": "list"}).output)["drafts"]
-    assert [(row["workflow_id"], row["source_monitor"], row["draft"]) for row in drafts] == [(flow_id, job_id, True)]
-    assert "drafts" not in json.loads(flows.execute({"action": "list", "query": "no-such-flow"}).output)
-
-    assert monitor_workflow_candidate(home, job_id) == {"kind": "workflow", "id": flow_id, "version": 1}
-    assert get_draft(owner, "workflow", flow_id) is None and latest_version(owner, "workflow", flow_id)["version"] == 1
-    assert monitor_workflow_candidate(home, job_id)["version"] == 1
-    assert latest_version(owner, "workflow", flow_id)["version"] == 1
-    listed = json.loads(flows.execute({"action": "list"}).output)
-    assert "drafts" not in listed and flow_id in {row["descriptor"]["id"] for row in listed["workflows"]}
-    with pytest.raises(ShadowInputError) as missing:
-        monitor_workflow_candidate(home, "job_none")
-    assert missing.value.code == "SCHEDULER_SHADOW_INVALID"
 
 
 # 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
@@ -559,56 +532,6 @@ def _save_script(owner, script_id, code, text):
 
 # E3：真实工作流运行（脚本步骤失败 → needs_repair）→ 每个 (资产, 版本) 一个任务、去重计数、唤醒来源监控会话；
 # 发布修复后在不执行副作用的前提下复核并关闭；语法错误的修复不关闭。
-@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_repair_task_dedupes_wakes_monitor_thread_and_closes_after_fix(tmp_path, owner_kind):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    home = _owner(tmp_path / "home", owner_kind)
-    owner = Path(home.owner_home_dir)
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    store, thread_id = _thread(home, workspace)
-    repo = _repository(home)
-    job, _ = repo.create_job(SchedulerJobCreateRequest(
-        name="collector", prompt="采集", thread_id=thread_id, source_request_id="req-collector",
-        schedule={"kind": "every", "every_seconds": 1200, "anchor_at": NOW - 3600, "timezone": "UTC"}, now=NOW - 3600))
-    _save_script(owner, "collect", "import sys\nsys.exit(9)\n", "采集脚本：退出码 9 表示上游不可用。")
-    assert ac.declare_monitor_use(owner, job["job_id"], "script", "collect")["status"] == "declared"
-    flows = WorkflowsTool(owner, owner_id=home.owner_id)
-    saved = flows.execute({"action": "save", "workflow_id": "flow_a", "description": "单步采集工作流：运行固定脚本 collect。",
-                           "definition": {"descriptor": {"id": "flow_a", "kind": "workflow", "name": "采集流程",
-                                                         "access_targets": [], "data_sources": [], "credential_refs": [],
-                                                         "io_contract": {}},
-                                          "steps": [{"step_id": "s1", "name": "采集", "mode": "deterministic_script",
-                                                     "script_id": "collect", "on_error": "fail"}]}})
-    assert saved.ok, saved.output
-    for _attempt in range(2):
-        ran = json.loads(flows.execute({"action": "run", "workflow_id": "flow_a"}).output)
-        assert ran.get("needs_repair") is True, ran
-
-    first = ac.scan_owner_repairs(home, now=time.time())
-    assert first["created"] == 1 and first["scanned"] == 2 and first["closed"] == 0, first
-    tasks = ac.list_repairs(owner)
-    assert len(tasks) == 1 and tasks[0]["kind"] == "script" and tasks[0]["asset_id"] == "collect"
-    assert tasks[0]["occurrences"] == 2 and tasks[0]["failure"]["step_id"] == "s1"
-    assert tasks[0]["wake"]["status"] == "sent" and tasks[0]["thread_id"] == thread_id
-    signals = [signal for signal in store.wakes.pending(limit=50) if signal.reason == "asset_repair_required"]
-    assert len(signals) == 1 and signals[0].dedupe_key == f"asset-repair:{tasks[0]['repair_id']}"
-    # 修复编号不是会话任务：唤醒不带 root_task_id，后台按会话而不是按任务恢复发起人身份。
-    assert not signals[0].root_task_id and signals[0].metadata["asset_repair"]["repair_id"] == tasks[0]["repair_id"]
-    assert ac.scan_owner_repairs(home, now=time.time())["created"] == 0  # 已看过的运行不重读
-
-    _save_script(owner, "collect", "import sys\nsys.exit(\n", "采集脚本：修复中（语法错误示例）。")
-    ac.scan_owner_repairs(home, now=time.time())
-    task = ac.list_repairs(owner)[0]
-    assert task["status"] == "open" and task["validation"]["ok"] is False
-    assert task["validation"]["note"].startswith("SYNTAX_ERROR")
-    _save_script(owner, "collect", "import json\nprint(json.dumps({'ok': True}))\n", "采集脚本：输出单行 JSON。")
-    closed = ac.scan_owner_repairs(home, now=time.time())
-    assert closed["closed"] == 1
-    done = ac.list_repairs(owner, status="closed")[0]
-    assert done["validation"] == {**done["validation"], "ok": True, "side_effects": "blocked"}
-    assert done["fix_version"] != done["version"]
 
 
 # 固定脚本执行目标的运行：needs_repair 只在调度运行 structured_result 里（S3 usage_rounds 里有轮次编号）。

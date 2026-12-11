@@ -266,13 +266,13 @@ def test_real_search_loader_preserves_append_only_native_wire(tmp_path, monkeypa
             "run", "native", ProviderToolCapability("test", "local://test", "test", False, True, "test")),
     )
     base = resolve_native_tools(agent, p)
-    first = agent.tools.tools["tool_search"].execute({"names": ["workflows"]})
+    first = agent.tools.tools["tool_search"].execute({"names": ["scripts"]})
     _load_discovered_tools(p, {"tool_round": 1, "tool_result_envelope": first.result_envelope})
     a = resolve_native_tools(agent, p)
     second = agent.tools.tools["tool_search"].execute({"names": ["package_build"]})
     _load_discovered_tools(p, {"tool_round": 2, "tool_result_envelope": second.result_envelope})
     b = resolve_native_tools(agent, replace(p))
-    assert a == [*base, next(tool for tool in a if tool["name"] == "workflows")]
+    assert a == [*base, next(tool for tool in a if tool["name"] == "scripts")]
     assert b == [*a, next(tool for tool in b if tool["name"] == "package_build")]
     persist_discovered_tools(agent, p, {"tool_round": 1, "tool_result_envelope": first.result_envelope})
     persist_discovered_tools(agent, p, {"tool_round": 2, "tool_result_envelope": second.result_envelope})
@@ -280,5 +280,5 @@ def test_real_search_loader_preserves_append_only_native_wire(tmp_path, monkeypa
     assert resolve_native_tools(agent, next_turn) == b
     _load_discovered_tools(p, {"tool_round": 3, "tool_result_envelope": first.result_envelope})
     assert resolve_native_tools(agent, p) == b
-    narrowed = replace(p, allowed_tools=["tool_search", "workflows"])
-    assert {tool["name"] for tool in resolve_native_tools(agent, narrowed)} == {"tool_search", "workflows"}
+    narrowed = replace(p, allowed_tools=["tool_search", "scripts"])
+    assert {tool["name"] for tool in resolve_native_tools(agent, narrowed)} == {"tool_search", "scripts"}

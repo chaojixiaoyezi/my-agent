@@ -24,7 +24,6 @@ from agent_py_agent.agent.assets.skill_adapter import (
 )
 from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 
 _DESCRIPTOR = {'name': '汇总', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
                'io_contract': {'inputs': [], 'outputs': ['result']}}
@@ -110,91 +109,14 @@ def test_script_r2_create_logic_change_and_description_only(owner_home):
 
 # LLM: 工作流逻辑身份不含展示字段；运行统计代次在只改描述时保持。
 # 函数用途: 验证工作流的 R2 与运行统计保留。
-def test_workflow_r2_and_run_stats_survive_description_only(owner_home):
-    _register_script(owner_home)
-    tool = WorkflowsTool(owner_home)
-    _assert_stale(tool.execute({'action': 'save', 'workflow_id': 'wf', 'definition': _workflow()}))
-    assert WorkflowStore(owner_home).get_workflow('wf') is None
-    _ok(tool, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(), 'description': '巡检流程'})
-    _ok(tool, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow()})
-    _ok(tool, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(step_name='跑汇总脚本')})
-    _assert_stale(tool.execute({'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(timeout=99)}))
-    _ok(tool, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(timeout=99),
-               'description': '巡检流程，单步超时 99 秒'})
-    store = WorkflowStore(owner_home)
-    store.record_run_summary('wf', 'success', 12, blocking=True)
-    before = store.get_workflow('wf')
-    versions = [row['version'] for row in list_versions(owner_home, 'workflow', 'wf')]
-    _ok(tool, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(timeout=99),
-               'description': '巡检流程：措辞调整'})
-    after = WorkflowStore(owner_home).get_workflow('wf')
-    assert [row['version'] for row in list_versions(owner_home, 'workflow', 'wf')] == versions
-    assert after.descriptor.revision == before.descriptor.revision + 1
-    assert after.descriptor.runtime_summary == before.descriptor.runtime_summary
-    assert after.descriptor.runtime_summary.run_count == 1
-    assert (after.descriptor.metadata['_run_summary_generation']
-            == before.descriptor.metadata['_run_summary_generation'])
-    assert 'asset_description' not in after.descriptor.metadata
-    assert read_description_block(owner_home, 'workflow', 'wf')['text'] == '巡检流程：措辞调整'
-    assert read_description_block(owner_home, 'workflow', 'wf')['revision'] == 3
 
 
 # LLM: 模型 metadata 不能写描述块；被剥离的键要报告，落盘块仍是真实块。
 # 函数用途: 验证脚本和工作流的描述块防伪造。
-def test_metadata_spoof_is_stripped_and_reported(owner_home):
-    forged = {'asset_description': {'text': '伪造', 'revision': 99, 'history': []}}
-    tool = ScriptsTool(owner_home)
-    data = _ok(tool, {'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
-                      'descriptor': {**_DESCRIPTOR, 'metadata': forged}, 'description': '真实描述'})
-    assert data['stripped_metadata_keys'] == ['asset_description']
-    assert 'asset_description' not in data['metadata']
-    assert read_description_block(owner_home, 'script', 'sum')['text'] == '真实描述'
-    assert read_description_block(owner_home, 'script', 'sum')['revision'] == 1
-    workflows = WorkflowsTool(owner_home)
-    definition = _workflow()
-    definition['descriptor']['metadata'] = forged
-    data = _ok(workflows, {'action': 'save', 'workflow_id': 'wf', 'definition': definition, 'description': '流程'})
-    assert data['stripped_metadata_keys'] == ['asset_description']
-    data = _ok(workflows, {'action': 'save', 'workflow_id': 'wf', 'definition': definition})
-    assert data['stripped_metadata_keys'] == ['asset_description']
-    assert 'asset_description' not in WorkflowStore(owner_home).get_workflow('wf').descriptor.metadata
-    assert read_description_block(owner_home, 'workflow', 'wf')['text'] == '流程'
 
 
 # LLM: 代码写入口：CAS、缺失、非法 kind、空文本、历史上限；只改描述不出新逻辑版本。
 # 函数用途: 验证 set_asset_description 契约。
-def test_set_asset_description_contract_and_history_cap(owner_home):
-    _register_script(owner_home)
-    _ok(WorkflowsTool(owner_home), {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(),
-                                    'description': '流程 0'})
-    revision = WorkflowStore(owner_home).get_workflow('wf').descriptor.revision
-    with pytest.raises(AssetDescriptionError) as conflict:
-        set_asset_description(owner_home, 'workflow', 'wf', '新', by_kind='user', expected_revision=revision + 5)
-    assert conflict.value.code == 'ASSET_REVISION_CONFLICT'
-    for count in range(1, DESCRIPTION_HISTORY_ENTRIES + 6):
-        result = set_asset_description(owner_home, 'workflow', 'wf', f'流程 {count}', by_kind='user',
-                                       by_display='小叶', change_summary=f'第 {count} 次')
-    assert result['description'] == f'流程 {DESCRIPTION_HISTORY_ENTRIES + 5}'
-    assert result['description_revision'] == DESCRIPTION_HISTORY_ENTRIES + 6
-    # 代码写入口只写旁路文件，不重写定义：存储 revision 不变。
-    assert result['revision'] == revision == WorkflowStore(owner_home).get_workflow('wf').descriptor.revision
-    stored = read_description_block(owner_home, 'workflow', 'wf')
-    assert len(stored['history']) == DESCRIPTION_HISTORY_ENTRIES
-    assert stored['updated_by'] == {'kind': 'user', 'display': '小叶'}
-    assert [row['version'] for row in list_versions(owner_home, 'workflow', 'wf')] == [1]
-    same = set_asset_description(owner_home, 'workflow', 'wf', result['description'], by_kind='user')
-    assert same['revision'] == result['revision']
-    script = set_asset_description(owner_home, 'script', 'sum', '脚本新描述', by_kind='user',
-                                   expected_revision=ScriptStore(owner_home).get_script('sum')['revision'])
-    assert script['description'] == '脚本新描述' and script['description_revision'] == 2
-    assert [row['version'] for row in list_versions(owner_home, 'script', 'sum')] == [1]
-    for kind, asset_id, text, code in (('workflow', 'absent', 'x', 'ASSET_NOT_FOUND'),
-                                       ('script', 'absent', 'x', 'ASSET_NOT_FOUND'),
-                                       ('monitor', 'wf', 'x', 'ASSET_KIND_INVALID'),
-                                       ('workflow', 'wf', '   ', 'ASSET_DESCRIPTION_INVALID')):
-        with pytest.raises(AssetDescriptionError) as error:
-            set_asset_description(owner_home, kind, asset_id, text, by_kind='user')
-        assert error.value.code == code
 
 
 # LLM: skill 默认描述来自 SKILL.md（版本 0、来源 agent）；显式块只写侧文件，不改正文；内置只读。
@@ -242,37 +164,3 @@ def test_skill_description_default_override_and_builtin_read_only(owner_home):
 # LLM: 描述在旁路文件：定义 metadata 不带块；list 只带前 200 字、版本与来源，get 顶层带一次全文与历史；
 #   没有作用域的写入口（启停、插件、基线写回）不动旁路文件；删除清掉旁路文件，同 ID 重建不继承残留旧块。
 # 函数用途: 验证旁路文件存储、精简列表与完整 get。
-def test_sidecar_storage_lean_lists_and_full_get(owner_home):
-    long_text = '巡检说明' * 750
-    _register_script(owner_home)
-    scripts = ScriptsTool(owner_home)
-    _ok(scripts, {'action': 'update', 'script_id': 'sum', 'description': long_text})
-    payload = json.loads((owner_home / 'data' / 'asset_descriptions' / 'script' / 'sum.json').read_text())
-    assert (payload['schema_version'], payload['kind'], payload['id']) == ('asset_description_sidecar.v1', 'script', 'sum')
-    assert payload['description']['text'] == long_text
-    assert 'asset_description' not in ScriptStore(owner_home).get_script('sum')['metadata']
-    row = next(item for item in _ok(scripts, {'action': 'list'})['scripts'] if item['id'] == 'sum')
-    assert (row['description'], row['description_revision'], row['description_source']) == (long_text[:200], 2, 'agent')
-    assert 'description_history' not in row and 'asset_description' not in row['metadata']
-    got = _ok(scripts, {'action': 'get', 'script_id': 'sum'})
-    assert got['description'] == long_text and len(got['description_history']) == 2
-    assert 'asset_description' not in got['metadata']
-    workflows = WorkflowsTool(owner_home)
-    _ok(workflows, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(), 'description': long_text})
-    row = next(item for item in _ok(workflows, {'action': 'list'})['workflows'] if item['descriptor']['id'] == 'wf')
-    assert row['description'] == long_text[:200] and 'description_history' not in row
-    assert 'asset_description' not in row['descriptor']['metadata']
-    got = _ok(workflows, {'action': 'get', 'workflow_id': 'wf'})
-    assert got['description'] == long_text and len(got['description_history']) == 1
-    assert len(json.dumps(got, ensure_ascii=False)) < len(json.dumps(row, ensure_ascii=False)) + 2 * len(long_text)
-    WorkflowStore(owner_home).set_enabled('wf', False)
-    assert read_description_block(owner_home, 'workflow', 'wf')['text'] == long_text
-    assert _ok(workflows, {'action': 'delete', 'workflow_id': 'wf'})['deleted'] is True
-    assert read_description_block(owner_home, 'workflow', 'wf') is None
-    stale = {'schema_version': 'asset_description_sidecar.v1', 'kind': 'workflow', 'id': 'wf', 'owner': '',
-             'description': {'text': '旧流程', 'revision': 7, 'updated_at': 1.0, 'source': 'user',
-                             'updated_by': {'kind': 'user', 'display': ''}, 'history': []}}
-    (owner_home / 'data' / 'asset_descriptions' / 'workflow' / 'wf.json').write_text(json.dumps(stale))
-    _ok(workflows, {'action': 'save', 'workflow_id': 'wf', 'definition': _workflow(), 'description': '新流程'})
-    fresh = read_description_block(owner_home, 'workflow', 'wf')
-    assert (fresh['text'], fresh['revision'], len(fresh['history'])) == ('新流程', 1, 1)

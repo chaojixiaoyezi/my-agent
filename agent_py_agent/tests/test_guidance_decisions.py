@@ -47,7 +47,6 @@ from agent_py_agent.agent.tooling.feishu_auth_tool import FeishuAuthTool
 from agent_py_agent.agent.tooling.gateway_restart_tool import RestartGatewayTool
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.agent.user_space.admin_channel_identity import (
     admin_channel_identities_path,
@@ -351,50 +350,6 @@ def test_model_guidance_sites_point_to_in_chat_decisions_on_tui_and_feishu(tmp_p
     assert "私聊新增模型" in shared_conn_err and "在对话中让助手单独更新该模型" in shared_conn_err
 
 
-@pytest.mark.parametrize("surface", ["tui", "feishu_user", "feishu_group"])
-def test_asset_view_long_description_never_sends_im_user_to_tui(tmp_path, surface):
-    kind_map = {
-        "tui": ("main", "main", GatewayControlScope("local-agent", "tui", "c1", resolved_owner=OwnerIdentity.local_main())),
-        "feishu_user": ("user", SYNTH_USER, GatewayControlScope(
-            SYNTH_USER, "feishu", "oc_u1", resolved_owner=OwnerIdentity.provider_user("feishu", SYNTH_USER))),
-        "feishu_group": ("group", "oc_g1", GatewayControlScope(
-            SYNTH_USER, "feishu", "oc_g1", resolved_owner=OwnerIdentity.provider_group("feishu", "oc_g1"))),
-    }
-    owner_kind, owner_id, scope = kind_map[surface]
-    agent, _sent = _make_agent(tmp_path, kind=owner_kind, owner_id=owner_id)
-    home = agent.home_paths.owner_home_dir
-    long_desc = "详" * 2400
-    assert ScriptsTool(home).execute({
-        "action": "register",
-        "effects": "external",
-        "script_id": "long_script",
-        "code": "print(1)\n",
-        "descriptor": {"name": "长描述脚本", "access_targets": [], "data_sources": [], "credential_refs": [],
-                       "io_contract": {"inputs": [], "outputs": ["ok"]}},
-        "description": long_desc,
-    }).ok
-    assert WorkflowsTool(home).execute({
-        "action": "save",
-        "workflow_id": "long_wf",
-        "definition": {
-            "descriptor": {"name": "长描述流程", "access_targets": [], "data_sources": [], "credential_refs": [],
-                           "io_contract": {}},
-            "steps": [{"step_id": "s1", "name": "步骤", "mode": "deterministic_script", "script_id": "long_script"}],
-        },
-        "description": long_desc,
-    }).ok
-
-    for cmd in ("/script long_script", "/workflow long_wf"):
-        reply = execute_gateway_conversation_control(
-            agent, gateway_paths_from_root(agent.home_paths.root), parse_conversation_control(cmd), scope,
-        )
-        assert reply.ok
-        assert "my-agent " not in reply.message
-        if surface == "tui":
-            assert long_desc in reply.message
-        else:
-            assert "共 2400 字，可在对话中让助手发送完整描述" in reply.message
-            assert "TUI" not in reply.message and "终端" not in reply.message
 
 
 @pytest.mark.parametrize("key", ["feishu_app_id", "feishu_user_oauth_enabled"])

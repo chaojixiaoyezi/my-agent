@@ -9,7 +9,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_effects import classify_started_failure
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import ScriptRunner, WorkflowEngine
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 
@@ -138,42 +137,6 @@ def test_intentional_pause_still_blocks_the_next_occurrence(owner_home):
     assert engine.store.load_run(first.workflow_run_id).status == 'paused_for_resume'
 
 
-def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypatch):
-    from agent_py_agent.agent.workflows.run_store import WorkflowRedoDecision
-    engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined'), _result(ok=True)])
-    first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
-    tool = WorkflowsTool(owner_home)
-    monkeypatch.setattr(tool, '_engine', lambda: engine)
-    original_dispatch = tool._dispatch
-    runs = []
-
-    def dispatch(params):
-        # 只把 redo 的新运行接到本测试引擎（工作流未入库）；其余动作走原分派。
-        if params.get('action') != 'run':
-            return original_dispatch(params)
-        runs.append(params)
-        record = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), params['inputs'],
-                                     concurrency_policy=params['concurrency_policy'])
-        return {'workflow_run_id': record.workflow_run_id, 'status': record.status}
-
-    monkeypatch.setattr(tool, '_dispatch', dispatch)
-    denied = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,
-                                      'decision': 'redo'}).output)
-    assert denied['error_code'] == 'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED'
-    assert denied['details']['allowed_decisions'] and denied['details']['next_action']
-    choice = WorkflowRedoDecision.for_record(engine.store.load_run(first.workflow_run_id))
-    receipt = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True,
-                               redo_decision=choice)
-    assert receipt['decision'] == 'redo' and receipt['redo']['workflow_run_id']
-    settled = engine.store.load_run(first.workflow_run_id).steps[0].escalation_result['effect_settlement']
-    assert settled['actor_kind'] == 'user' and settled['redo_run_id'] == receipt['redo']['workflow_run_id']
-    again = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True,
-                             redo_decision=choice)
-    assert again['replayed'] is True and again['redo']['workflow_run_id'] == receipt['redo']['workflow_run_id']
-    assert len(runs) == 1 and runs[0]['concurrency_policy'] == 'skip_if_running'
-    other = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,
-                                     'decision': 'confirm_done'}).output)
-    assert other['error_code'] == 'WORKFLOW_RUN_NOT_UNSETTLED'
 
 
 def test_slash_settle_records_the_decision_on_the_run_and_the_monitor(owner_home):
@@ -218,31 +181,6 @@ def _no_model(*_args, **_kwargs):
     raise _ModelNotConfigured('没有可用模型')
 
 
-@pytest.mark.parametrize('effects', [None, 'read_only', 'external'])
-def test_model_step_failure_is_definite_unless_an_effectful_step_ran(owner_home, effects):
-    from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
-    from agent_py_agent.agent.tooling.tool_operation_coordinator import (
-        TOOL_OPERATION_UNKNOWN,
-        _operation_status_for_result,
-    )
-    from agent_py_agent.agent.tooling.workflows_tool import definite_run_failure_effect
-    from agent_py_agent.agent.workflows.run_store import payload
-
-    engine = _engine(owner_home, [_result(ok=True)])
-    engine.analysis_handler = _no_model
-    steps = [{'step_id': 'judge', 'name': 'judge', 'mode': 'llm_prompt'}]
-    if effects:
-        script_file = owner_home / 'scripts' / 'collect' / 'script.json'
-        script_file.write_text(json.dumps({**json.loads(script_file.read_text()), 'metadata': {'effects': effects}}))
-        steps.insert(0, {'step_id': 'collect', 'name': 'collect', 'mode': 'deterministic_script', 'script_id': 'collect'})
-    record = engine.run_workflow(json.loads(json.dumps({**_WORKFLOW, 'steps': steps})), {},
-                                 concurrency_policy='skip_if_running')
-    assert record.status == 'failed' and record.steps[-1].error_code == 'MODEL_NOT_CONFIGURED'
-    effect = definite_run_failure_effect(owner_home, payload(record))
-    assert effect == ('' if effects == 'external' else 'failed')
-    result = ToolHandlerOutcome('workflows', False, '{}', error_code='WORKFLOW_FAILED', effect_outcome=effect)
-    result.handler_executed = True
-    assert (_operation_status_for_result(result) == TOOL_OPERATION_UNKNOWN) is (effects == 'external')
 
 
 def test_runner_crash_never_blocks_and_execution_error_pauses_are_closable(owner_home):

@@ -28,7 +28,6 @@ from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space.task_credential_material import classify_credential_exception
 from agent_py_agent.agent.user_space.task_credential_storage import CredentialInputError
 from agent_py_agent.tests.test_cross_owner_asset_delivery import kit  # noqa: F401
@@ -174,19 +173,6 @@ def test_credential_call_guidance_matches_each_tool_schema():
     assert 'operation="status"' in answer['next_action'] and '飞书' not in answer['next_action']
 
 
-@pytest.mark.parametrize('name', ['scripts', 'workflows'])
-def test_structured_refusal_survives_outer_handler(tmp_path, monkeypatch, name):
-    from agent_py_agent.agent.assets.asset_dependents import AssetActionError
-
-    tool = (ScriptsTool if name == 'scripts' else WorkflowsTool)(tmp_path)
-
-    def refuse(params, **kwargs):
-        raise AssetActionError('ASSET_CHANGE_APPROVAL_REQUIRED', {'next_action': '请本人批准这次修改。'})
-
-    monkeypatch.setattr(tool, '_dispatch', refuse)
-    outcome = tool.execute({'action': 'list'})
-    assert not outcome.ok and outcome.effect_outcome == 'not_started'
-    assert outcome.next_action == outcome.result_envelope['next_action'] == '请本人批准这次修改。'
 
 
 def test_skill_and_delivery_descriptions_identify_next_read_and_receipt():

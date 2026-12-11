@@ -122,12 +122,13 @@ from agent_py_agent.tests._tool_runtime_harness import (
     execute_registry_test_call,
 )
 
-_V13_ACTION_NAMES = ("sessions.space.get", "sessions.space.set", "workflows.health.get")
+_V13_ACTION_NAMES = ("sessions.space.get", "sessions.space.set")
 
 
 def _all_105_business_specs() -> list[Any]:
     return [
-        *business_action_specs().values(),
+        *(spec for spec in business_action_specs().values()
+          if not spec.action.startswith(("workflows.", "workflow_runs."))),
         *(v13_action_spec(name) for name in _V13_ACTION_NAMES),
     ]
 
@@ -215,15 +216,15 @@ def _http_business_transport(server: GatewayHTTPServer):
 
 
 def test_native_and_http_wire_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1) 验证 105 个业务动作的精确分域映射（40 + 26 + 38 + 1）
+    # 1) 验证 83 个业务动作的精确分域映射（40 + 26 + 16 + 1）
     all_specs = _all_105_business_specs()
-    assert len(all_specs) == 105
+    assert len(all_specs) == 83
     domain_map = business_domain_actions()
     assert len(domain_map["business_space"]) == 40
     assert len(domain_map["business_execution"]) == 26
-    assert len(domain_map["business_activity"]) == 38
+    assert len(domain_map["business_activity"]) == 16
     assert domain_map["business_assets_versions_accept"] == ("assets.versions.accept",)
-    assert sum(len(items) for items in domain_map.values()) == 105
+    assert sum(len(items) for items in domain_map.values()) == 83
 
     # 2) 验证 business_spaces_enabled=False 与 enable_self_map=False/True 及就绪门禁下的原生序列化
     disabled_agent = _make_business_agent(
@@ -262,21 +263,17 @@ def test_native_and_http_wire_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
             disabled_agent.tools.specs(include_orchestration=True, runtime_snapshot=off_snap)
         )
         off_openai = _openai_tools_from_native(off_anthropic)
-        assert len(off_anthropic) == len(off_openai) == 63
+        assert len(off_anthropic) == len(off_openai) == 62
         assert "memory_search" in {item["name"] for item in off_anthropic}
         assert "memory_search" in {item["function"]["name"] for item in off_openai}
 
-        # 2b) enable_self_map=False 且治理/投影未就绪时：21 个点号工作流动作 + workflows.health.get 仍在 business_activity，
+        # 2b) enable_self_map=False 且治理/投影未就绪时：business_activity 不再暴露工作流动作，
         #     而依赖就绪服务的治理动作与未满足门禁的动作按真实就绪状态准确收缩
         unready_snap = unready_agent.tools.runtime_snapshot(run_id="run-wire-unready")
         unready_activity = unready_snap.runtime("business_activity")
         assert unready_activity is not None and unready_activity.availability.available
         unready_activity_enum = set(unready_activity.model_spec.input_schema["properties"]["action"]["enum"])
-        dotted_wf = {
-            act for act in domain_map["business_activity"] if act.startswith(("workflows.", "workflow_runs."))
-        }
-        assert len(dotted_wf) == 22
-        assert dotted_wf <= unready_activity_enum
+        assert not any(act.startswith(("workflows.", "workflow_runs.")) for act in unready_activity_enum)
         unready_space_enum = set(
             unready_snap.runtime("business_space").model_spec.input_schema["properties"]["action"]["enum"]
         )
@@ -516,7 +513,7 @@ def test_native_and_http_wire_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
 def test_all_aliases_both_host_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     aliases = retired_tool_aliases()
     domain_map = business_domain_actions()
-    assert len(aliases) == 104
+    assert len(aliases) == 82
     assert "business_assets_versions_accept" not in aliases
 
     spec_by_action = {spec.action: spec for spec in _all_105_business_specs()}
@@ -612,7 +609,7 @@ def test_all_aliases_both_host_versions(tmp_path: Path, monkeypatch: pytest.Monk
                         assert exec_out.call.input_migration["prior_migration"] == {
                             "carried_from": f"pending-v{host_version}-{idx}"
                         }
-            assert len(seen_actions) == 104
+            assert len(seen_actions) == 82
 
         # 2) 冲突 action 与目标域不可用路由均在进入 claim 前返回 effect_outcome == "not_started"
         base_call = canonical_test_call(
@@ -860,7 +857,7 @@ def test_read_only_action_ceiling_end_to_end(tmp_path: Path, monkeypatch: pytest
                 "business_spaces_list",
                 "business_spaces_get",
                 "business_tasks_list",
-                "business_workflows_list",
+                "business_events_list",
                 "business_policies_get",
             ]
         )
@@ -879,7 +876,7 @@ def test_read_only_action_ceiling_end_to_end(tmp_path: Path, monkeypatch: pytest
             {"policies.get", "spaces.get", "spaces.list"}
         )
         assert action_ceilings(effective_grants)["business_execution"] == frozenset({"tasks.list"})
-        assert action_ceilings(effective_grants)["business_activity"] == frozenset({"workflows.list"})
+        assert action_ceilings(effective_grants)["business_activity"] == frozenset({"events.list"})
 
         preset_grants = subagent_allowed_tools(
             {
@@ -940,7 +937,7 @@ def test_read_only_action_ceiling_end_to_end(tmp_path: Path, monkeypatch: pytest
                     "business_spaces_list",
                     "business_spaces_get",
                     "business_tasks_list",
-                    "business_workflows_list",
+                    "business_events_list",
                 ]
             ),
         )
@@ -960,7 +957,7 @@ def test_read_only_action_ceiling_end_to_end(tmp_path: Path, monkeypatch: pytest
             assert space_rt is not None and exec_rt is not None and act_rt is not None
             assert set(space_rt.model_spec.input_schema["properties"]["action"]["enum"]) == expected_space_actions
             assert set(exec_rt.model_spec.input_schema["properties"]["action"]["enum"]) == {"tasks.list"}
-            assert set(act_rt.model_spec.input_schema["properties"]["action"]["enum"]) == {"workflows.list"}
+            assert set(act_rt.model_spec.input_schema["properties"]["action"]["enum"]) == {"events.list"}
 
             for rt in (space_rt, exec_rt, act_rt):
                 schema = rt.model_spec.input_schema
@@ -994,11 +991,10 @@ def test_read_only_action_ceiling_end_to_end(tmp_path: Path, monkeypatch: pytest
                 (
                     "business_activity",
                     {
-                        "action": "workflows.cleanup.policy.set",
-                        "request_id": f"forbid-wf-{scope_label}",
-                        "idempotency_key": f"forbid-wf-idem-{scope_label}",
-                        "expected_revision": 0,
-                        "params": {"policy": {"orphan_after_days": 10}},
+                        "action": "subscriptions.create",
+                        "request_id": f"forbid-sub-{scope_label}",
+                        "idempotency_key": f"forbid-sub-idem-{scope_label}",
+                        "params": {"space_id": alpha_space_id, "event_types": ["task.completed"]},
                     },
                 ),
             ):
@@ -1442,8 +1438,8 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
     on_agent, on_metrics = _measure(True)
     try:
         # 1) 精确核验默认注册表工具数量与分层可见指标
-        assert off_metrics["registered"] == 68
-        assert off_metrics["visible"] == 63
+        assert off_metrics["registered"] == 67
+        assert off_metrics["visible"] == 62
         assert off_metrics["upfront"] == 29
         assert off_metrics["business_names"] == []
         assert 30_000 <= off_metrics["upfront_chars"] < off_metrics["visible_chars"]
@@ -1465,8 +1461,8 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
             def_snap = default_on_agent.tools.runtime_snapshot(run_id="default-on-snap")
             def_visible = default_on_agent.tools.specs(include_orchestration=True, runtime_snapshot=def_snap)
             def_upfront = default_on_agent.tools.model_visible_specs(runtime_snapshot=def_snap)
-            assert len(default_on_agent.tools.tools) == 71
-            assert len(def_visible) == 66
+            assert len(default_on_agent.tools.tools) == 70
+            assert len(def_visible) == 65
             assert len(def_upfront) == 29
             assert "memory_search" in {spec.name for spec in def_visible}
             assert "memory_search" not in {spec.name for spec in def_upfront}

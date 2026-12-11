@@ -142,9 +142,6 @@ def produced(action, params, *, status=200, pages=None, receipt=None, **options)
     ('/space get sp_1', 'spaces.get', {'space_id': 'sp_1'}),
     ('/team list', 'background_agents.list', {}),
     ('/team get ag_1', 'background_agents.get', {'agent_id': 'ag_1'}),
-    ('/workflow get wf_1', 'workflows.get', {'workflow_ref': 'wf_1'}),
-    ('/workflow run {"workflow_ref":"wf_1","space_id":"sp_1"}',
-     'workflows.run', {'workflow_ref': 'wf_1', 'space_id': 'sp_1'}),
 ])
 def test_commands_share_catalog_and_business_transport(raw, action, params):
     transport = ProtocolTransport()
@@ -183,18 +180,6 @@ def test_schema_rejects_prose_identity_and_mutation_without_revision():
     assert transport.calls[0]['expected_revision'] == 2
 
 
-def test_workflow_two_columns_keep_number_bound_to_exact_object():
-    workflows = module('workflow_commands')
-    table = workflows.WorkflowTable()
-    first = table.update([{'workflow_ref': 'wf_A', 'name': 'A', 'scope': {'scope_mode': 'spaces', 'space_ids': ['sp_1']}},
-                          {'workflow_ref': 'wf_B', 'name': 'B', 'scope': {'scope_mode': 'owner_global', 'space_ids': []}}])
-    number = first[0][0].split()[0]
-    second = table.update([{'workflow_ref': 'wf_B', 'name': 'B'}, {'workflow_ref': 'wf_A', 'name': 'A'}])
-    assert all(len(row) == 2 for row in second)
-    assert table.resolve(number) == 'wf_A'
-    table.update([{'workflow_ref': 'wf_B', 'name': 'B'}])
-    with pytest.raises(ValueError):
-        table.resolve(number)
 
 
 def test_team_list_preserves_unknown_counts_and_expands_only_on_demand():

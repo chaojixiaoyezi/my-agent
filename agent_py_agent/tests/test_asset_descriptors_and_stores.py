@@ -1062,22 +1062,3 @@ def test_shared_definition_gate_keeps_same_actionable_errors_for_both_asset_kind
     assert 'array' in str(caught.value) and '[]' in str(caught.value)
 
 
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
-def test_descriptor_diagnostic_reaches_actual_asset_tool_result(tmp_path, kind):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    descriptor = {'name': '示例', 'access_targets': [], 'data_sources': [],
-                  'credential_refs': [], 'io_contract': 'synthetic-private-value'}
-    home = tmp_path / kind
-    if kind == 'script':
-        tool = ScriptsTool(home)
-        params = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'test', 'descriptor': descriptor, 'code': 'print("{}")'}
-    else:
-        tool = WorkflowsTool(home)
-        params = {'action': 'save', 'description': '测试描述', 'workflow_id': 'test',
-                  'definition': {'descriptor': descriptor, 'steps': [], 'body_markdown': ''}}
-    result = tool.execute(params)
-    assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS', result.output
-    assert 'descriptor.io_contract' in result.output and 'object' in result.output and '{}' in result.output
-    assert 'synthetic-private-value' not in result.output

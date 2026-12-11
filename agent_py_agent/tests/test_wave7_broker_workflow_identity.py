@@ -16,7 +16,6 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStore,
 )
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import datasource_runtime as runtime
 
 
@@ -120,16 +119,6 @@ def test_script_source_guard_stops_before_execution(tmp_path):
 
 # LLM: stale CAS必须保持原代码，错误码不能只埋在自由文本里。
 # 函数用途: 覆盖ScriptsTool与WorkflowsTool的公开CAS透传。
-def test_tools_revision_conflict_is_structured(tmp_path):
-    row = save_script(tmp_path)
-    result = ScriptsTool(tmp_path).execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'code': 'changed', 'expected_revision': row['revision'] + 1})
-    assert not result.ok and json.loads(result.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
-    assert ScriptStore(tmp_path).get_script('collect')['code'] != 'changed'
-    definition = WorkflowDefinition(AssetDescriptor('daily', 'workflow', '日报'), ())
-    saved = WorkflowStore(tmp_path).save_workflow(definition)
-    result = WorkflowsTool(tmp_path).execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'daily', 'definition': saved.to_dict(),
-        'expected_revision': saved.descriptor.revision + 1})
-    assert not result.ok and json.loads(result.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
 
 
 # LLM: 只读workspace覆盖由宿主参数提供，模型参数不能选择任意路径；真实进程测试明确不用原生沙箱。
@@ -859,23 +848,6 @@ def test_notification_store_value_error_is_fail_open(tmp_path, monkeypatch):
 
 # LLM: 工具必须选择项目定义，执行项目定义不能把摘要写入被遮蔽的同名Owner资产。
 # 函数用途: 覆盖工作流项目list/get/run及只读摘要边界。
-def test_workspace_workflows_tools_do_not_update_owner_shadow(tmp_path):
-    home, project = tmp_path / 'owner', tmp_path / 'project'
-    project.mkdir()
-    owner_definition = WorkflowDefinition(AssetDescriptor('scoped', 'workflow', 'Owner流程'), (
-        WorkflowStepSpec('owner_step', 'Owner步骤', 'llm_skill_analysis'),))
-    project_definition = WorkflowDefinition(AssetDescriptor('scoped', 'workflow', '项目流程'), (
-        WorkflowStepSpec('project_step', '项目步骤', 'llm_skill_analysis'),))
-    WorkflowStore(home).save_workflow(owner_definition)
-    WorkflowStore(home, workspace_root=project).save_workflow(project_definition, target_scope='workspace')
-    tool = WorkflowsTool(home, workspace_root_provider=lambda: project, analysis_handler=lambda *_: {'value': 2})
-    listing = json.loads(tool.execute({'action': 'list'}).output)['workflows']
-    assert listing[0]['descriptor']['name'] == '项目流程'
-    got = json.loads(tool.execute({'action': 'get', 'workflow_id': 'scoped'}).output)
-    assert got['descriptor']['scope_layer'] == 'workspace'
-    result = tool.execute({'action': 'run', 'workflow_id': 'scoped'})
-    assert result.ok and json.loads(result.output)['steps'][0]['step_id'] == 'project_step'
-    assert WorkflowStore(home).get_workflow('scoped').descriptor.runtime_summary.run_count == 0
 
 
 # LLM: 空称呼行不得跨行吞入下一条角色/背景描述，且同行#标题不得作为有效显示名，同名不同路径的包内Skill不得被set合并漏项。

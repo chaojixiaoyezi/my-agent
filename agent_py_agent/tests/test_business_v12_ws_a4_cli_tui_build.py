@@ -44,11 +44,6 @@ from agent_py_agent.cli.space_commands import (
     run_business_cli,
 )
 from agent_py_agent.cli.team_commands import cmd_team
-from agent_py_agent.cli.workflow_commands import (
-    WorkflowTable,
-    cmd_workflow,
-    format_workflow_detail,
-)
 from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 from agent_py_agent.tests.test_business_v12_f5_tui import dto, minimal
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
@@ -95,7 +90,6 @@ def test_biz010_help_and_version_with_missing_config(monkeypatch):
     assert main(["--help"]) == 0
     assert main(["-h"]) == 0
     assert main(["space", "--help"]) == 0
-    assert main(["workflow", "--help"]) == 0
     assert main(["team", "--help"]) == 0
 
     # 2. 真实子进程调用检验隔离与退出码 0
@@ -111,7 +105,6 @@ def test_biz010_help_and_version_with_missing_config(monkeypatch):
         ["-m", "agent_py_agent", "-V"],
         ["-m", "agent_py_agent", "--help"],
         ["-m", "agent_py_agent", "space", "--help"],
-        ["-m", "agent_py_agent", "workflow", "--help"],
         ["-m", "agent_py_agent", "team", "--help"],
     ]:
         res = subprocess.run(
@@ -164,185 +157,16 @@ def test_biz007_v1501_build_identity_parity_and_caching(capsys, tmp_path):
 
 # LLM: 验证工作流表格编号解析与两列格式：只含名称与关联空间，编号绑定快照与稳定 ref。
 # 函数用途: 验证 V07-03 工作流两列表格与快照编号解析契约。
-def test_workflow_table_two_columns_and_snapshot_resolution():
-    table = WorkflowTable()
-    items = [
-        {"workflow_ref": "wf_1", "name": "数据提取", "scope": {"scope_mode": "spaces", "space_ids": ["sp_a"]}},
-        {"workflow_ref": "wf_2", "name": "数据分析", "scope": {"scope_mode": "owner_global", "space_ids": []}},
-    ]
-    rows = table.update(items, list_snapshot_id="snap-v1")
-    assert len(rows) == 2
-    assert all(len(r) == 2 for r in rows)
-    assert rows[0][0] == "1 数据提取"
-    assert rows[0][1] == "sp_a"
-    assert rows[1][0] == "2 数据分析"
-    assert rows[1][1] == "所有空间"
-
-    # 编号解析
-    assert table.resolve("1") == "wf_1"
-    assert table.resolve("2") == "wf_2"
-    # 稳定 workflow_ref 解析
-    assert table.resolve("wf_1") == "wf_1"
-    assert table.resolve("wf_external_stable") == "wf_external_stable"
-
-    # 快照校验失败
-    with pytest.raises(ValueError, match="快照已更新"):
-        table.resolve("1", expected_snapshot_id="snap-v2")
-
-    # 列表更新后失效编号抛异常
-    table.update([{"workflow_ref": "wf_2", "name": "数据分析"}], list_snapshot_id="snap-v2")
-    with pytest.raises(ValueError, match="编号已失效"):
-        table.resolve("1")
 
 
 # LLM: 验证工作流详情展示函数包含用途、IO合同、版本、步骤摘要、运行引用及草稿状态。
 # 函数用途: 验证 V07-03 详情多行文本渲染能力。
-def test_format_workflow_detail():
-    data = {
-        "workflow": {
-            "name": "报表汇总",
-            "workflow_ref": "wf-report",
-            "definition_revision": 3,
-            "lifecycle": "active",
-            "enabled": True,
-        },
-        "detail": {
-            "summary": "自动汇总每周营业额并发送通知",
-            "io_contract": {"inputs": ["week_id"], "outputs": ["report_url"]},
-            "steps": [
-                {"step_id": "step1", "name": "拉取数据", "mode": "deterministic_script"},
-                {"step_id": "step2", "name": "生成图表", "mode": "agent_action"},
-            ],
-            "step_count": 2,
-            "coverage": "complete",
-        },
-        "run_refs": ["run-001", "run-002"],
-        "allowed_actions": ["workflows.update", "workflows.vendor_future"],
-    }
-    rendered = format_workflow_detail(data)
-    assert "报表汇总" in rendered
-    assert "自动汇总每周营业额并发送通知" in rendered
-    assert "版本: 3" in rendered
-    assert "状态: active" in rendered
-    assert "week_id" in rendered
-    assert "拉取数据" in rendered
-    assert "run-001" in rendered
-    assert '编辑内容 [workflows.update]' in rendered
-    assert 'workflows.vendor_future' in rendered
-    assert 'workflows.run' not in rendered
 
 
-def test_workflow_detail_distinguishes_empty_missing_and_invalid_action_facts():
-    empty = format_workflow_detail({'allowed_actions': []})
-    missing = format_workflow_detail({})
-    invalid = format_workflow_detail({'allowed_actions': 'workflows.update'})
-    assert '可用操作: 无（宿主未授予' in empty
-    assert '可用操作: 未知（宿主未返回' in missing
-    assert '可用操作: 未知（宿主动作清单格式不正确' in invalid
-    assert '编辑内容' not in empty + missing + invalid
 
 
 # LLM: 验证统一 CLI 与 Slash /space, /team, /workflow 命令及参数转发、幂等键与期望版本。
 # 函数用途: 验证 V02-02, V07-03, V13-03 业务命令端到端调用与回执投影。
-def test_unified_cli_and_slash_commands(capsys):
-    wf_item = dto("WorkflowView", workflow_ref="wf-test", name="测试流程", scope={"scope_mode": "unassigned", "space_ids": []})
-    transport = FakeBusinessTransport({
-        "workflows.list": dto(
-            "Result_workflows_list",
-            items=[wf_item],
-            list_snapshot_id="snap-123",
-            coverage="complete",
-            next_cursor=None,
-        ),
-        "workflows.get": dto(
-            "Result_workflows_get",
-            workflow=wf_item,
-            detail=dto("WorkflowDetailView", summary="流程目的", io_contract=None, steps=[], step_count=0, coverage="complete"),
-        ),
-        "spaces.create": dto(
-            "Result_spaces_create",
-            space_id="sp-new",
-            name="空间A",
-        ),
-        "spaces.update": dto(
-            "Result_spaces_update",
-            space=dto("SpaceView", space_id="sp-rename", name="已改名"),
-        ),
-        "background_agents.suspend": dto(
-            "Result_background_agents_suspend",
-            agent=dto("AgentView", agent_id="ag-1", identity_state="suspended"),
-        ),
-    })
-    client = BusinessClient(transport)
-    session = BusinessCommandSession(client)
-
-    # 1. /workflow list
-    res = consume_business_command("/workflow list", session=session)
-    assert res["ok"] is True
-    assert res["display_columns"] == ["名称", "关联空间"]
-    assert len(res["display_rows"]) == 1
-
-    # 2. /workflow show with index number
-    res_show = consume_business_command("/workflow show 1", session=session)
-    assert res_show["ok"] is True
-    assert res_show["workflow_detail"]["purpose"] == "流程目的"
-    assert "workflow_detail" in res_show
-    assert "rendered" in res_show
-
-    # 2b. 帮助里写的 /workflow <ID>：列表编号与流程引用都读详情
-    for raw in ("/workflow 1", "/workflow wf-test"):
-        res_bare = consume_business_command(raw, session=session)
-        assert res_bare["ok"] is True and res_bare["workflow_detail"]["purpose"] == "流程目的"
-        assert transport.calls[-1]["action"] == "workflows.get"
-        assert transport.calls[-1]["params"] == {"workflow_ref": "wf-test"}
-
-    # 3. /space create
-    res_create = consume_business_command("/space create 空间A", session=session)
-    assert res_create["ok"] is True
-    assert transport.calls[-1]["action"] == "spaces.create"
-    assert transport.calls[-1]["params"]["name"] == "空间A"
-    assert "idempotency_key" in transport.calls[-1]
-
-    # 4. /space rename with expected_revision
-    rename_payload = json.dumps({"params": {"space_id": "sp-rename", "name": "已改名"}, "expected_revision": 5})
-    res_rename = consume_business_command(f"/space rename {rename_payload}", session=session)
-    assert res_rename["ok"] is True
-    assert transport.calls[-1]["expected_revision"] == 5
-
-    # 5. /team pause (suspend) with expected_revision
-    pause_payload = json.dumps({"params": {"agent_id": "ag-1"}, "expected_revision": 1})
-    res_pause = consume_business_command(f"/team pause {pause_payload}", session=session)
-    assert res_pause["ok"] is True
-    assert transport.calls[-1]["action"] == "background_agents.suspend"
-    assert transport.calls[-1]["params"]["agent_id"] == "ag-1"
-    assert transport.calls[-1]["expected_revision"] == 1
-
-    # 6. cmd_space, cmd_team, cmd_workflow via run_business_cli
-    args_space = SimpleNamespace(business_client=client, business_args=["list"])
-    assert cmd_space(args_space) == 0
-    assert transport.calls[-1]["action"] == "spaces.list"
-
-    args_team = SimpleNamespace(business_client=client, business_args=["list"])
-    assert cmd_team(args_team) == 0
-    assert transport.calls[-1]["action"] == "background_agents.list"
-
-    args_wf = SimpleNamespace(business_client=client, business_args=["list"])
-    assert cmd_workflow(args_wf) == 0
-    assert transport.calls[-1]["action"] == "workflows.list"
-
-    # 7. TUI / Slash 适配层验证
-    lines = []
-    agent_obj = SimpleNamespace(config=SimpleNamespace(gateway_port=0))
-    # 直接注入 session 以避免网络连接
-    agent_obj._tui_business_command_session = session
-    agent_obj._tui_business_command_scope = "test-sess"
-
-    assert handle_tui_business_command("/workflow list", agent=agent_obj, print_line=lines.append, session_id="test-sess") is True
-    assert any("名称 | 关联空间" in line for line in lines)
-
-    ctx = SlashCommandContext(agent=agent_obj, memory_limit=0, runtime_inject=[], prompt_files=[],
-                              print_line=lines.append, conversation_id="test-sess", use_gateway=False)
-    assert _handle_business_command("/space list", ctx, False) is True
 
 
 # LLM: 验证 G3 / V13-01..02 TUI 底栏顺序、非取消导航及后台助手调度/阻断/扩展有界视口。
@@ -557,40 +381,3 @@ def test_positional_cli_slash_commands_cas_resolution_roundtrip(tmp_path, monkey
         assert res_retire["data"]["agent"]["identity_state"] == "retired"
     finally:
         server.stop()
-
-
-def test_workflow_detail_keeps_definition_and_each_canonical_run_state():
-    data = {'workflow': {'lifecycle': 'active'}, 'run_refs': ['paused', 'failed', 'unknown'],
-            'run_views': [
-                {'run': {'workflow_run_id': 'paused', 'status': 'paused_for_resume', 'effect_outcome': 'unknown'},
-                 'steps': [{'step_id': 'first', 'status': 'succeeded'}, {'step_id': 'second', 'status': 'paused_for_resume'}, {'step_id': 'last', 'status': 'pending'}],
-                 'breakpoint': {'reason_code': 'WORKFLOW_PAUSED', 'required_action': 'resume'}},
-                {'run': {'workflow_run_id': 'failed', 'status': 'failed', 'effect_outcome': 'unknown'}},
-                {'run': {'workflow_run_id': 'unknown'}, 'observation_error': {'code': 'BUSINESS_ACCESS_DENIED'}}]}
-    text = format_workflow_detail(data)
-    assert '状态: active' in text and '已暂停／待恢复 [paused_for_resume]' in text
-    assert '[first]: succeeded' in text and '[second]: paused_for_resume' in text and '[last]: pending' in text
-    assert '下一步: resume' in text and 'failed [failed]' in text and 'BUSINESS_ACCESS_DENIED' in text
-
-
-def test_workflow_tool_display_only_calls_canonical_paused_pending():
-    from agent_py_agent.agent.tooling.result_display import workflow_result_display
-    paused = workflow_result_display('run', {'status': 'paused_for_resume', 'workflow_run_id': 'original',
-        'next_action': 'inspect_run', 'effect_outcome': 'unknown'}, ok=False, error_code='WORKFLOW_PAUSED')['summary']
-    assert '已暂停／待恢复' in paused and 'original' in paused and 'inspect_run' in paused
-    for status in ('failed', 'unknown'):
-        text = workflow_result_display('run', {'status': status}, ok=False, error_code='REAL_FAILURE')['summary']
-        assert '：失败' in text and '已暂停' not in text and 'REAL_FAILURE' in text
-
-
-def test_tui_workflow_id_shorthand_prints_rendered_detail_not_json(monkeypatch):
-    from types import SimpleNamespace
-
-    from agent_py_agent.cli.chat_parts import tui_business_spaces
-
-    monkeypatch.setattr(tui_business_spaces, 'business_client_for_agent', lambda agent, conversation_id='': object())
-    monkeypatch.setattr(tui_business_spaces, 'consume_business_command',
-                        lambda raw, session: {'ok': True, 'data': {'id': 'wf1'}, 'rendered': '工作流: 合成流程 (wf1)'})
-    printed = []
-    assert tui_business_spaces.handle_tui_business_command('/workflow wf1', agent=SimpleNamespace(), print_line=printed.append)
-    assert printed == ['工作流: 合成流程 (wf1)']

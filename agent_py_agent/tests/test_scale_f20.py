@@ -213,35 +213,6 @@ def test_list_does_not_open_steps_but_detail_does(tmp_path, monkeypatch):
 
 # LLM: 工具与 Broker 都经过真实协议校验和同一 Owner Store，不伪造对端列表或序列化回执。
 # 函数用途: 验证公开工具与插件遥测的列表往返和 Owner 隔离。
-def test_real_workflows_tool_and_plugin_broker_list_roundtrip(tmp_path):
-    from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-    from agent_py_agent.agent.gateway_parts.plugin_broker_api import dispatch_plugin_broker_request
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.business_scope import WorkflowScopeService
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.tests.test_v14_workflow_claim_recovery import _definition
-    home = tmp_path / 'owners' / 'providers' / 'test' / 'users' / 'alice'
-    owner = 'providers/test/users/alice'
-    home.mkdir(parents=True)
-    engine = WorkflowEngine(home, analysis_handler=lambda *args: {'value': 7})
-    result = engine.run_workflow(_definition(), owner_id=owner, workflow_run_id='wire-list')
-    assert result.status == 'succeeded'
-    actor = HostChannelActor(owner, 'source-thread', 'source-request', 'local', 'local', 'user')
-    api = WorkflowScopeService(home, owner_id=owner,
-        authorize=lambda current, action, ref: current == actor)
-    tool = WorkflowsTool(home, engine=engine, business_service=api, business_actor_provider=lambda: actor)
-    response = tool.execute({'action': 'workflow_runs.list', 'workflow_ref': 'recovery-flow', 'limit': 50})
-    assert response.ok, response.output
-    decoded = json.loads(json.dumps(response.result_envelope))
-    assert [r['workflow_run_id'] for r in decoded['items']] == ['wire-list']
-    telemetry = dispatch_plugin_broker_request(home, owner_id=owner, action='telemetry.workflows.runs.list',
-        payload={'workflow_id': 'recovery-flow', 'status': 'succeeded', 'limit': 50})
-    assert telemetry['ok'] and [r['workflow_run_id'] for r in telemetry['data']] == ['wire-list']
-    foreign = tmp_path / 'owners' / 'providers' / 'test' / 'users' / 'bob'
-    foreign.mkdir()
-    hidden = dispatch_plugin_broker_request(foreign, owner_id='providers/test/users/bob',
-        action='telemetry.workflows.runs.list', payload={})
-    assert hidden['ok'] and hidden['data'] == []
 
 
 # LLM: 已提交但尚未投影的积压不得静默漏项；单次仅重放固定批次，后续请求单调收敛。
@@ -434,32 +405,6 @@ def test_pending_window_does_not_starve_formal_records(tmp_path, monkeypatch, po
     assert len(list(parent.iterdir())) == 36
 
 
-@pytest.mark.parametrize('existing_index', [False, True])
-def test_legacy_system_leaves_and_old_polluted_index_self_heal(tmp_path, existing_index):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.run_list_index import RunListIndex
-
-    _seed(tmp_path, 2, indexed=False)
-    folder = tmp_path / 'data/workflow_runs'
-    noise = folder / '.DS_Store'
-    noise.write_bytes(b'finder metadata')
-    (folder / 'ordinary-file').write_text('not a run directory')
-    (folder / 'alias-run').symlink_to(folder / 'run-00000', target_is_directory=True)
-    index = RunListIndex(tmp_path)
-    if existing_index:
-        with index.connection() as db:
-            db.executemany('INSERT OR IGNORE INTO legacy VALUES(?)',
-                [(name,) for name in ('.DS_Store', 'ordinary-file', 'alias-run')])
-    store = run_store.WorkflowRunStore(tmp_path)
-    status = WorkflowsTool(tmp_path).execute({'action': 'status', 'workflow_id': 'flow-1'})
-    assert status.ok, status.result_envelope
-    assert [r.workflow_run_id for r in store.list_runs()] == ['run-00000', 'run-00001']
-    assert [r.workflow_run_id for r in store.list_runs(workflow_id='flow-1')] == ['run-00001']
-    assert index.legacy_ids() == []
-    assert noise.read_bytes() == b'finder metadata'
-    assert (folder / 'ordinary-file').is_file() and (folder / 'alias-run').is_symlink()
-    with index.connection() as db:
-        assert db.execute('SELECT count(*) FROM legacy').fetchone()[0] == 0
 
 
 def test_legacy_valid_corrupt_run_is_not_silently_discarded(tmp_path):
