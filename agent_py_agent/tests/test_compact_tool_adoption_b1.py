@@ -37,7 +37,7 @@ def test_q01_exposed_table_kept_and_pending_names_fill_remaining_capacity_used_f
     assert used(thread) == (*_MANY[:31], "n31")  # 在用的待并入名优先，wire 顺序按发现史
 
 
-# 函数用途: 用真实注册表与冻结 ToolLoopExecuteParams 搭一个运行中的 native 回合（workflows=large、package_build=keep 已加载）。
+# 函数用途: 用真实注册表与冻结 ToolLoopExecuteParams 搭一个运行中的 native 回合（business_execution=large、package_build=keep 已加载）。
 def _native_turn(tmp_path, monkeypatch, *, archive=()):
     from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
     from agent_py_agent.agent.tooling.runtime_contracts import (
@@ -53,8 +53,8 @@ def _native_turn(tmp_path, monkeypatch, *, archive=()):
         tool_recommendations_section="", tool_context=[], effective_on_chunk=None, allowed_tools=None,
         write_boundary=None, task_attributes={"conversation_thread_id": thread.thread_id}, request_id="r",
         run_id="run", task_id="", one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=list(archive),
-        loaded_tool_names={"workflows", "package_build"},
-        live_archive_state={"loaded_tool_order": ("workflows", "package_build")},
+        loaded_tool_names={"business_execution", "package_build"},
+        live_archive_state={"loaded_tool_order": ("business_execution", "package_build")},
         tool_runtime_snapshot=agent.tools.runtime_snapshot(), tool_protocol_snapshot=ToolProtocolSnapshot(
             "run", "native", ProviderToolCapability("test", "local://test", "test", False, True, "test")),
     )
@@ -116,56 +116,56 @@ def _rendered_discovered(agent, params):
     return tuple(tool["name"] for tool in resolve_native_tools(agent, params) if tool["name"] not in base)
 
 
-# 函数用途: 选一个未加载时不渲染（延迟类）、且不是 workflows/package_build 的已授权工具名，作本回合独有项。
+# 函数用途: 选一个未加载时不渲染（延迟类）、且不是 business_execution/package_build 的已授权工具名，作本回合独有项。
 def _another_deferred(agent, params):
     from agent_py_agent.agent.agent_core.native_tool_protocol import resolve_native_tools
 
     empty = replace(params, loaded_tool_names=set(), live_archive_state={"loaded_tool_order": ()})
     base = {tool["name"] for tool in resolve_native_tools(agent, empty)}
     return next(name for name in sorted(params.tool_runtime_snapshot.available_tool_names)
-                if name not in base and name not in {"workflows", "package_build"})
+                if name not in base and name not in {"business_execution", "package_build"})
 
 
 # 函数用途: Q02 复现：轮内 native 提交胜出表仅 keep，运行中回合的下一请求不能再渲染 large；计量与发布看到采用后的表。
 def test_q02_winning_native_commit_adopts_committed_table_into_running_turn(tmp_path, monkeypatch):
     agent, params = _native_turn(tmp_path, monkeypatch)
-    assert _rendered_discovered(agent, params) == ("workflows", "package_build")
+    assert _rendered_discovered(agent, params) == ("business_execution", "package_build")
     before = params.loaded_tool_names
     dropped, published, estimator = _run_native_plan(
-        monkeypatch, agent, params, baseline=("workflows", "package_build"), committed=("package_build",))
+        monkeypatch, agent, params, baseline=("business_execution", "package_build"), committed=("package_build",))
     assert dropped == 1
     assert _rendered_discovered(agent, params) == ("package_build",)
-    assert params.loaded_tool_names == {"package_build"} and before == {"workflows", "package_build"}
+    assert params.loaded_tool_names == {"package_build"} and before == {"business_execution", "package_build"}
     assert params.live_archive_state["loaded_tool_order"] == ("package_build",)
     assert published["after_tokens"] == estimator()  # 完成计量在采用之后
 
 
 # 函数用途: Q02：提交新增的名字（授权内）按提交顺序并入，本回合归档在用与本回合独有的名字保留；未授权名不进表。
 def test_q02_adoption_follows_committed_order_keeps_turn_names_and_never_widens(tmp_path, monkeypatch):
-    agent, params = _native_turn(tmp_path, monkeypatch, archive=[{"tool": "workflows"}])
+    agent, params = _native_turn(tmp_path, monkeypatch, archive=[{"tool": "business_execution"}])
     local = _another_deferred(agent, params)
-    object.__setattr__(params, "loaded_tool_names", {"workflows", "package_build", local})
-    params.live_archive_state["loaded_tool_order"] = ("workflows", local, "package_build")
-    _run_native_plan(monkeypatch, agent, params, baseline=("workflows", "package_build"),
+    object.__setattr__(params, "loaded_tool_names", {"business_execution", "package_build", local})
+    params.live_archive_state["loaded_tool_order"] = ("business_execution", local, "package_build")
+    _run_native_plan(monkeypatch, agent, params, baseline=("business_execution", "package_build"),
                      committed=("package_build", "unregistered_tool", local))
-    # package_build 提交保留；local 本回合独有且提交表也有，按提交顺序；workflows 本回合在用不删；未注册名不授权。
-    assert params.live_archive_state["loaded_tool_order"] == ("package_build", local, "workflows")
-    assert params.loaded_tool_names == {"package_build", local, "workflows"}
-    assert _rendered_discovered(agent, params) == ("package_build", local, "workflows")
+    # package_build 提交保留；local 本回合独有且提交表也有，按提交顺序；business_execution 本回合在用不删；未注册名不授权。
+    assert params.live_archive_state["loaded_tool_order"] == ("package_build", local, "business_execution")
+    assert params.loaded_tool_names == {"package_build", local, "business_execution"}
+    assert _rendered_discovered(agent, params) == ("package_build", local, "business_execution")
 
 
 # 函数用途: 缓存不变量与失败边界：提交表与基线相同时参数对象原样；CAS 失败时运行中参数一点不变。
 def test_q02_unchanged_commit_and_lost_cas_leave_running_params_untouched(tmp_path, monkeypatch):
     agent, params = _native_turn(tmp_path, monkeypatch)
     loaded, order = params.loaded_tool_names, params.live_archive_state["loaded_tool_order"]
-    _run_native_plan(monkeypatch, agent, params, baseline=("workflows", "package_build"),
-                     committed=("workflows", "package_build"))
+    _run_native_plan(monkeypatch, agent, params, baseline=("business_execution", "package_build"),
+                     committed=("business_execution", "package_build"))
     assert params.loaded_tool_names is loaded and params.live_archive_state["loaded_tool_order"] is order
     with pytest.raises(RuntimeError, match="cas lost"):
-        _run_native_plan(monkeypatch, agent, params, baseline=("workflows", "package_build"),
+        _run_native_plan(monkeypatch, agent, params, baseline=("business_execution", "package_build"),
                          committed=("package_build",), commit_error=RuntimeError("cas lost"))
     assert params.loaded_tool_names is loaded and params.live_archive_state["loaded_tool_order"] is order
-    assert _rendered_discovered(agent, params) == ("workflows", "package_build")
+    assert _rendered_discovered(agent, params) == ("business_execution", "package_build")
 
 
 # 函数用途: Q03 native（#208 决策 3）：完整请求达到触发线的候选不再靠按体积删工具过门：恢复原 IR、不提交，工具表不变。
@@ -175,14 +175,14 @@ def test_q03_native_candidate_over_trigger_is_not_admitted_by_tool_trimming(tmp_
     agent, params = _native_turn(tmp_path, monkeypatch)
     store = agent.conversation_store
     thread = store.threads.update_atomic(agent._b1_thread.thread_id, lambda current: replace(
-        current, loaded_tool_names=("workflows", "package_build"),
-        metadata={**current.metadata, "discovered_tool_history": ["workflows", "package_build"]}))
+        current, loaded_tool_names=("business_execution", "package_build"),
+        metadata={**current.metadata, "discovered_tool_history": ["business_execution", "package_build"]}))
     dropped, _published, _estimator = _run_native_plan(
-        monkeypatch, agent, params, baseline=("workflows", "package_build"), committed=("package_build",),
+        monkeypatch, agent, params, baseline=("business_execution", "package_build"), committed=("package_build",),
         after_tokens=149_000, binding=LiveToolCompactBinding(store=store, thread=thread))
     assert dropped == 0
-    assert _rendered_discovered(agent, params) == ("workflows", "package_build")
-    assert store.threads.load(thread.thread_id).loaded_tool_names == ("workflows", "package_build")
+    assert _rendered_discovered(agent, params) == ("business_execution", "package_build")
+    assert store.threads.load(thread.thread_id).loaded_tool_names == ("business_execution", "package_build")
 
 
 # 函数用途: 写一个带工具发现史的真实线程与按需计量的投影器，跑真实 transcript Compact。
@@ -275,15 +275,15 @@ def test_q02_pre_turn_recovery_adopts_committed_table_within_target():
 
 
 _SEARCHED_WORKFLOWS = {"tool": "tool_search", "tool_round": 1, "ok": True,
-                       "tool_result_envelope": {"tool_search": {"loaded_tool_names": ["workflows"]}}}
+                       "tool_result_envelope": {"tool_search": {"loaded_tool_names": ["business_execution"]}}}
 
 
 # 函数用途: 本回合经 tool_search 加载、尚未调用的工具：采用时不删（搜索结果仍在上下文里，删了下一次调用即不可用）。
 def test_q02_turn_local_discovery_not_yet_called_is_kept_and_protected(tmp_path, monkeypatch):
     agent, params = _native_turn(tmp_path, monkeypatch, archive=[_SEARCHED_WORKFLOWS])
-    _run_native_plan(monkeypatch, agent, params, baseline=("workflows", "package_build"), committed=("package_build",))
-    assert params.live_archive_state["loaded_tool_order"] == ("package_build", "workflows")
-    assert _rendered_discovered(agent, params) == ("package_build", "workflows")
+    _run_native_plan(monkeypatch, agent, params, baseline=("business_execution", "package_build"), committed=("package_build",))
+    assert params.live_archive_state["loaded_tool_order"] == ("package_build", "business_execution")
+    assert _rendered_discovered(agent, params) == ("package_build", "business_execution")
 
 
 # 函数用途: Q01 终止性：受保护名本身超过 32 项时全部保留并结束，不删受保护项。

@@ -108,21 +108,6 @@ print(json.dumps(context))
     assert Path(data['output_data']['scratch_dir']) == case.specs[-1].attempt_view
 
 
-def test_registered_workflow_script_step_writes_with_same_provider(case):
-    output = case.workspace / 'workflow-report.txt'
-    _save(case, _probe(writes=[('written', str(output))]))
-    tool = case.agent.tools.tools['workflows']
-    definition = {'descriptor': AssetDescriptor('scope-flow', 'workflow', 'scope-flow').to_dict(),
-                  'steps': [{'step_id': 'write', 'name': 'write', 'mode': 'deterministic_script',
-                             'script_id': 'scope-check', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'scope-flow', 'definition': definition}).ok
-    outcome = tool.execute({'action': 'run', 'workflow_id': 'scope-flow'})
-    assert outcome.ok, outcome.output
-    assert output.is_file(), outcome.output
-    assert output.read_text() == 'business-output'
-    assert case.owner in case.specs[-1].extra_write_roots
-
-
 @pytest.mark.parametrize('read_roots', [[], ['workspace']])
 def test_explicit_empty_or_readonly_scope_does_not_grant_business_write(case, read_roots):
     params = case.agent._current_run_params

@@ -378,7 +378,7 @@ def save_workflow_definition(
     if isinstance(plain, dict) and ('description' in plain or isinstance(descriptor_raw, dict) and 'description' in descriptor_raw):
         where = 'definition.description' if 'description' in plain else 'definition.descriptor.description'
         raise ValueError(f'ASSET_DESCRIPTOR_INVALID: {where} 不是工作流定义的字段。')
-    plain['descriptor'] = clean_json(asset_descriptor_from_definition(plain['descriptor'], workflow_id, 'workflow'))
+    plain['descriptor'] = asset_descriptor_from_definition(plain['descriptor'], workflow_id, 'workflow').to_dict()
     definition = with_workflow_step_refs(WorkflowDefinition.from_any(plain))
     if (previous is not None and previous.descriptor.owner_id and owner_id
             and previous.descriptor.owner_id != owner_id):

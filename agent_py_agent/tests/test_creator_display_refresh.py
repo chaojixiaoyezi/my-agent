@@ -214,7 +214,8 @@ def test_successful_create_and_mutations_return_same_creator_display(tmp_path, m
         result = job
     else:
         if action == 'resume':
-            assert tool.execute({'action': 'pause', 'job_id': job['job_id'], 'expected_version': job['version']}).ok
+            version = agent.scheduler_repository.get_job(job['job_id'])['version']
+            assert tool.execute({'action': 'pause', 'job_id': job['job_id'], 'expected_version': version}).ok
         current = agent.scheduler_repository.get_job(job['job_id'])
         params = {'action': action, 'job_id': job['job_id'], 'expected_version': current['version']}
         if action == 'update':
@@ -273,7 +274,8 @@ def test_display_enrichment_does_not_allow_group_notification_takeover(tmp_path)
     remember_provider_display_names(agent.home_paths, provider='feishu', names={'ou_a': '合成创建者'})
     job = create(tool)
     before = agent.scheduler_repository.store_path.read_bytes()
-    result = tool.execute({'action': 'takeover', 'job_id': job['job_id'], 'expected_version': job['version']})
+    version = agent.scheduler_repository.get_job(job['job_id'])['version']
+    result = tool.execute({'action': 'takeover', 'job_id': job['job_id'], 'expected_version': version})
     assert not result.ok and result.error_code == 'CHANNEL_ACTOR_SCOPE_MISMATCH'
     assert agent.scheduler_repository.store_path.read_bytes() == before
 

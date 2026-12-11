@@ -85,7 +85,8 @@ def test_other_group_member_is_distinct_from_absent_record(tmp_path, action):
     agent._current_run_params.host_channel_actor = replace(actor, actor_id="ou_b")
     assert json.loads(tool.execute({"action": "list"}).output)["total"] == 1
     before = agent.scheduler_repository.store_path.read_bytes()
-    result = tool.execute({"action": action, "job_id": job["job_id"], "expected_version": job["version"], "prompt": "不会写入"})
+    version = agent.scheduler_repository.get_job(job["job_id"])["version"]
+    result = tool.execute({"action": action, "job_id": job["job_id"], "expected_version": version, "prompt": "不会写入"})
     if action in {'get', 'history'}:
         assert result.ok
     else:

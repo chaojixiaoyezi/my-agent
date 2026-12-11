@@ -104,7 +104,8 @@ def test_incomplete_members_cannot_authorize_departed_creator_cleanup(tmp_path, 
     original = agent.delivery_service.registry.adapter_for('feishu')
     original._get_tenant_access_token = lambda: 'synthetic-only'
     before = agent.scheduler_repository.store_path.read_bytes()
-    result = tool.execute({'action': action, 'job_id': job['job_id'], 'expected_version': job['version']})
+    version = agent.scheduler_repository.get_job(job['job_id'])['version']
+    result = tool.execute({'action': action, 'job_id': job['job_id'], 'expected_version': version})
     assert not result.ok and result.error_code == 'SCHEDULER_MEMBERSHIP_UNAVAILABLE'
     assert agent.scheduler_repository.store_path.read_bytes() == before and calls == [1]
     assert agent.scheduler_repository.get_job(job['job_id'])['creator'] == {'channel': 'feishu', 'actor_id': 'ou_a'}
