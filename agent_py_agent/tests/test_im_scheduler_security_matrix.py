@@ -36,8 +36,9 @@ def test_other_group_actor_cannot_manage_known_monitor_even_with_role_claims(tmp
     agent._current_run_params.task_attributes.update(user_id="ou_a", channel_user_id="ou_a",
         is_admin=True, permission_role="admin", command_access_mode="full_access")
     before = agent.scheduler_repository.store_path.read_bytes()
+    version = agent.scheduler_repository.get_job(job["job_id"])["version"]
     outcome = tool.execute({"action": action, "job_id": job["job_id"],
-        "expected_version": job["version"], "prompt": "攻击方不能覆盖", "delivery": {"mode": "origin"}})
+        "expected_version": version, "prompt": "攻击方不能覆盖", "delivery": {"mode": "origin"}})
     if action in {'get', 'history'}:
         assert outcome.ok
     else:
@@ -104,9 +105,9 @@ def test_foreign_owner_known_monitor_id_never_resolves_in_current_repository(tmp
     own_job = create(foreign_tool, key="own")
     original = owner.scheduler_repository.store_path.read_bytes()
     current = foreign.scheduler_repository.store_path.read_bytes()
-    source_thread_id = owner.scheduler_repository.get_job(job["job_id"])["source_thread_id"]
-    result = foreign_tool.execute({"action": action, "job_id": job["job_id"], "expected_version": job["version"],
-        "prompt": "越权修改", "owner_id": owner.home_paths.owner_id, "source_thread_id": source_thread_id})
+    stored = owner.scheduler_repository.get_job(job["job_id"])
+    result = foreign_tool.execute({"action": action, "job_id": job["job_id"], "expected_version": stored["version"],
+        "prompt": "越权修改", "owner_id": owner.home_paths.owner_id, "source_thread_id": stored["source_thread_id"]})
     assert not result.ok and result.error_code == "SCHEDULER_NOT_FOUND"
     assert owner.scheduler_repository.store_path.read_bytes() == original
     assert foreign.scheduler_repository.store_path.read_bytes() == current

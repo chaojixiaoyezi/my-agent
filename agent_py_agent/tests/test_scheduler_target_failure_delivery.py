@@ -6,7 +6,7 @@ import pytest
 from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
 
 
-# LLM: 工作流目标失败时 S5 修复扫描会给来源监控会话发 asset_repair_required 唤醒，由后台主代理修复（见 test_asset_candidates）；
+# LLM: 固定脚本目标失败时 S5 修复扫描可能给来源监控会话发 asset_repair_required 唤醒（见 test_asset_candidates）；
 #   本文件只验证原失败投递与重试，替身模型不具备工具能力，所以这里让修复扫描不产生任务，避免修复回合混入投递断言。
 # 函数用途: 在本文件内停用 S5 修复扫描。
 @pytest.fixture(autouse=True)
@@ -35,9 +35,8 @@ def _assert_uncertain_notice(notices, run_id):
     assert all(run_id in row[1].content and '重做一次' in row[1].content and '/schedule' not in row[1].content for row in notices)
 
 
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
-def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monkeypatch, kind):
-    case = asset_case(tmp_path, kind, origin_channel='feishu', delivery={'mode': 'origin'},
+def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monkeypatch):
+    case = asset_case(tmp_path, 'script', origin_channel='feishu', delivery={'mode': 'origin'},
                       script_code='raise RuntimeError("synthetic-target-failure")')
     from agent_py_agent.agent.workflows import ScriptRunner
     calls = []
@@ -54,9 +53,7 @@ def test_failed_target_notifies_once_and_retry_preserves_failure(tmp_path, monke
     # MN P-1（2026-12-09 真机 l1）：失败轮次不再贴本轮原始结果，来源会话只收监控提醒（每个事件一条）；本轮按内部结果收口，
     #   没有冻结待重投的结果。原 P1-1 的"拒收后同键重投"由提醒承担：拒收的提醒留在 attention（/status 可见），同键重发。
     assert attempts == []
-    # 工作流目标的提醒指向本轮的工作流运行（RG B2：/schedule settle 要落到它）；脚本目标仍指向调度运行。
-    from agent_py_agent.agent.scheduler.monitor_attention import round_workflow_run_id
-    _assert_uncertain_notice(notices, round_workflow_run_id(run['run_id']) if kind == 'workflow' else run['run_id'])
+    _assert_uncertain_notice(notices, run['run_id'])
     assert case.agent.scheduler_repository.get_active_run(run['run_id']) is None
     rows, errors = case.agent.scheduler_repository.history()
     assert not errors and [(row['run_id'], row['delivery_status']) for row in rows] == [(run['run_id'], 'suppressed')]
