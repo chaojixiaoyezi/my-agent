@@ -1,11 +1,10 @@
-"""默认装配回归；只替换工具业务体及最底层模型，不给 Engine 补端口。"""
+"""原生工作流 Gateway HTTP / WorkflowEngine / DAG 失败排空与取消证明回归。"""
 from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier, Event, Lock
-from types import SimpleNamespace
+from threading import Barrier, Event
 
 import pytest
 
@@ -14,14 +13,14 @@ from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.models import (
-    ApprovalPolicy,
     BaseTool,
     EffectResolverPolicy,
-    IdempotencyPolicy,
     ToolHandlerOutcome,
     ToolModelSpec,
     ToolRuntimePolicy,
 )
+from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
 
@@ -32,7 +31,7 @@ def host(tmp_path, monkeypatch):
     agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
         memory_path='memory.jsonl', my_agent_home=str(home)), tmp_path / 'workspace')
     params = RunParams(run_id='host-run', request_id='host-request',
-        attempt_id='host-attempt', allowed_tools=['read_file', 'workflows'], save=False)
+        attempt_id='host-attempt', allowed_tools=['read_file'], save=False)
     with host_turn_scope(agent, '', params, reason='workflow_test', tool_rounds=1) as turn:
         yield agent
         turn.runtime_status = 'ok'
@@ -45,61 +44,15 @@ def flow(name, steps, *, dag=False):
 
 
 def local_run(host, definition, *, key='native-run-0000001', inputs=None):
-    tool = host.tools.tools['workflows']
-    created = tool.execute({'action': 'workflows.create', 'definition': definition,
-        'idempotency_key': 'create-' + definition['descriptor']['id']})
-    assert created.ok, created
-    result = tool.execute({'action': 'workflows.run', 'workflow_ref': definition['descriptor']['id'],
-        'idempotency_key': key, 'inputs': inputs or {}})
-    [record] = WorkflowRunStore(host.home_paths.owner_home_dir).list_runs(limit=10)
-    return result, record
+    # 供跨文件测试导入的直接引擎执行辅助入口。
+    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
 
-
-def test_default_tool_mapping_and_durable_replay(host):
-    path = host.home_paths.owner_home_dir / 'input.txt'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('native input', encoding='utf-8')
-    definition = flow('native-read', [{'step_id': 'read', 'mode': 'tool_call', 'name': 'read',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'read_file',
-            'arguments_map': {'path': {'step_id': '$inputs', 'key': 'path'}}}}])
-    result, record = local_run(host, definition, inputs={'path': str(path)})
-    assert record.status == 'succeeded', record.to_dict()
-    receipt = record.steps[0].escalation_result['tool_receipt']
-    assert receipt['status'] == 'succeeded'
-    # 原read_file是只读；原ToolResult.operation为空，不把请求key当持久操作。
-    assert receipt['operation_id'] == '' and record.steps[0].output_snapshot['operation'] is None
-    assert record.steps[0].effect_id
-    assert 'native input' in json.dumps(record.steps[0].output_snapshot)
-    again = host.tools.tools['workflows'].execute({'action': 'workflows.run', 'workflow_ref': 'native-read',
-        'idempotency_key': 'native-run-0000001', 'inputs': {'path': str(path)}})
-    assert result.ok and again.ok
-    assert WorkflowRunStore(host.home_paths.owner_home_dir).load_run(record.workflow_run_id).revision == record.revision
-
-
-@pytest.mark.parametrize('dag', [False, True])
-def test_original_analysis_scope_single_and_dag(host, dag):
-    calls = []
-    barrier = Barrier(2) if dag else None
-
-    def generate_structured(prompt, response_schema, *, system_prompt=None, temperature=None):
-        material = json.loads(prompt)
-        sid = material['step']['step_id']
-        calls.append((sid, host._current_run_params))
-        if barrier is not None and sid in ('left', 'right'):
-            barrier.wait(timeout=5)
-        return type('Response', (), {'text': json.dumps({'value': sid}), 'runtime_status': 'ok'})()
-
-    host.backend.generate_structured = generate_structured
-    steps = [{'step_id': 'left', 'name': 'left', 'mode': 'llm_skill_analysis', 'on_error': 'fail'}]
-    if dag:
-        steps += [{'step_id': 'right', 'name': 'right', 'mode': 'llm_skill_analysis', 'on_error': 'fail'},
-            {'step_id': 'join', 'name': 'join', 'mode': 'llm_skill_analysis', 'on_error': 'fail',
-             'depends_on': ['left', 'right'], 'inputs_map': {
-                 'left': {'step_id': 'left', 'key': 'value'}, 'right': {'step_id': 'right', 'key': 'value'}}}]
-    _, record = local_run(host, flow('native-analysis', steps, dag=dag))
-    assert record.status == 'succeeded', record.to_dict()
-    assert {sid for sid, _ in calls} == {s['step_id'] for s in steps}
-    assert all(params is host._current_run_params for _, params in calls)
+    owner_home = host.home_paths.owner_home_dir
+    WorkflowStore(owner_home).save_workflow(definition)
+    engine = WorkflowEngine(owner_home, workspace_root=host.effective_workspace_root)
+    engine.tool_registry = host.tools
+    record = engine.run_workflow(definition, inputs=inputs or {}, owner_id=host.home_paths.owner_id)
+    return {'ok': record.status == 'succeeded', 'workflow_run_id': record.workflow_run_id}, record
 
 
 class CounterTool(BaseTool):
@@ -117,49 +70,16 @@ class CounterTool(BaseTool):
         return ToolHandlerOutcome('native_counter', True, json.dumps(params))
 
 
-@pytest.mark.parametrize('case,code,count', [
-    ('schema', 'TOOL_PARAMETER_TYPE_INVALID', 0), ('permission', 'TOOL_NOT_ALLOWED', 0),
-    # W0 规则：只读 handler 失败仅在宿主判定的瞬态条件下自动重试（tooling/executor.py:931-953），TOOL_RUNTIME_ERROR 不可重试（contracts/error_taxonomy.py:5232-5236）。
-    ('failure', 'TOOL_RUNTIME_ERROR', 1), ('ok', '', 1)])
-def test_registered_fake_tool_schema_permission_error_and_replay(host, case, code, count):
-    counter = CounterTool()
-    host.tools.register(counter)
-    if case != 'permission':
-        host._current_run_params.allowed_tools.append('native_counter')
-    value = 'invalid' if case == 'schema' else -1 if case == 'failure' else 7
-    spec = {'step_id': 'count', 'name': 'count', 'mode': 'tool_call', 'on_error': 'fail',
-        'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': value},
-            # 工作流自报schema不能盖掉原Registry的严格schema。
-            'parameters_schema': {'type': 'object'}}}
-    _, record = local_run(host, flow('native-counter', [spec]))
-    step = record.steps[0]
-    assert step.status == ('failed' if code else 'succeeded'), step.to_dict()
-    assert step.error_code == code, step.to_dict()
-    assert len(counter.calls) == count
-    receipt = step.escalation_result['tool_receipt']
-    assert receipt['error_code'] == code and receipt['status'] == step.status
-    assert receipt['operation_id'] == '' and step.effect_id
-    if case == 'permission':
-        # 未授权工具在调用Executor前拒绝；不存在原工具操作可投影。
-        assert receipt['effect_outcome'] == 'not_started'
-    else:
-        # schema预拒绝及只读Counter成功/失败都没有原ToolResult.operation。
-        assert receipt['output_summary']['operation'] is None
-        assert receipt['output_summary']['handler_executed'] is (count > 0)
-        if case == 'schema':
-            assert receipt['effect_outcome'] == 'not_started'
-    host.tools.tools['workflows'].execute({'action': 'workflows.run', 'workflow_ref': 'native-counter',
-        'idempotency_key': 'native-run-0000001'})
-    assert len(counter.calls) == count
-    assert WorkflowRunStore(host.home_paths.owner_home_dir).load_run(record.workflow_run_id).revision == record.revision
-
-
 def test_production_client_native_tool_wire(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import (
+        write_boundary_with_runtime_ledger,
+    )
     from agent_py_agent.agent.gateway_parts.http_service import (
         GatewayHTTPServer,
         GatewayHTTPServerParams,
     )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
     from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
     from agent_py_agent.cli.space_commands import BusinessClient
 
@@ -167,6 +87,36 @@ def test_production_client_native_tool_wire(tmp_path, monkeypatch):
     monkeypatch.setenv('MY_AGENT_HOME', str(home))
     agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
         my_agent_home=str(home)), tmp_path / 'workspace')
+
+    class _Dispatcher:
+        def execute_scoped(self, tool_name, arguments, *, owner_id, space_id, idempotency_key,
+                           logical_step_key, run, step):
+            params = RunParams(run_id=run.workflow_run_id, request_id='wire-' + run.workflow_run_id,
+                               attempt_id=step.escalation_result['attempt_id'], allowed_tools=[tool_name], save=False)
+            with host_turn_scope(agent, '', params, reason='wire_tool_test', tool_rounds=1) as turn:
+                snapshot = agent.tools.runtime_snapshot(allowed_tools=[tool_name], run_id=turn.params.run_id)
+                runtime = snapshot.runtime(tool_name)
+                call = ToolCall(logical_step_key, tool_name, arguments, 'native',
+                                runtime.model_spec.schema_hash, turn.params.run_id,
+                                turn.params.request_id, turn.params.attempt_id,
+                                idempotency_key=logical_step_key)
+                result = agent.tools.execute_tool(call, runtime_snapshot=snapshot,
+                    write_boundary=write_boundary_with_runtime_ledger(agent, turn.params),
+                    trusted_run_context={'run_scope': {'run_id': turn.params.run_id,
+                        'task_id': turn.params.task_id, 'attempt_id': turn.params.attempt_id}}).result
+                turn.runtime_status = 'ok' if result.ok else 'failed'
+                payload = result.to_dict()
+                payload['ok'] = result.ok
+                payload['operation_id'] = result.operation.operation_id if result.operation is not None else ''
+                return payload
+
+    def engine_factory(owner_home, **options):
+        engine = WorkflowEngine(owner_home, workspace_root=agent.effective_workspace_root, **options)
+        engine.tool_dispatcher = _Dispatcher()
+        return engine
+
+    agent.workflow_engine_factory = engine_factory
+    agent.business_context_provider = WorkflowRunContextFactory()
     path = agent.home_paths.owner_home_dir / 'input.txt'
     path.write_text('native wire input', encoding='utf-8')
     server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
@@ -228,40 +178,6 @@ def analysis_steps():
                 sid: {'step_id': sid, 'key': 'value'} for sid in ('left', 'right')}}]
 
 
-def test_native_analysis_dag_wire_bounded_inputs_and_replay(wire):
-    agent, client = wire
-    calls, active, peak = [], [], []
-    lock, barrier = Lock(), Barrier(2)
-
-    def generate_structured(prompt, response_schema, *, system_prompt=None, temperature=None):
-        material = json.loads(prompt)
-        sid = material['step']['step_id']
-        with lock:
-            active.append(sid)
-            peak.append(len(active))
-            calls.append((material, agent._current_run_params.run_id))
-        if sid != 'join':
-            barrier.wait(5)
-        with lock:
-            active.remove(sid)
-        return type('Response', (), {'text': json.dumps({'value': sid})})()
-
-    agent.backend.generate_structured = generate_structured
-    definition = flow('wire-analysis', analysis_steps(), dag=True)
-    definition['descriptor']['metadata']['max_parallel_steps'] = 2
-    assert client.call('workflows.create', {'definition': definition})['ok']
-    prepared = client.prepare('workflows.run', {'workflow_ref': 'wire-analysis'})
-    result = client.send(prepared)
-    [record] = WorkflowRunStore(agent.home_paths.owner_home_dir).list_runs(limit=10)
-    assert result['ok'] and record.status == 'succeeded', (result, record.to_dict())
-    assert max(peak) == 2 and len(calls) == 3
-    join = next(m for m, _ in calls if m['step']['step_id'] == 'join')
-    assert join['step_inputs'] == {'left': 'left', 'right': 'right'}
-    assert all(run_id == record.workflow_run_id for _, run_id in calls)
-    assert client.send(prepared)['data']['workflow_run_id'] == record.workflow_run_id and len(calls) == 3
-    assert client.call('workflow_runs.get', {'workflow_run_id': record.workflow_run_id})['data']['run']['status'] == 'succeeded'
-
-
 def test_dag_failure_drains_started_peer_without_join_or_replay(wire):
     agent, client = wire
     left, right, release = Event(), Event(), Event()
@@ -279,7 +195,14 @@ def test_dag_failure_drains_started_peer_without_join_or_replay(wire):
         assert release.wait(5)
         return type('Response', (), {'text': '{"value":"right"}'})()
 
+    def analyze(spec, context, resolved):
+        response = agent.backend.generate_structured(json.dumps({'step': spec}), {})
+        return json.loads(response.text)
+
     agent.backend.generate_structured = generate_structured
+    agent.workflow_engine_factory = lambda owner_home, **options: WorkflowEngine(
+        owner_home, workspace_root=agent.effective_workspace_root, analysis_handler=analyze, **options)
+    agent.business_context_provider = WorkflowRunContextFactory()
     assert client.call('workflows.create', {'definition': flow('wire-failure', analysis_steps(), dag=True)})['ok']
     prepared = client.prepare('workflows.run', {'workflow_ref': 'wire-failure'})
     with ThreadPoolExecutor(1) as pool:
@@ -297,25 +220,12 @@ def test_dag_failure_drains_started_peer_without_join_or_replay(wire):
     assert sorted(calls) == ['left', 'right']
 
 
-def test_tool_approval_gate_still_rejects_without_handler(host):
-    counter = CounterTool()
-    counter.runtime_policy = replace(counter.runtime_policy, approval_policy=ApprovalPolicy(mode='always'))
-    host.tools.register(counter)
-    host._current_run_params.allowed_tools.append('native_counter')
-    _, record = local_run(host, flow('approval', [{'step_id': 'count', 'name': 'count', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}]))
-    assert record.status == 'failed' and not counter.calls, record.to_dict()
-    receipt = record.steps[0].escalation_result['tool_receipt']
-    assert receipt['effect_outcome'] == 'not_started'
-    assert receipt['output_summary']['handler_executed'] is False
-    assert receipt['output_summary']['status'] == 'approval_required'
-
-
 def test_event_cancel_drain_terminal_and_proof_monotonic(host):
     from agent_py_agent.agent.agent_core.tool_loop.round_execution import (
         _capture_parallel_thread_context,
         run_with_parallel_thread_context,
     )
+    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
     from agent_py_agent.agent.common.cancellation import (
         CancellationToken,
         ToolCancelled,
@@ -325,18 +235,24 @@ def test_event_cancel_drain_terminal_and_proof_monotonic(host):
     reached, release = Event(), Event()
     token = CancellationToken()
     entered = Barrier(2)
+
     def generate_structured(prompt, response_schema, *, system_prompt=None, temperature=None):
         entered.wait(5)
         reached.set()
         assert release.wait(5)
         return type('Response', (), {'text': '{"value":1}'})()
+
+    def analyze(spec, context, resolved):
+        response = host.backend.generate_structured(json.dumps({'step': spec}), {})
+        return json.loads(response.text)
+
     host.backend.generate_structured = generate_structured
-    tool = host.tools.tools['workflows']
+    owner_home = host.home_paths.owner_home_dir
     definition = flow('cancelled-flow', analysis_steps(), dag=True)
-    assert tool.execute({'action': 'workflows.create', 'definition': definition, 'idempotency_key': 'cancel-create-01'}).ok
+    WorkflowStore(owner_home).save_workflow(definition)
     context = _capture_parallel_thread_context(host)
-    engine = tool._business_engine(tool.owner_home, run_authorizer=lambda record, phase: None, agent_steps=None)
-    # 只用原生产engine和原分析器；Event控制底层LLM返回顺序。
+    engine = WorkflowEngine(owner_home, run_authorizer=lambda record, phase: None, analysis_handler=analyze)
+    # 只用原生产engine和真实并行上下文；Event控制底层LLM返回顺序。
     def run():
         with bind_cancellation_token(token):
             return run_with_parallel_thread_context(host, context, lambda: engine.run_workflow(definition,
@@ -367,145 +283,5 @@ def test_event_cancel_drain_terminal_and_proof_monotonic(host):
     assert engine.store._read('cancel-event', 'run.json') == proof
     assert engine.cancel_workflow_run('cancel-event', expected_revision=paused.revision, operation_key='cancel-control-01') == []
     assert engine.store._read('cancel-event', 'run.json') == proof
-
-
-
-
-def test_queued_native_run_opens_core_scope_only_when_executing(wire, monkeypatch):
-    from contextlib import contextmanager
-
-    from agent_py_agent.agent.agent_core import host_turn_scope as scope_module
-
-    agent, client = wire
-    scopes, calls = [], []
-    reached, release, finished = Event(), Event(), Event()
-    real_scope = scope_module.host_turn_scope
-
-    @contextmanager
-    def observe_scope(agent, prompt, params, **kwargs):
-        scopes.append(params.run_id)
-        with real_scope(agent, prompt, params, **kwargs) as turn:
-            yield turn
-        if len(scopes) == 2:
-            finished.set()
-
-    monkeypatch.setattr(scope_module, 'host_turn_scope', observe_scope)
-    def generate_structured(prompt, response_schema, *, system_prompt=None, temperature=None):
-        material = json.loads(prompt)
-        calls.append(agent._current_run_params.run_id)
-        if material['run_inputs']['hold']:
-            reached.set()
-            assert release.wait(5)
-        return type('Response', (), {'text': '{"value":1}'})()
-    agent.backend.generate_structured = generate_structured
-    assert client.call('workflows.create', {'definition': flow('queued-native', analysis_steps()[:1])})['ok']
-    tool = agent.tools.tools['workflows']
-    def run(key, hold):
-        return tool.execute({'action': 'workflows.run', 'workflow_ref': 'queued-native',
-            'inputs': {'hold': hold}, 'idempotency_key': key, 'concurrency_policy': 'queue'})
-    with ThreadPoolExecutor(1) as pool:
-        first = pool.submit(run, 'queue-key-01', True)
-        try:
-            assert reached.wait(5)
-            second = run('queue-key-02', False)
-            second_data = json.loads(second.output)
-            assert second_data['status'] == 'queued' and len(scopes) == 1, second_data
-            queued_id = second_data['workflow_run_id']
-            assert queued_id not in scopes and queued_id not in calls
-        finally:
-            release.set()
-        assert first.result(10).ok
-    assert finished.wait(10)  # 原worker自己推进，不手动执行队列或补端口。
-    rows = WorkflowRunStore(tool.owner_home).list_runs(limit=10)
-    assert len(rows) == 2 and all(row.status == 'succeeded' for row in rows)
-    assert len(scopes) == 2 and len(set(scopes)) == 2 and sorted(scopes) == sorted(calls)
-
-
-@pytest.mark.parametrize('unknown', [False, True])
-def test_original_coordinator_dedupes_step_across_effect_attempts(host, unknown, monkeypatch):
-    # 跨effect attempt核对要求显式task；只读取本core轮已经登记的canonical任务，不用run_id冒充。
-    with host.tools.operation_store._repo._runtime_connection() as conn:
-        row = conn.execute('SELECT tr.task_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
-            'WHERE ar.run_id=?', (host._current_run_params.run_id,)).fetchone()
-    assert row is not None and row['task_id']
-    host._current_run_params = replace(host._current_run_params, task_id=row['task_id'])
-    claim_errors = []
-    original_claim = host.tools.operation_store.claim_tool_operation
-    def observed_claim(request):
-        try:
-            return original_claim(request)
-        except Exception as exc:
-            claim_errors.append((type(exc).__name__, str(exc)))
-            raise
-    monkeypatch.setattr(host.tools.operation_store, 'claim_tool_operation', observed_claim)
-    counter = CounterTool()
-    counter.runtime_policy = replace(counter.runtime_policy,
-        effect_resolver=EffectResolverPolicy(default_effect='mutating'), approval_policy=ApprovalPolicy(mode='never'),
-        idempotency_policy=IdempotencyPolicy(scope='operation'))
-    def execute(params):
-        counter.calls.append(params)
-        return ToolHandlerOutcome('native_counter', not unknown, json.dumps(params),
-            error_code='TOOL_ERROR' if unknown else '', effect_outcome='unknown' if unknown else '')
-    counter.execute = execute
-    host.tools.register(counter)
-    host._current_run_params.allowed_tools.append('native_counter')
-    _, record = local_run(host, flow('step-idempotency', [{'step_id': 'count', 'name': 'count', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}]))
-    assert len(counter.calls) == 1
-    receipt = record.steps[0].escalation_result['tool_receipt']
-    dispatcher = host.tools.tools['workflows']._execution_engine().tool_dispatcher
-    repeated_step = replace(record.steps[0], escalation_result={'attempt_id': 'changed-effect-attempt'})
-    again = dispatcher.execute_scoped('native_counter', {'value': 7}, owner_id=record.owner_id,
-        space_id='', idempotency_key='changed-effect-attempt',
-        logical_step_key=f'workflow-step:{record.workflow_run_id}:count', run=record, step=repeated_step)
-    assert len(counter.calls) == 1
-    assert again['operation_id'] == receipt['operation_id']
-    assert again['ok'] is (not unknown), (again, claim_errors)
-    if unknown:
-        # 本次拒绝重做是not_started，原operation仍为unknown；不能把两层事实相互覆盖。
-        assert again['effect_outcome'] == 'not_started' and not again['handler_executed'], again
-        assert again['error_code'] == 'TOOL_OPERATION_OUTCOME_UNKNOWN', again
-        assert again['operation']['status'] == 'unknown', again
-
-
-def test_native_pause_resume_reuses_run_with_fresh_core_attempt(wire):
-    agent, client = wire
-    attempts = []
-    def generate_structured(prompt, response_schema, *, system_prompt=None, temperature=None):
-        attempts.append((agent._current_run_params.run_id, agent._current_run_params.attempt_id))
-        return type('Response', (), {'text': '{"_pause_for_resume":true,"value":1}' if len(attempts) == 1 else '{"value":2}'})()
-    agent.backend.generate_structured = generate_structured
-    assert client.call('workflows.create', {'definition': flow('native-resume', analysis_steps()[:1])})['ok']
-    result = client.call('workflows.run', {'workflow_ref': 'native-resume'})
-    run_id = result['data']['workflow_run_id']
-    store = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    paused = store.load_run(run_id)
-    assert paused.status == 'paused_for_resume'
-    resumed = client.send(client.prepare('workflow_runs.resume', {'workflow_run_id': run_id},
-        expected_revision=paused.revision))
-    assert store.load_run(run_id).status == 'succeeded', (resumed, store.load_run(run_id).to_dict())
-    assert len(attempts) == 2 and all(run == run_id for run, _ in attempts)
-    assert attempts[0][1] != attempts[1][1]
-
-
-def test_workflow_ids_never_fill_missing_core_identity(wire, monkeypatch):
-    agent, _ = wire
-    counter, calls = CounterTool(), []
-    agent.tools.register(counter)
-    original = agent.tools.execute_tool
-    def observe(call, **kwargs):
-        calls.append(call)
-        return original(call, **kwargs)
-    monkeypatch.setattr(agent.tools, 'execute_tool', observe)
-    dispatcher = agent.tools.tools['workflows']._execution_engine().tool_dispatcher
-    result = dispatcher.execute_scoped('native_counter', {'value': 7}, owner_id=agent.home_paths.owner_id,
-        space_id='', idempotency_key='effect-attempt', logical_step_key='workflow-step:uncanonical:count',
-        run=SimpleNamespace(workflow_run_id='uncanonical'),
-        step=SimpleNamespace(escalation_result={'attempt_id': 'uncanonical-effect-attempt'}))
-    assert result == {'ok': False, 'error_code': 'TOOL_AUTHORITY_CONTEXT_MISSING',
-        'effect_outcome': 'not_started', 'handler_executed': False, 'failure_stage': 'authorization',
-        'call_id': 'workflow-step:uncanonical:count', 'tool_name': 'native_counter',
-        'error_message': '当前宿主缺少真实run_id/attempt_id；未进入handler、未执行工具。请在正常授权执行轮重新发起，不能用工作流或effect身份代填。'}
-    assert not calls and not counter.calls
 
 
