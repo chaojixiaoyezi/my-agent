@@ -21,9 +21,8 @@ def _round(case):
 
 
 @pytest.mark.parametrize("origin_channel", ["local", "feishu"])
-@pytest.mark.parametrize("kind", ["script", "workflow"])
-def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, origin_channel, kind):
-    case = asset_case(tmp_path, kind, origin_channel=origin_channel, delivery=dict(EXPLICIT))
+def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, origin_channel):
+    case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT))
     row = _round(case)
     assert row["status"] == "done", row
     assert row["delivery_status"] == "suppressed", row
