@@ -511,24 +511,33 @@ def _int_value(value: object) -> int:
 
 def _record_refs(record: dict[str, object]) -> list[str]:
     refs: list[str] = []
+    # 外置的大输出只给逻辑引用 scoped_call_id：宿主内部的 blob 路径不外露，模型照抄路径去 read_artifact 会找不到
+    # （MiniMax 第 5 轮 12 次读回失败里 7 次是照抄了这里的路径）。
+    internal: set[str] = set()
+    if record.get("output_externalized") is True:
+        internal = {str(record.get(key) or "").strip() for key in ("output_path", "artifact_ref")} - {""}
+        _append_ref(refs, record.get("scoped_call_id"))
     for key in (
         "effect_source_ref",
         "artifact_ref",
         "source_artifact_ref",
         "output_path",
     ):
-        _append_ref(refs, record.get(key))
+        if str(record.get(key) or "").strip() not in internal:
+            _append_ref(refs, record.get(key))
     nested = record.get("tool_result_refs")
     if isinstance(nested, list):
         for item in nested:
             if not isinstance(item, dict):
                 continue
             for key in ("url", "path", "id", "source_ref", "artifact_ref"):
-                _append_ref(refs, item.get(key))
+                if str(item.get(key) or "").strip() not in internal:
+                    _append_ref(refs, item.get(key))
     envelope = record.get("tool_result_envelope")
     if isinstance(envelope, dict):
         for key in ("url", "path", "target_path", "output_path", "source_ref", "artifact_ref"):
-            _append_ref(refs, envelope.get(key))
+            if str(envelope.get(key) or "").strip() not in internal:
+                _append_ref(refs, envelope.get(key))
     return refs[:_MAX_REFS_PER_CALL_COUNT]
 
 

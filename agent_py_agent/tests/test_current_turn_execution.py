@@ -188,6 +188,19 @@ def test_current_turn_projects_typed_success_failure_and_refs() -> None:
     assert [item["verification_status"] for item in calls] == ["succeeded", "unverified", "succeeded"]
 
 
+def test_externalized_output_refs_are_the_logical_ref_not_the_blob_path() -> None:
+    # MiniMax 第 5 轮：模型照抄这里的 blob 路径去 read_artifact，7 次找不到；外置输出只给 scoped_call_id。
+    blob = "/owner/blobs/tool_outputs/workflows-call-list-0123abcd-4567.json"
+    payload = _payload(render_current_turn_execution_facts(_agent(), [
+        {"tool": "read_file", "call_id": "call-list", "tool_round": 1, "ok": True, "status": "ok",
+         "handler_executed": True, "output_externalized": True, "output_path": blob, "artifact_ref": blob,
+         "scoped_call_id": "gwreq-msg-1:call-list", "tool_result_envelope": {"path": blob}},
+        {"tool": "write_file", "call_id": "call-write", "tool_round": 1, "ok": True, "status": "ok",
+         "handler_executed": True, "output_path": "/work/report.csv"},
+    ]))
+    assert [item["refs"] for item in payload["calls"]] == [["gwreq-msg-1:call-list"], ["/work/report.csv"]]
+
+
 def test_current_turn_projects_only_valid_applied_tool_approval() -> None:
     records = [
         {

@@ -171,7 +171,8 @@ class _ArtifactIndexDeferred(Exception):
         self.state = state
         self.retry_after_ms = _ARTIFACT_INDEX_RETRY_AFTER_MS if resumable or state in {"initializing", "saturated"} else None
         action = (
-            f"至少等待 {self.retry_after_ms} 毫秒后用原 artifact_ref 重试，不要并行重试。"
+            ("先核对 artifact_ref 是不是原样复制了工具结果里的 output_scoped_call_id（形如 <任务号>:<调用号>，少一个字符也找不到，"
+             f"不能填文件路径）；核对无误再等至少 {self.retry_after_ms} 毫秒重试一次，不要并行重试。")
             if self.retry_after_ms is not None
             else "使用原始完整逻辑 artifact_ref 或直接读取已授权的原始来源，勿原样盲重试。"
         )

@@ -609,6 +609,9 @@ logger = logging.getLogger(__name__)
 _MAX_BG_LOG_BYTES = (
     1_000_000_000  # 后台命令日志字节上限(1GB);超限杀进程组,防失控/恶意命令写满磁盘(审计 #16)
 )
+# 模型起的后台命令默认最长运行小时数与上限（用户明确要更久才放宽）。
+BACKGROUND_DEFAULT_HOURS = 2
+BACKGROUND_MAX_HOURS = 72
 # 进程管道排空超时 2 秒：收尾时防止子进程输出把管道堵死。
 _PROCESS_PIPE_DRAIN_SECONDS = 2.0
 # EOF后的退出复探从2ms指数退避到50ms，既不盲等短命令，也不忙轮询长存活父进程。
@@ -754,6 +757,14 @@ def _wants_background(params: dict[str, Any]) -> bool:
 
 # LLM: schema 已把取值限定在 LISTEN_SCOPES；这里只做缺省与规范化，未知值仍由 normalize 拒绝而不是静默放宽。
 # 函数用途: 读出这次后台启动声明的监听范围，缺省 loopback。
+# LLM: 后台命令默认 2 小时后由宿主停掉（12-11 用户：模型起的常驻进程对话结束后没人收，鹈鹕网页服务跑了 5 天多）；
+#   只有用户明确要更久时才传更大的值。值的范围由工具 Schema 校验，这里不再改写。
+# 函数用途: 返回本次后台命令的最长运行小时数。
+def _background_hours(params: dict[str, Any]) -> float:
+    value = params.get("background_hours")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else float(BACKGROUND_DEFAULT_HOURS)
+
+
 def _background_listen_scope(params: dict[str, Any]) -> str:
     return normalize_listen_scope(params.get("background_listen_scope") or DEFAULT_LISTEN_SCOPE)
 
@@ -1159,6 +1170,17 @@ def _build_shell_tool_model_spec(
                         "if it exits immediately, return status=exited plus exit_code/output_tail."
                     ),
                 },
+                "background_hours": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": BACKGROUND_MAX_HOURS,
+                    "description": (
+                        f"Only with run_in_background=true. The host stops the background command after this many hours "
+                        f"(default {BACKGROUND_DEFAULT_HOURS}), so nothing keeps running after the user has moved on; the start "
+                        f"result says when. Pass a larger value (max {BACKGROUND_MAX_HOURS}) only when the user explicitly wants "
+                        "it kept running longer, e.g. a service they will use for days."
+                    ),
+                },
                 "background_listen_scope": {
                     "type": "string",
                     "enum": list(LISTEN_SCOPES),
@@ -1398,6 +1420,12 @@ class ShellTool(BaseTool):
         context: ToolInvocationContext | None = None,
     ) -> ToolHandlerOutcome | None:
         _ = context
+        if params.get("background_hours") is not None and not _wants_background(params):
+            return ToolHandlerOutcome(
+                self.model_spec.name, False,
+                "background_hours 只配合 run_in_background=true 使用，未启动子进程。前台命令去掉 background_hours；"
+                "要后台运行就同时传 run_in_background=true。",
+                error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started")
         target = params.get("credential_target")
         if target is not None:
             if not isinstance(target, str) or not target.strip() or params.get("credential_ref") is not None:
@@ -1509,6 +1537,7 @@ class ShellTool(BaseTool):
                 context=context,
                 listen_scope=_background_listen_scope(params),
                 launch_deadline=time.monotonic() + timeout,
+                lifetime_hours=_background_hours(params),
             )
         resolved = _resolve_shell_space_credential(self, params, command, context)
         if isinstance(resolved, ToolHandlerOutcome):
@@ -1672,6 +1701,7 @@ class ShellTool(BaseTool):
         access_scope: ProcessAccessScope, completion_target: dict[str, str] | None = None,
         *, execution_scope: ProcessExecutionScope | None = None, context: ToolInvocationContext | None = None,
         listen_scope: str = DEFAULT_LISTEN_SCOPE, launch_deadline: float | None = None,
+        lifetime_hours: float = 0.0,
     ) -> ToolHandlerOutcome:
         egress = None
         log_path: Path | None = None
@@ -1720,6 +1750,7 @@ class ShellTool(BaseTool):
                 access_scope=access_scope, execution_scope=execution_scope or ProcessExecutionScope(owner_home=access_scope.owner_home),
                 completion_target=dict(completion_target or {}), authority_check=context.execution_authority_check if context else None,
                 listen_scope=listen_scope, listen_scope_enforce=self.listen_scope_enforce,
+                deadline_monotonic=time.monotonic() + lifetime_hours * 3600 if lifetime_hours > 0 else 0.0,
                 exact_read_scope=(exact_process_read_scope(context.workspace_read_context, tuple(sandbox_roots[1]))
                     if getattr(self, '_sandbox_exact_read_scope', False) and context is not None
                     and context.workspace_read_context is not None and sandbox_roots[1] is not None
@@ -1767,7 +1798,7 @@ class ShellTool(BaseTool):
             record = process_registry.attach(hosted.record, hosted.process, hosted.store_root)
             _record_background_job(jobs_dir, record.pid, command, log_path, session_id=record.session_id, process_pid=record.child_pid)
             return _background_start_outcome(tool_name=self.model_spec.name, record=record, log_path=log_path,
-                                             listen_scope=listen_scope)
+                                             listen_scope=listen_scope, lifetime_hours=lifetime_hours)
         except (OSError, RuntimeError, ValueError) as exc:
             # 已交接资源仍归持久 session，查询故障不能把它当未启动或回滚。
             return ToolHandlerOutcome(self.model_spec.name, False,
@@ -2552,6 +2583,7 @@ def _background_start_outcome(
     record: BackgroundProcess,
     log_path: Path,
     listen_scope: str = DEFAULT_LISTEN_SCOPE,
+    lifetime_hours: float = 0.0,
 ) -> ToolHandlerOutcome:
     settled = process_registry.status(record.session_id, record.access_scope, record.store_root)
     state = dict(settled or {})
@@ -2569,6 +2601,11 @@ def _background_start_outcome(
             "hint": _background_session_hint(running=True),
             "completion_wake": wake,
         }
+        if lifetime_hours > 0:
+            stops_at = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + lifetime_hours * 3600))
+            payload["stops_at"] = stops_at
+            payload["hint"] += (f" 宿主会在 {stops_at} 自动停掉它，告诉用户一声；用户明确要它更久时，停掉后用更大的 background_hours"
+                                f"（最多 {BACKGROUND_MAX_HOURS}）重新启动。")
         if wake["yield_supported"]:
             payload["hint"] += " 已绑定完成唤醒；可先推进独立工作，无其他可推进工作时结束本轮等待完成事件，无需密集查询。"
         return ToolHandlerOutcome(tool_name, True, json.dumps(payload, ensure_ascii=False), result_envelope={"completion_wake": wake})

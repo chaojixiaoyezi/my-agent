@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2120,
+  "count": 2122,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14762,6 +14762,22 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "默认 JSON 页字符上限，同时服从原预览字符/外置字节阈值；不是提高归档上限。"
+    },
+    {
+      "name": "BACKGROUND_DEFAULT_HOURS",
+      "file": "agent_py_agent/agent/tooling/shell.py",
+      "value": 2,
+      "unit": "小时",
+      "category": "其它",
+      "description": "模型起的后台命令默认最长运行小时数与上限（用户明确要更久才放宽）。"
+    },
+    {
+      "name": "BACKGROUND_MAX_HOURS",
+      "file": "agent_py_agent/agent/tooling/shell.py",
+      "value": 72,
+      "unit": "小时",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_CLEANUP_WARNING_PID_LIMIT_COUNT",

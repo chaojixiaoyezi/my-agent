@@ -91,7 +91,7 @@ from .schedule import ScheduleValidationError, build_schedule, iso_from_timestam
 if TYPE_CHECKING:
     from ..core import SimpleAgent
 
-_ACTIONS = ("create", "list", "get", "update", "revert", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
+_ACTIONS = ("create", "list", "search", "get", "update", "revert", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
             "shadow_start", "shadow_status", "shadow_stop", "shadow_rollback")
 _SHADOW_ACTIONS = frozenset({"shadow_start", "shadow_status", "shadow_stop", "shadow_rollback"})
 
@@ -396,6 +396,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "改、暂停、恢复、删除监控都不用传版本号，宿主按当前内容改；"
             "用户要的频率比每 60 秒一次还快（如每秒、一变化就告诉我）时，告诉他最快 60 秒一轮并按 60 秒建，不要为此另起常驻后台进程。"
             "用户说「停掉」「先别盯了」「暂停」用 pause；只有用户明确说删掉才 delete。"
+            "用户说「那个监控」时先 search 找候选（query 写一句话，中文即可）：只有一个就用它，多个就问用户选哪个，没有就问要不要新建；不要用 list 翻全部。"
             "监控轮次、后台任务这类无人值守轮次只做这一轮该做的事：不要执行会话里以前的请求，也不要暂停或删除监控、改绑执行目标、给用户的监控加探针规则；确需调整时在本轮结果里告诉用户。"
         ),
         input_schema={
@@ -408,7 +409,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                                    "delivery_targets 列出可投递的已认证目标，update_delivery 只改通知设置，"
                                    "以及影子运行 shadow_start/shadow_status/shadow_stop/shadow_rollback。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
                 },
-                "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
+                "job_id": {"type": "string", "description": "除 create/list/search/status 外，使用 search/list/get 返回的精确 job_id。"},
+                "query": {"type": "string", "minLength": 1, "maxLength": 200,
+                    "description": "search 必填：一句话写要找的监控（中文即可，如「每天晚上11点」「CPU」），按名称和描述排序。"},
                 "name": {"type": "string", "description": "create 必填的简短名称；update 可选。"},
                 "description": {"type": "string", "maxLength": 4000,
                     "description": "监控的完整描述（给人看的逻辑说明：做什么、何时、怎么判断、通知谁，最多 4000 字）。create 必填；"
@@ -480,7 +483,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "delivery": subschemas["delivery"],
                 "delivery_policy": subschemas["delivery_policy"],
                 "notify_mode": {"enum": ["origin", "local", "none"], "description": "旧通知模式输入，与delivery_policy冲突时拒绝。"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list/history 的返回条数。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list/history 的返回条数；search 最多返回几条（默认 8）。"},
                 "status": {
                     "type": ["string", "array"],
                     "items": {
@@ -549,6 +552,7 @@ class ScheduleTool(BaseTool):
                     "action",
                     (
                         ("list", "read_only"),
+                        ("search", "read_only"),
                         ("get", "read_only"),
                         ("history", "read_only"),
                         ("status", "read_only"),
@@ -732,6 +736,8 @@ class ScheduleTool(BaseTool):
                     active_runs=sum(run['job_id'] in ids for run in runs),
                     schedule_kinds=sorted({rule['schedule']['kind'] for job in jobs for rule in job.get('rules') or [job]}))
             return _success(action, {"scheduler": facts})
+        if action == "search":
+            return _success(action, {"jobs": _search_monitors(self.agent, repository, params)})
         if action == "list":
             jobs, errors = repository.list_jobs()
             jobs = _visible_jobs(self.agent, jobs)
@@ -1273,6 +1279,27 @@ def _optional_int(value: object) -> int | None:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise ScheduleValidationError("misfire_grace_seconds must be an integer") from exc
+
+
+# LLM: 与 skill_search 同一套打分（capability.router.rank_cards），名称、别名、描述参与；只读，只给最相关的几条。
+# 函数用途: 按一句话查询给本人可见的监控排序，返回 [{job_id, alias, name, status, description, score}]。
+def _search_monitors(agent, repository, params: dict[str, object]) -> list[dict[str, object]]:
+    from ..capability.router import CapabilityCard, rank_cards
+
+    query = str(params.get("query") or "").strip()
+    if not query:
+        raise ValueError("search 需要 query：一句话写要找的监控，中文即可")
+    jobs = _visible_jobs(agent, repository.list_jobs()[0])
+    blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs], owner=repository.owner)
+    cards = {str(job["job_id"]): CapabilityCard(
+        id=str(job["job_id"]), kind="monitor", name=str(job.get("name") or job["job_id"]),
+        description=description_view(blocks.get(str(job["job_id"])))["text"] or str(job.get("prompt") or "")[:400],
+        keywords=[str(job.get("alias") or "")]) for job in jobs}
+    status = {str(job["job_id"]): str(job.get("status") or "") for job in jobs}
+    limit = max(1, min(int(params.get("limit") or 8), 50))
+    return [{"job_id": hit.card.id, "alias": hit.card.keywords[0], "name": hit.card.name, "status": status[hit.card.id],
+             "description": hit.card.description[:200], "score": round(hit.score, 1)}
+            for hit in rank_cards(query, cards.values())[:limit]]
 
 
 def _limit(params: dict[str, object]) -> int:

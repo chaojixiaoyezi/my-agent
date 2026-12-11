@@ -181,7 +181,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "ARTIFACT_UNREADABLE", "artifact",
         RecoveryAction.CHANGE_STRATEGY,
-        "读取 artifact 文件时 I/O 出错；可换 ref 或改用 read_file，持续失败检查权限/磁盘。",
+        "读不出这个 artifact：多数是 artifact_ref 抄错了，原样复制工具结果里的 output_scoped_call_id（形如 <任务号>:<调用号>），"
+        "不能填文件路径；编号无误时稍后重试一次。不要用 read_file 或命令去翻宿主的存储目录。",
         retryable=True,
     ),
     error_entry(

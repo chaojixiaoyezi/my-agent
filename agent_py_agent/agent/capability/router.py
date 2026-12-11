@@ -9,6 +9,7 @@ from __future__ import annotations
 """
 
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -413,13 +414,8 @@ class CapabilityRouter:
         # 注意：路由器构造时 self.config 是 AgentConfig，上面没有 capability_candidate_limit；watch_service 之后才换成
         # CapabilityConfig 快照。生产调用都显式传 limit，新调用方也必须显式传，不能依赖 limit=None。
         effective_limit = self.config.capability_candidate_limit if limit is None else limit
-        hits: list[CapabilitySearchHit] = []
         cards = {card.id: card for card in [*self.cards(kinds=kinds), *extra_cards] if kinds is None or card.kind in kinds}
-        for card in cards.values():
-            score, reasons = score_card(query, card)
-            if score > 0:
-                hits.append(CapabilitySearchHit(card=card, score=score, reasons=reasons[:4]))
-        hits.sort(key=lambda item: (-item.score, item.card.kind, item.card.name))
+        hits = rank_cards(query, cards.values())
         from .business_capabilities import (
             BusinessCapabilityRequest,
             business_context_for_host,
@@ -686,8 +682,8 @@ def _declared_term_in(term: str, lowered_query: str) -> bool:
 
 # LLM: 负面说明从正向haystack剔除；query否定和不适用命中扣分只影响软推荐，绝非权限判断。
 # 函数用途: 给有效查询打可解释分数，避免问候在说明和关键词中制造伪命中。
-def score_card(query: str, card: CapabilityCard) -> tuple[float, list[str]]:
-    """用可解释的关键词规则给能力卡打分。"""
+def score_card(query: str, card: CapabilityCard, *, weights: dict[str, float] | None = None) -> tuple[float, list[str]]:
+    """用可解释的关键词规则给能力卡打分；weights 是一次检索内各查询片段的稀有度权重（见 rank_cards）。"""
 
     positive, query_negatives = _positive_negative(query)
     description, card_negatives = _positive_negative(card.description)
@@ -725,7 +721,7 @@ def score_card(query: str, card: CapabilityCard) -> tuple[float, list[str]]:
         if token in haystacks["description"] or token in haystacks["when_to_use"]:
             token_score += 1.5
             reasons.append(f"命中描述'{token}'")
-        score += token_score
+        score += token_score * (weights.get(token, 1.0) if weights else 1.0)
     exclusions = [*card_negatives, *(part for text in card.not_when_to_use for part in (_positive_negative(text)[1] or [text]))]
     if any(_negative_match(tokens, text, positive) for text in exclusions if text.strip()):
         score = -max(score, 1.0)
@@ -735,6 +731,32 @@ def score_card(query: str, card: CapabilityCard) -> tuple[float, list[str]]:
         score = -max(score, 1.0)
         reasons.append('用户明确排除此能力')
     return score, dedupe_strings(reasons)
+
+
+# LLM: 只在一次检索的候选集里算：片段出现在越多资产里权重越低（IDF）。中文按 2～4 字片段切，"数据汇总"会拆出
+#   "数据""汇总"等处处都有的片段，不加权时这些常见片段的分数叠起来，会把名字里有少见词"周报"的资产压下去（MiniMax s61）。
+# 函数用途: 返回查询各片段的权重；候选不足两个或查询没有片段时不加权。
+def _token_weights(query: str, cards: list[CapabilityCard]) -> dict[str, float] | None:
+    tokens = tokenize(_positive_negative(query)[0])
+    if len(cards) < 2 or not tokens:
+        return None
+    texts = [_synonym_text(" ".join([card.name, card.kind, card.description, *card.capabilities, *card.keywords,
+                                     *card.when_to_use]).lower()) for card in cards]
+    return {token: math.log(1 + len(texts) / (1 + sum(token in text for text in texts))) for token in tokens}
+
+
+# LLM: skill_search（router.search）与脚本、工作流、监控工具的 search 共用这一套打分，只留正分，分数高的在前。
+# 函数用途: 按查询给一组能力卡打分排序。
+def rank_cards(query: str, cards) -> list[CapabilitySearchHit]:
+    cards = list(cards)
+    weights = _token_weights(query, cards)
+    hits: list[CapabilitySearchHit] = []
+    for card in cards:
+        score, reasons = score_card(query, card, weights=weights)
+        if score > 0:
+            hits.append(CapabilitySearchHit(card=card, score=score, reasons=reasons[:4]))
+    hits.sort(key=lambda item: (-item.score, item.card.kind, item.card.name))
+    return hits
 
 
 # LLM: 否定场景需覆盖大部分限定词，不能因为长条件只撞到“浏览器”就排除正常浏览器任务。

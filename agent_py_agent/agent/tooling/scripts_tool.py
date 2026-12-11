@@ -240,6 +240,8 @@ def _validate(tool, params):
             next_action='descriptor.kind 省略或固定填 "script"；工作流定义请改用 workflows 工具。')
     key = 'script_id' if name == 'scripts' else 'workflow_id'
     required = [] if action in ('list', 'status', 'promote_draft', 'promote', 'reject_candidate') else [key]
+    if action == 'search':
+        required = ['query']
     if action == 'promote_draft':
         required = ['draft_id']
     if action == 'reject_candidate':
@@ -373,6 +375,23 @@ def _with_list_descriptions(owner_home, kind, rows, descriptor_of):
     return [row | description_list_fields(blocks.get(descriptor_of(row)['id'])
                                           if descriptor_of(row).get('scope_layer', 'owner') == 'owner' else None)
             for row in rows]
+
+
+# LLM: 与 skill_search 同一套打分（capability.router.rank_cards，按片段稀有度加权），只在本类资产里排，只读不执行。
+#   名称、ID 和完整描述都参与打分；只给最相关的几条，不把整张清单塞给模型（整表会被外置，读回时又容易抄错引用）。
+# 函数用途: 按一句话查询给本类资产排序，返回 [{id_key, name, description, score}]。
+def search_owned_assets(owner_home, kind, rows, query, *, limit, descriptor_of, id_key):
+    from ..assets.asset_description import description_view
+    from ..capability.router import CapabilityCard, rank_cards
+
+    descriptors = [descriptor_of(row) for row in rows]
+    owned = [item['id'] for item in descriptors if item.get('scope_layer', 'owner') == 'owner']
+    blocks = read_description_blocks(owner_home, kind, owned)
+    cards = [CapabilityCard(id=item['id'], kind=kind, name=str(item.get('name') or item['id']),
+                            description=description_view(blocks.get(item['id']))['text'] or str(item.get('summary') or ''),
+                            keywords=[item['id']]) for item in descriptors]
+    return [{id_key: hit.card.id, 'name': hit.card.name, 'description': hit.card.description[:200],
+             'score': round(hit.score, 1)} for hit in rank_cards(str(query), cards)[:limit]]
 
 
 # LLM: get 只在顶层带一次完整描述与历史（不在 metadata 里重复）；非 Owner 层记录给空描述。
@@ -645,13 +664,14 @@ class ScriptsTool(BaseTool):
         '用户要导出文件时，把内容放进输出，再由你写到用户要的位置。'
         '删除时没人用就直接删；有监控或工作流在用它时，宿主第一次不删并告诉你谁在用：先用大白话告诉用户删了会怎样，'
         '用户回答后在下一轮再删；用户只让删脚本时，不要顺手删用它的监控或工作流。'
-        '用户说「那个脚本」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
+        '找现成的固定脚本用 search（query 写一句话，中文即可），只返回最相关的几个；不要用 list 翻全部。'
+        '用户说「那个脚本」却看不出是哪个时，先 search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
         '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version 和 expected_revision，无需本人提供编号。'
         '用户要改时直接改，不用引用用户原话；改完把回执里「用它的监控」告诉用户。用户只是许愿、提问或让你排查原因时，'
         '先把诊断和修改方案告诉用户，问要不要改。无人值守轮次里不要改，'
         '把诊断和修改方案告诉用户，用到它的监控都开了 allow_self_repair 时才可自修。工作区里的临时脚本随意写；'
         '自己为测试或排查新建的固化脚本用完删掉，不要删除用户的脚本。',
-        ['list', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
+        ['list', 'search', 'get', 'register', 'update', 'update_sources', 'record_candidate', 'run', 'delete', 'check_sources',
          'versions', 'diff', 'rollback', 'promote_draft', 'promote', 'reject_candidate'], {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（update/rollback 等写动作传入当前精确整数版本防并发覆盖）。'},
@@ -662,7 +682,9 @@ class ScriptsTool(BaseTool):
             'to_version': {'type': ['integer', 'null'], 'minimum': 1,
                 'description': 'diff 对比的目标整数版本号或 rollback 要恢复到的历史版本号（>= 1）。'},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50,
-                'description': 'versions 返回的最大历史版本条数（1 至 50，默认 20）。'},
+                'description': 'versions 返回的最大历史版本条数（1 至 50，默认 20）；search 最多返回几条（默认 8）。'},
+            'query': {'type': 'string', 'minLength': 1, 'maxLength': 200,
+                'description': 'search 必填：一句话写要找的脚本做什么，中文即可（如「周报」「统计 ERROR 次数」），按名称和描述排序。'},
             'draft_id': {'type': 'string', 'minLength': 1, 'maxLength': 128,
                 'description': 'promote_draft 要提升为正式脚本的草稿 ID。'},
             'description': {'type': 'string', 'maxLength': 4000,
@@ -712,7 +734,7 @@ class ScriptsTool(BaseTool):
             'credential_target': {'type': 'string', 'minLength': 1,
                 'description': '仅 action="run"：目标系统URL或别名，每次从本空间凭据池解析并注入 MY_AGENT_CREDENTIAL_FILE；缺失即失败。'}})
     model_spec = _typed_descriptor_spec(model_spec)
-    runtime_policy = _policy('scripts', ('list', 'get', 'check_sources', 'versions', 'diff'), ('run', 'delete'))
+    runtime_policy = _policy('scripts', ('list', 'search', 'get', 'check_sources', 'versions', 'diff'), ('run', 'delete'))
 
     # LLM: Store/runner和项目范围只由宿主注入；动态provider每次读取，模型参数不授予路径权限。
     # 函数用途: 固定Owner并保存显式领域依赖。
@@ -924,6 +946,10 @@ class ScriptsTool(BaseTool):
             if errors:
                 result['unreadable'] = [{'script_id': entry['id'], 'reason': entry['reason']} for entry in errors]
             return result
+        if action == 'search':
+            return {'scripts': search_owned_assets(self.owner_home, 'script', _plain(store.list_scripts()), params['query'],
+                                                   limit=params.get('limit', 8), descriptor_of=lambda row: row,
+                                                   id_key='script_id')}
         if action == 'promote_draft':
             return self._promote_draft(params)
         if action in ('promote', 'reject_candidate'):

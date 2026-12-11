@@ -93,6 +93,7 @@ from .scripts_tool import (
     _post_commit_failure,
     _validate,
     _with_list_descriptions,
+    search_owned_assets,
 )
 from .tool_spec import _spec
 
@@ -811,15 +812,16 @@ def definite_run_failure_effect(owner_home, run: dict) -> str:
 
 
 class WorkflowsTool(BaseTool):
-    ACTIONS = ('list', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'settle_run', 'inspect_run', 'preview',
+    ACTIONS = ('list', 'search', 'get', 'save', 'delete', 'bind_skill', 'unbind_skill', 'run', 'resume', 'settle_run', 'inspect_run', 'preview',
                'versions', 'diff', 'impact', 'rollback', 'draft', 'publish', 'status', 'complete_draft',
                *WORKFLOW_ACTION_FIELDS)
-    READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
+    READ_ONLY_ACTIONS = ('list', 'search', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
                          *WORKFLOW_READ_ACTIONS)
     model_spec = _spec('workflows', '管理工作流、草稿发布、脚本与Skill引用、运行、断点续跑和回滚；步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
         'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
-        '用户说「那个工作流」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
+        '找现成的工作流用 search（query 写一句话，中文即可），只返回最相关的几个；不要用 list 翻全部。'
+        '用户说「那个工作流」却看不出是哪个时，先 search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
         '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version 和 expected_revision，无需本人提供编号。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
         + _SAVE_GUIDE,
@@ -858,7 +860,8 @@ class WorkflowsTool(BaseTool):
                 'description': '列表查询续读的不透明分页游标字符串。'},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100,
                 'description': '列表或历史版本单次最多返回条数（1 至 100）。'},
-            'query': {'type': 'string', 'maxLength': 256, 'description': '列表按工作流显示名或ID做区分大小写的包含匹配；空串不过滤'},
+            'query': {'type': 'string', 'maxLength': 256, 'description': ('search 必填：一句话写要找的工作流做什么，中文即可，按名称和描述排序；'
+                                                                       'list 时按工作流显示名或ID做区分大小写的包含匹配，空串不过滤')},
             'scope_mode': {'type': 'string', 'enum': ['owner_global', 'spaces', 'unassigned', 'all'], 'description': '列表范围过滤；省略或all不过滤'},
             'lifecycle': {'type': 'string', 'enum': ['active', 'recycled', 'all'], 'description': '显式过滤工作流生命周期；原生list省略时全部，业务workflows.list省略时active'},
             'protected': {'type': 'boolean',
@@ -1618,6 +1621,12 @@ class WorkflowsTool(BaseTool):
                 and workflow_list_matches(item, params, default_lifecycle='all')], lambda row: row['descriptor'])}
             drafts = self._list_drafts(params)
             return {**listed, 'drafts': drafts} if drafts else listed
+        if action == 'search':
+            rows = [_plain(item) for item in store.list_workflows() if item.descriptor.metadata.get('hidden') is not True
+                    and workflow_list_matches(item, {}, default_lifecycle='active')]
+            return {'workflows': search_owned_assets(self.owner_home, 'workflow', rows, params['query'],
+                                                     limit=params.get('limit', 8), descriptor_of=lambda row: row['descriptor'],
+                                                     id_key='workflow_id')}
         workflow_id = params['workflow_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'workflow', workflow_id, limit=params.get('limit', 20))}

@@ -195,7 +195,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "44821600ebd273c28ef60017f61dbb0ac430c07d85d3a049c468ef8b524c4ede",
+    "body_hash": "32aff6f644382b57a1905e38116d4a53f305cf502715ee229e332acc751fd268",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -695,6 +695,12 @@
                 "run_in_background": {
                   "description": "When true, start a managed background command and briefly observe startup. If it remains alive, promptly return status=started plus session_id/output_file; do not start the same command again. if it exits immediately, return status=exited plus exit_code/output_tail.",
                   "type": "boolean"
+                },
+                "background_hours": {
+                  "description": "Only with run_in_background=true. The host stops the background command after this many hours (default 2), so nothing keeps running after the user has moved on; the start result says when. Pass a larger value (max 72) only when the user explicitly wants it kept running longer, e.g. a service they will use for days.",
+                  "exclusiveMinimum": 0,
+                  "maximum": 72,
+                  "type": "number"
                 },
                 "background_listen_scope": {
                   "description": "Only with run_in_background=true. loopback (default): the service may listen on 127.0.0.1/::1 only; the host recycles it if it binds a LAN address. lan: the user asked to expose the service to the local network; the first such call asks the user once and can be remembered for this owner.",

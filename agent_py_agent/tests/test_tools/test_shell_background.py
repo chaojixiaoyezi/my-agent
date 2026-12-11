@@ -279,6 +279,32 @@ def test_structured_background_process_remains_managed_after_execute_returns(tmp
         process_registry.clear()
 
 
+# 12-11 用户：模型起的常驻进程对话结束后没人收（鹈鹕网页服务跑了 5 天多）。后台命令默认 2 小时后由宿主停掉，
+#   启动回执写明几点停；只有用户明确要更久时才传更大的 background_hours。
+def test_background_command_stops_at_its_deadline_and_says_when(tmp_path):
+    process_registry.clear()
+    shell = _owned_shell(tmp_path)
+    try:
+        default = json.loads(shell.execute({"command": 'python3 -c "import time; time.sleep(30)"',
+                                            "run_in_background": True}).output)
+        assert default["status"] == "started" and default["stops_at"] and default["stops_at"] in default["hint"]
+        process_registry.kill(default["session_id"])
+        short = json.loads(shell.execute({"command": 'python3 -c "import time; time.sleep(30)"',
+                                          "run_in_background": True, "background_hours": 0.0005}).output)
+        deadline = time.monotonic() + 15
+        status = {}
+        while time.monotonic() < deadline:
+            status = process_registry.status(short["session_id"]) or {}
+            if status.get("status") != "running":
+                break
+            time.sleep(0.2)
+        assert status.get("status") in {"killed", "exited"}, status
+        refused = shell.execute({"command": "echo hi", "background_hours": 1})
+        assert not refused.ok and refused.error_code == "TOOL_INVALID_ARGUMENTS" and "run_in_background" in refused.output
+    finally:
+        process_registry.clear()
+
+
 # LLM: 真Store/投影/monitor保留；仅替代时钟、内核观察和终止树边界，提前poll/wait立即失败。
 # 函数用途: 核对三段退避、稳定记录复用及不回收组长的原顺序。
 def test_w16_monitor_adapts_sleep_without_reaping_or_reparsing_each_tick(tmp_path, monkeypatch):
