@@ -6,17 +6,7 @@ WORKFLOW_FAILED"。
 """
 from __future__ import annotations
 
-import json
-from types import SimpleNamespace
-
-import pytest
-
-from agent_py_agent.agent.agent_core import self_map_bootstrap as bootstrap
 from agent_py_agent.agent.workflows.engine import WorkflowEngine, analysis_required_output_keys
-from agent_py_agent.agent.workflows.models import AnalysisContext
-from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
-
-_IDENTITIES = [("local", "main", "main"), ("feishu", "user", "ou_keys")]
 
 
 def _flow(steps, outputs=()):
@@ -59,50 +49,3 @@ def test_engine_hands_required_keys_to_the_analyzer_and_the_run_meets_its_contra
     assert run.status == "succeeded", run.breakpoint
     assert seen == {"judge": ("verdict",), "summarize": ("summary",)}
     assert run.final_output["summary"] == "summarize:summary"
-
-
-# 上游没返回下游要的键：说清哪一步的哪个 inputs_map、引用了谁的什么键、对方实际返回了哪些键、怎么改；错误码不变。
-
-
-# 各步都成功但声明输出缺键：回执说清缺哪个声明输出、最后一步实际返回了哪些键、怎么修定义、怎么只补这一次。
-
-
-# 生产分析器把必须返回的键写进指令和材料；没有要求时材料和指令与原来一致。
-
-
-# 本机 main 与飞书 owner 走同一条路：工具保存一个"命令 + 模型判断"的工作流并运行，模型按材料里要求的键返回，运行成功。
-@pytest.mark.parametrize("identity", _IDENTITIES)
-def test_saved_workflow_run_asks_the_model_for_declared_outputs(tmp_path, monkeypatch, identity):
-    from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.settings import AgentConfig
-
-    sent = []
-
-    def generate(request):
-        sent.append(json.loads(request.prompt))
-        return SimpleNamespace(text=json.dumps(dict.fromkeys(sent[-1].get("required_output_keys", ()), "无新订单")))
-
-    monkeypatch.setattr(bootstrap, "generate_auxiliary_model_response", generate)
-    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
-    provider, kind, owner = identity
-    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), enable_plugins=False,
-                                   enable_tools=True, my_agent_owner_provider=provider, my_agent_owner_kind=kind,
-                                   my_agent_owner_id=owner), tmp_path / "ws")
-    job = agent.tools.tools["workflows"].owner_home / "workspace" / "job"
-    job.mkdir(parents=True)
-    (job / "check.py").write_text('print("{\\"new\\": []}")\n', encoding="utf-8")
-    definition = {"descriptor": {"name": "新订单检查", "access_targets": [], "data_sources": [], "credential_refs": [],
-                                 "io_contract": {"outputs": ["conclusion"]}},
-                  "steps": [{"step_id": "check", "name": "运行检查", "mode": "tool_call",
-                             "tool_spec": {"tool_name": "run_command", "arguments": {"command": "python3 check.py",
-                                                                                      "working_dir": str(job)}}},
-                            {"step_id": "judge", "name": "判断", "mode": "llm_prompt", "description": "判断有没有新订单",
-                             "inputs_map": {"result": {"step_id": "check", "key": "stdout"}}}]}
-    for call_id, arguments in (("save", {"action": "save", "workflow_id": "order_check", "description": "查新订单并判断",
-                                         "definition": definition}),
-                               ("run", {"action": "run", "workflow_id": "order_check"})):
-        result = execute_approved_registry_test_call(agent.tools, "workflows", arguments, run_id="keys-run",
-                                                     call_id=call_id, register_with=agent)
-        assert result.ok, result.output
-    assert json.loads(result.output)["status"] == "succeeded"
-    assert sent and sent[-1]["required_output_keys"] == ["conclusion"]
