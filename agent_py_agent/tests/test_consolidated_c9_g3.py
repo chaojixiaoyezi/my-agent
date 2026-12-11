@@ -33,7 +33,7 @@ from agent_py_agent.agent.path_access_policy import PathAccessPolicy
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine, _script_pin
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
-from agent_py_agent.tests.test_v15_w4_tool_surface import call, script_params, workflow_params
+from agent_py_agent.tests.test_v15_w4_tool_surface import script_params, workflow_params
 from agent_py_agent.tests.test_v15_w5_foreach_batches import batch_flow
 from agent_py_agent.tests.test_v15_w6_pinned_code_run import (
     CountingLocalRunner,
