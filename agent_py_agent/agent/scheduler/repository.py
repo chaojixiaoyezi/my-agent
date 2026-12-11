@@ -4899,7 +4899,7 @@ def _new_job_payload(
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
     notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
-    pre = _normalize_pre_script(request.pre_script, request.pre_script_inputs)
+    pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -5023,7 +5023,7 @@ _PRE_SCRIPT_INPUTS_LIMIT = 8192
 
 
 # 函数用途: 规范监控保存的先跑脚本名与输入；空名表示不先跑脚本。
-def _normalize_pre_script(script_id: object, inputs: object = None) -> dict[str, object]:
+def normalize_pre_script(script_id: object, inputs: object = None) -> dict[str, object]:
     name = str(script_id or "").strip()
     if not name:
         return {}
@@ -5045,10 +5045,10 @@ def _normalize_pre_script(script_id: object, inputs: object = None) -> dict[str,
 # 函数用途: 按更新补丁得到新的先跑脚本字段；补丁未提及时沿用原值，传空名表示取消。
 def _updated_pre_script(job: dict, patch: dict) -> dict[str, object]:
     if "pre_script" not in patch and "pre_script_inputs" not in patch:
-        return _normalize_pre_script(job.get("pre_script"), job.get("pre_script_inputs"))
+        return normalize_pre_script(job.get("pre_script"), job.get("pre_script_inputs"))
     name = patch["pre_script"] if "pre_script" in patch else job.get("pre_script")
     inputs = patch["pre_script_inputs"] if "pre_script_inputs" in patch else job.get("pre_script_inputs")
-    return _normalize_pre_script(name, inputs)
+    return normalize_pre_script(name, inputs)
 
 
 def _updated_pre_script_fields(job, patch):

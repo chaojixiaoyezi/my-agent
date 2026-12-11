@@ -713,27 +713,9 @@ class ScheduleTool(BaseTool):
 
 
 def _normalize_pre_script_values(script_id: object, inputs: object = None) -> dict[str, object]:
-    try:
-        from .pre_script import normalize_pre_script
-    except ImportError:
-        normalize_pre_script = None
-    if normalize_pre_script is not None:
-        return normalize_pre_script(script_id, inputs)
-    name = str(script_id or "").strip()
-    if not name:
-        return {}
-    if any(ch.isspace() or ch in "/\\" for ch in name) or len(name) > 128:
-        raise ScheduleValidationError("pre_script 必须是一个固定脚本的名字（不含空白和斜杠，最多 128 字符）")
-    value = {} if inputs is None else inputs
-    if not isinstance(value, dict):
-        raise ScheduleValidationError("pre_script_inputs 必须是 JSON 对象")
-    try:
-        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (TypeError, ValueError) as exc:
-        raise ScheduleValidationError("pre_script_inputs 必须是可序列化的 JSON 对象") from exc
-    if len(encoded.encode("utf-8")) > 8192:
-        raise ScheduleValidationError("pre_script_inputs 过大（上限 8192 字节）")
-    return {"pre_script": name, "pre_script_inputs": json.loads(encoded)}
+    from .repository import normalize_pre_script
+
+    return normalize_pre_script(script_id, inputs)
 
 
 def _validate_owner_pre_script_exists(agent: object, raw_script_id: object) -> tuple[str, ToolHandlerOutcome | None]:

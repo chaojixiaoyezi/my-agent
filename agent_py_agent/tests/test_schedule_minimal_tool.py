@@ -95,71 +95,8 @@ def _payload(outcome) -> dict[str, object]:
     return json.loads(outcome.output)
 
 
-def _bridge_pre_script_repo_if_unmerged(monkeypatch, repository: SchedulerRepository) -> None:
-    """Before merge onto integ, emulate lead's repository.py pre_script fields."""
-    if "pre_script" in SchedulerJobCreateRequest.__dataclass_fields__:
-        return
-    pending: dict[str, tuple[object, object]] = {}
-    orig_req = sched_tool_mod.SchedulerJobCreateRequest
-
-    def _req_factory(*args, pre_script=None, pre_script_inputs=None, **kwargs):
-        req = orig_req(*args, **kwargs)
-        pending["last"] = (pre_script, pre_script_inputs)
-        return req
-
-    monkeypatch.setattr(sched_tool_mod, "SchedulerJobCreateRequest", _req_factory)
-
-    orig_create = repository.create_job
-    orig_update = repository.update_job
-
-    def _create(request):
-        pre_script, pre_inputs = pending.pop("last", (None, None))
-        job, deduped = orig_create(request)
-        if pre_script:
-            with repository._mutation_scope() as (store, admission):
-                row = dict(store["jobs"][job["job_id"]])
-                row["pre_script"] = str(pre_script)
-                row["pre_script_inputs"] = dict(pre_inputs or {})
-                store["jobs"][job["job_id"]] = row
-                repository._write_store_unlocked(store, admission)
-                job = dict(row)
-        return job, deduped
-
-    def _update(job_id, *, patch, expected_version, now=None, asset_change=None):
-        pre_present = "pre_script" in patch or "pre_script_inputs" in patch
-        pre_script = patch.get("pre_script")
-        pre_inputs = patch.get("pre_script_inputs")
-        updated = orig_update(
-            job_id,
-            patch=patch,
-            expected_version=expected_version,
-            now=now,
-            asset_change=asset_change,
-        )
-        if pre_present:
-            with repository._mutation_scope() as (store, admission):
-                row = dict(store["jobs"][job_id])
-                name = str(pre_script if "pre_script" in patch else row.get("pre_script") or "").strip()
-                if name:
-                    row["pre_script"] = name
-                    row["pre_script_inputs"] = dict(
-                        (pre_inputs if "pre_script_inputs" in patch else row.get("pre_script_inputs")) or {}
-                    )
-                else:
-                    row["pre_script"] = None
-                    row["pre_script_inputs"] = None
-                store["jobs"][job_id] = row
-                repository._write_store_unlocked(store, admission)
-                updated = dict(row)
-        return updated
-
-    monkeypatch.setattr(repository, "create_job", _create)
-    monkeypatch.setattr(repository, "update_job", _update)
-
-
 def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path, monkeypatch) -> None:
     agent, owner_home, repository, _store, _thread_id = _feishu_agent(tmp_path)
-    _bridge_pre_script_repo_if_unmerged(monkeypatch, repository)
     _save_owner_script(owner_home, "check_inbox")
     _save_owner_script(owner_home, "check_orders")
     tool = ScheduleTool(agent)

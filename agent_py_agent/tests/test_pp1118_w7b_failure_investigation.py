@@ -742,11 +742,10 @@ def test_history_index_filters_explain_plan_and_window_200_coverage(tmp_path) ->
     assert inv_hist["runs"][0]["duration_seconds"] == pytest.approx(2.0)
 
 
-def test_schedule_tool_on_failure_postcheck_schema_and_projections(tmp_path) -> None:
-    _workspace, _store, repository, service, agent = _setup_service(tmp_path)
+def test_schedule_tool_on_failure_schema_and_projection_postcheck_refused(tmp_path) -> None:
+    _workspace, _store, _repository, _service, agent = _setup_service(tmp_path)
     tool = ScheduleTool(agent)
-    spec = tool.model_spec
-    surface = tool_model_spec_to_anthropic_tool(spec)["input_schema"]
+    surface = tool_model_spec_to_anthropic_tool(tool.model_spec)["input_schema"]
 
     # Every schema property and nested property must carry a non-empty description.
     def _walk_properties(node: dict[str, object]) -> None:
@@ -761,83 +760,20 @@ def test_schedule_tool_on_failure_postcheck_schema_and_projections(tmp_path) -> 
             _walk_properties(items)
 
     _walk_properties(surface)
-
     create_params = {
-        "action": "create", "description": "合成监控说明",
-        "name": "schema-and-projection",
-        "prompt": "check output",
-        "schedule_kind": "every",
-        "every_seconds": 300,
-        "policy": {
-            "on_failure": {
-                "investigate": True,
-                "after_failures": 2,
-                "retry_once": True,
-                "prompt": "inspect failures",
-            }
-        },
-        "postcheck": {
-            "artifacts": [
-                {
-                    "path": "out.json",
-                    "min_bytes": 2,
-                    "json_pointer": "/ok",
-                    "equals": True,
-                }
-            ]
-        },
+        "action": "create", "description": "合成监控说明", "name": "schema-and-projection",
+        "prompt": "check output", "schedule_kind": "every", "every_seconds": 300,
+        "policy": {"on_failure": {"investigate": True, "after_failures": 2, "retry_once": True,
+                                  "prompt": "inspect failures"}},
     }
     validate_tool_input(surface, create_params)
     created = _payload(tool.execute(create_params))
     assert created["ok"] is True
-    job_proj = created["job"]
-    assert job_proj["postcheck_enabled"] is True
-    assert job_proj["postcheck"]["artifacts"][0]["path"] == "out.json"
-    assert job_proj["policy"]["on_failure"]["after_failures"] == 2
-
-    # Finish one failing postcheck run and inspect job get + history projections.
-    job_id = job_proj["job_id"]
-    run = repository.reserve_manual_run(job_id, now=2006.0)
-    claim = _claim(repository, run["run_id"], now=2006.0)
-    repository.mark_run_running(claim.run_id, claim.claim_id, now=2006.0,
-                                execution_root_ref=snapshot_execution_root(_workspace))
-    repository.record_rule_result(
-        claim.run_id,
-        claim.claim_id,
-        {"ok": True},
-        target_outcome={
-            "schema": "scheduler.target-outcome.v1",
-            "run_id": claim.run_id,
-            "status": "succeeded",
-            "response": '{"ok": true, "exit_code": 7}',
-            "error_code": "",
-            "error_message": "",
-            "exit_code": 7,
-        },
-    )
-    term = service.finish(claim, status="done", response="done", now=2010.0)
-    assert term is not None
-    assert term["status"] == "failed"
-
-    got = _payload(tool.execute({"action": "get", "job_id": job_id}))
-    assert got["job"]["failure_streak"]["count"] == 1
-    assert got["job"]["failure_streak"]["started_run_id"] == claim.run_id
-    assert got["job"]["postcheck_enabled"] is True
-
-    full_hist = _payload(tool.execute({"action": "history", "job_id": job_id, "limit": 5}))
-    run_row = next(r for r in full_hist["runs"] if r["run_id"] == claim.run_id)
-    assert run_row["postcheck_status"] == "failed"
-    assert run_row["failure_kind"] == "business"
-    assert run_row["duration_seconds"] == pytest.approx(4.0)
-    assert run_row["target_exit_code"] == 7
-    assert isinstance(run_row["postcheck_checks"], list) and run_row["postcheck_checks"]
-
-    meta_hist = _payload(tool.execute({"action": "history", "job_id": job_id, "metadata_only": True, "limit": 5}))
-    meta_row = next(r for r in meta_hist["runs"] if r["run_id"] == claim.run_id)
-    assert meta_row["postcheck_status"] == "failed"
-    assert meta_row["failure_kind"] == "business"
-    assert meta_row["target_exit_code"] == 7
-    assert "postcheck_checks" not in meta_row
+    assert created["job"]["policy"]["on_failure"]["after_failures"] == 2
+    job_id = created["job"]["job_id"]
+    refused = _payload(tool.execute({**create_params, "name": "with-postcheck",
+                                     "postcheck": {"artifacts": [{"path": "out.json"}]}}))
+    assert refused["ok"] is False and "postcheck" in refused["error"]
 
     # Invalid on_failure and invalid history filters return concrete validation errors.
     with pytest.raises(ScheduleValidationError, match="policy\\.on_failure\\.after_failures"):
