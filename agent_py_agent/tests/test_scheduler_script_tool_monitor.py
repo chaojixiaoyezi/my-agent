@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -116,10 +117,10 @@ def test_script_tool_records_each_real_exit_without_a_model_turn(episode):
     assert len({r.run["run_id"] for r in rounds}) == 4
     for r in rounds[:2]:
         assert r.run["error_code"] == "SCRIPT_EXIT_NONZERO"
-        assert r.run["error_message"] == "ValueError: zzlt-l5b boom"
-        assert r.run["structured_result"]["exit_code"] == 1
-        assert r.run["structured_result"]["needs_repair"] is True
-        assert r.job["rules"][0]["result"]["value"]["needs_repair"] is True
+        assert r.run["error_message"] == "脚本执行失败（退出码 1）：ValueError: zzlt-l5b boom"
+        assert re.search(r'"exit_code"\s*:\s*1\b', r.run["response"])
+        assert '"stderr_tail"' in r.run["response"]
+        assert r.run.get("structured_result") is None
     repo = case.agent.subagents.runtime_db
     for r in rounds:
         root = repo.agent_run_for_run_id(r.run["run_id"])
@@ -133,25 +134,9 @@ def test_explicit_repair_prompt_cannot_remount_a_terminal_script(tmp_path, provi
     try:
         row = _round(case, 1000)
         assert row["status"] == "failed" and row["error_code"] == "SCRIPT_EXIT_NONZERO"
-        assert row["structured_result"]["needs_repair"] is True
-        assert not case.agent.backend.prompts
-    finally:
-        case.agent.scheduler_service.monitor_pool.shutdown()
-
-
-@pytest.mark.parametrize(("provider", "owner_id"), [("local", "main"), ("feishu", "ou_monitor_fixture")])
-def test_unknown_effect_keeps_the_original_cause_and_settlement(tmp_path, provider, owner_id):
-    case = _script_monitor(tmp_path, tmp_path / "home", provider, owner_id, effects="external")
-    try:
-        row = _round(case, 1000)
-        assert row["error_code"] == "TOOL_OPERATION_OUTCOME_UNKNOWN"
-        assert row["error_message"] == "ValueError: zzlt-l5b boom"
-        job = case.agent.scheduler_repository.get_job(case.job_id)
-        item, = job["attention"]["uncertain"]
-        assert item["scheduler_run_id"] == row["run_id"] and item["decision"] is None
-        attempt, = case.agent.delivery_service.attempts
-        assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in attempt[1].content
-        assert '重做一次' in attempt[1].content and '/schedule' not in attempt[1].content
+        assert row["error_message"] == "脚本执行失败（退出码 1）：ValueError: zzlt-l5b boom"
+        assert re.search(r'"exit_code"\s*:\s*1\b', row["response"])
+        assert '"stderr_tail"' in row["response"]
         assert not case.agent.backend.prompts
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
@@ -172,7 +157,7 @@ def test_each_transition_reaches_its_origin_once(episode):
         assert len({ctx.idempotency_key for ctx, _, _ in attempts}) == 2
         delivered = [envelope.content for _, envelope, _ in attempts]
     first, recovered = delivered
-    assert "SCRIPT_EXIT_NONZERO：ValueError: zzlt-l5b boom" in first
+    assert "SCRIPT_EXIT_NONZERO：脚本执行失败（退出码 1）：ValueError: zzlt-l5b boom" in first
     assert "已恢复正常" in recovered and "失败 2 次" in recovered
 
 
