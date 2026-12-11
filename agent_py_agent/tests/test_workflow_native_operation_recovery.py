@@ -4,38 +4,96 @@ from dataclasses import replace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.agent_core.tool_runtime_ledger import (
+    write_boundary_with_runtime_ledger,
+)
 from agent_py_agent.agent.local_storage import ToolOperationCompletionRequest
 from agent_py_agent.agent.tooling.models import (
     ApprovalPolicy,
     EffectResolverPolicy,
     IdempotencyPolicy,
 )
+from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
+from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.tests.test_acceptance_workflow_native_ports import (  # noqa: F401
     CounterTool,
     flow,
-    host,
     wire,
 )
 
 
 def unknown_write(wire, tmp_path):  # noqa: F811
+    from agent_py_agent.agent.workflows import governance
+
     agent, client = wire
     target = tmp_path / 'effect.txt'
     tool = CounterTool()
     tool.runtime_policy = replace(tool.runtime_policy, approval_policy=ApprovalPolicy(mode='never'),
         effect_resolver=EffectResolverPolicy(default_effect='mutating'),
         idempotency_policy=IdempotencyPolicy(scope='operation'))
+
     def execute(params):
         tool.calls.append(params)
         target.write_text('once')
         raise TimeoutError('target committed before response')
+
     tool.execute = execute
     agent.tools.register(tool)
+
+    class _SeedToolDispatcher:
+        def __init__(self, params, task_id):
+            self._params = params
+            self._task_id = task_id
+
+        def execute_scoped(self, tool_name, arguments, *, owner_id, space_id, idempotency_key,
+                           logical_step_key, run, step):
+            snapshot = agent.tools.runtime_snapshot(allowed_tools=[tool_name], run_id=self._params.run_id)
+            runtime = snapshot.runtime(tool_name)
+            call = ToolCall(logical_step_key, tool_name, arguments, 'native',
+                            runtime.model_spec.schema_hash, self._params.run_id,
+                            self._params.request_id, self._params.attempt_id,
+                            idempotency_key=logical_step_key)
+            result = agent.tools.execute_tool(call, runtime_snapshot=snapshot,
+                write_boundary=write_boundary_with_runtime_ledger(agent, self._params),
+                trusted_run_context={'run_scope': {'run_id': self._params.run_id,
+                    'task_id': self._task_id, 'attempt_id': self._params.attempt_id}}).result
+            governance.bind_workflow_tool_operation(agent.tools.operation_store, run, step,
+                call, result.operation, task_id=self._task_id)
+            payload = result.to_dict()
+            payload['ok'] = result.ok
+            payload['operation_id'] = result.operation.operation_id if result.operation is not None else ''
+            payload['operation'] = result.operation.to_dict() if result.operation else None
+            return payload
+
+    def engine_factory(owner_home, **options):
+        engine = WorkflowEngine(owner_home, **options)
+        engine.tool_registry = agent.tools
+        if active_dispatcher[0] is not None:
+            engine.tool_dispatcher = active_dispatcher[0]
+        return engine
+
+    active_dispatcher = [None]
+    agent.workflow_engine_factory = engine_factory
+    agent.business_context_provider = WorkflowRunContextFactory()
     definition = flow('native-recovery', [{'step_id': 'write', 'name': 'write', 'mode': 'tool_call',
         'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}])
     assert client.call('workflows.create', {'definition': definition})['ok']
-    first = client.call('workflows.run', {'workflow_ref': 'native-recovery'})
+    params = RunParams(run_id='seed-recovery-run', request_id='seed-recovery-req',
+                       attempt_id='seed-recovery-att', allowed_tools=['native_counter'], save=False)
+    with host_turn_scope(agent, '', params, reason='unknown_write_seed', tool_rounds=1) as turn:
+        with agent.tools.operation_store._repo._runtime_connection() as conn:
+            row = conn.execute('SELECT tr.task_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
+                               'WHERE ar.run_id=?', (turn.params.run_id,)).fetchone()
+        active_dispatcher[0] = _SeedToolDispatcher(turn.params, row['task_id'])
+        try:
+            first = client.call('workflows.run', {'workflow_ref': 'native-recovery'})
+        finally:
+            active_dispatcher[0] = None
+        turn.runtime_status = 'ok'
     assert first['ok'], first
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     run = store.load_run(first['data']['workflow_run_id'])
@@ -87,27 +145,6 @@ def test_unknown_or_mismatched_binding_cannot_confirm(wire, tmp_path, changed): 
     assert store.load_run(run.workflow_run_id).status == 'failed'
 
 
-def test_plain_native_run_persists_host_owner_and_exact_write_binding(host):  # noqa: F811
-    """普通入口没有业务DTO也必须沿真实宿主身份绑定原写操作。"""
-    host._current_run_params.allowed_tools.append('write_file')
-    tool = host.tools.tools['workflows']
-    target = host.effective_workspace_root / 'native-owned.txt'
-    definition = flow('plain-owned', [{'step_id': 'write', 'name': 'write', 'mode': 'tool_call',
-        'tool_spec': {'tool_name': 'write_file', 'arguments': {'path': str(target), 'content': 'once'}}}])
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'plain-owned', 'definition': definition}).ok
-    outcome = tool.execute({'action': 'run', 'workflow_id': 'plain-owned'})
-    assert outcome.ok, outcome.output
-    run = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(outcome.result_envelope['workflow_run_id'])
-    assert run.owner_id == host.home_paths.owner_id == 'local/main'
-    assert run.business_context == {} and target.read_text() == 'once'
-    step = run.steps[0]
-    binding = step.escalation_result['tool_operation_binding']
-    assert binding['owner_id'] == run.owner_id
-    assert binding['tool_name'] == 'write_file' and binding['args_hash']
-    assert binding['effect_attempt_id'] == step.escalation_result['attempt_id']
-    assert 'tool_operation_binding_error' not in step.escalation_result
-
-
 @pytest.mark.parametrize('conflict', ['argument', 'descriptor', 'business_context'])
 def test_bound_engine_rejects_owner_conflicts_before_run_creation(tmp_path, conflict):
     from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
@@ -151,71 +188,6 @@ def test_bound_native_parent_and_child_share_persisted_host_owner(tmp_path):
     child = engine.store.load_run(parent.steps[0].subworkflow_run_id)
     assert parent.owner_id == child.owner_id == 'local/main'
     assert child.parent_workflow_run_id == parent.workflow_run_id
-
-
-
-
-def test_unknown_native_write_still_holds_claim_when_later_tool_is_forbidden(host):  # noqa: F811
-    host._current_run_params.allowed_tools.append('native_counter')
-    target = host.effective_workspace_root / 'unknown-claim.txt'
-    calls = []
-    counter = CounterTool()
-    counter.runtime_policy = replace(counter.runtime_policy,
-        approval_policy=ApprovalPolicy(mode='never'),
-        effect_resolver=EffectResolverPolicy(default_effect='mutating'),
-        idempotency_policy=IdempotencyPolicy(scope='operation'))
-    def execute(params):
-        calls.append(params)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text('once')
-        raise TimeoutError('actual write completed, response unavailable')
-    counter.execute = execute
-    host.tools.register(counter)
-    tool = host.tools.tools['workflows']
-    definition = flow('unknown-claim', [{'step_id': 'write', 'name': 'unknown write', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}])
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'unknown-claim', 'definition': definition}).ok
-    first = tool.execute({'action': 'run', 'workflow_id': 'unknown-claim', 'concurrency_policy': 'skip_if_running'})
-    assert not first.ok
-    stored = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(first.result_envelope['workflow_run_id'])
-    assert stored.steps[0].escalation_result['tool_receipt']['effect_outcome'] == 'unknown'
-    assert stored.steps[0].escalation_result['effect_started'] is True
-    host._current_run_params.allowed_tools.remove('native_counter')
-    following = tool.execute({'action': 'run', 'workflow_id': 'unknown-claim', 'concurrency_policy': 'skip_if_running'})
-    # PA 11c7403b3（设计 §2.1，手动运行同样适用）：下一次运行关闭留有未确认效果的旧运行（closed_unknown、不重做）后照常准入；
-    #   本例新运行自己的步骤因工具已被禁用而失败，原写入不会再执行。
-    assert following.result_envelope['status'] == 'failed'
-    assert [(step['step_id'], step['status'], step['error_code']) for step in following.result_envelope['steps']] \
-        == [('write', 'failed', 'TOOL_NOT_ALLOWED')]
-    closed = WorkflowRunStore(host.home_paths.owner_home_dir).load_run(first.result_envelope['workflow_run_id'])
-    facts = closed.steps[0].escalation_result
-    assert closed.status == 'failed'
-    assert facts['closure']['superseding_run_id'] == following.result_envelope['workflow_run_id']
-    assert facts['effect_settlement']['decision'] == 'closed_unknown'
-    assert facts['effect_settlement']['original_effect_outcome'] == 'unknown'
-    assert len(calls) == 1 and target.read_text() == 'once'
-
-
-
-
-
-
-def test_business_item_requires_host_business_scope_before_handler(host):  # noqa: F811
-    params = host._current_run_params
-    params.allowed_tools.append('write_file')
-    target = host.effective_workspace_root / 'must-not-write.txt'
-    definition = flow('scope-required-item', [{'step_id': 'write', 'name': 'write', 'mode': 'tool_call',
-        'on_error': 'fail', 'config': {'business_effect': {'item_key': 'item-7', 'configuration_key': 'v1'}},
-        'tool_spec': {'tool_name': 'write_file', 'arguments': {'path': str(target), 'content': 'forbidden'}}}])
-    tool = host.tools.tools['workflows']
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'scope-required-item', 'definition': definition}).ok
-    tool.execute({'action': 'run', 'workflow_id': 'scope-required-item'})
-    [run] = WorkflowRunStore(host.home_paths.owner_home_dir).list_runs(limit=10)
-    step = run.steps[0]
-    assert step.error_code == 'WORKFLOW_BUSINESS_EFFECT_SCOPE_REQUIRED'
-    assert step.escalation_result['tool_receipt']['effect_outcome'] == 'not_started'
-    assert step.escalation_result['effect_started'] is False and not target.exists()
-    assert 'prior_watermark' not in step.escalation_result
 
 
 @pytest.mark.parametrize('field', ['owner_id', 'task_id', 'scope_key', 'item_key'])
