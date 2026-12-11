@@ -72,8 +72,8 @@ def _handle_business_command(user, ctx, include_plain_help):
     del include_plain_help
     head, _, tail = user.strip().partition(" ")
     command = parse_conversation_control(user)
-    cmd_kind = command.kind if (command is not None and command.kind in {"space", "team"}) else (head[1:] if head in {"/space", "/team", "/workflow"} else "")
-    if cmd_kind not in {"space", "team", "workflow"}:
+    cmd_kind = command.kind if (command is not None and command.kind in {"space", "team"}) else (head[1:] if head in {"/space", "/team"} else "")
+    if cmd_kind not in {"space", "team"}:
         return None
     from .tui_business_spaces import handle_tui_business_command
 

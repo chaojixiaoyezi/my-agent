@@ -3495,7 +3495,6 @@ def _tool_display_name(name: str) -> str:
         "apply_patch": "Update",
         "web_fetch": "WebFetch",
         "web_search": "WebSearch",
-        "workflows": "工作流",
         "read_artifact": "读取归档",
     }.get(normalized, normalized)
 

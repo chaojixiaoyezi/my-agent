@@ -233,9 +233,6 @@
         catalogPackages: (options = {}) => client.call('spaces.packages.catalog', options),
         listPackages: (spaceId, options = {}) => client.call('spaces.packages.list', {space_id: spaceId, ...options}),
         previewPackages: (spaceId, mounts) => client.call('spaces.packages.preview', {space_id: spaceId, mounts}),
-        listWorkflows: (options = {}) => client.call('workflows.list', options),
-        getWorkflow: (workflowRef) => client.call('workflows.get', {workflow_ref: workflowRef}),
-        runWorkflow: (workflowRef, spaceId, inputs = {}) => client.call('workflows.run', {workflow_ref: workflowRef, space_id: spaceId, inputs}, {mutating: true}),
       },
       team: {
         listAgents: (options = {}) => client.call('background_agents.list', options),
@@ -285,7 +282,6 @@
   const $ = id => document.getElementById(id);
   const api = new BusinessClient(globalThis.fetch.bind(globalThis), () => document.querySelector('meta[name="my-agent-csrf"]')?.content || document.querySelector('meta[name="csrf-token"]')?.content || '');
   let supported = new Set(), observation = null, streamStop = null;
-  let workflowNumbers = new Map(), workflowVisible = new Set();
   function notice(text) { const el = $('connection'); if (el) el.textContent = text; }
   function show(id, value) { const el = $(id); if (el) el.textContent = JSON.stringify(value, null, 2); }
   function space() { const value = $('space').value; if (!value) throw new Error('请先选择真实空间'); return value; }
@@ -322,36 +318,12 @@
       try { const result = await call(action, params); renderRows(target, result.data, keys); }
       catch (error) { const el = $(target); if (el) el.textContent = `未知 / 未连接：${error.message}`; }
     }));
-    if (supported.size === 0 || supported.has('workflows.list')) {
-      try {
-        const result = await call('workflows.list', {space_id: id});
-        renderWorkflows(result.data);
-      } catch (error) {
-        const el = $('workflows-data'); if (el) el.replaceChildren();
-      }
-    }
     if (supported.size === 0 || supported.has('usage.get')) {
       try {
         const result = await call('usage.get', {filter});
         show('usage-data', result.data);
       } catch {}
     }
-  }
-  function renderWorkflows(data) {
-    const target = $('workflows-data'); if (!target) return;
-    target.replaceChildren(); workflowVisible = new Set();
-    for (const row of data?.items || []) {
-      const ref = row.workflow_ref; workflowVisible.add(ref);
-      if (!workflowNumbers.has(ref)) workflowNumbers.set(ref, workflowNumbers.size + 1);
-      const tr = document.createElement('tr');
-      for (const text of [`${workflowNumbers.get(ref)} ${row.name}`, row.scope?.scope_mode === 'spaces' ? row.scope.space_ids.join('、') : ({owner_global: '所有空间', unassigned: '未分配'}[row.scope?.scope_mode] || '未知')]) {
-        const td = document.createElement('td'); td.textContent = text; tr.append(td);
-      }
-      tr.addEventListener('click', () => perform(async () => show('workflow-detail', (await call('workflows.get', {workflow_ref: ref})).data)));
-      target.append(tr);
-    }
-    const cov = $('workflow-coverage');
-    if (cov) cov.textContent = `覆盖：${data?.coverage || 'unknown'}${data?.next_cursor ? ' · 尚有下一页' : ''}`;
   }
   wire('connect', async () => {
     const result = await api.call('system.capabilities', {});
@@ -440,18 +412,12 @@
     }
   });
 
-  // 3. Packages & workflows
+  // 3. Packages
   wire('packages-catalog', async () => show('packages-catalog-result', (await call('spaces.packages.catalog', {})).data));
   wire('packages-preview', async () => {
     let mounts = [];
     try { mounts = JSON.parse($('packages-preview-mounts').value || '[]'); } catch { throw new Error('挂载参数非合法JSON'); }
     show('packages-preview-result', (await call('spaces.packages.preview', {space_id: space(), mounts})).data);
-  });
-  wire('workflow-run', async () => {
-    const number = Number($('workflow-number').value);
-    const ref = [...workflowNumbers].find(([ref, n]) => n === number && workflowVisible.has(ref))?.[0];
-    if (!ref) throw new Error('编号已失效，请重新查看流程列表');
-    show('workflow-detail', await call('workflows.run', {workflow_ref: ref, space_id: space(), inputs: JSON.parse($('workflow-inputs').value)}, {mutating: true}));
   });
 
   // 4. Background team

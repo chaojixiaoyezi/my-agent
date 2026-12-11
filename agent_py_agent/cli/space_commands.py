@@ -216,27 +216,17 @@ _VERB_MAP = {
         'restore': 'background_agents.restore',
         'model': 'background_agents.model.set',
     },
-    '/workflow': {
-        'list': 'workflows.list',
-        'show': 'workflows.get',
-        'get': 'workflows.get',
-    },
 }
 
 
-# LLM: 仅消费显式命令；JSON 与自然入参传业务参数，校验失败不降级为普通正文；
-# 流程列表与详情附加展示列及多行渲染，不改原 DTO 结构。
-# 函数用途: 消费 /space、/team 与 /workflow 斜杠命令并提交统一 BusinessClient。
+# LLM: 仅消费显式命令；JSON 与自然入参传业务参数，校验失败不降级为普通正文。
+# 函数用途: 消费 /space 与 /team 斜杠命令并提交统一 BusinessClient。
 def consume_business_command(raw: str, *, session: BusinessCommandSession) -> dict | None:
     head, _, tail = raw.strip().partition(' ')
-    prefixes = {'/space': 'spaces', '/team': 'background_agents', '/workflow': 'workflows'}
+    prefixes = {'/space': 'spaces', '/team': 'background_agents'}
     if head not in prefixes:
         return None
     verb, _, arguments = tail.strip().partition(' ')
-    if (head == '/workflow' and verb and not arguments.strip() and verb.lower() not in _VERB_MAP[head]
-            and not _is_business_action(prefixes[head] + '.' + verb.lower())):
-        # 帮助里写的 /workflow <ID>：唯一参数不是动作名时，按列表编号或流程引用读详情。
-        verb, arguments = 'get', verb
     verb_lower = (verb or 'list').lower()
     action = _VERB_MAP.get(head, {}).get(verb_lower)
     if action is None:
@@ -285,23 +275,11 @@ def consume_business_command(raw: str, *, session: BusinessCommandSession) -> di
         elif action == 'background_agents.model.set':
             parts = arg_text.split()
             params = {'agent_id': parts[0], 'model_profile_id': parts[1] if len(parts) > 1 else ''}
-        elif action == 'workflows.get':
-            identifier = arg_text
-            if identifier.isdecimal():
-                if session.workflow_table is None:
-                    raise ValueError('请先列出流程再使用编号')
-                identifier = session.workflow_table.resolve(identifier)
-            params = {'workflow_ref': identifier}
         else:
             keys = spec.params_schema.get('required', [])
             if len(keys) != 1 or not keys[0].endswith(('_id', '_ref')):
                 raise ValueError('参数请使用 JSON 对象；修改须携带原版本与审批票据')
-            identifier = arg_text
-            if head == '/workflow' and identifier.isdecimal():
-                if session.workflow_table is None:
-                    raise ValueError('请先列出流程再使用编号')
-                identifier = session.workflow_table.resolve(identifier)
-            params = {keys[0]: identifier}
+            params = {keys[0]: arg_text}
 
     if not arguments.lstrip().startswith('{') and 'expected_revision' in spec.native_request_schema.get('required', ()) and 'expected_revision' not in options:
         if action == 'sessions.space.set':
@@ -329,49 +307,7 @@ def consume_business_command(raw: str, *, session: BusinessCommandSession) -> di
                 rev = agent_info.get('revision')
             options['expected_revision'] = rev
 
-    result = session.client.send(session.client.prepare(action, params, **options))
-    if action == 'workflows.list' and result.get('ok') is True:
-        from .workflow_commands import WorkflowTable
-
-        session.workflow_table = session.workflow_table or WorkflowTable()
-        snapshot_id = result.get('data', {}).get('list_snapshot_id')
-        items = result.get('data', {}).get('items', [])
-        rows = session.workflow_table.update(items, list_snapshot_id=snapshot_id)
-        result = {**result, 'display_columns': ['名称', '关联空间'], 'display_rows': rows}
-    elif action == 'workflows.get' and result.get('ok') is True:
-        from .workflow_commands import format_workflow_detail
-
-        data = result.get('data', {})
-        wf = data.get('workflow', {})
-        detail = data.get('detail', {})
-        run_refs = data.get('run_refs', [])
-        # 只读最近五笔原运行；状态来自同一 run 的规范读口，不从定义 lifecycle 推断。
-        run_views = []
-        for run_id in run_refs[:5]:
-            observation = session.client.call('workflow_runs.get', {'workflow_run_id': run_id})
-            if observation.get('ok'):
-                run_data = observation.get('data', {})
-                if run_data.get('run', {}).get('workflow_run_id') == run_id:
-                    run_views.append(run_data)
-                    continue
-            run_views.append({'run': {'workflow_run_id': run_id},
-                              'observation_error': observation.get('error') or {'code': 'RUN_OBSERVATION_UNAVAILABLE'}})
-        view_data = {**data, 'run_views': run_views}
-        draft_status = 'draft' if not wf.get('enabled', True) else wf.get('lifecycle', 'active')
-        result = {
-            **result,
-            'workflow_detail': {
-                'purpose': detail.get('summary', '') or wf.get('name', ''),
-                'io_contract': detail.get('io_contract'),
-                'version': wf.get('definition_revision', 1),
-                'steps': detail.get('steps', []),
-                'run_refs': run_refs,
-                'draft_status': draft_status,
-                'run_views': run_views,
-            },
-            'rendered': format_workflow_detail(view_data),
-        }
-    return result
+    return session.client.send(session.client.prepare(action, params, **options))
 
 
 # LLM: 经由统一 BusinessClient 消费 CLI 命令，支持显式传入的 business_client，

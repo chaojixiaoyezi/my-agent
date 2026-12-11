@@ -623,6 +623,8 @@ def _space_label(scope):
 # 函数用途: 解析参数、读取清单并渲染列表或详情。
 def _execute(owner_agent, command, *, surface, label, usage_provider, max_im_steps=25):
     kind = command.kind
+    if kind not in {'script', 'skill'}:
+        return ConversationControlResult(kind, False, '用法：/script 或 /skill', error_code='ASSET_VIEW_USAGE')
     parts = str(command.value or '').split()
     if len(parts) > 1:
         return ConversationControlResult(kind, False, f'用法：/{kind} 或 /{kind} <ID>', error_code='ASSET_VIEW_USAGE')
