@@ -17,7 +17,6 @@ from agent_py_agent.agent.assets.monitor_adapter import (
     list_monitor_descriptors,
     save_monitor_binding,
 )
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec
 from agent_py_agent.agent.assets.workspace_assets import (
     AssetCatalogInitializing,
     commit_asset_batch,
@@ -152,9 +151,9 @@ def _await_monitor_badges(home):
 
 
 # LLM: 库存通过真实Store、Skill发现和监控绑定建立；不替换任何被测目录/推荐行为。
-# 函数用途: 构造三档重用户环境，固定10个绑定工作流、60个绑定脚本和5个监控。
+# 函数用途: 构造三档重用户环境，固定60个绑定脚本和5个监控。
 def _heavy_case(tmp_path, counts):
-    skill_count, workflow_count, script_count = counts
+    skill_count, script_count = counts
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     config = AgentConfig(
@@ -178,7 +177,11 @@ def _heavy_case(tmp_path, counts):
     )
     for number in range(skill_count):
         name = f"skill-name-{number:03d}"
-        refs = {"workflows": [f"workflow-id-{number:04d}"]} if number < 10 else {}
+        refs = (
+            {"scripts": [f"fixed-script-{index:03d}" for index in range(number * 4, number * 4 + 4)]}
+            if number < 15
+            else {}
+        )
         header = {
             "name": name,
             "description": "方法说明来源核对与事件关联步骤验收" * 4,
@@ -192,7 +195,7 @@ def _heavy_case(tmp_path, counts):
         path.write_text(
             f"---\n{front}\n---\n# 状态不变量检查方法\n保留原始证据引用。\n", encoding="utf-8"
         )
-    # 门禁验证目录/推荐，不逐项验收CRUD；真实批量入口保留校验、落盘、历史和步骤引用，避免重复读回。
+    # 门禁验证目录/推荐，不逐项验收CRUD；真实批量入口保留校验、落盘和历史，避免重复读回。
     assets = []
     for number in range(script_count):
         assets.append({
@@ -212,35 +215,11 @@ def _heavy_case(tmp_path, counts):
             ),
             "code": 'raise AssertionError("fixture scripts must never execute")\n',
         })
-    for number in range(workflow_count):
-        children = range(number * 6, number * 6 + 6) if number < 10 else ()
-        steps = tuple(
-            WorkflowStepSpec(
-                f"step-{index}",
-                "来源查询",
-                "deterministic_script",
-                script_id=f"fixed-script-{index:03d}",
-            )
-            for index in children
-        )
-        assets.append(
-            WorkflowDefinition(
-                AssetDescriptor(
-                    f"workflow-id-{number:04d}",
-                    "workflow",
-                    f"workflow-id-{number:04d}",
-                    summary="工作流说明来源核对和状态不变量检查" * 3,
-                ),
-                steps,
-                body_markdown="# 结构化事件关联\n只读取正式来源。\n",
-            ).to_dict()
-        )
     committed = commit_asset_batch(assets, owner_home=home)
     assert committed["committed"] is True
-    assert len(committed["items"]) == script_count + workflow_count
+    assert len(committed["items"]) == script_count
     assert {(row["kind"], row["id"]) for row in committed["items"]} == {
-        *(('script', f"fixed-script-{number:03d}") for number in range(script_count)),
-        *(('workflow', f"workflow-id-{number:04d}") for number in range(workflow_count)),
+        ("script", f"fixed-script-{number:03d}") for number in range(script_count)
     }
     for number in range(5):
         save_monitor_binding(
@@ -248,7 +227,7 @@ def _heavy_case(tmp_path, counts):
             f"monitor-{number}",
             name=f"监控-{number}",
             alias=f"job{48 + number}",
-            workflow_ids=[f"workflow-id-{number:04d}"],
+            skill_ids=[f"skill-name-{number:03d}"],
             schedule_spec={"kind": "every", "expression": "3600", "enabled": True},
         )
     _write_json(
@@ -270,13 +249,9 @@ def _heavy_case(tmp_path, counts):
     descriptors = method_descriptors_for_agent(agent)
     assert {
         kind: sum(row["kind"] == kind for row in descriptors)
-        for kind in ("skill", "workflow", "script", "monitor")
-    } == {"skill": skill_count, "workflow": workflow_count, "script": script_count, "monitor": 5}
+        for kind in ("skill", "script", "monitor")
+    } == {"skill": skill_count, "script": script_count, "monitor": 5}
     tree = build_method_tree(descriptors)
-    assert (
-        sum(tree["nodes"][key]["kind"] == "workflow" for key in tree["roots"])
-        == workflow_count - 10
-    )
     assert sum(tree["nodes"][key]["kind"] == "script" for key in tree["roots"]) == script_count - 60
     assert len(list_monitor_descriptors(home)) == 5
     thread = agent.conversation_store.threads.get_or_create(
@@ -420,8 +395,8 @@ def _full_recommendation_blocks(messages):
 def _assert_job48_tier2(section):
     rows = [json.loads(line[2:]) for line in section.splitlines() if line.startswith("- {")]
     by_key = {(row["kind"], row["id"]): row for row in rows}
-    assert {("workflow", "workflow-id-0000"), ("script", "fixed-script-000")} <= by_key.keys()
-    parent, child = by_key[("workflow", "workflow-id-0000")], by_key[("script", "fixed-script-000")]
+    assert {("skill", "skill-name-000"), ("script", "fixed-script-000")} <= by_key.keys()
+    parent, child = by_key[("skill", "skill-name-000")], by_key[("script", "fixed-script-000")]
     assert "script:fixed-script-000" in parent["bound_methods"]
     assert child["inputs"] == ["indicator", "scope"]
     assert child["outputs"] == ["result", "evidence_refs"]
@@ -475,9 +450,9 @@ def _measure_catalog(agent, descriptors, stable_prefix):
 @pytest.mark.parametrize(
     "profile,counts",
     [
-        ("low", (20, 30, 60)),
-        ("high", (30, 50, 100)),
-        ("audit", (20, 50, 100)),
+        ("low", (20, 60)),
+        ("high", (30, 100)),
+        ("audit", (20, 100)),
     ],
 )
 def test_heavy_user_cache_recommendation_and_compaction_gate(tmp_path, profile, counts):
@@ -577,14 +552,14 @@ def test_heavy_user_cache_recommendation_and_compaction_gate(tmp_path, profile, 
     assert len(third) == 1
     _assert_stable_requests([*first, *second, *compact_calls], first[0])
     assert third[0]["layout"].stable_prefix == first[0]["layout"].stable_prefix
-    assert {"scripts", "workflows"} <= {row["name"] for row in third[0]["tools"]}
+    assert {"scripts", "skill_search"} <= {row["name"] for row in third[0]["tools"]}
     tail = _tier2_sections(third[-1])
     assert tail
     _assert_job48_tier2(tail[-1])
     assert "job48" not in first[0]["layout"].canonical_user_turn
     assert alert != monitor != plain
 
-    # Turn 1-2 与压缩期保持无预挂工具稳定前缀；方法进入上下文后挂载的脚本/工作流工具保持粘性，搜索只向末尾追加 package_build。
+    # Turn 1-2 与压缩期保持无预挂工具稳定前缀；方法进入上下文后挂载的脚本工具保持粘性，搜索只向末尾追加 package_build。
     names_before = [row["name"] for row in third[0]["tools"]]
     assert "package_build" not in names_before
     discovery = _run_turn(
@@ -602,7 +577,6 @@ def test_heavy_user_cache_recommendation_and_compaction_gate(tmp_path, profile, 
     assert tuple(agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names) == (
         "scripts",
         "skill_search",
-        "workflows",
         "package_build",
     )
     after_discovery = _run_turn(agent, provider, thread, "persist-discovery", plain)
