@@ -206,7 +206,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 '{"action":"pause","job_id":"job_..."}',
             ),
             default_deferred=True,
-            deferred_summary=f"定时监控与提醒：何时跑 + 一段话 + 可选 pre_script（无输出即安静跳过）；已授权飞书群成员/机器人消息用 event_source；{file_event_limit}，同意定时轮询后再创建",
+            deferred_summary=f"定时监控+pre_script；飞书群成员/机器人event_source；{file_event_limit}，同意定时轮询后再创建",
         ),
     )
 
