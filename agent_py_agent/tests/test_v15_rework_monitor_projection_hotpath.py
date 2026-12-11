@@ -28,7 +28,6 @@ from agent_py_agent.agent.scheduler.repository import (
 from agent_py_agent.agent.scheduler.tool import _skill_refs
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.tests.test_heavy_user_cache_and_recommendation_gate import (
     _await_monitor_badges,
     _CaptureProvider,
@@ -132,23 +131,6 @@ def test_rule_tool_target_projection(tmp_path, tool_name, identifier, expected):
     assert rows[0]["refs"] == expected
 
 
-@pytest.mark.parametrize("name", ["Daily Report", "\u65e5\u62a5"])
-def test_unrelated_asset_tools_with_logical_skill_monitor(tmp_path, name):
-    agent, _, _, _ = _logical_skill_case(tmp_path, name)
-    home = agent.home_paths.owner_home_dir
-    ScriptStore(home).save_script(AssetDescriptor("unrelated", "script", "无关脚本"), "print(1)\n")
-    WorkflowStore(home).save_workflow(WorkflowDefinition(
-        AssetDescriptor("unrelated", "workflow", "无关流程"), (), body_markdown="# 无关流程\n"))
-    scripts, workflows = ScriptsTool(home), WorkflowsTool(home)
-    for tool, arguments in (
-        (scripts, {"action": "get", "script_id": "unrelated"}),
-        (scripts, {"action": "update", "effects": "external", "description": "测试描述", "script_id": "unrelated", "code": "print(2)\n"}),
-        (workflows, {"action": "get", "workflow_id": "unrelated"}),
-    ):
-        result = tool.execute(arguments)
-        assert result.ok, result.output
-        assert "TOOL_INVALID_ARGUMENTS" not in result.output
-    assert ScriptStore(home).get_script("unrelated")["code"] == "print(2)\n"
 
 
 def test_per_call_scan_budget(tmp_path, monkeypatch):

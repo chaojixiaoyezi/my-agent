@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import batching
 from agent_py_agent.agent.workflows.batching import ForeachInvalid
 from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
@@ -16,15 +15,6 @@ HOST_SCRIPT = ('import json,sys\nx=json.load(sys.stdin)\nhosts=[r["host"] for r 
                'print(json.dumps({"up": hosts}))')
 
 
-def test_tool_schema_accepts_every_engine_foreach_field():
-    foreach = _find_foreach(WorkflowsTool.model_spec.input_schema)
-    assert foreach is not None
-    assert set(foreach["properties"]) == set(batching.foreach_input_schema()["properties"])
-    assert foreach["properties"]["on_item_error"]["enum"] == list(batching.FOREACH_ERROR_POLICIES)
-    assert "collect_errors" in foreach["properties"]["on_batch_error"]["enum"]
-    assert "WORKFLOW_BATCH_PARTIAL_FAILURE" in foreach["properties"]["on_batch_error"]["description"]
-    for policy in batching.FOREACH_ERROR_POLICIES:
-        batching.validate_foreach({"from": "inputs.rows", "on_item_error": policy, "item_id_key": "host"})
 
 
 def _find_foreach(node):

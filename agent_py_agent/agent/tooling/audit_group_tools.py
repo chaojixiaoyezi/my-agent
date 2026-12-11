@@ -28,7 +28,7 @@ _QUERY_SCHEMA = {"type": "object", "required": ["action"], "additionalProperties
         "description": "可选按准确 owner_id 列表过滤查询范围（如 [\"local/main\"]）。"},
     "target_owner": {"type": "string", "description": "可选指定单一目标 owner_id 做精确概况查询。"},
     "kinds": {"type": "array", "items": {"type": "string"},
-        "description": "action=assets 时可选过滤资产类别列表（如 script、workflow、skill、monitor）。"},
+        "description": "action=assets 时可选过滤资产类别列表（如 script、skill、monitor）。"},
     "cursor": {"type": "string", "maxLength": 256, "description": "分页游标，原样传入上一页返回的 next_cursor。"},
     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "单页返回最大条数（1..200）。"},
     "include_feishu": {"type": "boolean", "description": "action=owners 时是否包含飞书通道 owner。"},
@@ -200,12 +200,12 @@ class AuditGroupQueryTool(_AuditGroupTool):
                 "在发起 audit_group_invoke_asset 前先查询目标 owner 可调用资产 ID、类型与输入 Schema",
             ),
             avoid_when=(
-                "查询当前用户自己的脚本/工作流/定时任务详情时直接使用 scripts / workflows / schedule",
+                "查询当前用户自己的脚本/定时任务详情时直接使用 scripts / schedule",
                 "需要实际执行他人启用资产计算结果时改用 audit_group_invoke_asset",
             ),
             examples=(
                 '{"action":"owners","limit":20}',
-                '{"action":"assets","target_owner":"local/main","kinds":["script","workflow"]}',
+                '{"action":"assets","target_owner":"local/main","kinds":["script","skill"]}',
                 '{"action":"alerts","severity":"error","status":"open"}',
             ),
             default_deferred=True,
@@ -229,12 +229,12 @@ class AuditGroupInvokeAssetTool(_AuditGroupTool):
         _INVOKE_SCHEMA, hints=ToolModelHints(
             category="capability",
             use_cases=(
-                "审计组成员在隔离无网沙箱中黑盒调用其他 owner 已启用的 script/skill/workflow/monitor_rule",
+                "审计组成员在隔离无网沙箱中黑盒调用其他 owner 已启用的 script/skill/monitor_rule",
                 "对他人复合监控的指定规则做单次隔离复核并将脱敏产物归入当前调用者目录",
             ),
             avoid_when=(
                 "仅查看他人有哪些资产或异常告警时先用只读 audit_group_query",
-                "调用当前用户自己的脚本或工作流时用 scripts / workflows（不支持对自身 owner 调用本工具）",
+                "调用当前用户自己的脚本时用 scripts（不支持对自身 owner 调用本工具）",
             ),
             examples=(
                 '{"source_owner":"local/main","asset_type":"script","asset_id":"daily_summary","inputs":{"limit":10}}',

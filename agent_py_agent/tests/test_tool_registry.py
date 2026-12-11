@@ -65,13 +65,13 @@ def test_search_rejects_invalid_discovery_arguments(registry, params):
 # LLM: 只在指定快照内逐项解析名字；重复名保序去重，未知及不可用名不成为加载事实。
 # 函数用途: 验证一次批量请求的成功、不可用和未找到分流。
 def test_exact_batch_is_ordered_scoped_and_reports_every_failure(registry):
-    snapshot = registry.runtime_snapshot(allowed_tools=["tool_search", "scripts", "workflows", "offline_probe"])
+    snapshot = registry.runtime_snapshot(allowed_tools=["tool_search", "scripts", "datasources", "offline_probe"])
     snapshot = replace(snapshot, unavailable_tools=(("offline_probe", "TOOL_UNAVAILABLE", "not connected"),))
     result = registry.tools["tool_search"]._execute_snapshot(
-        {"names": ["workflows", "scripts", "workflows", "offline_probe", "manage_models", "unknown"]}, snapshot)
+        {"names": ["datasources", "scripts", "datasources", "offline_probe", "manage_models", "unknown"]}, snapshot)
     assert result.ok
     receipt = json.loads(result.output)
-    assert result.result_envelope["tool_search"] == {"loaded_tool_names": ["workflows", "scripts"],
+    assert result.result_envelope["tool_search"] == {"loaded_tool_names": ["datasources", "scripts"],
                                                      "schema_delivery": "native_reload"}
     assert receipt["not_found"] == ["manage_models", "unknown"]
     assert receipt["unavailable"][0]["error_code"] == "TOOL_UNAVAILABLE"
@@ -81,15 +81,15 @@ def test_exact_batch_is_ordered_scoped_and_reports_every_failure(registry):
 # LLM: 原 v3 全定义留档，v4 live 只证明加载；两者 Schema 哈希与 typed 信封一致。
 # 函数用途: 防止搜索回执再次复制 input_schema 或丢掉跨 Compact 加载事实。
 def test_native_receipt_keeps_full_archive_but_no_live_schema(registry):
-    result = registry.tools["tool_search"].execute({"names": ["scripts", "workflows"]})
+    result = registry.tools["tool_search"].execute({"names": ["scripts", "datasources"]})
     assert result.ok
     archive = json.loads(result.output)
     live = json.loads(result.result_envelope["tool_output_policy"]["live_prompt_output"])
     assert archive["schema_version"] == 3 and archive["tools"][0]["input_schema"]
     assert live["schema_name"] == "tool_search_output" and live["schema_version"] == 4
     assert "input_schema" not in json.dumps(live)
-    assert live["names"] == ["scripts", "workflows"]
-    assert live["loaded_for_next_model_call"] == ["scripts", "workflows"]
+    assert live["names"] == ["scripts", "datasources"]
+    assert live["loaded_for_next_model_call"] == ["scripts", "datasources"]
     assert live["loading_scope"] == "current_thread"
     assert live["persists_across_compact"] and live["authorization_rechecked_each_run"]
     assert [item["schema_hash"] for item in live["tools"]] == [item["schema_hash"] for item in archive["tools"]]
@@ -104,9 +104,9 @@ def test_names_schema_and_combined_exact_query(registry):
     assert schema["properties"]["names"]["maxItems"] == 16
     assert schema.get("required") != ["query"]
     assert ToolSearchTool._DEFAULT_SEARCH_LIMIT == 3
-    result = registry.tools["tool_search"].execute({"names": ["scripts"], "query": "workflows"})
+    result = registry.tools["tool_search"].execute({"names": ["scripts"], "query": "datasources"})
     assert result.ok
-    assert result.result_envelope["tool_search"]["loaded_tool_names"] == ["scripts", "workflows"]
+    assert result.result_envelope["tool_search"]["loaded_tool_names"] == ["scripts", "datasources"]
 
 
 # LLM: 低分候选有可见名卡但不成为真正加载；不依赖模型是否选择工具。
@@ -134,16 +134,13 @@ def test_chinese_stopwords_do_not_score_prose_but_keywords_still_score():
 
 # LLM: 使用真实工具元数据检索，不把自然语言请求改写成硬编码路由。
 # 函数用途: 验证普通问候和 Skill/Workflow 请求不乱加载管理工具。
-@pytest.mark.parametrize("query", ["你好，只回复收到。", "创建一个skill", "创建一个workflow+skill的工作流"])
+@pytest.mark.parametrize("query", ["你好，只回复收到。", "创建一个skill"])
 def test_chinese_requests_do_not_load_unrelated_administration(registry, query):
     result = registry.tools["tool_search"].execute({"query": query})
     loaded = result.result_envelope["tool_search"]["loaded_tool_names"]
     assert not {"restart_gateway", "manage_models"}.intersection(loaded)
     if "skill" in query:
-        assert set(loaded).intersection({"skill_search", "workflows", "scripts", "skill_transfer", "skill_summarize"})
-        if "workflow" in query:
-            assert {"workflows", "scripts"} <= set(loaded)
-            assert not {"schedule", "watch_stream"}.intersection(loaded)
+        assert set(loaded).intersection({"skill_search", "scripts", "skill_transfer", "skill_summarize"})
     else:
         assert not loaded
     text = registry.render_recommended_tools_section(query)
@@ -169,13 +166,13 @@ def test_discovered_schemas_append_in_discovery_order_and_recheck_permissions(re
     base = registry.specs_for_snapshot(snapshot)
     names = [spec.name for spec in base]
     assert "package_build" not in names and "package_install" not in names
-    first = replace(snapshot, loaded_tool_names=("workflows", "scripts"))
-    second = replace(snapshot, loaded_tool_names=("workflows", "scripts", "package_build"))
+    first = replace(snapshot, loaded_tool_names=("datasources", "scripts"))
+    second = replace(snapshot, loaded_tool_names=("datasources", "scripts", "package_build"))
     first_names = [spec.name for spec in registry.specs_for_snapshot(first)]
-    assert first_names == [*names, "workflows", "scripts"]
+    assert first_names == [*names, "datasources", "scripts"]
     assert [spec.name for spec in registry.specs_for_snapshot(second)] == [*first_names, "package_build"]
     leaf = registry.runtime_snapshot(allowed_tools=["tool_search", "read_file"])
-    leaf = replace(leaf, loaded_tool_names=("workflows", "scripts"))
+    leaf = replace(leaf, loaded_tool_names=("datasources", "scripts"))
     assert {spec.name for spec in registry.specs_for_snapshot(leaf)} == {"tool_search", "read_file"}
 
 

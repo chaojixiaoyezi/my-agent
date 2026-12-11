@@ -2455,213 +2455,23 @@ def test_backend_does_not_generically_retry_classified_rejection(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("mode", ["native", "json_object"])
-def test_native_and_explicit_json_object_packaging_unchanged(monkeypatch, mode):
-    agent, sent = _w3_host(monkeypatch, ['{"value":8}'], mode)
-    context = AnalysisContext(run_inputs={"n": 4})
-    assert bootstrap._workflow_analysis_handler(agent)({}, context, ()) == {"value": 8}
-    assert len(sent) == 1
-    wire = sent[0]
-    if mode == "native":
-        assert wire["response_format"] == {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "my_agent_structured_output",
-                "strict": True, "schema": SCHEMA,
-            },
-        }
-        assert json.loads(user_text(wire))["run_inputs"] == {"n": 4}
-    else:
-        assert wire["response_format"] == {"type": "json_object"}
-        assert "JSON Schema：" + json.dumps(
-            SCHEMA, ensure_ascii=False, sort_keys=True,
-        ) in user_text(wire)
-    assert "tools" not in wire and "tool_choice" not in wire
-    assert agent.backend.structured_output == mode
-    assert context.analysis_attempts == [{
-        "attempt": 1, "response_schema": "native", "outcome": "succeeded",
-        "analysis_isolation": ISOLATION,
-    }]
-    assert context.analysis_isolation == ISOLATION
 
 
-@pytest.mark.parametrize("mode", ["native", "json_object"])
-def test_schema_rejection_downgrades_once_and_keeps_identity(monkeypatch, mode):
-    agent, sent = _w3_host(monkeypatch, [rejection(), '{"value":8}'], mode)
-    context = AnalysisContext(
-        prior_outputs={"prefix": {"value": 1}}, run_inputs={"n": 4},
-    )
-    assert bootstrap._workflow_analysis_handler(agent)({}, context, ()) == {"value": 8}
-    assert len(sent) == 2
-    assert "response_format" in sent[0] and "response_format" not in sent[1]
-    assert all("tools" not in p and "tool_choice" not in p for p in sent)
-    assert agent.backend.structured_output == mode
-    if mode == "native":
-        assert sent[0]["messages"] == sent[1]["messages"]
-    first, second = context.analysis_attempts
-    assert first == {
-        "attempt": 1, "response_schema": "native", "outcome": "failed",
-        "error_type": "ProviderRequestRejectedError",
-        "error_code": "PROVIDER_REQUEST_REJECTED",
-        "rejected_feature": "response_format",
-        "analysis_isolation": ISOLATION,
-    }
-    assert second == {
-        "attempt": 2, "response_schema": None, "outcome": "succeeded",
-        "analysis_isolation": ISOLATION,
-    }
-    assert context.analysis_isolation == ISOLATION
-    assert first["analysis_isolation"] is not second["analysis_isolation"]
 
 
-def test_non_schema_400_is_not_replayed(monkeypatch):
-    error = rejection({"type": "invalid_request_error", "message": "bad messages"})
-    agent, sent = _w3_host(monkeypatch, [error])
-    context = AnalysisContext()
-    with pytest.raises(ProviderRequestRejectedError) as caught:
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert caught.value is error and len(sent) == 1
-    assert len(context.analysis_attempts) == 1
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_unknown_execution_outcome_is_not_replayed(monkeypatch, fallback):
-    error = BoundedCallExitUnconfirmedError("fixture", "provider_exit_unconfirmed")
-    outcomes = [rejection(), error] if fallback else [error]
-    agent, sent = _w3_host(monkeypatch, outcomes)
-    context = AnalysisContext()
-    with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert caught.value is error
-    assert len(sent) == (2 if fallback else 1)
-    assert context.analysis_attempts[-1]["error_code"] == "BOUNDED_CALL_EXIT_UNCONFIRMED"
 
 
-def test_timeout_is_not_schema_evidence(monkeypatch):
-    error = ProviderTimeoutError("fixture", stage="wall_clock")
-    agent, sent = _w3_host(monkeypatch, [error])
-    with pytest.raises(ProviderTimeoutError) as caught:
-        bootstrap._workflow_analysis_handler(agent)({}, AnalysisContext(), ())
-    assert caught.value is error and len(sent) == 1
 
 
-@pytest.mark.parametrize("text", ["not json", "[]", "null", '"string"', '{"value":NaN}'])
-def test_fallback_still_rejects_non_json_or_wrong_type(monkeypatch, text):
-    agent, sent = _w3_host(monkeypatch, [rejection(), text])
-    context = AnalysisContext()
-    with pytest.raises(ValueError):
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert len(sent) == 2
-    assert [a["outcome"] for a in context.analysis_attempts] == ["failed", "failed"]
 
 
-def test_both_rejections_keep_both_attempts(monkeypatch):
-    second = rejection()
-    agent, sent = _w3_host(monkeypatch, [rejection(), second])
-    context = AnalysisContext()
-    with pytest.raises(ProviderRequestRejectedError) as caught:
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert caught.value is second and len(sent) == 2
-    assert [a["response_schema"] for a in context.analysis_attempts] == ["native", None]
-    assert all(a["outcome"] == "failed" for a in context.analysis_attempts)
-    assert all(a["rejected_feature"] == "response_format" for a in context.analysis_attempts)
 
 
-@pytest.mark.parametrize("response", [
-    SimpleNamespace(text="{}", tool_use_blocks=[{}]),
-    SimpleNamespace(text="{}", tool_protocol_violations=[{}]),
-    SimpleNamespace(text="{}", truncated=True),
-    SimpleNamespace(text="{}", runtime_status="unknown"),
-])
-@pytest.mark.parametrize("fallback", [False, True])
-def test_tool_incomplete_and_unknown_responses_fail_without_replay(
-    monkeypatch, response, fallback,
-):
-    agent, _ = _w3_host(monkeypatch, [])
-    calls = []
-
-    def generate(request):
-        calls.append(request)
-        assert request.tools is None and request.tool_choice is None
-        if fallback and len(calls) == 1:
-            raise rejection()
-        return response
-
-    monkeypatch.setattr(bootstrap, "generate_auxiliary_model_response", generate)
-    context = AnalysisContext()
-    with pytest.raises(ValueError):
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert len(calls) == (2 if fallback else 1)
-    assert context.analysis_attempts[-1]["outcome"] == "failed"
 
 
-def test_cancel_between_attempts_prevents_second_call(monkeypatch):
-    agent, _ = _w3_host(monkeypatch, [])
-    token, calls, context = CancellationToken(), [], AnalysisContext()
-
-    def generate(request):
-        calls.append(request)
-        token.cancel("fixture-stop")
-        raise rejection()
-
-    monkeypatch.setattr(bootstrap, "generate_auxiliary_model_response", generate)
-    with bind_cancellation_token(token), pytest.raises(ToolCancelled):
-        bootstrap._workflow_analysis_handler(agent)({}, context, ())
-    assert len(calls) == 1
-    assert len(context.analysis_attempts) == 1
-    assert context.analysis_attempts[0]["rejected_feature"] == "response_format"
 
 
-def test_interrupt_between_attempts_prevents_second_call(monkeypatch):
-    agent, _ = _w3_host(monkeypatch, [])
-    state, calls = {"stopped": False}, []
-    monkeypatch.setattr(bootstrap, "is_interrupted", lambda: state["stopped"])
-
-    def generate(request):
-        calls.append(request)
-        state["stopped"] = True
-        raise rejection()
-
-    monkeypatch.setattr(bootstrap, "generate_auxiliary_model_response", generate)
-    with pytest.raises(InterruptedError):
-        bootstrap._workflow_analysis_handler(agent)({}, AnalysisContext(), ())
-    assert len(calls) == 1
 
 
-@pytest.mark.parametrize("tail", ['{"value":8}', "not json", "[]", None])
-def test_engine_preserves_prefix_and_persists_attempts(tmp_path, monkeypatch, tail):
-    """真实两步引擎：第二步内部降级不重新执行成功前缀，双失败也落账。"""
-    ending = rejection() if tail is None else tail
-    agent, sent = _w3_host(monkeypatch, ['{"value":1}', rejection(), ending])
-    definition = {
-        "descriptor": {
-            "id": "schema-flow", "name": "schema-flow", "kind": "workflow",
-            "access_targets": [], "data_sources": [],
-            "credential_refs": [], "io_contract": {},
-        },
-        "steps": [
-            {"step_id": name, "name": name, "mode": "llm_skill_analysis"}
-            for name in ("prefix", "tail")
-        ],
-    }
-    engine = WorkflowEngine(
-        tmp_path, analysis_handler=bootstrap._workflow_analysis_handler(agent),
-    )
-    run = engine.run_workflow(definition)
-    expected = "succeeded" if tail == '{"value":8}' else "failed"
-    assert run.status == expected
-    assert len(sent) == 3
-    assert [json.loads(user_text(p))["step"]["step_id"] for p in sent] == [
-        "prefix", "tail", "tail",
-    ]
-    prefix, last = run.steps
-    assert prefix.status == "succeeded" and prefix.output_snapshot == {"value": 1}
-    assert last.status == expected
-    attempts = last.escalation_result["analysis_attempts"]
-    assert [a["response_schema"] for a in attempts] == ["native", None]
-    assert attempts[0]["error_code"] == "PROVIDER_REQUEST_REJECTED"
-    assert attempts[0]["rejected_feature"] == "response_format"
-    assert attempts[1]["outcome"] == expected
-    persisted = engine.store.load_run(run.workflow_run_id)
-    assert persisted.steps[0].to_dict() == prefix.to_dict()
-    assert persisted.steps[1].escalation_result["analysis_attempts"] == attempts

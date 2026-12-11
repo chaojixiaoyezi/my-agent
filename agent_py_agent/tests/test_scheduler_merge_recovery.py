@@ -303,65 +303,8 @@ def test_transient_execution_origin_recheck_preserves_decision_budget(tmp_path, 
     assert len(agent.delivery_service.sent) == 1
 
 
-@pytest.mark.parametrize('owner', OWNERS)
-def test_original_and_retried_workflow_offer_same_in_chat_settlement(tmp_path, owner, monkeypatch):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    agent, _, _ = _case(tmp_path, owner)
-    home = agent.home_paths
-    step = StepExecutionRecord('collect', '核对', 'script', 'failed', 1., 2., 1000., False,
-        error_code='STEP_EFFECT_UNKNOWN', error_message='合成回执缺失', escalation_result={'effect_outcome': 'unknown'})
-    record = WorkflowRunRecord('synthetic-unconfirmed', 'example', home.owner_id, 'scheduled', 'failed', 1., 2., 1000.,
-                               failed_step_id=step.step_id, steps=(step,), effect_outcome='unknown')
-    store = WorkflowRunStore(home.owner_home_dir)
-    store.save_run(record)
-    tool = WorkflowsTool(home.owner_home_dir, owner_id=home.owner_id)
-    monkeypatch.setattr(tool, '_dispatch', lambda *_args, **_kwargs: record.to_dict())
-    first = tool.execute({'action': 'run', 'workflow_id': 'example'})
-    repeated = tool.project_persisted_run_outcome(store, store.load_run(record.workflow_run_id))
-    retried = repeated.result_envelope
-    assert first.error_code == repeated.error_code == 'WORKFLOW_RECONCILIATION_REQUIRED'
-    query = first.result_envelope['recovery_query']
-    assert query == retried['recovery_query']
-    assert query['parameters'] == {'action': 'inspect_run', 'workflow_run_id': record.workflow_run_id}
-    assert query['requires_new_user_message'] and query['read_only'] and not query['resume_permitted']
-    assert set(query['settle_options']) == {'confirm_done', 'confirm_not_done', 'redo'}
-    assert all(term in query['instruction'] for term in ('另发一条消息', '回复', '已发生', '未发生', '重做一次'))
-    assert 'workflows(' not in query['instruction'] and '/schedule' not in query['instruction']
 
 
-@pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('mode,facts,effect,expected,code', [
-    ('script', {'effect_settlement': {'decision': 'closed_unknown'}}, 'failed', 'unknown', 'WORKFLOW_RECONCILIATION_REQUIRED'),
-    ('script', {'effect_outcome': 'confirmed', 'effect_settlement': {'decision': 'confirm_done'}}, 'unknown', 'confirmed', 'WORKFLOW_FAILED'),
-    ('script', {}, 'failed', 'failed', 'SCHEDULED_TASK_INTERRUPTED'),
-    ('llm_skill_analysis', {'effect_started': True}, 'failed', 'failed', 'WORKFLOW_FAILED'),
-])
-def test_first_and_persisted_run_keep_original_step_decision_and_stop_code(tmp_path, owner, mode, facts, effect, expected, code, monkeypatch):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-
-    agent, _, _ = _case(tmp_path, owner)
-    home = agent.home_paths
-    step = StepExecutionRecord('step', '核对', mode, 'failed', 1., 2., 1000., False,
-        error_code='STEP_FAILED', error_message='合成步骤结尾', escalation_result=facts)
-    stop = {'error_code': 'WORKFLOW_PAUSED', 'error_type': 'InterruptedError'} if not facts else {}
-    record = WorkflowRunRecord('receipt-identity', 'example', home.owner_id, 'scheduled', 'failed', 1., 2., 1000.,
-                               failed_step_id='step', steps=(step,), effect_outcome=effect, breakpoint=stop)
-    store = WorkflowRunStore(home.owner_home_dir)
-    store.save_run(record)
-    tool = WorkflowsTool(home.owner_home_dir, owner_id=home.owner_id)
-    monkeypatch.setattr(tool, '_dispatch', lambda params: record.to_dict())
-    for outcome in (tool.execute({'action': 'run', 'workflow_id': 'example'}),
-                    tool.project_persisted_run_outcome(store, store.load_run(record.workflow_run_id))):
-        assert outcome.error_code == code
-        assert outcome.result_envelope['effect_outcome'] == expected
-        if expected == 'unknown':
-            assert outcome.result_envelope['recovery_query']['requires_new_user_message']
-            assert '合成步骤结尾' in (outcome.result_envelope.get('error') or outcome.result_envelope['error_message'])
 
 
 @pytest.mark.parametrize('owner', OWNERS)

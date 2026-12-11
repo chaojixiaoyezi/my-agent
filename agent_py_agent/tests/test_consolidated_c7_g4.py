@@ -245,24 +245,6 @@ def test_monitor_binding_resolution_does_not_advance_history(tmp_path, policy, c
     assert not [record for record in caplog.records if getattr(record, 'event', '') == 'monitor_pin_advanced']
 
 
-def test_explicit_workflow_run_passes_definition_version_to_engine(tmp_path):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    store, _definition, _target = _workflow(tmp_path)
-    calls = []
-
-    # LLM: W5同波次接口在切片测试按合同桩接，真实链路由W12验证。
-    # 函数用途: 观察准确的版本和并发策略。
-    def run(workflow, inputs=None, *, definition_version=None, concurrency_policy='allow'):
-        calls.append((workflow, definition_version, concurrency_policy))
-        return {'status': 'succeeded', 'final_output': {'version': definition_version}}
-
-    engine = SimpleNamespace(owner_home=tmp_path, run_workflow=run)
-    original = WorkflowsTool(tmp_path, store=store, engine=engine)
-    result = original.execute({'action': 'run', 'workflow_id': 'flow', 'inputs': {},
-                               'concurrency_policy': 'skip_if_running', 'version': 1})
-    assert result.ok and calls[0][1:] == (1, 'skip_if_running')
-    assert original.engine is engine and original.engine.run_workflow is run
 
 
 # LLM: ScriptTool继续走原执行和结果封装，只有宿主复制的dispatch携带冻结pin。

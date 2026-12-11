@@ -44,7 +44,6 @@ class ToolProgramTool(BaseTool):
             ),
             avoid_when=(
                 '需要编写或沉淀可复用的 Python/Shell 代码资产与数据源绑定时用 scripts（tool_program 不执行任意代码）',
-                '需要多步骤持久化编排、含写入副作用或支持断点暂停恢复（resume）时用 workflows',
                 '需要注册未来到点执行、周期性 cron 或群消息事件触发任务时用 schedule',
                 '单次简单读取一个文件或网页时直接调用对应只读工具，无需套用 tool_program',
             ),

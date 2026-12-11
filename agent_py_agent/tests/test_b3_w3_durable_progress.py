@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.agent_core.workflow_review_dispatch import _review_dispatch_generation
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.conversation.background_execution import (
@@ -128,29 +127,6 @@ def test_dead_submitter_tickets_keep_fifo_cancel_proof_and_original_nonce(tmp_pa
         assert claim['record']['nonce'] == tickets[run_id]
 
 
-@pytest.mark.parametrize('child_state', ['done', 'running', 'unknown', None])
-def test_review_dispatch_reuses_live_batch_or_derives_same_next_key(child_state):
-    original = 'workflow-review-dispatch-candidate'
-    requirement = SimpleNamespace(author_principal_id='author')
-    run = SimpleNamespace(owner_id='local/main')
-    prior = SimpleNamespace(result={'ok': True, 'result_envelope': {'schedule_lifecycle': {
-        'recorded_run_ids': ['child'], 'start_status': 'accepted'}}})
-
-    def lookup(run_id):
-        if run_id == 'author':
-            return {'agent_run_id': 'parent-internal'}
-        return {'parent_agent_run_id': 'parent-internal', 'status': child_state} if child_state else None
-
-    runtime = SimpleNamespace(agent_run_for_run_id=lookup)
-    operations = SimpleNamespace(get_tool_operation=lambda **query: prior if query['operation_id'] == original else None)
-    key, receipt = _review_dispatch_generation(operations, runtime, run, requirement, original)
-    if child_state == 'done':
-        assert key != original and receipt is None
-        assert _review_dispatch_generation(operations, runtime, run, requirement, original) == (key, None)
-    elif child_state == 'running':
-        assert key == original and receipt['child_run_ids'] == ['child']
-    else:
-        assert receipt['code'] == 'REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN'
 
 
 def test_script_cleanup_timeout_and_visible_group_are_never_confirmed(monkeypatch):

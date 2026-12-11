@@ -88,12 +88,10 @@ def build_parser(extension_registry: ExtensionRegistry | None = None) -> argpars
     add_credential_subcommands(subparsers)
     from .space_commands import cmd_space
     from .team_commands import cmd_team
-    from .workflow_commands import cmd_workflow
 
     for namespace, handler, help_desc in (
         ('space', cmd_space, '本人业务空间管理'),
         ('team', cmd_team, '后台团队管理'),
-        ('workflow', cmd_workflow, '工作流管理'),
     ):
         business = subparsers.add_parser(namespace, help=help_desc)
         business.add_argument('business_args', nargs=argparse.REMAINDER)

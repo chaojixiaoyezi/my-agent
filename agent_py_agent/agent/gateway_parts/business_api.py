@@ -471,8 +471,7 @@ class _BackgroundPort:
         raise HostAPIError('UNSUPPORTED_ACTION')
 
 
-# LLM: 显式宿主端口优先；否则只复用同一Owner已登记WorkflowsTool的owner绑定引擎，并配显式签名的运行上下文工厂。
-#   找不到同Owner引擎时两者都缺，workflows.run如实HOST_NOT_READY；不造无状态引擎，也不把主Owner引擎借给别的Owner。
+# LLM: 显式宿主端口优先；找不到同Owner引擎时返回none，workflows.run如实HOST_NOT_READY。
 # 函数用途: 为原生/插件/工具业务组合取得工作流运行端口。
 def workflow_run_ports(host, source=None):
     source = workflow_port_source(host) if source is None else source
@@ -481,28 +480,17 @@ def workflow_run_ports(host, source=None):
             # 显式接线缺一不是匿名运行许可；保留explicit来源，不能借登记回退补另一半。
             return None, None
         return source[1], source[2]
-    if source[0] == 'registry':
-        from ..workflows.business_scope import WorkflowRunContextFactory
-        return source[1]._business_engine, WorkflowRunContextFactory()
     return None, None
 
 
-# LLM: 端口来源以稳定对象身份表示：显式端口取宿主属性对象本身（缺一仍按显式且如实未就绪），登记回退取同owner的
-#   WorkflowsTool实例；不以每次取属性新建的绑定方法作身份（G5a-R2）。只读，不创建引擎。
+# LLM: 端口来源以稳定对象身份表示：显式端口取宿主属性对象本身（缺一仍按显式且如实未就绪）。只读，不创建引擎。
 # 函数用途: 给原生业务服务缓存判定工作流运行端口来源是否变化。
 def workflow_port_source(host):
     engine_factory = getattr(host, 'workflow_engine_factory', None)
     context_provider = getattr(host, 'business_context_provider', None)
     if engine_factory is not None or context_provider is not None:
         return ('explicit', engine_factory, context_provider)
-    from ..tooling.workflows_tool import WorkflowsTool
-    registry = getattr(getattr(host, 'tools', None), 'tools', None)
-    tool = registry.get('workflows') if isinstance(registry, dict) else None
-    home = getattr(host, 'home_paths', None)
-    if (not isinstance(tool, WorkflowsTool) or home is None
-            or tool.owner_home.resolve() != Path(home.owner_home_dir).resolve()):
-        return ('none',)
-    return ('registry', tool)
+    return ('none',)
 
 
 # 函数用途: 按标签相等与端口对象同一判定两次来源是否相同。
@@ -2765,7 +2753,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'descriptor': '工作流元信息描述符（含标识、名称、输入输出契约、数据源与凭据引用）。',
     'disposition': '常驻后台代理退役时的未决工作处置方式（如交接或排空停止）。',
     'edges': '工作流有向边列表，定义步骤间的流转关系。',
-    'enabled': '是否启用当前挂载、策略或工作流定义。',
+    'enabled': '是否启用当前挂载或策略。',
     'endpoint': '受控访问目标的服务端点标识或地址模板。',
     'evaluated_at': '候选数据源完成评估的 ISO-8601 UTC 时间戳。',
     'evaluated_candidates': '数据源选型时已评估的候选源记录列表。',
@@ -2777,7 +2765,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'from': 'foreach 迭代读取的数据源集合路径或上游输出引用。',
     'from_step_id': '工作流有向边的起点步骤 step_id。',
     'handoff_agent_id': '退役交接时接管后续工作的常驻后台代理ID（取自 background_agents.list）。',
-    'id': '目标节点或工作流描述符的唯一标识ID。',
+    'id': '目标节点的唯一标识ID。',
     'idempotency_key': '写操作幂等键（16..128位字母数字/_/-），重试同一逻辑写请求时保持不变以命中原回执，新操作须换新键。',
     'idempotent': '声明该工具步骤是否具备幂等重放安全性。',
     'include_completed': '是否在返回结果中包含已结束（已完成/失败/取消）的记录。',
@@ -2790,7 +2778,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'io_contract': '工作流输入输出字段类型与可空性契约定义。',
     'kind': '资源、资产或目标节点的分类枚举类型。',
     'label': '工作流连接边上的条件或展示标签。',
-    'lifecycle': '按生命周期状态筛选后台代理或工作流（如 active / suspended / retired / recycled）。',
+    'lifecycle': '按生命周期状态筛选后台代理（如 active / suspended / retired / recycled）。',
     'limit': '单页最多返回的记录条数。',
     'max_attempts': '步骤包含首次执行在内的最大尝试次数。',
     'max_batch_tokens': 'foreach 单批允许累计的最大估算 Token 预算。',
@@ -2803,7 +2791,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'model_profile_id': '常驻后台代理绑定的模型档位ID，从 business_space(action="model_profiles.list") 获取。',
     'monitors': '资产引用包中关联的监控器标识列表。',
     'mounts': '业务空间挂载的能力包配置列表（按挂载优先级排列）。',
-    'name': '资源、空间、资产、后台代理或工作流步骤的显示名称。',
+    'name': '资源、空间、资产或后台代理的显示名称。',
     'next_step_ids': '当前步骤完成后直接流转的下游步骤 step_id 列表。',
     'notification_spec': '工作流通知步骤的通道、目标与模板配置。',
     'nullable_outputs': '允许输出值为 null 的工作流输出字段名列表。',
@@ -2878,7 +2866,7 @@ _BUSINESS_FIELD_DESCRIPTIONS: dict[str, str] = {
     'version': '工作流描述符声明的版本号字符串。',
     'version_ref': '精确资产或产物版本引用，从 assets.get、assets.versions.list 或 artifacts.list 获取；禁止写 latest。',
     'workflow_ref': '业务工作流引用ID，从 business_activity(action="workflows.list"|"workflows.create") 获取。',
-    'workflow_run_id': '业务工作流运行实例ID，从 workflows.run 回执或 workflow_runs.list 获取。',
+    'workflow_run_id': '关联运行实例ID。',
     'workflows': '工作流描述符引用的关联子工作流ID列表。',
     'x': '画布节点横坐标数值。',
     'y': '画布节点纵坐标数值。',
@@ -2978,21 +2966,19 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
     'business_activity': {
         'category': 'business',
         'description': (
-            '查询业务事件、日志、操作回执、工具记录、用量和产物，管理订阅，并保留原业务工作流动作。'
-            '普通工作流优先用workflows；已有业务请求继续使用本入口，保持request_id、幂等键和原params结构。'
+            '查询业务事件、日志、操作回执、工具记录、用量和产物，并管理事件订阅。'
+            '保持 request_id、幂等键和原 params 结构。'
         ),
-        'deferred_summary': '查询业务事件、日志、操作回执、工具记录、用量与产物，管理订阅与业务工作流',
+        'deferred_summary': '查询业务事件、日志、操作回执、工具记录、用量与产物，管理事件订阅',
         'keywords': (
-            '业务事件', '日志', '操作回执', '工具记录', '用量', '产物', '订阅', '业务工作流',
+            '业务事件', '日志', '操作回执', '工具记录', '用量', '产物', '订阅',
             'events', 'logs', 'operations', 'artifacts', 'subscriptions', 'usage', 'changes', 'tool_calls',
-            'workflows', 'workflow_runs', 'workflows.health', 'workflows.health.get', '工作流健康',
         ),
         'use_cases': (
             '查询业务事件、日志、操作回执、工具调用、变更、用量和产物记录',
-            '管理业务事件订阅，或执行保留原业务请求信封与 16..128 位幂等键约束的 workflows.* / workflow_runs.* 动作',
+            '管理业务事件订阅（subscriptions.*）',
         ),
         'avoid_when': (
-            '不依赖业务请求信封与业务空间治理的新建普通工作流优先用原生 workflows 工具',
             '读取已授权业务资产的精确版本正文用 read_business_asset',
         ),
         'examples': (
@@ -3001,11 +2987,6 @@ _BUSINESS_DOMAIN_METADATA: dict[str, dict[str, object]] = {
                 'action': 'operations.get',
                 'request_id': 'op-get-0001',
                 'params': {'operation_id': 'op-example-0001'},
-            }),
-            ('workflows.health.get', {
-                'action': 'workflows.health.get',
-                'request_id': 'wf-health-0001',
-                'params': {'workflow_ref': 'wf-daily'},
             }),
         ),
     },
@@ -3830,9 +3811,13 @@ def register_business_tools(agent):
     if services.ready('assets.get') and not _business_tool_unchanged(registry, 'read_business_asset', None):
         candidates.append(ReadBusinessAssetTool(agent))
 
-    # 原生扩展只宣告已经接通的明确入口；健康读取复用原有有界服务，不全开V13。
-    native_model_actions = ('sessions.space.get', 'sessions.space.set', 'workflows.health.get')
-    all_specs = [*business_action_specs().values(), *(v13_action_spec(name) for name in native_model_actions)]
+    # 原生扩展只宣告已经接通的明确入口；工作流动作不再暴露给模型。
+    native_model_actions = ('sessions.space.get', 'sessions.space.set')
+    all_specs = [
+        *(spec for spec in business_action_specs().values()
+          if not spec.action.startswith(('workflows.', 'workflow_runs.'))),
+        *(v13_action_spec(name) for name in native_model_actions),
+    ]
     spec_by_action = {spec.action: spec for spec in all_specs}
     domain_table = business_domain_actions()
     expected_actions = {act for actions in domain_table.values() for act in actions}

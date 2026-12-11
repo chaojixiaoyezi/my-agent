@@ -65,25 +65,6 @@ def test_s12_cloud_operations_drive_authorization_and_tool():
 
 # LLM: FF-14校验真实策略认可的直写路径与受管目录说明，不把owner目录当普通写根。
 # 函数用途: 锁住技能快路径及真实Workflow结构核对动作。
-def test_opt13_tiered_authoring_contract():
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    text = (ROOT / "skills/builtin/meta/writing-skills/SKILL.md").read_text()
-    assert all(f"Tier {n}" in text for n in (1, 2, 3))
-    fast = text.split("### Tier 1", 1)[1].split("### Tier 2", 1)[0]
-    assert "<workspace>/.agents/skills/<name>/SKILL.md" in fast
-    assert "<owner_home>/skills/<name>/SKILL.md" in fast
-    assert "受管" in fast and "不能" in fast and "write_file" in fast
-    assert "1–2" in fast or "1-2" in fast
-    assert "不调用 `create_subagents`" in fast and "不调用 `package_build`" in fast
-    assert "frontmatter" in fast and "本地" in fast
-    assert "bind_skill" in text and 'action="preview"' in text and 'action="validate"' in text
-    assert "dry_run" not in text
-    actions = WorkflowsTool.model_spec.input_schema['properties']['action']['enum']
-    assert 'preview' in actions
-    if 'validate' not in actions:
-        assert '仅当正式 schema 声明 `action="validate"` 时才使用该动作' in text
-    assert "这一步叫摸底，不能省" not in text
 
 
 @pytest.mark.parametrize("name,relative", [

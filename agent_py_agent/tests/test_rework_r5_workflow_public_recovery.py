@@ -19,7 +19,6 @@ from agent_py_agent.agent.gateway_parts.business_api import (
     bind_business_context,
 )
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.workflows import engine as engine_module
 from agent_py_agent.agent.workflows.agent_steps import WorkflowAgentSteps
@@ -263,19 +262,6 @@ def test_public_native_recovery_rechecks_current_authorization(public_recovery, 
     assert f.runs.load_run(first.workflow_run_id).to_dict() == first.to_dict()
 
 
-def test_legacy_resume_cannot_bypass_business_authorization(public_recovery, monkeypatch):
-    f = public_recovery
-    first = paused_after_submission(f, monkeypatch)
-    complete(f, first.steps[0].escalation_result['task_id'])
-    tool = WorkflowsTool(f.home.owner_home_dir, engine=WorkflowEngine(f.home.owner_home_dir, agent_steps=f.agents))
-    result = tool.execute({'action': 'resume', 'workflow_run_id': first.workflow_run_id})
-    assert not result.ok and result.error_code == 'TOOL_PERMISSION_DENIED'
-    assert 'BUSINESS_AUTHORIZATION_UNAVAILABLE' in result.output
-    f.access['denied'].add('workflows.run')
-    tool = WorkflowsTool(f.home.owner_home_dir, engine=f.api._engine(f.actor))
-    result = tool.execute({'action': 'resume', 'workflow_run_id': first.workflow_run_id})
-    assert not result.ok and result.error_code == 'TOOL_PERMISSION_DENIED'
-    assert f.completions == [] and len(f.submissions) == 1
 
 
 @pytest.mark.parametrize('effect_outcome', ['unknown', 'failed'])

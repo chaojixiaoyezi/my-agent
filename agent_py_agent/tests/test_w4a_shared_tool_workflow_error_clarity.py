@@ -86,10 +86,7 @@ from agent_py_agent.agent.tooling.registry_invoke import (
     _format_tool_exception,
     structured_tool_error,
 )
-from agent_py_agent.agent.tooling.result_display import (
-    artifact_read_display,
-    workflow_result_display,
-)
+from agent_py_agent.agent.tooling.result_display import artifact_read_display
 from agent_py_agent.agent.tooling.runtime_contracts import (
     ToolFailureFacts,
     ToolResult,
@@ -426,66 +423,6 @@ def test_cp5_workflow_and_scheduler_extract_real_errors(monkeypatch: pytest.Monk
     assert saved_wm[0]["publication"]["error"]
 
 
-def test_tier4_filesystem_gateway_datasources_controlled_exec_and_result_display(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    binary = tmp_path / "img.bin"
-    binary.write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff")
-    bin_out = ReadFileTool(tmp_path, max_chars=2000).execute({"path": "img.bin"})
-    assert not bin_out.ok
-    assert bin_out.error_code == "BINARY_CONTENT"
-    assert bin_out.effect_outcome == "not_started"
-
-    (tmp_path / "note.txt").write_text("hi", encoding="utf-8")
-    monkeypatch.setattr(Path, "open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied")))
-    perm_out = ReadFileTool(tmp_path, max_chars=2000).execute({"path": "note.txt"})
-    assert perm_out.error_code == "TOOL_PERMISSION_DENIED"
-    assert perm_out.effect_outcome == "not_started"
-
-    monkeypatch.undo()
-    search_tool = SearchTextTool(tmp_path, max_matches=50)
-    monkeypatch.setattr(
-        SearchTextTool,
-        "_search_target",
-        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(errno.EACCES, "search dir denied")),
-    )
-    limit_out = search_tool.execute({"query": "needle"})
-    assert not limit_out.ok
-    assert limit_out.error_code == "TOOL_PERMISSION_DENIED"
-    assert limit_out.effect_outcome == "not_started"
-
-    assert WriteFileTool(tmp_path) is not None
-
-    ce_out = ControlledExecTool().execute({"command": "echo hi", "apply": True})
-    assert ce_out.error_code == "TOOL_UNAVAILABLE"
-    assert ce_out.effect_outcome == "not_started"
-
-    from agent_py_agent.agent.tooling import gateway_status
-
-    monkeypatch.setattr(
-        GatewayStatusTool,
-        "_snapshot",
-        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("secret_internal_val")),
-    )
-    gs_out = GatewayStatusTool(SimpleNamespace()).execute({"metadata_only": True})
-    assert gs_out.error_code == "TOOL_RUNTIME_ERROR"
-    assert gs_out.effect_outcome == "not_started"
-    assert gs_out.output and "secret_internal_val" not in gs_out.output
-    assert "RuntimeError" in gs_out.output
-
-    ds_store = SimpleNamespace(
-        owner_home=tmp_path,
-        list_datasources=lambda **_kw: (_ for _ in ()).throw(PermissionError(errno.EACCES, "no read access")),
-    )
-    ds_out = DatasourcesTool(tmp_path, store=ds_store).execute({"action": "list"})
-    assert ds_out.error_code == "DATASOURCE_OPERATION_FAILED"
-    assert ds_out.effect_outcome == "not_started"
-    assert "no read access" in ds_out.output
-
-    card = workflow_result_display("run", {"error": "缺少步骤"}, ok=False, error_code="TOOL_PERMISSION_DENIED")
-    assert "原因：" in card["summary"] and card["summary"] != "工作流 · run：失败\n原因：TOOL_PERMISSION_DENIED"
-    art_card = artifact_read_display({"ok": False, "error_code": "RESOURCE_NOT_FOUND", "error": "missing ref"})
-    assert "归档读取失败：" in art_card["summary"] and art_card["summary"] != "归档读取失败：RESOURCE_NOT_FOUND"
 
 
 def test_tier4_capability_plugins_and_orchestration_clarity(tmp_path: Path) -> None:

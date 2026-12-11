@@ -22,7 +22,7 @@ def register_install_sections(registry):
                                         summary_reader=package_summary, item_reader=package_item))
     registry.register(SectionDescriptor("plugins", "插件", 50, plugin_projection, "插件安装和启用数量及贡献"))
     registry.register(SectionDescriptor("assets", "技能与自动化资产", 160, assets_projection,
-                                        "Skill和能力包数量摘要、脚本/工作流/数据源工具入口", include_in_overview=False))
+                                        "Skill和能力包数量摘要、脚本/数据源工具入口", include_in_overview=False))
 
 
 # LLM: 只复用同owner冻结Skill及包summary，不读正文、订单或构建历史；工具状态来自本次公开快照，不执行或展开工具。
@@ -40,7 +40,7 @@ def assets_projection(context):
         "count": package_count, "counts": packages.counts or {"authorized": package_count}, "completeness": packages.completeness,
         "next_read": next_read("self_map", {"section": "packages"})})]
     states = {row["name"]: row for row in context.public_context.get("tool_states", ())}
-    for name in ("scripts", "workflows", "datasources"):
+    for name in ("scripts", "datasources"):
         state = states.get(name, {}).get("state", "unavailable")
         candidate = next_read(name, {"action": "list"}) if state == "ready" else next_read("tool_search", {"query": name, "limit": 1})
         items.append(map_item(name, name, state=state, fields={"kind": "asset_tool", "count": None,

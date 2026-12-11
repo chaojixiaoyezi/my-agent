@@ -4,36 +4,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-def test_background_workflow_progress_uses_original_engine_and_separate_turns(tmp_path):
-    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStepSpec
-    from agent_py_agent.agent.conversation.agent_activity import BackgroundMainActivitySink
-    from agent_py_agent.agent.conversation.background_transcript import (
-        read_background_transcript_events,
-    )
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    agents = [SimpleNamespace(), SimpleNamespace()]
-    sinks = [BackgroundMainActivitySink(agent, thread_id=f'thread-{i}', task_id=f'task-{i}')
-             for i, agent in enumerate(agents)]
-    for i, sink in enumerate(sinks):
-        params = RunParams(request_id=f'request-{i}', on_chunk=sink)
-        tool = WorkflowsTool(tmp_path / str(i), run_params_provider=lambda: params,
-                             analysis_handler=lambda *_a, **_k: {'value': 42})
-        definition = WorkflowDefinition(AssetDescriptor(id=f'flow-{i}', name='只读核对', kind='workflow'),
-            (WorkflowStepSpec('check', '核对', 'llm_skill_analysis'),))
-        run = tool._execution_engine().run_workflow(definition)
-        assert run.status == 'succeeded'
-        rows = read_background_transcript_events(agents[i], thread_id=f'thread-{i}', after=0)['events']
-        steps = [row for row in rows if row.get('payload', {}).get('workflow_step')]
-        assert len(steps) == 3
-        assert {row['task_id'] for row in steps} == {f'task-{i}'}
-        assert {row['payload']['workflow_step']['workflow_run_id'] for row in steps} == {run.workflow_run_id}
-        assert [row['payload']['workflow_step']['status'] for row in steps] == ['pending', 'running', 'succeeded']
-        assert len({row['block_id'] for row in steps}) == 3
-
-
 def test_background_workflow_progress_is_bounded_deduplicated_and_closed():
     import json
 

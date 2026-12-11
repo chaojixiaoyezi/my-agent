@@ -1729,7 +1729,7 @@ def _tool_terminal_detail(event: TuiEvent, active: TuiBlock) -> str:
 
 
 _MANAGEMENT_TOOL_LABELS = {
-    "workflows": "工作流", "scripts": "脚本", "schedule": "计划任务",
+    "scripts": "脚本", "schedule": "计划任务",
     "spaces": "空间", "business_spaces": "空间", "background_agents": "后台代理",
 }
 

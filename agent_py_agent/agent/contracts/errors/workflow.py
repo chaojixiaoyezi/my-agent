@@ -471,7 +471,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "ASSET_VIEW_USAGE", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "用法：/workflow、/script、/skill 不带参数列出清单，带一个 ID 查看详情；修正后重试。",
+        "用法：/script、/skill 不带参数列出清单，带一个 ID 查看详情；修正后重试。",
         retryable=True,
     ),
     error_entry(

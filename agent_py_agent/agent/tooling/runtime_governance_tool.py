@@ -403,7 +403,7 @@ class RuntimeGovernanceTool(BaseTool):
                 '管理员同意后结清卡住的悬挂运行或定时取消（settle_stale_attempts），不要让用户去终端执行命令',
             ),
             avoid_when=(
-                '日常执行普通脚本、工作流或监控任务时（不要用本工具代替常规执行工具）',
+                '日常执行普通脚本或监控任务时（不要用本工具代替常规执行工具）',
                 '未获管理员明确指令时不要发起写动作或自行设置 admin_authorized=true',
             ),
             keywords=('runtime_governance', 'watchdog', '看门狗', '维护锁', '孤儿进程', 'supervisor'),

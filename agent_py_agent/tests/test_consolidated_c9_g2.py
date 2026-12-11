@@ -25,7 +25,6 @@ from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import compact_progress as schema
 from agent_py_agent.agent.conversation.message_stream import read_background_response_page
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, _owner_home_dir
 from agent_py_agent.agent.workflows import models, run_list_index, run_store, run_summary_index
@@ -921,35 +920,6 @@ def assert_artifacts(row, home, run_id):
 
 # LLM: WorkflowsTool、Engine、ScriptRunner、RunStore均真实；观察包装器只记录真实返回值。
 # 函数用途: 验证工具运行到持久步骤、重启后工具投影的完整链路。
-def test_real_tool_run_harvests_and_restart_lists_artifacts(tmp_path):
-    home, workspace, engine = setup(tmp_path, code())
-    WorkflowStore(home).save_workflow(definition())
-    results, original = [], engine.runner.run_script
-
-    # LLM: 不替换正式runner结果，只额外保存构造及透传后的对象供DTO核对。
-    # 函数用途: 捕获真实脚本执行结果。
-    def observe(*args, **kwargs):
-        result = original(*args, **kwargs)
-        results.append(result)
-        return result
-
-    engine.runner.run_script = observe
-    tool = WorkflowsTool(home, engine=engine, workspace_root=workspace)
-    outcome = tool.execute({'action': 'run', 'workflow_id': 'out-flow'})
-    assert outcome.ok, outcome.output
-    value = json.loads(outcome.output)
-    run = engine.store.load_run(value['workflow_run_id'])
-    assert run.status == 'succeeded' and results[0].ok
-    assert_artifacts(run.steps[0], home, run.workflow_run_id)
-    assert_artifacts(results[0], home, run.workflow_run_id)
-    assert results[0].output_artifacts == run.steps[0].output_artifacts
-    context = run.steps[0].output_snapshot['context']
-    assert context['run_out_dir'] == str(Path(context['scratch_dir']) / 'run_out')
-    assert not Path(context['scratch_dir']).exists()
-    restarted = WorkflowsTool(home, engine=WorkflowEngine(home, workspace_root=workspace))
-    inspected = restarted.execute({'action': 'inspect_run', 'workflow_run_id': run.workflow_run_id})
-    assert inspected.ok
-    assert json.loads(inspected.output)['steps'][0]['output_artifacts'] == list(run.steps[0].output_artifacts)
 
 
 # LLM: 不把数据源或脚本错误换成归档成功；失败不能发布部分目录。

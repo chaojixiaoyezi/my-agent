@@ -113,55 +113,8 @@ def test_sample_oversize_corrupt_and_symlink_not_complete(tmp_path):
     assert WorkflowRunStore(home).sample_runs_readonly(workflow_id='sample', limit=2)['coverage'] != 'complete'
 
 
-def test_public_health_wire_normal_failure_attempt_and_old_get(wire):
-    agent, client = wire
-    tool = CounterTool()
-    agent.tools.register(tool)
-    definition = flow('health-wire', [{'step_id': 'count', 'name': 'count', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': -1}}}])
-    assert client.call('workflows.create', {'definition': definition})['ok']
-    assert client.call('workflows.run', {'workflow_ref': 'health-wire'})['ok']
-    store = WorkflowRunStore(agent.home_paths.owner_home_dir)
-    [run] = store.list_runs(limit=10)
-    assert run.status == 'failed' and run.steps[0].error_code == 'TOOL_RUNTIME_ERROR'
-    old = client.call('workflow_runs.get', {'workflow_run_id': run.workflow_run_id})
-    before = snapshot(store.root)
-    result = client.call('workflows.health.get', {'workflow_ref': 'health-wire'})
-    assert result['ok'], result
-    data = result['data']
-    assert data['workflow_ref'] == 'health-wire'
-    assert data['health']['sampled_runs'] == 1
-    assert data['health']['bounded_limit'] == 50
-    assert data['health']['reason_classes']['TOOL_RUNTIME_ERROR'] == 1
-    assert 'TOOL_ERROR' not in data['health']['reason_classes']
-    assert data['health']['retry_stats']['total_attempts'] == run.steps[0].attempt_count
-    assert data['health']['step_health']['count']['duration_ms']['count'] == 1
-    assert data['health_read_coverage']['read_count'] == 1
-    assert snapshot(store.root) == before
-    assert client.call('workflow_runs.get', {'workflow_run_id': run.workflow_run_id})['data'] == old['data']
-    assert set(old['data']['run']) == {'workflow_run_id', 'workflow_ref', 'task_id', 'space_id',
-        'status', 'execution_definition_ref', 'scope_revision', 'phase', 'effect_outcome',
-        'confirmed_step_refs', 'revision'}
 
 
-@pytest.mark.parametrize('params', [{}, {'workflow_ref': 'x', 'limit': True},
-    {'workflow_ref': 'x', 'limit': 1.0}, {'workflow_ref': 'x', 'limit': 101},
-    {'workflow_ref': 'x', 'limit': 0}, {'workflow_ref': 'x', 'owner': 'other'},
-    {'workflow_ref': 'x', 'redact': False}])
-def test_public_health_schema_before_io(wire, params, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_validate_params
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-
-    _, client = wire
-    def forbidden(*args, **kwargs):
-        pytest.fail('schema-invalid request reached run store')
-    monkeypatch.setattr(WorkflowRunStore, 'sample_runs_readonly', forbidden)
-    # 生产Client本身也使用规范schema；不绕过它发送手写假信封。
-    with pytest.raises(HostAPIError) as invalid:
-        v13_validate_params('workflows.health.get', params)
-    assert invalid.value.code == 'INVALID_SCHEMA'
-    with pytest.raises((ValueError, RuntimeError)):
-        client.prepare('workflows.health.get', params)
 
 
 def test_health_domain_owner_mismatch_and_live_revoke(host, monkeypatch):
@@ -188,58 +141,12 @@ def test_health_domain_owner_mismatch_and_live_revoke(host, monkeypatch):
         services.workflows.health_get({'workflow_ref': 'sample'}, actor=actor)
 
 
-def test_health_feature_disabled_no_sample(wire, monkeypatch):
-    agent, client = wire
-    agent.config.business_spaces_enabled = False
-    def forbidden(*args, **kwargs):
-        pytest.fail('disabled feature read historical runs')
-    monkeypatch.setattr(WorkflowRunStore, 'sample_runs_readonly', forbidden)
-    result = client.call('workflows.health.get', {'workflow_ref': 'x'})
-    assert not result['ok'] and result['error']['code'] == 'HOST_NOT_READY', result
 
 
-def test_helper_dependency_preserves_partial_coverage(wire):
-    """入口窗口的partial覆盖必须传到唯一helper；不复制兄弟算法或放松断言。"""
-    agent, client = wire
-    assert client.call('workflows.create', {'definition': flow('sample', [])})['ok']
-    for n in range(60):
-        raw_run(agent.home_paths.owner_home_dir, f'unknown-history-{n}', workflow='other')
-    result = client.call('workflows.health.get', {'workflow_ref': 'sample', 'limit': 1})
-    assert result['ok'], result
-    assert result['data']['health_read_coverage']['coverage'] == 'partial'
-    assert result['data']['health']['coverage'] in ('partial', 'unknown')
 
 
-def test_real_service_v13_normal_and_bounded_metadata(host):
-    from agent_py_agent.agent.gateway_parts.business_api import local_business_context
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_invoke
-
-    context, services = local_business_context(host, model=True)
-    actor = services.actor(context)
-    services.workflows.execute('workflows.create', {'definition': flow('sample', [])},
-        actor=actor, idempotency_key='create-health-sample')
-    raw_run(host.home_paths.owner_home_dir, 'original-run')
-    before = snapshot(host.home_paths.owner_home_dir / 'data/workflow_runs')
-    result = v13_invoke('workflows.health.get', {'workflow_ref': 'sample'}, context, services)
-    assert result['health']['run_counts']['succeeded'] == 1
-    assert result['health']['sampled_runs'] == 1
-    assert result['health_read_coverage']['latest_guaranteed'] is False
-    assert result['health_read_coverage']['read_count'] == 1
-    assert snapshot(host.home_paths.owner_home_dir / 'data/workflow_runs') == before
 
 
-def test_real_service_helper_dependency_source_coverage(host):
-    from agent_py_agent.agent.gateway_parts.business_api import local_business_context
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_invoke
-
-    context, services = local_business_context(host, model=True)
-    services.workflows.execute('workflows.create', {'definition': flow('sample', [])},
-        actor=services.actor(context), idempotency_key='create-health-sample')
-    for n in range(20):
-        raw_run(host.home_paths.owner_home_dir, f'other-{n}', workflow='other')
-    result = v13_invoke('workflows.health.get', {'workflow_ref': 'sample', 'limit': 1}, context, services)
-    assert result['health_read_coverage']['coverage'] == 'partial'
-    assert result['health']['coverage'] in ('partial', 'unknown')
 
 
 def test_actual_scan_budget_with_non_run_entries(tmp_path, monkeypatch):
@@ -306,30 +213,3 @@ def test_service_returns_only_requested_workflow_no_reference_reads(host, monkey
     assert result['health']['sampled_runs'] == 1
 
 
-def test_server_wire_observation_does_not_hide_client_gap(wire):
-    """真实observer/HTTP服务观察；客户端解析已接线，本项仍不替代其完整权限矩阵。"""
-    from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_spec
-    from agent_py_agent.agent.plugin_host.schemas import validate_object
-
-    agent, client = wire
-    counter = CounterTool()
-    agent.tools.register(counter)
-    definition = flow('server-health', [{'step_id': 'count', 'name': 'count', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': -1}}}])
-    assert client.call('workflows.create', {'definition': definition})['ok']
-    assert client.call('workflows.run', {'workflow_ref': 'server-health'})['ok']
-    [run] = WorkflowRunStore(agent.home_paths.owner_home_dir).list_runs(limit=10)
-    old = client.call('workflow_runs.get', {'workflow_run_id': run.workflow_run_id})
-    root = agent.home_paths.owner_home_dir / 'data/workflow_runs'
-    before = snapshot(root)
-    request = validate_object({'action': 'workflows.health.get', 'request_id': 'server-health-probe',
-        'params': {'workflow_ref': 'server-health'}},
-        v13_action_spec('workflows.health.get').native_request_schema)
-    status, body = client.transport('/client/business', request, timeout=10)
-    assert status == 200 and body['state'] == 'completed' and body['error'] is None, body
-    assert body['data']['health']['reason_classes']['TOOL_RUNTIME_ERROR'] == 1
-    assert 'TOOL_ERROR' not in body['data']['health']['reason_classes']
-    assert body['data']['health']['retry_stats']['total_attempts'] == run.steps[0].attempt_count
-    assert body['data']['health']['sampled_runs'] == 1
-    assert snapshot(root) == before
-    assert client.call('workflow_runs.get', {'workflow_run_id': run.workflow_run_id})['data'] == old['data']

@@ -48,7 +48,6 @@ from agent_py_agent.agent.conversation import task_locator
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 from agent_py_agent.agent.plugin_host.business_action_specs import business_defs
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.user_space import home_indexes as indexes
 from agent_py_agent.agent.workflows import concurrency_policy as policy
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
@@ -255,61 +254,8 @@ def test_step_progress_typed_sink_order_and_isolation(tmp_path, sink_raises):
     assert run.steps[0].description == "先查询" and run.steps[0].next_step_ids == ("b",)
 
 
-def test_tool_connects_current_run_sink_without_text_fallback(tmp_path):
-    WorkflowStore(tmp_path).save_workflow(golden())
-    events, text = [], []
-
-    class Sink:
-        def write_workflow_step_progress(self, event):
-            events.append(event)
-
-        def __call__(self, value):
-            text.append(value)
-
-    current = RunParams(on_chunk=Sink())
-    tool = WorkflowsTool(
-        tmp_path, analysis_handler=lambda *args: {"value": 1}, run_params_provider=lambda: current
-    )
-    assert tool.execute({"action": "run", "workflow_id": "golden"}).ok
-    assert len(events) == 6 and not text
-    for step_id in ('a', 'b'):
-        assert [event['status'] for event in events if event['step_id'] == step_id] == ['pending', 'running', 'succeeded']
-    current.on_chunk = lambda value: text.append(value)
-    assert tool.execute({"action": "run", "workflow_id": "golden"}).ok
-    assert len(events) == 6 and not text
-    records = WorkflowRunStore(tmp_path).list_runs(limit=10)
-    assert len(records) == 2 and all(record.status == 'succeeded' for record in records)
 
 
-def test_tool_save_aggregates_real_script_bindings_and_schedule_listing(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import DataSourceSpec
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-
-    scripts = ScriptStore(tmp_path)
-    for name, sources in [("one", ("alpha", "beta")), ("two", ("beta", "gamma"))]:
-        scripts.save_script(
-            AssetDescriptor(
-                name,
-                "script",
-                name,
-                data_sources=tuple(DataSourceSpec(source, "fixture") for source in sources),
-            ),
-            'print("{}")',
-        )
-    definition = replace(
-        golden(),
-        steps=(
-            replace(golden().steps[0], script_id="one"),
-            replace(golden().steps[1], script_id="two"),
-        ),
-    )
-    tool = WorkflowsTool(tmp_path, schedule_ids_provider=lambda identifier: ("job-one", "job-one"))
-    outcome = tool.execute(
-        {"action": "save", "description": "测试描述", "workflow_id": "golden", "definition": definition.to_dict()}
-    )
-    assert outcome.ok
-    saved = WorkflowStore(tmp_path).get_workflow("golden")
-    assert saved.datasource_ids == ("alpha", "beta", "gamma") and saved.schedule_ids == ("job-one",)
 
 
 def test_resume_progress_sequence_is_monotonic_for_same_run(tmp_path):
@@ -371,30 +317,6 @@ def test_canvas_round_trip_in_workspace_overlay(tmp_path):
 
 # LLM: 活动调度任务是工作流真实依赖，更新时传当前CAS；删除任务后仍验证无依赖保存路径，不放宽生产门。
 # 函数用途: 核对工作流保存读取canonical调度引用并排除已删除任务。
-def test_tool_save_reads_canonical_scheduler_job_id_and_excludes_deleted(tmp_path):
-    from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
-
-    case = asset_case(tmp_path, "workflow")
-    home = case.agent.home_paths.owner_home_dir
-    tool = WorkflowsTool(home)
-    definition = case.workflows.get_workflow("scheduled_workflow").to_dict()
-    saved = tool.execute(
-        {"action": "save", "description": "测试描述", "workflow_id": "scheduled_workflow", "definition": definition,
-         "expected_revision": definition["descriptor"]["revision"]}
-    )
-    assert saved.ok, saved.output
-    assert WorkflowStore(home).get_workflow("scheduled_workflow").schedule_ids == (
-        case.job["job_id"],
-    )
-    deleted = case.tool.execute(
-        {"action": "delete", "job_id": case.job["job_id"], "expected_version": case.job["version"]}
-    )
-    assert deleted.ok, deleted.output
-    saved = tool.execute(
-        {"action": "save", "description": "测试描述", "workflow_id": "scheduled_workflow", "definition": definition}
-    )
-    assert saved.ok, saved.output
-    assert WorkflowStore(home).get_workflow("scheduled_workflow").schedule_ids == ()
 
 
 def test_patched_step_recovery_emits_success_without_reexecuting_prefix(tmp_path):
@@ -452,7 +374,6 @@ def test_progress_sequence_is_durable_before_observer_and_execution(tmp_path):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 
     entered, release = threading.Event(), threading.Event()
     observed = []
@@ -659,19 +580,6 @@ def test_engine_event_interleaving_freezes_definition_and_queue(tmp_path):
             release.set()
 
 
-def test_tool_policy_is_in_schema_and_invalid_has_specific_code(tmp_path):
-    WorkflowStore(tmp_path).save_workflow(flow())
-    tool = WorkflowsTool(tmp_path, analysis_handler=lambda *args: {"value": 1})
-    assert tool.model_spec.input_schema["properties"]["concurrency_policy"]["enum"] == [
-        "allow",
-        "skip_if_running",
-        "queue",
-    ]
-    result = tool.execute(
-        {"action": "run", "workflow_id": "shared", "concurrency_policy": "invalid"}
-    )
-    assert not result.ok and json.loads(result.output)["error_code"] == "INVALID_CONCURRENCY_POLICY"
-    assert result.error_code == "TOOL_INVALID_ARGUMENTS"
 
 
 def test_terminal_run_cannot_be_reversed_by_late_step_or_run(tmp_path):
@@ -1051,86 +959,6 @@ def test_workflow_summary_nonblocking_fold_and_edit_receipt(tmp_path):
     assert store.fold_run_summaries("shared").descriptor.runtime_summary.run_count == 1
 
 
-@pytest.mark.parametrize("action", ["workflows.run", "workflow_runs.resume"])
-@pytest.mark.parametrize("strategy", ["skip_if_running", "queue"])
-def test_business_entry_preserves_typed_receipts_under_overlap(tmp_path, action, strategy):
-    from agent_py_agent.agent.common.cancellation import (
-        CancellationToken,
-        ToolCancelled,
-        bind_cancellation_token,
-    )
-    from agent_py_agent.tests.test_business_v12_f4_workflows import service
-
-    api, actor, _ = service(tmp_path)
-    WorkflowStore(tmp_path).save_workflow(flow())
-    calls = []
-    finished = threading.Event()
-    engine = WorkflowEngine(
-        tmp_path, analysis_handler=lambda spec, *args: calls.append(spec["step_id"]) or {"value": 1}
-    )
-    params = {
-        "action": action,
-        "workflow_ref": "shared",
-        "idempotency_key": "requested",
-        "concurrency_policy": strategy,
-    }
-    if action == "workflow_runs.resume":
-        token = CancellationToken()
-        token.cancel("preflight fixture")
-        with pytest.raises(ToolCancelled) as caught, bind_cancellation_token(token):
-            engine.run_workflow("shared", owner_id="alice")
-        source = caught.value.record
-        assert source.effect_outcome == "not_started" and not calls
-        params.pop("workflow_ref")
-        params.update(workflow_run_id=source.workflow_run_id, expected_revision=source.revision)
-    original_summary = engine._record_summary
-
-    def summarize(record):
-        original_summary(record)
-        finished.set()
-
-    engine._record_summary = summarize
-    tool = WorkflowsTool(
-        tmp_path, engine=engine, business_service=api, business_actor_provider=lambda: actor
-    )
-    entered, release = threading.Event(), threading.Event()
-
-    def hold():
-        entered.set()
-        assert release.wait(10)
-
-    with ThreadPoolExecutor(1) as pool:
-        holder = pool.submit(
-            policy.dispatch, tmp_path, "workflow", "shared", "holder", "queue", hold
-        )
-        try:
-            assert entered.wait(3)
-            outcome = tool.execute(params)
-            assert outcome.ok, outcome.output
-            receipt = json.loads(outcome.output)
-            assert receipt["status"] == ("queued" if strategy == "queue" else "skipped")
-            assert receipt["state"] == ("pending" if strategy == "queue" else "completed")
-            replay = tool.execute(params)
-            assert replay.ok, replay.output
-            assert json.loads(replay.output)["state"] == receipt["state"]
-            if action == "workflows.run":
-                assert json.loads(replay.output) == receipt
-            if strategy == "skip_if_running":
-                assert receipt["error_code"] == "WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING"
-            assert not calls
-            # 并发协议目录不能被当作run_id，业务公开列表仍可读取。
-            listing = tool.execute({"action": "workflow_runs.list", "workflow_ref": "shared"})
-            assert listing.ok, listing.output
-            release.set()
-            holder.result(5)
-            if strategy == "queue":
-                assert finished.wait(5)
-                assert engine.store.load_run(receipt["workflow_run_id"]).status == "succeeded"
-                assert calls == ["a", "b"]
-            else:
-                assert not calls
-        finally:
-            release.set()
 
 
 def test_queued_cancel_keeps_recoverable_ledger_and_never_executes(tmp_path):
@@ -1199,41 +1027,8 @@ def test_summary_pause_resume_final_status_and_repeated_fold(tmp_path):
     assert store.fold_run_summaries("shared").descriptor.runtime_summary == summary
 
 
-def test_admission_write_failure_preserves_queued_execution_unknown(tmp_path, monkeypatch):
-    import agent_py_agent.agent.workflows.engine as engine_module
-
-    WorkflowStore(tmp_path).save_workflow(flow())
-    engine = WorkflowEngine(tmp_path)
-    monkeypatch.setattr(
-        engine_module,
-        "dispatch",
-        lambda *args, **kwargs: {"status": "queued", "queue_position": 1, "run_id": args[3]},
-    )
-
-    def fail(*args):
-        raise OSError("admission ACK failed")
-
-    monkeypatch.setattr(engine.store, "save_admission_receipt", fail)
-    outcome = WorkflowsTool(tmp_path, engine=engine).execute(
-        {"action": "run", "workflow_id": "shared", "concurrency_policy": "queue"}
-    )
-    assert not outcome.ok and outcome.effect_outcome == "unknown"
-    assert json.loads(outcome.output)["status"] == "queued"
 
 
-def test_queue_full_is_not_a_successful_skip(tmp_path, monkeypatch):
-    import agent_py_agent.agent.workflows.engine as engine_module
-
-    WorkflowStore(tmp_path).save_workflow(flow())
-    monkeypatch.setattr(
-        engine_module,
-        "dispatch",
-        lambda *args, **kwargs: {"status": "skipped", "error_code": "WORKFLOW_RUN_QUEUE_FULL"},
-    )
-    outcome = WorkflowsTool(tmp_path).execute(
-        {"action": "run", "workflow_id": "shared", "concurrency_policy": "queue"}
-    )
-    assert not outcome.ok and json.loads(outcome.output)["error_code"] == "WORKFLOW_RUN_QUEUE_FULL"
 
 
 # === Source: agent_py_agent/tests/test_v13_w4_tui_activity_timer.py ===

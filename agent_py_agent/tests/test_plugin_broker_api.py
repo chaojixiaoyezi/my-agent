@@ -380,45 +380,6 @@ def test_task_telemetry_full_detail(homes):
 
 # LLM: 仅此测试受控允许临时owner的两种工具，使用真实runner/engine，不代表外部HTTP或宿主审批联调。
 # 函数用途: 真实脚本、工作流失败断点和续跑通过Broker完整走通。
-def test_real_script_workflow_and_resume(homes):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    script_tool, workflow_tool = ScriptsTool(homes[0]), WorkflowsTool(homes[0])
-    # 默认工具无分析器（ANALYZER_UNAVAILABLE，effect_started=False），前序脚本成功后停在分析步等待续跑。
-    # LLM: 该测试授权只覆盖两个绑定临时owner的工具，不支持任意命令或跨用户。
-    # 函数用途: 作为真实工具与Broker之间的受控调用器。
-    def invoke(name, arguments):
-        return {'scripts': script_tool, 'workflows': workflow_tool}[name].execute(arguments)
-    code = 'import json, os\nprint(json.dumps({"sources": json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))'
-    saved = request(homes[0], 'assets.save', {'kind': 'script', 'descriptor': {
-        'id': 's', 'kind': 'script', 'name': '真实脚本'}, 'code': code})
-    assert saved['ok'], saved
-    result = request(homes[0], 'execute.script', {'script_id': 's', 'override_data_sources': {'active': ['B']}},
-                     tool_Invoker=invoke)
-    assert result['ok'] and result['data']['status'] == 'ok', result
-    assert result['data']['result']['output_data']['sources'] == {'active': ['B']}
-    assert request(homes[0], 'assets.get', {'kind': 'script', 'id': 's'})['data']['data_sources'] == []
-    saved = request(homes[0], 'assets.save', {'kind': 'workflow', 'descriptor': {
-        'id': 'w', 'kind': 'workflow', 'name': '真实工作流'}, 'steps': [
-        {'step_id': 'collect', 'name': '采集', 'mode': 'deterministic_script', 'script_id': 's'},
-        {'step_id': 'review', 'name': '研判', 'mode': 'llm_skill_analysis'}]})
-    assert saved['ok'], saved
-    failed = request(homes[0], 'execute.workflow', {'workflow_id': 'w'}, tool_Invoker=invoke)
-    assert failed['ok'] and failed['data']['status'] == 'error', failed
-    run_id = failed['data']['result']['workflow_run_id']
-    calls = request(homes[0], 'telemetry.tool_calls.list', {'workflow_run_id': run_id})
-    assert calls['ok'] and calls['data'][0]['call_id'] == failed['data']['call_id'], calls
-    first = request(homes[0], 'telemetry.workflows.runs.get', {'workflow_run_id': run_id})['data']
-    assert first['steps'][0]['status'] == 'succeeded'
-    assert first['failed_step_id'] == 'review'
-    workflow_tool._engine().analysis_handler = lambda step, outputs, skills: {'reviewed': True}
-    resumed = request(homes[0], 'execute.workflow_resume', {'workflow_run_id': run_id}, tool_Invoker=invoke)
-    assert resumed['data']['status'] == 'ok', resumed
-    final = request(homes[0], 'telemetry.workflows.runs.get', {'workflow_run_id': run_id})['data']
-    assert final['status'] == 'succeeded' and final['steps'][1]['llm_involved'] is True
-    assert final['steps'][0] == first['steps'][0]
-    listed = request(homes[0], 'telemetry.workflows.runs.list', {'workflow_id': 'w', 'status': 'succeeded'})
-    assert len(listed['data']) == 1 and listed['data'][0]['workflow_run_id'] == run_id
 
 
 # LLM: 缺失引用可展示在拓扑，但不能冒充已存在资产；get与list应语义一致。
@@ -616,25 +577,6 @@ def test_execution_nested_trusted_scope(homes):
 
 # LLM: 使用真实严格Schema和真实引擎，不能用任意字典回调假定身份裁决后仍可执行。
 # 函数用途: 验证直接工具执行的身份控制字段不破坏脚本或工作流业务参数。
-@pytest.mark.parametrize('tool_name', ['scripts', 'workflows'])
-@pytest.mark.parametrize('conflict', [True, False])
-def test_real_tool_nested_identity_fields(homes, tool_name, conflict):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    seed_assets(homes[0])
-    tools = {'scripts': ScriptsTool(homes[0]), 'workflows': WorkflowsTool(homes[0])}
-    service = broker.PluginBrokerService(homes[0], owner_id='providers/test/users/alice',
-        trusted_run_id='r', trusted_task_id='t', tool_invoker=lambda name, args: tools[name].execute(args))
-    expected = {'owner_id': service.owner_id, 'run_id': 'r', 'task_id': 't'}
-    arguments = {'action': 'run', **({'script_id': 's'} if tool_name == 'scripts' else {'workflow_id': 'w'}),
-                 **{key: 'foreign' if conflict else value for key, value in expected.items()}}
-    result = service.dispatch('execute.tool', {'tool_name': tool_name, 'arguments': arguments})
-    assert result['ok'] and result['data']['status'] == 'ok', result
-    assert result['data']['scope_resolution'] == expected
-    assert len(result['data']['scope_warnings']) == (3 if conflict else 0)
-    call = service.dispatch('telemetry.tool_calls.get', {'call_id': result['data']['call_id']})['data']
-    assert {key: call[key] for key in expected} == expected
-    assert not set(expected).intersection(call['args_summary'])
 
 
 # LLM: 引用允许嵌套结构，域外或含..的绝对路径不得假装位于Owner内，也不修改原记录。
@@ -669,28 +611,3 @@ def test_source_permission_fail_closed(homes, permissions):
 
 # LLM: Broker只调用明确授权的本地工具；实际脚本失败与补丁恢复贯穿同一运行账本。
 # 函数用途: 验证新恢复参数经Broker透传后完成真实工作流修复。
-def test_broker_patched_workflow_resume(homes):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    scripts, workflows = ScriptsTool(homes[0]), WorkflowsTool(homes[0])
-    # LLM: 测试invoker仅映射两种固定工具，不授予任意工具或跨Owner权限。
-    # 函数用途: 让Broker进入真实工作流工具执行入口。
-    def invoke(name, arguments):
-        return {'scripts': scripts, 'workflows': workflows}[name].execute(arguments)
-    service = broker.PluginBrokerService(homes[0], owner_id='providers/test/users/alice', tool_invoker=invoke)
-    missing = [{'source_id': 'missing', 'system': 'logs', 'query_scope': {}, 'evaluated_candidates': []}]
-    assert service.dispatch('assets.save', {'kind': 'script', 'descriptor': {'id': 'bad', 'kind': 'script',
-        'name': '失败脚本', 'data_sources': missing, 'io_contract': {'outputs': ['value']}},
-        'code': 'raise AssertionError("preflight must prevent execution")'})['ok']
-    assert service.dispatch('assets.save', {'kind': 'workflow', 'descriptor': {
-        'id': 'repair', 'kind': 'workflow', 'name': '修复', 'data_sources': missing},
-        'steps': [{'step_id': 'bad', 'name': '失败', 'mode': 'deterministic_script', 'script_id': 'bad'}]})['ok']
-    paused = service.dispatch('execute.workflow', {'workflow_id': 'repair'})['data']['result']
-    assert paused['status'] == 'paused_for_resume'
-    request = {'workflow_run_id': paused['workflow_run_id'], 'patched_step_output': {'value': 14}, 'updated_data_sources': []}
-    final = service.dispatch('execute.workflow_resume', request)
-    assert final['ok'] and final['data']['status'] == 'ok'
-    assert final['data']['result']['final_output'] == {'value': 14}
-    assert final['data']['result']['steps'][0]['status'] == 'escalated_recovered'
-    from agent_py_agent.agent.workflows import WorkflowRunStore
-    assert WorkflowRunStore(homes[0]).load_workflow_snapshot(paused['workflow_run_id'])['descriptor']['data_sources'] == []

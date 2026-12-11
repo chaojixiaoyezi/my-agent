@@ -31,7 +31,6 @@ from agent_py_agent.agent.assets.workflow_store import (
 from agent_py_agent.agent.capability import turn_recommendations as module
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine, _script_pin
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.tests.test_v15_w4_tool_surface import call, script_params, workflow_params
@@ -298,78 +297,12 @@ def test_script_diff_and_summary_are_bounded(tmp_path):
 
 # LLM: 步骤按step_id而非列表下标对齐，未变内容不能再展开。
 # 函数用途: 验证新增/变更/未变步骤的结构化差异。
-def test_workflow_step_diff_folds_unchanged_steps(tmp_path):
-    call(ScriptsTool(tmp_path), script_params())
-    call(ScriptsTool(tmp_path), {**script_params(), 'script_id': 'other'})
-    tool = WorkflowsTool(tmp_path)
-    first = workflow_params()
-    first['definition']['steps'].append({'step_id': 'stay', 'name': 'stay', 'mode': 'deterministic_script'})
-    call(tool, first)
-    changed = workflow_params()
-    changed['definition']['steps'][0]['script_id'] = 'other'
-    changed['definition']['steps'].extend([first['definition']['steps'][1],
-        {'step_id': 'added', 'name': 'added', 'mode': 'llm_skill_analysis'}])
-    call(tool, changed)
-    data = call(tool, {'action': 'diff', 'workflow_id': 'flow', 'from_version': 1})
-    assert [step['step_id'] for step in data['added']] == ['added']
-    assert list(data['changed']) == ['fetch'] and 'script_id' in data['changed']['fetch']
-    assert data['unchanged_count'] == 1 and data['folded'] == '其余 1 个步骤无变化'
-    assert data['removed'] == [] and '步骤 +1 ~1 -0' in data['summary_line']
 
 
 # LLM: impact比较当前对目标版本的输入输出字段，不执行或升级任何监控。
 # 函数用途: 验证workflow影响报告中的IO字段及依赖投影。
-def test_workflow_impact_includes_contract_changes(tmp_path):
-    call(ScriptsTool(tmp_path), script_params())
-    tool = WorkflowsTool(tmp_path)
-    call(tool, workflow_params())
-    changed = workflow_params()
-    changed['definition']['descriptor']['io_contract'] = {'outputs': ['new']}
-    call(tool, changed)
-    data = call(tool, {'action': 'impact', 'workflow_id': 'flow', 'to_version': 1})
-    assert data['io_contract_changes']['outputs'] == {'before': ['new'], 'after': []}
-    assert data['dependents'] == [] and data['monitors'] == [] and data['compositions'] == []
 
 
-@pytest.mark.parametrize('binding_kind', ['workflow', 'script', 'empty', 'target_only', 'composition'])
-def test_monitor_producer_roundtrips_through_workflow_get_and_impact(tmp_path, binding_kind):
-    """真实绑定的公开refs始终为列表，不能破坏同Owner任一工作流读口。"""
-    scripts, tool = ScriptsTool(tmp_path), WorkflowsTool(tmp_path)
-    call(scripts, script_params())
-    call(scripts, {**script_params(), 'script_id': 'flow'})
-    call(tool, workflow_params())
-    call(tool, {'action': 'save', 'description': '测试描述', 'workflow_id': 'unrelated', 'definition': {
-        'descriptor': {**workflow_params()['definition']['descriptor'], 'name': '无关工作流'},
-        'steps': [{'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis'}]}})
-    bindings = {'alias': 'FLOW-WATCH', 'upgrade_policy': 'follow_compatible'}
-    if binding_kind in ('workflow', 'composition'):
-        bindings['workflow_ids'] = ['flow']
-    elif binding_kind == 'script':
-        bindings['script_ids'] = ['flow']
-    elif binding_kind == 'target_only':
-        bindings['execution_target'] = {'kind': 'workflow', 'asset_id': 'flow'}
-    if binding_kind == 'composition':
-        bindings['appended_steps'] = [{'step_id': 'tail', 'name': '追加分析', 'mode': 'llm_skill_analysis'}]
-    produced = save_monitor_binding(tmp_path, 'watch', **bindings)
-    wire = get_monitor_descriptor(tmp_path, 'watch')
-    assert wire['refs'] == produced['refs'] and isinstance(wire['refs'], list)
-    expected = []
-    if binding_kind in ('workflow', 'target_only', 'composition'):
-        assert wire['metadata']['pinned_version'] == 1
-        assert wire['metadata']['upgrade_policy'] == 'follow_compatible'
-        expected.append({'monitor_id': 'watch', 'alias': 'flow-watch'})
-    for workflow_id, monitors in [('flow', expected), ('unrelated', [])]:
-        got = call(tool, {'action': 'get', 'workflow_id': workflow_id})
-        impact = call(tool, {'action': 'impact', 'workflow_id': workflow_id, 'to_version': 1})
-        assert got['monitors'] == impact['monitors'] == monitors
-        if workflow_id == 'flow':
-            assert [item['id'] for item in got['bound_methods']] == ['demo']
-    if binding_kind == 'composition':
-        hidden = call(tool, {'action': 'get', 'workflow_id': 'monitor-watch'})
-        assert hidden['monitors'] == expected
-        assert call(tool, {'action': 'impact', 'workflow_id': 'flow', 'to_version': 1})['compositions'] == [
-            {'workflow_id': 'monitor-watch', 'appended_step_ids': ['tail']}]
-    assert get_monitor_descriptor(tmp_path, 'watch') == wire
 
 
 # ============================================================================
@@ -419,34 +352,10 @@ def test_darwin_case_and_realpath_alias(tmp_path):
 
 # LLM: G3从模型请求剥离，可信Store写者不受模型参数影响。
 # 函数用途: 验证strip回执和source_system保留。
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
-def test_host_metadata_is_stripped_from_model_saves(tmp_path, kind):
-    metadata = dict.fromkeys(HOST_MANAGED_METADATA_KEYS, 'supplied')
-    metadata['source_system'] = 'source-a'
-    tool = ScriptsTool(tmp_path) if kind == 'script' else WorkflowsTool(tmp_path)
-    data = call(tool, script_params(metadata=metadata) if kind == 'script' else workflow_params(metadata=metadata))
-    assert data['stripped_metadata_keys'] == sorted(HOST_MANAGED_METADATA_KEYS)
-    descriptor = data if kind == 'script' else data['descriptor']
-    assert not (set(descriptor['metadata']) & set(HOST_MANAGED_METADATA_KEYS))
-    assert descriptor['metadata']['source_system'] == 'source-a'
 
 
 # LLM: 两次持同一revision更新必须依次成功/冲突，不能因为G1而跳过原Store的CAS。
 # 函数用途: 验证共享脚本更新缺revision拒绝及实际冲突。
-def test_dependent_script_requires_revision_and_preserves_cas(tmp_path):
-    scripts, workflows = ScriptsTool(tmp_path), WorkflowsTool(tmp_path)
-    call(scripts, script_params())
-    call(workflows, workflow_params())
-    result = scripts.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
-    assert not result.ok
-    data = json.loads(result.output)
-    assert data['error_code'] == 'ASSET_REVISION_REQUIRED'
-    assert data['current_revision'] == 1
-    assert {'kind': 'workflow', 'id': 'flow'} in data['dependents']
-    call(scripts, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n', 'expected_revision': 1})
-    stale = scripts.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n', 'expected_revision': 1})
-    assert not stale.ok and json.loads(stale.output)['error_code'] == 'ASSET_REVISION_CONFLICT'
-    assert scripts._store().get_script('demo')['code'] == 'print(2)\n'
 
 
 # LLM: 注册表只归W12；行为断言与注册断言分开，不能由前一个失败遮住CAS验证。

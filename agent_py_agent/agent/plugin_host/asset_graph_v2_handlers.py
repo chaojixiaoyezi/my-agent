@@ -670,21 +670,28 @@ def _save(request) -> DomainResult:
 #   最后在描述作用域内走工具 _save_definition（R2 与 expected_revision 都在原存储锁内判定）。
 # 函数用途: 保存工作流定义或草稿。
 def _save_workflow(request, payload, definition, description) -> DomainResult:
+    from ..assets.asset_dependents import (
+        lenient_workflow_draft_payload,
+        save_lenient_workflow_draft,
+        save_workflow_definition,
+        workflow_definition_from_flat,
+    )
     from ..assets.asset_description import description_view
     from ..assets.description_scope import description_scope, read_description_block
-    from ..tooling.workflows_tool import WorkflowsTool
 
-    tool = WorkflowsTool(request.home, owner_id=request.owner_id)
     workflow_id = payload['id']
     if payload['draft']:
-        result = tool._save_lenient_draft(dict(definition), workflow_id)
+        result = save_lenient_workflow_draft(request.home, dict(definition), workflow_id, owner_id=request.owner_id)
         return DomainResult(200, {'asset': {'kind': 'workflow', 'id': workflow_id}, 'revision': None,
                                   'description_revision': description_view(
                                       read_description_block(request.home, 'workflow', workflow_id))['revision'],
                                   'draft': True, 'stripped_metadata_keys': list(result.get('stripped_metadata_keys', ()))})
-    flat, stripped = tool._lenient_draft_payload(dict(definition), workflow_id)
+    flat, stripped = lenient_workflow_draft_payload(dict(definition), workflow_id, owner_id=request.owner_id)
     with description_scope(request.home, 'workflow', workflow_id, description, by_kind='user', by_display=_PAGE_DISPLAY):
-        saved = tool._save_definition(WorkflowsTool._from_flat(flat).to_dict(), workflow_id, payload.get('expected_revision'))
+        saved = save_workflow_definition(
+            request.home, workflow_definition_from_flat(flat).to_dict(), workflow_id,
+            payload.get('expected_revision'), owner_id=request.owner_id,
+        )
     revision = (saved.get('descriptor') or {}).get('revision', saved.get('revision'))
     return DomainResult(200, {'asset': {'kind': 'workflow', 'id': workflow_id}, 'revision': revision,
                               'description_revision': description_view(

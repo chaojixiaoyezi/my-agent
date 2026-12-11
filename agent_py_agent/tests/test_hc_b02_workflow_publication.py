@@ -16,7 +16,6 @@ import pytest
 from agent_py_agent import runtime_sdk
 from agent_py_agent.agent.assets.datasource_store import DatasourceStore
 from agent_py_agent.agent.assets.descriptor import DataSourceSpec
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.datasource_runtime import bind_runtime_datasources
 from agent_py_agent.agent.workflows.models import StepExecutionRecord, WorkflowRunRecord
 from agent_py_agent.agent.workflows.run_list_index import RunListIndex
@@ -143,29 +142,6 @@ def test_migration_keeps_legacy_step_and_rejects_late_terminal_step(tmp_path):
     assert store.load_run('run').status == 'cancelled'
 
 
-def test_status_multi_state_is_keyset_read_only_and_reports_legacy_gap(tmp_path, monkeypatch):
-    store = WorkflowRunStore(tmp_path / 'owner')
-    cold = WorkflowRunStore(tmp_path / 'cold')
-    states = ('running', 'queued', 'paused_for_resume')
-    assert cold.status_page(statuses=states)['coverage'] == 'partial'
-    assert not cold.owner_home.exists()
-    for i, state in enumerate(states):
-        record = _create(store, 1, run_id=f'run{i}', status=state, started=20 - i)
-        store.save_step_result(record.workflow_run_id, record.steps[0])
-    index = RunListIndex(store.owner_home)
-    with index.connection() as conn:
-        conn.executemany('INSERT INTO legacy VALUES (?)', ((f'legacy-{i}',) for i in range(100000)))
-    monkeypatch.setattr(RunListIndex, 'connection', lambda *_: pytest.fail('状态读取不能打开写连接'))
-    monkeypatch.setattr(WorkflowRunStore, '_lock', lambda *_: pytest.fail('状态读取不能等待运行锁'))
-    before = {p: p.stat().st_mtime_ns for p in store.owner_home.rglob('*') if p.is_file()}
-    tool = WorkflowsTool(store.owner_home)
-    one = tool._status({'limit': 2})
-    assert [row['workflow_run_id'] for row in one['runs']] == ['run0', 'run1']
-    assert one['coverage'] == 'partial' and one['truncated'] and one['read_count'] == 2
-    two = tool._status({'limit': 2, 'status_cursor': one['next_cursor']})
-    assert [row['workflow_run_id'] for row in two['runs']] == ['run2']
-    assert not two['truncated'] and two['read_count'] == 1 and two['next_cursor'] is None
-    assert {p: p.stat().st_mtime_ns for p in store.owner_home.rglob('*') if p.is_file()} == before
 
 
 @pytest.fixture

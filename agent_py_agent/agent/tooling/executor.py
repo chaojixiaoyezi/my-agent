@@ -739,6 +739,18 @@ def _missing_snapshot_runtime_decision(
     snapshot: ToolRuntimeSnapshot,
     tool_name: str,
 ) -> ActionDecision:
+    if tool_name == "workflows":
+        msg = "工作流已去掉：请把步骤写进监控的那段话，不用动脑子的步骤用固定脚本 (scripts) 完成。"
+        return ActionDecision(
+            "deny",
+            ("TOOL_NOT_IN_RUNTIME_SNAPSHOT",),
+            {
+                "failure_stage": "authorization",
+                "unavailable_reason": msg,
+                "error_details": {"tool_name": "workflows"},
+                "next_action": msg,
+            },
+        )
     failures = {u_name: (u_code, u_reason) for u_name, u_code, u_reason in snapshot.unavailable_tools}
     if tool_name in failures:
         u_code, u_reason = failures[tool_name]

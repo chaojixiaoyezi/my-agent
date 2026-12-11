@@ -90,39 +90,6 @@ def test_self_map_overview_and_business_entries_explain_original_tools(agent):
     assert limited.ok and 'business_execution' not in limited.output
 
 
-def test_workflows_space_scope_uses_same_owner_business_host(agent):
-    space = business_call(agent, 'spaces.create', {'name': '研发空间'}, idempotency_key='space')
-    sid = space.get('space_id') or space['space']['space_id']
-    assert any(row['space_id'] == sid for row in business_call(agent, 'spaces.list')['items'])
-    assert business_call(agent, 'spaces.get', {'space_id': sid})
-    tool = agent.tools.tools['workflows']
-    created = tool.execute({'action': 'workflows.create', 'idempotency_key': 'workflow',
-        'definition': {'descriptor': {'id': 'daily', 'kind': 'workflow', 'name': '研发日报',
-            'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'steps': []},
-        'scope': {'scope_mode': 'spaces', 'space_ids': [sid]}})
-    assert created.ok, created.output
-    listed = execute_registry_test_call(agent.tools, 'workflows', {
-        'action': 'workflows.list', 'space_id': sid, 'scope_mode': 'spaces'})
-    assert listed.ok, listed.output
-    rows = json.loads(listed.output)['items']
-    assert [row['workflow_ref'] for row in rows] == ['daily']
-    scoped = tool.execute({'action': 'workflows.scope.get', 'workflow_ref': 'daily'})
-    assert scoped.ok and json.loads(scoped.output)['scope']['space_ids'] == [sid]
-    from agent_py_agent.agent.assets.workflow_store import WorkflowStore
-
-    store = WorkflowStore(agent.home_paths.owner_home_dir)
-    before = store.get_workflow('daily').to_dict()
-    agent.config.business_spaces_enabled = False
-    denied = tool.execute({'action': 'workflows.list', 'space_id': sid})
-    assert not denied.ok and denied.error_code == denied.reported_error_code == 'HOST_NOT_READY'
-    # 已注册宿主写前拒绝保原码；关闭服务不修改已有工作流或其空间归属。
-    payload = json.loads(denied.output)
-    assert payload['error_code'] == payload['host_error']['code'] == 'HOST_NOT_READY'
-    assert payload['host_error']['outcome'] == denied.effect_outcome == 'not_started'
-    assert 'WORKFLOW_BUSINESS_HOST_UNAVAILABLE' not in denied.output
-    assert store.get_workflow('daily').to_dict() == before
-
-
 @pytest.mark.parametrize('scoped', [False, True])
 def test_background_tools_use_real_identity_messages_and_lifecycle(agent, scoped):
     profile = {'model_backend': 'openai_compatible', 'model_name': 'unit-test-model',
@@ -200,57 +167,8 @@ def test_local_list_authorization_has_no_per_record_source_reads(agent, monkeypa
         context.check('background_agents.list', {})
 
 
-def test_native_health_discovery_and_call_keep_original_permission_boundary(agent):
-    """新增宣告只使原只读方法可发现，不扩大当前工具范围或绕过原参数合同。"""
-    canonical_name = 'business_activity'
-    legacy_name = 'business_workflows_health_get'
-    found = execute_registry_test_call(agent.tools, 'tool_search', {'names': [canonical_name]}, call_id='search-health-1')
-    assert found.ok and canonical_name in found.metadata['handler_details']['tool_search']['loaded_tool_names']
-    assert 'workflows.health.get' in agent.tools.tools[canonical_name].model_spec.input_schema['properties']['action']['enum']
-    restricted = execute_registry_test_call(agent.tools, 'tool_search', {'names': [canonical_name]},
-        allowed_tools=['tool_search'], call_id='search-health-2')
-    assert restricted.ok
-    assert canonical_name not in restricted.metadata['handler_details']['tool_search']['loaded_tool_names']
-    request = {'action': 'workflows.health.get', 'request_id': 'health-model-read',
-        'params': {'workflow_ref': 'model-health', 'limit': 1}}
-    refused = execute_registry_test_call(agent.tools, legacy_name, request, allowed_tools=['tool_search'],
-        call_id='health-refused-1')
-    assert not refused.ok and refused.handler_executed is False
-    definition = {'descriptor': {'id': 'model-health', 'kind': 'workflow', 'name': '健康读取',
-        'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'steps': []}
-    business_call(agent, 'workflows.create', {'definition': definition}, idempotency_key='health-create')
-    read = execute_registry_test_call(agent.tools, legacy_name, request, call_id='health-read-1')
-    assert read.ok, read.output
-    data = json.loads(read.output)['data']
-    assert data['workflow_ref'] == 'model-health'
-    assert data['health']['bounded_limit'] == 1 and data['health']['sampled_runs'] == 0
-    assert data['health_read_coverage']['latest_guaranteed'] is False
-    forged = execute_registry_test_call(agent.tools, canonical_name,
-        {**request, 'params': {**request['params'], 'owner_id': 'local/other'}}, call_id='health-forged-1')
-    assert not forged.ok and forged.handler_executed is False
 
 
-def test_business_static_model_cache_matches_original_and_isolates_callers():
-    from agent_py_agent.agent.gateway_parts import business_api as api
-    from agent_py_agent.agent.plugin_host.business_action_specs import business_action_spec
-    from agent_py_agent.agent.tooling.versioned_input_decoder import business_domain_actions
-
-    api._cached_business_domain_model_spec.cache_clear()
-    for domain_name in ('business_space', 'business_execution', 'business_activity'):
-        specs = tuple(
-            business_action_spec(name)
-            for name in business_domain_actions()[domain_name]
-            if name not in {'sessions.space.get', 'sessions.space.set', 'workflows.health.get'}
-        )
-        expected = api._build_business_domain_model_spec(domain_name, specs)
-        first = api._business_domain_model_spec(domain_name, specs)
-        assert first == expected
-        first.input_schema['properties'].clear()
-        second = api._business_domain_model_spec(domain_name, specs)
-        assert second == expected
-        assert second is not first
-        second.assert_schema_hash()
-    assert api._cached_business_domain_model_spec.cache_info().hits >= 3
 
 
 def test_business_static_model_cache_uses_complete_record_and_is_bounded():

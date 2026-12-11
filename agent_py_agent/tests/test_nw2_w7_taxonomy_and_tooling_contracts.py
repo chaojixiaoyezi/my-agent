@@ -32,7 +32,6 @@ from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
 from agent_py_agent.agent.tooling.tool_operation_coordinator import _unknown_outcome_result
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.business_scope import WORKFLOW_ACTION_FIELDS
 
 
@@ -182,112 +181,10 @@ def test_unknown_outcome_preview_preserves_head_800_and_tail_1200() -> None:
     assert "RuntimeError: buried-failure-signal" in json.loads(json_outcome.output)["reported_output_preview"]
 
 
-def test_registry_dynamically_hides_and_restores_business_workflow_actions(tmp_path: Path) -> None:
-    def _workflow_spec(snapshot, *, catalog: bool = False):
-        source = snapshot.catalog_specs if catalog else snapshot.specs
-        return next(spec for spec in source if spec.name == "workflows")
-
-    # 无 live_config 的独立注册表保持默认开启，维持既有向后兼容。
-    standalone = ToolRegistry(_registry_params(tmp_path, live_config=None))
-    standalone.register(WorkflowsTool(tmp_path))
-    standalone_actions = set(
-        _workflow_spec(standalone.runtime_snapshot()).input_schema["properties"]["action"]["enum"]
-    )
-    assert set(WORKFLOW_ACTION_FIELDS) <= standalone_actions
-
-    live_config = SimpleNamespace(business_spaces_enabled=True, enable_tools=True)
-    registry = ToolRegistry(_registry_params(tmp_path, live_config=live_config))
-    registry.register(WorkflowsTool(tmp_path))
-    enabled_spec = _workflow_spec(registry.runtime_snapshot())
-    assert set(WORKFLOW_ACTION_FIELDS) <= set(enabled_spec.input_schema["properties"]["action"]["enum"])
-
-    # 动态热切换为 False 时，同一 registry 实例下一轮快照立即剔除 21 个点号业务动作（含 catalog_specs）。
-    live_config.business_spaces_enabled = False
-    disabled_snapshot = registry.runtime_snapshot()
-    disabled_spec = _workflow_spec(disabled_snapshot)
-    disabled_catalog_spec = _workflow_spec(disabled_snapshot, catalog=True)
-    for checked_spec in (disabled_spec, disabled_catalog_spec):
-        disabled_actions = set(checked_spec.input_schema["properties"]["action"]["enum"])
-        assert set(WORKFLOW_ACTION_FIELDS).isdisjoint(disabled_actions)
-        assert {"list", "get", "save", "run", "preview", "inspect_run", "resume"} <= disabled_actions
-        for branch in checked_spec.input_schema.get("oneOf", ()):
-            props = branch.get("properties") if isinstance(branch, dict) else None
-            act_prop = props.get("action") if isinstance(props, dict) else None
-            if isinstance(act_prop, dict) and isinstance(act_prop.get("enum"), list):
-                assert set(WORKFLOW_ACTION_FIELDS).isdisjoint(act_prop["enum"])
-
-    # 再切换回 True 时，同一 registry 立即恢复全部点号业务动作。
-    live_config.business_spaces_enabled = True
-    restored_snapshot = registry.runtime_snapshot()
-    assert set(WORKFLOW_ACTION_FIELDS) <= set(
-        _workflow_spec(restored_snapshot).input_schema["properties"]["action"]["enum"]
-    )
-    assert set(WORKFLOW_ACTION_FIELDS) <= set(
-        _workflow_spec(restored_snapshot, catalog=True).input_schema["properties"]["action"]["enum"]
-    )
 
 
-@pytest.mark.parametrize(
-    ("action", "params", "expected_target"),
-    [
-        ("workflows.list", {}, "list"),
-        ("workflows.get", {"workflow_ref": "wf-1"}, "get"),
-        ("workflows.run", {"workflow_ref": "wf-1", "idempotency_key": "k-run"}, "run"),
-        ("workflows.preview", {"workflow_ref": "wf-1"}, "preview"),
-        ("workflow_runs.get", {"workflow_run_id": "run-1"}, "inspect_run"),
-        (
-            "workflow_runs.resume",
-            {"workflow_run_id": "run-1", "idempotency_key": "k-res", "expected_revision": 0},
-            "resume",
-        ),
-        (
-            "workflows.enable",
-            {"workflow_ref": "wf-1", "idempotency_key": "k-en", "expected_revision": 0},
-            'self_map(section="business")',
-        ),
-    ],
-)
-def test_workflows_business_host_unavailable_emits_structured_next_action(
-    tmp_path: Path, action: str, params: dict[str, object], expected_target: str
-) -> None:
-    tool = WorkflowsTool(tmp_path)
-    spec = tool.model_spec
-    action_desc = spec.input_schema["properties"]["action"]["description"]
-    assert "不带点号" in action_desc and "workflow_id" in action_desc
-    assert "workflows.*/workflow_runs.*" in action_desc and "idempotency_key" in action_desc
-    assert "scripts" in " ".join(spec.hints.avoid_when)
-
-    outcome = tool.execute({"action": action, **params})
-    assert outcome.ok is False
-    assert outcome.error_code == "WORKFLOW_BUSINESS_HOST_UNAVAILABLE"
-    assert outcome.effect_outcome == "not_started"
-    assert expected_target in outcome.next_action
-
-    result_data = json.loads(outcome.output)
-    assert result_data["ok"] is False
-    assert result_data["error_code"] == "WORKFLOW_BUSINESS_HOST_UNAVAILABLE"
-    assert result_data["effect_outcome"] == "not_started"
-    assert result_data["retryable"] is False
-    assert expected_target in result_data["next_action"]
-
-    contract = error_contract("WORKFLOW_BUSINESS_HOST_UNAVAILABLE")
-    assert contract.category == "state"
-    assert contract.retryable is False
-    assert contract.recommended_action == RecoveryAction.CHANGE_STRATEGY.value
-    assert "<" not in contract.recovery_hint and ">" not in contract.recovery_hint
 
 
-def test_workflows_host_not_ready_precedence_preserved_when_provider_wired(tmp_path: Path) -> None:
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-
-    def _disabled_provider():
-        raise HostAPIError("HOST_NOT_READY", 503, "not_started", "business spaces disabled")
-
-    tool = WorkflowsTool(tmp_path, business_binding_provider=_disabled_provider)
-    denied = tool.execute({"action": "workflows.list", "space_id": "sp-1"})
-    assert denied.ok is False
-    assert denied.error_code == "HOST_NOT_READY"
-    assert "WORKFLOW_BUSINESS_HOST_UNAVAILABLE" not in denied.output
 
 
 def test_user_config_schema_guides_compact_edits_to_compact_policy(

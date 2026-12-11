@@ -23,7 +23,6 @@ from agent_py_agent.agent.assets.workflow_store import (
 )
 from agent_py_agent.agent.common.nofollow_fs import read_text_beneath
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.models import (
     StepExecutionRecord,
@@ -355,30 +354,6 @@ def test_unattended_failure_transport_error_does_not_mask_run_status(tmp_path: P
 # WF-06 Tests: Lock Narrowing (WorkflowsTool & ScriptsTool)
 # ==============================================================================
 
-def test_workflows_tool_effective_resource_scopes_narrowing():
-    tool = WorkflowsTool(Path("/tmp/fake_owner"))
-
-    # Long-running execution actions MUST return () to avoid holding definition write locks
-    assert tool.effective_resource_scopes({"action": "run", "workflow_id": "flow_1"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "resume", "workflow_run_id": "r_1"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "cancel", "workflow_run_id": "r_1"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "workflows.run", "workflow_ref": "flow_1"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "workflow_runs.resume", "workflow_run_id": "r_1"}, None, Path("/tmp")) == ()
-
-    # Read-only actions return ()
-    assert tool.effective_resource_scopes({"action": "list"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "get", "workflow_id": "flow_1"}, None, Path("/tmp")) == ()
-    assert tool.effective_resource_scopes({"action": "versions", "workflow_id": "flow_1"}, None, Path("/tmp")) == ()
-
-    # Definition-mutating actions narrow to per-workflow identity
-    assert tool.effective_resource_scopes({"action": "save", "workflow_id": "flow_1"}, None, Path("/tmp")) == ("workflow:flow_1",)
-    assert tool.effective_resource_scopes({"action": "save", "workflow_id": "workflow:flow_1"}, None, Path("/tmp")) == ("workflow:flow_1",)
-    assert tool.effective_resource_scopes({"action": "delete", "workflow_id": "flow_1"}, None, Path("/tmp")) == ("workflow:flow_1",)
-    assert tool.effective_resource_scopes({"action": "workflows.update", "workflow_ref": "flow_2"}, None, Path("/tmp")) == ("workflow:flow_2",)
-    assert tool.effective_resource_scopes({"action": "workflows.enable", "workflow_ref": "flow_2"}, None, Path("/tmp")) == ("workflow:flow_2",)
-
-    # Creation with no supplied ID falls back to brief creation scope
-    assert tool.effective_resource_scopes({"action": "workflows.create", "definition": {}}, None, Path("/tmp")) == ("workflow:create",)
 
 
 def test_scripts_tool_effective_resource_scopes_narrowing():
@@ -396,32 +371,6 @@ def test_scripts_tool_effective_resource_scopes_narrowing():
     assert tool.effective_resource_scopes({"action": "register", "effects": "external", "descriptor": {"name": "New"}}, None, Path("/tmp")) == ("script:create",)
 
 
-def test_concurrent_run_flow_a_allows_saving_flow_b(tmp_path: Path):
-    """Diagnosed in Wave 1: WorkflowsTool owner lock prevented saving flow B while flow A was running.
-
-    Verify that with lock narrowing, flow A execution has zero lock contention with saving flow B.
-    """
-    owner_home = tmp_path / "owner"
-    owner_home.mkdir()
-
-    tool = WorkflowsTool(owner_home)
-
-    # Scopes for running workflow A
-    run_a_scopes = tool.effective_resource_scopes({"action": "run", "workflow_id": "flow_a"}, None, owner_home)
-    assert run_a_scopes == ()  # Run does not claim definition lock
-
-    # Scopes for saving unrelated workflow B
-    save_b_scopes = tool.effective_resource_scopes({"action": "save", "workflow_id": "flow_b"}, None, owner_home)
-    assert save_b_scopes == ("workflow:flow_b",)
-
-    # Scopes for editing workflow A while running
-    save_a_scopes = tool.effective_resource_scopes({"action": "save", "workflow_id": "flow_a"}, None, owner_home)
-    assert save_a_scopes == ("workflow:flow_a",)
-
-    # Sets of scopes do not overlap with run_a
-    assert set(run_a_scopes).intersection(set(save_b_scopes)) == set()
-    assert set(run_a_scopes).intersection(set(save_a_scopes)) == set()
-    assert set(save_b_scopes).intersection(set(save_a_scopes)) == set()
 
 
 # ==============================================================================

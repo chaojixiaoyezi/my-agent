@@ -23,7 +23,7 @@ METHOD_CATALOG_BUDGET_TOKENS = 2_500
 
 _METHOD_USAGE_INSTRUCTIONS = """### 固定方法用法
 - 先用 skill_search(action=get, skill_id=...) 读技能；绑定方法随技能下钻，未读不执行。
-- 用 scripts/workflows(action=list) 展开抽屉，再用 action=get 查看合同。⤷是直接绑定数，⏰是监控别名。
+- 用 scripts(action=list) 展开抽屉，再用 action=get 查看合同。⤷是直接绑定数，⏰是监控别名。
 - 目录不授予权限；参数、凭据和执行沿原工具校验。"""
 
 
@@ -203,7 +203,6 @@ def _level_lines(tree, level, *, pinned_skill_ids=()):
         if not is_pinned and is_opaque_undescribed_lesson_skill(node["name"], desc):
             continue
         skills.append(key)
-    workflows = [key for key in tree["roots"] if nodes[key]["kind"] == "workflow"]
     scripts = [key for key in tree["roots"] if nodes[key]["kind"] == "script"]
     badges = {}
     for badge in tree["monitors"]:
@@ -230,24 +229,17 @@ def _level_lines(tree, level, *, pinned_skill_ids=()):
         skill_lines.append(f"- {display_name}" + (f": {summary}" if summary else "") + id_suffix + suffix(key))
     lines = []
     if level == 5:
-        flow_count = sum(node["kind"] == "workflow" for node in nodes.values())
         script_count = sum(node["kind"] == "script" for node in nodes.values())
         monitor_count = len({badge["id"] for badge in tree["monitors"]})
-        lines.append(f"- workflow:{flow_count}; script:{script_count}; monitor:{monitor_count}; scripts/workflows(action=list)")
+        lines.append(f"- script:{script_count}; monitor:{monitor_count}; scripts(action=list)")
     elif level < 3:
-        for key in workflows:
-            node = nodes[key]
-            cap = 24 if level == 0 else 12 if level == 1 else 0
-            summary = _one_line(node.get("summary"), cap)
-            lines.append(f"- [workflow] {_one_line(node['id'])}" + (f": {summary}" if summary else "") + suffix(key))
         lines.extend(_drawers(nodes, scripts, "script"))
     else:
-        lines.extend(_drawers(nodes, workflows, "workflow", counts=level == 4))
         lines.extend(_drawers(nodes, scripts, "script", counts=level == 4))
     if level < 5:
-        visible_lines = set(skills) | (set(workflows) if level < 3 else set())
+        visible_lines = set(skills)
         for target in sorted(badges, key=lambda key: method_sort_key(nodes[key])):
-            if target not in visible_lines:
+            if target not in visible_lines and nodes[target]["kind"] != "workflow":
                 lines.append(f"- [⏰] {_alias_text(badges[target])}→{_one_line(target)}")
     return skill_lines, lines
 
@@ -255,7 +247,7 @@ def _level_lines(tree, level, *, pinned_skill_ids=()):
 # LLM: 原技能用法逐字保留；方法用法是固定常量，两者都属于预算，不含能力包区。
 # 函数用途: 装配可以直接进入系统提示的完整Available Skills块。
 def _assemble(header, skill_lines, method_lines, usage):
-    return "\n".join([*header, *skill_lines, "### 固定方法（工作流 / 脚本）", *method_lines]) + "\n\n" + usage + "\n\n" + _METHOD_USAGE_INSTRUCTIONS
+    return "\n".join([*header, *skill_lines, "### 固定方法（脚本）", *method_lines]) + "\n\n" + usage + "\n\n" + _METHOD_USAGE_INSTRUCTIONS
 
 
 # LLM: 超大技能库存只在末级按整行省略，保留固定用法和真实省略数，不按内容挑条目。

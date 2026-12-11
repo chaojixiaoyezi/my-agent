@@ -144,26 +144,6 @@ def test_read_projection_pending_preserves_partial_facts_and_original_code():
     assert error.details['projection_may_have_advanced'] is True
 
 
-def test_review_permission_refusal_keeps_action_and_human_hint_separate():
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.agent_core.self_map_bootstrap import _WorkflowToolDispatcher
-    from agent_py_agent.agent.workflows.business_scope import WorkflowPolicyRefusal
-
-    reads = []
-    snapshot = SimpleNamespace(runtime=lambda _name: None)
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id='local/main'),
-        tools=SimpleNamespace(runtime_snapshot=lambda allowed_tools=None, run_id="": snapshot))
-    dispatcher = _WorkflowToolDispatcher(agent, None, lambda read: reads.append(read))
-    step = SimpleNamespace(step_id='step', input_snapshot={})
-    with pytest.raises(WorkflowPolicyRefusal) as refused:
-        dispatcher.workflow_review_precondition(run=SimpleNamespace(owner_id='local/main'), step=step,
-            definition={'steps': [{'step_id': 'step', 'tool_spec': {'tool_name': 'missing', 'arguments': {}}}]},
-            engine=SimpleNamespace(), outputs={})
-    assert refused.value.error_code == 'WORKFLOW_TOOL_PERMISSION_DENIED'
-    assert refused.value.details == {'effect_outcome': 'not_started', 'recommended_action': 'request_permission',
-        'recovery_hint': '未读取资源；请由原执行者核对当轮工具授权与可用性。'}
-    assert reads == []
 
 
 def test_busy_control_and_reconciliation_keep_original_effect_uncertainty():

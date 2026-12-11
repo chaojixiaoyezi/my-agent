@@ -21,7 +21,7 @@ def business_projection(context):
     for family, title, purpose in (
             ('spaces', '业务空间', '管理业务空间、会话默认空间、包挂载、界面绑定、资产引用、策略与审批；与 /space 共用原服务'),
             ('background_agents', '后台代理与任务执行', '管理常驻后台代理、正式派活(tasks.assign/tasks.submit)、追问、子代理与执行记录；与 /team 共用原服务'),
-            ('business', '业务活动与工作流', '查询业务事件、日志、回执、用量与产物，管理订阅、业务工作流及资产版本读取/采用')):
+            ('business', '业务活动与订阅', '查询业务事件、日志、回执、用量与产物，管理事件订阅及资产版本读取/采用')):
         names = [spec.name for spec in specs if spec.category == family]
         if names:
             available = any(states.get(name) in {'ready', 'deferred'} for name in names)

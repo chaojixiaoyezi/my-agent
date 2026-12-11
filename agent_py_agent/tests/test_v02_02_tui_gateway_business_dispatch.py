@@ -105,16 +105,6 @@ def test_unchanged_controls_still_enter_the_outbox(raw: str, kind: str) -> None:
     assert [row.command_kind for row in reconciler.rows] == [kind]
 
 
-# 函数用途: 1f65ce598 把 /workflow 做成只读资产视图控制命令：进控制 outbox，原样重发给 Gateway，不再走业务适配器。
-def test_workflow_is_a_read_only_view_control_in_the_outbox() -> None:
-    runtime = TuiRuntime("v0202-workflow-control")
-    reconciler = _CaptureReconciler()
-    params = _control_params(runtime, running=False, reconciler=reconciler)
-
-    assert tui_actions._tui_submit_control_operation(params, "/workflow list") is True
-    assert [(row.command_kind, row.command_text) for row in reconciler.rows] == [("workflow", "/workflow list")]
-
-
 # ---------------------------------------------------------------------------
 # B / C 共用的 in-process loopback Gateway 与薄客户端
 # ---------------------------------------------------------------------------
@@ -307,7 +297,7 @@ def test_enter_replays_the_pty_probe_sequence(
     )
     _block_non_business_paths(monkeypatch, output)
 
-    for raw in ("/space list", "/space use space-1", "/workflow list", "/team list"):
+    for raw in ("/space list", "/space use space-1", "/team list"):
         input_area.text = raw
         tui_keybindings._submit_input_area(event, params)
 
@@ -318,8 +308,7 @@ def test_enter_replays_the_pty_probe_sequence(
         "background_agents.list",
     ]
     assert all(item["path"] == "/client/business" for item in business_only_wire)
-    # /workflow list 是只读视图控制命令（1f65ce598），进控制 outbox；/space、/team 仍只走业务适配器。
-    assert [(row.command_kind, row.command_text) for row in reconciler.rows] == [("workflow", "/workflow list")]
+    assert reconciler.rows == []
     assert IDLE_STOP_TEXT not in "\n".join(output)
 
 

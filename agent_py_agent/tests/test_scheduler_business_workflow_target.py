@@ -138,23 +138,8 @@ def test_failed_target_appends_original_local_chat_with_real_delivery(tmp_path, 
         assert not execution
 
 
-def test_raw_resume_missing_run_keeps_explicit_missing_error(tmp_path):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    result = WorkflowsTool(tmp_path).execute({'action': 'resume', 'workflow_run_id': 'missing-run'})
-    assert not result.ok
-    assert 'AttributeError' not in result.output
-    assert '不存在' in result.output or 'not found' in result.output.lower()
 
 
-@pytest.mark.parametrize('existing', ['', 'data', 'data/workflow_runs'])
-def test_missing_resume_parent_has_same_domain_error_and_creates_no_run(tmp_path, existing):
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    if existing:
-        (tmp_path / existing).mkdir(parents=True)
-    result = WorkflowsTool(tmp_path).execute({'action': 'resume', 'workflow_run_id': 'missing-run'})
-    assert not result.ok and '工作流运行记录不存在' in result.output
-    assert not (tmp_path / 'data/workflow_runs/missing-run').exists()
 
 
 def test_local_isolated_source_keeps_frozen_binding_without_creating_im_actor(tmp_path):
@@ -196,21 +181,3 @@ def test_local_isolated_source_keeps_frozen_binding_without_creating_im_actor(tm
         scheduled_execution_metadata(case.agent.scheduler_service, run)
 
 
-@pytest.mark.parametrize('outcome', ['not_started', 'unknown', 'committed'])
-def test_workflow_host_denial_retains_reason_and_effect(tmp_path, outcome):
-    from agent_py_agent.agent.plugin_host.errors import HostAPIError
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    error = HostAPIError('CAPABILITY_DENIED', 403, outcome,
-        'BUSINESS_ACTOR_SOURCE_MISSING。执行来源缺失，请从原会话重新发起。')
-    with patch('agent_py_agent.agent.tooling.workflows_tool._dispatch', side_effect=error):
-        result = WorkflowsTool(tmp_path).execute({'action': 'list'})
-    assert not result.ok
-    assert result.error_code == ('CAPABILITY_DENIED' if outcome == 'not_started' else 'TOOL_PERMISSION_DENIED')
-    assert result.reported_error_code == 'CAPABILITY_DENIED'
-    assert result.effect_outcome == ('not_started' if outcome == 'not_started' else 'unknown')
-    data = json.loads(result.output)
-    assert data['error_code'] == 'CAPABILITY_DENIED'
-    assert data['error'] == error.message
-    assert data['host_error']['outcome'] == outcome
-    assert list(tmp_path.iterdir()) == []

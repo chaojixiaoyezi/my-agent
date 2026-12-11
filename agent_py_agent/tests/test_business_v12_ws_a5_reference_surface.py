@@ -257,7 +257,7 @@ const assert = require('node:assert/strict');
   await surface.materials.listVersions('sp_1', 'ast_1');
   assert.equal(calls.at(-1).body.action, 'assets.versions.list');
 
-  // 3. Packages & workflows
+  // 3. Packages
   await surface.packages.catalogPackages();
   assert.equal(calls.at(-1).body.action, 'spaces.packages.catalog');
 
@@ -266,12 +266,6 @@ const assert = require('node:assert/strict');
 
   await surface.packages.previewPackages('sp_1', []);
   assert.equal(calls.at(-1).body.action, 'spaces.packages.preview');
-
-  await surface.packages.listWorkflows();
-  assert.equal(calls.at(-1).body.action, 'workflows.list');
-
-  await surface.packages.getWorkflow('wf_1');
-  assert.equal(calls.at(-1).body.action, 'workflows.get');
 
   // 4. Background team
   await surface.team.listAgents();
@@ -333,7 +327,7 @@ const assert = require('node:assert/strict');
   await surface.delivery.getPermissions({kind: 'background_main', id: 'ag_1'});
   assert.equal(calls.at(-1).body.action, 'permissions.get');
 
-  assert.equal(calls.length, 34, '34 个活体动作均已成功接线');
+  assert.equal(calls.length, 32, '32 个活体动作均已成功接线');
 })().catch(e => { console.error(e); process.exitCode = 1; });
     """)
 
@@ -349,7 +343,7 @@ def test_reference_surface_html_panels_and_buttons_contract():
     for button_id in (
         "controller-get", "submit", "task-assign", "interface-resolve",
         "asset-get", "asset-versions", "asset-register", "upload",
-        "packages-catalog", "packages-preview", "workflow-run",
+        "packages-catalog", "packages-preview",
         "team-get", "team-suspend", "team-resume", "team-retire", "team-send", "team-messages",
         "tool-calls-list", "tool-call-get", "events-list", "read-log",
         "changes-get", "policies-get", "permissions-get", "approval-decide",

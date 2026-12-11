@@ -58,7 +58,7 @@ def build_skill_transfer_spec():
                 '查询当前身份已发起或收到的 Skill 迁移清单状态与引用回执',
             ),
             avoid_when=(
-                '通用四类资产（workflow/script/monitor/skill）直接投递收件箱时优先用 asset_delivery',
+                '通用资产（script/monitor/skill）直接投递收件箱时优先用 asset_delivery',
                 '只是检索或查看本地可用 Skill 时用 skill_search，不要误创建迁移单',
             ),
             examples=(

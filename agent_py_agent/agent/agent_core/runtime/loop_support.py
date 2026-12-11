@@ -1862,7 +1862,7 @@ def _turn_preload_tool_names(agent, params: RuntimeLoopParams, seed: RuntimeTool
         additions.update(_background_preload_tool_names(params, attrs))
     if ((not background or params.allowed_tools is None)
             and _authoring_tools_requested(agent, params, seed, snapshot, attrs)):
-        additions.update({"skill_search", "scripts", "workflows"})
+        additions.update({"skill_search", "scripts"})
     return additions & available
 
 
@@ -1915,18 +1915,18 @@ def _background_preload_tool_names(params: object, attrs: dict) -> set[str]:
 
 
 # LLM: 这里只做软展示选择；正文关键词永不授予权限，名称必须来自冻结快照，沿用方法ID只取原method carrier。
-# 函数用途: 让Skill、脚本、工作流任务第一轮就有原生作者工具，普通问候不额外加载。
+# 函数用途: 让Skill与脚本任务第一轮就有原生作者工具，普通问候不额外加载。
 def _authoring_tools_requested(agent, params, seed, snapshot, attrs) -> bool:
     from ...capability.method_carry import prompt_method_ids
 
     if getattr(seed, "selected_skill_ids", ()) or prompt_method_ids(agent):
         return True
-    if any(attrs.get(key) for key in ("selected_skill_ids", "in_use_method_ids", "skill_id", "workflow_id", "script_id")):
+    if any(attrs.get(key) for key in ("selected_skill_ids", "in_use_method_ids", "skill_id", "script_id")):
         return True
-    if str(attrs.get("work_kind") or "").lower() in {"skill", "workflow", "script"}:
+    if str(attrs.get("work_kind") or "").lower() in {"skill", "script"}:
         return True
     prompt = str(getattr(params, "user_prompt", "") or "")
-    if re.search(r"(?<![a-z0-9_])(?:skills?|workflows?|scripts?)(?![a-z0-9_])|工作流|脚本", prompt, re.I):
+    if re.search(r"(?<![a-z0-9_])(?:skills?|scripts?)(?![a-z0-9_])|脚本", prompt, re.I):
         return True
     deferred = set(getattr(snapshot, "presentation_deferred_names", ()) or ())
     deferred.update(runtime.model_spec.name for runtime in getattr(snapshot, "runtimes", ())

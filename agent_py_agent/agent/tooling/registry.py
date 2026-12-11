@@ -725,9 +725,8 @@ def _deferred_tool_projection(registry, snapshot, allowed_tools=None):
 
 
 def _tool_search_index_spec(spec: ToolModelSpec) -> ToolModelSpec:
-    aliases = {"scripts": ("script", "脚本", "skill", "workflow", "工作流"),
-               "datasources": ("datasource", "数据源", "sqlite", "database", "数据库", "credential"),
-               "workflows": ("workflow", "工作流", "skill", "script", "脚本")}
+    aliases = {"scripts": ("script", "脚本", "skill"),
+               "datasources": ("datasource", "数据源", "sqlite", "database", "数据库", "credential")}
     words = aliases.get(spec.name, ())
     return fast_replace(spec, hints=fast_replace(spec.hints, keywords=(*spec.keywords, *words))) if words else spec
 
@@ -1737,13 +1736,7 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
     ceilings = action_ceilings(list(allowed)) if allowed is not None else {}
     regime = path_scope_regime(registry.owner_scope_root if owner_scope_root is None else owner_scope_root,
                                registry.path_access_mode)
-    # 按当前 live_config 动态收起 workflows.* 业务动作，避免 live_config 热切换时停留在构造期旧状态。
     effective_disabled, network_ceiling = _issued_tool_authority(registry)
-    live_config = getattr(registry._construction_params, "live_config", None)
-    if getattr(live_config, "business_spaces_enabled", True) is False:
-        from ..workflows.business_scope import WORKFLOW_ACTION_FIELDS
-
-        effective_disabled.update(f"workflows:{act}" for act in WORKFLOW_ACTION_FIELDS)
     runtimes: list[ToolRuntime] = []
     unavailable: list[tuple[str, str, str]] = []
     catalog_specs: list[ToolModelSpec] = []
@@ -1802,14 +1795,6 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
             else ()
         )
         catalog_spec = spec
-        if (
-            isinstance(catalog_spec, ToolModelSpec)
-            and name == "workflows"
-            and disabled_actions
-            and effective_actions
-            and len(effective_actions) < len(ceiling_actions)
-        ):
-            catalog_spec = _apply_tool_action_narrowing(tool, catalog_spec, frozenset(effective_actions))
         if isinstance(catalog_spec, ToolModelSpec) and (exposure is None or bool(getattr(exposure, "model_visible", True))):
             catalog_specs.append(catalog_spec)
         if name in effective_disabled:

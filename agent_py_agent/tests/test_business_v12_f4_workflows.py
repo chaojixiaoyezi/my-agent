@@ -178,48 +178,6 @@ def test_governance_consumed_before_real_script_effect(tmp_path, invalid):
 # LLM: 带冻结业务上下文的运行每步以当前Actor经共享复核（G5a-R1）；本测因此用真实空间服务、真实BusinessActor与真实
 #   spaces.create（MSG-033 决定A），不再用假Actor与不存在的空间；授权身份比较、二参上下文端口与全部原断言不变。
 # 函数用途: 验证原生工具消费业务服务、保留宿主引擎对象并在授权撤回与owner注入时如实未开始。
-def test_native_tool_consumes_business_service_and_preserves_host_engine(tmp_path):
-    from agent_py_agent.agent.conversation.business_access import BusinessActor
-    from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
-    from agent_py_agent.agent.conversation.business_spaces import BusinessSpaceService
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-    from agent_py_agent.agent.workflows.business_scope import WorkflowScopeService
-    from agent_py_agent.agent.workflows.engine import WorkflowEngine
-    from agent_py_agent.tests.test_workflow_script_engine import script, step
-
-    spaces = BusinessSpaceService(tmp_path, owner_id='alice', enabled=True)
-    actor = BusinessActor('alice', 'f4-native-user', spaces, lambda action, facts: True)
-    space = spaces.call('spaces.create', {'name': 'f4-native'}, actor=actor,
-                        idempotency_key='f4-native-space-create')['space_id']
-    authorized = {'value': True}
-    api = WorkflowScopeService(tmp_path, owner_id='alice',
-        authorize=lambda current, action, ref: current is actor and authorized['value'])
-    api.context_provider = lambda current, request: BusinessExecutionContext(
-        'alice', space, None, 'stask-original', 1, None, (), (), 'business.v1')
-    engine = WorkflowEngine(tmp_path)
-    original_runner = engine.runner
-    tool = WorkflowsTool(tmp_path, engine=engine)
-    tool.business_service, tool.business_actor_provider = api, lambda: actor
-    script(tmp_path)
-    created = tool.execute({'action': 'workflows.create', 'definition': definition(steps=[step()]),
-        'scope': {'scope_mode': 'spaces', 'space_ids': [space]}, 'idempotency_key': 'native-create'})
-    assert created.ok, created.output
-    assert created.result_envelope['scope']['space_ids'] == [space]
-    started = tool.execute({'action': 'workflows.run', 'workflow_ref': 'daily', 'space_id': space,
-                            'idempotency_key': 'native-run'})
-    assert started.ok, started.output
-    saved = engine.store.load_run(started.result_envelope['workflow_run_id'])
-    assert saved.status == 'succeeded' and saved.business_context['task_id'] == 'stask-original'
-    assert saved.scope_revision == 1 and saved.final_output == {'value': 1}
-    assert engine.runner is original_runner and engine.run_authorizer is None
-    replay = tool.execute({'action': 'workflows.run', 'workflow_ref': 'daily', 'space_id': space,
-                           'idempotency_key': 'native-run'})
-    assert replay.ok and replay.result_envelope == started.result_envelope
-    authorized['value'] = False
-    denied = tool.execute({'action': 'workflows.get', 'workflow_ref': 'daily'})
-    assert not denied.ok and denied.effect_outcome == 'not_started'
-    injected = tool.execute({'action': 'workflows.get', 'workflow_ref': 'daily', 'owner_id': 'alice'})
-    assert not injected.ok and injected.error_code == 'TOOL_INVALID_ARGUMENTS'
 
 
 # LLM: 同一原运行保留已完成控制回执，取消结清终态不改写业务结果。
@@ -309,89 +267,10 @@ def test_cancel_settled_terminal_acknowledges_control_without_rewriting_result(t
     assert engine.store.load_run(record.workflow_run_id).to_dict() == current.to_dict()
 
 
-@pytest.mark.parametrize(('query', 'expected'), [
-    ('probe-', {'probe-one', 'probe-three'}),
-    ('中文巡检', {'probe-one', 'other-two'}),
-    ('other-', {'other-two'}),
-    ('不存在', set()),
-    ('', {'probe-one', 'other-two', 'probe-three'}),
-])
-def test_native_and_business_workflow_query_share_name_or_id_matching(tmp_path, query, expected):
-    import json
-
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    api, actor, _ = service(tmp_path)
-    for identifier, display in [('probe-one', '中文巡检'), ('other-two', '中文巡检'), ('probe-three', '其它日报')]:
-        body = definition(identifier)
-        body['descriptor']['name'] = display
-        api.execute('workflows.create', {'definition': body}, actor=actor, idempotency_key=identifier)
-    tool = WorkflowsTool(tmp_path, store=api.store)
-    result = tool.execute({'action': 'list', 'query': query})
-    assert result.ok, result.output
-    native = {item['descriptor']['id'] for item in json.loads(result.output)['workflows']}
-    request = {'query': query, 'limit': 1}
-    business = set()
-    while True:
-        page = api.execute('workflows.list', request, actor=actor)
-        business.update(item['workflow_ref'] for item in page['items'])
-        if not page['next_cursor']:
-            break
-        request = {**request, 'cursor': page['next_cursor']}
-    assert native == business == expected
-    assert len(api.store.list_workflows()) == 3, '既有无参Store接口保持兼容'
 
 
-def test_workflow_query_keeps_native_hidden_and_business_authorization_filters(tmp_path):
-    import json
-
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    api, actor, _ = service(tmp_path)
-    for identifier, hidden in [('probe-visible', False), ('probe-hidden', True)]:
-        body = definition(identifier)
-        body['descriptor'].update(name='中文巡检', metadata={'hidden': hidden})
-        api.execute('workflows.create', {'definition': body}, actor=actor, idempotency_key=identifier)
-    result = WorkflowsTool(tmp_path, store=api.store).execute({'action': 'list', 'query': 'probe-'})
-    assert result.ok, result.output
-    assert [item['descriptor']['id'] for item in json.loads(result.output)['workflows']] == ['probe-visible']
-    api.authorize = lambda current, action, ref: current is actor and ref != 'probe-hidden'
-    page = api.execute('workflows.list', {'query': 'probe-', 'limit': 1}, actor=actor)
-    assert [item['workflow_ref'] for item in page['items']] == ['probe-visible']
-    assert page['next_cursor'] is None
 
 
-@pytest.mark.parametrize(('filters', 'expected'), [
-    ({}, {'active-space', 'recycled-space', 'legacy'}),
-    ({'lifecycle': 'active'}, {'active-space', 'legacy'}),
-    ({'lifecycle': 'recycled'}, {'recycled-space'}),
-    ({'lifecycle': 'all'}, {'active-space', 'recycled-space', 'legacy'}),
-    ({'scope_mode': 'spaces'}, {'active-space', 'recycled-space'}),
-    ({'scope_mode': 'owner_global'}, {'legacy'}),
-    ({'space_id': 's1'}, {'active-space', 'legacy'}),
-    ({'space_id': 's2', 'lifecycle': 'recycled'}, {'recycled-space'}),
-    ({'space_id': 'other'}, {'legacy'}),
-])
-def test_native_list_explicit_state_filters_keep_legacy_hidden_and_default_semantics(tmp_path, filters, expected):
-    import json
-
-    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
-
-    api, actor, _ = service(tmp_path, references=lambda _ref: {'coverage': 'complete', 'blockers': []})
-    for identifier, lifecycle, space, hidden in [('active-space', 'active', 's1', False),
-            ('recycled-space', 'recycled', 's2', False), ('hidden-recycled', 'recycled', 's2', True)]:
-        body = definition(identifier)
-        body['descriptor'].update(name='中文流程', metadata={'hidden': hidden})
-        api.execute('workflows.create', {'definition': body,
-            'scope': {'scope_mode': 'spaces', 'space_ids': [space]}}, actor=actor, idempotency_key=identifier)
-        if lifecycle == 'recycled':
-            api.execute('workflows.recycle', {'workflow_ref': identifier}, actor=actor,
-                        expected_revision=1, idempotency_key='recycle-' + identifier)
-    api.store.save_workflow(definition('legacy'))
-    result = WorkflowsTool(tmp_path, store=api.store).execute({'action': 'list', **filters})
-    assert result.ok, result.output
-    assert {row['descriptor']['id'] for row in json.loads(result.output)['workflows']} == expected
-    assert {row['workflow_ref'] for row in api.execute('workflows.list', {}, actor=actor)['items']} == {'active-space', 'legacy'}
 
 
 def test_business_list_parses_workflow_state_once_per_authorized_definition(tmp_path, monkeypatch):

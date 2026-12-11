@@ -366,7 +366,7 @@ def render_turn_recommendations(text, descriptors, *, owner_home=None, monitors=
 def authorized_asset_tools(snapshot, allowed_tools=None):
     result = []
     runtime_for = getattr(snapshot, 'runtime', None)
-    for name in ('scripts', 'workflows'):
+    for name in ('scripts',):
         if allowed_tools is not None and name not in allowed_tools:
             continue
         if getattr(snapshot, 'allowed_tools', None) is not None and name not in snapshot.allowed_tools:
@@ -394,7 +394,7 @@ def current_asset_tools(agent, snapshot=None, allowed_tools=None):
         allowed_tools = getattr(params, 'allowed_tools', None)
     if snapshot is None:
         snapshot = getattr(params, 'tool_runtime_snapshot', None)
-    names = ('scripts', 'workflows')
+    names = ('scripts',)
     if snapshot is not None:
         names = authorized_asset_tools(snapshot)
     if allowed_tools is None and snapshot is None:

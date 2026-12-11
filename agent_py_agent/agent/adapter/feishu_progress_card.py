@@ -20,7 +20,6 @@ _TOOL_LABELS = {
     "list_files": "查看目录",
     "search_files": "搜索文件",
     "scripts": "执行脚本",
-    "workflows": "执行流程",
     "web_search": "搜索网页",
     "fetch_url": "读取网页",
     "create_subagents": "创建子代理",

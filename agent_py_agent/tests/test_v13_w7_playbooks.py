@@ -376,38 +376,6 @@ def canonical_facts(facts):
 
 # LLM: 此测试必须穿过实际通用终结口，不能手动调用 guard 代替接线。
 # 函数用途: 证明合法 JSON 但跨目录的引用被终结为 JOB_RESULT_INVALID。
-@pytest.mark.parametrize('script_id, expected_state', [('mounted-script', 'completed'), ('not-mounted', 'failed')])
-def test_actual_async_job_finalization_rejects_unmounted_reference(v13_host, monkeypatch, script_id, expected_state):
-    from agent_py_agent.agent.gateway_parts import business_api_v13 as foundation
-    call = _call(v13_host, 'async_jobs.get', {'job_id': 'job-reference-check'})
-    definition = _valid_definition()
-    definition['steps'][0]['script_id'] = script_id
-    model_result = {'definition': definition, 'referenced': {'skill_ids': [],
-                    'script_ids': [script_id], 'monitor_rule_ids': []}, 'warnings': []}
-    row = {'job_id': 'job-reference-check', 'owner_id': call.owner_id, 'kind': 'workflow_draft',
-           'action': 'workflows.draft_from_prompt', 'subject_id': call.subject_id, 'space_id': 'space-test',
-           'agent_id': 'agent-test', 'task_id': 'task-test', 'operation_id': 'operation-test',
-           'state': 'accepted', 'result': None, 'error': None, 'revision': 1,
-           'context_facts': {'skill_ids': [], 'script_ids': ['mounted-script'], 'monitor_rule_ids': []},
-           'created_at': '2026-11-02T00:00:00Z', 'updated_at': '2026-11-02T00:00:00Z'}
-    v13_seed(call.owner_home, 'async_jobs', {'job-reference-check': row})
-
-    # LLM: 只提供原任务读取和消息内容，终结路由和注册 finalizer 保持产品本身。
-    # 函数用途: 模拟一个完成任务的准确 task_id 输出。
-    def frozen(current, action, params, *, idempotency_key=None, expected_revision=None):
-        if action == 'tasks.get':
-            return {'task': {'status': 'done'}}
-        assert action == 'messages.list'
-        return {'items': [{'task_id': 'task-test', 'role': 'assistant', 'text': json.dumps(model_result)}],
-                'next_cursor': None}
-
-    monkeypatch.setattr(foundation, 'v13_call_frozen', frozen)
-    result = foundation._async_jobs_get(call)
-    assert result['state'] == expected_state
-    if expected_state == 'failed':
-        assert result['result'] is None and result['error']['code'] == 'JOB_RESULT_INVALID'
-    else:
-        assert result['result'] == model_result and result['error'] is None
 
 
 # LLM: 只声称本机真实运输和原后台接单，不把 Echo 当成真实模型草案生成验收。

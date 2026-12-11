@@ -291,7 +291,7 @@ class RemoteAgentPushTool(BaseTool):
             ),
             avoid_when=(
                 "同一宿主本用户不同会话间发消息或派任务时用 send_session_message / create_session_task",
-                "本会话内并行拆分子任务时用 create_subagents；跨用户投递脚本/工作流/Skill 资产时用 asset_delivery",
+                "本会话内并行拆分子任务时用 create_subagents；跨用户投递脚本/Skill 资产时用 asset_delivery",
             ),
             keywords=("远端", "推送", "节点", "事件", "remote", "push"),
             examples=(
