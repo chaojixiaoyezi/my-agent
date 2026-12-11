@@ -1,6 +1,8 @@
 # LLM: 真实SimpleAgent注册的scripts/workflows工具与真实调度账本，TUI(local/main)与飞书owner同测；不调用模型。
 # 模块用途: 守住12-11用户决定：固定脚本、工作流、监控都有 search，和 skill_search 同一套打分；中文查询里的少见词
 #   （"周报"）不被"统计/汇总/报告"这类处处都有的词压下去（MiniMax 第 5 轮 s61：周报工作流排在 8 名外，模型重写了一遍）。
+from pathlib import Path
+
 import pytest
 
 from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
@@ -62,6 +64,13 @@ def test_scripts_and_workflows_search_find_the_weekly_report_first(tmp_path, mon
     assert scripts[0]["script_id"] == "weekly" and scripts[0]["name"] == "销售周报" and len(scripts) == 3
     workflows = _ok(_tool(agent, "workflows", action="search", query=QUERY))["workflows"]
     assert workflows[0]["workflow_id"] == "weekly_flow" and "周报" in workflows[0]["description"]
+    # 一条坏记录不让搜索失败：可读的照常排，坏的单独列出。
+    broken = Path(agent.tools.tools["workflows"].owner_home) / "workflows" / "broken_wf"
+    broken.mkdir(parents=True)
+    (broken / "workflow.json").write_text("{not json", encoding="utf-8")
+    found = _ok(_tool(agent, "workflows", action="search", query=QUERY))
+    assert found["workflows"][0]["workflow_id"] == "weekly_flow"
+    assert [row["workflow_id"] for row in found["unreadable"]] == ["broken_wf"]
     result, payload = _tool(agent, "scripts", action="search")
     assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS" and payload["required"] == ["query"]
 
@@ -77,3 +86,7 @@ def test_schedule_search_finds_the_monitor_by_plain_words(tmp_path, owner):
             asset_change=MonitorAssetChange(description=text)))
     jobs = _ok(_schedule(host, "gateway", "那个周报监控", action="search", query=QUERY))["jobs"]
     assert jobs[0]["name"] == "销售周报" and jobs[0]["status"] == "active" and jobs[0]["job_id"].startswith("job_")
+    # 漏了 query：明确说缺什么、怎么填，不是"调度不可用、结果未知"。
+    result, payload = _schedule(host, "gateway", "那个周报监控", action="search")
+    assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS" and "query" in payload["error"], payload
+    assert result.effect_outcome == "not_started"

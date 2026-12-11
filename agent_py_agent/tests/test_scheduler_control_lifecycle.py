@@ -128,9 +128,11 @@ def test_takeover_tool_uses_frozen_actor_no_target_parameter(tmp_path):
     agent, _source, _private, job, actor, _scope = local_case(tmp_path)
     agent._current_run_params = RunParams(request_id='tool', host_channel_actor=actor,
         task_attributes={'conversation_thread_id': actor.source_thread_id})
-    result = ScheduleTool(agent).execute({'action': 'takeover', 'job_id': job['job_id'], 'expected_version': job['version']})
-    assert result.ok, result.output
-    assert json.loads(result.output)['job']['notification_binding_version'] == 1
+    # 模型不带版本号；同一个聊天重复接管，原样返回，不报版本冲突。
+    for _ in range(2):
+        result = ScheduleTool(agent).execute({'action': 'takeover', 'job_id': job['job_id']})
+        assert result.ok, result.output
+        assert json.loads(result.output)['job']['notification_binding_version'] == 1
     schema = ScheduleTool(agent).model_spec.input_schema['properties']
     assert 'notification_binding' not in schema and 'recipient' not in schema
 

@@ -85,9 +85,9 @@ def _refused(pair, *, unattended):
 
 # LLM: 用参数构造本轮运行事实：gateway用户轮带原话；后台唤醒轮是无人值守。
 # 函数用途: 在指定运行事实下执行一组工具调用。
-def _in_run(agent, source, prompt, calls, *, run_id=None):
+def _in_run(agent, source, prompt, calls, *, run_id=None, request_id=None):
     run_id = run_id or f"run-{source}"
-    params = RunParams(run_id=run_id, request_id=f"req-{run_id}", attempt_id=f"att-{run_id}", save=False,
+    params = RunParams(run_id=run_id, request_id=request_id or f"req-{run_id}", attempt_id=f"att-{run_id}", save=False,
                        source=source, root_user_prompt=prompt, task_attributes={"conversation_thread_id": "thread-1"})
     with host_turn_scope(agent, "", params, reason="p14", tool_rounds=1) as turn:
         results = [call() for call in calls]
@@ -147,9 +147,10 @@ def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_an
     _ok(scratch)
     assert _ok(scratch_delete)["deleted"] is True
     assert _ok(_tool(agent, "workflows", action="get", workflow_id="mail_flow"))["descriptor"]["id"] == "mail_flow"
+    # 同一会话任务的下一条消息沿用同一 run_id（宿主按 task 续挂），只有 request_id 换新。
     (answered,) = _in_run(agent, "gateway", "删吧，监控我自己处理", [
         lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
-    ], run_id="turn-2")
+    ], run_id="turn-1", request_id="req-turn-2")
     assert _ok(answered)["deleted"] is True
     assert _ok(_tool(agent, "scripts", action="get", script_id="check_mail"))["code"] == CODE_V2
 

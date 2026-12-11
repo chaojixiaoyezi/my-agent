@@ -1003,7 +1003,7 @@ class _SchedulerJobOperations:
         with self._mutation_scope() as (store, admission):
             job = self._require_job(store, job_id)
             if job['status'] == 'deleted':
-                if expected_version not in {job['version'], job.get('delete_expected_version')}:
+                if expected_version is not None and expected_version not in {job['version'], job.get('delete_expected_version')}:
                     raise SchedulerConflictError('job version changed')
                 return deepcopy(job)
             job = self._require_mutable_job(store, job_id, expected_version)

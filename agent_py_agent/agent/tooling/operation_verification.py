@@ -514,8 +514,9 @@ def _record_refs(record: dict[str, object]) -> list[str]:
     # 外置的大输出只给逻辑引用 scoped_call_id：宿主内部的 blob 路径不外露，模型照抄路径去 read_artifact 会找不到
     # （MiniMax 第 5 轮 12 次读回失败里 7 次是照抄了这里的路径）。
     internal: set[str] = set()
-    if record.get("output_externalized") is True:
-        internal = {str(record.get(key) or "").strip() for key in ("output_path", "artifact_ref")} - {""}
+    if record.get("output_externalized") is True or record.get("source_output_archived") is True:
+        internal = {str(record.get(key) or "").strip()
+                    for key in ("output_path", "artifact_ref", "source_output_path", "source_artifact_ref")} - {""}
         _append_ref(refs, record.get("scoped_call_id"))
     for key in (
         "effect_source_ref",

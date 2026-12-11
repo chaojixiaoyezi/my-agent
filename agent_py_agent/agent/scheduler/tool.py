@@ -737,6 +737,8 @@ class ScheduleTool(BaseTool):
                     schedule_kinds=sorted({rule['schedule']['kind'] for job in jobs for rule in job.get('rules') or [job]}))
             return _success(action, {"scheduler": facts})
         if action == "search":
+            if not str(params.get("query") or "").strip():
+                return _error('search 需要 query：用一句话写要找的监控，中文即可，例如 query="周报"。', 'TOOL_INVALID_ARGUMENTS')
             return _success(action, {"jobs": _search_monitors(self.agent, repository, params)})
         if action == "list":
             jobs, errors = repository.list_jobs()
@@ -779,7 +781,7 @@ class ScheduleTool(BaseTool):
             return self._shadow(repository, action, job_id, params)
         if action == 'revert':
             if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
-                return _error('改回去只需要 job_id，可选 expected_version。', 'TOOL_INVALID_ARGUMENTS')
+                return _error('改回去只需要 job_id，其他参数都去掉。', 'TOOL_INVALID_ARGUMENTS')
             expected = _expected_version(params)
             if isinstance(expected, ToolHandlerOutcome):
                 return expected
@@ -1286,9 +1288,7 @@ def _optional_int(value: object) -> int | None:
 def _search_monitors(agent, repository, params: dict[str, object]) -> list[dict[str, object]]:
     from ..capability.router import CapabilityCard, rank_cards
 
-    query = str(params.get("query") or "").strip()
-    if not query:
-        raise ValueError("search 需要 query：一句话写要找的监控，中文即可")
+    query = str(params.get("query")).strip()
     jobs = _visible_jobs(agent, repository.list_jobs()[0])
     blocks = read_description_blocks(repository.root, [str(job["job_id"]) for job in jobs], owner=repository.owner)
     cards = {str(job["job_id"]): CapabilityCard(

@@ -1615,18 +1615,28 @@ class WorkflowsTool(BaseTool):
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()
         if action == 'list':
+            # 一条坏记录不能让整个列表或搜索失败：可读的照常给出，坏的单独列 ID 和原因。
+            errors = []
             listed = {'workflows': _with_list_descriptions(self.owner_home, 'workflow', [
-                _plain(item) for item in store.list_workflows()
+                _plain(item) for item in store.list_workflows(errors=errors)
                 if item.descriptor.metadata.get('hidden') is not True
                 and workflow_list_matches(item, params, default_lifecycle='all')], lambda row: row['descriptor'])}
             drafts = self._list_drafts(params)
-            return {**listed, 'drafts': drafts} if drafts else listed
+            listed = {**listed, 'drafts': drafts} if drafts else listed
+            if errors:
+                listed['unreadable'] = [{'workflow_id': entry['id'], 'reason': entry['reason']} for entry in errors]
+            return listed
         if action == 'search':
-            rows = [_plain(item) for item in store.list_workflows() if item.descriptor.metadata.get('hidden') is not True
+            errors = []
+            rows = [_plain(item) for item in store.list_workflows(errors=errors)
+                    if item.descriptor.metadata.get('hidden') is not True
                     and workflow_list_matches(item, {}, default_lifecycle='active')]
-            return {'workflows': search_owned_assets(self.owner_home, 'workflow', rows, params['query'],
-                                                     limit=params.get('limit', 8), descriptor_of=lambda row: row['descriptor'],
-                                                     id_key='workflow_id')}
+            found = {'workflows': search_owned_assets(self.owner_home, 'workflow', rows, params['query'],
+                                                      limit=params.get('limit', 8), descriptor_of=lambda row: row['descriptor'],
+                                                      id_key='workflow_id')}
+            if errors:
+                found['unreadable'] = [{'workflow_id': entry['id'], 'reason': entry['reason']} for entry in errors]
+            return found
         workflow_id = params['workflow_id']
         if action == 'versions':
             return {'versions': list_versions(self.owner_home, 'workflow', workflow_id, limit=params.get('limit', 20))}

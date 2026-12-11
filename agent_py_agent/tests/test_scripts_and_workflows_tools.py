@@ -1713,3 +1713,8 @@ def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path)
     payload = json.loads(listed.output)
     assert [row['id'] for row in payload['scripts']] == ['good_one']
     assert [row['script_id'] for row in payload['unreadable']] == ['broken_one']
+    searched = tool.execute({'action': 'search', 'query': '可读脚本'})
+    assert searched.ok, searched.output
+    payload = json.loads(searched.output)
+    assert [row['script_id'] for row in payload['scripts']] == ['good_one']
+    assert [row['script_id'] for row in payload['unreadable']] == ['broken_one']

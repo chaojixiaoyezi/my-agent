@@ -168,7 +168,7 @@ def takeover_notifications(agent, repository, job_id, expected_version, actor):
         'binding': actor.binding(), 'admin_bound_at': identity.bound_at, 'request_id': actor.entry_request_id}
     bound_notification_thread(agent, binding)
     if previous and all(previous[key] == binding[key] for key in ('owner', 'source_thread_id', 'binding', 'admin_bound_at')):
-        if int(job['version']) != expected_version:
+        if expected_version is not None and int(job['version']) != expected_version:
             raise SchedulerConflictError('job version changed')
         return job
     return repository.update_notification_binding(job_id, binding, expected_version=expected_version)

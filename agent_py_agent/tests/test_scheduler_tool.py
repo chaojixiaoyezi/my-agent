@@ -277,6 +277,16 @@ def test_schedule_create_refuses_to_guess_thread_or_skill(tmp_path) -> None:
     assert invalid_grace.error_code == "SCHEDULER_INVALID_SCHEDULE"
 
 
+def test_deleting_again_without_a_version_returns_the_deleted_monitor(tmp_path) -> None:
+    tool = ScheduleTool(agent := _agent(tmp_path))
+    job = _payload(tool.execute({"action": "create", "description": "合成监控说明", "name": "gone", "prompt": "test",
+                                 "schedule_kind": "every", "every_seconds": 600}))["job"]
+    # 宿主（/schedule）带版本号删掉的监控，模型再删一次不带版本号：原样返回已删除，不报版本冲突。
+    agent.scheduler_repository.delete_job(job["job_id"], expected_version=job["version"])
+    again = tool.execute({"action": "delete", "job_id": job["job_id"]})
+    assert again.ok, again.output
+
+
 def test_schedule_mutations_need_no_version_and_run_now_is_durable(tmp_path) -> None:
     agent = _agent(tmp_path)
     tool = ScheduleTool(agent)

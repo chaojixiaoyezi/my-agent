@@ -229,13 +229,14 @@ def change_approval_error(owner_home, kind, asset_id, *, params, action):
 
 
 # LLM: 没有工作流或监控用它就放行；有的话同一会话里第一次删除只提示、不删，下一轮（用户已回答）再删就放行。
-#   分不出轮次（没有运行号）时放行，不能把删除永远卡住；同一轮里重试仍然提示，逼模型先问用户。
+#   轮次按每条用户消息的 request_id 分：同一会话任务的后续轮沿用同一 run_id（runtime_mixin 按 task 续挂），
+#   不能用 run_id 分轮。分不出轮次时放行，不能把删除永远卡住；同一轮里重试仍然提示，逼模型先问用户。
 # 函数用途: 返回 None 表示可以删，否则返回 ASSET_IN_USE_ASK_USER（未删除）。
 def _delete_in_use_error(owner_home, kind, asset_id, params):
     rows = inventory(owner_home)
     users = dependents(owner_home, kind, asset_id, descriptors=rows)
     monitors = monitors_affected(owner_home, kind, asset_id, descriptors=rows)
-    run = str(getattr(params, 'run_id', '') or '')
+    run = str(getattr(params, 'request_id', '') or getattr(params, 'run_id', '') or '')
     if not (users or monitors) or not run:
         return None
     attributes = getattr(params, 'task_attributes', None)

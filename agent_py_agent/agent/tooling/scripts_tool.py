@@ -932,7 +932,7 @@ class ScriptsTool(BaseTool):
                 exc,
             )
             return _outcome('scripts', body, False, err_code,
-                            effect_outcome='not_started' if params.get('action') in {'list', 'get', 'versions', 'diff', 'check_sources'} else '')
+                            effect_outcome='not_started' if params.get('action') in {'list', 'search', 'get', 'versions', 'diff', 'check_sources'} else '')
 
     # LLM: action精确枚举；check_sources刷新而get稳定，运行仍经源硬门；workspace/runner仅取原宿主绑定。
     # 函数用途: 将公开动作交给原领域存储、实时检查或执行器。
@@ -947,9 +947,13 @@ class ScriptsTool(BaseTool):
                 result['unreadable'] = [{'script_id': entry['id'], 'reason': entry['reason']} for entry in errors]
             return result
         if action == 'search':
-            return {'scripts': search_owned_assets(self.owner_home, 'script', _plain(store.list_scripts()), params['query'],
-                                                   limit=params.get('limit', 8), descriptor_of=lambda row: row,
-                                                   id_key='script_id')}
+            errors = []
+            result = {'scripts': search_owned_assets(self.owner_home, 'script', _plain(store.list_scripts(errors=errors)),
+                                                     params['query'], limit=params.get('limit', 8),
+                                                     descriptor_of=lambda row: row, id_key='script_id')}
+            if errors:
+                result['unreadable'] = [{'script_id': entry['id'], 'reason': entry['reason']} for entry in errors]
+            return result
         if action == 'promote_draft':
             return self._promote_draft(params)
         if action in ('promote', 'reject_candidate'):

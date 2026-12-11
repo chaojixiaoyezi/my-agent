@@ -197,8 +197,14 @@ def test_externalized_output_refs_are_the_logical_ref_not_the_blob_path() -> Non
          "scoped_call_id": "gwreq-msg-1:call-list", "tool_result_envelope": {"path": blob}},
         {"tool": "write_file", "call_id": "call-write", "tool_round": 1, "ok": True, "status": "ok",
          "handler_executed": True, "output_path": "/work/report.csv"},
+        # 大的有界 read_file：输出照常给了模型，宿主另存一份；这份的路径同样不外露。
+        {"tool": "read_file", "call_id": "call-read", "tool_round": 1, "ok": True, "status": "ok",
+         "handler_executed": True, "output_externalized": False, "output_path": "", "artifact_ref": blob,
+         "source_output_archived": True, "source_output_path": blob, "source_artifact_ref": blob,
+         "scoped_call_id": "gwreq-msg-1:call-read"},
     ]))
-    assert [item["refs"] for item in payload["calls"]] == [["gwreq-msg-1:call-list"], ["/work/report.csv"]]
+    assert [item["refs"] for item in payload["calls"]] == [
+        ["gwreq-msg-1:call-list"], ["/work/report.csv"], ["gwreq-msg-1:call-read"]]
 
 
 def test_current_turn_projects_only_valid_applied_tool_approval() -> None:
