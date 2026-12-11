@@ -1540,12 +1540,12 @@
       "description": "读者在写者闸门上礼让的最长秒数：超过就不再等、直接去取根共享锁，避免跨根读写互等成环；调用链截止点更早时以截止点为准。"
     },
     {
-      "name": "_DELETE_ANNOUNCED_LIMIT",
+      "name": "_DELETE_ANNOUNCED_ENTRIES",
       "file": "agent_py_agent/agent/assets/asset_dependents.py",
       "value": 256,
-      "unit": "",
-      "category": "上限预算",
-      "description": ""
+      "unit": "条",
+      "category": "其它",
+      "description": "删除提示最多记这么多条，满了整表清空（只会让模型再问一次用户）。"
     },
     {
       "name": "_DELETE_ANNOUNCED_TTL_SECONDS",
@@ -1553,7 +1553,7 @@
       "value": 3600.0,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "删除提示的有效期秒数：超过后再删按第一次处理，重新提示。"
     },
     {
       "name": "DESCRIPTION_CHANGE_SUMMARY_MAX_SIZE",
@@ -14769,7 +14769,7 @@
       "value": 2,
       "unit": "小时",
       "category": "其它",
-      "description": "模型起的后台命令默认最长运行小时数与上限（用户明确要更久才放宽）。"
+      "description": "模型起的后台命令默认最长运行小时数，到点由后台宿主停掉。"
     },
     {
       "name": "BACKGROUND_MAX_HOURS",
@@ -14777,7 +14777,7 @@
       "value": 72,
       "unit": "小时",
       "category": "上限预算",
-      "description": ""
+      "description": "后台命令最长运行小时数上限：用户明确要更久时也不超过它。"
     },
     {
       "name": "_CLEANUP_WARNING_PID_LIMIT_COUNT",

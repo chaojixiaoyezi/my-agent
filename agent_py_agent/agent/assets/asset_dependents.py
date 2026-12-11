@@ -156,7 +156,9 @@ _KIND_LABELS = {'script': '固定脚本', 'workflow': '工作流', 'monitor': '�
 # 已把"删了会影响谁"交给模型的删除：(owner_home, 会话, kind, asset_id) -> (那次提示所在的运行, monotonic 时间)。
 #   只在本进程内存：网关重启或满额清空后丢失只会让模型再问一次用户（安全方向）。单个 dict 操作是原子的，不加锁。
 _DELETE_ANNOUNCED: dict[tuple[str, str, str, str], tuple[str, float]] = {}
-_DELETE_ANNOUNCED_LIMIT = 256
+# 删除提示最多记这么多条，满了整表清空（只会让模型再问一次用户）。
+_DELETE_ANNOUNCED_ENTRIES = 256
+# 删除提示的有效期秒数：超过后再删按第一次处理，重新提示。
 _DELETE_ANNOUNCED_TTL_SECONDS = 3600.0
 
 
@@ -248,7 +250,7 @@ def _delete_in_use_error(owner_home, kind, asset_id, params):
         _DELETE_ANNOUNCED.pop(key, None)
         return None
     if not fresh:
-        if len(_DELETE_ANNOUNCED) >= _DELETE_ANNOUNCED_LIMIT:
+        if len(_DELETE_ANNOUNCED) >= _DELETE_ANNOUNCED_ENTRIES:
             _DELETE_ANNOUNCED.clear()  # 清空只会让模型再问一次用户
         _DELETE_ANNOUNCED[key] = (run, now)
     names = {row['id']: row.get('name') or row['id'] for row in rows if row.get('kind') == 'monitor'}

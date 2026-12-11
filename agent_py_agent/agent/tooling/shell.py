@@ -609,8 +609,9 @@ logger = logging.getLogger(__name__)
 _MAX_BG_LOG_BYTES = (
     1_000_000_000  # 后台命令日志字节上限(1GB);超限杀进程组,防失控/恶意命令写满磁盘(审计 #16)
 )
-# 模型起的后台命令默认最长运行小时数与上限（用户明确要更久才放宽）。
+# 模型起的后台命令默认最长运行小时数，到点由后台宿主停掉。
 BACKGROUND_DEFAULT_HOURS = 2
+# 后台命令最长运行小时数上限：用户明确要更久时也不超过它。
 BACKGROUND_MAX_HOURS = 72
 # 进程管道排空超时 2 秒：收尾时防止子进程输出把管道堵死。
 _PROCESS_PIPE_DRAIN_SECONDS = 2.0
