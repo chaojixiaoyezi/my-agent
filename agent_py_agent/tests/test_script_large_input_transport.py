@@ -25,7 +25,8 @@ assert os.environ['MY_AGENT_SCRIPT_INPUT_MODE'] == 'file'
 path = pathlib.Path(os.environ['MY_AGENT_SCRIPT_INPUT_FILE'])
 assert path.read_bytes() == raw
 assert stat.S_IMODE(path.stat().st_mode) == 0o600
-assert path.parent == pathlib.Path.cwd()
+assert path.parent == pathlib.Path(os.environ['TMPDIR'])
+assert pathlib.Path.cwd() == pathlib.Path(os.environ['MY_AGENT_SCRIPT_DATA_DIR'])
 assert 'HOST_TRANSPORT_SECRET' not in os.environ
 print(json.dumps({'value': {'chars': len(inputs['value']),
     'bytes': len(inputs['value'].encode()), 'sha256': hashlib.sha256(inputs['value'].encode()).hexdigest()}}))

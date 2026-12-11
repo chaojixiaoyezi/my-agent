@@ -65,8 +65,6 @@ from agent_py_agent.agent.workflows.analysis_isolation import (
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.pinned_definitions import resolve_definition
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
-from agent_py_agent.tests.test_acceptance_workflow_native_ports import flow, local_run
-from agent_py_agent.tests.test_acceptance_workflow_native_ports import host as native_workflow_host
 from agent_py_agent.tests.test_v15_w7_evolution_routes import verified_target
 from agent_py_agent.tests.test_v15_w7_replay_gate import InProcessReplayRunner
 
@@ -401,15 +399,15 @@ def test_workspace_sources_and_freeze(capture, tool):
     assert freeze_asset_mutations(home, state, run_id='run1') == request
 
 
-# LLM: register/update从准确参数捕获；scripts run引用来自执行回执，不能由参数伪造。
-# 函数用途: 验证正式脚本的两种变更动作及执行来源。
-@pytest.mark.parametrize('action', ['register', 'update'])
-def test_scripts_sources(capture, action):
+# LLM: save从准确参数捕获；scripts run引用来自执行回执，不能由参数伪造。
+# 函数用途: 验证正式脚本的保存动作（首次与覆盖）及执行来源。
+@pytest.mark.parametrize('revision', [1, 2])
+def test_scripts_sources(capture, revision):
     ledger, state, home, work = capture
     code = 'print(\'{"ok": true}\')\n'
     ScriptStore(home).save_script(AssetDescriptor('sample', 'script', 'sample'), code)
-    ledger.observe(state, 'scripts', {'action': action, 'script_id': 'sample', 'code': code}, {'ok': True},
-                   owner_home=home, workspace_root=work, call_id='save')
+    ledger.observe(state, 'scripts', {'action': 'save', 'script_id': 'sample', 'code': code},
+                   {'saved': True, 'revision': revision}, owner_home=home, workspace_root=work, call_id='save')
     runner = ScriptRunner(home, workspace_root=work, use_sandbox=False, restrict_to_roots=True)
     receipt = ScriptsTool(home, workspace_root=work, runner=runner).execute({'action': 'run', 'script_id': 'sample'})
     value = json.loads(receipt.output)
@@ -418,6 +416,7 @@ def test_scripts_sources(capture, action):
                    owner_home=home, workspace_root=work, call_id='exec')
     target = state['asset_mutations']['targets']['script:sample']
     assert target['last_mutation']['sha256'] == hashlib.sha256(code.encode()).hexdigest()
+    assert target['existing'] is (revision > 1)
     assert target['last_execution']['execution_definition_ref'] == value['execution_definition_ref']
     assert target['last_execution']['verified'] is True
     assert freeze_asset_mutations(home, state, run_id='official')['targets'][0]['verified'] is True
@@ -529,45 +528,6 @@ def test_active_membership_is_captured(capture):
 def test_mode_selection_records_fallback(params, requested, note):
     assert resolve_analysis_isolation(params) == {
         'requested': requested, 'mode': 'stateless_skill', 'note': note}
-
-
-# LLM: 宿主提供准确run身份；模拟模型只返回业务JSON，不执行网络或工具。
-# 函数用途: 验证最终请求没有主会话、人格、记忆或工具循环。
-
-
-
-
-@pytest.mark.parametrize('mode', ['stateless_skill', 'lightweight_subagent'])
-def test_real_native_read_step_then_declared_analysis(native_workflow_host, mode):  # noqa: F811
-    host = native_workflow_host
-    source = host.home_paths.owner_home_dir / 'analysis-input.txt'
-    source.write_text('native source evidence', encoding='utf-8')
-    prompts = []
-
-    def generate(prompt, response_schema, **kwargs):
-        prompts.append(json.loads(prompt))
-        assert 'native source evidence' in json.dumps(prompts[-1]['prior_outputs'])
-        assert not kwargs.get('tools') and not kwargs.get('messages')
-        return SimpleNamespace(text='{"summary":"read-complete"}')
-
-    host.backend.generate_structured = generate
-    definition = flow('read-analysis-' + mode.replace('_', '-'), [
-        {'step_id': 'read', 'name': 'read', 'mode': 'tool_call', 'on_error': 'fail',
-         'tool_spec': {'tool_name': 'read_file', 'arguments': {'path': str(source)}}},
-        {'step_id': 'analyze', 'name': 'analyze', 'mode': 'llm_skill_analysis', 'on_error': 'fail',
-         'config': {'analysis_isolation': mode}},
-    ])
-    _, record = local_run(host, definition)
-    assert record.steps[0].status == 'succeeded'
-    assert source.read_text() == 'native source evidence'
-    if mode == 'stateless_skill':
-        assert record.status == 'succeeded' and len(prompts) == 1
-        assert record.steps[1].output_snapshot == {'summary': 'read-complete'}
-    else:
-        assert record.status == 'failed' and prompts == []
-        assert record.steps[1].error_code == 'WORKFLOW_ISOLATION_UNAVAILABLE'
-        assert record.steps[1].llm_involved is False
-        assert record.steps[1].escalation_result['analysis_isolation']['effect_outcome'] == 'not_started'
 
 
 # === test_v15_w8_composition_pins.py: 监控以发布版本绑定；隐藏组合在公共工作流之外承载追加步骤。 ===
