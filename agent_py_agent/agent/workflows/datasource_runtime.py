@@ -173,6 +173,20 @@ def _stamp_source_check(owner_home, descriptor, bindings, check, workspace_root,
     return bindings, check
 
 
+def _source_reachable_in_scope(owner_home, row, workspace_root) -> bool:
+    from ..assets.datasource_store import database_path
+
+    options = row.get('options', {})
+    path = options.get('path') or options.get('file_path') or row.get('database_path')
+    if not path or path == ':memory:':
+        return True
+    try:
+        database_path(path, owner_home, workspace_root)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 # LLM: 每次只读检查真实连接/内容；仅空连接目录的非空被动参数兼容旧脚本，不授予SDK权限；缺失优先于空源和新增。
 # 函数用途: 比较脚本冻结绑定和当前连接，不执行脚本；普通读回可保持展示时间稳定。
 def evaluate_script_source_check(owner_home: str | Path, record_or_descriptor: Mapping | AssetDescriptor, *, workspace_root=None, refresh_timestamp=True):
@@ -207,7 +221,8 @@ def evaluate_script_source_check(owner_home: str | Path, record_or_descriptor: M
     for row in rows:
         options = row.get('options', {})
         if (row['datasource_id'] not in bound and _source_enabled(row)
-                and (options.get('system', row['kind']) in systems or options.get('device_name') in devices)):
+                and (options.get('system', row['kind']) in systems or options.get('device_name') in devices)
+                and _source_reachable_in_scope(owner_home, row, workspace_root)):
             check['added_sources'].append(_source_binding(row['datasource_id'], options))
     check['status'] = next((status for key, status in (('missing_sources', 'source_missing'),
         ('empty_sources', 'source_empty'), ('added_sources', 'source_added')) if check[key]), 'ok')

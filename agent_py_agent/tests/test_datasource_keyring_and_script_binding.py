@@ -1206,3 +1206,54 @@ def test_datasource_write_exception_stays_unknown_and_requires_reconciliation(st
     result = tool.execute({'action': 'save', 'spec_payload': {'datasource_id': 'orders', 'kind': 'sqlite', 'title': '订单'}})
     assert not result.ok and result.effect_outcome == 'unknown'
     assert '禁止原样盲重试' in result.output and 'synthetic-secret' not in result.output
+
+
+# 在外部工作区合法保存的 Owner 级 SQLite 数据源，切回默认工作区后不能炸空 list_datasources 或 list_scripts；直连 get_datasource_spec 仍硬拒越界访问。
+def test_list_datasources_and_scripts_tolerate_out_of_scope_owner_sqlite_path(tmp_path):
+    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    owner_home = tmp_path / 'home' / 'owners' / 'feishu' / 'user' / 'ou_ds_scope'
+    external_ws = tmp_path / 'external_task_ws'
+    external_ws.mkdir(parents=True)
+    ext_db = external_ws / 'scenario.sqlite'
+    with sqlite3.connect(ext_db) as conn:
+        conn.execute('CREATE TABLE events(id INTEGER PRIMARY KEY)')
+        conn.execute('INSERT INTO events VALUES (1)')
+
+    ds_store = DatasourceStore(owner_home)
+    ds_store.save_datasource(
+        {'datasource_id': 'ext-scenario', 'kind': 'sqlite', 'title': '外部场景库', 'database_path': str(ext_db)},
+        scope='owner',
+        workspace_root=external_ws,
+    )
+    local_db = database(ds_store, 'local-orders')
+
+    writer = ScriptStore(owner_home, workspace_root=external_ws)
+    writer.save_script(AssetDescriptor('plain-job', 'script', '无源脚本'), 'print(1)\n')
+    writer.save_script(
+        AssetDescriptor('local-job', 'script', '本地源脚本',
+                        data_sources=(DataSourceSpec('local-orders', 'sqlite', query_scope={'access': 'read'}),)),
+        'print(2)\n',
+    )
+    writer.save_script(
+        AssetDescriptor('ext-job', 'script', '跨工作区源脚本',
+                        data_sources=(DataSourceSpec('ext-scenario', 'sqlite', query_scope={'access': 'read'}),)),
+        'print(3)\n',
+    )
+    scripts = ScriptStore(owner_home, workspace_root=owner_home)
+
+    with pytest.raises(ValueError, match='DATASOURCE_PATH_OUTSIDE_SCOPE'):
+        ds_store.get_datasource_spec('ext-scenario', workspace_root=owner_home)
+    assert ds_store.get_datasource_spec('local-orders', workspace_root=owner_home).database_path == str(local_db)
+
+    summaries = {row['datasource_id']: row for row in ds_store.list_datasources(workspace_root=owner_home)}
+    assert set(summaries) == {'ext-scenario', 'local-orders'}
+
+    listed = {row['id']: row for row in scripts.list_scripts()}
+    assert set(listed) == {'ext-job', 'local-job', 'plain-job'}
+    assert listed['plain-job']['source_check']['status'] == 'not_applicable'
+    assert listed['local-job']['source_check']['status'] == 'ok'
+    assert listed['ext-job']['source_check']['status'] == 'source_missing'
+    assert listed['ext-job']['source_check']['missing_sources'][0]['source_id'] == 'ext-scenario'

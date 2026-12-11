@@ -348,3 +348,94 @@ def test_schedule_rule_summary_counts_rules_hidden_on_im():
     text = _per_rule(shown, True, lambda row: row.get('target', ''), '无（由模型按提示词执行）', hidden)
     assert text.startswith('rule1→无') and text.endswith('；其余 1 条规则略')
     assert _per_rule(shown, True, lambda row: '', '无', hidden) == '无'
+
+
+# 单条坏记录不得清空 /script、/workflow、/skill 列表或监控反查；保留可读项并按项列出坏记录 ID 与简明原因。
+def test_asset_views_isolate_unreadable_records_with_per_item_error_lines(tmp_path):
+    agent = SimpleAgent(
+        AgentConfig(
+            model_backend='echo',
+            my_agent_home=str(tmp_path / 'home'),
+            my_agent_owner_provider='feishu',
+            my_agent_owner_kind='user',
+            my_agent_owner_id='ou_s2_tol',
+            enable_plugins=False,
+        ),
+        tmp_path,
+    )
+    scope = GatewayControlScope(
+        'ou_s2_tol',
+        'feishu',
+        'p2p_s2_tol',
+        resolved_owner=OwnerIdentity.provider_user('feishu', 'ou_s2_tol'),
+    )
+    _seed(agent, 'u_')
+    home = agent.home_paths.owner_home_dir
+
+    import sqlite3
+
+    from agent_py_agent.agent.assets.datasource_store import DatasourceStore
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, DataSourceSpec
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    ext_ws = tmp_path / 'ext_scenario_ws'
+    ext_ws.mkdir()
+    ext_db = ext_ws / 'scenario.sqlite'
+    with sqlite3.connect(ext_db) as conn:
+        conn.execute('CREATE TABLE items(id INTEGER PRIMARY KEY)')
+    DatasourceStore(home).save_datasource(
+        {'datasource_id': 'ext-scenario', 'kind': 'sqlite', 'title': '跨区库', 'database_path': str(ext_db)},
+        scope='owner',
+        workspace_root=ext_ws,
+    )
+    ScriptStore(home, workspace_root=ext_ws).save_script(
+        AssetDescriptor('u_ext', 'script', '跨区采集',
+                        data_sources=(DataSourceSpec('ext-scenario', 'sqlite', query_scope={'access': 'read'}),)),
+        'print(1)\n',
+    )
+
+    bad_script = home / 'scripts' / 'bad_script'
+    bad_script.mkdir(parents=True)
+    (bad_script / 'script.json').write_text('{corrupt-script-json\n', encoding='utf-8')
+
+    bad_wf = home / 'workflows' / 'bad_wf'
+    bad_wf.mkdir(parents=True)
+    (bad_wf / 'workflow.json').write_text(
+        '{"id": "bad_wf", "kind": "workflow", "name": "坏流程", "steps": [{"step_id": "s1", "name": "s1", "mode": "no_such_mode"}]}\n',
+        encoding='utf-8',
+    )
+
+    bad_skill = home / 'skills' / 'bad_skill'
+    bad_skill.mkdir(parents=True)
+    (bad_skill / 'SKILL.md').write_text('---\nname: bad_skill\ndescription: 损坏侧元数据\n---\n正文\n', encoding='utf-8')
+    (bad_skill / 'skill_meta.json').write_text('{corrupt-skill-meta\n', encoding='utf-8')
+
+    bad_mon_dir = home / 'data' / 'monitors'
+    bad_mon_dir.mkdir(parents=True, exist_ok=True)
+    (bad_mon_dir / 'bad_mon.json').write_text('{corrupt-monitor-binding\n', encoding='utf-8')
+
+    scripts_res = _run(agent, scope, '/script')
+    assert scripts_res.ok
+    assert '汇总（u_sum） v1 运行0次 最近状态 未运行 被2处引用' in scripts_res.message
+    assert '跨区采集（u_ext） v1 运行0次 最近状态 未运行 被0处引用' in scripts_res.message
+    assert '读取失败：bad_script — ' in scripts_res.message
+    assert 'JSON' in scripts_res.message
+    assert any(code.startswith('script:bad_script:') for code in scripts_res.details['load_error_codes'])
+
+    bad_script_detail = _run(agent, scope, '/script bad_script')
+    assert not bad_script_detail.ok and bad_script_detail.error_code == 'ASSET_VIEW_UNAVAILABLE'
+    assert 'bad_script' in bad_script_detail.message and 'JSON' in bad_script_detail.message
+
+    workflows_res = _run(agent, scope, '/workflow')
+    assert workflows_res.ok
+    assert '巡检（u_wf） v1 启用 被1个监控使用 最近运行 未运行' in workflows_res.message
+    assert '旧流程（u_plain） v1 启用 被0个监控使用 最近运行 未运行' in workflows_res.message
+    assert '读取失败：bad_wf — ' in workflows_res.message
+    assert any(code.startswith('workflow:bad_wf:') for code in workflows_res.details['load_error_codes'])
+    assert any(code.startswith('monitor:bad_mon:') for code in workflows_res.details['load_error_codes'])
+
+    skills_res = _run(agent, scope, '/skill')
+    assert skills_res.ok
+    assert 'u_demo（u_demo） v1.0.0 自建' in skills_res.message
+    assert '读取失败：bad_skill — ' in skills_res.message
+    assert any(code.startswith('skill:bad_skill:') for code in skills_res.details['load_error_codes'])

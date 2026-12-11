@@ -581,14 +581,15 @@ class WorkflowStore(_AssetStore):
             definition = self._get(workflow_id)
         return self._summary_projection(definition if definition is not None else self._global_get(workflow_id))
 
-    # LLM: 有workspace复用只读覆盖入口，不创建.agent；同ID只读取首个实际来源。
+    # LLM: 有workspace复用只读覆盖入口，不创建.agent；同ID只读取首个实际来源，单条损坏按项隔离。
     # 函数用途: 合并项目、Owner及全局工作流，按ID稳定返回定义。
-    def list_workflows(self):
+    def list_workflows(self, *, errors=None):
         if self.workspace_root is not None:
-            return self._overlay_definitions()
+            return self._overlay_definitions(errors=errors)
+        failed_ids = set()
         with self._locked():
-            records = self._local_records()
-        return self._merge_globals(records)
+            records = self._local_records(errors=errors, failed_ids=failed_ids)
+        return self._merge_globals(records, errors=errors, failed_ids=failed_ids)
 
     # LLM: 先验证权威定义再受控删除；不跟随目录或文件链接。
     # 函数用途: 删除单个工作流目录，缺失返回False。
@@ -657,23 +658,33 @@ class WorkflowStore(_AssetStore):
                           if step.step_id == step_id else step for step in definition.steps)
             return self._save(register_workflow_output_contract(replace(definition, steps=steps), definition))
 
-    # LLM: 覆盖读取复用原来源顺序、批量检查和只读锁，不经会丢画布字段的描述符清单投影。
+    # LLM: 覆盖读取复用原来源顺序、批量检查和只读锁，不经会丢画布字段的描述符清单投影；高优先级坏项同样遮蔽低层。
     # 函数用途: 在不改共享overlay格式的前提下返回完整工作流值对象。
-    def _overlay_definitions(self, requested=None):
+    def _overlay_definitions(self, requested=None, *, errors=None):
         from .workspace_assets import WorkspaceAssetOverlay, _read_lock, _store_view
         overlay = WorkspaceAssetOverlay(self.workspace_root, owner_home=self.owner_home, builtin_roots=self._global_roots)
         found = {}
+        claimed = set()
         for root, layer in overlay._layers():
             with _read_lock(root, ('.asset-batch.lock',)):
                 overlay._check_batch(root)
                 view = _store_view(root, 'workflow')
                 with view._locked():
-                    values = ({requested: view._get(requested)} if requested else view._local_records(found))
+                    if requested:
+                        values = {requested: view._get(requested)}
+                    else:
+                        layer_errors = [] if errors is not None else None
+                        layer_failed = set()
+                        values = view._local_records(claimed, errors=layer_errors, failed_ids=layer_failed)
+                        if errors is not None and layer_errors:
+                            errors.extend({**item, 'source': layer} for item in layer_errors)
+                        claimed.update(layer_failed)
                     for identifier, value in values.items():
-                        if value is not None and identifier not in found:
+                        if value is not None and identifier not in claimed:
                             found[identifier] = replace(value, descriptor=replace(value.descriptor,
                                 scope_layer='global' if layer == 'builtin' else layer, source_scope=layer,
                                 workspace_root=str(self.workspace_root) if layer == 'workspace' else ''))
+                            claimed.add(identifier)
             if requested and found:
                 break
         return [found[key] for key in sorted(found)]

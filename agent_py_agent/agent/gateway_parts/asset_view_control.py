@@ -634,14 +634,20 @@ def _execute(owner_agent, command, *, surface, label, usage_provider, max_im_ste
             kind, False, f'{label}\n{_LABELS[kind]}清单读取失败（{type(exc).__name__}），未做任何修改。',
             error_code='ASSET_VIEW_UNAVAILABLE')
     home, rows = view['owner_home'], view[kind]
+    item_errors = view.get('item_errors', ())
     zone = _zone(owner_agent)
     if not wanted:
         usage = {row['id']: _usage(usage_provider, home, kind, row['id']) for row in rows} if usage_provider else None
-        text = render_asset_list(kind, rows, surface=surface, usage=usage, zone=zone)
+        text = render_asset_list(kind, rows, surface=surface, usage=usage, zone=zone, item_errors=item_errors)
         return ConversationControlResult(kind, True, f'{label}\n{text}{_notice(view)}',
                                          details={'total': len(rows), 'load_error_codes': view['errors']})
     matches = [row for row in rows if wanted in (row['id'], row.get('stable_id'))]
     if len(matches) != 1:
+        failed = next((err for err in item_errors if wanted == err['id']), None)
+        if failed is not None:
+            return ConversationControlResult(
+                kind, False, f"{label}\n{_LABELS[kind]} {failed['id']} 读取失败：{failed['reason']}。未做任何修改。{_notice(view)}",
+                details={'id': failed['id'], 'load_error_codes': view['errors']}, error_code='ASSET_VIEW_UNAVAILABLE')
         return ConversationControlResult(
             kind, False, f'{label}\n当前空间没有{_LABELS[kind]} {wanted}。输入 /{kind} 查看列表。{_notice(view)}',
             details={'load_error_codes': view['errors']}, error_code='ASSET_NOT_FOUND')
@@ -735,10 +741,11 @@ def _zone(owner_agent):
         return ZoneInfo('UTC')
 
 
-# LLM: 部分清单读失败时列出错误类型，不能把缺失数据当成"没有"。
+# LLM: 部分清单读失败时列出未在行内单独展示的错误类型或关联坏项，不能把缺失数据当成"没有"。
 # 函数用途: 生成读失败提示尾注。
 def _notice(view):
-    return f"\n（部分清单读取失败：{'、'.join(view['errors'])}）" if view['errors'] else ''
+    notices = view.get('notice_errors', view['errors'])
+    return f"\n（部分清单读取失败：{'、'.join(notices)}）" if notices else ''
 
 
 # LLM: 只读本命令需要的清单：工作流列表加监控，skill 列表只读 skill，要"被谁使用"时才读全部四类并建一次拓扑
@@ -760,20 +767,36 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
     workspace = getattr(owner_agent, 'effective_workspace_root', None)
     needed = {'script', 'workflow', 'skill', 'monitor'} if used_by else {kind} | (
         {'monitor'} if kind == 'workflow' else set())
-    errors, loaded = [], {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
+    errors, notice_errors = [], []
+    loaded = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
+    item_errors = {name: [] for name in ('script', 'workflow', 'skill', 'monitor')}
     loaders = {
-        'script': lambda: ScriptStore(home, workspace_root=workspace).list_scripts(),
+        'script': lambda: ScriptStore(home, workspace_root=workspace).list_scripts(errors=item_errors['script']),
         'workflow': lambda: [item.descriptor.to_dict() | {'steps': [step.to_dict() for step in item.steps],
                                                           'edges': list(item.edges)}
-                             for item in WorkflowStore(home, workspace_root=workspace).list_workflows()],
-        'skill': lambda: _skills(owner_agent, home, workspace, list_owner_skill_descriptors),
-        'monitor': lambda: list_monitor_refs(home),
+                             for item in WorkflowStore(home, workspace_root=workspace).list_workflows(
+                                 errors=item_errors['workflow'])],
+        'skill': lambda: _skills(owner_agent, home, workspace, list_owner_skill_descriptors,
+                                 errors=item_errors['skill']),
+        'monitor': lambda: list_monitor_refs(home, errors=item_errors['monitor']),
     }
     for name in sorted(needed):
         try:
             loaded[name] = loaders[name]()
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            errors.append(f'{name}:{type(exc).__name__}')
+            code = f'{name}:{type(exc).__name__}'
+            errors.append(code)
+            notice_errors.append(code)
+            continue
+        seen_ids = set()
+        for failed in sorted(item_errors[name], key=lambda entry: entry['id']):
+            if failed['id'] in seen_ids:
+                continue
+            seen_ids.add(failed['id'])
+            code = f"{name}:{failed['id']}:{failed['error_type']}"
+            errors.append(code)
+            if name != kind:
+                notice_errors.append(f"{name}:{failed['id']}（{failed['reason']}）")
     candidates = loaded[kind]
     if target_id:
         candidates = [
@@ -781,7 +804,10 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
             if target_id in (raw['id'], (raw.get('metadata') if isinstance(raw.get('metadata'), dict) else {}).get('stable_id'))
         ]
     if kind in ('script', 'workflow'):
-        _project_summaries(home, candidates, errors)
+        summary_errors = []
+        _project_summaries(home, candidates, summary_errors)
+        errors.extend(summary_errors)
+        notice_errors.extend(summary_errors)
     names, incoming = {}, {}
     if used_by and candidates:
         known = {field.name for field in fields(AssetDescriptor)} | {'schema_version'}
@@ -808,20 +834,25 @@ def collect_asset_view(owner_agent, kind, *, used_by=True, target_id=''):
                  for source in sources]
         block = blocks.get(raw['id']) if raw.get('scope_layer', 'owner') == 'owner' else None
         rows.append(_row(home, kind, raw, metadata, users, monitors.get(raw['id'], {}), block))
-    return {'owner_home': home, 'errors': errors,
+    dedup_kind_errors, seen_kind_ids = [], set()
+    for failed in sorted(item_errors[kind], key=lambda entry: entry['id']):
+        if failed['id'] not in seen_kind_ids:
+            seen_kind_ids.add(failed['id'])
+            dedup_kind_errors.append(failed)
+    return {'owner_home': home, 'errors': errors, 'notice_errors': notice_errors, 'item_errors': dedup_kind_errors,
             '_loaded': {**loaded, 'workflow_blocks': blocks if kind == 'workflow' else {}},
             kind: sorted(rows, key=lambda row: (row['name'].casefold(), row['id']))}
 
 
 # LLM: 授权快照为准；快照服务缺失时按 owners 布局补共享/内置根，结果仍只读。
 # 函数用途: 列出当前 owner 可见的 skill 描述符。
-def _skills(owner_agent, home, workspace, list_owner_skill_descriptors):
+def _skills(owner_agent, home, workspace, list_owner_skill_descriptors, *, errors=None):
     from ..assets.description_scope import skill_roots
 
     service = getattr(owner_agent, 'skills_service', None)
     if service is not None and workspace is not None:
-        return list_owner_skill_descriptors(home, skill_snapshot=service.snapshot_for(workspace))
-    return list_owner_skill_descriptors(home, skill_roots(home), workspace_root=workspace)
+        return list_owner_skill_descriptors(home, skill_snapshot=service.snapshot_for(workspace), errors=errors)
+    return list_owner_skill_descriptors(home, skill_roots(home), workspace_root=workspace, errors=errors)
 
 
 # LLM: 与 run_summary_spool.project 同一条查询，只是一条短连接批量读；库不存在时不创建，读失败保留定义快照并记错。
@@ -955,13 +986,21 @@ def _lifecycle(row, usage):
     return lifecycle if row['enabled'] else f'{lifecycle}·已停用'
 
 
-# LLM: 一行一个资产，格式固定；飞书最多显示 max_im_rows 行，其余提示用详情命令。
+# LLM: 一行一个资产，格式固定；飞书最多显示 max_im_rows 行，其余提示用详情命令，坏项按项列出 ID 与简明原因。
 # 函数用途: 渲染列表；usage 为 {asset_id: 使用统计} 或 None。
-def render_asset_list(kind, rows, *, surface='local', usage=None, zone=None, max_im_rows=50):
+def render_asset_list(kind, rows, *, surface='local', usage=None, zone=None, max_im_rows=50, item_errors=()):
     zone = zone or ZoneInfo('UTC')
     usage = usage or {}
     shown = rows[:max_im_rows] if surface == 'im' else rows
-    lines = [f'{_LABELS[kind]}（共 {len(rows)} 个）：' if rows else f'暂无{_LABELS[kind]}。']
+    shown_errors = list(item_errors[:max_im_rows] if surface == 'im' else item_errors)
+    if rows:
+        header = f'{_LABELS[kind]}（共 {len(rows)} 个' + (
+            f'，另有 {len(item_errors)} 个读取失败）：' if item_errors else '）：')
+    elif item_errors:
+        header = f'暂无可读取的{_LABELS[kind]}（{len(item_errors)} 个读取失败）：'
+    else:
+        header = f'暂无{_LABELS[kind]}。'
+    lines = [header]
     for row in shown:
         head = f"{row['name']}（{row['id']}） {_version(row)}"
         if kind == 'workflow':
@@ -978,7 +1017,11 @@ def render_asset_list(kind, rows, *, surface='local', usage=None, zone=None, max
                          f"涉及任务 {_count(item, 'task_count')}")
     if len(shown) < len(rows):
         lines.append(f'……另有 {len(rows) - len(shown)} 个未显示，用 /{kind} <ID> 查看单个详情。')
-    elif rows:
+    for err in shown_errors:
+        lines.append(f"读取失败：{err['id']} — {err['reason']}")
+    if len(shown_errors) < len(item_errors):
+        lines.append(f'……另有 {len(item_errors) - len(shown_errors)} 个读取失败项未显示。')
+    if rows and len(shown) == len(rows):
         lines.append(f'用 /{kind} <ID> 查看描述、版本、引用和被谁使用。')
     return '\n'.join(lines)
 

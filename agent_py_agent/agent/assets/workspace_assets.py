@@ -32,6 +32,7 @@ from ..common.nofollow_fs import (
 )
 from ..tooling.input_schema import clone_json_value
 from . import (
+    _FATAL_ASSET_READ_ERRORS,
     MAX_ASSET_BYTES,
     TRANSACTION_FILE,
     _open_readonly_lock_beneath,
@@ -46,7 +47,9 @@ from . import (
     next_asset_revision,
     note_asset_root_changed,
     pass_asset_writer_turnstile,
+    record_asset_load_error,
     safe_asset_id,
+    sanitize_error_asset_id,
     skill_asset_id,
     workspace_asset_home,
 )
@@ -481,29 +484,41 @@ class WorkspaceAssetOverlay:
                     return _project(records[0], layer, self.workspace_root)
         return None
 
-    def list_assets(self, asset_kind=None):
-        """列出允许来源中的资产，保留完整列表描述符与固定遮蔽顺序。"""
+    def list_assets(self, asset_kind=None, *, errors=None):
+        """列出允许来源中的资产，保留完整列表描述符与固定遮蔽顺序；单条坏项按ID隔离记错。"""
         if asset_kind is not None and asset_kind not in ASSET_KINDS:
             raise ValueError('未知资产kind')
         if asset_kind is not None and asset_kind not in _CATALOG_KINDS:
-            return self._list_other_assets(asset_kind)
+            return self._list_other_assets(asset_kind) if errors is None else self._list_other_assets(asset_kind, errors=errors)
         layers = tuple(self._layers())
         if asset_kind is not None:
-            return self._merged_catalog(layers, asset_kind)
+            return self._merged_catalog(layers, asset_kind) if errors is None else self._merged_catalog(layers, asset_kind, errors=errors)
         for _attempt in range(2):
+            attempt_errors = [] if errors is not None else None
             initial = tuple(asset_generation_marker(root) for root, _layer in layers)
-            rows = [row for kind in _CATALOG_KINDS for row in self._merged_catalog(layers, kind)]
+            rows = [row for kind in _CATALOG_KINDS for row in (
+                self._merged_catalog(layers, kind)
+                if attempt_errors is None else self._merged_catalog(layers, kind, errors=attempt_errors))]
             found = {}
+            claimed = {'skill': set(), 'monitor': set()}
             for root, layer in layers:
                 for kind in ('skill', 'monitor'):
-                    excluded = {identifier for key_kind, identifier in found if key_kind == kind}
-                    for row in self._records(root, layer, kind, excluded=excluded):
+                    layer_failed = set()
+                    records = (self._records(root, layer, kind, excluded=claimed[kind])
+                               if attempt_errors is None else
+                               self._records(root, layer, kind, excluded=claimed[kind],
+                                             errors=attempt_errors, failed_ids=layer_failed))
+                    for row in records:
                         found.setdefault((kind, row['id']), _project(row, layer, self.workspace_root))
+                        claimed[kind].add(row['id'])
+                    claimed[kind].update(layer_failed)
             if initial == tuple(asset_generation_marker(root) for root, _layer in layers):
+                if errors is not None and attempt_errors:
+                    errors.extend(attempt_errors)
                 return sorted([*rows, *found.values()], key=lambda row: (row['kind'], row['id']))
         raise AssetCatalogChanged()
 
-    def _layer_catalog(self, root, kind, excluded):
+    def _layer_catalog(self, root, kind, excluded, *, errors=None, failed_ids=None, layer=''):
         stamp = _catalog_stamp(root, kind)
         if stamp[1] is None:
             return ()
@@ -517,27 +532,50 @@ class WorkspaceAssetOverlay:
             entry = _catalog_entry(root, kind)
             if entry is not None and entry[3] and _catalog_is_current(root, entry, stamp, kind=kind):
                 return entry[1]
-            rows, observed = _load_complete_catalog(root, kind, excluded)
-            if not excluded and _catalog_stamp(root, kind) == observed:
+            layer_errors = [] if errors is not None else None
+            layer_failed = set()
+            rows, observed = (
+                _load_complete_catalog(root, kind, excluded)
+                if layer_errors is None else
+                _load_complete_catalog(root, kind, excluded, errors=layer_errors, failed_ids=layer_failed)
+            )
+            if not excluded and not layer_errors and not layer_failed and _catalog_stamp(root, kind) == observed:
                 _remember_catalog(root, kind, observed, rows)
+            if errors is not None and layer_errors:
+                errors.extend({**item, 'source': layer} if layer else item for item in layer_errors)
+            if failed_ids is not None:
+                failed_ids.update(layer_failed)
             return rows
 
-    def _merged_catalog(self, layers, kind):
+    def _merged_catalog(self, layers, kind, *, errors=None):
         found = {}
+        claimed = set()
         for root, layer in layers:
-            rows = self._layer_catalog(root, kind, found)
+            layer_failed = set()
+            rows = (self._layer_catalog(root, kind, claimed)
+                    if errors is None else
+                    self._layer_catalog(root, kind, claimed, errors=errors, failed_ids=layer_failed, layer=layer))
             for row in rows:
-                if row['id'] not in found:
+                if row['id'] not in claimed:
                     found[row['id']] = _project(clone_json_value(row), layer, self.workspace_root)
+                    claimed.add(row['id'])
+            claimed.update(layer_failed)
         return [found[identifier] for identifier in sorted(found)]
 
-    def _list_other_assets(self, kind):
+    def _list_other_assets(self, kind, *, errors=None):
         found = {}
+        claimed = set()
         for root, layer in self._layers():
             with _read_lock(root, ('.asset-batch.lock',)):
                 self._check_batch(root)
-                for row in self._records(root, layer, kind, excluded=found):
+                layer_failed = set()
+                records = (self._records(root, layer, kind, excluded=claimed)
+                           if errors is None else
+                           self._records(root, layer, kind, excluded=claimed, errors=errors, failed_ids=layer_failed))
+                for row in records:
                     found.setdefault(row['id'], _project(row, layer, self.workspace_root))
+                    claimed.add(row['id'])
+                claimed.update(layer_failed)
         return [found[identifier] for identifier in sorted(found)]
 
     # LLM: 此入口绝不把读取变成恢复写；协调记录不是第二套canonical资产存储。
@@ -548,10 +586,12 @@ class WorkspaceAssetOverlay:
 
     # LLM: 脚本/工作流复用原Store严格解码及集合锁，skill/monitor复用原适配器和格式。
     # 函数用途: 从一个准确来源枚举资产，不返回被遮蔽的ID。
-    def _records(self, root, layer, kind, *, requested=None, excluded=()):
+    def _records(self, root, layer, kind, *, requested=None, excluded=(), errors=None, failed_ids=None):
         if kind in {'script', 'workflow'}:
             return _store_records(root, kind, requested=requested, excluded=excluded)
-        return _other_records(root, layer, kind, requested, excluded)
+        if errors is None and failed_ids is None:
+            return _other_records(root, layer, kind, requested, excluded)
+        return _other_records(root, layer, kind, requested, excluded, errors=errors, failed_ids=failed_ids)
 
     def catalog_assets(self, asset_kind):
         """只读取一页已提交脱敏目录，冷态由独立有界后台读者初始化。"""
@@ -701,9 +741,27 @@ def _drain_catalog_refreshes():
             del _CATALOG_REFRESH_PENDING[key]
 
 
-def _capture_store_texts(view, names, *, read):
-    return {(name, filename): read(name, filename)
-            for name in names for filename in (TRANSACTION_FILE, view.filename)}
+class _CapturedReadError:
+    __slots__ = ('error',)
+
+    def __init__(self, error):
+        self.error = error
+
+
+def _capture_store_texts(view, names, *, read, tolerate_errors=False):
+    if not tolerate_errors:
+        return {(name, filename): read(name, filename)
+                for name in names for filename in (TRANSACTION_FILE, view.filename)}
+    captured = {}
+    for name in names:
+        for filename in (TRANSACTION_FILE, view.filename):
+            try:
+                captured[(name, filename)] = read(name, filename)
+            except (*_FATAL_ASSET_READ_ERRORS, AssetCatalogInitializing):
+                raise
+            except (OSError, ValueError) as exc:
+                captured[(name, filename)] = _CapturedReadError(exc)
+    return captured
 
 
 def _read_background_monitors(root):
@@ -763,62 +821,93 @@ def _read_background_catalog(root, kind):
     return tuple(rows), observed, len(names) <= _CATALOG_PAGE_ROWS
 
 
-def _load_complete_catalog(root, kind, excluded):
+def _load_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None):
     for _attempt in range(2):
+        attempt_errors = [] if errors is not None else None
+        attempt_failed = set()
         try:
-            return _read_complete_catalog(root, kind, excluded)
+            result = (
+                _read_complete_catalog(root, kind, excluded)
+                if attempt_errors is None else
+                _read_complete_catalog(root, kind, excluded, errors=attempt_errors, failed_ids=attempt_failed)
+            )
         except AssetCatalogChanged:
             continue
+        if errors is not None and attempt_errors:
+            errors.extend(attempt_errors)
+        if failed_ids is not None:
+            failed_ids.update(attempt_failed)
+        return result
     raise AssetCatalogChanged()
 
 
-def _read_complete_catalog(root, kind, excluded):
+def _read_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None):
     # 显式完整结果保留 ID 名单，原文只在固定的小批次内存活，批次间释放根锁。
+    tolerate = errors is not None
     view = _store_view(root, kind)
     with _read_lock(root, ('.asset-batch.lock',)):
         observed = _catalog_stamp(root, kind)
         with view._locked():
-            ids = iter(name for name in view._ids() if name not in excluded)
+            raw_ids = (view._ids(excluded=excluded, errors=errors, failed_ids=failed_ids)
+                       if tolerate else (name for name in view._ids() if name not in excluded))
+            ids = iter(raw_ids)
             names = list(islice(ids, _ASSET_LIST_CHUNK_ROWS))
-            texts = _capture_store_texts(view, names, read=view._text)
+            texts = _capture_store_texts(view, names, read=view._text, tolerate_errors=tolerate)
     rows = []
     while names:
+        batch_errors = [] if tolerate else None
+        batch_failed = set()
         try:
-            rows.extend(_decode_store_texts(root, kind, names, texts))
+            batch_rows = (_decode_store_texts(root, kind, names, texts, errors=batch_errors, failed_ids=batch_failed)
+                          if tolerate else _decode_store_texts(root, kind, names, texts))
         except _SnapshotMiss:
             # 旧格式新增读取叶时也仅重读本批，保留原集合锁和校验。
+            batch_errors = [] if tolerate else None
+            batch_failed = set()
             with _read_lock(root, ('.asset-batch.lock',)):
                 if _catalog_stamp(root, kind) != observed:
                     raise AssetCatalogChanged() from None
                 with view._locked():
-                    rows.extend(_list_record(kind, value) for name in names
-                                if (value := view._list_entry(name)) is not None)
+                    locked_view = _store_view(root, kind)
+                    locked_view._ids = lambda: list(names)
+                    batch_rows = [_list_record(kind, value)
+                                  for value in locked_view._local_records(
+                                      (), errors=batch_errors, failed_ids=batch_failed).values()
+                                  if value is not None]
+        rows.extend(batch_rows)
+        if errors is not None and batch_errors:
+            errors.extend(batch_errors)
+        if failed_ids is not None:
+            failed_ids.update(batch_failed)
         names = list(islice(ids, _ASSET_LIST_CHUNK_ROWS))
         if names:
             with _read_lock(root, ('.asset-batch.lock',)):
                 if _catalog_stamp(root, kind) != observed:
                     raise AssetCatalogChanged()
                 with view._locked():
-                    texts = _capture_store_texts(view, names, read=view._text)
+                    texts = _capture_store_texts(view, names, read=view._text, tolerate_errors=tolerate)
     return tuple(rows), observed
 
 
 # LLM: 解码沿原 Store 的 _local_records/_list_entry 严格路径，只把 _ids/_text 两个读口换成锁内拷下的快照，结果与锁内实读同源；
 #   读到快照外的文件抛 _SnapshotMiss。
 # 函数用途: 出锁后把拷下的原文解码成列表记录行。
-def _decode_store_texts(root, kind, names, texts):
+def _decode_store_texts(root, kind, names, texts, *, errors=None, failed_ids=None):
     view = _store_view(root, kind)
 
     def text(asset_id, filename):
         try:
-            return texts[(asset_id, filename)]
+            value = texts[(asset_id, filename)]
         except KeyError:
             raise _SnapshotMiss(asset_id, filename) from None
+        if isinstance(value, _CapturedReadError):
+            raise value.error
+        return value
 
     view._ids, view._text = (lambda: list(names)), text
     return [value if kind == 'script' else value.descriptor.to_dict() | {
         'steps': [step.to_dict() for step in value.steps], 'body_markdown': value.body_markdown}
-        for value in view._local_records(()).values() if value is not None]
+        for value in view._local_records((), errors=errors, failed_ids=failed_ids).values() if value is not None]
 
 
 @contextmanager
@@ -842,32 +931,79 @@ def _list_build_lock(key, *, wait=True):
                 del _LIST_BUILD_LOCKS[key]
 
 
-# LLM: 技能与监控只用真实发现位置；先按目录身份排除遮蔽技能再解码正文，拒绝任意内部链接，不建锁或目录。
+# LLM: 技能与监控只用真实发现位置；先按目录身份排除遮蔽技能再解码正文，拒绝任意内部链接，单条损坏按ID隔离。
 # 函数用途: 枚举一个来源的技能或监控描述符，排除高优先级已认领的ID。
-def _other_records(root, layer, kind, requested, excluded):
+def _other_records(root, layer, kind, requested, excluded, *, errors=None, failed_ids=None):
     if kind == 'skill':
         rows = []
         for path in _strict_skill_paths(root):
             identifier = skill_asset_id(path.parent.name)
             if identifier in excluded:
                 continue
-            with _read_lock(path.parent, ('skill_meta.json.lock',)):
-                row = _skill_record(path, include_body=requested is not None, source=layer)
+            try:
+                with _read_lock(path.parent, ('skill_meta.json.lock',)):
+                    row = _skill_record(path, include_body=requested is not None, source=layer)
+            except _FATAL_ASSET_READ_ERRORS:
+                raise
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if requested is not None or errors is None:
+                    raise
+                record_asset_load_error(errors, kind='skill', asset_id=identifier, exc=exc, source=layer)
+                if failed_ids is not None:
+                    failed_ids.add(identifier)
+                continue
             if row['id'] not in excluded and (requested is None or row['id'] == requested):
                 rows.append(row)
         return rows
     from .monitor_adapter import _jobs
 
     parent = ('monitors',) if layer == 'workspace' else ('data', 'monitors')
-    identifiers = {safe_asset_id(name[:-5]) for name in list_names_beneath(root, parent) if name.endswith('.json')}
+    identifiers = set()
+    for name in list_names_beneath(root, parent):
+        if not name.endswith('.json'):
+            continue
+        stem = name[:-5]
+        if requested is None and stem in excluded:
+            continue
+        try:
+            identifiers.add(safe_asset_id(stem))
+        except ValueError as exc:
+            if requested is not None or errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=stem, exc=exc, source=layer)
+            if failed_ids is not None:
+                failed_ids.add(sanitize_error_asset_id(stem))
     if layer != 'workspace':
-        identifiers.update(job['job_id'] for job in _jobs(root) if job.get('status') != 'deleted')
+        for job in _jobs(root):
+            if job.get('status') == 'deleted':
+                continue
+            raw_job_id = job.get('job_id')
+            if requested is None and raw_job_id in excluded:
+                continue
+            try:
+                identifiers.add(safe_asset_id(raw_job_id))
+            except ValueError as exc:
+                if requested is not None or errors is None:
+                    raise
+                record_asset_load_error(errors, kind='monitor', asset_id=raw_job_id, exc=exc, source=layer)
+                if failed_ids is not None:
+                    failed_ids.add(sanitize_error_asset_id(raw_job_id))
     identifiers = {requested} if requested is not None else identifiers - set(excluded)
     rows = []
     for identifier in sorted(identifiers):
         safe_asset_id(identifier)
-        with _read_lock(root, (*parent, identifier + '.json.lock')):
-            record = _monitor_record(root, identifier, layer)
+        try:
+            with _read_lock(root, (*parent, identifier + '.json.lock')):
+                record = _monitor_record(root, identifier, layer)
+        except _FATAL_ASSET_READ_ERRORS:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if requested is not None or errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=identifier, exc=exc, source=layer)
+            if failed_ids is not None:
+                failed_ids.add(identifier)
+            continue
         if record is not None:
             rows.append(record)
     return rows

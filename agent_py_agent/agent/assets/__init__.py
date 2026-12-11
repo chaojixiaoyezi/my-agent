@@ -23,7 +23,10 @@ from ..common.json_io import (
     _funlock_descriptor,
     locked_json_path,
 )
+from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    NoFollowPathError,
     _portable_directory,
     _supports_dir_fd,
     _validate_relative_parts,
@@ -38,6 +41,71 @@ from ..common.nofollow_fs import (
 # 单个资产文件允许读取的最大字节数上限。
 MAX_ASSET_BYTES = 16 * 1024 * 1024
 TRANSACTION_FILE = "asset-transaction.json"
+_FATAL_ASSET_READ_ERRORS = (InterruptedError, BlockingIOError, NoFollowPathError)
+
+
+# 函数用途: 清洗单条坏记录的展示代号，避免控制字符或路径段进入提示文案。
+def sanitize_error_asset_id(raw_id: object) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f/\\]+", "_", str(raw_id or "")).strip()
+    return text[:128] if text else "<unknown>"
+
+
+# 函数用途: 将单条资产读取或校验异常转换为不含路径、秘密或命令行指令的简明中文原因。
+def plain_asset_error_reason(exc: BaseException) -> str:
+    if isinstance(exc, json.JSONDecodeError):
+        return "元数据 JSON 格式损坏"
+    if isinstance(exc, UnicodeDecodeError):
+        return "文件编码不是有效 UTF-8"
+    if isinstance(exc, ManagedFileReadLimitExceeded):
+        return "文件体积超过安全上限"
+    if isinstance(exc, FileNotFoundError):
+        return "定义文件缺失"
+    if isinstance(exc, (NotADirectoryError, IsADirectoryError)):
+        return "资产目录结构损坏"
+    if isinstance(exc, PermissionError):
+        return "文件或凭据不可读"
+    if isinstance(exc, OSError):
+        return "文件读取失败"
+    if isinstance(exc, KeyError):
+        key = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
+        return f"缺少必填字段 {key}" if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "缺少必填字段"
+    field_name = getattr(exc, "field", "")
+    expected = getattr(exc, "expected", "")
+    actual = getattr(exc, "actual_type", "")
+    if isinstance(field_name, str) and field_name and isinstance(expected, str) and expected:
+        return f"字段 {field_name} 类型无效（期望 {expected}，实际 {actual or 'unknown'}）"
+    raw = str(exc or "").strip()
+    if "事务未提交" in raw:
+        return "资产保存事务未完成"
+    raw = raw.removeprefix("ASSET_DESCRIPTOR_INVALID:").strip()
+    raw = raw.split("；此校验不写入资产", 1)[0].strip()
+    raw = re.sub(r"(?:/[A-Za-z0-9_.-]+){2,}", "<path>", redact_sensitive_text(raw))
+    raw = " ".join(raw.split())[:120]
+    return raw or f"定义格式无效（{type(exc).__name__}）"
+
+
+# 函数用途: 记录单条资产读取失败，保持可读兄弟资产继续返回。
+def record_asset_load_error(
+    errors: list[dict[str, str]] | None,
+    *,
+    kind: str,
+    asset_id: object,
+    exc: BaseException | None = None,
+    reason: str = "",
+    error_type: str = "",
+    source: str = "",
+) -> dict[str, str]:
+    entry = {
+        "kind": kind,
+        "id": sanitize_error_asset_id(asset_id),
+        "error_type": error_type or (type(exc).__name__ if exc is not None else "ValueError"),
+        "reason": reason or (plain_asset_error_reason(exc) if exc is not None else "定义不可读"),
+    }
+    if source:
+        entry["source"] = source
+    if errors is not None:
+        errors.append(entry)
+    return entry
 
 
 # LLM: ID永远是单个路径段，禁止绝对路径、分隔符及点目录；不从metadata取得路径。
@@ -598,20 +666,53 @@ class _AssetStore:
         except Exception as exc:
             raise AssetPostCommitReadbackError(f"资产{asset_id}提交后读回失败") from exc
 
-    # LLM: 排除已由高优先级根认领的ID后才读取，避免低优先级坏记录击穿Owner遮蔽。
-    # 函数用途: 锁内按ID收集当前根的列表条目。
-    def _local_records(self, excluded=()):
-        return {asset_id: record for asset_id in self._ids() if asset_id not in excluded
-                and (record := self._list_entry(asset_id)) is not None}
+    def _asset_kind(self) -> str:
+        if self.collection == "scripts":
+            return "script"
+        if self.collection == "workflows":
+            return "workflow"
+        return self.collection.rstrip("s")
 
-    # LLM: 调用方已释放Owner锁，各全局根逐个取锁，不形成跨根锁环；结果仅为投影，不持久化作用域标记。
+    # LLM: 排除已由高优先级根认领的ID后才读取，避免低优先级坏记录击穿Owner遮蔽；单条损坏只记错不清空整表。
+    # 函数用途: 锁内按ID收集当前根的列表条目。
+    def _local_records(self, excluded=(), *, errors=None, failed_ids=None):
+        try:
+            candidate_ids = self._ids(excluded=excluded, errors=errors, failed_ids=failed_ids)
+        except TypeError:
+            candidate_ids = self._ids()
+        records = {}
+        for asset_id in candidate_ids:
+            if asset_id in excluded:
+                continue
+            try:
+                record = self._list_entry(asset_id)
+            except _FATAL_ASSET_READ_ERRORS:
+                raise
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if errors is None:
+                    raise
+                record_asset_load_error(errors, kind=self._asset_kind(), asset_id=asset_id, exc=exc)
+                if failed_ids is not None:
+                    failed_ids.add(asset_id)
+                continue
+            if record is not None:
+                records[asset_id] = record
+        return records
+
+    # LLM: 调用方已释放Owner锁，各全局根逐个取锁，不形成跨根锁环；高优先级坏记录同样遮蔽同名低优先级记录。
     # 函数用途: 合并Owner和全局列表，同ID保留第一份并按ID稳定排序。
-    def _merge_globals(self, records):
+    def _merge_globals(self, records, *, errors=None, failed_ids=None):
+        claimed = set(records) | set(failed_ids or ())
         for root in self._global_roots:
             view = self._global_view(root)
             with view._locked():
-                records.update({asset_id: view._mark_global(record)
-                                for asset_id, record in view._local_records(records).items()})
+                layer_failed = set()
+                for asset_id, record in view._local_records(claimed, errors=errors, failed_ids=layer_failed).items():
+                    records[asset_id] = view._mark_global(record)
+                    claimed.add(asset_id)
+                claimed.update(layer_failed)
+                if failed_ids is not None:
+                    failed_ids.update(layer_failed)
         return [records[asset_id] for asset_id in sorted(records)]
 
     # LLM: 严格nofollow读取包含单链接普通文件检查，缺失返回None；损坏不吞掉。
@@ -729,14 +830,26 @@ class _AssetStore:
             self._put(asset_id, name, content)
         self._put(asset_id, TRANSACTION_FILE, None)
 
-    # LLM: 不扫Owner外路径，不静默接受损坏记录；点开头只属于集合内部锁。
+    # LLM: 不扫Owner外路径，点开头只属于集合内部锁；非法目录名逐项隔离记错，不阻断合法兄弟资产列出。
     # 函数用途: 列出集合中可能存在的安全资产目录ID。
-    def _ids(self):
+    def _ids(self, *, excluded=(), errors=None, failed_ids=None):
         try:
             names = list_names_beneath(self.owner_home, (self.collection,))
         except FileNotFoundError:
             return []
-        return [safe_asset_id(name) for name in sorted(names) if not name.startswith(".")]
+        valid = []
+        for name in sorted(names):
+            if name.startswith(".") or name in excluded:
+                continue
+            try:
+                valid.append(safe_asset_id(name))
+            except ValueError as exc:
+                if errors is None:
+                    raise
+                record_asset_load_error(errors, kind=self._asset_kind(), asset_id=name, exc=exc)
+                if failed_ids is not None:
+                    failed_ids.add(sanitize_error_asset_id(name))
+        return valid
 
     # LLM: 删除最后一个canonical副本前必须确认完整历史，未确认的证据不能随目录删除；链接和子目录仍拒绝。
     # 函数用途: 在可写根受控删除单个资产目录，缺失返回False。
