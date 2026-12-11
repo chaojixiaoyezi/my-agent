@@ -765,11 +765,8 @@ class BusinessServices:
             return self.spaces.action_ready(action)
         if implementer == 'W3':
             if spec.metadata['effect'] == 'execute':
-                ports_ready = callable(self.workflows.context_provider) and callable(self.workflows.engine_factory)
-                source = getattr(self, 'workflow_port_source', None) or workflow_port_source(self.host)
-                if source[0] == 'explicit':
-                    return ports_ready
-                return self.complete_host_wired or ports_ready
+                # 登记回退已随 workflows 工具删除：没有显式端口就如实未就绪（HOST_NOT_READY、not_started），不进引擎后报结果未知。
+                return callable(self.workflows.context_provider) and callable(self.workflows.engine_factory)
             return self.workflows is not None
         if implementer == 'W2':
             if action in _COMPLETE_HOST_ACTIONS and not self.complete_host_wired:
