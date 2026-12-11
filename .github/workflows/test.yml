@@ -72,7 +72,10 @@ jobs:
 
           shard_idx = int("${{ matrix.shard }}") - 1
           total_shards = 12
-          all_files = sorted(str(p) for p in Path("agent_py_agent/tests").rglob("test_*.py"))
+          # ft/ 由 ft-314t.yml 按节点分到各自的 VM 单独跑：G1 锁等待门禁 156 个用例每个都开 128 线程占满整台 runner。
+          # 快速套件改跑 3.14t 后门禁不再跳过，它在第 8 片第 0 批跑 40 多分钟，同机并行的批次里对时间敏感的
+          # 用例（0.25 秒上限、60 秒超时）因此每次都超时；门禁结束后剩下的批次都是绿的（12-11 CI 日志）。
+          all_files = sorted(str(p) for p in Path("agent_py_agent/tests").rglob("test_*.py") if p.parts[2] != "ft")
           files = [f for idx, f in enumerate(all_files) if idx % total_shards == shard_idx]
           batch_size = 25
           batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
