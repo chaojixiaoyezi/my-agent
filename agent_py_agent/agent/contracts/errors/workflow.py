@@ -1004,6 +1004,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
+        'SCRIPT_INVALID_JSON', 'execution',
+        RecoveryAction.CHANGE_STRATEGY,
+        '修正脚本，让 stdout 只输出一个 JSON 对象，日志写到 stderr。再次运行前先核对原脚本可能已产生的副作用。',
+    ),
+    error_entry(
         'SCRIPT_OUTPUT_LIMIT', 'execution',
         RecoveryAction.REPORT_BLOCKER,
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
