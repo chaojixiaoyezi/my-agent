@@ -73,7 +73,7 @@ def test_session_task_native_work_and_delegation_are_available_but_still_narrowe
     from agent_py_agent.agent.settings import AgentConfig
 
     request = policy.BackgroundToolPolicyRequest(reason='session_task')
-    required = {'scripts', 'workflows', 'manage_requirement_provenance', 'create_subagents'}
+    required = {'scripts', 'manage_requirement_provenance', 'create_subagents'}
     decision = policy.background_tool_policy_decision(request=request)
     assert required <= set(decision.allowed_tools)
     assert required <= initial(request)
@@ -83,8 +83,8 @@ def test_session_task_native_work_and_delegation_are_available_but_still_narrowe
     assert required <= set(snapshot.available_tool_names)
 
     narrowed = policy.BackgroundToolPolicyRequest(reason='session_task',
-        owner_policy=SimpleNamespace(disabled_tools=['workflows']),
-        policy_snapshot={'allowed_tools': ['tool_search', 'workflows', 'scripts']})
+        owner_policy=SimpleNamespace(disabled_tools=['create_subagents']),
+        policy_snapshot={'allowed_tools': ['tool_search', 'create_subagents', 'scripts']})
     assert set(policy.background_allowed_tools(request=narrowed)) == {'tool_search', 'scripts'}
     assert initial(narrowed) == frozenset({'tool_search', 'scripts'})
     configured = policy.BackgroundToolPolicyRequest(reason='session_task',

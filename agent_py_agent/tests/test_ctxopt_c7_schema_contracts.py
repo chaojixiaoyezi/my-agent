@@ -52,9 +52,10 @@ _SCHEMA_HASHES = {
 }
 # M01 review: request_credentials routes collected refs to run_command/browser-lite fill or configure+web_fetch (FC1).
 # R3-1 空间凭据池：说明改为一空间一池、web_fetch 自动匹配、credential_target/credential_targets 与 401/403/不可达分类。
+# 12-11 最小化公民：skill_search 描述移除 workflow，改为 skill、script 和 capability_package。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
-    'skill_search': 'b876393e09f5df0d9d9b73d1ccf281e868a1e60c7eed0f66fdaeab3c8c707e43',
+    'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
     'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
@@ -128,7 +129,8 @@ def test_description_matches_candidate(name):
 
 def test_native_skill_search_requires_kind_and_owner_readback():
     description = build_skill_search_model_spec().description
-    assert all(kind in description for kind in ('skill', 'script', 'workflow', 'capability_package'))
+    assert all(kind in description for kind in ('skill', 'script', 'capability_package'))
+    assert 'workflow' not in description
     assert 'kind=skill' in description and 'next_read' in description
     assert '本人范围的技能 ID' in description
 
@@ -140,7 +142,7 @@ def test_packaging_is_explicit_and_not_a_skill_or_workflow(tool):
     spec = tool.model_spec
     for text in (spec.description, ' '.join(spec.hints.avoid_when)):
         assert '用户明确' in text
-        for token in ('CAPABILITY.md', 'SKILL.md', 'workflows', 'scripts'):
+        for token in ('CAPABILITY.md', 'SKILL.md', 'scripts'):
             assert token in text
 
 
