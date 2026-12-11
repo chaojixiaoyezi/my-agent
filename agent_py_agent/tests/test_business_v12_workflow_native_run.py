@@ -1,4 +1,4 @@
-# 模块用途: G5（MSG-017）原生工作流运行端口回归：同一 Owner 复用已登记 WorkflowsTool 的 owner 绑定引擎；运行级上下文以准确
+# 模块用途: G5（MSG-017）原生工作流运行端口回归：经宿主显式工作流运行端口执行；运行级上下文以准确
 #   workflow_run_id 作逻辑 task_id，与运行记录及显式来源同次冻结。原生 create → run → 耐久结果 → workflow_runs.get 观察，
 #   同键重放不再执行、异意图同键 409，新 Gateway/Agent 读回同一运行，范围撤销后新运行在写入前被拒。只用 tmp 隔离 home。
 from __future__ import annotations
@@ -12,6 +12,8 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.tests.test_business_v12_background_scheduling import (  # noqa: F401 - pytest fixture
     call,
@@ -37,8 +39,14 @@ def _runs(agent):
     return WorkflowRunStore(agent.home_paths.owner_home_dir).list_runs(limit=100)
 
 
+def _wire_ports(agent):
+    agent.workflow_engine_factory = lambda owner_home, **options: WorkflowEngine(owner_home, **options)
+    agent.business_context_provider = WorkflowRunContextFactory()
+
+
 def test_owner_level_run_executes_natively_without_freezing_a_space(native):  # noqa: F811
     _, agent = native
+    _wire_ports(agent)
     _script(agent)
     ok(native, 'workflows.create', _flow('native-owner'), idempotency_key='g5-owner-create-0001')
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'native-owner'}, idempotency_key='g5-owner-run-000001')
@@ -53,6 +61,7 @@ def test_owner_level_run_executes_natively_without_freezing_a_space(native):  # 
 
 def test_space_run_freezes_run_scoped_context_and_survives_restart_duplicate_and_revocation(native, tmp_path):  # noqa: F811
     server, agent = native
+    _wire_ports(agent)
     _script(agent)
     space = ok(native, 'spaces.create', {'name': 'orders'}, idempotency_key='g5-space-create-0001')['space_id']
     other = ok(native, 'spaces.create', {'name': 'archive'}, idempotency_key='g5-space-create-0002')['space_id']
@@ -86,6 +95,7 @@ def test_space_run_freezes_run_scoped_context_and_survives_restart_duplicate_and
     agent2 = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
                                      memory_path='memory.jsonl', my_agent_home=str(tmp_path / 'home')),
                          tmp_path / 'workspace')
+    _wire_ports(agent2)
     server2 = GatewayHTTPServer(0, gateway_paths_from_root(agent2.home_paths.root / 'gateway'),
                                 params=GatewayHTTPServerParams(agent=agent2))
     server2.start()
@@ -109,43 +119,11 @@ def test_space_run_freezes_run_scoped_context_and_survives_restart_duplicate_and
         server2.stop()
 
 
-def test_non_primary_owner_executes_with_its_own_workflow_engine(native):  # noqa: F811
-    from agent_py_agent.tests.test_mega_business_api_actions import background_call
-
-    _, agent = native
-    owner_home = agent.home_paths.owner_home_dir.parents[1] / 'providers' / 'feishu' / 'users' / 'workflow-owner'
-    ScriptStore(owner_home).save_script(AssetDescriptor('calc', 'script', 'calc'),
-        'import json\nprint(json.dumps({"total": 3}))')
-    request = _flow('foreign-owner-condition')
-    status, created = background_call(native, 'workflows.create', request,
-        user='workflow-owner', idempotency_key='owner-create-00001')
-    assert status == 200, created
-    status, run = background_call(native, 'workflows.run', {'workflow_ref': 'foreign-owner-condition'},
-        user='workflow-owner', idempotency_key='owner-run-00000001')
-    assert status == 200, run
-    status, view = background_call(native, 'workflow_runs.get',
-        {'workflow_run_id': run['data']['workflow_run_id']}, user='workflow-owner')
-    assert status == 200 and view['data']['run']['status'] == 'succeeded', view
-    assert _runs(agent) == []
-    [record] = WorkflowRunStore(owner_home).list_runs(limit=10)
-    assert record.owner_id != agent.home_paths.owner_id
-    assert record.steps[0].output_snapshot == {'total': 3}
-    status, scope = background_call(native, 'workflows.scope.get',
-        {'workflow_ref': 'foreign-owner-condition'}, user='workflow-owner')
-    assert status == 200, scope
-    status, scoped = background_call(native, 'workflows.scope.set',
-        {'workflow_ref': 'foreign-owner-condition', 'scope': {'scope_mode': 'unassigned', 'space_ids': []}},
-        user='workflow-owner', idempotency_key='owner-unassign-0001', expected_revision=scope['data']['scope_revision'])
-    assert status == 200, scoped
-    status, denied = background_call(native, 'workflows.run', {'workflow_ref': 'foreign-owner-condition'},
-        user='workflow-owner', idempotency_key='owner-run-denied-0001')
-    assert status == 409 and denied['error']['code'] == 'WORKFLOW_UNASSIGNED', denied
-    assert len(WorkflowRunStore(owner_home).list_runs(limit=10)) == 1
-
-
 def test_scope_remove_last_binding_real_http_roundtrip(native):  # noqa: F811 - 原生HTTP fixture
     from agent_py_agent.agent.assets.workflow_store import WorkflowStore
     from agent_py_agent.tests.test_business_v12_f4_workflows import definition
+
+    _wire_ports(native[1])
 
     space = ok(native, 'spaces.create', {'name': 'remove-last-wire'},
                idempotency_key='remove-last-space-00001')['space_id']
@@ -184,6 +162,7 @@ def test_native_step_retry_observation_keeps_exact_step_history_and_bounds(nativ
     from datetime import datetime
 
     _, agent = native
+    _wire_ports(agent)
     _script(agent)
     ok(native, 'workflows.create', _flow('native-retry-view'), idempotency_key='g5-retry-create-0001')
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'native-retry-view'}, idempotency_key='g5-retry-run-000001')
@@ -215,6 +194,7 @@ def test_native_step_retry_observation_keeps_exact_step_history_and_bounds(nativ
 
 def test_native_step_retry_observation_marks_invalid_history_partial(native):  # noqa: F811 - 复用原HTTP fixture
     _, agent = native
+    _wire_ports(agent)
     _script(agent)
     ok(native, 'workflows.create', _flow('native-retry-invalid'), idempotency_key='g5-invalid-create-01')
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'native-retry-invalid'}, idempotency_key='g5-invalid-run-00001')
@@ -242,6 +222,7 @@ def test_native_step_retry_observation_marks_invalid_history_partial(native):  #
 
 def test_native_normal_step_does_not_invent_retry_observation(native):  # noqa: F811 - 复用原HTTP fixture
     _, agent = native
+    _wire_ports(agent)
     _script(agent)
     ok(native, 'workflows.create', _flow('native-no-retry'), idempotency_key='g5-no-retry-create-1')
     receipt = ok(native, 'workflows.run', {'workflow_ref': 'native-no-retry'}, idempotency_key='g5-no-retry-run-0001')
