@@ -54,7 +54,7 @@ _SCHEMA_HASHES = {
 # R3-1 空间凭据池：说明改为一空间一池、web_fetch 自动匹配、credential_target/credential_targets 与 401/403/不可达分类。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
-    'skill_search': '4760ae690f3c631258c72f3078db7e07291b995af77d728268874e13006247db',
+    'skill_search': 'b876393e09f5df0d9d9b73d1ccf281e868a1e60c7eed0f66fdaeab3c8c707e43',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
     'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
