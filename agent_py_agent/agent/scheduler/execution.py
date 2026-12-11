@@ -122,6 +122,13 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             from .tool_work import execute_scheduled_tool
             with scheduled_direct_model_scope(agent, service, claim, request):
                 return execute_scheduled_tool(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
+        if claim.run.get('pre_script') and str(claim.run.get('trigger') or '') != 'failure_investigation':
+            from .pre_script import admit_pre_script_work
+            # 先跑脚本：没打印就安静结束；有输出或出错才把结果交给本轮模型。
+            with scheduled_direct_model_scope(agent, service, claim, request):
+                proceed, kwargs = admit_pre_script_work(agent, service, claim, signal, run_kwargs=kwargs, now=now)
+            if not proceed:
+                return None
         work_kwargs = _inject_failure_investigation_context(kwargs, claim.run)
         admission = admit_prechecked_work(agent, service, claim, signal, run_kwargs=work_kwargs, now=now, notify=dependencies.run_once)
         if admission is True:

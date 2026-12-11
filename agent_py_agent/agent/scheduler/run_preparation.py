@@ -124,6 +124,24 @@ class SchedulerRunPreparation:
             self._write_store_unlocked(store, admission)
         return deepcopy(observation)
 
+    # LLM: 先记 started 再跑脚本；已有最终结果时原样返回（重放不改结果），started 只能被最终结果或 interrupted 替换。
+    # 函数用途: 在原调度事务中保存先跑脚本的观察，供本轮决定是否叫模型、重启后不重跑脚本。
+    def record_pre_script(self, run_id: str, claim_id: str, observation: dict) -> dict:
+        from .pre_script import _STATUSES
+
+        if observation.get("status") not in _STATUSES:
+            raise ValueError("先跑脚本状态无效")
+        with self._mutation_scope() as (store, admission):
+            run = self._require_claim(store, run_id, claim_id)
+            current = run.get("pre_script_observation")
+            if isinstance(current, dict) and current.get("status") not in (None, "started"):
+                return deepcopy(current)
+            if isinstance(current, dict) and observation.get("status") == "started":
+                return deepcopy(current)
+            store["runs"][run_id] = {**run, "pre_script_observation": deepcopy(observation)}
+            self._write_store_unlocked(store, admission)
+        return deepcopy(observation)
+
     # LLM: 仅保存同 task/thread、仍 waiting 且 wake_handled 的后台交付结果；原 wake 尚未确认时先写现有结果字段，
     #   再由调用方确认 wake，避免周期对账读到 completed 就用第一片回复结束任务。无 job/checkpoint 写入副作用。
     # 函数用途: 把子任务续接后的最终投递回执写回原定时 run，供正常收口和进程重启读取。

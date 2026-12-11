@@ -510,6 +510,8 @@ class SchedulerJobCreateRequest:
     business_context: object = field(default=None, kw_only=True, metadata={"host_only": True})
     postcheck: object = field(default=None, kw_only=True)
     notice_policy: object = field(default=None, kw_only=True)
+    pre_script: object = field(default=None, kw_only=True)
+    pre_script_inputs: object = field(default=None, kw_only=True)
     # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
     asset_change: object = field(default=None, kw_only=True)
 
@@ -4896,6 +4898,8 @@ def _new_job_payload(
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
     notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
+    from .pre_script import normalize_pre_script
+    pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -4916,6 +4920,7 @@ def _new_job_payload(
                 **({'business_context': business} if business is not None else {}),
                 "precheck": precheck,
                 **({"postcheck": postcheck} if postcheck is not None else {}),
+                **pre,
                 "delivery": delivery,
             },
             ensure_ascii=False,
@@ -4948,6 +4953,7 @@ def _new_job_payload(
         "precheck": precheck,
         "postcheck": postcheck,
         "execution_target": target,
+        **pre,
         "consecutive_failures": 0,
         "backoff_until": 0.0,
         "source_request_id": request.source_request_id,
@@ -5003,9 +5009,20 @@ def _updated_job(
         "postcheck": normalize_postcheck(patch.get("postcheck") if "postcheck" in patch else job.get("postcheck")),
         "execution_target": normalize_execution_target(patch.get('execution_target') if 'execution_target' in patch else job.get('execution_target')),
         "delivery": normalize_delivery(patch.get("delivery") if "delivery" in patch else job.get("delivery")),
+        **_updated_pre_script_fields(job, patch),
         "updated_at": now,
         "version": int(job["version"]) + 1,
     }
+
+
+# 函数用途: 更新时保留或替换先跑脚本；取消时显式清空为 None，旧版本读到 None 也等于没有先跑脚本。
+def _updated_pre_script_fields(job, patch):
+    from .pre_script import updated_pre_script
+
+    fields = updated_pre_script(job, patch)
+    if fields:
+        return fields
+    return {"pre_script": None, "pre_script_inputs": None} if ("pre_script" in job or "pre_script" in patch) else {}
 
 
 # LLM: New durable runs start at epoch 0; every executable claim advances it and embeds it in claim_id for CAS validation.
@@ -5043,6 +5060,8 @@ def _reserved_run(
         "delivery": normalize_delivery(job.get("delivery")),
         "notification_binding": deepcopy(normalize_notification_binding(job.get('notification_binding'))),
         "precheck_checkpoint": deepcopy(job.get("precheck_checkpoint")),
+        **({"pre_script": str(job["pre_script"]), "pre_script_inputs": deepcopy(job.get("pre_script_inputs") or {})}
+           if job.get("pre_script") else {}),
         "source_task_id": str(job.get("source_task_id") or ""),
         **({'business_context': deepcopy(job['business_context'])} if job.get('business_context') is not None else {}),
         "name": str(job["name"]),
