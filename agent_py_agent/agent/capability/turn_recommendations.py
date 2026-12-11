@@ -376,7 +376,7 @@ def authorized_asset_tools(snapshot, allowed_tools=None):
             continue
         schema = getattr(getattr(runtime, 'model_spec', None), 'input_schema', {})
         actions = schema.get('properties', {}).get('action', {}).get('enum', ())
-        if 'get' in actions:
+        if 'view' in actions:
             result.append(name)
     return tuple(result)
 
@@ -402,7 +402,7 @@ def current_asset_tools(agent, snapshot=None, allowed_tools=None):
     if allowed_tools is not None:
         ceilings = action_ceilings(list(allowed_tools))
         names = tuple(name for name in names if name in allowed_tools and
-                      (name not in ceilings or 'get' in ceilings[name]))
+                      (name not in ceilings or 'view' in ceilings[name]))
     return authorized_asset_tools(live_snapshot(allowed_tools=list(names)), names) if names else ()
 
 

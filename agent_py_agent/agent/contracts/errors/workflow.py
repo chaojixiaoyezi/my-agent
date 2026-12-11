@@ -1013,7 +1013,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'SCRIPT_EXIT_NONZERO', 'execution', RecoveryAction.MANUAL_REVIEW,
-        '脚本退出异常或超时。查看 exit_code、stderr_preview、effect_outcome，用 scripts(action="get", script_id=...) 核对 effects。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
+        '脚本退出异常或超时。查看 exit_code、stderr_tail、effect_outcome，用 scripts(action="view", script_id=...) 看代码。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
     ),
     *error_entries_with_hint(
         (
@@ -1064,7 +1064,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'SCRIPT_TIMEOUT', 'network', RecoveryAction.MANUAL_REVIEW,
-        '脚本退出异常或超时。查看 exit_code、stderr_preview、effect_outcome，用 scripts(action="get", script_id=...) 核对 effects。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
+        '脚本退出异常或超时。查看 exit_code、stderr_tail、effect_outcome，用 scripts(action="view", script_id=...) 看代码。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
     ),
     error_entry(
         'SPACE_UNAVAILABLE', 'runtime',

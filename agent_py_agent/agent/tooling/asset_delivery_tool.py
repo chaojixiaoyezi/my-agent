@@ -87,7 +87,7 @@ def _is_read_only_delivery_action(params: dict) -> bool:
 def _delivery_next_action(action: str, operation: str = 'get', *, read_only: bool) -> str:
     if read_only:
         if action == 'preview':
-            return '本次只读预览未产生投递写入；请先用 scripts/schedule(action="get") 核实源资产完整可读后再重试 preview。'
+            return '本次只读预览未产生投递写入；请先用 scripts(action="view") 或 schedule(action="get") 核实源资产完整可读后再重试 preview。'
         if action == 'inbox':
             return '本次收件箱只读查询未修改任何资产；请核实存储状态后重新调用 asset_delivery(action="inbox")。'
         if action == 'targets':
@@ -98,7 +98,7 @@ def _delivery_next_action(action: str, operation: str = 'get', *, read_only: boo
     if action in {'accept', 'reject'}:
         return '收件处理中断（副作用未知，切勿盲目重复提交）：请先调用 asset_delivery(action="inbox") 查询该 delivery_id 的当前状态。'
     if action == 'toggle':
-        return '资产启停切换中断（副作用未知）：请先调用对应资产只读查询（scripts/schedule action="get"）确认当前 enabled 状态。'
+        return '资产启停切换中断（副作用未知）：请先调用对应资产只读查询（scripts action="view" 或 schedule action="get"）确认当前 enabled 状态。'
     if action == 'blocklist':
         return '屏蔽名单变更中断（副作用未知）：请先调用 asset_delivery(action="blocklist", operation="get") 核实 target_owner_id 是否已生效。'
     return '请先调用只读查询（action="inbox" 或 "preview"）核实当前投递状态，不要盲目重复写操作。'

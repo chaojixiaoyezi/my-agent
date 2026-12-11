@@ -102,7 +102,7 @@ def _stored_method_descriptors(owner_home, workspace_root=None, *, tools=('scrip
 # 函数用途: 冷态目录的固定占位描述符：内容恒定、不含 owner 数据，只提示用对应工具列出方法。
 def _catalog_warming_descriptor(kind: str, tool_name: str) -> dict:
     return {"kind": kind, "id": f"{kind}-catalog-warming", "name": f"{kind}-catalog-warming",
-            "summary": f"方法目录正在初始化（method catalog warming）；请用 {tool_name} 工具的 list 动作查看可用{kind}。",
+            "summary": f"方法目录正在初始化（method catalog warming）；请用 {tool_name} 工具的 find 动作按用途查找可用{kind}。",
             "enabled": True, "tags": [], "refs": {}, "source_scope": "owner",
             "metadata": {"catalog_placeholder": True}}
 
@@ -262,7 +262,7 @@ def asset_cards_for_agent(agent, *, skill_snapshot=None, descriptors=None):
     return [CapabilityCard(row['ref'], row['kind'], row['name'], row['description'], source=row['scope'],
                            metadata={**row, 'stable_id':row['ref'], 'next_read':{
                                'tool':'scripts' if row['kind']=='script' else 'workflows',
-                               'arguments':{'action':'get', row['kind']+'_id':row['asset_id']}}})
+                               'arguments':{'action':'view', row['kind']+'_id':row['asset_id']}}})
             for record in records if record.get('kind') in {'script', 'workflow'} and _visible_method(record)
             for row in [_asset_candidate_row(record)]]
 

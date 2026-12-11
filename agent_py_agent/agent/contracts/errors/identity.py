@@ -207,7 +207,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原私人凭据输入已取消、过期或任务结束；不要继续使用旧引用，也不要在群里索取明文。"),
     error_entry(
         'CREDENTIAL_INPUT_UNAVAILABLE', 'configuration', RecoveryAction.CHANGE_STRATEGY,
-        '先核对是否确需凭据。本地计算脚本用 scripts(action="get", script_id=...) 查 descriptor.credential_refs，误填占位引用时按已有修改授权改为 []，读回后再运行。确需凭据时用 request_credentials(operation="find", url=真实目标) 查同域引用，缺失再发安全卡。原任务、原群或本人私聊无法收卡时，按回执说明加密或输入容量限制，勿索取明文。',
+        '先核对是否确需凭据。本地计算脚本用 scripts(action="view", script_id=...) 看代码是否真要登录；不需要就去掉登录逻辑并按已有修改授权用 scripts save 保存后再运行。确需凭据时用 request_credentials(operation="find", url=真实目标) 查同域引用，缺失再发安全卡。原任务、原群或本人私聊无法收卡时，按回执说明加密或输入容量限制，勿索取明文。',
     ),
     *(error_entry(code, category, RecoveryAction.REPORT_BLOCKER, hint)
       for code, category, hint in (

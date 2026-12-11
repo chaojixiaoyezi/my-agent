@@ -629,7 +629,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'ASSET_NOT_FOUND', 'state', RecoveryAction.CHANGE_STRATEGY,
-        '未找到目标资产或记录。按类型用 scripts(action="list")、workflows(action="list")、schedule(action="list") 或 skill_search 查本人可见的准确 ID，勿猜 ID。',
+        '未找到目标资产或记录。按类型用 scripts(action="find", query=...)、schedule(action="list") 或 skill_search 查本人可见的准确 ID，勿猜 ID。',
     ),
     error_entry(
         'ASSET_RECORD_INVALID', 'validation',
