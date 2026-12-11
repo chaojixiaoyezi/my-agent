@@ -389,10 +389,13 @@ def test_job50_shadow_parity_switch_notify_rollback(tmp_path, channel):
     view = _description(case)
     assert view["text"] == AFTER and view["history"][-1]["summary"] == "影子运行达标后自动切换"
     assert view["updated_by"]["kind"] == "agent"
-    notices = _wakes(case, "monitor_shadow_switched")
-    assert len(notices) == 1 and notices[0].thread_id == case.thread_id
-    assert "连续一致 73 轮" in notices[0].summary and "workflow:job50_flow" in notices[0].summary
-    assert record["notices"][-1]["status"] == "written" and record["notices"][-1]["route"] == "monitor"
+    assert not _wakes(case, "monitor_shadow_switched")
+    notices = [n for n in job["attention"]["notices"] if n["event"] == "monitor_changed"]
+    assert len(notices) == 1 and job["source_thread_id"] == case.thread_id
+    assert view["history"][-1]["summary"] in notices[0]["text"]
+    assert "连续一致 73 轮" in notices[0]["text"] and "workflow:job50_flow" in notices[0]["text"]
+    assert record["notices"][-1]["status"] == "queued" and record["notices"][-1]["route"] == "monitor"
+    assert record["notices"][-1]["revision"] == view["revision"]
     # 切换后影子不再推进；之后的生产轮次不会再被认领。
     _production_round(case, start + ROUND_SECONDS, 1)
     assert _tick(case, start + ROUND_SECONDS + 200) == {"executed": False, "reason": "quiet", "checked": 1}

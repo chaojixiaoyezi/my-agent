@@ -657,6 +657,10 @@ class RoundSupervision:
                     changed |= bool(repo.close_stall_batch(now))
                 elif kind == 'attention':
                     changed = True
+                elif kind == 'change_notice':
+                    # 暂停或休眠的 owner 也会从原到期索引唤起，仍经同一宿主提醒路由投递。
+                    from .dispatch import _AttentionWake
+                    _AttentionWake(key).publish(self.agent.scheduler_service)
                 else:
                     run = repo.get_active_run(key, include_clock=False)
                     if run and run.get('status') in ('running', 'waiting'):

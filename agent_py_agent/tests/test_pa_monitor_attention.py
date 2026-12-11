@@ -315,6 +315,8 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
         'execution_target': {'kind': 'script', 'asset_id': 'scheduled_script', 'input_ref': {'inputs': {'value': 8}}},
         'description': '合成：输入改为 8 后脚本成功'})
     assert rebound.ok, rebound.output
+    change, = monitor_attention.pending_attention_notices(repo.get_job(current['job_id']))
+    assert change['event'] == 'monitor_changed' and '合成：输入改为 8 后脚本成功' in change['text']
     case.agent.scheduler_service.enqueue_ready_runs(now=4000)
     case.scheduler.tick(now=4001)
     assert repo.history()[0][0]['status'] == 'done'
@@ -326,8 +328,9 @@ def test_direct_script_monitor_same_cause_rounds_post_once_then_recovery_once(tm
                      if row.role == 'assistant']
     else:
         delivered = [item[1].content for item in case.agent.delivery_service.attempts]
-    assert len(delivered) == 2, delivered
-    first, recovered = delivered
+    assert len(delivered) == 3, delivered
+    first, changed, recovered = delivered
+    assert changed == change['text']
     assert first.startswith('监控「资产定时」') and (
         '结果未确认' in first and '重做一次' in first and '/schedule' not in first if effects == 'external'
         else '执行失败（SCRIPT_EXIT_NONZERO：append failed: side.txt）' in first and '查看详情' in first and '暂停监控' in first and '/schedule' not in first), first

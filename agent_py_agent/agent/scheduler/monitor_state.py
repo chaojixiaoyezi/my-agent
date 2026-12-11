@@ -531,6 +531,7 @@ _DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
 _RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
 # R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
 _LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'skill_refs')
+_FAILURE_POLICY_KEYS = ('on_failure', 'failure_pause_after', 'failure_backoff_seconds')
 _RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
 
 
@@ -567,6 +568,8 @@ class MonitorAssetChange:
     recent_guard: RecentMonitorGuard | None = field(default=None)
     # P1-4 监控级"允许自修"：None 表示本次不改；只由工具在核实用户本轮原话后传入，存为 job 顶层小字段（旧版本原样写回）。
     allow_self_repair: bool | None = None
+    # 宿主补充本次操作的可核验事实，原描述修订摘要仍保持原样。
+    notice_detail: str = ''
 
 
 # LLM: 只做形状校验和去重，不读资产目录；kind 不在三类内报 ASSET_KIND_INVALID，id 必须是安全资产 ID，顺序保持首次出现。
@@ -655,6 +658,12 @@ def monitor_logic_projection(job) -> dict:
 
     job = job if isinstance(job, dict) else {}
     projection = {key: job.get(key) for key in _LOGIC_JOB_KEYS}
+    if not job.get('rules'):
+        from .policy import normalize_policy
+        policy = normalize_policy(job.get('policy'))
+        projection['failure_policy'] = {key: policy[key] for key in _FAILURE_POLICY_KEYS}
+    else:
+        projection['failure_policy'] = None
     projection['uses'] = declared_uses(job)
     rules = job.get('rules')
     projection['rules'] = ([{key: value for key, value in rule.items()
@@ -758,9 +767,16 @@ def _write_description_block(repository, job_id: str, block: dict, admission) ->
 def _change_summary(change: MonitorAssetChange, changed: list[str], *, first: bool) -> str:
     if change.change_summary:
         return change.change_summary
-    if first:
+    if first and not changed:
         return '首次写入描述'
     return ('更新描述；逻辑改动：' + '、'.join(changed)) if changed else '仅更新描述'
+
+
+def monitor_description_from_definition(job):
+    from ..assets.asset_graph_reads import monitor_snapshot, monitor_view
+    from ..assets.description_generator import deterministic_description
+
+    return deterministic_description('monitor', monitor_snapshot(monitor_view(job['job_id'], job, None), job))
 
 
 # LLM: 在原仓库写锁内、store 落盘前调用：先合入 uses，再按 R2 比较改前改后的逻辑投影；需要描述却没给时在任何写入前拒绝；
@@ -796,12 +812,24 @@ def apply_monitor_asset_change(repository, before: dict, after: dict, change: Mo
     changed = logic_changed_keys(before, result)
     if change.require_description:
         require_description_for_logic_change(bool(changed), change.description)
-    if isinstance(change.description, str) and change.description.strip():
+    description = change.description
+    if changed and not change.require_description and not (isinstance(description, str) and description.strip()):
+        description = monitor_description_from_definition(result)
+    if isinstance(description, str) and description.strip():
         job_id = str(result['job_id'])
         current = read_description_block(repository.root, job_id, owner=repository.owner)
-        block = apply_description(current, change.description, by_kind=change.by_kind, by_display=change.by_display,
+        block = apply_description(current, description, by_kind=change.by_kind, by_display=change.by_display,
                                   now=now, change_summary=_change_summary(change, changed,
                                                                           first=description_view(current)['revision'] == 0))
+        if changed:
+            from .monitor_attention import queue_monitor_change
+            # 旧旁路文件可能被手动删除。已经提交的提醒版本不能复用。
+            revision = max(block['revision'], (before.get('attention') or {}).get('change_revision', 0) + 1)
+            block['revision'] = block['history'][-1]['revision'] = revision
+            summary = block['history'][-1]['summary']
+            if change.notice_detail:
+                summary += '。' + change.notice_detail
+            result = queue_monitor_change(result, revision, summary, description_first_line(block), now)
         _write_description_block(repository, job_id, block, admission)
     return result
 

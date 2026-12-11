@@ -845,13 +845,18 @@ def _perform_switch(agent, repository, job_id: str, record: dict, *, now: float)
                    'rules')},
                'description': {'text': view['text'], 'revision': view['revision']}}
     counters = dict(record['counters'])
-    pending = {'at': now, 'archive': archive, 'counters': counters}
+    pending = {'at': now, 'archive': archive, 'counters': counters,
+               'prior_change_revision': (job.get('attention') or {}).get('change_revision', 0)}
     marked = _update_record(repository, job_id, lambda rec: rec if rec is None or rec['status'] not in ACTIVE_STATUSES
                             or rec['baseline']['logic_version'] != baseline else {**rec, 'switch_pending': pending}, now=now)
     if not marked or marked.get('switch_pending') != pending:
         return 'skipped'
+    hours = max(0.0, (now - float(counters.get('streak_started_at') or now)) / 3600.0)
+    candidate = record['candidate']
+    detail = (f"执行目标由原定义改为 workflow:{candidate['id']} v{candidate['version']}，"
+              f"连续一致 {counters['consecutive_matched']} 轮、{hours:.1f} 小时，一致率 100%")
     change = MonitorAssetChange(description=record['description_after_switch'], require_description=True, by_kind='agent',
-                                change_summary='影子运行达标后自动切换')
+                                change_summary='影子运行达标后自动切换', notice_detail=detail)
     target = deepcopy(record['candidate']['execution_target'])
     patch = _target_patch(job, {'execution_target': target, 'use_llm': False, 'tool': None})
     updated = _update_job_fresh(repository, job_id, patch, change, job, baseline)
@@ -867,16 +872,22 @@ def _perform_switch(agent, repository, job_id: str, record: dict, *, now: float)
 def _finalize_switch(repository, job_id: str, updated: dict, pending: dict, *, now: float) -> str:
     from .monitor_state import monitor_logic_version
 
-    record = read_shadow_record(repository.root, job_id, owner=repository.owner) or {}
     counters = pending.get('counters') or {}
-    candidate = record.get('candidate') or {}
     hours = max(0.0, (float(pending['at']) - float(counters.get('streak_started_at') or pending['at'])) / 3600.0)
-    alias = updated.get('alias') or job_id
-    summary = (f"监控 {alias}（{updated.get('name', '')}）影子运行达标，已自动切换：执行目标由提示词/原目标改为 "
-               f"workflow:{candidate.get('id')} v{candidate.get('version')}；连续一致 {counters.get('consecutive_matched', 0)} 轮、"
-               f"{hours:.1f} 小时，一致率 100%；监控描述已同步更新。需要时说“回退 {alias} 的影子切换”即可一步回退。")
-    receipt = _notify(repository, updated, event_type='monitor_shadow_switched', summary=summary,
-                      dedupe_key=f'monitor_shadow_switched:{job_id}:{pending["at"]}', now=now)
+    if 'prior_change_revision' in pending:
+        revision = (updated.get('attention') or {}).get('change_revision', 0)
+        receipt = {'status': 'queued' if revision > pending['prior_change_revision'] else 'unchanged',
+                   'route': 'monitor', 'revision': revision}
+    else:
+        # 升级前已提交的切换没有通用提醒，仍需完成当时的投递。
+        record = read_shadow_record(repository.root, job_id, owner=repository.owner) or {}
+        candidate = record.get('candidate') or {}
+        alias = updated.get('alias') or job_id
+        summary = (f"监控 {alias}（{updated.get('name', '')}）影子运行达标，已自动切换：执行目标由提示词/原目标改为 "
+                   f"workflow:{candidate.get('id')} v{candidate.get('version')}；连续一致 {counters.get('consecutive_matched', 0)} 轮、"
+                   f"{hours:.1f} 小时，一致率 100%；监控描述已同步更新。需要时说“回退 {alias} 的影子切换”即可一步回退。")
+        receipt = _notify(repository, updated, event_type='monitor_shadow_switched', summary=summary,
+                          dedupe_key=f'monitor_shadow_switched:{job_id}:{pending["at"]}', now=now)
 
     # LLM: 只认同一次 switch_pending。
     # 函数用途: 生成切换完成后的影子记录。

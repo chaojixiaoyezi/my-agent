@@ -167,6 +167,19 @@ def _notice(event, cause_key, text, now) -> dict:
             'created_at': now, 'attempts': 0, 'status': 'pending'}
 
 
+def queue_monitor_change(job, revision, summary, preview, now):
+    attention = dict(job.get('attention') or {})
+    if revision <= attention.get('change_revision', 0):
+        return job
+    text = (f"监控 {monitor_name(job)}（{monitor_ref(job)}）已修改：{summary}。"
+            f"现在：{preview.rstrip('。')}。不对就回复「改回去」。")
+    notice = _notice('monitor_changed', str(revision), text, now)
+    # 投递层已经按 job_id + notice_id 持久去重，进程重启仍指向这一版。
+    notice['notice_id'] = f'change-{revision}'
+    attention.update(change_revision=revision, notices=[*attention.get('notices', ()), notice])
+    return {**job, 'attention': attention}
+
+
 # 外部投递失败后延后一分再用原幂等键重试。
 NOTICE_RETRY_SECONDS = 60
 
@@ -312,7 +325,9 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
     updated = dict(job)
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     episode = attention.get('episode') if isinstance(attention.get('episode'), dict) else {}
-    notices = [item for item in attention.get('notices', []) if isinstance(item, dict)]
+    queued = [item for item in attention.get('notices', []) if isinstance(item, dict)]
+    changes = [item for item in queued if item['event'] == 'monitor_changed' and item['status'] == 'pending']
+    notices = [item for item in queued if item['event'] != 'monitor_changed' or item['status'] != 'pending']
     # 本轮结果已经（或正冻结待重投）发往来源路由时，失败/跳过/恢复由这条结果告知，不再另发一条提醒（只记账）。
     #   仅当本轮答复已作为 canonical 记录真实写入本地来源会话（transcript_delivered=True、origin 模式且无另绑通知目标）
     #   时，not_applicable 才与渠道 sent 同等视为已送达；投影为空的内部标签回复或外发目标不支持主动推送均不能吞掉提醒。
@@ -439,7 +454,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
     decisions = [n for n in notices if n['event'] in STALL_DECISIONS and n['status'] == 'pending']
     remaining = max(0, PENDING_NOTICES_MAX_COUNT - len(decisions))
     ordinary = [n for n in notices if n not in decisions]
-    attention['notices'] = decisions + (ordinary[-remaining:] if remaining else [])
+    attention['notices'] = changes + decisions + (ordinary[-remaining:] if remaining else [])
     attention['updated_at'] = now
     updated['attention'] = attention
     return updated

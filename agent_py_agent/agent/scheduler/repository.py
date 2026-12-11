@@ -639,6 +639,8 @@ class _SchedulerJobOperations:
                 from .monitor_state import apply_monitor_asset_change
                 updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current)
             store["jobs"][job_id] = updated
+            if (updated.get('attention') or {}).get('change_revision') != (job.get('attention') or {}).get('change_revision'):
+                update_attention_due(store, updated, current)
             from .monitor_state import disabled_rule_ids
             disabled=disabled_rule_ids(job,updated)
             cancelled=self._cancel_waiting_runs_unlocked(store,job_id,current,'rule_disabled',rule_ids=disabled) if disabled else []
