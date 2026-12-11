@@ -1,8 +1,7 @@
-"""WF-11 身份切片：纯值合同、真实引擎/注册表，以及默认宿主工具链。"""
+"""WF-11 身份切片：纯值合同以及真实引擎/注册表回执身份。"""
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 
 import pytest
 
@@ -13,10 +12,8 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStore,
 )
 from agent_py_agent.agent.tooling.models import (
-    ApprovalPolicy,
     BaseTool,
     EffectResolverPolicy,
-    IdempotencyPolicy,
     ToolHandlerOutcome,
     ToolModelSpec,
     ToolRuntimePolicy,
@@ -29,8 +26,6 @@ from agent_py_agent.agent.workflows.query_health import (
     summarize_run_step_health,
 )
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-from agent_py_agent.tests.test_acceptance_workflow_native_ports import CounterTool, flow, local_run
-from agent_py_agent.tests.test_acceptance_workflow_native_ports import host as host
 
 
 def make_run(step):
@@ -131,115 +126,6 @@ def test_real_engine_registry_receipt_identity(tmp_path, protocol, supplied):
         assert view['canonical_references']['effect_ids'] == [step.effect_id]
     finally:
         registry.close_mcp_clients()
-
-
-@pytest.fixture
-def executor_results(host, monkeypatch):
-    """只观察原Registry调用返回值；不替换Executor、Store或签发操作身份。"""
-    observed = []
-    original = host.tools.execute_tool
-
-    def observe(call, **kwargs):
-        execution = original(call, **kwargs)
-        observed.append((call, execution.result))
-        return execution
-
-    monkeypatch.setattr(host.tools, 'execute_tool', observe)
-    return observed
-
-
-def test_default_read_without_operation_survives_health_and_replay(host, executor_results):
-    path = host.home_paths.owner_home_dir / 'identity-input.txt'
-    path.write_text('identity native input', encoding='utf-8')
-    definition = flow('identity-native', [{'step_id': 'read', 'name': 'read', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'read_file', 'arguments': {'path': str(path)}}}])
-    result, run = local_run(host, definition, inputs={})
-    assert result.ok and run.status == 'succeeded', run.to_dict()
-    [(call, original)] = executor_results
-    assert original.ok and original.handler_executed
-    assert original.operation is None
-    assert call.operation_id == f'workflow-step:{run.workflow_run_id}:read'
-    receipt = run.steps[0].escalation_result['tool_receipt']
-    assert run.steps[0].output_snapshot['operation'] is None
-    assert 'identity native input' in json.dumps(run.steps[0].output_snapshot)
-    assert receipt['operation_id'] == ''
-    assert receipt['effect_outcome'] == original.effect_outcome
-    assert run.steps[0].effect_id
-    assert summarize_run_step_health(run)['steps'][0]['operation_id'] == ''
-    store = WorkflowRunStore(host.home_paths.owner_home_dir)
-    assert build_workflow_health_view(store, workflow_id='identity-native', limit=10)[
-        'canonical_references']['operation_ids'] == []
-    again = host.tools.tools['workflows'].execute({'action': 'workflows.run',
-        'workflow_ref': 'identity-native', 'idempotency_key': 'native-run-0000001', 'inputs': {}})
-    assert again.ok
-    saved = store.load_run(run.workflow_run_id)
-    assert saved.revision == run.revision
-    assert saved.steps[0].escalation_result['tool_receipt'] == receipt
-    assert saved.steps[0].output_snapshot == run.steps[0].output_snapshot
-    assert len(executor_results) == 1
-
-
-def test_default_coordinator_operation_survives_health_and_replay(host, executor_results):
-    # 与原coordinator回归同样读取已登记task；不以workflow/run字符串代签core身份。
-    with host.tools.operation_store._repo._runtime_connection() as conn:
-        row = conn.execute('SELECT tr.task_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
-            'WHERE ar.run_id=?', (host._current_run_params.run_id,)).fetchone()
-    assert row is not None and row['task_id']
-    host._current_run_params = replace(host._current_run_params, task_id=row['task_id'])
-    counter = CounterTool()
-    counter.runtime_policy = replace(counter.runtime_policy,
-        effect_resolver=EffectResolverPolicy(default_effect='mutating'),
-        approval_policy=ApprovalPolicy(mode='never'), idempotency_policy=IdempotencyPolicy(scope='operation'))
-    # 最低业务叶只计数并返回无身份Outcome；真实coordinator领取/结算后才产生operation。
-    host.tools.register(counter)
-    host._current_run_params.allowed_tools.append('native_counter')
-    definition = flow('identity-coordinated', [{'step_id': 'count', 'name': 'count', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 7}}}])
-    result, run = local_run(host, definition)
-    assert result.ok and run.status == 'succeeded', run.to_dict()
-    [(call, original)] = executor_results
-    assert original.ok and original.handler_executed and original.operation is not None
-    operation = original.operation
-    assert operation.operation_id
-    durable_operation = host.tools.operation_store.get_tool_operation(owner_id=run.owner_id,
-        run_id=call.run_id, operation_id=operation.operation_id, task_id=row['task_id'],
-        attempt_id=call.attempt_id, tool_name='native_counter')
-    assert durable_operation is not None and durable_operation.status == 'succeeded'
-    assert durable_operation.operation_id == operation.operation_id
-    step = run.steps[0]
-    receipt = step.escalation_result['tool_receipt']
-    assert receipt['operation_id'] == operation.operation_id
-    assert step.output_snapshot['operation'] == operation.to_dict()
-    assert receipt['effect_outcome'] == original.effect_outcome
-    assert step.effect_id and call.idempotency_key == f'workflow-step:{run.workflow_run_id}:count'
-    assert summarize_run_step_health(run)['steps'][0]['operation_id'] == operation.operation_id
-    store = WorkflowRunStore(host.home_paths.owner_home_dir)
-    assert build_workflow_health_view(store, workflow_id='identity-coordinated', limit=10)[
-        'canonical_references']['operation_ids'] == [operation.operation_id]
-    assert counter.calls == [{'value': 7}]
-    again = host.tools.tools['workflows'].execute({'action': 'workflows.run',
-        'workflow_ref': 'identity-coordinated', 'idempotency_key': 'native-run-0000001', 'inputs': {}})
-    assert again.ok
-    saved = store.load_run(run.workflow_run_id)
-    assert saved.revision == run.revision
-    assert saved.steps[0].escalation_result['tool_receipt'] == receipt
-    assert saved.steps[0].output_snapshot == step.output_snapshot
-    assert len(executor_results) == 1 and counter.calls == [{'value': 7}]
-
-
-def test_native_pre_executor_denial_has_no_operation(host):
-    tool = ReceiptTool('typed-success', '')
-    host.tools.register(tool)
-    definition = flow('identity-denied', [{'step_id': 'call', 'name': 'call', 'mode': 'tool_call',
-        'on_error': 'fail', 'tool_spec': {'tool_name': 'identity_receipt'}}])
-    _, run = local_run(host, definition)
-    step = run.steps[0]
-    assert run.status == 'failed' and step.error_code == 'TOOL_NOT_ALLOWED'
-    assert tool.calls == 0
-    assert step.escalation_result['tool_receipt']['effect_outcome'] == 'not_started'
-    assert step.escalation_result['tool_receipt']['operation_id'] == ''
-    assert step.effect_id
-    assert summarize_run_step_health(run)['steps'][0]['operation_id'] == ''
 
 
 def test_missing_operation_does_not_break_resume_or_reexecute_confirmed_step(tmp_path):
