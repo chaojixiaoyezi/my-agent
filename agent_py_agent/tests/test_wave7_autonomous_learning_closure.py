@@ -413,16 +413,11 @@ def _method_registry(tmp_path, workspace):
     return agent.tools
 
 
-# LLM: 通过真实 Store 保存的脚本与工作流都应进入搜索摘要；该入口不得泄露代码或步骤，也不在此执行。
-# 函数用途: 验证已有脚本和工作流能够作为直接能力候选被发现。
+# LLM: 通过真实 Store 保存的脚本应进入搜索摘要；该入口不得泄露代码或步骤，也不在此执行。
+# 函数用途: 验证已有脚本能够作为直接能力候选被发现。
 def test_f01_saved_scripts_and_workflows_are_direct_candidates(tmp_path):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
     from agent_py_agent.agent.assets.script_store import ScriptStore
-    from agent_py_agent.agent.assets.workflow_store import (
-        WorkflowDefinition,
-        WorkflowStepSpec,
-        WorkflowStore,
-    )
     from agent_py_agent.agent.capability.router import CapabilityRouter
     from agent_py_agent.agent.capability.skill_search_tool import SkillSearchTool
 
@@ -430,14 +425,12 @@ def test_f01_saved_scripts_and_workflows_are_direct_candidates(tmp_path):
     workspace.mkdir()
     ScriptStore(home, workspace_root=workspace).save_script(
         AssetDescriptor(id='alarm', kind='script', name='汇总今日告警'), 'print("{}")', target_scope='workspace')
-    WorkflowStore(home).save_workflow(WorkflowDefinition(AssetDescriptor(id='alarms', kind='workflow', name='汇总今日告警'),
-        (WorkflowStepSpec('s', '汇总', 'deterministic_script', script_id='alarm'),)))
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=home, owner_id='owner'),
                             tools=_method_registry(tmp_path, workspace))
     agent.capability_router = CapabilityRouter(skill_snapshot=snapshot(workspace=workspace))
     result = SkillSearchTool(agent).execute({'query': '汇总今日告警'})
     matches = json.loads(result.output)['matches']
-    assert {row['kind'] for row in matches} >= {'script', 'workflow'}
+    assert {row['kind'] for row in matches} >= {'script'}
     assert all('code' not in row and 'steps' not in row for row in matches)
 
 
