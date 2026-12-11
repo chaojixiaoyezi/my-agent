@@ -396,6 +396,7 @@ def _detail_description(request, kind, asset_id, detail, block, history) -> dict
 # 函数用途: 生成调度监控详情的逻辑字段。
 def _monitor_fields(request, job_id) -> dict:
     from ..assets.asset_graph_reads import monitor_view
+    from ..assets.descriptor import execution_target_label
 
     job = _jobs(request)[job_id]
     view = monitor_view(job_id, job, None)
@@ -405,7 +406,8 @@ def _monitor_fields(request, job_id) -> dict:
             'version': view['version'], 'creation_basis': view['creation_basis'] or None, 'uses': view['uses'],
             'rules': [{'id': row['id'], 'name': row['name'], 'enabled': row['enabled'], 'use_llm': row['use_llm'],
                        'schedule': _schedule(schedule), 'schedule_text': row['schedule_text'],
-                       'execution_target': row['target'], 'uses': row['uses'], 'delivery': {'mode': row['delivery_mode']}}
+                       'execution_target': execution_target_label(row['target']) or None,
+                       'uses': row['uses'], 'delivery': {'mode': row['delivery_mode']}}
                       for row, schedule in zip(view['rules'], schedules, strict=False)],
             'refs': view['refs']}
 

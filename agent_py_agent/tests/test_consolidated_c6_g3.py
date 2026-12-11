@@ -628,7 +628,7 @@ def test_binding_pins_published_version_until_manual_upgrade(tmp_path):
     save_draft(tmp_path, 'workflow', 'base', payload={'steps': []}, base_version=2)
     current = get_monitor_descriptor(tmp_path, 'job48')
     assert current['metadata']['pinned_version'] == 1
-    assert current['metadata']['version_projection'] == '当前 v1 · 最新 v2'
+    assert current['metadata']['version_projection'] == 'workflow:base'
     upgraded = save_monitor_binding(tmp_path, 'job48', pinned_version=2)
     assert upgraded['metadata']['pinned_version'] == 2
     assert upgraded['refs'] == [{'kind': 'workflow', 'id': 'base'}]

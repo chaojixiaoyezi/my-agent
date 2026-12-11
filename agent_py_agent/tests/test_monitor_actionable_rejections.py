@@ -54,7 +54,7 @@ def test_copied_execution_definition_ref_says_host_generated(tmp_path, origin_ch
         "execution_definition_ref": {"kind": "workflow", "definition_sha256": "a" * 64}, "input_ref": {"inputs": {}}})
     assert not result.ok
     text = _text(result)
-    assert "不要自己填写" in text and "pinned_version" in text
+    assert "不要自己填写" in text and "去掉该字段" in text and "pinned_version" not in text
 
 
 @pytest.mark.parametrize("origin_channel", CHANNELS)
@@ -68,7 +68,7 @@ def test_uses_items_with_wrong_keys_say_how_to_write_them(tmp_path, origin_chann
     from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
 
     hints = build_schedule_tool_model_spec().input_schema["properties"]["uses"]["items"][MISPLACED_FIELD_HINTS_KEY]
-    assert "kind" in hints["type"] and '"id"' in hints["workflow_id"] and "pinned_version" in hints["version"]
+    assert "kind" in hints["type"] and '"id"' in hints["workflow_id"] and "不带版本" in hints["version"]
 
 
 @pytest.mark.parametrize("origin_channel", CHANNELS)

@@ -21,7 +21,7 @@ from ..common.nofollow_fs import (
 )
 from . import _verify_directory_beneath, asset_root_lock, next_asset_revision, safe_asset_id
 from .asset_metadata import normalize_trigger_matchers
-from .descriptor import AssetDescriptor
+from .descriptor import AssetDescriptor, execution_target_label
 from .revision_history import get_version, latest_version
 
 
@@ -139,7 +139,7 @@ def _monitor_badge(home, identifier, job):
         raise ValueError('监控绑定ID不匹配')
     if binding is None and job is None:
         raise FileNotFoundError('监控不存在')
-    return _monitor_dict(home, identifier, binding or {}, job or {}, describe_version=_pinned_badge_version)
+    return _monitor_dict(home, identifier, binding or {}, job or {})
 
 
 # LLM: 依赖反查只用绑定字段与refs：同一盘点和ID校验、同一refs与绑定元数据，按徽章口径投影；不读最近运行（完整描述符
@@ -226,20 +226,6 @@ def _schedule(job, binding):
     return result
 
 
-# LLM: AssetDescriptor负责类型及脱敏，revision来自绑定而非Scheduler；引用按绑定优先去重，仅提供拓扑不授执行权。
-# 函数用途: 合并监控调度和引用摘要，保留已持久化的资产版本。
-def _pinned_badge_version(home, target, pin):
-    return f'当前 v{pin}'
-
-
-def _describe_monitor_version(home, target, pin):
-    latest = latest_version(home, target['kind'], target['asset_id'])
-    projection = f'当前 v{pin} · 最新 v{latest["version"]}' if latest and latest['version'] > pin else f'当前 v{pin}'
-    if not _current_asset_exists(home, target):
-        projection += ' · deleted'
-    return projection
-
-
 # LLM: 只读结构化字段：执行目标、规则工具/预检、skill_refs 与声明 uses；不解释 prompt 或描述正文，不执行动作。
 # 函数用途: 汇总一个监控引用到的资产 {workflows, scripts, skills}，供描述符拓扑与调度工具 R4 提示共用。
 def monitor_asset_refs(job, base=None):
@@ -259,7 +245,7 @@ def monitor_asset_refs(job, base=None):
     return refs
 
 
-def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_monitor_version, description_block=None):
+def _monitor_dict(home, identifier, binding, job, *, description_block=None):
     from ..scheduler.monitor_state import (
         description_first_line,
         monitor_declared_uses,
@@ -274,10 +260,9 @@ def _monitor_dict(home, identifier, binding, job, *, describe_version=_describe_
                 'upgrade_policy': metadata.get('upgrade_policy') if metadata.get('upgrade_policy') in ('pinned', 'follow_compatible') else 'pinned',
                 'trigger_matchers': normalize_trigger_matchers(metadata.get('trigger_matchers')),
                 'last_run': _run_projection(job.get('_last_run')), 'asset_refs': refs}
-    target = metadata.get('base_target')
-    pin = metadata.get('pinned_version')
-    if isinstance(target, dict) and type(pin) is int and pin > 0:
-        metadata['version_projection'] = describe_version(home, target, pin)
+    target = metadata.get('execution_target') or metadata.get('base_target')
+    if label := execution_target_label(target):
+        metadata['version_projection'] = label
     # 描述块只作投影：调度监控取旁路文件，绑定型监控沿用绑定 metadata 里已有的描述块；没有就不加键。
     if description_block is not None:
         metadata['asset_description'] = dict(description_block)
@@ -350,16 +335,6 @@ def _binding_pins(home, identifier, payload, bindings):
         metadata.pop('composition_version', None)
         metadata['execution_target'] = target
     return metadata
-
-
-# LLM: 只查询同owner当前定义，缺失只影响展示，不撤销仍有效的发布历史。
-# 函数用途: 为固定版本监控显示原资产已删除的事实。
-def _current_asset_exists(home, target):
-    from .script_store import ScriptStore
-    from .workflow_store import WorkflowStore
-    store = WorkflowStore(home) if target['kind'] == 'workflow' else ScriptStore(home)
-    return (store.get_workflow(target['asset_id']) if target['kind'] == 'workflow'
-            else store.get_script(target['asset_id'])) is not None
 
 
 # LLM: 别名是有界展示token，控制字符和空白不进入目录前缀，也不提供执行权限。

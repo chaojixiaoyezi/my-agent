@@ -353,9 +353,11 @@ def test_monitor_producer_roundtrips_through_workflow_get_and_impact(tmp_path, b
     produced = save_monitor_binding(tmp_path, 'watch', **bindings)
     wire = get_monitor_descriptor(tmp_path, 'watch')
     assert wire['refs'] == produced['refs'] and isinstance(wire['refs'], list)
-    expected = ([{'monitor_id': 'watch', 'alias': 'flow-watch', 'pinned_version': 1,
-                  'upgrade_policy': 'follow_compatible'}]
-                if binding_kind in ('workflow', 'target_only', 'composition') else [])
+    expected = []
+    if binding_kind in ('workflow', 'target_only', 'composition'):
+        assert wire['metadata']['pinned_version'] == 1
+        assert wire['metadata']['upgrade_policy'] == 'follow_compatible'
+        expected.append({'monitor_id': 'watch', 'alias': 'flow-watch'})
     for workflow_id, monitors in [('flow', expected), ('unrelated', [])]:
         got = call(tool, {'action': 'get', 'workflow_id': workflow_id})
         impact = call(tool, {'action': 'impact', 'workflow_id': workflow_id, 'to_version': 1})

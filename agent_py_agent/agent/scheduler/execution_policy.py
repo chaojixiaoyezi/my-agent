@@ -139,11 +139,11 @@ PRECHECK_SCHEMA = {
 }
 
 EXECUTION_TARGET_SCHEMA = {
-    'type': ['object', 'null'], 'additionalProperties': False,
-    'description': '直接执行 workflow/script，不启动外层模型。省略定义引用时宿主固定当前定义；input_ref.inputs 为冻结 JSON 入参。定义变化须显式更新计划，运行统计不会使引用漂移。',
+    # 公开参数在 handler 中做白名单校验，以便旧调用先丢弃过时的选择器。
+    'type': ['object', 'null'], 'additionalProperties': True,
+    'description': '每轮直接执行当前 workflow/script，不启动外层模型。指定 kind、asset_id 和可选的 input_ref.inputs；定义引用由宿主生成。',
     'properties': {'kind': {'type': 'string', 'enum': ['workflow', 'script']},
         'asset_id': {'type': 'string'}, 'execution_definition_ref': {'type': 'object'},
-        'pinned_version': {'type': 'integer', 'minimum': 1},
         'input_ref': {'type': 'object', 'additionalProperties': False,
             'properties': {'inputs': {'type': 'object'}}, 'required': ['inputs']}},
     'required': ['kind', 'asset_id'],
@@ -162,7 +162,7 @@ def normalize_execution_target(value, *, require_reference=True):
         extra = sorted(map(str, set(value) - allowed)) if isinstance(value, dict) else []
         raise ScheduleValidationError(
             f'execution_target 字段无效{"：不支持 " + "、".join(extra) if extra else "：必须是 JSON 对象"}；'
-            '例: {"kind":"workflow","asset_id":"<工作流ID>","input_ref":{"inputs":{}}}，要固定已发布版本再加 "pinned_version": <整数>')
+            '例: {"kind":"workflow","asset_id":"<工作流ID>","input_ref":{"inputs":{}}}')
     kind, identifier = value.get('kind'), value.get('asset_id')
     if kind not in {'workflow', 'script'} or not isinstance(identifier, str):
         raise ScheduleValidationError('execution_target 需要 workflow/script 与准确 asset_id')
@@ -177,8 +177,7 @@ def normalize_execution_target(value, *, require_reference=True):
                 or any(c not in '0123456789abcdef' for c in reference['definition_sha256'])):
             raise ScheduleValidationError(
                 'execution_definition_ref 必须是宿主固定的原资产定义引用：它由宿主在保存时生成，不要自己填写或从 get 结果复制；'
-                '去掉该字段，只写 execution_target={"kind":"workflow","asset_id":"<ID>","input_ref":{"inputs":{...}}}，'
-                '要固定已发布版本时加 "pinned_version": <整数版本号>')
+                '去掉该字段，只写 execution_target={"kind":"workflow","asset_id":"<ID>","input_ref":{"inputs":{...}}}')
     elif require_reference and 'pinned_version' not in value:
         raise ScheduleValidationError('execution_target 缺少固定 execution_definition_ref')
     inputs = value.get('input_ref', {'inputs': {}})

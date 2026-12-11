@@ -252,7 +252,10 @@ def _monitor_detail(agent, repository, job):
                      f"  引用：{'、'.join(item['kind'] + ':' + item['id'] for item in uses) or '无'}")
     if composite and declared_uses(job):
         lines.append('监控级引用：' + '、'.join(item['kind'] + ':' + item['id'] for item in declared_uses(job)))
-    lines.append('执行目标：' + _per_rule(rules, composite, lambda row: _target_text(row.get('execution_target')), '无（由模型按提示词执行）'))
+    from ..assets.descriptor import execution_target_label
+
+    lines.append('执行目标：' + _per_rule(rules, composite,
+        lambda row: execution_target_label(row.get('execution_target')), '无（由模型按提示词执行）'))
     lines.append('前置检查：' + _per_rule(rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
                  + '；后置检查：' + _per_rule(rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
     lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
@@ -272,15 +275,6 @@ def _per_rule(rules, composite, render, empty):
     if not composite:
         return values[0][1]
     return '；'.join(f"{identifier}→{text or '无'}" for identifier, text in values)
-
-
-# LLM: 只读结构化 kind/asset_id/pinned_version，不解析脚本内容。
-# 函数用途: 把执行目标转成"kind:id（固定 vN）"。
-def _target_text(target):
-    if not isinstance(target, dict) or not target.get('asset_id'):
-        return ''
-    pin = target.get('pinned_version')
-    return f"{target.get('kind')}:{target['asset_id']}" + (f'（固定 v{pin}）' if type(pin) is int else '')
 
 
 # LLM: 只显示工具名，不回显参数正文（参数可能含路径或查询条件）。

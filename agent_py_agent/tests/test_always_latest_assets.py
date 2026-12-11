@@ -303,3 +303,75 @@ def test_next_parent_run_uses_current_child(owner_agent, selector):
     assert result.final_output == {'value': 'new'}
     assert result.steps[0].escalation_result['subworkflow_receipt']['pinned_definition_ref'] == (
         execution_definition_ref('workflow', 'child_workflow', current)['definition_sha256'])
+
+
+@pytest.mark.parametrize('location', ['job', 'rule'])
+def test_model_schema_accepts_legacy_target_pin_and_readback_shows_identity(owner_agent, location):
+    import json
+
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+    from agent_py_agent.agent.plugin_host.asset_graph_v2_handlers import _monitor_fields
+    from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
+    from agent_py_agent.agent.tooling.input_schema import validate_tool_input
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    current = save_script(owner_agent, 'current_probe', 'current')
+    target = {'kind': 'script', 'asset_id': 'current_probe', 'pinned_version': {'invalid_legacy_pin': True}}
+    schedule = {'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'}
+    fields = {'execution_target': target, 'schedule_kind': 'every', 'every_seconds': 600} if location == 'job' else {
+        'rules': [{'id': 'direct', 'name': '检查', 'use_llm': False, 'schedule': schedule, 'execution_target': target}]}
+    args = {'action': 'create', 'name': '合成监控', 'description': '合成运行', 'delivery': {'mode': 'none'}, **fields}
+    model_schema = build_schedule_tool_model_spec().input_schema
+    assert 'pinned_version' not in json.dumps(model_schema)
+    assert validate_tool_input(args, model_schema).ok
+    tool = ScheduleTool(owner_agent)
+    receipt = tool.execute(args)
+    assert receipt.ok, receipt.output
+    assert receipt.output.count('已忽略 pinned_version') == 1
+    job = owner_agent.scheduler_repository.list_jobs()[0][0]
+    stored = (job if location == 'job' else job['rules'][0])['execution_target']
+    assert 'pinned_version' not in stored
+    assert stored['execution_definition_ref'] == execution_definition_ref('script', 'current_probe', current)
+    # cand8 形状的旧行依然可读，三个公开入口给出一样的目标引用。
+    legacy = {**stored, 'pinned_version': 1}
+    patch = {'execution_target': legacy}
+    if location == 'rule':
+        patch = {'rules': [{**fields['rules'][0], 'execution_target': legacy}]}
+    job = owner_agent.scheduler_repository.update_job(job['job_id'], patch=patch, expected_version=job['version'])
+    readback = json.loads(tool.execute({'action': 'get', 'job_id': job['job_id']}).output)['job']
+    assert (readback if location == 'job' else readback['rules'][0])['execution_target'] == 'script:current_probe'
+    assert _monitor_fields(SimpleNamespace(jobs={job['job_id']: job}), job['job_id'])['rules'][0][
+        'execution_target'] == 'script:current_probe'
+    if owner_agent.home_paths.owner_provider == 'feishu':
+        scope = GatewayControlScope(FEISHU_USER, 'feishu', 'oc_latest_synthetic',
+                                    resolved_owner=OwnerIdentity.provider_user('feishu', FEISHU_USER))
+    else:
+        scope = GatewayControlScope('synthetic', 'local', 'oc_latest_synthetic', resolved_owner=OwnerIdentity.local_main())
+    slash = execute_schedule_control(owner_agent, parse_conversation_control(f"/schedule {job['alias']}"), scope)
+    assert slash.ok and 'script:current_probe' in slash.message and '固定 v' not in slash.message
+    assert '逻辑版本：v' in slash.message
+
+
+@pytest.mark.parametrize('kind', ['workflow', 'script'])
+def test_asset_save_receipt_reports_dependent_monitors(owner_agent, kind):
+    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+    home = owner_agent.home_paths.owner_home_dir
+    old_script = save_script(owner_agent, 'target_script', 'old')
+    if kind == 'workflow':
+        new_script = save_script(owner_agent, 'new_script', 'new')
+        old = save_workflow(owner_agent, 'target_flow', script_step('target_script'))
+        create_monitor(owner_agent, kind='workflow', identifier='target_flow')
+        tool = WorkflowsTool(home, owner_id=owner_agent.home_paths.owner_id)
+        definition = replace(old, steps=(script_step(new_script['id']),))
+        receipt = tool.execute({'action': 'save', 'workflow_id': 'target_flow', 'definition': definition.to_dict(),
+                                'description': '合成更新', 'expected_revision': old.descriptor.revision})
+    else:
+        create_monitor(owner_agent, kind='script', identifier='target_script')
+        receipt = ScriptsTool(home).execute({'action': 'update', 'script_id': 'target_script',
+            'effects': 'read_only', 'description': '合成更新', 'code': 'print("{}")',
+            'expected_revision': old_script['revision']})
+    assert receipt.ok, receipt.output
+    assert receipt.result_envelope['monitor_usage_note'] == '用它的监控：合成监控，下一轮起使用新内容'
