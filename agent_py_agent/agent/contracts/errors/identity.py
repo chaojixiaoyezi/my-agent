@@ -214,7 +214,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "CREDENTIAL_INPUT_UNAVAILABLE", "configuration",
         RecoveryAction.REQUEST_USER_INPUT,
-        "凭据卡未完成；按安全诊断核查原任务、原群或本人私聊、加密和输入容量；不要把密码发成普通聊天消息。"),
+        "先核对当前操作是否确需凭据。只做本地计算的固定脚本，先读回 descriptor.credential_refs；"
+        "若误填占位引用，按已有修改授权改为 []，读回后再运行。确需凭据时，仅通过安全卡提供；"
+        "按安全诊断核查原任务、原群或本人私聊的凭据卡、加密和输入容量。"),
     *(error_entry(code, category, RecoveryAction.REPORT_BLOCKER, hint)
       for code, category, hint in (
         ('CREDENTIAL_TASK_NOT_ACTIVE', 'state', '原任务已结束或尚未活动，未发卡；只在原活动任务申请，不冒用其它任务。'),

@@ -7,6 +7,14 @@ import pytest
 from agent_py_agent.agent.contracts.error_taxonomy import ERROR_CONTRACTS, error_contract
 from agent_py_agent.agent.contracts.recovery import RECOVERY_ACTIONS, RecoveryAction
 
+
+def test_credential_recovery_checks_local_script_before_requesting_card():
+    hint = error_contract('CREDENTIAL_INPUT_UNAVAILABLE').recovery_hint
+    assert hint.index('是否确需凭据') < hint.index('descriptor.credential_refs') < hint.index('[]')
+    assert '已有修改授权' in hint and '读回后再运行' in hint
+    assert all(term in hint for term in ('安全卡', '原任务', '原群', '本人私聊', '加密', '输入容量'))
+
+
 EXPECTED_CONTRACTS: tuple[tuple[str, str, bool, str], ...] = (
     ("INDEX_TAIL_INCOMPLETE", "storage", True, RecoveryAction.RETRY_AFTER_BACKOFF.value),
     ("INDEX_ROW_EXCEEDS_SLICE", "storage", False, RecoveryAction.REPORT_BLOCKER.value),

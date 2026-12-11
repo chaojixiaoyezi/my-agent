@@ -23,6 +23,7 @@ from ..assets.workflow_store import (
     workflow_content_changed,
 )
 from ..common.log_redaction import redact_sensitive_value
+from ..contracts.error_taxonomy import error_contract
 from ..conversation.business_access import BusinessError
 from ..conversation.business_contracts import BusinessExecutionContext, WorkflowScope
 
@@ -779,7 +780,7 @@ class WorkflowScopeService:
                     'prior_effect_outcome': prior_effect,
                     'resolution_available': False,
                     'recommended_action': 'change_strategy',
-                    'recovery_hint': '原步骤副作用尚未核实；先核对原操作和目标结果，由可信宿主提交核验，禁止原样盲目重试。',
+                    'recovery_hint': error_contract('WORKFLOW_RECONCILIATION_REQUIRED').recovery_hint,
                 })
             return None
 

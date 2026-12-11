@@ -363,7 +363,10 @@ class AssetDeliveryService(_DeliveryStorage):
             DeliverySendOptions.resolve(note, include_dependencies=include_dependencies, allow_secret_placeholder_replace=allow_secret_placeholder_replace, auto_accept=auto_accept, auto_enable=auto_enable, sender_role=sender_role, options=options))
         sender, recipient = self._home(sender_owner_id), self._home(recipient_owner_id)
         if sender_owner_id == recipient_owner_id:
-            raise AssetDeliveryError('DELIVERY_TARGET_INVALID', '投递目标不能是本人')
+            raise AssetDeliveryError('DELIVERY_TARGET_INVALID', '投递目标不能是本人', options={
+                'effect_outcome': 'not_started',
+                'next_action': '尚未投递。本人使用该资产可以直接走原资产入口；若要分享，请用 asset_delivery(action="targets") 核对接收方。',
+            })
         if sender_role not in {'user', 'admin_provision'}:
             raise ValueError('未知sender_role')
         provision = sender_role == 'admin_provision' and sender_owner_id == 'local/main'

@@ -3,6 +3,11 @@
 from ..recovery import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
 
+_REDO_DECISION_HINT = (
+    '向用户说明原运行 ID、步骤 ID 和可能已发生的效果，请本人选择「重做一次」「标记完成（已发生）」或「放弃（接受不确定）」。'
+    '仅在本人明确回答要重做这次运行后，才调用 settle_run(decision="redo")。选择分支或说「继续」不构成重做授权。'
+)
+
 CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_RUN_BUSY", "resource",
@@ -319,13 +324,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_SETTLE_DECISION_INVALID", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "decision 只能是 confirm_done（效果已发生）、confirm_not_done（未发生或接受不确定）或 redo（另起新运行重做一次）；改正后重试。",
+        'decision 只接受 confirm_done（已发生）、confirm_not_done（未发生或接受不确定）或 redo（另起新运行重做一次）。'
+        + _REDO_DECISION_HINT,
         retryable=True,
     ),
     error_entry(
         "WORKFLOW_SETTLE_DECISION_NOT_PERMITTED", "permission",
         RecoveryAction.REQUEST_APPROVAL,
-        "redo 会再次执行可能有外部效果的步骤，由用户本人在对话中决定；请把选项告诉用户，由用户决定。",
+        _REDO_DECISION_HINT,
     ),
     error_entry(
         "WORKFLOW_RUN_NOT_UNSETTLED", "state",
@@ -345,7 +351,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "该运行已因后续轮次需要同一工作流而关闭（结果未确认、未重做），不能再续跑；需要重做时请用户回复「重做一次」。",
+        '原运行已由后续轮次关闭，结果仍未确认。' + _REDO_DECISION_HINT,
     ),
     error_entry(
         "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",
@@ -708,7 +714,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_RECONCILIATION_REQUIRED", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "原步骤执行结果尚未得到可信核验。请核对原操作与目标结果，取得同运行、步骤、版本和尝试的核验；不要原样重试或重做副作用。",
+        '不要原样重试。核对原操作和目标结果，核验须对应同一运行、步骤、版本和尝试。效果仍未确认时，' + _REDO_DECISION_HINT,
     ),
     error_entry(
         "WORKFLOW_REVIEW_SERVICE_UNAVAILABLE", "state",
@@ -996,6 +1002,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'execution',
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
+    ),
+    error_entry(
+        'SCRIPT_INVALID_JSON', 'execution',
+        RecoveryAction.CHANGE_STRATEGY,
+        '修正脚本，让 stdout 只输出一个 JSON 对象，日志写到 stderr。再次运行前先核对原脚本可能已产生的副作用。',
     ),
     error_entry(
         'SCRIPT_OUTPUT_LIMIT', 'execution',

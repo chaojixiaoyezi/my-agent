@@ -1676,3 +1676,20 @@ def test_qualified_dag_projects_only_run_admission(tmp_path, policy, queue_limit
         while (status := service._run_store().load_run(bound.workflow_run_id).status) != "succeeded":
             assert time.monotonic() < deadline, status
             time.sleep(0.01)
+
+
+@pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/ou_fixture'])
+def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
+    from agent_py_agent.tests.test_tool_operation_idempotency import _registry
+
+    tool = api[0](tmp_path / 'owners' / owner)
+    register(tool, code='print("plain text")', effects='read_only')
+    registry = _registry(tmp_path, LocalStore(tmp_path / 'operations.db', enable_fts=False), tool, owner_id=owner)
+    result = execute_approved_registry_test_call(registry, 'scripts', {'action': 'run', 'script_id': 'collect'})
+    assert result.handler_executed and not result.ok, result.output
+    receipt = json.loads(result.output)
+    assert receipt['exit_code'] == 0 and receipt['error_code'] == 'SCRIPT_INVALID_JSON'
+    assert result.error_code == 'SCRIPT_INVALID_JSON'
+    assert 'stdout' in result.recovery_hint and '一个 JSON 对象' in result.recovery_hint

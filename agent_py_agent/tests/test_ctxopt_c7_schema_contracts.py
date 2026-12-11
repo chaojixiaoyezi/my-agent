@@ -54,6 +54,7 @@ _SCHEMA_HASHES = {
 # R3-1 空间凭据池：说明改为一空间一池、web_fetch 自动匹配、credential_target/credential_targets 与 401/403/不可达分类。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
+    'skill_search': '4760ae690f3c631258c72f3078db7e07291b995af77d728268874e13006247db',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
     'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
     'request_credentials': 'a65d274d029210c7efd16719deaeffaa302682027858472be5673f7716a28e0f',
@@ -123,6 +124,13 @@ def test_input_contract_is_unchanged(name):
                                  'remember', 'audit_records', 'request_credentials', 'update_goal'])
 def test_description_matches_candidate(name):
     assert _sha(_specs()[name].description) == _DESCRIPTION_HASHES[name]
+
+
+def test_native_skill_search_requires_kind_and_owner_readback():
+    description = build_skill_search_model_spec().description
+    assert all(kind in description for kind in ('skill', 'script', 'workflow', 'capability_package'))
+    assert 'kind=skill' in description and 'next_read' in description
+    assert '本人范围的技能 ID' in description
 
 
 # LLM: Both packaging metadata surfaces must route ordinary skills and native automation elsewhere.

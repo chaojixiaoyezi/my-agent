@@ -266,3 +266,13 @@ def test_late_frozen_output_is_blocked_after_event_run_is_archived(tmp_path):
     request = type('Request', (), {'task_id': run['run_id'], 'thread_id': run['thread_id']})()
     assert repo.get_active_run(run['run_id']) is None
     assert validate_delivery_origin(agent, request, type('Context', (), {})()) is False
+
+
+def test_schedule_guidance_requires_consent_for_file_polling():
+    from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
+
+    spec = build_schedule_tool_model_spec()
+    for text in (spec.description, spec.hints.deferred_summary):
+        assert '没有本地文件变化事件源' in text
+        assert '同意定时轮询后再创建' in text
+        assert all(term in text for term in ('飞书', '群成员', '机器人', 'event_source'))

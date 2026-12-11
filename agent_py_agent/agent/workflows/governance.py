@@ -5,6 +5,7 @@ import hashlib
 import json
 
 from ..assets.descriptor import execution_definition_ref
+from ..contracts.error_taxonomy import error_contract
 from ..contracts.tool_operation_reference import ToolOperationReference
 from .business_scope import WorkflowPolicyRefusal
 from .release_gate import WorkflowEffectAdmission, WorkflowReleaseGate
@@ -24,7 +25,7 @@ class WorkflowReconciliationRequired(WorkflowPolicyRefusal):
         ) if value is not None}
         super().__init__(self.error_code, details={'reason': reason,
             'recommended_action': 'change_strategy',
-            'recovery_hint': '核对原操作和目标结果，提供同运行、同步骤、同版本的可信核验。', **details})
+            'recovery_hint': error_contract(self.error_code).recovery_hint, **details})
 
 
 # LLM: 继承str保持外部run_authorizer(record, phase)字符串回调100%向后兼容，同时以显式类型与preflight/resume/cancel控制阶段严格分离。

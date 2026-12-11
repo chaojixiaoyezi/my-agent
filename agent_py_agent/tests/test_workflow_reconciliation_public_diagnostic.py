@@ -88,3 +88,16 @@ def test_native_http_unknown_write_requires_host_verification_without_reexecutio
             assert details['resolution_available'] is False
         assert details['recommended_action']
         assert store.load_run(run_id).status == 'failed'
+
+
+def test_unverified_effect_recovery_requires_specific_redo_decision():
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+    from agent_py_agent.agent.tooling.workflows_tool import workflow_recovery_query
+
+    hint = error_contract('WORKFLOW_RECONCILIATION_REQUIRED').recovery_hint
+    instruction = workflow_recovery_query('run-unverified')['instruction']
+    assert 'run-unverified' in instruction
+    assert 'settle_run' in hint and 'redo' in hint
+    for text in (hint, instruction):
+        for term in ('运行 ID', '步骤 ID', '可能已', '重做', '标记完成', '放弃', '明确', '分支', '继续'):
+            assert term in text
