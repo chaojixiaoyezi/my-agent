@@ -381,9 +381,12 @@ def _monitor_detail(
         lines.append(f'…共 {len(rules)} 条规则')
     if composite and declared_uses(job):
         lines.append('监控级引用：' + '、'.join(item['kind'] + ':' + item['id'] for item in declared_uses(job)))
-    lines.append('执行目标：' + _per_rule(shown_rules, composite, lambda row: _target_text(row.get('execution_target')), '无（由模型按提示词执行）'))
-    lines.append('前置检查：' + _per_rule(shown_rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
-                 + '；后置检查：' + _per_rule(shown_rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
+    hidden_rules = rules[len(shown_rules):]
+    lines.append('执行目标：' + _per_rule(shown_rules, composite, lambda row: _target_text(row.get('execution_target')),
+                                     '无（由模型按提示词执行）', hidden_rules))
+    lines.append('前置检查：' + _per_rule(shown_rules, composite, lambda row: _precheck_text(row.get('precheck')), '无', hidden_rules)
+                 + '；后置检查：' + _per_rule(shown_rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无',
+                                         hidden_rules))
     lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
     from ..scheduler.monitor_shadow import shadow_status_line
     shadow = shadow_status_line(agent, repository, job['job_id'])
@@ -392,15 +395,17 @@ def _monitor_detail(
     return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
 
 
-# LLM: 单任务直接给值；复合监控按规则编号逐条列出，全部为空时给统一缺省文案。
+# LLM: 单任务直接给值；复合监控按规则编号逐条列出，全部为空时给统一缺省文案。IM 只列前几条规则时，
+# 未列出的规则也参与"是否全空"的判断，避免把有设置的监控说成"无"。
 # 函数用途: 把每条规则的一项设置拼成一行摘要。
-def _per_rule(rules, composite, render, empty):
+def _per_rule(rules, composite, render, empty, hidden=()):
     values = [(rule['id'], render(rule)) for rule in rules]
-    if not any(text for _identifier, text in values):
+    if not any(text for _identifier, text in values) and not any(render(rule) for rule in hidden):
         return empty
     if not composite:
         return values[0][1]
-    return '；'.join(f"{identifier}→{text or '无'}" for identifier, text in values)
+    text = '；'.join(f"{identifier}→{text or '无'}" for identifier, text in values)
+    return text + (f'；其余 {len(hidden)} 条规则略' if hidden else '')
 
 
 # LLM: 只读结构化 kind/asset_id/pinned_version，不解析脚本内容。

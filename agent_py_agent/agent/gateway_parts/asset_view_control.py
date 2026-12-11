@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -51,17 +52,33 @@ def _flatten_json_value(value, depth: int = 0) -> str:
     return str(value)
 
 
+_JSON_PAYLOAD_START = re.compile(r'[{\[]\s*["{\[]')
+
+
+# LLM: 整行或"前缀: {...}"形式的 JSON 先按字段脱敏再展平；截断或残缺的 JSON 载荷不回显。
+# 函数用途: 把一行里的原始 JSON 载荷换成脱敏后的可读文本。
 def _strip_raw_json(line: str) -> str:
+    from ..common.log_redaction import redact_sensitive_value
+
     stripped = line.strip()
-    if len(stripped) >= 2 and ((stripped[0] == '{' and stripped[-1] == '}')
-                               or (stripped[0] == '[' and stripped[-1] == ']')):
-        try:
-            parsed = json.loads(stripped)
-        except (ValueError, TypeError):
+    if stripped[:1] in ('{', '['):
+        start = 0
+    else:
+        match = _JSON_PAYLOAD_START.search(stripped)
+        if match is None:
             return line
-        if isinstance(parsed, (dict, list)):
-            return _flatten_json_value(parsed)
-    return line
+        start = match.start()
+    prefix, body = stripped[:start].rstrip(), stripped[start:]
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(body)
+    except ValueError:
+        if _JSON_PAYLOAD_START.match(body) is None:
+            return line
+        return f'{prefix} （原始详情已省略）'.strip()
+    if not isinstance(parsed, (dict, list)):
+        return line
+    safe = redact_sensitive_value(parsed, redacted_marker='[REDACTED]', redact_assignment_labels=True)
+    return ' '.join(part for part in (prefix, _flatten_json_value(safe), body[end:].strip()) if part)
 
 
 # LLM: 视图输出统一净化凭据、宿主绝对路径与裸 JSON，避免任何只读详情泄漏秘密、主机目录拓扑或原始载荷。
@@ -129,7 +146,8 @@ def fit_im_message(text: str, *, surface: str = 'local', max_chars: int = 7500) 
 def _subworkflow_id(step: dict) -> str:
     from ..assets.workflow_store import normalize_workflow_asset_id
 
-    config = step.get('config') if isinstance(step.get('config'), dict) else {}
+    # 只有子工作流步骤才按 config 里的 workflow_id 调用子流程；通知、模型等步骤的同名配置不是调用关系。
+    config = step.get('config') if step.get('mode') == 'subworkflow' and isinstance(step.get('config'), dict) else {}
     for candidate in (step.get('subworkflow_ref'), config.get('workflow_id'),
                       config.get('subworkflow_id'), config.get('subworkflow_ref')):
         if isinstance(candidate, str) and candidate.strip():

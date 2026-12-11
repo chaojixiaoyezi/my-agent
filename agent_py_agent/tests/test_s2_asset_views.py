@@ -318,3 +318,30 @@ def test_workflow_detail_ordered_steps_branches_and_redaction(tmp_path, surface_
         assert len(msg) <= MAX_MESSAGE_CHARS
     else:
         assert '详' * 1800 in msg
+
+
+def test_view_text_redacts_json_fields_before_flattening_and_hides_truncated_payloads():
+    from agent_py_agent.agent.gateway_parts.asset_view_control import _subworkflow_id, clean_view_text
+
+    for raw in ('{"password": "my secret phrase", "host": "db"}', '{"password": {"raw": "hunter2", "iv": "abc"}}',
+                '{"api_key": "plain secret token", "endpoint": "https://example.com"}'):
+        text = clean_view_text(raw)
+        assert not any(secret in text for secret in ('secret phrase', 'hunter2', 'iv: abc', 'secret token')), text
+    prefixed = clean_view_text('SCRIPT_EXECUTION_FAILED: {"message": "connect refused", "token": "abc def"}')
+    assert prefixed == 'SCRIPT_EXECUTION_FAILED: message: connect refused'
+    truncated = clean_view_text('SCRIPT_EXECUTION_FAILED: {"message": "connect refused", "detail": "cut')
+    assert truncated == 'SCRIPT_EXECUTION_FAILED: （原始详情已省略）'
+    assert clean_view_text('步骤 [1] 失败') == '步骤 [1] 失败'
+    assert _subworkflow_id({'mode': 'notification', 'config': {'workflow_id': 'child_wf'}}) == ''
+    assert _subworkflow_id({'mode': 'subworkflow', 'config': {'workflow_id': 'child_wf'}}) == 'child_wf'
+
+
+def test_schedule_rule_summary_counts_rules_hidden_on_im():
+    from agent_py_agent.agent.gateway_parts.schedule_control import _per_rule
+
+    rules = [{'id': f'rule{i}'} for i in range(1, 14)]
+    rules[-1]['target'] = 'workflow:triage_wf'
+    shown, hidden = rules[:12], rules[12:]
+    text = _per_rule(shown, True, lambda row: row.get('target', ''), '无（由模型按提示词执行）', hidden)
+    assert text.startswith('rule1→无') and text.endswith('；其余 1 条规则略')
+    assert _per_rule(shown, True, lambda row: '', '无', hidden) == '无'
