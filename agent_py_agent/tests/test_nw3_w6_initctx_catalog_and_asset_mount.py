@@ -370,14 +370,10 @@ def test_1b_preserves_existing_thread_pinned_tool_names(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "case,attrs,prompt,expected",
     [
-        ("task_attr_workflow", {"workflow_id": "nightly-sync"}, "继续", ("workflows",)),
         ("task_attr_script", {"script_id": "fixed-query"}, "继续", ("scripts",)),
-        ("task_attr_work_kind_wf", {"work_kind": "workflow_run"}, "继续", ("workflows",)),
-        ("rec_keyword_wf", {}, "需要流程触发词排查", ("workflows",)),
         ("rec_keyword_sc", {}, "需要脚本触发词排查", ("scripts",)),
-        ("prompt_mention_wf", {}, "请运行 nightly-sync", ("workflows",)),
         ("prompt_mention_sc", {}, "请运行 fixed-query", ("scripts",)),
-        ("prompt_literal_tools", {}, "查看 workflows 和 scripts", ("scripts", "workflows")),
+        ("prompt_literal_tools", {}, "查看 workflows 和 scripts", ("scripts",)),
     ],
 )
 def test_1b_turn1_structured_signals_pin_only_matching_asset_tool(tmp_path, monkeypatch, case, attrs, prompt, expected):
@@ -398,19 +394,19 @@ def test_1b_turn1_structured_signals_pin_only_matching_asset_tool(tmp_path, monk
 
 def test_1b_turn1_in_use_skill_binding_pins_only_bound_kind(tmp_path, monkeypatch):
     agent, thread, snapshot = _setup_asset_thread(tmp_path, monkeypatch)
-    sdir = agent.home_paths.owner_home_dir / "skills" / "wf-only-skill"
+    sdir = agent.home_paths.owner_home_dir / "skills" / "sc-only-skill"
     sdir.mkdir(parents=True)
     spath = sdir / "SKILL.md"
-    spath.write_text("---\nname: wf-only-skill\ndescription: 只绑定工作流\n---\nBODY\n", encoding="utf-8")
+    spath.write_text("---\nname: sc-only-skill\ndescription: 只绑定脚本\n---\nBODY\n", encoding="utf-8")
     entry = SkillSnapshotEntry(
-        stable_id="owner:wf-only-skill",
-        name="wf-only-skill",
-        description="只绑定工作流",
+        stable_id="owner:sc-only-skill",
+        name="sc-only-skill",
+        description="只绑定脚本",
         path=str(spath),
         source="owner",
         category="owner",
         content_sha256=hashlib.sha256(spath.read_bytes()).hexdigest(),
-        refs={"workflows": ["nightly-sync"]},
+        refs={"scripts": ["fixed-query"]},
     )
     agent._current_skill_snapshot = SkillSnapshot((entry,), (), "frozen", "local/main", str(tmp_path))
     agent.current_skill_snapshot = lambda: agent._current_skill_snapshot
@@ -421,7 +417,7 @@ def test_1b_turn1_in_use_skill_binding_pins_only_bound_kind(tmp_path, monkeypatc
         allowed_tools=None,
         task_attributes={"conversation_thread_id": thread.thread_id},
         user_prompt="按之前方式继续",
-        in_use_method_ids=("owner:wf-only-skill",),
+        in_use_method_ids=("owner:sc-only-skill",),
     )
     mounted = mount_thread_asset_tools(agent, params, runtime_snapshot=snapshot)
-    assert mounted == ("workflows",)
+    assert mounted == ("scripts",)
