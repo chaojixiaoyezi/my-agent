@@ -105,7 +105,8 @@ print(json.dumps(context))
     assert output.read_text() == 'verified output'
     assert str(case.owner) in data['output_data']['effective_path_scope']['write_roots']
     assert case.owner in case.specs[-1].extra_write_roots
-    assert Path(data['output_data']['scratch_dir']) == case.specs[-1].attempt_view
+    assert Path(data['output_data']['scratch_dir']) == case.specs[-1].staging_root
+    assert case.specs[-1].attempt_view == case.owner / 'script_data/scope-check'
 
 
 @pytest.mark.parametrize('read_roots', [[], ['workspace']])
@@ -124,7 +125,7 @@ def test_explicit_empty_or_readonly_scope_does_not_grant_business_write(case, re
     assert options.get('public_read_roots') == ((case.workspace,) if read_roots else ())
     assert options.get('extra_write_roots') == ()
     assert options['work_context']['effective_path_scope']['write_roots'] == []
-    assert case.specs[-1].extra_write_roots == (case.specs[-1].attempt_view,)
+    assert case.specs[-1].extra_write_roots == (case.specs[-1].staging_root, case.specs[-1].attempt_view)
 
 
 def test_ordinary_forbidden_roots_keep_specificity_and_deny_ties(case):
@@ -167,9 +168,10 @@ sys.exit({exit_code})
     assert data['exit_code'] == exit_code
     if exit_code:
         assert data['error_code'] == 'SCRIPT_EXIT_NONZERO'
-    emitted = json.loads(data['stdout_preview'])
+    emitted = json.loads(data['stdout'])
     scratch = Path(emitted['scratch'])
-    assert scratch == Path(emitted['cwd']) == case.specs[-1].attempt_view
+    assert scratch == case.specs[-1].staging_root
+    assert Path(emitted['cwd']) == case.specs[-1].attempt_view == case.owner / 'script_data/scope-check'
     assert scratch.parent == case.owner / 'tmp/script_exec'
     assert not scratch.is_relative_to(case.workspace)
     assert emitted['mode'] == 0o700 and emitted['value'] == 'scratch works'
