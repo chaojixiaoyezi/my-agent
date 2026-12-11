@@ -1,5 +1,7 @@
 """使用原资产发布和调度账本验证新运行的引用解析。"""
 
+import hashlib
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +16,9 @@ from agent_py_agent.agent.assets.workflow_store import (
     WorkflowStepSpec,
     WorkflowStore,
 )
+from agent_py_agent.agent.capability.package_snapshot import CapabilityPackageSnapshot
+from agent_py_agent.agent.capability.skill_snapshot import SkillSnapshot
+from agent_py_agent.agent.capability_package_manifest import CapabilityFile
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -154,3 +159,104 @@ def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, 
         assert all(word in notices[0] for word in ('已删除', '另一个', '暂停'))
     else:
         assert row['error_code'] in {'ASSET_DISABLED_BY_OWNER', 'TOOL_INVALID_ARGUMENTS'}
+
+
+def write_skill(agent, text):
+    path = agent.home_paths.owner_home_dir / 'skills' / 'latest-synthetic' / 'SKILL.md'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'---\nname: latest-synthetic\ndescription: 合成方法\n---\n{text}\n', encoding='utf-8')
+    return path
+
+
+@pytest.mark.parametrize('reload_catalog', [False, True])
+def test_next_monitor_wake_uses_current_skill(owner_agent, reload_catalog):
+    write_skill(owner_agent, 'old')
+    job = create_monitor(owner_agent, skill_ids=['latest-synthetic'])
+    frozen = job['skill_refs'][0]['content_sha256']
+    path = write_skill(owner_agent, 'new')
+    current = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert current != frozen
+    if reload_catalog:
+        owner_agent.skills_service.clear_cache()
+    wake_ids = owner_agent.scheduler_service.enqueue_ready_runs(now=1000)
+    history, _ = owner_agent.scheduler_repository.history(job_id=job['job_id'])
+    assert wake_ids, [row['error_code'] for row in history]
+    signal = owner_agent.conversation_store.wakes.pending()[0]
+    assert signal.metadata['scheduler_skill_refs'][0]['content_sha256'] == current
+    snapshot = snapshot_for_refs(owner_agent, signal.metadata['scheduler_skill_refs'])
+    assert 'new' in snapshot.read_body(signal.metadata['scheduler_skill_refs'][0]['stable_id'])
+    assert owner_agent.scheduler_repository.get_job(job['job_id'])['skill_refs'][0]['content_sha256'] == frozen
+
+
+def snapshot_for_refs(agent, refs):
+    base = agent._current_run_params
+    agent._current_run_params = SimpleNamespace(task_attributes={'skill_snapshot_refs': refs})
+    try:
+        return agent.skill_snapshot_for_run_scope(agent.effective_workspace_root)
+    finally:
+        agent._current_run_params = base
+
+
+@pytest.mark.parametrize('reload_catalog', [False, True])
+def test_pending_monitor_uses_skill_edited_before_start(owner_agent, reload_catalog):
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+
+    owner_agent.backend.probe_tool_capability = lambda: ProviderToolCapability(
+        provider='synthetic', endpoint='local://test', model='test', stream=False,
+        native_supported=True, evidence='synthetic')
+    write_skill(owner_agent, 'old')
+    job = create_monitor(owner_agent, skill_ids=['latest-synthetic'])
+    owner_agent.scheduler_service.enqueue_ready_runs(now=1000)
+    signal, = owner_agent.conversation_store.wakes.pending()
+    assert signal.metadata['scheduler_skill_refs'] == job['skill_refs']
+
+    path = write_skill(owner_agent, 'new')
+    current = hashlib.sha256(path.read_bytes()).hexdigest()
+    if reload_catalog:
+        owner_agent.skills_service.clear_cache()
+    scheduler_for(owner_agent).tick(now=1001)
+
+    rows, errors = owner_agent.scheduler_repository.history(job_id=job['job_id'])
+    assert errors == [] and len(rows) == 1, rows
+    assert rows[0]['status'] == 'done', rows[0]['error_code']
+    assert rows[0]['skill_refs'][0]['content_sha256'] == current
+    assert len(owner_agent.backend.prompts) == 1
+    assert owner_agent.scheduler_repository.get_job(job['job_id'])['skill_refs'] == job['skill_refs']
+
+
+@pytest.mark.parametrize('change', ['disabled', 'deleted'])
+@pytest.mark.parametrize('already_woken', [False, True])
+def test_monitor_refuses_missing_or_disabled_skill(owner_agent, change, already_woken):
+    path = write_skill(owner_agent, 'old')
+    job = create_monitor(owner_agent, skill_ids=['latest-synthetic'])
+    if already_woken:
+        assert owner_agent.scheduler_service.enqueue_ready_runs(now=1000)
+    if change == 'disabled':
+        path.write_text(path.read_text(encoding='utf-8').replace('description:', 'enabled: false\ndescription:'),
+                        encoding='utf-8')
+    else:
+        path.unlink()
+    assert owner_agent.scheduler_service.enqueue_ready_runs(now=1000) == []
+    history, errors = owner_agent.scheduler_repository.history(job_id=job['job_id'])
+    assert not errors and history[0]['error_code'] == 'SCHEDULER_SKILL_NOT_AVAILABLE'
+
+@pytest.mark.parametrize('changed_activation', [False, True])
+def test_monitor_package_content_and_activation_are_checked_separately(owner_agent, monkeypatch, changed_activation):
+    package = CapabilityPackageSnapshot(
+        'synthetic-package', '1.0.0', '', '', (), 'README.md', 'a' * 64, 'b' * 64,
+        (CapabilityFile('README.md', 'c' * 64),), lambda _path: b'synthetic',
+    )
+    snapshot = SkillSnapshot((), (), '', owner_agent.home_paths.owner_id, '', (package,))
+    monkeypatch.setattr(owner_agent, 'current_skill_snapshot', lambda: snapshot)
+    job = create_monitor(owner_agent, skill_ids=[package.stable_id])
+    current = replace(package, package_sha256='d' * 64,
+                      activation_id='e' * 64 if changed_activation else package.activation_id)
+    snapshot = replace(snapshot, packages=(current,))
+    wake_ids = owner_agent.scheduler_service.enqueue_ready_runs(now=1000)
+    if changed_activation:
+        assert wake_ids == []
+        rows, errors = owner_agent.scheduler_repository.history(job_id=job['job_id'])
+        assert not errors and rows[0]['error_code'] == 'SCHEDULER_SKILL_SNAPSHOT_STALE'
+    else:
+        assert len(wake_ids) == 1
+        assert owner_agent.conversation_store.wakes.pending()[0].metadata['scheduler_skill_refs'] == [current.to_ref()]

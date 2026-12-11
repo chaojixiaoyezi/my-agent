@@ -685,7 +685,7 @@ class SimpleAgent(
         self.scheduler_service = SchedulerService(
             self.scheduler_repository,
             conversation_store=self.conversation_store,
-            skill_snapshot_provider=self.current_skill_snapshot,
+            skill_snapshot_provider=self._scheduler_skill_snapshot,
             monitor_pool=shared_monitor_pool(
                 max_workers=config.background_owner_workers,
                 queue_limit=max(0, config.gateway_global_inflight_limit - config.background_owner_workers),
@@ -826,6 +826,21 @@ class SimpleAgent(
         workspace = getattr(self, "_current_run_task_workspace", "") or self.effective_workspace_root
         return self.skill_snapshot_for_run_scope(workspace)
 
+    def _scheduler_skill_snapshot(self, stable_ids):
+        """检查选中的普通 Skill，发现缓存过期时才刷新当轮目录。"""
+        from .capability.skill_snapshot import SkillSnapshotError
+
+        snapshot = self.current_skill_snapshot()
+        for stable_id in stable_ids:
+            if snapshot.resolve(stable_id) is None:
+                continue
+            try:
+                snapshot.read_body(stable_id)
+            except SkillSnapshotError:
+                workspace = getattr(self, "_current_run_task_workspace", "") or self.effective_workspace_root
+                return self.skill_snapshot_for_run_scope(workspace, validate_roots=True)
+        return snapshot
+
     # LLM: 与提示词“# Current Task Workspace”的 cwd 同一来源（_primary_workspace_root），模型按提示把普通 Skill 写在这里。
     # 函数用途: 返回本轮提示给模型的 cwd；运行任务目录与它不同时，快照也要扫描这里的 Skill。
     def _skill_primary_workspace_root(self):
@@ -835,9 +850,9 @@ class SimpleAgent(
 
     # LLM: child/scheduler 严格按摘要与激活引用裁剪；main 从原任务 pins 剔除失效包并投影诊断，不重绑或停掉无关能力。
     # 函数用途: 按唯一任务事实固定能力版本，让卸载后的主会话仍可回应并沿原任务生命周期收口。
-    def skill_snapshot_for_run_scope(self, workspace_root):
+    def skill_snapshot_for_run_scope(self, workspace_root, *, validate_roots=False):
         snapshot = self.skills_service.snapshot_for(
-            workspace_root, primary_workspace_root=self._skill_primary_workspace_root())
+            workspace_root, primary_workspace_root=self._skill_primary_workspace_root(), validate_roots=validate_roots)
         run_id = current_subagent_run_id(self)
         if run_id:
             task = self.subagents.load(run_id)

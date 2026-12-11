@@ -84,6 +84,25 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             return dependencies.run_once(kwargs)
         check_background_admission()
         mark_running = partial(service.repository.mark_run_running, claim.run_id, claim.claim_id, now=now)
+        if skill_refs := claim.run.get('skill_refs'):
+            if not claim.run.get('started_at'):
+                skill_refs, skill_error = service.resolve_skill_references(claim.run)
+                if skill_error:
+                    def reject():
+                        close_unstarted_task(service, claim.run, now=now)
+                        terminal = service.finish(claim, status='failed', error_code=skill_error,
+                            error_message='本轮未开始。请核对监控选择的 Skill 或能力包是否仍可用。', now=now)
+                        if terminal is not None:
+                            service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+
+                    commit_transition_gate(reject, owner=request.thread_id, watermark=claim.run_id, settle=False)
+                    return None
+                mark_running = partial(mark_running, skill_refs=skill_refs)
+            # 唤醒可能早于实际开工。首次选定随 started_at 一起提交，续跑沿原 run 读取。
+            wake = request.wake_signal
+            wake = {**wake, 'metadata': {**wake['metadata'], 'scheduler_skill_refs': skill_refs}}
+            kwargs = {**kwargs, 'wake_signal': wake}
+            request = replace(request, wake_signal=wake)
         if claim.run.get("postcheck") and not claim.run.get("started_at") and "execution_root_ref" not in claim.run:
             ref = _capture_execution_root(agent, service, claim.run, request)
             mark_running = partial(mark_running, execution_root_ref=ref)

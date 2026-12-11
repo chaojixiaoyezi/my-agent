@@ -1637,6 +1637,7 @@ class _SchedulerRunOperations:
     def mark_run_running(
         self, run_id: str, claim_id: str, *, now: float | None = None,
         execution_root_ref: dict[str, object] | None = None,
+        skill_refs: list[dict[str, str]] | None = None,
     ) -> None:
         current = _now(now)
         seed = None
@@ -1671,6 +1672,8 @@ class _SchedulerRunOperations:
                     run['target_start'] = {'phase': 'not_started'}
             if run.get("postcheck") and not run.get("started_at") and "execution_root_ref" not in run:
                 run = {**run, "execution_root_ref": deepcopy(execution_root_ref)}
+            if skill_refs is not None and not run.get('started_at'):
+                run = {**run, 'skill_refs': _normalize_skill_refs(skill_refs)}
             store["runs"][run_id] = {
                 **run,
                 "status": "running",
@@ -3978,6 +3981,7 @@ class _DispatchRunSweep:
     prepared: dict | None = None
     phase: str = "check"
     failure: tuple[str, str] | None = None
+    skill_refs: list[dict[str, str]] = field(default_factory=list)
     job: dict | None = None
     wake_id: str = ""
 
@@ -3986,6 +3990,7 @@ class _DispatchRunSweep:
         self.prepared = None
         self.phase = "check"
         self.failure = None
+        self.skill_refs = []
         self.job = None
         self.wake_id = ""
 

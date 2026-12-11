@@ -364,9 +364,9 @@ def test_paged_dispatch_cas_refuses_late_waiting_run_and_stale_preflight_failure
             assert run["run_id"] == queued["run_id"]
             claim = repo.claim_run(run["run_id"], lease_seconds=30, now=905)
             repo.park_run_waiting(claim["run_id"], claim["claim_id"], now=906)
-            return error
+            return [], error
 
-        monkeypatch.setattr(service, "_skill_reference_error", park_during_preflight)
+        monkeypatch.setattr(service, "resolve_skill_references", park_during_preflight)
         page = SchedulerTickPage(runtime.time.monotonic() + 1.0, 16)
         assert not _dispatch_queued_runs(service, now=950, limit=16, page=page)
         live = repo.get_active_run(queued["run_id"])
