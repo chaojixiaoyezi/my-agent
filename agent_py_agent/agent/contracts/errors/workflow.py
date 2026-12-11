@@ -5,8 +5,19 @@ from .models import ErrorContract, error_entries_with_hint, error_entry
 
 _REDO_DECISION_HINT = (
     '向用户说明原运行 ID、步骤 ID 和可能已发生的效果，请本人选择「重做一次」「标记完成（已发生）」或「放弃（接受不确定）」。'
-    '仅在本人明确回答要重做这次运行后，才调用 settle_run(decision="redo")。选择分支或说「继续」不构成重做授权。'
+    '仅在本人明确要求重做本次运行后，才调 workflows(action="settle_run", workflow_run_id=..., decision="redo")。选择分支或说「继续」不构成重做授权。'
 )
+
+
+def closed_workflow_run_hint(awaiting_decision: bool | None = None) -> str:
+    inspect = '先调 workflows(action="inspect_run", workflow_run_id=...) 核对原运行。'
+    closed = '原运行已关闭，无需裁决；仅在本人要求时另开新运行。'
+    if awaiting_decision is False:
+        return inspect + closed
+    if awaiting_decision is True:
+        return inspect + _REDO_DECISION_HINT
+    return inspect + '仅在步骤仍待裁决时，' + _REDO_DECISION_HINT + '否则' + closed
+
 
 CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
@@ -211,9 +222,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '计划固定的资产定义已变化；需显式更新计划的执行定义引用后再运行，不自动采用新定义。',
     ),
     error_entry(
-        'WORKFLOW_EXECUTION_FAILED', 'execution',
-        RecoveryAction.CHANGE_STRATEGY,
-        '工作流在断点处失败；用 inspect_run 查看断点与修复指南，按 resume_options 显式恢复，不整条重跑已完成步骤。',
+        'WORKFLOW_EXECUTION_FAILED', 'execution', RecoveryAction.MANUAL_REVIEW,
+        '先调 workflows(action="inspect_run", workflow_run_id=...) 查看断点、步骤效果和恢复选项。效果未知时勿续跑或重跑，待本人裁决；确定失败才按断点 resume，改定义须有修改授权。',
     ),
     error_entry(
         'SCHEDULER_DEFINITION_GENERATION_CONFLICT', 'state',
@@ -336,7 +346,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "WORKFLOW_RUN_NOT_UNSETTLED", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "该运行没有待用户裁决的未确认结果（已结清或从未未确认）；用 inspect_run 查看原运行，不需要再收口。",
+        '该运行无需裁决。调 workflows(action="inspect_run", workflow_run_id=...) 查看原记录。',
     ),
     error_entry(
         "WORKFLOW_SETTLE_RUN_EXECUTING", "resource",
@@ -349,9 +359,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "foreach 按 continue/collect_errors 跑完但有批失败：运行记为失败，不算成功；成功项结果在步骤输出里，失败项见 escalation_result.partial_failure。把失败项和原因告诉用户；修好原因后用 workflows inspect_run 核对，再 resume 只重跑失败批。",
     ),
     error_entry(
-        "WORKFLOW_RUN_CLOSED_BY_NEWER_RUN", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        '原运行已由后续轮次关闭，结果仍未确认。' + _REDO_DECISION_HINT,
+        'WORKFLOW_RUN_CLOSED_BY_NEWER_RUN', 'state', RecoveryAction.CHANGE_STRATEGY,
+        closed_workflow_run_hint(),
     ),
     error_entry(
         "SCHEDULE_NO_UNSETTLED_OCCURRENCE", "state",
@@ -453,9 +462,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
-        "ASSET_READ_ONLY", "permission",
-        RecoveryAction.CHANGE_STRATEGY,
-        "这个资产不能通过插件接口修改（监控在接口里只读）；改为在对话里让 agent 修改，改逻辑时同步更新描述。",
+        'ASSET_READ_ONLY', 'permission', RecoveryAction.CHANGE_STRATEGY,
+        '资产在当前入口只读。内置 Skill 保留原件，若本人需要定制可另建本人资产；插件只读视图请从对应的本人资产工具处理。',
     ),
     error_entry(
         "ASSET_DEFINITION_INVALID", "tool",
@@ -568,9 +576,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "本次定时运行尚未开始就超过计划的队列期限，已跳过；可调整执行模式或期限，后续周期使用新配置。",
     ),
     error_entry(
-        "SCHEDULER_WAKE_QUARANTINED", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "原轮次的唤醒反复失败并已隔离，后续轮次可继续执行。你可以回复「查看详情」或「暂停监控」。",
+        'SCHEDULER_WAKE_QUARANTINED', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '本轮反复唤醒失败，已隔离，后续轮次照常。调 schedule(action="history", job_id=...) 查原因；本人要暂停时先用 get 读 job.version，再调 schedule(action="pause", job_id=..., expected_version=...)。',
     ),
     error_entry(
         "SCHEDULER_PRECHECK_FAILED", "tool",
@@ -680,9 +687,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'SCHEDULER_STORE_MISSING',
         'SCHEDULER_RESOURCE_EXHAUSTED',
         'SCHEDULER_CONTROL_FAILED',
-        'SCHEDULER_RUN_OUTCOME_UNKNOWN',
         'SCHEDULER_CREATOR_UNRESOLVED',
     )),
+    error_entry(
+        'SCHEDULER_RUN_OUTCOME_UNKNOWN', 'state', RecoveryAction.MANUAL_REVIEW,
+        '本轮外部效果未确认，勿自动补跑。先调 schedule(action="history", job_id=...)。系统仅提醒一次，后续轮次照常；请本人用 /schedule settle 选已发生或未发生，有原工作流待裁决时也可选重做一次。',
+    ),
     error_entry('SCHEDULER_STORE_BUSY', 'state', RecoveryAction.RETRY_AFTER_BACKOFF, '只读快照持续变化，稍后重试同一查询；此事实不允许重新执行写控制或未知结果的运行。', retryable=True),
     error_entry('SCHEDULER_ARGUMENTS_INVALID', 'validation', RecoveryAction.REPAIR_TOOL_ARGUMENTS, '按 /schedule 的准确参数格式重发；无效控制没有读取或改变监控。'),
     *(error_entry(code, 'state', RecoveryAction.CHANGE_STRATEGY, '原事件监控已经暂停、取消、更新或无法确认准确运行；本次副作用没有获准开始。读取原监控和执行状态，不自动重放或改用其它会话。')
@@ -798,9 +808,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "工作流工具步骤定义不合法或引用了未知工具名；请核对步骤规格与可用工具目录。",
     ),
     error_entry(
-        "SPACE_MISMATCH", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "请求的空间与原目标或受理范围不一致，本次未开始；先用 spaces.get 与 background_agents.get 核对准确 space_id，再修正原调用，不创建替身身份或跨空间重投。"),
+        'SPACE_MISMATCH', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '空间与原受理目标不符。用 business_space(action="spaces.get", params={"space_id":...}, request_id=...) 与 business_execution 的 background_agents.get 核对后修正，勿跨空间重投。',
+    ),
     error_entry(
         "BUSINESS_ACCESS_DENIED", "permission",
         RecoveryAction.REQUEST_PERMISSION,
@@ -810,13 +820,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REQUEST_PERMISSION,
         "操作者或目标不属于本次已授权业务范围，本次未开始；使用原会话查询当前空间及准确目标，核对授权后再调用，不扩大owner或空间范围。"),
     error_entry(
-        "SPACE_NOT_FOUND", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "当前已授权范围无法读取该空间；不能据此区分不存在或无权。使用当前身份的 spaces.list 返回ID核对，不换owner、不扫描其它用户目录，也不原样重试。"),
+        'SPACE_NOT_FOUND', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '当前授权范围读不到目标。调 business_space(action="spaces.list", params={}, request_id=...) 核对可见 space_id，勿换身份或猜目标。',
+    ),
     error_entry(
-        "SPACE_NAME_CONFLICT", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "空间规范名称与当前范围已有对象冲突；先用 spaces.list 核对，选择不同名称并为新意图使用新幂等键，不覆盖旧对象或盲重发。"),
+        'SPACE_NAME_CONFLICT', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '同范围已有此名称。调 business_space(action="spaces.list", params={}, request_id=...) 核对；确需新建才选新名称和新幂等键，勿覆盖原空间。',
+    ),
     error_entry(
         "SPACE_ARCHIVED", "state",
         RecoveryAction.CHANGE_STRATEGY,
@@ -925,23 +935,17 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
     *error_entries_with_hint(
-        (
-            'SCHEDULED_TASK_ERROR',
-            'SCHEDULED_TASK_FAILED',
-        ),
-        'orchestration',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        ('SCHEDULED_TASK_ERROR', 'SCHEDULED_TASK_FAILED',),
+        'orchestration', RecoveryAction.CHANGE_STRATEGY,
+        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时沿原提醒请本人用 /schedule settle 裁决。改绑定资产前核对 allow_self_repair 或请本人批准。',
     ),
     error_entry(
-        'SCHEDULED_TASK_INTERRUPTED', 'orchestration',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        'SCHEDULED_TASK_INTERRUPTED', 'orchestration', RecoveryAction.MANUAL_REVIEW,
+        '网关停止时本轮中断，勿自动补跑。先调 schedule(action="history", job_id=...)。后续轮次照常；沿原提醒请本人用 /schedule settle 选已发生或未发生，有原工作流待裁决时也可选重做一次。',
     ),
     error_entry(
-        'SCHEDULED_TASK_TIMEOUT', 'network',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        'SCHEDULED_TASK_TIMEOUT', 'network', RecoveryAction.CHANGE_STRATEGY,
+        '定时轮次失败或超时。调 schedule(action="history", job_id=...) 看错误与效果回执；结果未知时沿原提醒请本人用 /schedule settle 裁决。改绑定资产前核对 allow_self_repair 或请本人批准。',
     ),
     error_entry(
         'SCHEDULER_DEGRADED', 'orchestration',
@@ -989,9 +993,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
     error_entry(
-        'SCRIPT_EXIT_NONZERO', 'execution',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        'SCRIPT_EXIT_NONZERO', 'execution', RecoveryAction.MANUAL_REVIEW,
+        '脚本退出异常或超时。查看 exit_code、stderr_preview、effect_outcome，用 scripts(action="get", script_id=...) 核对 effects。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
     ),
     *error_entries_with_hint(
         (
@@ -1009,14 +1012,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '修正脚本，让 stdout 只输出一个 JSON 对象，日志写到 stderr。再次运行前先核对原脚本可能已产生的副作用。',
     ),
     error_entry(
-        'SCRIPT_OUTPUT_LIMIT', 'execution',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        'SCRIPT_OUTPUT_LIMIT', 'execution', RecoveryAction.CHANGE_STRATEGY,
+        '脚本输出超限。先查 stdout、stderr 摘要和外部效果，勿直接重跑。经原修改授权精简日志，stdout 只留约定的 JSON 对象；工作流交付的大文件写入 MY_AGENT_RUN_OUT。',
     ),
     error_entry(
-        'SCRIPT_RESULT_UNAVAILABLE', 'execution',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        'SCRIPT_RESULT_UNAVAILABLE', 'execution', RecoveryAction.MANUAL_REVIEW,
+        '任务已结束但缺少可核验的脚本结果。调 business_activity(action="tool_calls.list", params={"filter":{"task_id":...}}, request_id=...) 核对 scripts 运行回执，再只读核实外部效果；仍未知时告知本人，勿重跑。',
     ),
     error_entry(
         'SCRIPT_RUN_OUT_HARVEST_FAILED', 'execution',
@@ -1039,14 +1040,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
     ),
     error_entry(
-        'SCRIPT_TASK_FAILED', 'execution',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        'SCRIPT_TASK_FAILED', 'execution', RecoveryAction.MANUAL_REVIEW,
+        '承载脚本的业务任务已失败或取消。调 business_execution(action="tasks.get", params={"task_id":...}, request_id=...) 核对任务与实际脚本回执；外部效果未确认前勿重跑。',
     ),
     error_entry(
-        'SCRIPT_TIMEOUT', 'network',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        'SCRIPT_TIMEOUT', 'network', RecoveryAction.MANUAL_REVIEW,
+        '脚本退出异常或超时。查看 exit_code、stderr_preview、effect_outcome，用 scripts(action="get", script_id=...) 核对 effects。外部写入或效果未知时先核实，勿盲目重跑。改脚本须有修改授权。',
     ),
     error_entry(
         'SPACE_UNAVAILABLE', 'runtime',
@@ -1408,12 +1407,15 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     *error_entries_with_hint(
         (
-            'WORKFLOW_FAILED',
             'WORKFLOW_FAILURE_NOTIFICATION_ERROR',
         ),
         'orchestration',
         RecoveryAction.CHANGE_STRATEGY,
         '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+    ),
+    error_entry(
+        'WORKFLOW_FAILED', 'orchestration', RecoveryAction.MANUAL_REVIEW,
+        '先调 workflows(action="inspect_run", workflow_run_id=...) 查看断点、步骤效果和恢复选项。效果未知时勿续跑或重跑，待本人裁决；确定失败才按断点 resume，改定义须有修改授权。',
     ),
     error_entry(
         'WORKFLOW_GOVERNANCE_UNAVAILABLE', 'orchestration',
@@ -1491,9 +1493,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
     error_entry(
-        'WORKFLOW_RECYCLED', 'state',
-        RecoveryAction.RECOVER_FROM_CHECKPOINT,
-        '检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        'WORKFLOW_RECYCLED', 'state', RecoveryAction.REQUEST_USER_INPUT,
+        '工作流已回收，本次未执行。先调 workflows(action="workflows.get", workflow_ref=...) 核对所属范围；本人确认恢复及范围后用 workflows.restore，读回仍停用时再按批准启用。恢复时携 scope、当前 expected_revision 和 idempotency_key。勿直接 toggle。',
     ),
     error_entry(
         'WORKFLOW_REFERENCED_OR_COVERAGE_UNKNOWN', 'orchestration',
@@ -1603,9 +1604,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
     error_entry(
-        'WORKFLOW_RUN_REVISION_CONFLICT', 'state',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        'WORKFLOW_RUN_REVISION_CONFLICT', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '运行记录已变更。先调 workflows(action="inspect_run", workflow_run_id=...) 核对步骤，仍需原操作时用读到的 revision 填 expected_revision。',
     ),
     error_entry(
         'WORKFLOW_RUN_SCAN_FAILED', 'orchestration',
@@ -1696,16 +1696,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原定时运行租约仍有效，未结算其能力请求；等待准确 lease 终结并复读持久执行事实，不能按时间猜测僵尸。",
     ),
     error_entry(
-        "SCHEDULER_OUTPUT_STALLED", "business",
-        RecoveryAction.REPORT_BLOCKER,
-        "定时轮次停滞或产物超过 postcheck 新鲜度期限。可在对话中查看该轮历史里的系统结清回执或 postcheck_checks。调度器只为能够确认无外部效果的停滞轮补跑一次。",
-        retryable=True,
+        'SCHEDULER_OUTPUT_STALLED', 'business', RecoveryAction.MANUAL_REVIEW,
+        '轮次停滞或产物过期。调 schedule(action="history", job_id=...) 查 postcheck_checks 和补跑回执。确认无外部效果时系统至多补跑一次；效果未知时等本人裁决。连续停滞可请本人决定是否暂停。',
     ),
     error_entry(
-        "SCHEDULER_POSTCHECK_FAILED", "business",
-        RecoveryAction.REPORT_BLOCKER,
-        "定时任务执行结束但产物 postcheck 断言未通过（缺失、字节或行数不足、或 JSON 断言不匹配）；用 schedule action=history 查看 postcheck_status 与 postcheck_checks 并修复产物生成，不可在未核实前盲目重放。",
-        retryable=True,
+        'SCHEDULER_POSTCHECK_FAILED', 'business', RecoveryAction.CHANGE_STRATEGY,
+        '产物未通过断言。调 schedule(action="history", job_id=...) 查 postcheck_checks，核实外部效果再处理。要改绑定资产，先报方案等本人批准，除非引用它的监控均已开启 allow_self_repair。',
     ),
     error_entry(
         "INVESTIGATION_READ_ONLY_REJECTED", "permission",
@@ -1713,10 +1709,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "调查只允许已确认的只读操作，工具未执行。请在独立的用户授权回合处理修复提案。",
     ),
     error_entry(
-        "SCHEDULER_POSTCHECK_UNAVAILABLE", "storage",
-        RecoveryAction.RETRY_AFTER_BACKOFF,
-        "定时任务产物 postcheck 因文件不可读、路径越界或扫描超预算而未能核验，本次结果保留为 unknown；用 schedule action=history 检查 postcheck_checks 后修复可读性与路径约束，稍后再核验，不可盲目重放写操作。",
-        retryable=True,
+        'SCHEDULER_POSTCHECK_UNAVAILABLE', 'storage', RecoveryAction.MANUAL_REVIEW,
+        '路径不可读、越界或超限，本轮产物未能核验。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时沿原提醒请本人用 /schedule settle 决定，勿自动重跑。',
     ),
     error_entry(
         "SCRIPT_CREDENTIAL_ARTIFACT_BLOCKED", "permission",
