@@ -800,7 +800,7 @@ def test_schedule_detail_shows_used_assets_workflow_steps_and_caps_long_workflow
     desc_pos = msg.index("描述：每 5 分钟先跑预筛脚本")
     used_pos = msg.index("用了：\n")
     steps_pos = msg.index("步骤：\n")
-    target_pos = msg.index("执行目标：workflow:alert_triage（固定 v1）")
+    target_pos = msg.index("执行目标：workflow:alert_triage\n")
     assert desc_pos < used_pos < steps_pos < target_pos
 
     assert "- 工作流 告警研判流（拉取告警、结合规则研判并通知值班）" in msg

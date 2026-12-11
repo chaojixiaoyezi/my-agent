@@ -351,7 +351,7 @@ def test_model_schema_accepts_legacy_target_pin_and_readback_shows_identity(owne
         scope = GatewayControlScope('synthetic', 'local', 'oc_latest_synthetic', resolved_owner=OwnerIdentity.local_main())
     slash = execute_schedule_control(owner_agent, parse_conversation_control(f"/schedule {job['alias']}"), scope)
     assert slash.ok and 'script:current_probe' in slash.message and '固定 v' not in slash.message
-    assert '逻辑版本：v' in slash.message
+    assert '逻辑版本' not in slash.message
 
 
 @pytest.mark.parametrize('kind', ['workflow', 'script'])
