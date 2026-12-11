@@ -78,8 +78,14 @@ class _Provider:
                 assert descriptor["properties"]["detail"] == {"type": "object"}
                 if self.shallow == "reject":
                     return 422, {"error": {"code": "INVALID_SCHEMA", "message": "shallow schema rejected"}}
+                # 照抄探针要求的参数；empty_as_string 模拟 MiniMax（12-11 实测）：浅表下嵌套的空数组、空对象交成 ""。
+                asked = json.loads(re.findall(r"Pass these exact arguments: (\{.*?\})\. Do not answer",
+                                              json.dumps(payload["messages"], ensure_ascii=False).replace('\\"', '"'))[-1])
                 if self.shallow == "allow":
-                    args["detail"] = {"nested_nonce": nonce}
+                    args = asked
+                if self.shallow == "empty_as_string":
+                    args = {**asked, "detail": {key: "" if value in ([], {}) else value
+                                                for key, value in asked["detail"].items()}}
             else:
                 self.probes.append("native")
             return 200, _response(messages, name, args, len(self.probes))
@@ -196,6 +202,7 @@ def _wire(agent, surface):
 @pytest.mark.parametrize(("shallow", "off_list", "expected"),
                          [("reject", "allow", ("unsupported", "unknown")),
                           ("flat", "allow", ("unknown", "unknown")),
+                          ("empty_as_string", "allow", ("unknown", "unknown")),
                           ("allow", "reject", ("supported", "unsupported")),
                           ("allow", "wrong_nonce", ("supported", "unknown"))])
 def test_ordinary_native_survives_optional_proof_rejection_or_missing_evidence(tmp_path, shallow, off_list, expected):

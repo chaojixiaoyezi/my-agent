@@ -1270,7 +1270,10 @@ class HttpBackend(BaseBackend):
 
         dialect = self.native_schema_dialect
         shallow_nonce = secrets.token_hex(8)
-        shallow_args = {"nonce": shallow_nonce, "detail": {"nested_nonce": shallow_nonce}}
+        # 嵌套的空数组、空对象也必须原样到达：MiniMax-M2.7 在浅表 schema 下把模型写的 [] 和 {} 交成 ""（12-11 实测 3/3），
+        # 工作流/脚本描述符里必填的空数组因此怎么写都过不了校验，模型最后编造凭据和数据源凑数。
+        # 这类供应商不能用浅表，退回完整 schema（完整 schema 下 [] 原样到达）。
+        shallow_args = {"nonce": shallow_nonce, "detail": {"nested_nonce": shallow_nonce, "nested_list": [], "nested_map": {}}}
         descriptor = _capability_probe_tool(shallow=True)
         shallow_prompt = (f"Call {_PROBE_TOOL_NAME} exactly once with nonce {shallow_nonce}. "
                           f"Pass these exact arguments: {hot_json.dumps(shallow_args)}. Do not answer in prose.")

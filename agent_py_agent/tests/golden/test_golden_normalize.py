@@ -334,7 +334,7 @@ def test_capability_probe_nonce_normalizes_only_exact_observed_arguments():
     def probe(nonce, *, nested_nonce=None, include_detail=True):
         prompt = f"Call my_agent_capability_probe exactly once with nonce {nonce}."
         if include_detail:
-            arguments = {"nonce": nonce, "detail": {"nested_nonce": nested_nonce or nonce}}
+            arguments = {"nonce": nonce, "detail": {"nested_nonce": nested_nonce or nonce, "nested_list": [], "nested_map": {}}}
             prompt += f" Pass these exact arguments: {json.dumps(arguments)}."
         trace = provider_message_trace(prompt + " Do not answer in prose.")
         trace[0].update(kind="model_request", is_probe=True)

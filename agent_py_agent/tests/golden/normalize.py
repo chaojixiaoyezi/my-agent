@@ -101,7 +101,8 @@ def normalize(trace):
         stable = identity("probe_nonce", nonce)
         if (arguments := match["arguments"]) is not None:
             try:
-                exact = json.loads(arguments) == {"nonce": nonce, "detail": {"nested_nonce": nonce}}
+                exact = json.loads(arguments) == {"nonce": nonce, "detail": {"nested_nonce": nonce, "nested_list": [],
+                                                                             "nested_map": {}}}
             except json.JSONDecodeError:
                 exact = False
             if exact:

@@ -162,7 +162,7 @@
     "timestamp": 2,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "796ed106b366b4fd67a861d45872584636c2c1461682594fbdae546658851b7a",
+    "body_hash": "e383c12176f1d71cb0245f67cf6d30f242212e433b1edd754e0784e856207ab5",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -170,7 +170,7 @@
       "messages": [
         {
           "role": "user",
-          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#2. Pass these exact arguments: {\"nonce\": \"probe_nonce#2\", \"detail\": {\"nested_nonce\": \"probe_nonce#2\"}}. Do not answer in prose."
+          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#2. Pass these exact arguments: {\"nonce\": \"probe_nonce#2\", \"detail\": {\"nested_nonce\": \"probe_nonce#2\", \"nested_list\": [], \"nested_map\": {}}}. Do not answer in prose."
         }
       ],
       "tools": [
@@ -294,7 +294,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "5b98bddf6d981e2a09a74af0c902a148ec98b0e71ed0919a250d536991d95ecb",
+    "body_hash": "568a919e7527b572d73349cfb00fb6d1dfdcead0307291a3b9f3eb5d2b3a53f0",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -302,7 +302,7 @@
       "messages": [
         {
           "role": "user",
-          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#4. Pass these exact arguments: {\"nonce\": \"probe_nonce#4\", \"detail\": {\"nested_nonce\": \"probe_nonce#4\"}}. Do not answer in prose."
+          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#4. Pass these exact arguments: {\"nonce\": \"probe_nonce#4\", \"detail\": {\"nested_nonce\": \"probe_nonce#4\", \"nested_list\": [], \"nested_map\": {}}}. Do not answer in prose."
         }
       ],
       "tools": [
