@@ -468,15 +468,13 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
     from ..agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS
     from ..agent_core.runtime_mixin import current_prompt_scope
     from ..concurrency.interrupt import register_interrupt_callback
-    from ..user_space.task_credential_verification import job_credential_targets
     from .pre_script import observation_from_result
 
     run = claim.run
+    # 旧预约没有目标快照，不能拿后来修改的监控授权，也不能让旧脚本自己选卡。
     arguments: dict[str, object] = {"action": "run", "script_id": str(run["pre_script"]),
-                                    "inputs": deepcopy(run.get("pre_script_inputs") or {})}
-    targets = [str(item) for item in job_credential_targets(agent.home_paths.owner_home_dir, run["job_id"]) or ()]
-    if targets:
-        arguments["credentials"] = targets
+                                    "inputs": deepcopy(run.get("pre_script_inputs") or {}),
+                                    "credentials": deepcopy(run.get("credential_targets") or [])}
     params = _pre_script_params(agent, service, claim, kwargs)
     early = threading.Event()
     try:

@@ -36,14 +36,14 @@ def _create_monitor(space, script_id, targets=()):
     return json.loads(result.output)['job']['job_id']
 
 
-def _round(space, job_id, *, expect=None):
+def _round(space, job_id, *, expect=None, reserved=None):
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
     from agent_py_agent.agent.conversation.host_actor import background_host_actor
     from agent_py_agent.agent.scheduler.service import SchedulerService
 
     agent = space.agent
     P._release(space)
-    run = agent.scheduler_repository.reserve_manual_run(job_id)
+    run = reserved or agent.scheduler_repository.reserve_manual_run(job_id)
     service = SchedulerService(agent.scheduler_repository, conversation_store=agent.conversation_store)
     at = run['dispatch_after'] + 1
     service.enqueue_ready_runs(now=at)
@@ -189,3 +189,35 @@ def test_host_error_after_the_script_still_reaches_the_model(tmp_path, kind, mon
     assert 'SCHEDULER_PRE_SCRIPT_FAILED' in prompt and 'tool ledger disk error' in prompt, prompt
     observation = space.agent.scheduler_repository.get_active_run(done.run_id)['pre_script_observation']
     assert observation['status'] == 'failed', observation
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+@pytest.mark.parametrize('bound', [True, False], ids=['rebound', 'empty'])
+def test_pre_script_only_uses_targets_at_reservation(tmp_path, kind, bound):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, CredentialBindingRef
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.user_space.task_credential_verification import (
+        bind_job_credential_targets,
+    )
+
+    space = P._space(tmp_path, kind)
+    ref = P._submit(space, P.LOG_PORTAL, secret=P._secret(kind, 'log'), alias=P.LOG_ALIAS)
+    targets = [P.LOG_ALIAS, P.PORTAL_ORIGIN] if bound else []
+    if bound:
+        P._submit(space, P.PORTAL, secret=P._secret(kind, 'portal'))
+    # 空绑定即使遇到会自动选卡的旧定义，也不能把卡传入子进程。
+    refs = () if bound else (CredentialBindingRef(credential_ref=ref, alias=P.LOG_ALIAS),)
+    ScriptStore(space.agent.home_paths.owner_home_dir).save_script(
+        AssetDescriptor('snapshot', 'script', '巡检', credential_refs=refs),
+        'import json, os\nprint("targets=" + ",".join(json.loads(os.getenv("MY_AGENT_CREDENTIAL_FILES", "{}"))))\n')
+    job_id = _create_monitor(space, 'snapshot', targets)
+    repo = space.agent.scheduler_repository
+    reserved = repo.reserve_manual_run(job_id)
+    if bound:
+        bind_job_credential_targets(space.agent, job_id, [P.PORTAL_ORIGIN])
+    done = _round(space, job_id, reserved=reserved)
+    row = repo.get_active_run(done.run_id)
+    observation = row['pre_script_observation']
+    assert observation['status'] == 'output', observation
+    assert observation['stdout'].strip() == 'targets=' + ','.join(targets)
+    assert row['credential_targets'] == targets

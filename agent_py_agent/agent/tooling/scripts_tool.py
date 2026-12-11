@@ -1269,7 +1269,8 @@ def execute_fixed_script(
                         ),
                     )
                 )
-        else:
+        elif credential_targets is None:
+            # 只有省略参数的旧调用可自动选卡；显式空列表表示本轮不使用凭据。
             raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
             if raw_refs and credential_use is not None and callable(getattr(credential_use, "resolve_space_target", None)):
                 if callable(authority_check):
