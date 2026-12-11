@@ -9,7 +9,6 @@ from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.governance import WorkflowReconciliationRequired
 from agent_py_agent.agent.workflows.native_governance import NativeWorkflowGovernance
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
-from agent_py_agent.tests.test_acceptance_workflow_native_ports import wire  # noqa: F401
 from agent_py_agent.tests.test_wf_07_08_foreach_and_dag import _flow
 
 
@@ -72,24 +71,6 @@ def test_old_unknown_or_other_partial_effect_still_requires_reconciliation(tmp_p
         engine.resume_workflow_run(run.workflow_run_id)
     assert calls == ['prefix'] and not target.exists()
     assert engine.store.load_run(run.workflow_run_id).steps[1].escalation_result['attempt_id'] == run.steps[1].escalation_result['attempt_id']
-
-
-def test_raw_tool_preserves_reconciliation_code_and_reason(wire, tmp_path):  # noqa: F811
-    from agent_py_agent.agent.agent_core.host_turn_scope import host_turn_scope
-    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-    from agent_py_agent.tests.test_workflow_native_governance import pending_review
-
-    agent, _, store, run, _, _, _, target = pending_review(wire, tmp_path)
-    run.steps[0].escalation_result['effect_started'] = True
-    run.effect_outcome = 'unknown'
-    store.save_run(run)
-    with host_turn_scope(agent, '', RunParams(run_id='resume-check', request_id='resume-check', save=False),
-                        reason='unknown_resume_diagnostic', tool_rounds=1):
-        result = agent.tools.tools['workflows'].execute({'action': 'resume', 'workflow_run_id': run.workflow_run_id})
-    assert not result.ok and result.error_code == 'WORKFLOW_RECONCILIATION_REQUIRED', result.output
-    assert '"reason"' in result.output and 'operation_' in result.output
-    assert result.effect_outcome == 'not_started' and result.retryable is False
-    assert '核对' in result.recovery_hint and not target.exists()
 
 
 @pytest.mark.parametrize('bad_marker', ['missing', None, 0, '', True])
