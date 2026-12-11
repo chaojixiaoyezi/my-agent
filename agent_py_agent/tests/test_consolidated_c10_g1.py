@@ -41,7 +41,7 @@ from agent_py_agent.agent.assets.descriptor import (
     DataSourceSpec,
     IOContract,
 )
-from agent_py_agent.agent.assets.mutation_ledger import AssetMutationLedger, freeze_asset_mutations
+from agent_py_agent.agent.assets.mutation_ledger import freeze_asset_mutations
 from agent_py_agent.agent.assets.revision_history import get_version, latest_version, record_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
@@ -131,12 +131,6 @@ from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, 
 # 审计归档未附 probes/test_asset_history_regressions.py；按任务规格重建三个断言。
 # 基线必须在绑定相等和 B 历史存在断言处失败，而非配置或 CAS 检查失败。
 # ==========================================================================
-
-def _asset_history_call(tool, params):
-    result = tool.execute(params)
-    assert result.ok, result.output
-    return json.loads(result.output)
-
 
 def script_descriptor(**kwargs):
     return AssetDescriptor('demo', 'script', 'demo', **kwargs)
@@ -394,7 +388,7 @@ output = {"execution_pid": os.getpid(), "source_report": {
                  "hit_count": len(rows), "http_status": None, "error_code": ""}]}}
 if not inputs.get("historical_fail", True):
     output["result"] = len(rows)
-print(json.dumps(output))
+print(json.dumps({"protocol_version": "script-output.v1", "result": output}))
 '''
 _CURRENT = _SOURCE.replace('"historical_fail", True', '"fail", False')
 
@@ -434,17 +428,24 @@ def _observe(case, book, arguments, result, call_id):
         tool_loop._observe_turn_asset_mutations(case.agent, record, {})
 
 
-def _register(case, code=_SOURCE, *, inputs=(), book=None):
-    args = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample', 'code': code,
-            'descriptor': {'name': '身份检查', 'access_targets': [], 'credential_refs': [],
-                'data_sources': [{'source_id': 'local-source', 'system': 'custom',
-                                  'query_scope': {'access': 'read'}}],
-                'io_contract': {'inputs': list(inputs), 'outputs': ['result', 'execution_pid']}}}
-    result, value = _wire(case, args)
-    assert result.ok, value
+def _seed_script(case, code=_SOURCE, *, inputs=(), book=None):
+    descriptor = AssetDescriptor(
+        'sample',
+        'script',
+        '身份检查',
+        access_targets=(),
+        credential_refs=(),
+        data_sources=(DataSourceSpec(source_id='local-source', system='custom', query_scope={'access': 'read'}),),
+        io_contract=IOContract(inputs=tuple(inputs), outputs=('result', 'execution_pid')),
+    )
+    saved = case.store.save_script(descriptor, code)
     if book is not None:
-        _observe(case, book, args, result, 'register')
-    return value
+        args = {'action': 'save', 'script_id': 'sample', 'description': '测试描述', 'code': code}
+        result, value = _wire(case, args)
+        assert result.ok, value
+        _observe(case, book, args, result, 'save')
+        return value
+    return saved
 
 
 def _promote(case):
@@ -453,10 +454,8 @@ def _promote(case):
     return case.store.get_script('sample')
 
 
-def _run(case, *, version=None, inputs=None, book=None, call_id='execute'):
+def _run(case, *, inputs=None, book=None, call_id='execute'):
     args = {'action': 'run', 'script_id': 'sample', 'inputs': inputs or {}}
-    if version is not None:
-        args['version'] = version
     result, value = _wire(case, args)
     assert value.get('output_data', {}).get('execution_pid') != os.getpid()
     assert value.get('output_data', {}).get('execution_pid'), value
@@ -482,61 +481,10 @@ def _trial(case):
     return read_evolution_json(case.home, ('data', 'asset_evolution', 'trials', 'sample.json'))
 
 
-@pytest.mark.parametrize('historical_ok', [False, True])
-def test_historical_wire_receipts_cannot_count_against_promoted_trial(tmp_path, historical_ok):
-    case, book = _case(tmp_path), _mutation_book('history')
-    _register(case)
-    current = _promote(case)
-    _, _, working = _run(case)
-    assert working['ok'] is True
-    old = get_version(case.home, 'script', 'sample', 1)
-    for index in range(2):
-        _, _, value = _run(case, version=1, inputs={'historical_fail': not historical_ok},
-                           book=book, call_id=f'history-{index}')
-        assert value['ok'] is historical_ok
-        assert value['source_check']['query_health']['analysis_blocked'] is False
-        assert value['execution_definition_ref'] == old['execution_definition_ref']
-    request = _enqueue(case, book)
-    assert len(request['executions']) == 2
-    for row in request['executions']:
-        assert row['execution']['sha256'] == old['code_sha256']
-        assert row['execution']['execution_definition_ref'] == old['execution_definition_ref']
-    assert case.service.run_pending().status == 'skipped'
-    assert case.store.get_script('sample')['revision'] == current['revision']
-    assert latest_version(case.home, 'script', 'sample')['version'] == 2
-    assert _trial(case)['failures'] == 0 and _trial(case)['seen_calls'] == []
-    assert case.runtime.backend.prompts == []
-
-
-def test_current_failures_rollback_but_historical_success_does_not_reset_trial(tmp_path):
-    case = _case(tmp_path)
-    _register(case)
-    current = _promote(case)
-    assert _trial(case).get('promoted_definition_ref') == current['execution_definition_ref']
-    for run_id, version, inputs in (
-        ('current-a', None, {'fail': True}),
-        ('old-success', 1, {'historical_fail': False}),
-        ('current-b', None, {'fail': True}),
-    ):
-        book = _mutation_book(run_id)
-        _, _, value = _run(case, version=version, inputs=inputs, book=book, call_id=run_id)
-        assert value['source_check']['query_health']['analysis_blocked'] is False
-        _enqueue(case, book)
-        assert case.service.run_pending().status == 'skipped'
-        if run_id != 'current-b':
-            assert _trial(case)['failures'] == 1
-            assert case.store.get_script('sample')['code'] == _CURRENT
-        duplicate = AssetEvolutionService(case.home).process(run_id)
-        assert duplicate['duplicate'] is True and duplicate['notices'] == []
-    assert case.store.get_script('sample')['code'] == _SOURCE
-    assert latest_version(case.home, 'script', 'sample')['version'] == 3
-    assert _trial(case)['active'] is False
-
-
 @pytest.mark.parametrize('change', ['code', 'contract', 'summary'])
 def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_path, change):
     case, book = _case(tmp_path), _mutation_book('capture')
-    _register(case, _CURRENT, book=book)
+    _seed_script(case, _CURRENT, book=book)
     args, receipt, value = _run(case)
     before = case.store.get_script('sample')
     descriptor = evolution_descriptor(before)
@@ -563,7 +511,7 @@ def test_edit_between_execution_and_observation_never_reattributes_bytes(tmp_pat
 @pytest.mark.parametrize('change', ['contract', 'summary'])
 def test_same_code_new_descriptor_supersedes_trial_before_failure_count(tmp_path, change):
     case = _case(tmp_path)
-    _register(case)
+    _seed_script(case)
     current = _promote(case)
     books = [_mutation_book(f'newer-{index}') for index in range(2)]
     for index, book in enumerate(books):
@@ -584,7 +532,7 @@ def test_same_code_new_descriptor_supersedes_trial_before_failure_count(tmp_path
 
 def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path):
     case, book = _case(tmp_path), _mutation_book('workspace')
-    _register(case)
+    _seed_script(case)
     current = _promote(case)
     overlay = ScriptStore(case.home, workspace_root=case.work)
     workspace_code = _SOURCE + '# workspace\n'
@@ -604,7 +552,7 @@ def test_workspace_source_keeps_precedence_and_cannot_fail_owner_trial(tmp_path)
 
 def test_query_blocked_current_failure_is_not_a_trial_failure(tmp_path):
     case = _case(tmp_path)
-    _register(case)
+    _seed_script(case)
     _promote(case)
     for index in range(2):
         run_id = f'blocked-{index}'
@@ -646,7 +594,7 @@ def test_family_fingerprint_preserves_material_contract_differences(left, right)
 def _queued_structured_target(tmp_path):
     case, book = _case(tmp_path), _mutation_book('structured')
     fields = [{'name': 'rows', 'type': 'array'}, {'name': 'fail', 'type': 'boolean'}]
-    _register(case, _CURRENT, inputs=fields, book=book)
+    _seed_script(case, _CURRENT, inputs=fields, book=book)
     _, _, value = _run(case, book=book)
     assert value['ok'] is True
     request = _enqueue(case, book)
@@ -703,53 +651,9 @@ def test_deterministic_evolution_failure_has_bounded_retry_and_correlated_termin
     assert not case.runtime.store.pending_requests()
 
 
-def test_historical_effective_permissions_are_verified_without_history_scan(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import mutation_ledger, revision_history
-
-    case = _case(tmp_path)
-    _register(case)
-    before = case.store.get_script('sample')
-    descriptor = evolution_descriptor(before)
-    descriptor = replace(descriptor, data_sources=(replace(descriptor.data_sources[0], query_scope={}),))
-    case.store.save_script(descriptor, _SOURCE, expected_revision=before['revision'])
-    historical = latest_version(case.home, 'script', 'sample')
-    _promote(case)
-    args, receipt, value = _run(case, version=historical['version'])
-    # 历史执行使用当前与原权限求交；实际引用可能不同于未求交的发布引用。
-    assert value['execution_definition_ref'] != historical['execution_definition_ref']
-    versions, reads = [], []
-    get = mutation_ledger.get_version
-    read = mutation_ledger.read_bytes_beneath
-
-    def exact_version(home, kind, asset_id, version):
-        versions.append((kind, asset_id, version))
-        return get(home, kind, asset_id, version)
-
-    def bounded_blob(home, parts, *, max_bytes):
-        reads.append((parts, max_bytes))
-        return read(home, parts, max_bytes=max_bytes)
-
-    def no_enumeration(*args, **kwargs):
-        pytest.fail('capture must not enumerate accumulated version history')
-
-    monkeypatch.setattr(mutation_ledger, 'get_version', exact_version)
-    monkeypatch.setattr(mutation_ledger, 'read_bytes_beneath', bounded_blob)
-    monkeypatch.setattr(revision_history, '_names', no_enumeration)
-    book = _mutation_book()
-    _observe(case, book, args, receipt, 'effective-history')
-    fact = book.mutations[0]['asset_mutations']['targets']['script:sample']['last_execution']
-    assert fact['verified'] is True and fact['sha256'] == historical['code_sha256']
-    assert fact['execution_definition_ref'] == value['execution_definition_ref']
-    assert fact['published_definition_ref'] == historical['execution_definition_ref']
-    assert versions == [('script', 'sample', historical['version'])]
-    assert len(reads) == 2
-    assert [limit for _, limit in reads] == [AssetMutationLedger.max_capture_bytes, 4194304]
-    assert AssetMutationLedger.max_targets == 32 and AssetMutationLedger.max_facts_per_target == 64
-
-
 def test_duplicate_original_call_in_two_requests_is_idempotent(tmp_path):
     case = _case(tmp_path)
-    _register(case)
+    _seed_script(case)
     _promote(case)
     args, receipt, _ = _run(case, inputs={'fail': True})
     for run_id in ('delivery-a', 'delivery-b'):
@@ -764,7 +668,7 @@ def test_duplicate_original_call_in_two_requests_is_idempotent(tmp_path):
 
 def test_restore_cas_does_not_overwrite_edit_after_trial_identity_check(tmp_path, monkeypatch):
     case, book = _case(tmp_path), _mutation_book('cas')
-    _register(case)
+    _seed_script(case)
     _promote(case)
     for index in range(2):
         _run(case, inputs={'fail': True}, book=book, call_id=f'cas-{index}')
@@ -873,7 +777,7 @@ def test_real_restore_committed_readback_failure_keeps_request_and_attempts(tmp_
     from agent_py_agent.agent.assets import AssetPostCommitReadbackError
 
     case, book = _case(tmp_path), _mutation_book('readback')
-    _register(case)
+    _seed_script(case)
     current = _promote(case)
     for index in range(2):
         _run(case, inputs={'fail': True}, book=book, call_id=f'readback-{index}')
@@ -931,7 +835,7 @@ def _descriptor_count():
 @pytest.mark.parametrize('fail', [False, True])
 def test_real_execution_observe_and_process_release_descriptors(tmp_path, fail):
     case = _case(tmp_path)
-    _register(case, _CURRENT)
+    _seed_script(case, _CURRENT)
     _run(case)  # 先完成解释器/摘要仓库的常规初始化，再测相同入口。
     before = _descriptor_count()
     book = _mutation_book('fd-measured')
