@@ -46,16 +46,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "临时验证码、解锁码和一次性凭据不得进入长期记忆；只在当前请求内使用，必要留痕时先脱敏。",
     ),
     error_entry(
-        "MEMORY_ENTRY_NOT_FOUND", "state",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "记忆条目不存在或已删除；先 list 取得当前稳定 entry_id 和 version。",
-        retryable=True,
+        'MEMORY_ENTRY_NOT_FOUND', 'state', RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        '目标记忆已删除或被修改。先调 remember(action="list") 核对 entry_id 和当前内容，再决定 replace 或 remove；这两项均不传 version，只有 correct 使用它。',
     ),
     error_entry(
-        "MEMORY_VERSION_CONFLICT", "state",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        "记忆已被并发修改；重新 list 后按最新 version 精确提交。",
-        retryable=True,
+        'MEMORY_VERSION_CONFLICT', 'state', RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        '目标记忆已删除或被修改。先调 remember(action="list") 核对 entry_id 和当前内容，再决定 replace 或 remove；这两项均不传 version，只有 correct 使用它。',
     ),
     error_entry(
         "MEMORY_SUBJECT_CONFLICT", "state",
@@ -75,9 +71,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "核对本人长期记忆库的读取权限与完整性，恢复后重新列出条目，再按可见编号操作。",
     ),
     error_entry(
-        "MEMORY_CANDIDATE_STORE_UNAVAILABLE", "state",
-        RecoveryAction.RETRY,
-        "模型推测不能直接进入长期记忆；候选账本恢复后重试，或由用户明确确认后以 user_explicit 写入。",
+        'MEMORY_CANDIDATE_STORE_UNAVAILABLE', 'state', RecoveryAction.RETRY_AFTER_BACKOFF,
+        '记忆候选存储暂不可用。稍后再试原 remember 请求一次；仍失败则告知本人此次未保存，继续当前任务。勿更换来源标记绕过。',
         retryable=True,
     ),
     error_entry(
@@ -239,7 +234,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "COMPACT_INTERRUPTED", "compact",
         RecoveryAction.STOP,
         "用户已中断本次 compact；原历史、游标和代次保持不变，需要时可由用户重新发起。",
-        retryable=True,
     ),
     error_entry(
         "COMPACT_FAILED", "compact",
@@ -295,24 +289,20 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "嵌入客户端缺线路协议、模型名或有效端点，无法确定向量空间身份；语义通道已关闭、退回关键词召回，需管理员核对 embedding 档案的端点与模型。",
     ),
     error_entry(
-        "VECTOR_META_MISSING", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "记忆向量库有向量却没有空间身份或维度（旧格式或被不管理身份的写入清掉）；语义召回退回关键词，需本机管理员运行 my-agent memory vectors rebuild --confirmed 重建。",
+        'VECTOR_META_MISSING', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '向量索引缺少空间或维度信息。继续用关键词召回记忆，告知本人语义检索需待索引重建。',
     ),
     error_entry(
-        "VECTOR_IDENTITY_MISMATCH", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "记忆向量库由另一个嵌入空间（档案/协议/端点/模型）生成；语义召回退回关键词、拒绝混写，需本机管理员确认后运行 my-agent memory vectors rebuild --confirmed 重建。",
+        'VECTOR_IDENTITY_MISMATCH', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '原索引和当前嵌入模型的空间不同。继续用关键词召回记忆，待匹配索引恢复后再用语义检索。',
     ),
     error_entry(
-        "VECTOR_DIMENSION_MISMATCH", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "嵌入实际返回的向量维度与向量库或同批向量不一致；语义召回退回关键词、拒绝写入，需本机管理员核对 embedding 档案后运行 my-agent memory vectors rebuild --confirmed 重建。",
+        'VECTOR_DIMENSION_MISMATCH', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '返回向量的维度不一致，已停止写向量。继续用关键词召回记忆，向本人说明语义检索受限。',
     ),
     error_entry(
-        "VECTOR_STORE_UNREADABLE", "state",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "记忆向量库文件读不了或已损坏；语义召回退回关键词、拒绝增量写入，需本机管理员运行 my-agent memory vectors rebuild --confirmed 重建。",
+        'VECTOR_STORE_UNREADABLE', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '向量库无法读取，已停止增量写入。继续用关键词召回记忆，待索引恢复后再用语义检索。',
     ),
     error_entry(
         "VECTOR_REBUILD_INCOMPLETE", "state",
@@ -396,7 +386,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "SKILL_SUMMARIZE_QUEUE_FULL", "state",
         RecoveryAction.REQUEST_USER_INPUT,
         "排着等总结的活已经满了，这次没有入队；如实告诉用户过一会儿再说一次，不要自己反复重试。",
-        retryable=True,
     ),
     error_entry(
         "SKILL_SUMMARIZE_NO_RUN", "state",
@@ -428,9 +417,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REQUEST_PERMISSION,
         "当前宿主能力或原操作者来源未获授权；核对原执行来源、会话与有效权限，不能替换owner、目标或工具绕过。副作用事实以原执行阶段和回执为准，未确认时不要重放。"),
     error_entry(
-        'CAPABILITY_ELEVATION_REQUEST_DISABLED', 'capability',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        'CAPABILITY_ELEVATION_REQUEST_DISABLED', 'capability', RecoveryAction.CHANGE_STRATEGY,
+        '当前策略关闭了能力申请，未提交。停止调用 capability_request，用 tool_search(action="catalog") 查现有授权工具；缺必要能力时告知本人。',
     ),
     error_entry(
         'CAPABILITY_SELECTION_BINDING_INVALID', 'capability',
@@ -1314,9 +1302,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "拟被换出的技能已由用户修改；保持用户版本，重新选择符合策略的机器托管目标。",
     ),
     error_entry(
-        "SKILL_NOT_AVAILABLE", "capability",
-        RecoveryAction.CHANGE_STRATEGY,
-        "当前技能快照不包含目标技能；列出此作用域的可用技能并依据精确名称请求。",
+        'SKILL_NOT_AVAILABLE', 'capability', RecoveryAction.CHANGE_STRATEGY,
+        '当前技能快照中找不到该技能。调 skill_search(action="search", query=任务需求)，按命中的 next_read 读取，勿猜 ID。',
     ),
     error_entry(
         "SKILL_PACKAGE_REFERENCE_INVALID", "validation",

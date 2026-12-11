@@ -616,10 +616,12 @@ def classify_credential_exception(
         eff = str(exc.effect_outcome or effect_outcome)
         raw_stage = str(exc.stage or default_stage)
         if code == "TOOL_INVALID_ARGUMENTS":
-            next_action = (
-                f'请修正参数后重试，例如 {tool_name}(command="python3 query.py", credential_ref="{ref_hint}")；'
-                "不要传入空串、明文密码或后台/PTY标志。"
-            )
+            if tool_name == 'scripts':
+                next_action = (f'请用 scripts(action="run", script_id=原脚本ID, credential_ref="{ref_hint}")；'
+                               'credential_ref 和 credential_target 只选其一，勿传空串或明文。')
+            else:
+                next_action = (f'请修正参数后重试，例如 {tool_name}(command="python3 query.py", credential_ref="{ref_hint}")；'
+                               '不要传入空串、明文密码或后台/PTY标志。')
         elif code in {"CREDENTIAL_NOT_AUTHORIZED", "CREDENTIAL_BINDING_INVALID", "CREDENTIAL_TASK_NOT_ACTIVE", "CREDENTIAL_CHANNEL_UNAVAILABLE"}:
             next_action = (
                 '请回到原授权聊天/会话由本人发起调用，或先调用 request_credentials(operation="find", url="...") '
@@ -648,7 +650,7 @@ def classify_credential_exception(
             '请回到原授权聊天/会话由本人发起调用，或先调用 request_credentials(operation="find", url="...") '
             "核实当前会话可用的凭据引用；禁止盲目原样重试。"
             if typed_code in {"CREDENTIAL_NOT_AUTHORIZED", "CREDENTIAL_BINDING_INVALID", "CREDENTIAL_TASK_NOT_ACTIVE"}
-            else f'请先调用 request_credentials(operation="status", credential_ref="{ref_hint}") 查询状态并由本人在飞书凭据卡中更新后再试。'
+            else f'请先调用 request_credentials(operation="status", credential_ref="{ref_hint}") 查询状态；需要更新时请本人在原会话的安全凭据卡处理。'
         )
         return {
             "error_code": typed_code,

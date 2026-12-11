@@ -122,9 +122,9 @@ def test_rejected_ingress_callback_is_retryable_not_seen_done(tmp_path):
         assert not client._inflight_ids and not client._seen_ids
         assert store.records() == []
         contract = error_contract(failed.value.reason_code)
-        assert contract.code == failed.value.reason_code and contract.retryable is True
-        assert contract.recommended_action == RecoveryAction.RETRY_AFTER_BACKOFF.value
-        assert 'message_id' in contract.recovery_hint
+        assert contract.code == failed.value.reason_code and contract.retryable is False
+        assert contract.recommended_action == RecoveryAction.MANUAL_REVIEW.value
+        assert '同一 message_id' in contract.recovery_hint and '勿手工补发' in contract.recovery_hint
 
         manager.register_adapter(adapter)
         client._handle_event(event)
