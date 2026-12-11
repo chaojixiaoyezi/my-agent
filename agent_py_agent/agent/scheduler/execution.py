@@ -363,63 +363,81 @@ def _pinned_script_dispatch(tool, target, params, *, context=None):
 
 # 函数用途: 以宿主身份经正常 scripts 工具入口跑一次先跑脚本（始终用最新代码，凭据只用监控绑定的系统）。
 def _execute_pre_script_tool(agent, params, arguments):
-    from ..agent_core._tool_loop_service import _record_tool_call
-    from ..agent_core.host_turn_scope import host_turn_scope
-    from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
-    from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
-    from ..agent_core.tool_only_execution import _tool_only_params
+    from ..agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS, host_turn_scope
     from ..common.cancellation import CancellationToken
-    from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
-    from ..tooling.runtime_contracts import ToolCall
-    from ..workflows.datasource_runtime import bind_asset_im_notifier
+    from ..concurrency.interrupt import is_interrupted
 
     name = "scripts"
     cancellation = CancellationToken(_external_check=is_interrupted)
     with host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn:
-        bound = turn.params
-        with register_interrupt_callback(cancellation.cancel), ExitStack() as scope:
-            if is_interrupted():
-                raise InterruptedError("先跑脚本已中断")
-            snapshot = agent.tools.runtime_snapshot(allowed_tools=[name], run_id=bound.run_id)
-            runtime = snapshot.runtime(name)
-            if runtime is None:
-                return False, {"error_code": "SCHEDULER_PRE_SCRIPT_UNAVAILABLE",
-                               "error_message": "固定脚本工具当前不可用，先跑脚本未运行。"}
-            tool = copy(runtime.handler)
-            # 先跑脚本的结果只交给本轮；不能按当前会话另发资产通知。
-            tool.im_notifier = None
-            scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: "suppressed"))
-            snapshot = replace(snapshot, runtimes=tuple(
-                replace(item, handler=tool) if item.model_spec.name == name else item for item in snapshot.runtimes))
-            call = ToolCall(call_id=f"host-pre-script-{params.request_id}", tool_name=name, arguments=arguments,
-                            source_protocol="text", schema_hash=runtime.model_spec.schema_hash,
-                            run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
-            loop = _tool_only_params(bound, snapshot, cancellation, name)
-            outputs: list = []
-            execution = execute_traced_tool_call(ToolCallRuntimeRequest(
-                agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
-            _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
-                                                          execution_states=execution.states, actor="host"))
-            if is_interrupted():
-                raise InterruptedError("先跑脚本已中断")
-            # 脚本失败是交给模型的结果，不是这轮宿主执行失败；记成失败会让紧接着的模型轮无法在同一任务上开新执行轮。
+        try:
+            return _pre_script_host_call(agent, params, arguments, turn, name, cancellation)
+        except (InterruptedError, *UNSETTLED_HOST_ERRORS):
+            raise
+        except Exception as exc:  # noqa: BLE001 - 宿主侧异常也交给模型排查
+            from ..runtime_errors import compact_error_message
+
+            # 宿主这一轮已经结束、结果交给模型；记成失败会让紧接着的模型轮无法在同一任务上开新执行轮。
             turn.runtime_status = "ok"
-            result = execution.result
-            output = getattr(result, "output", None)
-            details = (getattr(result, "metadata", None) or {}).get("handler_details")
-            if isinstance(details, dict):
-                # 展示正文可能被归档成预览加引用；结构化回执才有准确的退出码与报错。
-                code = "" if result.ok else str(details.get("error_code") or getattr(result, "error_code", "") or "")
-                return bool(result.ok), {**details, **({"error_code": code} if code else {})}
-            envelope = getattr(result, "result_envelope", None)
-            if isinstance(envelope, dict) and not isinstance(output, dict):
-                try:
-                    loaded = json.loads(output) if isinstance(output, str) else None
-                except ValueError:
-                    loaded = None
-                if not isinstance(loaded, dict):
-                    output = {**envelope, **({"error_message": output} if isinstance(output, str) and output else {})}
-            return bool(result.ok), output
+            return False, {"error_code": "SCHEDULER_PRE_SCRIPT_FAILED",
+                           "error_message": compact_error_message(exc)[:1024]}
+
+
+# 函数用途: 在已绑定的宿主执行轮里调用一次 scripts run 并记账；返回 (是否成功, 结构化结果)。
+def _pre_script_host_call(agent, params, arguments, turn, name, cancellation):
+    from ..agent_core._tool_loop_service import _record_tool_call
+    from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
+    from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
+    from ..agent_core.tool_only_execution import _tool_only_params
+    from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
+    from ..tooling.runtime_contracts import ToolCall
+    from ..workflows.datasource_runtime import bind_asset_im_notifier
+
+    bound = turn.params
+    with register_interrupt_callback(cancellation.cancel), ExitStack() as scope:
+        if is_interrupted():
+            raise InterruptedError("先跑脚本已中断")
+        snapshot = agent.tools.runtime_snapshot(allowed_tools=[name], run_id=bound.run_id)
+        runtime = snapshot.runtime(name)
+        if runtime is None:
+            turn.runtime_status = "ok"
+            return False, {"error_code": "SCHEDULER_PRE_SCRIPT_UNAVAILABLE",
+                           "error_message": "固定脚本工具当前不可用，先跑脚本未运行。"}
+        tool = copy(runtime.handler)
+        # 先跑脚本的结果只交给本轮；不能按当前会话另发资产通知。
+        tool.im_notifier = None
+        scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: "suppressed"))
+        snapshot = replace(snapshot, runtimes=tuple(
+            replace(item, handler=tool) if item.model_spec.name == name else item for item in snapshot.runtimes))
+        call = ToolCall(call_id=f"host-pre-script-{params.request_id}", tool_name=name, arguments=arguments,
+                        source_protocol="text", schema_hash=runtime.model_spec.schema_hash,
+                        run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
+        loop = _tool_only_params(bound, snapshot, cancellation, name)
+        outputs: list = []
+        execution = execute_traced_tool_call(ToolCallRuntimeRequest(
+            agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
+        _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
+                                                      execution_states=execution.states, actor="host"))
+        if is_interrupted():
+            raise InterruptedError("先跑脚本已中断")
+        # 脚本失败是交给模型的结果，不是这轮宿主执行失败；记成失败会让紧接着的模型轮无法在同一任务上开新执行轮。
+        turn.runtime_status = "ok"
+        result = execution.result
+        output = getattr(result, "output", None)
+        details = (getattr(result, "metadata", None) or {}).get("handler_details")
+        if isinstance(details, dict):
+            # 展示正文可能被归档成预览加引用；结构化回执才有准确的退出码与报错。
+            code = "" if result.ok else str(details.get("error_code") or getattr(result, "error_code", "") or "")
+            return bool(result.ok), {**details, **({"error_code": code} if code else {})}
+        envelope = getattr(result, "result_envelope", None)
+        if isinstance(envelope, dict) and not isinstance(output, dict):
+            try:
+                loaded = json.loads(output) if isinstance(output, str) else None
+            except ValueError:
+                loaded = None
+            if not isinstance(loaded, dict):
+                output = {**envelope, **({"error_message": output} if isinstance(output, str) and output else {})}
+        return bool(result.ok), output
 
 
 # 函数用途: 先跑脚本这一次宿主工具调用的运行参数；与本轮同一 run/task/请求号（后台运行绑定只认这一个身份）。
@@ -447,6 +465,7 @@ def _pre_script_params(agent, service, claim, kwargs):
 def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
     import threading
 
+    from ..agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS
     from ..agent_core.runtime_mixin import current_prompt_scope
     from ..concurrency.interrupt import register_interrupt_callback
     from ..user_space.task_credential_verification import job_credential_targets
@@ -471,7 +490,8 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
         if isinstance(result, dict) and result.get("status") == "skipped":
             return {**result, "status": "skipped"}
         ok, output = result
-    except InterruptedError:
+    except (InterruptedError, *UNSETTLED_HOST_ERRORS):
+        # 结果未确认的宿主错误留给原认领的未结路径；本轮重来时 started 观察会变成"中断、结果未知"交给模型。
         raise
     except Exception as exc:  # noqa: BLE001 - 宿主侧失败也交给模型排查，不能当成"没新东西"
         from ..runtime_errors import compact_error_message

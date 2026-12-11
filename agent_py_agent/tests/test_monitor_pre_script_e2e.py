@@ -168,3 +168,24 @@ def test_failed_pre_script_still_reaches_the_model(tmp_path, kind):
     observation = space.agent.scheduler_repository.get_active_run(done.run_id)['pre_script_observation']
     assert observation['status'] == 'failed', observation
 
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_host_error_after_the_script_still_reaches_the_model(tmp_path, kind, monkeypatch):
+    from agent_py_agent.agent.agent_core import _tool_loop_service
+
+    space = P._space(tmp_path, kind)
+    _save_script(space, 'probe', 'print("one new alert")\n')
+    job_id = _create_monitor(space, 'probe')
+
+    def broken_record(*_args, **_kwargs):
+        raise RuntimeError('tool ledger disk error')
+
+    # 脚本已跑完、宿主记账时出错：这一轮仍要交给模型排查，模型轮必须能在同一任务上开新执行轮。
+    monkeypatch.setattr(_tool_loop_service, '_record_tool_call', broken_record)
+    done = _round(space, job_id)
+    assert len(done.model) == 1, 'a host error inside the pre-script turn must not block the model round'
+    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert 'SCHEDULER_PRE_SCRIPT_FAILED' in prompt and 'tool ledger disk error' in prompt, prompt
+    observation = space.agent.scheduler_repository.get_active_run(done.run_id)['pre_script_observation']
+    assert observation['status'] == 'failed', observation
