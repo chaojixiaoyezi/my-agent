@@ -321,7 +321,10 @@ def test_workflow_detail_ordered_steps_branches_and_redaction(tmp_path, surface_
 
 
 def test_view_text_redacts_json_fields_before_flattening_and_hides_truncated_payloads():
-    from agent_py_agent.agent.gateway_parts.asset_view_control import _subworkflow_id, clean_view_text
+    from agent_py_agent.agent.gateway_parts.asset_view_control import (
+        _subworkflow_id,
+        clean_view_text,
+    )
 
     for raw in ('{"password": "my secret phrase", "host": "db"}', '{"password": {"raw": "hunter2", "iv": "abc"}}',
                 '{"api_key": "plain secret token", "endpoint": "https://example.com"}'):
