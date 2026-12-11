@@ -391,6 +391,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "或在用户明确要求另建时带 new_monitor_basis 原样引用用户原话后重试。",
         retryable=True,
     ),
+    error_entry(
+        "SCHEDULER_NO_EARLIER_CHANGE", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个监控没有更早的逻辑修改可以恢复。",
+    ),
+    error_entry(
+        "SCHEDULER_UNDO_HISTORY_INVALID", "state",
+        RecoveryAction.MANUAL_REVIEW,
+        "本次逻辑修改未开始。请在会话里核对旧逻辑，修复这份监控的历史快照后再试。",
+    ),
     # 监控影子运行（S6）：全部由 agent 自行修正或换策略，不需要用户确认。
     error_entry(
         "SCHEDULER_SHADOW_INVALID", "tool",

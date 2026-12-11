@@ -2951,7 +2951,7 @@ Gateway 安全初始化：`agent/auth/configuration.py` 是 CLI 与 HTTP 服务�
 ```text
 |-- agent_py_agent/agent/gateway_parts/schedule_control.py # 本人监控查询与原 CAS 控制
 |-- agent_py_agent/agent/scheduler/rules.py # 多规则定义、JSON 条件和 DAG 校验
-|-- agent_py_agent/agent/scheduler/monitor_state.py # 原 job/rule/run 的纯状态变换
+|-- agent_py_agent/agent/scheduler/monitor_state.py # 原 job/rule/run 状态变换、监控描述与逻辑变更前像
 |-- agent_py_agent/agent/scheduler/tool_work.py # NO-LLM 原执行器与内部/外部交付
 |-- agent_py_agent/agent/tooling/task_credential_tool.py # 私人卡请求工具，只返回引用
 |-- agent_py_agent/tests/test_scheduler_rules.py # 多规则合同校验

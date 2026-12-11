@@ -290,6 +290,18 @@ def update_monitor(job, patch, now):
     return _project(sync_definition_generations(result, job))
 
 
+def single_job_before_restore(job):
+    # 单任务迁入复合监控时原身份由 rule1 承接。只沿用它的周期和检查点。
+    first = next((rule for rule in job['rules'] if rule['id'] == 'rule1'), {})
+    base = {key: value for key, value in job.items() if key not in ('rules', 'rule_uses', 'monitor_schema', 'migration')}
+    for key in ('next_run_at', 'backoff_until', 'precheck_checkpoint', 'failure_streak', 'consecutive_failures'):
+        base.pop(key, None)
+        if key in first:
+            base[key] = first[key]
+    base['schedule'] = first.get('schedule')
+    return base
+
+
 # LLM: 到期只取本监控启用且已到时的规则；每条规则仍走原 claim/失败退避，状态视图不会保存为第二个 job。
 # 函数用途: 为原仓库生成各条规则的独立候选，单规则记录保持原行为。
 def due_rule_views(job, now):
@@ -531,6 +543,7 @@ _DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
 _RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
 # R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
 _LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'skill_refs')
+_FAILURE_POLICY_KEYS = ('on_failure', 'failure_pause_after', 'failure_backoff_seconds')
 _RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
 
 
@@ -567,6 +580,11 @@ class MonitorAssetChange:
     recent_guard: RecentMonitorGuard | None = field(default=None)
     # P1-4 监控级"允许自修"：None 表示本次不改；只由工具在核实用户本轮原话后传入，存为 job 顶层小字段（旧版本原样写回）。
     allow_self_repair: bool | None = None
+    # 宿主补充本次操作的可核验事实，原描述修订摘要仍保持原样。
+    notice_detail: str = ''
+    # 只有宿主读出旧单任务的前像时才允许从复合规则还原单任务形态。
+    restore_single: bool = False
+    reverted_revision: int | None = None
 
 
 # LLM: 只做形状校验和去重，不读资产目录；kind 不在三类内报 ASSET_KIND_INVALID，id 必须是安全资产 ID，顺序保持首次出现。
@@ -655,6 +673,12 @@ def monitor_logic_projection(job) -> dict:
 
     job = job if isinstance(job, dict) else {}
     projection = {key: job.get(key) for key in _LOGIC_JOB_KEYS}
+    if not job.get('rules'):
+        from .policy import normalize_policy
+        policy = normalize_policy(job.get('policy'))
+        projection['failure_policy'] = {key: policy[key] for key in _FAILURE_POLICY_KEYS}
+    else:
+        projection['failure_policy'] = None
     projection['uses'] = declared_uses(job)
     rules = job.get('rules')
     projection['rules'] = ([{key: value for key, value in rule.items()
@@ -758,15 +782,90 @@ def _write_description_block(repository, job_id: str, block: dict, admission) ->
 def _change_summary(change: MonitorAssetChange, changed: list[str], *, first: bool) -> str:
     if change.change_summary:
         return change.change_summary
-    if first:
+    if first and not changed:
         return '首次写入描述'
     return ('更新描述；逻辑改动：' + '、'.join(changed)) if changed else '仅更新描述'
+
+
+# 每个监控保留的已提交逻辑变更前像数。
+MONITOR_UNDO_HISTORY_COUNT = 3
+
+
+def _monitor_snapshot_parts(job):
+    directory, filename = _sidecar_parts(job['job_id'])
+    # cand8 只认 <job_id>.json，且描述文件限 256 KiB。长规则前像单独存放。
+    return directory, filename + '.undo'
+
+
+def _read_monitor_snapshots(repository, job):
+    raw = read_bytes_beneath(repository.root, _monitor_snapshot_parts(job))
+    if raw is None:
+        return []
+    try:
+        payload = json.loads(raw)
+        if (payload['schema'] == 'monitor_logic_undo.v1' and payload['job_id'] == job['job_id']
+                and payload['owner'] == repository.owner and isinstance(payload['snapshots'], list)
+                and all(isinstance(row['logic'], dict) and type(row['revision']) is int for row in payload['snapshots'])):
+            return payload['snapshots']
+    except (KeyError, ValueError, TypeError):
+        pass
+    raise MonitorAssetInputError('SCHEDULER_UNDO_HISTORY_INVALID', '监控的历史快照损坏，请先恢复这份快照再修改监控。')
+
+
+def _write_monitor_snapshots(repository, job, admission, rows):
+    from ..user_space.owner_quota import OwnerQuotaChange
+
+    parts = _monitor_snapshot_parts(job)
+    text = json.dumps({'schema': 'monitor_logic_undo.v1', 'job_id': job['job_id'], 'owner': repository.owner,
+                       'snapshots': rows}, ensure_ascii=False, separators=(',', ':')) + '\n'
+    admission.check([OwnerQuotaChange(repository.root.joinpath(*parts), len(text.encode()))])
+    write_text_atomic_beneath(repository.root, parts, text)
+
+
+def _compact_monitor_snapshots(repository, job, admission, rows):
+    import logging
+
+    # 主账已经提交。若收紧磁盘窗口失败，下次写入仍按主账选取最近三次。
+    try:
+        _write_monitor_snapshots(repository, job, admission, rows[-MONITOR_UNDO_HISTORY_COUNT:])
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning('MONITOR_UNDO_COMPACTION_DEFERRED error_type=%s', type(exc).__name__)
+
+
+def prior_monitor_snapshots(repository, job, current):
+    rows = _read_monitor_snapshots(repository, job)
+    committed = (job.get('attention') or {}).get('change_revision', 0)
+    if rows and rows[-1]['revision'] > committed and rows[-1]['revision'] == description_view(current)['revision']:
+        # 上次在旁路写完后、主账提交前中断，重试不能把未提交的描述当成旧正文。
+        current = rows[-1]['description']
+    return [row for row in rows if row['revision'] <= committed][-MONITOR_UNDO_HISTORY_COUNT:], current
+
+
+def stage_monitor_snapshot(repository, job, admission, rows, current, revision, after_commit):
+    from functools import partial
+
+    snapshot = {'revision': revision, 'logic': monitor_logic_projection(job), 'description': current,
+                'rule_display': {r['id']: {k: r.get(k) for k in ('name', 'delivery')} for r in job.get('rules') or []},
+                'single_execution': job.get('execution'), 'single_policy': job.get('policy')}
+    staged = [*rows, snapshot]
+    _write_monitor_snapshots(repository, job, admission, staged)
+    if len(staged) > MONITOR_UNDO_HISTORY_COUNT:
+        # 提交窗口保住上一版的第三个前像，主账和通知落盘后才淘汰。
+        after_commit.append(partial(_compact_monitor_snapshots, repository, job, admission, staged))
+
+
+def monitor_description_from_definition(job):
+    from ..assets.asset_graph_reads import monitor_snapshot, monitor_view
+    from ..assets.description_generator import deterministic_description
+
+    return deterministic_description('monitor', monitor_snapshot(monitor_view(job['job_id'], job, None), job))
 
 
 # LLM: 在原仓库写锁内、store 落盘前调用：先合入 uses，再按 R2 比较改前改后的逻辑投影；需要描述却没给时在任何写入前拒绝；
 #   描述旁路文件先于 store 写入，后续失败最多出现"描述比逻辑新"，不会出现"逻辑改了描述却没改"。
 # 函数用途: 把一次更新里的 uses 与描述合入待写 job，返回新 job。
-def apply_monitor_asset_change(repository, before: dict, after: dict, change: MonitorAssetChange, admission, *, now: float) -> dict:
+def apply_monitor_asset_change(repository, before: dict, after: dict, change: MonitorAssetChange, admission, *, now: float,
+                               after_commit) -> dict:
     result = dict(after)
     if change.uses is not None:
         if change.uses:
@@ -794,14 +893,34 @@ def apply_monitor_asset_change(repository, before: dict, after: dict, change: Mo
     else:
         result.pop('rule_uses', None)
     changed = logic_changed_keys(before, result)
+    reverting = change.reverted_revision is not None
+    if reverting and change.reverted_revision != (before.get('attention') or {}).get('change_revision'):
+        raise MonitorAssetInputError('ASSET_REVISION_CONFLICT', '监控已经再次修改，请核对最新变更后再决定是否改回去。')
+    # 重新解析旧目标后可能正好等于当前目标。撤销仍是一份新的变更，保留它自己的前像与通知。
+    record_change = bool(changed) or reverting
     if change.require_description:
-        require_description_for_logic_change(bool(changed), change.description)
-    if isinstance(change.description, str) and change.description.strip():
+        require_description_for_logic_change(record_change, change.description)
+    description = change.description
+    if changed and not change.require_description and not (isinstance(description, str) and description.strip()):
+        description = monitor_description_from_definition(result)
+    if isinstance(description, str) and description.strip():
         job_id = str(result['job_id'])
         current = read_description_block(repository.root, job_id, owner=repository.owner)
-        block = apply_description(current, change.description, by_kind=change.by_kind, by_display=change.by_display,
+        if record_change:
+            snapshots, current = prior_monitor_snapshots(repository, before, current)
+        block = apply_description(current, description, by_kind=change.by_kind, by_display=change.by_display,
                                   now=now, change_summary=_change_summary(change, changed,
                                                                           first=description_view(current)['revision'] == 0))
+        if record_change:
+            from .monitor_attention import queue_monitor_change
+            # 旧旁路文件可能被手动删除。已经提交的提醒版本不能复用。
+            revision = max(block['revision'], (before.get('attention') or {}).get('change_revision', 0) + 1)
+            block['revision'] = block['history'][-1]['revision'] = revision
+            stage_monitor_snapshot(repository, before, admission, snapshots, current, revision, after_commit)
+            summary = block['history'][-1]['summary']
+            if change.notice_detail:
+                summary += '。' + change.notice_detail
+            result = queue_monitor_change(result, revision, summary, description_first_line(block), now)
         _write_description_block(repository, job_id, block, admission)
     return result
 

@@ -98,12 +98,12 @@ def defer_read(watch, now, error):
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain', 'wake_read_unavailable'})
 
 
-def next_notice_time(job, now):
+def next_notice_time(job, now, *, events=STALL_DECISIONS | {'monitor_changed'}):
     if job.get('status') == 'deleted':
         return 0.
     notices = (job.get('attention') or {}).get('notices', ())
     return min((max(float(row['created_at']), float(row.get('retry_at') or 0))
-                for row in notices if row.get('status') == 'pending' and row.get('event') in STALL_DECISIONS), default=0.)
+                for row in notices if row.get('status') == 'pending' and row.get('event') in events), default=0.)
 
 
 def due_entries(store, next_slot):
@@ -122,8 +122,11 @@ def due_entries(store, next_slot):
         if type(due) in (int, float) and math.isfinite(due) and due > 0:
             entries.append((due, 'run', key))
     for key in store.get('health_due', {}):
-        if due := next_notice_time(store['jobs'].get(key) or {}, 0):
+        job = store['jobs'].get(key) or {}
+        if due := next_notice_time(job, 0, events=STALL_DECISIONS):
             entries.append((due, 'attention', key))
+        if due := next_notice_time(job, 0, events=('monitor_changed',)):
+            entries.append((due, 'change_notice', key))
     batch = store.get('stall_batch') or {}
     if batch.get('until'):
         entries.append((batch['until'], 'batch', ''))

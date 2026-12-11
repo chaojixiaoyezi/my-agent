@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2118,
+  "count": 2119,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12138,6 +12138,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "新轮次使用账一直是 pending 时最多等待的秒数，超过后该轮记为跳过、续点前移。"
+    },
+    {
+      "name": "MONITOR_UNDO_HISTORY_COUNT",
+      "file": "agent_py_agent/agent/scheduler/monitor_state.py",
+      "value": 3,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个监控保留的已提交逻辑变更前像数。"
     },
     {
       "name": "_CREATION_BASIS_MAX_SIZE",

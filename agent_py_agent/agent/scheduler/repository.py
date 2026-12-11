@@ -627,7 +627,11 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
-            updated = sync_definition_generations(_updated_job(job, patch, now=current), job)
+            base = job
+            if getattr(asset_change, 'restore_single', False) and job.get('rules'):
+                from .monitor_state import single_job_before_restore
+                base = single_job_before_restore(job)
+            updated = sync_definition_generations(_updated_job(base, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
             validate_repository_delivery(self, updated.get("delivery"))
             for rule in updated.get("rules", []):
@@ -635,14 +639,20 @@ class _SchedulerJobOperations:
             from .event_source_lifecycle import cancel_retired_event_runs, validate_event_job
             validate_event_job(updated)
             updated = cancel_retired_event_runs(store, updated, now=current)
+            after_commit = []
             if asset_change is not None:
                 from .monitor_state import apply_monitor_asset_change
-                updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current)
+                updated = apply_monitor_asset_change(self, job, updated, asset_change, admission, now=current,
+                                                     after_commit=after_commit)
             store["jobs"][job_id] = updated
+            if (updated.get('attention') or {}).get('change_revision') != (job.get('attention') or {}).get('change_revision'):
+                update_attention_due(store, updated, current)
             from .monitor_state import disabled_rule_ids
             disabled=disabled_rule_ids(job,updated)
             cancelled=self._cancel_waiting_runs_unlocked(store,job_id,current,'rule_disabled',rule_ids=disabled) if disabled else []
             self._write_store_unlocked(store, admission,history_records=cancelled, source_changed_job_ids=(job_id,))
+            for finish in after_commit:
+                finish()
         return deepcopy(updated)
 
     def pause_job(

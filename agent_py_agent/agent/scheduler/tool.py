@@ -59,15 +59,18 @@ from .monitor_state import (
     RecentMonitorGuard,
     declared_rule_uses,
     monitor_create_precheck,
+    monitor_description_from_definition,
     monitor_detail_fields,
     monitor_list_fields,
     monitor_logic_version,
     monitor_reference_warnings,
     normalize_creation_basis,
     normalize_uses,
+    prior_monitor_snapshots,
     read_description_block,
     read_description_blocks,
     recent_monitor_rows,
+    same_definition_value,
     set_monitor_description,
 )
 from .policy import normalize_policy
@@ -86,7 +89,7 @@ from .schedule import ScheduleValidationError, build_schedule, iso_from_timestam
 if TYPE_CHECKING:
     from ..core import SimpleAgent
 
-_ACTIONS = ("create", "list", "get", "update", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
+_ACTIONS = ("create", "list", "get", "update", "revert", "update_delivery", "delivery_targets", "pause", "resume", "delete", "takeover", "execution", "cancel", "recover", "run_now", "history", "status",
             "shadow_start", "shadow_status", "shadow_stop", "shadow_rollback")
 _SHADOW_ACTIONS = frozenset({"shadow_start", "shadow_status", "shadow_stop", "shadow_rollback"})
 _MUTATING_EXISTING_ACTIONS = frozenset({"update", "update_delivery", "pause", "resume", "delete", "takeover", "cancel", "recover"})
@@ -369,7 +372,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "只有出现事项才通知时，使用 delivery={mode:origin,reply_policy:explicit}，运行内按结构化通知意图决定外发。"
             "一次需求就是一个监控：同一需求有多个时间要求时做成同一监控的多条 rules；用户说“在 JOBnn 上加 X”就 update 那个监控并同步更新 description；"
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
-            "前后置检查、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
+            "前后置检查、失败策略、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
+            "用户说「改回去」时，对该监控使用 revert 和 job_id，恢复上次修改前的逻辑和描述。"
             "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
             "监控里每轮都一样的部分（用户给的固定步骤、固定命令或脚本、检查顺序）先用 workflows 做成工作流并发布："
             "固定命令用 tool_call+run_command 在原目录跑，退出码当信号（如 10 表示有变化）时写 ok_exit_codes；"
@@ -391,7 +395,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "action": {
                 "type": "string",
                 "enum": list(_ACTIONS),
-                    "description": "create/list/get/update/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status，"
+                    "description": "create/list/get/update/revert/pause/resume/delete/takeover/execution/cancel/recover/run_now/history/status，"
                                    "以及影子运行 shadow_start/shadow_status/shadow_stop/shadow_rollback。takeover 只接管本机计划未来通知到当前绑定管理员私聊，不迁移执行。",
                 },
                 "job_id": {"type": "string", "description": "除 create/list/status 外，使用 list/get 返回的精确 job_id。"},
@@ -508,7 +512,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             ),
             # 又大又少用：开关 tool_default_deferral_enabled 打开时前台回合不发 Schema，目录索引留下面这句用途，用到时 tool_search 加载。
             default_deferred=True,
-            deferred_summary=f"定时提醒、订阅已授权飞书群成员或机器人消息（event_source）。{file_event_limit}，用户同意定时轮询后再创建",
+            deferred_summary=f"监控改回去用revert；已授权飞书群成员/机器人event_source。{file_event_limit}，同意定时轮询后再创建",
         ),
     )
 
@@ -539,6 +543,7 @@ class ScheduleTool(BaseTool):
                         ("delivery_targets", "read_only"),
                         ("create", "mutating"),
                         ("update", "mutating"),
+                        ("revert", "mutating"),
                         ("update_delivery", "mutating"),
                         ("pause", "mutating"),
                         ("resume", "mutating"),
@@ -742,6 +747,22 @@ class ScheduleTool(BaseTool):
                     agent=self.agent, operation=action, host_foreground_interactive=self._foreground_admin())
         if action in _SHADOW_ACTIONS:
             return self._shadow(repository, action, job_id, params)
+        if action == 'revert':
+            if set(params) - {'action', 'job_id', 'expected_version', 'metadata_only', '__tool_call_id', '__run_scope'}:
+                return _error('改回去只需要 job_id，可选 expected_version。', 'TOOL_INVALID_ARGUMENTS')
+            expected = _expected_version(params, required=False)
+            if isinstance(expected, ToolHandlerOutcome):
+                return expected
+            current = repository.get_job(job_id)
+            prepared = prepare_monitor_revert(self.agent, repository, current)
+            if isinstance(prepared, ToolHandlerOutcome):
+                return prepared
+            patch, change = prepared
+            with _monitor_work_guard(self.agent, 'update'):
+                job = repository.update_job(job_id, patch=patch, expected_version=expected or current['version'],
+                                            asset_change=change)
+            return _with_creator_display(self.agent, _monitor_write_success(
+                self.agent, repository, action, job, change.description, warn=True))
         if action == 'execution':
             from .control import inspect_monitor_execution
             thread_id, _task = _conversation_scope(self.agent)
@@ -1140,6 +1161,63 @@ def _skill_refs(agent: object, raw: object) -> list[dict[str, str]] | ToolHandle
             "SCHEDULER_SKILL_NOT_AVAILABLE",
         )
     return refs
+
+
+def _restore_definition(agent, saved, current):
+    result = dict(saved)
+    target = saved.get('execution_target')
+    if target and not same_definition_value(target, current.get('execution_target')):
+        ref = {key: target[key] for key in ('kind', 'asset_id', 'input_ref') if key in target}
+        result['execution_target'], _ = resolve_execution_target(agent, ref)
+    schedule = saved.get('schedule') or {}
+    if schedule.get('kind') == 'event_source' and schedule != current.get('schedule'):
+        source = schedule['source']
+        event = {key: schedule[key] for key in ('min_interval_seconds', 'max_batch_events')}
+        event['source_message_ids'] = [p['source_message_id'] for p in source['proofs']]
+        result['schedule'] = schedule_from_event_input(agent, event)
+        if result['schedule']['source'] != source:
+            raise MonitorAssetInputError('EVENT_SOURCE_SCOPE_UNVERIFIED', '旧订阅的授权来源已改变，请重新选择来源消息。')
+    if 'execution' in saved and saved['execution'] != current.get('execution'):
+        result['execution'] = validate_execution_for_agent(agent, saved['execution'])
+    return result
+
+
+def prepare_monitor_revert(agent, repository, job):
+    rows, _ = prior_monitor_snapshots(repository, job, None)
+    if not rows:
+        return _error('这个监控没有更早的逻辑修改可以恢复。', 'SCHEDULER_NO_EARLIER_CHANGE')
+    snapshot = rows[-1]
+    saved = snapshot['logic']
+    restore_single = saved['rules'] is None and bool(job.get('rules'))
+    patch = {}
+    if saved['rules'] is None:
+        definition = {key: saved[key] for key in ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck')}
+        if restore_single:
+            definition['execution'] = snapshot['single_execution']
+        patch.update(_restore_definition(agent, definition, job))
+        policy = snapshot['single_policy'] if restore_single else job.get('policy')
+        patch['policy'] = {**(policy or {}), **saved['failure_policy']}
+    else:
+        live = {r['id']: r for r in job.get('rules', [])}
+        rules = []
+        for rule in saved['rules']:
+            current = live.get(rule['id'], {})
+            display = {key: current.get(key) for key in ('name', 'delivery')} if current else snapshot['rule_display'][rule['id']]
+            rules.append({**display, **_restore_definition(agent, rule, current)})
+        patch['rules'] = rules
+    if saved['skill_refs'] != job.get('skill_refs'):
+        refs = _skill_refs(agent, [r['stable_id'] for r in saved['skill_refs'] or []])
+        if not isinstance(refs, list):
+            return refs
+        patch['skill_refs'] = refs
+    description = description_view(snapshot['description'])['text']
+    if not description:
+        definition = {**job, **saved, **patch}
+        description = monitor_description_from_definition(definition)
+    change = MonitorAssetChange(description=description, require_description=True, change_summary='恢复上一次修改前的监控逻辑',
+        uses=saved['uses'], rule_uses={r['id']: saved['rule_uses'].get(r['id'], []) for r in saved['rules'] or []},
+        restore_single=restore_single, reverted_revision=snapshot['revision'])
+    return patch, change
 
 
 def _expected_version(
