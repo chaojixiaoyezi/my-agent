@@ -175,10 +175,24 @@ def validate_delivery_targets(agent, raw):
     for target in targets:
         if target['target_kind'] != 'channel_binding':
             continue
-        selected = available.get(target['binding_id'])
-        if selected is None or any(key in target and target[key] != selected[key] for key in ('channel', 'account_id', 'chat_id')):
-            raise ScheduleDeliveryTargetUnauthorized()
+        verified_target_row(available, target)
     return policy
+
+
+def verified_target_row(available, target):
+    selected = available.get(target['binding_id'])
+    if selected is None or any(key in target and target[key] != selected[key] for key in ('channel', 'account_id', 'chat_id')):
+        raise ScheduleDeliveryTargetUnauthorized()
+    return selected
+
+
+def verified_target_thread(agent, row, identifier):
+    thread = agent.conversation_store.threads.require(identifier)
+    if (thread.owner_id != agent.home_paths.owner_id or thread.owner_home != str(agent.home_paths.owner_home_dir)
+            or not any((binding.channel, binding.channel_user_id, binding.channel_conversation_id) ==
+                       (row['channel'], row['account_id'], row['chat_id']) for binding in thread.channel_bindings)):
+        raise ScheduleDeliveryTargetUnauthorized()
+    return thread
 
 
 # LLM: 冷仓库仍以原配额owner_root和规范身份构造只读认证上下文，不创建Agent、绑定或全局用户。
@@ -221,7 +235,7 @@ def _repository_delivery_agent(repository):
     if store is None:
         paths = resolve_runtime_paths_for_agent(SimpleNamespace(), owner_home, home).paths
         store = ConversationStore(paths['conversation_workspace'], initialize=False)
-    agent = SimpleNamespace(home_paths=home, conversation_store=store)
+    agent = SimpleNamespace(home_paths=home, conversation_store=store, scheduler_repository=repository)
     return agent
 
 

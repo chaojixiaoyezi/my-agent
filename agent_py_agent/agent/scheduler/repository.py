@@ -91,7 +91,7 @@ from .history_index import (
     history_source_anchor,
     history_source_extends,
 )
-from .monitor_attention import update_attention_due
+from .monitor_attention import normalize_notice_policy, update_attention_due
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
@@ -509,6 +509,7 @@ class SchedulerJobCreateRequest:
     execution_target: object = field(default=None, kw_only=True)
     business_context: object = field(default=None, kw_only=True, metadata={"host_only": True})
     postcheck: object = field(default=None, kw_only=True)
+    notice_policy: object = field(default=None, kw_only=True)
     # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
     asset_change: object = field(default=None, kw_only=True)
 
@@ -627,6 +628,12 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
+            if 'notice_policy' in patch:
+                patch = dict(patch)
+                change = patch.pop('notice_policy')
+                normalized = normalize_notice_policy(change)
+                job = {**job, 'notice_policy': {**(job.get('notice_policy') or {}),
+                                                **{key: normalized[key] for key in change or ()}}}
             base = job
             if getattr(asset_change, 'restore_single', False) and job.get('rules'):
                 from .monitor_state import single_job_before_restore
@@ -1829,7 +1836,13 @@ class _SchedulerRunOperations:
         """按同一目的地冻结当前批次；重投期间新到的决定随该批退避。"""
         import hashlib
 
-        from .monitor_attention import monitor_name, monitor_ref, stall_decision_text
+        from .monitor_attention import (
+            monitor_name,
+            monitor_ref,
+            route_notice_pending,
+            route_notice_retry_at,
+            stall_decision_text,
+        )
 
         with self._mutation_scope() as (store, admission):
             batches = _notice_batches(store)
@@ -1846,7 +1859,7 @@ class _SchedulerRunOperations:
                 if job.get('status') == 'deleted':
                     continue
                 for row in (job.get('attention') or {}).get('notices', ()):
-                    if row['notice_id'] in ids and row['status'] == 'pending':
+                    if row['notice_id'] in ids and row['status'] == 'pending' and route_notice_pending(row, route):
                         pending.setdefault(key, {})[row['notice_id']] = row
 
             for key, ids in previous.get('members', {}).items():
@@ -1854,12 +1867,15 @@ class _SchedulerRunOperations:
                 if remaining:
                     selected[key] = remaining
             if selected:
-                retry = max(pending[k][i].get('retry_at', 0) for k, ids in selected.items() for i in ids)
+                retry = max(route_notice_retry_at(pending[k][i], route) for k, ids in selected.items() for i in ids)
                 if retry > now:
                     for key, rows in pending.items():
                         for row in rows.values():
-                            if row.get('retry_at', 0) < retry:
-                                row['retry_at'] = retry
+                            if route_notice_retry_at(row, route) < retry:
+                                if row.get('route_receipts'):
+                                    row['route_receipts'].setdefault(route, {})['retry_at'] = retry
+                                else:
+                                    row['retry_at'] = retry
                                 update_attention_due(store, store['jobs'][key], now)
                     if legacy is previous:
                         batches[route] = {**previous, 'route': route}
@@ -1868,7 +1884,7 @@ class _SchedulerRunOperations:
                     return None
             else:
                 selected = {k: due for k, rows in pending.items()
-                            if (due := [i for i, row in rows.items() if max(row['created_at'], row.get('retry_at', 0)) <= now])}
+                            if (due := [i for i, row in rows.items() if max(row['created_at'], route_notice_retry_at(row, route)) <= now])}
                 if selected:
                     # 旧版失读提醒已用作业级幂等键投递。按创建顺序单独冻结，保留原键、原文和其他决定。
                     _, member, notice_id = min((pending[k][i]['created_at'], k, i) for k, ids in selected.items() for i in ids)
@@ -1912,8 +1928,8 @@ class _SchedulerRunOperations:
                 self._write_store_unlocked(store, admission)
             return frozen
 
-    def record_owner_notice_results(self, frozen, status, now, *, expected_versions=None):
-        from .monitor_attention import record_notice_results
+    def record_owner_notice_results(self, frozen, status, now, *, expected_versions=None, member_routes=None):
+        from .monitor_attention import record_notice_results, route_notice_pending
 
         with self._mutation_scope() as (store, admission):
             batches = _notice_batches(store)
@@ -1925,12 +1941,16 @@ class _SchedulerRunOperations:
                     continue
                 if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
                     continue
-                updated = record_notice_results(job, dict.fromkeys(ids, status), now=now)
+                result = status
+                if member_routes is not None and key in member_routes:
+                    result = dict.fromkeys(member_routes[key])
+                    result[frozen['route']] = status
+                updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
             # 成员已投递、删除或耗尽次数时移除旧批次，绑定迁移也不能留下永久冻结记录。
             for route, batch in list(batches.items()):
-                if not any(r['status'] == 'pending' and r['notice_id'] in ids
+                if not any(r['status'] == 'pending' and r['notice_id'] in ids and route_notice_pending(r, route)
                            for key, ids in batch['members'].items()
                            for r in ((store['jobs'].get(key) or {}).get('attention') or {}).get('notices', ())):
                     del batches[route]
@@ -4875,6 +4895,7 @@ def _new_job_payload(
     precheck = normalize_precheck(request.precheck)
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
+    notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -4889,6 +4910,7 @@ def _new_job_payload(
                 "schedule": normalized_schedule,
                 "skill_refs": normalized_refs,
                 "policy": policy,
+                **notices,
                 "execution": execution,
                 "execution_target": target,
                 **({'business_context': business} if business is not None else {}),
@@ -4921,6 +4943,7 @@ def _new_job_payload(
         "delivery": delivery,
         "skill_refs": normalized_refs,
         "policy": policy,
+        **notices,
         "execution": execution,
         "precheck": precheck,
         "postcheck": postcheck,

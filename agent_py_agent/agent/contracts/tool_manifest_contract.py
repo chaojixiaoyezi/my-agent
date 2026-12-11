@@ -151,6 +151,10 @@ def _runtime_policy_item(policy: object) -> dict[str, object]:
         "approval_policy": {
             "mode": policy.approval_policy.mode,
             "always_effects": list(policy.approval_policy.always_effects),
+            **({"require_human_when": [
+                {"field": condition.field, "operator": condition.operator, "value": condition.value}
+                for condition in policy.approval_policy.require_human_when
+            ]} if policy.approval_policy.require_human_when else {}),
             "owner_grant_parameters": [
                 {"field": name, "values": list(values)}
                 for name, values in policy.approval_policy.owner_grant_parameters

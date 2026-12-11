@@ -328,7 +328,13 @@ class _AttentionWake:
             pending = pending_attention_notices(job)
             if not pending:
                 return
-            thread = attention_delivery_thread(repo, store, job)
+            if (job.get('delivery') or {}).get('targets'):
+                from ..conversation.background_delivery import attention_routes
+                from .delivery_policy import _repository_delivery_agent
+                routes = attention_routes(_repository_delivery_agent(repo), job, decision=False)
+                thread = next((dest[0] for dest in routes.values() if dest), None)
+            else:
+                thread = attention_delivery_thread(repo, store, job)
             if thread is not None:
                 try:
                     store.wakes.raise_signal({

@@ -480,22 +480,44 @@ class _WorkflowRunLifecycle:
 
     # 裁决在原运行锁内按修订号 CAS 写入；仍在执行的运行拒绝。redo 只关闭原运行并返回待重做信息，新运行由调用方按原输入另起。
     # 函数用途: 对结果未确认/因出错暂停的运行记录一次显式裁决并释放其准入证明，返回裁决回执。
-    def settle_workflow_run(self, workflow_run_id, decision, *, expected_revision=None, actor=None, reason=''):
-        from .run_store import SETTLE_DECISIONS, _RunBusy, prior_settlement, settle_run_record
+    def settle_workflow_run(self, workflow_run_id, decision, *, expected_revision=None, actor=None, reason='', redo_decision=None):
+        from .run_store import (
+            SETTLE_DECISIONS,
+            WorkflowRedoDecision,
+            _RunBusy,
+            prior_settlement,
+            settle_run_record,
+        )
 
         if decision not in SETTLE_DECISIONS:
             raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
         actor = dict(actor or {})
-        if decision == 'redo' and actor.get('foreground_user') is not True:
+        if decision == 'redo' and (actor.get('foreground_user') is not True
+                or not isinstance(redo_decision, WorkflowRedoDecision) or redo_decision.workflow_run_id != workflow_run_id):
             raise PermissionError('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED')
         try:
             with self.store.execution_lock(workflow_run_id):
                 record = self.store.load_run(workflow_run_id)
                 if self.owner_id and record.owner_id != self.owner_id:
                     raise PermissionError('WORKFLOW_OWNER_MISMATCH')
+                if decision == 'redo' and record.owner_id != redo_decision.owner_id:
+                    raise PermissionError('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED')
                 record = self._interrupt_orphaned_run(record)
                 if record.status in ('queued', 'running', 'waiting_for_agent', 'cancelling'):
                     raise RuntimeError('WORKFLOW_SETTLE_RUN_EXECUTING')
+                if decision == 'redo':
+                    bound = WorkflowRedoDecision.for_record(record)
+                    prior = prior_settlement(record)
+                    if (not bound.step_ids and prior and prior.get('decision') == 'redo'
+                            and prior.get('decision_revision') == redo_decision.revision
+                            and prior.get('decision_step_ids') == list(redo_decision.step_ids)):
+                        return {'workflow_run_id': workflow_run_id, 'workflow_id': record.workflow_id, 'replayed': True,
+                                'decision': decision, 'settlement': prior, 'inputs': record.inputs}
+                    if not bound.step_ids and prior and redo_decision == bound:
+                        raise ValueError('WORKFLOW_RUN_NOT_UNSETTLED')
+                    if not bound.step_ids or bound != redo_decision:
+                        raise PermissionError('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED')
+                    actor.update(decision_revision=bound.revision, decision_step_ids=list(bound.step_ids))
                 if expected_revision is not None and expected_revision != record.revision:
                     raise ValueError('WORKFLOW_RUN_REVISION_CONFLICT')
                 settled, step_ids = settle_run_record(record, decision, actor=actor, now=time.time(), reason=reason)

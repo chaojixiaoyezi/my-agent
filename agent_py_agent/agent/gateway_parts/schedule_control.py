@@ -577,15 +577,14 @@ SETTLE_WORDS = {'done': 'confirm_done', 'not_done': 'confirm_not_done', 'redo': 
 
 
 # 函数用途: 只读核对工作流运行是否存在（不建目录、不取锁）；崩溃轮次的派生编号可能从未创建。
-def _workflow_run_exists(owner_home, workflow_run_id) -> bool:
+def _occurrence_workflow_run(owner_home, workflow_run_id):
     from pathlib import Path
 
     from ..workflows.run_store import WorkflowRunStore
     try:
-        WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
+        return WorkflowRunStore(Path(owner_home)).load_run(workflow_run_id)
     except FileNotFoundError:
-        return False
-    return True
+        return None
 
 
 # 斜杠命令来自用户本人（TUI/飞书），redo 视为用户前台发起；多个待裁决轮次必须带序号，不替用户挑选。
@@ -597,6 +596,7 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     from ..scheduler.monitor_attention import clock_text, monitor_name
     from ..tooling.workflows_tool import WorkflowsTool
     from ..workflows.business_scope import WorkflowPolicyRefusal
+    from ..workflows.run_store import WorkflowRedoDecision
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
     open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
@@ -612,7 +612,8 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     decision = SETTLE_WORDS[word]
     redo, already = None, False
     home = agent.home_paths
-    if item.get('workflow_run_id') and not _workflow_run_exists(home.owner_home_dir, item['workflow_run_id']):
+    record = _occurrence_workflow_run(home.owner_home_dir, item['workflow_run_id']) if item.get('workflow_run_id') else None
+    if item.get('workflow_run_id') and record is None:
         # 进程在本轮创建工作流运行之前就退出：没有可裁决的工作流运行，只在监控上记裁决；不能按原输入重做。
         if decision == 'redo':
             return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',
@@ -622,7 +623,8 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
         tool = WorkflowsTool(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
         try:
             receipt = tool._settle_run({'workflow_run_id': item['workflow_run_id'], 'decision': decision},
-                                       foreground_user=True, channel=channel or 'slash_command')
+                                       foreground_user=True, channel=channel or 'slash_command',
+                                       redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None)
             redo = receipt.get('redo')
         except WorkflowPolicyRefusal as exc:
             if exc.code != 'WORKFLOW_RUN_NOT_UNSETTLED':

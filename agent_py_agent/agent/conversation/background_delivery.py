@@ -1453,9 +1453,78 @@ def _attention_route(agent, job, decision):
     return thread, channel, target, json.dumps(destination, ensure_ascii=True)
 
 
-def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None, expected_thread_id='', channels=None) -> dict[str, str]:
-    from ..scheduler.monitor_attention import notice_display_text, pending_attention_notices
-    from .channels import DeliveryContext, ReplyEnvelope
+def attention_routes(agent, job, *, decision):
+    """目的地按实际收件人或本地会话去重；失效绑定独立记欠账，不替换收件人。"""
+    import json
+
+    from ..runtime_errors import DataCorruptionError
+    from ..scheduler.delivery_policy import (
+        ScheduleDeliveryTargetUnauthorized,
+        available_delivery_targets,
+        normalize_delivery,
+        verified_target_row,
+        verified_target_thread,
+    )
+    from ..scheduler.repository import _thaw_store_payload
+    from ..scheduler.thread_fallback import load_attention_thread
+    from .channels import binding_delivery_target
+
+    delivery = job.get('delivery') or {}
+    if not delivery.get('targets'):
+        route = attention_route(agent, job, decision=decision)
+        return {route[3]: route[:3]} if route else {'missing:' + job['job_id']: None}
+
+    policy = normalize_delivery(_thaw_store_payload(delivery))
+    specs = list(policy['targets'])
+    if policy.get('include_origin'):
+        specs.append({'target_kind': 'origin'})
+    # 来源暂时不可读须沿原重试路径延期；确认来源缺失仍可向其他已认证目标投递。
+    original = attention_route(agent, {**job, 'delivery': {}, 'notification_binding': None}, decision=False)
+    available = {}
+    if any(spec['target_kind'] == 'channel_binding' for spec in specs):
+        try:
+            available = {row['binding_id']: row for row in available_delivery_targets(agent)}
+        except ScheduleDeliveryTargetUnauthorized:
+            # 认证目录不可用时，各显式绑定各自记欠账；独立的来源会话仍可投递。
+            pass
+    routes = {}
+    for spec in specs:
+        kind = spec['target_kind']
+        try:
+            if kind == 'origin':
+                if original is None:
+                    raise KeyError('监控来源会话不可用')
+                thread, channel, target, key = original
+            else:
+                if kind == 'local':
+                    thread = load_attention_thread(agent.conversation_store, job['thread_id'])
+                    if (thread is None or thread.owner_id != agent.home_paths.owner_id
+                            or thread.owner_home != str(agent.home_paths.owner_home_dir)):
+                        raise KeyError('本地会话归属已变化')
+                    channel, target = 'internal', thread.thread_id
+                else:
+                    row = verified_target_row(available, spec)
+                    thread = verified_target_thread(agent, row, row['thread_id'])
+                    channel = 'internal' if row['local'] else row['channel']
+                    target = thread.thread_id if row['local'] else binding_delivery_target(
+                        channel, row['account_id'], row['chat_id'], group=agent.home_paths.owner_kind == 'group')
+                destination = ('thread', thread.thread_id) if channel == 'internal' else ('channel', channel, target)
+                key = json.dumps(destination, ensure_ascii=True)
+            routes.setdefault(key, (thread, channel, target))
+        except (DataCorruptionError, KeyError, ValueError):
+            routes['missing:' + job['job_id'] + ':' + spec.get('binding_id', kind)] = None
+    return routes
+
+
+def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None, expected_thread_id='', channels=None):
+    import hashlib
+
+    from ..scheduler.monitor_attention import (
+        notice_display_text,
+        pending_attention_notices,
+        route_notice_pending,
+        route_notice_retry_at,
+    )
 
     if job.get('status') == 'deleted':
         return {}
@@ -1463,45 +1532,64 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
-    resolved = attention_route(agent, job, decision=selection is not None)
-    if resolved is None or expected_route is not None and resolved[3] != expected_route:
-        return {item['notice_id']: 'no_route' for item in pending}
-    thread, channel, target, _ = resolved
-    if expected_thread_id and expected_thread_id != thread.thread_id:
+    explicit = bool((job.get('delivery') or {}).get('targets'))
+    routes = attention_routes(agent, job, decision=selection is not None)
+    if expected_route is not None:
+        routes = {expected_route: routes.get(expected_route)}
+    if expected_thread_id and any(routes.values()) and not any(
+            dest and dest[0].thread_id == expected_thread_id for dest in routes.values()):
         return {}
     results = {}
+    clock = time.time() if now is None else now
     for item in pending:
-        item = {**item, 'text': notice_display_text(item)}
-        context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
-                                  mode='proactive', idempotency_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
-        try:
-            receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
-            status = str(getattr(receipt, 'delivery_status', '') or 'failed')
-        except (OSError, RuntimeError, ValueError) as exc:
-            results[item['notice_id']] = f'failed:{type(exc).__name__}'
-            continue
-        if status == 'not_applicable' and expected_route is not None and channel in PROACTIVE_PUSH_CHANNELS:
-            status = 'no_route'
-        elif status == 'not_applicable':
-            # TUI/本地会话没有主动推送渠道（投递服务回 not_applicable）：会话记录本身就是送达面，与本地轮次结果同一处。
-            if supports_transcript_delivery(channel):
-                status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
-        elif status == 'sent' and supports_transcript_delivery(channel) and not _channel_declares_proactive(service, channel):
-            # 测试替身对非主动本地通道路由返回 sent 时，同样落入来源会话记录（按提醒 id 去重）。
-            status = _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item)
-        results[item['notice_id']] = status
+        text = notice_display_text(item)
+        base_key = item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}"
+        statuses = {}
+        for key, dest in routes.items():
+            if not route_notice_pending(item, key) or (
+                    explicit and expected_route is None and route_notice_retry_at(item, key) > clock):
+                statuses[key] = None
+                continue
+            if dest is None:
+                statuses[key] = 'no_route'
+                continue
+            dispatch_key = base_key
+            if explicit:
+                dispatch_key += ':' + hashlib.sha256(key.encode()).hexdigest()
+            routed = {**item, 'text': text, 'dispatch_key': dispatch_key}
+            statuses[key] = _deliver_attention(agent, service, job, routed, dest,
+                decision=expected_route is not None, exact_local=explicit and dest[1] == 'internal')
+        if any(status is not None for status in statuses.values()):
+            results[item['notice_id']] = statuses if explicit and expected_route is None else next(iter(statuses.values()))
     return results
+
+
+def _deliver_attention(agent, service, job, item, destination, *, decision, exact_local):
+    thread, channel, target = destination
+    context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
+                              mode='proactive', idempotency_key=item['dispatch_key'])
+    try:
+        receipt = service.deliver(context, ReplyEnvelope(content=item['text']))
+        status = str(getattr(receipt, 'delivery_status', '') or 'failed')
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f'failed:{type(exc).__name__}'
+    if status == 'not_applicable' and decision and channel in PROACTIVE_PUSH_CHANNELS:
+        return 'no_route'
+    if supports_transcript_delivery(channel) and (
+            status == 'not_applicable' or status == 'sent' and not _channel_declares_proactive(service, channel)):
+        return _append_attention_to_transcript(agent.conversation_store, thread, channel, job, item, exact_local=exact_local)
+    return status
 
 
 # LLM: 只写来源会话（执行线程按来源引用回到原会话）；按提醒 id 去重，重试或重启都只留一条，不发外部消息。
 # 函数用途: 把一条监控提醒记进来源会话记录，供 TUI 等无推送渠道的会话看到；返回投递状态。
-def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
+def _append_attention_to_transcript(store, thread, channel, job, item, *, exact_local=False) -> str:
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.thread_fallback import load_attention_thread
     from .execution_threads import execution_origin_thread
 
     try:
-        origin = execution_origin_thread(partial(load_attention_thread, store), thread)
+        origin = thread if exact_local else execution_origin_thread(partial(load_attention_thread, store), thread)
     except DataCorruptionError:
         return 'no_route'
     messages = store.messages
@@ -1540,23 +1628,26 @@ def flush_attention(agent, job_id: str, *, now=None, escalation=None, expected_t
             # 发送前重新核对整组来源。绑定被接管或线程被删除时，不能拿旧组的正文投到新路由。
             snapshot = repository._store_snapshot(readonly=True, include_clock=False)
             versions = {key: (snapshot['jobs'].get(key) or {}).get('version') for key in members}
+            member_routes = {}
+            status = 'deferred'
             try:
                 for key in members:
                     member = snapshot['jobs'].get(key) or {}
-                    resolved = attention_route(agent, member, decision=True)
-                    if member.get('status') == 'deleted' or resolved is None or resolved[3] != route:
+                    resolved = attention_routes(agent, member, decision=True) if member and member.get('status') != 'deleted' else {}
+                    if (member.get('delivery') or {}).get('targets'):
+                        member_routes[key] = tuple(resolved)
+                    if not resolved.get(route):
                         status = 'no_route'
-                        break
-                else:
+                if status != 'no_route':
                     results = send_attention_notices(agent, job, selection=[selected], expected_route=route, channels=channels)
                     status = results.get(selected['notice_id'], 'deferred')
             except OSError:
                 status = 'deferred'
-            repository.record_owner_notice_results(frozen, status, clock, expected_versions=versions)
+            repository.record_owner_notice_results(frozen, status, clock, expected_versions=versions, member_routes=member_routes)
             return True
         results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id, channels=channels, **options)
         if results:
-            if all(status == 'no_route' for status in results.values()):
+            if (job.get('delivery') or {}).get('targets') or all(status == 'no_route' for status in results.values()):
                 options['expected_version'] = job['version']
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=clock), **options)
     except SchedulerNotFoundError:

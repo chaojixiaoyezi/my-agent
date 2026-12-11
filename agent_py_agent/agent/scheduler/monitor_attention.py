@@ -18,6 +18,7 @@ class NoticePolicyError(ValueError):
 NOTICE_POLICY_DEFAULTS = {'notify_on_failure': True, 'notify_on_uncertain': True, 'notify_on_recovery': True,
                           'same_cause_backoff_after': 3, 'same_cause_backoff_cap_seconds': 1800,
                           'same_cause_pause_after': 0}
+NOTICE_SWITCHES = ('notify_on_failure', 'notify_on_recovery')
 # 每个监控最多保留的未裁决"结果未确认"轮次；更早的只计数，完整记录仍在 history。
 UNCERTAIN_MAX_ENTRIES = 16
 # 每个监控最多排队的待发提醒条数。
@@ -69,6 +70,18 @@ def _effective_policy(job) -> dict:
         return normalize_notice_policy(job.get('notice_policy'))
     except NoticePolicyError:
         return dict(NOTICE_POLICY_DEFAULTS)
+
+
+def notice_switch_patch(value) -> dict:
+    if not isinstance(value, dict) or set(value).difference(NOTICE_SWITCHES):
+        raise NoticePolicyError('notice_policy 只接受 notify_on_failure 和 notify_on_recovery 两个布尔开关')
+    policy = normalize_notice_policy(value)
+    return {key: policy[key] for key in value}
+
+
+def notice_switch_settings(job) -> dict:
+    policy = _effective_policy(job)
+    return {key: policy[key] for key in NOTICE_SWITCHES}
 
 
 # 函数用途: 业务部分成功不计入失败退避。工作流目标以轮次结束时从运行账本记下的事实为准（失败步骤报
@@ -185,7 +198,7 @@ NOTICE_RETRY_SECONDS = 60
 
 
 def queue_wake_read_decision(job, run, now):
-    if job.get('status') == 'deleted' or not _effective_policy(job)['notify_on_failure']:
+    if job.get('status') == 'deleted':
         return job
     attention = dict(job.get('attention') or {})
     notice = _notice('wake_read_unavailable', 'wake_evidence_unavailable',
@@ -197,8 +210,7 @@ def queue_wake_read_decision(job, run, now):
 def queue_shared_decision(job, now):
     attention = dict(job.get('attention') or {})
     if ((attention.get('episode') or {}).get('error_code') != STALL_CODE
-            or (attention.get('self_heal') or {}).get('consecutive', 0) >= ESCALATION_COUNT
-            or not _effective_policy(job)['notify_on_failure']):
+            or (attention.get('self_heal') or {}).get('consecutive', 0) >= ESCALATION_COUNT):
         return job
     notice = _notice('stall_escalation', 'shared', stall_decision_text([], [], [monitor_name(job)]), now)
     return {**job, 'attention': {**attention, 'notices': [*attention.get('notices', ()), notice]}}
@@ -346,7 +358,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
         and run.get('notification_binding') is None
         and delivery_mode == 'origin'
     )
-    delivered = (delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+    delivered = ((delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+                 and not (job.get('delivery') or {}).get('targets'))
     # 认证需处理通知（required_user_action）在凭据已换代/撤销、通知关闭、来源绑定变更或表达取消时已按治理规则显式抑制外发，不再绕过它另发常规失败提醒。
     notice_suppressed = (
         delivery_status == 'suppressed'
@@ -419,13 +432,13 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 text = stall_decision_text([], [ref])
                 pending = next((n for n in notices if n['event'] == 'stall_uncertain' and n['status'] == 'pending'
-                                and not n['attempts'] and n['notice_id'] not in frozen_notice_ids), None)
+                                and not n['attempts'] and not n.get('route_receipts') and n['notice_id'] not in frozen_notice_ids), None)
                 if pending is None:
                     pending = _notice('stall_uncertain', cause, text, now)
                     notices.append(pending)
                 ids = [*pending.get('run_ids', ()), item['scheduler_run_id']]
                 pending.update(run_ids=ids[-UNCERTAIN_MAX_ENTRIES:], count=int(pending.get('count', 0)) + 1)
-            elif not uncertain and healed['consecutive'] == ESCALATION_COUNT and policy['notify_on_failure']:
+            elif not uncertain and healed['consecutive'] == ESCALATION_COUNT:
                 notices.append(_notice('stall_escalation', cause, stall_decision_text([ref], []), now))
         elif episode['count'] == 1:
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:
@@ -510,11 +523,50 @@ def pending_attention_notices(job):
 
 
 # 函数用途: 把发送结果写回同一 job：已送达的移出待发；失败计次，超过上限标 undelivered（仍在 /status 显示）。
-def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> dict:
+def route_notice_pending(item, route):
+    return (item.get('route_receipts', {}).get(route) or {}).get('status', 'pending') == 'pending'
+
+
+def route_notice_retry_at(item, route):
+    receipts = item.get('route_receipts')
+    return ((receipts.get(route) or {}).get('retry_at', 0) if receipts else item.get('retry_at', 0))
+
+
+def _record_route_results(item, results, now):
+    # 待发期间可移除再加回一个目标，已送达的收据仍属于同一事件。
+    previous = item.get('route_receipts') or {}
+    receipts = {route: row for route, row in previous.items() if row.get('status') == 'sent'}
+    for route, status in results.items():
+        row = previous.get(route, {})
+        if route_notice_pending(item, route) and status is not None:
+            if status == 'sent':
+                row = {'status': 'sent'}
+            else:
+                attempts = row.get('attempts', 0) + int(status != 'deferred')
+                row = {'status': 'undelivered' if attempts >= NOTICE_ATTEMPTS_MAX_COUNT else 'pending',
+                       'attempts': attempts, 'last_status': status, 'retry_at': now + NOTICE_RETRY_SECONDS}
+        receipts[route] = row
+    outstanding = [r for r in receipts.values() if r.get('status') != 'sent']
+    if not outstanding:
+        return None
+    pending = [r for r in outstanding if r.get('status', 'pending') == 'pending']
+    return {**item, 'route_receipts': receipts, 'status': 'pending' if pending else 'undelivered',
+            'attempts': min(r.get('attempts', 0) for r in pending or outstanding),
+            'retry_at': min((r.get('retry_at', 0) for r in pending), default=0),
+            'last_status': next((r['last_status'] for r in outstanding if 'last_status' in r), 'pending')}
+
+
+def record_notice_results(job: dict, results: dict, *, now: float) -> dict:
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     kept, sent = [], []
     for item in attention.get('notices', []):
         status = results.get(item.get('notice_id'))
+        if isinstance(status, dict):
+            updated = _record_route_results(item, status, now)
+            if updated is not None:
+                kept.append(updated)
+                continue
+            status = 'sent'
         if status is None:
             kept.append(item)
         elif status == 'sent':

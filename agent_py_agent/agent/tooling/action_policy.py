@@ -708,7 +708,8 @@ def _approval_decision(
     always_effects = runtime.runtime_policy.approval_policy.always_effects
     # 本人确认只覆盖 always 声明的 effect 范围；同一工具其余只读/普通写动作沿原审批模式，不被连带弹窗。
     always_matches = mode == "always" and (not always_effects or effect in always_effects)
-    human_required = investigation or (runtime.runtime_policy.approval_policy.require_human and always_matches)
+    approval = runtime.runtime_policy.approval_policy
+    human_required = investigation or approval.matches_human_confirmation(request.call.arguments) or (approval.require_human and always_matches)
     sandbox_mode = runtime.runtime_policy.sandbox_policy.mode
     effect_contained = sandbox_effect_is_contained(
         runtime.runtime_policy.sandbox_policy,

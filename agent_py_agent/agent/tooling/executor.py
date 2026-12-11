@@ -1353,7 +1353,10 @@ def _human_approval_check(request, call):
         has_current_human_approval,
     )
     runtime = request.runtime_snapshot.runtime(call.tool_name)
-    if runtime is None or not runtime.runtime_policy.approval_policy.require_human:
+    if runtime is None:
+        return None
+    approval = runtime.runtime_policy.approval_policy
+    if not (approval.require_human or approval.matches_human_confirmation(call.arguments)):
         return None
     def check():
         if _cancelled(request):

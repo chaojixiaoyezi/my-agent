@@ -18,6 +18,7 @@ from .delivery_policy import (
     delivery_specs,
     normalize_delivery,
     validate_delivery_targets,
+    verified_target_thread,
 )
 
 
@@ -71,6 +72,7 @@ def alert_delivery_targets(agent, request, context, run):
                 if len(matches) != 1:
                     raise ScheduleDeliveryTargetUnauthorized()
                 row = matches[0]
+                identifier = thread.thread_id
             else:
                 row = available[spec["binding_id"]]
                 identifier = row["thread_id"]
@@ -78,11 +80,7 @@ def alert_delivery_targets(agent, request, context, run):
                     identifier = (run.get("execution_context") or {}).get("delivery_target_threads", {}).get(spec["binding_id"])
                     if not identifier:
                         raise ScheduleDeliveryTargetUnauthorized()
-                thread = agent.conversation_store.threads.require(identifier)
-            if (thread.owner_id != agent.home_paths.owner_id or thread.owner_home != str(agent.home_paths.owner_home_dir)
-                    or not any([binding.channel, binding.channel_user_id, binding.channel_conversation_id] ==
-                        [row["channel"], row["account_id"], row["chat_id"]] for binding in thread.channel_bindings)):
-                raise ScheduleDeliveryTargetUnauthorized()
+            thread = verified_target_thread(agent, row, identifier)
             key, local = row["binding_id"], row["local"]
             channel = "internal" if local else row["channel"]
             target = thread.thread_id if local else binding_delivery_target(row["channel"], row["account_id"],

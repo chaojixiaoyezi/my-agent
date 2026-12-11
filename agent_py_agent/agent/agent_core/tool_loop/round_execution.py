@@ -941,6 +941,11 @@ def _approval_description(
         full = hot_json.dumps(project(safe_arguments), ensure_ascii=False, sort_keys=True)
         public_detail = ("批准目标：\n" + "\n".join(identities)
             + f"\n完整参数哈希：{binding_hash}\n参数预览：{details}\n完整参数（已净化）：{full}")
+        snapshot = getattr(getattr(request, 'params', None), 'tool_runtime_snapshot', None)
+        runtime = snapshot.runtime(call.tool_name) if snapshot is not None else None
+        describe = getattr(getattr(runtime, 'handler', None), 'human_approval_summary', None)
+        if callable(describe) and (summary := describe(safe_arguments)):
+            public_detail = _public_progress_text(event, summary, max_chars=None) + "\n" + public_detail
     else:
         public_detail = _public_progress_text(event, _payload_progress_detail(call), max_chars=240)
     return f"{call.tool_name}({public_detail})" if public_detail else call.tool_name
