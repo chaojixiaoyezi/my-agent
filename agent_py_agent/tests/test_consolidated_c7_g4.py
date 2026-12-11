@@ -1607,8 +1607,9 @@ def alert_case(tmp_path):
 def test_delivery_policy_schema_is_exposed():
     from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
     props = build_schedule_tool_model_spec().input_schema["properties"]
-    assert "delivery_policy" in props
-    assert {"multi", "bound", "none"} <= set(props["delivery_policy"]["properties"]["mode"]["enum"])
+    assert "delivery" in props
+    mode_schema = props["delivery"]["properties"]["mode"]
+    assert all(mode in mode_schema["description"] for mode in ("multi", "bound", "none"))
     assert "update_delivery" in props["action"]["enum"]
 
 
@@ -1637,7 +1638,7 @@ def test_delivery_policy_update_uses_original_job_cas(alert_case, mode):
     assert saved["delivery"]["mode"] == mode
     assert saved["source_thread_id"] == case.job["source_thread_id"]
     assert saved["version"] == case.job["version"] + 1
-    assert json.loads(result.output)["job"]["delivery_policy"]["mode"] == mode
+    assert json.loads(result.output)["job"]["delivery"]["mode"] == mode
 
 
 # LLM: 非法目标保留准确错误码，拒绝后原job版本不能前进。
@@ -1990,7 +1991,7 @@ def test_web_delivery_domain_uses_original_repository_and_rejects_other_owner(al
     assert len(web_targets(context, {}, agent=case.agent)["delivery_targets"]) == 2
     updated = update_delivery(context, {"monitor_id": case.job["job_id"], "expected_version": case.job["version"],
         "delivery_policy": {"mode": "none"}}, agent=case.agent)
-    assert updated["job"]["delivery_policy"] == {"mode": "none"}
+    assert updated["job"]["delivery"] == {"mode": "none"}
     context.owner_home.owner_id = "other"
     with pytest.raises(HostAPIError, match="HOST_NOT_READY"):
         web_targets(context, {}, agent=case.agent)
@@ -2728,7 +2729,7 @@ def test_r2_cold_host_delivery_update_uses_authenticated_owner(alert_case):
         except HostAPIError as exc:
             error = f"{exc.code}; cause={exc.__cause__!r}; context={exc.__context__!r}"
         assert not error, error
-        assert result.data["job"]["delivery_policy"] == {"mode": "none"}
+        assert result.data["job"]["delivery"] == {"mode": "none"}
         assert case.agent.scheduler_repository.get_job(case.job["job_id"])["version"] == case.job["version"] + 1
         assert case.agent._current_run_params is None
     finally:
@@ -3040,8 +3041,9 @@ def test_r2_provider_host_context_keeps_native_identity_and_guards(tmp_path, mon
     error = ""
     try:
         scoped, authorizer = _host_schedule_context(agent, context, {"monitor_id": job["job_id"]}, authorized)
+        current_version = agent.scheduler_repository.get_job(job["job_id"])["version"]
         result = ScheduleTool(scoped, host_authorizer=authorizer).execute({"action": "update_delivery", "job_id": job["job_id"],
-            "expected_version": job["version"] + int(stale), "delivery_policy": {"mode": "none"}})
+            "expected_version": current_version + int(stale), "delivery_policy": {"mode": "none"}})
     except AttributeError as exc:
         error = str(exc)
     assert not error, error
