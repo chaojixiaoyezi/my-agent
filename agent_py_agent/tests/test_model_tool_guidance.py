@@ -39,7 +39,7 @@ from agent_py_agent.tests.test_plugin_management import manager
     ('missing_target', 'DELIVERY_TARGET_NOT_FOUND', 'targets'),
     ('blocked', 'DELIVERY_BLOCKED_BY_RECIPIENT', '停止'),
     ('missing_dependency', 'ASSET_DELIVERY_DEPENDENCY_MISSING', 'missing_refs'),
-    ('missing_asset', 'ASSET_NOT_FOUND', 'scripts(action="list"'),
+    ('missing_asset', 'ASSET_NOT_FOUND', 'scripts(action="find"'),
     ('secret', 'ASSET_DELIVERY_SECRET_DETECTED', 'allow_secret_placeholder_replace'),
     ('quota', 'ASSET_DELIVERY_QUOTA_EXCEEDED', 'asset_delivery(action="inbox"'),
 ])

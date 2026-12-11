@@ -46,14 +46,14 @@ def _wire_tools(call):
 
 
 @pytest.mark.parametrize("preloads", [
-    ("scripts", "workflows", "skill_search"), ("skill_search", "workflows", "scripts"),
+    ("scripts", "skill_summarize", "skill_search"), ("skill_search", "skill_summarize", "scripts"),
 ])
 def test_explicit_preloads_keep_complete_tool_schemas_on_followup(schema_case, preloads):
     agent, _provider, thread = schema_case
     first = _turn(schema_case, "preload", preloads=preloads)
     assert len(first) == 1
     assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == (
-        "scripts", "skill_search", "workflows",
+        "scripts", "skill_search", "skill_summarize",
     )
     followup = _turn(schema_case, "followup")
     assert len(followup) == 1
@@ -63,7 +63,7 @@ def test_explicit_preloads_keep_complete_tool_schemas_on_followup(schema_case, p
 
 def test_search_appends_one_schema_after_preloads_and_keeps_it_on_followup(schema_case):
     agent, _provider, thread = schema_case
-    first = _turn(schema_case, "preload", preloads=("scripts", "workflows", "skill_search"))[0]
+    first = _turn(schema_case, "preload", preloads=("scripts", "skill_summarize", "skill_search"))[0]
     assert "package_build" not in [tool["name"] for tool in first["tools"]]
     discovery = _turn(schema_case, "discover", actions=(("tool_search", {"names": ["package_build"]}),))
     assert len(discovery) == 2
@@ -71,7 +71,7 @@ def test_search_appends_one_schema_after_preloads_and_keeps_it_on_followup(schem
     assert discovery[-1]["tools"][:-1] == first["tools"]
     assert discovery[-1]["tools"][-1]["name"] == "package_build"
     assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == (
-        "scripts", "skill_search", "workflows", "package_build",
+        "scripts", "skill_search", "skill_summarize", "package_build",
     )
     followup = _turn(schema_case, "followup")
     assert len(followup) == 1

@@ -215,11 +215,11 @@ def test_background_order_ignores_whether_a_presented_name_is_persisted(tmp_path
     case.add_child()
     before = case.wake("urgent_wake_signal")
     names = list(_tools_by_name(before))
-    assert "workflows" in names and names.index("workflows") > names.index("manage_requirement_provenance")
+    assert "scripts" in names and names.index("scripts") > names.index("manage_requirement_provenance")
     foreground = SimpleNamespace(context_scope="default",
                                  task_attributes={"conversation_thread_id": case.thread.thread_id})
-    tool_discovery.persist_turn_preloaded_tools(case.agent, foreground, {"workflows"})
-    assert case.store.threads.require(case.thread.thread_id).loaded_tool_names == ("workflows",)
+    tool_discovery.persist_turn_preloaded_tools(case.agent, foreground, {"scripts"})
+    assert case.store.threads.require(case.thread.thread_id).loaded_tool_names == ("scripts",)
     after = case.wake("urgent_wake_signal")
     assert _tools_json(after) == _tools_json(before), list(_tools_by_name(after))
 
@@ -268,6 +268,6 @@ def test_pinned_foreground_authoring_preload_waits_for_compact(tmp_path, monkeyp
     record = simulator.calls[starts[1]]
     assert record.hit_tokens >= CROSS_TURN_HIT_FLOOR * record.prompt_tokens, (record.hit_tokens, record.prompt_tokens)
     thread = chain.agent.conversation_store.threads.require(chain.threads["SIM"])
-    assert not {"scripts", "workflows"} & set(thread.loaded_tool_names)
-    assert {"scripts", "workflows"} <= set(thread.metadata["discovered_tool_history"])
-    assert {"scripts", "workflows"} <= set(tool_discovery.active_tools_for_compact(thread))
+    assert not {"scripts", "skill_search"} & set(thread.loaded_tool_names)
+    assert {"scripts", "skill_search"} <= set(thread.metadata["discovered_tool_history"])
+    assert {"scripts", "skill_search"} <= set(tool_discovery.active_tools_for_compact(thread))
