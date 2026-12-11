@@ -157,12 +157,12 @@ def test_delegated_child_creates_nested_subscription_via_original_proof_path(bin
             'sender_id': 'cli_other_bot', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
 
     monkeypatch.setattr(sources, 'resolve_group_message_source', get_source)
-    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成订阅', 'rules': [{
-        'id': 'one', 'name': '合成规则', 'use_llm': True, 'prompt': '合成一行',
-        'schedule': {'kind': 'event_source', 'source_message_refs': [refs[0][0]], 'min_interval_seconds': 60}}]})
+    result = ScheduleTool(agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '合成订阅',
+        'prompt': '合成一行', 'schedule_kind': 'event_source',
+        'event_source': {'source_message_refs': [refs[0][0]], 'min_interval_seconds': 60}})
     assert result.ok, (result.error_code, result.output)
     assert seen == [('oc_a', 'om_original')]
-    proof = json.loads(result.output)['job']['rules'][0]['schedule']['source']['proofs']
+    proof = json.loads(result.output)['job']['schedule']['source']['proofs']
     assert proof == [{'sender_id': 'cli_other_bot', 'source_message_id': 'om_original'}]
 
 

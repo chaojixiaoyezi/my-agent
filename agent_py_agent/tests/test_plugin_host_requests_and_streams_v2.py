@@ -385,8 +385,8 @@ def test_native_tool_progress_emitter_keeps_optional_call_fields(fields):
 @pytest.mark.parametrize("fields,arguments,expected", [
     ({}, {"path": "src/main.py"}, "src/main.py"),
     ({"name": "read_artifact"}, {"offset": 12}, "读取归档内容，偏移 12"),
-    ({"tool_name": None, "name": "workflows"}, {"action": "list"}, "list"),
-    ({"tool_name": "workflows", "name": "read_artifact"}, {"action": "run"}, "run"),
+    ({"tool_name": None, "name": "read_artifact"}, {"offset": 12}, "读取归档内容，偏移 12"),
+    ({"tool_name": "scripts", "name": "read_artifact"}, {"offset": 12, "query": "check"}, "check"),
     ({"tool_name": "read_artifact"}, {"offset": True}, "读取归档内容"),
     ({}, {}, ""),
 ])
