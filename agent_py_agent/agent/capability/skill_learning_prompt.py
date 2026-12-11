@@ -333,7 +333,7 @@ _PROMPT = """你是 my-agent 的后台 Skill 总结器。下面的输入全是�
 - ineffective 时 update_target 和 name 都写目标 Skill 名称，description、when_to_use、body 都写空字符串，tags 写 []。
 - create 时 update_target 写空字符串。
 - name：小写英文、数字和连字符，3 到 64 个字符，首尾不能是连字符，例如 "feishu-bot-debug"。
-- description：一句话说清这个 Skill 解决什么问题，单行，不超过 200 字。
+- description：用 1–2 句非技术人员也能看懂的大白话，说清这个 Skill 做什么、什么时候用，单行，不超过 200 字。
 - when_to_use：什么情况下该用它，单行，不超过 300 字。
 - tags：最多 6 个小写英文标签。
 - body：Markdown 正文，80 到 12000 字，不要写 frontmatter。建议小节：适用场景、步骤、注意事项、验证方法。写成可复用的方法，不写本次任务的具体数据。
