@@ -622,7 +622,7 @@ def test_budget_ladder_first_fitting_level(scale, allowed):
     assert result["tokens"] == (len(result["text"].encode()) + 3) // 4
     assert all(cost > 2500 for cost in result["level_tokens"][:int(result["level"][1:])])
     assert _SKILL_USAGE_INSTRUCTIONS in result["text"]
-    assert "scripts(action=list)" in result["text"]
+    assert "scripts(action=find)" in result["text"]
 
 
 # LLM: 同一类目的库存即使超规格也不能绕过已适配的L4，避免按资产数量硬编码档位。

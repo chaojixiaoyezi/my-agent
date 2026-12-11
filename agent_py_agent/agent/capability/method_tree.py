@@ -23,7 +23,7 @@ METHOD_CATALOG_BUDGET_TOKENS = 2_500
 
 _METHOD_USAGE_INSTRUCTIONS = """### 固定方法用法
 - 先用 skill_search(action=get, skill_id=...) 读技能；绑定方法随技能下钻，未读不执行。
-- 用 scripts(action=list) 展开抽屉，再用 action=get 查看合同。⤷是直接绑定数，⏰是监控别名。
+- 用 scripts(action=find, query=...) 按用途找脚本，再用 action=view 看代码。⤷是直接绑定数，⏰是监控别名。
 - 目录不授予权限；参数、凭据和执行沿原工具校验。"""
 
 
@@ -231,7 +231,7 @@ def _level_lines(tree, level, *, pinned_skill_ids=()):
     if level == 5:
         script_count = sum(node["kind"] == "script" for node in nodes.values())
         monitor_count = len({badge["id"] for badge in tree["monitors"]})
-        lines.append(f"- script:{script_count}; monitor:{monitor_count}; scripts(action=list)")
+        lines.append(f"- script:{script_count}; monitor:{monitor_count}; scripts(action=find)")
     elif level < 3:
         lines.extend(_drawers(nodes, scripts, "script"))
     else:
