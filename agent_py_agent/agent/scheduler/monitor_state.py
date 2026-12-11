@@ -294,11 +294,13 @@ def single_job_before_restore(job):
     # 单任务迁入复合监控时原身份由 rule1 承接。只沿用它的周期和检查点。
     first = next((rule for rule in job['rules'] if rule['id'] == 'rule1'), {})
     base = {key: value for key, value in job.items() if key not in ('rules', 'rule_uses', 'monitor_schema', 'migration')}
+    # 停用的 rule1 没有有效排期（next_run_at=0）：不沿用，留空周期让更新按恢复的周期重新算下次运行。
+    scheduled = first.get('enabled', True) is not False and float(first.get('next_run_at') or 0) > 0
     for key in ('next_run_at', 'backoff_until', 'precheck_checkpoint', 'failure_streak', 'consecutive_failures'):
         base.pop(key, None)
-        if key in first:
+        if key in first and (scheduled or key != 'next_run_at'):
             base[key] = first[key]
-    base['schedule'] = first.get('schedule')
+    base['schedule'] = first.get('schedule') if scheduled else None
     return base
 
 

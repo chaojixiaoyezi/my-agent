@@ -74,6 +74,20 @@ def test_revert_first_rules_back_to_single_then_redo(notice_case):
     assert monitor_logic_projection(repo.get_job(old['job_id'])) == monitor_logic_projection(compound)
 
 
+def test_revert_to_single_when_rule1_disabled_reschedules(notice_case):
+    case = notice_case
+    repo, old = case.agent.scheduler_repository, case.job
+    # rule1 沿用原单任务的周期（迁入复合时的形态），再被停用。
+    rules = [{'id': 'rule1', 'name': '原规则', 'use_llm': True, 'prompt': '原提示', 'schedule': old['schedule'], 'enabled': False},
+             {'id': 'rule2', 'name': '新规则', 'use_llm': True, 'prompt': '新提示',
+              'schedule': {'kind': 'every', 'every_seconds': 300, 'anchor_at': 1000}}]
+    edit(case, 'update', rules=rules, description='改为复合规则且停用原规则')
+    revert(case)
+    single = repo.get_job(old['job_id'])
+    assert 'rules' not in single and single['status'] == 'active'
+    assert float(single['next_run_at']) > 0
+
+
 def test_revert_target_resolves_current_asset(notice_case, tmp_path):
     case = notice_case
     store = ScriptStore(case.agent.home_paths.owner_home_dir, workspace_root=tmp_path)
