@@ -404,7 +404,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "SCHEDULER_NO_EARLIER_CHANGE", "state",
         RecoveryAction.CHANGE_STRATEGY,
-        "这个监控没有更早的逻辑修改可以恢复。",
+        "这个监控建好后还没改过，没有可恢复的上一版。告诉用户这一点，问他想怎样（比如停掉或删掉刚建的监控），"
+        "得到明确答复前不要删除或暂停任何东西。",
     ),
     error_entry(
         "SCHEDULER_UNDO_HISTORY_INVALID", "state",
