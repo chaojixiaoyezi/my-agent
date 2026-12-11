@@ -1128,15 +1128,16 @@ def _skill_refs(agent: object, raw: object) -> list[dict[str, str]] | ToolHandle
         return []
     if not isinstance(raw, list):
         return _error("skill_ids 必须是数组", "TOOL_INVALID_ARGUMENTS")
+    requested = [str(value or "").strip() for value in raw]
     try:
-        snapshot = agent.current_skill_snapshot()
+        resolve_snapshot = getattr(agent, "_scheduler_skill_snapshot", None)
+        snapshot = resolve_snapshot(tuple(requested)) if callable(resolve_snapshot) else agent.current_skill_snapshot()
     except Exception as exc:
         return _error(f"无法读取 Skill 快照: {exc}", "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE")
     refs: list[dict[str, str]] = []
     seen: set[str] = set()
     missing: list[str] = []
-    for value in raw:
-        reference = str(value or "").strip()
+    for reference in requested:
         entry = snapshot.resolve_reference(reference) if reference else None
         if entry is None:
             missing.append(reference)
