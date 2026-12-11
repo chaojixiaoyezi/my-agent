@@ -114,8 +114,7 @@ def _annotate_execution_target_schema(node: dict[str, object]) -> dict[str, obje
         {
             "kind": "绑定执行目标资产类型（如 script 或 workflow）。",
             "asset_id": "绑定执行的脚本或工作流稳定资产 ID。",
-            "pinned_version": "可选固定的目标资产历史整数版本号。",
-            "execution_definition_ref": "可选固定的目标资产定义哈希引用。",
+            "execution_definition_ref": "定义引用由宿主保存时生成，调用时省略。",
             "input_ref": "传给目标资产运行时的结构化输入包装对象。",
         },
     )
@@ -136,8 +135,7 @@ def _uses_schema(description: str) -> dict[str, object]:
                           **dict.fromkeys(("type", "asset_type"), '改写成 "kind"（workflow、script 或 skill），例: {"kind":"workflow","id":"<ID>"}'),
                           **dict.fromkeys(("workflow_id", "script_id", "skill_id", "asset_id", "ref", "name"),
                                           '改写成 "id"，例: {"kind":"workflow","id":"<ID>"}'),
-                          **dict.fromkeys(("version", "pinned_version"),
-                                          "uses 只声明引用，不带版本；要固定版本请在 execution_target 写 pinned_version（整数）"),
+                          "version": "uses 只声明资产身份，不带版本。写 kind 和 id。",
                       },
                       "properties": {
                 "kind": {"type": "string", "enum": list(USES_KINDS), "description": "被引用资产类型：workflow、script 或 skill。"},
@@ -597,8 +595,18 @@ class ScheduleTool(BaseTool):
         repository = getattr(self.agent, "scheduler_repository", None)
         if repository is None:
             return _error("当前 owner 的 scheduler 未装配", "TOOL_UNAVAILABLE", metadata_only=metadata_only)
+        if action in ('create', 'update'):
+            params, ignored_pin = _without_target_pins(params)
+        else:
+            ignored_pin = False
         try:
-            return self._execute(repository, action, params)
+            outcome = self._execute(repository, action, params)
+            if ignored_pin:
+                note = "已忽略 pinned_version：监控每轮都使用目标的最新内容"
+                payload = {**json.loads(outcome.output), "execution_target_note": note}
+                return replace(outcome, output=json.dumps(payload, ensure_ascii=False),
+                               result_envelope={**outcome.result_envelope, "execution_target_note": note})
+            return outcome
         except SchedulerRecentMonitorExists as exc:
             return _recent_monitor_error(exc)
         except AssetDescriptionError as exc:
@@ -771,15 +779,16 @@ class ScheduleTool(BaseTool):
         if action == "get":
             active_runs, run_errors = repository.active_runs_by_job()
             job = _visible_jobs(self.agent, [repository.get_job(job_id)])[0]
+            detail = _with_monitor_detail(repository, job, _job_projection(
+                job, include_prompt=True, metadata_only=metadata_only,
+                active_run=active_runs.get(str(job["job_id"])),
+            ), include_history=True, metadata_only=metadata_only)
+            if not metadata_only:
+                _label_job_targets(detail)
             return _success(
                 action,
                 {
-                    "job": _with_monitor_detail(repository, job, _job_projection(
-                        job,
-                        include_prompt=True,
-                        metadata_only=metadata_only,
-                        active_run=active_runs.get(str(job["job_id"])),
-                    ), include_history=True, metadata_only=metadata_only),
+                    "job": detail,
                     "load_error_codes": run_errors,
                 },
             )
@@ -1140,15 +1149,16 @@ def _skill_refs(agent: object, raw: object) -> list[dict[str, str]] | ToolHandle
         return []
     if not isinstance(raw, list):
         return _error("skill_ids 必须是数组", "TOOL_INVALID_ARGUMENTS")
+    requested = [str(value or "").strip() for value in raw]
     try:
-        snapshot = agent.current_skill_snapshot()
+        resolve_snapshot = getattr(agent, "_scheduler_skill_snapshot", None)
+        snapshot = resolve_snapshot(tuple(requested)) if callable(resolve_snapshot) else agent.current_skill_snapshot()
     except Exception as exc:
         return _error(f"无法读取 Skill 快照: {exc}", "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE")
     refs: list[dict[str, str]] = []
     seen: set[str] = set()
     missing: list[str] = []
-    for value in raw:
-        reference = str(value or "").strip()
+    for reference in requested:
         entry = snapshot.resolve_reference(reference) if reference else None
         if entry is None:
             missing.append(reference)
@@ -1405,6 +1415,32 @@ def _monitor_write_success(agent, repository, action: str, job: dict[str, object
         if warnings:
             payload["warnings"] = warnings
     return _success(action, payload)
+
+
+def _without_target_pins(params):
+    """清理旧模型调用的目标选择器，同时保留原始参数对象。"""
+    rows = [params, *(params.get('rules') if isinstance(params.get('rules'), list) else [])]
+    if not any(isinstance(row, dict) and isinstance(row.get('execution_target'), dict)
+               and 'pinned_version' in row['execution_target'] for row in rows):
+        return params, False
+    cleaned = deepcopy(params)
+    for row in [cleaned, *(cleaned.get('rules') if isinstance(cleaned.get('rules'), list) else [])]:
+        if isinstance(row, dict) and isinstance(row.get('execution_target'), dict):
+            row['execution_target'].pop('pinned_version', None)
+    return cleaned, True
+
+
+def _label_job_targets(job):
+    from ..assets.descriptor import execution_target_label
+
+    for row in (job, *job['rules'], job.get('current_run')):
+        if not isinstance(row, dict):
+            continue
+        target = row.get('execution_target')
+        if isinstance(target, dict):
+            row['execution_target'] = execution_target_label(target)
+            if target.get('input_ref'):
+                row['execution_target_input_ref'] = target['input_ref']
 
 
 # LLM: 白名单投影原 job 与 active run；metadata_only 不读取 name/prompt/skill_refs，不从正文推导状态。

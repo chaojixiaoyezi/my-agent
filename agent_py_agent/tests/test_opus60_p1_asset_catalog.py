@@ -425,6 +425,7 @@ def test_background_catalog_bounds_257_roots_without_evicting_active(tmp_path, m
 
 def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monkeypatch):
     from agent_py_agent.agent.assets import monitor_adapter
+    from agent_py_agent.agent.assets.script_store import ScriptStore
 
     home = _home(tmp_path)
     bindings = home / "data" / "monitors"
@@ -438,7 +439,7 @@ def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monk
         pytest.fail("a prompt badge must not read or repair asset history or open the asset itself")
 
     monkeypatch.setattr(monitor_adapter, "latest_version", forbidden)
-    monkeypatch.setattr(monitor_adapter, "_current_asset_exists", forbidden)
+    monkeypatch.setattr(ScriptStore, "get_script", forbidden)
     calls = []
     original = wa._read_lock
 
@@ -458,7 +459,7 @@ def test_pinned_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monk
         except wa.AssetCatalogInitializing:
             time.sleep(.02)
     assert [row["id"] for row in rows] == ["watch"]
-    assert rows[0]["metadata"]["version_projection"] == "当前 v1"
+    assert rows[0]["metadata"]["version_projection"] == "script:collect"
     assert calls and set(calls) == {"asset-catalog-refresh"}
     (home / wa._BATCH_FILE).write_text("{}", encoding="utf-8")
     with pytest.raises(wa.AssetCatalogPending):

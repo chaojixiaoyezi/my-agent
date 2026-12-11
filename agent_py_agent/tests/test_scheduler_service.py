@@ -118,25 +118,19 @@ def test_service_reuses_deduped_wake_after_restart(tmp_path) -> None:
     assert store.wakes.pending()[0].metadata["scheduler_job_id"] == job["job_id"]
 
 
-def test_stale_skill_snapshot_fails_before_model_execution(tmp_path) -> None:
+def test_dispatch_wake_records_resolved_skill_hash(tmp_path) -> None:
+    from agent_py_agent.agent.capability.skill_snapshot import SkillSnapshot, SkillSnapshotEntry
+
     store, thread, repository = _setup(tmp_path)
-    job = _create(
-        repository,
-        thread.thread_id,
-        name="skill",
-        skill_refs=[{"stable_id": "shared:skill", "content_sha256": "a" * 64}],
-    )
-    snapshot = SimpleNamespace(resolve_reference=lambda _reference: SimpleNamespace(content_sha256="b" * 64))
-    service = SchedulerService(
-        repository,
-        conversation_store=store,
-        skill_snapshot_provider=lambda: snapshot,
-    )
-    assert service.enqueue_ready_runs(now=1_000) == []
-    assert store.wakes.pending() == []
-    history, _errors = repository.history(job_id=str(job["job_id"]))
-    assert history[0]["status"] == "failed"
-    assert history[0]["error_code"] == "SCHEDULER_SKILL_SNAPSHOT_STALE"
+    frozen = {"stable_id": "shared:skill", "content_sha256": "a" * 64}
+    job = _create(repository, thread.thread_id, name="skill", skill_refs=[frozen])
+    entry = SkillSnapshotEntry("shared:skill", "skill", "", "", "shared", "", "b" * 64)
+    snapshot = SkillSnapshot((entry,), (), "", "user-1", "")
+    service = SchedulerService(repository, conversation_store=store, skill_snapshot_provider=lambda _ids: snapshot)
+    assert len(service.enqueue_ready_runs(now=1_000)) == 1
+    wake = store.wakes.pending()[0]
+    assert wake.metadata["scheduler_skill_refs"] == [{**frozen, "content_sha256": "b" * 64}]
+    assert repository.get_job(job["job_id"])["skill_refs"] == [frozen]
 
 
 # LLM: 通过真实 repository 和 wake 生产者准备准入，不预建 TaskLink；仅隔离目录有文件写入。

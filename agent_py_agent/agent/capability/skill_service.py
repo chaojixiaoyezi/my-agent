@@ -275,6 +275,7 @@ class SkillsService:
         workspace_root: str | Path | None = None,
         *,
         force_reload: bool = False,
+        validate_roots: bool = False,
         primary_workspace_root: str | Path | None = None,
     ) -> SkillSnapshot:
         workspace = Path(workspace_root or self.workspace_root).expanduser().resolve(strict=False)
@@ -317,7 +318,8 @@ class SkillsService:
             self._learning_policy = policy_pair
             self._learning_selection = selection_digest
         roots = self._skill_roots(workspace, policy, primary)
-        manifest, discovery_errors, signature, content, generation = self._manifest_for(roots, force_reload=force_reload)
+        manifest, discovery_errors, signature, content, generation = self._manifest_for(
+            roots, force_reload=force_reload, validate_roots=validate_roots)
         packages, package_errors = self._packages()
         discovery_errors.extend(package_errors)
         learning = f"{learning_state}:{limit}:{explore}:{selection_digest}"
@@ -444,7 +446,7 @@ class SkillsService:
     # 标准根按完整校验时刻限频；显式挂载、guard 钩子和宿主代次保留旧合同，force/clear 必须重扫。
     # 根发现仍合流；私有状态随服务释放，进程仅保留 builtin 树，磁盘 I/O 不占服务锁。
     # 函数用途: 返回当前根集合的manifest、错误、完整签名、只含有内容根的内容签名及所用缓存代次。
-    def _manifest_for(self, roots: tuple[SkillRoot, ...], *, force_reload: bool):
+    def _manifest_for(self, roots: tuple[SkillRoot, ...], *, force_reload: bool, validate_roots: bool = False):
         generations = getattr(self.home_paths, 'immutable_skill_root_generations', {})
         generations = generations if isinstance(generations, dict) else {}
         public_generation = _public_skill_generation
@@ -463,7 +465,7 @@ class SkillsService:
         # 未接能力包版本读口的旧插件宿主，维持逐轮现场发现的原合同。
         legacy_plugin_host = self.plugin_roots is not None and self.package_provider is None
         parts = {root: _root_signature_part(root, generations, self._root_states,
-                 validate=custom_guard or legacy_plugin_host or root.path in immediate_roots
+                 validate=validate_roots or custom_guard or legacy_plugin_host or root.path in immediate_roots
                  or (public_stale and root.source in {"builtin", "shared"})) for root in roots}
         signature = hashlib.sha256(b"".join(parts.values())).hexdigest()
         with self._lock:

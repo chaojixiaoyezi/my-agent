@@ -150,7 +150,7 @@ class SchedulerService:
         repository: SchedulerRepository,
         *,
         conversation_store: Any,
-        skill_snapshot_provider: Callable[[], Any] | None = None,
+        skill_snapshot_provider: Callable[[tuple[str, ...]], Any] | None = None,
         follow_up: Any | None = None,
         cancellation_handler: Callable[[dict], Any] | None = None,
         cancel_retry_config_provider: Callable[[], Any] | None = None,
@@ -611,39 +611,39 @@ class SchedulerService:
     def runtime_snapshot(self) -> dict[str, object]:
         return self.repository.runtime_snapshot()
 
-    # LLM: 真正唤醒前核对原 refs；内容摘要相同但 activation 变化也必须拒绝，不通过重装恢复过期授权。
-    # 函数用途: 在模型或后台任务启动前判断所选公开 Skill／能力包是否仍为固定版本。
-    def _skill_reference_error(self, run: dict[str, object]) -> str:
+    def resolve_skill_references(self, run: dict[str, object]) -> tuple[list[dict[str, str]], str]:
+        """给新轮次选取当前正文，能力包仍须属于原激活代次。"""
         refs = run.get("skill_refs")
         if not isinstance(refs, list) or not refs:
-            return ""
-        if self.skill_snapshot_provider is None:
-            return "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
-        try:
-            snapshot = self.skill_snapshot_provider()
-        except Exception:
-            return "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
+            return [], ""
         from ..capability.task_references import normalize_skill_reference
 
-        for raw in refs:
-            try:
-                raw = normalize_skill_reference(raw)
-            except ValueError:
-                return "SCHEDULER_SKILL_REFERENCE_INVALID"
-            stable_id = str(raw.get("stable_id") or "")
-            expected_sha = str(raw.get("content_sha256") or "")
+        try:
+            references = [normalize_skill_reference(raw) for raw in refs]
+        except ValueError:
+            return [], "SCHEDULER_SKILL_REFERENCE_INVALID"
+        if self.skill_snapshot_provider is None:
+            return [], "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
+        try:
+            snapshot = self.skill_snapshot_provider(tuple(ref["stable_id"] for ref in references))
+        except Exception:
+            return [], "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
+
+        resolved = []
+        for ref in references:
+            stable_id = ref["stable_id"]
             entry = snapshot.resolve_reference(stable_id) if snapshot is not None else None
-            if entry is None:
-                return "SCHEDULER_SKILL_NOT_AVAILABLE"
-            if str(getattr(entry, "content_sha256", "") or "") != expected_sha:
-                return "SCHEDULER_SKILL_SNAPSHOT_STALE"
-            if raw.get("kind") == "capability_package":
-                try:
-                    if normalize_skill_reference(entry.to_ref()) != normalize_skill_reference(raw):
-                        return "SCHEDULER_SKILL_SNAPSHOT_STALE"
-                except ValueError:
-                    return "SCHEDULER_SKILL_REFERENCE_INVALID"
-        return ""
+            if entry is None or entry.stable_id != stable_id:
+                return [], "SCHEDULER_SKILL_NOT_AVAILABLE"
+            try:
+                current = normalize_skill_reference(entry.to_ref())
+            except ValueError:
+                return [], "SCHEDULER_SKILL_REFERENCE_INVALID"
+            if ref.get("kind") == "capability_package" and (
+                    current.get("package_id"), current.get("activation_id")) != (ref["package_id"], ref["activation_id"]):
+                return [], "SCHEDULER_SKILL_SNAPSHOT_STALE"
+            resolved.append(current)
+        return resolved, ""
 
     # LLM: 先取原 claim；从未开始的 TaskLink 只按精确归属关闭，不删除或重建记录，终态仍由原仓库 CAS。
     # 函数用途: 结算开始前过期或不可执行的 run，避免排队阶段留下活动任务。

@@ -176,7 +176,7 @@ def test_frozen_workflow_resolves_old_version(tmp_path):
     store, definition, target = _workflow(tmp_path)
     store.save_workflow(replace(definition, steps=(WorkflowStepSpec('two', 'two', 'llm_skill_analysis'),)))
     agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime)
+    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime, historical=True)
     assert resolved['definition_version'] == 1
     assert resolved['execution_definition_ref'] == target['execution_definition_ref']
     assert [step.step_id for step in frozen.steps] == ['one']
@@ -188,7 +188,7 @@ def test_deleted_workflow_keeps_history(tmp_path):
     store, _definition, target = _workflow(tmp_path)
     store.delete_workflow('flow')
     agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime)
+    resolved, frozen = resolve_execution_target(agent, target, runtime=runtime, historical=True)
     assert resolved['definition_version'] == 1 and frozen.descriptor.id == 'flow'
 
 
@@ -203,7 +203,7 @@ def test_missing_blob_is_structured_stale(tmp_path):
     store.save_workflow(replace(definition, steps=()))
     agent, runtime = _agent(tmp_path, store)
     with pytest.raises(ExecutionTargetError) as caught:
-        resolve_execution_target(agent, target, runtime=runtime)
+        resolve_execution_target(agent, target, runtime=runtime, historical=True)
     assert caught.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
     assert caught.value.reason == 'blob_missing'
 
@@ -219,47 +219,36 @@ def test_script_history_builds_exact_expected_pin(tmp_path):
     store.save_script(descriptor, 'print(2)')
     agent, runtime = _agent(tmp_path, store)
     target, frozen = resolve_execution_target(agent, {'kind': 'script', 'asset_id': 'collect',
-        'execution_definition_ref': reference}, runtime=runtime)
+        'execution_definition_ref': reference}, runtime=runtime, historical=True)
     assert target['expected_script_pin']['code_sha256'] == hashlib.sha256(b'print(1)').hexdigest()
     assert target['expected_script_pin']['revision'] == old['revision'] == 1
     assert 'revision' not in frozen
     assert frozen['code'] == 'print(1)'
 
 
-# LLM: 兼容链只通过W1接口读取；非显式策略从不自动推进。
-# 函数用途: 核对固定策略和通过1→2、失败2→3的升级边界。
-@pytest.mark.parametrize('policy,expected', [('pinned', 1), ('follow_compatible', 2)])
-def test_follow_compatible_only_advances_passing_chain(tmp_path, policy, expected, caplog):
+@pytest.mark.parametrize('policy', ['pinned', 'follow_compatible'])
+def test_monitor_binding_resolution_does_not_advance_history(tmp_path, policy, caplog):
     from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
 
     store, definition, target = _workflow(tmp_path)
-    save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'], upgrade_policy=policy)
-    for step_id in ('two', 'three'):
-        definition = store.save_workflow(replace(definition, steps=(WorkflowStepSpec(step_id, step_id, 'llm_skill_analysis'),)))
-        record_version(tmp_path, 'workflow', 'flow', payload=definition.to_dict(),
-                       execution_definition_ref=execution_definition_ref('workflow', 'flow', definition)['definition_sha256'])
+    before = save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'], upgrade_policy=policy)
+    newer = store.save_workflow(replace(definition, steps=(WorkflowStepSpec('two', 'two', 'llm_skill_analysis'),)))
     record_compat_edge(tmp_path, 'workflow', 'flow', from_version=1, to_version=2, verdict='replay_passed')
-    record_compat_edge(tmp_path, 'workflow', 'flow', from_version=2, to_version=3, verdict='replay_failed')
     caplog.set_level('INFO', logger='agent_py_agent.agent.scheduler.pinned_targets')
-    resolved = resolve_monitor_target(tmp_path, 'job48', target)
-    assert resolved['pinned_version'] == expected
-    assert get_monitor_descriptor(tmp_path, 'job48')['metadata']['pinned_version'] == expected
-    assert ('upgrade_notice' in resolved) is (policy == 'follow_compatible')
-    notices = [record for record in caplog.records if getattr(record, 'event', '') == 'monitor_pin_advanced']
-    assert len(notices) == (1 if policy == 'follow_compatible' else 0)
-    if notices:
-        assert (notices[0].from_version, notices[0].to_version) == (1, 2)
+    agent, runtime = _agent(tmp_path, store)
+    resolved, current = resolve_execution_target(agent, resolve_monitor_target(tmp_path, 'job48', target), runtime=runtime)
+    assert resolved['execution_definition_ref'] == execution_definition_ref('workflow', 'flow', newer)
+    assert [step.step_id for step in current.steps] == ['two']
+    assert 'pinned_version' not in resolved and 'upgrade_notice' not in resolved
+    assert get_monitor_descriptor(tmp_path, 'job48')['revision'] == before['revision']
+    assert get_monitor_descriptor(tmp_path, 'job48')['metadata']['pinned_version'] == 1
+    assert not [record for record in caplog.records if getattr(record, 'event', '') == 'monitor_pin_advanced']
 
 
-# LLM: 工具权限链不替换，仅复制本次handler并在原engine调用处固定版本参数。
-# 函数用途: 验证工作流实际调用传definition_version且不修改共享engine。
-def test_workflow_tool_passes_definition_version_at_engine_seam(tmp_path):
-    from agent_py_agent.agent.scheduler import execution
+def test_explicit_workflow_run_passes_definition_version_to_engine(tmp_path):
     from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 
-    bind = getattr(execution, '_bind_pinned_tool', None)
-    assert callable(bind)
-    store, definition, _target = _workflow(tmp_path)
+    store, _definition, _target = _workflow(tmp_path)
     calls = []
 
     # LLM: W5同波次接口在切片测试按合同桩接，真实链路由W12验证。
@@ -270,8 +259,8 @@ def test_workflow_tool_passes_definition_version_at_engine_seam(tmp_path):
 
     engine = SimpleNamespace(owner_home=tmp_path, run_workflow=run)
     original = WorkflowsTool(tmp_path, store=store, engine=engine)
-    pinned = bind(original, {'kind': 'workflow', 'asset_id': 'flow', 'definition_version': 1}, definition)
-    result = pinned.execute({'action': 'run', 'workflow_id': 'flow', 'inputs': {}, 'concurrency_policy': 'skip_if_running'})
+    result = original.execute({'action': 'run', 'workflow_id': 'flow', 'inputs': {},
+                               'concurrency_policy': 'skip_if_running', 'version': 1})
     assert result.ok and calls[0][1:] == (1, 'skip_if_running')
     assert original.engine is engine and original.engine.run_workflow is run
 
@@ -314,22 +303,21 @@ def test_explicit_pin_and_ref_must_identify_same_version(tmp_path):
                    execution_definition_ref=execution_definition_ref('workflow', 'flow', newer)['definition_sha256'])
     agent, runtime = _agent(tmp_path, store)
     with pytest.raises(ExecutionTargetError) as caught:
-        resolve_execution_target(agent, {**target, 'pinned_version': 2}, runtime=runtime)
+        resolve_execution_target(agent, {**target, 'pinned_version': 2}, runtime=runtime, historical=True)
     assert caught.value.error_code == 'SCHEDULER_EXECUTION_DEFINITION_STALE'
 
 
-# LLM: 绑定可显式手工升级，但不能在消费已有明确pin时无提示覆盖它。
-# 函数用途: 验证输入pin冲突不会被清空内容引用后隐藏。
-def test_monitor_rejects_conflicting_explicit_pin(tmp_path):
+def test_current_monitor_target_ignores_conflicting_legacy_pins(tmp_path):
     from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
+
     store, definition, target = _workflow(tmp_path)
-    save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'])
     newer = store.save_workflow(replace(definition, steps=()))
-    record_version(tmp_path, 'workflow', 'flow', payload=newer.to_dict(),
-                   execution_definition_ref=execution_definition_ref('workflow', 'flow', newer)['definition_sha256'])
-    save_monitor_binding(tmp_path, 'job48', pinned_version=2)
-    with pytest.raises(ExecutionTargetError):
-        resolve_monitor_target(tmp_path, 'job48', {**target, 'pinned_version': 1})
+    save_monitor_binding(tmp_path, 'job48', workflow_ids=['flow'], pinned_version=2)
+    agent, runtime = _agent(tmp_path, store)
+    effective = resolve_monitor_target(tmp_path, 'job48', {**target, 'pinned_version': 1})
+    resolved, current = resolve_execution_target(agent, effective, runtime=runtime)
+    assert resolved['execution_definition_ref'] == execution_definition_ref('workflow', 'flow', newer)
+    assert current.steps == ()
 
 
 # LLM: 使用base提交的真实旧算法，不拿新函数生成所谓兼容样本。
@@ -345,7 +333,7 @@ def test_legacy_frozen_reference_resolves_verified_history(tmp_path):
     old_target = {**target, 'execution_definition_ref': {**target['execution_definition_ref'], 'definition_sha256': legacy}}
     store.save_workflow(replace(definition, steps=()))
     agent, runtime = _agent(tmp_path, store)
-    resolved, frozen = resolve_execution_target(agent, old_target, runtime=runtime)
+    resolved, frozen = resolve_execution_target(agent, old_target, runtime=runtime, historical=True)
     assert resolved['definition_version'] == 1
     assert [step.step_id for step in frozen.steps] == ['one']
 

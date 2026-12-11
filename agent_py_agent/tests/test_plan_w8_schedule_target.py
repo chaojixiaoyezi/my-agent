@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.control_service import GatewayControlSco
 from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
 from agent_py_agent.agent.scheduler.control import authorize_job
 from agent_py_agent.agent.scheduler.creator_migration import migrate_monitor_creators
+from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.scheduler.tool import ScheduleTool, build_schedule_tool_model_spec
@@ -104,15 +105,13 @@ def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revisio
     assert row["delivery_status"] in {"suppressed", "not_applicable", "local_only", "recorded"}
 
 
-# LLM: 正常发布已保存 v1 历史；当前编辑只能改变权限上限，不能把冻结内容改绑为 v2。
-# 函数用途: 经真实 scheduler tick 验证保留历史时执行原 v1，而不是错误报告 STALE。
-def test_changed_asset_executes_frozen_history_instead_of_silently_rebinding(tmp_path):
+def test_changed_asset_executes_current_content_even_with_published_history(tmp_path):
     case = asset_case(tmp_path)
     old = case.scripts.get_script("scheduled_script")
     historical = latest_version(case.scripts.owner_home, "script", "scheduled_script")
     assert historical["version"] == historical["storage_revision"] == 1
-    case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
-        'raise RuntimeError("must not execute replacement")', expected_revision=old["revision"])
+    current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
+        'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
     try:
         case.agent.scheduler_service.enqueue_ready_runs(now=1000)
         case.scheduler.tick(now=1001)
@@ -122,27 +121,24 @@ def test_changed_asset_executes_frozen_history_instead_of_silently_rebinding(tmp
         assert row["status"] == "done" and row["error_code"] == "", row
         assert row["execution_definition_ref"] == case.job["execution_target"]["execution_definition_ref"]
         result = row["structured_result"]
-        assert result["output_data"] == {"ok": True, "value": 7}
-        assert result["source_check"]["pin_resolution"] == {
-            "mode": "history", "version": 1, "code_sha256": historical["code_sha256"],
-        }
+        assert result["output_data"] == {"ok": True, "value": 9}
+        assert result["source_check"]["pin_resolution"] == {"mode": "current"}
+        assert row["target_start"]["definition"] == execution_definition_ref("script", "scheduled_script", current)
         assert row["model_call_count"] == 0 and not case.agent.backend.prompts
-        assert "must not execute replacement" in case.scripts.get_script("scheduled_script")["code"]
+        assert case.scripts.get_script("scheduled_script")["code"] == current["code"]
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
 
 
-# LLM: 历史记录或必需 blob 消失时不能改跑当前代码；真实历史存储与 scheduler 收口均不替换。
-# 函数用途: 与保留历史的成功用例配对，证明 STALE 只用于固定快照确实不可用的情况。
 @pytest.mark.parametrize("missing", ["version", "payload_blob", "code_sha256"])
-def test_changed_asset_with_missing_pinned_history_is_structured_stale(tmp_path, missing):
+def test_changed_asset_runs_with_missing_old_history(tmp_path, missing):
     case = asset_case(tmp_path)
     home = case.scripts.owner_home
     historical = latest_version(home, "script", "scheduled_script")
     assert get_version(home, "script", "scheduled_script", 1) == historical
     old = case.scripts.get_script("scheduled_script")
-    case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
-        'raise RuntimeError("must not execute replacement")', expected_revision=old["revision"])
+    current = case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本"),
+        'print(\'{"ok":true,"value":9}\')', expected_revision=old["revision"])
     if missing == "version":
         (home / "data/asset_evolution/versions/script/scheduled_script/v1.json").unlink()
         assert get_version(home, "script", "scheduled_script", 1) is None
@@ -155,11 +151,13 @@ def test_changed_asset_with_missing_pinned_history_is_structured_stale(tmp_path,
         rows, errors = case.agent.scheduler_repository.history()
         assert errors == [] and len(rows) == 1
         row = rows[0]
-        assert row["status"] == "failed" and row["error_code"] == "SCHEDULER_EXECUTION_DEFINITION_STALE", row
+        assert row["status"] == "done" and row["error_code"] == "", row
         assert row["execution_definition_ref"] == case.job["execution_target"]["execution_definition_ref"]
         assert row["model_call_count"] == 0 and not case.agent.backend.prompts
-        assert row["target_outcome"]["error_code"] == row["error_code"]
-        assert "must not execute replacement" in case.scripts.get_script("scheduled_script")["code"]
+        assert row["target_outcome"]["status"] == "succeeded"
+        assert row["structured_result"]["output_data"] == {"ok": True, "value": 9}
+        assert row["target_start"]["definition"] == execution_definition_ref("script", "scheduled_script", current)
+        assert case.scripts.get_script("scheduled_script")["code"] == current["code"]
     finally:
         case.agent.scheduler_service.monitor_pool.shutdown()
 

@@ -687,6 +687,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         if page is not None:
             page.trace_run, page.trace_stage, page.trace_outcome = run, progress.phase, "selected"
         failure = progress.failure if progress is not None else None
+        skill_refs = progress.skill_refs if progress is not None else []
         if progress is None or progress.phase == "check":
             if monitor_dispatch_after(run, owner_id=service.repository.owner['id'],
                                       window_seconds=service.monitor_jitter_window_seconds) > current:
@@ -702,16 +703,22 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                     failure = WAKE_QUARANTINED_CODE, "unknown" if run.get("started_at") else "failed"
                 elif queue_expired(run, current):
                     failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
-                elif skill_error := service._skill_reference_error(run):
-                    failure = skill_error, "failed"
-                elif (page is not None and wake is not None and wake.status == "pending"
-                      and wake.wake_signal_id == run.get("wake_signal_id")):
-                    # 原唤醒仍在等领取，无需重复做历史准入、物化线程和发布同一信号。
-                    wake_ids.append(wake.wake_signal_id)
-                    page.trace_outcome = 'wake_already_pending'
-                    continue
+                else:
+                    skill_refs, skill_error = service.resolve_skill_references(run)
+                    if skill_error:
+                        failure = skill_error, "failed"
+                    elif (page is not None and wake is not None and wake.status == "pending"
+                          and wake.wake_signal_id == run.get("wake_signal_id")):
+                        wake_ids.append(wake.wake_signal_id)
+                        page.trace_outcome = 'wake_already_pending'
+                        continue
+                    elif wake is not None or run.get("started_at"):
+                        # 恢复时复用原唤醒的选择，停用和激活代次仍在前面复核。
+                        skill_refs = (wake.metadata.get("scheduler_skill_refs", []) if wake is not None
+                                      else run.get("skill_refs", []))
             if progress is not None:
                 progress.phase, progress.failure = "admit", failure
+                progress.skill_refs = skill_refs
         if page is not None and page.expired():
             break
         guard = {"expected_queued": run} if progress is not None else {}
@@ -765,7 +772,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                         "reason": _SCHEDULER_WAKE_REASON,
                         "summary": f"Scheduled job is ready: {run['name']}",
                         "dedupe_key": wake_key,
-                        "metadata": _wake_metadata(run),
+                        "metadata": _wake_metadata({**run, "skill_refs": skill_refs}),
                         "now": current,
                     }
                 )

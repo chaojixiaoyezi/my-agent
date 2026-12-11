@@ -184,7 +184,7 @@ def _resolve_candidate(agent, candidate: dict) -> tuple[dict, dict]:
     try:
         target, definition = resolve_execution_target(agent, {
             'kind': 'workflow', 'asset_id': candidate['id'], 'pinned_version': candidate['version'],
-            'input_ref': {'inputs': deepcopy(candidate['inputs'])}})
+            'input_ref': {'inputs': deepcopy(candidate['inputs'])}}, historical=True)
         target = normalize_execution_target({key: target[key] for key in (
             'kind', 'asset_id', 'execution_definition_ref', 'input_ref', 'pinned_version') if key in target})
     except ScheduleValidationError as exc:

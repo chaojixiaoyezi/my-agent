@@ -20,7 +20,7 @@ from typing import Literal
 
 from ..assets import canonical_skill_name
 from ..assets.delivery_contracts import AssetDisabledError
-from ..assets.descriptor import execution_definition_ref, workflow_output_contract_version
+from ..assets.descriptor import workflow_output_contract_version
 from ..assets.script_store import ScriptStore
 from ..assets.skill_adapter import get_owner_skill_descriptor
 from ..assets.workflow_store import (
@@ -65,6 +65,7 @@ from .datasource_runtime import (
     emit_asset_im_notification,
     run_script_with_datasources,
 )
+from .datasource_runtime import script_execution_pin as _script_pin
 from .models import (
     AnalysisContext,
     StepDebugResult,
@@ -265,15 +266,6 @@ def _same_pin(first, second):
     return first == second
 
 
-# LLM: 本次代码与CAS读取来自同一冻结record；统计更新不能在第二次读取中制造假的版本不一致。
-# 函数用途: 从原资产快照生成数据源旧门所需读取令牌及新执行身份。
-def _script_pin(script_id, row):
-    return {'script_id': script_id, 'revision': row.get('revision', 0),
-        'code_sha256': hashlib.sha256(row['code'].encode('utf-8')).hexdigest(),
-        'source_scope': row.get('source_scope', 'owner'),
-        'execution_definition_ref': execution_definition_ref(row, kind='script')}
-
-
 # LLM: 生命周期持有冻结定义、版本和断点合同，步骤调度由子类_drive提供，不建立另一执行器。
 # 类用途: 管理工作流创建、恢复与运行级合同，供公开引擎复用。
 class _WorkflowRunLifecycle:
@@ -326,6 +318,11 @@ class _WorkflowRunLifecycle:
         version_pins = None
         if definition_version is None:
             definition, descriptor = _definition(self.owner_home, workflow, self.workspace_root)
+            # 只整理新建运行的快照。续跑继续读取原快照中的子流程选择。
+            for spec in definition['steps']:
+                if spec['mode'] == 'subworkflow':
+                    for key in ('definition_version', 'pinned_definition_ref', 'pinned_revision'):
+                        spec.get('config', {}).pop(key, None)
         else:
             workflow_id = workflow if isinstance(workflow, str) else WorkflowDefinition.from_any(workflow).descriptor.id
             try:
@@ -382,7 +379,8 @@ class _WorkflowRunLifecycle:
         require_active_asset = (
             descriptor.get('scope_layer', 'owner') == 'owner'
             and descriptor.get('source_scope', 'owner') == 'owner'
-            and (isinstance(workflow, str) or BUSINESS_WORKFLOW_METADATA in descriptor.get('metadata', {}))
+            and (isinstance(workflow, str) or trigger_kind == 'subworkflow'
+                 or BUSINESS_WORKFLOW_METADATA in descriptor.get('metadata', {}))
         )
         initial_nonce = None
         if concurrency_policy == 'queue':

@@ -84,6 +84,25 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             return dependencies.run_once(kwargs)
         check_background_admission()
         mark_running = partial(service.repository.mark_run_running, claim.run_id, claim.claim_id, now=now)
+        if skill_refs := claim.run.get('skill_refs'):
+            if not claim.run.get('started_at'):
+                skill_refs, skill_error = service.resolve_skill_references(claim.run)
+                if skill_error:
+                    def reject():
+                        close_unstarted_task(service, claim.run, now=now)
+                        terminal = service.finish(claim, status='failed', error_code=skill_error,
+                            error_message='本轮未开始。请核对监控选择的 Skill 或能力包是否仍可用。', now=now)
+                        if terminal is not None:
+                            service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+
+                    commit_transition_gate(reject, owner=request.thread_id, watermark=claim.run_id, settle=False)
+                    return None
+                mark_running = partial(mark_running, skill_refs=skill_refs)
+            # 唤醒可能早于实际开工。首次选定随 started_at 一起提交，续跑沿原 run 读取。
+            wake = request.wake_signal
+            wake = {**wake, 'metadata': {**wake['metadata'], 'scheduler_skill_refs': skill_refs}}
+            kwargs = {**kwargs, 'wake_signal': wake}
+            request = replace(request, wake_signal=wake)
         if claim.run.get("postcheck") and not claim.run.get("started_at") and "execution_root_ref" not in claim.run:
             ref = _capture_execution_root(agent, service, claim.run, request)
             mark_running = partial(mark_running, execution_root_ref=ref)
@@ -234,8 +253,6 @@ def _release_interrupted_target(agent, claim) -> None:
 # LLM: 历史定义只选内容，不签发当前授权；脚本由原数据源执行器加载当前记录、校验 pin 并绑定有效快照。
 # 函数用途: 通过原工具执行器运行固定资产，保留审批、取消、归档、当前权限上限和 attempt 结算。
 def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1, on_target_start=None):
-    from types import SimpleNamespace
-
     from ..agent_core._tool_loop_service import _record_tool_call
     from ..agent_core.host_turn_scope import host_turn_scope
     from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
@@ -244,9 +261,12 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
     from ..tooling.runtime_contracts import ToolCall
-    from ..workflows.datasource_runtime import bind_asset_im_notifier
+    from ..workflows.datasource_runtime import bind_asset_im_notifier, script_execution_pin
     from .execution_policy import ExecutionTargetError, resolve_execution_target
+    from .pinned_targets import resolve_monitor_target
 
+    if monitor_id:
+        target = resolve_monitor_target(agent.home_paths.owner_home_dir, monitor_id, target)
     name = 'workflows' if target['kind'] == 'workflow' else 'scripts'
     cancellation = CancellationToken(_external_check=is_interrupted)
     with host_turn_scope(agent, params.root_user_prompt, params, reason='host_tool_work', tool_rounds=1) as turn:
@@ -258,20 +278,14 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
             runtime = snapshot.runtime(name)
             if runtime is None:
                 raise ExecutionTargetError('定时执行目标工具当前不可用', error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
-            if monitor_id:
-                from .pinned_targets import resolve_monitor_target
-                target = resolve_monitor_target(agent.home_paths.owner_home_dir, monitor_id, target)
-                target.pop('upgrade_notice', None)
             target, definition = resolve_execution_target(agent, target, runtime=runtime)
+            if target['kind'] == 'script':
+                target['expected_script_pin'] = script_execution_pin(target['asset_id'], definition)
             tool = _bind_pinned_tool(runtime.handler, target, definition, scheduler_run_id=params.run_id,
                                      claim_epoch=claim_epoch)
             # 只有 scheduler 冻结的结果出口可通知，不能按当前会话另发一条。
             tool.im_notifier = None
             scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: 'suppressed'))
-            if target['kind'] == 'workflow':
-                tool.store = SimpleNamespace(owner_home=tool.owner_home,
-                    get_workflow=lambda identifier: deepcopy(definition) if identifier == target['asset_id'] else None)
-            # 脚本的历史 payload 不含当前修订/来源，不能绑定成当前记录；原 resolver 负责权限求交及 runner 快照。
             # 仅替换本次 handler；名称、可用性、schema 和授权策略原样保留。
             snapshot = replace(snapshot, runtimes=tuple(replace(item, handler=tool) if item.model_spec.name == name else item
                 for item in snapshot.runtimes))
@@ -299,8 +313,7 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
             return execution, outputs[-1] if outputs else ''
 
 
-# LLM: 仅修改本次handler和engine副本；版本参数不经模型schema、不改共享工具注册表。
-# 函数用途: 把准确的工作流版本或脚本SHA接到原工具执行入口。
+# 函数用途: 把本轮工作流定义或脚本身份接到原工具执行入口。
 def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim_epoch=1):
     from types import SimpleNamespace
 
@@ -310,8 +323,6 @@ def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim
     if target['kind'] == 'workflow':
         tool.store = SimpleNamespace(owner_home=tool.owner_home,
             get_workflow=lambda identifier: deepcopy(definition) if identifier == target['asset_id'] else None)
-        if 'definition_version' in target:
-            tool._pinned_definition_version = target['definition_version']
         if scheduler_run_id:
             # 本轮的工作流运行编号由调度编号派生：提醒与 /schedule settle 凭它找到原运行，崩溃后也不丢。
             tool._pinned_workflow_run_id = round_workflow_run_id(scheduler_run_id, claim_epoch)
@@ -330,7 +341,7 @@ def _pinned_script_dispatch(tool, target, params, *, context=None):
     if params.get('credential_ref') is not None:
         raise CredentialInputError(
             'CREDENTIAL_NOT_AUTHORIZED',
-            '定时任务固定版本脚本运行不直接消费交互式凭据引用，未解密且未启动。',
+            '定时任务直接运行脚本时不消费交互式凭据引用，未解密且未启动。',
             stage='authorization',
             effect_outcome='not_started',
         )
@@ -498,7 +509,12 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             execution, output = result
     except ScheduleValidationError as exc:
         code = getattr(exc, 'error_code', 'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
-        ok, output = False, json.dumps({'error_code': code, 'reason': getattr(exc, 'reason', '')}, ensure_ascii=False)
+        reason = getattr(exc, 'reason', '')
+        detail = {'error_code': code, 'reason': reason}
+        if reason == 'target_missing':
+            detail.update(error_message=str(exc), effect_outcome='not_started',
+                          next_action='choose_monitor_target_or_pause')
+        ok, output = False, json.dumps(detail, ensure_ascii=False)
     else:
         if unsettled_receipt is not None:
             ok = False
@@ -556,7 +572,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         'error_code': resolved_code, 'error_message': message if not ok else '',
         **({'error_line': error_line} if error_line else {}),
         **({'exit_code': exit_code} if exit_code is not None else {})}
-    if not ok and isinstance(parsed, dict) and parsed.get('reason_code') == 'prior_run_unsettled':
+    if not ok and isinstance(parsed, dict) and (
+            parsed.get('reason_code') == 'prior_run_unsettled' or parsed.get('reason') == 'target_missing'):
         for extra_key in ('reason_code', 'running_run_id', 'effect_outcome', 'next_action', 'holder_phase'):
             if extra_key in parsed:
                 outcome[extra_key] = parsed[extra_key]

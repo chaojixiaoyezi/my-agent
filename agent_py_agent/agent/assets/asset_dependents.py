@@ -91,7 +91,7 @@ def asset_projection(owner_home, kind, asset_id, metadata, *, workspace_root=Non
             'member_of': normalize_member_of(metadata.get('member_of')), 'source_system': metadata.get('source_system', '')}
 
 
-# LLM: 沿唯一描述符适配公开列表refs；只认准确workflow身份，保留旧绑定和版本展示，不写绑定或升级。
+# LLM: 沿唯一描述符适配公开列表refs；只认准确workflow身份，不写绑定或升级。
 #   轻量投影与完整描述符的refs和绑定字段相同（真实数据与10倍监控逐个核对过），workflow get/impact/保存共用。
 # 函数用途: 为基础工作流及隐藏组合返回真实监控绑定。
 def bound_monitors(owner_home, workflow_id):
@@ -113,13 +113,9 @@ def bound_monitors(owner_home, workflow_id):
         if workflow_id not in workflows:
             continue
         item = {'monitor_id': row['id']}
-        for key in ('alias', 'pinned_version', 'upgrade_policy'):
-            value = binding.get(key, metadata.get(key, row.get(key)))
-            if key == 'pinned_version' and type(value) is not int:
-                continue
-            if key != 'pinned_version' and not isinstance(value, str):
-                continue
-            item[key] = value
+        alias = binding.get('alias', metadata.get('alias', row.get('alias')))
+        if isinstance(alias, str):
+            item['alias'] = alias
         result.append(item)
     return result
 
@@ -183,8 +179,8 @@ def basis_in_message(basis: str, message: str) -> bool:
 
 # LLM: 沿结构化拓扑反向边走到监控，脚本经工作流间接被监控使用也算；只读一次清单，不扫历史。
 # 函数用途: 返回会受这次改动影响的监控 ID（升序）。
-def monitors_affected(owner_home, kind, asset_id) -> list[str]:
-    graph = build_asset_topology(inventory(owner_home))
+def monitors_affected(owner_home, kind, asset_id, *, descriptors=None) -> list[str]:
+    graph = build_asset_topology(inventory(owner_home) if descriptors is None else descriptors)
     nodes = {node['key']: node for node in graph['nodes']}
     reverse: dict[str, set] = {}
     for edge in graph['edges']:
@@ -201,6 +197,16 @@ def monitors_affected(owner_home, kind, asset_id) -> list[str]:
             elif node['kind'] in ('workflow', 'script'):
                 pending.append(source)
     return sorted(monitors)
+
+
+def monitor_content_update_note(owner_home, kind, asset_id) -> str:
+    """用既有的直接和间接依赖生成保存回执。"""
+    rows = inventory(owner_home)
+    monitors = {row['id']: row['name'] or row['id'] for row in rows if row['kind'] == 'monitor'}
+    identifiers = monitors_affected(owner_home, kind, asset_id, descriptors=rows)
+    if not identifiers:
+        return ''
+    return '用它的监控：' + '、'.join(monitors[identifier] for identifier in identifiers) + '，下一轮起使用新内容'
 
 
 # LLM: 用户批准优先；否则只在至少一个监控用到它、且这些监控全部开了 allow_self_repair 时放行。拒绝时说清楚缺什么、

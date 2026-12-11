@@ -284,7 +284,7 @@ def test_subworkflow_space_mismatch_denied(tmp_path):
 
 
 
-def test_subworkflow_pinned_definition_matching_and_mismatch(tmp_path):
+def test_new_parent_ignores_legacy_child_digest_selectors(tmp_path):
     owner_home = tmp_path
     engine = WorkflowEngine(owner_home)
     store = WorkflowStore(owner_home)
@@ -308,15 +308,16 @@ def test_subworkflow_pinned_definition_matching_and_mismatch(tmp_path):
     assert run_match.steps[0].status == 'succeeded'
     assert run_match.steps[0].escalation_result['subworkflow_receipt']['pinned_definition_ref'] == correct_ref
 
-    # 2. Mismatched pinned_definition_ref -> fails with SUBWORKFLOW_PIN_MISMATCH
+    # 旧选择器保留在资产文件，新运行使用实际子流程摘要。
     mismatch_step = WorkflowStepSpec('mms', 'Mismatch', 'subworkflow', subworkflow_ref='workflow:wf_pin_child',
                                      config={'pinned_definition_ref': 'sha256:0000000000000000000000000000000000000000000000000000000000000000'})
     parent_wf_mismatch = WorkflowDefinition(_descriptor('wf_parent_mismatch'), (mismatch_step,))
     store.save_workflow(parent_wf_mismatch)
 
     run_mismatch = engine.run_workflow(parent_wf_mismatch)
-    assert run_mismatch.status in ('failed', 'paused_for_resume')
-    assert run_mismatch.steps[0].error_code == 'SUBWORKFLOW_PIN_MISMATCH'
+    assert run_mismatch.status == 'succeeded'
+    assert run_mismatch.steps[0].escalation_result['subworkflow_receipt']['pinned_definition_ref'] == correct_ref
+    assert store.get_workflow('wf_parent_mismatch').steps[0].config['pinned_definition_ref'] != correct_ref
 
 
 def test_nested_subworkflows_parent_child_linkage_and_output_mapping(tmp_path):
@@ -740,7 +741,7 @@ def test_pinned_child_uses_current_scope_and_preserves_old_execution(tmp_path, c
         assert len(children) == 1 and children[0].scope_snapshot == scope.to_dict()
         assert children[0].final_output == {'value': 7}
         snapshot = engine.store.load_workflow_snapshot(children[0].workflow_run_id)
-        assert snapshot['descriptor']['summary'] != '当前正文已编辑'
+        assert snapshot['descriptor']['summary'] == '当前正文已编辑'
         assert ('pinned_scope_child', 'preflight') in authorizations
         assert ('pinned_scope_child', 'calc') in authorizations
     else:

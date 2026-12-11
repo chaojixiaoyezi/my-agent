@@ -297,15 +297,17 @@ def execute_subworkflow_step(
         step.needs_repair = True
         return step
 
-    # 固定版本只冻结执行内容；当前Owner资产仍是范围、生命周期与启停的权威来源。
-    try:
-        current_child = store.get_workflow(child_workflow_id)
-    except Exception as exc:
-        step.status = 'failed'
-        step.error_code = 'SUBWORKFLOW_REF_INVALID'
-        step.error_message = f'Error loading current child authority: {exc}'
-        step.needs_repair = True
-        return step
+    current_child = child_def
+    if definition_version is not None:
+        # 旧运行的已冻结版本仍由当前 Owner 资产裁决范围、生命周期与启停。
+        try:
+            current_child = store.get_workflow(child_workflow_id)
+        except Exception as exc:
+            step.status = 'failed'
+            step.error_code = 'SUBWORKFLOW_REF_INVALID'
+            step.error_message = f'Error loading current child authority: {exc}'
+            step.needs_repair = True
+            return step
     if current_child is None:
         step.status = 'failed'
         step.error_code = 'SUBWORKFLOW_REF_INVALID'
@@ -430,7 +432,7 @@ def execute_subworkflow_step(
                 child_bc = None
 
         child_run = engine.run_workflow(
-            workflow=child_workflow_id,
+            workflow=child_def if definition_version is None else child_workflow_id,
             inputs=child_inputs,
             trigger_kind='subworkflow',
             owner_id=run.owner_id or child_def.descriptor.owner_id,

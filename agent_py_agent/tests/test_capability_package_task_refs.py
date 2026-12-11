@@ -180,13 +180,13 @@ def test_scheduler_preserves_activation_and_refuses_missing_or_conflicting_ident
     from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 
     repository = SchedulerRepository(tmp_path / "scheduler", owner_provider="local", owner_kind="main", owner_id="main")
-    service = SchedulerService(repository, conversation_store=agent.conversation_store, skill_snapshot_provider=agent.current_skill_snapshot)
-    assert service._skill_reference_error({"skill_refs": [reference]}) == ""
+    service = SchedulerService(repository, conversation_store=agent.conversation_store, skill_snapshot_provider=lambda _ids: agent.current_skill_snapshot())
+    assert service.resolve_skill_references({"skill_refs": [reference]}) == ([reference], "")
     for field in ("kind", "activation_id", "content_sha256"):
         incomplete = {key: value for key, value in reference.items() if key != field}
-        assert service._skill_reference_error({"skill_refs": [incomplete]}) == "SCHEDULER_SKILL_REFERENCE_INVALID"
-    assert service._skill_reference_error({"skill_refs": [{**reference, "kind": "skill"}]}) == "SCHEDULER_SKILL_REFERENCE_INVALID"
-    assert service._skill_reference_error({"skill_refs": [{**reference, "activation_id": "f" * 64}]}) == "SCHEDULER_SKILL_SNAPSHOT_STALE"
+        assert service.resolve_skill_references({"skill_refs": [incomplete]}) == ([], "SCHEDULER_SKILL_REFERENCE_INVALID")
+    assert service.resolve_skill_references({"skill_refs": [{**reference, "kind": "skill"}]}) == ([], "SCHEDULER_SKILL_REFERENCE_INVALID")
+    assert service.resolve_skill_references({"skill_refs": [{**reference, "activation_id": "f" * 64}]}) == ([], "SCHEDULER_SKILL_SNAPSHOT_STALE")
     assert normalize_skill_reference({"stable_id": "shared:one", "content_sha256": "a" * 64}) == {"stable_id": "shared:one", "content_sha256": "a" * 64}
 
 

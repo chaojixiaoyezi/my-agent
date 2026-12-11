@@ -33,6 +33,7 @@ from ..assets.asset_dependents import (
     change_approval_error,
     dependents,
     model_metadata,
+    monitor_content_update_note,
     require_revision,
     workflow_projection,
 )
@@ -63,6 +64,7 @@ from ..assets.workflow_store import (
     WorkflowStore,
     validate_definition_eligibility,
     with_workflow_step_refs,
+    workflow_content_changed,
 )
 from ..capability.skills import split_skill_frontmatter
 from ..contracts.error_taxonomy import error_contract
@@ -378,14 +380,8 @@ def _typed_definition_spec(spec):
         '"condition":{"op":"gt","ref":{"step_id":"$inputs","key":"n"},"value":3},'
         '"tool_spec":{"tool_name":"list_agents","arguments":{}}}；须先核当前工具权限。'
         '纯节点演练用debug_step并明确allow_side_effects=false。subworkflow调用已保存子流程。')
-    step_fields['subworkflow_ref']['description'] = ('子流程稳定ID，如item-amount或workflow:item-amount；'
-        '不要把@版本拼入ID。固定历史版本用config.definition_version。')
-    step_fields['config']['description'] = (step_fields['config'].get('description', '') +
-        ' mode=subworkflow时，可用definition_version指定workflows(action=versions)返回的整数version，'
-        '如{"definition_version":2}；也可用pinned_definition_ref核对完整64位摘要，'
-        '摘要必须取实际版本回执，格式示意如{"pinned_definition_ref":"' + 'a' * 64 + '"}。'
-        '两者同时给出时，摘要须匹配该历史版本；仅给摘要时核对当前子流程。'
-        '这些键放在当前步骤config内，不放步骤根或ID内；其它模式的config仍按原执行器扩展。')
+    step_fields['subworkflow_ref']['description'] = (
+        '子流程稳定 ID，如 item-amount 或 workflow:item-amount。新运行使用子流程的当前定义。')
     schema['properties']['definition'] = {'$ref': '#/$defs/WorkflowDefinition',
         'description': '真实JSON对象；steps/access_targets/data_sources/credential_refs必须是数组，'
                        'io_contract/inputs_map/config/tool_spec必须是对象，不能填字符串或序列化JSON。'
@@ -678,13 +674,6 @@ _WORKFLOW_BUSINESS_NEXT_ACTIONS = {
     'workflow_runs.resume': '当前未接入业务空间宿主；请改用 workflows(action="resume", workflow_run_id=...) 恢复自有工作流运行。',
 }
 
-# 工作流改了而监控的 prompt/描述还写着旧做法，监控就会照旧说明办事；save/publish/rollback 改动已有工作流时随结果提醒。
-_MONITOR_REVIEW_NOTE = (
-    '这些监控用到了这个工作流。没有 pinned_version 的监控下一轮起就跑刚保存的这一版；有 pinned_version 的继续跑固定的那一版，'
-    'upgrade_policy 为 follow_compatible 的会在新版兼容时自动跟上。请逐个 schedule get，核对它的 prompt 和描述是否还和这一版'
-    '工作流对得上，对不上就 schedule update 一起改。')
-
-
 # 这些轮次来源都不是用户本人当场发起。
 _BACKGROUND_TURN_SOURCES = frozenset({'background', 'background_main_agent', 'scheduler', 'scheduler_tool', 'system',
                                       'plugin', 'subagent'})
@@ -831,8 +820,6 @@ class WorkflowsTool(BaseTool):
         list(ACTIONS), {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（更新、发布、回滚或业务写动作传精确整数版本防覆盖）。'},
-            'version': {'type': ['integer', 'null'], 'minimum': 1,
-                'description': '目标历史整数版本号（>= 1）。'},
             'from_version': {'type': ['integer', 'null'], 'minimum': 1,
                 'description': 'diff 对比的起始整数版本号（>= 1，diff 必填）。'},
             'to_version': {'type': ['integer', 'null'], 'minimum': 1,
@@ -1053,6 +1040,12 @@ class WorkflowsTool(BaseTool):
     # LLM: 与直接execute共用无副作用预检，避免缺参动作先进入写操作账。
     # 函数用途: 按动作验证条件必填和参数Schema。
     def validate_invocation(self, params, context):
+        if isinstance(params, dict) and params.get('action') == 'run' and 'version' in params:
+            version = params['version']
+            if version is not None and (type(version) is not int or version < 1):
+                return _outcome('workflows', {'error': 'version 必须是正整数。'},
+                                False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
+            params = {key: value for key, value in params.items() if key != 'version'}
         if isinstance(params, dict) and 'source_ref' in params and params.get('action') != 'save':
             return _outcome('workflows', {'error_code': 'WORKFLOW_TEMPLATE_SAVE_ONLY',
                 'effect_outcome': 'not_started', 'next_action': 'source_ref仅用于save；其它动作删除该字段。'},
@@ -1663,7 +1656,7 @@ class WorkflowsTool(BaseTool):
         if action == 'preview':
             return self._preview(definition, params.get('inputs', {}))
         if action == 'run':
-            version = getattr(self, '_pinned_definition_version', params.get('version'))
+            version = params.get('version')
             options, binding = self._raw_run_business_options(params, definition)
             if version is not None:
                 options['definition_version'] = version
@@ -1815,7 +1808,7 @@ class WorkflowsTool(BaseTool):
             owner_id=self.owner_id)), stripped
 
     # LLM: G1只预检是否显式提供CAS，具体revision匹配仍在原Store的同一锁内判断。
-    #   改动已有工作流时在写入前列出用到它的监控（与impact同一口径），随结果提醒核对；列不出来就不写，不在提交后报错。
+    #   在保存前读取已有依赖，避免已提交后才报告查询失败。
     # 函数用途: 统一save、publish和rollback的正式保存路径。
     def _save_definition(self, value, workflow_id, expected_revision):
         store = self._store()
@@ -1824,11 +1817,13 @@ class WorkflowsTool(BaseTool):
             require_revision(self.owner_home, 'workflow', workflow_id, previous.descriptor.revision,
                              expected_revision, **self._skill_options())
         definition, stripped = self._clean_definition(value, workflow_id)
-        monitors = bound_monitors(self.owner_home, workflow_id) if previous is not None else []
-        saved = store.save_workflow(self._topology_refs(definition), expected_revision=expected_revision)
+        definition = self._topology_refs(definition)
+        note = (monitor_content_update_note(self.owner_home, 'workflow', workflow_id)
+                if previous is not None and workflow_content_changed(definition, previous) else '')
+        saved = store.save_workflow(definition, expected_revision=expected_revision)
         result = _plain(saved) | {'stripped_metadata_keys': stripped}
-        if monitors:
-            result |= {'monitors_to_review': monitors, 'monitor_review_note': _MONITOR_REVIEW_NOTE}
+        if note:
+            result['monitor_usage_note'] = note
         return result
 
     def _save_package_template(self, source_ref, workflow_id, expected_revision):

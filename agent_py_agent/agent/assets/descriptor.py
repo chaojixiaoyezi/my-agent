@@ -371,6 +371,15 @@ def workflow_output_contract_version(metadata):
     return version
 
 
+def execution_target_label(target):
+    """将结构化脚本或工作流目标显示为资产引用。"""
+    if not isinstance(target, dict):
+        return ''
+    identifier = target.get('asset_id') or target.get('id')
+    kind = target.get('kind')
+    return f'{kind}:{identifier}' if kind in ('workflow', 'script') and identifier else ''
+
+
 # LLM: CAS、统计、展示、来源路径及候选观察不决定执行语义；代码与权威IO/访问/执行参数/依赖必须全部进入规范hash。
 # 函数用途: 为脚本和工作流生成与存储修订分离的执行内容身份，不读取文件或使用调用者提供的旧指纹。
 def execution_definition_ref(value, *, kind=None):

@@ -14,6 +14,7 @@ from ..assets.asset_dependents import (
     asset_projection,
     change_approval_error,
     model_metadata,
+    monitor_content_update_note,
     require_revision,
 )
 from ..assets.asset_description import (
@@ -36,7 +37,7 @@ from ..assets.descriptor import (
 )
 from ..assets.revision_history import get_version, list_versions, materialize_script
 from ..assets.script_effects import ScriptEffectsError, effects_guidance
-from ..assets.script_store import ScriptStore
+from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_diff import diff_versions, load_snapshot
 from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
@@ -1060,13 +1061,17 @@ class ScriptsTool(BaseTool):
             raise ValueError('代码必须为文本')
         if 'expected_revision' in params:
             options['expected_revision'] = params['expected_revision']
-        return _plain(self._store().save_script(descriptor, code, **options)) | {'stripped_metadata_keys': stripped}
+        changed = bool(prior) and _logic_ref(descriptor.to_dict() | options | {'code': code}) != _logic_ref(prior)
+        note = monitor_content_update_note(self.owner_home, 'script', params['script_id']) if changed else ''
+        result = _plain(self._store().save_script(descriptor, code, **options)) | {'stripped_metadata_keys': stripped}
+        if note:
+            result['monitor_usage_note'] = note
+        return result
 
     # 副作用声明只走最外层 effects 参数（metadata.effects 由宿主维护）；新建或改了逻辑时必须声明，不替模型补默认值。
     # 函数用途: 校验并写入 effects，沿用旧声明；缺失时按 SCRIPT_EFFECTS_REQUIRED 拒绝（写入前，effect not_started）。
     def _declared_effects(self, params, prior, descriptor):
         from ..assets.script_effects import SCRIPT_EFFECTS_KEY, validate_effects_declaration
-        from ..assets.script_store import _logic_ref
 
         previous = (prior.get('metadata') or {}).get(SCRIPT_EFFECTS_KEY) if isinstance(prior.get('metadata'), dict) else None
         options = {key: params.get(key, prior.get(key, value)) for key, value in
