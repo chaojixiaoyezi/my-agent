@@ -196,11 +196,11 @@ def test_tool_policies_and_schemas(api, tmp_path):
     tool = cls(tmp_path)
     ToolRuntime(tool.model_spec, tool.runtime_policy, tool)
     assert tool.model_spec.hints.default_deferred
-    for action in ('list', 'get'):
+    for action in ('find', 'view'):
         assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'read_only'
     for action in ('run', 'delete'):
         assert tool_effect_for_runtime_policy(tool.runtime_policy, {'action': action}) == 'dangerous'
-    assert 'override_data_sources' in api[0](tmp_path).model_spec.input_schema['properties']
+    assert 'credentials' in api[0](tmp_path).model_spec.input_schema['properties']
 
 
 # LLM: 纯参数预检不能创建Owner或调用后端；未知动作、错类型与条件缺参须在claim前拒绝。

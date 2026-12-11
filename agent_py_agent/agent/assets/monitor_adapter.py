@@ -267,7 +267,7 @@ def _schedule(job, binding):
     return result
 
 
-# LLM: 只读结构化字段：执行目标、规则工具/预检、skill_refs 与声明 uses；不解释 prompt 或描述正文，不执行动作。
+# LLM: 只读结构化字段：执行目标、规则工具/预检、skill_refs、声明 uses 与先跑脚本；不解释 prompt 或描述正文，不执行动作。
 # 函数用途: 汇总一个监控引用到的资产 {workflows, scripts, skills}，供描述符拓扑与调度工具 R4 提示共用。
 def monitor_asset_refs(job, base=None):
     from ..scheduler.monitor_state import monitor_declared_uses
@@ -283,6 +283,9 @@ def monitor_asset_refs(job, base=None):
     for item in (*declared['uses'], *(entry for rows in declared['rules'].values() for entry in rows)):
         key = item['kind'] + 's'
         refs[key] = list(dict.fromkeys([*refs.get(key, []), item['id']]))
+    # 先跑脚本也是监控在用的固定脚本：改它要提示、删它要先问、无人值守轮按 allow_self_repair 放行。
+    if pre_script := str(job.get('pre_script') or '').strip():
+        refs['scripts'] = list(dict.fromkeys([*refs.get('scripts', []), pre_script]))
     return refs
 
 

@@ -5,6 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation.claim_execution_binding import (
+    ClaimExecutionBinding,
+    bind_claim_execution,
+)
 from agent_py_agent.agent.scheduler.execution import with_scheduled_work
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.tests import test_space_shared_credential_pool as P
@@ -18,10 +22,7 @@ _PROBE = (
 
 
 def _save_script(space, script_id, code):
-    result = P._tool(space, 'scripts', {'action': 'register', 'effects': 'read_only', 'description': '合成巡检脚本',
-                                        'script_id': script_id, 'code': code,
-                                        'descriptor': {'name': '合成巡检', 'access_targets': [], 'data_sources': [],
-                                                       'credential_refs': [], 'io_contract': {'inputs': [], 'outputs': ['n']}}})
+    result = P._tool(space, 'scripts', {'action': 'save', 'script_id': script_id, 'description': '合成巡检脚本', 'code': code})
     assert result.ok, result.output
 
 
@@ -49,8 +50,8 @@ def _round(space, job_id, *, expect=None):
     signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run['run_id'])
     claimed = service.claim_wake(signal, now=at + 1)
     assert claimed.status == 'claimed'
-    agent.conversation_store.claims.acquire({'thread_id': signal.thread_id, 'task_id': run['run_id'],
-                                             'reason': 'scheduled_job_due'})
+    lease = agent.conversation_store.claims.acquire({'thread_id': signal.thread_id, 'task_id': run['run_id'],
+                                                     'reason': 'scheduled_job_due'})
     agent._current_run_params = RunParams(run_id=run['run_id'], task_id=run['run_id'],
         task_attributes={'conversation_thread_id': signal.thread_id},
         host_channel_actor=background_host_actor(agent, signal.thread_id, run['run_id']))
@@ -59,11 +60,14 @@ def _round(space, job_id, *, expect=None):
     scheduled = with_scheduled_work(deps, agent, service, claimed.claim, signal, now=at + 2)
     wake = {'wake_signal_id': signal.wake_signal_id, 'metadata': {'scheduler_prompt': '按脚本输出判断是否需要提醒我。'}}
     kwargs = {'thread_id': signal.thread_id, 'task_id': run['run_id'], 'reason': 'scheduled_job_due', 'wake_signal': wake}
-    if expect is None:
-        scheduled.run_once(kwargs)
-    else:
-        with pytest.raises(expect):
+    # 生产的后台片在 run_with_heartbeat 里绑定原 claim；先跑脚本在监控池线程里靠它发布执行身份。
+    binding = ClaimExecutionBinding(agent.conversation_store.claims, signal.thread_id, str(lease['claim_id']), '')
+    with bind_claim_execution(binding):
+        if expect is None:
             scheduled.run_once(kwargs)
+        else:
+            with pytest.raises(expect):
+                scheduled.run_once(kwargs)
     return SimpleNamespace(run_id=run['run_id'], model=model, service=service, claim=claimed.claim, at=at)
 
 
@@ -98,3 +102,43 @@ def test_stop_while_the_script_runs_never_records_done(tmp_path, monkeypatch):
     assert tasks.load(done.run_id).status == 'cancelled'
     active = space.agent.scheduler_repository.get_active_run(done.run_id)
     assert active is not None and active.get('status') != 'done'
+
+
+_TWO_SYSTEMS = (
+    'import json, os, pathlib\n'
+    'files = json.loads(os.environ.get("MY_AGENT_CREDENTIAL_FILES") or "{}")\n'
+    'ok = 0\n'
+    'for path in files.values():\n'
+    '    with open(path, encoding="utf-8") as fh:\n'
+    '        ok += bool(json.load(fh).get("values", {}).get("secret"))\n'
+    'drawer = pathlib.Path(os.environ["MY_AGENT_SCRIPT_DATA_DIR"])\n'
+    'seen = drawer / "seen.txt"\n'
+    'if not seen.exists():\n'
+    '    seen.write_text("1", encoding="utf-8")\n'
+    '    print(f"new: 1 systems={ok}")\n'
+)
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_two_bound_systems_reach_the_unattended_script_and_the_second_round_is_quiet(tmp_path, kind):
+    space = P._space(tmp_path, kind)
+    P._submit(space, P.LOG_PORTAL, secret=P._secret(kind, 'log'), alias=P.LOG_ALIAS)
+    P._submit(space, P.PORTAL, secret=P._secret(kind, 'portal'), alias='ops-portal')
+    saved = P._tool(space, 'scripts', {'action': 'save', 'script_id': 'two_systems',
+                                       'description': '登录两个系统，有新情况才打印', 'code': _TWO_SYSTEMS})
+    assert saved.ok, saved.output
+    job_id = _create_monitor(space, 'two_systems', targets=(P.LOG_ALIAS, 'ops-portal'))
+    first = _round(space, job_id)
+    assert len(first.model) == 1
+    prompt = first.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert 'new: 1 systems=2' in prompt, prompt
+    for secret in space.secrets:
+        assert secret not in prompt
+    P._finish_run(space, first)
+    second = _round(space, job_id)
+    assert second.model == [], 'nothing printed, so no model call'
+    rows, errors = space.agent.scheduler_repository.history(job_id=job_id)
+    assert not errors
+    row = next(item for item in rows if item['run_id'] == second.run_id)
+    assert row['status'] == 'done' and row.get('delivery_reason') == 'pre_script_quiet'
+    assert int(row.get('model_call_count') or 0) == 0

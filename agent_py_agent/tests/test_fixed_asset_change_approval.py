@@ -1,6 +1,6 @@
-# LLM: 真实SimpleAgent注册的scripts/workflows/schedule工具与真实调度账本，TUI(local/main)与飞书owner同测；不调用模型。
-# 模块用途: 守住12-11用户决定：前台轮改已有固定脚本/工作流直接改、不要求引用用户原话；删除正被工作流或监控使用的
-#   资产时第一次只告诉模型谁在用、不删，用户回答后的下一轮再删；无人值守轮次一律不能改，监控allow_self_repair全覆盖时
+# LLM: 真实SimpleAgent注册的scripts/schedule工具与真实调度账本，TUI(local/main)与飞书owner同测；不调用模型。
+# 模块用途: 守住12-11用户决定：前台轮改已有固定脚本直接改、不要求引用用户原话；删除正被监控（先跑脚本）使用的
+#   脚本时第一次只告诉模型谁在用、不删，用户回答后的下一轮再删；无人值守轮次一律不能改，监控allow_self_repair全覆盖时
 #   可自修；描述同步与新建不受影响；已取消的change_basis传了明确拒绝。
 import json
 from types import SimpleNamespace
@@ -26,20 +26,7 @@ CODE_V1 = "import json\nprint(json.dumps({'ok': True}))\n"
 CODE_V2 = "import json\nprint(json.dumps({'ok': True, 'v': 2}))\n"
 
 
-def _descriptor(asset_id, kind="script"):
-    return {"id": asset_id, "kind": kind, "name": asset_id, "access_targets": [], "data_sources": [],
-            "credential_refs": [], "io_contract": {"inputs": [], "outputs": ["ok"] if kind == "script" else []}}
-
-
-def _definition(changed=False):
-    steps = [{"step_id": "check", "name": "检查邮箱", "mode": "deterministic_script", "script_id": "check_mail"}]
-    if changed:
-        # 多一步才是逻辑改动（步骤名属展示，不算）。
-        steps.append({"step_id": "recheck", "name": "复查", "mode": "deterministic_script", "script_id": "check_mail"})
-    return {"descriptor": _descriptor("mail_flow", "workflow"), "steps": steps}
-
-
-# LLM: 宿主侧建好固定脚本、工作流与一个用到工作流的监控（不经模型批准门，代表用户早先建好的资产）。
+# LLM: 宿主侧建好固定脚本与一个先跑该脚本的监控（不经模型批准门，代表用户早先建好的资产）。
 # 函数用途: 构造指定owner的代理并种下资产，返回(agent, job_id)。
 def _seeded(tmp_path, monkeypatch, identity, *, self_repair=False):
     monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
@@ -48,19 +35,16 @@ def _seeded(tmp_path, monkeypatch, identity, *, self_repair=False):
                                     enable_tools=True, my_agent_owner_provider=provider, my_agent_owner_kind=kind,
                                     my_agent_owner_id=owner), tmp_path / "ws")
     seed = RunParams(run_id="seed", request_id="seed", attempt_id="seed", save=False, source="gateway",
-                     root_user_prompt="建好邮箱巡检：脚本、工作流和监控")
+                     root_user_prompt="建好邮箱巡检：脚本和监控")
     with host_turn_scope(agent, "", seed, reason="seed", tool_rounds=1) as turn:
         _ok(_tool(agent, "scripts", action="save", script_id="check_mail",
                   code=CODE_V1, description="检查邮箱是否可用"))
-        _ok(_tool(agent, "workflows", action="save", workflow_id="mail_flow", definition=_definition(),
-                  description="跑 check_mail 检查邮箱"))
         turn.runtime_status = "ok"
     request = SchedulerJobCreateRequest(
         name="邮箱巡检", prompt="检查邮箱", thread_id="tui-thread", source_thread_id="tui-thread", creator={"local": True},
         schedule={"kind": "every", "every_seconds": 1800, "timezone": "UTC", "anchor_at": 1000}, now=1000.0,
-        precheck={"tool_name": "read_file", "arguments": {"path": "inbox.txt"}},
-        asset_change=MonitorAssetChange(description="每 30 分钟跑 mail_flow", uses=[{"kind": "workflow", "id": "mail_flow"}],
-                                        allow_self_repair=True if self_repair else None))
+        pre_script="check_mail",
+        asset_change=MonitorAssetChange(description="每 30 分钟先跑 check_mail", allow_self_repair=True if self_repair else None))
     job = agent.scheduler_repository.create_job(request)[0]
     return agent, job["job_id"]
 
@@ -98,19 +82,15 @@ def _in_run(agent, source, prompt, calls, *, run_id=None, request_id=None):
 @pytest.mark.parametrize("identity", IDENTITIES)
 def test_unattended_round_cannot_change_fixed_assets(tmp_path, monkeypatch, identity):
     agent, job_id = _seeded(tmp_path, monkeypatch, identity)
-    script_update, wf_save, wf_delete, wf_bind, script_delete, new_script = _in_run(
+    script_update, script_delete, new_script = _in_run(
         agent, "background_main_agent", "资产需要修复", [
             lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V2,
                           description="检查邮箱是否可用（v2）"),
-            lambda: _tool(agent, "workflows", action="save", workflow_id="mail_flow", definition=_definition(changed=True),
-                          description="跑改过的 check_mail", expected_revision=1),
-            lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
-            lambda: _tool(agent, "workflows", action="bind_skill", workflow_id="mail_flow", step_id="check", skill_id="x"),
             lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
             lambda: _tool(agent, "scripts", action="save", script_id="probe_new",
                           code=CODE_V1, description="新建的临时探针"),
         ])
-    for pair in (script_update, wf_save, wf_delete, wf_bind, script_delete):
+    for pair in (script_update, script_delete):
         payload = _refused(pair, unattended=True)
         assert payload["monitors"] == [job_id] and payload["monitors_without_self_repair"] == [job_id]
         assert "allow_self_repair" in payload["next_action"]
@@ -127,8 +107,8 @@ def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_an
                       code=CODE_V2, description="v2"),
         lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V1,
                       description="v1", change_basis="你直接把 check_mail 脚本改好吧"),
-        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
-        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
+        lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
+        lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
         lambda: _tool(agent, "scripts", action="save", script_id="scratch",
                       code=CODE_V1, description="没人用的临时脚本"),
         lambda: _tool(agent, "scripts", action="delete", script_id="scratch"),
@@ -144,25 +124,23 @@ def test_user_turn_changes_directly_and_deleting_what_is_in_use_waits_for_the_an
         assert payload["monitors"] == [job_id] and "邮箱巡检" in payload["error"] and "下一轮" in payload["next_action"]
     _ok(scratch)
     assert _ok(scratch_delete)["deleted"] is True
-    assert _ok(_tool(agent, "workflows", action="get", workflow_id="mail_flow"))["descriptor"]["id"] == "mail_flow"
+    assert _ok(_tool(agent, "scripts", action="view", script_id="check_mail"))["code"] == CODE_V2
     # 同一会话任务的下一条消息沿用同一 run_id（宿主按 task 续挂），只有 request_id 换新。
     (answered,) = _in_run(agent, "gateway", "删吧，监控我自己处理", [
-        lambda: _tool(agent, "workflows", action="delete", workflow_id="mail_flow"),
+        lambda: _tool(agent, "scripts", action="delete", script_id="check_mail"),
     ], run_id="turn-1", request_id="req-turn-2")
     assert _ok(answered)["deleted"] is True
-    assert _ok(_tool(agent, "scripts", action="view", script_id="check_mail"))["code"] == CODE_V2
+    gone, _payload = _tool(agent, "scripts", action="view", script_id="check_mail")
+    assert not gone.ok and gone.error_code == "RESOURCE_NOT_FOUND"
 
 
 @pytest.mark.parametrize("identity", IDENTITIES)
 def test_self_repair_monitor_lets_unattended_round_fix(tmp_path, monkeypatch, identity):
     agent, job_id = _seeded(tmp_path, monkeypatch, identity, self_repair=True)
-    script_update, wf_save = _in_run(agent, "background_main_agent", "资产需要修复", [
+    (script_update,) = _in_run(agent, "background_main_agent", "资产需要修复", [
         lambda: _tool(agent, "scripts", action="save", script_id="check_mail", code=CODE_V2, description="v2"),
-        lambda: _tool(agent, "workflows", action="save", workflow_id="mail_flow", definition=_definition(changed=True),
-                      description="跑改过的 check_mail", expected_revision=1),
     ])
     _ok(script_update)
-    _ok(wf_save)
 
 
 # LLM: 与 S1 调度工具测试同一轻量宿主：真实 ConversationStore/SchedulerRepository/ScheduleTool，本机 main 与飞书 owner 各一份账本。
@@ -196,7 +174,8 @@ def test_allow_self_repair_switch_is_the_users_call(tmp_path, owner):
     created = _ok(_schedule(host, "gateway", "每 30 分钟检查一次邮箱", action="create", name="邮箱巡检", prompt="检查邮箱",
                             description="每 30 分钟检查邮箱", schedule_kind="every", every_seconds=1800,
                             __tool_call_id="c1"))["job"]
-    job_id, version = created["job_id"], created["version"]
+    job_id = created["job_id"]
+    version = host.scheduler_repository.get_job(job_id)["version"]
     assert created.get("allow_self_repair") is False
     refused, _ = _schedule(host, "background_main_agent", text, action="update", job_id=job_id, allow_self_repair=True)
     assert not refused.ok and refused.error_code == "ASSET_CHANGE_APPROVAL_REQUIRED"

@@ -97,7 +97,7 @@ def test_explicit_learning_source_cannot_override_bot(thread_source):
 @pytest.mark.parametrize("tool,args,expected", [
     ("read_file", {}, True), ("session_search", {}, True), ("remember", {"action": "list"}, True),
     ("remember", {"action": "add"}, False), ("remember", {}, False),
-    ("scripts", {"action": "get"}, True), ("scripts", {"action": "run"}, False),
+    ("scripts", {"action": "view"}, True), ("scripts", {"action": "run"}, False),
     ("workflows", {"action": "run"}, False), ("run_command", {"command": "pwd"}, False),
     ("write_file", {}, False), ("create_subagents", {}, False), ("audit_group_invoke_asset", {}, False),
     ("mcp_unknown_get", {}, False), ("user_config", {"action": "set"}, False),

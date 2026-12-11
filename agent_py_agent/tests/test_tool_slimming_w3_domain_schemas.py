@@ -125,7 +125,7 @@ def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
     sched_props = build_schedule_tool_model_spec().input_schema["properties"]
     assert "targets" in sched_props["delivery"]["properties"]
     assert "pre_script" in sched_props and "pre_script_inputs" in sched_props
-    assert "access_targets" in ScriptsTool.model_spec.input_schema["properties"]["descriptor"]["properties"]
+    assert "credentials" in ScriptsTool.model_spec.input_schema["properties"]
 
     # 验证相邻编排与消息工具之间的区分引导（avoid_when）。
     scripts_avoid = " ".join(ScriptsTool.model_spec.hints.avoid_when)

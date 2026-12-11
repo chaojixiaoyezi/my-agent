@@ -146,12 +146,12 @@ class AssetMutationLedger:
                 return
             safe_asset_id(asset_id)
             key = 'script:' + asset_id
-            if args.get('action') in ('register', 'update') and value.get('ok') is True:
-                code = args.get('code', args.get('entry_source'))
+            if args.get('action') == 'save' and value.get('saved') is True:
+                code = args.get('code')
                 if isinstance(code, str):
                     self._mutation(book, key, code.encode(), len(code.encode()), tool_name=name,
                                    call_id=call_id, observed_at=timestamp, asset_id=asset_id,
-                                   existing=args['action'] == 'update')
+                                   existing=int(value.get('revision') or 1) > 1)
             elif args.get('action') == 'run':
                 if key not in book['targets'] and len(book['targets']) >= self.max_targets:
                     return
