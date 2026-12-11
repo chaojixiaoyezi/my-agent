@@ -56,7 +56,19 @@ def _round(space, job_id, *, expect=None):
         task_attributes={'conversation_thread_id': signal.thread_id},
         host_channel_actor=background_host_actor(agent, signal.thread_id, run['run_id']))
     model = []
-    deps = _ScheduledDeps(run_once=lambda kwargs: model.append(kwargs), terminal_task=lambda _task: False)
+
+    def run_once(kwargs):
+        # 模型轮的第一步与生产相同：在同一 claim 上为本任务绑定新的执行轮；先跑脚本留下的执行状态不能挡住它。
+        from dataclasses import replace
+
+        from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_turn_params
+        from agent_py_agent.agent.scheduler import execution
+
+        params = replace(execution._pre_script_params(agent, service, claimed.claim, kwargs), source='background_main_agent')
+        _bind_main_agent_turn_params(agent, '按脚本输出判断是否需要提醒我。', params)
+        model.append(kwargs)
+
+    deps = _ScheduledDeps(run_once=run_once, terminal_task=lambda _task: False)
     scheduled = with_scheduled_work(deps, agent, service, claimed.claim, signal, now=at + 2)
     wake = {'wake_signal_id': signal.wake_signal_id, 'metadata': {'scheduler_prompt': '按脚本输出判断是否需要提醒我。'}}
     kwargs = {'thread_id': signal.thread_id, 'task_id': run['run_id'], 'reason': 'scheduled_job_due', 'wake_signal': wake}
@@ -142,3 +154,17 @@ def test_two_bound_systems_reach_the_unattended_script_and_the_second_round_is_q
     row = next(item for item in rows if item['run_id'] == second.run_id)
     assert row['status'] == 'done' and row.get('delivery_reason') == 'pre_script_quiet'
     assert int(row.get('model_call_count') or 0) == 0
+
+
+@pytest.mark.parametrize('kind', ('user', 'main'))
+def test_failed_pre_script_still_reaches_the_model(tmp_path, kind):
+    space = P._space(tmp_path, kind)
+    _save_script(space, 'broken', 'import sys\nsys.stderr.write("login 500\\n")\nsys.exit(3)\n')
+    job_id = _create_monitor(space, 'broken')
+    done = _round(space, job_id)
+    assert len(done.model) == 1, 'a failed script must still hand its error to the model'
+    prompt = done.model[0]['wake_signal']['metadata']['scheduler_prompt']
+    assert '退出码：3' in prompt and 'login 500' in prompt and '脚本出错了' in prompt, prompt
+    observation = space.agent.scheduler_repository.get_active_run(done.run_id)['pre_script_observation']
+    assert observation['status'] == 'failed', observation
+

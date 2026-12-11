@@ -402,7 +402,8 @@ def _execute_pre_script_tool(agent, params, arguments):
                                                           execution_states=execution.states, actor="host"))
             if is_interrupted():
                 raise InterruptedError("先跑脚本已中断")
-            turn.runtime_status = "ok" if execution.result.ok else "failed"
+            # 脚本失败是交给模型的结果，不是这轮宿主执行失败；记成失败会让紧接着的模型轮无法在同一任务上开新执行轮。
+            turn.runtime_status = "ok"
             result = execution.result
             output = getattr(result, "output", None)
             details = (getattr(result, "metadata", None) or {}).get("handler_details")
