@@ -2607,7 +2607,8 @@ def test_manual_compact_stop_interrupts_provider_and_preserves_generation(tmp_pa
                 },
             ),
         )
-        worker.join(timeout=2)
+        # 停止后 worker 一退出 join 就返回；慢 CI 机上摘要中断与收尾可超过 2 秒，等待上限不缩成计时断言。
+        worker.join(timeout=30)
 
         assert stop.ok is True
         assert stop.delivery_status == "accepted"
@@ -4074,7 +4075,9 @@ assert not [thread for thread in threading.enumerate() if thread is not threadin
         environment["PYTHON_GIL"] = os.environ["PYTHON_GIL"]
     result = _run_stop_fixture_child(script, [str(tmp_path / 'work'), case,
         str(Path(__file__).resolve()), str(Path(pytest.__file__).resolve().parent.parent)],
-        cwd=Path(__file__).resolve().parents[2], environment=environment, handshake_root=tmp_path)
+        cwd=Path(__file__).resolve().parents[2], environment=environment, handshake_root=tmp_path,
+        # child 要导入产品与本测试模块：慢 CI 机上 5 秒不够；只放宽这里的等待上限，正常一退出即返回。
+        behavior_timeout=60.0)
     assert result.returncode == 0, result.stderr.decode('utf-8', 'replace')
 
 
@@ -4108,8 +4111,8 @@ ENTER_STATEMENT
 
 
 # LLM: 只启动本次临时合成child；参数、HOME和工作目录全部属于当前测试，不接真实产品配置。
-# 函数用途: 为负例提供原helper的最小调用，预算由用例显式收紧，不修改正式30+5默认值。
-def _run_stop_fixture_probe(tmp_path, script, *, startup_timeout=2.0, behavior_timeout=0.2):
+# 函数用途: 为负例提供原helper的最小调用；默认沿用正式30+5预算（子进程一退出即返回），只有测截止的用例显式收紧。
+def _run_stop_fixture_probe(tmp_path, script, *, startup_timeout=30.0, behavior_timeout=5.0):
     import os
 
     environment = {'PATH': os.defpath, 'HOME': str(tmp_path / 'home'), 'MY_AGENT_HOME': str(tmp_path / 'home/my-agent'),
@@ -4130,7 +4133,7 @@ def test_stop_fixture_startup_deadline_never_ready_reaps_own_child(tmp_path, rec
 
 def test_stop_fixture_behavior_deadline_stuck_entry_keeps_failure(tmp_path, record_property):
     with pytest.raises(_StopFixtureChildFailure) as caught:
-        _run_stop_fixture_probe(tmp_path, _stop_fixture_probe_script('time.sleep(60)'))
+        _run_stop_fixture_probe(tmp_path, _stop_fixture_probe_script('time.sleep(60)'), behavior_timeout=0.2)
     assert caught.value.stage == 'behavior_timeout'
     assert caught.value.child_reaped and caught.value.child_returncode is not None
     assert caught.value.cleanup_error is None
