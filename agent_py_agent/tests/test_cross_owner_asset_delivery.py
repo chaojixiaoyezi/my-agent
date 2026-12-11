@@ -502,8 +502,8 @@ def test_disabled_workflow_rejects_new_and_resumed_runs(tmp_path, resume):
 
 # LLM: 步骤引用关闭的脚本或Skill属于硬门，不走on_error=skip或分析兜底。
 # 函数用途: 验证工作流引用资产的真实禁用检查发生在执行前。
-@pytest.mark.parametrize('kind', ['script', 'skill'])
-def test_workflow_step_cannot_execute_disabled_dependency(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize('kind,reference', [('script', 'dep'), ('skill', 'dep'), ('skill', 'owner:dep')])
+def test_workflow_step_cannot_execute_disabled_dependency(tmp_path, monkeypatch, kind, reference):
     from agent_py_agent.agent.assets.workflow_store import WorkflowStepSpec
     from agent_py_agent.agent.workflows.engine import WorkflowEngine
 
@@ -514,11 +514,36 @@ def test_workflow_step_cannot_execute_disabled_dependency(tmp_path, monkeypatch,
         path = tmp_path / 'skills/dep/SKILL.md'
         path.parent.mkdir(parents=True)
         path.write_text('---\nname: dep\ndescription: fixture\nenabled: false\n---\n合成技能。')
-        step = WorkflowStepSpec('s', '步骤', 'llm_skill_analysis', skill_ids=('dep',), on_error='skip')
+        step = WorkflowStepSpec('s', '步骤', 'llm_skill_analysis', skill_ids=(reference,), on_error='skip')
     engine = WorkflowEngine(tmp_path, analysis_handler=lambda *args: pytest.fail('禁用Skill不得分析'))
     monkeypatch.setattr(engine.runner, 'run_script', lambda *args, **kwargs: pytest.fail('禁用脚本不得执行'))
     result = engine.run_workflow(WorkflowDefinition(AssetDescriptor('flow', 'workflow', '流程'), (step,)))
     assert result.status == 'failed' and result.steps[0].error_code == 'ASSET_DISABLED_BY_OWNER'
+    message = result.steps[0].error_message
+    assert f'（{kind}，{reference}）' in message and '本人名下同一资产的描述符 id' in message
+    for instruction in ('是否启用', '本人同意后', '现有审批', 'asset_delivery(action="toggle"', 'enabled=true', '读回启用状态'):
+        assert instruction in message
+
+
+@pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/ou_fixture'])
+def test_disabled_skill_activation_route_uses_owners_asset_id(kit, owner):
+    from agent_py_agent.agent.assets.skill_adapter import get_owner_skill_descriptor
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.tooling.asset_delivery_tool import AssetDeliveryTool
+    from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
+    from agent_py_agent.tests.test_tool_operation_idempotency import _registry
+
+    home = kit.root / 'owners' / owner
+    path = home / 'skills/guide/SKILL.md'
+    path.parent.mkdir(parents=True)
+    path.write_text('---\nname: guide\nenabled: false\n---\n合成技能。')
+    descriptor = get_owner_skill_descriptor(home, 'owner:guide')
+    assert descriptor['enabled'] is False
+    tool = AssetDeliveryTool(kit.root, owner)
+    registry = _registry(kit.root, LocalStore(kit.root / 'operations.db', enable_fts=False), tool, owner_id=owner)
+    reply = execute_approved_registry_test_call(registry, 'asset_delivery', {
+        'action': 'toggle', 'asset_kind': descriptor['kind'], 'asset_id': descriptor['id'], 'enabled': True})
+    assert reply.ok and get_owner_skill_descriptor(home, 'owner:guide')['enabled'] is True
 
 
 # LLM: 测试沿原SkillsService、adapter和snapshot读口，不创建第二份技能索引或仅假造enabled条目。
