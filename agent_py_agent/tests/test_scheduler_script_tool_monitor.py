@@ -500,7 +500,9 @@ def test_internal_only_not_applicable_reply_never_suppresses_monitor_notice(tmp_
         notices = [m for m in rows if (m.metadata or {}).get("monitor_attention_notice")]
         visible = [m for m in rows if m.content.strip()]
         assert visible == notices and len(notices) == 1
-        assert not any((m.metadata or {}).get("background_delivery_reason") for m in rows)
+        # 普通后台回复一条都没写；提醒本身带 monitor_attention 投递原因，开着的 TUI 才能经通知页实时显示。
+        assert not any((m.metadata or {}).get("background_delivery_reason") for m in rows if m not in notices)
+        assert notices[0].metadata["background_delivery_reason"] == "monitor_attention"
         assert notices[0].metadata["monitor_attention_notice"]["event"] == "first_failure"
     finally:
         agent.scheduler_service.monitor_pool.shutdown()
