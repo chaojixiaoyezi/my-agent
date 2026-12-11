@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from contextlib import nullcontext
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..conversation.control_commands import ConversationControlResult
@@ -179,10 +180,18 @@ def execute_schedule_control(agent, command, scope):
         creator_display = job['creator_display']
         with _new_monitor_work_guard(agent, repo, scope, operation):
             job = {**_apply_monitor_control(repo, job, operation, parts), 'creator_display': creator_display}
-        text = f"监控名（{job.get('alias',job['job_id'])}）：{job['name']}  run次数:{job.get('run_count','未知')}  status:{_state(job)}  创建者:{job.get('creator_display', '身份待核验')}"
+        from .asset_view_control import clean_view_text, fit_im_message
+
+        safe_job_name = clean_view_text(str(job['name'])) or str(job['name'])
+        safe_creator = clean_view_text(str(job.get('creator_display', '身份待核验'))) or '身份待核验'
+        text = f"监控名（{job.get('alias',job['job_id'])}）：{safe_job_name}  run次数:{job.get('run_count','未知')}  status:{_state(job)}  创建者:{safe_creator}"
         if operation == 'get':
-            detail, facts = _monitor_detail(agent, repo, job)
-            return _result(True, _space_label(scope)+'\n'+text+'\n'+detail, {'job_id':job['job_id'],'version':job['version'], **facts})
+            from ..conversation.channels import supports_transcript_delivery
+
+            surface = 'local' if supports_transcript_delivery(scope.channel) else 'im'
+            detail, facts = _monitor_detail(agent, repo, job, surface=surface)
+            body = fit_im_message(_space_label(scope) + '\n' + text + '\n' + detail, surface=surface)
+            return _result(True, body, {'job_id': job['job_id'], 'version': job['version'], **facts})
         rules = job.get('rules') or [{'id':'rule1','name':job['name'],'use_llm':True,'enabled':True}]
         text += '\n' + '\n'.join(f"{r['id']}：{r['name'][:80]}（{'LLM' if r['use_llm'] else 'NO'}）{' stop' if not r['enabled'] else ''}" for r in rules)
         text += f"\n通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）"
@@ -218,10 +227,78 @@ def _state(job):
     return 'running' if job['status']=='active' else 'stop'
 
 
-# LLM: 详情只读原 job 与它的描述旁路文件；顺序固定：描述、逻辑版本、新建依据、规则（时间/是否用模型/uses）、执行目标、
-#   前后置检查、通知。飞书与 TUI 共用同一段文本，长描述由飞书出站按 8000 字分片，不在这里截断正文。
+def _monitor_owner_context(agent, repository):
+    owner_agent = agent
+    if getattr(agent, 'scheduler_repository', None) is not repository:
+        try:
+            owner_agent = _control_agent(agent, repository)
+        except Exception:
+            owner_agent = agent
+    home_dir = getattr(getattr(owner_agent, 'home_paths', None), 'owner_home_dir', None)
+    root = Path(repository.root).absolute()
+    if home_dir is not None and getattr(owner_agent, 'scheduler_repository', None) is repository:
+        return owner_agent, Path(home_dir).absolute()
+    if root.name == 'scheduler' and root.parent.name == 'data':
+        return owner_agent, root.parent.parent
+    if root.name == 'scheduler':
+        return owner_agent, root.parent
+    return owner_agent, (Path(home_dir).absolute() if home_dir is not None else None)
+
+
+def _collect_monitor_used_refs(owner_home, job) -> tuple[dict[str, list[str]], list[str]]:
+    from ..assets.monitor_adapter import (
+        _read_object,
+        _scheduler_skill_ids,
+        _target_refs,
+        monitor_asset_refs,
+    )
+
+    binding = None
+    if owner_home is not None:
+        try:
+            binding = _read_object(owner_home, ('data', 'monitors', str(job['job_id']) + '.json'))
+        except (OSError, ValueError, TypeError):
+            binding = None
+    base_refs = binding.get('refs') if isinstance(binding, dict) and isinstance(binding.get('refs'), dict) else None
+    refs = monitor_asset_refs(job, base_refs)
+    target_workflows = [asset_id for kind, asset_id in _target_refs(job) if kind == 'workflow']
+    for rule in job.get('rules') or ():
+        if not isinstance(rule, dict):
+            continue
+        for kind, asset_id in _target_refs(rule):
+            key = kind + 's'
+            refs[key] = list(dict.fromkeys([*refs.get(key, []), asset_id]))
+            if kind == 'workflow':
+                target_workflows.append(asset_id)
+        if isinstance(rule.get('skill_refs'), list) and rule['skill_refs']:
+            refs['skills'] = list(dict.fromkeys([*refs.get('skills', []), *_scheduler_skill_ids(rule['skill_refs'])]))
+    if isinstance(binding, dict) and isinstance(binding.get('metadata'), dict):
+        for tkey in ('execution_target', 'base_target'):
+            btarget = binding['metadata'].get(tkey)
+            if isinstance(btarget, dict):
+                for kind, asset_id in _target_refs({'execution_target': btarget}):
+                    key = kind + 's'
+                    refs[key] = list(dict.fromkeys([*refs.get(key, []), asset_id]))
+                    if kind == 'workflow' and not target_workflows:
+                        target_workflows.append(asset_id)
+    return refs, list(dict.fromkeys(target_workflows))
+
+
+# LLM: 详情只读原 job、描述旁路与被引用资产的轻量定义/描述首行；顺序固定：监控描述（本机全量/IM 按 max_im_chars 截断）、
+#   用了（各引用资产的类型/名称/描述首行）、目标工作流步骤（上限 8 行）、创建依据、规则、执行目标、前后置检查、通知。
+#   不向用户打印逻辑版本或"第N版"等版本噪音，存储与返回 details 的内部字段保持不变。
 # 函数用途: 生成 /schedule <ID> 详情正文（首行之后的部分）及结构化事实。
-def _monitor_detail(agent, repository, job):
+def _monitor_detail(
+    agent,
+    repository,
+    job,
+    *,
+    surface='local',
+    max_im_chars=1500,
+    max_workflow_steps=8,
+    max_im_used_assets=16,
+    max_im_rules=12,
+):
     from ..assets.asset_description import description_view
     from ..scheduler.monitor_state import (
         declared_rule_uses,
@@ -229,37 +306,89 @@ def _monitor_detail(agent, repository, job):
         monitor_logic_version,
         read_description_block,
     )
+    from .asset_view_control import (
+        clean_view_text,
+        format_used_asset_label,
+        format_workflow_step_lines,
+        resolve_owner_asset_catalog,
+        step_asset_refs,
+        trim_description_for_surface,
+    )
 
     view = description_view(read_description_block(repository.root, job['job_id'], owner=repository.owner))
-    lines = []
-    if view['revision']:
-        by = (view['updated_by'] or {}).get('display') or view['source']
-        lines.append(f"描述（第{view['revision']}版，{_time(view['updated_at'], agent)}，{by}）：")
-        lines.append(view['text'])
-    else:
-        lines.append('描述：暂无描述')
     logic_version = monitor_logic_version(job)
-    lines.append(f'逻辑版本：v{logic_version}')
+    owner_agent, owner_home = _monitor_owner_context(agent, repository)
+    refs, target_workflows = _collect_monitor_used_refs(owner_home, job)
+    lookup = resolve_owner_asset_catalog(
+        owner_agent, owner_home,
+        workflow_ids=refs.get('workflows', ()),
+        script_ids=refs.get('scripts', ()),
+        skill_refs=refs.get('skills', ()),
+    )
+
+    lines = []
+    desc_text = trim_description_for_surface(view['text'], surface=surface, max_im_chars=max_im_chars)
+    lines.append(f'描述：{desc_text}' if desc_text else '描述：暂无描述')
+
+    used_items = [
+        f"- {format_used_asset_label(kind, asset_id, asset_lookup=lookup)}"
+        for kind, key in (('workflow', 'workflows'), ('script', 'scripts'), ('skill', 'skills'))
+        for asset_id in refs.get(key, ())
+    ]
+    if not used_items:
+        lines.append('用了：无')
+    else:
+        shown_used = used_items[:max_im_used_assets] if surface == 'im' else used_items
+        lines.append('用了：')
+        lines.extend(shown_used)
+        if len(shown_used) < len(used_items):
+            lines.append(f'…共 {len(used_items)} 项')
+
+    target_defs = [(wid, info) for wid in target_workflows
+                   if isinstance(info := lookup('workflow', wid), dict) and info.get('steps')]
+    if target_defs:
+        extra_wf, extra_sc, extra_sk = list(refs.get('workflows', ())), list(refs.get('scripts', ())), list(refs.get('skills', ()))
+        for _wid, info in target_defs:
+            step_refs = step_asset_refs(list(info['steps'])[:max_workflow_steps])
+            extra_wf.extend(step_refs['workflows'])
+            extra_sc.extend(step_refs['scripts'])
+            extra_sk.extend(step_refs['skills'])
+        step_lookup = resolve_owner_asset_catalog(
+            owner_agent, owner_home,
+            workflow_ids=extra_wf, script_ids=extra_sc, skill_refs=extra_sk,
+        )
+        multi_targets = len(target_defs) > 1
+        for _wid, info in target_defs:
+            lines.append(f"步骤（{info['name']}）：" if multi_targets else '步骤：')
+            lines.extend(format_workflow_step_lines(
+                info['steps'], edges=info.get('edges') or (),
+                asset_lookup=step_lookup, max_lines=max_workflow_steps,
+            ))
+
     if job.get('creation_basis'):
-        lines.append(f"创建依据：{job['creation_basis']}")
+        lines.append(f"创建依据：{clean_view_text(str(job['creation_basis']))}")
     composite = bool(job.get('rules'))
     rules = job.get('rules') or [{**job, 'id': 'rule1', 'use_llm': True, 'enabled': True}]
     rule_uses = declared_rule_uses(job) if composite else {'rule1': declared_uses(job)}
-    for rule in rules:
+    shown_rules = rules[:max_im_rules] if surface == 'im' else rules
+    for rule in shown_rules:
         uses = rule_uses.get(rule['id']) or []
-        lines.append(f"{rule['id']}：{rule['name'][:80]}（{'LLM' if rule['use_llm'] else 'NO'}）{' stop' if not rule['enabled'] else ''}"
+        rule_name = clean_view_text(str(rule.get('name') or ''))[:80]
+        lines.append(f"{rule['id']}：{rule_name}（{'LLM' if rule['use_llm'] else 'NO'}）{' stop' if not rule['enabled'] else ''}"
                      f"  时间：{_schedule_text(rule.get('schedule') or {}, agent)}"
                      f"  引用：{'、'.join(item['kind'] + ':' + item['id'] for item in uses) or '无'}")
+    if len(shown_rules) < len(rules):
+        lines.append(f'…共 {len(rules)} 条规则')
     if composite and declared_uses(job):
         lines.append('监控级引用：' + '、'.join(item['kind'] + ':' + item['id'] for item in declared_uses(job)))
-    lines.append('执行目标：' + _per_rule(rules, composite, lambda row: _target_text(row.get('execution_target')), '无（由模型按提示词执行）'))
-    lines.append('前置检查：' + _per_rule(rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
-                 + '；后置检查：' + _per_rule(rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
+    lines.append('执行目标：' + _per_rule(shown_rules, composite, lambda row: _target_text(row.get('execution_target')), '无（由模型按提示词执行）'))
+    lines.append('前置检查：' + _per_rule(shown_rules, composite, lambda row: _precheck_text(row.get('precheck')), '无')
+                 + '；后置检查：' + _per_rule(shown_rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无'))
     lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
     from ..scheduler.monitor_shadow import shadow_status_line
     shadow = shadow_status_line(agent, repository, job['job_id'])
     if shadow:
-        lines.append(shadow)
+        lines.append(clean_view_text(shadow))
     return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
 
 
