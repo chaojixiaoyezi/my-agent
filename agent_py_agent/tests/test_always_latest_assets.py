@@ -125,6 +125,9 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     assert row['structured_result']['output_data' if kind == 'script' else 'final_output'] == {'value': 'new'}
     assert row['target_start']['definition'] == execution_definition_ref(kind, identifier, current)
     assert row['execution_definition_ref'] == frozen
+    from agent_py_agent.agent.scheduler.tool import _run_projection
+    # history 给模型看的是这一轮实际用的定义，不是建监控时的旧引用。
+    assert _run_projection(row)['execution_definition_ref'] == execution_definition_ref(kind, identifier, current)
     assert not owner_agent.backend.prompts
 
 

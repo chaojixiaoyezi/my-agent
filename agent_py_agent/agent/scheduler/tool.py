@@ -1722,7 +1722,8 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
     if not metadata_only:
         payload.update({
             'execution_target': run.get('execution_target'),
-            'execution_definition_ref': run.get('execution_definition_ref'),
+            # 目标开跑时记下的才是这一轮实际用的定义；建监控时的引用只在还没开跑时兜底。
+            'execution_definition_ref': (run.get('target_start') or {}).get('definition') or run.get('execution_definition_ref'),
             'definition_generation': run.get('definition_generation'),
             'model_call_count': run.get('model_call_count'),
             "postcheck_checks": list(postcheck_obs.get("checks") or [])[:8],
