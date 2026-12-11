@@ -237,7 +237,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "99b781c7f54784ca7a77f7e88e31e1142759f72994383e5e2650d2131e9dcff6",
+    "body_hash": "a200902f60bd40600264ccbfb4be1759d1386084ef7d98a5bddcd10f5213b4a7",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -1361,7 +1361,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "搜索或读取本轮授权的Skill/能力包；任务匹配专业方法时先读。search用query，不能传resource_path；get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；不要用文件工具猜安装路径，正文里的业务路径不等于包成员。has_more时继续分页；读取不执行或授权。复制现有资源时将完整source_ref交write_file.source_ref，不手抄预览；复制不执行。",
+            "description": "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script、workflow 和 capability_package。用户要原生技能时，核对 kind=skill，按该项 next_read 读回；交付本人可复用的技能时，再核对本人范围的技能 ID。search用query，不能传resource_path；get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；不要用文件工具猜安装路径，正文里的业务路径不等于包成员。has_more时继续分页；读取不执行或授权。复制现有资源时将完整source_ref交write_file.source_ref，不手抄预览；复制不执行。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
@@ -2647,7 +2647,7 @@
     "timestamp": 1,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "533b7720f74549c7ee2fdab6a0348c442fabb9190f726ad99cd339215e95c568",
+    "body_hash": "6155cb550d2a3a3f67fc7a15c9917728e78789c83660cf671bd149a9658fe9ac",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -3771,7 +3771,7 @@
           "type": "function",
           "function": {
             "name": "skill_search",
-            "description": "搜索或读取本轮授权的Skill/能力包；任务匹配专业方法时先读。search用query，不能传resource_path；get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；不要用文件工具猜安装路径，正文里的业务路径不等于包成员。has_more时继续分页；读取不执行或授权。复制现有资源时将完整source_ref交write_file.source_ref，不手抄预览；复制不执行。",
+            "description": "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script、workflow 和 capability_package。用户要原生技能时，核对 kind=skill，按该项 next_read 读回；交付本人可复用的技能时，再核对本人范围的技能 ID。search用query，不能传resource_path；get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；不要用文件工具猜安装路径，正文里的业务路径不等于包成员。has_more时继续分页；读取不执行或授权。复制现有资源时将完整source_ref交write_file.source_ref，不手抄预览；复制不执行。",
             "parameters": {
               "additionalProperties": false,
               "properties": {
