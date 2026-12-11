@@ -2,7 +2,7 @@
 
 from functools import partial as _partial
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract
 from .models import error_entry as _error_entry
 

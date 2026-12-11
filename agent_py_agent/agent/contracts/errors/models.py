@@ -1,9 +1,11 @@
 """错误码登记共用的结构化合同。"""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
 from enum import Enum
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 
 
 class RecoveryBlockReason(str, Enum):
@@ -24,6 +26,15 @@ class ErrorContract:
     retryable: bool
     recommended_action: str
     recovery_hint: str
+    retryable_before_start: bool = False
+    read_retry_action: RecoveryAction | None = None
+
+    def for_effect_outcome(self, outcome: str, *, read_only: bool = False) -> ErrorContract:
+        if read_only and self.read_retry_action is not None and outcome != "unknown":
+            return replace(self, retryable=True, recommended_action=self.read_retry_action.value)
+        if outcome == "not_started" and self.retryable_before_start:
+            return replace(self, retryable=True, recommended_action=RecoveryAction.RETRY.value)
+        return self
 
 
 def error_entry(
@@ -33,6 +44,8 @@ def error_entry(
     hint: str,
     *,
     retryable: bool = False,
+    retryable_before_start: bool = False,
+    read_retry_action: RecoveryAction | None = None,
 ) -> ErrorContract:
     """用规范恢复动作登记错误，自动重试由条目明确声明。"""
     return ErrorContract(
@@ -41,6 +54,8 @@ def error_entry(
         retryable=retryable,
         recommended_action=action.value,
         recovery_hint=hint,
+        retryable_before_start=retryable_before_start,
+        read_retry_action=read_retry_action,
     )
 
 

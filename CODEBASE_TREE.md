@@ -91,10 +91,15 @@ scripts/
 
 ```text
 agent_py_agent/agent/contracts/
+|-- recovery_actions.py       # 恢复信封和错误目录共用的动作枚举
 `-- errors/                   # 按域维护错误码、处置动作和引导，统一拒绝重复码
 ```
 
 配置字段元数据生成参数回执、写入权限、校验与生效时机。`error_taxonomy.py` 保留原公共读取入口。`protocol_status.py` 是子代理生命周期状态的权威。`tooling/models.py` 的声明驱动已注册工具的写范围、审批前核验和流式中止。
+
+- `agent_py_agent/tests/test_asset_execution_guidance.py` 覆盖工作流关闭与回收、项目脚本停用、回滚说明和外部调用失败回执。
+- `agent_py_agent/tests/test_model_tool_guidance.py` 覆盖实际工具入口的拒绝、分页、凭据、投递与恢复动作。
+- `agent_py_agent/tests/test_model_error_recovery_guidance.py` 核对错误目录传给模型的下一步和重试许可。
 
 ## R9 Batch 4 通用架构收敛
 

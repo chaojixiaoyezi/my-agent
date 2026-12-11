@@ -1,6 +1,6 @@
 """会话、Gateway、代理运行、任务控制和恢复回执。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, RecoveryBlockReason, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (

@@ -1,6 +1,6 @@
 """工具目录、调用协议、审批声明和工具结果。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (

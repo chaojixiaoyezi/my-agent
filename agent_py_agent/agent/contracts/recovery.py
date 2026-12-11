@@ -4,86 +4,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from .recovery_actions import RecoveryAction
+
+if TYPE_CHECKING:
+    from .errors.models import ErrorContract
 
 # ===========================================================================
 # recovery actions
 # ===========================================================================
-
-class RecoveryAction(str, Enum):
-    """Canonical recovery action vocabulary.
-
-    Keep each value as one action. Branching choices such as whether to retry,
-    take over, or stop belong in the surrounding decision payload and hint.
-    """
-
-    CHANGE_STRATEGY = "change_strategy"
-    CHOOSE_PUBLIC_URL = "choose_public_url"
-    CHOOSE_REGISTERED_TOOL = "choose_registered_tool"
-    CHOOSE_VALID_PUBLIC_URL = "choose_valid_public_url"
-    CLOSEOUT = "closeout"
-    COLLECT_NON_EMPTY_ROWS = "collect_non_empty_rows"
-    CONTINUE_COLLABORATION = "continue_collaboration"
-    CONTINUE = "continue"
-    DISPATCH = "dispatch"
-    EXECUTE = "execute"
-    FIX_PATH = "fix_path"
-    FIX_PATH_WITHIN_ALLOWED_ROOTS = "fix_path_within_allowed_roots"
-    MANUAL_REVIEW = "manual_review"
-    MATERIALIZE_CHECKPOINT = "materialize_checkpoint"
-    NONE = "none"
-    READ_ARTIFACT_REF = "read_artifact_ref"
-    RECOVER_FROM_CHECKPOINT = "recover_from_checkpoint"
-    RECORD_FACT_EVIDENCE_PAYLOAD = "record_fact_evidence_payload_when_available"
-    RECORD_PROVENANCE = "record_provenance_when_available"
-    RECORD_QUALITY_PAYLOAD = "record_quality_payload_when_available"
-    REGISTER_GATE_PIPELINE = "register_gate_pipeline"
-    REGISTER_REQUIRED_GATE = "register_required_gate"
-    REPAIR = "repair"
-    REPAIR_AGAINST_ACCEPTANCE_FINDINGS = "repair_against_acceptance_findings"
-    REPAIR_AGAINST_CONTRACT_FINDINGS = "repair_against_contract_findings"
-    REPAIR_ARTIFACT_AGAINST_FINDINGS = "repair_artifact_against_findings"
-    REPAIR_CHANNEL = "repair_channel"
-    REPAIR_EFFECTIVE_CONTRACT = "repair_effective_contract"
-    REPAIR_EVIDENCE_REFS = "repair_evidence_refs"
-    REPAIR_STRUCTURED_CHECKPOINT_JSON = "repair_structured_checkpoint_json"
-    REPAIR_STRUCTURED_SOURCE_JSON = "repair_structured_source_json"
-    REPAIR_DOCUMENT_ARTIFACT = "repair_document_artifact"
-    REPAIR_GATE_PIPELINE_ORDER = "repair_gate_pipeline_order"
-    REPAIR_TOOL_ARGUMENTS = "repair_tool_arguments"
-    REPAIR_TOOL_CALL = "repair_tool_call"
-    REPAIR_TOOL_CALL_IDENTITY = "repair_tool_call_identity"
-    REPAIR_URL_HOST = "repair_url_host"
-    REPORT_BLOCKER = "report_blocker"
-    REQUEST_APPROVAL = "request_approval"
-    REQUEST_CAPABILITY = "request_capability"
-    REQUEST_PERMISSION = "request_permission"
-    REQUEST_USER_INPUT = "request_user_input"
-    REUSE_PREVIOUS_RESULT = "reuse_previous_result"
-    RERUN_ACCEPTANCE_AFTER_REPAIR = "rerun_acceptance_after_repair"
-    RESUME_CASE = "resume_case"
-    RETRY = "retry"
-    RETRY_AFTER_BACKOFF = "retry_after_backoff"
-    REWRITE_CHECKPOINT = "rewrite_checkpoint"
-    STOP = "stop"
-    SWITCH_BACKEND = "switch_backend"
-    TAKEOVER = "takeover"
-    USE_HTTP_URL = "use_http_url"
-    VERIFY_CROSS_RUN_ARTIFACT = "verify_cross_run_artifact_when_needed"
-    WAIT = "wait"
-    WAIT_FOR_ACCEPTANCE = "wait_for_acceptance"
-    WAIT_FOR_EXISTING_OPERATION = "wait_for_existing_operation"
-    WAIT_FOR_LOCAL_PROGRESS = "wait_for_local_progress"
-    REVIEW_FACT_EVIDENCE_FINDINGS = "review_fact_evidence_findings"
-    REVIEW_QUALITY_FINDINGS = "review_quality_findings"
-    REWRITE_ARTIFACT_BYTES = "rewrite_artifact_bytes"
-    WRITE_MARKDOWN_SOURCE = "write_markdown_source"
-    WRITE_NON_EMPTY_MARKDOWN_SOURCE = "write_non_empty_markdown_source"
-    WRITE_NON_EMPTY_STRUCTURED_ROWS = "write_non_empty_structured_rows"
-    WRITE_STRUCTURED_SOURCE_DATA = "write_structured_source_data"
-    WRITE_TARGET_ARTIFACT = "write_target_artifact"
-
 
 RECOVERY_ACTIONS = tuple(action.value for action in RecoveryAction)
 
@@ -180,7 +110,8 @@ _EXACT_CODE_POLICIES: dict[str, CodePolicy] = {
     ),
     "APPROVAL_NOT_FOUND": CodePolicy("approval", "wait_user"),
     "APPROVAL_PENDING": CodePolicy("approval", "wait_user"),
-    "TOOL_NOT_ALLOWED": CodePolicy("tool", "wait_user", "repair_tool_arguments"),
+    "TOOL_NOT_ALLOWED": CodePolicy("permission", "wait_user", RecoveryAction.REQUEST_CAPABILITY.value),
+    "DOCUMENT_UNVERIFIED": CodePolicy("tool", "repairable", RecoveryAction.CHANGE_STRATEGY.value),
     "TOOL_PERMISSION_DENIED": CodePolicy(
         "permission",
         "hard_stop",
@@ -413,6 +344,15 @@ _FAMILY_POLICIES: tuple[tuple[str, CodePolicy], ...] = tuple(
 _FAIL_CLOSED_POLICY = CodePolicy("contract", "")
 
 
+def _tool_error_contract(code: str) -> ErrorContract | None:
+    if code != "DOCUMENT_UNVERIFIED" and not code.startswith("TOOL_"):
+        return None
+    # 单独导入恢复动作或处理非工具门禁时，不需要构建整份错误目录。
+    from .errors import ERROR_CONTRACTS
+
+    return ERROR_CONTRACTS.get(code)
+
+
 def code_policy(code: str) -> CodePolicy:
     """查询错误码的恢复处置事实；未知码 fail-closed。"""
     normalized = _normalized_code(code)
@@ -421,6 +361,9 @@ def code_policy(code: str) -> CodePolicy:
         return exact
     for prefix, policy in _FAMILY_POLICIES:
         if normalized.startswith(prefix):
+            if prefix == "TOOL_" and (contract := _tool_error_contract(normalized)) is not None:
+                # 无专门门禁策略的工具错误仍保守停止；不给参数修复或重放许可。
+                return CodePolicy(contract.category, policy.disposition, contract.recommended_action)
             return policy
     return _FAIL_CLOSED_POLICY
 
@@ -457,13 +400,19 @@ def recovery_category(code: str) -> str:
 
 def recommended_action(code: str, status: str) -> str:
     status = str(status or "").strip()
+    policy = code_policy(code)
+    contract = _tool_error_contract(_normalized_code(code))
+    if contract is not None and policy.repair_action == contract.recommended_action:
+        if status == "needs_user_input" and policy.disposition == "wait_user":
+            return contract.recommended_action
+        if status == "blocked" and contract.recommended_action not in {RecoveryAction.RETRY, RecoveryAction.RETRY_AFTER_BACKOFF}:
+            return contract.recommended_action
     if status == "needs_user_input":
         return RecoveryAction.REQUEST_USER_INPUT.value
     if status == "recovering":
         return RecoveryAction.RECOVER_FROM_CHECKPOINT.value
     if status == "blocked":
         return RecoveryAction.REPORT_BLOCKER.value
-    policy = code_policy(code)
     if policy.repair_action:
         return policy.repair_action
     return RecoveryAction.REPAIR_AGAINST_CONTRACT_FINDINGS.value
@@ -577,18 +526,20 @@ def _recovery_action(gate: str, status: str, finding: dict[str, Any]) -> dict[st
     category = str(finding.get("category") or "").strip() or recovery_category(code)
     classified = action_status(status, code)
     action = _declared_action(finding) or recommended_action(code, classified)
+    contract = _tool_error_contract(code)
+    hint = contract.recovery_hint if contract and action == contract.recommended_action else _hint_zh(category, classified, action)
     return {
         "code": code,
         "source_code": original_code,
         "source_gate": gate,
         "category": category,
-        "retryable": classified == "repair_required",
+        "retryable": classified == "repair_required" and (contract is None or contract.retryable),
         "can_auto_repair": classified == "repair_required",
         "requires_user": classified == "needs_user_input",
         "terminal": classified == "blocked",
         "next_status": next_status(classified),
         "recommended_action": action,
-        "recovery_hint": _hint_zh(category, classified, action),
+        "recovery_hint": hint,
         "message_zh": _action_message_zh(gate, code, classified, action),
         "finding_codes": [code] if code == original_code else [original_code, code],
         "evidence": evidence,

@@ -834,6 +834,8 @@ class ToolHandlerOutcome:
     host_error: dict[str, Any] = field(default_factory=dict, kw_only=True)
     source_effect: dict[str, Any] = field(default_factory=dict, kw_only=True)
     next_action: str = field(default="", kw_only=True)
+    # 由只读处理器声明；最终结果独立读取本次调度的效果裁决。
+    read_only_call: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.host_error = host_error_facts(self.host_error)
@@ -878,7 +880,9 @@ class ToolHandlerOutcome:
         reported_code = self.reported_error_code or self.error_code
         control_code = self.error_code or reported_code
         self.reported_error_code = str(reported_code or "UNKNOWN_ERROR").strip().upper()
-        contract = error_contract(control_code) if control_code else error_contract("UNKNOWN_ERROR")
+        contract = error_contract(control_code or "UNKNOWN_ERROR").for_effect_outcome(
+            self.effect_outcome, read_only=self.read_only_call is True,
+        )
         self.error_code = control_code if control_code == "INTERNAL_ERROR" else contract.code
         self.error_category = contract.category
         self.retryable = False if self.effect_outcome == "unknown" else contract.retryable

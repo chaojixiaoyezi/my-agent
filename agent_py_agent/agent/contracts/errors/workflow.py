@@ -1,6 +1,6 @@
 """工作流、业务空间、调度、审核及脚本。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
 
 _REDO_DECISION_HINT = (

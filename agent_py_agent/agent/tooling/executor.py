@@ -998,7 +998,6 @@ _TRANSIENT_ERRNOS = frozenset(
 def _can_auto_retry_read_only(request: ToolExecutorRequest, outcome: ToolHandlerOutcome) -> bool:
     if (
         outcome.ok
-        or not outcome.retryable
         or not outcome.handler_executed
         or outcome.effect_outcome == "unknown"
         or _cancelled(request)
@@ -1012,7 +1011,10 @@ def _can_auto_retry_read_only(request: ToolExecutorRequest, outcome: ToolHandler
         ToolFailureStage.RUNTIME_GATE.value,
     }:
         return False
-    contract = error_contract(outcome.error_code)
+    declared = error_contract(outcome.error_code)
+    if not outcome.retryable and declared.read_retry_action is None:
+        return False
+    contract = declared.for_effect_outcome(outcome.effect_outcome, read_only=True)
     if not contract.retryable or contract.recommended_action not in {"retry", "retry_after_backoff"}:
         return False
     if outcome.error_code in _TRANSIENT_READ_RETRY_CODES:
