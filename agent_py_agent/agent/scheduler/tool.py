@@ -120,7 +120,7 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
 
 def build_schedule_tool_model_spec() -> ToolModelSpec:
     subschemas = _build_compact_subschemas()
-    file_event_limit = "无本地文件变化事件源"
+    file_event_limit = "没有本地文件变化事件源"
     return ToolModelSpec(
         name="schedule",
         description=(
@@ -128,7 +128,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "监控 = 何时运行 + 一段话（prompt）+ 可选前置脚本（pre_script）。"
             "pre_script 没事做时不输出（exit 0 且 stdout 为空即安静结束、不调模型）；有输出或失败时交给模型按 prompt 处理。"
             "多步骤写在 prompt 和固定脚本（scripts）里；旧多规则只读可见，禁新建或修改。"
-            f"{file_event_limit}，最快 60 秒；群内建改需 /group 授权。"
+            f"{file_event_limit}：用户要事件触发时先说明，用户同意定时轮询后再创建；"
+            "event_source 只订阅已授权的飞书群成员或机器人消息。最快 60 秒；群内建改需 /group 授权。"
             "create 只登记不立即跑（立即跑用 run_now），须带给人看的 description；update 改逻辑须同步改 description。"
             "提醒用 delivery.mode=origin，纯巡检用 local；指定渠道先查 delivery_targets。"
             "找监控用 search，停用用 pause，删才 delete，撤销用 revert。"
@@ -205,7 +206,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 '{"action":"pause","job_id":"job_..."}',
             ),
             default_deferred=True,
-            deferred_summary=f"定时监控与提醒：何时跑 + 一段话 + 可选 pre_script（无输出即安静跳过）；{file_event_limit}",
+            deferred_summary=f"定时监控与提醒：何时跑 + 一段话 + 可选 pre_script（无输出即安静跳过）；已授权飞书群成员/机器人消息用 event_source；{file_event_limit}，同意定时轮询后再创建",
         ),
     )
 
