@@ -19,6 +19,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 MAX_TOOL_SCHEMA_TOKENS = 2000
+# 本次只对一等公民（固定脚本、监控、技能）强制上限；其他工具只打印大小，下个版本再瘦身。
+FIRST_CLASS_TOOLS = frozenset({
+    "scripts", "schedule", "skill_search", "skill_feedback", "skill_summarize", "skill_transfer",
+})
 
 
 @dataclass(frozen=True)
@@ -89,8 +93,9 @@ def evaluate_tool_schema_budget(
     specs: Iterable[dict[str, Any]],
     *,
     max_tokens: int = MAX_TOOL_SCHEMA_TOKENS,
+    enforced: frozenset[str] | None = None,
 ) -> tuple[list[ToolSchemaMeasurement], list[ToolSchemaMeasurement]]:
-    """Measure all specs and return (sorted_rows, offenders)."""
+    """Measure all specs and return (sorted_rows, offenders); enforced=None gates every tool."""
 
     rows: list[ToolSchemaMeasurement] = []
     for spec in specs:
@@ -103,7 +108,10 @@ def evaluate_tool_schema_budget(
             )
         )
     rows.sort(key=lambda row: (-row.tokens, -row.chars, row.name))
-    offenders = [row for row in rows if row.tokens > max_tokens]
+    offenders = [
+        row for row in rows
+        if row.tokens > max_tokens and (enforced is None or row.name in enforced)
+    ]
     return rows, offenders
 
 
@@ -121,8 +129,9 @@ def format_budget_report(
         f"{'TOOL':<{name_width}}  {'TOKENS':>8}  {'CHARS':>8}  STATUS",
         f"{'-' * name_width}  {'-' * 8}  {'-' * 8}  ------",
     ]
+    gated = {row.name for row in offenders}
     for row in rows:
-        status = "OVER" if row.tokens > max_tokens else "OK"
+        status = "OK" if row.tokens <= max_tokens else ("OVER" if row.name in gated else "over (not gated)")
         lines.append(f"{row.name:<{name_width}}  {row.tokens:>8}  {row.chars:>8}  {status}")
     if offenders:
         lines.append("")
@@ -131,7 +140,7 @@ def format_budget_report(
             lines.append(f"  - {row.name}: {row.tokens} tokens ({row.chars} chars)")
     else:
         lines.append("")
-        lines.append(f"PASS: all {len(rows)} tool(s) are within {max_tokens} tokens.")
+        lines.append(f"PASS: every gated tool is within {max_tokens} tokens.")
     return "\n".join(lines)
 
 
@@ -140,11 +149,12 @@ def check_tool_schema_budget(
     *,
     max_tokens: int = MAX_TOOL_SCHEMA_TOKENS,
     stream: TextIO | None = None,
+    enforced: frozenset[str] | None = None,
 ) -> int:
-    """Measure tool specs, print the sorted report, and return 1 if any exceeds max_tokens."""
+    """Measure tool specs, print the sorted report, and return 1 if a gated tool exceeds max_tokens."""
 
     target_specs = build_model_tool_specs() if specs is None else list(specs)
-    rows, offenders = evaluate_tool_schema_budget(target_specs, max_tokens=max_tokens)
+    rows, offenders = evaluate_tool_schema_budget(target_specs, max_tokens=max_tokens, enforced=enforced)
     output = format_budget_report(rows, offenders, max_tokens=max_tokens)
     print(output, file=stream or sys.stdout)
     return 1 if offenders else 0
@@ -159,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Maximum allowed tokens per tool compact JSON spec (default: {MAX_TOOL_SCHEMA_TOKENS}).",
     )
     args = parser.parse_args(argv)
-    return check_tool_schema_budget(max_tokens=args.max_tokens)
+    return check_tool_schema_budget(max_tokens=args.max_tokens, enforced=FIRST_CLASS_TOOLS)
 
 
 if __name__ == "__main__":

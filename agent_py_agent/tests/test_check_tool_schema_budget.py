@@ -53,3 +53,13 @@ def test_check_tool_schema_budget_reports_sorted_table_and_offenders():
     assert "oversized_tool" in over_out
     assert "OVER" in over_out
     assert over_out.index("oversized_tool") < over_out.index("medium_tool") < over_out.index("small_tool")
+
+    scoped_buf = io.StringIO()
+    scoped_rc = check_tool_schema_budget(
+        [small_spec, oversized_spec],
+        max_tokens=MAX_TOOL_SCHEMA_TOKENS,
+        stream=scoped_buf,
+        enforced=frozenset({"small_tool"}),
+    )
+    assert scoped_rc == 0
+    assert "oversized_tool" in scoped_buf.getvalue() and "over (not gated)" in scoped_buf.getvalue()
