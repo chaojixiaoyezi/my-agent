@@ -384,6 +384,8 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "命令里每次会变的值（IP、时间等）还不能代入 run_command 命令，这样的命令留在 prompt 里；"
             "监控 prompt 写明每轮先运行该工作流、再按结果判断（需要模型判断的部分留在 prompt），uses 声明这个工作流；以后改流程就改工作流。"
             "每轮要跑的脚本先用 scripts register 固化，prompt 里写 script_id 并用 uses 声明；不要把本轮临时目录里的文件路径写进 prompt，那里会被清理。"
+            "监控总是用脚本和工作流的最新内容，不能固定版本；用户想让以后的修改不影响这个监控时，复制一份脚本或工作流给它专用。"
+            "不要为了试验去改动或运行与本次请求无关的脚本、工作流或监控。"
             "影子运行（用户说把某监控改成工作流、先影子运行）：shadow_start 只传 job_id 即可，省略 candidate 时用该监控自动生成的工作流（草稿自动发布）；"
             "该监控还没有自动生成的工作流时先用 scripts/workflows 建好并 publish，再传 candidate{kind:workflow,id,version}；"
             "parity、step_policies、description_after_switch 都可省略（缺省逐个比较工作流脚本步骤的调用与参数、脚本步骤复用本轮生产同一调用、"
