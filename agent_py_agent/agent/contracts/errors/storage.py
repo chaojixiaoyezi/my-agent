@@ -101,9 +101,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原执行、投递、写入或退出结果需要核实；沿准确调用读取原回执及实际状态，确认前不重放、补写成功或擅自释放资源。",
     )
       for code in (
-        "ASSET_DELIVERY_FAILED",
         "DATASOURCE_MIGRATION_COMMIT_UNCERTAIN",
     )),
+    error_entry(
+        'ASSET_DELIVERY_FAILED', 'execution', RecoveryAction.MANUAL_REVIEW,
+        '投递工具执行异常。只读查询可稍后再查一次；写动作先核对接收方的 asset_delivery(action="inbox")、目标启用状态或屏蔽名单。未确认前勿重发或重复变更。',
+    ),
     *(error_entry(
         code, "state",
         RecoveryAction.REPORT_BLOCKER,
@@ -210,9 +213,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "命令已经执行，但产物复核或恢复副本校验失败；不要自动重试写操作，先人工核对产物和备份账本。",
     ),
     error_entry(
-        "PACK_MCP_DISABLED", "configuration",
-        RecoveryAction.REPORT_BLOCKER,
-        "管理员还没打开能力包 MCP 总开关；在 /settings 打开 capability_pack_mcp_enabled 并重启 Gateway 后再启用。本次没有执行。",
+        'PACK_MCP_DISABLED', 'configuration', RecoveryAction.REQUEST_USER_INPUT,
+        '能力包 MCP 总开关已关闭，本次未启用。调 user_config(action="view", key="capability_pack_mcp_enabled") 核对；经管理员明确批准后从授权设置入口打开，再启用能力包。',
     ),
     error_entry(
         "PACK_MCP_OWNER_UNSUPPORTED", "configuration",
@@ -575,9 +577,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'ASSET_DELIVERY_BUNDLE_CHANGED', 'acceptance',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        'ASSET_DELIVERY_BUNDLE_CHANGED', 'acceptance', RecoveryAction.CHANGE_STRATEGY,
+        '源资产自预览后已变化，尚未投递。用相同参数调 asset_delivery(action="preview", asset_kind=..., asset_id=...)；受审内容须重新审核，再以新 bundle_sha256 填 expected_bundle_sha256 发送。',
     ),
     error_entry(
         'ASSET_DELIVERY_BUNDLE_PRECONDITION_INVALID', 'acceptance',
@@ -585,14 +586,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'ASSET_DELIVERY_CONFLICT_AMBIGUOUS', 'acceptance',
-        RecoveryAction.MANUAL_REVIEW,
-        '操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        'ASSET_DELIVERY_CONFLICT_AMBIGUOUS', 'acceptance', RecoveryAction.REQUEST_USER_INPUT,
+        '本地有多个仅大小写不同的同名资产，无法选定覆盖或跳过的目标。调 asset_delivery(action="inbox") 核对来件，请本人决定用 keep_both_rename 并存或拒收。',
     ),
     error_entry(
-        'ASSET_DELIVERY_DEPENDENCY_MISSING', 'acceptance',
-        RecoveryAction.REPORT_BLOCKER,
-        '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        'ASSET_DELIVERY_DEPENDENCY_MISSING', 'acceptance', RecoveryAction.CHANGE_STRATEGY,
+        '资产引用的依赖缺失。按 missing_refs 核对并补齐；仅分享主资产须先获本人同意，再用 asset_delivery(action="preview", asset_kind=..., asset_id=..., include_dependencies=false) 核对内容。',
     ),
     error_entry(
         'ASSET_DELIVERY_PAYLOAD_INVALID', 'acceptance',
@@ -600,14 +599,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'ASSET_DELIVERY_QUOTA_EXCEEDED', 'resource',
-        RecoveryAction.REPORT_BLOCKER,
-        '触及配额或容量上限；请清理过期产物、缩小批次规模或向调用方上报资源限制。',
+        'ASSET_DELIVERY_QUOTA_EXCEEDED', 'resource', RecoveryAction.CHANGE_STRATEGY,
+        '待处理来件数或包大小已达上限。若收件箱满，由收件人在自己会话用 asset_delivery(action="inbox") 选择接收或拒收；若包过大，请本人决定缩减内容后再预览。',
     ),
     error_entry(
-        'ASSET_DELIVERY_SECRET_DETECTED', 'acceptance',
-        RecoveryAction.REPORT_BLOCKER,
-        '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        'ASSET_DELIVERY_SECRET_DETECTED', 'acceptance', RecoveryAction.CHANGE_STRATEGY,
+        '资产含疑似明文秘密，打包受阻。按脱敏定位移除秘密；本人同意替换时，用原资产参数加 allow_secret_placeholder_replace=true 重新 preview。仍拒绝时修正源资产，勿带明文发送。',
     ),
     error_entry(
         'ASSET_DELIVERY_SECRET_SCAN_FAILED', 'acceptance',
@@ -630,9 +627,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
     error_entry(
-        'ASSET_NOT_FOUND', 'state',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        'ASSET_NOT_FOUND', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '未找到目标资产或记录。按类型用 scripts(action="list")、workflows(action="list")、schedule(action="list") 或 skill_search 查本人可见的准确 ID，勿猜 ID。',
     ),
     error_entry(
         'ASSET_RECORD_INVALID', 'validation',
@@ -640,9 +636,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'ASSET_RECORD_NOT_FOUND', 'state',
-        RecoveryAction.CHANGE_STRATEGY,
-        '目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        'ASSET_RECORD_NOT_FOUND', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '本人空间没有这份提案或录制记录。核对原回执的 proposal_id 或 recording_id；来自工具任务时用 business_activity(action="tool_calls.list", params={"filter":{"task_id":...}}, request_id=...) 查原回执。勿用已发布资产 ID 代替。',
     ),
     error_entry(
         'ASSET_RECORD_TOO_LARGE', 'validation',
