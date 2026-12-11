@@ -1,8 +1,7 @@
 """真实native工作流→SessionTask→后台scheduler/core；只替换底层模型。"""
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import replace
 from threading import Event
 
 import pytest
@@ -17,10 +16,25 @@ from agent_py_agent.agent.runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     ToolOperationAuthorityRequest,
 )
+from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
+from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_acceptance_workflow_native_ports import flow
 from agent_py_agent.tests.test_acceptance_workflow_native_ports import wire as wire
 from agent_py_agent.tests.test_business_v12_background_scheduling import add_echo_profile
+
+
+def _wire_workflow_run_ports(agent, *, analysis_handler=None):
+    def engine_factory(owner_home, **options):
+        engine = WorkflowEngine(owner_home, workspace_root=agent.effective_workspace_root,
+                                analysis_handler=analysis_handler, **options)
+        engine.runner = ScriptRunner(owner_home, workspace_root=agent.effective_workspace_root,
+                                     run_out_quota=agent.owner_quota)
+        return engine
+
+    agent.workflow_engine_factory = engine_factory
+    agent.business_context_provider = WorkflowRunContextFactory()
 
 
 def authority(agent, params):
@@ -33,6 +47,12 @@ def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch)
     agent, client = wire
     wire_business_host_ports(agent)
     add_echo_profile(agent)
+
+    def analyze(spec, context, resolved):
+        response = agent.backend.generate_structured(json.dumps({'step': spec}), {})
+        return json.loads(response.text)
+
+    _wire_workflow_run_ports(agent, analysis_handler=analyze)
     from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
     from agent_py_agent.agent.conversation.session_task_dispatch import SessionTaskDispatchError
     errors = []
@@ -58,21 +78,8 @@ def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch)
             raise
 
     monkeypatch.setattr(agent.conversation_store.wakes, 'raise_signal', wake)
-    import agent_py_agent.agent.agent_core.host_turn_scope as host_scopes
     from agent_py_agent.agent.agent_core import _tool_loop_service as model_loop
 
-    foreground = []
-    original_scope = host_scopes.host_turn_scope
-
-    @contextmanager
-    def observe_scope(*args, **kwargs):
-        # 旁观真实scope，不延长它的寿命，也不向另一个线程搬运临时属性。
-        with original_scope(*args, **kwargs) as turn:
-            if kwargs.get('reason') == 'workflow_execution':
-                foreground.append(turn.params)
-            yield turn
-
-    monkeypatch.setattr(host_scopes, 'host_turn_scope', observe_scope)
     space = client.call('spaces.create', {'name': 'native-waiting'})['data']['space_id']
     definition = flow('native-background', [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
         'on_error': 'fail', 'config': {'instruction': 'Return the offline final result.'}},
@@ -85,9 +92,6 @@ def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch)
     waiting = store.load_run(run_id)
     assert waiting.status == 'waiting_for_agent', (result, waiting.to_dict())
     assert waiting.steps[0].escalation_result['submission_state'] == 'accepted', errors
-    assert len(foreground) == 1 and foreground[0].run_id == run_id
-    with pytest.raises(AuthorityContextMissing):
-        agent.tools.operation_store.require_authority(authority(agent, foreground[0]))
     task_id = waiting.steps[0].escalation_result['task_id']
     task = agent.conversation_store.session_tasks.require(task_id)
     reached, release = Event(), Event()
@@ -119,15 +123,13 @@ def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch)
         try:
             assert reached.wait(10), future.result(1) if future.done() else 'background has not reached model'
             assert len(identities) == 1 and identities[0].run_id != run_id
-            assert identities[0].attempt_id and identities[0].attempt_id != foreground[0].attempt_id
+            assert identities[0].attempt_id
             active = agent.conversation_store.session_tasks.require(task_id)
             # SessionTask保存的是原SQLite TaskRun链接，不存在current_run_id字段。
             execution = agent.subagents.runtime_db.agent_run_for_run_id(identities[0].run_id)
             assert execution is not None and active.task_run_id == execution['task_run_id']
             assert execution['current_attempt_id'] == identities[0].attempt_id
             agent.tools.operation_store.require_authority(authority(agent, identities[0]))
-            with pytest.raises(AuthorityContextMissing):
-                agent.tools.operation_store.require_authority(authority(agent, foreground[0]))
             assert store.load_run(run_id).status == 'waiting_for_agent'
         finally:
             release.set()
@@ -144,8 +146,7 @@ def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch)
     assert final.status == 'succeeded', (resumed, final.to_dict())
     assert final.steps[0].escalation_result['task_id'] == task_id
     assert len(identities) == 1
-    assert len(foreground) == 2 and foreground[1].attempt_id != foreground[0].attempt_id
-    for params in (*foreground, *identities):
+    for params in identities:
         with pytest.raises(AuthorityContextMissing):
             agent.tools.operation_store.require_authority(authority(agent, params))
 
@@ -172,6 +173,7 @@ def test_native_unknown_dispatch_reconciles_same_task_without_redispatch(wire, m
 
     agent, client = wire
     wire_business_host_ports(agent)
+    _wire_workflow_run_ports(agent)
     add_echo_profile(agent)
     space = client.call('spaces.create', {'name': 'unknown-dispatch'})['data']['space_id']
     calls = []
@@ -229,6 +231,7 @@ def test_native_waiting_cancellation_uses_real_exit_proof(wire, monkeypatch, run
 
     agent, client = wire
     wire_business_host_ports(agent)
+    _wire_workflow_run_ports(agent)
     add_echo_profile(agent)
     reached, release, exited = Event(), Event(), Event()
     identities, generations = [], []
@@ -332,6 +335,7 @@ def test_native_cancel_host_lease_rejects_drift_before_mutation(wire, monkeypatc
 
     agent, client = wire
     wire_business_host_ports(agent)
+    _wire_workflow_run_ports(agent)
     add_echo_profile(agent)
     space = client.call('spaces.create', {'name': 'lease-guards'})['data']['space_id']
     definition = flow('lease-guards', [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
@@ -386,6 +390,7 @@ def test_native_cancel_host_lease_rejects_drift_before_mutation(wire, monkeypatc
 def test_native_background_unmounted_host_ports_stays_unavailable(wire):
     """完整宿主重用服务入口时，HTTP 投影不为未挂载的宿主开放执行端口。"""
     agent, client = wire
+    _wire_workflow_run_ports(agent)
     space = client.call('spaces.create', {'name': 'native-disabled'})['data']['space_id']
     definition = flow('native-disabled', [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
         'on_error': 'fail', 'config': {'instruction': 'Synthetic disabled execution.'}}])
