@@ -7,6 +7,9 @@ import http.client
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
+from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
+from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.cli.chat_client_context import (
     _gateway_request_identity,
     owner_identity_from_config,
@@ -49,9 +52,22 @@ def _download(gateway, artifact_id, version_ref):
         conn.close()
 
 
+def _wire_workflow_run_ports(agent):
+    wire_business_host_ports(agent)
+
+    def _engine_factory(owner_home, **options):
+        engine = WorkflowEngine(owner_home, workspace_root=agent.effective_workspace_root, **options)
+        engine.runner = ScriptRunner(owner_home, workspace_root=agent.effective_workspace_root,
+                                     run_out_quota=agent.owner_quota)
+        return engine
+
+    agent.workflow_engine_factory = _engine_factory
+    agent.business_context_provider = WorkflowRunContextFactory()
+
+
 def test_space_run_artifact_reads_and_registers_in_its_frozen_space(native):  # noqa: F811
     _, agent = native
-    wire_business_host_ports(agent)
+    _wire_workflow_run_ports(agent)
     ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('pack', 'script', 'pack'), _SCRIPT)
     space = ok(native, 'spaces.create', {'name': 'run-scope-assets'}, idempotency_key='l12-space-create-0001')['space_id']
     ok(native, 'workflows.create', _flow('l12-space', {'scope_mode': 'spaces', 'space_ids': [space]}),
@@ -78,7 +94,7 @@ def test_space_run_artifact_reads_and_registers_in_its_frozen_space(native):  # 
 
 def test_owner_level_run_without_business_context_stays_unregistrable(native):  # noqa: F811
     _, agent = native
-    wire_business_host_ports(agent)
+    _wire_workflow_run_ports(agent)
     ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('pack', 'script', 'pack'), _SCRIPT)
     space = ok(native, 'spaces.create', {'name': 'owner-level'}, idempotency_key='l12-space-create-0003')['space_id']
     ok(native, 'workflows.create', _flow('l12-owner'), idempotency_key='l12-owner-flow-00001')
