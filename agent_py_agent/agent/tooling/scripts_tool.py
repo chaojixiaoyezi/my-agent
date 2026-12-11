@@ -36,6 +36,7 @@ from ..assets.descriptor import (
     asset_descriptor_from_definition,
     clean_json,
     execution_definition_ref,
+    output_contract_fields,
 )
 from ..assets.script_store import ScriptStore, _logic_ref
 from ..assets.version_hook import version_operation
@@ -1063,6 +1064,9 @@ def _runtime_error_message(
         return f'脚本已停用："{script_id}" 当前处于停用状态。{hint}'
     if code == "ENTRYPOINT_MISSING":
         return f'脚本代码缺失：固定脚本 "{script_id}" 的入口代码文件不存在或为空，未启动。请用 scripts save 重新保存。'
+    # 运行器给出的合同诊断含缺失键或类型，不让脚本自己打印的进度覆盖它。
+    if message := escalation.get("error_message"):
+        return str(message)
     detail = stderr_tail.strip()
     if detail:
         # 摘要只取 stderr 最后一行（通常是异常或脚本写的失败原因）：回溯中间行带内部临时路径和 ^~ 标记，
@@ -1425,7 +1429,9 @@ def execute_fixed_script(
         if "require_json_output" in runner_params or any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in runner_params.values()
         ):
-            run_options = {"require_json_output": False}
+            # 新脚本也有空的 io_contract。只看输出声明，输入字段不妨碍静默或纯文本。
+            contract = old.get("io_contract", {})
+            run_options = {"require_json_output": any(output_contract_fields(contract))}
 
     try:
         raw = run_script_with_datasources(
