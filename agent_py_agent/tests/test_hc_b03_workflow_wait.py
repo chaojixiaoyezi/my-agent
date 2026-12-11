@@ -222,16 +222,27 @@ def test_native_tool_loopback_timeout_hands_original_operation_to_owner_maintena
     from threading import Thread
     from time import time
 
-    from agent_py_agent.agent.backends.request_scope import provider_request_deadline
+    from agent_py_agent.agent.agent_core.tool_runtime_ledger import (
+        write_boundary_with_runtime_ledger,
+    )
+    from agent_py_agent.agent.backends.request_scope import (
+        provider_request_budget,
+        provider_request_deadline,
+    )
     from agent_py_agent.agent.common.cancellation import current_cancellation_token
+    from agent_py_agent.agent.gateway_parts.business_host_ports import (
+        build_default_workflow_governance,
+    )
     from agent_py_agent.agent.tooling.models import (
         ApprovalPolicy,
         EffectResolverPolicy,
         IdempotencyPolicy,
         ToolHandlerOutcome,
     )
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_workflow_maintenance
-    from agent_py_agent.agent.workflows import dag_scheduler, orphan_maintenance
+    from agent_py_agent.agent.workflows import dag_scheduler, governance, orphan_maintenance
+    from agent_py_agent.agent.workflows.batching import workflow_cancellation
     from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
     from agent_py_agent.tests.test_acceptance_workflow_native_ports import CounterTool, flow
 
@@ -259,18 +270,44 @@ def test_native_tool_loopback_timeout_hands_original_operation_to_owner_maintena
         def log_message(self, *args):
             pass
 
+    params = host._current_run_params
     with host.tools.operation_store._repo._runtime_connection() as conn:
         row = conn.execute('SELECT tr.task_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
-                           'WHERE ar.run_id=?', (host._current_run_params.run_id,)).fetchone()
+                           'WHERE ar.run_id=?', (params.run_id,)).fetchone()
     assert row is not None and row['task_id']
-    host._current_run_params = replace(host._current_run_params, task_id=row['task_id'])
+    task_id = row['task_id']
 
     original_submit = dag_scheduler.submit_workflow_step
+
     def submit(*args, **kwargs):
         future = original_submit(*args, **kwargs)
         future.add_done_callback(lambda _: worker_done.set())
         return future
+
     monkeypatch.setattr(dag_scheduler, 'submit_workflow_step', submit)
+
+    class _Dispatcher:
+        def execute_scoped(self, tool_name, arguments, *, owner_id, space_id, idempotency_key,
+                           logical_step_key, run, step):
+            snapshot = host.tools.runtime_snapshot(allowed_tools=[tool_name], run_id=params.run_id)
+            runtime = snapshot.runtime(tool_name)
+            call = ToolCall(logical_step_key, tool_name, arguments, 'native',
+                            runtime.model_spec.schema_hash, params.run_id,
+                            params.request_id, params.attempt_id,
+                            idempotency_key=logical_step_key)
+            with workflow_cancellation(getattr(params, 'cancellation_token', None)) as cancellation:
+                result = host.tools.execute_tool(call, runtime_snapshot=snapshot,
+                    write_boundary=write_boundary_with_runtime_ledger(host, params),
+                    trusted_run_context={'run_scope': {'run_id': params.run_id,
+                        'task_id': task_id, 'attempt_id': params.attempt_id}},
+                    cancellation_token=cancellation).result
+            governance.bind_workflow_tool_operation(host.tools.operation_store, run, step,
+                call, result.operation, task_id=task_id)
+            payload = result.to_dict()
+            payload['ok'] = result.ok
+            payload['operation_id'] = result.operation.operation_id if result.operation is not None else ''
+            payload['operation'] = result.operation.to_dict() if result.operation else None
+            return payload
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         serving = Thread(target=server.serve_forever, daemon=True)
@@ -280,12 +317,12 @@ def test_native_tool_loopback_timeout_hands_original_operation_to_owner_maintena
             effect_resolver=EffectResolverPolicy(default_effect='mutating'),
             approval_policy=ApprovalPolicy(mode='never'), idempotency_policy=IdempotencyPolicy(scope='operation'))
 
-        def execute(params):
+        def execute(tool_params):
             observed_scopes.append((current_cancellation_token(), batching.current_workflow_deadline(),
                                     provider_request_deadline()))
             conn = HTTPConnection('127.0.0.1', server.server_port, timeout=40)
             try:
-                conn.request('POST', '/effect', str(params['value']))
+                conn.request('POST', '/effect', str(tool_params['value']))
                 response = conn.getresponse()
                 assert response.status == 200
                 return ToolHandlerOutcome('native_counter', True, response.read().decode())
@@ -297,16 +334,14 @@ def test_native_tool_loopback_timeout_hands_original_operation_to_owner_maintena
         host._current_run_params.allowed_tools.append('native_counter')
         definition = flow('b03-loopback', [{'step_id': 'effect', 'mode': 'tool_call', 'name': 'effect',
             'on_error': 'fail', 'tool_spec': {'tool_name': 'native_counter', 'arguments': {'value': 5}}}], dag=True)
-        access = host.tools.tools['workflows']
-        created = access.execute({'action': 'workflows.create', 'definition': definition,
-                                  'idempotency_key': 'b03-loopback-create'})
-        assert created.ok, created
-        monkeypatch.setattr(host.config, 'gateway_processing_timeout_seconds', 8)
+        gov = build_default_workflow_governance(host)
+        engine = WorkflowEngine(host.home_paths.owner_home_dir, run_authorizer=gov.require_effect)
+        engine.tool_dispatcher = _Dispatcher()
         timeout = monotonic() + 8
         try:
             try:
-                access.execute({'action': 'workflows.run', 'workflow_ref': 'b03-loopback',
-                                'idempotency_key': 'b03-loopback-native-execution'})
+                with batching.bind_workflow_deadline(timeout), provider_request_budget(8):
+                    engine.run_workflow(definition, owner_id=host.home_paths.owner_id)
             except (InterruptedError, ToolCancelled):
                 pass
             assert arrived.is_set(), 'the original operation must reach the actual loopback server'
@@ -343,8 +378,6 @@ def test_native_tool_loopback_timeout_hands_original_operation_to_owner_maintena
             **{key: binding[key] for key in ('run_id', 'task_id', 'attempt_id', 'operation_id', 'tool_name', 'args_hash')})
         assert original.operation_id == binding['operation_id']
         assert original.status == 'succeeded'
-        result = access.execute({'action': 'workflow_runs.resume', 'workflow_run_id': record.workflow_run_id,
-                                 'expected_revision': supervised.revision, 'idempotency_key': 'b03-loopback-recovery'})
-        recovered = store.load_run(record.workflow_run_id)
-        assert result.ok and recovered.status == 'succeeded', result
+        recovered = engine.resume_workflow_run(record.workflow_run_id)
+        assert recovered.status == 'succeeded'
         assert requests == ['/effect']

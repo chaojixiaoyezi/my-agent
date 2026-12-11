@@ -98,6 +98,8 @@ def test_control_named_steps_enforce_release_gate_and_receive_plain_str_step_id(
 # 函数用途: 区分名为cancel的步骤副作用与真实取消控制的操作权限及归档空间复核语义（FLAG-5 + G5a-R1）。
 def test_step_named_cancel_requires_run_permission_and_revalidates_archived_space(native, monkeypatch):  # noqa: F811
     server, agent = native
+    agent.workflow_engine_factory = lambda home, **opts: WorkflowEngine(home, **opts)
+    agent.business_context_provider = workflow_engine_context_factory()
     agent.business_active_references = lambda _space_id, _actor: []
     _script(agent)
     space = ok(native, 'spaces.create', {'name': 'flag5-cancel-space'},
@@ -230,6 +232,8 @@ def test_step_named_cancel_requires_run_permission_and_revalidates_archived_spac
 # 函数用途: 验证名为resume的步骤不与恢复控制阶段混淆（FLAG-5）。
 def test_step_named_resume_does_not_trigger_control_reconciliation_or_resolution_branch(native, monkeypatch):  # noqa: F811
     server, agent = native
+    agent.workflow_engine_factory = lambda home, **opts: WorkflowEngine(home, **opts)
+    agent.business_context_provider = workflow_engine_context_factory()
     _script(agent)
     space = ok(native, 'spaces.create', {'name': 'flag5-resume-space'},
                idempotency_key='flag5-resume-space-01')['space_id']
