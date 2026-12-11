@@ -14,7 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.assets.workflow_store import WorkflowStore
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.backends.errors import (
     ProviderQueueTimeoutError,
     ProviderStreamIncompleteError,
@@ -1515,16 +1516,14 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     )
     store = agent.conversation_store
     thread = _make_thread(store, cid="conv-w7-r4-stat-eio")
-    WorkflowStore(home).save_workflow(
-        {
-            "descriptor": {
-                "id": "wf-r4-stat-eio",
-                "kind": "workflow",
-                "name": "wf-r4-stat-eio",
-                "owner_id": agent.home_paths.owner_id,
-            },
-            "steps": [],
-        }
+    ScriptStore(agent.home_paths.owner_home_dir, workspace_root=workspace).save_script(
+        AssetDescriptor(
+            id="script-r4-stat-eio",
+            kind="script",
+            name="script-r4-stat-eio",
+            owner_id=agent.home_paths.owner_id,
+        ),
+        'print("{}")\n',
     )
     schedule = {
         "kind": "every",
@@ -1534,22 +1533,21 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     }
     job = agent.scheduler_repository.create_job(
         SchedulerJobCreateRequest(
-            name="定时工作流 stat 容错",
+            name="定时脚本 stat 容错",
             prompt="",
             thread_id=thread.thread_id,
             schedule=schedule,
             rules=[
                 {
-                    "id": "run-wf",
-                    "name": "运行空工作流",
+                    "id": "run-script",
+                    "name": "运行空脚本",
                     "use_llm": False,
                     "schedule": schedule,
                     "tool": {
-                        "name": "workflows",
+                        "name": "scripts",
                         "arguments": {
                             "action": "run",
-                            "workflow_id": "wf-r4-stat-eio",
-                            "concurrency_policy": "skip_if_running",
+                            "script_id": "script-r4-stat-eio",
                             "inputs": {},
                         },
                     },
