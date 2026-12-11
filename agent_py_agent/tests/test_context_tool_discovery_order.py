@@ -393,7 +393,7 @@ def test_compact_and_main_native_tool_surface_keep_explicit_discovery_order(tmp_
     from agent_py_agent.tests.test_tool_default_deferral import _agent
 
     agent = _agent(tmp_path)
-    names = ("manage_models", "workflows")
+    names = ("manage_models", "scripts")
     allowed = ["tool_search", *names]
     snapshot = replace(agent.tools.runtime_snapshot(allowed_tools=allowed),
                        loaded_tool_names=tuple(reversed(names)), preloaded_tool_names=("tool_search",))
@@ -404,8 +404,8 @@ def test_compact_and_main_native_tool_surface_keep_explicit_discovery_order(tmp_
     specs = agent.tools.model_visible_specs(allowed_tools=allowed, loaded_tool_names=ordered,
                                             runtime_snapshot=snapshot)
     assert [spec.name for spec in specs if spec.name in names] == list(names)
-    restricted = replace(snapshot, allowed_tools=("tool_search", "workflows"))
-    specs = agent.tools.model_visible_specs(allowed_tools=["tool_search", "workflows"],
+    restricted = replace(snapshot, allowed_tools=("tool_search", "scripts"))
+    specs = agent.tools.model_visible_specs(allowed_tools=["tool_search", "scripts"],
                                             loaded_tool_names=ordered, runtime_snapshot=restricted)
     assert "manage_models" not in {spec.name for spec in specs}
     assert params.loaded_tool_names == names
@@ -420,7 +420,7 @@ def test_native_discovery_seed_bounds_duplicate_surface_and_keeps_permission_fil
     from agent_py_agent.tests.test_tool_default_deferral import _agent
 
     agent = _agent(tmp_path)
-    names = ("workflows", "manage_models")
+    names = ("scripts", "manage_models")
     snapshot = replace(agent.tools.runtime_snapshot(allowed_tools=["tool_search", *names]),
                        loaded_tool_names=tuple(reversed(names)), preloaded_tool_names=("tool_search",))
     params = SimpleNamespace(loaded_tool_names=names * 1000, tool_runtime_snapshot=snapshot,
@@ -432,7 +432,7 @@ def test_native_discovery_seed_bounds_duplicate_surface_and_keeps_permission_fil
     assert params.live_archive_state is original
     ordered = tool_search_state.ordered_loop_loaded_tool_names(params)
     assert ordered == names
-    allowed = ["tool_search", "workflows"]
+    allowed = ["tool_search", "scripts"]
     restricted = replace(snapshot, allowed_tools=tuple(allowed))
     specs = agent.tools.model_visible_specs(allowed_tools=allowed, loaded_tool_names=ordered,
                                             runtime_snapshot=restricted)
