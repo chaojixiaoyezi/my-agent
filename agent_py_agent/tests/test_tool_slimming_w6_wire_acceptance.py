@@ -1222,16 +1222,10 @@ def test_effect_replay_single_faults(tmp_path: Path, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(script_store, "_write", _counted_script_write)
         monkeypatch.setattr(script_store, "_get", _failing_readback_get)
         script_args = {
-            "action": "register", "effects": "external", "description": "测试描述",
+            "action": "save",
+            "description": "测试描述",
             "script_id": "w6_demo_script",
             "code": 'print("{}")\n',
-            "descriptor": {
-                "name": "W6 演示脚本",
-                "access_targets": [],
-                "data_sources": [],
-                "credential_refs": [],
-                "io_contract": {},
-            },
         }
         rb_first = execute_canonical_test_call(
             workspace,

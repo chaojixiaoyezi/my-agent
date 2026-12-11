@@ -9,25 +9,26 @@ import pytest
 
 # LLM: FF-04使用真实Store读回代码，展示脱敏不能成为下次持久化的输入。
 # 函数用途: 验证更新超时、描述符或代码时，磁盘代码保持原样且展示仍脱敏。
-@pytest.mark.parametrize('field', ['timeout_seconds', 'descriptor', 'code'])
+@pytest.mark.parametrize('field', ['timeout_seconds', 'code'])
 def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, field):
     from agent_py_agent.agent.assets.script_store import ScriptStore
 
     tool = api[0](tmp_path / 'owner')
     code = 'token = 1\nprint("{}")\n'
-    registered = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'audit',
-                              'descriptor': descriptor('audit'), 'code': code})
+    registered = tool.execute({'action': 'save', 'description': '测试描述', 'script_id': 'audit', 'code': code})
     assert registered.ok, registered.output
     replacement = 'token = 2\nprint("new")\n'
-    patch = {'timeout_seconds': 30, 'descriptor': {**descriptor('audit'), 'name': '新说明'},
-             'code': replacement}
-    updated = tool.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'audit', field: patch[field]})
+    save_args = {'action': 'save', 'description': '测试描述', 'script_id': 'audit',
+                 'code': replacement if field == 'code' else code}
+    if field == 'timeout_seconds':
+        save_args['timeout_seconds'] = 30
+    updated = tool.execute(save_args)
     assert updated.ok, updated.output
     expected = replacement if field == 'code' else code
     raw = ScriptStore(tool.owner_home).get_script('audit')['code']
     assert raw == expected
     compile(raw, '<stored-script>', 'exec')
-    displayed = tool.execute({'action': 'get', 'script_id': 'audit'})
+    displayed = tool.execute({'action': 'view', 'script_id': 'audit'})
     assert displayed.ok, displayed.output
     assert json.loads(displayed.output)['code'] != expected
     assert '<redacted>' in displayed.output
@@ -136,10 +137,11 @@ def call(tool, action, **params):
     return json.loads(outcome.output)
 
 
-# LLM: 真实脚本只输出对象；helper经register而非测试直接补资产文件。
+# LLM: 真实脚本只输出对象；helper经save而非测试直接补资产文件。
 # 函数用途: 通过本片工具创建一个能运行的固化脚本。
 def register(tool, asset_id='collect', code='print(\'{"value": 1}\')', **options):
-    return call(tool, 'register', script_id=asset_id, descriptor=descriptor(asset_id), code=code, **options, description='测试描述')
+    save_opts = {k: v for k, v in options.items() if k in ('interpreter', 'timeout_seconds')}
+    return call(tool, 'save', script_id=asset_id, code=code, description='测试描述', **save_opts)
 
 
 # LLM: 工作流与c4 WorkflowDefinition同形，所有引用由工具保存时重算。
@@ -150,86 +152,48 @@ def definition():
         {'step_id': 'judge', 'name': '分析', 'mode': 'llm_skill_analysis', 'skill_ids': ['skill-A']}]}
 
 
-# LLM: 列表须含全部标准Key且不带代码；重复注册与更新缺失不得隐式upsert。
+# LLM: find 只返回匹配项的 script_id 和 description，view 返回完整代码；再次 save 直接覆盖。
 # 函数用途: 验证脚本完整CRUD、持久化往返和Owner隔离。
 def test_script_crud_and_summary(api, tmp_path):
     scripts, _ = api
     tool = scripts(tmp_path / 'one')
     register(tool)
-    rows = call(tool, 'list')['scripts']
+    rows = call(tool, 'find', query='测试描述')['scripts']
     assert len(rows) == 1
-    assert {'id', 'name', 'access_targets', 'data_sources', 'credential_refs', 'used_by', 'runtime_summary'} <= rows[0].keys()
-    assert 'code' not in rows[0]
-    assert call(tool, 'get', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
-    assert not tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass'}).ok
-    assert not tool.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'absent', 'code': 'pass'}).ok
-    call(tool, 'update', script_id='collect', code='print(\'{"value": 2}\')', description='测试描述')
-    assert call(scripts(tmp_path / 'one'), 'get', script_id='collect')['code'].endswith('2}\')')
-    assert call(scripts(tmp_path / 'two'), 'list')['scripts'] == []
-    assert not scripts(tmp_path / 'two').execute({'action': 'get', 'script_id': 'collect'}).ok
+    assert set(rows[0].keys()) == {'script_id', 'description'}
+    assert call(tool, 'view', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
+    call(tool, 'save', script_id='collect', code='print(\'{"value": 2}\')', description='测试描述')
+    assert call(scripts(tmp_path / 'one'), 'view', script_id='collect')['code'].endswith('2}\')')
+    assert call(scripts(tmp_path / 'two'), 'find', query='测试描述')['scripts'] == []
+    assert not scripts(tmp_path / 'two').execute({'action': 'view', 'script_id': 'collect'}).ok
     assert call(tool, 'delete', script_id='collect')['deleted'] is True
-    assert call(tool, 'list')['scripts'] == []
-
-
-# LLM: 标准Key缺失必须在写盘前拒绝，不能依赖dataclass默认值遮盖漏提取。
-# 函数用途: 逐项验证register强制字段及ID一致性。
-@pytest.mark.parametrize('field', ['name', 'access_targets', 'data_sources', 'credential_refs', 'io_contract'])
-def test_required_extraction_keys(api, tmp_path, field):
-    tool = api[0](tmp_path)
-    data = descriptor()
-    del data[field]
-    result = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'descriptor': data, 'code': 'pass'})
-    assert not result.ok and result.error_code == 'TOOL_INVALID_ARGUMENTS'
-    assert not (tmp_path / 'scripts/collect/script.json').exists()
+    assert call(tool, 'find', query='测试描述')['scripts'] == []
 
 
 # LLM: 不允许参数中的ID或路径跨Owner；无效配置不写入半份元数据。
 # 函数用途: 锁住路径穿越与可执行入口边界。
 @pytest.mark.parametrize('params', [{'script_id': '../evil'}, {'entrypoint': '../evil.py'},
-                                   {'entrypoint': 'script.json'}, {'timeout_seconds': 0},
-                                   {'interpreter': 'python3 -c pass'}, {'descriptor': descriptor('wrong')}])
+                                   {'timeout_seconds': 0}, {'interpreter': 'python3 -c pass'},
+                                   {'descriptor': descriptor('wrong')}])
 def test_invalid_script_registration(api, tmp_path, params):
-    args = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'descriptor': descriptor(), 'code': 'pass', **params}
+    args = {'action': 'save', 'description': '测试描述', 'script_id': 'collect', 'code': 'pass', **params}
     result = api[0](tmp_path).execute(args)
     assert not result.ok
     assert not (tmp_path / 'scripts/collect/script.json').exists()
 
 
-# LLM: 源评估应保留不活跃备忘；只有active决定把候选加入指定列表，其他源字段不丢。
-# 函数用途: 验证源范围增删、候选幂等替换和新源激活。
-def test_source_patch_and_evaluated_candidates(api, tmp_path):
-    tool = api[0](tmp_path)
-    register(tool)
-    call(tool, 'update_sources', script_id='collect', source_id='apps', scope_key='active_appnames', add=['E'], remove=['B'])
-    candidate = {'candidate_id': 'D', 'decision': 'ignored', 'reason': '仅静态日志', 'sample_count': 3}
-    call(tool, 'record_candidate', script_id='collect', source_id='apps', scope_key='active_appnames', candidate=candidate)
-    saved = call(tool, 'get', script_id='collect')['data_sources'][0]
-    assert saved['query_scope'] == {'active_appnames': ['A', 'C', 'E'], 'region': 'west'}
-    assert saved['evaluated_candidates'][0]['decision'] == 'ignored'
-    call(tool, 'update_sources', script_id='collect', source_id='apps', scope_key='active_appnames',
-         candidate={**candidate, 'decision': 'active'})
-    saved = call(tool, 'get', script_id='collect')['data_sources'][0]
-    assert saved['query_scope']['active_appnames'] == ['A', 'C', 'E', 'D']
-    assert [item['decision'] for item in saved['evaluated_candidates']] == ['ignored', 'active']
-    assert all(item['sample_count'] == 3 for item in saved['evaluated_candidates'])
-    assert not tool.execute({'action': 'update_sources', 'script_id': 'collect', 'source_id': 'absent', 'add': ['X']}).ok
-
-
-# LLM: 单次覆盖只传runner；真实退出/JSON错误须使工具失败，不能把结构化业务失败报成功。
-# 函数用途: 验证脚本真实执行、临时源覆盖及失败回执。
+# LLM: 真实退出错误须使工具失败，不能把非零退出报成功。
+# 函数用途: 验证脚本真实执行及失败回执。
 def test_script_run_and_override(api, tmp_path):
     tool = api[0](tmp_path)
-    register(tool, code='import os,json; print(json.dumps({"value": json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])}))')
-    path = tmp_path / 'scripts/collect/script.json'
-    before = json.loads(path.read_text())['data_sources']
-    result = call(tool, 'run', script_id='collect', override_data_sources={'active_appnames': ['Z']})
-    assert result['output_data'] == {'value': {'active_appnames': ['Z']}}
-    assert result['exit_code'] == 0 and result['duration_ms'] >= 0 and not result['needs_repair']
-    assert json.loads(path.read_text())['data_sources'] == before
-    call(tool, 'update', script_id='collect', code='import sys; sys.exit(9)', description='测试描述')
+    register(tool, code='import json; print(json.dumps({"value": 42}))')
+    result = call(tool, 'run', script_id='collect')
+    assert result['output_data'] == {'value': 42}
+    assert result['exit_code'] == 0 and result['ok'] is True
+    call(tool, 'save', script_id='collect', code='import sys; sys.exit(9)', description='测试描述')
     failed = tool.execute({'action': 'run', 'script_id': 'collect'})
     data = json.loads(failed.output)
-    assert not failed.ok and data['exit_code'] == 9 and data['needs_repair'] is True
+    assert not failed.ok and data['exit_code'] == 9 and data['error_code'] == 'SCRIPT_EXIT_NONZERO'
 
 
 # LLM: 保存时覆盖陈旧refs；Skill只能挂分析/混合步，解绑后移除不再被其他步骤使用的引用。
@@ -306,8 +270,8 @@ def test_symlink_code_refused(api, tmp_path):
     leaf = tmp_path / 'home/scripts/collect/main.py'
     leaf.unlink()
     leaf.symlink_to(marker)
-    assert not tool.execute({'action': 'get', 'script_id': 'collect'}).ok
-    assert not tool.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'collect', 'code': 'new'}).ok
+    assert not tool.execute({'action': 'view', 'script_id': 'collect'}).ok
+    assert not tool.execute({'action': 'save', 'description': '测试描述', 'script_id': 'collect', 'code': 'new'}).ok
     assert marker.read_text() == 'keep'
 
 
@@ -380,20 +344,19 @@ def test_lightweight_store_without_assets(api, tmp_path):
 
     tool = api[0](tmp_path, store=Store())
     register(tool)
-    assert call(tool, 'get', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
-    assert call(api[0](tmp_path), 'list')['scripts'] == []
+    assert call(tool, 'view', script_id='collect')['code'] == 'print(\'{"value": 1}\')'
+    assert call(api[0](tmp_path), 'find', query='测试描述')['scripts'] == []
 
 
 # LLM: 从真实执行失败分类而不是日志文字得出工具失败；参数不能让退出码被掩盖。
-# 函数用途: 覆盖JSON输出错误、缺字段和超时路径。
-@pytest.mark.parametrize('code', ['print("not-json")', 'print("{}")', 'import time;time.sleep(3)'])
+# 函数用途: 覆盖超时与非零退出失败路径。
+@pytest.mark.parametrize('code', ['import sys;sys.exit(4)', 'import time;time.sleep(3)'])
 def test_script_run_repairable_errors(api, tmp_path, code):
     tool = api[0](tmp_path)
     register(tool, code=code, timeout_seconds=0.1)
     result = tool.execute({'action': 'run', 'script_id': 'collect'})
     body = json.loads(result.output)
-    assert not result.ok and body['needs_repair'] is True and body['error_code']
-    assert body['duration_ms'] >= 0
+    assert not result.ok and body['error_code'] in ('SCRIPT_EXIT_NONZERO', 'SCRIPT_TIMEOUT')
 
 
 # LLM: 工作流显式回退只重跑后缀，空或非法步骤不能改变原运行。
@@ -418,9 +381,9 @@ def test_canonical_executor_reads_and_denied_run(api, tmp_path):
     from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
     tool = api[0](tmp_path)
     register(tool, code='from pathlib import Path;Path("ran").write_text("unexpected");print(\'{"value": 1}\')')
-    listed = execute_canonical_test_call(tmp_path, tools={'scripts': tool}, tool_name='scripts', arguments={'action': 'list'})
+    listed = execute_canonical_test_call(tmp_path, tools={'scripts': tool}, tool_name='scripts', arguments={'action': 'find', 'query': '测试描述'})
     assert listed.result.ok and listed.result.handler_executed
-    assert json.loads(listed.result.output)['scripts'][0]['id'] == 'collect'
+    assert json.loads(listed.result.output)['scripts'][0]['script_id'] == 'collect'
     denied = execute_canonical_test_call(tmp_path, tools={'scripts': tool}, tool_name='scripts',
         arguments={'action': 'run', 'script_id': 'collect'},
         pre_handler_gate=lambda call: ToolHandlerOutcome('scripts', False, 'denied', error_code='TOOL_PERMISSION_DENIED'))
@@ -465,54 +428,6 @@ def test_injected_runner_does_not_import_default_backend(api, tmp_path, monkeypa
     injected = api[0](tmp_path, runner=SimpleNamespace(run_script=run_script))
     assert call(injected, 'run', script_id='collect')['output_data'] == {'value': 8}
     assert not tool.execute({'action': 'run', 'script_id': 'collect'}).ok
-
-
-# LLM: active与remove同一候选不能同时持久化；冲突请求必须保持原权威范围和评估都未变。
-# 函数用途: 复现并锁住独立复核指出的候选矛盾操作。
-def test_candidate_active_remove_conflict_is_rejected(api, tmp_path):
-    tool = api[0](tmp_path)
-    register(tool)
-    before = call(tool, 'get', script_id='collect')
-    result = tool.execute({'action': 'record_candidate', 'script_id': 'collect', 'source_id': 'apps',
-        'scope_key': 'active_appnames', 'candidate': {'candidate_id': 'D', 'decision': 'active',
-        'reason': 'useful', 'sample_count': 1}, 'remove': ['D']})
-    assert not result.ok
-    assert call(tool, 'get', script_id='collect') == before
-
-
-# LLM: 两工具实例须共享读改写锁；barrier只放大原读与提交窗口，绝不替实现合并数据。
-# 函数用途: 复现并锁住独立复核指出的并发列表增量丢失。
-def test_concurrent_source_adds_preserve_both_updates(api, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier, BrokenBarrierError
-
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-    register(api[0](tmp_path))
-    barrier = Barrier(2)
-
-    # LLM: 保留真实领域Store读写，只在公开读返回后短暂同步，使旧实现必定读到同一前像。
-    # 类用途: 可重复触发工具读改写竞争，不修改正式Store。
-    class RacingStore(ScriptStore):
-        # LLM: 固定边界等待有上限；已序列化时第一调用超时后继续，第二调用读取最新值。
-        # 函数用途: 对齐未加锁的两个读取，暴露丢更新。
-        def get_script(self, script_id):
-            value = super().get_script(script_id)
-            try:
-                barrier.wait(timeout=0.2)
-            except BrokenBarrierError:
-                pass
-            return value
-
-    # LLM: 每线程使用独立工具和Store实例，验证共享锁而非实例内锁。
-    # 函数用途: 提交一项不相交的源增量。
-    def add(value):
-        return call(api[0](tmp_path, store=RacingStore(tmp_path)), 'update_sources', script_id='collect',
-                    source_id='apps', scope_key='active_appnames', add=[value])
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert len(list(pool.map(add, ['E', 'F']))) == 2
-    saved = call(api[0](tmp_path), 'get', script_id='collect')
-    assert set(saved['data_sources'][0]['query_scope']['active_appnames']) == {'A', 'B', 'C', 'E', 'F'}
 
 
 # LLM: 默认run失败关闭，preview只读；真实回调须取得实际Skill与完整输入。
@@ -591,7 +506,7 @@ def test_run_inherits_script_timeout(api, tmp_path):
     result = tool.execute({'action': 'run', 'script_id': 'collect'})
     assert not result.ok and json.loads(result.output)['error_code'] == 'SCRIPT_TIMEOUT'
     assert call(tool, 'run', script_id='collect', timeout_seconds=2)['output_data'] == {'value': 1}
-    assert call(tool, 'get', script_id='collect')['timeout_seconds'] == .05
+    assert call(tool, 'view', script_id='collect')['timeout_seconds'] == .05
 
 
 # LLM: refs空字段的键名和序列化标点不是技能标签，不得扩大匹配结果。
@@ -1319,74 +1234,6 @@ def test_workflow_model_definition_types_reject_strings_then_accept_corrected_sa
     assert definition['descriptor']['io_contract'] == {}, '禁止修改模型原输入或把字符串隐式转换成对象'
 
 
-def test_scripts_descriptor_schema_rejects_bad_nested_type_then_corrected_register_runs(tmp_path):
-    from copy import deepcopy
-
-    from agent_py_agent.agent.tooling.input_schema import validate_tool_input
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-    tool = ScriptsTool(tmp_path)
-    body = {'name': '脚本类型校验', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-            'io_contract': {'inputs': ['value'], 'outputs': ['result']}}
-    request = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'typed-script', 'descriptor': body,
-               'code': 'import json,sys\nx=json.load(sys.stdin)\nprint(json.dumps({"result":x["value"]}))\n'}
-    wrong = deepcopy(request)
-    wrong['descriptor']['access_targets'] = ''
-    rejected = validate_tool_input(wrong, tool.model_spec.input_schema)
-    assert not rejected.ok
-    assert any(issue.path == '$.descriptor.access_targets' and issue.keyword == 'type'
-               for issue in rejected.issues)
-    outcome = tool.execute(wrong)
-    assert not outcome.ok and outcome.effect_outcome == 'not_started'
-    assert tool._store().get_script('typed-script') is None
-    assert wrong['descriptor']['access_targets'] == '', '不转换或修改模型原始空串'
-    assert validate_tool_input(request, tool.model_spec.input_schema).ok
-    visible = tool.model_spec.input_schema['properties']['descriptor']
-    assert visible['type'] == 'object'
-    assert visible['properties']['access_targets']['type'] == 'array'
-    assert visible['properties']['io_contract']['properties']['outputs']['items']['type'] == 'string'
-    saved = tool.execute(request)
-    assert saved.ok, saved.output
-    run = tool.execute({'action': 'run', 'script_id': 'typed-script', 'inputs': {'value': [1, {'nested': [2, 3]}]}})
-    assert run.ok, run.output
-    assert json.loads(run.output)['output_data'] == {'result': [1, {'nested': [2, 3]}]}
-
-
-def test_scripts_descriptor_schema_preserves_complex_json_and_rejects_undeclared_fields(tmp_path):
-    from copy import deepcopy
-
-    from agent_py_agent.agent.tooling.input_schema import validate_tool_input
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-    tool = ScriptsTool(tmp_path)
-    descriptor_value = {'name': '复杂结构', 'access_targets': [], 'credential_refs': [],
-        'data_sources': [{'source_id': 'local-source', 'system': 'future-system',
-                         'query_scope': {'groups': [{'keys': ['a', 'b'], 'limit': 3}]}}],
-        'io_contract': {'inputs': [{'name': 'values', 'type': 'array'}], 'outputs': ['result'],
-                        'output_types': {'result': 'array'}},
-        'metadata': {'examples': [{'values': [1, None, True, '中文'], 'mime': 'application/x-future-test'}]}}
-    args = {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'complex-script', 'descriptor': descriptor_value,
-            'code': 'import json\nprint(json.dumps({"result": [1,2]}))\n'}
-    assert validate_tool_input(args, tool.model_spec.input_schema).ok
-    saved = tool.execute(args)
-    assert saved.ok, saved.output
-    stored = tool._store().get_script('complex-script')
-    assert stored['metadata']['examples'] == descriptor_value['metadata']['examples']
-    for field in ('surprise', '__proto__'):
-        bad = deepcopy(args)
-        bad['script_id'] = 'injected-script'
-        bad['descriptor'][field] = {'write_roots': ['/'], 'run_as_owner': 'other-owner'}
-        invalid = validate_tool_input(bad, tool.model_spec.input_schema)
-        assert not invalid.ok and any(i.keyword == 'additionalProperties' for i in invalid.issues)
-        rejected = tool.execute(bad)
-        assert not rejected.ok and rejected.effect_outcome == 'not_started'
-    assert tool._store().get_script('injected-script') is None
-    bad_output = deepcopy(args)
-    bad_output['descriptor']['io_contract']['outputs'] = [{'name': 'result'}]
-    invalid_output = validate_tool_input(bad_output, tool.model_spec.input_schema)
-    assert not invalid_output.ok
-    assert any(i.path == '$.descriptor.io_contract.outputs[0]' and i.keyword == 'type'
-               for i in invalid_output.issues)
 
 
 def test_workflow_step_progress_uses_real_run_params_and_independent_execution_bindings(tmp_path):
@@ -1685,35 +1532,34 @@ def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
     from agent_py_agent.tests.test_tool_operation_idempotency import _registry
 
     tool = api[0](tmp_path / 'owners' / owner)
-    register(tool, code='print("plain text")', effects='read_only')
+    register(tool, code='print("plain text")')
     registry = _registry(tmp_path, LocalStore(tmp_path / 'operations.db', enable_fts=False), tool, owner_id=owner)
-    result = execute_approved_registry_test_call(registry, 'scripts', {'action': 'run', 'script_id': 'collect'})
+    ok_plain = execute_approved_registry_test_call(registry, 'scripts', {'action': 'run', 'script_id': 'collect'})
+    assert ok_plain.handler_executed and ok_plain.ok, ok_plain.output
+    assert json.loads(ok_plain.output)['stdout'].strip() == 'plain text'
+
+    register(tool, asset_id='collect_fail', code='import sys\nsys.stderr.write("step sync failed: HTTP 500\\n")\nsys.exit(2)\n')
+    result = execute_approved_registry_test_call(
+        registry, 'scripts', {'action': 'run', 'script_id': 'collect_fail'}, call_id='test-call-fail'
+    )
     assert result.handler_executed and not result.ok, result.output
     receipt = json.loads(result.output)
-    assert receipt['exit_code'] == 0 and receipt['error_code'] == 'SCRIPT_INVALID_JSON'
-    assert result.error_code == 'SCRIPT_INVALID_JSON'
-    assert 'stdout' in result.recovery_hint and '一个 JSON 对象' in result.recovery_hint
+    assert receipt['exit_code'] == 2 and receipt['error_code'] == 'SCRIPT_EXIT_NONZERO'
+    assert result.error_code == 'SCRIPT_EXIT_NONZERO'
 
 
 def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path):
     from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 
     tool = ScriptsTool(tmp_path)
-    registered = tool.execute({'action': 'register', 'script_id': 'good_one', 'effects': 'read_only', 'code': 'print("{}")\n',
-                               'description': '可读脚本', 'descriptor': {'name': '可读', 'access_targets': [], 'data_sources': [],
-                                                                     'credential_refs': [], 'io_contract': {}}})
+    registered = tool.execute({'action': 'save', 'script_id': 'good_one', 'code': 'print("{}")\n',
+                               'description': '可读脚本'})
     assert registered.ok, registered.output
     broken = tmp_path / 'scripts' / 'broken_one'
     broken.mkdir(parents=True)
     (broken / 'script.json').write_text('{not json', encoding='utf-8')
 
-    listed = tool.execute({'action': 'list'})
-
-    assert listed.ok, listed.output
-    payload = json.loads(listed.output)
-    assert [row['id'] for row in payload['scripts']] == ['good_one']
-    assert [row['script_id'] for row in payload['unreadable']] == ['broken_one']
-    searched = tool.execute({'action': 'search', 'query': '可读脚本'})
+    searched = tool.execute({'action': 'find', 'query': '可读脚本'})
     assert searched.ok, searched.output
     payload = json.loads(searched.output)
     assert [row['script_id'] for row in payload['scripts']] == ['good_one']

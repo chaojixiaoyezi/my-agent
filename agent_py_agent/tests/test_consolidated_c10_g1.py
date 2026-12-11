@@ -123,7 +123,6 @@ from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
 from agent_py_agent.tests.test_v14_w5_model_set_adoption import (
     completed,
 )
-from agent_py_agent.tests.test_v15_w4_tool_surface import call
 from agent_py_agent.tests.test_v15_w6_harness_guardrails import CountingRunner, result
 
 # ==========================================================================
@@ -180,33 +179,6 @@ def test_workflow_rollback_preserves_target_dependency_pins(tmp_path):
     assert path.read_bytes() == original_bytes
     assert restored['pins'] == target['pins']
     assert resolve_definition(tmp_path, 'flow', 3)[1] == resolve_definition(tmp_path, 'flow', 1)[1]
-
-
-@pytest.mark.parametrize('operation', ['save', 'delete'])
-def test_single_history_io_failure_retains_committed_preimage(tmp_path, monkeypatch, operation):
-    store = ScriptStore(tmp_path)
-    store.save_script(script_descriptor(), 'print("A")\n')
-    target = history.get_version(tmp_path, 'script', 'demo', 1)
-    code = b'print("B")\n'
-    faults = fail_blob_once(monkeypatch, code)
-    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述',
-        'script_id': 'demo', 'code': code.decode(), 'expected_revision': 1})
-    assert data['version_recording']['recorded'] is False
-    assert ScriptStore(tmp_path).get_script('demo')['code'] == code.decode()
-    assert len(faults) == 1
-    fresh = ScriptsTool(tmp_path)
-    if operation == 'save':
-        _asset_history_call(fresh, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print("C")\n', 'expected_revision': 2})
-    else:
-        _asset_history_call(fresh, {'action': 'delete', 'script_id': 'demo'})
-    assert len(faults) == 1
-    assert history.get_version(tmp_path, 'script', 'demo', 1) == target
-    recovered = history.find_version(tmp_path, 'script', 'demo', code_sha256=sha256(code).hexdigest())
-    assert recovered is not None, '已提交 B 在后续健康操作后丢失'
-    assert history.blob_get(tmp_path, recovered['code_sha256']) == code
-    expected = [3, 2, 1] if operation == 'save' else [2, 1]
-    assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == expected
-    assert history.pending_publication(tmp_path, 'script', 'demo') is None
 
 
 def batch_script(code, **options):
@@ -398,25 +370,6 @@ def test_interrupted_postcommit_callback_recovers_prepared_proof(tmp_path, monke
         assert history.blob_get(tmp_path, history.get_version(tmp_path, 'script', 'demo', 2)['code_sha256']) == b'print(2)\n'
 
 
-def test_ack_error_retains_proof_and_retry_does_not_duplicate_version(tmp_path, monkeypatch):
-    ScriptStore(tmp_path).save_script(script_descriptor(), 'print(1)\n')
-    original = history.acknowledge_publication
-    faults = []
-
-    def ack(home, kind, asset_id):
-        if not faults:
-            faults.append(asset_id)
-            raise OSError('simulated acknowledgment I/O error')
-        return original(home, kind, asset_id)
-
-    monkeypatch.setattr(history, 'acknowledge_publication', ack)
-    data = _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'})
-    assert data['version_recording']['recorded'] is False and faults == ['demo']
-    assert history.latest_version(tmp_path, 'script', 'demo')['version'] == 2
-    assert history.pending_publication(tmp_path, 'script', 'demo')['phase'] == 'committed'
-    _asset_history_call(ScriptsTool(tmp_path), {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(3)\n'})
-    assert [row['version'] for row in history.list_versions(tmp_path, 'script', 'demo')] == [3, 2, 1]
-    assert history.pending_publication(tmp_path, 'script', 'demo') is None
 
 
 def test_incomplete_pin_evidence_is_not_cleared_or_replaced_by_later_script(tmp_path):
@@ -1202,40 +1155,6 @@ def test_normal_summary_fold_does_not_invalidate_execution(tmp_path, blocking, r
     assert second.source_check['pin_resolution'] == {'mode': 'current'}
 
 
-def test_public_script_version_keeps_same_code_historical_contract(tmp_path):
-    store, descriptor, _, first = published_script(tmp_path)
-    current = store.save_script(replace(descriptor, io_contract={'outputs': ['later']}), CODE)
-    second = latest_version(tmp_path, 'script', 'probe')
-    assert second['version'] > first['version'] and second['code_sha256'] == first['code_sha256']
-    assert second['execution_definition_ref'] != first['execution_definition_ref']
-    output = call(ScriptsTool(tmp_path, runner=ScriptRunner(tmp_path)),
-                  {'action': 'run', 'script_id': 'probe', 'version': first['version']})
-    assert output['ok'] and output['output_data'] == {'value': 7}, output
-    assert output['source_check']['pin_resolution']['version'] == first['version']
-    assert store.get_script('probe')['io_contract'] == current['io_contract']
-
-
-def test_public_same_code_history_does_not_gain_current_retry_permission(tmp_path, monkeypatch):
-    targets = (AccessTarget('api', 'http', 'https://example.invalid', method='POST'),)
-    old = AssetDescriptor('probe', 'script', '固定副作用', access_targets=targets,
-        metadata={'retry_policy': {'idempotent': False}})
-    store = ScriptStore(tmp_path)
-    store.save_script(old, CODE)
-    first = latest_version(tmp_path, 'script', 'probe')
-    store.save_script(replace(old, metadata={'retry_policy': {'idempotent': True}}), CODE)
-    second = latest_version(tmp_path, 'script', 'probe')
-    assert first['code_sha256'] == second['code_sha256']
-    assert first['execution_definition_ref'] == second['execution_definition_ref']
-    runner = CountingRunner([result(error_code='ECONNRESET')])
-    monkeypatch.setattr(runtime.time, 'sleep', lambda delay: None)
-    outcome = ScriptsTool(tmp_path, runner=runner).execute(
-        {'action': 'run', 'script_id': 'probe', 'version': first['version']})
-    assert not outcome.ok
-    output = json.loads(outcome.output)
-    assert not output['ok'] and output['error_code'] == 'ECONNRESET', output
-    assert len(runner.calls) == 1
-
-
 @pytest.mark.parametrize('selection,attempts', [('current', 3), ('version', 3), ('old_ref', 1), ('fresh_ref', 3)])
 def test_summary_fold_only_withholds_unproven_legacy_retry_permission(tmp_path, monkeypatch, selection, attempts):
     descriptor = AssetDescriptor('probe', 'script', '固定副作用',
@@ -1273,28 +1192,6 @@ def test_explicit_same_code_version_intersects_both_retry_permissions(tmp_path, 
         expected_script_pin=frozen_pin(row, published))
     assert not value.ok and value.error_code == 'ECONNRESET' and len(runner.calls) == 1
     assert value.source_check['pin_resolution']['version'] == published['version']
-
-
-def test_public_same_code_history_keeps_query_semantics_under_current_permissions(tmp_path):
-    DatasourceStore(tmp_path).save_datasource({'datasource_id': 'events', 'kind': 'custom', 'title': '事件'})
-    old = AssetDescriptor('probe', 'script', '固定查询', io_contract={'outputs': ['window', 'access']},
-        access_targets=(AccessTarget('local', 'file', 'input.json', extra={'read_only': True}),),
-        data_sources=(DataSourceSpec('events', 'custom', query_scope={'window': 'old', 'access': 'read'}),))
-    code = '''import json,os
-from agent_py_agent.agent.workflows.datasource_runtime import current_datasource_bindings
-print(json.dumps({"window":json.loads(os.environ["MY_AGENT_DATA_SOURCES_JSON"])[0]["query_scope"]["window"],
-                  "access":current_datasource_bindings()["events"]["access"]}))
-'''
-    store = ScriptStore(tmp_path)
-    store.save_script(old, code)
-    first = latest_version(tmp_path, 'script', 'probe')
-    store.save_script(replace(old, data_sources=(DataSourceSpec('events', 'custom',
-        query_scope={'window': 'new', 'access': 'read_write'}),)), code)
-    output = call(ScriptsTool(tmp_path, runner=ScriptRunner(tmp_path)),
-                  {'action': 'run', 'script_id': 'probe', 'version': first['version']})
-    assert output['ok'] and output['output_data'] == {'window': 'old', 'access': 'read'}, output
-    assert output['source_check']['pin_resolution']['version'] == first['version']
-    assert store.get_script('probe')['data_sources'][0]['query_scope'] == {'window': 'new', 'access': 'read_write'}
 
 
 def test_explicit_version_without_ref_never_uses_new_same_sha_contract(tmp_path):

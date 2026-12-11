@@ -110,12 +110,10 @@ def test_script_source_guard_stops_before_execution(tmp_path):
     result = tool.execute({'action': 'run', 'script_id': 'collect'})
     assert not result.ok
     data = json.loads(result.output)
-    assert data['error_code'] == 'DATASOURCE_MISSING' and data['needs_repair']
+    assert data['error_code'] == 'DATASOURCE_MISSING' and data['started'] is False
     assert data['source_check']['status'] == 'source_missing'
     notices = [json.loads(line) for line in (tmp_path / 'workspace/runtime/notifications/im_alerts.jsonl').read_text().splitlines()]
     assert notices[-1]['event_type'] == 'source_missing'
-    checked = tool.execute({'action': 'check_sources', 'script_id': 'collect'})
-    assert checked.ok and json.loads(checked.output)['source_check']['status'] == 'source_missing'
 
 
 # LLM: stale CAS必须保持原代码，错误码不能只埋在自由文本里。
@@ -141,7 +139,7 @@ def test_workspace_scripts_tools_read_and_run(tmp_path):
     save_script(home, code='print("{\\"value\\": 1}")')
     save_script(home, code='print("{\\"value\\": 2}")', workspace_root=project, target_scope='workspace')
     tool = ScriptsTool(home, workspace_root=project, runner=ScriptRunner(home, workspace_root=project, use_sandbox=False))
-    assert json.loads(tool.execute({'action': 'get', 'script_id': 'collect'}).output)['scope_layer'] == 'workspace'
+    assert json.loads(tool.execute({'action': 'view', 'script_id': 'collect'}).output)['code'] == 'print("{\\"value\\": 2}")'
     result = tool.execute({'action': 'run', 'script_id': 'collect'})
     assert result.ok and json.loads(result.output)['output_data']['value'] == 2
 
@@ -267,25 +265,6 @@ def test_r2_passive_scope_with_other_registry_entry_still_missing(tmp_path):
     source = DataSourceSpec('apps', 'logs', query_scope={'active_appnames': ['A']})
     _, check = runtime.evaluate_script_source_check(tmp_path, AssetDescriptor('collect', 'script', '采集', data_sources=(source,)))
     assert check['status'] == 'source_missing' and check['missing_sources'][0]['source_id'] == 'apps'
-
-
-# LLM: 展示时间只缓存状态，不缓存健康检查；显式check_sources仍实际检查且刷新时间。
-# 函数用途: 验证相同读取稳定、实际源状态往返变化及显式检查刷新。
-def test_r2_read_projection_timestamp_stable_but_checks_live(tmp_path):
-    source = file_source(tmp_path)
-    save_script(tmp_path, sources=(source,))
-    tool = ScriptsTool(tmp_path)
-    before = json.loads(tool.execute({'action': 'get', 'script_id': 'collect'}).output)
-    again = json.loads(ScriptsTool(tmp_path).execute({'action': 'get', 'script_id': 'collect'}).output)
-    assert before == again
-    explicit = json.loads(tool.execute({'action': 'check_sources', 'script_id': 'collect'}).output)['source_check']
-    assert explicit['checked_at'] != before['source_check']['checked_at']
-    (tmp_path / 'traffic.log').write_text('')
-    empty = ScriptStore(tmp_path).get_script('collect')['source_check']
-    assert empty['status'] == 'source_empty' and empty['checked_at'] != before['source_check']['checked_at']
-    (tmp_path / 'traffic.log').write_text('record\n')
-    restored = ScriptStore(tmp_path).get_script('collect')['source_check']
-    assert restored['status'] == 'ok' and restored['checked_at'] not in (empty['checked_at'], before['source_check']['checked_at'])
 
 
 # LLM: 环境覆盖不扩大SDK授权；显式空列表/字典只清除本次健康预检声明，不能落盘改描述符。

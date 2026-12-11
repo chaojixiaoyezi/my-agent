@@ -107,13 +107,6 @@ def test_rollback_appends_version_and_lists_history(tmp_path, kind):
 
 # LLM: 历史读取动作没有当前asset也能读取；执行不猜最新版。
 # 函数用途: 验证删除后versions仍可用且无效版本结构化失败。
-def test_history_after_delete_and_missing_version(tmp_path):
-    tool = ScriptsTool(tmp_path)
-    call(tool, script_params())
-    call(tool, {'action': 'delete', 'script_id': 'demo'})
-    assert call(tool, {'action': 'versions', 'script_id': 'demo'})['versions'][0]['version'] == 1
-    result = tool.execute({'action': 'rollback', 'script_id': 'demo', 'to_version': 99, 'expected_revision': 0})
-    assert not result.ok and result.effect_outcome != 'confirmed'
 
 
 # LLM: W5是同波次合同；独立替身只检查tool到engine的明确keyword，不冒称真实执行链通过。

@@ -54,14 +54,13 @@ def test_scripts_and_workflows_search_find_the_weekly_report_first(tmp_path, mon
                      root_user_prompt="建好统计脚本、工作流和周报")
     with host_turn_scope(agent, "", seed, reason="seed", tool_rounds=1) as turn:
         for asset_id, name, text in [*COMMON, WEEKLY]:
-            _ok(_tool(agent, "scripts", action="register", effects="read_only", script_id=asset_id,
-                      descriptor=_descriptor(asset_id, name), code=CODE_V1, description=text))
+            _ok(_tool(agent, "scripts", action="save", script_id=asset_id, code=CODE_V1, description=f"{name}：{text}"))
             steps = [{"step_id": "run", "name": name, "mode": "deterministic_script", "script_id": asset_id}]
             _ok(_tool(agent, "workflows", action="save", workflow_id=f"{asset_id}_flow", description=text,
                       definition={"descriptor": _descriptor(f"{asset_id}_flow", name, "workflow"), "steps": steps}))
         turn.runtime_status = "ok"
-    scripts = _ok(_tool(agent, "scripts", action="search", query=QUERY, limit=3))["scripts"]
-    assert scripts[0]["script_id"] == "weekly" and scripts[0]["name"] == "销售周报" and len(scripts) == 3
+    scripts = _ok(_tool(agent, "scripts", action="find", query=QUERY))["scripts"]
+    assert scripts[0]["script_id"] == "weekly" and "周报" in scripts[0]["description"]
     workflows = _ok(_tool(agent, "workflows", action="search", query=QUERY))["workflows"]
     assert workflows[0]["workflow_id"] == "weekly_flow" and "周报" in workflows[0]["description"]
     # 一条坏记录不让搜索失败：可读的照常排，坏的单独列出。
@@ -71,7 +70,7 @@ def test_scripts_and_workflows_search_find_the_weekly_report_first(tmp_path, mon
     found = _ok(_tool(agent, "workflows", action="search", query=QUERY))
     assert found["workflows"][0]["workflow_id"] == "weekly_flow"
     assert [row["workflow_id"] for row in found["unreadable"]] == ["broken_wf"]
-    result, payload = _tool(agent, "scripts", action="search")
+    result, payload = _tool(agent, "scripts", action="find")
     assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS" and payload["required"] == ["query"]
 
 

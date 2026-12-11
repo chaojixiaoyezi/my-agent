@@ -521,27 +521,34 @@ def _script_output(result):
 # 群会话运行快照不含 scripts 工具（原产品规则）；群内同等能力由 run_command/监控覆盖。
 @pytest.mark.parametrize('kind', ('user', 'main'))
 def test_registered_script_resolves_alias_every_run_and_follows_rotation(tmp_path, kind):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, CredentialBindingRef
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
     space = _space(tmp_path, kind)
     first = _secret(kind, 'script-1')
     ref1 = _submit(space, LOG_PORTAL, secret=first, alias=LOG_ALIAS)
-    registered = _tool(space, 'scripts', {'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'log_check', 'code': _SCRIPT,
-        'descriptor': {'name': '日志巡检', 'access_targets': [], 'data_sources': [],
-                       'credential_refs': [{'credential_ref': ref1, 'alias': LOG_ALIAS}],
-                       'io_contract': {'inputs': [], 'outputs': ['digest', 'ref']}}})
-    assert registered.ok, registered.output
+    ScriptStore(Path(space.agent.home_paths.owner_home_dir)).save_script(
+        AssetDescriptor(
+            id='log_check',
+            kind='script',
+            name='日志巡检',
+            credential_refs=(CredentialBindingRef(credential_ref=ref1, alias=LOG_ALIAS),),
+        ),
+        _SCRIPT,
+    )
     implicit = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check'})
     assert implicit.ok, implicit.output
     data, details = _script_output(implicit)
     assert data == {'digest': _digest(first), 'ref': ref1}
     assert details['credential_resolution']['auto_resolved'] is True
-    explicit = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check', 'credential_target': LOG_PORTAL})
+    explicit = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check', 'credentials': [LOG_PORTAL]})
     assert explicit.ok and _script_output(explicit)[0]['ref'] == ref1
     second = _secret(kind, 'script-2')
     ref2 = _submit(space, LOG_PORTAL, secret=second, alias=LOG_ALIAS)
     rotated = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check'})
     assert rotated.ok, rotated.output
     assert _script_output(rotated)[0] == {'digest': _digest(second), 'ref': ref2}
-    missing = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check', 'credential_target': 'unknown-portal'})
+    missing = _tool(space, 'scripts', {'action': 'run', 'script_id': 'log_check', 'credentials': ['unknown-portal']})
     assert not missing.ok and MISSING in missing.output and missing.effect_outcome == 'not_started'
     _no_secret(space, implicit.output, explicit.output, rotated.output, missing.output,
                implicit.metadata, rotated.metadata)

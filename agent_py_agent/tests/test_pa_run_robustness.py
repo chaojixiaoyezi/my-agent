@@ -45,36 +45,6 @@ def test_started_failure_classification_follows_enforcement_and_declarations(fac
     assert classify_started_failure(**facts) == expected
 
 
-def _register(tool, **extra):
-    return tool.execute({'action': 'register', 'script_id': 'probe', 'code': 'print("{}")\n', 'description': '探针',
-                         'descriptor': {'name': '探针', 'access_targets': [], 'data_sources': [], 'credential_refs': [],
-                                        'io_contract': {'inputs': [], 'outputs': []}}, **extra})
-
-
-def test_agent_saves_must_declare_effects_and_host_registrations_are_undeclared(owner_home):
-    tool = ScriptsTool(owner_home)
-    refused = _register(tool)
-    body = json.loads(refused.output)
-    assert not refused.ok and body['error_code'] == 'SCRIPT_EFFECTS_REQUIRED' and body['field'] == 'effects'
-    assert set(body['allowed_values']) == {'read_only', 'idempotent', 'external'}
-    assert body['effect_outcome'] == 'not_started' and not (owner_home / 'scripts' / 'probe').exists()
-    invalid = _register(tool, effects='undeclared')
-    assert not invalid.ok and '$.effects' in invalid.output
-    assert _register(tool, effects='read_only').ok
-    store = ScriptStore(owner_home)
-    assert store.get_script('probe')['metadata']['effects'] == 'read_only'
-    code_edit = tool.execute({'action': 'update', 'script_id': 'probe', 'code': 'print("{}")\n# v2\n',
-                              'description': '探针 v2'})
-    assert json.loads(code_edit.output)['error_code'] == 'SCRIPT_EFFECTS_REQUIRED'
-    declare_only = tool.execute({'action': 'update', 'script_id': 'probe', 'effects': 'external'})
-    assert declare_only.ok, declare_only.output
-    assert store.get_script('probe')['metadata']['effects'] == 'external'
-    host = AssetDescriptor.from_dict({'id': 'host_made', 'kind': 'script', 'name': '宿主登记', 'access_targets': [],
-                                      'data_sources': [], 'credential_refs': [], 'io_contract': {}})
-    store.save_script(host, 'print("{}")\n')
-    assert store.get_script('host_made')['metadata']['effects'] == 'undeclared'
-
-
 class _ScriptedRunner(ScriptRunner):
     """按顺序回放预设结果；只替换进程执行，不改引擎的分类、暂停与准入逻辑。"""
 

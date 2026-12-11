@@ -258,9 +258,7 @@ def _credential_scripts(tmp_path):
                        runner=ScriptRunner(owner_home, workspace_root=agent.tools.workspace_root,
                                            read_scope_mode='exact', owner_scope_root=owner_home,
                                            agent_home_root=agent.home_paths.root))
-    registered = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'launch_probe', 'code': _NONZERO_WITH_CHILD,
-                               'descriptor': {'name': '启动身份探针', 'access_targets': [], 'data_sources': [],
-                                              'credential_refs': [], 'io_contract': {'inputs': [], 'outputs': ['ok']}}})
+    registered = tool.execute({'action': 'save', 'description': '测试描述', 'script_id': 'launch_probe', 'code': _NONZERO_WITH_CHILD})
     assert registered.ok, registered.output
     boundary = write_boundary_with_runtime_ledger(agent, agent._current_run_params)
     redaction = boundary['_host_output_redaction']
@@ -498,5 +496,5 @@ def test_predispatch_run_refusal_reports_explicit_empty_launch_id(tmp_path, para
     outcome = tool.execute(params)
     assert outcome.error_code == 'TOOL_INVALID_ARGUMENTS' and outcome.effect_outcome == 'not_started', outcome.output
     assert outcome.result_envelope['launch_id'] == '' and json.loads(outcome.output)['launch_id'] == ''
-    other = tool.execute({'action': 'get'})
+    other = tool.execute({'action': 'view'})
     assert other.error_code == 'TOOL_INVALID_ARGUMENTS' and 'launch_id' not in other.result_envelope

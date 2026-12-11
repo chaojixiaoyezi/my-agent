@@ -1026,14 +1026,15 @@ def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp
     )
 
     # Non-run actions reject credential_ref at validation with not_started
-    bad_get = scripts_tool.execute({"action": "list", "credential_ref": ref})
+    bad_get = scripts_tool.execute({"action": "view", "script_id": "cred_reader", "credential_ref": ref})
     assert not bad_get.ok
     assert bad_get.error_code == "TOOL_INVALID_ARGUMENTS"
     assert bad_get.effect_outcome == "not_started"
 
     reg = scripts_tool.execute(
         {
-            "action": "register", "effects": "external", "description": "测试描述",
+            "action": "save",
+            "description": "测试描述",
             "script_id": "cred_reader",
             "code": (
                 "import hashlib, json, os, sys\n"
@@ -1053,13 +1054,6 @@ def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp
                 "    'echo_check': f'seen:{sec}',\n"
                 "}))\n"
             ),
-            "descriptor": {
-                "name": "凭据校验固化脚本",
-                "access_targets": [],
-                "data_sources": [],
-                "credential_refs": [],
-                "io_contract": {"inputs": [], "outputs": ["digest", "echo_check"]},
-            },
         }
     )
     assert reg.ok, reg.output

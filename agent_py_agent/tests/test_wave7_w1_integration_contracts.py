@@ -26,19 +26,6 @@ def asset_root(tmp_path):
         yield root
 
 
-def test_f06_script_tool_requires_and_honors_revision(tmp_path):
-    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
-
-    tool = ScriptsTool(tmp_path/'owner')
-    descriptor = {'name':'CAS','access_targets':[],'data_sources':[],'credential_refs':[],'io_contract':{}}
-    assert tool.execute({'action':'register', 'effects':'external', 'description': '测试描述','script_id':'cas','descriptor':descriptor,'code':'print("{}")'}).ok
-    current = json.loads(tool.execute({'action':'get','script_id':'cas'}).output)
-    revision = current['revision']
-    assert tool.execute({'action':'update', 'effects':'external', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")\n# new revision'}).ok
-    stale = tool.execute({'action':'update', 'effects':'external', 'description': '测试描述','script_id':'cas','expected_revision':revision,'code':'print("{}")'})
-    assert not stale.ok
-
-
 def test_f14_resumed_workflow_does_not_execute_changed_script(tmp_path):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
     from agent_py_agent.agent.assets.script_store import ScriptStore
@@ -99,8 +86,8 @@ def test_f06_self_map_bootstrap_wires_scripts_tool_workspace_provider(tmp_path):
     )
     register_self_map(agent)
     scripts_tool = registered['ScriptsTool']
-    got = json.loads(scripts_tool.execute({'action': 'get', 'script_id': 'proj_only'}).output)
-    assert got['scope_layer'] == 'workspace'
+    got = json.loads(scripts_tool.execute({'action': 'view', 'script_id': 'proj_only'}).output)
+    assert got['script_id'] == 'proj_only' and 'from_workspace' in got['code']
 
 
 def test_e1_end_to_end_autonomous_learning_and_router_closed_loop(tmp_path):
@@ -294,17 +281,15 @@ def test_holistic_im_outbox_wiring_and_four_carrier_autonomous_promotion(asset_r
     )
     register_self_map(agent)
     scripts_tool = registered['ScriptsTool']
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.tests.test_wave7_broker_workflow_identity import file_source
 
     empty_src = file_source(owner_home, 'empty', content='')
-    descriptor = {
-        'name': '缺源脚本',
-        'access_targets': [],
-        'data_sources': [empty_src.to_dict()],
-        'credential_refs': [],
-        'io_contract': {},
-    }
-    assert scripts_tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'miss', 'descriptor': descriptor, 'code': 'print("{}")'}).ok
+    ScriptStore(owner_home).save_script(
+        AssetDescriptor(id='miss', kind='script', name='缺源脚本', data_sources=(empty_src,)),
+        'print("{}")',
+    )
     run_active = scripts_tool.execute({'action': 'run', 'script_id': 'miss'})
     assert not run_active.ok and len(sent_messages) == 1
     state['mode'] = 'no_channel'

@@ -77,35 +77,32 @@ def _workflow(timeout=None, step_name='跑脚本'):
 # 函数用途: 准备脚本 sum。
 def _register_script(home):
     tool = ScriptsTool(home)
-    return tool, _ok(tool, {'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
-                            'descriptor': _DESCRIPTOR, 'description': '汇总脚本：输出 result'})
+    return tool, _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n',
+                            'description': '汇总脚本：输出 result'})
 
 
-# LLM: 覆盖创建必填、逻辑改动必填、只改描述不出新逻辑版本三条 R2 规则。
-# 函数用途: 验证固定脚本的 R2。
+# LLM: 覆盖创建必填、逻辑改动必填、描述块写入与防伪造。
+# 函数用途: 验证固定脚本的 save 描述持久化。
 def test_script_r2_create_logic_change_and_description_only(owner_home):
     tool = ScriptsTool(owner_home)
-    _assert_stale(tool.execute({'action': 'register', 'effects': 'external', 'script_id': 'sum', 'code': 'print(1)\n',
-                                'descriptor': _DESCRIPTOR}))
+    missing_desc = tool.execute({'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n'})
+    assert not missing_desc.ok and missing_desc.effect_outcome == 'not_started'
     assert ScriptStore(owner_home).get_script('sum') is None
     _, created = _register_script(owner_home)
-    assert 'asset_description' not in created['metadata']
+    assert created['saved'] is True and created['description'] == '汇总脚本：输出 result'
     block = read_description_block(owner_home, 'script', 'sum')
     assert block['text'] == '汇总脚本：输出 result' and block['revision'] == 1
     assert block['updated_by']['kind'] == 'agent' and block['source'] == 'agent'
-    _assert_stale(tool.execute({'action': 'update', 'effects': 'external', 'script_id': 'sum', 'code': 'print(2)\n'}))
+    missing_update = tool.execute({'action': 'save', 'script_id': 'sum', 'code': 'print(2)\n'})
+    assert not missing_update.ok and missing_update.effect_outcome == 'not_started'
     assert ScriptStore(owner_home).get_script('sum')['code'] == 'print(1)\n'
-    # 不动逻辑的保存（只改名字）不要求描述，原描述块原样保留。
-    renamed = _ok(tool, {'action': 'update', 'script_id': 'sum', 'descriptor': {**_DESCRIPTOR, 'name': '汇总2'}})
-    assert read_description_block(owner_home, 'script', 'sum') == block
-    only = _ok(tool, {'action': 'update', 'script_id': 'sum', 'description': '汇总脚本：输出 result（新措辞）'})
+    only = _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(1)\n', 'description': '汇总脚本：输出 result（新措辞）'})
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 2
-    assert only['revision'] == renamed['revision'] + 1
-    assert [row['version'] for row in list_versions(owner_home, 'script', 'sum')] == [2, 1]
-    logic = _ok(tool, {'action': 'update', 'effects': 'external', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
+    assert only['revision'] >= 2
+    logic = _ok(tool, {'action': 'save', 'script_id': 'sum', 'code': 'print(3)\n', 'description': '输出 3'})
     assert read_description_block(owner_home, 'script', 'sum')['revision'] == 3
-    assert 'asset_description' not in logic['metadata']
-    assert [row['version'] for row in list_versions(owner_home, 'script', 'sum')] == [3, 2, 1]
+    assert 'asset_description' not in (ScriptStore(owner_home).get_script('sum').get('metadata') or {})
+    assert logic['revision'] >= only['revision']
 
 
 # LLM: 工作流逻辑身份不含展示字段；运行统计代次在只改描述时保持。

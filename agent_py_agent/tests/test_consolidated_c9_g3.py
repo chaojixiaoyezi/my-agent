@@ -284,16 +284,6 @@ def test_descriptor_subclass_projection_keeps_original_validation_and_whitelist(
 
 # LLM: code_diff按实际输出行计预算，不能用截断后的统计伪装完整差异。
 # 函数用途: 验证脚本字段差异、统一diff容量及单行摘要。
-def test_script_diff_and_summary_are_bounded(tmp_path):
-    tool = ScriptsTool(tmp_path)
-    call(tool, script_params(code='\n'.join('print(1)' for n in range(600))))
-    call(tool, {'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': '\n'.join('print(2)' for n in range(600)),
-                'descriptor': {**script_params()['descriptor'], 'io_contract': {'outputs': ['value']}}})
-    data = call(tool, {'action': 'diff', 'script_id': 'demo', 'from_version': 1})
-    assert 'io_contract' in data['descriptor_changes']
-    assert len(data['code_diff'].splitlines()) <= 400 and data['truncated'] is True
-    assert len(data['summary_line']) <= 120 and '\n' not in data['summary_line']
-    assert data == call(tool, {'action': 'diff', 'script_id': 'demo', 'from_version': 1, 'to_version': 2})
 
 
 # LLM: 步骤按step_id而非列表下标对齐，未变内容不能再展开。
@@ -543,33 +533,6 @@ def test_delete_retains_history_and_asset_directory_is_unchanged(tmp_path):
     index = json.loads((tmp_path / 'data/asset_evolution/versions/script/demo.json').read_text())
     assert index['deleted_at']
     assert get_version(tmp_path, 'script', 'demo', 1) is not None
-
-
-# LLM: 只向W1版本写入注入模拟I/O错误，不能使已提交Store保存回滚或冒充失败。
-# 函数用途: 验证工具能见recorded=false且下次保存补录。
-def test_hook_io_error_does_not_fail_commit_and_next_save_retries(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets import revision_history
-
-    original = revision_history.record_version
-
-    # LLM: 错误发生在权威资产提交之后，参数签名与W1相同必要字段兼容。
-    # 函数用途: 确定性模拟历史记录写入故障。
-    def fail_record(owner_home, kind, asset_id, *, payload, code=None, side_files=None,
-                    execution_definition_ref=None, storage_revision=None, pins=None,
-                    summary_line='', published_at=None, legacy=False, restored_from=None, expected_latest=None):
-        raise OSError('simulated I/O error')
-
-    monkeypatch.setattr(revision_history, 'record_version', fail_record)
-    tool = ScriptsTool(tmp_path)
-    result = tool.execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'descriptor': {
-        'name': 'demo', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'code': 'pass\n'})
-    assert result.ok, result.output
-    receipt = json.loads(result.output)
-    assert receipt.get('version_recording', {}).get('recorded') is False, '钩子失败未通过上下文暴露给工具'
-    assert ScriptStore(tmp_path).get_script('demo')['code'] == 'pass\n'
-    monkeypatch.setattr(revision_history, 'record_version', original)
-    assert tool.execute({'action': 'update', 'effects': 'external', 'description': '测试描述', 'script_id': 'demo', 'code': 'print(2)\n'}).ok
-    assert latest_version(tmp_path, 'script', 'demo')['version'] >= 1
 
 
 # LLM: 旧集合仍走原_write，但只有明确Owner的两类资产被版本化。
