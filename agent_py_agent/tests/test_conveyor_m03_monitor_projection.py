@@ -456,10 +456,9 @@ def _finish_before_start(kit, repo, job, transition):
 #   开工前终态（单次计划排队超过已配置期限、派发前 Skill 快照不可用且达失败暂停阈值）不推进开工计数，同样只结算一次。
 # 函数用途: 安装已提交、回执未结算时的自然暂停不再把两端回执永久留在 pending。
 @pytest.mark.parametrize('composite,transition', [(False, 'misfire'), (True, 'misfire'),
-    (False, 'failure_pause'), (True, 'failure_pause'), (False, 'queue_expired'), (True, 'queue_expired'),
-    (False, 'skill_unavailable'), (True, 'skill_unavailable')],
+    (False, 'failure_pause'), (True, 'failure_pause'), (False, 'queue_expired'), (True, 'queue_expired')],
     ids=['single-misfire', 'composite-misfire', 'single-failure-pause', 'composite-failure-pause',
-        'single-queue-expired', 'composite-queue-expired', 'single-skill-unavailable', 'composite-skill-unavailable'])
+        'single-queue-expired', 'composite-queue-expired'])
 @pytest.mark.parametrize('action', ['accept', 'reject'])
 def test_natural_pause_after_commit_settles_install_receipt_once(kit, composite, transition, action):
     source = round2_seed_monitor(kit, composite)

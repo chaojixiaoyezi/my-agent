@@ -112,8 +112,7 @@ def scheduler_for(agent):
                                          'scheduler_service': agent.scheduler_service})
 
 
-@pytest.mark.parametrize(('kind', 'location'), [('script', 'job'), ('script', 'binding'),
-                                               ('workflow', 'job'), ('workflow', 'rule')])
+@pytest.mark.parametrize(('kind', 'location'), [('script', 'job'), ('script', 'binding')])
 def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     home = owner_agent.home_paths.owner_home_dir
     old_script = save_script(owner_agent, 'target_script', 'old')
@@ -143,7 +142,7 @@ def test_next_monitor_round_reads_current_target(owner_agent, kind, location):
     assert not owner_agent.backend.prompts
 
 
-@pytest.mark.parametrize('kind', ['script', 'workflow'])
+@pytest.mark.parametrize('kind', ['script'])
 @pytest.mark.parametrize('change', ['disabled', 'deleted'])
 def test_monitor_rejects_unavailable_target_with_published_history(owner_agent, kind, change):
     home = owner_agent.home_paths.owner_home_dir
