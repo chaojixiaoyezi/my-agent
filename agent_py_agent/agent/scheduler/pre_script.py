@@ -58,7 +58,8 @@ def _bounded(text: object, limit: int, *, tail: bool = False) -> str:
     return f"{note}{body}" if tail else f"{body}{note}"
 
 
-# 函数用途: 把 scripts 工具一次 run 的结果折成先跑脚本观察；没打印且成功才算安静。
+# LLM: 只有明确退出码 0、没打印、无错误才算安静；结果形状不明一律交给模型，绝不当成"没新东西"。
+# 函数用途: 把 scripts 工具一次 run 的结果折成先跑脚本观察。
 def observation_from_result(ok: bool, output: object) -> dict[str, object]:
     data: dict = {}
     if isinstance(output, dict):
@@ -68,22 +69,27 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
             loaded = json.loads(output)
         except ValueError:
             loaded = None
-        data = loaded if isinstance(loaded, dict) else {"error_message": output}
+        data = loaded if isinstance(loaded, dict) else ({"stdout": output} if ok else {"error_message": output})
     nested = data.get("result") if isinstance(data.get("result"), dict) else {}
     merged = {**nested, **{key: value for key, value in data.items() if key != "result"}}
-    stdout = str(merged.get("stdout") or "")
-    stderr = str(merged.get("stderr") or merged.get("stderr_tail") or "")
+    stdout = str(merged.get("stdout") or merged.get("stdout_preview") or "")
+    if not stdout.strip() and isinstance(merged.get("output_data"), dict) and merged["output_data"]:
+        stdout = json.dumps(merged["output_data"], ensure_ascii=False)
+    stderr = str(merged.get("stderr") or merged.get("stderr_tail") or merged.get("stderr_preview") or "")
     exit_code = merged.get("exit_code", merged.get("returncode"))
+    exit_code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
     error_code = str(merged.get("error_code") or "")
     error_message = str(merged.get("error_message") or merged.get("error") or "")
-    succeeded = bool(ok) and merged.get("ok", True) is not False and exit_code in (0, None) and not error_code
-    if succeeded and exit_code is None and not stdout and not merged:
-        succeeded = False
-        error_message = error_message or "脚本工具没有返回结果"
-    status = "quiet" if succeeded and not stdout.strip() else ("output" if succeeded else "failed")
+    failed = (not ok) or merged.get("ok") is False or bool(error_code) or (exit_code is not None and exit_code != 0)
+    if failed:
+        status = "failed"
+    elif exit_code == 0 and not stdout.strip() and not error_message:
+        status = "quiet"
+    else:
+        status = "output"
     return {
         "status": status,
-        "exit_code": exit_code if isinstance(exit_code, int) else None,
+        "exit_code": exit_code,
         "stdout": _bounded(stdout, _STDOUT_LIMIT),
         "stderr_tail": _bounded(stderr, _STDERR_LIMIT, tail=True),
         "error_code": error_code[:120],
