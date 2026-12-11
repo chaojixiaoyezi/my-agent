@@ -209,3 +209,112 @@ def test_views_show_run_summaries(owners, surface):
     assert f'汇总（{p}sum） v1 运行2次 最近状态 成功 被2处引用' in _run(agent, scope, '/script').message
     assert '运行摘要：共 1 次 · 最近' in _run(agent, scope, f'/workflow {p}wf').message
     assert '成功 · 连续失败 0 次' in _run(agent, scope, f'/workflow {p}wf').message
+
+
+def _owner_agent_and_scope(tmp_path, surface_kind: str):
+    if surface_kind == 'local_main':
+        agent = SimpleAgent(AgentConfig(
+            model_backend='echo', my_agent_home=str(tmp_path / 'home'),
+            my_agent_owner_provider='local', my_agent_owner_kind='main',
+            my_agent_owner_id='main', enable_plugins=False,
+        ), tmp_path)
+        scope = GatewayControlScope('local-agent', 'tui', 'tui-main', resolved_owner=OwnerIdentity.local_main())
+        return agent, scope
+    agent = SimpleAgent(AgentConfig(
+        model_backend='echo', my_agent_home=str(tmp_path / 'home'),
+        my_agent_owner_provider='feishu', my_agent_owner_kind='user',
+        my_agent_owner_id='ou_synth_user', enable_plugins=False,
+    ), tmp_path)
+    scope = GatewayControlScope(
+        'ou_synth_user', 'feishu', 'oc_p2p_synth',
+        metadata={'channel_chat_type': 'p2p'},
+        resolved_owner=OwnerIdentity('feishu', 'user', 'ou_synth_user'),
+    )
+    return agent, scope
+
+
+@pytest.mark.parametrize('surface_kind', ['local_main', 'feishu_user'])
+def test_workflow_detail_ordered_steps_branches_and_redaction(tmp_path, surface_kind):
+    from agent_py_agent.agent.adapter.feishu_render import MAX_MESSAGE_CHARS
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+
+    agent, scope = _owner_agent_and_scope(tmp_path, surface_kind)
+    home = agent.home_paths.owner_home_dir
+    secret = 'sk-live-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6'
+
+    s_res = ScriptsTool(home).execute({
+        'action': 'register', 'effects': 'read_only', 'script_id': 'fetch_alerts',
+        'code': 'print("{}")\n',
+        'descriptor': {**_DESCRIPTOR, 'name': '拉取告警'},
+        'description': '拉最近 2 分钟告警\n第二行内部说明 /Users/synth/private/fetch.py',
+    })
+    assert s_res.ok, s_res.output
+
+    skill_dir = home / 'skills' / 'judge_rules'
+    skill_dir.mkdir(parents=True)
+    (skill_dir / 'SKILL.md').write_text('---\nname: 研判规则\ndescription: 按告警等级与白名单判定\n---\n正文\n')
+
+    sub_def = {
+        'descriptor': {'name': '通知值班', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
+        'steps': [{'step_id': 'post', 'name': '发送通知', 'mode': 'notification'}],
+    }
+    sub_saved = WorkflowsTool(home).execute({
+        'action': 'save', 'workflow_id': 'notify_oncall', 'definition': sub_def,
+        'description': '发飞书\n附带值班群回执',
+    })
+    assert sub_saved.ok, sub_saved.output
+
+    main_def = {
+        'descriptor': {'name': '告警处置流', 'access_targets': [], 'data_sources': [], 'credential_refs': [], 'io_contract': {}},
+        'steps': [
+            {'step_id': 'fetch', 'name': '取数', 'mode': 'deterministic_script', 'script_id': 'fetch_alerts'},
+            {'step_id': 'judge', 'name': '研判', 'mode': 'llm_skill_analysis', 'skill_ids': ['judge_rules'],
+             'condition': {'op': 'gt', 'ref': {'step_id': 'fetch', 'key': 'count'}, 'value': 0}},
+            {'step_id': 'notify', 'name': '值班通知', 'mode': 'subworkflow', 'subworkflow_ref': 'notify_oncall'},
+            {'step_id': 'archive', 'name': '写归档', 'mode': 'tool_call',
+             'tool_spec': {'tool_name': 'read_file', 'arguments': {'path': 'summary.txt'}}},
+        ],
+        'edges': [
+            {'from_step_id': 'judge', 'to_step_id': 'notify', 'label': '高危'},
+            {'from_step_id': 'judge', 'to_step_id': 'archive', 'label': '低危'},
+        ],
+    }
+    wf_desc = ('自动拉取并研判告警，高危通知值班。' + ('详' * 1800)
+               + f' 路径 /Users/synth/secret/flow.yaml token={secret}')
+    wf_saved = WorkflowsTool(home).execute({
+        'action': 'save', 'workflow_id': 'alert_pipeline', 'definition': main_def, 'description': wf_desc,
+    })
+    assert wf_saved.ok, wf_saved.output
+
+    WorkflowStore(home).record_run_summary(
+        'alert_pipeline', 'failed', 12, blocking=True,
+        last_error=f'{{"error": "connect /Users/synth/db/prod.sqlite failed", "token": "{secret}"}}',
+    )
+    job = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name='告警巡检监控', prompt='synthetic', thread_id='t-synth',
+        schedule={'kind': 'every', 'every_seconds': 300, 'anchor_at': 1000, 'timezone': 'UTC'},
+        creator={'channel': 'feishu', 'actor_id': 'ou_synth_user'} if surface_kind == 'feishu_user' else {'local': True},
+        now=1000,
+        execution_target={'kind': 'workflow', 'asset_id': 'alert_pipeline', 'pinned_version': 1},
+    ))[0]
+
+    detail = _run(agent, scope, '/workflow alert_pipeline')
+    assert detail.ok, detail.message
+    msg = detail.message
+    assert '步骤：\n' in msg
+    assert '1. fetch：脚本 拉取告警（拉最近 2 分钟告警）' in msg
+    assert '2. judge：模型 + skill 研判规则（按告警等级与白名单判定）；当 fetch.count > 0，分支：高危→notify、低危→archive' in msg
+    assert '3. notify：子工作流 通知值班（发飞书）' in msg
+    assert '4. archive：工具 read_file（写归档）' in msg
+    assert '步骤：4 个' not in msg
+    assert f"被使用：监控 告警巡检监控（{job['job_id']}）" in msg
+    assert '运行摘要：共 1 次' in msg and '连续失败 1 次' in msg
+    assert '描述：自动拉取并研判告警' in msg
+    assert secret not in msg
+    assert '/Users/synth' not in msg
+    assert '{"error"' not in msg
+    if surface_kind == 'feishu_user':
+        assert '可在对话中让助手发送完整描述' in msg
+        assert len(msg) <= MAX_MESSAGE_CHARS
+    else:
+        assert '详' * 1800 in msg

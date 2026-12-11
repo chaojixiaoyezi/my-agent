@@ -531,20 +531,21 @@ def test_schedule_detail_tui_feishu_admin_and_feishu_scoped_owner(tmp_path, monk
     feishu_admin = _schedule(local, GatewayControlScope("ou_admin", "feishu", "oc_private", metadata={"channel_chat_type": "p2p"},
                                                         resolved_owner=OwnerIdentity.local_main()), f"/schedule {job['alias']}", monkeypatch)
     assert tui.ok and feishu_admin.ok and tui.message == feishu_admin.message
+    assert "逻辑版本" not in tui.message and "第1版" not in tui.message
     lines = tui.message.splitlines()
     order = [next(index for index, line in enumerate(lines) if line.startswith(prefix)) for prefix in (
-        "监控名（job01）：邮箱巡检", "描述（第1版", "每 30 分钟检查邮箱", "逻辑版本：v2", "创建依据：再建一个",
-        "rule1：巡检（LLM）", "rule2：早报（LLM）", "执行目标：", "前置检查：", "通知:")]
+        "监控名（job01）：邮箱巡检", "描述：每 30 分钟检查邮箱", "每天 9 点汇报", "用了：", "- 脚本 mail_check",
+        "创建依据：再建一个", "rule1：巡检（LLM）", "rule2：早报（LLM）", "执行目标：", "前置检查：", "通知:")]
     assert order == sorted(order)
-    assert "时间：每 30 分钟" in lines[order[5]] and "引用：script:mail_check" in lines[order[5]]
-    assert "时间：cron 0 9 * * *（Asia/Shanghai）" in lines[order[6]] and "引用：无" in lines[order[6]]
+    assert "时间：每 30 分钟" in lines[order[6]] and "引用：script:mail_check" in lines[order[6]]
+    assert "时间：cron 0 9 * * *（Asia/Shanghai）" in lines[order[7]] and "引用：无" in lines[order[7]]
     assert tui.details["logic_version"] == 2 and tui.details["description_revision"] == 1
     feishu_owner = _simple_agent(tmp_path / "feishu", ("feishu", "user", "ou_x"))
     plain = _repository_job(feishu_owner, "飞书个人监控")
     scope = GatewayControlScope("ou_x", "feishu", "oc_p2p", metadata={"channel_chat_type": "p2p"},
                                 resolved_owner=OwnerIdentity("feishu", "user", "ou_x"))
     view = _schedule(feishu_owner, scope, f"/schedule {plain['alias']}", monkeypatch)
-    assert view.ok and "描述：暂无描述" in view.message and "逻辑版本：v1" in view.message
+    assert view.ok and "描述：暂无描述" in view.message and "用了：无" in view.message and "逻辑版本" not in view.message
     assert "rule1：飞书个人监控（LLM）  时间：每 30 分钟  引用：无" in view.message
     assert "前置检查：read_file；后置检查：无" in view.message and "执行目标：无（由模型按提示词执行）" in view.message
     listing = _schedule(feishu_owner, scope, "/schedule", monkeypatch)
@@ -563,6 +564,11 @@ def test_schedule_detail_renders_4000_char_description_within_feishu_limits(tmp_
     result = _schedule(agent, GatewayControlScope("local", "tui", "tui-1", resolved_owner=OwnerIdentity.local_main()),
                        f"/schedule {job['alias']}", monkeypatch)
     assert result.ok and text in result.message
+    im_result = _schedule(agent, GatewayControlScope("ou_x", "feishu", "oc_p2p", metadata={"channel_chat_type": "p2p"},
+                                                     resolved_owner=OwnerIdentity.local_main()),
+                          f"/schedule {job['alias']}", monkeypatch)
+    assert im_result.ok and "共 4000 字，可在对话中让助手发送完整描述" in im_result.message
+    assert len(im_result.message) <= MAX_MESSAGE_CHARS
     pieces = split_message(result.message)
     assert all(len(piece) <= MAX_MESSAGE_CHARS for piece in pieces) and "".join(pieces).replace("\n", "") == result.message.replace("\n", "")
 
@@ -610,7 +616,8 @@ def test_scale_200_monitors_full_descriptions_no_store_amplification(tmp_path, m
     detail = execute_schedule_control(agent, parse_conversation_control(f"/schedule {jobs[150]['alias']}"), scope)
     detail_seconds = time.perf_counter() - started
     assert listing.ok and "描" not in listing.message
-    assert detail.ok and "描述（第21版" in detail.message and detail.message.count("描") >= 3999
+    assert detail.ok and "描述：" in detail.message and "第21版" not in detail.message and "逻辑版本" not in detail.message
+    assert detail.message.count("描") >= 3999
     assert list_seconds < 5.0 and detail_seconds < 2.0, (list_seconds, detail_seconds)
     result, payload = _call(agent, action="list", limit=200)
     assert result.ok and len(payload["jobs"]) == 200 and all(row["description_revision"] == 21 for row in payload["jobs"])
@@ -673,3 +680,164 @@ def test_workflow_change_lists_monitors_to_review(tmp_path, monkeypatch, identit
         assert "schedule get" in data["monitor_review_note"] and "schedule update" in data["monitor_review_note"]
     # 新建工作流和只存草稿都不改监控正在跑的版本，不提醒。
     assert "monitors_to_review" not in first and "monitors_to_review" not in drafted
+
+
+@pytest.mark.parametrize("identity,channel,user_id", [
+    (("local", "main", "main"), "tui", "local-agent"),
+    (("feishu", "user", "ou_view_user"), "feishu", "ou_view_user"),
+])
+def test_schedule_detail_shows_used_assets_workflow_steps_and_caps_long_workflows(
+    tmp_path, monkeypatch, identity, channel, user_id,
+):
+    from agent_py_agent.agent.adapter.feishu_render import MAX_MESSAGE_CHARS
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+    from agent_py_agent.agent.gateway_parts.control_service import (
+        GatewayControlScope,
+        execute_gateway_conversation_control,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+    from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    agent = _simple_agent(tmp_path, identity)
+    home = agent.home_paths.owner_home_dir
+    descriptor = {"name": "占位", "access_targets": [], "data_sources": [], "credential_refs": [],
+                  "io_contract": {"inputs": [], "outputs": ["result"]}}
+    secret = "sk-live-" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4"
+
+    for sid, sname, sdesc in (
+        ("fetch_alerts", "拉取告警", "拉最近 2 分钟告警\n忽略心跳"),
+        ("pre_filter", "预筛脚本", "过滤重复告警指纹\n第二行"),
+    ):
+        res = ScriptsTool(home).execute({
+            "action": "register", "effects": "read_only", "script_id": sid,
+            "code": "print(1)\n", "descriptor": {**descriptor, "name": sname}, "description": sdesc,
+        })
+        assert res.ok, res.output
+
+    for kdir, kname, kdesc in (
+        ("judge_rules", "研判规则", "按等级研判是否需要升级"),
+        ("duty_roster", "值班排班", "核对当前班次负责人"),
+    ):
+        sdir = home / "skills" / kdir
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(f"---\nname: {kname}\ndescription: {kdesc}\n---\n正文\n")
+
+    sub_saved = WorkflowsTool(home).execute({
+        "action": "save", "workflow_id": "notify_oncall",
+        "definition": {
+            "descriptor": {"name": "通知值班", "access_targets": [], "data_sources": [], "credential_refs": [], "io_contract": {}},
+            "steps": [{"step_id": "send", "name": "发消息", "mode": "notification"}],
+        },
+        "description": "发飞书\n附告警摘要",
+    })
+    assert sub_saved.ok, sub_saved.output
+
+    target_saved = WorkflowsTool(home).execute({
+        "action": "save", "workflow_id": "alert_triage",
+        "definition": {
+            "descriptor": {"name": "告警研判流", "access_targets": [], "data_sources": [], "credential_refs": [], "io_contract": {}},
+            "steps": [
+                {"step_id": "fetch", "name": "取告警", "mode": "deterministic_script", "script_id": "fetch_alerts"},
+                {"step_id": "judge", "name": "判等级", "mode": "llm_skill_analysis", "skill_ids": ["judge_rules"]},
+                {"step_id": "notify", "name": "通知", "mode": "subworkflow", "subworkflow_ref": "notify_oncall"},
+            ],
+        },
+        "description": "拉取告警、结合规则研判并通知值班\n详细步骤说明",
+    })
+    assert target_saved.ok, target_saved.output
+
+    long_steps = [
+        {"step_id": f"step{idx:02d}", "name": f"第{idx}步", "mode": "deterministic_script", "script_id": "fetch_alerts"}
+        for idx in range(1, 12)
+    ]
+    long_saved = WorkflowsTool(home).execute({
+        "action": "save", "workflow_id": "long_triage",
+        "definition": {
+            "descriptor": {"name": "十一长流程", "access_targets": [], "data_sources": [], "credential_refs": [], "io_contract": {}},
+            "steps": long_steps,
+        },
+        "description": "包含十一步的合成长流程",
+    })
+    assert long_saved.ok, long_saved.output
+
+    resolved = (OwnerIdentity.local_main() if identity[0] == "local"
+                else OwnerIdentity(identity[0], identity[1], identity[2]))
+    scope = GatewayControlScope(
+        user_id, channel, "conv-synth",
+        metadata={"channel_chat_type": "p2p"} if channel == "feishu" else {},
+        resolved_owner=resolved,
+    )
+    creator = {"local": True} if channel == "tui" else {"channel": "feishu", "actor_id": user_id}
+    mon_desc = (
+        "每 5 分钟先跑预筛脚本，再执行告警研判流。" + ("说" * 1700)
+        + f" 内部路径 /Users/synth/secret/monitor.json api_key={secret}"
+    )
+    job = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name="核心告警监控", prompt="synthetic", thread_id="thread-synth", source_thread_id="thread-synth",
+        creator=creator, now=1000.0,
+        schedule={"kind": "every", "every_seconds": 300, "timezone": "UTC", "anchor_at": 1000},
+        execution_target={"kind": "workflow", "asset_id": "alert_triage", "pinned_version": 1},
+        skill_refs=[{"stable_id": "owner:值班排班", "content_sha256": "a" * 64}],
+        asset_change=MonitorAssetChange(
+            description=mon_desc,
+            uses=[{"kind": "script", "id": "pre_filter"}],
+        ),
+    ))[0]
+
+    paths = gateway_paths(agent)
+    paths.root.mkdir(parents=True, exist_ok=True)
+    res = execute_gateway_conversation_control(agent, paths, parse_conversation_control(f"/schedule {job['alias']}"), scope)
+    assert res.ok, res.message
+    msg = res.message
+
+    desc_pos = msg.index("描述：每 5 分钟先跑预筛脚本")
+    used_pos = msg.index("用了：\n")
+    steps_pos = msg.index("步骤：\n")
+    target_pos = msg.index("执行目标：workflow:alert_triage（固定 v1）")
+    assert desc_pos < used_pos < steps_pos < target_pos
+
+    assert "- 工作流 告警研判流（拉取告警、结合规则研判并通知值班）" in msg
+    assert "- 脚本 预筛脚本（过滤重复告警指纹）" in msg
+    assert "- skill 值班排班（核对当前班次负责人）" in msg
+    assert "1. fetch：脚本 拉取告警（拉最近 2 分钟告警）" in msg
+    assert "2. judge：模型 + skill 研判规则（按等级研判是否需要升级）" in msg
+    assert "3. notify：子工作流 通知值班（发飞书）" in msg
+
+    assert "逻辑版本" not in msg
+    assert "第1版" not in msg
+    assert secret not in msg
+    assert "/Users/synth" not in msg
+    if channel == "feishu":
+        assert "可在对话中让助手发送完整描述" in msg
+        assert len(msg) <= MAX_MESSAGE_CHARS
+    else:
+        assert "说" * 1700 in msg
+
+    rule_job = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name="复合规则长流程监控", prompt="", thread_id="thread-synth", source_thread_id="thread-synth",
+        creator=creator, now=1001.0,
+        schedule={"kind": "every", "every_seconds": 600, "timezone": "UTC", "anchor_at": 1000},
+        rules=[{
+            "id": "rule1", "name": "跑长流程", "enabled": True, "use_llm": False, "prompt": "",
+            "schedule": {"kind": "every", "every_seconds": 600, "timezone": "UTC", "anchor_at": 1000},
+            "execution_target": {"kind": "workflow", "asset_id": "long_triage", "pinned_version": 1},
+        }],
+        asset_change=MonitorAssetChange(
+            description="复合规则触发十一步工作流",
+            rule_uses={"rule1": [{"kind": "script", "id": "pre_filter"}]},
+        ),
+    ))[0]
+    long_res = execute_gateway_conversation_control(
+        agent, paths, parse_conversation_control(f"/schedule {rule_job['alias']}"), scope,
+    )
+    assert long_res.ok, long_res.message
+    lmsg = long_res.message
+    assert "- 工作流 十一长流程（包含十一步的合成长流程）" in lmsg
+    assert "- 脚本 预筛脚本（过滤重复告警指纹）" in lmsg
+    assert "1. step01：脚本 拉取告警（拉最近 2 分钟告警）" in lmsg
+    assert "8. step08：脚本 拉取告警（拉最近 2 分钟告警）" in lmsg
+    assert "9. step09" not in lmsg
+    assert "…共 11 步" in lmsg
+    assert len(lmsg) <= MAX_MESSAGE_CHARS
