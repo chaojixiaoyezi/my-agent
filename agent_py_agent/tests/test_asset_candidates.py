@@ -297,10 +297,7 @@ def test_gateway_shape_auto_promotion_reads_sources_from_recorded_working_dir(tm
 # agent 能看到有哪些工作流：真实检测链生成的工作流草稿出现在 workflows list 的 drafts 里并标出来源监控；不给 ID 的影子
 #   入口（monitor_workflow_candidate）能把它原样发布成版本 1（S5 草稿可直接发布），再次解析不重复发布；两类 owner 同口径。
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_auto_workflow_draft_is_listed_with_its_monitor_and_publishes_for_shadow(tmp_path, backfill, owner_kind):
-    from agent_py_agent.agent.assets.revision_history import latest_version
-    from agent_py_agent.agent.scheduler.monitor_shadow import monitor_workflow_candidate
-    from agent_py_agent.agent.scheduler.shadow_policy import ShadowInputError
+def test_auto_workflow_draft_is_listed_with_its_monitor(tmp_path, backfill, owner_kind):
     from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 
     built = _build(tmp_path, owner_kind, register=True, gateway_shape=True)
@@ -313,16 +310,6 @@ def test_auto_workflow_draft_is_listed_with_its_monitor_and_publishes_for_shadow
     drafts = json.loads(flows.execute({"action": "list"}).output)["drafts"]
     assert [(row["workflow_id"], row["source_monitor"], row["draft"]) for row in drafts] == [(flow_id, job_id, True)]
     assert "drafts" not in json.loads(flows.execute({"action": "list", "query": "no-such-flow"}).output)
-
-    assert monitor_workflow_candidate(home, job_id) == {"kind": "workflow", "id": flow_id, "version": 1}
-    assert get_draft(owner, "workflow", flow_id) is None and latest_version(owner, "workflow", flow_id)["version"] == 1
-    assert monitor_workflow_candidate(home, job_id)["version"] == 1
-    assert latest_version(owner, "workflow", flow_id)["version"] == 1
-    listed = json.loads(flows.execute({"action": "list"}).output)
-    assert "drafts" not in listed and flow_id in {row["descriptor"]["id"] for row in listed["workflows"]}
-    with pytest.raises(ShadowInputError) as missing:
-        monitor_workflow_candidate(home, "job_none")
-    assert missing.value.code == "SCHEDULER_SHADOW_INVALID"
 
 
 # 越界读防护：监控每轮按绝对路径调用 owner 根外的脚本，S3 照记内容 sha；scoped owner 的自动固化绝不读入（候选退避
@@ -793,13 +780,11 @@ def test_young_or_stopped_procedures_do_not_adopt(tmp_path, backfill, evidence, 
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
 def test_adoption_round_waits_for_the_command_text_then_uses_statistics(tmp_path, backfill, evidence, owner_kind,
                                                                         monkeypatch):
-    from agent_py_agent.agent.scheduler import monitor_shadow
-
     def calls(monitor, day, position):
         return [(f"cd job && python3 -m checker --round {day * 72 + position}", 0), ("date +%s", 0)]
 
     built = _build(tmp_path, owner_kind, gateway_shape=True, calls=calls)
-    monkeypatch.setattr(monitor_shadow, "_production_calls", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ac, "_production_calls", lambda *args, **kwargs: None)
     states = []
     for offset in (0, 60, 120):
         states.append((ac.run_owner_asset_candidates(built["home"], now=NOW + offset)["adoption_runs"],
@@ -942,7 +927,8 @@ def test_adoption_round_can_update_its_own_monitor_with_the_creator_identity(tmp
     assert (agent._current_run_params.host_channel_actor is None) == (owner_kind == "local")
     tool = ScheduleTool(agent)
     current = json.loads(tool.execute({"action": "get", "job_id": job["job_id"]}).output)["job"]
-    updated = tool.execute({**update, "expected_version": current["version"]})
+    assert "version" not in current and isinstance(current["definition_generation"], int)
+    updated = tool.execute(update)
     assert updated.ok, updated.output
     assert agent.scheduler_repository.get_job(job["job_id"])["prompt"] == update["prompt"]
     repository = agent.scheduler_repository

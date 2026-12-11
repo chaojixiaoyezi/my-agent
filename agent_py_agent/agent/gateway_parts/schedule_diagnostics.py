@@ -13,7 +13,7 @@ from ..scheduler.repository import SchedulerConflictError, SchedulerNotFoundErro
 from ..scheduler.schedule import ScheduleValidationError
 
 _LOGGER = logging.getLogger(__name__)
-_USAGE = ('用法：/schedule [job01]；/schedule history|pause|resume|run|delete|takeover|execution|cancel|recover|shadow <job01>；'
+_USAGE = ('用法：/schedule [job01]；/schedule history|pause|resume|run|delete|takeover|execution|cancel|recover <job01>；'
           '/schedule notify <job01> origin|local|none；/schedule settle <job01> done|not_done|redo [序号]。')
 _MESSAGES = {
     'SCHEDULER_MEMBERSHIP_UNAVAILABLE': '创建者成员状态待核验：群成员权限、网络或完整分页不可用，未授权代为清理。',
@@ -58,10 +58,10 @@ def schedule_arguments(value: str) -> tuple[str, str, list[str]]:
     parts = value.split()
     if not parts:
         return 'list', '', parts
-    operations = {'history', 'pause', 'resume', 'run', 'notify', 'delete', 'takeover', 'execution', 'cancel', 'recover', 'shadow',
+    operations = {'history', 'pause', 'resume', 'run', 'notify', 'delete', 'takeover', 'execution', 'cancel', 'recover',
                   'settle'}
     operation, identifier = (parts[0], parts[1] if len(parts) > 1 else '') if parts[0] in operations else ('get', parts[0])
-    limits = {'get': {1}, 'history': {2}, 'pause': {2, 3}, 'resume': {2, 3}, 'run': {2, 3}, 'notify': {3}, 'delete': {2}, 'takeover': {2}, 'execution': {2}, 'cancel': {2}, 'recover': {2}, 'shadow': {2}, 'settle': {3, 4}}
+    limits = {'get': {1}, 'history': {2}, 'pause': {2, 3}, 'resume': {2, 3}, 'run': {2, 3}, 'notify': {3}, 'delete': {2}, 'takeover': {2}, 'execution': {2}, 'cancel': {2}, 'recover': {2}, 'settle': {3, 4}}
     if len(parts) not in limits[operation] or (operation == 'notify' and parts[2] not in {'origin', 'local', 'none'}) or (
             operation == 'settle' and (parts[2] not in {'done', 'not_done', 'redo'}
                                        or len(parts) == 4 and not parts[3].isdigit())):

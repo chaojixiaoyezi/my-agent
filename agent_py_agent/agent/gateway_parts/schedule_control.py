@@ -118,12 +118,6 @@ def execute_schedule_control(agent, command, scope):
             if overflow_note:
                 text = f"{text}\n{overflow_note}" if text else overflow_note
             return _result(True, _space_label(scope) + '\n最近3次执行：\n'+(text or '暂无执行历史。')+_query_notice(failures), {'load_error_codes':failures})
-        if operation == 'shadow':
-            stage = 'shadow'
-            from ..scheduler.monitor_shadow import shadow_rounds_text
-            text = shadow_rounds_text(agent, repo, job['job_id'])
-            return _result(True, _space_label(scope) + f"\n监控名（{job.get('alias', job['job_id'])}）影子运行：\n" + text,
-                           {'job_id': job['job_id']})
         if operation not in {'get', 'history', 'execution', 'delete', 'cancel', 'takeover', 'recover'}:
             from ..scheduler.control import authorize_job
             owner_agent = _control_agent(agent, repo)
@@ -390,10 +384,8 @@ def _monitor_detail(
                  + '；后置检查：' + _per_rule(shown_rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无',
                                          hidden_rules))
     lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
-    from ..scheduler.monitor_shadow import shadow_status_line
-    shadow = shadow_status_line(agent, repository, job['job_id'])
-    if shadow:
-        lines.append(clean_view_text(shadow))
+    if job.get('pre_script'):
+        lines.append(f"前置脚本：{job['pre_script']}")
     return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
 
 

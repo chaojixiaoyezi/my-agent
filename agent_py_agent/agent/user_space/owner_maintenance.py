@@ -119,8 +119,6 @@ def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) 
     # 固化候选与修复任务（S5）：紧跟使用账刷新，同一间隔；不调用模型，故障内部隔离。
     refresh_owner_asset_candidates(agent, home, now=now)
     run_owner_description_backfill(agent, home, now=now)
-    from ..scheduler.monitor_shadow import refresh_owner_monitor_shadows
-    refresh_owner_monitor_shadows(agent, home, now=now)
     if not owner_maintenance_due(home.owner_home_dir, now=now):
         return None
     return run_owner_retention_if_due(home, now=now,
