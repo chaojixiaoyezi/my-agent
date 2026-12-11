@@ -43,7 +43,8 @@ def handle_tui_business_command(raw: str, *, agent: object, print_line: Callable
         elif result and result.get('ok') and (raw.strip().startswith('/space use ') or raw.strip() == '/space clear'):
             selected = result['data']['space_id']
             print_line('当前会话空间：默认' if selected is None else f'当前会话空间：{selected}')
-        elif result and 'rendered' in result and any(raw.strip().startswith(p) for p in ('/workflow show', '/workflow get')):
+        elif result and 'rendered' in result and raw.strip().startswith('/workflow'):
+            # /workflow <ID> 与 /workflow show|get 同样读详情，都打印渲染好的文本，不回显原始 JSON。
             print_line(str(result['rendered']))
         else:
             print_line(json.dumps(result, ensure_ascii=False))

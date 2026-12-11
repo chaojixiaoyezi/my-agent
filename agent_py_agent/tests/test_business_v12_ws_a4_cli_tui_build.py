@@ -581,3 +581,16 @@ def test_workflow_tool_display_only_calls_canonical_paused_pending():
     for status in ('failed', 'unknown'):
         text = workflow_result_display('run', {'status': status}, ok=False, error_code='REAL_FAILURE')['summary']
         assert '：失败' in text and '已暂停' not in text and 'REAL_FAILURE' in text
+
+
+def test_tui_workflow_id_shorthand_prints_rendered_detail_not_json(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.cli.chat_parts import tui_business_spaces
+
+    monkeypatch.setattr(tui_business_spaces, 'business_client_for_agent', lambda agent, conversation_id='': object())
+    monkeypatch.setattr(tui_business_spaces, 'consume_business_command',
+                        lambda raw, session: {'ok': True, 'data': {'id': 'wf1'}, 'rendered': '工作流: 合成流程 (wf1)'})
+    printed = []
+    assert tui_business_spaces.handle_tui_business_command('/workflow wf1', agent=SimpleNamespace(), print_line=printed.append)
+    assert printed == ['工作流: 合成流程 (wf1)']

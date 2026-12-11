@@ -377,7 +377,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "一次需求就是一个监控：同一需求有多个时间要求时做成同一监控的多条 rules；用户说“在 JOBnn 上加 X”就 update 那个监控并同步更新 description；"
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
             "前后置检查、失败策略、skill 或 uses 时必须同时给出修改后的完整 description，否则返回 ASSET_DESCRIPTION_STALE；描述由 agent 自己维护，不需要用户确认。"
-            "用户想让监控回到上一次修改前的样子时（说法不限，如「改回去」「还是上一版吧」「回到之前的」），对该监控用 revert 和 job_id，恢复存好的上次修改前的逻辑和描述；revert 本身也是一次修改，再 revert 会撤销这次恢复。"
+            "用户想让监控回到上一次修改前的样子时（说法不限，如「改回去」「还是上一版吧」「回到之前的」），对该监控用 revert 和 job_id，恢复存好的上次修改前的逻辑和描述；revert 本身也是一次修改，再 revert 会撤销这次恢复，不会再往前退；用户要更早的样子，就按他说的用 update 改。"
             "同一会话近期已建过监控时 create 返回 SCHEDULER_RECENT_MONITOR_EXISTS 和候选，按回执改用 update 加规则，或带 new_monitor_basis 原样引用用户要求另建的话。"
             "监控里每轮都一样的部分（用户给的固定步骤、固定命令或脚本、检查顺序）先用 workflows 做成工作流并发布："
             "固定命令用 tool_call+run_command 在原目录跑，退出码当信号（如 10 表示有变化）时写 ok_exit_codes；"
@@ -1715,6 +1715,8 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
         "updated_at": iso_from_timestamp(run.get("updated_at")),
         "ended_at": iso_from_timestamp(run.get("ended_at")),
         "delivery_status": run.get("delivery_status") or "",
+        # 本地会话里的答复已写进原会话（TUI 打开时可见），not_applicable 只表示没有另外外发，不是没送到。
+        "delivered_to_conversation": run.get("transcript_delivered") is True,
         "error_code": run.get("error_code") or "",
     }
     if not metadata_only:
