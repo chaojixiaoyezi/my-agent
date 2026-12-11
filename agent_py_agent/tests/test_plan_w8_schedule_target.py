@@ -1,18 +1,11 @@
 """W8：公开 schedule -> 原后台执行 -> 原资产工具 -> 历史收口。"""
-from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.revision_history import get_version, latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import (
-    WorkflowDefinition,
-    WorkflowStepSpec,
-    WorkflowStore,
-)
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -26,7 +19,7 @@ from agent_py_agent.agent.scheduler.creator_migration import migrate_monitor_cre
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.scheduler.service import SchedulerService
-from agent_py_agent.agent.scheduler.tool import ScheduleTool, build_schedule_tool_model_spec
+from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_schedule_control import _agent
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
@@ -34,6 +27,7 @@ from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
 def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local", delivery=None, script_code=None,
                script_effects=None):
+    _ = analysis
     agent = _agent(tmp_path)
     # 旧用例观察未错峰的精确周期身份；抖动单独由v15的真实派发测试验证。
     agent.scheduler_service.monitor_jitter_window_seconds = 0
@@ -43,10 +37,6 @@ def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local
     scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="合成脚本",
                                         metadata={"effects": script_effects} if script_effects else {}),
         script_code or 'import json,sys\nx=json.load(sys.stdin)\nprint(json.dumps({"ok":True,"value":x.get("value")}))')
-    workflows = WorkflowStore(home, workspace_root=tmp_path)
-    workflows.save_workflow(WorkflowDefinition(AssetDescriptor(id="scheduled_workflow", kind="workflow", name="合成工作流"),
-        steps=(WorkflowStepSpec(step_id="one", name="分析" if analysis else "执行", mode="llm_skill_analysis" if analysis else "deterministic_script",
-            script_id="" if analysis else "scheduled_script"),)))
     thread = agent.conversation_store.threads.get_or_create({"channel": origin_channel, "channel_conversation_id": "oc_synthetic", "channel_user_id": "synthetic",
         "canonical_user_id": "synthetic", "owner_id": agent.home_paths.owner_id, "owner_home": str(home), "cwd": str(tmp_path), "now": 900})
     agent._current_run_params = SimpleNamespace(request_id="schedule-target", task_id="", task_attributes={"conversation_thread_id": thread.thread_id})
@@ -58,7 +48,6 @@ def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local
     tool = ScheduleTool(agent)
     from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
     from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
-    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 
     target, _ = resolve_execution_target(
         agent, {"kind": kind, "asset_id": "scheduled_" + kind, "input_ref": {"inputs": {"value": 7}}}
@@ -82,18 +71,16 @@ def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local
     agent.delivery_service = channels
     runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": agent.conversation_store, "scheduler_service": agent.scheduler_service})
-    return SimpleNamespace(agent=agent, job=job, tool=tool, scheduler=scheduler, scripts=scripts, workflows=workflows)
+    return SimpleNamespace(agent=agent, job=job, tool=tool, scheduler=scheduler, scripts=scripts)
 
 
-@pytest.mark.parametrize("kind", ["script", "workflow"])
-def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revision(tmp_path, kind):
-    case = asset_case(tmp_path, kind)
+def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revision(tmp_path):
+    case = asset_case(tmp_path, "script")
     repo = case.agent.scheduler_repository
     target = case.job["execution_target"]
     assert target["execution_definition_ref"]
     # 资产运行摘要的 CAS 版本变化不是执行定义变化。
-    store = case.scripts if kind == "script" else case.workflows
-    store.record_run_summary("scheduled_" + kind, "succeeded", 1)
+    case.scripts.record_run_summary("scheduled_script", "succeeded", 1)
     case.agent.scheduler_service.enqueue_ready_runs(now=1000)
     run = repo.queued_runs(now=1000)[0]
     assert run["execution_target"] == target
@@ -109,9 +96,7 @@ def test_pinned_target_runs_once_with_no_outer_model_and_ignores_summary_revisio
     assert row["run_id"] == run["run_id"] and row["status"] == "done", row
     assert row["model_call_count"] == 0 and case.agent.backend.prompts == []
     assert row["execution_definition_ref"] == target["execution_definition_ref"]
-    value = row["structured_result"]
-    output = value["output_data"] if kind == "script" else value["final_output"]
-    assert output == {"ok": True, "value": 7}
+    assert row["structured_result"]["output_data"] == {"ok": True, "value": 7}
     assert row["delivery_status"] in {"suppressed", "not_applicable", "local_only", "recorded"}
 
 
@@ -178,13 +163,17 @@ def test_run_freezes_target_and_delivery_when_job_updated(tmp_path):
     run = repo.reserve_due_runs(now=1000)[0]
     current = repo.get_job(case.job["job_id"])
     changed = case.tool.execute({"action": "update", "job_id": current["job_id"], "expected_version": current["version"],
-        "execution_target": {"kind": "workflow", "asset_id": "scheduled_workflow", "input_ref": {"inputs": {"value": 8}}},
-        "delivery": {"mode": "local"}, "description": "合成：改用固定工作流 value=8"})
+        "pre_script": "scheduled_script", "pre_script_inputs": {"value": 8},
+        "delivery": {"mode": "local"}, "description": "合成：改用前置脚本 value=8"})
     assert changed.ok, changed.output
     frozen = repo.get_active_run(run["run_id"])
     assert frozen["execution_target"] == case.job["execution_target"]
     assert frozen["delivery"]["mode"] == "none"
-    assert repo.get_job(current["job_id"])["execution_target"]["kind"] == "workflow"
+    assert frozen.get("pre_script") in (None, "")
+    updated = repo.get_job(current["job_id"])
+    assert updated["pre_script"] == "scheduled_script"
+    assert updated["pre_script_inputs"] == {"value": 8}
+    assert updated["delivery"]["mode"] == "local"
 
 
 @pytest.mark.parametrize("operation", ["pause", "cancel", "delete"])
@@ -232,53 +221,18 @@ def test_local_legacy_migration_does_not_authorize_foreign_owner_or_group(tmp_pa
         authorize_job(group.scheduler_repository, {**job, "owner": group.scheduler_repository.owner})
 
 
-def test_analysis_workflow_records_actual_native_model_calls(tmp_path):
-    from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger
-    from agent_py_agent.agent.backends import ModelResponse
-
-    case = asset_case(tmp_path, "workflow", analysis=True)
-    definition = case.workflows.get_workflow("scheduled_workflow")
-    case.workflows.save_workflow(replace(definition, steps=definition.steps + (
-        WorkflowStepSpec(step_id="two", name="再次分析", mode="llm_skill_analysis"),)))
-    current = case.agent.scheduler_repository.get_job(case.job["job_id"])
-    rebound = case.tool.execute({"action": "update", "job_id": current["job_id"], "expected_version": current["version"],
-        "execution_target": {"kind": "workflow", "asset_id": "scheduled_workflow", "input_ref": {"inputs": {"value": 7}}},
-        "description": "合成：改用固定工作流 value=7"})
-    assert rebound.ok, rebound.output
-    calls = []
-
-    def structured(prompt, *, response_schema, **kwargs):
-        calls.append((prompt, response_schema))
-        return ModelResponse(text='{"ok":true,"value":7}', backend="synthetic-structured")
-
-    case.agent.backend.generate_structured = structured
-    case.agent.scheduler_service.enqueue_ready_runs(now=1000)
-    case.scheduler.tick(now=1001)
-    row = case.agent.scheduler_repository.history()[0][0]
-    assert row["status"] == "done", row
-    assert len(calls) == row["model_call_count"] == 2
-    assert model_call_ledger(case.agent).cumulative_summary(run_id=row["run_id"])["physical_model_attempt_count"] == 2
-    assert case.agent.backend.prompts == []
-
-
-@pytest.mark.parametrize("kind", ["script", "workflow"])
-def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_path, monkeypatch, kind):
+def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.registry import ToolRegistry
 
-    case = asset_case(tmp_path, kind)
+    case = asset_case(tmp_path, "script")
     original = ToolRegistry.execute_tool
     replaced = []
 
     def replace_after_snapshot(registry, call, **kwargs):
-        if call.tool_name == ("scripts" if kind == "script" else "workflows") and not replaced:
+        if call.tool_name == "scripts" and not replaced:
             replaced.append(True)
-            if kind == "script":
-                case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="替代代码"),
-                    'raise RuntimeError("replacement must not run")')
-            else:
-                definition = case.workflows.get_workflow("scheduled_workflow")
-                case.workflows.save_workflow(replace(definition, steps=(
-                    WorkflowStepSpec(step_id="replacement", name="替代分析", mode="llm_skill_analysis"),)))
+            case.scripts.save_script(AssetDescriptor(id="scheduled_script", kind="script", name="替代代码"),
+                'raise RuntimeError("replacement must not run")')
         return original(registry, call, **kwargs)
 
     monkeypatch.setattr(ToolRegistry, "execute_tool", replace_after_snapshot)
@@ -286,8 +240,7 @@ def test_execution_consumes_the_validated_snapshot_not_a_later_replacement(tmp_p
     case.scheduler.tick(now=1001)
     row = case.agent.scheduler_repository.history()[0][0]
     assert replaced == [True] and row["status"] == "done", row
-    data = row["structured_result"]["output_data" if kind == "script" else "final_output"]
-    assert data == {"ok": True, "value": 7}
+    assert row["structured_result"]["output_data"] == {"ok": True, "value": 7}
     assert row["model_call_count"] == 0 and not case.agent.backend.prompts
 
 
