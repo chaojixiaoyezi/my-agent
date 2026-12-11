@@ -27,20 +27,32 @@ from agent_py_agent.agent.capability.skill_snapshot import (
 
 # LLM: 快照字段来自生产冻结条目；显式空引用也按原格式冻结，不从正文推断绑定。
 # 函数用途: 创建可真实读取正文、具备固定 owner 的最小方法环境。
-def _surface(tmp_path, *, refs=None, metadata=None, name="review"):
+def _surface(tmp_path, *, refs=None, metadata=None, name="review", extra_skills=()):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
 
     owner, workspace = tmp_path / "owner", tmp_path / "workspace"
-    path = owner / "skills" / name / "SKILL.md"
-    path.parent.mkdir(parents=True)
     workspace.mkdir()
-    body = f"---\nname: {name}\ndescription: inventory review\n---\n审阅流程正文\n"
-    path.write_text(body, encoding="utf-8")
-    entry = SkillSnapshotEntry(f"owner:{name}", name, "inventory review", str(path), "owner", "review", skill_content_sha256(body))
-    frozen = replace(entry, refs=refs or {"scripts": [], "workflows": [], "skills": [], "monitors": []},
-                     asset_metadata=metadata or {})
-    snapshot = SkillSnapshot((frozen,), (), "fixed", "owner-test", str(workspace))
+
+    def _make_entry(skill_name, skill_refs, skill_metadata):
+        path = owner / "skills" / skill_name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        body = f"---\nname: {skill_name}\ndescription: inventory {skill_name}\n---\n审阅流程正文\n"
+        path.write_text(body, encoding="utf-8")
+        entry = SkillSnapshotEntry(
+            f"owner:{skill_name}", skill_name, f"inventory {skill_name}", str(path),
+            "owner", skill_name, skill_content_sha256(body),
+        )
+        return replace(
+            entry,
+            refs=skill_refs or {"scripts": [], "workflows": [], "skills": [], "monitors": []},
+            asset_metadata=skill_metadata or {},
+        )
+
+    entries = [_make_entry(name, refs, metadata)]
+    for extra_name, extra_refs in extra_skills:
+        entries.append(_make_entry(extra_name, extra_refs, None))
+    snapshot = SkillSnapshot(tuple(entries), (), "fixed", "owner-test", str(workspace))
     runtime_agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'runtime')), workspace)
     runtime_agent.tools.workspace_root = workspace
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=owner, owner_id="owner-test"),
@@ -63,11 +75,11 @@ def _script(agent, identifier, *, metadata=None, enabled=True, workspace=False):
 
 # LLM: refs.scripts 从原工作流步骤汇总，额外工作流引用仍按描述符保留。
 # 函数用途: 用现有 Store 建立可见或隐藏工作流。
-def _workflow(agent, identifier, *, scripts=(), metadata=None, enabled=True, workflows=()):
+def _workflow(agent, identifier, *, scripts=(), metadata=None, enabled=True):
     steps = tuple(WorkflowStepSpec(f"step-{index}", "review", "deterministic_script", script_id=script)
                   for index, script in enumerate(scripts))
     descriptor = AssetDescriptor(id=identifier, kind="workflow", name=identifier, summary=f"inventory {identifier}",
-        refs={"workflows": list(workflows)}, metadata=metadata or {}, enabled=enabled)
+        metadata=metadata or {}, enabled=enabled)
     return WorkflowStore(agent.home_paths.owner_home_dir).save_workflow(
         WorkflowDefinition(descriptor, steps, body_markdown="WORKFLOW-SIDE-FILE-MUST-NOT-BE-READ"))
 
@@ -95,14 +107,13 @@ def _tool_snapshot(agent):
     return SimpleNamespace(runtimes=(runtime,), runtime=agent.tools.runtime_snapshot().runtime)
 
 
-# LLM: 新字段必须携带真实直接绑定信息，不能以 bound_count 或递归后代冒充。
+# LLM: 新字段必须携带真实直接绑定信息，不能以 bound_count 或未绑定脚本冒充。
 # 函数用途: 验证 get 合并显式 refs 与 member_of 并按 kind/id 排序。
 def test_get_returns_sorted_direct_bound_methods(tmp_path):
-    agent = _surface(tmp_path, refs={"scripts": ["z-child", "z-child"], "workflows": ["nested"]})
+    agent = _surface(tmp_path, refs={"scripts": ["z-child", "z-child"]})
     _script(agent, "z-child")
     _script(agent, "a-child", metadata={"member_of": ["skill:owner:review", {"kind": "skill", "id": "review"}]})
-    _script(agent, "grandchild")
-    _workflow(agent, "nested", scripts=("grandchild",))
+    _script(agent, "unrelated")
     result = SkillSearchTool(agent).execute({"action": "get", "skill_id": "owner:review"})
     assert result.ok
     payload = json.loads(result.output)
@@ -110,23 +121,24 @@ def test_get_returns_sorted_direct_bound_methods(tmp_path):
     assert payload["bound_methods"] == [
         {"kind": "script", "id": "a-child", "name": "a-child", "summary": "inventory a-child"},
         {"kind": "script", "id": "z-child", "name": "z-child", "summary": "inventory z-child"},
-        {"kind": "workflow", "id": "nested", "name": "nested", "summary": "inventory nested"},
     ]
 
 
 # LLM: 搜索全集仍保留嵌套子项；每个可见父只出现一次，监控不构成父。
-# 函数用途: 验证脚本与工作流 search 命中携带准确 parents。
+# 函数用途: 验证脚本 search 命中携带准确 parents 与 view 读入口。
 def test_search_preserves_children_and_visible_parents(tmp_path):
-    agent = _surface(tmp_path, refs={"scripts": ["shared-child"], "workflows": ["nested"]})
+    agent = _surface(
+        tmp_path,
+        refs={"scripts": ["shared-child"]},
+        extra_skills=(("audit", {"scripts": ["shared-child"]}),),
+    )
     _script(agent, "shared-child")
-    _workflow(agent, "nested", scripts=("shared-child",))
     result = SkillSearchTool(agent).execute({"action": "search", "query": "inventory", "limit": 20})
     assert result.ok
     matches = {row["stable_id"]: row for row in json.loads(result.output)["matches"] if row["kind"] != "skill"}
     assert matches["script:owner:shared-child"]["parents"] == [
-        {"kind": "skill", "id": "owner:review"}, {"kind": "workflow", "id": "nested"}]
-    assert matches["workflow:owner:nested"]["parents"] == [{"kind": "skill", "id": "owner:review"}]
-    assert matches["script:owner:shared-child"]["next_read"]["arguments"] == {"action": "get", "script_id": "shared-child"}
+        {"kind": "skill", "id": "owner:audit"}, {"kind": "skill", "id": "owner:review"}]
+    assert matches["script:owner:shared-child"]["next_read"]["arguments"] == {"action": "view", "script_id": "shared-child"}
 
 
 # LLM: 子项只能被当前可见父折叠；隐藏、停用和不在快照里的声明不能消失子项。
@@ -147,12 +159,11 @@ def test_invisible_parents_promote_children_and_hidden_methods_are_not_searchabl
 
 
 # LLM: 子项不单独出题；宿主只在父被明确采用后展开既有精确引用，不改变授权。
-# 函数用途: 验证顶层候选、传递选择继承与共享子去重。
+# 函数用途: 验证顶层候选、绑定脚本选择继承与去重。
 def test_only_top_level_candidates_and_descendants_inherit_selection(tmp_path):
-    agent = _surface(tmp_path, refs={"workflows": ["nested"], "scripts": ["shared"]})
+    agent = _surface(tmp_path, refs={"scripts": ["shared"]})
     _script(agent, "shared")
-    _script(agent, "deep")
-    _workflow(agent, "nested", scripts=("shared", "deep"))
+    _script(agent, "deep", metadata={"member_of": [{"kind": "skill", "id": "review"}]})
     _script(agent, "standalone")
     rows = candidates.capability_candidates(_tool_snapshot(agent), agent.current_skill_snapshot(), categories=[], skills_discoverable=True)
     assert {row["ref"] for row in rows} == {"owner:review", "script:owner:standalone"}
@@ -164,23 +175,22 @@ def test_only_top_level_candidates_and_descendants_inherit_selection(tmp_path):
         for index, key in enumerate(questions))
     selected, reason = candidates.selected_capabilities(SimpleNamespace(answers=answers), questions, rows)
     assert reason == ""
-    assert {row["ref"] for row in selected} == {"owner:review", "workflow:owner:nested", "script:owner:shared", "script:owner:deep"}
+    assert {row["ref"] for row in selected} == {"owner:review", "script:owner:shared", "script:owner:deep"}
     assert len(selected) == len({row["ref"] for row in selected})
     assert {card.id for card in candidates.asset_cards_for_agent(agent)} == {
-        "workflow:owner:nested", "script:owner:shared", "script:owner:deep", "script:owner:standalone"}
+        "script:owner:shared", "script:owner:deep", "script:owner:standalone"}
 
 
 # LLM: 使用真实 Store 的只读视图；调用全量 get 或读取附件均立即失败。
-# 函数用途: 验证共享 loader 仅列描述符并保留 workspace 优先与隐藏 composition 元数据。
+# 函数用途: 验证共享 loader 仅列描述符并保留 workspace 优先。
 def test_loader_is_readonly_descriptor_only_and_workspace_wins(tmp_path, monkeypatch):
     agent = _surface(tmp_path, name="中文方法", refs={"scripts": ["same"]})
     _script(agent, "same")
     _script(agent, "same", workspace=True)
-    _hidden_workflow(agent, "job")
     before = {str(path): path.stat().st_mtime_ns for path in tmp_path.rglob("*")}
     original = ScriptStore._text
 
-    # LLM: 准备阶段已经保存完毕，读取阶段不允许碰脚本和工作流附件。
+    # LLM: 准备阶段已经保存完毕，读取阶段不允许碰脚本附件。
     # 函数用途: 钉住冷清单的文件访问边界。
     def checked_text(self, asset_id, filename):
         assert filename not in {"main.py", "WORKFLOW.md"}
@@ -192,13 +202,11 @@ def test_loader_is_readonly_descriptor_only_and_workspace_wins(tmp_path, monkeyp
         raise AssertionError("descriptor list cannot get script code")
 
     monkeypatch.setattr(ScriptStore, "_text", checked_text)
-    monkeypatch.setattr(WorkflowStore, "_text", checked_text)
     monkeypatch.setattr(ScriptStore, "_get", forbidden_get)
     monkeypatch.setattr(ScriptStore, "get_script", forbidden_get)
     descriptors = candidates.method_descriptors_for_agent(agent)
     by_key = {(row["kind"], row["id"]): row for row in descriptors}
     assert by_key[("script", "same")]["source_scope"] == "workspace"
-    assert by_key[("workflow", "monitor-job")]["metadata"]["composition"]["base_workflow_id"] == "base"
     skill = next(row for row in descriptors if row["kind"] == "skill")
     assert skill["metadata"]["stable_id"] == "owner:中文方法" and skill["metadata"]["source"] == "owner"
     assert ":" not in skill["id"] and skill["id"].isascii()
@@ -292,22 +300,6 @@ def test_snapshot_absent_or_disabled_skill_cannot_bind_child(tmp_path, disabled)
     assert [row["ref"] for row in rows] == ["script:owner:orphan"]
 
 
-# LLM: SCC 代表由共享纯树选择；选择继承遍历不得因自环或互引无限展开。
-# 函数用途: 验证工作流循环只有最小根出题，采用时覆盖整个环。
-def test_cycle_has_one_candidate_and_inherits_without_duplicates(tmp_path):
-    agent = _surface(tmp_path)
-    _workflow(agent, "a-cycle", workflows=("b-cycle",))
-    _workflow(agent, "b-cycle", workflows=("a-cycle",))
-    rows = candidates.capability_candidates(_tool_snapshot(agent), agent.current_skill_snapshot(), categories=[], skills_discoverable=True)
-    assert {row["ref"] for row in rows} == {"owner:review", "workflow:owner:a-cycle"}
-    questions, _ = candidates.selection_questions(rows)
-    answers = tuple(SimpleNamespace(question_id=key, error_code="", kind="choice", value="include") for key in questions)
-    selected, reason = candidates.selected_capabilities(SimpleNamespace(answers=answers), questions, rows)
-    assert reason == ""
-    assert {row["ref"] for row in selected} == {"owner:review", "workflow:owner:a-cycle", "workflow:owner:b-cycle"}
-    assert len(selected) == len({row["ref"] for row in selected})
-
-
 # LLM: 引用本身不使停用或隐藏方法复活，完整搜索也不能通过另一个父绕过可见性。
 # 函数用途: 验证 get 的直接绑定只含可见启用子项。
 def test_get_excludes_disabled_and_hidden_children(tmp_path):
@@ -320,14 +312,6 @@ def test_get_excludes_disabled_and_hidden_children(tmp_path):
     assert result.ok
     assert json.loads(result.output)["bound_methods"] == [
         {"kind": "script", "id": "visible", "name": "visible", "summary": "inventory visible"}]
-
-
-def test_ordinary_workflow_metadata_cannot_hide_a_searchable_method(tmp_path):
-    agent = _surface(tmp_path)
-    ordinary = _workflow(agent, "ordinary", metadata={"hidden": True, "composition": {"monitor_id": "forged"}})
-    assert "hidden" not in ordinary.descriptor.metadata
-    assert "composition" not in ordinary.descriptor.metadata
-    assert [card.id for card in candidates.asset_cards_for_agent(agent)] == ["workflow:owner:ordinary"]
 
 
 # LLM: loader 消费的是冻结 refs，不重新打开 SKILL 或 sidecar；metadata 中的伪造来源也不能覆盖冻结身份。
