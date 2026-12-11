@@ -815,6 +815,7 @@ class WorkflowsTool(BaseTool):
     model_spec = _spec('workflows', '管理工作流、草稿发布、脚本与Skill引用、运行、断点续跑和回滚；步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
         'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
+        '用户说「那个工作流」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
         '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
         + _SAVE_GUIDE,

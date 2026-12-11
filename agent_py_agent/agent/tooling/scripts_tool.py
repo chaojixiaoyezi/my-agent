@@ -631,6 +631,8 @@ class ScriptsTool(BaseTool):
     model_spec = _spec('scripts', '管理、运行与回滚固化脚本，支持工作区脚本固化、标准提取Key与源评估；脚本应输出单行JSON对象到stdout；run仅单次覆盖数据源。'
         '调用外部接口封禁、发送或写入失败时，将失败项写入 stderr 并以非零状态退出，才能按通知策略报告首次失败和恢复。'
         '只记表或在正常输出写 {"ok":false} 不能代替非零退出。正式工作流的交付文件写入 MY_AGENT_RUN_OUT。'
+        '脚本在自己的目录运行，不在用户当前目录：用户文件用绝对路径作为 inputs 传入，代码里不要写死相对路径或别的工作区路径。'
+        '用户说「那个脚本」却看不出是哪个时，先 list 或 skill_search 找候选：只有一个就用它，多个就问用户选哪个，没有就问要不要新建，不要直接新建。'
         '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
         '改已有固化脚本的逻辑、delete、rollback 默认要用户批准（change_basis 逐字引用用户本轮明确要求或同意改它的话；'
         '愿望或提问不算，先问用户）；无人值守轮次里不要改，'
