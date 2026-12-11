@@ -5019,7 +5019,7 @@ def _updated_job(
 # 先跑脚本名：一个固定脚本的名字（不含空白和斜杠）。
 _PRE_SCRIPT_ID = re.compile(r"[^\s/\\]{1,128}")
 # 先跑脚本的输入参数 JSON 上限（字节）；超了在创建或修改监控时就拒绝并说明原因。
-_PRE_SCRIPT_INPUTS_LIMIT = 8192
+_PRE_SCRIPT_INPUTS_MAX_BYTES = 8192
 
 
 # 函数用途: 规范监控保存的先跑脚本名与输入；空名表示不先跑脚本。
@@ -5037,8 +5037,8 @@ def normalize_pre_script(script_id: object, inputs: object = None) -> dict[str, 
         encoded = json.dumps(inputs, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError) as exc:
         raise ScheduleValidationError("pre_script_inputs 必须是可序列化的 JSON 对象") from exc
-    if len(encoded.encode("utf-8")) > _PRE_SCRIPT_INPUTS_LIMIT:
-        raise ScheduleValidationError(f"pre_script_inputs 过大（上限 {_PRE_SCRIPT_INPUTS_LIMIT} 字节）")
+    if len(encoded.encode("utf-8")) > _PRE_SCRIPT_INPUTS_MAX_BYTES:
+        raise ScheduleValidationError(f"pre_script_inputs 过大（上限 {_PRE_SCRIPT_INPUTS_MAX_BYTES} 字节）")
     return {"pre_script": name, "pre_script_inputs": json.loads(encoded)}
 
 

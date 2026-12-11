@@ -5,10 +5,10 @@ import json
 import time
 from dataclasses import replace
 
-# 交给模型的脚本输出最多保留的字符数。
-_STDOUT_LIMIT = 8192
-# 交给模型的报错尾部最多保留的字符数。
-_STDERR_LIMIT = 2048
+# 交给模型的脚本输出最多保留的字节数（按 UTF-8 计）。
+_STDOUT_MAX_BYTES = 8192
+# 交给模型的报错尾部最多保留的字节数（按 UTF-8 计）。
+_STDERR_MAX_BYTES = 2048
 _STATUSES = frozenset({"started", "quiet", "output", "failed", "interrupted"})
 
 
@@ -55,8 +55,8 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
     return {
         "status": status,
         "exit_code": exit_code,
-        "stdout": _bounded(stdout, _STDOUT_LIMIT),
-        "stderr_tail": _bounded(stderr, _STDERR_LIMIT, tail=True),
+        "stdout": _bounded(stdout, _STDOUT_MAX_BYTES),
+        "stderr_tail": _bounded(stderr, _STDERR_MAX_BYTES, tail=True),
         "error_code": error_code[:120],
         "error_message": _bounded(error_message, 1024),
         "observed_at": time.time(),

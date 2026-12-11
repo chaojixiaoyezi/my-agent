@@ -12156,20 +12156,20 @@
       "description": "一组 uses（顶层或单条规则）最多的条目数。"
     },
     {
-      "name": "_STDERR_LIMIT",
+      "name": "_STDERR_MAX_BYTES",
       "file": "agent_py_agent/agent/scheduler/pre_script.py",
       "value": 2048,
-      "unit": "",
+      "unit": "字节",
       "category": "上限预算",
-      "description": "交给模型的报错尾部最多保留的字符数。"
+      "description": "交给模型的报错尾部最多保留的字节数（按 UTF-8 计）。"
     },
     {
-      "name": "_STDOUT_LIMIT",
+      "name": "_STDOUT_MAX_BYTES",
       "file": "agent_py_agent/agent/scheduler/pre_script.py",
       "value": 8192,
-      "unit": "",
+      "unit": "字节",
       "category": "上限预算",
-      "description": "交给模型的脚本输出最多保留的字符数。"
+      "description": "交给模型的脚本输出最多保留的字节数（按 UTF-8 计）。"
     },
     {
       "name": "ARCHIVED_CANCEL_RETRY_LIMIT_COUNT",
@@ -12236,10 +12236,10 @@
       "description": "单个任务最多带 32 个 Skill 引用：引用太多会让认领快照过大，实际任务用不到这么多。"
     },
     {
-      "name": "_PRE_SCRIPT_INPUTS_LIMIT",
+      "name": "_PRE_SCRIPT_INPUTS_MAX_BYTES",
       "file": "agent_py_agent/agent/scheduler/repository.py",
       "value": 8192,
-      "unit": "",
+      "unit": "字节",
       "category": "上限预算",
       "description": "先跑脚本的输入参数 JSON 上限（字节）；超了在创建或修改监控时就拒绝并说明原因。"
     },
