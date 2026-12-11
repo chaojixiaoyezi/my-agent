@@ -1,4 +1,4 @@
-"""GPT-P1-04 / W7-I08：真实注册的 scripts/workflows 在 exit=0 且产物核验后经原宿主持久投递受理。
+"""GPT-P1-04 / W7-I08：真实注册的 scripts 在 exit=0 且产物核验后经原宿主持久投递受理。
 
 Agent、self-map 注册、ScriptRunner、产物登记、DeliveryService 与 GatewayReplyDeliveryStore 都是生产实现，
 不注入 script_delivery_handler；只把飞书 HTTP 上传/发消息替换为进程内 I/O 替身，并禁止一切真实网络。
@@ -228,7 +228,7 @@ def test_active_run_switched_after_runner_creation_refuses_admission(case, monke
     _before_admission(monkeypatch, lambda: _activate(case, **changed))
     outcome, data = _run(case)
     assert not outcome.ok and data['error_code'] == 'SCRIPT_CONFIGURATION_ERROR'
-    assert 'SCRIPT_DELIVERY_REQUEST_INVALID' in data['stderr_preview']
+    assert 'SCRIPT_DELIVERY_REQUEST_INVALID' in data['stderr_tail']
     assert case.io.sends == [] and _durable_records(case) == _EMPTY
 
 
@@ -249,7 +249,7 @@ def test_callback_run_or_task_mismatch_is_refused(case, forged):
 def test_target_binding_changed_after_runner_creation_refuses_admission(case, monkeypatch):
     _before_admission(monkeypatch, lambda: setattr(case.agent.config, 'my_agent_owner_id', 'ou_rebound'))
     outcome, data = _run(case)
-    assert not outcome.ok and 'CHANNEL_TARGET_OUT_OF_SCOPE' in data['stderr_preview']
+    assert not outcome.ok and 'CHANNEL_TARGET_OUT_OF_SCOPE' in data['stderr_tail']
     assert case.io.sends == [] and _durable_records(case) == _EMPTY
 
 
@@ -301,7 +301,7 @@ def test_delegated_origin_target_block_admits_nothing(case, monkeypatch):
     monkeypatch.setattr(im_delegation_delivery, 'current_delegated_delivery_task', lambda _agent: SimpleNamespace(task_id='delegated'))
     monkeypatch.setattr(im_delegation_delivery, 'delegated_origin_target', lambda _agent, _task: ('feishu', 'ou_owner'))
     outcome, data = _run(case)
-    assert not outcome.ok and 'CHANNEL_TARGET_OUT_OF_SCOPE' in data['stderr_preview']
+    assert not outcome.ok and 'CHANNEL_TARGET_OUT_OF_SCOPE' in data['stderr_tail']
     assert case.io.sends == [] and _durable_records(case) == _EMPTY
 
 
@@ -324,7 +324,7 @@ def test_ineligible_or_terminal_scheduler_scope_admits_nothing(case, monkeypatch
         monkeypatch.setattr(repository, 'begin_event_effect', begin)
     outcome, data = _run(case, run_id='srun_synthetic', task_id='srun_synthetic')
     code = 'SCHEDULER_EFFECT_SOURCE_UNAVAILABLE' if scope == 'missing_root' else 'SCHEDULER_EVENT_EFFECT_RETIRED'
-    assert not outcome.ok and code in data['stderr_preview']
+    assert not outcome.ok and code in data['stderr_tail']
     if scope == 'retired_event_run':
         key = _script_delivery_key(case.agent.home_paths.owner_id, 'srun_synthetic', 'srun_synthetic', 'weekly')
         assert begun == [(key, 'delivery', False)]
@@ -394,7 +394,7 @@ def test_unavailable_channel_is_refused_before_admission_and_key_stays_usable(ca
     adapter, capabilities = registry.adapter_for('feishu'), registry.capabilities_for('feishu')
     registry.register_factory('feishu', lambda: None, capabilities=capabilities)
     outcome, data = _run(case)
-    assert not outcome.ok and 'CHANNEL_ADAPTER_UNAVAILABLE' in data['stderr_preview']
+    assert not outcome.ok and 'CHANNEL_ADAPTER_UNAVAILABLE' in data['stderr_tail']
     assert case.io.sends == [] and _durable_records(case) == _EMPTY
     registry.register_adapter('feishu', adapter, capabilities=capabilities)
     outcome, data = _run(case, attempt_id='attempt-2')
@@ -423,53 +423,8 @@ def test_local_script_without_intents_runs_without_channel_target(tmp_path, monk
     store.save_script(AssetDescriptor('notify', 'script', 'notify'), f'import json\nprint(json.dumps({intent!r}))\n')
     outcome = tool.execute({'action': 'run', 'script_id': 'notify'})
     target_error = resolve_message_target(agent, '')[3]
-    assert target_error and not outcome.ok and target_error in json.loads(outcome.output)['stderr_preview']
+    assert target_error and not outcome.ok and target_error in json.loads(outcome.output)['stderr_tail']
     assert io.sends == [] and not list((owner / 'data' / 'channel-delivery').glob('*/*.json'))
-
-
-# LLM: 工作流脚本步骤经同一注册 provider 取得投递端口；同一宿主 run 内再次运行工作流复用原操作。
-# 函数用途: 验证 WorkflowsTool 真实注册路径同样落原持久操作且不重发。
-def test_registered_workflow_script_step_uses_original_host_delivery(case):
-    tool = case.agent.tools.tools['workflows']
-    definition = {'descriptor': AssetDescriptor('weekly-flow', 'workflow', 'weekly-flow', io_contract=IOContract()).to_dict(),
-                  'steps': [{'step_id': 'deliver', 'name': 'deliver', 'mode': 'deterministic_script',
-                             'script_id': 'weekly', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
-    _activate(case)
-    first = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
-    assert first.ok and json.loads(first.output)['status'] == 'succeeded', first.output
-    terminal = GatewayReplyDeliveryStore(case.store_root).terminal_receipt(_operation_ref(case))
-    assert terminal['disposition'] == 'sent'
-    sends = list(case.io.sends)
-    assert [body['msg_type'] for _path, body in sends] == ['text', 'file']
-    _activate(case, attempt_id='attempt-2')
-    again = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
-    assert again.ok, again.output
-    assert case.io.sends == sends and len(_durable_records(case)['sent']) == 1
-
-
-@pytest.mark.parametrize('field', ['run_id', 'task_id'])
-def test_registered_workflow_script_cannot_replace_frozen_delivery_identity(case, monkeypatch, field):
-    tool = case.agent.tools.tools['workflows']
-    definition = {'descriptor': AssetDescriptor('weekly-flow', 'workflow', 'weekly-flow', io_contract=IOContract()).to_dict(),
-                  'steps': [{'step_id': 'deliver', 'name': 'deliver', 'mode': 'deterministic_script',
-                             'script_id': 'weekly', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'weekly-flow', 'definition': definition}).ok
-    original = ScriptRunner._admit_delivery
-
-    def substituted(self, intents, output, metadata, context, *, receipts=None):
-        return original(self, intents, output, metadata, {**context, field: 'forged'}, receipts=receipts)
-
-    monkeypatch.setattr(ScriptRunner, '_admit_delivery', substituted)
-    _activate(case)
-    result = tool.execute({'action': 'run', 'workflow_id': 'weekly-flow'})
-    assert not result.ok and 'SCRIPT_DELIVERY_REQUEST_INVALID' in result.output
-    # 工作流自身的失败通知仍可发出；脚本投递没有上传、附件发送或持久受理。
-    assert not case.io.uploads and all(body['msg_type'] != 'file' for _, body in case.io.sends)
-    store = GatewayReplyDeliveryStore(case.store_root)
-    script_refs = {_operation_ref(case), _operation_ref(case, **{field: 'forged'})}
-    assert all(store.terminal_receipt(ref) is None for ref in script_refs)
-    assert not script_refs.intersection(row.stable_id for row in store.pending())
 
 
 # LLM: 宿主显式注入的端口仍是覆盖入口；它只能来自宿主属性，不来自脚本或工具实参。

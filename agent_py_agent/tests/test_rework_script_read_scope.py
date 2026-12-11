@@ -1,4 +1,4 @@
-"""R4-P1-01：普通 owner 的注册脚本与工作流步骤受冻结的读取边界约束。
+"""R4-P1-01：普通 owner 的注册脚本受冻结的读取边界约束。
 
 Agent、self-map 注册、运行账本、ScriptRunner、原生沙箱与 Python 守卫均走生产实现。
 owner home 经 owner_resolver 在临时数据根内创建。
@@ -58,14 +58,12 @@ for name, (kind, *args) in PLAN.items():
         result[name] = False
     except FileNotFoundError:
         result[name] = 'absent'
-if REPORT:
-    Path(REPORT).write_text(json.dumps(result))
 print(json.dumps(result))
 '''
 
 
 # LLM: 只在隔离临时数据根创建Agent；owner身份来自结构化配置，不读操作者home。
-# 函数用途: 构造经原self-map注册scripts/workflows的真实Agent。
+# 函数用途: 构造经原self-map注册scripts的真实Agent。
 def _agent(tmp_path, **config):
     (tmp_path / 'project').mkdir(parents=True, exist_ok=True)
     return SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / 'home'), memory_path='memory.jsonl',
@@ -80,11 +78,11 @@ def _file(path, text):
     return path
 
 
-# LLM: 计划只含操作种类与路径参数；报告文件供工作流步骤回传同一份结果。
+# LLM: 计划只含操作种类与路径参数，结果经 stdout JSON 返回。
 # 函数用途: 生成执行真实文件操作的脚本代码。
-def _probe(plan, report=''):
+def _probe(plan):
     frozen = {name: (kind, *map(str, args)) for name, (kind, *args) in plan.items()}
-    return f'PLAN = {frozen!r}\nREPORT = {str(report)!r}\n' + _PROBE
+    return f'PLAN = {frozen!r}\n' + _PROBE
 
 
 # LLM: 经原ScriptStore保存，脚本归属由owner home决定，不由脚本内容声明。
@@ -154,22 +152,6 @@ def test_registered_script_reads_own_and_shared_but_not_another_owner(case):
     # 只走外层Seatbelt跳过分支；原生spec的共享根与私有读根保持原非restrict形态。
     assert applied is True
     assert spec.shared_workspace == spec.owner_home and spec.private_read_roots == ()
-
-
-def test_registered_workflow_step_applies_the_same_owner_boundary(case):
-    source = _file(case.workspace / 'input.csv', 'own input')
-    report = case.workspace / 'workflow-report.json'
-    _save(case.owner, case.workspace, _probe({'own': ('read', source), 'shared': ('read', case.shared),
-                                              'foreign': ('read', case.secret)}, report))
-    tool = case.agent.tools.tools['workflows']
-    definition = {'descriptor': AssetDescriptor('read-flow', 'workflow', 'read-flow').to_dict(),
-                  'steps': [{'step_id': 'probe', 'name': 'probe', 'mode': 'deterministic_script',
-                             'script_id': 'read-scope', 'on_error': 'fail'}]}
-    assert tool.execute({'action': 'save', 'description': '测试描述', 'workflow_id': 'read-flow', 'definition': definition}).ok
-    outcome = tool.execute({'action': 'run', 'workflow_id': 'read-flow'})
-    assert outcome.ok, outcome.output
-    assert json.loads(report.read_text()) == {'own': True, 'shared': True, 'foreign': False}
-    assert [applied for _, applied in case.launches] == [True]
 
 
 def test_positive_grants_and_symlink_aliases_do_not_reopen_another_owner(case):

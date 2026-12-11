@@ -133,19 +133,21 @@ def test_event_model_schema_exposes_references_for_top_level_and_each_rule():
     from agent_py_agent.agent.contracts.tool_input_schema import validate_tool_input
     from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
 
-    properties = build_schedule_tool_model_spec().input_schema['properties']
+    schema = build_schedule_tool_model_spec().input_schema
+    properties = schema['properties']
     top = properties['event_source']['properties']
-    nested = properties['rules']['items']['properties']['schedule']['properties']
-    assert 'source_message_refs' in top and 'source_message_refs' in nested
-    assert 'source' not in nested
+    assert 'source_message_refs' in top
+    assert 'source' not in top
+    assert 'rules' not in properties
     assert not {'app_id', 'tenant_key', 'sender_ids', 'proofs'} & set(top)
-    base = {'action': 'create', 'description': '合成监控说明', 'rules': [{'id': 'one', 'name': '事件规则', 'use_llm': True,
-        'prompt': '分析资料', 'schedule': {'kind': 'event_source'}}]}
-    assert not validate_tool_input(base, build_schedule_tool_model_spec().input_schema).ok
-    base['rules'][0]['schedule']['source_message_refs'] = ['opaque']
-    assert validate_tool_input(base, build_schedule_tool_model_spec().input_schema).ok
-    base['rules'][0]['schedule']['source_message_ids'] = ['om_one']
-    assert not validate_tool_input(base, build_schedule_tool_model_spec().input_schema).ok
+    top_call = {'action': 'create', 'description': '合成监控说明', 'prompt': '分析资料',
+        'schedule_kind': 'event_source', 'event_source': {'source_message_refs': ['opaque']}}
+    assert validate_tool_input(top_call, schema).ok
+    top_call['event_source']['proofs'] = []
+    assert not validate_tool_input(top_call, schema).ok
+    legacy_rules = {'action': 'create', 'description': '合成监控说明', 'rules': [{'id': 'one', 'name': '事件规则',
+        'use_llm': True, 'prompt': '分析资料', 'schedule': {'kind': 'event_source', 'source_message_refs': ['opaque']}}]}
+    assert not validate_tool_input(legacy_rules, schema).ok
 
 
 def test_topic_group_delivery_projects_only_transport_address():
@@ -304,41 +306,42 @@ def test_fake_model_tool_calls_replay_quoted_refs_into_original_scheduler(tmp_pa
     agent, thread, actor, scope, _calls = _case(tmp_path)
     agent._current_run_params.source = 'gateway'
     _allow(agent, scope, actor, subject=actor.actor_id)
+    source_ids = tuple(f'om_one_{i}' for i in range(count))
     msg = IncomingMessage(channel='feishu', user_id=actor.actor_id, message_id='om_current',
         content='订阅我引用的机器人消息', conversation_id='oc_source',
-        metadata={'feishu_chat_type': 'group', 'feishu_chat_id': 'oc_source', 'feishu_parent_id': 'om_one'})
-    append_quoted_text(msg, ValidatedQuotedMedia('om_current', 'om_one', 'oc_source', (), '合成外部资料', 6, ('om_one',)))
+        metadata={'feishu_chat_type': 'group', 'feishu_chat_id': 'oc_source', 'feishu_parent_id': source_ids[0]})
+    append_quoted_text(msg, ValidatedQuotedMedia('om_current', source_ids[0], 'oc_source', (), '合成外部资料', 6, source_ids))
     payload = _gateway_ask_payload(msg)
     agent._current_run_params.host_message_references = _gateway_message_references(
         {'metadata': payload['metadata']}, SimpleNamespace(scope=SimpleNamespace(channel='feishu')))
-    reference = agent._current_run_params.host_message_references[0][0]
+    references = [ref for ref, _mid in agent._current_run_params.host_message_references]
     seen = []
     monkeypatch.setattr(sources, 'group_authority_snapshot', lambda *_args: dict(scope))
     def resolve(_agent, chat, message, *, snapshot):
         seen.append(message)
         return {'app_id': scope['app_id'], 'chat_id': chat, 'source_message_id': message,
-            'sender_id': 'other-bot', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
+            'sender_id': f'other-bot-{message}', 'sender_type': 'bot', 'sender_id_type': 'app_id'}
     monkeypatch.setattr(sources, 'resolve_group_message_source', resolve)
-    model_call = {'action': 'create', 'description': '合成监控说明', 'name': '合成消息研判', 'delivery': {'mode': 'origin'},
-        'rules': [{'id': f'rule_{i}', 'name': f'规则{i}', 'use_llm': True, 'prompt': '依原需求分析外部资料',
-            'schedule': {'kind': 'event_source', 'source_message_refs': [reference], 'min_interval_seconds': 60}}
-            for i in range(count)]}
+    model_call = {'action': 'create', 'description': '合成监控说明', 'name': '合成消息研判', 'prompt': '依原需求分析外部资料',
+        'delivery': {'mode': 'origin'}, 'schedule_kind': 'event_source',
+        'event_source': {'source_message_refs': references, 'min_interval_seconds': 60}}
     before = deepcopy(model_call)
     assert validate_tool_input(model_call, build_schedule_tool_model_spec().input_schema).ok
     tool = ScheduleTool(agent)
     created = tool.execute(model_call)
     assert created.ok, created.output
     first = json.loads(created.output)['job']['job_id']
-    assert model_call == before and seen == ['om_one'] * count
+    assert model_call == before and seen == list(source_ids)
     # 同一模型调用重投仍由原 source_request_id/job 指纹负责幂等，不另设引用或订阅账。
     replayed = tool.execute(model_call)
     assert replayed.ok and json.loads(replayed.output)['job']['job_id'] == first
     jobs, errors = agent.scheduler_repository.list_jobs()
     assert not errors and len(jobs) == 1 and jobs[0]['source_thread_id'] == thread.thread_id
-    assert len(jobs[0]['rules']) == count
-    for rule in jobs[0]['rules']:
-        assert rule['schedule']['source']['proofs'] == [{'sender_id': 'other-bot', 'source_message_id': 'om_one'}]
-        assert 'source_message_refs' not in rule['schedule']
+    schedule = jobs[0]['schedule']
+    assert schedule['source']['proofs'] == [
+        {'sender_id': f'other-bot-{mid}', 'source_message_id': mid} for mid in source_ids
+    ]
+    assert 'source_message_refs' not in schedule
 
 
 @pytest.mark.parametrize('fault', ['group', 'message', 'ref', 'duplicate', 'canonical_source'])
