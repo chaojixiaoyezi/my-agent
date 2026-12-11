@@ -28,7 +28,6 @@ class _ProjectedWorkflowToolResult:
 # LLM: 原租约/权限不变；断点先入账，run.prompt非空才借原notify修复；否则仅完成监控观察供依赖消费，不改变工具失败事实。
 # 函数用途: 运行NO工具并保存对象结果，结构化断点按任务冻结参数升级，普通失败保持零模型与原收口。
 def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None):
-    from contextlib import nullcontext
 
     from ..agent_core.runtime.loop_models import RunParams
     from ..agent_core.tool_only_execution import (
@@ -41,9 +40,7 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         _background_thread_workspace_ref,
         _run_request,
     )
-    from ..tooling.workflows_tool import pinned_workflow_run_id
     from .execution_policy import scheduled_business_context
-    from .monitor_attention import round_workflow_run_id
     from .schedule import ScheduleValidationError
 
     if _recover_tool_delivery(agent, service, claim, signal, kwargs):
@@ -111,12 +108,8 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
                 claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
             task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
             write_boundary={'task_id': claim.run_id})
-        pin_scope = (
-            pinned_workflow_run_id(round_workflow_run_id(claim.run_id, active_run.get('claim_epoch', 1)))
-            if _is_workflow_run(action) else nullcontext()
-        )
-        with pin_scope:
-            execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
+        # 工作流工具已去掉：旧规则若还指向 workflows，会按未知工具拿到明确的改法说明，不再钉工作流运行号。
+        execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
         ok = execution.result.ok
         if not ok and notify is not None:
             from ..conversation.required_user_action import (
@@ -250,7 +243,6 @@ def _lookup_prior_workflow_attempt(
         store = WorkflowRunStore(owner_home)
     except _WORKFLOW_STORE_READ_ERRORS:
         return 'unknown', round_workflow_run_id(claim.run_id, claim_epoch - 1), None
-    expected_workflow_id = str(arguments.get('workflow_ref' if business_run else 'workflow_id') or '').strip()
     for epoch in range(claim_epoch - 1, 0, -1):
         candidate_id = round_workflow_run_id(claim.run_id, epoch)
         try:
@@ -259,64 +251,9 @@ def _lookup_prior_workflow_attempt(
             continue
         except _WORKFLOW_STORE_READ_ERRORS:
             return 'unknown', candidate_id, None
-        if expected_workflow_id and getattr(record, 'workflow_id', '') != expected_workflow_id:
-            return 'unknown', candidate_id, None
-        return _classify_prior_workflow_record(agent, store, record)
+        # 工作流工具已去掉，旧运行的结果无法再投影；一律按结果未知收口，绝不重跑。
+        return 'unknown', str(getattr(record, 'workflow_run_id', '') or candidate_id), None
     return no_pin, '', None
-
-
-def _classify_prior_workflow_record(
-    agent,
-    store,
-    record,
-) -> tuple[str, str, tuple[object, object] | None]:
-    from ..tooling.workflows_tool import WorkflowsTool
-    from ..workflows.run_store import _INTERRUPTED_PAUSE_TYPES
-
-    run_id = str(getattr(record, 'workflow_run_id', '') or '')
-    status = str(getattr(record, 'status', '') or '')
-    bp = record.breakpoint if isinstance(getattr(record, 'breakpoint', None), dict) else {}
-    interrupted = (
-        bp.get('error_code') == 'WORKFLOW_PAUSED'
-        and bp.get('error_type') in _INTERRUPTED_PAUSE_TYPES
-    )
-    if status == 'paused_for_resume':
-        if interrupted:
-            return 'unknown', run_id, None
-        if record.needs_repair is True:
-            unknown_step = any(
-                getattr(step, 'escalation_result', {}).get('effect_outcome') == 'unknown'
-                for step in getattr(record, 'steps', ())
-            )
-            if (
-                getattr(record, 'effect_outcome', '') == 'unknown'
-                or unknown_step
-                or bp.get('can_resume') is False
-                or bp.get('error_code') in ('WORKFLOW_EXECUTION_FAILED', 'WORKFLOW_COMPLETION_CLOCK_FAILED')
-            ):
-                return 'unknown', run_id, None
-            kind = 'resumable_pause'
-        elif record.needs_repair is False:
-            kind = 'settled'
-        else:
-            return 'unknown', run_id, None
-    elif status in ('succeeded', 'failed', 'cancelled', 'skipped'):
-        kind = 'settled'
-    else:
-        return 'unknown', run_id, None
-
-    tools_map = getattr(getattr(agent, 'tools', None), 'tools', None)
-    wf_tool = tools_map.get('workflows') if isinstance(tools_map, dict) else None
-    if not isinstance(wf_tool, WorkflowsTool):
-        wf_tool = WorkflowsTool(
-            agent.home_paths.owner_home_dir,
-            owner_id=getattr(agent.home_paths, 'owner_id', ''),
-        )
-    try:
-        outcome = wf_tool.project_persisted_run_outcome(store, record)
-    except _WORKFLOW_STORE_READ_ERRORS:
-        return 'unknown', run_id, None
-    return kind, run_id, (record, outcome)
 
 
 def _prior_record_failure_details(record, parsed: dict | None) -> dict | None:
