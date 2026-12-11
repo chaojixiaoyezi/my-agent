@@ -122,6 +122,7 @@ def test_pre_script_storage_create_update_and_clear(tmp_path):
     updated = repository.update_job(job["job_id"], patch={"pre_script_inputs": {"limit": 5}},
                                     expected_version=job["version"], now=1001.0)
     assert updated["pre_script"] == "alert_pull" and updated["pre_script_inputs"] == {"limit": 5}
+    assert updated["definition_generation"] != job["definition_generation"]
     cleared = repository.update_job(job["job_id"], patch={"pre_script": ""}, expected_version=updated["version"], now=1002.0)
     assert cleared["pre_script"] is None
     run = repository.reserve_manual_run(job["job_id"], now=1010.0)
@@ -133,3 +134,9 @@ def test_bad_pre_script_inputs_are_refused_with_a_reason(tmp_path, inputs):
     _workspace, _store, repository, _service, _agent = _setup_service(tmp_path)
     with pytest.raises(ScheduleValidationError, match="pre_script_inputs"):
         _create(repository, pre_script="alert_pull", pre_script_inputs=inputs)
+
+
+def test_monitor_pool_full_closes_the_round_as_skipped_without_model(tmp_path, monkeypatch):
+    repository, claim, calls = _round(tmp_path, monkeypatch, {"status": "skipped", "error_code": "SCHEDULER_MONITOR_POOL_FULL"})
+    assert calls["model"] == []
+    assert calls["finished"][-1]["status"] == "skipped"

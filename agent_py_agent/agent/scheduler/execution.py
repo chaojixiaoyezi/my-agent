@@ -125,7 +125,7 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
         if claim.run.get('pre_script') and str(claim.run.get('trigger') or '') != 'failure_investigation':
             # 先跑脚本：没打印就安静结束；有输出或出错才把结果交给本轮模型。
             with scheduled_direct_model_scope(agent, service, claim, request):
-                proceed, kwargs = admit_pre_script_work(agent, service, claim, signal, run_kwargs=kwargs, now=now)
+                proceed, kwargs = admit_pre_script_work(agent, service, claim, signal, run_kwargs=kwargs)
             if not proceed:
                 return None
         work_kwargs = _inject_failure_investigation_context(kwargs, claim.run)
@@ -405,6 +405,11 @@ def _execute_pre_script_tool(agent, params, arguments):
             turn.runtime_status = "ok" if execution.result.ok else "failed"
             result = execution.result
             output = getattr(result, "output", None)
+            details = (getattr(result, "metadata", None) or {}).get("handler_details")
+            if isinstance(details, dict):
+                # 展示正文可能被归档成预览加引用；结构化回执才有准确的退出码与报错。
+                code = "" if result.ok else str(details.get("error_code") or getattr(result, "error_code", "") or "")
+                return bool(result.ok), {**details, **({"error_code": code} if code else {})}
             envelope = getattr(result, "result_envelope", None)
             if isinstance(envelope, dict) and not isinstance(output, dict):
                 try:
@@ -416,7 +421,7 @@ def _execute_pre_script_tool(agent, params, arguments):
             return bool(result.ok), output
 
 
-# 函数用途: 先跑脚本这一次宿主工具调用的运行参数；与本轮同一 run/task，请求号另起。
+# 函数用途: 先跑脚本这一次宿主工具调用的运行参数；与本轮同一 run/task/请求号（后台运行绑定只认这一个身份）。
 def _pre_script_params(agent, service, claim, kwargs):
     from ..agent_core.runtime.loop_models import RunParams
     from ..conversation.background_execution import _BackgroundRunControl
@@ -428,7 +433,7 @@ def _pre_script_params(agent, service, claim, kwargs):
     from .execution_policy import scheduled_business_context
 
     thread = service.conversation_store.threads.require(claim.run["thread_id"])
-    params = RunParams(request_id=f"{claim.run_id}-pre", run_id=claim.run_id, task_id=claim.run_id,
+    params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source="scheduler_tool", root_user_prompt=claim.run["name"],
         conversation_task_binding_callback=_BackgroundRunControl(
             claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
@@ -461,7 +466,10 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
                         partial(_execute_pre_script_tool, agent, params, arguments)),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
-            ok, output = future.result()
+            result = future.result()
+        if isinstance(result, dict) and result.get("status") == "skipped":
+            return {**result, "status": "skipped"}
+        ok, output = result
     except InterruptedError:
         raise
     except Exception as exc:  # noqa: BLE001 - 宿主侧失败也交给模型排查，不能当成"没新东西"
@@ -474,11 +482,16 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
 
 
 # 函数用途: 先跑脚本没打印时直接收口本轮：完成、静默投递、不叫模型。
-def _finish_quiet_pre_script(agent, service, claim, signal, *, now: float) -> None:
+def _finish_quiet_pre_script(agent, service, claim, signal) -> None:
     from ..conversation.task_run_closeout import settle_terminal_task_run
 
-    service.conversation_store.tasks.update_status({
-        "task_id": claim.run_id, "status": "completed", "expected_status": "active", "now": now})
+    now = time.time()
+    tasks = service.conversation_store.tasks
+    if tasks.update_status({"task_id": claim.run_id, "status": "completed", "expected_status": "active", "now": now}) is None:
+        link = tasks.load(claim.run_id)
+        if link is not None and str(link.status or "") != "completed":
+            # 脚本跑完前用户停了或删了监控：交给原中断收口，不能记成"完成"。
+            raise InterruptedError("先跑脚本这一轮已被停止")
     terminal = service.finish(claim, status="done", delivery_status="suppressed",
                               delivery_reason="pre_script_quiet", model_call_count=0, now=now)
     if terminal is not None:
@@ -489,19 +502,24 @@ def _finish_quiet_pre_script(agent, service, claim, signal, *, now: float) -> No
 
 # LLM: 先记 started 再跑脚本；重启续跑看到 started 只当结果未知交给模型，绝不自动重跑脚本。
 # 函数用途: 决定本轮是否需要模型；返回 (是否继续模型轮, 注入结果后的参数)。
-def admit_pre_script_work(agent, service, claim, signal, *, run_kwargs: dict, now: float) -> tuple[bool, dict]:
+def admit_pre_script_work(agent, service, claim, signal, *, run_kwargs: dict) -> tuple[bool, dict]:
     if not str(claim.run.get("pre_script") or "").strip():
         return True, run_kwargs
     observation = claim.run.get("pre_script_observation")
     if observation is None:
         service.repository.record_pre_script(claim.run_id, claim.claim_id, {"status": "started", "observed_at": time.time()})
         observation = observe_pre_script(agent, service, claim, run_kwargs)
-        observation = service.repository.record_pre_script(claim.run_id, claim.claim_id, observation)
+        if observation.get("status") != "skipped":
+            observation = service.repository.record_pre_script(claim.run_id, claim.claim_id, observation)
     elif observation.get("status") == "started":
         observation = service.repository.record_pre_script(
             claim.run_id, claim.claim_id, {"status": "interrupted", "observed_at": time.time()})
+    if observation.get("status") == "skipped":
+        _close_skipped_target_claim(service, claim, signal, response=json.dumps(observation, ensure_ascii=False),
+                                    error_code=str(observation.get("error_code") or "SCHEDULER_MONITOR_POOL_FULL"))
+        return False, run_kwargs
     if observation.get("status") == "quiet":
-        _finish_quiet_pre_script(agent, service, claim, signal, now=now)
+        _finish_quiet_pre_script(agent, service, claim, signal)
         return False, run_kwargs
     from .pre_script import inject_pre_script_context
 
