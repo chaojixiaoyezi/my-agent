@@ -217,7 +217,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
     except StaleFileVersionError as exc:
         if checkpoint := request.params.get("checkpoint"):
             return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", str(checkpoint["line"] - 1)))
-        return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", retryable=True)
+        return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True)
     except OSError as exc:
         return os_error_outcome(
             "read_file",

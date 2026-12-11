@@ -1,6 +1,6 @@
 """用户、角色、授权、主体证明、规则来源和凭据。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
@@ -59,13 +59,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "配置的AGENTS HTTP来源读取失败；核对原来源状态、配置与缓存版本，不删除来源约束或将缺失正文当成功。",
     ),
     error_entry(
-        "PERSONA_WRITE_REQUIRES_TOOL", "tool",
-        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
-        (
-            "人格三件套只能通过 update_persona 修改：target=user 可由当前结构化 owner 的 Agent 自主写；"
-            "target=soul 会进入用户确认链；target=user/agents 由当前 owner 的 Agent 自主维护。"
-        ),
-        retryable=True,
+        'PERSONA_WRITE_REQUIRES_TOOL', 'tool', RecoveryAction.CHANGE_STRATEGY,
+        '用 update_persona 维护人格。target=user 可按当前权限写，target=soul 须本人确认，target=agents 只读；修改 AGENTS 须由本人在聊天用 /agents 预览确认。',
     ),
     error_entry(
         "PERSONA_ENTRY_NOT_FOUND", "state",
@@ -142,7 +137,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "OWNER_QUOTA_UNAVAILABLE", "state",
         RecoveryAction.REPORT_BLOCKER,
         "无法可靠读取 owner 配额或使用量；本次写入已 fail-closed，等待管理员修复策略或存储后重试。",
-        retryable=True,
     ),
     error_entry(
         "PERSONA_INJECTION_BLOCKED", "tool",
@@ -212,18 +206,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.NONE,
         "原私人凭据输入已取消、过期或任务结束；不要继续使用旧引用，也不要在群里索取明文。"),
     error_entry(
-        "CREDENTIAL_INPUT_UNAVAILABLE", "configuration",
-        RecoveryAction.REQUEST_USER_INPUT,
-        "先核对当前操作是否确需凭据。只做本地计算的固定脚本，先读回 descriptor.credential_refs；"
-        "若误填占位引用，按已有修改授权改为 []，读回后再运行。确需凭据时，仅通过安全卡提供；"
-        "按安全诊断核查原任务、原群或本人私聊的凭据卡、加密和输入容量。"),
+        'CREDENTIAL_INPUT_UNAVAILABLE', 'configuration', RecoveryAction.CHANGE_STRATEGY,
+        '先核对是否确需凭据。本地计算脚本用 scripts(action="get", script_id=...) 查 descriptor.credential_refs，误填占位引用时按已有修改授权改为 []，读回后再运行。确需凭据时用 request_credentials(operation="find", url=真实目标) 查同域引用，缺失再发安全卡。原任务、原群或本人私聊无法收卡时，按回执说明加密或输入容量限制，勿索取明文。',
+    ),
     *(error_entry(code, category, RecoveryAction.REPORT_BLOCKER, hint)
       for code, category, hint in (
         ('CREDENTIAL_TASK_NOT_ACTIVE', 'state', '原任务已结束或尚未活动，未发卡；只在原活动任务申请，不冒用其它任务。'),
         ('CREDENTIAL_CHANNEL_UNAVAILABLE', 'configuration', '原通道无法提供私人凭据交互；不能改发群内明文或借管理员身份。'),
         ('CREDENTIAL_NOT_AUTHORIZED', 'permission', '当前原发起人无此凭据任务或监控授权；不得改用其它 owner 或引用。'),
-        ('CREDENTIAL_NOT_FOUND', 'state', '当前 owner 下没有这条凭据记录；先用凭据列表核对 credential_ref，不猜引用或改查其它 owner。'),
-        ('CREDENTIAL_CARD_NOT_DELIVERED', 'network', '私人卡片没有可核验送达事实；先核查原发送，不重复外发或降级明文。'),
         ('CREDENTIAL_ENCRYPTION_UNAVAILABLE', 'configuration', '宿主加密依赖不可用，未发卡；请管理员修复依赖，不能保存明文。'),
         ('CREDENTIAL_BINDING_INVALID', 'state', '目标、参数或原任务绑定不符，未完成卡片操作；按原任务核对，不猜新身份。'),
         ('CREDENTIAL_STORAGE_UNAVAILABLE', 'configuration', '宿主私人凭据存储异常；先核对原记录与副作用，不让模型或任意脚本读取密钥。'),
@@ -233,10 +223,27 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ('CREDENTIAL_QUOTA_BUSY', 'state', '原用户配额锁暂忙；本次发送事实以effect_outcome为准，先核对原请求后有界恢复。'),
         ('CREDENTIAL_QUOTA_EXCEEDED', 'configuration', '当前用户存储配额不足；由有权者调整或清理，不绕过配额保存秘密。'),
         ('CREDENTIAL_QUOTA_UNAVAILABLE', 'configuration', '当前用户配额策略或计量不可用；修复原策略，不放宽目录或绕过配额。'),
-        ('CREDENTIAL_INPUT_SUPERSEDED', 'state', '本次凭据输入已被新卡代次替代；回到原任务使用当前卡片，不重放旧输入。'),
-        ('CREDENTIAL_RECEIPT_SUPERSEDED', 'state', '旧卡回执晚到，未覆盖当前新卡；核对原发送记录，不盲目再发。'),
-        ('CREDENTIAL_DELIVERY_RECONCILIATION_REQUIRED', 'state', '原卡发送结果尚待核对；保持原幂等记录，不能换编号自动重发。'),
     )),
+    error_entry(
+        'CREDENTIAL_NOT_FOUND', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '本空间没有这条凭据。先调 request_credentials(operation="list") 核对引用；有真实目标 URL 时可用 find 查同域凭据，确实缺失再发安全卡。',
+    ),
+    error_entry(
+        'CREDENTIAL_CARD_NOT_DELIVERED', 'network', RecoveryAction.MANUAL_REVIEW,
+        '原安全卡送达未确认。调 request_credentials(operation="status", credential_ref=原引用) 并请本人核对原卡。已收到请填写；未核实前勿重发、撤销或索要明文。',
+    ),
+    error_entry(
+        'CREDENTIAL_INPUT_SUPERSEDED', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '旧卡输入或回执已被新卡替代。用原引用调 request_credentials(operation="status", credential_ref=...) 核对当前卡，请本人只填当前卡，勿重放旧输入或再发卡。',
+    ),
+    error_entry(
+        'CREDENTIAL_RECEIPT_SUPERSEDED', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '旧卡输入或回执已被新卡替代。用原引用调 request_credentials(operation="status", credential_ref=...) 核对当前卡，请本人只填当前卡，勿重放旧输入或再发卡。',
+    ),
+    error_entry(
+        'CREDENTIAL_DELIVERY_RECONCILIATION_REQUIRED', 'state', RecoveryAction.MANUAL_REVIEW,
+        '原安全卡送达未确认。调 request_credentials(operation="status", credential_ref=原引用) 并请本人核对原卡。已收到请填写；未核实前勿重发、撤销或索要明文。',
+    ),
     *(error_entry(code, 'permission', RecoveryAction.REQUEST_USER_INPUT, '由当前群主或已核验邀请人使用 /group 明确授权；原群、实际操作者及能力范围必须一致，不借管理员或其它成员身份。停止取消仍走原入口。')
       for code in (
         'GROUP_AUTHORIZATION_REQUIRED',
@@ -250,10 +257,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'GROUP_AUTHORITY_UNAVAILABLE',
     )),
     error_entry('GROUP_AUTHORIZATION_CONFLICT', 'state', RecoveryAction.CHANGE_STRATEGY, '群授权版本已变化；重新 /group 查看准确状态后，由有权真人明确提交，不重放旧修改。'),
-    *(error_entry(code, "permission", RecoveryAction.CHANGE_STRATEGY, "核对准确节点配置、Token范围和来源；不要放宽SSRF、借他人身份或把外部事件当作真人授权。")
-      for code in (
-        "PERSONA_USER_REQUEST_REQUIRED",
-    )),
+    error_entry(
+        'PERSONA_USER_REQUEST_REQUIRED', 'permission', RecoveryAction.REQUEST_USER_INPUT,
+        '本轮来自外部事件或自动任务，不能代本人修改人格。停止 update_persona 写入，请本人在原会话确认修改。',
+    ),
     error_entry(
         "MANAGED_USER_SCOPE_DENIED", "permission",
         RecoveryAction.REQUEST_PERMISSION,
@@ -274,9 +281,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REQUEST_PERMISSION,
         "此操作缺少当前宿主签发的有效操作者身份，本次未开始；请在原已认证会话重新发起，客户端自报 owner_id、角色或令牌正文不构成授权。"),
     error_entry(
-        'ACCOUNT_LOCKED', 'state',
-        RecoveryAction.REQUEST_PERMISSION,
-        '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',
+        'ACCOUNT_LOCKED', 'state', RecoveryAction.WAIT,
+        '飞书解锁密码尝试过多，暂时无法登录。告知本人回执中的冷却时间，期满后再由本人尝试。',
     ),
     error_entry(
         'ADMIN_OWNER_FORBIDDEN', 'authorization',
@@ -328,9 +334,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     error_entry(
-        'IDENTITY_AMBIGUOUS', 'runtime',
-        RecoveryAction.MANUAL_REVIEW,
-        '操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        'IDENTITY_AMBIGUOUS', 'runtime', RecoveryAction.MANUAL_REVIEW,
+        '当前飞书标识匹配多个租户或身份绑定，目标操作未开始。核对原登录的租户和账号，仍无法唯一定位时告知本人，勿猜 owner_id。',
     ),
     *error_entries_with_hint(
         (
@@ -477,9 +482,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "权限写入结果需要核验。根据 effect_outcome 及观察到的摘要，对照原权限和审计意图后继续。",
     ),
     error_entry(
-        "OWNER_QUOTA_POLICY_INVALID", "validation",
-        RecoveryAction.REPAIR,
-        "原配额策略类型不符，未写入。按 field 将 quota.json 对应值修为有效非负整数后重新读取。",
+        'OWNER_QUOTA_POLICY_INVALID', 'validation', RecoveryAction.REPORT_BLOCKER,
+        '空间配额策略中的字段格式错误，写入被拒。将回执的 field 和错误码告知本人，等待宿主策略恢复，勿改写配额文件。',
     ),
     error_entry(
         "OWNER_AGENT_NOT_RESIDENT", "state",

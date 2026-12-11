@@ -90,10 +90,13 @@ class AssetDeliveryError(ValueError):
 class AssetDisabledError(AssetDeliveryError):
     # LLM: 只保存资产逻辑身份，不携带正文或宿主路径。
     # 函数用途: 构造接收后尚未开启资产的硬拒绝。
-    def __init__(self, asset_kind: str, asset_id: str):
-        super().__init__('ASSET_DISABLED_BY_OWNER',
-            f'资产已停用（{asset_kind}，{asset_id}）。请把类型和 ID 告诉本人，确认是否启用。'
-            '本人同意后，核对本人名下同一资产的描述符 id，按现有审批调用 '
-            f'asset_delivery(action="toggle", asset_kind="{asset_kind}", asset_id=描述符中的 id, enabled=true)，'
-            '读回启用状态后再继续原任务。',
-            asset_kind=asset_kind, asset_id=asset_id)
+    def __init__(self, asset_kind: str, asset_id: str, *, scope_layer: str = 'owner'):
+        if scope_layer == 'workspace':
+            hint = f'项目脚本 {asset_id} 已停用。请本人在该项目中确认并启用，再读回项目脚本状态。'
+        else:
+            hint = (f'资产已停用（{asset_kind}，{asset_id}）。请把类型和 ID 告诉本人，确认是否启用。'
+                    '本人同意后，核对本人名下同一资产的描述符 id，按现有审批调用 '
+                    f'asset_delivery(action="toggle", asset_kind="{asset_kind}", asset_id=描述符中的 id, enabled=true)，'
+                    '读回启用状态后再继续原任务。')
+        super().__init__('ASSET_DISABLED_BY_OWNER', hint, asset_kind=asset_kind, asset_id=asset_id,
+                         options={'next_action': hint, 'effect_outcome': 'not_started'})

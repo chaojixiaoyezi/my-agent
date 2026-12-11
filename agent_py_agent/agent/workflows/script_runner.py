@@ -1693,7 +1693,7 @@ class ScriptRunner:
                 require_bwrap_credential_support()
         output_contract_fields(metadata.get('io_contract', {}))
         if metadata.get('enabled', True) is False:
-            raise AssetDisabledError('script', script_id)
+            raise AssetDisabledError('script', script_id, scope_layer=metadata.get('scope_layer', 'owner'))
         interpreter = metadata.get('interpreter', 'python3')
         if interpreter not in ('python3', 'bash', 'sh'):
             raise ValueError('仅支持 python3、bash、sh')
@@ -2035,6 +2035,8 @@ class ScriptRunner:
                 error = exc.error_code
             stderr = str(exc)
             execution_error = {'exception_type': type(exc).__name__, 'errno': getattr(exc, 'errno', None), 'message': str(exc)}
+            if isinstance(exc, AssetDisabledError):
+                execution_error['next_action'] = exc.details['next_action']
             if isinstance(exc, RunOutError):
                 execution_error.update(exc.diagnostics())
         except Exception as exc:

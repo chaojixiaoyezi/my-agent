@@ -128,7 +128,7 @@ class PluginManagementContext:
     capability_pack_mcp_enabled: bool = False
     capability_pack_mcp_idle_stop_seconds: int = 600
     host_exclusive_roots: tuple[Path, ...] = field(default=(), kw_only=True, repr=False)
-    # 宿主配置只交给插件客户端承运部署参数（netns_* 出站、运行包连接预算），不参与授权判定。
+    # 实时宿主配置提供运行包开关、连接预算和插件客户端的 netns_* 出站参数。
     config: object | None = field(default=None, kw_only=True, repr=False)
 
 
@@ -206,7 +206,8 @@ def _enable_policy(context, arguments) -> PluginEnablePolicy:
     return PluginEnablePolicy(process_sandbox=context.process_sandbox,
                               events_enabled=context.plugin_events_enabled,
                               events_owner_allowed=context.events_owner_allowed,
-                              pack_mcp_enabled=context.capability_pack_mcp_enabled,
+                              pack_mcp_enabled=getattr(context.config, 'capability_pack_mcp_enabled',
+                                                       context.capability_pack_mcp_enabled) is True,
                               pack_mcp_idle_stop_seconds=context.capability_pack_mcp_idle_stop_seconds,
                               legacy_arguments=arguments,
                               legacy_sandbox_default=context.legacy_sandbox_default,

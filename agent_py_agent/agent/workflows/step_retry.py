@@ -42,7 +42,9 @@ _NON_RETRYABLE_STATUSES: tuple[str, ...] = (
 def _is_transient_error(error_code: str) -> bool:
     if not isinstance(error_code, str) or not error_code:
         return False
-    return error_contract('TOOL_TIMEOUT' if error_code in _LEGACY_TRANSIENT_CODES else error_code).retryable
+    contract = error_contract('TOOL_TIMEOUT' if error_code in _LEGACY_TRANSIENT_CODES else error_code)
+    # 这里只判定瞬时错误；实际重新派发还要通过下方的未启动证明。
+    return contract.retryable or contract.retryable_before_start
 
 
 def _retry_code_allowed(codes, error_code):

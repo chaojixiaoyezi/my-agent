@@ -1,6 +1,6 @@
 """消息渠道、审计组、网络服务、插件和 MCP。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
@@ -80,9 +80,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "随包受控飞书CLI未安装，请更新完整安装包。",
     ),
     error_entry(
-        "FEISHU_USER_AUTH_REQUIRED", "permission",
-        RecoveryAction.REPORT_BLOCKER,
-        "本人飞书授权不可用或过期；在原私人助手会话使用feishu_auth，不发送token或应用密钥。",
+        'FEISHU_USER_AUTH_REQUIRED', 'permission', RecoveryAction.REQUEST_USER_INPUT,
+        '本人飞书授权缺失或已过期。在本人私人助手会话调 feishu_auth(action="authorize")，用 status 查进度；群里请本人转私聊完成授权，勿索取 token。',
     ),
     error_entry(
         "PLUGIN_COMMAND_UNAVAILABLE", "contract",
@@ -115,9 +114,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "按原请求编号查询，不根据断连或超时重复安装。",
     ),
     error_entry(
-        "PLUGIN_ACTIVATION_UNAVAILABLE", "tool",
-        RecoveryAction.REQUEST_CAPABILITY,
-        "原插件已停用或激活失效；不要重试同一调用，换可执行工具或申请能力，是否重新启用由用户决定。",
+        "PLUGIN_ACTIVATION_UNAVAILABLE", "tool", RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        '原插件已停用或激活失效。调 tool_search(action="catalog") 查找可用替代；重新启用须由本人决定，勿重放旧调用。',
     ),
     error_entry(
         "PLUGIN_GATEWAY_PORT_ISOLATION_UNAVAILABLE", "configuration",
@@ -131,12 +129,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
             "启用前需要你确认插件会运行的程序；这是等待用户确认的预览回执，不是参数错误。"
             "核对回执后输入 /plugins enable <插件ID> --confirm <确认码>，不要重复提交其它参数。"
         ),
-        retryable=True,
     ),
     error_entry(
-        "MCP_CONNECTION_CLOSED", "tool",
-        RecoveryAction.REQUEST_CAPABILITY,
-        "原 MCP 连接已关闭，本运行内不会自动重连；换其它工具或申请能力。",
+        "MCP_CONNECTION_CLOSED", "tool", RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        '原 MCP 连接已关闭。调 tool_search(action="catalog") 选择当前可用工具；原请求效果未明时先核对回执，勿补发。',
     ),
     error_entry(
         "NETWORK_FILE_URL_BLOCKED", "network",
@@ -412,11 +408,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "FEISHU_CLOUD_HTTP_ERROR", "network",
         RecoveryAction.REPORT_BLOCKER,
         "飞书云接口拒绝或未确认请求；核查应用权限、文档协作者、额度和原操作状态，未知写入先读回，不能重复追加。"),
-    *(error_entry(code, 'validation', RecoveryAction.CHANGE_STRATEGY, '供应商明确拒绝表格范围或工作表；核对准确sheet_id、range和values形状，再沿原任务修正参数，不误报资源权限。')
-      for code in (
-        'FEISHU_CLOUD_RANGE_INVALID',
-        'FEISHU_CLOUD_SHEET_NOT_FOUND',
-    )),
+    *error_entries_with_hint(
+        ('FEISHU_CLOUD_RANGE_INVALID', 'FEISHU_CLOUD_SHEET_NOT_FOUND',),
+        'validation', RecoveryAction.CHANGE_STRATEGY,
+        '飞书拒绝了工作表或范围。先调 feishu_cloud(action="sheet_meta", resource_token=...) 取真实 sheet_id，再核对 range 和 values 形状，勿猜工作表名。',
+    ),
     error_entry(
         "FEISHU_CLOUD_RESPONSE_UNKNOWN", "state",
         RecoveryAction.REPORT_BLOCKER,
@@ -455,8 +451,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
                 '飞书按本人权限拒绝读取：请资源所有者把文档分享给本人或把本人加入能访问的群/知识空间；多维表格高级权限需加入有阅读权限的角色。不改用机器人或其它 owner 身份绕过。'),
     error_entry('FEISHU_USER_SCOPE_REQUIRED', 'configuration', RecoveryAction.REQUEST_USER_INPUT,
                 '本人授权缺少该接口的 scope：管理员在开发者后台开通并发布后，用户用 feishu_auth(action="authorize") 重新授权；不向助手发送密钥或 token。'),
-    error_entry('FEISHU_CLOUD_CONTENT_TOO_LARGE', 'validation', RecoveryAction.CHANGE_STRATEGY,
-                '文档超出飞书纯文本接口上限；改用 document_read 按 page_token 分页读取文档块，不要原样重试。'),
+    error_entry(
+        'FEISHU_CLOUD_CONTENT_TOO_LARGE', 'validation', RecoveryAction.CHANGE_STRATEGY,
+        '文档超过纯文本读取上限。用原身份调 feishu_cloud(action="document_read", resource_token=...) 分页读块，将返回的 next_cursor 作为下一页 page_token。',
+    ),
     error_entry('FEISHU_OAUTH_PASTE_INVALID', 'contract', RecoveryAction.CHANGE_STRATEGY,
                 '本人授权地址不完整或不在私聊：复制浏览器地址栏的完整地址（含 code 与 state），在与机器人的私聊里单独发送。'),
     error_entry('FEISHU_OAUTH_PASTE_STATE_STALE', 'state', RecoveryAction.REQUEST_USER_INPUT,
@@ -465,11 +463,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
                 '授权地址属于另一位用户发起的授权，未处理；只能由原授权人在自己的私聊里发送。'),
     *(error_entry(code, 'permission', RecoveryAction.CHANGE_STRATEGY, '仅订阅当前群准确原消息证明的其他机器人；核对原引用、接收应用与来源类型。缺平台权限请部署者检查，不改用昵称、正文或其它 owner 绕过。')
       for code in (
-        'FEISHU_PROVIDER_AUTH_UNAVAILABLE',
-        'FEISHU_PROVIDER_UNAVAILABLE',
-        'FEISHU_PROVIDER_SCOPE_REQUIRED',
-        'FEISHU_PROVIDER_READ_REJECTED',
-        'FEISHU_PROVIDER_RESPONSE_INVALID',
         'FEISHU_SOURCE_MESSAGE_UNVERIFIED',
         'FEISHU_SOURCE_MESSAGE_SCOPE_MISMATCH',
         'FEISHU_SOURCE_MESSAGE_REQUIRED',
@@ -480,6 +473,27 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'FEISHU_OBSERVATION_SCOPE_MISMATCH',
         'FEISHU_BOT_LOOP_SUPPRESSED',
     )),
+    error_entry(
+        'FEISHU_PROVIDER_AUTH_UNAVAILABLE', 'permission', RecoveryAction.REPORT_BLOCKER,
+        '当前应用身份不可用，未取得飞书数据。调 feishu_auth(action="permissions") 查看应用要求，告知本人通道待恢复，勿换身份查询。',
+    ),
+    error_entry(
+        'FEISHU_PROVIDER_UNAVAILABLE', 'permission', RecoveryAction.RETRY_AFTER_BACKOFF,
+        '飞书服务暂不可用，数据未读到。稍后重试一次原只读查询；仍失败时告知本人。',
+        retryable=True,
+    ),
+    error_entry(
+        'FEISHU_PROVIDER_SCOPE_REQUIRED', 'permission', RecoveryAction.CHANGE_STRATEGY,
+        '飞书拒绝了此次读取所需的权限。调 feishu_auth(action="permissions") 查看权限清单和开通入口，将缺项告诉本人；获准后再查原目标。',
+    ),
+    error_entry(
+        'FEISHU_PROVIDER_READ_REJECTED', 'permission', RecoveryAction.CHANGE_STRATEGY,
+        '飞书拒绝读取。按回执核对原目标及当前应用的访问范围；无权时告知本人，勿换身份。',
+    ),
+    error_entry(
+        'FEISHU_PROVIDER_RESPONSE_INVALID', 'permission', RecoveryAction.REPORT_BLOCKER,
+        '飞书返回内容无法核验。保留原资源和错误码，告知本人此次读取受阻；勿当作空结果继续写入。',
+    ),
     error_entry(
         "REMOTE_AGENT_PUSH_NETWORK_DISABLED", "permission",
         RecoveryAction.CHANGE_STRATEGY,
@@ -528,9 +542,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
     error_entry(
-        'CHANNEL_DELIVERY_FAILED', 'acceptance',
-        RecoveryAction.CHANGE_STRATEGY,
-        '执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
+        'CHANNEL_DELIVERY_FAILED', 'acceptance', RecoveryAction.MANUAL_REVIEW,
+        '通道投递失败。先核对原发送回执；送达未知时请本人确认接收情况，勿自动重发。',
     ),
     error_entry(
         'MCP_ADMISSION_UNAVAILABLE', 'configuration',
@@ -701,9 +714,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "旧步骤回执记录网络超时，远端状态未获核验。先查询原调用的投递和效果凭据，再决定是否继续。",
     ),
     error_entry(
-        "PORTAL_AUTH_REQUIRED", "permission",
-        RecoveryAction.REQUEST_PERMISSION,
-        "缺少或无效的门户凭据。请向宿主管理员申请经 my-agent credentials portal-create 签发的门户令牌。",
+        'PORTAL_AUTH_REQUIRED', 'permission', RecoveryAction.REQUEST_PERMISSION,
+        '门户凭据缺失或无效，本次未获准接入。请本人确认是否需要该门户授权，沿受保护的管理员签发流程处理，勿在聊天索取令牌。',
     ),
     error_entry(
         "PORTAL_TRANSPORT_FORBIDDEN", "permission",
@@ -732,14 +744,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "门户编号须为 2–32 位小写字母、数字、下划线或连字符；修正后重新执行。",
     ),
     error_entry(
-        "PORTAL_CREDENTIAL_EXISTS", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "该门户已登记；要更换密钥请使用 my-agent credentials portal-rotate。",
+        'PORTAL_CREDENTIAL_EXISTS', 'state', RecoveryAction.REQUEST_USER_INPUT,
+        '该门户已有凭据。停止重复签发；仅在本人确认要轮换时转交授权管理员处理。',
     ),
     error_entry(
-        "PORTAL_CREDENTIAL_NOT_FOUND", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "该门户尚未登记；先用 my-agent credentials portal-create 签发。",
+        'PORTAL_CREDENTIAL_NOT_FOUND', 'state', RecoveryAction.REPORT_BLOCKER,
+        '该门户的凭据未登记，本次操作未执行。告知本人缺少门户接入授权，待管理员完成签发后再继续。',
     ),
     error_entry(
         "PORTAL_CREDENTIAL_LIMIT_REACHED", "resource",
@@ -961,11 +971,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         "FEISHU_INGRESS_UNAVAILABLE", "state",
-        RecoveryAction.RETRY_AFTER_BACKOFF,
+        RecoveryAction.MANUAL_REVIEW,
         "入站处理未返回明确受理回执，运输未标记完成，入站记录或业务动作可能已产生。"
                       "确认尚未受理时，只由飞书以同一 message_id 有界退避重投。"
                       "已受理、效果未明或达到重投上限时，按原编号核对入站和效果回执，勿手工补发。",
-        retryable=True,
     ),
     error_entry(
         "FEISHU_MEDIA_DOWNLOAD_DEADLINE_EXCEEDED", "network",

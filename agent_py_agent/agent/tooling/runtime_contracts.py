@@ -461,7 +461,9 @@ class ToolResult:
         metadata = clone_json_value(self.metadata) if isinstance(self.metadata, dict) else {}
         if status != "succeeded":
             original_code = code
-            contract = error_contract(code or "UNKNOWN_ERROR")
+            contract = error_contract(code or "UNKNOWN_ERROR").for_effect_outcome(
+                effect_outcome, read_only=resolved_effect == "read_only",
+            )
             code = contract.code
             if original_code and original_code != "UNKNOWN_ERROR" and code == "UNKNOWN_ERROR":
                 if not str(metadata.get("reported_error_code") or "").strip():

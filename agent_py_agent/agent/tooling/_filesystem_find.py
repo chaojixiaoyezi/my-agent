@@ -149,7 +149,7 @@ def _find_snapshot_stale(reason: str, snapshot_id: str = '') -> ToolHandlerOutco
                '冻结文件清单已失效；旧cursor不能继续。请移除cursor后显式重新请求snapshot。')
     return ToolHandlerOutcome('find_files', False,
         message,
-        error_code='STALE_VERSION', reported_error_code='FILE_SNAPSHOT_STALE',
+        error_code='STALE_VERSION', reported_error_code='FILE_SNAPSHOT_STALE', read_only_call=True,
         result_envelope={'snapshot': {
             'snapshot_id': snapshot_id, 'next_cursor': '', 'consistency': 'stale',
             'scan_exhausted': False, 'limit_reason': reason, 'partial': True,

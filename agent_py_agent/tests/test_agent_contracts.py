@@ -62,7 +62,9 @@ def test_error_taxonomy_classifies_failures_and_recommends_recovery() -> None:
 
     approval = classify_error("APPROVAL_REQUIRED: dangerous command blocked before execution")
     assert approval.code == "APPROVAL_REQUIRED"
-    assert approval.retryable is True
+    assert approval.retryable is False
+    assert approval.recommended_action == "request_approval"
+    assert "等待原审批结果" in approval.recovery_hint
 
     no_progress = error_contract("NO_PROGRESS")
     assert no_progress.category == "orchestration"

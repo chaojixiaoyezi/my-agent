@@ -34,9 +34,9 @@ EXPECTED_CONTRACTS: tuple[tuple[str, str, bool, str], ...] = (
     ("INPUT_RECEIPT_PAYLOAD_DIGEST_MISMATCH", "data_corruption", False, RecoveryAction.REPORT_BLOCKER.value),
     ("INPUT_RECEIPT_UNCLASSIFIED", "data_corruption", False, RecoveryAction.REPORT_BLOCKER.value),
     ("METADATA_ONLY_SUPPRESSES_LOG_PAGES", "input", True, RecoveryAction.REPAIR_TOOL_ARGUMENTS.value),
-    ("SCHEDULER_POSTCHECK_FAILED", "business", True, RecoveryAction.REPORT_BLOCKER.value),
-    ("SCHEDULER_OUTPUT_STALLED", "business", True, RecoveryAction.REPORT_BLOCKER.value),
-    ("SCHEDULER_POSTCHECK_UNAVAILABLE", "storage", True, RecoveryAction.RETRY_AFTER_BACKOFF.value),
+    ("SCHEDULER_POSTCHECK_FAILED", "business", False, RecoveryAction.CHANGE_STRATEGY.value),
+    ("SCHEDULER_OUTPUT_STALLED", "business", False, RecoveryAction.MANUAL_REVIEW.value),
+    ("SCHEDULER_POSTCHECK_UNAVAILABLE", "storage", False, RecoveryAction.MANUAL_REVIEW.value),
 )
 
 

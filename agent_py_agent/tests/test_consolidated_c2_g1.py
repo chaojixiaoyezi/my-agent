@@ -685,7 +685,7 @@ def test_pinned_declaration_reader_itself_rejects_noncanonical_catalog(variant):
 
 
 @pytest.mark.parametrize("code,category,retryable,action", [
-    ("PACK_MCP_DISABLED", "configuration", False, "report_blocker"),
+    ("PACK_MCP_DISABLED", "configuration", False, "request_user_input"),
     ("PACK_MCP_OWNER_UNSUPPORTED", "configuration", False, "report_blocker"),
     ("MCP_PACK_CATALOG_INVALID", "tool", False, "change_strategy"),
     ("MCP_PACK_CATALOG_DRIFT", "tool", False, "request_user_input"),

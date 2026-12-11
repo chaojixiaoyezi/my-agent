@@ -687,7 +687,7 @@ _SETTLE_NEXT_ACTIONS = {
     'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '先核对原运行的 revision 和待裁决步骤 ID。本人选择重做后，带 expected_revision 和完整 step_ids 发起本次确认。',
     'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
     'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
-    'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
+    'WORKFLOW_RUN_REVISION_CONFLICT': error_contract('WORKFLOW_RUN_REVISION_CONFLICT').recovery_hint,
     'WORKFLOW_OWNER_MISMATCH': '只能收口本人名下的运行；请在原 owner 的会话里操作。',
 }
 
@@ -812,9 +812,10 @@ class WorkflowsTool(BaseTool):
                *WORKFLOW_ACTION_FIELDS)
     READ_ONLY_ACTIONS = ('list', 'get', 'inspect_run', 'preview', 'versions', 'diff', 'impact', 'status', 'complete_draft',
                          *WORKFLOW_READ_ACTIONS)
-    model_spec = _spec('workflows', '管理Owner工作流、脚本/Skill引用、运行与断点续跑。步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
+    model_spec = _spec('workflows', '管理工作流、草稿发布、脚本与Skill引用、运行、断点续跑和回滚；步骤输出_pause_for_resume=true可暂停，再用resume+patched_step_output续跑。'
         'list 另列出未发布的草稿 drafts（监控自动生成的带 source_monitor），草稿用 publish 加 description 发布后才能运行或被监控引用。'
         '不带点号动作（使用 workflow_id/workflow_run_id）操作宿主本地工作流；带点号 workflows.*/workflow_runs.* 仅用于已启用业务空间（使用 workflow_ref/space_id，写动作需传 idempotency_key）。'
+        '本人要「改回去」时，自行用 versions 找上一次记录，get 取当前 revision，再用 rollback 提交 to_version、expected_revision 和 change_basis，无需本人提供编号。'
         '业务任务的脚本将交付文件写入环境变量MY_AGENT_RUN_OUT指向的目录；从inspect_run的steps[].output_artifacts取得artifact_id和sha256，按原版本交付。'
         + _SAVE_GUIDE,
         list(ACTIONS), {
@@ -1072,7 +1073,10 @@ class WorkflowsTool(BaseTool):
                 False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
         if isinstance(params, dict) and 'concurrency_policy' in params and params['concurrency_policy'] not in (
                 'allow', 'skip_if_running', 'queue'):
-            return _outcome('workflows', {'error_code': 'INVALID_CONCURRENCY_POLICY'}, False, 'TOOL_INVALID_ARGUMENTS')
+            return _outcome('workflows', {'error_code': 'INVALID_CONCURRENCY_POLICY',
+                'error': '并发策略无效，本次未执行。',
+                'next_action': 'concurrency_policy 只接受 allow、skip_if_running 或 queue；省略时使用 allow。'},
+                False, 'TOOL_INVALID_ARGUMENTS')
         if isinstance(params, dict) and params.get('action') in WORKFLOW_ACTION_FIELDS:
             from ..conversation.business_access import BusinessError
             from .input_schema import validate_tool_input
@@ -1328,7 +1332,7 @@ class WorkflowsTool(BaseTool):
             original_run_id = data.get('workflow_run_id')
             if isinstance(original_run_id, str) and original_run_id:
                 data['recovery_query'] = workflow_recovery_query(original_run_id)
-                if not prior_next:
+                if not prior_next or reported_code == 'WORKFLOW_PAUSED':
                     prior_next = data['recovery_query']['instruction']
             outcome = _outcome('workflows', data, False,
                 'WORKFLOW_RECONCILIATION_REQUIRED', effect_outcome='unknown',
@@ -1367,7 +1371,9 @@ class WorkflowsTool(BaseTool):
                 data = _run_receipt_facts(data, self.owner_home)
             if data.get('status') == 'paused_for_resume' and data.get('error_code') not in (STOP_INTERRUPTED_CODE, 'WORKFLOW_EXECUTION_FAILED'):
                 code = 'WORKFLOW_PAUSED'
-                next_action = 'inspect_run'
+                run_id = _extract_workflow_run_id(data)
+                next_action = (f'工作流已暂停。先调 workflows(action="inspect_run", workflow_run_id="{run_id}") '
+                               '查看断点和所需输入，按恢复选项处理；需要本人决定时先询问。')
                 data = {**data, 'next_action': next_action}
             else:
                 code, data, next_action = self._build_failure_outcome_fields(
@@ -1422,8 +1428,6 @@ class WorkflowsTool(BaseTool):
             outcome.reported_error_code = exc.error_code
             return outcome
         except HostAPIError as exc:
-            from ..contracts.error_taxonomy import error_contract
-
             # 只认宿主类型的结构化码和未执行证明；未知/已提交结果仍沿原保守控制，不解析正文猜状态。
             # HTTP 状态与执行结局相互独立（400 是构造默认值）：不能据状态码猜“参数错误/CAS 未写入”，
             # 否则 unknown/committed 结果会带上“修参后重试”的提示而诱发重复副作用。
@@ -1436,8 +1440,9 @@ class WorkflowsTool(BaseTool):
             outcome.reported_error_code = exc.code
             return outcome
         except WorkflowPolicyRefusal as exc:
+            next_action = exc.details.get('next_action') or error_contract(exc.code).recovery_hint
             return _outcome('workflows', {'error_code': exc.code, 'error': str(exc),
-                'details': exc.details}, False, exc.code, effect_outcome='not_started')
+                'details': exc.details}, False, exc.code, effect_outcome='not_started', next_action=next_action)
         except PermissionError as exc:
             raw_code = str(exc)
             if raw_code == 'WORKFLOW_BUSINESS_HOST_UNAVAILABLE':
@@ -1552,7 +1557,8 @@ class WorkflowsTool(BaseTool):
                 raise
             raise WorkflowPolicyRefusal(code, details={
                 'workflow_run_id': run_id, 'effect_outcome': 'not_started', 'field': 'decision',
-                'allowed_decisions': dict(_SETTLE_DECISION_MEANINGS), 'next_action': _SETTLE_NEXT_ACTIONS[code]}) from None
+                'allowed_decisions': {} if code == 'WORKFLOW_RUN_NOT_UNSETTLED' else dict(_SETTLE_DECISION_MEANINGS),
+                'next_action': _SETTLE_NEXT_ACTIONS[code]}) from None
         if decision == 'redo':
             prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
             if receipt.get('replayed'):

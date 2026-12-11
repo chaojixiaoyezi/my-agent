@@ -31,8 +31,10 @@ def test_tool_manifest_payload_includes_failure_contracts() -> None:
     assert payload["failure_taxonomy"] == sorted(payload["failure_taxonomy"])
     assert "PATH_INVALID" in payload["failure_taxonomy"]
     failure_contracts = {item["code"]: item for item in payload["failure_contracts"]}
-    assert failure_contracts["TOOL_UNAVAILABLE"]["recommended_action"] == "request_capability"
-    assert failure_contracts["APPROVAL_REQUIRED"]["retryable"] is True
+    assert failure_contracts["TOOL_UNAVAILABLE"]["recommended_action"] == "choose_registered_tool"
+    assert 'tool_search(action="catalog")' in failure_contracts["TOOL_UNAVAILABLE"]["recovery_hint"]
+    assert failure_contracts["APPROVAL_REQUIRED"]["retryable"] is False
+    assert failure_contracts["APPROVAL_REQUIRED"]["recommended_action"] == "request_approval"
     assert payload["tools"][0]["visible_in_context"] is True
 
 

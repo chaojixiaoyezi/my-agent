@@ -1,6 +1,6 @@
 """会话、Gateway、代理运行、任务控制和恢复回执。"""
 
-from ..recovery import RecoveryAction
+from ..recovery_actions import RecoveryAction
 from .models import ErrorContract, RecoveryBlockReason, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
@@ -61,11 +61,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前owner/task-local的运行意图定位页缺失；核对原运行身份及事实根，按用户原话确认输出位置，不把unknown当作无意图，不枚举历史、补造定位页或自动重放。",
     ),
     error_entry(
-        "BACKGROUND_AGENT_LIMIT_REACHED", "resource",
-        RecoveryAction.CHANGE_STRATEGY,
-        ("后台代理身份数达到原策略上限，未退役的空闲或暂停身份也占名额；同空间工作先用background_agents.list找available助手，"
-                       "以tasks.assign交给它；确需新身份时，对已不再需要的助手执行background_agents.retire(disposition=drain，不取消在途任务)释放名额，"
-                       "退役其它会话创建的助手前先征得用户确认。不转前台、换owner或停止无关任务绕过限制。"),
+        'BACKGROUND_AGENT_LIMIT_REACHED', 'resource', RecoveryAction.CHANGE_STRATEGY,
+        '后台身份已满，空闲或暂停也占名额。先调 business_execution(action="background_agents.list", params={}, request_id=...) 找同空间 available 助手，用 tasks.assign 派活。确需退役时用 background_agents.retire(disposition=drain)，不取消在途任务；退役其他会话的助手先征得用户确认。不转前台、换owner或停止无关任务。',
     ),
     error_entry(
         "IM_STATUS_COUNTS_UNAVAILABLE", "state",
@@ -913,9 +910,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前代理的派发约束禁止继续创建后代子代理；请自行完成本轮任务并直接返回结构化结果。",
     ),
     error_entry(
-        "AGENT_NOT_AVAILABLE", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "目标后台身份当前状态不接受此操作，本次未开始；先以 background_agents.get 读取 identity_state/work_state，按原授权恢复或选择可用身份，不向退役目标盲重发。"),
+        'AGENT_NOT_AVAILABLE', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '该后台助手状态不接受本次操作。调 business_execution(action="background_agents.get", params={"agent_id":...}, request_id=...) 核对 identity_state/work_state，按授权恢复或改用可用助手。',
+    ),
     error_entry(
         "OBSERVATION_NOT_FOUND", "state",
         RecoveryAction.CHANGE_STRATEGY,
@@ -1336,9 +1333,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
     error_entry(
-        'RUN_OUTCOME_UNKNOWN', 'runtime',
-        RecoveryAction.MANUAL_REVIEW,
-        '操作或状态结果尚未确认；请先只读查询权威状态或回执核实实际结果，严禁直接原样重试。',
+        'RUN_OUTCOME_UNKNOWN', 'runtime', RecoveryAction.MANUAL_REVIEW,
+        '运行结果未确认，勿重试写操作。定时轮先调 schedule(action="history", job_id=...)，沿原提醒请本人用 /schedule settle 裁决；其他运行只读核对原任务回执。',
     ),
     error_entry(
         'RUN_SNAPSHOT_MUST_BE_OBJECT', 'runtime',
