@@ -696,9 +696,9 @@ def test_next_action_survives_durable_replay(tmp_path: Path) -> None:
 def test_alias_decode_and_operation_identity(tmp_path: Path) -> None:
     aliases = retired_tool_aliases()
     domains = business_domain_actions()
-    assert len(aliases) == 104
+    assert len(aliases) == 82
     assert len(domains) == 4
-    assert sum(len(acts) for acts in domains.values()) == 105
+    assert sum(len(acts) for acts in domains.values()) == 83
     # When legacy leaf name is itself in available, decoder returns None so pre-W1 registrations run directly.
     assert decode_retired_tool_call("business_tasks_submit", {"title": "x"}, available=frozenset({"business_tasks_submit"})) is None
 

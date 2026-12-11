@@ -73,7 +73,6 @@ def test_read_artifact_reference_field_and_large_offsets_stay_bounded():
 
 
 @pytest.mark.parametrize("tool,key,label", [
-    ("workflows", "workflows", "工作流"),
     ("scripts", "scripts", "脚本"),
     ("schedule", "jobs", "计划任务"),
     ("spaces", "items", "空间"),
@@ -103,10 +102,10 @@ def test_management_tool_json_becomes_named_collection_preview(tool, key, label,
     assert store.snapshot().stable_blocks[0].phase == "completed"
 
 
-@pytest.mark.parametrize("tool,label", [("workflows", "工作流"), ("read_artifact", "工具输出")])
+@pytest.mark.parametrize("tool,label", [("scripts", "脚本"), ("read_artifact", "工具输出")])
 @pytest.mark.parametrize("raw", [
-    '{"workflows": [{"descriptor": {"schema_version": 1, "name": "未完整返回',
-    '{"workflows": ' + ' ' * 20_000,
+    '{"scripts": [{"descriptor": {"schema_version": 1, "name": "未完整返回',
+    '{"scripts": ' + ' ' * 20_000,
     '[' * 1100,
 ], ids=["truncated", "oversized", "deep"])
 def test_incomplete_or_oversized_json_has_bounded_neutral_preview(raw, tool, label):
@@ -119,25 +118,25 @@ def test_incomplete_or_oversized_json_has_bounded_neutral_preview(raw, tool, lab
 
 
 def test_empty_and_many_items_have_bounded_safe_labels():
-    store, seq = _stream("workflows")
-    raw = json.dumps({"workflows": [
+    store, seq = _stream("scripts")
+    raw = json.dumps({"scripts": [
         {"descriptor": {"name": "\u001b[31m标题\n" + "长" * 1000}} for _ in range(5)
     ]}, ensure_ascii=False)
     store.publish(seq.emit("tool_completed", "completed", "tool:request:1:0", {"output": raw}))
     block = store.snapshot().stable_blocks[0]
     assert "5" in block.detail and len(block.detail) < 300
     assert "\u001b" not in block.detail and "\n" not in block.detail
-    empty, seq = _stream("workflows")
-    empty.publish(seq.emit("tool_completed", "completed", "tool:request:1:0", {"output": '{"workflows": []}'}))
+    empty, seq = _stream("scripts")
+    empty.publish(seq.emit("tool_completed", "completed", "tool:request:1:0", {"output": '{"scripts": []}'}))
     assert "0" in empty.snapshot().stable_blocks[0].detail
 
 
 @pytest.mark.parametrize("tool,data,expected", [
     ("scripts", {"scripts": [{"name": "脚本甲"}, {"title": "脚本乙"}]}, "脚本乙"),
     ("spaces", {"items": [{"display_name": "空间甲"}]}, "空间甲"),
-    ("workflows", {"workflow": {"descriptor": {"name": "单个工作流"}}}, "单个工作流"),
+    ("scripts", {"script": {"descriptor": {"name": "单个脚本"}}}, "单个脚本"),
     ("background_agents", [{"name": "代理甲"}], "代理甲"),
-    ("workflows", {"entries": [{"name": "通用集合"}]}, "通用集合"),
+    ("scripts", {"entries": [{"name": "通用集合"}]}, "通用集合"),
 ])
 def test_preview_supports_names_single_entities_and_open_collection_keys(tool, data, expected):
     store, seq = _stream(tool)
@@ -146,8 +145,8 @@ def test_preview_supports_names_single_entities_and_open_collection_keys(tool, d
 
 
 @pytest.mark.parametrize("tool,output", [
-    ("workflows", "读取失败，请稍后重试"),
-    ("read_file", '{"workflows": [{"descriptor": {"name": "文件原文"}}]}'),
+    ("scripts", "读取失败，请稍后重试"),
+    ("read_file", '{"scripts": [{"descriptor": {"name": "文件原文"}}]}'),
     ("run_command", "request:call_this_is_command_output"),
     ("read_artifact", "artifacts/example.txt"),
 ])
@@ -161,7 +160,7 @@ def test_other_tools_and_plain_text_keep_original_output(tool, output):
     ("APPROVAL_REJECTED", "用户拒绝了工具调用"), ("CANCELLED", "已中断"), ("TOOL_ERROR", "权限不足"),
 ])
 def test_structured_preview_preserves_rejection_cancellation_and_errors(error_code, expected):
-    store, seq = _stream("workflows")
+    store, seq = _stream("scripts")
     store.publish(seq.emit("tool_failed", "failed", "tool:request:1:0",
         {"output": '{"error": "权限不足"}', "ok": False, "error_code": error_code}))
     block = store.snapshot().stable_blocks[0]
@@ -169,10 +168,10 @@ def test_structured_preview_preserves_rejection_cancellation_and_errors(error_co
 
 
 def test_history_restore_uses_same_preview_without_changing_native_messages():
-    raw = json.dumps({"workflows": [{"descriptor": {"name": "工作流甲"}}, {"descriptor": {"name": "工作流乙"}}]},
+    raw = json.dumps({"scripts": [{"descriptor": {"name": "脚本甲"}}, {"descriptor": {"name": "脚本乙"}}]},
                      ensure_ascii=False)
     native = [
-        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_list", "name": "workflows", "input": {"action": "list"}}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_list", "name": "scripts", "input": {"action": "find"}}]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_list", "is_error": False, "content": raw}]},
     ]
     rows = [SimpleNamespace(role="assistant", content="列表已读取", thread_id="thread", message_id="message",
@@ -182,7 +181,7 @@ def test_history_restore_uses_same_preview_without_changing_native_messages():
     runtime = TuiRuntime("preview-history")
     runtime.publish_recovered_history([], display_events=events)
     block = next(block for block in runtime.store.snapshot().stable_blocks if block.role == "tool")
-    assert "工作流甲" in block.detail and "工作流乙" in block.detail and "2" in block.detail
+    assert "脚本甲" in block.detail and "脚本乙" in block.detail and "2" in block.detail
     assert "descriptor" not in _render(runtime.store.snapshot())
     assert rows == before
     assert next(event for event in events if event["kind"] == "tool_completed")["payload"]["output"] == raw
@@ -199,8 +198,8 @@ def test_real_background_transcript_uses_same_preview_and_preserves_original_out
     thread = conversation.threads.get_or_create({"canonical_user_id": "preview-owner"})
     agent = SimpleNamespace(conversation_store=conversation)
     sink = BackgroundTranscriptSink(agent, thread_id=thread.thread_id, task_id="preview-task")
-    raw = json.dumps({"workflows": [{"descriptor": {"name": "后台工作流"}}]}, ensure_ascii=False)
-    progress = {"tool": "workflows", "round": 1, "call_index": 0}
+    raw = json.dumps({"scripts": [{"descriptor": {"name": "后台脚本"}}]}, ensure_ascii=False)
+    progress = {"tool": "scripts", "round": 1, "call_index": 0}
     sink.write_progress({**progress, "phase": "started"})
     sink.write_progress({**progress, "phase": "completed", "ok": True, "output": raw})
     events = read_background_transcript_events(agent, thread_id=thread.thread_id, after=0)["events"]
@@ -209,6 +208,6 @@ def test_real_background_transcript_uses_same_preview_and_preserves_original_out
     runtime.publish_conversation_reset(thread.thread_id)
     assert runtime.publish_background_transcript_events(events) > 0
     block = next(block for block in runtime.store.snapshot().stable_blocks if block.role == "tool")
-    assert "后台工作流" in block.detail and "descriptor" not in _render(runtime.store.snapshot())
+    assert "后台脚本" in block.detail and "descriptor" not in _render(runtime.store.snapshot())
     assert next(event for event in events if event["kind"] == "tool_completed")["payload"]["output"] == raw
     assert events == before

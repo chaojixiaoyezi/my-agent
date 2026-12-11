@@ -563,18 +563,19 @@ def test_public_catalog_ignores_prompt_and_in_use_including_inclusion():
 # LLM: 直连绑定子项只在父徽标计数，所有可见技能仍是明确入口。
 # 函数用途: 核对绑定折叠、共享计数和不可见父不隐藏子项。
 def test_bound_children_shared_parent_counts_and_invisible_parent():
-    rows = [descriptor("skill", "s", refs={"workflows": ["w"]}, metadata={"stable_id": "owner:s"}),
-            descriptor("workflow", "w", refs={"scripts": ["x"]}),
-            descriptor("workflow", "other", refs={"scripts": ["x"]}), descriptor("script", "x"),
-            descriptor("workflow", "hidden", refs={"scripts": ["free"]}, metadata={"hidden": True}),
+    rows = [descriptor("skill", "s", refs={"scripts": ["x"]}, metadata={"stable_id": "owner:s"}),
+            descriptor("skill", "other", refs={"scripts": ["x"]}, metadata={"stable_id": "owner:other"}),
+            descriptor("script", "x"),
+            descriptor("skill", "hidden", refs={"scripts": ["free"]}, metadata={"stable_id": "owner:hidden", "hidden": True}),
             descriptor("script", "free")]
     tree = build_method_tree(rows)
-    assert set(tree["roots"]) == {"skill:owner:s", "workflow:other", "script:free"}
-    assert tree["children"]["workflow:w"] == ["script:x"]
+    assert set(tree["roots"]) == {"skill:owner:s", "skill:owner:other", "script:free"}
+    assert tree["children"]["skill:owner:s"] == ["script:x"]
+    assert tree["children"]["skill:owner:other"] == ["script:x"]
     text = catalog(rows)["text"]
-    assert "- s ⤷1" in text and "(skill_id:" not in text and "[workflow] other" in text and "⤷1" in text
-    assert "[workflow] w:" not in text and "hidden" not in text
-    assert "free" in text and "fixed-script" not in text
+    assert "- s ⤷1" in text and "- other ⤷1" in text and "(skill_id:" not in text
+    assert "hidden" not in text
+    assert "[script·other] 1: free" in text and ": x" not in text
 
 
 # LLM: SCC 只需线性分解，不能枚举简单环或以输入顺序决定根。
@@ -590,16 +591,16 @@ def test_cycle_minimum_root_and_external_parent():
 # LLM: 徽标只读显式别名和引用；隐藏组合只将目标重定向到基础工作流。
 # 函数用途: 验证行内别名上限、无行目标和隐藏组合监控。
 def test_monitor_badges_hidden_composition_and_unattached_targets():
-    rows = [descriptor("skill", "s", refs={"workflows": ["bound"]}, metadata={"stable_id": "owner:s"}),
-            descriptor("workflow", "bound"), descriptor("workflow", "base"), descriptor("script", "alone"),
+    rows = [descriptor("skill", "s", refs={"scripts": ["bound"]}, metadata={"stable_id": "owner:s"}),
+            descriptor("script", "bound"), descriptor("script", "alone"),
             descriptor("workflow", "monitor-m", metadata={"hidden": True, "composition": {"base_workflow_id": "base"}})]
-    rows.extend(descriptor("monitor", f"m{i}", refs={"workflows": ["monitor-m"]},
+    rows.extend(descriptor("monitor", f"m{i}", refs={"skills": ["owner:s"]},
                            metadata={"alias": f"job{i}"}) for i in range(4))
-    rows.extend([descriptor("monitor", "child", refs=[{"kind": "workflow", "id": "bound"}], metadata={"alias": "child-job"}),
+    rows.extend([descriptor("monitor", "child", refs=[{"kind": "script", "id": "bound"}], metadata={"alias": "child-job"}),
                  descriptor("monitor", "drawer", refs={"scripts": ["alone"]}, metadata={"alias": "drawer-job"})])
     result = catalog(rows)
     assert "⏰job0,job1(+2)" in result["text"]
-    assert "[⏰] child-job→workflow:bound" in result["text"]
+    assert "[⏰] child-job→script:bound" in result["text"]
     assert "drawer-job→script:alone" in result["text"]
     assert "[workflow] monitor-m" not in result["text"]
     assert all(node["kind"] != "monitor" for node in build_method_tree(rows)["nodes"].values())
@@ -610,18 +611,18 @@ def test_monitor_badges_hidden_composition_and_unattached_targets():
 @pytest.mark.parametrize("scale,allowed", [("gate", {"L1"}), ("worst", {"L2", "L3"}), ("beyond", {"L5"})])
 def test_budget_ladder_first_fitting_level(scale, allowed):
     if scale == "gate":
-        rows = inventory()
+        rows = inventory(55, 0, 120, bindings=False, monitors=0)
     elif scale == "worst":
-        rows = inventory(30, 80, 100, bindings=False, monitors=0)
+        rows = inventory(80, 0, 200, bindings=False, monitors=0)
     else:
-        rows = inventory(30, 300, 600, bindings=False, monitors=0, distinct_categories=True)
+        rows = inventory(30, 0, 600, bindings=False, monitors=0, distinct_categories=True)
     result = catalog(rows)
     assert result["level"] in allowed
     assert result["tokens"] <= 2500
     assert result["tokens"] == (len(result["text"].encode()) + 3) // 4
     assert all(cost > 2500 for cost in result["level_tokens"][:int(result["level"][1:])])
     assert _SKILL_USAGE_INSTRUCTIONS in result["text"]
-    assert "scripts/workflows(action=list)" in result["text"]
+    assert "scripts(action=list)" in result["text"]
 
 
 # LLM: 同一类目的库存即使超规格也不能绕过已适配的L4，避免按资产数量硬编码档位。
@@ -678,12 +679,11 @@ def test_router_uses_frozen_bindings_and_fixed_method_header(tmp_path, name, rev
     from types import MethodType
 
     from agent_py_agent.agent.assets import skill_asset_id
-    from agent_py_agent.tests.test_v15_w2_l1_skill_search import _script, _surface, _workflow
+    from agent_py_agent.tests.test_v15_w2_l1_skill_search import _script, _surface
 
-    agent = _surface(tmp_path, name=name, refs={} if reverse else {"workflows": ["bound"]})
+    agent = _surface(tmp_path, name=name, refs={} if reverse else {"scripts": ["child"]})
     metadata = {"member_of": [{"kind": "skill", "id": skill_asset_id(name)}]} if reverse else {}
-    _workflow(agent, "bound", scripts=("child",), metadata=metadata)
-    _script(agent, "child")
+    _script(agent, "child", metadata=metadata)
 
     # LLM: 生产路由只接受宿主绑定的快照提供者，不从任意回调或路径猜Owner。
     # 函数用途: 给测试Agent提供有明确宿主身份的快照方法。
@@ -694,8 +694,8 @@ def test_router_uses_frozen_bindings_and_fixed_method_header(tmp_path, name, rev
     router = CapabilityRouter(skill_snapshot_provider=agent.current_skill_snapshot)
     text = router.render_skill_metadata_index()
     assert f"- {name}: inventory review ⤷1" in text and "(skill_id:" not in text
-    assert "### 固定方法（工作流 / 脚本）" in text
-    assert "[workflow] bound" not in text and "[script·" not in text
+    assert "### 固定方法（脚本）" in text
+    assert "[script·" not in text and "child" not in text
     assert (len(text.encode("utf-8")) + 3) // 4 <= 2500
 
 
@@ -985,15 +985,10 @@ def test_first_seen_order_and_structured_indicator_labels():
 # LLM: 只有pytest根内有样本资产；脚本正文是未执行的标记，不借外部环境提供资格。
 # 函数用途: 建立真实线程和一个可调用脚本。
 def setup_case(tmp_path, monkeypatch, *, asset=True):
-    from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
-
     agent, thread, prior, records = _setup(tmp_path, monkeypatch, False)
     agent.tools.catalog_default_deferral_enabled = True
     if asset:
         ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('fixed-query', 'script', '固定查询'), 'raise AssertionError("never execute")')
-        WorkflowStore(agent.home_paths.owner_home_dir).save_workflow(
-            WorkflowDefinition(AssetDescriptor('nightly', 'workflow', '夜间例行'), (), body_markdown='')
-        )
     return agent, thread
 
 
@@ -1018,18 +1013,18 @@ def next_turn(agent, thread, *, allowed=None, scope='conversation', user_prompt=
 # 函数用途: 验证三轮、重建参数与资产删除后的原生前缀不变。
 def test_turns_one_to_three_persist_both_names_and_never_unmount(tmp_path, monkeypatch):
     agent, thread = setup_case(tmp_path, monkeypatch)
-    first_params, first = next_turn(agent, thread, user_prompt='请运行 fixed-query 和 nightly')
+    first_params, first = next_turn(agent, thread, user_prompt='请运行 fixed-query')
     current = agent.conversation_store.threads.require(thread.thread_id)
-    assert current.loaded_tool_names == ('scripts', 'workflows')
-    assert current.metadata['pinned_tool_names'] == ['scripts', 'workflows']
-    assert current.metadata['discovered_tool_history'] == ['scripts', 'workflows']
-    assert {'scripts', 'workflows'} <= first_params.loaded_tool_names
+    assert current.loaded_tool_names == ('scripts',)
+    assert current.metadata['pinned_tool_names'] == ['scripts']
+    assert current.metadata['discovered_tool_history'] == ['scripts']
+    assert {'scripts'} <= first_params.loaded_tool_names
     second = next_turn(agent, thread)[1]
     ScriptStore(agent.home_paths.owner_home_dir).delete_script('fixed-query')
     third = next_turn(agent, thread)[1]
     assert json.dumps(first, ensure_ascii=False) == json.dumps(second, ensure_ascii=False) == json.dumps(third, ensure_ascii=False)
-    assert [row['name'] for row in first][-2:] == ['scripts', 'workflows']
-    assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts', 'workflows']
+    assert [row['name'] for row in first][-1:] == ['scripts']
+    assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts']
 
 
 # LLM: 正式tool_search只发现名称，执行权仍由快照决定；持久化和下一轮恢复必须保序。
@@ -1038,7 +1033,7 @@ def test_real_tool_search_appends_exactly_one_and_survives_next_turn(tmp_path, m
     from agent_py_agent.agent.agent_core._tool_loop_service import _load_discovered_tools
 
     agent, thread = setup_case(tmp_path, monkeypatch)
-    params, before = next_turn(agent, thread, user_prompt='请运行 fixed-query 和 nightly')
+    params, before = next_turn(agent, thread, user_prompt='请运行 fixed-query')
     assert 'package_build' not in {row['name'] for row in before}
     outcome = agent.tools.tools['tool_search'].execute({'names': ['package_build']})
     record = {'tool': 'tool_search', 'tool_round': 1, 'tool_result_envelope': outcome.result_envelope}
@@ -1047,11 +1042,11 @@ def test_real_tool_search_appends_exactly_one_and_survives_next_turn(tmp_path, m
     after = resolve_native_tools(agent, params)
     assert after == [*before, next(row for row in after if row['name'] == 'package_build')]
     assert next_turn(agent, thread)[1] == after
-    assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == ('scripts', 'workflows', 'package_build')
+    assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == ('scripts', 'package_build')
 
 
 # LLM: 走正式Compact提交与线程重载，仅供应商响应是固定本地返回，不联网。
-# 函数用途: 验证强制压缩后两个固定资产工具仍活跃且wire不变。
+# 函数用途: 验证强制压缩后固定资产工具仍活跃且wire不变。
 def test_forced_compaction_keeps_asset_pins_active(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.compact import (
         ConversationCompactOptions,
@@ -1062,7 +1057,7 @@ def test_forced_compaction_keeps_asset_pins_active(tmp_path, monkeypatch):
     )
 
     agent, thread = setup_case(tmp_path, monkeypatch)
-    params, before = next_turn(agent, thread, user_prompt='请运行 fixed-query 和 nightly')
+    params, before = next_turn(agent, thread, user_prompt='请运行 fixed-query')
     _Probe(monkeypatch, False, live=False)
     for prior_role in ("user", "assistant"):
         agent.conversation_store.messages.append({
@@ -1073,11 +1068,11 @@ def test_forced_compaction_keeps_asset_pins_active(tmp_path, monkeypatch):
     current = agent.conversation_store.threads.require(thread.thread_id)
     result = prepare_conversation_context(agent, agent.conversation_store, current,
         options=ConversationCompactOptions(force=True, model_surface=ConversationCompactModelSurface(
-            thread_id=thread.thread_id, loaded_tool_names=('scripts', 'workflows'))))
+            thread_id=thread.thread_id, loaded_tool_names=('scripts',))))
     assert result.compacted and result.thread.compact_generation == 1
     stored = agent.conversation_store.threads.require(thread.thread_id)
-    assert stored.loaded_tool_names == ('scripts', 'workflows')
-    assert stored.metadata['pinned_tool_names'] == ['scripts', 'workflows']
+    assert stored.loaded_tool_names == ('scripts',)
+    assert stored.metadata['pinned_tool_names'] == ['scripts']
     assert next_turn(agent, thread)[1] == before
 
 
@@ -1097,9 +1092,9 @@ def test_ineligible_contexts_do_not_mount(tmp_path, monkeypatch, case):
             agent,
             thread,
             scope=case if case in {'task_local', 'isolated'} else 'conversation',
-            user_prompt='请运行 fixed-query 和 nightly',
+            user_prompt='请运行 fixed-query',
         )
-        assert not {'scripts', 'workflows'} & params.loaded_tool_names
+        assert 'scripts' not in params.loaded_tool_names
         assert agent.conversation_store.threads.require(thread.thread_id).loaded_tool_names == ()
     finally:
         if previous is not None:
@@ -1107,10 +1102,10 @@ def test_ineligible_contexts_do_not_mount(tmp_path, monkeypatch, case):
 
 
 # LLM: 白名单交集和模型可见资格都不能被持久pin或历史绕过。
-# 函数用途: 验证只允许scripts时不挂workflows，之后收紧权限不泄露旧工具。
+# 函数用途: 验证允许scripts时挂载，之后收紧权限不泄露旧工具。
 def test_allowed_tools_only_reduce_mount_and_execution_surface(tmp_path, monkeypatch):
     agent, thread = setup_case(tmp_path, monkeypatch)
-    params, wire = next_turn(agent, thread, allowed=['tool_search', 'scripts'], user_prompt='请运行 fixed-query 和 nightly')
+    params, wire = next_turn(agent, thread, allowed=['tool_search', 'scripts'], user_prompt='请运行 fixed-query')
     assert params.loaded_tool_names == {'scripts'}
     assert {row['name'] for row in wire} == {'tool_search', 'scripts'}
     assert agent.conversation_store.threads.require(thread.thread_id).metadata['pinned_tool_names'] == ['scripts']

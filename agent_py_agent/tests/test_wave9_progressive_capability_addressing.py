@@ -206,7 +206,8 @@ def test_assets_summary_and_original_tool_navigation(make_agent, monkeypatch):
     assert rows['skills']['count'] == 2 and rows['skills']['completeness'] == 'complete'
     assert rows['packages']['counts']['authorized'] == 0
     assert rows['scripts']['state'] == 'disabled'
-    for name in ['scripts', 'workflows', 'datasources']:
+    assert 'workflows' not in rows
+    for name in ['scripts', 'datasources']:
         assert rows[name]['next_read']['tool'] in {name, 'tool_search'}
     assert rows['skills']['next_read'] == {'tool': 'self_map', 'arguments': {'section': 'skills'}}
     assert rows['packages']['next_read'] == {'tool': 'self_map', 'arguments': {'section': 'packages'}}

@@ -14,8 +14,7 @@ from agent_py_agent.agent.assets import monitor_adapter as monitors
 from agent_py_agent.agent.assets import skill_asset_id
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
-from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
-from agent_py_agent.agent.assets.workspace_assets import WorkspaceAssetOverlay
+from agent_py_agent.agent.assets.workspace_assets import WorkspaceAssetOverlay, commit_asset_batch
 from agent_py_agent.agent.capability.decision_candidates import (
     asset_cards_for_agent,
     method_descriptors_for_agent,
@@ -27,11 +26,9 @@ from agent_py_agent.agent.scheduler.repository import (
 )
 from agent_py_agent.agent.scheduler.tool import _skill_refs
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.tests.test_heavy_user_cache_and_recommendation_gate import (
     _await_monitor_badges,
     _CaptureProvider,
-    _heavy_case,
     _run_turn,
     _write_json,
 )
@@ -133,8 +130,61 @@ def test_rule_tool_target_projection(tmp_path, tool_name, identifier, expected):
 
 
 
+def _heavy_script_case(tmp_path, *, skill_count=20, script_count=60, monitor_count=5):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent = SimpleAgent(AgentConfig(
+        model_backend="echo", my_agent_home=str(tmp_path / "home"),
+        memory_path=str(tmp_path / "memory.jsonl"), enable_tools=True,
+        enable_self_learning=False, prompt_files=[], model_context_window_tokens=262144,
+        max_tokens=128, memory_compact_remote_enabled=False,
+    ), workspace)
+    provider = _CaptureProvider()
+    agent.backend = provider
+    home = agent.home_paths.owner_home_dir
+    _write_json(agent.home_paths.owner_skill_policy_json, {"enabled": True, "enabled_sources": ["owner"]})
+    for number in range(skill_count):
+        name = f"skill-name-{number:03d}"
+        refs = {"scripts": [f"fixed-script-{number:03d}"]} if number < 10 else {}
+        header = {"name": name, "description": "方法说明来源核对与事件关联步骤验收" * 4, "refs": refs}
+        path = home / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        front = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in header.items())
+        path.write_text(f"---\n{front}\n---\n# 状态不变量检查方法\n保留原始证据引用。\n", encoding="utf-8")
+    assets = [
+        {
+            "descriptor": AssetDescriptor(
+                f"fixed-script-{number:03d}", "script", f"fixed-script-{number:03d}",
+                summary="来源查询与证据核对",
+                io_contract={"inputs": ["indicator", "scope"], "outputs": ["result", "evidence_refs"]},
+                metadata={"category": "indicator",
+                          "trigger_matchers": {"indicator_types": ["ipv4"]} if number == 0 else {}},
+            ),
+            "code": 'raise AssertionError("fixture scripts must never execute")\n',
+        }
+        for number in range(script_count)
+    ]
+    committed = commit_asset_batch(assets, owner_home=home)
+    assert committed["committed"] is True and len(committed["items"]) == script_count
+    for number in range(monitor_count):
+        monitors.save_monitor_binding(
+            home, f"monitor-{number}", name=f"监控-{number}", alias=f"job{48 + number}",
+            script_ids=[f"fixed-script-{number:03d}"],
+            schedule_spec={"kind": "every", "expression": "3600", "enabled": True},
+        )
+    agent.skills_service.clear_cache()
+    assert len(agent.current_skill_snapshot().enabled_entries()) == skill_count
+    assert len(_await_monitor_badges(home)) == monitor_count
+    descriptors = method_descriptors_for_agent(agent)
+    assert {
+        kind: sum(row["kind"] == kind for row in descriptors)
+        for kind in ("skill", "script", "monitor")
+    } == {"skill": skill_count, "script": script_count, "monitor": monitor_count}
+    return agent, provider
+
+
 def test_per_call_scan_budget(tmp_path, monkeypatch):
-    agent, provider, _, _ = _heavy_case(tmp_path, (20, 30, 60))
+    agent, provider = _heavy_script_case(tmp_path)
     counts = {"list_assets": 0, "list_monitor_descriptors": 0}
     list_assets = WorkspaceAssetOverlay.list_assets
     list_monitors = monitors.list_monitor_badges
