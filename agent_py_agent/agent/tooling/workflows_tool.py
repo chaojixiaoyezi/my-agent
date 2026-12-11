@@ -831,8 +831,6 @@ class WorkflowsTool(BaseTool):
         list(ACTIONS), {
             'expected_revision': {'type': ['integer', 'null'], 'minimum': 0,
                 'description': '乐观锁期望整数 revision（更新、发布、回滚或业务写动作传精确整数版本防覆盖）。'},
-            'version': {'type': ['integer', 'null'], 'minimum': 1,
-                'description': '目标历史整数版本号（>= 1）。'},
             'from_version': {'type': ['integer', 'null'], 'minimum': 1,
                 'description': 'diff 对比的起始整数版本号（>= 1，diff 必填）。'},
             'to_version': {'type': ['integer', 'null'], 'minimum': 1,
@@ -1663,7 +1661,7 @@ class WorkflowsTool(BaseTool):
         if action == 'preview':
             return self._preview(definition, params.get('inputs', {}))
         if action == 'run':
-            version = getattr(self, '_pinned_definition_version', params.get('version'))
+            version = params.get('version')
             options, binding = self._raw_run_business_options(params, definition)
             if version is not None:
                 options['definition_version'] = version

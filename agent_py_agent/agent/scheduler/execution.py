@@ -313,8 +313,7 @@ def _execute_target_tool(agent, params, target, *, monitor_id='', claim_epoch=1,
             return execution, outputs[-1] if outputs else ''
 
 
-# LLM: 仅修改本次handler和engine副本；版本参数不经模型schema、不改共享工具注册表。
-# 函数用途: 把准确的工作流版本或脚本SHA接到原工具执行入口。
+# 函数用途: 把本轮工作流定义或脚本身份接到原工具执行入口。
 def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim_epoch=1):
     from types import SimpleNamespace
 
@@ -324,8 +323,6 @@ def _bind_pinned_tool(handler, target, definition, *, scheduler_run_id='', claim
     if target['kind'] == 'workflow':
         tool.store = SimpleNamespace(owner_home=tool.owner_home,
             get_workflow=lambda identifier: deepcopy(definition) if identifier == target['asset_id'] else None)
-        if 'definition_version' in target:
-            tool._pinned_definition_version = target['definition_version']
         if scheduler_run_id:
             # 本轮的工作流运行编号由调度编号派生：提醒与 /schedule settle 凭它找到原运行，崩溃后也不丢。
             tool._pinned_workflow_run_id = round_workflow_run_id(scheduler_run_id, claim_epoch)

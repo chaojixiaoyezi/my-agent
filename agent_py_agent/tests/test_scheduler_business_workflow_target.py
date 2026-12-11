@@ -1,11 +1,12 @@
-"""业务API创建的固定版本工作流经原定时工具执行器复用实时权限门。"""
+"""业务API创建的工作流经原定时工具执行器选取当前定义并复用实时权限门。"""
 import json
 from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 
-from agent_py_agent.agent.assets.revision_history import latest_version
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
 from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
@@ -33,9 +34,11 @@ def test_api_business_workflow_scheduled_target_keeps_scope_and_current_authorit
     assert scheduled.ok, scheduled.output
     job = next(row for row in case.agent.scheduler_repository.list_jobs()[0]
                if row['execution_target']['asset_id'] == 'business_scheduled')
-    pinned_version = latest_version(case.agent.home_paths.owner_home_dir, 'workflow', 'business_scheduled')['version']
     current = case.workflows.get_workflow('business_scheduled')
-    case.workflows.save_workflow(replace(current, steps=(replace(current.steps[0], script_id='absent-current'),)))
+    case.scripts.save_script(AssetDescriptor(id='business-replacement', kind='script', name='当前脚本'),
+                             'print(\'{"ok":true,"value":19}\')')
+    current = case.workflows.save_workflow(replace(current,
+        steps=(replace(current.steps[0], script_id='business-replacement'),)))
     if revoked:
         original = tool.business_binding_provider
         def denied():
@@ -54,10 +57,11 @@ def test_api_business_workflow_scheduled_target_keeps_scope_and_current_authorit
         assert row['status'] == 'done', row
         workflow_run = row['structured_result']
         assert workflow_run['scope_snapshot']['scope_mode'] == 'owner_global'
-        assert workflow_run['definition_version'] == pinned_version
+        assert workflow_run.get('definition_version') is None
+        assert row['target_start']['definition'] == execution_definition_ref('workflow', 'business_scheduled', current)
         persisted = WorkflowRunStore(case.agent.home_paths.owner_home_dir).load_run(workflow_run['workflow_run_id'])
         assert persisted.scope_snapshot == workflow_run['scope_snapshot']
-        assert persisted.final_output == {'ok': True, 'value': 7}
+        assert persisted.final_output == {'ok': True, 'value': 19}
 
 
 def test_raw_resume_rechecks_business_permission(tmp_path):

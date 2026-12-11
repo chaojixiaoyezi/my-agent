@@ -245,15 +245,10 @@ def test_monitor_binding_resolution_does_not_advance_history(tmp_path, policy, c
     assert not [record for record in caplog.records if getattr(record, 'event', '') == 'monitor_pin_advanced']
 
 
-# LLM: 工具权限链不替换，仅复制本次handler并在原engine调用处固定版本参数。
-# 函数用途: 验证工作流实际调用传definition_version且不修改共享engine。
-def test_workflow_tool_passes_definition_version_at_engine_seam(tmp_path):
-    from agent_py_agent.agent.scheduler import execution
+def test_explicit_workflow_run_passes_definition_version_to_engine(tmp_path):
     from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 
-    bind = getattr(execution, '_bind_pinned_tool', None)
-    assert callable(bind)
-    store, definition, _target = _workflow(tmp_path)
+    store, _definition, _target = _workflow(tmp_path)
     calls = []
 
     # LLM: W5同波次接口在切片测试按合同桩接，真实链路由W12验证。
@@ -264,8 +259,8 @@ def test_workflow_tool_passes_definition_version_at_engine_seam(tmp_path):
 
     engine = SimpleNamespace(owner_home=tmp_path, run_workflow=run)
     original = WorkflowsTool(tmp_path, store=store, engine=engine)
-    pinned = bind(original, {'kind': 'workflow', 'asset_id': 'flow', 'definition_version': 1}, definition)
-    result = pinned.execute({'action': 'run', 'workflow_id': 'flow', 'inputs': {}, 'concurrency_policy': 'skip_if_running'})
+    result = original.execute({'action': 'run', 'workflow_id': 'flow', 'inputs': {},
+                               'concurrency_policy': 'skip_if_running', 'version': 1})
     assert result.ok and calls[0][1:] == (1, 'skip_if_running')
     assert original.engine is engine and original.engine.run_workflow is run
 
