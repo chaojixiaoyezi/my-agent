@@ -35,6 +35,7 @@ from .delivery_policy import (
     delivery_from_params,
     normalize_delivery,
     validate_delivery_targets,
+    verified_target_row,
 )
 from .event_source_tool import (
     EVENT_SOURCE_INPUT_SCHEMA,
@@ -52,6 +53,7 @@ from .execution_policy import (
     resolve_execution_target,
     validate_execution_for_agent,
 )
+from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings
 from .monitor_state import (
     USES_KINDS,
     MonitorAssetChange,
@@ -70,7 +72,6 @@ from .monitor_state import (
     recent_monitor_rows,
     set_monitor_description,
 )
-from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings
 from .policy import normalize_policy
 from .postcheck import POSTCHECK_SCHEMA, normalize_postcheck
 from .repository import (
@@ -151,10 +152,10 @@ def _annotate_delivery_schema(node: dict[str, object], *, policy_alias: bool = F
     _annotate_props(
         node,
         {
-            "mode": "通知投递模式：origin 发回原创建会话，local 仅留存内部结果，none 不发通知。",
+            "mode": "普通结果的投递模式：origin 发回原创建会话，local 或 none 仅留档；待决定事项仍会通知。",
             "follow_latest_channel_session": "是否自动跟随同一通道绑定的最新活跃会话投递。",
             "include_origin": "显式指定 targets 时是否同时保留原创建会话通知。",
-            "targets": "引用 delivery_targets 认证目录的多通道通知目标数组。",
+            "targets": "引用 delivery_targets 已验证的收件目标。监控级失败、恢复与待决定提醒发到这些目标。",
         },
     )
     props = node.get("properties")
@@ -166,7 +167,7 @@ def _annotate_delivery_schema(node: dict[str, object], *, policy_alias: bool = F
                 "channel": "通知目标通道标识（如 feishu、telegram、local）。",
                 "account_id": "宿主已认证通道账号 ID。",
                 "chat_id": "已认证目标私聊或群会话精确 chat_id。",
-                "target_kind": "通知目标会话类型（如 user、group、session）。",
+                "target_kind": "目标类型：channel_binding 取已验证的绑定，origin 取原会话，local 取本地记录。",
                 "min_severity": "向该目标外发通知的最低严重级别。",
                 "severities": "允许投递到该目标的精确严重级别数组。",
             },
@@ -366,7 +367,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "create 只登记未来计划，不会立即运行正文；run_now 才是立即触发。用户要求建好定时计划但不现在执行时，"
             "应创建计划，不需要再索要一次确认，也不能只用 task_progress 保存计划草稿冒充定时计划。"
             "可显式设置独立上下文、固定模型、重叠与失败策略；需要变化检查时在 precheck 对象填写 tool_name 和 arguments。"
-            "用户要求提醒、告警或定时报表时，明确设置 delivery.mode=origin；纯巡检设置 local，正常内部总结不逐轮发消息。"
+            "用户要求提醒、告警或定时报表且未指定收件人时，设置 delivery.mode=origin；纯巡检设置 local。"
+            "「失败了飞书通知」：从 delivery_targets 选本人已验证的飞书私聊，填入 delivery.targets（mode=bound），失败、恢复和待决定事项都跟随该目标。"
+            "「失败了自己重跑」用 policy.on_failure.retry_once=true；「不用通知」用 delivery.mode=local 或 none 留存普通结果，"
+            "并设 notice_policy.notify_on_failure=false；如恢复也无需提醒，再关闭 notify_on_recovery。结果未知等需要本人决定的事项仍会通知。"
+            "「连续失败 N 次就停」用 policy.failure_pause_after=N。创建或更新后，用回执的 settings_summary 向用户复述实际设置。"
             "只有出现事项才通知时，使用 delivery={mode:origin,reply_policy:explicit}，运行内按结构化通知意图决定外发。"
             "一次需求就是一个监控：同一需求有多个时间要求时做成同一监控的多条 rules；用户说“在 JOBnn 上加 X”就 update 那个监控并同步更新 description；"
             "只有用户明确要求另建一个时才新建。create 必须带 description（给人看的完整逻辑说明）；update 改动 prompt、rules、时间、执行目标、"
@@ -812,8 +817,9 @@ class ScheduleTool(BaseTool):
             params = {key: value for key, value in params.items() if key != "credential_targets"}
             if action == "update" and not any(key in params for key in _UPDATE_FIELD_KEYS) and not asset_input["present"]:
                 job = repository.get_job(job_id)
-                return _with_credential_targets(self.agent, _success(action, {"job": _job_projection(job, include_prompt=True)}),
-                                                job_id, targets)
+                outcome = _success(action, {"job": _job_projection(job, include_prompt=True),
+                                            "settings_summary": _settings_summary(self.agent, job)})
+                return _with_credential_targets(self.agent, outcome, job_id, targets)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
@@ -1332,12 +1338,80 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
 def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool) -> ToolHandlerOutcome:
     projection = _with_monitor_detail(repository, job, _job_projection(job, include_prompt=True), include_history=False)
-    payload: dict[str, object] = {"job": projection}
+    payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
     if warn:
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
         if warnings:
             payload["warnings"] = warnings
     return _success(action, payload)
+
+
+def _settings_summary(agent, job):
+    from .monitor_attention import _effective_policy
+    from .monitor_state import _view
+    from .policy import normalize_policy
+
+    notices = _effective_policy(job)
+    same_cause = notices['same_cause_pause_after']
+    descriptions = {}
+    for rule in job.get('rules') or [None]:
+        view = _view(job, rule) if rule else job
+        policy = normalize_policy(view.get('policy'))
+        retry = '自动重跑 1 次' if (policy['on_failure'] or {}).get('retry_once') else '不自动重跑'
+        threshold = policy['failure_pause_after']
+        pauses = [f'连续失败 {threshold} 次后暂停'] if threshold else []
+        if same_cause:
+            pauses.append(f'同一原因连续失败 {same_cause} 次后暂停')
+        pause = '，'.join(pauses) or '连续失败不自动暂停'
+        delivery = view.get('delivery') or {}
+        mode = delivery.get('mode', 'origin')
+        if mode in {'local', 'none'}:
+            ordinary = '普通结果仅留档'
+        elif mode == 'origin':
+            ordinary = '有对外事项时发回原会话' if delivery.get('reply_policy') == 'explicit' else '普通结果发回原会话'
+        else:
+            ordinary = '普通结果按目标投递策略发送'
+        descriptions.setdefault(f'确定失败时{retry}，{pause}，{ordinary}', []).append(rule['id'] if rule else '')
+    summary = '。'.join((f'规则 {"、".join(ids)}：' if len(descriptions) > 1 else '') + text
+                       for text, ids in descriptions.items())
+    failure = '失败时提醒' if notices['notify_on_failure'] else '不发失败提醒'
+    recovery = '恢复时提醒' if notices['notify_on_recovery'] else '不发恢复提醒'
+    unknown = '结果未知时仍会问你' if notices['notify_on_uncertain'] else '结果未知时记入监控状态，其他待决定事项仍会问你'
+    destinations = _notice_destination_text(agent, job.get('delivery') or {})
+    return f'{summary}。{failure}，{recovery}。{unknown}。{destinations}。'
+
+
+def _notice_destination_text(agent, delivery):
+    from ..runtime_errors import DataCorruptionError
+
+    specs = delivery.get('targets') or ()
+    if not specs:
+        return '提醒沿用监控会话的通知设置'
+    directory = {}
+    if any(spec['target_kind'] == 'channel_binding' for spec in specs):
+        try:
+            directory = {row['binding_id']: row for row in available_delivery_targets(agent)}
+        except (OSError, ValueError, DataCorruptionError):
+            # 写入已提交，目录短暂不可读时不能把成功回执改成写失败。
+            pass
+    labels = []
+    for spec in specs:
+        kind = spec['target_kind']
+        if kind == 'channel_binding':
+            try:
+                row = verified_target_row(directory, spec)
+            except ScheduleDeliveryTargetUnauthorized:
+                label = '已设置的目标（当前无法核对）'
+            else:
+                label = '本地会话' if row['local'] else row['channel']
+                if row['channel'] == 'feishu':
+                    label = '飞书群聊' if agent.home_paths.owner_kind == 'group' else '飞书私聊'
+        else:
+            label = '原会话' if kind == 'origin' else '本地会话'
+        labels.append(label)
+    if delivery.get('include_origin'):
+        labels.append('原会话')
+    return '提醒发到' + '、'.join(dict.fromkeys(labels))
 
 
 # LLM: 白名单投影原 job 与 active run；metadata_only 不读取 name/prompt/skill_refs，不从正文推导状态。
@@ -1599,6 +1673,7 @@ def _success(action: str, payload: dict[str, object]) -> ToolHandlerOutcome:
         "schedule",
         True,
         json.dumps({"ok": True, "action": action, **payload}, ensure_ascii=False),
+        result_envelope={"settings_summary": payload["settings_summary"]} if "settings_summary" in payload else {},
     )
 
 
