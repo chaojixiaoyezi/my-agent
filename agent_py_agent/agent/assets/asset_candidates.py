@@ -598,7 +598,7 @@ def _promoted_skill_sha(home, skill_id) -> str:
 #   草稿沿 S2 工具的宽松草稿入口（同一 codec、不发布、不能被监控引用或运行）；同 ID 已有正式版或草稿时直接复用。
 # 函数用途: 由重复脚本序列生成工作流草稿，返回 (资产引用, 描述正文)。
 def _register_workflow_draft(paths, payload, *, name, description):
-    from ..tooling.workflows_tool import WorkflowsTool
+    from .asset_dependents import save_lenient_workflow_draft
     from .revision_history import get_draft
     from .workflow_store import WorkflowStore
 
@@ -627,7 +627,7 @@ def _register_workflow_draft(paths, payload, *, name, description):
     if get_draft(owner_home, 'workflow', workflow_id) is None:
         definition = {'descriptor': {'name': display, 'summary': text.split('\n', 1)[0][:200]}, 'steps': steps,
                       'body_markdown': text}
-        WorkflowsTool(owner_home, owner_id=getattr(paths, 'owner_id', ''))._save_lenient_draft(definition, workflow_id)
+        save_lenient_workflow_draft(owner_home, definition, workflow_id, owner_id=getattr(paths, 'owner_id', ''))
     return {'kind': 'workflow', 'id': workflow_id, 'version': 'draft'}, text
 
 
@@ -1519,7 +1519,7 @@ def _validate_without_side_effects(owner_home, kind, asset_id) -> tuple[bool, st
     store = ScriptStore(owner_home)
     if kind == 'script':
         return _script_check(store, asset_id)
-    from ..tooling.workflows_tool import WorkflowsTool
+    from .asset_dependents import preview_workflow_analysis_skills
     from .workflow_store import WorkflowStore
 
     record = WorkflowStore(owner_home).get_workflow(asset_id)
@@ -1532,7 +1532,7 @@ def _validate_without_side_effects(owner_home, kind, asset_id) -> tuple[bool, st
                 return False, f'{step.step_id}: {note}'
     try:
         # 预览只解析分析步骤引用的 skill，不执行脚本/模型、不建运行账本。
-        WorkflowsTool(owner_home)._preview(record, {})
+        preview_workflow_analysis_skills(owner_home, record)
     except Exception as exc:  # noqa: BLE001 - 预览失败即复核不通过，原因只记类型。
         return False, f'PREVIEW_FAILED: {type(exc).__name__}'
     return True, 'ok'

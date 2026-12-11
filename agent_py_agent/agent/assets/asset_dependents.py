@@ -264,3 +264,186 @@ def _delete_in_use_error(owner_home, kind, asset_id, params):
         'next_action': ('先用大白话告诉用户：删掉以后，用它的这些东西下次运行会失败（监控每一轮都会失败告警）；'
                         '问用户还要不要删，用它的监控要不要一起删掉或先暂停。用户回答后，在下一轮再调用 delete；'
                         '用户没让删的东西不要删。')})
+
+
+def workflow_definition_from_flat(payload: dict):
+    """从平铺工作流快照恢复严格 WorkflowDefinition。"""
+    from dataclasses import fields as dataclass_fields
+
+    from .descriptor import AssetDescriptor
+    from .workflow_store import WorkflowDefinition
+
+    names = {item.name for item in dataclass_fields(AssetDescriptor)} | {'schema_version'}
+    return WorkflowDefinition.from_any({
+        'descriptor': {key: value for key, value in payload.items() if key in names},
+        **{key: value for key, value in payload.items() if key not in names},
+    })
+
+
+def lenient_workflow_draft_payload(value: dict, workflow_id: str, *, owner_id: str = '') -> tuple[dict, list[str]]:
+    """规范草稿定义为可存的平铺 payload，并返回被剥离的宿主 metadata 键。"""
+    from .descriptor import clean_json
+    from .workflow_store import WORKFLOW_STEP_MODES
+
+    def invalid(path, reason):
+        return ValueError(f'ASSET_DEFINITION_INVALID: {path}: {reason}')
+
+    if not isinstance(value, dict) or not isinstance(value.get('descriptor', {}), dict):
+        raise invalid('definition', '草稿定义和描述符必须是对象')
+    descriptor = dict(value.get('descriptor', {}))
+    for key, target in (('id', workflow_id), ('kind', 'workflow')):
+        if descriptor.get(key, target) != target:
+            raise invalid(f'definition.descriptor.{key}', f'必须与当前目标一致：{target}')
+        descriptor[key] = target
+    for key in ('access_targets', 'data_sources', 'credential_refs'):
+        descriptor.setdefault(key, [])
+    descriptor.setdefault('io_contract', {})
+    if not isinstance(descriptor.get('name'), str) or not descriptor['name'].strip():
+        descriptor['name'] = workflow_id
+    descriptor['metadata'], stripped = model_metadata(descriptor.get('metadata', {}))
+    if descriptor.get('owner_id'):
+        stripped = [*stripped, 'descriptor.owner_id']
+    descriptor['owner_id'] = owner_id
+    steps = value.get('steps', [])
+    if not isinstance(steps, list):
+        raise invalid('definition.steps', '步骤必须是数组')
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise invalid(f'definition.steps[{index}]', '步骤必须是对象')
+        for key in ('step_id', 'name', 'mode'):
+            if not isinstance(step.get(key), str) or not step[key].strip():
+                raise invalid(f'definition.steps[{index}].{key}', '草稿步骤至少要有 step_id、name、mode')
+        if step['mode'] not in WORKFLOW_STEP_MODES:
+            raise invalid(f'definition.steps[{index}].mode', '未知步骤 mode')
+    extra = {
+        key: value[key]
+        for key in ('body_markdown', 'enabled', 'edges', 'schedule_ids', 'datasource_ids')
+        if key in value
+    }
+    try:
+        payload = clean_json({**descriptor, 'steps': steps, **extra})
+        workflow_definition_from_flat(payload)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise invalid(getattr(exc, 'field', 'definition'), str(exc)[:300]) from None
+    return payload, stripped
+
+
+def save_lenient_workflow_draft(owner_home, value: dict, workflow_id: str, *, owner_id: str = '') -> dict:
+    """保存工作流草稿（不写入正式工作流目录）。"""
+    from pathlib import Path
+
+    from .revision_history import latest_version, save_draft
+
+    home = Path(owner_home)
+    payload, stripped = lenient_workflow_draft_payload(value, workflow_id, owner_id=owner_id)
+    latest = latest_version(home, 'workflow', workflow_id)
+    draft = save_draft(
+        home, 'workflow', workflow_id,
+        payload=payload,
+        side_files={'WORKFLOW.md': payload.get('body_markdown') or None},
+        base_version=latest['version'] if latest else None,
+    )
+    return {'draft': draft, 'published': False, 'stripped_metadata_keys': stripped}
+
+
+def save_workflow_definition(
+    owner_home,
+    value: dict,
+    workflow_id: str,
+    expected_revision: int | None,
+    *,
+    owner_id: str = '',
+) -> dict:
+    """校验并正式保存工作流定义（供 plugin_host 资产图等共享入口复用）。"""
+    from dataclasses import replace
+    from pathlib import Path
+
+    from .descriptor import asset_descriptor_from_definition, clean_json
+    from .script_store import ScriptStore
+    from .workflow_package_template import WorkflowTemplateError
+    from .workflow_store import (
+        WorkflowDefinition,
+        WorkflowStore,
+        with_workflow_step_refs,
+        workflow_content_changed,
+    )
+
+    home = Path(owner_home)
+    store = WorkflowStore(home)
+    previous = store.get_workflow(workflow_id)
+    if previous is not None:
+        require_revision(home, 'workflow', workflow_id, previous.descriptor.revision, expected_revision)
+    plain = clean_json(value.to_dict() if hasattr(value, 'to_dict') else value)
+    descriptor_raw = plain.get('descriptor') if isinstance(plain, dict) else None
+    if isinstance(plain, dict) and ('description' in plain or isinstance(descriptor_raw, dict) and 'description' in descriptor_raw):
+        where = 'definition.description' if 'description' in plain else 'definition.descriptor.description'
+        raise ValueError(f'ASSET_DESCRIPTOR_INVALID: {where} 不是工作流定义的字段。')
+    plain['descriptor'] = clean_json(asset_descriptor_from_definition(plain['descriptor'], workflow_id, 'workflow'))
+    definition = with_workflow_step_refs(WorkflowDefinition.from_any(plain))
+    if (previous is not None and previous.descriptor.owner_id and owner_id
+            and previous.descriptor.owner_id != owner_id):
+        raise PermissionError('WORKFLOW_OWNER_MISMATCH')
+    source = definition.descriptor.metadata.get('derived_from')
+    if isinstance(source, dict):
+        if previous is None or previous.descriptor.metadata.get('derived_from') != source:
+            raise WorkflowTemplateError('WORKFLOW_TEMPLATE_SOURCE_HOST_ONLY')
+    metadata, stripped = model_metadata(definition.descriptor.metadata)
+    if definition.descriptor.owner_id:
+        stripped = [*stripped, 'descriptor.owner_id']
+    definition = replace(
+        definition,
+        descriptor=replace(definition.descriptor, metadata=metadata, owner_id=owner_id),
+    )
+    script_store = ScriptStore(home)
+    bindings = {}
+    for step in definition.steps:
+        if step.script_id:
+            script = script_store.get_script(step.script_id)
+            if script is not None:
+                bindings[step.script_id] = script.get('descriptor', {}).get('data_sources', ())
+    definition = with_workflow_step_refs(definition, script_datasources=bindings or None)
+    note = (
+        monitor_content_update_note(home, 'workflow', workflow_id)
+        if previous is not None and workflow_content_changed(definition, previous)
+        else ''
+    )
+    saved = store.save_workflow(definition, expected_revision=expected_revision)
+    result = clean_json(saved.to_dict()) | {'stripped_metadata_keys': stripped}
+    if note:
+        result['monitor_usage_note'] = note
+    return result
+
+
+def preview_workflow_analysis_skills(owner_home, definition) -> dict:
+    """静态解析工作流分析步骤引用的 skill，不执行脚本/模型、不建运行账本。"""
+    from pathlib import Path
+
+    from .skill_adapter import get_owner_skill_descriptor, list_owner_skill_descriptors
+    from .workflow_store import WorkflowDefinition
+
+    home = Path(owner_home)
+    defn = WorkflowDefinition.from_any(definition)
+    steps = []
+    for step in defn.steps:
+        if step.mode in ('llm_skill_analysis', 'hybrid'):
+            found = []
+            for reference in getattr(step, 'skill_ids', ()):
+                get_owner_skill_descriptor(home, reference)
+                found.append(reference)
+            tags = getattr(step, 'skill_tags', ())
+            if tags:
+                for desc in list_owner_skill_descriptors(home):
+                    parts = []
+                    for key in ('name', 'summary', 'refs', 'tags'):
+                        val = desc.get(key)
+                        if isinstance(val, str):
+                            parts.append(val)
+                        elif isinstance(val, (list, tuple)):
+                            parts.extend(str(x) for x in val if isinstance(x, str))
+                    text = ' '.join(parts)
+                    if any(tag in text for tag in tags):
+                        ref = desc.get('metadata', {}).get('stable_id') or desc['id']
+                        if ref not in found:
+                            found.append(ref)
+            steps.append({'step_id': step.step_id, 'resolved_skills': list(dict.fromkeys(found))})
+    return {'status': 'previewed', 'llm_involved': False, 'steps': steps}

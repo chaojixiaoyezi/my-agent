@@ -132,38 +132,29 @@ def _turn1_matched_asset_tools(
 
     active_assets = [
         row for row in rows
-        if row.get("kind") in {"script", "workflow"}
+        if row.get("kind") == "script"
         and row.get("enabled") is True
         and (row.get("metadata") or {}).get("hidden") is not True
     ]
-    available_tools = {
-        ("workflows" if row.get("kind") == "workflow" else "scripts") for row in active_assets
-    } & set(authorized)
+    available_tools = {"scripts"} & set(authorized) if active_assets else set()
     if not available_tools:
         return ()
 
     matched: set[str] = set()
     attrs = getattr(params, "task_attributes", None)
     if isinstance(attrs, dict):
-        if attrs.get("workflow_id") or attrs.get("workflow_ids"):
-            matched.add("workflows")
         if attrs.get("script_id") or attrs.get("script_ids"):
             matched.add("scripts")
         work_kind = str(attrs.get("work_kind") or attrs.get("asset_kind") or "").strip().casefold()
-        if "workflow" in work_kind:
-            matched.add("workflows")
         if "script" in work_kind:
             matched.add("scripts")
 
     skill_rows_by_id: dict[str, dict] = {}
-    workflow_ids: set[str] = set()
     script_ids: set[str] = set()
     for row in rows:
         kind = row.get("kind")
         row_id = str(row.get("id") or "").strip()
-        if kind == "workflow" and row_id:
-            workflow_ids.add(row_id)
-        elif kind == "script" and row_id:
+        if kind == "script" and row_id:
             script_ids.add(row_id)
         elif kind == "skill":
             meta = row.get("metadata") or {}
@@ -175,8 +166,6 @@ def _turn1_matched_asset_tools(
     def add_skill_bindings(skill_row: dict) -> None:
         refs = skill_row.get("refs") or {}
         meta = skill_row.get("metadata") or {}
-        if (isinstance(refs, dict) and refs.get("workflows")) or meta.get("workflow_ids"):
-            matched.add("workflows")
         if (isinstance(refs, dict) and refs.get("scripts")) or meta.get("script_ids"):
             matched.add("scripts")
 
@@ -190,9 +179,7 @@ def _turn1_matched_asset_tools(
         clean = str(raw_id or "").strip()
         if not clean:
             continue
-        if clean.startswith("workflow:") or clean in workflow_ids:
-            matched.add("workflows")
-        elif clean.startswith("script:") or clean in script_ids:
+        if clean.startswith("script:") or clean in script_ids:
             matched.add("scripts")
         else:
             skill_row = skill_rows_by_id.get(clean.removeprefix("skill:"))
@@ -208,16 +195,12 @@ def _turn1_matched_asset_tools(
         )
         for item in recs:
             kind = item.get("kind")
-            if kind == "workflow":
-                matched.add("workflows")
-            elif kind == "script":
+            if kind == "script":
                 matched.add("scripts")
             elif kind == "skill":
                 for ref in item.get("bound_methods") or ():
                     ref_str = str(ref or "")
-                    if ref_str.startswith("workflow:"):
-                        matched.add("workflows")
-                    elif ref_str.startswith("script:"):
+                    if ref_str.startswith("script:"):
                         matched.add("scripts")
                 skill_row = skill_rows_by_id.get(str(item.get("id") or "").strip())
                 if skill_row is not None:
@@ -229,7 +212,7 @@ def _turn1_matched_asset_tools(
             if _alias_pattern(tool_name).search(folded):
                 matched.add(tool_name)
         for row in active_assets:
-            tool_name = "workflows" if row.get("kind") == "workflow" else "scripts"
+            tool_name = "scripts"
             if tool_name in matched or tool_name not in available_tools:
                 continue
             for candidate in (row.get("id"), row.get("name")):

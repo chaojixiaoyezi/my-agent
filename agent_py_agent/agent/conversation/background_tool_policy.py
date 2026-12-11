@@ -46,7 +46,6 @@ _BACKGROUND_WORK_TOOLS = (
     "task_progress",
     # 原生资产执行与独立审核仍由各工具的 owner/scope/effect 门授权；后台目录不能漏掉它们。
     "scripts",
-    "workflows",
     "manage_requirement_provenance",
     "resolve_capability_requests",
     "list_pending_requests",

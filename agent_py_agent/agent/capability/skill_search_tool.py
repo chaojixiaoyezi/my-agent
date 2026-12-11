@@ -62,9 +62,9 @@ def build_skill_search_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="skill_search",
         description=(
-            "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script、workflow 和 capability_package。"
+            "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script 和 capability_package。"
             "用户要原生技能时，核对 kind=skill，按该项 next_read 读回；交付本人可复用的技能时，再核对本人范围的技能 ID。"
-            "脚本和工作流按 next_read 指定的工具读取；无匹配时换关键词或看 categories，仍无匹配就继续任务。"
+            "固定脚本按 next_read 指定的工具读取；无匹配时换关键词或看 categories，仍无匹配就继续任务。"
             "search用query，不能传resource_path；"
             "get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。"
             "原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；"

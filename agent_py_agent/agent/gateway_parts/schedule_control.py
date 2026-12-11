@@ -594,9 +594,9 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
     from pathlib import Path
 
     from ..scheduler.monitor_attention import clock_text, monitor_name
-    from ..tooling.workflows_tool import WorkflowsTool
     from ..workflows.business_scope import WorkflowPolicyRefusal
-    from ..workflows.run_store import WorkflowRedoDecision
+    from ..workflows.engine import WorkflowEngine
+    from ..workflows.run_store import SETTLE_DECISIONS, WorkflowRedoDecision
 
     attention = job.get('attention') if isinstance(job.get('attention'), dict) else {}
     open_items = [item for item in attention.get('uncertain', []) if isinstance(item, dict) and item.get('decision') is None]
@@ -620,15 +620,43 @@ def settle_monitor_occurrence(agent, repository, job, word: str, number: int | N
                     'text': "这一轮在创建工作流运行之前就被打断（没有执行），不能按原输入重做；需要开启新一轮时，请回复「补跑一次」。"}
         item = {**item, 'workflow_run_id': ''}
     if item.get('workflow_run_id'):
-        tool = WorkflowsTool(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
+        engine = WorkflowEngine(Path(home.owner_home_dir), owner_id=getattr(home, 'owner_id', ''))
+        actor = {
+            'actor_kind': 'user',
+            'channel': channel or 'slash_command',
+            'resolution_origin': 'user',
+            'foreground_user': True,
+        }
         try:
-            receipt = tool._settle_run({'workflow_run_id': item['workflow_run_id'], 'decision': decision},
-                                       foreground_user=True, channel=channel or 'slash_command',
-                                       redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None)
-            redo = receipt.get('redo')
-        except WorkflowPolicyRefusal as exc:
-            if exc.code != 'WORKFLOW_RUN_NOT_UNSETTLED':
-                return {'ok': False, 'error_code': exc.code, 'text': str((exc.details or {}).get('next_action') or exc.code)}
+            if decision not in SETTLE_DECISIONS:
+                raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
+            receipt = engine.settle_workflow_run(
+                item['workflow_run_id'],
+                decision,
+                actor=actor,
+                redo_decision=WorkflowRedoDecision.for_record(record) if decision == 'redo' else None,
+            )
+            if decision == 'redo':
+                prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
+                if receipt.get('replayed'):
+                    redo = {'workflow_run_id': prior or '', 'replayed': True}
+                    if not prior:
+                        redo.update(status='unknown', message='已记录重做决定，新运行的启动回执尚未确认。')
+                else:
+                    started = engine.run_workflow(
+                        receipt['workflow_id'],
+                        inputs=receipt.get('inputs') or {},
+                        concurrency_policy='skip_if_running',
+                    )
+                    redo_id = str(getattr(started, 'workflow_run_id', '') or '')
+                    if redo_id:
+                        engine.record_redo_run(item['workflow_run_id'], redo_id)
+                    redo = {'workflow_run_id': redo_id, 'status': str(getattr(started, 'status', '') or '')}
+        except (WorkflowPolicyRefusal, ValueError, PermissionError, RuntimeError) as exc:
+            code = exc.code if isinstance(exc, WorkflowPolicyRefusal) else str(exc)
+            if code != 'WORKFLOW_RUN_NOT_UNSETTLED':
+                next_action = (exc.details or {}).get('next_action') if isinstance(exc, WorkflowPolicyRefusal) else ''
+                return {'ok': False, 'error_code': code, 'text': str(next_action or code)}
             already = True
     elif decision == 'redo':
         return {'ok': False, 'error_code': 'WORKFLOW_SETTLE_DECISION_INVALID',

@@ -196,7 +196,7 @@ def method_descriptors_for_agent(agent, *, skill_snapshot=None, include_monitors
 # 函数用途: 统一过滤搜索卡和候选中的不可见方法，不影响 loader 保留 composition。
 def _visible_method(row: dict) -> bool:
     metadata = row.get("metadata")
-    return (row.get("kind") in {"skill", "script", "workflow"} and row.get("enabled", True) is not False
+    return (row.get("kind") in {"skill", "script"} and row.get("enabled", True) is not False
             and not (isinstance(metadata, dict) and metadata.get("hidden") is True))
 
 
@@ -206,7 +206,7 @@ def _asset_candidate_row(row: dict) -> dict:
     source = row.get("source_scope") or "owner"
     return {"kind": row["kind"], "ref": f"{row['kind']}:{source}:{row['id']}",
             "name": row["name"], "description": row.get("summary", ""), "when_to_use": row.get("summary", ""),
-            "version": str(row.get("revision", 0)), "tools_required": ["scripts" if row["kind"] == "script" else "workflows"],
+            "version": str(row.get("revision", 0)), "tools_required": ["scripts"],
             "asset_id": row["id"], "scope": source}
 
 
@@ -227,7 +227,7 @@ def _top_level_method_rows(descriptors: list[dict], skills) -> list[dict]:
         else:
             candidate, key = _asset_candidate_row(row), f"{row['kind']}:{row['id']}"
         method_rows[key] = candidate
-    if not any(row["kind"] in {"script", "workflow"} for row in method_rows.values()):
+    if not any(row["kind"] == "script" for row in method_rows.values()):
         return list(method_rows.values())
     from .method_tree import build_method_tree
 

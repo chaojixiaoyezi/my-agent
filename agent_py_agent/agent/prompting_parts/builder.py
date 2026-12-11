@@ -78,7 +78,7 @@ SELF_MAP_GUIDANCE = (
     "self_map(section=...)：settings压缩比例/闲置设置→compact_policy/user_config；"
     "schedules监控定时/同通道顺延/多通道双线告警→schedule；"
     "remote_peers远端别名单向告警复测→remote_agent_push；"
-    "assets技能/包/脚本/工作流/数据源→skill_search；schema→tool_search。"
+    "assets技能/包/脚本/数据源→skill_search；schema→tool_search。"
 )
 
 

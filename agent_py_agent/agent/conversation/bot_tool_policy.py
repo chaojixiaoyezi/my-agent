@@ -26,7 +26,6 @@ READ_OPERATIONS = {
     "user_config": ("action", frozenset({"get", "list"}), None),
     "compact_policy": ("action", frozenset({"status"}), "status"),
     "scripts": ("action", frozenset({"list", "get", "status"}), None),
-    "workflows": ("action", frozenset({"list", "get", "status"}), None),
     "schedule": ("action", frozenset({"list", "get"}), None),
     "process_session": ("action", frozenset({"list", "status", "network_status"}), None),
     "task_progress": ("action", frozenset({"read"}), "read"),

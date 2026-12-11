@@ -72,7 +72,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
         "ASSET_STORE_DIRECT_WRITE_DENIED", "permission",
         RecoveryAction.CHANGE_STRATEGY,
-        "文件工具不得直接写入受管资产目录；通过原scripts/workflows等受控入口修改，不用shell、链接或其他路径绕过。",
+        "文件工具不得直接写入受管资产目录；通过原 scripts 等受控入口修改，不用shell、链接或其他路径绕过。",
     ),
     error_entry(
         "ASSET_DEPENDENT_REPLAY_FAILED", "contract",
