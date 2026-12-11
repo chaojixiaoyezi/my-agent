@@ -184,12 +184,12 @@ def test_schedule_tool_schema_requires_absolute_iso_string_for_one_shot() -> Non
     spec = build_schedule_tool_model_spec()
     schema = spec.input_schema["properties"]["at"]
     assert schema["type"] == "string"
-    assert "absolute ISO-8601" in schema["description"]
-    assert "relative seconds" in schema["description"]
+    assert "绝对时间（ISO-8601，带时区" in schema["description"]
+    assert "不要传时长或相对秒数" in schema["description"]
     relative = spec.input_schema["properties"]["after_seconds"]
     assert relative["type"] == "integer"
     assert relative["minimum"] == 1
-    assert "resolved absolute instant" in relative["description"]
+    assert "宿主换算成绝对时间保存" in relative["description"]
 
 
 def test_relative_one_shot_is_structurally_resolved_to_absolute_time(
