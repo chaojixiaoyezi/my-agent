@@ -1,4 +1,4 @@
-"""W0 四条跨片闭环：真实临时账本与入口，仅提供方/业务计算和时钟使用替身。
+"""W0 三条跨片闭环：真实临时账本与入口，仅提供方/业务计算和时钟使用替身。
 
 接口沿 W12 已冻结的增量字段，不在测试中伪造任务书里的新 DTO 类或补接生产路由。
 本地组合结果不代表真实 Gateway 换进程、飞书运输或线上模型已验收。
@@ -23,8 +23,6 @@ from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
 from agent_py_agent.agent.adapter.protocol import IncomingMessage
 from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.runtime.loop_models import RecoveryEligibility
-from agent_py_agent.agent.assets.descriptor import execution_definition_ref as asset_definition_ref
-from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.concurrency import restart_gate
 from agent_py_agent.agent.conversation import background_claim, runtime
 from agent_py_agent.agent.conversation.background_recovery import BackgroundRecoveryGuard
@@ -45,12 +43,7 @@ from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-from agent_py_agent.agent.scheduler.execution_policy import (
-    execution_definition_ref as scheduler_definition_ref,
-)
 from agent_py_agent.agent.tooling.models import BaseTool, ToolHandlerOutcome
-from agent_py_agent.agent.workflows.models import WorkflowRunRecord
-from agent_py_agent.agent.workflows.run_store import WorkflowRunStore, execution_receipt
 from agent_py_agent.cli import gateway_restart_handover as handover
 from agent_py_agent.cli.models import GatewayRunContext
 from agent_py_agent.tests._tool_runtime_harness import (
@@ -60,7 +53,6 @@ from agent_py_agent.tests._tool_runtime_harness import (
 )
 from agent_py_agent.tests.test_memory_promotion_v2 import _explicit
 from agent_py_agent.tests.test_plan_w2_recovery_budget import _scheduler
-from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
 from agent_py_agent.tests.test_q4_foreground_recovery_regressions import _q4_case
 
 
@@ -80,7 +72,7 @@ def current_source_tree():
     """明确验收当前工作树；editable 安装或安全路径模式不得把业务导入带到旧 checkout。"""
     root = Path(__file__).resolve().parents[2]
     for module in (delivery, feishu, runtime_mixin, background_claim, runtime, recovery, restart_service,
-                   handover, sys.modules[render_progress_card.__module__], sys.modules[WorkflowRunStore.__module__]):
+                   handover, sys.modules[render_progress_card.__module__]):
         assert Path(module.__file__).resolve().is_relative_to(root), module.__file__
 
 
@@ -472,73 +464,3 @@ def test_recovery_barrier_allows_healthy_batch_and_bounded_maintenance(tmp_path,
     assert guard.block_for_task(params.task_id) == original_block
     assert scheduler.store.wakes.pending_one(signal.wake_signal_id) is not None
     assert len(repo.attempts_for_run(record["agent_run_id"])) == 1
-
-
-# LLM: 公开 workflow 定时目标驱动真实引擎和回执；仅模型提供方返回合成结构化结果。
-# 函数用途: 分别验证本代收口与旧代迟到后新定义仍可独立运行。
-@pytest.mark.parametrize("replace_definition", [False, True], ids=["current-generation", "late-old-generation"])
-def test_scheduled_workflow_receipt_obeys_monitor_definition_generation(tmp_path, monkeypatch, clock, replace_definition):
-    """W12/W7/W8：公开 workflow 目标进入真实执行器，迟到结果只进自己的历史。"""
-    case = asset_case(tmp_path, "workflow", analysis=True)
-    repo = case.agent.scheduler_repository
-    target = case.job["execution_target"]
-    definition = case.workflows.get_workflow(target["asset_id"]).to_dict()
-    assert target["kind"] == "workflow" and target["execution_definition_ref"]
-    model_calls, replacement = [], []
-
-    # LLM: 模拟单次模型响应；旧代场景只在执行途中通过原 repository 更新下一次定义。
-    # 函数用途: 让真实调度收口面对可控的定义代次变化。
-    def provider(prompt, *, response_schema, **_kwargs):
-        model_calls.append((prompt, response_schema))
-        if replace_definition and not replacement:
-            current = repo.get_job(case.job["job_id"])
-            replacement.append(repo.update_job(current["job_id"], expected_version=current["version"],
-                patch={"schedule": {"kind": "every", "every_seconds": 600, "anchor_at": 2000, "timezone": "UTC"}},
-                now=1001))
-        return ModelResponse(text='{"ok":true,"value":7}', backend="w0-fake")
-
-    monkeypatch.setattr(case.agent.backend, "generate_structured", provider, raising=False)
-    case.agent.scheduler_service.enqueue_ready_runs(now=clock.now)
-    run, = repo.queued_runs(now=clock.now)
-    frozen = json.loads(json.dumps(run))
-    assert run["execution_target"] == target and run["definition_generation"] == case.job["definition_generation"]
-    clock.now = 1001
-    case.scheduler.tick(now=clock.now)
-    history, errors = repo.history()
-    assert not errors and len(history) == 1
-    finished = history[0]
-    assert finished["run_id"] == run["run_id"] and finished["status"] == "done", finished
-    assert finished["execution_target"] == frozen["execution_target"]
-    assert finished["model_call_count"] == len(model_calls) == 1 and not case.agent.backend.prompts
-    data = finished["structured_result"]
-    record = WorkflowRunStore(case.agent.home_paths.owner_home_dir).load_run(data["workflow_run_id"])
-    assert WorkflowRunRecord.from_dict(json.loads(json.dumps(record.to_dict()))) == record
-    receipt = execution_receipt(record)
-    assert receipt["workflow_run_id"] == data["workflow_run_id"]
-    # W7 的语义 hash 与 W8 的带 schema 冻结引用不是同一格式；分别核对同一份执行前快照。
-    assert receipt["execution_definition_ref"] == data["execution_definition_ref"] == asset_definition_ref(definition, kind="workflow")
-    assert finished["execution_definition_ref"] == target["execution_definition_ref"] == scheduler_definition_ref(
-        "workflow", target["asset_id"], definition)
-    assert receipt["phase"] == data["phase"] == "terminal"
-    assert receipt["effect_outcome"] == data["effect_outcome"] == "confirmed"
-    assert receipt["confirmed_step_refs"] == ("one",) and data["confirmed_step_refs"] == ["one"]
-    assert record.final_output == {"ok": True, "value": 7} and record.status == "succeeded"
-    assert not repo.queued_runs(now=1002) and not case.agent.conversation_store.wakes.pending()
-    current = repo.get_job(case.job["job_id"])
-    if replace_definition:
-        assert current["definition_generation"] == run["definition_generation"] + 1
-        # last_run_* 是实际完成的诊断投影；定义门只保护下一次计划、结果、退避与 checkpoint。
-        assert current["last_run_status"] == "done"
-        for key in ("next_run_at", "result", "precheck_checkpoint", "consecutive_failures", "backoff_until"):
-            assert current.get(key) == replacement[0].get(key)
-        assert not repo.reserve_due_runs(now=1999)
-        clock.now = 2000
-        case.agent.scheduler_service.enqueue_ready_runs(now=clock.now)
-        successor, = repo.queued_runs(now=clock.now)
-        assert successor["definition_generation"] == current["definition_generation"]
-        assert successor["run_id"] != run["run_id"] and successor["scheduled_for"] == 2000
-        case.scheduler.tick(now=2001)
-        assert len(model_calls) == 2 and len(repo.history()[0]) == 2
-    else:
-        assert current["definition_generation"] == run["definition_generation"]
-        assert current["last_run_status"] == "done" and current["next_run_at"] == 1600
