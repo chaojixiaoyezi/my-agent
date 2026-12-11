@@ -48,7 +48,7 @@ def _round(tmp_path, monkeypatch, observation, *, seed=None):
         calls["observe"] += 1
         return observation
 
-    monkeypatch.setattr(pre_script, "observe_pre_script", observe)
+    monkeypatch.setattr(execution, "observe_pre_script", observe)
     monkeypatch.setattr(execution, "scheduled_direct_model_scope", lambda *_a, **_k: nullcontext())
     monkeypatch.setattr(required_user_action, "required_notice", lambda *_: None)
     deps = _ScheduledDeps(run_once=lambda kwargs: calls["model"].append(kwargs), terminal_task=lambda _: False)

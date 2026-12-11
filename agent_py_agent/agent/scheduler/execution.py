@@ -123,7 +123,6 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
             with scheduled_direct_model_scope(agent, service, claim, request):
                 return execute_scheduled_tool(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
         if claim.run.get('pre_script') and str(claim.run.get('trigger') or '') != 'failure_investigation':
-            from .pre_script import admit_pre_script_work
             # 先跑脚本：没打印就安静结束；有输出或出错才把结果交给本轮模型。
             with scheduled_direct_model_scope(agent, service, claim, request):
                 proceed, kwargs = admit_pre_script_work(agent, service, claim, signal, run_kwargs=kwargs, now=now)
@@ -360,6 +359,153 @@ def _pinned_script_dispatch(tool, target, params, *, context=None):
     return _plain(run_script_with_datasources(tool.owner_home, target['asset_id'], params.get('inputs', {}),
         runner=runner, workspace_root=tool._workspace_root(), expected_script_pin=target['expected_script_pin'],
         timeout_seconds=params.get('timeout_seconds'), override_data_sources=params.get('override_data_sources')))
+
+
+# 函数用途: 以宿主身份经正常 scripts 工具入口跑一次先跑脚本（始终用最新代码，凭据只用监控绑定的系统）。
+def _execute_pre_script_tool(agent, params, arguments):
+    from ..agent_core._tool_loop_service import _record_tool_call
+    from ..agent_core.host_turn_scope import host_turn_scope
+    from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
+    from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
+    from ..agent_core.tool_only_execution import _tool_only_params
+    from ..common.cancellation import CancellationToken
+    from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
+    from ..tooling.runtime_contracts import ToolCall
+    from ..workflows.datasource_runtime import bind_asset_im_notifier
+
+    name = "scripts"
+    cancellation = CancellationToken(_external_check=is_interrupted)
+    with host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn:
+        bound = turn.params
+        with register_interrupt_callback(cancellation.cancel), ExitStack() as scope:
+            if is_interrupted():
+                raise InterruptedError("先跑脚本已中断")
+            snapshot = agent.tools.runtime_snapshot(allowed_tools=[name], run_id=bound.run_id)
+            runtime = snapshot.runtime(name)
+            if runtime is None:
+                return False, {"error_code": "SCHEDULER_PRE_SCRIPT_UNAVAILABLE",
+                               "error_message": "固定脚本工具当前不可用，先跑脚本未运行。"}
+            tool = copy(runtime.handler)
+            # 先跑脚本的结果只交给本轮；不能按当前会话另发资产通知。
+            tool.im_notifier = None
+            scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: "suppressed"))
+            snapshot = replace(snapshot, runtimes=tuple(
+                replace(item, handler=tool) if item.model_spec.name == name else item for item in snapshot.runtimes))
+            call = ToolCall(call_id=f"host-pre-script-{params.request_id}", tool_name=name, arguments=arguments,
+                            source_protocol="text", schema_hash=runtime.model_spec.schema_hash,
+                            run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
+            loop = _tool_only_params(bound, snapshot, cancellation, name)
+            outputs: list = []
+            execution = execute_traced_tool_call(ToolCallRuntimeRequest(
+                agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
+            _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
+                                                          execution_states=execution.states, actor="host"))
+            if is_interrupted():
+                raise InterruptedError("先跑脚本已中断")
+            turn.runtime_status = "ok" if execution.result.ok else "failed"
+            result = execution.result
+            output = getattr(result, "output", None)
+            envelope = getattr(result, "result_envelope", None)
+            if isinstance(envelope, dict) and not isinstance(output, dict):
+                try:
+                    loaded = json.loads(output) if isinstance(output, str) else None
+                except ValueError:
+                    loaded = None
+                if not isinstance(loaded, dict):
+                    output = {**envelope, **({"error_message": output} if isinstance(output, str) and output else {})}
+            return bool(result.ok), output
+
+
+# 函数用途: 先跑脚本这一次宿主工具调用的运行参数；与本轮同一 run/task，请求号另起。
+def _pre_script_params(agent, service, claim, kwargs):
+    from ..agent_core.runtime.loop_models import RunParams
+    from ..conversation.background_execution import _BackgroundRunControl
+    from ..conversation.runtime import (
+        _background_task_attributes,
+        _background_thread_workspace_ref,
+        _run_request,
+    )
+    from .execution_policy import scheduled_business_context
+
+    thread = service.conversation_store.threads.require(claim.run["thread_id"])
+    params = RunParams(request_id=f"{claim.run_id}-pre", run_id=claim.run_id, task_id=claim.run_id,
+        source="scheduler_tool", root_user_prompt=claim.run["name"],
+        conversation_task_binding_callback=_BackgroundRunControl(
+            claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
+        task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
+        write_boundary={"task_id": claim.run_id})
+    return replace(params, business_context=scheduled_business_context(agent, claim.run))
+
+
+# 函数用途: 运行先跑脚本并得到观察；凭据只取监控创建或修改时绑定的系统，脚本运行时不能自己挑。
+def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
+    import threading
+
+    from ..agent_core.runtime_mixin import current_prompt_scope
+    from ..concurrency.interrupt import register_interrupt_callback
+    from ..user_space.task_credential_verification import job_credential_targets
+    from .pre_script import observation_from_result
+
+    run = claim.run
+    arguments: dict[str, object] = {"action": "run", "script_id": str(run["pre_script"]),
+                                    "inputs": deepcopy(run.get("pre_script_inputs") or {})}
+    targets = [str(item) for item in job_credential_targets(agent.home_paths.owner_home_dir, run["job_id"]) or ()]
+    if targets:
+        arguments["credentials"] = targets
+    params = _pre_script_params(agent, service, claim, kwargs)
+    early = threading.Event()
+    try:
+        with register_interrupt_callback(early.set):
+            future = service.monitor_pool.submit(
+                agent.home_paths.owner_home_dir, run["job_id"], claim.run_id,
+                partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
+                        partial(_execute_pre_script_tool, agent, params, arguments)),
+                run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
+            ok, output = future.result()
+    except InterruptedError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 宿主侧失败也交给模型排查，不能当成"没新东西"
+        from ..runtime_errors import compact_error_message
+
+        return {"status": "failed", "exit_code": None, "stdout": "", "stderr_tail": "",
+                "error_code": "SCHEDULER_PRE_SCRIPT_FAILED", "error_message": compact_error_message(exc)[:1024],
+                "observed_at": time.time()}
+    return observation_from_result(ok, output)
+
+
+# 函数用途: 先跑脚本没打印时直接收口本轮：完成、静默投递、不叫模型。
+def _finish_quiet_pre_script(agent, service, claim, signal, *, now: float) -> None:
+    from ..conversation.task_run_closeout import settle_terminal_task_run
+
+    service.conversation_store.tasks.update_status({
+        "task_id": claim.run_id, "status": "completed", "expected_status": "active", "now": now})
+    terminal = service.finish(claim, status="done", delivery_status="suppressed",
+                              delivery_reason="pre_script_quiet", model_call_count=0, now=now)
+    if terminal is not None:
+        service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        settle_terminal_task_run(getattr(getattr(agent, "subagents", None), "runtime_db", None),
+                                 service.conversation_store, task_id=claim.run_id)
+
+
+# LLM: 先记 started 再跑脚本；重启续跑看到 started 只当结果未知交给模型，绝不自动重跑脚本。
+# 函数用途: 决定本轮是否需要模型；返回 (是否继续模型轮, 注入结果后的参数)。
+def admit_pre_script_work(agent, service, claim, signal, *, run_kwargs: dict, now: float) -> tuple[bool, dict]:
+    if not str(claim.run.get("pre_script") or "").strip():
+        return True, run_kwargs
+    observation = claim.run.get("pre_script_observation")
+    if observation is None:
+        service.repository.record_pre_script(claim.run_id, claim.claim_id, {"status": "started", "observed_at": time.time()})
+        observation = observe_pre_script(agent, service, claim, run_kwargs)
+        observation = service.repository.record_pre_script(claim.run_id, claim.claim_id, observation)
+    elif observation.get("status") == "started":
+        observation = service.repository.record_pre_script(
+            claim.run_id, claim.claim_id, {"status": "interrupted", "observed_at": time.time()})
+    if observation.get("status") == "quiet":
+        _finish_quiet_pre_script(agent, service, claim, signal, now=now)
+        return False, run_kwargs
+    from .pre_script import inject_pre_script_context
+
+    return True, inject_pre_script_context(run_kwargs, claim.run, observation)
 
 
 # LLM: 只读原后台绑定，名称与run_claimed一致；复制ContextVar不等于复制线程中断注册。

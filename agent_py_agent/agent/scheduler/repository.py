@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -4898,8 +4899,7 @@ def _new_job_payload(
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
     notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
-    from .pre_script import normalize_pre_script
-    pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
+    pre = _normalize_pre_script(request.pre_script, request.pre_script_inputs)
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -5016,10 +5016,43 @@ def _updated_job(
 
 
 # 函数用途: 更新时保留或替换先跑脚本；取消时显式清空为 None，旧版本读到 None 也等于没有先跑脚本。
-def _updated_pre_script_fields(job, patch):
-    from .pre_script import updated_pre_script
+# 先跑脚本名：一个固定脚本的名字（不含空白和斜杠）。
+_PRE_SCRIPT_ID = re.compile(r"[^\s/\\]{1,128}")
+# 先跑脚本的输入参数 JSON 上限（字节）；超了在创建或修改监控时就拒绝并说明原因。
+_PRE_SCRIPT_INPUTS_LIMIT = 8192
 
-    fields = updated_pre_script(job, patch)
+
+# 函数用途: 规范监控保存的先跑脚本名与输入；空名表示不先跑脚本。
+def _normalize_pre_script(script_id: object, inputs: object = None) -> dict[str, object]:
+    name = str(script_id or "").strip()
+    if not name:
+        return {}
+    if not _PRE_SCRIPT_ID.fullmatch(name):
+        raise ScheduleValidationError("pre_script 必须是一个固定脚本的名字（不含空白和斜杠，最多 128 字符）")
+    if inputs is None:
+        inputs = {}
+    if not isinstance(inputs, dict):
+        raise ScheduleValidationError("pre_script_inputs 必须是 JSON 对象")
+    try:
+        encoded = json.dumps(inputs, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ScheduleValidationError("pre_script_inputs 必须是可序列化的 JSON 对象") from exc
+    if len(encoded.encode("utf-8")) > _PRE_SCRIPT_INPUTS_LIMIT:
+        raise ScheduleValidationError(f"pre_script_inputs 过大（上限 {_PRE_SCRIPT_INPUTS_LIMIT} 字节）")
+    return {"pre_script": name, "pre_script_inputs": json.loads(encoded)}
+
+
+# 函数用途: 按更新补丁得到新的先跑脚本字段；补丁未提及时沿用原值，传空名表示取消。
+def _updated_pre_script(job: dict, patch: dict) -> dict[str, object]:
+    if "pre_script" not in patch and "pre_script_inputs" not in patch:
+        return _normalize_pre_script(job.get("pre_script"), job.get("pre_script_inputs"))
+    name = patch["pre_script"] if "pre_script" in patch else job.get("pre_script")
+    inputs = patch["pre_script_inputs"] if "pre_script_inputs" in patch else job.get("pre_script_inputs")
+    return _normalize_pre_script(name, inputs)
+
+
+def _updated_pre_script_fields(job, patch):
+    fields = _updated_pre_script(job, patch)
     if fields:
         return fields
     return {"pre_script": None, "pre_script_inputs": None} if ("pre_script" in job or "pre_script" in patch) else {}
