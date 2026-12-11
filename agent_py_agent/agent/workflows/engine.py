@@ -318,6 +318,11 @@ class _WorkflowRunLifecycle:
         version_pins = None
         if definition_version is None:
             definition, descriptor = _definition(self.owner_home, workflow, self.workspace_root)
+            # 只整理新建运行的快照。续跑继续读取原快照中的子流程选择。
+            for spec in definition['steps']:
+                if spec['mode'] == 'subworkflow':
+                    for key in ('definition_version', 'pinned_definition_ref', 'pinned_revision'):
+                        spec.get('config', {}).pop(key, None)
         else:
             workflow_id = workflow if isinstance(workflow, str) else WorkflowDefinition.from_any(workflow).descriptor.id
             try:
@@ -374,7 +379,8 @@ class _WorkflowRunLifecycle:
         require_active_asset = (
             descriptor.get('scope_layer', 'owner') == 'owner'
             and descriptor.get('source_scope', 'owner') == 'owner'
-            and (isinstance(workflow, str) or BUSINESS_WORKFLOW_METADATA in descriptor.get('metadata', {}))
+            and (isinstance(workflow, str) or trigger_kind == 'subworkflow'
+                 or BUSINESS_WORKFLOW_METADATA in descriptor.get('metadata', {}))
         )
         initial_nonce = None
         if concurrency_policy == 'queue':

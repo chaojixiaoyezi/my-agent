@@ -27,6 +27,7 @@ from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
+from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.tests.test_monitor_direct_model_scope import (
     FEISHU_USER,
     _owner_agent,
@@ -284,3 +285,21 @@ def test_next_scheduled_and_foreground_workflow_use_current_script(owner_agent):
         {'action': 'run', 'workflow_id': 'script_parent', 'version': 1})
     assert explicit.ok and explicit.result_envelope['final_output'] == {'value': 'old'}
     assert 'version' not in WorkflowsTool.model_spec.input_schema['properties']
+
+
+@pytest.mark.parametrize('selector', ['definition_version', 'pinned_definition_ref'])
+def test_next_parent_run_uses_current_child(owner_agent, selector):
+    home = owner_agent.home_paths.owner_home_dir
+    save_script(owner_agent, 'old_child_script', 'old')
+    save_script(owner_agent, 'new_child_script', 'new')
+    old = save_workflow(owner_agent, 'child_workflow', script_step('old_child_script'))
+    ref = execution_definition_ref('workflow', 'child_workflow', old)['definition_sha256']
+    save_workflow(owner_agent, 'parent_workflow', WorkflowStepSpec('nested', '调用', 'subworkflow',
+        subworkflow_ref='child_workflow', config={selector: 1 if selector == 'definition_version' else ref}))
+    current = save_workflow(owner_agent, 'child_workflow', script_step('new_child_script'),
+                            expected_revision=old.descriptor.revision)
+    result = WorkflowEngine(home, owner_id=owner_agent.home_paths.owner_id).run_workflow('parent_workflow')
+    assert result.status == 'succeeded', result.steps[0].error_code
+    assert result.final_output == {'value': 'new'}
+    assert result.steps[0].escalation_result['subworkflow_receipt']['pinned_definition_ref'] == (
+        execution_definition_ref('workflow', 'child_workflow', current)['definition_sha256'])

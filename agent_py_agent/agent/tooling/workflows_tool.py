@@ -378,14 +378,8 @@ def _typed_definition_spec(spec):
         '"condition":{"op":"gt","ref":{"step_id":"$inputs","key":"n"},"value":3},'
         '"tool_spec":{"tool_name":"list_agents","arguments":{}}}；须先核当前工具权限。'
         '纯节点演练用debug_step并明确allow_side_effects=false。subworkflow调用已保存子流程。')
-    step_fields['subworkflow_ref']['description'] = ('子流程稳定ID，如item-amount或workflow:item-amount；'
-        '不要把@版本拼入ID。固定历史版本用config.definition_version。')
-    step_fields['config']['description'] = (step_fields['config'].get('description', '') +
-        ' mode=subworkflow时，可用definition_version指定workflows(action=versions)返回的整数version，'
-        '如{"definition_version":2}；也可用pinned_definition_ref核对完整64位摘要，'
-        '摘要必须取实际版本回执，格式示意如{"pinned_definition_ref":"' + 'a' * 64 + '"}。'
-        '两者同时给出时，摘要须匹配该历史版本；仅给摘要时核对当前子流程。'
-        '这些键放在当前步骤config内，不放步骤根或ID内；其它模式的config仍按原执行器扩展。')
+    step_fields['subworkflow_ref']['description'] = (
+        '子流程稳定 ID，如 item-amount 或 workflow:item-amount。新运行使用子流程的当前定义。')
     schema['properties']['definition'] = {'$ref': '#/$defs/WorkflowDefinition',
         'description': '真实JSON对象；steps/access_targets/data_sources/credential_refs必须是数组，'
                        'io_contract/inputs_map/config/tool_spec必须是对象，不能填字符串或序列化JSON。'
