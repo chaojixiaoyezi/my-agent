@@ -1,6 +1,6 @@
 # 模块用途: G5a-R1/R2（MSG-022）回归。R1：暂停运行在范围移出/未分配或业务空间归档后，原生 workflow_runs.resume 在任何控制写入
 #   与副作用前被拒且运行记录不变；范围恢复后同一运行可再续跑；撤销后取消仍可收口；运行中途撤销使后续步骤在副作用前被拒、
-#   脚本不执行。R2：原生服务缓存按工作流端口稳定来源失效（登记回退→显式覆盖、缺一显式、再回退）。只用 tmp 隔离 home；
+#   脚本不执行。R2：原生服务缓存按工作流端口稳定来源失效（无端口→显式覆盖、切换显式、缺一显式、清空）。只用 tmp 隔离 home；
 #   空间归档的阻塞端口原生未接线（G4），测试只供空阻塞列表让真实归档转换运行。
 #   R1补（MSG-027）：旧二参可调用上下文端口创建的运行同样以当前Actor复核冻结空间归档与项目撤销。
 #   R3（MSG-027）：非allow策略（skip_if_running/queue）的续跑在撤销后于真实dispatcher首次claim绑定/排队写入前被拒，
@@ -90,6 +90,7 @@ def _paused(native, agent, monkeypatch, space, key):  # noqa: F811
 # 函数用途: 验证暂停运行续跑按当前范围与空间状态复核，恢复后同一运行可完成（G5a-R1）。
 def test_paused_run_resume_rechecks_current_scope_and_space_before_any_control_write(native, monkeypatch):  # noqa: F811
     server, agent = native
+    _policy_ports(agent, 'allow')
     agent.business_active_references = lambda space_id, actor: []
     _script(agent)
     space, other = _spaces(native, 'r1')
@@ -140,6 +141,7 @@ def test_paused_run_resume_rechecks_current_scope_and_space_before_any_control_w
 # 函数用途: 验证运行中途撤销使下一步在脚本运行前被拒（G5a-R1）。
 def test_revocation_between_steps_refuses_the_next_side_effect_before_its_script_runs(native, monkeypatch):  # noqa: F811
     server, agent = native
+    _policy_ports(agent, 'allow')
     _script(agent)
     space, other = _spaces(native, 'mid')
     flow = _flow('mid-flow', scope={'scope_mode': 'spaces', 'space_ids': [space]})
@@ -243,14 +245,14 @@ def test_callable_provider_runs_revalidate_archived_space_and_revoked_project_be
         assert finished.steps[0].output_snapshot == {'total': 3}
 
 
-# LLM: 缓存只按端口稳定来源失效：显式覆盖、缺一与回退各自重建，不靠对象偶然相等判断。
+# LLM: 缓存只按端口稳定来源失效：无端口未就绪、显式覆盖、更换显式、缺一显式与清空各自重建，不靠对象偶然相等判断。
 # 函数用途: 验证原生服务缓存随工作流端口来源切换（G5a-R2）。
 def test_native_services_follow_the_workflow_port_source(native, tmp_path):  # noqa: F811
     server, agent = native
     _script(agent)
     ok(native, 'workflows.create', _flow('ports-flow'), idempotency_key='ports-flow-create-01')
-    assert ok(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-fallback-1'
-              )['state'] == 'completed'
+    status, payload = call(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-none-001')
+    assert (status, payload['error']['code'], payload['effect_outcome']) == (503, 'HOST_NOT_READY', 'not_started')
     built = []
 
     # LLM: 记录显式引擎工厂被调用的Owner根并返回真实WorkflowEngine。
@@ -259,23 +261,33 @@ def test_native_services_follow_the_workflow_port_source(native, tmp_path):  # n
         built.append(owner_home)
         return WorkflowEngine(owner_home, **options)
 
-    # 登记回退建好缓存后换成显式端口：新请求必须用显式工厂。
+    # 未就绪缓存后接入显式端口：新请求必须用显式工厂。
     agent.workflow_engine_factory, agent.business_context_provider = factory, WorkflowRunContextFactory()
     assert ok(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-explicit-1'
               )['state'] == 'completed'
     assert len(built) == 1
-    # 只剩一半显式端口：如实未就绪，不回落到旧缓存或登记工具，也不建运行。
+    second_built = []
+
+    def second_factory(owner_home, **options):
+        second_built.append(owner_home)
+        return WorkflowEngine(owner_home, **options)
+
+    # 切换显式工厂：缓存失效并改用新工厂。
+    agent.workflow_engine_factory = second_factory
+    assert ok(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-explicit-2'
+              )['state'] == 'completed'
+    assert len(built) == 1 and len(second_built) == 1
+    # 只剩一半显式端口：如实未就绪，不回落到旧缓存，也不建运行。
     agent.business_context_provider = None
     runs = len(_runs(agent))
     status, payload = call(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-partial-01')
     assert (status, payload['error']['code'], payload['effect_outcome']) == (503, 'HOST_NOT_READY', 'not_started')
-    assert len(_runs(agent)) == runs and len(built) == 1
-    # 撤去显式端口：回到同owner登记工具。
+    assert len(_runs(agent)) == runs and len(second_built) == 1
+    # 撤去显式端口：回到无端口未就绪状态。
     agent.workflow_engine_factory = None
-    assert ok(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-fallback-2'
-              )['state'] == 'completed'
-    assert len(built) == 1
-    assert next(iter(server._business_services.values())).workflow_port_source[0] == 'registry'
+    status, payload = call(native, 'workflows.run', {'workflow_ref': 'ports-flow'}, idempotency_key='ports-run-cleared-01')
+    assert (status, payload['error']['code'], payload['effect_outcome']) == (503, 'HOST_NOT_READY', 'not_started')
+    assert next(iter(server._business_services.values())).workflow_port_source == ('none',)
 
 
 # LLM: 只在宿主显式端口上设置默认并发策略，原生运行与续跑经真实dispatcher；不替换dispatcher或上下文工厂。
@@ -427,7 +439,8 @@ def test_policy_resume_behind_a_claim_holder_refuses_revoked_run_without_any_wri
     flow['definition']['steps'].append({'step_id': 'calc2', 'name': 'calc2', 'mode': 'deterministic_script',
                                         'script_id': 'calc'})
     ok(native, 'workflows.create', flow, idempotency_key='r3h-flow-create-' + tag)
-    waiting = _paused(native, agent, monkeypatch, space, 'r3h-paused-run-' + tag)  # 登记回退端口：allow，无claim。
+    _policy_ports(agent, 'allow')
+    waiting = _paused(native, agent, monkeypatch, space, 'r3h-paused-run-' + tag)  # allow端口，无claim。
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     _policy_ports(agent, policy)
     holder = _paused_after_first_step(native, agent, space, 'r3h-holder-run-' + tag).workflow_run_id
@@ -588,6 +601,7 @@ def test_queued_resume_refused_at_execution_replays_honestly(native, monkeypatch
     flow['definition']['steps'].append({'step_id': 'calc2', 'name': 'calc2', 'mode': 'deterministic_script',
                                         'script_id': 'calc'})
     ok(native, 'workflows.create', flow, idempotency_key='r3f-flow-create-0001')
+    _policy_ports(agent, 'allow')
     waiting = _paused(native, agent, monkeypatch, space, 'r3f-paused-run-0001')
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     _policy_ports(agent, 'queue')
@@ -692,6 +706,7 @@ def test_different_run_queues_while_changed_intent_cancel_and_failed_callback_se
     flow['definition']['steps'].append({'step_id': 'calc2', 'name': 'calc2', 'mode': 'deterministic_script',
                                         'script_id': 'calc'})
     ok(native, 'workflows.create', flow, idempotency_key='r3m-flow-create-0001')
+    _policy_ports(agent, 'allow')
     waiting1 = _paused_after_first_step(native, agent, space, 'r3m-paused-run-0001').workflow_run_id
     waiting2 = _paused(native, agent, monkeypatch, space, 'r3m-paused-run-0002')
     waiting_cancel = _paused(native, agent, monkeypatch, space, 'r3m-paused-cancel-1')
@@ -797,6 +812,7 @@ def test_same_operation_executing_claim_keeps_original_admission(native, monkeyp
     space, _ = _spaces(native, 'r3x')
     ok(native, 'workflows.create', _flow('r1-flow', scope={'scope_mode': 'spaces', 'space_ids': [space]}),
        idempotency_key='r3x-flow-create-0001')
+    _policy_ports(agent, 'allow')
     run_id = _paused(native, agent, monkeypatch, space, 'r3x-paused-run-0001')
     store = WorkflowRunStore(agent.home_paths.owner_home_dir)
     owner_home = agent.home_paths.owner_home_dir
