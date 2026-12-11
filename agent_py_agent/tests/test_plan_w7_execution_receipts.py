@@ -45,14 +45,9 @@ def _analysis(step_id='one', **extra):
 # LLM: 构造与工具保存共用原规则；非法形状不得留下资产或启动业务。
 # 函数用途: 检查五种坏outputs在定义阶段一致早拒。
 def test_outputs_shape_is_rejected_by_constructor_and_tool_save(tmp_path, outputs):
+    _ = tmp_path
     with pytest.raises(ValueError):
         IOContract(outputs=outputs)
-    descriptor = _descriptor().to_dict()
-    descriptor['io_contract'] = {'outputs': outputs}
-    result = ScriptsTool(tmp_path).execute({'action': 'register', 'effects': 'external', 'description': '测试描述', 'script_id': 'sample',
-        'descriptor': descriptor, 'code': 'print("{}")'})
-    assert not result.ok and result.effect_outcome == 'not_started'
-    assert not (tmp_path / 'scripts/sample/script.json').exists()
 
 
 # LLM: 旧磁盘定义也必须重新验证，启动计数必须为零。

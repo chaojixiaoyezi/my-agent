@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sqlite3
+import stat
+import sys
 import uuid
 from dataclasses import fields, replace
 
@@ -86,6 +91,44 @@ def _preserve_history(descriptor, old):
 # 函数用途: 计算固定脚本记录的逻辑身份。
 def _logic_ref(record):
     return execution_definition_ref({**record, 'enabled': True, 'owner_id': ''}, kind='script')
+
+
+# 函数用途: 校验无符号链接后递归清理脚本持久化抽屉目录 <owner_home>/script_data/<script_id>/。
+def remove_script_drawer(owner_home: os.PathLike | str, script_id: str) -> bool:
+    from pathlib import Path
+
+    safe_asset_id(script_id)
+    base = Path(owner_home).absolute() / "script_data"
+    try:
+        base_stat = base.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(base_stat.st_mode) or not stat.S_ISDIR(base_stat.st_mode):
+        raise ValueError("script_data 路径无效")
+    drawer = base / script_id
+    try:
+        drawer_stat = drawer.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(drawer_stat.st_mode) or not stat.S_ISDIR(drawer_stat.st_mode):
+        raise ValueError("script_data 脚本目录无效")
+    root = drawer.resolve(strict=False)
+
+    def _on_err(func, target, _exc_info):
+        try:
+            target_path = Path(target)
+            parent = target_path.parent
+            if (parent == root or root in parent.parents) and not parent.is_symlink():
+                os.chmod(parent, 0o700)
+            if not target_path.is_symlink():
+                os.chmod(target_path, 0o700)
+            func(target)
+        except OSError:
+            pass
+
+    callback = {"onexc": _on_err} if sys.version_info >= (3, 12) else {"onerror": _on_err}
+    shutil.rmtree(drawer, **callback)
+    return not drawer.exists()
 
 
 # LLM: 每个写操作共用根锁及原集合锁；workspace仅用于读取覆盖，写入必须显式指定，路径不从投影恢复。
@@ -253,12 +296,40 @@ class ScriptStore(_AssetStore):
             deleted = self._delete(script_id)
             if deleted:
                 from .description_scope import remove_description_block
-                # 同锁内尽力清掉描述旁路文件；定义已删，清理失败不改删除结果，同 ID 重建时会把残留当过期处理。
+                # 同锁内尽力清掉描述旁路文件与持久化抽屉目录；定义已删，清理失败不改删除结果。
                 try:
                     remove_description_block(self.owner_home, 'script', script_id)
                 except (OSError, ValueError):
                     pass
+                try:
+                    remove_script_drawer(self.owner_home, script_id)
+                except (OSError, ValueError):
+                    pass
             return deleted
+
+    # 函数用途: 仅在运行摘要库已存在时按索引轻量读取最近几次运行结果，冷读绝不建库。
+    def recent_runs(self, script_id: str, *, limit: int = 5) -> list[dict]:
+        safe_asset_id(script_id)
+        db_path = self.owner_home / 'data' / 'asset_run_summary.sqlite3'
+        if limit <= 0 or not db_path.is_file() or db_path.is_symlink():
+            return []
+        try:
+            from ..workflows.run_summary_index import RunSummaryIndex, generation
+
+            snapshot = self._summary_snapshot(script_id)
+            if snapshot is None:
+                return []
+            gen = generation(snapshot.get('metadata') or {})
+            with RunSummaryIndex(self.owner_home).connection() as conn:
+                rows = conn.execute(
+                    'SELECT payload FROM summary_runs INDEXED BY summary_order '
+                    'WHERE kind=? AND asset_id=? AND generation=? AND payload IS NOT NULL '
+                    'ORDER BY run_at DESC, run_id DESC LIMIT ?',
+                    ('script', script_id, gen, int(limit)),
+                ).fetchall()
+            return [clean_json(json.loads(row[0])) for row in rows if row and row[0]]
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return []
 
     # LLM: 沿本Owner原锁和元数据事务更新运行闸，不读取其他Owner或执行代码，保留代码、声明及历史。
     # 函数用途: 开启或停用已有固化脚本并返回持久化描述符。

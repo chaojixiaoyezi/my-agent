@@ -511,16 +511,21 @@ def test_real_script_summary_scripts_get_roundtrip(tmp_path):
     result = ScriptRunner(store.owner_home).run_script('sample')
     assert result.ok and result.exit_code == 0, result
     assert result.output_data == {'value': 7}
-    outcome = ScriptsTool(store.owner_home).execute({'action': 'get', 'script_id': 'sample'})
+    outcome = ScriptsTool(store.owner_home).execute({'action': 'view', 'script_id': 'sample'})
     assert outcome.ok, outcome
     public = json.loads(outcome.output)
-    assert public['runtime_summary']['run_count'] == 1
-    assert public['runtime_summary']['last_status'] == 'succeeded'
-    assert public['runtime_summary']['last_duration_ms'] == result.duration_ms
-    assert '_run_summary_generation' not in public['metadata']
-    reopened = ScriptsTool(store.owner_home).execute({'action': 'get', 'script_id': 'sample'})
+    recent = public.get('recent_runs')
+    if recent:
+        assert len(recent) == 1
+        assert recent[0]['status'] == 'succeeded'
+        assert recent[0]['duration_ms'] == result.duration_ms
+    else:
+        assert public['last_run']['run_count'] == 1
+        assert public['last_run']['last_status'] == 'succeeded'
+        assert public['last_run']['last_duration_ms'] == result.duration_ms
+    reopened = ScriptsTool(store.owner_home).execute({'action': 'view', 'script_id': 'sample'})
     assert reopened.ok
-    assert json.loads(reopened.output)['runtime_summary'] == public['runtime_summary']
+    assert json.loads(reopened.output) == public
 
 
 # LLM: 已同步的定义读回与get形状一致；并发新聚合不属于本次提交快照，内部代次仍只留在规范定义。

@@ -43,7 +43,7 @@ def test_disabled_project_script_points_to_its_own_project(home, tmp_path):
 
 def test_register_example_runs_and_failed_external_items_reach_script_receipt(home):
     spec = ScriptsTool.model_spec
-    example = next(json.loads(value) for value in spec.hints.examples if '"action":"register"' in value)
+    example = next(json.loads(value) for value in spec.hints.examples if '"action":"save"' in value)
     tool = ScriptsTool(home)
     saved = tool.execute(example)
     assert saved.ok, saved.output

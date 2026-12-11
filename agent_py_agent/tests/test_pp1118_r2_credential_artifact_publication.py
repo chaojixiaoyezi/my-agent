@@ -279,7 +279,8 @@ def test_chart_and_total_csv_succeed_while_debug_and_secret_paths_blocked_across
     )
     reg = scripts_tool.execute(
         {
-            "action": "register", "effects": "external", "description": "测试描述",
+            "action": "save",
+            "description": "测试描述",
             "script_id": "artifact_pub_probe",
             "code": (
                 "import json, os\n"
@@ -311,13 +312,6 @@ def test_chart_and_total_csv_succeed_while_debug_and_secret_paths_blocked_across
                 "        fh.truncate(64 * 1024 * 1024 + 1)\n"
                 "print(json.dumps({'ok_flag': True}))\n"
             ),
-            "descriptor": {
-                "name": "产物边界探针脚本",
-                "access_targets": [],
-                "data_sources": [],
-                "credential_refs": [],
-                "io_contract": {"inputs": [], "outputs": ["ok_flag"]},
-            },
         }
     )
     assert reg.ok, reg.output
