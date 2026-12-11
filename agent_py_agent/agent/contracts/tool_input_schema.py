@@ -300,9 +300,6 @@ def _coercion_target(text: str, expected_types: tuple[str, ...]) -> Any:
     # 原生工具 JSON 数组/对象会永远到不了 _json_container，和公开 Schema 产生假冲突。
     if concrete == {"array"} and text.startswith("["):
         return _json_container(text, list, _NO_COERCION)
-    if concrete == {"array"} and not text.strip():
-        # 弱模型常把空数组写成空串；空串没有别的含义，按空数组处理。
-        return []
     if concrete == {"object"} and text.startswith("{"):
         return _json_container(text, dict, _NO_COERCION)
     if len(text) > _MAX_SCALAR_COERCION_CHARS:
