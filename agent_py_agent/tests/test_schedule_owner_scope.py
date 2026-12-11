@@ -41,7 +41,8 @@ def test_tool_group_cleanup_exact_membership_and_operation(tmp_path,monkeypatch,
         return {'ou_a','ou_b'} if membership=='active' else {'ou_b'} if membership=='departed' else set()
     monkeypatch.setattr(creator_access,'current_group_members',members)
     before=agent.scheduler_repository.store_path.read_bytes()
-    result=tool.execute({'action':action,'job_id':job['job_id'],'expected_version':job['version'],'prompt':'should-not-overwrite'})
+    version=agent.scheduler_repository.get_job(job['job_id'])['version']
+    result=tool.execute({'action':action,'job_id':job['job_id'],'expected_version':version,'prompt':'should-not-overwrite'})
     permitted=membership=='departed' and action in {'pause','delete','cancel'}
     assert result.ok is permitted,(action,membership,result.error_code)
     if not permitted:
@@ -72,7 +73,8 @@ def test_creator_names_from_identity_index_never_authorize_names(tmp_path,monkey
     data=json.loads(tool.execute({'action':'list'}).output)
     assert data['total']==1 and data['jobs'][0]['creator_display']=='同名甲（feishu:ou_a）'
     monkeypatch.setattr(creator_access,'current_group_members',lambda *a:{'ou_a','ou_b'})
-    result=tool.execute({'action':'delete','job_id':job['job_id'],'expected_version':job['version']})
+    version=agent.scheduler_repository.get_job(job['job_id'])['version']
+    result=tool.execute({'action':'delete','job_id':job['job_id'],'expected_version':version})
     assert result.error_code=='SCHEDULER_CREATOR_STILL_MEMBER'
     monkeypatch.setattr('agent_py_agent.agent.gateway_parts.control_service._request_agent_for_scope',lambda *args:agent)
     scope=GatewayControlScope('ou_b','feishu','oc_source',resolved_owner=OwnerIdentity.provider_group('feishu','oc_source'))
@@ -168,7 +170,8 @@ def test_cleanup_audit_preserves_creator_and_actual_actor(tmp_path,monkeypatch):
     monkeypatch.setattr(creator_access,'current_group_members',lambda *a:{'ou_b'})
     events=[]
     monkeypatch.setattr('agent_py_agent.agent.agent_core.audit_dispatch._logger_for',lambda config:SimpleNamespace(log=events.append))
-    result=tool.execute({'action':'delete','job_id':job['job_id'],'expected_version':job['version']})
+    version=agent.scheduler_repository.get_job(job['job_id'])['version']
+    result=tool.execute({'action':'delete','job_id':job['job_id'],'expected_version':version})
     assert result.ok and len(events)==1
     event=events[0]
     assert event.user_id=='ou_b' and event.details['creator']=={'channel':'feishu','actor_id':'ou_a'}
