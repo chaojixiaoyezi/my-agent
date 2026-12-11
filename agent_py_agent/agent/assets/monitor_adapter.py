@@ -19,7 +19,14 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_text_atomic_beneath,
 )
-from . import _verify_directory_beneath, asset_root_lock, next_asset_revision, safe_asset_id
+from . import (
+    _FATAL_ASSET_READ_ERRORS,
+    _verify_directory_beneath,
+    asset_root_lock,
+    next_asset_revision,
+    record_asset_load_error,
+    safe_asset_id,
+)
 from .asset_metadata import normalize_trigger_matchers
 from .descriptor import AssetDescriptor
 from .revision_history import get_version, latest_version
@@ -109,18 +116,35 @@ def _jobs(owner_home, scheduler_jobs=()):
     return list(result.values())
 
 
-# LLM: 绑定与Job按精确ID合并，重复Job拒绝；deleted覆盖同ID绑定，不复活已删除监控，不吞坏记录。
+# LLM: 绑定与Job按精确ID合并，重复Job拒绝；deleted覆盖同ID绑定，不复活已删除监控，单条损坏按ID隔离记错。
 # 函数用途: 列出本Owner监控标准字典，顺序按ID稳定，无资产时不写盘。
-def list_monitor_descriptors(owner_home, scheduler_jobs=()):
+def list_monitor_descriptors(owner_home, scheduler_jobs=(), *, errors=None):
     home = Path(owner_home).absolute()
-    jobs, identifiers = _monitor_inventory(home, scheduler_jobs)
-    return [get_monitor_descriptor(home, identifier, jobs.get(identifier)) for identifier in identifiers]
+    jobs, identifiers = _monitor_inventory(home, scheduler_jobs, errors=errors)
+    rows = []
+    for identifier in identifiers:
+        try:
+            rows.append(get_monitor_descriptor(home, identifier, jobs.get(identifier)))
+        except _FATAL_ASSET_READ_ERRORS:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=identifier, exc=exc)
+    return rows
 
 
-def _monitor_inventory(home, scheduler_jobs=()):
+def _monitor_inventory(home, scheduler_jobs=(), *, errors=None):
     jobs = {}
     for job in _jobs(home, scheduler_jobs):
-        identifier = safe_asset_id(job['job_id'])
+        raw_id = job.get('job_id') if isinstance(job, dict) else None
+        try:
+            identifier = safe_asset_id(raw_id)
+        except (ValueError, TypeError) as exc:
+            if scheduler_jobs or errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=raw_id, exc=exc)
+            continue
         if identifier in jobs:
             raise ValueError('重复的Scheduler job_id')
         jobs[identifier] = job
@@ -128,7 +152,17 @@ def _monitor_inventory(home, scheduler_jobs=()):
         names = list_names_beneath(home, ('data', 'monitors'))
     except FileNotFoundError:
         names = []
-    identifiers = set(jobs) | {safe_asset_id(Path(name).stem) for name in names if name.endswith('.json')}
+    identifiers = set(jobs)
+    for name in names:
+        if not name.endswith('.json'):
+            continue
+        stem = Path(name).stem
+        try:
+            identifiers.add(safe_asset_id(stem))
+        except ValueError as exc:
+            if errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=stem, exc=exc)
     return jobs, [identifier for identifier in sorted(identifiers)
                   if jobs.get(identifier, {}).get('status') != 'deleted']
 
@@ -145,15 +179,22 @@ def _monitor_badge(home, identifier, job):
 # LLM: 依赖反查只用绑定字段与refs：同一盘点和ID校验、同一refs与绑定元数据，按徽章口径投影；不读最近运行（完整描述符
 #   每个监控都重读整份store.json并查历史索引）、描述旁路和版本索引，300个监控时快近10倍。
 # 函数用途: 列出本Owner监控的轻量描述，供“哪些监控用到某个工作流”这类反查。
-def list_monitor_refs(owner_home):
+def list_monitor_refs(owner_home, *, errors=None):
     home = Path(owner_home).absolute()
-    jobs, identifiers = _monitor_inventory(home)
+    jobs, identifiers = _monitor_inventory(home, errors=errors)
     rows = []
     for identifier in identifiers:
         job = jobs.get(identifier)
-        if job is not None and job.get('job_id') != identifier:
-            raise ValueError('Scheduler Job与监控ID不匹配')
-        rows.append(_monitor_badge(home, identifier, job))
+        try:
+            if job is not None and job.get('job_id') != identifier:
+                raise ValueError('Scheduler Job与监控ID不匹配')
+            rows.append(_monitor_badge(home, identifier, job))
+        except _FATAL_ASSET_READ_ERRORS:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if errors is None:
+                raise
+            record_asset_load_error(errors, kind='monitor', asset_id=identifier, exc=exc)
     return rows
 
 

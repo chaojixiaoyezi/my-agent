@@ -20,9 +20,12 @@ from ..capability.skills import (
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath, write_text_atomic_beneath
 from . import (
+    _FATAL_ASSET_READ_ERRORS,
     asset_root_lock,
     canonical_skill_name,
     next_asset_revision,
+    plain_asset_error_reason,
+    record_asset_load_error,
     safe_asset_id,
     skill_asset_id,
     valid_skill_reference,
@@ -306,12 +309,24 @@ def _snapshot_descriptor(home, snapshot, entry, include_body):
     return _catalog_projection(descriptor, entry.source, stable_id, entry.content_sha256, text, include_body)
 
 
+def _skill_snapshot_error_reason(error) -> str:
+    code = str(getattr(error, 'code', '') or '')
+    message = str(getattr(error, 'message', '') or '')
+    if code == 'SKILL_INVALID_FRONTMATTER' or 'frontmatter' in message.lower():
+        return 'SKILL.md 头部格式损坏'
+    if any(token in message for token in ('Expecting ', 'Unterminated string', 'Extra data',
+                                          'Invalid control character', 'skill_meta.json')):
+        return '元数据 JSON 格式损坏'
+    return plain_asset_error_reason(ValueError(message or code or 'SKILL_READ_FAILED'))
+
+
 # LLM: enabled_entries是唯一候选集合；别名只来自冻结逻辑名和实际目录，不拿别名拼路径或扩大来源。
-# 函数用途: 投影授权快照并隔离无关损坏条目。
-def _snapshot_descriptors(home, snapshot, requested, include_body):
+# 函数用途: 投影授权快照并隔离无关损坏条目，按需将快照发现阶段的损坏Skill转为逐项错误。
+def _snapshot_descriptors(home, snapshot, requested, include_body, *, errors=None):
     priority = {'workspace': 0, 'owner': 1, 'learned': 2, 'shared': 3, 'builtin': 4}
     entries = sorted(enumerate(snapshot.enabled_entries()),
                      key=lambda item: (priority.get(item[1].source, 5), item[0]))
+    claimed = set()
     for _, entry in entries:
         if not entry.enabled:
             continue
@@ -321,48 +336,86 @@ def _snapshot_descriptors(home, snapshot, requested, include_body):
             continue
         try:
             descriptor = _snapshot_descriptor(home, snapshot, entry, include_body)
-        except InterruptedError:
+        except _FATAL_ASSET_READ_ERRORS:
             raise
         except (ValueError, OSError) as exc:
             if requested is not None:
                 raise ValueError('请求的Skill快照损坏或不可读') from exc
+            sid = _skill_id(directory or entry.name or '<unknown>')
+            if sid not in claimed:
+                claimed.add(sid)
+                record_asset_load_error(errors, kind='skill', asset_id=sid, exc=exc, source=entry.source)
             continue
+        claimed.add(descriptor['id'])
         yield Path(entry.path).parent.name, descriptor
+    if requested is None and errors is not None:
+        raw_errors = sorted(
+            enumerate(getattr(snapshot, 'errors', ()) or ()),
+            key=lambda item: (priority.get(getattr(item[1], 'source', ''), 5), item[0]),
+        )
+        for _, err in raw_errors:
+            code = str(getattr(err, 'code', '') or '')
+            source = str(getattr(err, 'source', '') or '')
+            if code == 'ASSET_DISABLED_BY_OWNER' or source == 'capability_package':
+                continue
+            err_path = Path(str(getattr(err, 'path', '') or ''))
+            raw_name = err_path.parent.name if err_path.name == 'SKILL.md' else err_path.name
+            sid = _skill_id(raw_name) if raw_name else '<unknown>'
+            if sid in claimed:
+                continue
+            claimed.add(sid)
+            record_asset_load_error(
+                errors,
+                kind='skill',
+                asset_id=sid,
+                reason=_skill_snapshot_error_reason(err),
+                error_type=code or 'SkillLoadError',
+                source=source,
+            )
 
 
 # LLM: 有快照时不补扫；普通发现保留原稳定逻辑名、实际目录与安全键别名，来源仍精确匹配。
 # 函数用途: 为列表和详情提供同一有序授权描述符流。
 def _owner_descriptors(owner_home, extra_roots=(), *, workspace_root=None,
-                       skill_snapshot=None, requested=None, include_body=False):
+                       skill_snapshot=None, requested=None, include_body=False, errors=None):
     home = Path(owner_home).absolute()
     if skill_snapshot is not None:
-        yield from _snapshot_descriptors(home, skill_snapshot, requested, include_body)
+        yield from _snapshot_descriptors(home, skill_snapshot, requested, include_body, errors=errors)
         return
+    claimed = set()
     for path, source in _catalog_paths(home, extra_roots, workspace_root):
         aliases = (path.parent.name, _skill_id(path.parent.name))
         try:
             descriptor = _catalog_descriptor(path, source, home.name, include_body)
-        except InterruptedError:
+        except _FATAL_ASSET_READ_ERRORS:
             raise
         except (ValueError, OSError) as exc:
             if requested is not None and _reference_matches(requested, aliases, source):
                 raise ValueError('请求的Skill文件损坏或不可读') from exc
+            if requested is None:
+                sid = _skill_id(path.parent.name)
+                if sid not in claimed:
+                    claimed.add(sid)
+                    record_asset_load_error(errors, kind='skill', asset_id=sid, exc=exc, source=source)
             continue
         aliases += (descriptor['id'], descriptor['name'],
                     descriptor['metadata']['stable_id'].rsplit(':', 1)[-1],
                     canonical_skill_name(descriptor['metadata']['stable_id']))
+        if requested is None:
+            claimed.add(descriptor['id'])
         if requested is None or _reference_matches(requested, aliases, source):
             yield path.parent.name, descriptor
 
 
-# LLM: 展示排序保持首个裸ID优先，显式来源详情不受列表去重影响；空快照不补扫。
+# LLM: 展示排序保持首个裸ID优先，显式来源详情不受列表去重影响；空快照不补扫，损坏项按需回传。
 # 函数用途: 列出当前授权技能的标准字典。
 def list_owner_skill_descriptors(owner_home, extra_roots=(), *,
                                  workspace_root: str | Path | None = None,
-                                 skill_snapshot: Any | None = None):
+                                 skill_snapshot: Any | None = None,
+                                 errors: list[dict[str, str]] | None = None):
     found = {}
     for _, descriptor in _owner_descriptors(
-        owner_home, extra_roots, workspace_root=workspace_root, skill_snapshot=skill_snapshot
+        owner_home, extra_roots, workspace_root=workspace_root, skill_snapshot=skill_snapshot, errors=errors
     ):
         found.setdefault(descriptor['id'], descriptor)
     return [found[key] for key in sorted(found)]

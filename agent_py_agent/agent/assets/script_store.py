@@ -8,12 +8,14 @@ from dataclasses import fields, replace
 
 from ..common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from . import (
+    _FATAL_ASSET_READ_ERRORS,
     MAX_ASSET_BYTES,
     TRANSACTION_FILE,
     AssetPostCommitReadbackError,
     _AssetStore,
     next_asset_revision,
     positive_timeout,
+    record_asset_load_error,
     safe_asset_id,
 )
 from .descriptor import (
@@ -215,18 +217,31 @@ class ScriptStore(_AssetStore):
             record = self._get(script_id)
         return self._summary_projection(self._project_record(record if record is not None else self._global_get(script_id)))
 
-    # LLM: 有workspace走同一只读覆盖入口，不创建.agent；只投影元数据，实时状态不持久化。
+    # LLM: 有workspace走同一只读覆盖入口，不创建.agent；只投影元数据，单条损坏按项记错不遮蔽其余脚本。
     # 函数用途: 按ID稳定列出项目、Owner和全局脚本的去重元数据。
-    def list_scripts(self):
+    def list_scripts(self, *, errors=None):
         if self.workspace_root is not None:
             from .workspace_assets import WorkspaceAssetOverlay
 
-            records = WorkspaceAssetOverlay(self.workspace_root, owner_home=self.owner_home,
-                                         builtin_roots=self._global_roots).list_assets('script')
-            return [self._project_record(row) for row in records]
-        with self._locked():
-            records = self._local_records()
-        return [self._project_record(row) for row in self._merge_globals(records)]
+            overlay = WorkspaceAssetOverlay(self.workspace_root, owner_home=self.owner_home,
+                                            builtin_roots=self._global_roots)
+            records = overlay.list_assets('script') if errors is None else overlay.list_assets('script', errors=errors)
+        else:
+            failed_ids = set()
+            with self._locked():
+                local = self._local_records(errors=errors, failed_ids=failed_ids)
+            records = self._merge_globals(local, errors=errors, failed_ids=failed_ids)
+        projected = []
+        for row in records:
+            try:
+                projected.append(self._project_record(row))
+            except _FATAL_ASSET_READ_ERRORS:
+                raise
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if errors is None:
+                    raise
+                record_asset_load_error(errors, kind='script', asset_id=row.get('id', '<unknown>'), exc=exc)
+        return projected
 
     # LLM: 删除前验证代码及元数据，基座拒绝所有链接和未支持目录；不执行文件。
     # 函数用途: 删除单个脚本目录，缺失返回False。
