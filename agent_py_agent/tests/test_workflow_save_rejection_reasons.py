@@ -38,7 +38,8 @@ def _descriptor(**changes):
     return {key: item for key, item in value.items() if item is not None}
 
 
-# 空字符串和漏填在进处理器之前就被参数校验拦下：说清"收到的是空字符串"、没有内容该写 []，且不回显原值。
+# 漏填在进处理器之前就被参数校验拦下，说清没有内容该写 []，且不回显原值。
+# 数组字段写成空串（弱模型常见，MiniMax 实测）按 [] 读，不再拒绝。
 @pytest.mark.parametrize("identity", _IDENTITIES)
 def test_blank_and_missing_descriptor_fields_say_what_to_write(tmp_path, monkeypatch, identity):
     agent = _agent(tmp_path, monkeypatch, identity)
@@ -48,10 +49,9 @@ def test_blank_and_missing_descriptor_fields_say_what_to_write(tmp_path, monkeyp
     result = execute_registry_test_call(agent.tools, "workflows", arguments, run_id="reject-run", call_id="blank")
     assert not result.ok and result.error_code == "TOOL_PARAMETER_REQUIRED"
     assert "$.definition.descriptor.data_sources: 必填缺失，期望 array；没有内容也要显式写 []" in result.output
-    for path in ("$.definition.descriptor.credential_refs", "$.definition.descriptor.io_contract.inputs"):
-        assert f"{path}: 期望 array, 实际 string；收到的是空字符串，没有内容就写 []（JSON 值本身，不加引号）" in result.output
     issues = {issue["path"]: issue for issue in result.metadata["action_decision"]["evidence"]["issues"]}
-    assert issues["$.definition.descriptor.credential_refs"]["details"]["actual_empty"] == "string"
+    assert "$.definition.descriptor.credential_refs" not in issues
+    assert "$.definition.descriptor.io_contract.inputs" not in issues
     assert '"  "' not in json.dumps(issues, ensure_ascii=False)
     # E2E 里的另外几种形状：整段定义写成解析不了的字符串、数组外包一层对象、该是对象的项写成字符串、空对象当空数组。
     text = json.dumps({"descriptor": _descriptor(), "steps": _STEPS}) + "}"
