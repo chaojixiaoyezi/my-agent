@@ -693,7 +693,7 @@ def test_router_uses_frozen_bindings_and_fixed_method_header(tmp_path, name, rev
     agent.current_skill_snapshot = MethodType(snapshot_for, agent)
     router = CapabilityRouter(skill_snapshot_provider=agent.current_skill_snapshot)
     text = router.render_skill_metadata_index()
-    assert f"- {name}: inventory review ⤷1" in text and "(skill_id:" not in text
+    assert f"- {name}: inventory {name} ⤷1" in text and "(skill_id:" not in text
     assert "### 固定方法（脚本）" in text
     assert "[script·" not in text and "child" not in text
     assert (len(text.encode("utf-8")) + 3) // 4 <= 2500
