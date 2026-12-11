@@ -56,23 +56,33 @@ def asset_case(tmp_path, kind="script", *, analysis=False, origin_channel="local
             SimpleNamespace(channel='feishu', channel_conversation_id='oc_synthetic', channel_user_id='synthetic'),
             thread.thread_id, 'schedule-target')
     tool = ScheduleTool(agent)
-    with patch('agent_py_agent.agent.scheduler.tool.time.time', return_value=900):
-        result = tool.execute({"action": "create", "description": "合成监控说明", "name": "资产定时", "schedule_kind": "every", "every_seconds": 600,
-            "anchor_at": 1000, "timezone": "UTC", "execution_target": {"kind": kind, "asset_id": "scheduled_" + kind,
-            "input_ref": {"inputs": {"value": 7}}}, "delivery": delivery or {"mode": "none"}})
-    assert result.ok, result.output
-    job = agent.scheduler_repository.list_jobs()[0][0]
+    from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
+    from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+
+    target, _ = resolve_execution_target(
+        agent, {"kind": kind, "asset_id": "scheduled_" + kind, "input_ref": {"inputs": {"value": 7}}}
+    )
+    creator = {"channel": "feishu", "actor_id": "synthetic"} if origin_channel == "feishu" else {"local": True}
+    job, _ = agent.scheduler_repository.create_job(
+        SchedulerJobCreateRequest(
+            name="资产定时",
+            prompt="资产定时",
+            thread_id=thread.thread_id,
+            source_thread_id=thread.thread_id,
+            schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"},
+            now=900.0,
+            delivery=delivery or {"mode": "none"},
+            creator=creator,
+            execution_target=target,
+            asset_change=MonitorAssetChange(description="合成监控说明"),
+        )
+    )
     channels = _RetryDelivery()
     agent.delivery_service = channels
     runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": agent.conversation_store, "scheduler_service": agent.scheduler_service})
     return SimpleNamespace(agent=agent, job=job, tool=tool, scheduler=scheduler, scripts=scripts, workflows=workflows)
-
-
-def test_public_schedule_declares_structured_target():
-    properties = build_schedule_tool_model_spec().input_schema["properties"]
-    assert "execution_target" in properties
-    assert {"kind", "asset_id", "execution_definition_ref", "input_ref"} <= properties["execution_target"]["properties"].keys()
 
 
 @pytest.mark.parametrize("kind", ["script", "workflow"])

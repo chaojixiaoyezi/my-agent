@@ -6339,9 +6339,6 @@ class _GatewayOwnerMaintenanceController:
             # 固化候选与修复任务（S5）：紧跟使用账刷新、同一间隔与到期戳语义，不调用模型，故障内部隔离。
             refresh_owner_asset_candidates(getattr(self, "_base_agent", None), home)
             run_owner_description_backfill(getattr(self, "_base_agent", None), home)
-            # 监控影子运行：紧跟使用账刷新取新结束的轮次并比较/切换；模型调用交守护工位，不占本维护通道。
-            from ..agent.scheduler.monitor_shadow import refresh_owner_monitor_shadows
-            refresh_owner_monitor_shadows(getattr(self, "_base_agent", None), home)
         return progress.progressed and progress.checkpoint.needs_catch_up(STORAGE_LANE_SLICE_BYTES)
 
     def _advance_base_scheduler_history(self) -> None:

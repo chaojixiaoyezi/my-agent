@@ -612,37 +612,51 @@ class SchedulerService:
         return self.repository.runtime_snapshot()
 
     def resolve_skill_references(self, run: dict[str, object]) -> tuple[list[dict[str, str]], str]:
-        """给新轮次选取当前正文，能力包仍须属于原激活代次。"""
+        """按名称实时解析本轮 Skill；缺失、禁用或已修改的 Skill 绝不阻断定时轮次。"""
         refs = run.get("skill_refs")
-        if not isinstance(refs, list) or not refs:
+        if not isinstance(refs, list) or not refs or self.skill_snapshot_provider is None:
             return [], ""
         from ..capability.task_references import normalize_skill_reference
 
+        names: list[tuple[str, str]] = []
+        lookup_ids: list[str] = []
+        for raw in refs:
+            if isinstance(raw, str):
+                candidate = raw.strip()
+                if candidate:
+                    names.append((candidate, candidate))
+                    lookup_ids.append(candidate)
+            elif isinstance(raw, dict):
+                stable_id = str(raw.get("stable_id") or "").strip()
+                name = str(raw.get("name") or "").strip()
+                primary = stable_id or name
+                if primary:
+                    names.append((stable_id, name))
+                    lookup_ids.append(primary)
+        if not lookup_ids:
+            return [], ""
         try:
-            references = [normalize_skill_reference(raw) for raw in refs]
-        except ValueError:
-            return [], "SCHEDULER_SKILL_REFERENCE_INVALID"
-        if self.skill_snapshot_provider is None:
-            return [], "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
-        try:
-            snapshot = self.skill_snapshot_provider(tuple(ref["stable_id"] for ref in references))
-        except Exception:
-            return [], "SCHEDULER_SKILL_SNAPSHOT_UNAVAILABLE"
+            snapshot = self.skill_snapshot_provider(tuple(lookup_ids))
+        except Exception:  # noqa: BLE001 - 快照短暂不可读时不阻断本轮执行
+            return [], ""
+        if snapshot is None:
+            return [], ""
 
-        resolved = []
-        for ref in references:
-            stable_id = ref["stable_id"]
-            entry = snapshot.resolve_reference(stable_id) if snapshot is not None else None
-            if entry is None or entry.stable_id != stable_id:
-                return [], "SCHEDULER_SKILL_NOT_AVAILABLE"
+        resolved: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for stable_id, name in names:
+            entry = snapshot.resolve_reference(stable_id) if stable_id else None
+            if entry is None and name and name != stable_id:
+                entry = snapshot.resolve_reference(name)
+            if entry is None:
+                continue
             try:
                 current = normalize_skill_reference(entry.to_ref())
             except ValueError:
-                return [], "SCHEDULER_SKILL_REFERENCE_INVALID"
-            if ref.get("kind") == "capability_package" and (
-                    current.get("package_id"), current.get("activation_id")) != (ref["package_id"], ref["activation_id"]):
-                return [], "SCHEDULER_SKILL_SNAPSHOT_STALE"
-            resolved.append(current)
+                continue
+            if current["stable_id"] not in seen:
+                seen.add(current["stable_id"])
+                resolved.append(current)
         return resolved, ""
 
     # LLM: 先取原 claim；从未开始的 TaskLink 只按精确归属关闭，不删除或重建记录，终态仍由原仓库 CAS。

@@ -17,26 +17,22 @@ from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _c
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-@pytest.mark.parametrize('compound', [False, True])
-def test_create_and_partial_update_notice_settings(tmp_path, owner, compound):
-    agent, repo, original = _case(tmp_path, owner)
+def test_create_and_partial_update_notice_settings(tmp_path, owner):
+    agent, repo, _original = _case(tmp_path, owner)
     tool = ScheduleTool(agent)
     params = {'action': 'create', 'name': '独立监控', 'description': '检查合成数据',
-              'new_monitor_basis': '另建一个监控', '__tool_call_id': 'second',
+              '__tool_call_id': 'second', 'prompt': '检查', 'schedule_kind': 'every', 'every_seconds': 600,
               'notice_policy': {'notify_on_failure': False, 'notify_on_recovery': False}}
-    if compound:
-        params['rules'] = [{'id': 'watch', 'name': '巡检', 'use_llm': True, 'prompt': '检查', 'schedule': original['schedule']}]
-    else:
-        params.update(prompt='检查', schedule_kind='every', every_seconds=600)
     created = tool.execute(params)
     assert created.ok, created.output
     job = json.loads(created.output)['job']
     assert job['notice_policy'] == params['notice_policy']
-    write = {'action': 'update', 'job_id': job['job_id'], 'expected_version': job['version']}
+    stored_version = repo.get_job(job['job_id'])['version']
+    write = {'action': 'update', 'job_id': job['job_id'], 'expected_version': stored_version}
     for invalid in (None, {'notify_on_failure': 0}, {'notify_on_uncertain': False}):
         denied = tool.execute({**write, 'notice_policy': invalid})
         assert not denied.ok and denied.effect_outcome == 'not_started'
-        assert repo.get_job(job['job_id'])['version'] == job['version']
+        assert repo.get_job(job['job_id'])['version'] == stored_version
     updated = tool.execute({**write, 'notice_policy': {'notify_on_recovery': True}})
     assert updated.ok, updated.output
     restarted = SimpleAgent(agent.config, agent.root)

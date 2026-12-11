@@ -864,13 +864,21 @@ class SimpleAgent(
         attrs = getattr(current, "task_attributes", None) if current is not None else None
         refs = attrs.get("skill_snapshot_refs") if isinstance(attrs, dict) else None
         if isinstance(refs, list) and refs:
-            expected = {}
             references: list[str] = []
-            _add_skill_snapshot_hashes(expected, refs)
             for row in refs:
-                if isinstance(row, dict) and str(row.get("stable_id") or "").strip():
-                    references.append(str(row["stable_id"]).strip())
-            snapshot = snapshot.restricted(references, expected_sha256=expected, expected_refs=refs)
+                if not isinstance(row, dict):
+                    continue
+                stable_id = str(row.get("stable_id") or "").strip()
+                name = str(row.get("name") or "").strip()
+                chosen = (
+                    stable_id
+                    if stable_id and snapshot.resolve_reference(stable_id) is not None
+                    else (name if name and snapshot.resolve_reference(name) is not None else "")
+                )
+                if chosen and chosen not in references:
+                    references.append(chosen)
+            if references:
+                snapshot = snapshot.restricted(references)
         return scope_main_task_references(self, snapshot, attrs)
 
     # LLM: 按同步索引定位候选后逐 id 读取规范状态；容量复用相同范围解析，不再扫描其它请求历史。

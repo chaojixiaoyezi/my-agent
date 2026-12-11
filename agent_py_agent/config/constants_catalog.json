@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2125,
+  "count": 2106,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12124,30 +12124,6 @@
       "description": "每个监控最多保留的未裁决\"结果未确认\"轮次；更早的只计数，完整记录仍在 history。"
     },
     {
-      "name": "SHADOW_CURSOR_MARGIN_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/monitor_shadow.py",
-      "value": 600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "取轮续点回退的秒数：终态行可能晚于结束时间才进入使用账（与 S3 续点余量一致），回退窗口内的轮次靠已处理编号去重。"
-    },
-    {
-      "name": "SHADOW_RECORD_MAX_BYTES",
-      "file": "agent_py_agent/agent/scheduler/monitor_shadow.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单个影子记录旁路文件的读取上限字节数（200 轮日志远低于此值，超限按无记录处理）。"
-    },
-    {
-      "name": "SHADOW_USAGE_WAIT_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/monitor_shadow.py",
-      "value": 7200,
-      "unit": "秒",
-      "category": "其它",
-      "description": "新轮次使用账一直是 pending 时最多等待的秒数，超过后该轮记为跳过、续点前移。"
-    },
-    {
       "name": "MONITOR_UNDO_HISTORY_COUNT",
       "file": "agent_py_agent/agent/scheduler/monitor_state.py",
       "value": 3,
@@ -12410,134 +12386,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "认领租约默认 300 秒：够一次定时回合正常跑完，超时让其它调度器实例接管。"
-    },
-    {
-      "name": "SHADOW_ARCHIVE_RETENTION_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 2592000,
-      "unit": "秒",
-      "category": "其它",
-      "description": "切换前定义归档的最短保留秒数（30 天）。"
-    },
-    {
-      "name": "SHADOW_COMPARE_QUEUE_ENTRIES",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 16,
-      "unit": "条",
-      "category": "其它",
-      "description": "等待比较的已执行轮次最多条数。"
-    },
-    {
-      "name": "SHADOW_DIFF_MAX_SIZE",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 600,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "每轮差异文本最多保留的字符数。"
-    },
-    {
-      "name": "SHADOW_DIVERGENCE_NOTICE_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 86400,
-      "unit": "秒",
-      "category": "其它",
-      "description": "差异通知的最短间隔秒数（24 小时）。"
-    },
-    {
-      "name": "SHADOW_FACT_BODY_MAX_SIZE",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 65536,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "参与事实正则匹配的生产输出最大字符数。"
-    },
-    {
-      "name": "SHADOW_FACT_REGEX_MAX_SIZE",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 200,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "事实提取正则的最大字符数。"
-    },
-    {
-      "name": "SHADOW_MIN_HOURS_MAX_COUNT",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 720,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "switch_policy.min_hours 的上限小时数（与设置参数一致）。"
-    },
-    {
-      "name": "SHADOW_MIN_ROUNDS_MAX_COUNT",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 10000,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "switch_policy.min_rounds 的上限（与设置参数一致）。"
-    },
-    {
-      "name": "SHADOW_NOTICE_LOG_ENTRIES",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 20,
-      "unit": "条",
-      "category": "其它",
-      "description": "记录里保留的通知回执条数。"
-    },
-    {
-      "name": "SHADOW_PARITY_ITEMS_COUNT",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 32,
-      "unit": "个",
-      "category": "其它",
-      "description": "一致性规格里效果脚本与声明事实的条数上限。"
-    },
-    {
-      "name": "SHADOW_PENDING_COMPARE_MAX_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 2678400,
-      "unit": "秒",
-      "category": "上限预算",
-      "description": "生产调用明细保留 31 天；比较一直等不到明细的轮次超过此秒数后记为跳过。"
-    },
-    {
-      "name": "SHADOW_ROUND_LOG_ENTRIES",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 200,
-      "unit": "条",
-      "category": "其它",
-      "description": "影子比较日志最多保留的轮次数。"
-    },
-    {
-      "name": "SHADOW_RUN_LEASE_SECONDS",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 3600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "一轮影子执行的租约秒数；进程中途退出时，过期后该轮记为跳过。"
-    },
-    {
-      "name": "SHADOW_SEEN_RUN_IDS_ENTRIES",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 256,
-      "unit": "条",
-      "category": "其它",
-      "description": "已处理轮次编号的去重窗口条数。"
-    },
-    {
-      "name": "SHADOW_STEP_POLICIES_COUNT",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 128,
-      "unit": "个",
-      "category": "其它",
-      "description": "逐步策略最多条数。"
-    },
-    {
-      "name": "SHADOW_VIEW_ROUNDS_COUNT",
-      "file": "agent_py_agent/agent/scheduler/shadow_policy.py",
-      "value": 10,
-      "unit": "个",
-      "category": "其它",
-      "description": "视图里列出的最近比较轮次数。"
     },
     {
       "name": "TIMER_WALL_CLOCK_JUMP_SECONDS",

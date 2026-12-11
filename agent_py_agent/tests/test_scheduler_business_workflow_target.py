@@ -23,17 +23,30 @@ def test_api_business_workflow_scheduled_target_keeps_scope_and_current_authorit
     created = tool.execute({'action': 'workflows.create', 'definition': definition,
         'scope': {'scope_mode': 'owner_global', 'space_ids': []}, 'idempotency_key': 'business-create-one'})
     assert created.ok, created.output
-    case.agent._current_run_params.request_id = 'business-schedule-target'
-    with patch('agent_py_agent.agent.scheduler.tool.time.time', return_value=900):
-        scheduled = ScheduleTool(case.agent).execute({'action': 'create', 'description': '合成监控说明', 'name': '业务固定版本',
-            'new_monitor_basis': '合成：另建一个业务固定版本监控',
-            'schedule_kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC',
-            'execution': {'mode': execution_mode},
-            'execution_target': {'kind': 'workflow', 'asset_id': 'business_scheduled',
-                'input_ref': {'inputs': {'value': 7}}}, 'delivery': {'mode': 'none'}})
-    assert scheduled.ok, scheduled.output
-    job = next(row for row in case.agent.scheduler_repository.list_jobs()[0]
-               if row['execution_target']['asset_id'] == 'business_scheduled')
+    from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
+    from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+
+    target, _ = resolve_execution_target(
+        case.agent,
+        {'kind': 'workflow', 'asset_id': 'business_scheduled', 'input_ref': {'inputs': {'value': 7}}},
+    )
+    thread_id = case.agent._current_run_params.task_attributes['conversation_thread_id']
+    job, _ = case.agent.scheduler_repository.create_job(
+        SchedulerJobCreateRequest(
+            name='业务固定版本',
+            prompt='业务固定版本',
+            thread_id=thread_id,
+            source_thread_id=thread_id,
+            schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'},
+            now=900.0,
+            execution={'mode': execution_mode},
+            execution_target=target,
+            delivery={'mode': 'none'},
+            creator={'local': True},
+            asset_change=MonitorAssetChange(description='合成监控说明'),
+        )
+    )
     current = case.workflows.get_workflow('business_scheduled')
     case.scripts.save_script(AssetDescriptor(id='business-replacement', kind='script', name='当前脚本'),
                              'print(\'{"ok":true,"value":19}\')')

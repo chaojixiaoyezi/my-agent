@@ -12,7 +12,6 @@ from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.delivery_policy import DELIVERY_SCHEMA
-from agent_py_agent.agent.scheduler.rules import RULES_SCHEMA
 from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import asset_delivery_tool, feishu_auth_tool
@@ -97,7 +96,6 @@ def _schema_gaps(schema: dict) -> list[str]:
 
 
 def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
-    raw_rules_snapshot = json.dumps(RULES_SCHEMA, sort_keys=True, ensure_ascii=False)
     raw_delivery_snapshot = json.dumps(DELIVERY_SCHEMA, sort_keys=True, ensure_ascii=False)
 
     for business_enabled in (False, True):
@@ -125,11 +123,10 @@ def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
             assert len(valid_examples) == len(spec.hints.examples), f"{name} has invalid example(s)"
 
     # 验证关键嵌套结构未被删减，且只读共享模块常量未被原位污染。
-    assert json.dumps(RULES_SCHEMA, sort_keys=True, ensure_ascii=False) == raw_rules_snapshot
     assert json.dumps(DELIVERY_SCHEMA, sort_keys=True, ensure_ascii=False) == raw_delivery_snapshot
     sched_props = build_schedule_tool_model_spec().input_schema["properties"]
     assert "targets" in sched_props["delivery"]["properties"]
-    assert "condition" in sched_props["rules"]["items"]["properties"]
+    assert "pre_script" in sched_props and "pre_script_inputs" in sched_props
     assert "access_targets" in ScriptsTool.model_spec.input_schema["properties"]["descriptor"]["properties"]
     assert "steps" in WorkflowsTool.model_spec.input_schema["properties"]["definition"]["properties"]
     assert "scope_mode" in WorkflowsTool.model_spec.input_schema["properties"]["scope"]["properties"]
@@ -141,7 +138,7 @@ def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
     channel_avoid = " ".join(ChannelMessagesTool.model_spec.hints.avoid_when)
     assert "workflows" in scripts_avoid and "tool_program" in scripts_avoid and "schedule" in scripts_avoid
     assert "scripts" in workflows_avoid and "tool_program" in workflows_avoid and "schedule" in workflows_avoid
-    assert "scripts" in schedule_avoid and "workflows" in schedule_avoid and "tool_program" in schedule_avoid
+    assert "scripts" in schedule_avoid and "tool_program" in schedule_avoid
     assert "send_message" in channel_avoid and "session_search" in channel_avoid
 
 

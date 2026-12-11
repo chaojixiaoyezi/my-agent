@@ -1224,10 +1224,83 @@ def _stable_llm_commands(owner_home, job_id, rule_ids, rows, *, now, window_days
 #   样例只查 owner 主索引（含封存段）和这一轮自己的运行归档索引（runs/<日期>/<sha256(轮次)前 24 位>，与
 #   run_task_workspace_writer 同一口径，日期取开始时间前后一天），不枚举全部历史运行。命令按样例轮里的先后排。
 # 函数用途: 汇总一个监控反复执行的固定命令，作为整理轮的证据。
+def _production_calls(owner_home, run_id: str, started_at: float, *, deadline: float,
+                      index_paths=None) -> list[dict] | None:
+    from ..common.tool_output_paths import tool_output_index_paths_for_lookup
+    from . import usage_store as usage
+
+    anchor = Path(owner_home).expanduser().resolve(strict=False)
+    wanted, ids, floor = frozenset({run_id.encode()}), frozenset({run_id}), float(started_at) - 300.0
+    calls, marks = {}, None
+    for path in tool_output_index_paths_for_lookup(Path(owner_home), index_paths=index_paths):
+        if usage._sealed_before(path.name, floor):
+            continue
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        except OSError:
+            continue
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime < floor:
+                continue
+            tracked = info.st_size >= 1024 * 1024
+            rows = usage._page_rows(anchor, path, [run_id], deadline) if tracked and path.is_relative_to(anchor) else None
+            if rows is None:
+                start = 0
+                if tracked:
+                    marks = _index_marks(owner_home) if marks is None else marks
+                    key = path.relative_to(anchor).as_posix() if path.is_relative_to(anchor) else str(path)
+                    start, _keep = usage._scan_start(marks.get(key), info, descriptor, floor, rewind_bytes=64 * 1024)
+                lines, _end = usage._scan_index_rows(descriptor, start, info.st_size, wanted, deadline=deadline)
+                if lines is None:
+                    return None
+                rows = []
+                for line in lines:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        continue
+            for row in rows:
+                _merge_call(calls, row, ids, usage)
+        finally:
+            os.close(descriptor)
+    return sorted(calls.values(), key=lambda call: call['at'])
+
+
+def _index_marks(owner_home) -> dict:
+    from .asset_usage import _reader as usage_reader
+    from .usage_store import _state as usage_state
+
+    try:
+        with usage_reader(owner_home) as conn:
+            return usage_state(conn, 'index_marks', {}) if conn is not None else {}
+    except sqlite3.Error:
+        return {}
+
+
+def _merge_call(calls: dict, row, wanted: frozenset, usage) -> None:
+    parsed = usage._call_from_index_row(row, wanted)
+    if parsed is None or not parsed[1]['call_id']:
+        return
+    info = parsed[1]
+    call = calls.setdefault(info['call_id'], {'tool': info['tool'], 'command': '', 'cwd': '', 'at': 0.0, 'sha256': '',
+                                              'path': '', 'operation_id': ''})
+    call['command'] = call['command'] or info['command']
+    call['cwd'] = call['cwd'] or info['cwd']
+    call['at'] = call['at'] or info['at']
+    operation = row.get('tool_operation') if isinstance(row.get('tool_operation'), dict) else {}
+    if isinstance(operation.get('operation_id'), str) and operation['operation_id'] and not call['operation_id']:
+        call['operation_id'] = operation['operation_id']
+    digest = str(row.get('sha256') or '').removeprefix('sha256:')
+    if len(digest) == 64 and not call['sha256']:
+        call['sha256'] = digest
+    if isinstance(row.get('path'), str) and row['path'] and not call['path']:
+        call['path'] = row['path']
+
+
 def _fixed_command_evidence(owner_home, job_id, rows, *, rule_ids, now, window_days, deadline) -> list[dict]:
     from ..common.log_redaction import redact_sensitive_text
     from ..common.tool_output_paths import tool_output_index_paths_for_lookup, tool_output_root
-    from ..scheduler.monitor_shadow import _production_calls
     from .usage_fingerprints import classify_shell_call
 
     rows = rows[:8]
@@ -1346,10 +1419,8 @@ def _reserve_adoption_run(paths, job, commands, *, rule_id, now) -> str:
 # 函数用途: 为可整理成工作流的监控预约整理轮，返回本拍预约的数量。
 def _reserve_adoptions(paths, jobs_by_id, fixed_by_job, *, now, window_days, min_rounds, deadline,
                        limit=2) -> int:
-    from ..scheduler.monitor_shadow import read_shadow_record
     from ..scheduler.repository import SchedulerConflictError
     from ..scheduler.schedule import ScheduleValidationError
-    from ..scheduler.shadow_policy import ACTIVE_STATUSES
 
     owner_home = Path(paths.owner_home_dir)
     with _reader(owner_home, 'asset_candidate_state') as conn:
@@ -1368,9 +1439,6 @@ def _reserve_adoptions(paths, jobs_by_id, fixed_by_job, *, now, window_days, min
         entry = state.get(job_id) if isinstance(state.get(job_id), dict) else {}
         same = entry.get('signature') == signature
         if same and (entry.get('status') == 'sent' or int(entry.get('attempts') or 0) >= 3):
-            continue
-        shadow = read_shadow_record(owner_home / 'data' / 'scheduler', job_id)
-        if shadow is not None and shadow.get('status') in ACTIVE_STATUSES:
             continue
         previous = int(entry.get('attempts') or 0) if same else 0
         entry = {'signature': signature, 'attempts': previous + 1, 'at': _iso(now)}
