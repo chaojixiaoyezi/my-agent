@@ -40,7 +40,7 @@ _EVERY = {"schedule_kind": "every", "every_seconds": 1800}
 
 # LLM: 合成 owner 只在 tmp 下；home=True 时调度根放在规范 data/scheduler 下，供资产目录与描述符读取。
 # 函数用途: 构造只含调度工具所需事实的测试 Agent。
-def _agent(tmp_path, *, thread="thread-1", request_id="request-1", home=False, window=None):
+def _agent(tmp_path, *, thread="thread-1", request_id="request-1", home=False):
     root = tmp_path / "owner"
     store = ConversationStore(root / "conversation")
     for identifier in ("thread-1", "thread-2"):
@@ -48,8 +48,6 @@ def _agent(tmp_path, *, thread="thread-1", request_id="request-1", home=False, w
     repository = SchedulerRepository(root / "data" / "scheduler" if home else root / "scheduler", owner_provider="feishu",
                                      owner_kind="user", owner_id="feishu/users/user-1", default_timezone="Asia/Shanghai")
     config = SimpleNamespace(timezone="Asia/Shanghai")
-    if window is not None:
-        config.scheduler_recent_monitor_window_seconds = window
     agent = SimpleNamespace(scheduler_repository=repository, config=config, conversation_store=store,
                             current_skill_snapshot=lambda: _Snapshot())
     if home:
