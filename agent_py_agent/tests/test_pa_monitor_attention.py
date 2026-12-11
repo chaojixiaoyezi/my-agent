@@ -266,9 +266,14 @@ def test_attention_notice_reaches_tui_transcript_and_feishu_channel_once(tmp_pat
     assert send_attention_notices(case.agent, job) == {'n1': 'sent'}  # 重试（如写回 attention 前进程退出）不重复
     written = notices_in_transcript()
     if owner == 'tui':
+        from agent_py_agent.agent.conversation.message_stream import read_background_response_page
+
         assert len(written) == 1 and written[0].content == text and written[0].role == 'assistant'
         assert written[0].metadata['monitor_attention_notice'] == {'job_id': job['job_id'], 'notice_id': 'n1',
                                                                     'event': 'first_failure'}
+        # 12-10 真机：提醒已写进会话记录，但开着的 TUI 只按通知页显示后台消息，没有投递原因的终稿被跳过，用户实时看不到。
+        page, _cursor, ok = read_background_response_page(case.agent.conversation_store, job['thread_id'])
+        assert ok and [(row['display_kind'], row['content']) for row in page] == [('assistant_response', text)]
     else:
         assert written == [] and [item[1].content for item in case.agent.delivery_service.attempts][-1] == text
 

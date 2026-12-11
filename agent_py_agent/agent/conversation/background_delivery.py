@@ -1505,8 +1505,11 @@ def _append_attention_to_transcript(store, thread, channel, job, item) -> str:
     except DataCorruptionError:
         return 'no_route'
     messages = store.messages
+    # 带后台投递原因，开着的 TUI 才会经通知页实时显示（与其他后台终稿同口径）；没有它，提醒只在重开会话时可见。
     request = {'thread_id': origin.thread_id, 'role': 'assistant', 'content': item['text'], 'channel': channel or 'internal',
-               'channel_message_id': '', 'metadata': {'assistant_part_id': 'final', 'monitor_attention_notice': {
+               'channel_message_id': '', 'metadata': {'assistant_part_id': 'final',
+                                                      'background_delivery_reason': 'monitor_attention',
+                                                      'monitor_attention_notice': {
                    'job_id': str(job['job_id']), 'notice_id': item['notice_id'], 'event': str(item.get('event') or '')}}}
     try:
         messages.append_once(request, dedupe_key=item.get('dispatch_key') or f"monitor-attention:{job['job_id']}:{item['notice_id']}")
