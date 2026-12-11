@@ -351,11 +351,13 @@ def _shadow_schema_properties() -> dict[str, object]:
 
 def build_schedule_tool_model_spec() -> ToolModelSpec:
     subschemas = _build_annotated_schedule_subschemas()
+    file_event_limit = "没有本地文件变化事件源"
     return ToolModelSpec(
         name="schedule",
         description=(
             "管理当前用户自己的持久定时任务或提醒。IM 创建的任务在独立后台会话执行，默认只记录内部结果，TUI 创建沿原会话执行，"
-            "网关重启后仍会恢复；支持一次、固定间隔、五段 cron 以及已授权群内准确机器人的消息订阅。"
+            "网关重启后仍会恢复；支持一次、固定间隔、五段 cron 和已授权的飞书群成员或机器人消息订阅。"
+            f"当前{file_event_limit}。用户要求事件触发时，说明这一限制；用户同意定时轮询后再创建检查任务。"
             "群内新建、扩展、恢复或手动运行须先由群主/真实邀请人通过 /group 显式授权；停止取消仍走原创建者权限。"
             "订阅指定群成员或机器人时用 schedule_kind=event_source 与 event_source.source_message_refs 原样指定本请求的引用；"
             "多规则在每条 rules[].schedule 填 kind=event_source 和同样的 source_message_refs，勿填写应用或租户身份。"
@@ -506,7 +508,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             ),
             # 又大又少用：开关 tool_default_deferral_enabled 打开时前台回合不发 Schema，目录索引留下面这句用途，用到时 tool_search 加载。
             default_deferred=True,
-            deferred_summary="管理定时任务、提醒与已授权群成员或机器人消息订阅（event_source）；宿主核验引用来源",
+            deferred_summary=f"定时提醒、订阅已授权飞书群成员或机器人消息（event_source）。{file_event_limit}，用户同意定时轮询后再创建",
         ),
     )
 
