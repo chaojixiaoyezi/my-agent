@@ -1065,8 +1065,9 @@ def _runtime_error_message(
         return f'脚本代码缺失：固定脚本 "{script_id}" 的入口代码文件不存在或为空，未启动。请用 scripts save 重新保存。'
     detail = stderr_tail.strip()
     if detail:
-        last_lines = " | ".join(line.strip() for line in detail.splitlines()[-4:] if line.strip())
-        return f"脚本执行失败（退出码 {exit_code}）：{last_lines[:600]}"
+        # 摘要只取 stderr 最后一行（通常是异常或脚本写的失败原因）：回溯中间行带内部临时路径和 ^~ 标记，
+        #   摘要会进监控失败提醒；完整 stderr_tail 另在结果里交给模型。
+        return f"脚本执行失败（退出码 {exit_code}）：{detail.splitlines()[-1].strip()[:600]}"
     if exit_code is not None and exit_code != 0:
         return f"脚本执行失败（退出码 {exit_code}）：脚本未在 stderr 说明失败步骤与原因。"
     exec_msg = str((escalation.get("execution_error") or {}).get("message") or "").strip()
