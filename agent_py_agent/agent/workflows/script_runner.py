@@ -45,7 +45,7 @@ from ..common.credential_artifact_paths import (
     is_blocked_credential_debug_path,
     path_contains_credential_echo,
 )
-from ..common.log_redaction import redact_sensitive_value
+from ..common.log_redaction import redact_sensitive_output_text, redact_sensitive_value
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
@@ -1240,13 +1240,16 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
             # 排队等名额就耗尽了期限：进程没有启动，按未启动的超时交回（started 保持未置位）。
             capture['error_code'] = 'SCRIPT_TIMEOUT'
             return None, '', f'timeout waiting for subprocess admission ({exc})', 'SCRIPT_TIMEOUT', {}
-        if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
+        stderr_size = os.fstat(stderr.fileno()).st_size
+        if os.fstat(stdout.fileno()).st_size + stderr_size > MAX_OUTPUT_BYTES:
             error = error or 'SCRIPT_OUTPUT_LIMIT'
         capture['error_code'] = error
         stdout.seek(0)
-        stderr.seek(0)
         raw_out = stdout.read(MAX_OUTPUT_BYTES)
-        raw_err = stderr.read(PREVIEW_CHARS * 4)
+        # 预算内保留完整上下文，脱敏后再分别截取首尾，避免把跨截断点的凭据拆开。
+        # 超限进程也只从文件末尾回读至多一个输出预算。
+        stderr.seek(max(0, stderr_size - MAX_OUTPUT_BYTES))
+        raw_err = stderr.read(MAX_OUTPUT_BYTES)
         if cred_redaction is not None:
             from ..tooling.host_output_redaction import HostOutputStreamRedactor
 
@@ -2209,6 +2212,8 @@ class ScriptRunner:
                     inputs = turn_red.redact_value(inputs)
                     sources = turn_red.redact_value(sources)
                     delivery_receipts = list(turn_red.redact_value(delivery_receipts))
+        if stderr and not has_cred:
+            stderr = redact_sensitive_output_text(stderr)
         ended_at, elapsed = time.time(), (time.monotonic() - timer) * 1000
         # 原进程退出只证明执行结束，不能证明写入、扣费或发命令未发生；按实际沙箱出站、数据源、清理与声明裁决。
         #   已有投递受理回执（或受理途中出错）时，宿主侧可能已发出消息，失败不能判确定。

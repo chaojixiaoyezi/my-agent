@@ -40,7 +40,7 @@ def observation_from_result(ok: bool, output: object) -> dict[str, object]:
     stdout = str(merged.get("stdout") or merged.get("stdout_preview") or "")
     if not stdout.strip() and isinstance(merged.get("output_data"), dict) and merged["output_data"]:
         stdout = json.dumps(merged["output_data"], ensure_ascii=False)
-    stderr = str(merged.get("stderr") or merged.get("stderr_tail") or merged.get("stderr_preview") or "")
+    stderr = str(merged.get("stderr_tail") or merged.get("stderr") or merged.get("stderr_preview") or "")
     exit_code = merged.get("exit_code", merged.get("returncode"))
     exit_code = exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
     error_code = str(merged.get("error_code") or "")
