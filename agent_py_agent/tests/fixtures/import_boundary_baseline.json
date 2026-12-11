@@ -172,7 +172,6 @@
       "agent_py_agent.agent.agent_core.tool_request_capture",
       "agent_py_agent.agent.agent_core.tool_request_projection",
       "agent_py_agent.agent.agent_core.tool_runtime_ledger",
-      "agent_py_agent.agent.agent_core.workflow_review_dispatch",
       "agent_py_agent.agent.artifacts.registry",
       "agent_py_agent.agent.artifacts.registry_locator",
       "agent_py_agent.agent.artifacts.registry_projection_cache",
@@ -1057,7 +1056,6 @@
       "agent_py_agent.agent.scheduler.history_archive",
       "agent_py_agent.agent.scheduler.history_index",
       "agent_py_agent.agent.scheduler.monitor_pool",
-      "agent_py_agent.agent.scheduler.monitor_shadow",
       "agent_py_agent.agent.scheduler.monitor_state",
       "agent_py_agent.agent.scheduler.notification_binding",
       "agent_py_agent.agent.scheduler.pinned_targets",
@@ -1310,7 +1308,6 @@
       "agent_py_agent.agent.tooling.web_fetch_tools",
       "agent_py_agent.agent.tooling.web_http_helpers",
       "agent_py_agent.agent.tooling.web_search",
-      "agent_py_agent.agent.tooling.workflows_tool",
       "agent_py_agent.agent.tooling.workspace_scopes",
       "agent_py_agent.agent.user_space.admin_binding_publication",
       "agent_py_agent.agent.user_space.admin_channel_identity",
@@ -1379,7 +1376,6 @@
       "agent_py_agent.agent.verification.repository",
       "agent_py_agent.agent.verification.runtime",
       "agent_py_agent.agent.workflows.agent_steps",
-      "agent_py_agent.agent.workflows.analysis_input_budget",
       "agent_py_agent.agent.workflows.analysis_isolation",
       "agent_py_agent.agent.workflows.batching",
       "agent_py_agent.agent.workflows.business_scope",
@@ -1469,10 +1465,6 @@
     [
       "agent_py_agent.cli.gateway_loops",
       "agent_py_agent.cli.gateway_process"
-    ],
-    [
-      "agent_py_agent.cli.space_commands",
-      "agent_py_agent.cli.workflow_commands"
     ]
   ],
   "cycle_closing_deferred": [
@@ -2365,14 +2357,6 @@
       "agent_py_agent.agent.scheduler.repository"
     ],
     [
-      "agent_py_agent.agent.scheduler.event_source_tool",
-      "agent_py_agent.agent.scheduler.rules"
-    ],
-    [
-      "agent_py_agent.agent.scheduler.event_sources",
-      "agent_py_agent.agent.scheduler.monitor_state"
-    ],
-    [
       "agent_py_agent.agent.scheduler.execution",
       "agent_py_agent.agent.conversation.background_delivery"
     ],
@@ -2631,10 +2615,6 @@
     [
       "agent_py_agent.cli.gateway_loops",
       "agent_py_agent.cli.gateway_process"
-    ],
-    [
-      "agent_py_agent.cli.space_commands",
-      "agent_py_agent.cli.workflow_commands"
     ]
   ],
   "rank_violations": [
