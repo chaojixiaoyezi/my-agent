@@ -359,6 +359,10 @@ class ApprovalPolicy:
     owner_grant_parameters: tuple[tuple[str, tuple[str, ...]], ...] = ()
     always_effects: tuple[str, ...] = ()
     require_human: bool = False
+    require_human_when: tuple[ToolParameterCondition, ...] = ()
+
+    def matches_human_confirmation(self, arguments):
+        return bool(self.require_human_when) and all(item.matches(arguments) for item in self.require_human_when)
 
     # LLM: 校验仅固化宿主声明，无状态或授权副作用；非 always 的策略不能用 effect 名单改变语义。
     # 函数用途: 规范化审批策略，拒绝未知副作用声明并保留原默认行为。
@@ -373,6 +377,10 @@ class ApprovalPolicy:
         if (effects and mode != "always") or any(value not in {"read_only", "mutating", "dangerous"} for value in effects):
             raise ValueError("always effects require an always policy and valid effects")
         _set_approval_policy_always_effects(self, tuple(dict.fromkeys(effects)))
+        conditions = self.require_human_when
+        if (not isinstance(conditions, tuple) or any(not isinstance(item, ToolParameterCondition) for item in conditions)
+                or len({item.field for item in conditions}) != len(conditions)):
+            raise ValueError("human approval conditions require distinct typed parameters")
         declared = []
         for item in self.owner_grant_parameters:
             name, values = item
@@ -1138,12 +1146,14 @@ def _validate_parameter_scoped_policies(
         _require_public_input_parameter(model_spec, public_names, name, "local file URL parameter")
     for name, _values in runtime_policy.approval_policy.owner_grant_parameters:
         _require_public_input_parameter(model_spec, public_names, name, "owner grant parameter")
-    for condition in runtime_policy.promotes_task_when:
-        _require_public_input_parameter(model_spec, public_names, condition.field, "task promotion condition")
-        if condition.operator == "equals":
-            _validate_runtime_default(model_spec, condition.field, condition.value)
-        elif model_spec.input_schema["properties"][condition.field].get("type") != "string":
-            raise ValueError(f"task promotion requires a string parameter: {model_spec.name}.{condition.field}")
+    for purpose, conditions in (("human approval", runtime_policy.approval_policy.require_human_when),
+                                ("task promotion", runtime_policy.promotes_task_when)):
+        for condition in conditions:
+            _require_public_input_parameter(model_spec, public_names, condition.field, f"{purpose} condition")
+            if condition.operator == "equals":
+                _validate_runtime_default(model_spec, condition.field, condition.value)
+            elif model_spec.input_schema["properties"][condition.field].get("type") != "string":
+                raise ValueError(f"{purpose} requires a string parameter: {model_spec.name}.{condition.field}")
     file_write = runtime_policy.file_write
     command_input = runtime_policy.command_input
     if file_write is None and command_input is None:

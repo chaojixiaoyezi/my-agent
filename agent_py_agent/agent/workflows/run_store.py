@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock, local
 
@@ -1800,6 +1800,19 @@ def closed_by_newer_run(record) -> bool:
 # 函数用途: 运行上仍等用户裁决的步骤（未确认，或被后续运行关闭时仍未确认）。
 def steps_awaiting_decision(record) -> list:
     return [step for step in record.steps if _awaiting_decision(step.escalation_result)]
+
+
+@dataclass(frozen=True)
+class WorkflowRedoDecision:
+    owner_id: str
+    workflow_run_id: str
+    revision: int
+    step_ids: tuple[str, ...]
+
+    @classmethod
+    def for_record(cls, record):
+        return cls(record.owner_id, record.workflow_run_id, record.revision,
+                   tuple(sorted(step.step_id for step in steps_awaiting_decision(record))))
 
 
 # 函数用途: 把可关闭的旧运行改成终态 failed，未确认步骤写清"未确认、未重做"；返回新记录，不可关闭时返回 None。

@@ -62,7 +62,7 @@ def _dispatch(tool, params, *, context=None):
     ctx = (bind_asset_im_notifier(tool.owner_home, notifier)
            if callable(notifier) and _ASSET_IM_NOTIFIER.get() is None else nullcontext())
     wants_context = (params.get('credential_ref') is not None or params.get('credential_target') is not None
-                     or params.get('action') == 'run')
+                     or params.get('action') in ('run', 'settle_run'))
     dispatch_kwargs = {'context': context} if (context is not None and wants_context) else {}
     with ctx:
         if params['action'] in ('list', 'get', 'preview', 'run', 'resume', 'inspect_run', 'check_sources',

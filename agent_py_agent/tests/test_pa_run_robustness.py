@@ -139,6 +139,7 @@ def test_intentional_pause_still_blocks_the_next_occurrence(owner_home):
 
 
 def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypatch):
+    from agent_py_agent.agent.workflows.run_store import WorkflowRedoDecision
     engine = _engine(owner_home, [_result(ok=False, outcome='unknown', basis='undetermined'), _result(ok=True)])
     first = engine.run_workflow(json.loads(json.dumps(_WORKFLOW)), {}, concurrency_policy='skip_if_running')
     tool = WorkflowsTool(owner_home)
@@ -160,11 +161,14 @@ def test_settle_run_records_decisions_and_redo_is_user_only(owner_home, monkeypa
                                       'decision': 'redo'}).output)
     assert denied['error_code'] == 'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED'
     assert denied['details']['allowed_decisions'] and denied['details']['next_action']
-    receipt = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True)
+    choice = WorkflowRedoDecision.for_record(engine.store.load_run(first.workflow_run_id))
+    receipt = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True,
+                               redo_decision=choice)
     assert receipt['decision'] == 'redo' and receipt['redo']['workflow_run_id']
     settled = engine.store.load_run(first.workflow_run_id).steps[0].escalation_result['effect_settlement']
     assert settled['actor_kind'] == 'user' and settled['redo_run_id'] == receipt['redo']['workflow_run_id']
-    again = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True)
+    again = tool._settle_run({'workflow_run_id': first.workflow_run_id, 'decision': 'redo'}, foreground_user=True,
+                             redo_decision=choice)
     assert again['replayed'] is True and again['redo']['workflow_run_id'] == receipt['redo']['workflow_run_id']
     assert len(runs) == 1 and runs[0]['concurrency_policy'] == 'skip_if_running'
     other = json.loads(tool.execute({'action': 'settle_run', 'workflow_run_id': first.workflow_run_id,

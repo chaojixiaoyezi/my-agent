@@ -77,7 +77,7 @@ from ..workflows.business_scope import (
 from ..workflows.models import redact_bearer_values
 from ..workflows.review_receipts import pending_review_error
 from ..workflows.run_store import WorkflowExecutionError
-from .models import BaseTool
+from .models import ApprovalPolicy, BaseTool, ToolParameterCondition
 from .scripts_tool import (
     _annotate_schema_properties,
     _annotate_shared_asset_defs,
@@ -695,7 +695,7 @@ _SETTLE_DECISION_MEANINGS = {
 }
 _SETTLE_NEXT_ACTIONS = {
     'WORKFLOW_SETTLE_DECISION_INVALID': error_contract('WORKFLOW_SETTLE_DECISION_INVALID').recovery_hint,
-    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': error_contract('WORKFLOW_SETTLE_DECISION_NOT_PERMITTED').recovery_hint,
+    'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED': '先核对原运行的 revision 和待裁决步骤 ID。本人选择重做后，带 expected_revision 和完整 step_ids 发起本次确认。',
     'WORKFLOW_RUN_NOT_UNSETTLED': '该运行没有待裁决的未确认结果；用 inspect_run 查看即可，不需要收口。',
     'WORKFLOW_SETTLE_RUN_EXECUTING': '原运行仍在执行；等它结束后再收口。',
     'WORKFLOW_RUN_REVISION_CONFLICT': '原运行已变化；先 inspect_run 读取最新 revision，再带 expected_revision 重试。',
@@ -902,6 +902,8 @@ class WorkflowsTool(BaseTool):
                 'description': '原生工作流资产唯一稳定 ID（除 list/status/resume/inspect_run 外必填）。'},
             'step_id': {'type': 'string',
                 'description': '工作流内目标步骤唯一 ID（bind_skill/unbind_skill 等动作使用）。'},
+            'step_ids': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1,
+                'description': '重做必填：inspect_run 中这次运行待裁决的全部步骤 ID，同时传该运行的 expected_revision。'},
             'skill_id': {'type': 'string',
                 'description': 'bind_skill/unbind_skill 针对的 Skill 稳定引用 ID。'},
             'workflow_run_id': {'type': 'string',
@@ -916,7 +918,7 @@ class WorkflowsTool(BaseTool):
             'patched_step_output': {'type': 'object', 'description': '断点续跑时注入并经脚本IO契约校验的步骤输出（用于人工确认或故障修复）'},
             'decision': {'type': 'string', 'enum': ['confirm_done', 'confirm_not_done', 'redo'],
                 'description': ('settle_run 必填：对结果未确认（或因出错暂停、已被后续轮次关闭）的运行做裁决。confirm_done=效果已发生；'
-                                'confirm_not_done=未发生或接受不确定；redo=按原输入另起一次新运行（只接受用户本人前台发起）。'
+                                'confirm_not_done=未发生或接受不确定；redo=本人确认这次运行和步骤后，按原输入另起一次新运行。'
                                 '裁决不会就地续跑原运行。')},
             'reason': {'type': 'string', 'maxLength': 500, 'description': 'settle_run 可选：裁决理由，写入审计记录（不要写密钥）。'},
             'resolution_origin': {'type': 'string', 'enum': ['user', 'agent', 'system'],
@@ -924,8 +926,16 @@ class WorkflowsTool(BaseTool):
             'updated_data_sources': {'type': ['object', 'array'], 'description': '断点续跑时更新的数据源配置'},
             'inputs': {'type': 'object', 'description': '工作流运行输入参数字典（可在step的condition或inputs_map中用step_id="$inputs"引用）'}})
     model_spec = _schema_save_source(_typed_definition_spec(model_spec))
-    runtime_policy = _policy('workflows', READ_ONLY_ACTIONS, ('run', 'resume', 'settle_run', 'delete', 'workflows.run',
-        'workflow_runs.resume', 'workflow_runs.cancel', 'workflows.recycle', 'workflows.cleanup.run'))
+    runtime_policy = replace(_policy('workflows', READ_ONLY_ACTIONS, ('run', 'resume', 'settle_run', 'delete', 'workflows.run',
+        'workflow_runs.resume', 'workflow_runs.cancel', 'workflows.recycle', 'workflows.cleanup.run')),
+        approval_policy=ApprovalPolicy('dangerous', require_human_when=(
+            ToolParameterCondition('action', 'equals', 'settle_run'), ToolParameterCondition('decision', 'equals', 'redo'))))
+
+    def human_approval_summary(self, arguments):
+        if self.runtime_policy.approval_policy.matches_human_confirmation(arguments):
+            steps = '、'.join(arguments.get('step_ids') or ())
+            return f"重做运行 {arguments.get('workflow_run_id', '')}。原操作可能已经生效。允许后会按原输入另起一次运行。涉及步骤：{steps}。"
+        return ''
 
     # LLM: Owner与项目/快照/模型提供者仅由可信宿主注入，模型实参不能替换；无分析器不注入假实现。
     # 函数用途: 固定当前Owner及运行时依赖，构造阶段不执行资产。
@@ -1053,6 +1063,16 @@ class WorkflowsTool(BaseTool):
     # LLM: 与直接execute共用无副作用预检，避免缺参动作先进入写操作账。
     # 函数用途: 按动作验证条件必填和参数Schema。
     def validate_invocation(self, params, context):
+        if isinstance(params, dict) and self.runtime_policy.approval_policy.matches_human_confirmation(params):
+            steps = params.get('step_ids')
+            if (not isinstance(params.get('workflow_run_id'), str) or not params['workflow_run_id'].strip()
+                    or type(params.get('expected_revision')) is not int or not isinstance(steps, list) or not steps
+                    or not all(isinstance(step, str) and step.strip() for step in steps) or len(set(steps)) != len(steps)):
+                code = 'WORKFLOW_SETTLE_DECISION_NOT_PERMITTED'
+                details = {'workflow_run_id': params.get('workflow_run_id'), 'fields': ['workflow_run_id', 'expected_revision', 'step_ids'],
+                           'allowed_decisions': dict(_SETTLE_DECISION_MEANINGS), 'next_action': _SETTLE_NEXT_ACTIONS[code]}
+                return _outcome('workflows', {'error_code': code, 'details': details}, False, code,
+                                effect_outcome='not_started', next_action=details['next_action'])
         if isinstance(params, dict) and 'source_ref' in params and params.get('action') != 'save':
             return _outcome('workflows', {'error_code': 'WORKFLOW_TEMPLATE_SAVE_ONLY',
                 'effect_outcome': 'not_started', 'next_action': 'source_ref仅用于save；其它动作删除该字段。'},
@@ -1287,7 +1307,11 @@ class WorkflowsTool(BaseTool):
         from ..capability.method_usage import method_usage_scope, record_workflow_receipts
         usage_params = self.run_params_provider() if callable(self.run_params_provider) else None
         with method_usage_scope(usage_params):
-            outcome = self._execute(params)
+            if (context is not None and isinstance(params, dict)
+                    and self.runtime_policy.approval_policy.matches_human_confirmation(params)):
+                outcome = self._execute(params, context=context)
+            else:
+                outcome = self._execute(params)
             record_workflow_receipts(self, params, outcome)
         return self._finalize_scoped_outcome(params, outcome, context=context)
 
@@ -1381,13 +1405,13 @@ class WorkflowsTool(BaseTool):
             self._outcome_from_action_data(params, data, business=False),
         )
 
-    def _execute(self, params):
+    def _execute(self, params, *, context=None):
         invalid = self.validate_invocation(params, None)
         if invalid is not None:
             return invalid
         try:
             business = params['action'] in WORKFLOW_ACTION_FIELDS
-            data = self._dispatch_business(params) if business else _dispatch(self, params)
+            data = self._dispatch_business(params) if business else _dispatch(self, params, context=context)
             return self._outcome_from_action_data(params, data, business=business)
         except WorkflowTemplateError as exc:
             return _outcome('workflows', exc.details, False, 'TOOL_INVALID_ARGUMENTS', effect_outcome='not_started')
@@ -1513,7 +1537,7 @@ class WorkflowsTool(BaseTool):
 
     # 裁决与 redo 分两步：先在原运行锁内记录裁决并释放准入，再按原输入另起新运行（skip_if_running，不就地续跑）。
     # 函数用途: 执行 settle_run，拒绝时给出字段、允许值与下一步。
-    def _settle_run(self, params, *, foreground_user=None, channel=''):
+    def _settle_run(self, params, *, foreground_user=None, channel='', redo_decision=None):
         from ..workflows.business_scope import WorkflowPolicyRefusal
         from ..workflows.run_store import SETTLE_DECISIONS
 
@@ -1528,7 +1552,7 @@ class WorkflowsTool(BaseTool):
             if decision not in SETTLE_DECISIONS:
                 raise ValueError('WORKFLOW_SETTLE_DECISION_INVALID')
             receipt = engine.settle_workflow_run(run_id, decision, expected_revision=params.get('expected_revision'),
-                                                 actor=actor, reason=str(params.get('reason') or ''))
+                                                 actor=actor, reason=str(params.get('reason') or ''), redo_decision=redo_decision)
         except (ValueError, PermissionError, RuntimeError) as exc:
             code = str(exc)
             if code not in _SETTLE_NEXT_ACTIONS:
@@ -1538,8 +1562,10 @@ class WorkflowsTool(BaseTool):
                 'allowed_decisions': dict(_SETTLE_DECISION_MEANINGS), 'next_action': _SETTLE_NEXT_ACTIONS[code]}) from None
         if decision == 'redo':
             prior = (receipt.get('settlement') or {}).get('redo_run_id') if receipt.get('replayed') else ''
-            if prior:
-                receipt['redo'] = {'workflow_run_id': prior, 'replayed': True}
+            if receipt.get('replayed'):
+                receipt['redo'] = {'workflow_run_id': prior or '', 'replayed': True}
+                if not prior:
+                    receipt['redo'].update(status='unknown', message='已记录重做决定，新运行的启动回执尚未确认。')
             else:
                 started = self._dispatch({'action': 'run', 'workflow_id': receipt['workflow_id'],
                                           'inputs': receipt.get('inputs') or {}, 'concurrency_policy': 'skip_if_running'})
@@ -1553,7 +1579,7 @@ class WorkflowsTool(BaseTool):
 
     # LLM: 恢复默认拒绝依赖漂移；宿主组合在恢复上下文及写回前拒绝，普通保存CAS仍由原Store核验。
     # 函数用途: 分派CRUD、绑定、运行、补丁恢复或快照检查。
-    def _dispatch(self, params):
+    def _dispatch(self, params, *, context=None):
         action = params['action']
         if params.get('draft') is True and action not in ('save', 'preview', 'complete_draft', 'draft'):
             # 草稿不能被运行或改写正式版本；不能静默落到已发布版本上。
@@ -1570,7 +1596,19 @@ class WorkflowsTool(BaseTool):
                 patched_step_output=params.get('patched_step_output'), updated_data_sources=params.get('updated_data_sources'),
                 resolution_origin=params.get('resolution_origin'), **options))
         if action == 'settle_run':
-            return self._settle_run(params)
+            from ..workflows.run_store import WorkflowRedoDecision
+            bound = None
+            proof = getattr(context, 'human_approval_check', None)
+            if (params.get('decision') == 'redo' and callable(proof) and self._foreground_user_turn()
+                    and type(params.get('expected_revision')) is int and params.get('step_ids')):
+                try:
+                    proof()
+                except PermissionError:
+                    pass
+                else:
+                    bound = WorkflowRedoDecision(self.owner_id, params['workflow_run_id'], params['expected_revision'],
+                                                 tuple(sorted(params['step_ids'])))
+            return self._settle_run(params, redo_decision=bound)
         if action == 'inspect_run':
             return _plain(self._engine().store.load_run(params['workflow_run_id']))
         store = self._store()
