@@ -343,7 +343,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
         and run.get('notification_binding') is None
         and delivery_mode == 'origin'
     )
-    delivered = (delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+    delivered = ((delivery_status in ('sent', 'pending') or local_delivered) and not direct_round(run)
+                 and not (job.get('delivery') or {}).get('targets'))
     # 认证需处理通知（required_user_action）在凭据已换代/撤销、通知关闭、来源绑定变更或表达取消时已按治理规则显式抑制外发，不再绕过它另发常规失败提醒。
     notice_suppressed = (
         delivery_status == 'suppressed'
@@ -416,7 +417,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 text = stall_decision_text([], [ref])
                 pending = next((n for n in notices if n['event'] == 'stall_uncertain' and n['status'] == 'pending'
-                                and not n['attempts'] and n['notice_id'] not in frozen_notice_ids), None)
+                                and not n['attempts'] and not n.get('route_receipts') and n['notice_id'] not in frozen_notice_ids), None)
                 if pending is None:
                     pending = _notice('stall_uncertain', cause, text, now)
                     notices.append(pending)
@@ -507,11 +508,50 @@ def pending_attention_notices(job):
 
 
 # 函数用途: 把发送结果写回同一 job：已送达的移出待发；失败计次，超过上限标 undelivered（仍在 /status 显示）。
-def record_notice_results(job: dict, results: dict[str, str], *, now: float) -> dict:
+def route_notice_pending(item, route):
+    return (item.get('route_receipts', {}).get(route) or {}).get('status', 'pending') == 'pending'
+
+
+def route_notice_retry_at(item, route):
+    receipts = item.get('route_receipts')
+    return ((receipts.get(route) or {}).get('retry_at', 0) if receipts else item.get('retry_at', 0))
+
+
+def _record_route_results(item, results, now):
+    # 待发期间可移除再加回一个目标，已送达的收据仍属于同一事件。
+    previous = item.get('route_receipts') or {}
+    receipts = {route: row for route, row in previous.items() if row.get('status') == 'sent'}
+    for route, status in results.items():
+        row = previous.get(route, {})
+        if route_notice_pending(item, route) and status is not None:
+            if status == 'sent':
+                row = {'status': 'sent'}
+            else:
+                attempts = row.get('attempts', 0) + int(status != 'deferred')
+                row = {'status': 'undelivered' if attempts >= NOTICE_ATTEMPTS_MAX_COUNT else 'pending',
+                       'attempts': attempts, 'last_status': status, 'retry_at': now + NOTICE_RETRY_SECONDS}
+        receipts[route] = row
+    outstanding = [r for r in receipts.values() if r.get('status') != 'sent']
+    if not outstanding:
+        return None
+    pending = [r for r in outstanding if r.get('status', 'pending') == 'pending']
+    return {**item, 'route_receipts': receipts, 'status': 'pending' if pending else 'undelivered',
+            'attempts': min(r.get('attempts', 0) for r in pending or outstanding),
+            'retry_at': min((r.get('retry_at', 0) for r in pending), default=0),
+            'last_status': next((r['last_status'] for r in outstanding if 'last_status' in r), 'pending')}
+
+
+def record_notice_results(job: dict, results: dict, *, now: float) -> dict:
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     kept, sent = [], []
     for item in attention.get('notices', []):
         status = results.get(item.get('notice_id'))
+        if isinstance(status, dict):
+            updated = _record_route_results(item, status, now)
+            if updated is not None:
+                kept.append(updated)
+                continue
+            status = 'sent'
         if status is None:
             kept.append(item)
         elif status == 'sent':

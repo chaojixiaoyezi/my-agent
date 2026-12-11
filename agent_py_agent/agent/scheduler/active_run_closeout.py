@@ -695,8 +695,13 @@ class RoundSupervision:
         return self.agent.scheduler_repository.update_round_check(run, next_watch)
 
     def _flush(self, now):
-        from ..conversation.background_delivery import attention_route, flush_attention
-        from .monitor_attention import STALL_DECISIONS, record_notice_results
+        from ..conversation.background_delivery import attention_routes, flush_attention
+        from .monitor_attention import (
+            STALL_DECISIONS,
+            record_notice_results,
+            route_notice_pending,
+            route_notice_retry_at,
+        )
         from .monitor_state import shared_stall_quorum
 
         repo = self.agent.scheduler_repository
@@ -722,17 +727,19 @@ class RoundSupervision:
                 r['event'] == 'stall_escalation' and shared_pending and key in previous['jobs'] and key in batch['jobs'])]
             if decisions:
                 try:
-                    route = attention_route(self.agent, job, decision=True)
+                    routes = attention_routes(self.agent, job, decision=True)
                 except OSError:
                     due = {r['notice_id']: 'deferred' for r in decisions if max(r['created_at'], r.get('retry_at', 0)) <= now}
                     if due:
                         repo.update_job_attention(key, lambda current: record_notice_results(current, due, now=now),
                                                   expected_version=job['version'], now=now)
                     continue
-                destination = route[3] if route else 'missing:' + key
-                groups.setdefault(destination, {})[key] = [r['notice_id'] for r in decisions]
-                if any(max(r['created_at'], r.get('retry_at', 0)) <= now for r in decisions):
-                    due_routes.add(destination)
+                for destination in routes:
+                    outstanding = [r for r in decisions if route_notice_pending(r, destination)]
+                    if outstanding:
+                        groups.setdefault(destination, {})[key] = [r['notice_id'] for r in outstanding]
+                        if any(max(r['created_at'], route_notice_retry_at(r, destination)) <= now for r in outstanding):
+                            due_routes.add(destination)
         for route, members in groups.items():
             if route in due_routes:
                 frozen = repo.freeze_owner_notice(route, members, now)
