@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -203,6 +204,16 @@ def mentioned_but_unreferenced(text, candidates: Iterable[tuple[str, str, str]],
         if (kind, asset_id) in known:
             continue
         needles = [value for value in (asset_id, name) if isinstance(value, str) and len(value.strip()) >= 3]
-        if any(needle.casefold() in haystack for needle in needles):
+        if any(_mentions(haystack, needle.casefold()) for needle in needles):
             found.append({'kind': kind, 'id': asset_id})
     return found
+
+
+_ID_NEEDLE = re.compile(r'[0-9a-z_-]+')
+
+
+# 函数用途: ID 形式的名字只按完整 ID 匹配，"app-check" 不算提到了 "tui1-app-check" 里的子串。
+def _mentions(haystack: str, needle: str) -> bool:
+    if _ID_NEEDLE.fullmatch(needle) is None:
+        return needle in haystack
+    return re.search(rf'(?<![0-9a-z_-]){re.escape(needle)}(?![0-9a-z_-])', haystack) is not None

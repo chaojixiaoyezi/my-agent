@@ -114,3 +114,13 @@ def test_r4_mentions_outside_references():
     found = ad.mentioned_but_unreferenced('先跑 judge，再用 IP_LOOKUP 查归属', candidates, [('script', 'judge')])
     assert found == [{'kind': 'script', 'id': 'ip_lookup'}]
     assert ad.mentioned_but_unreferenced('', candidates, []) == []
+
+
+def test_mention_check_matches_whole_ids_only():
+    from agent_py_agent.agent.assets.asset_description import mentioned_but_unreferenced
+
+    candidates = [('workflow', 'app-log-error-check', 'app-log-error-check'), ('script', 'csvsum', '求和脚本')]
+    text = '每轮先运行工作流 tui1-app-log-error-check，再用求和脚本汇总。'
+    assert mentioned_but_unreferenced(text, candidates, []) == [{'kind': 'script', 'id': 'csvsum'}]
+    assert mentioned_but_unreferenced('运行 app-log-error-check。', candidates, []) == [
+        {'kind': 'workflow', 'id': 'app-log-error-check'}]
