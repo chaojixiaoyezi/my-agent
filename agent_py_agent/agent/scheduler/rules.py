@@ -6,15 +6,15 @@ from copy import deepcopy
 
 from .delivery_policy import normalize_delivery
 from .execution_policy import (
-    EXECUTION_TARGET_SCHEMA,
     normalize_execution,
     normalize_execution_target,
     normalize_precheck,
 )
 from .policy import normalize_policy
-from .postcheck import POSTCHECK_SCHEMA, normalize_postcheck
+from .postcheck import normalize_postcheck
 from .schedule import ScheduleValidationError, validate_schedule
 
+RULES_DEPRECATED_MESSAGE = "子规则已停用，不能新建或修改；请改成 pre_script + 一段话"
 _RULE_FIELDS = frozenset({"id", "name", "enabled", "schedule", "use_llm", "prompt", "tool", "execution", "execution_target", "policy", "precheck", "postcheck", "delivery", "depends_on", "condition"})
 _CONDITION_OPERATORS = frozenset({"eq", "ne", "exists", "truthy"})
 
@@ -125,28 +125,3 @@ def _validate_acyclic(graph: dict[str, list[str]]) -> None:
         if not ready:
             raise ScheduleValidationError("监控规则不能循环依赖")
         remaining = {key: values - ready for key, values in remaining.items() if key not in ready}
-
-RULES_SCHEMA = {'type':'array','minItems':1,'items':{'type':'object','additionalProperties':False,
-    'properties':{
-        'id':{'type':'string'},'name':{'type':'string'},'enabled':{'type':'boolean'},'use_llm':{'type':'boolean'},
-        'schedule':{'type':'object','additionalProperties':False,'properties':{
-            'kind':{'type':'string','enum':['every','at','cron','event_source']},'every_seconds':{'type':'integer','minimum':60,'maximum':31622400},
-            'anchor_at':{},'at':{'type':'string'},'expression':{'type':'string'},'timezone':{'type':'string'}},'required':['kind']},
-        'prompt':{'type':'string'},'tool':{'type':'object','additionalProperties':False,
-            'properties':{'name':{'type':'string'},'arguments':{'type':'object'}},'required':['name','arguments']},
-        'execution':{'type':'object'},'execution_target':EXECUTION_TARGET_SCHEMA,'policy':{'type':'object'},'precheck':{'type':['object','null']},'postcheck':deepcopy(POSTCHECK_SCHEMA),
-        'delivery':{'type':['object','null'],'properties':{'mode':{'type':'string','enum':['origin','local','none']}}},
-        'depends_on':{'type':'array','items':{'type':'string'}},'condition':{'type':['object','null'],'additionalProperties':False,
-            'properties':{'rule_id':{'type':'string'},'pointer':{'type':'string'},'op':{'type':'string','enum':['eq','ne','exists','truthy']},
-                'value':{},'max_age_seconds':{'type':'integer','minimum':0}},'required':['rule_id','op']}},
-    'required':['id','name','schedule','use_llm']},
-    'description':'同一监控的独立规则；LLM 给 prompt，NO 给 tool；cron.expression 支持 0 9,18 * * *。depends_on/condition 只读同监控确认 JSON 工具结果。'}
-
-from .event_source_tool import EVENT_SOURCE_INPUT_SCHEMA  # noqa: E402
-
-RULES_SCHEMA['items']['properties']['schedule']['properties'].update(deepcopy(EVENT_SOURCE_INPUT_SCHEMA['properties']))
-RULES_SCHEMA['items']['properties']['schedule']['oneOf'] = [
-    {'properties': {'kind': {'enum': ['every', 'at', 'cron']}}},
-    {'properties': {'kind': {'const': 'event_source'}},
-        'oneOf': deepcopy(EVENT_SOURCE_INPUT_SCHEMA['oneOf'])},
-]

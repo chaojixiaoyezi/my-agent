@@ -34,8 +34,8 @@ _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target
 # 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
 _RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
-    'precheck', 'postcheck', 'policy', 'delivery', 'enabled', 'depends_on', 'condition', 'skill_refs',
-    'misfire_grace_seconds', 'notification_binding')
+    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'policy', 'delivery', 'enabled',
+    'depends_on', 'condition', 'skill_refs', 'misfire_grace_seconds', 'notification_binding')
 
 
 # LLM: JSON 布尔与数字是不同类型，Python 却有 True == 1；用户把规则输入 1 改成 true 必须算改定义。JSON 只有一种数字，
@@ -544,7 +544,7 @@ _DESCRIPTION_SIDECAR_MAX_BYTES = 256 * 1024
 # SCHEDULER_RECENT_MONITOR_EXISTS 回执里最多列出的候选监控数。
 _RECENT_MONITOR_CANDIDATES_MAX_COUNT = 8
 # R2 视为"逻辑"的 job 顶层字段；规则内除名称和通知外的定义字段另按规则比较。
-_LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'skill_refs')
+_LOGIC_JOB_KEYS = ('prompt', 'schedule', 'execution_target', 'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'skill_refs')
 _FAILURE_POLICY_KEYS = ('on_failure', 'failure_pause_after', 'failure_backoff_seconds')
 _RULE_NON_LOGIC_KEYS = frozenset({'name', 'delivery'})
 

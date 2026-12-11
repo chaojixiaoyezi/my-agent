@@ -60,32 +60,6 @@ def _payload(result) -> dict[str, object]:
     return json.loads(result.output)
 
 
-@pytest.mark.parametrize("null_pointer", [False, True])
-def test_provider_precheck_schema_accepts_native_arguments_and_create_persists_them(tmp_path, null_pointer):
-    from agent_py_agent.agent.backends.tool_schema import tool_model_spec_to_anthropic_tool
-    from agent_py_agent.agent.contracts.tool_input_schema import validate_tool_input
-
-    agent = _agent(tmp_path)
-    tool = ScheduleTool(agent)
-    surface = tool_model_spec_to_anthropic_tool(tool.model_spec)["input_schema"]
-    params = {"action": "create", "description": "合成监控说明", "name": "资料更新", "prompt": "汇总变更",
-              "schedule_kind": "every", "every_seconds": 600,
-              "precheck": {"tool_name": "read_file", "arguments": {"path": "source.txt"}}}
-    expected = dict(params["precheck"])
-    if null_pointer:
-        params["precheck"]["json_pointer"] = None
-    assert validate_tool_input(params, surface).ok
-    result = tool.execute(params)
-    assert result.ok
-    job = _payload(result)["job"]
-    assert job["precheck_enabled"] is True and job["precheck"] == expected
-    assert agent.scheduler_repository.get_job(job["job_id"])["precheck"] == expected
-    cleared = {"action": "update", "job_id": job["job_id"], "precheck": None,
-               "description": "合成：去掉前置检查后的说明"}
-    assert validate_tool_input(cleared, surface).ok
-    assert _payload(tool.execute(cleared))["job"]["precheck_enabled"] is False
-
-
 @pytest.mark.parametrize("action", ["list", "get", "history", "status"])
 def test_schedule_metadata_query_excludes_nested_content(tmp_path, monkeypatch, action):
     agent = _agent(tmp_path)
@@ -170,11 +144,13 @@ def test_schedule_tool_crud_uses_current_thread_and_hides_owner_paths(tmp_path) 
 
     listed = _payload(tool.execute({"action": "list"}))
     assert listed["jobs"][0]["prompt_preview"] == "整理今天的工作并回复我"
+    assert "version" not in job
+    assert isinstance(job["definition_generation"], int)
     paused = tool.execute(
         {
             "action": "pause",
             "job_id": job["job_id"],
-            "expected_version": job["version"],
+            "expected_version": agent.scheduler_repository.get_job(job["job_id"])["version"],
         }
     )
     assert _payload(paused)["job"]["status"] == "paused"
@@ -184,12 +160,10 @@ def test_schedule_tool_schema_requires_absolute_iso_string_for_one_shot() -> Non
     spec = build_schedule_tool_model_spec()
     schema = spec.input_schema["properties"]["at"]
     assert schema["type"] == "string"
-    assert "绝对时间（ISO-8601，带时区" in schema["description"]
-    assert "不要传时长或相对秒数" in schema["description"]
+    assert "ISO-8601" in schema["description"]
     relative = spec.input_schema["properties"]["after_seconds"]
     assert relative["type"] == "integer"
-    assert relative["minimum"] == 1
-    assert "宿主换算成绝对时间保存" in relative["description"]
+    assert "秒" in relative["description"]
 
 
 def test_relative_one_shot_is_structurally_resolved_to_absolute_time(
@@ -282,7 +256,8 @@ def test_deleting_again_without_a_version_returns_the_deleted_monitor(tmp_path) 
     job = _payload(tool.execute({"action": "create", "description": "合成监控说明", "name": "gone", "prompt": "test",
                                  "schedule_kind": "every", "every_seconds": 600}))["job"]
     # 宿主（/schedule）带版本号删掉的监控，模型再删一次不带版本号：原样返回已删除，不报版本冲突。
-    agent.scheduler_repository.delete_job(job["job_id"], expected_version=job["version"])
+    stored_version = agent.scheduler_repository.get_job(job["job_id"])["version"]
+    agent.scheduler_repository.delete_job(job["job_id"], expected_version=stored_version)
     again = tool.execute({"action": "delete", "job_id": job["job_id"]})
     assert again.ok, again.output
 
@@ -357,12 +332,13 @@ def test_schedule_stale_version_is_not_started_instead_of_unknown(tmp_path) -> N
             }
         )
     )["job"]
+    created_version = agent.scheduler_repository.get_job(created["job_id"])["version"]
     paused = _payload(
         tool.execute(
             {
                 "action": "pause",
                 "job_id": created["job_id"],
-                "expected_version": created["version"],
+                "expected_version": created_version,
             }
         )
     )["job"]
@@ -371,7 +347,7 @@ def test_schedule_stale_version_is_not_started_instead_of_unknown(tmp_path) -> N
         {
             "action": "delete",
             "job_id": created["job_id"],
-            "expected_version": created["version"],
+            "expected_version": created_version,
         }
     )
 
@@ -381,4 +357,4 @@ def test_schedule_stale_version_is_not_started_instead_of_unknown(tmp_path) -> N
     assert _operation_status_for_result(conflict) == "failed"
     current = _payload(tool.execute({"action": "get", "job_id": created["job_id"]}))["job"]
     assert current["status"] == "paused"
-    assert current["version"] == paused["version"]
+    assert current["definition_generation"] == paused["definition_generation"]

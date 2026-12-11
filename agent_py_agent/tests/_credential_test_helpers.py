@@ -106,9 +106,7 @@ def _scheduled_execution(agent, *, basis=''):
         grant_synthetic_group_monitor_capability(agent, actor, members={actor.actor_id})
     tool = ScheduleTool(agent)
     result = tool.execute({'action': 'create', 'description': '合成监控说明', 'name': '合成凭据监控', 'prompt': '检查合成 API',
-        'schedule_kind': 'every', 'every_seconds': 600, '__tool_call_id': uuid.uuid4().hex,
-        # 同一会话再建第二个监控须引用用户要求另建的原话（R1 守卫）。
-        **({'new_monitor_basis': basis} if basis else {})})
+        'schedule_kind': 'every', 'every_seconds': 600, '__tool_call_id': uuid.uuid4().hex})
     assert result.ok, result.output
     job_id = json.loads(result.output)['job']['job_id']
     return job_id

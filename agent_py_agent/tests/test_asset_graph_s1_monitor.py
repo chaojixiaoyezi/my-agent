@@ -124,7 +124,7 @@ def test_create_requires_description_and_keeps_it_out_of_the_store(tmp_path):
     job = _create(agent)
     assert job["description"] == "每 30 分钟检查邮箱\n删除广告邮件" and job["description_revision"] == 1
     assert job["description_source"] == "agent" and job["description_updated_by"] == {"kind": "agent", "display": "agent"}
-    assert job["logic_version"] == 1 and job["version"] == 1
+    assert job["logic_version"] == 1 and job["definition_generation"] == 1 and "version" not in job
     sidecar = json.loads(_sidecar(agent, job["job_id"]).read_text(encoding="utf-8"))
     assert sidecar["schema_version"] == "scheduler_monitor_description.v1" and sidecar["job_id"] == job["job_id"]
     assert sidecar["description"]["history"][0]["summary"] == "首次写入描述"
@@ -134,47 +134,22 @@ def test_create_requires_description_and_keeps_it_out_of_the_store(tmp_path):
 @pytest.mark.parametrize("patch, key", [
     ({"prompt": "检查邮箱、删除广告并统计"}, "prompt"),
     ({"schedule_kind": "every", "every_seconds": 1200}, "schedule"),
-    ({"precheck": {"tool_name": "read_file", "arguments": {"path": "inbox.txt"}}}, "precheck"),
-    ({"postcheck": {"artifacts": [{"path": "report.md", "min_bytes": 1}]}}, "postcheck"),
     ({"skill_ids": ["reporting"]}, "skill_refs"),
-    ({"uses": [{"kind": "script", "id": "mail_check"}]}, "uses"),
 ])
 def test_single_job_logic_update_without_description_is_stale(tmp_path, patch, key):
     agent = _agent(tmp_path)
     job = _create(agent)
+    version = agent.scheduler_repository.get_job(job["job_id"])["version"]
     before, sidecar_before = _store_bytes(agent), _sidecar(agent, job["job_id"]).read_bytes()
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"], **patch)
+    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=version, **patch)
     assert not result.ok and result.error_code == "ASSET_DESCRIPTION_STALE" and result.effect_outcome == "not_started"
     assert "description" in payload["next_action"] and "不需要用户确认" in payload["next_action"]
     assert _store_bytes(agent) == before and _sidecar(agent, job["job_id"]).read_bytes() == sidecar_before
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"],
+    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=version,
                             description="改过逻辑后的完整描述", **patch)
     assert result.ok, payload
     history = json.loads(_call(agent, action="get", job_id=job["job_id"])[0].output)["job"]["description_history"]
     assert payload["job"]["description_revision"] == 2 and key in history[-1]["summary"]
-
-
-@pytest.mark.parametrize("change", ["prompt", "add_rule", "enabled", "rule_uses", "remove_rule"])
-def test_rule_logic_update_without_description_is_stale(tmp_path, change):
-    agent = _agent(tmp_path)
-    job = _create(agent, rules=_rules(second=True), description="两条规则的监控")
-    rules = _rules(second=True)
-    if change == "prompt":
-        rules[0]["prompt"] = "检查邮箱并标记"
-    elif change == "add_rule":
-        rules.append({**rules[1], "id": "rule3", "name": "晚报"})
-    elif change == "enabled":
-        rules[1]["enabled"] = False
-    elif change == "rule_uses":
-        rules[0]["uses"] = [{"kind": "workflow", "id": "round_flow"}]
-    else:
-        rules = rules[:1]
-    before = _store_bytes(agent)
-    result, _payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"], rules=rules)
-    assert result.error_code == "ASSET_DESCRIPTION_STALE" and _store_bytes(agent) == before
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"], rules=rules,
-                            description="更新后的两条规则说明")
-    assert result.ok and payload["job"]["description_revision"] == 2, payload
 
 
 def test_non_logic_updates_do_not_need_description(tmp_path):
@@ -195,17 +170,18 @@ def test_non_logic_updates_do_not_need_description(tmp_path):
 def test_description_only_update_does_not_rewrite_job_and_history_is_capped(tmp_path):
     agent = _agent(tmp_path)
     job = _create(agent)
+    version = agent.scheduler_repository.get_job(job["job_id"])["version"]
     store_before = _store_bytes(agent)
     for index in range(25):
-        result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"],
+        result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=version,
                                 description=f"第 {index} 次完善描述")
         assert result.ok, payload
     assert _store_bytes(agent) == store_before
     detail = json.loads(_call(agent, action="get", job_id=job["job_id"])[0].output)["job"]
-    assert detail["version"] == job["version"] and detail["description_revision"] == 26
+    assert detail["definition_generation"] == job["definition_generation"] and detail["description_revision"] == 26
     assert [entry["revision"] for entry in detail["description_history"]] == list(range(7, 27))
     assert detail["description_history"][-1]["summary"] == "仅更新描述"
-    stale, _ = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"] + 5, description="x")
+    stale, _ = _call(agent, action="update", job_id=job["job_id"], expected_version=version + 5, description="x")
     assert stale.error_code == "SCHEDULER_CONFLICT"
 
 
@@ -234,12 +210,14 @@ def test_logic_version_ignores_runs_names_and_descriptions(tmp_path):
     agent = _agent(tmp_path)
     job = _create(agent)
     repository = agent.scheduler_repository
+    initial_version = repository.get_job(job["job_id"])["version"]
     current = _run_once(repository, job["job_id"])
     current = _run_once(repository, job["job_id"])
-    assert current["version"] > job["version"] + 1 and monitor_logic_version(current) == 1
+    assert current["version"] > initial_version + 1 and monitor_logic_version(current) == 1
     result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=current["version"], name="改名")
     assert result.ok and payload["job"]["logic_version"] == 1
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=payload["job"]["version"],
+    after_rename_version = repository.get_job(job["job_id"])["version"]
+    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=after_rename_version,
                             prompt="新逻辑", description="新逻辑的描述")
     assert result.ok and payload["job"]["logic_version"] == 2
     composite = {"rules": [{"id": "a", "definition_generation": 3}, {"id": "b", "definition_generation": 1}],
@@ -247,46 +225,6 @@ def test_logic_version_ignores_runs_names_and_descriptions(tmp_path):
     assert monitor_logic_version(composite) == 6 and monitor_logic_version({"rules": [{"id": "a", "definition_generation": 0}]}) == 1
     # 复合转回单任务时墓碑仍计入，逻辑版本不回落。
     assert monitor_logic_version({"definition_generation": 4, "definition_generation_tombstones": {"rule1": 3, "rule2": 2}}) == 9
-
-
-# ---------------------------------------------------------------- R1 / A2：一次需求一个监控
-
-
-def test_second_create_in_same_turn_is_refused_with_candidates_then_update_adds_rule(tmp_path):
-    agent = _agent(tmp_path)
-    first = _create(agent)
-    before = _store_bytes(agent)
-    result, payload = _call(agent, action="create", name="早报", prompt="每天 9 点汇报删了多少广告", description="早报",
-                            schedule_kind="cron", cron="0 9 * * *", __tool_call_id="c2")
-    assert not result.ok and result.error_code == "SCHEDULER_RECENT_MONITOR_EXISTS" and result.effect_outcome == "not_started"
-    candidate = payload["recent_monitors"][0]
-    assert candidate["job_id"] == first["job_id"] and candidate["alias"] == "job01" and candidate["name"] == "邮箱巡检"
-    assert candidate["description_first_line"] == "每 30 分钟检查邮箱" and candidate["created_at"].endswith("Z")
-    assert "update" in payload["next_action"] and "new_monitor_basis" in payload["next_action"]
-    assert _store_bytes(agent) == before and len(agent.scheduler_repository.list_jobs()[0]) == 1
-    result, payload = _call(agent, action="update", job_id=first["job_id"], expected_version=first["version"],
-                            rules=_rules(second=True), description="每 30 分钟检查邮箱；每天 9 点汇报删了多少广告")
-    assert result.ok, payload
-    assert [rule["id"] for rule in payload["job"]["rules"]] == ["rule1", "rule2"]
-    assert payload["job"]["logic_version"] > first["logic_version"] and len(agent.scheduler_repository.list_jobs()[0]) == 1
-
-
-def test_new_monitor_basis_creates_and_is_stored(tmp_path):
-    agent = _agent(tmp_path)
-    _create(agent)
-    basis = "再单独建一个监控，每天 9 点汇报"
-    job = _create(agent, "c2", name="早报", new_monitor_basis=basis)
-    assert job["creation_basis"] == basis
-    stored = json.loads(_store_bytes(agent))["jobs"][job["job_id"]]
-    assert stored["creation_basis"] == basis
-    detail = json.loads(_call(agent, action="get", job_id=job["job_id"])[0].output)["job"]
-    assert detail["creation_basis"] == basis
-    for bad in ("", "长" * 501):
-        result, _ = _call(agent, action="create", name="X", prompt="X", description="X", **_EVERY,
-                          new_monitor_basis=bad, __tool_call_id="c9")
-        assert result.error_code == "TOOL_INVALID_ARGUMENTS"
-    result, _ = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"], new_monitor_basis=basis)
-    assert result.error_code == "TOOL_INVALID_ARGUMENTS"
 
 
 def test_source_request_id_replay_still_returns_original_job(tmp_path):
@@ -299,23 +237,6 @@ def test_source_request_id_replay_still_returns_original_job(tmp_path):
     # 升级前发出、不带 description 的同一工具调用重放，也照旧返回原监控。
     result, payload = _call(agent, action="create", name="邮箱巡检", prompt="检查邮箱并删除广告", **_EVERY, __tool_call_id="c1")
     assert result.ok and payload["deduplicated"] is True and payload["job"]["job_id"] == first["job_id"]
-
-
-def test_other_thread_new_turn_outside_window_and_zero_window(tmp_path):
-    agent = _agent(tmp_path)
-    _create(agent)
-    _turn(agent, thread="thread-2", request_id="request-2")
-    _create(agent, "c2", name="另一会话")
-    _turn(agent, thread="thread-1", request_id="request-3")
-    result, _ = _call(agent, action="create", name="下一轮", prompt="p", description="d", **_EVERY, __tool_call_id="c3")
-    assert result.error_code == "SCHEDULER_RECENT_MONITOR_EXISTS"
-    zero = _agent(tmp_path / "zero", window=0)
-    _create(zero)
-    _turn(zero, request_id="request-9")
-    _create(zero, "c2", name="下一轮允许")
-    _turn(zero, request_id="request-9")
-    result, _ = _call(zero, action="create", name="同轮拒绝", prompt="p", description="d", **_EVERY, __tool_call_id="c3")
-    assert result.error_code == "SCHEDULER_RECENT_MONITOR_EXISTS"
 
 
 def test_recent_candidates_match_only_same_thread_creator_and_window():
@@ -349,67 +270,25 @@ def test_in_lock_guard_refuses_direct_repository_create(tmp_path):
     assert len(list((repository.root / "descriptions").iterdir())) == 1
 
 
-# ---------------------------------------------------------------- 声明 uses（B）与 R4 提示
-
-
-def test_uses_validation_storage_shape_and_rule_merge(tmp_path):
-    agent = _agent(tmp_path)
-    for uses, code in (([{"kind": "monitor", "id": "x"}], "ASSET_KIND_INVALID"), ([{"kind": "script", "id": "../x"}], "TOOL_INVALID_ARGUMENTS"),
-                       ([{"kind": "script", "id": f"s{index}"} for index in range(33)], "TOOL_INVALID_ARGUMENTS"),
-                       ([{"kind": "script", "id": "x", "version": "1"}], "TOOL_INVALID_ARGUMENTS")):
-        result, _ = _call(agent, action="create", name="A", prompt="p", description="d", **_EVERY, uses=uses)
-        assert result.error_code == code
-    duplicated = [{"kind": "script", "id": "b"}, {"kind": "skill", "id": "a"}, {"kind": "script", "id": "b"}]
-    job = _create(agent, uses=duplicated, rules=_rules(second=True, uses=[{"kind": "workflow", "id": "round_flow"}]))
-    assert job["uses"] == [{"kind": "script", "id": "b"}, {"kind": "skill", "id": "a"}]
-    assert [rule["uses"] for rule in job["rules"]] == [[{"kind": "workflow", "id": "round_flow"}], []]
-    stored = json.loads(_store_bytes(agent))["jobs"][job["job_id"]]
-    assert stored["rule_uses"] == {"rule1": [{"kind": "workflow", "id": "round_flow"}]}
-    assert all("uses" not in rule for rule in stored["rules"])
-    # 规则不带 uses 保持原声明；显式空数组清空；删除规则一并删除其声明。
-    rules = _rules(second=True)
-    rules[1]["uses"] = [{"kind": "script", "id": "count_ads"}]
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"], rules=rules,
-                            description="规则二也声明脚本")
-    assert [rule["uses"] for rule in payload["job"]["rules"]] == [[{"kind": "workflow", "id": "round_flow"}],
-                                                                  [{"kind": "script", "id": "count_ads"}]]
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=payload["job"]["version"],
-                            rules=_rules(uses=[]), uses=[], description="只剩一条规则")
-    assert result.ok and payload["job"]["uses"] == [] and payload["job"]["rules"][0]["uses"] == []
-    stored = json.loads(_store_bytes(agent))["jobs"][job["job_id"]]
-    assert "rule_uses" not in stored and "uses" not in stored
-    assert monitor_state.monitor_declared_uses(stored) == {"uses": [], "rules": {}}
-
-
-def test_uses_warnings_and_r4_with_real_owner_assets(tmp_path):
-    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.assets.script_store import ScriptStore
-
-    agent = _agent(tmp_path, home=True)
-    home = agent.home_paths.owner_home_dir
-    ScriptStore(home).save_script(AssetDescriptor("mail_check", "script", "邮箱巡检脚本"), "print('ok')\n")
-    ScriptStore(home).save_script(AssetDescriptor("ad_counter", "script", "广告计数器"), "print('n')\n")
-    result, payload = _call(agent, action="create", name="邮箱巡检", prompt="检查邮箱", **_EVERY, __tool_call_id="c1",
-                            description="每 30 分钟用邮箱巡检脚本检查邮箱，再用广告计数器统计",
-                            uses=[{"kind": "script", "id": "mail_check"}, {"kind": "workflow", "id": "not_yet_built"}])
-    assert result.ok, payload
-    codes = {(row["code"], row.get("id")) for row in payload["warnings"]}
-    assert codes == {("ASSET_REF_NOT_FOUND", "not_yet_built"), ("DESCRIPTION_REF_MISSING", "ad_counter")}
-    job = payload["job"]
-    result, payload = _call(agent, action="update", job_id=job["job_id"], expected_version=job["version"],
-                            uses=[{"kind": "script", "id": "mail_check"}, {"kind": "script", "id": "ad_counter"}],
-                            description="每 30 分钟用邮箱巡检脚本检查邮箱，再用广告计数器统计")
-    assert result.ok and "warnings" not in payload, payload
-
-
 def test_monitor_adapter_projects_description_logic_version_and_uses(tmp_path):
     from agent_py_agent.agent.assets import monitor_adapter
 
     agent = _agent(tmp_path, home=True)
     home = agent.home_paths.owner_home_dir
-    job = _create(agent, uses=[{"kind": "script", "id": "mail_check"}],
-                  rules=_rules(second=True, uses=[{"kind": "skill", "id": "judge_rules"}]),
-                  skill_ids=["reporting"], description="邮箱巡检：每 30 分钟检查\n第二行细节")
+    req = SchedulerJobCreateRequest(
+        name="邮箱巡检", prompt="检查邮箱", thread_id="thread-1", source_thread_id="thread-1",
+        creator={"local": True},
+        schedule={"kind": "every", "every_seconds": 1800, "timezone": "UTC", "anchor_at": 1000},
+        rules=_rules(second=True),
+        skill_refs=[{"stable_id": "shared:reporting", "content_sha256": "a" * 64}],
+        now=1000.0,
+        asset_change=MonitorAssetChange(
+            description="邮箱巡检：每 30 分钟检查\n第二行细节",
+            uses=[{"kind": "script", "id": "mail_check"}],
+            rule_uses={"rule1": [{"kind": "skill", "id": "judge_rules"}]},
+        ),
+    )
+    job, _ = agent.scheduler_repository.create_job(req)
     for _ in range(3):
         _run_once(agent.scheduler_repository, job["job_id"], rule_id="rule1")
     raw = json.loads(_store_bytes(agent))["jobs"][job["job_id"]]
@@ -452,27 +331,27 @@ def test_wave2_contract_functions_accept_home_repository_and_agent(tmp_path):
     agent = _agent(tmp_path, home=True)
     home = agent.home_paths.owner_home_dir
     job = _create(agent)
+    version = agent.scheduler_repository.get_job(job["job_id"])["version"]
     result = set_monitor_description(home, job["job_id"], "回填描述", by_kind="agent", change_summary="R3 回填")
     assert result["description_revision"] == 2 and result["description_history"][-1]["summary"] == "R3 回填"
-    set_monitor_description(agent, job["job_id"], "用户改写", by_kind="user", by_display="张三", expected_version=job["version"])
+    set_monitor_description(agent, job["job_id"], "用户改写", by_kind="user", by_display="张三", expected_version=version)
     block = monitor_description_block(agent.scheduler_repository, job["job_id"])
     assert block["revision"] == 3 and block["source"] == "user" and block["updated_by"]["display"] == "张三"
     assert monitor_description_block(home, job["job_id"]) == block
     with pytest.raises(SchedulerConflictError):
-        set_monitor_description(agent, job["job_id"], "x", by_kind="agent", expected_version=job["version"] + 1)
+        set_monitor_description(agent, job["job_id"], "x", by_kind="agent", expected_version=version + 1)
     with pytest.raises(SchedulerNotFoundError):
         set_monitor_description(agent, "job_" + "0" * 32, "x", by_kind="agent")
     assert monitor_description_block(agent, "job_" + "0" * 32) is None
 
 
-def test_tool_spec_documents_r1_and_examples_are_valid():
+def test_tool_spec_documents_minimal_monitor_and_examples_are_valid():
     from agent_py_agent.agent.contracts.tool_input_schema import validate_tool_input
 
     spec = build_schedule_tool_model_spec()
-    assert "一次需求就是一个监控" in spec.description and "ASSET_DESCRIPTION_STALE" in spec.description
+    assert "pre_script" in spec.description and "description" in spec.description
     properties = spec.input_schema["properties"]
-    assert {"description", "uses", "new_monitor_basis"} <= set(properties)
-    assert "uses" in properties["rules"]["items"]["properties"]
+    assert {"description", "pre_script", "pre_script_inputs"} <= set(properties)
     for example in spec.hints.examples:
         params = json.loads(example)
         assert validate_tool_input(params, spec.input_schema).ok
