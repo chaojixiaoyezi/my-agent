@@ -242,7 +242,7 @@ def test_symlink_and_corrupt_records_fail_closed(case, monkeypatch):
     assert not result.ok and not sent
 
 
-# LLM: 使用真实bootstrap但关闭自我目录；普通脚本/工作流照常注册，治理仅注册本机管理员，构造不能读运行状态。
+# LLM: 使用真实bootstrap但关闭自我目录；普通脚本照常注册，workflows工具已移除，治理仅注册本机管理员，构造不能读运行状态。
 # 函数用途: 验证装配接线和常规脚本能力不受限制。
 @pytest.mark.parametrize('admin', [True, False])
 def test_bootstrap_registers_only_admin_governance(case, admin):
@@ -258,7 +258,7 @@ def test_bootstrap_registers_only_admin_governance(case, admin):
                home_paths=NS(owner_home_dir=case.root, owner_id=owner_id, owner_provider='local' if admin else 'feishu', owner_kind='main' if admin else 'user'))
     register_self_map(agent)
     names = {item.model_spec.name for item in registered}
-    assert {'scripts', 'workflows'} <= names
+    assert 'scripts' in names and 'workflows' not in names
     assert ('runtime_governance' in names) is admin
     assert not list(case.workspace.iterdir())
 

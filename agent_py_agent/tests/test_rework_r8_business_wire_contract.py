@@ -353,15 +353,6 @@ def test_tui_roster_and_workflow_numbers_consume_real_rows(gateway):
     assert [row['agent_id'] for row in roster.navigation_rows(space['space_id'])] == [member['data']['agent']['agent_id']]
     assert roster.list_coverage(space['space_id']) == 'complete'
     assert any('名册成员' in line and space['space_id'] in line for line in roster.lines(space_id=space['space_id']))
-    definition = {'descriptor': {'id': 'wire-flow', 'kind': 'workflow', 'name': '线缆流程', 'access_targets': [],
-                                 'data_sources': [], 'credential_refs': [], 'io_contract': {}}, 'steps': []}
-    assert command(session, '/workflow create', params={'definition': definition, 'scope': {
-        'scope_mode': 'spaces', 'space_ids': [space['space_id']]}}, idempotency_key='wire-r8-workflow')['ok'] is True
-    listed = command(session, '/workflow list')
-    assert listed['ok'] is True and listed['display_rows'] == (('1 线缆流程', space['space_id']),)
-    fetched = command(session, '/workflow get 1')
-    assert fetched['ok'] is True
-    assert fetched['data']['workflow']['workflow_ref'] == listed['data']['items'][0]['workflow_ref'] == 'wire-flow'
 
 
 def test_web_recovery_reads_real_events_with_bounded_canonical_continuation(gateway):
