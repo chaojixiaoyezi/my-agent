@@ -137,3 +137,15 @@ def test_revert_writes_revision_when_projected_logic_already_matches(notice_case
     assert restored['description'] == '原始描述' and restored['description_revision'] == edited['description_revision'] + 1
     assert len(pending_attention_notices(repo.get_job(job['job_id']))) == 2
     assert revert(case)['description'] == '备用说明'
+
+
+def test_revert_restores_rule_names_changed_with_the_logic(notice_case):
+    case = notice_case
+    repo = case.agent.scheduler_repository
+    schedule = {'kind': 'every', 'every_seconds': 300, 'anchor_at': 1000}
+    edit(case, 'update', rules=[{'id': 'rule1', 'name': '只查 ERROR', 'prompt': '查 ERROR', 'schedule': schedule, 'use_llm': True}],
+         description='只查 ERROR')
+    edit(case, 'update', rules=[{'id': 'rule1', 'name': 'ERROR 加 WARN 数量', 'prompt': '查 ERROR 和 WARN', 'schedule': schedule,
+                                 'use_llm': True}], description='查 ERROR 和 WARN')
+    revert(case)
+    assert [rule['name'] for rule in repo.get_job(case.job['job_id'])['rules']] == ['只查 ERROR']

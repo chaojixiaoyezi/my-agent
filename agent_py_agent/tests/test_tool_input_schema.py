@@ -81,6 +81,25 @@ def test_normalizer_does_not_wrap_scalar_or_guess_noncanonical_numbers() -> None
     assert result.coercions == ()
 
 
+def test_normalizer_reads_empty_string_as_empty_array_at_any_depth() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "descriptor": {
+                "type": "object",
+                "properties": {"credential_refs": {"type": "array", "items": {"type": "object"}},
+                               "name": {"type": "string"}},
+            },
+            "tags": {"type": ["array", "null"], "items": {"type": "string"}},
+        },
+    }
+
+    result = normalize_tool_input({"descriptor": {"credential_refs": "", "name": ""}, "tags": " "}, schema)
+
+    assert result.value == {"descriptor": {"credential_refs": [], "name": ""}, "tags": []}
+    assert [coercion.path for coercion in result.coercions] == ["$.descriptor.credential_refs", "$.tags"]
+
+
 def test_normalizer_uses_container_limit_for_long_json_collections() -> None:
     schema = {
         "type": "object",

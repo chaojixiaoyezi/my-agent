@@ -1693,3 +1693,23 @@ def test_zero_exit_non_json_has_public_script_error(api, tmp_path, owner):
     assert receipt['exit_code'] == 0 and receipt['error_code'] == 'SCRIPT_INVALID_JSON'
     assert result.error_code == 'SCRIPT_INVALID_JSON'
     assert 'stdout' in result.recovery_hint and '一个 JSON 对象' in result.recovery_hint
+
+
+def test_scripts_list_keeps_readable_scripts_when_one_record_is_broken(tmp_path):
+    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+    tool = ScriptsTool(tmp_path)
+    registered = tool.execute({'action': 'register', 'script_id': 'good_one', 'effects': 'read_only', 'code': 'print("{}")\n',
+                               'description': '可读脚本', 'descriptor': {'name': '可读', 'access_targets': [], 'data_sources': [],
+                                                                     'credential_refs': [], 'io_contract': {}}})
+    assert registered.ok, registered.output
+    broken = tmp_path / 'scripts' / 'broken_one'
+    broken.mkdir(parents=True)
+    (broken / 'script.json').write_text('{not json', encoding='utf-8')
+
+    listed = tool.execute({'action': 'list'})
+
+    assert listed.ok, listed.output
+    payload = json.loads(listed.output)
+    assert [row['id'] for row in payload['scripts']] == ['good_one']
+    assert [row['script_id'] for row in payload['unreadable']] == ['broken_one']

@@ -557,10 +557,17 @@ def _annotate_schema_properties(node: dict, descriptions: dict[str, str]) -> Non
 
 
 def _annotate_shared_asset_defs(definitions: dict) -> None:
+    from ..user_space.task_credential_material import CREDENTIAL_REF_PATTERN
+
     for def_name, mapping in _SHARED_ASSET_DEF_DESCRIPTIONS.items():
         target = definitions.get(def_name)
         if isinstance(target, dict):
             _annotate_schema_properties(target, mapping)
+    credential_ref = definitions.get('CredentialBindingRef', {}).get('properties', {}).get('credential_ref')
+    if isinstance(credential_ref, dict):
+        # 占位值（如 "none"）注册时能过、运行时才报凭据不可用；在入参处就拒绝，并说清没有凭据时怎么填。
+        credential_ref['pattern'] = CREDENTIAL_REF_PATTERN
+        credential_ref['description'] = (credential_ref.get('description') or '') + '没有凭据时 credential_refs 传 []，不要填占位值。'
     for desc_name in ('AssetDescriptor', 'WorkflowDescriptorInput'):
         descriptor = definitions.get(desc_name)
         if isinstance(descriptor, dict):
@@ -909,8 +916,13 @@ class ScriptsTool(BaseTool):
     def _dispatch(self, params, *, context=None):
         action, store = params['action'], self._store()
         if action == 'list':
-            return {'scripts': _with_list_descriptions(self.owner_home, 'script', _plain(store.list_scripts()),
-                                                       lambda row: row)}
+            # 一条坏记录不能让整个列表失败：可读的照常列出，坏的单独列 ID 和原因。
+            errors = []
+            result = {'scripts': _with_list_descriptions(self.owner_home, 'script', _plain(store.list_scripts(errors=errors)),
+                                                         lambda row: row)}
+            if errors:
+                result['unreadable'] = [{'script_id': entry['id'], 'reason': entry['reason']} for entry in errors]
+            return result
         if action == 'promote_draft':
             return self._promote_draft(params)
         if action in ('promote', 'reject_candidate'):
