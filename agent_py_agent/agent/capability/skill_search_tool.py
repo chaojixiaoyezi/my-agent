@@ -64,6 +64,7 @@ def build_skill_search_model_spec() -> ToolModelSpec:
         description=(
             "搜索本轮授权的方法和能力包，任务匹配专业方法时先读。结果含 skill、script、workflow 和 capability_package。"
             "用户要原生技能时，核对 kind=skill，按该项 next_read 读回；交付本人可复用的技能时，再核对本人范围的技能 ID。"
+            "脚本和工作流按 next_read 指定的工具读取；无匹配时换关键词或看 categories，仍无匹配就继续任务。"
             "search用query，不能传resource_path；"
             "get普通Skill用skill_id、能力包用package_id，二者互斥，包stable_id不能当skill_id。"
             "原样使用结果next_read/next_search/continuation及版本字段。包内成员按声明检索读取，get无resource_path读入口；"
@@ -138,11 +139,11 @@ class SkillSearchTool(BaseTool):
         if params.get("package_id"):
             return self._package_action(params, action)
         if params.get("resource_path"):
-            return _invalid("resource_path 必须同时指定 package_id")
+            return _invalid("resource_path 必须同时指定 package_id", hint="从命中的包复制 next_read，保留 package_id 和资源路径。")
         if action == "get":
             return self._get(params)
         if action != "search":
-            return _invalid("action 只接受 search 或 get")
+            return _invalid("action 只接受 search 或 get", hint='先调 skill_search(action="search", query=任务需求)。')
         return self._search(params)
 
     # LLM: 检索全集仍含可见子项，父关系只从同 owner 的可见纯树取得；不读取代码、不 pin 或授执行权。
@@ -169,8 +170,10 @@ class SkillSearchTool(BaseTool):
             hits, page = _search_page(hits, params, query, category, limit)
         except SkillSnapshotError as exc:
             return _snapshot_unavailable(exc)
+        except _SearchCursorError as exc:
+            return _invalid(str(exc), hint='去掉 cursor 和 offset，用原 query 和 category 从第一页重新 search。')
         except ValueError as exc:
-            return _invalid(str(exc))
+            return _invalid(str(exc), hint='按报错修正字段后，再用原 query 调 skill_search(action="search")。')
         if not hits:
             payload = {
                 "matches": [],
@@ -203,7 +206,7 @@ class SkillSearchTool(BaseTool):
         payload = {
             "matches": matches,
             **page,
-            "hint": "选择后原样使用对应 next_read 调用本工具；Skill 用 skill_id，能力包用 package_id，不能混用。",
+            "hint": "原样使用对应 next_read。脚本用 scripts，工作流用 workflows；Skill 与能力包用 skill_search，分别传 skill_id 和 package_id。",
         }
         outcome = ToolHandlerOutcome("skill_search", True, json.dumps(payload, ensure_ascii=False, indent=2))
         _record_search_matches(self.agent, matches, snapshot=snapshot)
@@ -214,7 +217,7 @@ class SkillSearchTool(BaseTool):
     # 函数用途: 检索或读取包资源，成功 get 才记沿用；路径或版本字段填错不自动换路径、读正文或改任务引用。
     def _package_action(self, params: dict[str, object], action: str) -> ToolHandlerOutcome:
         if action not in {"search", "get"} or params.get("skill_id"):
-            return _invalid("包范围只接受 search/get，不能同时传 skill_id")
+            return _invalid("包范围只接受 search/get，不能同时传 skill_id", hint="复制包的 next_read 或 next_search，只保留 package_id。")
         try:
             snapshot = _snapshot_for(self.agent)
             if snapshot is None:
@@ -265,7 +268,7 @@ class SkillSearchTool(BaseTool):
         except InterruptedError:
             raise
         except (OSError, ValueError) as exc:
-            return _invalid(str(exc))
+            return _invalid(str(exc), hint='用原 query 重新搜索，并按返回的 next_read 或 next_search 读取当前包。')
 
     # LLM: 普通 Skill 仍沿原 resolve/read_body；绑定只来自同快照可见父的直接子，不替代正文核验或扩大权限。
     #   原正文失败码和成功沿用记账保持不变；隐藏/停用/缺失父不产生绑定。
@@ -371,6 +374,10 @@ def _saved_asset_match(hit, *, tree=None):
     return row
 
 
+class _SearchCursorError(ValueError):
+    """翻页位置无法接续原查询。"""
+
+
 # LLM: 游标绑定候选身份/内容/activation代次与查询；变代明确失败，总数保留total兼容并提供total_count。
 # 函数用途: 给冻结的全局结果分页，返回总数、完整性和下一页游标。
 def _search_page(hits, params, query, category, limit):
@@ -381,9 +388,9 @@ def _search_page(hits, params, query, category, limit):
     if 'cursor' in params:
         parts = str(params['cursor']).split(':')
         if len(parts) != 2 or parts[0] != digest or not parts[1].isdigit():
-            raise ValueError('SKILL_SEARCH_CURSOR_STALE')
+            raise _SearchCursorError('SKILL_SEARCH_CURSOR_STALE')
         if 'offset' in params and offset != int(parts[1]):
-            raise ValueError('SKILL_SEARCH_CURSOR_CONFLICT')
+            raise _SearchCursorError('SKILL_SEARCH_CURSOR_CONFLICT')
         offset = int(parts[1])
     selected = hits[offset:offset+limit]
     next_offset = offset+len(selected)
@@ -526,7 +533,7 @@ def _invalid(
         "skill_search",
         False,
         json.dumps(payload, ensure_ascii=False),
-        error_code="TOOL_INVALID_ARGUMENTS",
+        error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started", next_action=hint,
     )
 
 

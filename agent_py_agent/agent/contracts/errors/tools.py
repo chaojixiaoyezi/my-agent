@@ -38,9 +38,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前 owner 工具策略禁用了该工具，不绕过禁用状态。",
     ),
     error_entry(
-        "TOOL_UNAVAILABLE", "tool",
-        RecoveryAction.REQUEST_CAPABILITY,
-        "工具不可用；查看 ToolManifest，换可执行工具或申请能力。",
+        'TOOL_UNAVAILABLE', 'tool', RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        '该工具在本轮不可用。调 tool_search(action="catalog") 查找可用替代；子代理确需缺失工具时用 capability_request 申请，其他情况告知本人。',
     ),
     error_entry(
         "TOOL_NOT_ALLOWED", "permission",
@@ -56,10 +55,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     error_entry(
-        "TOOL_NOT_REGISTERED", "tool",
-        RecoveryAction.CHOOSE_REGISTERED_TOOL,
-        "工具名不在当前运行时注册表；按 suggested_tool_name 或当前工具清单选择已注册工具。",
-        retryable=True,
+        'TOOL_NOT_REGISTERED', 'tool', RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        '工具名未注册。先查回执中的 suggestions，或用 tool_search(action="catalog") 查准确工具名，再按其 schema 调用。',
     ),
     error_entry(
         "TOOL_INVALID_ARGUMENTS", "tool",
@@ -104,9 +101,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "调用不属于当前 run 的工具快照；不得跨 run 重放，需在当前 run 重新生成调用。",
     ),
     error_entry(
-        "TOOL_NOT_IN_RUNTIME_SNAPSHOT", "permission",
-        RecoveryAction.CHOOSE_REGISTERED_TOOL,
-        "工具不在本 run 固定运行时快照中；只能选择当前快照已暴露的工具。",
+        'TOOL_NOT_IN_RUNTIME_SNAPSHOT', 'permission', RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        '该工具在本轮不可用。调 tool_search(action="catalog") 查看当前可见工具，选择有权限的替代；缺少必要能力时告知本人。',
     ),
     error_entry(
         "TOOL_NOT_MODEL_VISIBLE", "permission",
@@ -210,22 +206,17 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
-        "TOOL_TIMEOUT", "tool",
-        RecoveryAction.RETRY,
-        "工具超时；缩小读取/搜索范围，或使用更合适的超时配置。",
-        retryable=True,
+        'TOOL_TIMEOUT', 'tool', RecoveryAction.MANUAL_REVIEW,
+        '工具异常或超时。先看 effect_outcome；unknown 时只读核实原操作，勿重放。只读查询或明确 not_started 时才可修正原因后再试一次。',
+        retryable_before_start=True, read_retry_action=RecoveryAction.RETRY,
     ),
     error_entry(
-        "TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED", "tool",
-        RecoveryAction.CHANGE_STRATEGY,
-        "同一工具同一参数同类失败已经重复过多次；不要原样重试，先改参数、换工具、换来源或记录明确阻塞原因。",
-        retryable=True,
+        'TOOL_GUARDRAIL_REPEAT_FAILURE_BLOCKED', 'tool', RecoveryAction.CHANGE_STRATEGY,
+        '同一调用反复失败，已拦截。核对先前错误，修正参数或换可用工具；仍受阻就告知本人具体阻塞原因。',
     ),
     error_entry(
-        "TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED", "tool",
-        RecoveryAction.CHANGE_STRATEGY,
-        "同一只读工具同一参数连续返回相同结果；不要继续原样读取，先写 checkpoint、换参数或记录阻塞原因。",
-        retryable=True,
+        'TOOL_GUARDRAIL_NO_PROGRESS_BLOCKED', 'tool', RecoveryAction.CHANGE_STRATEGY,
+        '相同读取一直没有新结果，已拦截。复用已有结果或改查询范围，仍无法前进时告知本人缺哪项信息。',
     ),
     error_entry(
         "TOOL_OUTPUT_REQUIRES_READ_ARTIFACT", "artifact",
@@ -312,22 +303,19 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
-        "TOOL_EXECUTION_FAILED", "tool",
-        RecoveryAction.RETRY,
-        "工具执行时发生可恢复异常；可原样重试一次，连续失败则换工具或换参数。",
-        retryable=True,
+        'TOOL_EXECUTION_FAILED', 'tool', RecoveryAction.MANUAL_REVIEW,
+        '工具异常或超时。先看 effect_outcome；unknown 时只读核实原操作，勿重放。只读查询或明确 not_started 时才可修正原因后再试一次。',
+        retryable_before_start=True, read_retry_action=RecoveryAction.RETRY,
     ),
     error_entry(
         "TOOL_GUARDRAIL_REPEAT_FAILURE_HINT", "tool",
         RecoveryAction.CHANGE_STRATEGY,
         "相同工具调用已重复失败；先修正参数或换工具，不要原样重试。",
-        retryable=True,
     ),
     error_entry(
         "TOOL_GUARDRAIL_NO_PROGRESS_WARNING", "tool",
         RecoveryAction.CHANGE_STRATEGY,
         "相同只读调用没有新增信息；复用已有结果、改变查询范围或推进下一步。",
-        retryable=True,
     ),
     error_entry(
         "TOOL_REPEATED_SUCCESS_OBSERVATION", "tool",
@@ -411,11 +399,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
-        "TOOL_MANIFEST_IDEMPOTENCY_POLICY_MISSING", "tool",
-        RecoveryAction.CHANGE_STRATEGY,
-        "该工具的清单未声明幂等策略被运行时门拦下(工具配置问题,非你的参数错)；"
-        "不要放弃整个任务,换一个等价工具或换参数继续推进(只读类可加 peek=true 预览)。",
-        retryable=True,
+        'TOOL_MANIFEST_IDEMPOTENCY_POLICY_MISSING', 'tool', RecoveryAction.CHANGE_STRATEGY,
+        '工具清单未声明幂等策略，本次未执行。调 tool_search(action="catalog") 查等价且获准的工具；无替代时报告配置缺项，改参数无效。',
     ),
     error_entry(
         "TOOL_MANIFEST_EFFECT_MISSING", "tool",
@@ -482,9 +467,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "工具模式与字段组合不符合当前schema；读取准确模式约束后修正参数，不删除有效校验、猜测旧模式或原样重试。",
     ),
     error_entry(
-        "TOOL_RUNTIME_ERROR", "tool",
-        RecoveryAction.CHANGE_STRATEGY,
-        "工具运行时发生未预期错误；请先核对输入参数与目标资源状态，不要盲目原样重复调用。",
+        'TOOL_RUNTIME_ERROR', 'tool', RecoveryAction.MANUAL_REVIEW,
+        '工具异常或超时。先看 effect_outcome；unknown 时只读核实原操作，勿重放。只读查询或明确 not_started 时才可修正原因后再试一次。',
     ),
     error_entry(
         "TOOL_POST_COMMIT_READBACK_FAILED", "state",
@@ -662,14 +646,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "定时任务的执行目标返回失败；请先读取原执行回执与 error_message 定位脚本或工作流错误，再决定后续动作。",
     ),
     error_entry(
-        "TUI_APPLICATION_ERROR", "runtime",
-        RecoveryAction.REPORT_BLOCKER,
-        "交互终端界面遇到运行异常退出；请保留错误摘要与日志上下文，先重试启动或改用 --plain 模式排查。",
+        'TUI_APPLICATION_ERROR', 'runtime', RecoveryAction.REPORT_BLOCKER,
+        '交互界面异常退出。请本人重新进入会话，先核对中断前的任务状态；反复退出时将错误摘要交给支持方。',
     ),
     error_entry(
-        "TUI_NONZERO_EXIT", "execution",
-        RecoveryAction.REPORT_BLOCKER,
-        "交互终端以非零状态码退出；请核对退出原因、Gateway 连接状态与本地日志，再重新启动界面。",
+        'TUI_NONZERO_EXIT', 'execution', RecoveryAction.REPORT_BLOCKER,
+        '交互界面异常退出。请本人重新进入会话，先核对中断前的任务状态；反复退出时将错误摘要交给支持方。',
     ),
     error_entry(
         "TURN_INPUT_PROBE_FAILED", "state",

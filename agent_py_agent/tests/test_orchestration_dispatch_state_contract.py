@@ -82,7 +82,7 @@ def test_state_contract_includes_current_turn_run_state():
         "recommended_action": "request_capability",
         "allow_new_run": False,
         "reason": "blocked_tool_unavailable",
-        "recovery_hint": "工具不可用；查看 ToolManifest，换可执行工具或申请能力。",
+        "recovery_hint": '该工具在本轮不可用。调 tool_search(action="catalog") 查找可用替代；子代理确需缺失工具时用 capability_request 申请，其他情况告知本人。',
     }]
 
 

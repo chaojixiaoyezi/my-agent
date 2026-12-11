@@ -102,19 +102,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     _error_entry(
-        code="RUNTIME_DB_RECOVERY_REQUIRED",
-        category="storage",
-        action=RecoveryAction.MANUAL_REVIEW,
-        hint=(
-            "运行时数据库存在结构性损坏且自动抢救未安全完成；本次执行前拒绝的工具没有运行，历史 UNKNOWN 动作仍须独立核对。已保留原始库与恢复回执，禁止原样盲重试或绕过权威账本；由宿主离线核验，"
-            "使用 scripts/runtime_db_salvage.py 指定 --source 只读原 runtime.db 与 --target 全新目标路径完成离线抢救。"
-        ),
+        'RUNTIME_DB_RECOVERY_REQUIRED', 'storage', RecoveryAction.MANUAL_REVIEW,
+        '运行数据库自动恢复未完成，原库和恢复回执已保留。本次被拒的操作未执行。等待宿主恢复，再按原回执逐项核实历史 UNKNOWN 操作，勿重放。',
     ),
     _error_entry(
-        code="SINGLE_AGENT_HANDOFF_NOT_NEEDED",
-        category="contract",
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint="当前为单代理独立执行，无需创建跨代理交接单；请改用 todo 工具管理个人待办或直接执行目标任务。",
+        'SINGLE_AGENT_HANDOFF_NOT_NEEDED', 'contract', RecoveryAction.CHANGE_STRATEGY,
+        '当前为单代理独立执行，无需跨代理交接。用 task_progress 管理待办，或直接执行目标任务。',
     ),
     _state_change_strategy(
         code="ANALYSIS_BLOCKED_NO_DATA",
@@ -324,11 +317,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     _error_entry(
-        code="STALE_VERSION",
-        category="state",
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint="文件版本已变化；重新 read_file，合并其他修改，并使用新版本号。不要直接重放旧写入。",
-        retryable=True,
+        'STALE_VERSION', 'state', RecoveryAction.CHANGE_STRATEGY,
+        '目标已变化。文件用 read_file(path=...) 重读最新内容和 file_version；编辑时先合并，再传新 expected_version。分页另开新快照，其他资源重读原预览和前置条件，勿重放旧写入。',
+        read_retry_action=RecoveryAction.CHANGE_STRATEGY,
     ),
     _state_manual_review(
         code="STALE_OWNER_EPOCH",
@@ -457,10 +448,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     _error_entry(
-        code="PATH_DANGEROUS_ROOT_BLOCKED",
-        category="permission",
-        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
-        hint="目标位于宿主危险根；改在 owner 工作区内完成，确需宿主权限时走显式管理员授权。",
+        'PATH_DANGEROUS_ROOT_BLOCKED', 'permission', RecoveryAction.REQUEST_USER_INPUT,
+        '目标位于宿主保护根，本次未写。保留本人指定的目标，说明限制；仅在本人确认其他允许位置后改写，不擅自换目录。',
     ),
     _permission_request_permission(
         code="WRITE_FORBIDDEN",
@@ -470,11 +459,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     _error_entry(
-        code="APPROVAL_REQUIRED",
-        category="permission",
-        action=RecoveryAction.REQUEST_APPROVAL,
-        hint="当前动作需要审批；先走审批链路，或者改成不需要高危权限的安全动作。",
-        retryable=True,
+        'APPROVAL_REQUIRED', 'permission', RecoveryAction.REQUEST_APPROVAL,
+        '动作须经审批，本次未执行。向本人说明操作和影响，等待原审批结果；勿重复提交或换入口绕过。',
     ),
     _error_entry(
         code="APPROVAL_MODE_UNAVAILABLE",
@@ -493,6 +479,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         category="state",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
         hint="当前审批页未能完整核验。请重新打开原审批视图，从第一页读取。",
+        retryable=True,
     ),
     _error_entry(
         code="APPROVAL_MODE_INVALID_REQUEST",
@@ -837,11 +824,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     _error_entry(
-        code="USE_WAIT_FOR_DELAY",
-        category="tool",
-        action=RecoveryAction.WAIT,
-        hint="纯延迟等待不要通过 shell 执行；使用 wait 登记进度查看提醒，避免本地进程阻塞。",
-        retryable=True,
+        'USE_WAIT_FOR_DELAY', 'tool', RecoveryAction.CHANGE_STRATEGY,
+        '勿用 shell 做纯延迟。等已启动的后台进程用 process_session(action="wait", session_id=...)；未来提醒用 schedule，等子代理结束本轮即可。',
     ),
     _error_entry(
         code="WAIT_ACTIONABLE_INPUT_PENDING",
@@ -924,10 +908,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     _error_entry(
-        code="MODEL_DISCOVER_FAILED",
-        category="network",
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint="服务商模型列表接口不可用；请用户直接给出模型名和上下文窗口，改用 save_model 手动保存。",
+        'MODEL_DISCOVER_FAILED', 'network', RecoveryAction.CHANGE_STRATEGY,
+        '服务商未返回模型列表。已有服务商时，向本人核准模型名和上下文窗口，再调 manage_models(action="save_model", provider_id=..., profile=...)，按实际协议填写档案。',
     ),
     _error_entry(
         code="PROVIDER_CONFIGURATION_INVALID",
@@ -1307,9 +1289,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="缺少能力来自结构化能力检查；申请能力或改用已有工具。",
         retryable=True,
     ),
-    _permission_request_permission(
-        code="WRITE_PERMISSION_BLOCKED",
-        hint="写权限阻断来自结构化路径/权限门；请求授权或改写到允许位置。",
+    _error_entry(
+        'WRITE_PERMISSION_BLOCKED', 'permission', RecoveryAction.REQUEST_PERMISSION,
+        '当前无权写入指定目标。沿原授权链申请权限，或请本人确认其他允许位置；未获准前不改路径、不报完成。',
     ),
     _error_entry(
         code="MISSING_EVIDENCE",
@@ -2010,10 +1992,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='执行未成功完成；请先检查错误详情与副作用状态，调整参数或排查失败原因后再继续。',
     ),
     _error_entry(
-        code='DELIVERY_BLOCKED_BY_RECIPIENT',
-        category='acceptance',
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
+        'DELIVERY_BLOCKED_BY_RECIPIENT', 'acceptance', RecoveryAction.STOP,
+        '接收方已屏蔽此发送方。停止投递并告知本人，勿换身份或重复发送。',
     ),
     _error_entry(
         code='DELIVERY_INSTALLATION_STATE_CHANGED',
@@ -2062,10 +2042,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='请求参数或结构不符合契约要求；未完成生效操作，请对照接口契约修正参数或字段后重新提交。',
     ),
     _error_entry(
-        code='DELIVERY_TARGET_NOT_FOUND',
-        category='acceptance',
-        action=RecoveryAction.CHANGE_STRATEGY,
-        hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
+        'DELIVERY_TARGET_NOT_FOUND', 'acceptance', RecoveryAction.CHANGE_STRATEGY,
+        '目标用户不存在或不可用。先调 asset_delivery(action="targets") 核对可投递对象，按选定的 recipient_owner_id 发送。',
     ),
     _error_entry(
         code='DISPLAY_ARCHIVE_EXPIRED',
@@ -2511,10 +2489,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
     ),
     _error_entry(
-        code='MODEL_STREAM_INCOMPLETE',
-        category='model',
-        action=RecoveryAction.RECOVER_FROM_CHECKPOINT,
-        hint='检测到状态不完整或数据校验异常；请从检查点恢复或只读重建权威状态后核对，禁止盲目覆盖。',
+        'MODEL_STREAM_INCOMPLETE', 'model', RecoveryAction.CHANGE_STRATEGY,
+        '模型输出流中途断开。核对本轮已完成的工具回执，请本人继续对话；勿重放已执行的写操作。',
     ),
     _error_entry(
         code='NODE_EXECUTOR_UNAVAILABLE',
@@ -3146,10 +3122,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="根执行仍活动，子级能力请求未提前结算；等待根执行明确终态，不能只因子级结束或超龄而取消。",
     ),
     _error_entry(
-        code="POSTCHECK_ROOT_UNAVAILABLE",
-        category="storage",
-        action=RecoveryAction.REPORT_BLOCKER,
-        hint="原执行目录身份无法确认，产物核验结果为 unknown。请检查运行记录及原目录，再决定是否重跑。",
+        'POSTCHECK_ROOT_UNAVAILABLE', 'storage', RecoveryAction.MANUAL_REVIEW,
+        '无法确认原执行目录，产物核验结果未知。先调 schedule(action="history", job_id=...) 查 postcheck_checks；有待裁决轮次时沿原提醒请本人用 /schedule settle 决定，勿重跑。',
     ),
     _state_change_strategy(
         code="SOURCE_CHANGED",
@@ -3210,6 +3184,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         category="state",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
         hint="本人授权状态暂时无法核对，这不是缺少本人身份，已存授权未改动；稍后重试 feishu_auth(action=\"status\")，仍失败时由用户决定是否重新授权，不让用户去服务器改文件或运行命令。",
+        retryable=True,
     ),
     _error_entry(
         code="PERSONAL_IDENTITY_UNAVAILABLE",
