@@ -394,7 +394,9 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "连续一致达到门槛（默认 72 轮且 24 小时）自动切换执行目标和描述并通知用户，有差异继续影子并列出差异；"
             "用户问进度用 shadow_status，要停用 shadow_stop，要撤回切换用 shadow_rollback；全程不需要用户确认。"
             "allow_self_repair（允许自修，默认关）只能由用户本人决定，「失败了自己重跑」是 retry_once，不是自修：用户要求开/关时带 change_basis 逐字引用用户原话；"
-            "监控轮次、后台任务这类无人值守轮次里不要擅自给用户的监控加探针规则、改绑执行目标或删除监控，确需调整时在本轮结果里告诉用户。"
+            "用户要的频率比每 60 秒一次还快（如每秒、一变化就告诉我）时，告诉他最快 60 秒一轮并按 60 秒建，不要为此另起常驻后台进程。"
+            "用户说「停掉」「先别盯了」「暂停」用 pause；只有用户明确说删掉才 delete。"
+            "监控轮次、后台任务这类无人值守轮次只做这一轮该做的事：不要执行会话里以前的请求，也不要暂停或删除监控、改绑执行目标、给用户的监控加探针规则；确需调整时在本轮结果里告诉用户。"
         ),
         input_schema={
             "type": "object",
@@ -445,7 +447,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "every_seconds": {"type": "integer", "minimum": 60, "description": "every 的间隔秒数，最少 60；「挂了早点告诉我」用 60 或 300。"},
                 "anchor_at": {"description": "every 的可选锚点时间。"},
                 "cron": {"type": "string", "description": "五段 cron（分 时 日 月 周），按 timezone 解释。每天9点：0 9 * * *；只在工作日9点：0 9 * * 1-5（法定节假日不会自动跳过）。"},
-                "timezone": {"type": "string", "description": "IANA 时区，如 Asia/Shanghai；用 cron 时按用户所在时区一并传。"},
+                "timezone": {"type": "string", "description": "IANA 时区。一般不传：宿主按本人设置的时区（没设置就用服务器所在时区）解释；用户明确说了别的时区（如「北京时间」「纽约时间」）才传，不要自己猜。"},
                 "misfire_grace_seconds": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "错过后允许补执行的秒数。"},
                 "notice_policy": {"type": "object", "description": "创建或更新监控的提醒。只改给出的开关，需要本人决定时仍会询问。",
                     "properties": {
@@ -517,7 +519,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             keywords=("提醒", "定时", "schedule", "cron", "每天", "每周", "稍后", "周期任务", "监控", "消息订阅", "机器人消息"),
             examples=(
                 '{"action":"create","name":"稍后提醒","prompt":"提醒用户检查备份","description":"90 秒后提醒用户检查备份，只提醒一次。","schedule_kind":"at","after_seconds":90,"delivery":{"mode":"origin"}}',
-                '{"action":"create","name":"周报提醒","prompt":"整理本周项目进展并发给我","description":"每周五 18 点整理本周项目进展并发回原会话。","schedule_kind":"cron","cron":"0 18 * * 5","timezone":"Asia/Shanghai","delivery":{"mode":"origin"}}',
+                '{"action":"create","name":"周报提醒","prompt":"整理本周项目进展并发给我","description":"每周五 18 点整理本周项目进展并发回原会话。","schedule_kind":"cron","cron":"0 18 * * 5","delivery":{"mode":"origin"}}',
                 '{"action":"create","name":"资料更新","prompt":"汇总资料变化","description":"每 10 分钟先检查 source.txt 是否变化，变化时汇总差异，只记内部结果。","schedule_kind":"every","every_seconds":600,"precheck":{"tool_name":"read_file","arguments":{"path":"source.txt"}}}',
                 '{"action":"list"}',
                 '{"action":"pause","job_id":"job_...","expected_version":2}',

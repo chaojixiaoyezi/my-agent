@@ -286,6 +286,7 @@ _SAVE_GUIDE = (
     '改已有工作流（save/publish 改逻辑、delete、rollback、bind_skill、unbind_skill）默认要用户批准：带 change_basis 逐字引用'
     '用户本轮明确要求或同意改它的话（愿望或提问不算，先问用户）；监控轮次、后台任务、修复唤醒这类无人值守轮次里不要改，把诊断和修改方案告诉用户，用到它的监控都开了 '
     'allow_self_repair 时才可自修。自己为测试或排查新建的工作流用完删掉；不要删除或改绑用户的工作流。'
+    '删除前先 get 看 used_by：有监控在用它时，先告诉用户删了会影响什么，等用户确认再删。'
     '完整例子：{"action":"save","workflow_id":"order_check","description":"运行 check.py 查新订单，再由模型判断并写一句结论",'
     '"definition":{"descriptor":{"name":"新订单检查","access_targets":[],"data_sources":[],"credential_refs":[],'
     '"io_contract":{}},"steps":[{"step_id":"run","name":"运行检查","mode":"tool_call","tool_spec":{"tool_name":'
