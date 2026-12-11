@@ -2,8 +2,9 @@
 
 复审 9a 的限额窗口改判时，用真实 scheduler.tick 加可控时钟探出：额度通知送达后，额度报告没有 task_status，
 _finish_scheduler_wake_claim 按「释放 + 30 秒重试」处理，唤醒不确认，于是每 30 秒重跑一次模型、再追加一条通知。
-修复后：每次到期最多一次模型调用、一条通知，run 记 failed 并带 PROVIDER_QUOTA_EXHAUSTED，唤醒在同一拍确认。
-通知没送达时保持原语义：释放租约，30 秒后只重投通知、不再调用模型。
+修复后：每次到期最多一次模型调用，run 记 failed 并带 PROVIDER_QUOTA_EXHAUSTED，唤醒在同一拍确认。
+2026-12-10：额度用完时监控不暂停、每轮照常到期，以前每轮都发一条「已暂停、请管理员显式恢复」的通用通知（MiniMax 实测 2 分钟一条）。
+现在定时轮不发通用通知，由监控提醒按原因只告诉本人一次。
 """
 
 from __future__ import annotations
@@ -81,6 +82,7 @@ class _NoticeDelivery(FakeDeliveryService):
         super().__init__()
         self.statuses = list(statuses)
         self.attempts: list[tuple[str, str]] = []
+        self.contents: list[str] = []
 
     # LLM: 声明飞书渠道，额度通知才会走主动投递。
     # 函数用途: 声明本替身支持的渠道。
@@ -97,6 +99,7 @@ class _NoticeDelivery(FakeDeliveryService):
     def deliver(self, context, envelope):
         status = self.statuses.pop(0) if self.statuses else "sent"
         self.attempts.append((context.idempotency_key, status))
+        self.contents.append(envelope.content)
         return DeliveryReceipt(
             channel=context.channel, target=context.target, content=envelope.content,
             thread_id=context.thread_id, task_id=context.task_id, delivery_status=status,
@@ -160,7 +163,7 @@ def _quota_messages(case) -> int:
 
 
 @pytest.mark.parametrize("body", [WEEKLY_LIMIT_BODY, INSUFFICIENT_QUOTA_BODY], ids=["weekly", "insufficient_quota"])
-def test_scheduled_quota_settles_each_due_run_once(tmp_path, clock, body) -> None:
+def test_scheduled_quota_settles_each_due_run_once_and_tells_the_owner_once(tmp_path, clock, body) -> None:
     case = _case(tmp_path, clock, body, _NoticeDelivery())
 
     for offset in range(0, 3 * PERIOD_SECONDS + 1, 10):
@@ -171,29 +174,8 @@ def test_scheduled_quota_settles_each_due_run_once(tmp_path, clock, body) -> Non
 
     due = [float(offset) for offset in range(0, 3 * PERIOD_SECONDS + 1, PERIOD_SECONDS)]
     assert case.backend.calls == due
-    assert len(case.delivery.attempts) == len(due)
-    assert len({key for key, _status in case.delivery.attempts}) == len(due)
-    assert _quota_messages(case) == len(due)
     assert _history(case) == [("failed", "PROVIDER_QUOTA_EXHAUSTED")] * len(due)
-
-
-def test_undelivered_quota_notice_is_redelivered_without_another_model_call(tmp_path, clock) -> None:
-    case = _case(tmp_path, clock, WEEKLY_LIMIT_BODY, _NoticeDelivery(("failed",)))
-
-    _tick(case, clock, 0)
-    # 通知没送达：租约释放、唤醒保留、run 不结算。
-    assert case.backend.calls == [0.0]
-    assert [status for _key, status in case.delivery.attempts] == ["failed"]
-    assert len(case.store.wakes.pending(limit=0)) == 1
-    assert _history(case) == []
-
-    for offset in range(10, PERIOD_SECONDS - 10 + 1, 10):
-        _tick(case, clock, offset)
-
-    # 30 秒后只重投通知（同一幂等键），不再调用模型；送达后 run 结算、唤醒确认。
-    assert case.backend.calls == [0.0]
-    assert [status for _key, status in case.delivery.attempts] == ["failed", "sent"]
-    assert len({key for key, _status in case.delivery.attempts}) == 1
-    assert _quota_messages(case) == 1
-    assert _history(case) == [("failed", "PROVIDER_QUOTA_EXHAUSTED")]
-    assert case.store.wakes.pending(limit=0) == []
+    # 四轮都撞额度：没有每轮一条的通用额度通知，本人只收到一条监控提醒，说明这一轮没执行、后续照常。
+    assert _quota_messages(case) == 0
+    assert len(case.delivery.contents) == 1
+    assert "board" in case.delivery.contents[0] and "额度恢复后下一轮照常执行" in case.delivery.contents[0]

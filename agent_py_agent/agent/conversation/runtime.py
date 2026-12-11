@@ -5253,7 +5253,8 @@ class _BackgroundSchedulerWakeMixin:
             self.scheduler_service.release(claim, now=now)
             raise error
         if is_provider_quota_failure(error):
-            return _quota_wake_report_after_error(self, signal, lifecycle_reason=lifecycle_reason)
+            return _quota_wake_report_after_error(
+                self, signal, lifecycle_reason=lifecycle_reason, scheduled=claim is not None)
         _handle_nonquota_wake_error(self, signal, lifecycle_reason=lifecycle_reason, claim=claim, error=error)
         raise error
 
@@ -5618,16 +5619,25 @@ def _redeliver_frozen_wake(
 
 
 # LLM: 额度分路沿原 Goal 状态转换和既有通知，不进入供应瞬态重试；消费标记依实际投递回执。
+#   定时监控的一轮（scheduled）不发通用额度通知：监控不会因此暂停、下一轮照常到期，每轮一条就是刷屏，
+#   通知里「已暂停、要显式恢复」对监控也不成立。这一轮记 failed（PROVIDER_QUOTA_EXHAUSTED），
+#   由监控提醒按原因只告诉本人一次、恢复正常时再说一次，并遵守「失败了不用通知我」。
 # 函数用途: 在唤醒异常位置结算额度受限目标并生成原通知，维护精确 wake 的待重投集合。
 def _quota_wake_report_after_error(
     scheduler: BackgroundMainAgentScheduler,
     signal: WakeSignal,
     *,
     lifecycle_reason: str,
+    scheduled: bool = False,
 ) -> BackgroundMainAgentReport:
     if lifecycle_reason == "thread_goal_continue":
         stop_goal_after_error(
             _background_goal_dependencies(scheduler), signal, status="usage_limited",
+        )
+    if scheduled:
+        return BackgroundMainAgentReport(
+            signal.thread_id, signal.root_task_id, _QUOTA_NOTICE_REPORT_REASON, "", "", "", time.time(),
+            delivery_status="suppressed", delivery_reason="provider_quota_exhausted",
         )
     report = _provider_quota_fallback_report(scheduler, signal, now=time.time())
     if report.wake_handled:
@@ -5797,10 +5807,10 @@ def _finish_scheduler_wake_claim(
     return report if terminal is not None else None
 
 
-# LLM: 定时 run 撞额度用完、额度通知已送达或已落本地会话（wake_handled=True）时的唯一结算：run 记 failed，失败码 PROVIDER_QUOTA_EXHAUSTED，
+# LLM: 定时 run 撞额度用完时的唯一结算（这一轮不发通用额度通知，见 _quota_wake_report_after_error）：run 记 failed，失败码 PROVIDER_QUOTA_EXHAUSTED，
 #   返回报告交给 _complete_wake_report 确认唤醒。job 周期不动、不自动暂停（节奏交给供应侧的车道暂停），下一个到期照常派发。
 #   这份报告没有 task_status，不能落到按任务状态的「释放 + 30 秒重试」：那会每 30 秒重跑一次模型、再追加一条通知（2026-09-29 复审探针）。
-#   通知没送达的分支在调用方里先释放租约，30 秒后只经 _quota_fallback_wakes 重投通知、不调用模型，语义不变。
+#   非定时唤醒的通用额度通知没送达时，调用方先释放，30 秒后只经 _quota_fallback_wakes 重投通知、不调用模型。
 #   结算冲突返回 None：唤醒不确认，下次领取按原 stale/busy 规则收口。改动时联测 test_scheduler_quota_settle.py。
 # 函数用途: 把因模型额度用完而停下的这一轮定时执行记成失败并带额度码，让唤醒被确认、不再 30 秒重跑；会写调度账本。
 def _finish_quota_scheduler_run(
@@ -5813,7 +5823,7 @@ def _finish_quota_scheduler_run(
         delivery_status=report.delivery_status,
         delivery_reason=report.delivery_reason,
         error_code="PROVIDER_QUOTA_EXHAUSTED",
-        error_message="model provider quota exhausted; quota notice delivered",
+        error_message="模型额度暂时用完，这一轮没有执行；额度恢复后下一轮照常执行",
         now=time.time(),
     )
     return report if terminal is not None else None
