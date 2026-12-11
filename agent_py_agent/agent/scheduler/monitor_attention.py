@@ -18,6 +18,7 @@ class NoticePolicyError(ValueError):
 NOTICE_POLICY_DEFAULTS = {'notify_on_failure': True, 'notify_on_uncertain': True, 'notify_on_recovery': True,
                           'same_cause_backoff_after': 3, 'same_cause_backoff_cap_seconds': 1800,
                           'same_cause_pause_after': 0}
+NOTICE_SWITCHES = ('notify_on_failure', 'notify_on_recovery')
 # 每个监控最多保留的未裁决"结果未确认"轮次；更早的只计数，完整记录仍在 history。
 UNCERTAIN_MAX_ENTRIES = 16
 # 每个监控最多排队的待发提醒条数。
@@ -69,6 +70,18 @@ def _effective_policy(job) -> dict:
         return normalize_notice_policy(job.get('notice_policy'))
     except NoticePolicyError:
         return dict(NOTICE_POLICY_DEFAULTS)
+
+
+def notice_switch_patch(value) -> dict:
+    if not isinstance(value, dict) or set(value).difference(NOTICE_SWITCHES):
+        raise NoticePolicyError('notice_policy 只接受 notify_on_failure 和 notify_on_recovery 两个布尔开关')
+    policy = normalize_notice_policy(value)
+    return {key: policy[key] for key in value}
+
+
+def notice_switch_settings(job) -> dict:
+    policy = _effective_policy(job)
+    return {key: policy[key] for key in NOTICE_SWITCHES}
 
 
 # 函数用途: 业务部分成功不计入失败退避。工作流目标以轮次结束时从运行账本记下的事实为准（失败步骤报
@@ -172,7 +185,7 @@ NOTICE_RETRY_SECONDS = 60
 
 
 def queue_wake_read_decision(job, run, now):
-    if job.get('status') == 'deleted' or not _effective_policy(job)['notify_on_failure']:
+    if job.get('status') == 'deleted':
         return job
     attention = dict(job.get('attention') or {})
     notice = _notice('wake_read_unavailable', 'wake_evidence_unavailable',
@@ -184,8 +197,7 @@ def queue_wake_read_decision(job, run, now):
 def queue_shared_decision(job, now):
     attention = dict(job.get('attention') or {})
     if ((attention.get('episode') or {}).get('error_code') != STALL_CODE
-            or (attention.get('self_heal') or {}).get('consecutive', 0) >= ESCALATION_COUNT
-            or not _effective_policy(job)['notify_on_failure']):
+            or (attention.get('self_heal') or {}).get('consecutive', 0) >= ESCALATION_COUNT):
         return job
     notice = _notice('stall_escalation', 'shared', stall_decision_text([], [], [monitor_name(job)]), now)
     return {**job, 'attention': {**attention, 'notices': [*attention.get('notices', ()), notice]}}
@@ -410,7 +422,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=()) -
                     notices.append(pending)
                 ids = [*pending.get('run_ids', ()), item['scheduler_run_id']]
                 pending.update(run_ids=ids[-UNCERTAIN_MAX_ENTRIES:], count=int(pending.get('count', 0)) + 1)
-            elif not uncertain and healed['consecutive'] == ESCALATION_COUNT and policy['notify_on_failure']:
+            elif not uncertain and healed['consecutive'] == ESCALATION_COUNT:
                 notices.append(_notice('stall_escalation', cause, stall_decision_text([ref], []), now))
         elif episode['count'] == 1:
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:

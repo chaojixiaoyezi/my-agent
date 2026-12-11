@@ -70,6 +70,7 @@ from .monitor_state import (
     recent_monitor_rows,
     set_monitor_description,
 )
+from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings
 from .policy import normalize_policy
 from .postcheck import POSTCHECK_SCHEMA, normalize_postcheck
 from .repository import (
@@ -435,6 +436,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "cron": {"type": "string", "description": "五段 cron 表达式（分 时 日 月 周）。"},
                 "timezone": {"type": "string", "description": "IANA 时区，如 Asia/Shanghai。"},
                 "misfire_grace_seconds": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "错过后允许补执行的秒数。"},
+                "notice_policy": {"type": "object", "description": "创建或更新监控的提醒。只改给出的开关，需要本人决定时仍会询问。",
+                    "properties": {
+                        "notify_on_failure": {"type": "boolean", "description": "确定失败时提醒，默认开启。"},
+                        "notify_on_recovery": {"type": "boolean", "description": "从失败恢复时提醒，默认开启。"}},
+                    "additionalProperties": False},
                 "policy": {"type": "object", "description": "可选运行策略；不提供保持原行为。超宽限可跳过或合并补一次，失败只影响以后周期，不重放已执行动作。",
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "错过执行窗口后的处理策略：skip 跳过逾期周期，coalesce 合并补跑一次。"},
@@ -621,6 +627,8 @@ class ScheduleTool(BaseTool):
             return _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
         except ScheduleDeliveryTargetUnauthorized as exc:
             return _error(str(exc), exc.error_code, metadata_only=metadata_only, exception_type=type(exc).__name__)
+        except NoticePolicyError as exc:
+            return _error(str(exc), "TOOL_INVALID_ARGUMENTS", next_action="请在 notice_policy 中填写布尔开关，例如 notify_on_failure=false。")
         except ScheduleValidationError as exc:
             return _error(str(exc), "SCHEDULER_INVALID_SCHEDULE", metadata_only=metadata_only, exception_type=type(exc).__name__)
         except SchedulerNotFoundError as exc:
@@ -969,6 +977,7 @@ class ScheduleTool(BaseTool):
                 source_thread_id=source_thread_id,
                 now=current,
                 policy=policy,
+                notice_policy=params.get("notice_policy"),
                 execution=execution,
                 precheck=precheck,
                 postcheck=postcheck,
@@ -991,7 +1000,7 @@ class ScheduleTool(BaseTool):
     # 函数用途: 将公开policy别名转换成唯一delivery字段，并在原CAS前验证目标，保留null关闭预检的含义。
     def _update_patch(self, params: dict[str, object], prepared) -> dict[str, object] | ToolHandlerOutcome:
         patch: dict[str, object] = {}
-        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "execution", "execution_target", "precheck", "postcheck", "delivery", "rules"):
+        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "execution_target", "precheck", "postcheck", "delivery", "rules"):
             if key in params:
                 patch[key] = params[key]
         delivery = delivery_from_params(params)
@@ -1210,6 +1219,8 @@ def _recent_monitor_window_seconds(agent: object) -> int:
 def _monitor_asset_input(action: str, params: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
     cleaned = {key: value for key, value in params.items()
                if key not in {"description", "uses", "new_monitor_basis", "allow_self_repair", "change_basis"}}
+    if "notice_policy" in cleaned:
+        cleaned["notice_policy"] = notice_switch_patch(cleaned["notice_policy"])
     allow_self_repair = params.get("allow_self_repair")
     if allow_self_repair is not None and type(allow_self_repair) is not bool:
         raise MonitorAssetInputError("TOOL_INVALID_ARGUMENTS", "allow_self_repair 必须是 true 或 false")
@@ -1360,6 +1371,7 @@ def _job_projection(
         "last_run_status": run_state.get("last_run_status") or "",
         "last_error_code": run_state.get("last_error_code") or "",
         "policy": normalize_policy(job.get("policy")),
+        "notice_policy": notice_switch_settings(job),
         "execution": normalize_execution(job.get("execution")),
         "delivery": normalize_delivery(job.get("delivery")),
         "notification_binding_version": int((job.get('notification_binding') or {}).get('version') or 0),
@@ -1526,7 +1538,7 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
     return payload
 
 
-_UPDATE_FIELD_KEYS = frozenset({"name", "prompt", "misfire_grace_seconds", "policy", "execution", "execution_target",
+_UPDATE_FIELD_KEYS = frozenset({"name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "execution_target",
                                 "precheck", "postcheck", "delivery", "rules", "skill_ids", "schedule_kind", "at",
                                 "after_seconds", "every_seconds", "anchor_at", "cron", "timezone", "event_source",
                                 "delivery_policy", "notify_mode"})

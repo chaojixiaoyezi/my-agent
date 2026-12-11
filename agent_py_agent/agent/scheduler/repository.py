@@ -91,7 +91,7 @@ from .history_index import (
     history_source_anchor,
     history_source_extends,
 )
-from .monitor_attention import update_attention_due
+from .monitor_attention import normalize_notice_policy, update_attention_due
 from .monitor_state import (
     adapt_definition_generations,
     close_batch,
@@ -509,6 +509,7 @@ class SchedulerJobCreateRequest:
     execution_target: object = field(default=None, kw_only=True)
     business_context: object = field(default=None, kw_only=True, metadata={"host_only": True})
     postcheck: object = field(default=None, kw_only=True)
+    notice_policy: object = field(default=None, kw_only=True)
     # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
     asset_change: object = field(default=None, kw_only=True)
 
@@ -627,6 +628,12 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             job = self._require_mutable_job(store, job_id, expected_version)
+            if 'notice_policy' in patch:
+                patch = dict(patch)
+                change = patch.pop('notice_policy')
+                normalized = normalize_notice_policy(change)
+                job = {**job, 'notice_policy': {**(job.get('notice_policy') or {}),
+                                                **{key: normalized[key] for key in change or ()}}}
             updated = sync_definition_generations(_updated_job(job, patch, now=current), job)
             from .delivery_policy import validate_repository_delivery
             validate_repository_delivery(self, updated.get("delivery"))
@@ -4860,6 +4867,7 @@ def _new_job_payload(
     precheck = normalize_precheck(request.precheck)
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
+    notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
     thread = request.thread_id
     if not thread:
         raise ScheduleValidationError("thread_id is required")
@@ -4874,6 +4882,7 @@ def _new_job_payload(
                 "schedule": normalized_schedule,
                 "skill_refs": normalized_refs,
                 "policy": policy,
+                **notices,
                 "execution": execution,
                 "execution_target": target,
                 **({'business_context': business} if business is not None else {}),
@@ -4906,6 +4915,7 @@ def _new_job_payload(
         "delivery": delivery,
         "skill_refs": normalized_refs,
         "policy": policy,
+        **notices,
         "execution": execution,
         "precheck": precheck,
         "postcheck": postcheck,
