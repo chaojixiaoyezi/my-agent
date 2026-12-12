@@ -240,3 +240,31 @@ def test_pending_index_requires_initial_validation(listing, monkeypatch):
         report = store.list_pending_completion_records_report()
         assert not report.load_errors and len(report.records) == 2
     assert scans == [store.root]
+
+
+@pytest.mark.parametrize("changed", ["bg-first", "bg-last"])
+def test_deadline_carries_only_unvisited_tail(listing, monkeypatch, changed):
+    store, _, _ = listing
+    old = time.time() - 10
+    for record in _full(store):
+        os.utime(store.record_path(record["session_id"]), (old, old))
+    assert not store.list_records()[1]
+    previous = storage._process_record_files(store.root)
+    path = store.record_path(changed)
+    assert path.name in previous.entries
+    path.write_text("broken", encoding="utf-8")
+    clock = [0.0]
+    original = storage.read_process_record
+
+    def read(root, sid):
+        if sid == changed:
+            clock[0] += 0.02
+        return original(root, sid)
+
+    monkeypatch.setattr(storage, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    monkeypatch.setattr(storage, "read_process_record", read)
+    rows, errors = store._scan_records_projection(scan_budget={"max_ms": 10})
+    assert not rows and errors[0]["reason"] == "deadline"
+    saved = storage._process_record_files(store.root)
+    assert saved.validated_at == previous.validated_at
+    assert saved.entries == {k: v for k, v in previous.entries.items() if k != path.name}

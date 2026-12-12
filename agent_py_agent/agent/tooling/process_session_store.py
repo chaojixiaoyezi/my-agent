@@ -586,11 +586,14 @@ class ProcessSessionTransaction:
         skip_settled = skip_settled and previous is not None and previous.fresh(scanned_at)
         current: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
         reused_unverified = False
+        names.sort()
+        visited = 0
         dir_fd = open_directory_beneath(self.root, ()) if previous is not None and names and _STAT_BY_DIR_FD else None
         try:
-            for name, inode in sorted(names):
+            for name, inode in names:
                 if clock() >= deadline:
                     raise ProcessSessionScanIncomplete("deadline")
+                visited += 1
                 try:
                     if previous is None:
                         record = self.load(Path(name).stem)
@@ -613,10 +616,10 @@ class ProcessSessionTransaction:
             if clock() >= deadline:
                 raise ProcessSessionScanIncomplete("deadline")
         except ProcessSessionScanIncomplete as exc:
-            if exc.reason == "deadline" and previous is not None and current:
+            if exc.reason == "deadline" and previous is not None and visited:
                 # 名称以本次完整枚举为界，绝不累积已删除文件；保留旧表中未及检查的尾部。
-                for name, _ in names:
-                    if name not in current and name in previous.entries:
+                for name, _ in islice(names, visited, None):
+                    if name in previous.entries:
                         current[name] = previous.entries[name]
                 _store_process_record_files(self.root, _ProcessRecordFiles(current, previous.validated_at))
             raise
