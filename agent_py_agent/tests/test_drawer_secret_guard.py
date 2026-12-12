@@ -185,6 +185,13 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
                 params['inputs'] = {case: True}
             result = pool._tool(space, 'scripts', params)
         receipt = json.loads(result.output)
+        if case in ('encoded', 'timeout', 'deadline'):
+            # 未结算的操作禁止重放；公开的脚本回执保留在工具结果的结构化字段里。
+            details = result.metadata['handler_details']
+            assert result.effect_outcome == details['effect_outcome'] == details['credential_execution']['effect_outcome']
+            assert receipt['reported_error_code'] == result.metadata['reported_error_code'] == details['error_code']
+            assert result.retryable is False
+            receipt = details
         assert receipt['started'] is True
         if case == 'echo':
             assert result.ok
@@ -209,7 +216,7 @@ def test_credential_drawer(tmp_path, kind, case, caplog, monkeypatch):
             return
         assert receipt['error_code'] == ('CANCELLED' if case == 'cancel' else 'SCRIPT_DRAWER_CREDENTIAL_QUARANTINED')
         if case == 'encoded':
-            assert receipt['exit_code'] == 9
+            assert receipt['exit_code'] == 9 and receipt['cleanup_failed'] is False
             for name in ('standard', 'urlsafe', 'quoted', 'escaped'):
                 assert 'cache/' + name in receipt['error_message']
             assert '[已隐藏]' in receipt['error_message']
