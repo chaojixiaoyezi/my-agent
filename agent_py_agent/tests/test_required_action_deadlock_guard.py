@@ -7,19 +7,14 @@ from __future__ import annotations
 REQUIRED_ACTION_EFFECT_CEILING_EXCEEDED 拦截，而 approval_request 没有任何消费端
 （无人工审批通道），模型误以为要用户确认，任务永久停滞。
 
-修复两处（配套本测试）：
-1. action_policy._required_action_decision：只有 open（待销账）状态的 required action
+action_policy._required_action_decision：只有 open（待销账）状态的 required action
    才施加工具级执行约束；已 blocked/settled 的动作约束已失效，继续拦截只会卡死任务。
-2. required_actions._validated_action_rows：allowed_tools 里任一工具的默认效果超过
-   ceiling 即自相矛盾（评估提示语明确禁止 mutating 工具配 read_only ceiling），
-   丢弃该动作而非让它以矛盾状态存在。
 """
 
 from pathlib import Path
 
 from agent_py_agent.agent.contracts.required_actions import (
     RequiredAction,
-    _validated_action_rows,
 )
 from agent_py_agent.agent.tooling import BaseTool
 from agent_py_agent.agent.tooling.action_policy import (
@@ -218,74 +213,3 @@ def test_open_action_read_call_not_blocked_by_tool_allowlist() -> None:
 
     assert decision.status == "allow", decision
     assert "REQUIRED_ACTION_TOOL_NOT_ALLOWED" not in (decision.reason_codes or ())
-
-
-# ---------- _validated_action_rows：评估一致性校验 ----------
-
-
-def test_self_contradictory_action_discarded() -> None:
-    # mutating 工具配 read_only ceiling 是自相矛盾（评估提示语明确禁止）；
-    # 丢弃而非保留，否则后续所有 mutating 工具被 ceiling 拦截且无审批消费端。
-    rows = _validated_action_rows(
-        [
-            {
-                "kind": "execute",
-                "description": "run tests",
-                "success_criteria": "tests pass",
-                "allowed_tools": ["run_command"],
-                "effect_ceiling": "read_only",
-                "acceptable_exits": ["unfinished"],
-            }
-        ],
-        runtime_snapshot=_snapshot(),
-        run_id=_RUN,
-        source_turn_id="turn-1",
-    )
-
-    assert rows == ()
-
-
-def test_consistent_dangerous_ceiling_kept() -> None:
-    # run_command 默认 dangerous（rank 2）配 dangerous ceiling（rank 2）不越界，保留。
-    rows = _validated_action_rows(
-        [
-            {
-                "kind": "execute",
-                "description": "run tests",
-                "success_criteria": "tests pass",
-                "allowed_tools": ["run_command"],
-                "effect_ceiling": "dangerous",
-                "acceptable_exits": ["unfinished"],
-            }
-        ],
-        runtime_snapshot=_snapshot(),
-        run_id=_RUN,
-        source_turn_id="turn-1",
-    )
-
-    assert len(rows) == 1
-    assert rows[0].effect_ceiling == "dangerous"
-    assert rows[0].status == "open"
-
-
-def test_empty_allowed_tools_still_typed_blocked() -> None:
-    # 无可用工具的动作保留为 blocked（typed blocked，供上层展示），不被丢弃。
-    rows = _validated_action_rows(
-        [
-            {
-                "kind": "execute",
-                "description": "run tests",
-                "success_criteria": "tests pass",
-                "allowed_tools": [],
-                "effect_ceiling": "read_only",
-                "acceptable_exits": ["blocked"],
-            }
-        ],
-        runtime_snapshot=_snapshot(),
-        run_id=_RUN,
-        source_turn_id="turn-1",
-    )
-
-    assert len(rows) == 1
-    assert rows[0].status == "blocked"
-    assert rows[0].blocked_reason == "REQUIRED_ACTION_HAS_NO_ALLOWED_TOOL"

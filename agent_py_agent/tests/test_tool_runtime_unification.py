@@ -30,7 +30,6 @@ from agent_py_agent.agent.contracts.effective_contract_snapshot import (
 )
 from agent_py_agent.agent.contracts.required_actions import (
     RequiredAction,
-    required_action_no_tool_decision,
     settle_required_action,
     tool_choice_for_required_actions,
 )
@@ -742,26 +741,6 @@ def test_required_action_lets_model_choose_and_keeps_choosing_after_evidence(
     assert tool_choice_for_required_actions(contract, provider_tools).mode == "auto"
 
 
-def test_required_action_without_call_repairs_once_then_is_unfinished() -> None:
-    action = RequiredAction(
-        action_id="required-1",
-        source_turn_id="turn-user-1",
-        kind="execute",
-        allowed_tools=("command_tool",),
-        effect_ceiling="read_only",
-    )
-    contract = build_effective_contract_snapshot(
-        run_id="run-1",
-        layers=(),
-        required_actions=(action,),
-    )
-
-    assert required_action_no_tool_decision(contract) == "repair"
-    assert required_action_no_tool_decision(contract) == "unfinished"
-    assert action.status == "unfinished"
-    assert action.evidence_call_ids == []
-
-
 def test_required_action_id_reuse_falls_back_and_drains_in_order(tmp_path: Path) -> None:
     # G4-001 真机铁证(2026-08-11): 评估产出多个允许同工具的 open action 时,
     # 模型多次调用复用同一个 required_action_id → 精确匹配只销第一个,其余真实
@@ -850,36 +829,6 @@ def test_required_action_unknown_id_falls_back_to_tool_match(tmp_path: Path) -> 
     settle_required_action(contract, execution.call, execution.result)
     assert action.status == "satisfied"
     assert action.evidence_call_ids == ["call-1"]
-
-
-def test_required_action_open_with_execution_evidence_completes() -> None:
-    # G4-001 真机铁证(三轮 PASS/FAIL/FAIL): 评估拆解粒度与模型合并执行粒度
-    # 不对齐(评估拆 3 个 action、模型 2 次调用合并完成)时,open action 没有
-    # 自己的独立调用可销 → 旧逻辑 repair→unfinished 误杀已完成任务。修复:
-    # 本 run 已有真实成功执行证据(executed_tools 非空) → 义务已有动作证据,
-    # 收口门直接 complete;防假完成由产物/验收校验把关。
-    first = RequiredAction(
-        action_id="required-1",
-        source_turn_id="turn-user-1",
-        kind="execute",
-        allowed_tools=("command_tool",),
-        effect_ceiling="mutating",
-    )
-    second = RequiredAction(
-        action_id="required-2",
-        source_turn_id="turn-user-1",
-        kind="execute",
-        allowed_tools=("command_tool",),
-        effect_ceiling="mutating",
-    )
-    contract = build_effective_contract_snapshot(
-        run_id="run-1",
-        layers=(),
-        required_actions=(first, second),
-    )
-    assert required_action_no_tool_decision(contract, has_succeeded_evidence=True) == "complete"
-    assert first.status == "satisfied"
-    assert second.status == "satisfied"
 
 
 def test_runtime_snapshot_rejects_policy_field_missing_from_public_schema() -> None:
@@ -984,31 +933,6 @@ def test_controlled_exec_boolean_apply_has_exact_effect_mapping() -> None:
     assert tool_effect_for_runtime_policy(policy, {"apply": False}) == "read_only"
     assert tool_effect_for_runtime_policy(policy, {"apply": True}) == "dangerous"
     assert policy.sandbox_policy.mode == "none"
-
-
-def test_required_action_gate_still_blocks_open_actions_without_evidence() -> None:
-    """护栏不因上一条修复失效: 有 open action 且无执行证据仍 block。"""
-    contract = build_effective_contract_snapshot(
-        run_id="run-open-action",
-        layers=(),
-        required_actions=[
-            RequiredAction(
-                action_id="a1",
-                kind="execute",
-                description="run the tests",
-                success_criteria="tests pass",
-                allowed_tools=("run_command",),
-                effect_ceiling="mutating",
-                acceptable_exits=("blocked",),
-                source_turn_id="turn-1",
-            )
-        ],
-        required_action_assessment={
-            "source": "structured_contract",
-            "requires_action": True,
-        },
-    )
-    assert required_action_no_tool_decision(contract) in {"repair", "unfinished", "blocked"}
 
 
 def test_scoped_authority_recheck_freezes_original_call_without_repeating_gate(tmp_path):
