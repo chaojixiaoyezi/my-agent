@@ -2189,11 +2189,17 @@ def _hydrate_observation_targets(path: Path, rows: list[MemoryCandidate], observ
 
 # LLM: 按最后变更时间冷却；只归档现有schema允许cold_detail_ref的三类终态，withdrawn/expired保原热行；负阈值拒绝。
 # 函数用途: 在调用方允许的终态中，选择超过年龄或容量阈值且至少冷却一天的热行。
-def _terminal_compaction_indices(rows, now, cutoff, maximum, *, statuses=frozenset({"promoted", "superseded", "rejected"})):
+def _terminal_compaction_indices(rows, now, cutoff, maximum, *, checkpoint=None, statuses=frozenset({"promoted", "superseded", "rejected"})):
     if type(maximum) is not int or maximum < 0:
         raise ValueError("max_hot_terminal must be a nonnegative integer")
-    eligible = [index for index, row in enumerate(rows) if row.status in statuses
-                and not row.cold_detail_ref and not row.content_redacted_at]
+    eligible = []
+    for index in range(len(rows)):
+        # 分片账本按序号延迟读盘。必须在取下一条前检查，不能把半份扫描当作完整容量依据。
+        if checkpoint is not None:
+            checkpoint()
+        row = rows[index]
+        if row.status in statuses and not row.cold_detail_ref and not row.content_redacted_at:
+            eligible.append(index)
     eligible.sort(key=lambda index: (rows[index].updated_at, rows[index].candidate_id))
     overflow = max(0, len(eligible) - maximum)
     return [index for position, index in enumerate(eligible)
@@ -2203,9 +2209,11 @@ def _terminal_compaction_indices(rows, now, cutoff, maximum, *, statuses=frozens
 
 # LLM: 每月保持全版本详情且按ID/hash幂等，归档先于热替换；冻结绑定后清引用，保持去重与schema不变量。
 # 函数用途: 生成私有月归档文本和合法热stub，尚不执行任何写入。
-def _prepare_cold_compaction(path, rows, indices):
+def _prepare_cold_compaction(path, rows, indices, *, checkpoint=None):
     result, months = list(rows), {}
     for index in indices:
+        if checkpoint is not None:
+            checkpoint()
         item = rows[index]
         name = item.updated_at[:7] + ".jsonl"
         if name not in months:
@@ -2308,14 +2316,19 @@ def _parse_candidate_ledger(path: Path, *, project=None):
 # LLM: quota先于原候选锁；所有冷计划在热写前统一准入，失败保留可重试的完整热行且失效缓存。
 # 函数用途: 编排终态归档准备与archive-first提交，不扩大服务类职责。
 def _compact_terminal_candidates(service, before, maximum, now):
+    from ..conversation.background_shutdown import check_maintenance_admission
+
+    check_maintenance_admission()
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = (before or current - timedelta(days=30)).astimezone(timezone.utc)
     with _quota_admission(service.quota_enforcer) as admission, service._locked_candidates():
         rows = service._load_unlocked()
-        selected = _terminal_compaction_indices(rows, current, cutoff, maximum)
+        selected = _terminal_compaction_indices(rows, current, cutoff, maximum, checkpoint=check_maintenance_admission)
+        check_maintenance_admission()
         if not selected:
             return 0
-        rows, archives = _prepare_cold_compaction(service.path, rows, selected)
+        rows, archives = _prepare_cold_compaction(service.path, rows, selected, checkpoint=check_maintenance_admission)
+        check_maintenance_admission()
         _write_candidates_unlocked(service.path, rows, admission=admission, cold_changes=archives)
         return len(selected)
 

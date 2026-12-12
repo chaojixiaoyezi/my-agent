@@ -426,6 +426,18 @@ def _lane_ref(lane):
     return None
 
 
+def check_maintenance_admission():
+    """在可丢弃的规划边界让出执行权。已开始的事务不在这里中断。"""
+    item = _CURRENT.get()
+    control = item.owner if item is not None else _COMMIT_CONTROL.get()
+    if control is None:
+        return
+    from ..gateway_parts.restart_service import restart_draining
+
+    if not control.admit_maintenance_stage() or restart_draining():
+        raise BackgroundAdmissionClosed("网关正在排空，未提交的维护将在下次扫描时继续。")
+
+
 def _queued_future(future):
     from concurrent.futures import Future
 

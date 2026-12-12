@@ -47,6 +47,7 @@ from ..agent.conversation import (
     BackgroundMainAgentScheduler,
 )
 from ..agent.conversation.background_shutdown import (
+    BackgroundAdmissionClosed,
     BackgroundCommitRefused,
     BackgroundShutdown,
     commit_transition_gate,
@@ -4962,6 +4963,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     def _run_memory_curator(self, agent: object, label: str) -> object:
         try:
             result = agent.memory_curator.run_if_due()
+        except BackgroundAdmissionClosed:
+            raise
         except Exception as exc:
             _print_gateway_loop_error("gateway_memory_curator.iteration", label, exc)
             return None
@@ -5585,6 +5588,8 @@ def _run_memory_curator_maintenance(agent: object, label: str) -> object:
         return None
     try:
         return run_maint()
+    except BackgroundAdmissionClosed:
+        raise
     except Exception as exc:
         _print_gateway_loop_error("gateway_memory_curator.maintenance", label, exc)
         return None
