@@ -1,5 +1,5 @@
 # 模块用途: ROUTE-04 合同回归：/route true|false 经真实 Gateway 控制入口写入当前绑定线程并持久，受理快照冻结；
-#   辅助路由只认严格结构化 kind，解释性文字、额外字段或未知能力不被解析或回退为聊天；chat 例外保持正常回合，
+#   辅助路由只认严格结构化 kind，无效结果在重试耗尽后落盘为 chat；chat 例外保持正常回合，
 #   task 走耐久 SessionTask 与零工具接单。只用 tmp 隔离 home、脚本供应商与记录 IM，不是线上证据。
 from __future__ import annotations
 
@@ -124,13 +124,14 @@ def _dispatch_context(tmp_path):
     ('{"kind": "chat", "package_ids": [], "reason": "small read-only"}', '{"kind": "Chat", "package_ids": []}'),
     ('{"kind": "task", "package_ids": ["invented-pack"]}', '{"kind": "chat", "package_ids": "none"}'),
 ], ids=['prose', 'extra-field-and-case', 'invented-capability'])
-def test_invalid_route_choice_fails_closed_without_chat_fallback_or_task(tmp_path, monkeypatch, replies):
+def test_invalid_route_choice_persists_chat_fallback_without_task(tmp_path, monkeypatch, caplog, replies):
     agent, source, context = _dispatch_context(tmp_path)
     seen = _scripted_router(monkeypatch, *replies)
-    with pytest.raises(DataCorruptionError):
-        prepare_im_task_dispatch(context, source, '读一下 README 告诉我版本号')
+    assert prepare_im_task_dispatch(context, source, '读一下 README 告诉我版本号') is None
     assert len(seen) == 2 and _tasks(agent) == []
-    assert im_task_routing.IM_ROUTING_KEY not in json.loads(context.request_path.read_text(encoding='utf-8'))
+    marker = json.loads(context.request_path.read_text(encoding='utf-8'))[im_task_routing.IM_ROUTING_KEY]
+    assert (marker['kind'], marker['package_refs']) == ('chat', [])
+    assert 'ROUTE_CLASSIFICATION_FALLBACK attempt_count=2 validation_stage=route_schema' in caplog.text
 
 
 def test_chat_choice_is_persisted_once_and_replay_never_reselects(tmp_path, monkeypatch):

@@ -80,12 +80,15 @@ TUI 原计划不迁移；已存在的 IM job 是否迁移、何时生效须单�
   能力配置允许 IM 委派、enable_subagents、owner/实时策略未禁用 create_subagents，且没有宿主结构化的
   `route_self_execution` 覆盖；消息正文里的“你自己做”等文字不改变派发方式。
 - delegated 请求由辅助路由返回严格结构 `{kind: chat|task, package_ids}`，结果写入原请求后重放不再重选。
-  解释性文字、额外字段、大小写变体或目录外能力 ID 不被解析；重试一次仍不合法则报错，不回退为 chat。
+  解释性文字、额外字段、大小写变体或目录外能力 ID 均视为无效结果。两次分类均无有效结构时，记录
+  `ROUTE_CLASSIFICATION_FALLBACK`（尝试次数、最后校验阶段、请求 ID），将 `chat` 与空能力引用写入原路由标记，
+  由原会话主代理按已有权限继续。本机 TUI 与飞书共用这条路径，原请求身份与标记一致性仍须通过校验。
 - 明确的 chat 例外只有：管理系统持久定时计划（创建、查询、修改、取消、立即触发已登记计划），
   日常问答与澄清，已有任务的查询/取消。需要文件读写、外部动作、交付产物或多步骤的工作都选 task，
   不确定也选 task；没有“小的只读任务可前台自做”例外。chat 在原聊天线程按普通回合（正常工具）处理。
 - task 经原派发入口创建耐久 SessionTask 与独立执行线程；本轮前台只是零工具的接单表达，不执行任务主体。
 - 回归：`test_business_v12_route_contract.py`（控制往返、冻结、结构化路由与 chat 例外）、
+  `test_im_task_routing_fallback.py`（TUI 与飞书的前台恢复和重放）、
   `test_v15_w11_route_command.py`、`test_im_delegation_single_speaker.py`。
 - 子代理完成后主代理按真实状态、产物 refs 和任务要求汇总并发送最终结果，保留用户要求的主代理交付链。
 - 汇总主代理在该任务的独立后台执行会话工作；共享同一 owner 的身份、人格和模型选择规则，
