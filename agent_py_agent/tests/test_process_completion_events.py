@@ -13,6 +13,7 @@ from agent_py_agent.agent.conversation.process_events import (
     task_has_pending_process_completion,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.tooling import process_registry as _process_registry_module
 from agent_py_agent.agent.tooling.process_registry import (
     BackgroundProcess,
     capture_process_birth_token,
@@ -129,7 +130,8 @@ def _fixture(tmp_path, status="exited", *, stopped=False):
     payload.update(schema=PROCESS_SESSION_SCHEMA, revision=0, activation_scope=None, retain_until_consumed=False,
                    execution_scope={"owner_home": str(owner), "thread_id": thread.thread_id,
                                     "root_task_id": "task-a", "run_id": "run-a", "attempt_id": "attempt-a"},
-                   launcher_pid=os.getpid(), launcher_birth_token=capture_process_birth_token(os.getpid()),
+                   launcher_pid=os.getpid(),
+                   launcher_birth_token=_process_registry_module.capture_process_birth_token(os.getpid()),
                    pid=99999999 if child_known else 0, pid_birth_token="test" if child_known else "",
                    child_pid=99999998 if child_known else 0, child_pid_birth_token="test-child" if child_known else "",
                    reserved_at=1.0, started_at=1.0 if child_known else 0, child_launch_started=child_known,
@@ -591,7 +593,7 @@ def test_legacy_birth_equivalence_never_rewrites_persisted_process_token(tmp_pat
     events = _legacy_completion_probe(monkeypatch, probe)
     _, _, authority = _fixture(tmp_path)
     payload = dict(authority.load("bg-test-notice").record)
-    payload.update(session_id="bg-legacy-cache", pid=probe.pid, pid_birth_token=probe.legacy,
+    payload.update(session_id="bg-legacy-cache", revision=0, pid=probe.pid, pid_birth_token=probe.legacy,
         status="running", exit_code=None, finished_at=None)
     payload = authority.write(payload)
     path = authority.root / "bg-legacy-cache.json"
