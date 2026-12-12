@@ -67,40 +67,23 @@ def test_home_doctor_reports_dangling_index_and_retention_advice(tmp_path: Path)
 def test_home_doctor_reports_backup_requests_and_grants(tmp_path: Path) -> None:
     from datetime import timedelta
 
-    from agent_py_agent.agent.user_space.capability_requests import (
-        CreateCapabilityRequest,
-        create_capability_request,
-    )
     from agent_py_agent.agent.user_space.home_doctor import build_home_doctor_report
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.temporary_grants import (
-        CreateTemporaryGrant,
-        create_temporary_grant,
-    )
 
     home = ensure_my_agent_home(tmp_path)
     now = datetime(2026, 6, 1, tzinfo=timezone.utc)
     manifest = home.system_backups_dir / "backup_20260601T000000Z" / "manifest.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text('{"mode":"snapshot","reason":"doctor"}', encoding="utf-8")
-    create_capability_request(
-        home,
-        CreateCapabilityRequest(
-            requested_by="agent-1",
-            capability="tool:browser",
-            reason="需要网页检查",
-            expires_at=(now + timedelta(hours=1)).isoformat(),
-        ),
-    )
-    create_temporary_grant(
-        home,
-        CreateTemporaryGrant(
-            granted_to="agent-1",
-            capability="filesystem.write",
-            path_prefix=str(home.owner_workspace_dir),
-            expires_at=(now + timedelta(hours=1)).isoformat(),
-        ),
-    )
+    expires = (now + timedelta(hours=1)).isoformat()
+    (home.owner_capability_requests_dir / "request_1.json").write_text(json.dumps({
+        "request_id": "request_1", "requested_by": "agent-1", "capability": "tool:browser",
+        "status": "open", "reason": "需要网页检查", "expires_at": expires,
+    }), encoding="utf-8")
+    (home.owner_temporary_grants_dir / "grant_1.json").write_text(json.dumps({
+        "grant_id": "grant_1", "granted_to": "agent-1", "capability": "filesystem.write",
+        "status": "active", "path_prefix": str(home.owner_workspace_dir), "expires_at": expires,
+    }), encoding="utf-8")
 
     report = build_home_doctor_report(home)
 

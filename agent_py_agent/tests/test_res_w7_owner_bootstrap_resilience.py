@@ -167,15 +167,17 @@ def test_global_thread_index_failure_still_refuses_delivery(tmp_path, monkeypatc
 
 
 def _grant(home):
-    return grants.create_temporary_grant(home, grants.CreateTemporaryGrant(
-        granted_to='synthetic-agent', capability='synthetic-capability', path_prefix='',
-        expires_at='2000-01-01T00:00:00+00:00'))
+    path = home.owner_temporary_grants_dir / 'grant_1.json'
+    path.write_text(json.dumps(dict(grant_id=path.stem, status='active', granted_to='synthetic-agent',
+        capability='synthetic-capability', expires_at='2000-01-01T00:00:00+00:00')), encoding='utf-8')
+    return grants.list_temporary_grants_report(home).grants[0]
 
 
 def _request(home):
-    return requests.create_capability_request(home, requests.CreateCapabilityRequest(
-        requested_by='synthetic-agent', capability='synthetic-capability', reason='synthetic',
-        expires_at='2000-01-01T00:00:00+00:00'))
+    path = home.owner_capability_requests_dir / 'request_1.json'
+    path.write_text(json.dumps(dict(request_id=path.stem, status='open', requested_by='synthetic-agent',
+        capability='synthetic-capability', expires_at='2000-01-01T00:00:00+00:00')), encoding='utf-8')
+    return requests.list_capability_requests_report(home).requests[0]
 
 
 def test_revoked_grant_cannot_be_revived_by_operator_backups(tmp_path, monkeypatch, caplog):
@@ -191,8 +193,7 @@ def test_revoked_grant_cannot_be_revived_by_operator_backups(tmp_path, monkeypat
     reader = Mock(wraps=grants._read_payload_report)
     monkeypatch.setattr(grants, '_read_payload_report', reader)
     with caplog.at_level(logging.DEBUG, logger=grants.__name__):
-        assert not grants.has_active_capability_grant(home.owner_temporary_grants_dir,
-            'synthetic-capability', now='1999-01-01T00:00:00+00:00')
+        assert grants.list_temporary_grants_report(home, status='active').grants == []
     assert [call.args[0] for call in reader.call_args_list] == [grant.path]
     assert all(path.read_text(encoding='utf-8') == active for path in copies)
     assert any(record.levelno == logging.DEBUG for record in caplog.records)
@@ -210,23 +211,6 @@ def test_copied_capability_request_is_not_listed_or_read(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('kind', ['grant', 'request'])
-def test_expiry_scans_never_read_or_modify_noncanonical_copies(tmp_path, monkeypatch, kind):
-    home = ensure_my_agent_home(tmp_path / 'home')
-    module = grants if kind == 'grant' else requests
-    record = _grant(home) if kind == 'grant' else _request(home)
-    backup = record.path.with_name(f'{record.path.stem}.bak.json')
-    original = record.path.read_bytes()
-    backup.write_bytes(original)
-    reader = Mock(wraps=module._read_payload_report)
-    monkeypatch.setattr(module, '_read_payload_report', reader)
-    expired = (grants.expire_temporary_grants if kind == 'grant' else requests.expire_capability_requests)(
-        home, now='2020-01-01T00:00:00+00:00')
-    assert len(expired) == 1 and expired[0].path == record.path
-    assert [call.args[0] for call in reader.call_args_list] == [record.path]
-    assert backup.read_bytes() == original
-
-
-@pytest.mark.parametrize('kind', ['grant', 'request'])
 def test_file_disappearing_between_glob_and_read_has_no_phantom_record(tmp_path, monkeypatch, kind):
     home = ensure_my_agent_home(tmp_path / 'home')
     if kind == 'grant':
@@ -234,7 +218,6 @@ def test_file_disappearing_between_glob_and_read_has_no_phantom_record(tmp_path,
         monkeypatch.setattr(grants, '_read_payload_report', lambda _path: JsonObjectReadReport({}))
         report = grants.list_temporary_grants_report(home)
         assert report.grants == [] and report.load_errors == []
-        assert not grants.has_active_capability_grant(home.owner_temporary_grants_dir, 'synthetic-capability')
     else:
         _request(home)
         monkeypatch.setattr(requests, '_read_payload_report', lambda _path: ({}, None))

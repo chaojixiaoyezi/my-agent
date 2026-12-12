@@ -7,12 +7,7 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
-    "CreateCapabilityRequest": ("capability_requests", "CreateCapabilityRequest"),
     "OwnerCapabilityRequest": ("capability_requests", "OwnerCapabilityRequest"),
-    "close_capability_request": ("capability_requests", "close_capability_request"),
-    "create_capability_request": ("capability_requests", "create_capability_request"),
-    "expire_capability_requests": ("capability_requests", "expire_capability_requests"),
-    "list_capability_requests": ("capability_requests", "list_capability_requests"),
     "MainContextBundleRequest": ("context_bundle", "MainContextBundleRequest"),
     "MainContextBundleResult": ("context_bundle", "MainContextBundleResult"),
     "build_main_context_bundle": ("context_bundle", "build_main_context_bundle"),
@@ -71,11 +66,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "EnsureRunWorkspaceRequest": ("run_workspace", "EnsureRunWorkspaceRequest"),
     "RunWorkspacePaths": ("run_workspace", "RunWorkspacePaths"),
     "ensure_run_workspace": ("run_workspace", "ensure_run_workspace"),
-    "CreateTemporaryGrant": ("temporary_grants", "CreateTemporaryGrant"),
     "OwnerTemporaryGrant": ("temporary_grants", "OwnerTemporaryGrant"),
     "TemporaryGrantsReport": ("temporary_grants", "TemporaryGrantsReport"),
-    "create_temporary_grant": ("temporary_grants", "create_temporary_grant"),
-    "expire_temporary_grants": ("temporary_grants", "expire_temporary_grants"),
     "list_temporary_grants": ("temporary_grants", "list_temporary_grants"),
     "list_temporary_grants_report": ("temporary_grants", "list_temporary_grants_report"),
     "OwnerRetentionPlan": ("home_retention", "OwnerRetentionPlan"),
