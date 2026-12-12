@@ -100,7 +100,9 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
         successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
         assert successor["background_resume_refs"] == marker["background_resume_refs"]
-        assert "background_future_unsettled" in capsys.readouterr().err
+        notice = capsys.readouterr().err
+        assert "后台会话或定时任务" in notice and "续办" in notice and marker["request_id"] in notice
+        assert row["claim_id"] not in notice and wake.wake_signal_id not in notice
         store.claims.finish({"thread_id": thread_id, "claim_id": claim.claim_id, "status": "cancelled"})
     reopened = ConversationStore(tmp_path / "conversations")
     pending = reopened.wakes.pending_one(wake.wake_signal_id)
@@ -239,7 +241,8 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
         assert result == (2 if wrong_birth else 0)
         assert sum(request is not None for request in observations) == 1
         output = capsys.readouterr()
-        assert "更新正在等待" in output.out
+        assert "正在等待当前回合和后台任务收尾" in output.out
+        assert "记忆整理" in output.out and "下次启动" not in output.out
         if wrong_birth:
             assert "restart_target_generation_changed" in read_json_file(context.paths.state)["restart_drain"]["reason"]
 

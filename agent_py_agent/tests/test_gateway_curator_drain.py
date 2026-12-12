@@ -282,3 +282,17 @@ def test_pause_before_next_model_group_keeps_first_commit(tmp_path, monkeypatch,
     control.resume_after_restart_cancel()
     assert service.run(reason="admin").status == "succeeded"
     assert default.threads_seen() == [{second}] and model.threads_seen() == [{first}]
+
+
+def test_reversible_drain_explains_continuation_in_place(capsys):
+    import os
+
+    from agent_py_agent.agent.gateway_parts.status_rendering import render_drain_progress
+
+    gateway_restart_handover._report_unsuccessful_drain({
+        "phase": "cancelled", "service_cleanup_started": False, "reason": "background_unsettled",
+        "unresolved_operation_refs": [{"reason": "background_curator_future_unsettled", "ref": "private-owner"}],
+    }, os.getpid())
+    for text in (capsys.readouterr().err, render_drain_progress("turn_wait"), render_drain_progress("tool_drain")):
+        assert "原进程" in text and "继续" in text and "记忆整理" in text
+        assert "下次启动" not in text and "private-owner" not in text
