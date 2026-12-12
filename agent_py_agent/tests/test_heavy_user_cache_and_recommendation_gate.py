@@ -15,7 +15,6 @@ from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.monitor_adapter import (
     list_monitor_badges,
     list_monitor_descriptors,
-    save_monitor_binding,
 )
 from agent_py_agent.agent.assets.workspace_assets import (
     AssetCatalogInitializing,
@@ -47,6 +46,7 @@ from agent_py_agent.agent.conversation.native_history import (
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.prompting_parts.cache_layout import prompt_cache_layout
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 
 # LLM: 只替代供应商生成与能力声明；目录、工具执行、线程写入和压缩均由原产品实现。
@@ -222,7 +222,7 @@ def _heavy_case(tmp_path, counts):
         ("script", f"fixed-script-{number:03d}") for number in range(script_count)
     }
     for number in range(5):
-        save_monitor_binding(
+        legacy_monitor(
             home,
             f"monitor-{number}",
             name=f"监控-{number}",

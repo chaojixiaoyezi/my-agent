@@ -12,6 +12,7 @@ from agent_py_agent.agent.scheduler.repository import (
     SchedulerRunFinish,
 )
 from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
+from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 
 def _repo(path):
@@ -297,7 +298,6 @@ def test_successful_monitor_only_records_json_object(tmp_path, monkeypatch, outp
 def test_monitor_descriptor_extracts_rule_and_precheck_asset_refs(tmp_path):
     from agent_py_agent.agent.assets.monitor_adapter import (
         get_monitor_descriptor,
-        save_monitor_binding,
     )
 
     repo = _repo(tmp_path)
@@ -307,7 +307,7 @@ def test_monitor_descriptor_extracts_rule_and_precheck_asset_refs(tmp_path):
         dict(req.rules[2], precheck={'tool_name': 'workflows', 'arguments': {'workflow_id': 'wf_2', 'action': 'get'}})]
     job = repo.update_job(job['job_id'], patch={'rules': rules}, expected_version=job['version'], now=950)
     home = tmp_path / 'owner'
-    save_monitor_binding(home, job['job_id'], workflow_ids=['bound_wf', 'wf_1'], script_ids=['bound_sc'])
+    legacy_monitor(home, job['job_id'], workflow_ids=['bound_wf', 'wf_1'], script_ids=['bound_sc'])
     job['precheck'] = {'tool_name': 'scripts', 'arguments': {'script_id': 'sc_top'}}
     descriptor = get_monitor_descriptor(home, job['job_id'], job)
     assert descriptor['refs'] == [

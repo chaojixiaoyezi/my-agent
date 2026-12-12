@@ -24,9 +24,7 @@ from agent_py_agent.agent.assets.descriptor import (
 from agent_py_agent.agent.assets.monitor_adapter import (
     get_monitor_descriptor,
     list_monitor_descriptors,
-    save_monitor_binding,
 )
-from agent_py_agent.agent.assets.monitor_composition import save_monitor_composition
 from agent_py_agent.agent.assets.mutation_ledger import AssetMutationLedger, freeze_asset_mutations
 from agent_py_agent.agent.assets.pitfalls import read_known_pitfalls
 from agent_py_agent.agent.assets.revision_history import (
@@ -55,7 +53,6 @@ from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.lessons import LessonRepository
 from agent_py_agent.agent.scheduler import schedule
 from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
-from agent_py_agent.agent.scheduler.pinned_targets import resolve_monitor_target
 from agent_py_agent.agent.tooling.datasources_tool import DatasourcesTool
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows.analysis_isolation import (
@@ -63,7 +60,6 @@ from agent_py_agent.agent.workflows.analysis_isolation import (
     resolve_analysis_isolation,
 )
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
-from agent_py_agent.agent.workflows.pinned_definitions import resolve_definition
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
 from agent_py_agent.tests.test_v15_w7_evolution_routes import verified_target
 from agent_py_agent.tests.test_v15_w7_replay_gate import InProcessReplayRunner

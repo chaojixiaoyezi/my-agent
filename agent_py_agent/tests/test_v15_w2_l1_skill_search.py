@@ -7,8 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.monitor_composition import save_monitor_composition
-from agent_py_agent.agent.assets.revision_history import latest_version
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import (
     WorkflowDefinition,
@@ -84,16 +82,16 @@ def _workflow(agent, identifier, *, scripts=(), metadata=None, enabled=True):
         WorkflowDefinition(descriptor, steps, body_markdown="WORKFLOW-SIDE-FILE-MUST-NOT-BE-READ"))
 
 
-# LLM: 通过真实宿主组合入口建立隐藏资产；移除当前基础定义但保留不可变历史，不向清单增加可见父。
-# 函数用途: 为只读搜索准备有真实宿主归属的隐藏工作流。
 def _hidden_workflow(agent, monitor_id, *, scripts=()):
     home = agent.home_paths.owner_home_dir
-    _workflow(agent, "base", scripts=scripts)
-    publication = latest_version(home, "workflow", "base")
-    saved = save_monitor_composition(home, monitor_id, "base", publication["version"], [])
-    store = WorkflowStore(home)
-    store.delete_workflow("base")
-    hidden = store.get_workflow(saved["workflow_id"])
+    identifier = f"monitor-{monitor_id}"
+    _workflow(agent, identifier, scripts=scripts)
+    path = home / "workflows" / identifier / "workflow.json"
+    payload = json.loads(path.read_bytes())
+    payload["metadata"].update(hidden=True, composition={"monitor_id": monitor_id},
+                               base_workflow_pin={"id": "base", "version": 1})
+    path.write_text(json.dumps(payload))
+    hidden = WorkflowStore(home).get_workflow(identifier)
     assert hidden.descriptor.metadata["hidden"] is True
     return hidden
 

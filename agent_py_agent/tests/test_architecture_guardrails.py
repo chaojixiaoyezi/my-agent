@@ -147,10 +147,6 @@ BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
         "Strict allowlist-validated telemetry query filter entry point "
         "keeps parameter count <= 6 while rejecting unknown filter keys."
     ),
-    "agent_py_agent/agent/assets/monitor_adapter.py:save_monitor_binding": (
-        "Strict allowlist-validated monitor binding writer "
-        "keeps parameter count <= 6 while rejecting unknown binding keys with TypeError."
-    ),
     "agent_py_agent/agent/assets/turn_extractor.py:search_user_turns": (
         "Strict allowlist-validated turn search filter entry point "
         "keeps parameter count <= 6 while rejecting unknown filter keys with TURN_SEARCH_INVALID_FILTER."

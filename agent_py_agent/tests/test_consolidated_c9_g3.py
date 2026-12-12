@@ -14,7 +14,7 @@ import pytest
 from agent_py_agent.agent.assets import _AssetStore
 from agent_py_agent.agent.assets.asset_metadata import HOST_MANAGED_METADATA_KEYS
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor, save_monitor_binding
+from agent_py_agent.agent.assets.monitor_adapter import get_monitor_descriptor
 from agent_py_agent.agent.assets.revision_history import (
     blob_get,
     get_version,
