@@ -271,18 +271,18 @@ def send_remote_push(url, secret, body, allowed_private_hosts, timeout):
 # LLM: agent只由组合根绑定；模型仅选择配置别名及事件正文，构造不读盘/解密/联网。
 # 类用途: 为主代理和监控提供单向事件投递及上下文分叉工具。
 class RemoteAgentPushTool(BaseTool):
-    model_spec = ToolModelSpec("remote_agent_push", "向已配置远端节点单向投递事件；只返回接收回执，不查询报告。",
+    model_spec = ToolModelSpec("remote_agent_push", "向已配置节点单向推送，仅返回接收回执。endpoint_ref 与 endpoint_url 二选一。",
         {"type": "object", "properties": {
-            "endpoint_ref": {"type": "string", "description": "宿主已登记的远端节点配置别名（优先于 endpoint_url 使用）。"},
-            "endpoint_url": {"type": "string", "description": "已配置白名单允许的目标远端节点 HTTPS/HTTP 接收地址；通常省略并改用 endpoint_ref。"},
-            "target_owner": {"type": "string", "description": "远端节点上的目标接收者 owner 标识（如 local/alice）。"},
-            "instruction": {"type": "string", "description": "单向投递给远端代理处理的明确任务指令正文。"},
-            "title": {"type": "string", "description": "可选远端会话或事件简短标题。"},
-            "idempotency_key": {"type": "string", "description": "本次推送的业务幂等键；同一事件重试须保持不变以防重复入队。"},
-            "source_thread_id": {"type": "string", "description": "可选本端来源会话 thread_id，需属于当前 owner 方可附加脱敏上下文。"},
-            "thread_reuse_key": {"type": "string", "description": "thread_mode=reuse_key 时用于复用远端同一会话的稳定键。"},
-            "thread_mode": {"type": "string", "enum": ["new_thread", "reuse_key"], "description": "远端会话投递模式：new_thread 新建会话，reuse_key 按 thread_reuse_key 复用会话。"},
-            "context_payload": {"type": "object", "description": "随事件单向附带的结构化脱敏上下文字典（勿放密钥或原始凭据）。"}},
+            "endpoint_ref": {"type": "string", "description": "已登记别名，私网用此项。"},
+            "endpoint_url": {"type": "string", "description": "已登记的完整接收地址。"},
+            "target_owner": {"type": "string", "description": "远端接收者的 owner 标识。"},
+            "instruction": {"type": "string", "description": "远端任务指令。"},
+            "title": {"type": "string", "description": "事件标题。"},
+            "idempotency_key": {"type": "string", "description": "同一事件重试沿用原键。"},
+            "source_thread_id": {"type": "string", "description": "附带本人来源会话的脱敏上下文。"},
+            "thread_reuse_key": {"type": "string", "description": "复用远端会话的稳定键。"},
+            "thread_mode": {"type": "string", "enum": ["new_thread", "reuse_key"], "description": "复用时选 reuse_key 并填 thread_reuse_key。"},
+            "context_payload": {"type": "object", "description": "脱敏上下文，禁传密钥或凭据。"}},
          "required": ["target_owner", "instruction", "idempotency_key"], "additionalProperties": False},
         hints=ToolModelHints(category="network",
             use_cases=(
@@ -297,7 +297,7 @@ class RemoteAgentPushTool(BaseTool):
             examples=(
                 '{"target_owner":"local/alice","endpoint_ref":"ops-node","instruction":"核查最新巡检告警并汇总","idempotency_key":"alert-20261114-01"}',
             ),
-            default_deferred=True, deferred_summary="单向推送事件与脱敏上下文到已配置节点"))
+            default_deferred=True, deferred_summary="向已配置远端节点推送事件"))
     runtime_policy = ToolRuntimePolicy(effect_resolver=EffectResolverPolicy(default_effect="mutating"),
         idempotency_policy=IdempotencyPolicy(scope="business"))
 
@@ -345,5 +345,13 @@ class RemoteAgentPushTool(BaseTool):
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, InvalidToken) as exc:
             code = exc.error_code if isinstance(exc, RemotePushError) else str(exc) if str(exc) in {
                 "REMOTE_PUSH_SOURCE_THREAD_DENIED", "REMOTE_PUSH_CONTEXT_TOO_LARGE"} else "REMOTE_PUSH_UNAVAILABLE"
+            next_action = {
+                "REMOTE_PUSH_ENDPOINT_INVALID": "已登记的 endpoint_ref 与 endpoint_url 二选一，请核对并只填一项。",
+                "REMOTE_PUSH_ENDPOINT_NOT_CONFIGURED": "未找到可用节点，请核对已授权的节点别名或完整接收地址。",
+                "REMOTE_AGENT_PUSH_NETWORK_DISABLED": "当前范围禁止联网，请停止推送并说明所需网络权限。",
+                "REMOTE_PUSH_SOURCE_THREAD_DENIED": "请核对本人的 source_thread_id，不附带会话时省略。",
+                "REMOTE_PUSH_CONTEXT_TOO_LARGE": "请缩减附带上下文并核对接收状态。",
+                "REMOTE_PUSH_ENDPOINT_DENIED": "节点地址不在允许范围，请核对已授权的节点别名。",
+            }.get(code, "请核对节点配置和接收状态，勿盲目重发。")
             return scrub_push_outcome(ToolHandlerOutcome("remote_agent_push", False, code, error_code=code,
-                effect_outcome="unknown" if sending else "not_started"), secret)
+                next_action=next_action, effect_outcome="unknown" if sending else "not_started"), secret)

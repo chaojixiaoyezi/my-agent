@@ -40,15 +40,15 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # R3-1 空间凭据池：request_credentials 只新增可选 alias(系统别名)/expiry_warning_seconds，credential_name 说明去掉“本人优先”；其余结构零改。
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
-    # #209 只移除创建项中的 audit_source_id 与 related_finding_id。
-    'create_subagents': '871cb0a4bf5fbeb4ecd8f107e665143130821239b5e7026756b754f82a0ec0b8',
-    'create_subagents_media': '31f8bac680cc382eee0d0790501ba8757300858305b4be6aa968e6aa2911942b',
-    'task_progress': 'c86032c3c99ec9d562d658b4b0e9503ee96974f4b6d98eaf309a2218c719b0d1',
+    # 精简派工、进度与目标说明，派工哈希直接覆盖含审核字段的完整原生定义。
+    'create_subagents': 'b5b2b703d502e218042d7fbed1bba0a98e2e5375e07cd0a2fe64f77de431d11d',
+    'create_subagents_media': '7d8c5a740ddb73f7d6e9a9a200834c0a43e284794ca935577b6354ec16f0a3e4',
+    'task_progress': '19c1da2f85e49ae0dd39905eaebef4a6109662f73cd96f0a3055a790beabeaba',
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
     'audit_records': 'aa673ba9ffe1500fbc8760f062cda9820d94da62fe34dd6440613e49b8b179ef',
     'request_credentials': '9efdd567efc357ab2a7a23340b3a5606ec449dba2376abf2a077c9e7934dc388',
-    'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
+    'update_goal': 'f9156b55a894e257e2111fc5193b3d6dd406e01e5546b65e5f361feba1476e41',
     # 打包格式和双语提示移入 declaration，供 schema_request 按字段读取。
     'package_build': '549103e839535678b535b1ba5e6fcb7dda082f2c28a66bbd4bda57da1012e15e',
 }
@@ -58,9 +58,11 @@ _SCHEMA_HASHES = {
 # 凭据卡说明保留登录编码、复用与确认合同，补充禁止静默缩小使用范围的提示。
 _DESCRIPTION_HASHES = {
     **_DESCRIPTION_HASHES,
+    'update_goal': '16054062ae7aef2b7dac49f478d334484b81256395af833269c0db9a50483da0',
+    'task_progress': '631629320ffcc5dcaaa3d0f3b697d9066a69ae09fd530d695cbd6c4280f9b188',
     'skill_search': '0231a850bb9f382aeb8a288f22db59da46c236a7fa0b91cc87148596cf538547',
     'remember': '3c1caae9d04bf663488f7f086d4db61158a8f320650cd3a48cc839888b0776c8',
-    'create_subagents': 'b653088995df2929e2d41b1e40a9ab6bfd014b46fedd8f86987810da58b29fa9',
+    'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
     'request_credentials': '59f5069852b823aac89e6527934a5941aa5679bab8dbc88706ff7c4b995d53b4',
     'audit_records': '7840cb38479495190236671b35db4a09bf8e45b1cf7f50521baef2136b58a0c9',
 }
@@ -78,28 +80,24 @@ def _specs():
     return result
 
 
-def _create_schema_legacy_view(schema):
-    """逐项锁定已声明的审核线索与说明增量，其余验证字段仍用原摘要核对。"""
-    result = deepcopy(schema)
-    item = result['properties']['items']['items']
+def _assert_create_schema_details(schema):
+    """直接校验精简后的说明，完整原生结构连同审核字段一起纳入摘要。"""
+    item = schema['properties']['items']['items']
     props = item['properties']
     assert 'review_requirement_id' not in item.get('required', [])
-    assert props.pop('review_requirement_id') == {'type': 'string', 'minLength': 1, 'maxLength': 128, 'description': '本次独立审核的候选编号。它是查询线索；审核时由宿主另核真实身份、原任务和版本。'}
-    assert props['allowed_tools']['description'] == '初始工具选择。普通角色仍会补齐默认发现和任务工具。创建时需要精确清单请用 delegation_constraints.permitted_tools。所有工具仍受父级授权上界约束。'
-    props['allowed_tools']['description'] = '一般省略；不完整列表不会剥夺子代理基础读写能力。'
+    assert props['review_requirement_id'] == {
+        'type': 'string', 'minLength': 1, 'maxLength': 128,
+        'description': '独立审核候选编号，宿主另核身份、任务和版本。',
+    }
+    assert props['allowed_tools']['description'] == '初选，普通角色会补齐默认工具。精确限制用 delegation_constraints.permitted_tools。'
     assert props['model'] == {
         'type': ['string', 'null'],
-        'description': ('仅当用户要求或任务需要独立模型时填写。需要独立选模但未知或未指定模型时先用 user_config/self_map 查看已配置档案。只选当前 owner 与父会话允许的可用配置；'
-                        '同名多配置用回执中的 id，不传地址或密钥。省略、空字符串或 null 都继承父级模型。'
-                        '每个 item 可分别选择；子孙默认继续继承其直接父级。'),
+        'description': '用 user_config 或 self_map 查获准的模型名或编号，同名用编号。省略、空串或 null 继承父级，勿传密钥。',
     }
     constraints = props['delegation_constraints']['properties']
-    assert constraints['permitted_tools'].pop('description') == '创建时的精确工具清单，覆盖 allowed_tools 的默认补齐，不能超过父级当前权限。后续缺失能力须走原 capability_request 和父级裁决。审批不能绕过宿主禁用项、路径围栏或不可扩大的授权上界。'
-    assert constraints['max_descendant_depth'].pop('description') == '交给该子代理的剩余后代代数（非根树绝对深度）：0 禁止它再派子代，1 允许再派一代；每次派工继承时减1，子代显式值必须小于父级原剩余值。省略表示继承父级剩余值减1；无父级限制时省略表示不加此限。'
-    reviewer = '- reviewer: 独立审核子代理；核对原任务的结构化候选与证据，沿原账本登记独立审核；不执行候选或代替发布。；适用=需要独立身份核对明确候选、版本和证据并登记审核。；不适用=未设置；能力=read_only\n'
-    assert props['role']['description'].count(reviewer) == 1
-    props['role']['description'] = props['role']['description'].replace(reviewer, '')
-    return result
+    assert constraints['permitted_tools']['description'] == '精确清单，覆盖 allowed_tools 的默认补齐。补权走 capability_request，审批不能绕过父级限制。'
+    assert constraints['max_descendant_depth']['description'] == '剩余代数，每代减一，0 禁止再派。'
+    assert props['role']['description'].count('reviewer 独立审核子代理 read_only') == 1
 
 
 # LLM: Canonical JSON includes descriptions as well as nested validation fields.
@@ -118,7 +116,7 @@ def _sha(value):
 def test_input_contract_is_unchanged(name):
     schema = _specs()[name].input_schema
     if name in {'create_subagents', 'create_subagents_media'}:
-        schema = _create_schema_legacy_view(schema)
+        _assert_create_schema_details(schema)
     assert _sha(schema) == _SCHEMA_HASHES[name]
 
 

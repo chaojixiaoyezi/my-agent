@@ -66,25 +66,25 @@ def test_create_subagents_model_spec_uses_template_index_not_full_prompt():
     assert "职责短标题" in item_schema["properties"]["description"]["description"]
     assert item_schema["required"] == ["goal"]
     assert list(item_schema["properties"])[:3] == ["goal", "persistent_goal", "covers"]
-    assert "承接现有open Todo时在covers复制exact id" in spec.description
-    assert "不要因为字段可选而漏掉" in item_schema["properties"]["covers"]["description"]
+    assert "承接未完成项时在 covers 复制原 id" in spec.description
+    assert "承接时勿漏" in item_schema["properties"]["covers"]["description"]
     assert item_schema["properties"]["description"]["maxLength"] == 240
     assert item_schema["properties"]["output_files"]["type"] == "array"
-    assert "交付身份与协调线索" in item_schema["properties"]["output_files"]["description"]
-    assert "同批多个 item 可以声明共同 task root" in item_schema["properties"]["output_files"]["description"]
-    assert "用户明确留给你的职责不可整体转交" in spec.description
-    assert "不重复child正在做的工作" in spec.description
-    assert "遵守用户对主代理实现范围的限制" in spec.description
-    assert "所有items立即并发，文字中的先后顺序不生效" in spec.description
-    assert "创建后生命周期事件自动通知父级，无需轮询" in spec.description
-    assert "依赖前项结果或可能修改同一文件/模块的任务须分批" in spec.description
-    assert "明确共同目录、独占范围、交付物与验收" in spec.description
+    assert "工作区内交付路径" in item_schema["properties"]["output_files"]["description"]
+    assert "可共享任务根目录" in item_schema["properties"]["output_files"]["description"]
+    assert "自己负责的工作勿转交" in spec.description
+    assert "勿重复下级工作" in spec.description
+    assert "遵守用户指定的分工" in spec.description
+    assert "同批立即并发，文字顺序无效" in spec.description
+    assert "生命周期事件自动通知父级，无需轮询" in spec.description
+    assert "相互依赖或可能写同一文件或模块时分批" in spec.description
+    assert "写清共同目录、独占范围、交付物与验收" in spec.description
     assert "互不重叠的文件或模块范围" in item_schema["properties"]["goal"]["description"]
-    assert "output_files仅为协调线索，不是写集、锁或授权" in spec.description
-    assert "一项或多项统一用items，每项goal必填" in spec.description
+    assert "output_files 不授予权限、不锁定写集" in spec.description
+    assert "items 每项必填 goal" in spec.description
     assert "没有查询或推进工具" not in spec.description
     assert "不能扩到兄弟目录" not in spec.description
-    assert "child沿原owner工作区授权" in spec.description
+    assert "沿用原工作区授权" in spec.description
     assert "work/child_outputs" not in item_schema["properties"]["output_files"]["description"]
 
 

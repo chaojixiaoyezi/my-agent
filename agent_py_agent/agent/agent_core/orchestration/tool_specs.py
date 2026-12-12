@@ -5,15 +5,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from ...subagents.role_templates import role_template_index_text
+from ...subagents import role_templates
 from ...tooling.models import ToolModelHints, ToolModelSpec
 from .tool_spec_data import (
     _CREATE_EXAMPLES,
     _CREATE_INPUT_MEDIA_DETAILS,
-    _CREATE_ITEM_PARAMETER_DETAILS,
     _CREATE_KEYWORDS,
     _CREATE_PARAMETER_DETAILS,
-    _CREATE_PARAMETERS,
     _CREATE_USE_CASES,
 )
 from .tool_spec_schemas import (
@@ -26,12 +24,10 @@ def _input_schema(
     parameters: dict[str, str],
     shapes: dict[str, object],
     *,
-    details: dict[str, str] | None = None,
     required: tuple[str, ...] = (),
 ) -> dict[str, object]:
-    descriptions = {**parameters, **(details or {})}
     properties: dict[str, object] = {}
-    for name, description in descriptions.items():
+    for name, description in parameters.items():
         raw_shape = shapes.get(name, {"type": "string"})
         shape = deepcopy(raw_shape) if isinstance(raw_shape, dict) else {"type": "string"}
         shape["description"] = description
@@ -63,25 +59,16 @@ def _hints(
 # LLM: 唯一items字段集保留完整语义，角色索引只在item说明出现；媒体开关不增加顶层重复字段。
 # 函数用途: 构造单项和多项共用的items模型schema。
 def _create_subagents_input_schema(*, input_media: bool = False) -> dict[str, object]:
-    parameters = {"items": "独立派工项；一项也用数组，每项有完整goal。", "batch_summary": "整批简述，不广播给孩子。"}
-    details = _with_role_template_index(
-        {**_CREATE_PARAMETER_DETAILS, **(_CREATE_INPUT_MEDIA_DETAILS if input_media else {})}
-    )
     schema = _input_schema(
-        parameters,
+        {"items": "一项也用数组。", "batch_summary": "整批简述，不向下级广播。"},
         create_parameter_schema(input_media=input_media),
         required=("items",),
     )
-    properties = schema.get("properties")
-    items_shape = properties.get("items") if isinstance(properties, dict) else None
-    item_shape = items_shape.get("items") if isinstance(items_shape, dict) else None
-    item_properties = item_shape.get("properties") if isinstance(item_shape, dict) else None
-    if isinstance(item_properties, dict):
-        descriptions = {**_CREATE_PARAMETERS, **details}
-        for name, shape in item_properties.items():
-            if isinstance(shape, dict):
-                shape["description"] = _CREATE_ITEM_PARAMETER_DETAILS.get(name, descriptions.get(name, name))
-    schema["properties"] = {name: shape for name, shape in schema["properties"].items() if name in {"items", "batch_summary"}}
+    details = _with_role_template_index(
+        {**_CREATE_PARAMETER_DETAILS, **(_CREATE_INPUT_MEDIA_DETAILS if input_media else {})}
+    )
+    for name, shape in schema["properties"]["items"]["items"]["properties"].items():
+        shape["description"] = details[name]
     return schema
 
 
@@ -91,15 +78,11 @@ def build_create_subagents_model_spec(*, input_media: bool = False) -> ToolModel
     return ToolModelSpec(
         name="create_subagents",
         description=(
-            "将边界清楚且能并行的独立工作交给直属下级；主、子、孙共用。一项或多项统一用items，每项goal必填；"
-            "所有items立即并发，文字中的先后顺序不生效。依赖前项结果或可能修改同一文件/模块的任务须分批。"
-            "明确共同目录、独占范围、交付物与验收；output_files仅为协调线索，不是写集、锁或授权。"
-            "承接现有open Todo时在covers复制exact id；返工先按原id重开，不能借无关id。child沿原owner工作区授权，"
-            "goal和路径不能扩权。创建后生命周期事件自动通知父级，无需轮询；回合结束后由新续跑回合交付结果，不改已返回响应。"
-            "本次交付依赖child时，在结束前等结果或明确阶段交付。优先完成自己负责的工作，只委派可独立部分；"
-            "用户明确留给你的职责不可整体转交，不重复child正在做的工作。等待时推进已授权且不冲突的工作，"
-            "关键结果须对照原始资料核验后整合测试；无有用工作时自然等待。遵守用户对主代理实现范围的限制；"
-            "接手child范围前确认其已结束或停止冲突操作，慢不等于失败，不盲目重复派工。"
+            "将独立工作派给直属子代理。items 每项必填 goal，写清共同目录、独占范围、交付物与验收。"
+            "同批立即并发，文字顺序无效。相互依赖或可能写同一文件或模块时分批。"
+            "遵守用户指定的分工，自己负责的工作勿转交，勿重复下级工作。"
+            "沿用原工作区授权，output_files 不授予权限、不锁定写集。承接未完成项时在 covers 复制原 id。"
+            "生命周期事件自动通知父级，无需轮询。核验后再整合交付。"
         ),
         input_schema=_create_subagents_input_schema(input_media=input_media),
         hints=_hints(
@@ -123,12 +106,12 @@ def build_task_progress_model_spec() -> ToolModelSpec:
     progress_item_schema = _task_progress_item_schema()
     coverage_target_schema = _task_progress_coverage_target_schema()
     parameters = {
-        "action": "read/update；不填默认read，首次建清单也用update；不负责续跑或完成判定。",
-        "run_id": "省略时读写当前运行计划。主代理跨回合补充同一会话的旧计划时，read 和 update 都传 read 返回的精确 run_id；这不会切换工作区或重启旧任务。子代理只能更新自己的计划。",
-        "summary": "可选。当前整体进展一句话",
-        "next_action": "可选。下一步最应该做什么",
-        "items": "可选。进度项列表，每项可含 id/title/status/evidence/notes/next",
-        "coverage": "可选。覆盖账本，含 goal/dimensions/targets；targets 每项使用 id/title/status/checks/evidence/notes/next。",
+        "action": "默认 read，新增或修改用 update。",
+        "run_id": "默认当前。主代理补写同会话旧计划时沿用 read 返回的编号，子代理只能更新自己的计划。",
+        "summary": "整体进展。",
+        "next_action": "下一步。",
+        "items": "逐项记事实和证据，新增须填 title。",
+        "coverage": "按对象和维度自查覆盖范围。",
     }
     property_schemas = {
         # 首次建清单也用update，旧create只在显式v1输入边界归一。
@@ -140,41 +123,37 @@ def build_task_progress_model_spec() -> ToolModelSpec:
         "coverage": {
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "覆盖账本总体目标说明（要覆盖哪些对象及达标要求）。"},
+                "goal": {"type": "string", "description": "覆盖目标。"},
                 "dimensions": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "每个覆盖对象需要核查的开放维度名称列表（与 targets[].checks 的键对应）。",
+                    "description": "核查维度，对应 checks 的键。",
                 },
                 "targets": {
                     "type": "array",
                     "items": coverage_target_schema,
-                    "description": "待覆盖目标对象数组；每项按稳定 id 记录各维度核查状态与证据引用。",
+                    "description": "逐项记录状态和证据。",
                 },
                 "coverage_requirement": {
                     "type": "string",
-                    "description": "可选。覆盖范围达标口径说明（软自检元数据，不替代系统验收硬门）。",
+                    "description": "达标口径。",
                 },
                 "enforcement": {
                     "type": "string",
-                    "description": "可选。覆盖自检提示级别说明（仅作模型续轮与复核参考）。",
+                    "description": "自查提示级别。",
                 },
             },
             "additionalProperties": False,
         },
     }
-    details = {
-        "items": "这是开放清单，不是业务模板。status 只用 pending/in_progress/done/skipped/blocked；completed/read/ok 这类说明写 notes/summary，不要写进 status。长文、长清单、逐章/逐项任务里，优先每个对象写一个 item；notes 写真实读到的短事实，evidence 写文件、offset/行号、artifact_ref 或来源说明。不要只写“章节001-012已覆盖”来代替逐项事实。返工规则见工具说明。",
-        "coverage": "这是开放世界覆盖清单，不限定对象类型。targets 可以是项目、论文、API、日志源、文件、模块或任何当前任务对象；checks 必须是对象映射，键由当前任务自己定义，值只写 pending/in_progress/done/skipped/blocked。长任务里建议边读、边分析、边写报告时更新，不要最后一次性随便打钩；范围进度和逐项事实最好分开写。它只是模型维护的软计划，不是系统完成判定。",
-    }
     return ToolModelSpec(
         name="task_progress",
         description=(
-            "读取或更新当前run的可选进度账本，不切会话/工作区，也不负责续跑或完成判定。复杂长任务建立稳定items并沿原id更新；"
-            "每项有证据完成时标done。原样委派open项时在child.covers复制exact id；未绑定child由父级按证据更新原项。"
-            "返工用原id、status=in_progress、correction=true重开，不拿无关项顶替。仍有可推进工作时继续；目标完成或真实阻塞时交付。"
+            "读写可选进度清单，不触发续跑或验收。沿用原 id，委派未完成项时复制到 covers。"
+            "status 和 checks 值只用 pending/in_progress/done/skipped/blocked。有证据才标 done。"
+            "返工传原 id、status=in_progress 和 correction=true。"
         ),
-        input_schema=_input_schema(parameters, property_schemas, details=details),
+        input_schema=_input_schema(parameters, property_schemas),
         hints=_task_progress_model_hints(),
     )
 
@@ -203,14 +182,14 @@ def _task_progress_model_hints() -> ToolModelHints:
 
 
 _TASK_PROGRESS_SHARED_ENTRY_DESCRIPTIONS: dict[str, str] = {
-    "title": "可读标题；新建进度项时必填，更新已有项备注或状态时可省略。",
-    "status": "条目状态：仅限 pending、in_progress、done、skipped 或 blocked（说明文字请填 notes/summary）。",
-    "evidence": "完成或阻塞的客观证据引用列表（如文件路径、行号范围、artifact_ref 或测试输出摘要）。",
-    "notes": "读取或执行过程中记录的简短客观事实说明。",
-    "next": "该条目下一步待执行的具体动作。",
-    "owner": "可选。承接该条目的负责人或子代理标识（如 run_id 或角色名）。",
-    "priority": "可选。条目优先级标记（字符串或整数，仅用于排序提示）。",
-    "updated_at": "可选。条目更新时间标记（如 ISO-8601 时间戳；通常由宿主维护）。",
+    "title": "条目标题。",
+    "status": "当前状态，说明写入 notes。",
+    "evidence": "路径、行号、产物引用或测试摘要。",
+    "notes": "事实简记。",
+    "next": "下一步。",
+    "owner": "负责人或代理编号。",
+    "priority": "排序提示，文本或整数。",
+    "updated_at": "更新时间，通常由宿主维护。",
 }
 
 
@@ -225,31 +204,31 @@ def _with_shared_progress_descriptions(properties: dict[str, dict[str, object]])
 # 函数用途: 让模型生成阶段就知道 Todo 必须填写 ID，备注更新仍可省略标题和状态，不替模型猜已有项。
 def _task_progress_item_schema() -> dict[str, object]:
     properties: dict[str, dict[str, object]] = {
-        "id": {"type": "string", "description": "稳定条目 ID；更新已有项或子代理 covers 绑定时必须使用原 ID。"},
+        "id": {"type": "string", "description": "稳定条目编号。"},
         "title": {"type": "string"},
         "status": {"type": "string"},
         "evidence": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"},
         "next": {"type": "string"},
-        "result": {"type": "string", "description": "可选。该进度项产出的结果摘要。"},
-        "outcome": {"type": "string", "description": "可选。该进度项的执行结果小结。"},
-        "conclusion": {"type": "string", "description": "可选。该进度项得出的核查结论。"},
-        "decision": {"type": "string", "description": "可选。围绕该进度项记录的关键取舍或决策。"},
-        "summary": {"type": "string", "description": "可选。单条进度项的一句话进展概括。"},
+        "result": {"type": "string", "description": "产出摘要。"},
+        "outcome": {"type": "string", "description": "执行结果。"},
+        "conclusion": {"type": "string", "description": "核查结论。"},
+        "decision": {"type": "string", "description": "关键决策。"},
+        "summary": {"type": "string", "description": "本项进展。"},
         "owner": {"type": "string"},
         "priority": {},
         "updated_at": {},
         "correction": {
             "type": "boolean",
-            "description": "可选。返工重开已完成项时设为 true，并配合原 id 与 status=in_progress。",
+            "description": "返工重开。",
         },
         "overwrite": {
             "type": "boolean",
-            "description": "可选。设为 true 时用本次传入字段覆盖已有项对应内容而非增量合并。",
+            "description": "覆盖同名字段，默认增量合并。",
         },
         "replace": {
             "type": "boolean",
-            "description": "可选。overwrite 的兼容布尔开关，显式替换同 id 旧条目字段。",
+            "description": "同 overwrite。",
         },
     }
     return {
@@ -264,13 +243,13 @@ def _task_progress_item_schema() -> dict[str, object]:
 # 函数用途: 构造覆盖对象的模型 JSON 形状。
 def _task_progress_coverage_target_schema() -> dict[str, object]:
     properties: dict[str, dict[str, object]] = {
-        "id": {"type": "string", "description": "被覆盖目标对象的稳定唯一 ID（如模块路径、项目名或章节号）。"},
+        "id": {"type": "string", "description": "稳定对象编号。"},
         "title": {"type": "string"},
         "status": {"type": "string"},
         "checks": {
             "type": "object",
             "additionalProperties": {"type": "string"},
-            "description": "维度名到状态的键值映射；键对应 coverage.dimensions，值仅限 pending/in_progress/done/skipped/blocked。",
+            "description": "维度名到状态的映射。",
         },
         "evidence": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"},
@@ -278,8 +257,8 @@ def _task_progress_coverage_target_schema() -> dict[str, object]:
         "owner": {"type": "string"},
         "priority": {},
         "updated_at": {},
-        "coverage_kind": {"type": "string", "description": "可选。覆盖对象类别标识（如 file、module、api、chapter）。"},
-        "source_ref": {"type": "string", "description": "可选。该覆盖对象的权威来源路径或引用标识。"},
+        "coverage_kind": {"type": "string", "description": "对象类别。"},
+        "source_ref": {"type": "string", "description": "来源路径或引用。"},
     }
     return {
         "type": "object",
@@ -294,14 +273,10 @@ def _task_progress_coverage_target_schema() -> dict[str, object]:
 def build_list_agents_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="list_agents",
-        description=(
-            "只读列出当前代理可见的主代理、子代理和孙代理状态，以及 read_order 中可直接读取的实际产物或终态报告。"
-            "没有结果引用不等于失败，不要猜内部目录或恢复文件。它不会启动、推进、等待、重试或取消任何代理；"
-            "正常工作不需要轮询，宿主仍会在直属下级发生结构化生命周期事件时自动唤醒父级。"
-        ),
+        description="只读代理树状态，按 read_order 读产物或报告。无引用不代表失败，事件自动通知，无需轮询。",
         input_schema=_input_schema(
             {
-                "run_id": "可选。查看一个已经知道的 run_id 及其子树；省略时查看当前任务可见代理树。",
+                "run_id": "指定子树，默认当前可见树。",
             },
             {"run_id": {"type": "string"}},
         ),
@@ -328,9 +303,9 @@ def build_list_agents_model_spec() -> ToolModelSpec:
 # 函数用途: 构造 cancel_subagents 的最小模型参数合同。
 def build_cancel_subagents_model_spec() -> ToolModelSpec:
     parameters = {
-        "run_id": "可选。单个子代理 run_id。",
-        "run_ids": "可选。多个直接子代理 run_id；只停止点名目标，不递归代管孙代理。",
-        "reason": "可选。取消原因，会写入子代理 work log 和审计字段。",
+        "run_id": "单个运行编号。",
+        "run_ids": "多个运行编号。",
+        "reason": "记入审计的原因。",
     }
     property_schemas = {
         "run_id": {"type": "string"},
@@ -339,10 +314,7 @@ def build_cancel_subagents_model_spec() -> ToolModelSpec:
     }
     return ToolModelSpec(
         name="cancel_subagents",
-        description=(
-            "取消当前代理直接创建的一个或多个下级；会废弃 active attempt、记录取消审计，有关联 pid 时会尝试终止。"
-            "这是父级对直属下级的打断动作，不承担轮询、推动或质量验收。"
-        ),
+        description="按 run_id 或 run_ids 取消直属子代理，核对回执中的失败、跳过和停止情况。",
         input_schema=_input_schema(parameters, property_schemas),
         hints=_hints(
             use_cases=(
@@ -368,9 +340,9 @@ def build_cancel_subagents_model_spec() -> ToolModelSpec:
 # 函数用途: 构造只读列出直属下级未决能力申请的模型合同。
 def build_list_pending_requests_model_spec() -> ToolModelSpec:
     parameters = {
-        "cursor": "可选。上一页返回的 next_cursor，原样传回继续读；换了身份的游标会被拒绝。",
-        "limit": "可选。本页最多条数，1 到 200；省略时用配置默认值。",
-        "include_resolved": "可选。true 时连同已授权/已关闭/GAP 的申请一起列出，默认只列仍待父级处理的申请。",
+        "cursor": "原样传回 next_cursor 续读。",
+        "limit": "每页上限，默认按配置。",
+        "include_resolved": "含已处理申请，默认仅待办。",
     }
     shapes = {
         "cursor": {"type": "string"},
@@ -388,12 +360,7 @@ def build_list_pending_requests_model_spec() -> ToolModelSpec:
     )
     return ToolModelSpec(
         name="list_pending_requests",
-        description=(
-            "只读列出当前代理直属下级的能力申请：谁申请、要什么范围、等了多久、该由哪个父级用 "
-            "resolve_capability_requests 处理，以及已有的授权/拒绝记录和续跑排队情况。"
-            "没有记录的决定或执行显示为未记录/unknown，不代表已处理；coverage 为 partial 时说明有记录没读到。"
-            "它不批准、不拒绝、不唤醒任何代理。"
-        ),
+        description="只读直属下级的能力申请。partial 表示未读全，unknown 不能视为已处理。裁决用 resolve_capability_requests。",
         input_schema=_input_schema(parameters, shapes),
         hints=hints,
     )
@@ -443,5 +410,11 @@ def build_resolve_capability_requests_model_spec() -> ToolModelSpec:
 # 函数用途: 把当前角色模板索引填进含占位符的参数说明，其余说明原样保留。
 def _with_role_template_index(details: dict[str, str]) -> dict[str, str]:
     marker = "{role_template_index}"
-    index = role_template_index_text() if any(marker in value for value in details.values()) else ""
+    if not any(marker in value for value in details.values()):
+        return details.copy()
+    # 与角色索引共用启用项、顺序和能力标签，避免把每个模板的使用说明塞进首请求。
+    index = "\n".join(
+        f"{item.id} {item.name_zh} {role_templates._capability_tags(item)}"
+        for item in role_templates.load_role_template_store().all()[:12]
+    )
     return {key: value.replace(marker, index) for key, value in details.items()}

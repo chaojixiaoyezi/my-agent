@@ -217,21 +217,17 @@ def _current_thread_id(agent: object) -> str:
 def build_create_session_task_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=SESSION_TASK_TOOL_NAME,
-        description=(
-            "把一个任务派给同一用户下的另一个本地会话。成功只证明任务已耐久排队并记录，"
-            "不证明目标已接受或执行；目标空闲会被唤醒，结束时把结果作为消息回给当前会话。"
-            "任务正文会以宿主事件呈现，不会冒充用户原话。"
-        ),
+        description="向本人其他本地会话派活。成功仅表示已排队，空闲时唤醒，结束后回传结果。",
         input_schema={
             "type": "object",
             "properties": {
                 "target_thread_id": {
                     "type": "string",
-                    "description": "接收任务的会话编号（来自 list_owner_sessions 等结构化列表）。",
+                    "description": "从 list_owner_sessions 选可派活的 thread_id。",
                 },
                 "goal": {
                     "type": "string",
-                    "description": "要派给该会话的任务描述（正文只存一份，会作为宿主事件呈现）。",
+                    "description": "任务正文，作为宿主事件送达。",
                 },
             },
             "required": ["target_thread_id", "goal"],
@@ -243,7 +239,7 @@ def build_create_session_task_model_spec() -> ToolModelSpec:
             avoid_when=("只想传一句话用 send_session_message", "要停止已派任务用 cancel_session_task"),
             keywords=("派任务", "会话任务", "delegate", "session task"),
             default_deferred=True,
-            deferred_summary="把任务耐久派给本人的另一个会话",
+            deferred_summary="向本人其他会话派活",
             examples=(
                 '{"tool":"create_session_task","target_thread_id":"thread-abc","goal":"按 inputs/x.md 生成报告并把路径发我。"}',
             ),
