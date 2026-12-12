@@ -332,7 +332,8 @@ def test_ordinary_message_uses_personal_workspace_without_caller_scope(portal, k
     status, result = _call(portal, {"goal": "普通对话", "host_managed_business_ingress.v1": {"user_id": "bob"}}, key=key)
     assert status == 202, result
     row = read_json_file(server.paths.inbox / (result["request_id"] + ".json"))
-    assert row["owner_id"] == "local/alice" and row["source"] == "http:local"
+    assert row["owner_id"] == "local/alice" and row["source"] == "business:sessions.submit"
+    assert row["metadata"]["channel"] == "local" and row["metadata"]["ingress_source"] == "http:local"
     assert row["gateway_workspace_receipt"]["workspace_path"] == str(accounts.owner_home("alice").home_dir / "workspace")
 
 
@@ -463,3 +464,13 @@ def test_other_user_with_same_key_gets_independent_acceptance(portal, monkeypatc
                              {"goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "bob"))}},
                              user="bob", conversation="portal-bob")
     assert status == 202 and accepted["request_id"] != request_id, accepted
+
+
+def test_personal_queue_remains_readable_by_previous_ingress(portal):
+    server, _base, accounts, _ = portal
+    code, first = _call(portal, {"goal": "普通对话"}, key="legacy-queue")
+    assert code == 202, first
+    row = read_json_file(server.paths.inbox / (first["request_id"] + ".json"))
+    assert row["owner_id"] == accounts.owner_home("alice").owner_id
+    assert row["source"] == "business:sessions.submit" and row["metadata"]["ingress_source"] == "http:local"
+    assert row["metadata"]["channel"] == "local"

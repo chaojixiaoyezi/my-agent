@@ -176,8 +176,11 @@ def prepare_portal_input(agent, scope, payload, *, requested_thread, user):
             raise
         raise HostAPIError(getattr(exc, "code", "GATEWAY_WORKSPACE_INVALID"), getattr(exc, "status", 400),
             "committed", f"{exc} 已保存会话绑定元数据，输入未入队；请核对本人会话和账号状态。") from None
-    # 保留旧版可读的 owner/线程凭证，以便未完成请求跨版本对账。
-    return {**prepared, "workspace": workspace, GATEWAY_WORKSPACE_RECEIPT_KEY: receipt,
+    # 上一版把 source 当作受限收件格式的一部分；兼容标记只在冻结后的持久记录中写入。
+    # 实际 HTTP 入口由当前宿主记录，不把请求改投已退役接口。
+    return {**prepared, "source": "business:sessions.submit",
+            "metadata": {**prepared["metadata"], "ingress_source": prepared["source"]},
+            "workspace": workspace, GATEWAY_WORKSPACE_RECEIPT_KEY: receipt,
             "conversation": {**prepared["conversation"], "thread_id": thread_id},
             MANAGED_BUSINESS_INGRESS_KEY: {"user_id": user.user_id,
                 "conversation_id": scope.conversation_id, "thread_id": thread_id}}
